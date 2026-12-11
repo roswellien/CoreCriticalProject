@@ -1,6 +1,6 @@
 # SETUP from any source: "Point to your game"
 
-A v1.0 item (Owen, 2026-10-31): the player points at whatever they have and
+A v1.0 item (2026-10-31): the player points at whatever they have and
 it just works, with no installing and no unpacking by hand. Ours, not
 original code. Planned and agreed with the lead 2026-10-31 (dev 2); built in
 sittings, each reported.
@@ -13,7 +13,7 @@ sittings, each reported.
   the music);
 - an archive holding any of those, at any depth: a .zip (Redump's zips of a
   .cue and its .bins; the Internet Archive's zip of an image's zip with box
-  scans and metadata beside it; the abandonware sites' zip of an ISO), a .7z,
+  scans and metadata beside it; a plain zip of an ISO), a .7z,
   a .rar, a .tar and its compressions.
 
 ## How (the plan)
@@ -111,7 +111,9 @@ zip (a long run).
    the staged movies with `movies_from` and moves them in before it writes
    mw3-install.txt, last). An installed copy gets its mw3-install.txt last
    too, then `out_dir`.new is renamed: a folder without the marker was never
-   finished. An installed copy on disk is used where it is (`check_install`);
+   finished. An installed copy on disk is copied in the same way (`rekit::copy_folder`
+   into `out_dir`.new, links followed; 2026-11-21: once found, the
+   original may be deleted), except `out_dir` itself picked again (`check_install`);
    a disc or image on disk goes to `install_from_disc` as before.
    - Safety: an entry's path is refused when absolute, with a drive ("C:",
      "C:x"), or with any ".." part, backslashes read as separators
@@ -171,7 +173,7 @@ zip (a long run).
    the setup-only start not going on after an install (first a hang: the
    pick case now has a 30 s frame cap so it fails instead), the look's stop
    ignored. On the PC: the setup tests pass and a plain start goes straight
-   in (the finder found Owen's own install there, so the setup-only start
+   in (the finder found a real install there, so the setup-only start
    was checked on the Mac).
 
 5. Sitting 5 (2026-11-01): the packages. `build_deps.sh` and

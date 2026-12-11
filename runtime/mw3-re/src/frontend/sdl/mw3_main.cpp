@@ -46,7 +46,7 @@
 //   --seed N             rand seeded with N where the game seeds it from the clock (ours)
 //   --window WxH         window size (default 1280x960; with any_resolution the
 //                        frame's shape, and a given size pillarboxes the frame)
-//   --nosound            no audio device (a silent DirectSound stand-in)
+//   --nosound            no audio device (a silent DirectSound stand-in; the music silent too)
 //   --hd-movie NAME PATH an HD MP4 played in place of the movie NAME (intro, ...),
 //                        repeatable; the original plays if it can't stand in
 //                        (ours, #559, docs/fmv.md section 9; Windows' decoder only)
@@ -98,8 +98,13 @@
 #include <exception>
 #include <typeinfo>
 
+#include "frontend/sdl/system_pickers.h"
+#include "frontend/sdl/vulkan_check.h"
+#include "frontend/sdl/core_critical_updates.h"  // ours: upstream's updates off in Core Critical builds
 #include "frontend/sdl/campaign_chain.h"
 #include "frontend/sdl/editor_imgui.h"
+#include "rekit/sdl/game_menu.h"
+#include "upgrades/settings/reset.h"
 #include "frontend/sdl/modes_chain.h"
 #include "frontend/sdl/debug_states.h"
 #include "frontend/sdl/first_run_import.h"
@@ -112,13 +117,27 @@
 #include "upgrades/mods/entry_pilots.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "upgrades/mods/save_mods.h"
+#include "upgrades/settings/rumble.h"
 #include "upgrades/valve_map/valve_map.h"
 #include "frontend/sdl/sdl_child.h"
 #include "frontend/sdl/game_health.h"
 #include "frontend/sdl/sdl_focus.h"
 #include "frontend/sdl/launcher.h"
 #include "frontend/sdl/watch_launch.h"
+#include "frontend/sdl/held_keys.h"
+#include "frontend/sdl/sdl_games.h"
 #include "frontend/sdl/sdl_install.h"
+#include "frontend/sdl/movie_import.h"
+#include "frontend/sdl/mw3_old_installs.h"
+#include "frontend/sdl/mw3_recipe.h"
+#include "rekit/sdl/setup_serve.h"
+#include "rekit/update.h"  // note_first_setup
+#include "rekit/status.h"
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include "upgrades/editor/help.h"
 #include "upgrades/mods/anim_defs.h"
 #include "upgrades/mods/campaign_entries.h"
@@ -129,11 +148,17 @@
 #include "upgrades/settings/upgrades.h"
 #include "mech3/game_editor.h"
 #include "mech3/mp_connect.h"
+#include "mech3/options.h"
+#include "mech3/pause_menu.h"
 #include "mech3/options_menu.h"
 #include "mech3/fixed_step.h"
 #include "mech3/step_log.h"
+#include "gamez/zutil/ztimer.h"
+#include "frontend/sdl/sdl_update.h"
 #include "mech3/game_setup.h"
+#include "mech3/source_map.h"
 #include "frontend/sdl/sdl_force.h"
+#include "frontend/sdl/sdl_rawmouse.h"
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_music.h"
 #include "frontend/sdl/sdl_platform.h"
@@ -188,7 +213,9 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "mech3/mission.h"
 #include "mech3/app_sensors.h"
 #include "mech3/turret.h"
+#include "platform/pointer_hands_off.h"
 #include "platform/reg_file.h"
+#include "platform/render_record.h"
 #include "platform/silent_sound.h"
 
 namespace {
@@ -238,12 +265,17 @@ struct Args {
   SDL_Window* launcher_window = nullptr;  // the launcher's, for the game to take (one window; ours)
   std::string install, indeo_codec, write_dir, mission, variant, dialog_file, dialog_name, shot, movie;
   std::string cfg_install;  // mw3.cfg's install= (the command line's wins)
+  std::string start_note;   // ours: the menu corner's one-time words (the settle step's leftovers, old installs)
   std::string cfg_mw1_game;  // mw3.cfg's mw1_game= (ours: the launcher's MechWarrior 1989 folder)
   std::string cfg_joystick, cfg_joystick_axes;  // mw3.cfg's joystick=, joystick_axes= (ours, W54: sdl_input.h)
   std::string controller_profile;  // --cc-controller FILE (launcher-exported CC_MW3_CONTROLLER_V1)
   std::string input_bindings;
   bool cfg_joystick_disabled = false;
+  int raw_mouse = -1, cfg_raw_mouse = -1;   // --raw-mouse / --no-raw-mouse, mw3.cfg's rawmouse= (rawmouse_mac= on the Mac; ours, issue #15)
+  bool send_counts = true;  // mw3.cfg's send_counts= (ours): the install and update counts (docs/in-game-menu.md, Counts)
   int wide_menus = -1, cfg_wide_menus = -1;  // --wide-menus / --no-wide-menus, mw3.cfg's widemenus= (ours)
+  int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
+  int cfg_rumble = -1;  // mw3.cfg's rumble= (ours, issue #22: upgrades/settings/rumble.h)
   bool debug_camera = false;  // --debug-camera (ours, docs/editor.md S4): the game editor anywhere; developers only
   std::vector<std::string> assets;
   // Mods (ours, docs/modding.md): --mod NAME (repeatable, this run's list),
@@ -301,6 +333,9 @@ struct Args {
   int click = 0, click_up = 0, shot_series = 0;
   bool no_import = false, force_import = false;  // --no-import, --import (ours: first_run_import.h)
   bool no_launcher = false;   // --no-launcher (ours: launcher.h): no find screen, the old dialog if there is no install
+  bool status = false, setup = false;  // --status, --setup (ours: the launcher contract, rekit/status.h)
+  std::vector<std::string> setup_ask;  // --setup --look X ...: an ask the kit serves (rekit/sdl/setup_serve.h), no screen
+  std::string launcher_shot, launcher_screen = "main";  // --launcher-shot F [--launcher-screen S]: the find screen's (checks)
   std::string ready_file;     // --ready-file F (ours, sdl_child.h): written at the first frame shown, for mw3launcher
   std::string other_write_dir, other_install;  // --other-write-dir, --other-install (ours, W15): the other game's, from mw3launcher
   std::string vfw_helper;     // --vfw-helper EXE (ours, sdl_vfw.h): the movies' Video for Windows helper; "-" none
@@ -309,6 +344,7 @@ struct Args {
   std::string install_from, install_to;  // --install-from PATH, --install-to DIR (ours, disc_install.h)
   bool windowed = false;      // --windowed (or windowed=1 in mw3.cfg): not fullscreen
   bool window_valid = false, seed_valid = false;
+  bool choose_files = false;  // --choose-files (ours): the find screen first, then the game (the in-game menu's CHANGE)
   bool window_given = false;  // --window: kept, the frame pillarboxed in it (else the frame's shape)
   std::string chain;          // --campaign-chain new:N / resume:N (ours, campaign_chain.h)
   std::string modes;          // --action-chain all / c2 / c2:4 (ours, modes_chain.h)
@@ -404,7 +440,7 @@ void usage() {
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR [--cc-hud original|core-critical] [--entry ID] [--game-mode single|network] [--cc-hud-artwork DIR]...] (JSON inventory, then exit)\n"
-      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
+      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--status] [--setup] [--launcher-shot F [--launcher-screen S]] [--debug-camera] [--wide-menus | --no-wide-menus] [--raw-mouse | --no-raw-mouse] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
       "    [--arena SETUP.json --seed N --frame-ms N [--arena-record-every-update]] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
@@ -908,12 +944,35 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.models.push_back(std::move(binding));
     } else if (s == "--no-launcher")
       a.no_launcher = true;
+    else if (s == "--choose-files") a.choose_files = true;
+    else if (s == "--launcher-shot" && next(1)) a.launcher_shot = argv[++i];
+    else if (s == "--launcher-screen" && next(1)) a.launcher_screen = argv[++i];
+    else if (s == "--status") a.status = true;
+    else if (s == "--setup") {
+      a.setup = true;
+      // A launcher's ask (2026-11-25): its verb, its argument, and a --folder with its folder.
+      const std::string verb = next(1) ? argv[i + 1] : "";
+      const int with = verb == "--describe" || verb == "--search" || verb == "--copies" ? 1
+                       : verb == "--look" || verb == "--install" || verb == "--add" || verb == "--first-run" ? 2 : 0;
+      if (with && next(with)) {
+        for (int k = 1; k <= with; ++k) a.setup_ask.push_back(argv[i + k]);
+        i += with;
+        if (next(2) && std::strcmp(argv[i + 1], "--folder") == 0) a.setup_ask.push_back(argv[i + 1]), a.setup_ask.push_back(argv[i + 2]), i += 2;
+      }
+      // Any other first word the kit takes for a verb (a newer launcher's, e.g. --shared) is the kit's to refuse
+      // ("not a setup this game answers"), never this game's find screen opening (2026-11-28).
+      else if (!with && rekit::sdl::serves_setup({verb})) a.setup_ask.push_back(verb), ++i;
+    }
     else if (s == "--ready-file" && next(1)) a.ready_file = argv[++i];
     else if (s == "--other-write-dir" && next(1)) a.other_write_dir = argv[++i];
     else if (s == "--other-install" && next(1)) a.other_install = argv[++i];
     else if (s == "--wide-menus") a.wide_menus = 1;
+    else if (s == "--precise-mouse") a.precise_mouse = 1;
+    else if (s == "--no-precise-mouse") a.precise_mouse = 0;
     else if (s == "--debug-camera") a.debug_camera = true;
     else if (s == "--no-wide-menus") a.wide_menus = 0;
+    else if (s == "--raw-mouse") a.raw_mouse = 1;
+    else if (s == "--no-raw-mouse") a.raw_mouse = 0;
     else if (s == "--original") a.play_original = true;
     else if (s == "--import") a.force_import = true;
     else if (s == "--patch" && next(1)) a.patch = argv[++i];
@@ -1007,8 +1066,14 @@ void read_config(const std::string& dir, Args& a) {
     }
     else if (line == "widemenus=0") a.cfg_wide_menus = 0;
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
+    else if (line == "precisemouse=0") a.cfg_precise_mouse = 0;
+    else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
+    else if (zfix::raw_mouse_of_line(line) >= 0) a.cfg_raw_mouse = zfix::raw_mouse_of_line(line);  // the Mac's own key
+    else if (upgrades::rumble::of_line(line) >= 0) a.cfg_rumble = upgrades::rumble::of_line(line);
     else if (line == "throttle_reverse=0") a.cfg_throttle_reverse = 0;
     else if (line == "throttle_reverse=1") a.cfg_throttle_reverse = 1;
+    else if (line == "send_counts=0") a.send_counts = false;
+    else if (line == "send_counts=1") a.send_counts = true;
   }
 }
 
@@ -1079,11 +1144,40 @@ void net_say(const std::string& text) {
   znet::send(m.data(), size, false, 0);
 }
 
+// The game's folder L marked and the user folder's install/ moved into it once (ours, 2026-11-28: mw3_recipe.h), on a
+// start that names no --install; mw3.cfg's install= follows the move.
+void settle_game_folder(Args& a) {
+  if (a.write_dir.empty() || !a.install.empty()) return;
+  const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(a.write_dir, a.cfg_install);
+  for (const std::string& line : g.log) std::printf("mw3: %s\n", line.c_str());
+  if (!g.install.empty()) a.cfg_install = g.install;
+  a.start_note = sdlfe::mw3_settle_note(a.write_dir, g.waiting);
+}
+
+#if defined(MW3_PACKAGE_BUILD)
+// Old installs no uninstaller points to (ours, 2026-11-29; mw3_old_installs.h), after the settle step has taken an
+// earlier folder's install/: a player's package build only. What stayed or waits joins the corner's words, after the
+// settle step's.
+void clear_old_installs(Args& a) {
+  if (a.write_dir.empty() || a.hidden) return;
+  rekit::OldInstallGame game;
+  std::string why;
+  if (!sdlfe::mw3_old_install_game(sdlfe::mw3_old_install_places(), a.write_dir, &game, &why)) {
+    std::printf("mw3: old installs: the known-files table refused (%s): none looked for\n", why.c_str());
+    return;
+  }
+  const char* base = SDL_GetBasePath();
+  const sdlfe::OldInstallsStart r = sdlfe::mw3_clear_old_installs(game, base ? base : "", a.write_dir);
+  for (const std::string& line : r.log) std::printf("mw3: %s\n", line.c_str());
+  if (!r.note.empty()) a.start_note += (a.start_note.empty() ? "" : " ") + r.note;
+}
+#endif
+
 // --install-from (ours, disc_install.h): the disc's files into a folder of
 // our own, no Windows installer run, the patch with it when given (then not
 // the overlay), the folder saved as mw3.cfg's install=. False: reported.
 bool install_from_disc(Args& a) {
-  const std::string out = !a.install_to.empty() ? a.install_to : a.write_dir.empty() ? std::string() : a.write_dir + "/install";
+  const std::string out = !a.install_to.empty() ? a.install_to : sdlfe::mw3_default_out(a.write_dir);  // L/install
   mech3::setup::Result r;
   if (out.empty()) {
     r.summary = "There is no settings folder: give --install-to DIR.";
@@ -1115,18 +1209,54 @@ bool install_from_disc(Args& a) {
   return true;
 }
 
-// No install named on the command line: mw3.cfg's, else the search and the
-// dialog (sdl_install.h; ours, FIX (A)); one found by search is saved to
-// mw3.cfg. Checks and shots never ask. False: quit (cancelled, or none found
-// with no dialog allowed, reported).
+// The places the status and the served asks look (ours): mw3.cfg's install= (read_config), the development copy, the
+// user folder's install/, and the launcher's games folder for MW3 (its card's INSTALL), a line it keeps in the same mw3.cfg.
+sdlfe::RecipePlaces recipe_places(const Args& a) {
+  sdlfe::RecipePlaces at;
+  at.write_dir = a.write_dir, at.cfg_install = a.cfg_install;
+#ifdef MW3_GAME_DIR
+  if (!std::getenv("MW3_FIND_INSTALL")) at.more.push_back(MW3_GAME_DIR);
+#endif
+  if (!a.write_dir.empty()) {
+    at.more.push_back(a.write_dir + "/install");
+    std::ifstream f(std::filesystem::path(a.write_dir) / "mw3.cfg");
+    for (std::string line; std::getline(f, line);) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.rfind("games_mw3=", 0) == 0) at.games_place = zutl::path_from_config(line.substr(10));
+    }
+  }
+  return at;
+}
+// The same folder, as written (mw3.cfg's) or as found.
+bool same_folder(const std::string& x, const std::string& y) {
+  std::error_code ec;
+  return !x.empty() && !y.empty() && (x == y || std::filesystem::equivalent(x, y, ec));
+}
+
+// No install named on the command line: the copy the launcher's panel shows (the status's order, mw3_status_find:
+// the game's own folders, mw3.cfg's, the user folder's, the installer's places, the development copy; launcher split
+// b6, decided 2026-11-26), so a plain start and PLAY take the same one; an incomplete one too (the game's own box then
+// says what is missing, as the original's). None: the dialog (sdl_install.h; ours, FIX (A)). One not mw3.cfg's (nor
+// the development copy) is saved to mw3.cfg. Checks and shots never ask. False: quit (cancelled, or none found with no
+// dialog allowed, reported).
 bool find_install(Args& a) {
   const bool may_ask = !a.hidden && a.frames == 0 && a.shot.empty() && a.chain.empty() && a.modes.empty();
-  std::vector<std::string> dev;
+  std::string dev;
 #ifdef MW3_GAME_DIR
-  if (!std::getenv("MW3_FIND_INSTALL")) dev.push_back(MW3_GAME_DIR);  // a development build's copy (not with MW3_FIND_INSTALL=1)
+  if (!std::getenv("MW3_FIND_INSTALL")) dev = MW3_GAME_DIR;  // a development build's copy (not with MW3_FIND_INSTALL=1)
 #endif
+  const sdlfe::StatusFind f = sdlfe::mw3_status_find(recipe_places(a));
   bool searched = false;
-  a.install = sdlfe::find_install(a.cfg_install, dev, may_ask, &searched);
+  if (!f.dir.empty()) {
+    a.install = f.dir;
+    searched = !same_folder(f.dir, a.cfg_install);
+    if (f.own) {  // issue #10: where the player put the game first, ahead of an older place mw3.cfg remembers
+      if (searched) std::printf("mw3: the game folder's own files %s, not mw3.cfg's %s\n", f.dir.c_str(), a.cfg_install.c_str());
+      return true;
+    }
+  } else {
+    a.install = may_ask ? sdlfe::find_install("", {}, true, &searched) : std::string();  // the dialog
+  }
   a.first_start = searched;
   if (a.install.empty()) {
     if (may_ask) std::printf("mw3: no install chosen\n");
@@ -1134,7 +1264,7 @@ bool find_install(Args& a) {
                                 "values and folders). Start mw3 with the folder: mw3 \"DIR\" (README.txt).\n");
     return false;
   }
-  if (searched && (dev.empty() || a.install != dev[0]) && sdlfe::save_install(a.write_dir, a.install))
+  if (searched && !same_folder(a.install, dev) && sdlfe::save_install(a.write_dir, a.install))
     std::printf("mw3: install %s saved to mw3.cfg\n", a.install.c_str());
   return true;
 }
@@ -1321,6 +1451,112 @@ void print_display_header(const sdlfe::SdlWindow& window, bool hidden) {
 // Ours (sdl_restart.h): the run, then, when it asked, the program again into
 // a MODS campaign entry or back out of one, once everything of the run (its
 // log, SDL, its helpers) is gone.
+
+// --status (ours: the launcher contract, re-setup-kit's DESIGN.md): what this
+// game has, as one JSON line on stdout, exit 0; no window, no log, nothing
+// asked or saved. The search is the launcher's (mw3_status_find: the game's own
+// folder first; a find it would offer, not take, noted); anything it prints goes
+// to stderr. The start check's notes come first, notes_once of them.
+int print_status(Args& a) {
+  std::fflush(stdout);
+#if defined(_WIN32)
+  const int out = _dup(1);
+  _dup2(2, 1);
+#else
+  const int out = dup(1);
+  dup2(2, 1);
+#endif
+  rekit::Status st;
+  st.game = "mech3", st.version = MW3_VERSION, st.setup = rekit::kServedSetup;
+  if (a.write_dir.empty() && !sdlfe::data_folder_at_start(&a.write_dir, false)) st.note = "the data folder cannot be used";
+  if (!a.write_dir.empty()) read_config(a.write_dir, a);
+  // The copy: --install's, else the launcher's order (sdlfe::mw3_status_find; docs/launcher-split.md, b2).
+  sdlfe::StatusFind f;
+  if (!a.install.empty()) {
+    const mech3::setup::Result r = mech3::setup::check_install(a.install, a.write_dir);
+    f.ok = r.ok, f.dir = r.install_dir.empty() ? a.install : r.install_dir, f.version = r.version, f.summary = r.summary;
+  } else {
+    f = sdlfe::mw3_status_find(recipe_places(a));
+  }
+  if (!f.dir.empty()) {
+    st.where = f.dir;
+    if (f.ok) {
+      st.state = rekit::Status::kReady;
+      if (f.version != "unknown") st.data = f.version;
+      if (f.offered) st.note = "found by the search, not set up yet";  // the kit games' words: offered to be copied in
+      if (!a.write_dir.empty()) st.notes = sdlfe::mw3_notes(st.where, f.version, a.write_dir, &st.notes_once);
+      st.lacks = sdlfe::mw3_lacks(st.where, f.version, a.write_dir);
+#if !defined(_WIN32)
+      // Pending as the launcher counted them (b4): the copy's movies and those ADD FROM MY DISC put in the media
+      // folder's video\ (the first-run step converts both), and only with the importer beside this program.
+      if (!a.no_import && !sdlfe::importer_path().empty()) {
+        const std::string md = sdlfe::media_dir(st.where, a.write_dir);
+        std::error_code ec;
+        const bool same = std::filesystem::equivalent(st.where, md, ec);
+        if (sdlfe::movies_missing(st.where, md) + (same ? 0 : sdlfe::movies_missing(md, md)) > 0) st.pending.push_back("movies");
+      }
+#endif
+    } else {
+      st.state = rekit::Status::kIncomplete;
+      st.missing.push_back(f.summary);
+    }
+  } else if (a.install.empty()) {
+    // No copy where it looks: this game's disc in a drive (2026-11-27; its DATA1.HDR's list, a few KB), offered as the
+    // search's finds are, never taken; looked at no further (its version and movies are the setup's look). So the
+    // launcher fetches nothing a disc in the drive has.
+    for (const mech3::setup::DiscSource& d : mech3::setup::find_discs())
+      if (mech3::source::disc_game(d.path) == mech3::source::Found::kMw3) {
+        st.state = rekit::Status::kReady, st.where = d.path, st.note = "found by the search, not set up yet";
+        break;
+      }
+  }
+  // mw3.cfg's copy uninstalled or moved since (2026-11-28): said, for the launcher's panel.
+  if (a.install.empty() && st.state != rekit::Status::kReady)
+    if (const std::string g = sdlfe::mw3_install_gone(a.cfg_install, a.write_dir); !g.empty()) st.note = g;
+  st.user = a.write_dir;
+  st.play = rekit::kPlayOptions;  // --windowed, --window, --nosound, --hidden, --write-dir, --ready-file: mw3's own
+  std::fflush(stdout);
+#if defined(_WIN32)
+  _dup2(out, 1);
+  _close(out);
+#else
+  dup2(out, 1);
+  close(out);
+#endif
+  std::printf("%s\n", rekit::status_json(st).c_str());
+  return 0;
+}
+
+// --setup with an ask (ours: the launcher contract, rekit/sdl/setup_serve.h; 2026-11-25): MechWarrior 3's recipe
+// (mw3_recipe.h) answers it as JSON lines on stdout, no window. The user folder is the start's; the copy a look finds
+// in place, or an install puts there, is saved as mw3.cfg's install=. Exit as the setup screen's.
+int serve_setup_ask(Args& a) {
+  // Ours (2026-11-29): a data folder that comes back empty (the system names none: XDG_DATA_HOME set but empty on
+  // Linux) is refused too; served, the install went to ".new" in the working folder and failed at its end.
+  if ((a.write_dir.empty() && !sdlfe::data_folder_at_start(&a.write_dir, false)) || a.write_dir.empty()) {
+    rekit::SetupMessage m;
+    m.done = true, m.summary = "The data folder cannot be used.";
+    std::printf("%s\n", rekit::setup_message_json(m).c_str());
+    return rekit::kSetupFailed;
+  }
+  while (a.write_dir.size() > 1 && a.write_dir.back() == '/') a.write_dir.pop_back();
+  read_config(a.write_dir, a);
+  settle_game_folder(a);
+  rekit::sdl::SetupOptions o;
+  o.user_folder = a.write_dir, o.default_out = sdlfe::mw3_default_out(a.write_dir);  // L/install (DESIGN.md, Where a game lives)
+  o.in_use = a.cfg_install;
+  o.program_dir = sdlfe::program_dir();  // as the in-game menu's: the AppImage's $APPDIR, where setup-kit-settings.json is
+  o.log_prefix = "mw3: setup: ";
+  o.log = [](const std::string& line) { std::fprintf(stderr, "mw3: setup: %s\n", line.c_str()); };
+  const rekit::sdl::SetupResult r = rekit::sdl::serve_setup(sdlfe::mw3_recipe(recipe_places(a)), o, a.setup_ask);
+  if (!r.install_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(a.write_dir, ec);
+    if (sdlfe::save_install(a.write_dir, r.install_dir)) std::fprintf(stderr, "mw3: install %s saved to mw3.cfg\n", r.install_dir.c_str());
+  }
+  return r.exit;
+}
+
 int main(int argc, char** argv) {
   const int result = program(argc, argv);
   sdlfe::RestartTo to;
@@ -1335,13 +1571,18 @@ int main(int argc, char** argv) {
 }
 
 namespace {
+std::vector<std::string> g_start_args;  // this start's arguments (ours): an update's restart takes them (menu_hooks)
+
 int program(int argc, char** argv) {
   // A report must bypass every startup side effect, including log files and SDL.
   const int report_status = mech3::content_report_command(argc, argv, MW3_VERSION);
   if (report_status >= 0) return report_status;
   const auto process_epoch = sdlfe::benchmark::process_creation_epoch();
   sdlfe::process_seconds();  // fixes the origin of every health line's t= (#521)
+  g_start_args.assign(argv + 1, argv + argc);
   if (sdlfe::crash_box_main(argc, argv)) return 0;
+  sdlfe::raise_open_file_limit();
+  sdlfe::portable_at_start();  // first: every folder and family lookup follows it (rekit/portable.h)
   // In order with the log on stderr. Windows' CRT has no line buffering (and takes size 0 as
   // an invalid argument): unbuffered there.
 #if defined(_WIN32)
@@ -1400,16 +1641,24 @@ int program(int argc, char** argv) {
     for (const std::string& line : mech3::mod_report(a.mod_report, a.install, "", &refused)) std::printf("%s\n", line.c_str());
     return refused ? 1 : 0;
   }
-  if (!a.shot.empty()) a.hidden = true;
+  if (a.status) return print_status(a);
+  if (!a.setup_ask.empty()) return serve_setup_ask(a);
+  if (!a.shot.empty() || !a.launcher_shot.empty()) a.hidden = true;
+  // Ours (MW1's FIXES 30): a run no player is at never holds or moves the system's pointer (pointer_hands_off.h).
+  if (a.hidden || a.frames > 0 || !a.chain.empty() || !a.modes.empty()) platform::set_pointer_hands_off(true);
   mech3::mods_program_version() = MW3_VERSION;  // game_version= in mod.txt (upgrades/mods/mod_needs.h)
   // Ours (#287): a hidden arena run has no player, so it opens no controllers.
   // DirectInput's start with a force feedback wheel's driver attached (a
   // Logitech G920) deadlocked one hidden run in seven while starting up.
   const bool hidden_arena = a.hidden && !a.watch.arena_path.empty();
   const SDL_InitFlags controllers = hidden_arena || a.watch.benchmark_run ? 0 : SDL_INIT_JOYSTICK;
+  // Ours (MW1 lead, 2026-11-23): on the Mac a run no player is at stays a background process: SDL's start makes
+  // every process a foreground app, which took the keyboard from the app in front at each start and exit.
+  if (platform::pointer_hands_off()) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | controllers)) {
     sdlfe::fatal_box(std::string("MechWarrior 3 cannot start: ") + SDL_GetError(), a.hidden);
-    return 1;
+    if (a.setup) std::printf("{\"error\": \"SDL could not start\"}\n");
+    return a.setup ? rekit::kSetupFailed : 1;
   }
   platform::loading::observer = [](const auto& progress) {
     sdlfe::pump_loading_events();
@@ -1483,6 +1732,8 @@ int program(int argc, char** argv) {
   }
   zutl::repair_old_names(a.write_dir);
   if (!a.hidden && !a.write_dir.empty()) sdlfe::crash_report_install("mw3", a.write_dir + "/mw3.log", true);
+  // Ours (docs/launcher.md, Copies installed without the launcher): where this program is, for the launcher.
+  if (!a.hidden) sdlfe::games::record_self(a.write_dir, upgrades::update::Game::kMw3, MW3_VERSION);
   if (!a.write_dir.empty()) read_config(a.write_dir, a);
   if (auto& benchmark = a.watch.benchmark_run) {
     benchmark->settings["sound"] = "off";
@@ -1499,6 +1750,20 @@ int program(int argc, char** argv) {
     }
   }
   sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, a.pack_library, &a.hud);  // --replay3d (ours, #289)
+  // A Mac app dragged straight into Applications (every Mac install before 1.8.3): moved into BattleTech/MechWarrior 3
+  // and started again from there (the kit's move_loose_mac_app_at_start). Only a player's plain start: the restart
+  // through `open` takes no arguments, and a run no player is at never moves anything.
+  if (argc == 1 && !a.hidden && !platform::pointer_hands_off() &&
+      rekit::sdl::move_loose_mac_app_at_start("mw3", "MechWarrior 3", [](const std::string& line) { std::printf("mw3: %s\n", line.c_str()); })) {
+    SDL_Quit();
+    return 0;  // started again from its game folder
+  }
+  settle_game_folder(a);
+#if defined(MW3_PACKAGE_BUILD)
+  clear_old_installs(a);
+#endif
+  if (const std::string& n = sdlfe::portable_start_note(); !n.empty() && !write_dir_given)  // portable: once, in the corner
+    std::printf("mw3: portable: %s\n", n.c_str()), a.start_note += (a.start_note.empty() ? "" : " ") + n;
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).
@@ -1617,8 +1882,14 @@ int program(int argc, char** argv) {
   // The menus' 16:9 (a display choice, kept by --original): the command
   // line's, else mw3.cfg's widemenus=, else on.
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
+  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precisemouse=, else off.
+  zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0 : a.cfg_precise_mouse == 1;
+  zfix::options().raw_mouse = a.raw_mouse >= 0 ? a.raw_mouse != 0
+                             : a.cfg_raw_mouse >= 0 ? a.cfg_raw_mouse != 0
+                                                    : zfix::kRawMouseDefault;  // the same (issue #15)
+  upgrades::rumble::set(a.cfg_rumble >= 0 ? a.cfg_rumble != 0 : upgrades::rumble::kDefault);  // RUMBLE (issue #22), kept by --original
   zfix::options().throttle_reverse = a.cfg_throttle_reverse != 0;  // with fixed (lever_reverse_on)
-  // The options' UPGRADES page saves its switches here, beside the rest of mw3.cfg (ours).
+  // The options' UPGRADES page saves its switches here, beside the rest of mw3.cfg, and the game options RAW MOUSE (ours).
   // --original's five stay off for the run only: nothing of them saved.
   mech3::options_upgrades_saver() = [wd = a.write_dir, original = a.play_original](const char* key, bool on) {
     if (original && std::strncmp(key, "upgrade_", 8) == 0) return;
@@ -1636,38 +1907,69 @@ int program(int argc, char** argv) {
                             a.mission.empty() && !a.fly && a.dialog_file.empty() && a.movie.empty() &&
                             a.watch.replay_path.empty() && a.watch.replay3d_path.empty() && a.install.empty() &&
                             a.install_from.empty() && a.patch.empty() && a.original.find("-nofmv") == std::string::npos;
-  bool setup_only = false;
+  // --setup (the launcher contract): the find screen alone, whatever is found.
+  bool setup_only = a.setup || !a.launcher_shot.empty();  // a shot of the find screen: drawn once, then quit
+  std::string look_first;  // a find to copy in (below)
+  bool offer_download = false;  // no install found at a player's start: the find screen may offer the download
+  std::string gone;             // with it: mw3.cfg's copy gone or no longer whole (mw3_install_gone)
   mech3::mods_other_game() = {a.other_write_dir, a.other_install};  // W15: a mod for the other game goes there
-  if (player_start && !a.no_launcher) {
-    std::vector<std::string> more;
-#ifdef MW3_GAME_DIR
-    if (!std::getenv("MW3_FIND_INSTALL")) more.push_back(MW3_GAME_DIR);
-#endif
-    if (!a.write_dir.empty()) more.push_back(a.write_dir + "/install");  // SETUP's own
-    bool searched = false;
-    const std::string found = sdlfe::find_install(a.cfg_install, more, false, &searched);
-    if (!found.empty()) {
-      a.install = found, a.first_start = searched;
-      if (searched && !a.write_dir.empty() && sdlfe::save_install(a.write_dir, found))
-        std::printf("mw3: install %s saved to mw3.cfg\n", found.c_str());
+  // Shift held at the start (ours, 2026-11-21): the find screen, to choose other game files without a terminal.
+  const bool choose_again = !a.no_launcher && !a.setup && (a.choose_files || (player_start && sdlfe::shift_held_now()));
+  if (choose_again) {
+    setup_only = true;
+    std::printf("mw3: %s: the find screen, to choose the game files\n",
+                a.choose_files ? "the setup menu's CHANGE (--choose-files)" : "Shift held at the start");
+  }
+  if (player_start && !a.no_launcher && !a.setup && !choose_again) {
+    // The copy the launcher's panel shows (mw3_status_find, as find_install). Offered by the status (an older
+    // rebuild's copy found while the game's own folder is set, issue #10): the find screen offers to copy it in.
+    // Others, a player's installed copy among them, go straight in where they are (2026-11-28).
+    const sdlfe::StatusFind f = sdlfe::mw3_status_find(recipe_places(a));
+    // mw3.cfg's copy, a player's read in place, uninstalled or moved since (2026-11-28): said in plain words on the
+    // find screen, never a missing file mid-load; another whole copy (the game's own folder's) is taken instead.
+    if (const std::string g = sdlfe::mw3_install_gone(a.cfg_install, a.write_dir);
+        !g.empty() && (!f.ok || same_folder(f.dir, a.cfg_install))) {
+      setup_only = offer_download = true, gone = g;
+      std::printf("mw3: %s The find screen.\n", g.c_str());
+    } else if (f.ok && f.offered) {
+      setup_only = true, look_first = f.dir;
+      std::printf("mw3: found %s: the find screen offers to copy it in\n", f.dir.c_str());
+    } else if (!f.dir.empty()) {
+      find_install(a);  // the same find: taken, saved as find_install does
+      // A first start's copy, taken at once: a fresh setup, counted once by the start check (docs/in-game-menu.md, Counts).
+      if (a.cfg_install.empty() && !a.install.empty()) rekit::note_first_setup(a.write_dir);
     } else {
-      setup_only = true;
+      setup_only = offer_download = true;
       std::printf("mw3: no install found: the find screen\n");
     }
   }
   if (setup_only) {
     sdlfe::LauncherOptions lo;
     lo.setup_only = setup_only;
+    lo.shot = a.launcher_shot, lo.screen = a.launcher_screen;
+    lo.look_first = look_first;
+    lo.offer_download = offer_download, lo.gone = gone, lo.game_folder = sdlfe::mw3_game_location().folder;
+    lo.choose_again = choose_again;
     lo.write_dir_fixed = write_dir_given;
     lo.write_dir = a.write_dir, lo.cfg_install = a.cfg_install, lo.cfg_mw1_game = a.cfg_mw1_game;
 #ifdef MW3_GAME_DIR
     if (!std::getenv("MW3_FIND_INSTALL")) lo.more_installs.push_back(MW3_GAME_DIR);
 #endif
-    lo.fullscreen = !a.windowed && !a.window_given;
+    lo.fullscreen = false;  // the launcher's screen windowed, as mw3launcher (launcher_main.cpp); the game goes fullscreen
     lo.sound = !a.nosound;
     lo.no_import = a.no_import;
     lo.window_from(a.window_given, a.win_w, a.win_h);
     const sdlfe::LauncherChoice c = sdlfe::run_launcher(lo);
+    // The find screen ended with game files where mw3.cfg named none: a fresh setup (docs/in-game-menu.md, Counts).
+    if (c.kind == sdlfe::LauncherChoice::kPlay && !c.install.empty() && a.cfg_install.empty() && !choose_again)
+      rekit::note_first_setup(a.write_dir);
+    if (a.setup) {  // ready (the install chosen, saved) or cancelled; nothing played
+      const bool ready = c.kind == sdlfe::LauncherChoice::kPlay && !c.install.empty();
+      if (ready && !a.write_dir.empty()) sdlfe::save_install(a.write_dir, c.install);
+      std::printf("mw3: --setup: %s\n", ready ? c.install.c_str() : "cancelled");
+      SDL_Quit();
+      return ready ? rekit::kSetupReady : rekit::kSetupCancelled;
+    }
     if (c.kind != sdlfe::LauncherChoice::kPlay) {
       SDL_Quit();
       return 0;
@@ -1754,6 +2056,9 @@ int program(int argc, char** argv) {
   std::error_code patch_ec;
   if (!patch_dir.empty() && std::filesystem::is_directory(patch_dir, patch_ec)) zutl::mount(patch_dir);
   zutl::mount(a.install);
+  // Ours (2026-11-22): a game's own folder, picked, holds its music and converted movies beside its game
+  // files; searched after them (the user folder's as before, for an install without one).
+  if (const std::string media = sdlfe::media_dir(a.install, a.write_dir); media != a.write_dir) zutl::mount(media);
   zutl::set_write_dir(a.write_dir);
   zutl::mounts().confined = true;  // ours: names from data and the network stay inside these folders
   std::error_code ec;
@@ -1785,8 +2090,17 @@ int program(int argc, char** argv) {
   // 5 codec in the 32-bit helper (ours, FIX (A): sdl_vfw.h); the importer's
   // files only when it is missing or fails.
   std::unique_ptr<sdlfe::SdlVfwHelper> vfw;
+  // The codec through safe_codec (2026-11-28): a private copy, and an unknown build never from a folder every user writes.
+  // Ours: --indeo-codec, the launcher's copy already checked against the original DLL's pinned identity
+  // (indeo_codec_path.h), wins when it is there.
   const std::string helper = vfw_helper_path(a.vfw_helper);
-  const std::string codec = sdlfe::indeo_codec_path(a.install, a.indeo_codec);
+  std::string codec_why;
+  std::string codec;
+  if (!helper.empty()) {
+    codec = sdlfe::indeo_codec_path({}, a.indeo_codec);  // the given file only: no install to search
+    if (codec.empty()) codec = sdlfe::safe_codec(a.install, a.write_dir, sdlfe::shared_family_roots(), &codec_why);
+  }
+  if (!codec_why.empty()) std::printf("mw3: movies: %s\n", codec_why.c_str());
   if (!helper.empty() && !codec.empty()) {
     vfw = std::make_unique<sdlfe::SdlVfwHelper>(helper, codec);
     const bool up = vfw->ready();
@@ -1795,14 +2109,14 @@ int program(int argc, char** argv) {
   }
   // What a player may want to do about the data and the music: in the log
   // each start, in a box on the first (ours).
-  const std::vector<std::string> notes = start_notes(data, a.write_dir);
+  const std::vector<std::string> notes = start_notes(data, sdlfe::media_dir(a.install, a.write_dir));
   for (const std::string& n : notes) std::printf("mw3: note: %s\n", flat(n).c_str());
   if (plain && a.first_start && !notes.empty()) {
     std::string text;
     for (const std::string& n : notes) text += (text.empty() ? "" : "\n\n") + n;
     mech3::first_start_notes() = text;  // W16: in the game's box at the main menu, not a system box before the window
   }
-  if (a.force_import || (plain && !a.no_import && !vfw)) sdlfe::first_run_import(a.install, a.write_dir, a.force_import);
+  if (a.force_import || (plain && !a.no_import && !vfw)) sdlfe::first_run_import(a.install, sdlfe::media_dir(a.install, a.write_dir), a.force_import);
 
   // The network's session, before the game (ours, piece 4).
   std::unique_ptr<sdlfe::EnetTransport> net;
@@ -1971,6 +2285,300 @@ int program(int argc, char** argv) {
 
 namespace {
 
+// --- The setup menu inside the game (ours; rekit/sdl/game_menu.h, docs/in-game-menu.md) ---
+
+// Its pause: the original's own, the frame window's deactivation (0x00590c00), as when the window loses the focus
+// (the game editor's Pause box is its half, 0x0058fa80): no state updates, so nothing moves and nothing catches up;
+// the game's sounds silent as when the window is away. Held while the menu is up (the focus coming back does not
+// wake it); the menu's closing gives back what the focus then says.
+struct MenuPause {
+  rekit::sdl::GameMenu* menu = nullptr;
+  bool held = false, was_active = false;
+  uint32_t idle_ms = 100;
+  uint64_t last_present_ms = 0;
+  int game_frames = 0;           // presents the game made (none while held, but in a network game)
+  int upgrades_step = 0;  // UPGRADES in a mission, as a player goes: 1 the pause screen up, 2 its OPTIONS pressed, then the page
+  // Checks: MW3_MENU_AT=N[:keys] opens it at the game's Nth frame and presses `keys` (d u l r: the arrows, e: Enter);
+  // MW3_MENU_AT=notice[:keys] presses the menu's own keys once the kit says its update notice (opening the prompt);
+  // MW3_MENU_KEYS=keys@F[;keys@F] presses keys at the menu's Fth frame however it opened (the update prompt);
+  // MW3_MENU_SHOT=PATH[@F][;PATH@F] captures at the menu's Fth frame (MW3_MENU_SHOT_AFTER, 10, without @F);
+  // MW3_MENU_CLOSE=1 closes it after the last. The clock is said at both ends.
+  int open_at = 0, menu_frames = 0;
+  bool at_notice = false, notice_said = false;  // MW3_MENU_AT=notice; the kit logged "menu: the update notice:"
+  bool in_mission = false;  // MW3_MENU_IN_MISSION=1: N counts the frames of a campaign mission (the core state), not the run's
+  int mission_frames = 0;
+  bool say_next_dt = false;  // the first frame after the menu: its step said (the time away is not caught up)
+  std::string keys;
+  struct Timed {
+    int frame;
+    std::string what;
+    bool done = false;
+  };
+  std::vector<Timed> timed_keys, shots;
+  bool close_after = false;
+  int frames_at_open = 0;
+  float mission_time_at_open = 0, scaled_at_open = 0;
+};
+
+rekit::sdl::Theme menu_theme() {
+  rekit::sdl::Theme t;
+  t.header = "MECHWARRIOR 3";
+  // The game's badge beside the header (2026-11-28: every game's menu its launcher medallion), shipped in program_dir
+  // as setup-kit-settings.json is; without it the kit draws the header alone.
+  const std::filesystem::path badge = std::filesystem::path(sdlfe::program_dir()) / "badge_mw3.png";
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(badge, ec)) t.badge = badge.string();
+  std::printf("mw3: menu: badge %s\n", t.badge.empty() ? "missing (badge_mw3.png not beside the program)" : "badge_mw3.png");
+  return t;
+}
+
+// UPGRADES: MechWarrior 3's own Upgrades page (the options' UPGRADES, options_menu.h). In the menus it is pushed
+// over the screen there; in a mission the way a player reaches it, the pause screen's OPTIONS then UPGRADES (the
+// page is made there), so its BACK returns to the options and then the pause screen's RESUME.
+// Where UPGRADES can open: a mission (through its pause screen) or wherever the options' Upgrades page exists with no
+// state change pending (the main menu's screens); not while the game is still starting or changing screens. The menu
+// dims the entry elsewhere.
+bool upgrades_reachable(mech3::Mech3App& app) {
+  return app.current() == &mech3::states().core || (mech3::options_upgrades_state() && app.pending() == 0);
+}
+
+void open_upgrades(MenuPause& mp, mech3::Mech3App& app, mech3::GameEngine& engine) {
+  zgame::State* cur = app.current();
+  if (cur == &mech3::states().core) {
+    mp.upgrades_step = 1;
+    app.push(app.state(3), 0);
+    std::printf("mw3: menu: UPGRADES: the pause screen, then its Upgrades page\n");
+    return;
+  }
+  if (const zgame::Handle u = mech3::options_upgrades_state(); u && app.pending() == 0) {
+    engine.push_state(u, 0);
+    std::printf("mw3: menu: UPGRADES: the Upgrades page\n");
+    return;
+  }
+  int at = -1;
+  for (int i = 0; i <= 10; ++i)
+    if (app.state(i) == cur) at = i;
+  std::printf("mw3: menu: UPGRADES: not here (state %d, %d pending; the main menu's options or a mission's pause have it)\n",
+              at, app.pending());
+}
+
+rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::GameEngine& engine, sdlfe::SdlWindow& window,
+                                 sdlfe::SdlInput& input, platform::SoundOutput* sound, sdlfe::SdlPump& pump,
+                                 MenuPause& mp) {
+  rekit::sdl::MenuHooks h;
+  h.window = window.sdl();
+  // Ours: the menu's layer is the SDL GPU renderer's (SdlRender3D::set_layer); Core Critical's Vulkan renderer has none yet.
+  h.draw = [&window](const rekit::sdl::MenuImage& im) {
+    if (auto* r = dynamic_cast<sdlfe::SdlRender3D*>(window.render())) r->set_layer(im.pixels, im.w, im.h, im.pitch, im.serial);
+  };
+  // Ours: the editor's ImGui sees each event before the menu (pump.overlay_event), so the menu hands the game's to zInput.
+  h.deliver = [&input](const SDL_Event& e) { input.on_event(e); };
+  auto* out = dynamic_cast<sdlfe::SdlSoundOutput*>(sound);
+  h.pause = [&mp, &app, &input, &engine, out] {
+    mp.held = true, mp.was_active = app.active();
+    if (mp.was_active) app.on_window_activate(0);
+    if (out) out->set_focused(false);
+    mp.idle_ms = app.idle_wait_ms_, app.idle_wait_ms_ = 16;
+    mp.frames_at_open = mp.game_frames, mp.mission_time_at_open = engine.mission_time();
+    mp.scaled_at_open = ztimer::state().total_scaled;
+    input.refresh();
+  };
+  h.resume = [&mp, &app, &input, &engine, &pump, out] {
+    mp.held = false, app.idle_wait_ms_ = mp.idle_ms, mp.say_next_dt = true;
+    const bool focus = input.focused() || pump.stays_active;
+    if (mp.was_active && focus) app.on_window_activate(1);
+    if (out) out->set_focused(focus);
+    std::printf("mw3: menu: the game resumed: %d game frames and %.3f s of mission time while it was up (mission time "
+                "%.3f s; the timer's total %.3f s on)\n", mp.game_frames - mp.frames_at_open,
+                engine.mission_time() - mp.mission_time_at_open, engine.mission_time(),
+                ztimer::state().total_scaled - mp.scaled_at_open);
+    input.refresh();
+  };
+  h.title = "MechWarrior 3", h.version = MW3_VERSION;
+  h.user_folder = a.write_dir;
+  h.log_file = a.write_dir.empty() ? std::string() : (std::filesystem::path(a.write_dir) / "mw3.log").string();
+  {
+    std::error_code ec;
+    h.files_in_use = a.install.empty() ? std::string() : std::filesystem::absolute(a.install, ec).lexically_normal().string();
+  }
+  // A fallback only: assets/setup-kit-settings.json, shipped beside the program (program_dir), names the report page
+  // and the catalogs, and wins, as do the signed catalog's live values and a player's copy in the write dir
+  // (rekit/settings.h; docs/in-game-menu.md, The kit's settings file). The keys stay compiled in, below.
+  h.report_url = "https://github.com/telltaleatheist/mech3-re/issues";
+  h.install = sdlfe::install_kind();
+  h.program_dir = sdlfe::program_dir();
+  // MechWarrior 3's install is read only: everything it writes goes to the write dir (zutl::open), so no file of
+  // the install is rewritten (MenuHooks::rewritten stays empty).
+  h.check_game_files = [install = h.files_in_use, wd = a.write_dir] { return mech3::setup::own_check(install, wd); };
+  h.restart_for_setup = [&pump] {
+    sdlfe::RestartTo to;
+    to.choose_files = true;
+    sdlfe::restart_ask(to);
+    pump.post_quit();  // closed as the window's close button does, then started again on the find screen
+  };
+  if (!a.write_dir.empty()) {
+    const std::filesystem::path wd(a.write_dir);
+    h.settings = {(wd / "settings.reg").string(), (wd / "mw3.cfg").string(), (wd / "keys").string()};
+    h.reset_settings = [&engine, wd = a.write_dir] {
+      std::string why;
+      const bool ok = upgrades::reset::options_and_controls(engine, &why);
+      for (const std::string& k : upgrades::reset::config_keys()) sdlfe::remove_config_value(wd, k);
+      upgrades::reset::config_defaults();
+      std::printf("mw3: menu: settings reset to their defaults%s%s\n", ok ? "" : ": ", why.c_str());
+      return ok;
+    };
+  }
+  // UPDATES (the kit's engine, rekit/sdl/update.h; docs/in-game-menu.md): MechWarrior 3's own releases on the homes
+  // the signed catalog lists (GitHub, then the mirror), the catalog asked where the launcher asks it (the hub's
+  // assets/launcher/sources.json) and checked against the same key; an update installed in place of this copy, the
+  // player's pilots and settings backed up first, then this start's arguments again. Started by the launcher, the
+  // game never prompts (the launcher updates it). MW3_UPDATE_WORLD=DIR (checks): a stand-in world of file:/// addresses
+  // (DIR/catalog.json, signed by MW3_UPDATE_KEY), and only DIR/install replaced.
+  // A development build (no package) has no update source: it cannot be updated, so it never checks or prompts.
+  const char* world = SDL_getenv("MW3_UPDATE_WORLD");
+  if (h.install != rekit::InstallKind::kDevelopment || (world && *world))
+    h.update.recipe = {"mw3", "mech3-re", "v", MW3_VERSION, sdlfe::update_file(h.install), h.install};
+  // The family folder (kit DESIGN.md, Where a game lives): a Setup copy in the old default folder moves into
+  // <family root>\MechWarrior 3 at its update; any other folder is the player's pick and stays.
+  h.update.game_name = "MechWarrior 3", h.update.old_defaults = {"MechWarrior 3 Rebuild"};
+  // The catalogs: a fallback too, for a copy without the settings file (it wins; never with MW3_UPDATE_WORLD's file://).
+  h.update.catalogs = {"https://reverse-engineered.com/launcher/catalog.json",
+                       "https://raw.githubusercontent.com/telltaleatheist/mw3-re/main/catalog/games.json",
+                       "https://git.owenmorgan.com/telltaleatheist/mw3-re/raw/branch/main/catalog/games.json"};
+  h.update.keys = {"4e2d26a76ab9f92876ca86aa915b9d61de1ed93b854610be07c70179136bfced"};
+  // Counts (the kit's docs/counts.md): an install and an update, once each, to the signed catalog's "counts" (this
+  // address when the start's check read none); mw3.cfg's send_counts=0 sends nothing.
+  h.update.counts_url = "https://reverse-engineered.com/launcher/hit";
+  h.update.counts_on = [on = a.send_counts] { return on; };
+  if (!a.write_dir.empty())
+    for (const char* p : {"pilots", "settings.reg", "mw3.cfg", "keys", "configs"})  // configs: saved controls
+      h.update.keep.push_back((std::filesystem::path(a.write_dir) / p).string());
+  h.update.restart_args = sdlfe::restart_args(g_start_args, sdlfe::RestartTo{});
+  if (world && *world) {
+    const std::filesystem::path w(world);
+    // file:/// with a drive path too (file:///E:/...): the kit's fetch takes only file:/// (2026-11-28).
+    const std::string cat = (w / "catalog.json").generic_string();
+    h.update.catalogs = {"file://" + std::string(cat.rfind('/', 0) == 0 ? "" : "/") + cat};
+    const char* key = SDL_getenv("MW3_UPDATE_KEY");
+    h.update.keys = {key ? key : ""};
+    h.update.temp = (w / "temp").string();
+    h.update.target = (w / "install").string(), h.update.marker = "mw3";
+    h.update.allow_file = true, h.update.no_restart = true;
+    // A stand-in world never counts at the site: MW3_COUNTS_TO (a stand-in server) or no address.
+    const char* counts_to = SDL_getenv("MW3_COUNTS_TO");
+    h.update.counts_url = counts_to ? counts_to : "";
+  }
+  // Core Critical (core_critical_updates.h): no upstream update source. An empty source is not usable(), so the kit
+  // never starts its update check, never sends a count and shows no update in the menu. Cleared here, after
+  // upstream's block, so that block stays as upstream wrote it for the weekly merges.
+  if constexpr (!sdlfe::kUpstreamUpdates) h.update = rekit::sdl::UpdateSource{};
+  h.quit = [&pump] { pump.post_quit(); };  // as the window's close button: the game's own way out
+  h.start_note = a.start_note;  // ours: said once in the corner, before the SETUP hint
+  // Checks (RE_KIT_TEST) open no page or folder in the player's browser or file manager: the address is logged only.
+  h.open_url = [](const std::string& url) {
+    if (SDL_getenv("RE_KIT_TEST")) {
+      std::printf("mw3: menu: (a check) not opened: %s\n", url.c_str());
+      return true;
+    }
+    return SDL_OpenURL(url.c_str());
+  };
+  h.runs_on = [&engine] { return engine.run_while_inactive(); };  // a network game runs on under the menu (W45)
+  h.entries.push_back({"UPGRADES", [&mp, &app, &engine] { open_upgrades(mp, app, engine); },
+                       [&app] { return upgrades_reachable(app); }, "In the main menu or a mission"});
+  h.log = [&mp](const std::string& line) {
+    std::printf("mw3: %s\n", line.c_str());
+    if (line.rfind("menu: the update notice:", 0) == 0) mp.notice_said = true;  // MW3_MENU_AT=notice
+  };
+  return h;
+}
+
+// The checks' keys into the menu, as a player presses them (d u l r: the arrows, e: Enter).
+void menu_keys(rekit::sdl::GameMenu& menu, const std::string& keys) {
+  for (const char k : keys) {
+    const SDL_Scancode sc = k == 'd' ? SDL_SCANCODE_DOWN : k == 'u' ? SDL_SCANCODE_UP : k == 'l' ? SDL_SCANCODE_LEFT
+                            : k == 'r' ? SDL_SCANCODE_RIGHT : SDL_SCANCODE_RETURN;
+    for (const bool down : {true, false}) {
+      SDL_Event ev{};
+      ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+      ev.key.scancode = sc, ev.key.key = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false), ev.key.down = down;
+      menu.event(ev);
+    }
+  }
+}
+
+// "a@3;b@7" as (3, "a"), (7, "b"); a part without @ at `plain`.
+std::vector<MenuPause::Timed> timed_list(const char* v, int plain) {
+  std::vector<MenuPause::Timed> out;
+  std::string all = v ? v : "";
+  for (size_t at = 0; at <= all.size() && !all.empty();) {
+    const size_t end = std::min(all.find(';', at), all.size());
+    const std::string part = all.substr(at, end - at);
+    const size_t m = part.rfind('@');
+    if (!part.empty()) out.push_back({m == std::string::npos ? plain : std::max(1, std::atoi(part.c_str() + m + 1)), part.substr(0, m)});
+    at = end + 1;
+  }
+  return out;
+}
+
+// Each pass of the app's loop: the checks' opening, the pause screen's Upgrades page once it is up, and the frame
+// shown again under the menu while the game is held (the game draws none then).
+void menu_pass(MenuPause& mp, rekit::sdl::GameMenu& menu, mech3::Mech3App& app, mech3::GameEngine& engine,
+               sdlfe::SdlRender3D* r) {
+  if (mp.upgrades_step && app.pending() == 0) {
+    mech3::PauseState& pause = mech3::states().pause;
+    if (mp.upgrades_step == 1 && app.current() == &pause) {
+      auto* p = dynamic_cast<mech3::PauseScreen*>(engine.screen_of(pause.screen_));
+      if (p) p->on_button(mech3::PauseScreen::kOptions, 0, 0), mp.upgrades_step = 2;
+    } else if (mp.upgrades_step == 2 && app.current() != &pause) {
+      mp.upgrades_step = 0;
+      if (const zgame::Handle u = mech3::options_upgrades_state()) engine.push_state(u, 0);
+    } else if (app.current() != &pause && app.current() != &mech3::states().core) {
+      mp.upgrades_step = 0;  // the mission left meanwhile
+    }
+  }
+  const int counted = mp.in_mission ? mp.mission_frames : mp.game_frames;
+  if (mp.open_at > 0 && counted >= mp.open_at && !menu.is_open()) {
+    mp.open_at = 0;
+    menu.show();
+    std::printf("mw3: menu: opened at game frame %d (MW3_MENU_AT)\n", mp.game_frames);
+    menu_keys(menu, mp.keys);
+  }
+  if (mp.at_notice && mp.notice_said && !menu.is_open()) {
+    mp.at_notice = false;
+    std::printf("mw3: menu: its keys pressed at the update notice (MW3_MENU_AT)\n");  // before: the prompt says itself
+    for (const bool down : {true, false}) {  // the menu's keys, as a player presses them: the waiting prompt opens
+      SDL_Event ev{};
+      ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+      ev.key.scancode = SDL_SCANCODE_F1, ev.key.key = SDLK_F1, ev.key.mod = rekit::sdl::GameMenu::keys(), ev.key.down = down;
+      menu.event(ev);
+    }
+    menu_keys(menu, mp.keys);
+  }
+  if (!r || !mp.held || engine.run_while_inactive()) return;
+  if (SDL_GetTicks() - mp.last_present_ms < 16) return;
+  ++mp.menu_frames;
+  for (MenuPause::Timed& k : mp.timed_keys)
+    if (!k.done && mp.menu_frames >= k.frame) {
+      k.done = true;
+      std::printf("mw3: menu: keys %s at its frame %d (MW3_MENU_KEYS)\n", k.what.c_str(), mp.menu_frames);
+      menu_keys(menu, k.what);
+    }
+  bool shots_left = false;
+  for (MenuPause::Timed& t : mp.shots) {
+    if (!t.done && mp.menu_frames >= t.frame && !shots_left) {
+      t.done = true;
+      r->capture_next(t.what.c_str());
+      std::printf("mw3: menu: wrote %s\n", t.what.c_str());
+    }
+    shots_left = shots_left || !t.done;
+  }
+  r->present();
+  if (mp.close_after && !mp.shots.empty() && !shots_left) {
+    mp.close_after = false;
+    menu.hide();
+  }
+}
+
 int run(const Args& a, platform::VideoForWindows* vfw) {
   sdlfe::SdlWindow window;
   if (a.watch.benchmark_run &&
@@ -2023,16 +2631,33 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     if (a.watch.benchmark_run)
       throw std::runtime_error("could not initialize the benchmark window or Vulkan renderer");
     // The reason is in the line before this (SdlWindow::init).
-    sdlfe::fatal_box(std::string("MechWarrior 3 could not open its window or graphics (Vulkan on Linux): ") + SDL_GetError(), a.hidden);
+    // Ours (docs/linux.md, Vulkan): SDL's words, then what to install when Vulkan is what is missing.
+    const std::string why = SDL_GetError();
+    const std::string help = sdlfe::vulkan_help(sdlfe::vulkan_check());
+    sdlfe::fatal_box(std::string("MechWarrior 3 could not open its window or graphics (Vulkan on Linux): ") + why +
+                         (help.empty() ? "" : "\n\n" + help),
+                     a.hidden);
     return 1;
   }
   renderer_phase.reset();
   if (auto* r = window.render()) input.set_headlight_wheel(r->headlight_wheel_mask());
   sdlfe::LoadingDisplay loading_display(window.sdl(), &input, a.hidden);
   sdlfe::SdlForceDevice force([&input] { return input.joystick(); });  // FIX (A): IFORCE2 as rumble (sdl_force.h)
+  // Ours (issue #22): RUMBLE switched on the game options plays again what is playing, or stops it.
+  upgrades::rumble::changed() = [&force] { force.refresh(); };
+  struct RumbleUnhook {
+    ~RumbleUnhook() { upgrades::rumble::changed() = nullptr; }
+  } rumble_unhook;
   input.window = window.sdl();
   int focus_at = 0, focus_passes = 0;  // MW3_FOCUS_AT (checks)
   input.shape = &window.shape();       // any_resolution: the frame's rect, not 640 (sdl_fit.h)
+  // Ours (issue #15): RAW MOUSE, the game options' (zfix raw_mouse); on the
+  // Mac its counts from GCMouse (sdl_rawmouse.h), not in a hidden run, whose
+  // motion is the checks' own SDL events.
+  input.raw_mouse = [] { return zfix::options().raw_mouse; };
+#if defined(__APPLE__)
+  if (!a.hidden && sdlfe::raw_mouse_start()) input.raw_counts = sdlfe::raw_mouse_take;
+#endif
   // The MODS screen's ADD MOD (ours, mods_menu.h): SDL's pickers, their
   // answer handed to the screen (it may come on another thread); the mods
   // folder in the system's file browser; which game, when a mod cannot tell.
@@ -2047,8 +2672,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       if (!scripted.empty()) return mech3::mods_menu_picked(scripted);
       auto done = [](void*, const char* const* list, int) { mech3::mods_menu_picked(list && list[0] ? list[0] : ""); };
       static const SDL_DialogFileFilter filters[] = {{"Mods (.zip, .7z, .rar), mech loadouts (.m3c)", "zip;7z;rar;m3c"}};
-      if (folder) SDL_ShowOpenFolderDialog(done, nullptr, parent, nullptr, false);
-      else SDL_ShowOpenFileDialog(done, nullptr, parent, filters, 1, nullptr, false);
+      sdlfe::open_picker({folder ? sdlfe::PickerKind::kOpenFolder : sdlfe::PickerKind::kOpenFile, done, nullptr, parent, filters, 1});
     };
     // EXPORT: the system's save box in the player's documents, the mod's
     // "<name> <version>.zip" offered.
@@ -2061,7 +2685,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       const char* docs = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
       static std::string start;
       start = docs ? (std::filesystem::path(docs) / file_name).string() : file_name;
-      SDL_ShowSaveFileDialog(done, nullptr, parent, filters, 1, start.c_str());
+      sdlfe::open_picker({sdlfe::PickerKind::kSaveFile, done, nullptr, parent, filters, 1, start.c_str()});
     };
     mp.open_folder = [](const std::string& dir) { return sdlfe::open_folder(dir); };
     // --pick: no box, this game; else unset, and MODS asks in the game's own box (W16).
@@ -2119,6 +2743,21 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   sound_clock.c = &movie_clock;
   const bool stepped = !a.movie.empty() && a.nosound;
   sdlfe::SdlAlert alert(window.sdl(), a.hidden);
+  // MW3_R3D_RECORD=<file>:<from>:<to> (ours, checks): presents [from, to) of what the game hands the renderer,
+  // written for replay into another (platform/render_record.h; the browser's renderer compared, docs/web-trial.md).
+  std::unique_ptr<platform::RecordingRender3D> r3d_record;
+  if (const char* rec = std::getenv("MW3_R3D_RECORD")) {
+    const std::string spec = rec;
+    const size_t c1 = spec.rfind(':', spec.rfind(':') - 1), c2 = spec.rfind(':');
+    if (c1 != std::string::npos && c2 != std::string::npos && c1 < c2) {
+      r3d_record = std::make_unique<platform::RecordingRender3D>(window.render(), spec.substr(0, c1),
+                                                                 std::atoi(spec.c_str() + c1 + 1), std::atoi(spec.c_str() + c2 + 1));
+      std::printf("mw3: recording the renderer's calls to %s\n", spec.substr(0, c1).c_str());
+    }
+  }
+  platform::Render3D* const render3d = r3d_record ? static_cast<platform::Render3D*>(r3d_record.get()) : window.render();
+  // Ours: the screen takes the frame renderer itself (Core Critical's HUD, menu background and editor calls), so the
+  // recording holds the game's calls, not the screen's present.
   sdlfe::SdlScreen2D screen(window.render(), a.hud, window.sdl(), &window.shape(), a.hud_selection);
   std::unique_ptr<platform::SoundOutput> sound;
   if (a.nosound) {
@@ -2127,14 +2766,16 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     sound = std::move(silent);
   }
   else sound = std::make_unique<sdlfe::SdlSoundOutput>();
-  sdlfe::SdlMusicOutput music;
+  // Ours: --nosound means no audio device for the music too, as for the sounds; so does a run no player is at
+  // (pointer_hands_off.h). Its requests are kept (platform::SilentMusicOutput); a player's run is unchanged.
+  const std::unique_ptr<platform::MusicOutput> music = sdlfe::music_output_for(a.nosound, platform::pointer_hands_off());
   mech3::MountFiles files;
 
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.input = &input, p.force = &force, p.vfw = vfw, p.sound = sound.get();
   p.hd_movies = a.hd_movies;
   if (stepped) p.movie_clock = &movie_clock;
-  p.music = &music, p.files = &files, p.render = window.render(), p.screen = &screen;
+  p.music = music.get(), p.files = &files, p.render = render3d, p.screen = &screen;
   p.window_width = a.win_w, p.window_height = a.win_h;
   // The registry's keys as a file in the write dir (docs/settings.md).
   platform::RegFile settings(a.write_dir.empty() ? std::string() : a.write_dir + "/settings.reg");
@@ -2371,14 +3012,18 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           return zin::command(cmd) | (s_fire && cmd == 0x3d ? 1u : 0u);
         };
       // --net-drive SEED (ours, the soak test's): the pilot's commands a pattern
-      // from the first Core frame on (app_mech.h).
+      // from the first Core frame on (app_mech.h), timed by the mission's clock
+      // (2026-11-29: by the wall's, a loaded machine fired fewer game seconds).
       static double s_drive_from = -1;
+      static float s_drive_clock = 0;
       static uint32_t s_drive_seed = 0;
       if (a.net_drive >= 0) {
         s_drive_seed = static_cast<uint32_t>(a.net_drive);
         mech3::controls_calls().command = [](int cmd) {
           if (s_drive_from < 0) return zin::command(cmd);
-          return zin::command(cmd) | mech3::program_net_drive(cmd, SDL_GetTicks() / 1000.0 - s_drive_from, s_drive_seed);
+          const float c = mech3::missions().clock;
+          return zin::command(cmd) |
+                 mech3::program_net_drive(cmd, mech3::missions().clock_down ? s_drive_clock - c : c - s_drive_clock, s_drive_seed);
         };
       }
       bool net_core = false, net_over = false;
@@ -2392,6 +3037,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           net_core = true;
           s_drive_from = SDL_GetTicks() / 1000.0;
           sdlfe::start_watch_clock(a.watch, a.net_minutes);  // --net-minutes, or --arena's (ours, #287)
+          s_drive_clock = mech3::missions().clock;
         }
         // --net-drive: a kill staged on the pilot every two minutes, from a
         // minute in, staggered by the seed (the scores' traffic, the respawn).
@@ -3127,10 +3773,55 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       } overlay_off{a.watch.benchmark_run ? nullptr : window.render()};
       if (overlay_off.r) overlay_off.r->attach_editor(&editor_source);
       sdlfe::SdlPump pump(&input, &app);
-      if (!a.watch.benchmark_run) pump.overlay_event = [&](const SDL_Event& e) {
-        if (auto* editor = editor_source.acquire_if_active()) return editor->event(e);
-        return false;
+      // Ours: the setup menu inside the game (rekit/sdl/game_menu.h; docs/in-game-menu.md), over every screen.
+      // It sees each event first and hands the game's on (the editor's ImGui, then zInput).
+      MenuPause menu_pause;
+      rekit::sdl::GameMenu game_menu(menu_hooks(a, app, engine, window, input, sound.get(), pump, menu_pause),
+                                     menu_theme());
+      menu_pause.menu = &game_menu;
+      // Core Critical: the menu draws only through the SDL GPU renderer's layer (SdlRender3D::set_layer and
+      // before_present). Core Critical's Vulkan renderer has no such layer yet, so there the menu would pause the
+      // game with nothing on screen. Until it can draw there, the menu stays off: its keys and the checks' MW3_MENU_*
+      // switches reach the game as before. Issue #847 tracks drawing it on Vulkan.
+      const bool menu_can_draw = dynamic_cast<sdlfe::SdlRender3D*>(window.render()) != nullptr;
+      if (const char* at = menu_can_draw ? SDL_getenv("MW3_MENU_AT") : nullptr) {  // checks (MenuPause)
+        menu_pause.open_at = std::atoi(at);
+        menu_pause.at_notice = std::strncmp(at, "notice", 6) == 0;
+        if (const char* c = std::strchr(at, ':')) menu_pause.keys = c + 1;
+        const char* in = SDL_getenv("MW3_MENU_IN_MISSION");
+        menu_pause.in_mission = in && std::strcmp(in, "1") == 0;
+      }
+      {
+        const char* after = SDL_getenv("MW3_MENU_SHOT_AFTER");
+        menu_pause.shots = timed_list(SDL_getenv("MW3_MENU_SHOT"), after ? std::max(1, std::atoi(after)) : 10);
+        menu_pause.timed_keys = timed_list(SDL_getenv("MW3_MENU_KEYS"), 1);
+        const char* close = SDL_getenv("MW3_MENU_CLOSE");
+        menu_pause.close_after = close && std::strcmp(close, "1") == 0;
+      }
+      // The editor first (ours; not in a benchmark, which has none attached), then the menu.
+      pump.overlay_event = [&](const SDL_Event& e) {
+        if (!a.watch.benchmark_run)
+          if (auto* editor = editor_source.acquire_if_active(); editor && editor->event(e)) return true;
+        if (!menu_can_draw) return false;  // the pump hands the event to the game
+        game_menu.event(e);
+        return true;  // the menu delivered the game's (menu_hooks' deliver)
       };
+      pump.hold_inactive = [&] { return menu_pause.held; };
+      input.menu_up = [&] { return game_menu.is_open(); };
+      if (auto* r = dynamic_cast<sdlfe::SdlRender3D*>(window.render()))
+        r->before_present = [&, r] {
+          r->clear_layer();
+          menu_pause.last_present_ms = SDL_GetTicks();
+          if (!menu_pause.held || engine.run_while_inactive()) {
+            ++menu_pause.game_frames;
+            if (menu_pause.say_next_dt && !game_menu.is_open()) {
+              menu_pause.say_next_dt = false;
+              std::printf("mw3: menu: the first frame after it: a step of %.3f s\n", ztimer::state().dt);
+            }
+            if (app.current() == &mech3::states().core) ++menu_pause.mission_frames;
+          }
+          game_menu.frame();  // the menu or its hint into the layer (hooks.draw)
+        };
       if (clock.frame_ms || g_net_pass)
         pump.each_pass = [&] {
           if (clock.frame_ms) clock.frame();
@@ -3180,6 +3871,16 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           editor_passes = -1;
           if (!mech3::editor_state().active) mech3::editor_enter();
           std::printf("mw3: editor up (MW3_EDITOR_AT)\n");
+        };
+      }
+      // The setup menu over a paused game: the game draws nothing then, so the frame it last showed is shown again
+      // with the menu over it, about 60 times a second (the app's idle wait shortened while it is up). In a network
+      // game the game runs on (run_while_inactive) and draws its own frames.
+      {
+        auto before = pump.each_pass;
+        pump.each_pass = [&, before] {
+          if (before) before();
+          menu_pass(menu_pause, game_menu, app, engine, dynamic_cast<sdlfe::SdlRender3D*>(window.render()));
         };
       }
       // A quit outside the Exit state returns through ExitInstance, as the exe's WM_QUIT does,
@@ -3249,6 +3950,8 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       if (strict_run) wait_for_strict_shutdown();
       else window.render()->drain();
       if (a.watch.benchmark_run) window.render()->benchmark_finish();
+      // The menu's hook goes before the menu it calls (upstream's reset after the run).
+      if (auto* r = dynamic_cast<sdlfe::SdlRender3D*>(window.render())) r->before_present = nullptr, r->clear_layer();
       if (!frame_ms.empty()) {  // --frame-times: the frames' wall times
         std::vector<double> s = frame_ms;
         std::sort(s.begin(), s.end());

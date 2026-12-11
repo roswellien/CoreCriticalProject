@@ -90,6 +90,11 @@ bool joy_gamepad() { return state().di && joy_present() && state().di->joystick_
 platform::JoyState* joy_read(bool callbacks) {
   State& s = state();
   if (s.joy_ready == 0) return nullptr;
+  // FIX (B): the pad's d-pad and triggers bound as buttons (platform.h).
+  uint32_t bound = 0;
+  for (int b = platform::Input::kPadDpadUp; b <= platform::Input::kPadRightTrigger && s.map && zfix::options().fixed; ++b)
+    if (s.map->joy_cmd(static_cast<uint32_t>(b)) != 0) bound |= 1u << b;
+  s.di->joystick_bound(bound);
   const int32_t hr = s.di->joystick_state(&s.joy_read);
   if (s.axes[3].name[0] == 0) s.joy_read.rx = 0;
   if (s.axes[4].name[0] == 0) s.joy_read.ry = 0;
@@ -117,12 +122,12 @@ uint32_t joy_button(int32_t b) {
 }
 
 // Mech3.exe 1.2 @ 0x0051dd20
-// The first button pressed this read, 1..10; with wait, reads until one is.
+// The first button pressed this read, 1..10 (15: joy_last_button); with wait, reads until one is.
 int32_t joy_wait_button(bool wait) {
   int32_t found = 0;
   do {
     if (wait) joy_read(false);
-    for (int32_t b = 1; b < 0xb; ++b) {
+    for (int32_t b = 1; b <= joy_last_button(); ++b) {  // FIX (B): b < 0xb
       if (joy_button(b) == kPressed) {
         found = b;
         break;
@@ -140,7 +145,7 @@ int32_t joy_wait_button(bool wait) {
 void joy_reset() {
   State& s = state();
   if (s.joy_ready == 0) return;
-  for (int b = 1; b <= 10; ++b) s.joy.buttons[b] = s.joy_prev.buttons[b] = 0;
+  for (int b = 1; b <= joy_last_button(); ++b) s.joy.buttons[b] = s.joy_prev.buttons[b] = 0;
   for (int i = 0; i < 4; ++i) s.joy.pov[i] = s.joy_prev.pov[i] = 0xffff;
 }
 

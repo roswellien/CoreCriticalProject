@@ -1,6 +1,6 @@
 # Key bindings: the audit (playtest #12)
 
-Mech3.exe 1.2; audited 2026-10-21 (mac 2) for Owen. Every command, its
+Mech3.exe 1.2; audited 2026-10-21 (mac 2). Every command, its
 default key (0x00411150, docs/controls.md "The defaults"), who handles it in
 the exe, and what the program does with it today. The table comes from
 `test_program`'s `mission_c1m1_default_keys_fire_headless`. It presses each
@@ -21,7 +21,7 @@ end the run, so they are only checked as bound.
 - **The app's keys**: 0x40db60, called by the mission's load, binds X
   (CYCLE_CAM), Shift+V (VMODE_TOGGLE) and ` (MESSAGE_TOGGLE) to 0x40dba0,
   and 0x7e (no key) to 0x4abbc0. 0x40dba0's other cases (0x6d, 0x82..0xa4)
-  are debug commands no key or file can bind.
+  are debug commands no key or file can bind (The debug commands, below).
 - **The missions'**: 0x48f400 binds Exit Mission (Ctrl+Q, 0x71) and 0x72 to
   0x48f440. It only acts once the mission is won or lost.
 - **Quick Exit**: Alt+F4, command 1, no group and no CMD_ name.
@@ -31,7 +31,7 @@ screen), so a fresh install plays the defaults.
 
 ## [ ] Enter and keypad Enter, settled
 
-Owen remembers ] as next weapon, [ as previous, Enter as next weapon group
+Remembered from play: ] as next weapon, [ as previous, Enter as next weapon group
 and keypad Enter as fire everything. The exe:
 
 - **] and [** are WEPGRP_NEXT / PREV (0x2a / 0x2b). They move to the next
@@ -46,9 +46,9 @@ and keypad Enter as fire everything. The exe:
   one **in the HUD's weapon list**, across all groups (the list's +0x1143c,
   which 0x446240 fills), along with its group (0x4b0730, 0x4b1de0).
 - **Keypad Enter** is ALPHASTRIKE (0x39): every weapon at once (0x4b0a70),
-  unless powered down. This matches Owen.
+  unless powered down. This matches play.
 
-So the decomp disagrees with Owen's memory on ] / [ and Enter, but explains
+So the decomp disagrees with the memory of play on ] / [ and Enter, but explains
 it. With the usual grouping of one weapon kind per group, ] moving group by
 group looks like "next weapon". Enter, walking the HUD's list, lands in
 another group as soon as the current group's weapons run out, which looks
@@ -75,9 +75,47 @@ like "next group". The program keeps the exe's bindings and behaviour.
 - **Ctrl+Q**: the missions' bind (0x51d2f0 with 0x48f440) was an unported
   hook. It is wired now.
 
+## The debug commands (0x40dba0's other cases; ported 2026-11-14, S5)
+
+No key or controls file reaches these in the release: 0x40db60 binds
+0x40dba0 to 0x61, 0x6c and 0x70 only, and the command names table has none
+of them. Ghidra made no function of the switch (a jump table, 0x40de34 by
+the bytes at 0x40dea4); the port is `app_key` (app_keys.cpp), its targets
+behind `AppKeyCalls`. Tested against the exe (`test_debug_keys.py`).
+
+| Command | What it does |
+|---|---|
+| 0x7e | a screenshot (0x4abbc0, its own registration; screenshots.md) |
+| 0x6d | the pilot's mech's +0x634 bit 1 toggled (0x41ca90); nothing reads it |
+| 0x82 | the frame rate and the developer lines (hud.md section 20) shown or hidden ([0x5f4d6c]) |
+| 0x83 | the developer readout armed or off ([0x5f4d70], 0x40fb50) |
+| 0x84 | a list of the mech's rosters (an MFC dialog, 0x432c60), the pick remade (0x4783c0) |
+| 0x86 | the timer's clamp on or off ([0x5e0c9c], 0x575af0) |
+| 0x87, 0x88 | the clamp's lowest frame rate 5 up or down from 8 ([0x5e0c98], 0x575ab0; at 0 or below it is only read back) |
+| 0x89 | the developer lines emptied and the view moved to the next mech in zEntity's list, wrapping to the first (0x4a33f0) |
+| 0x8a | a vehicle pick (an MFC dialog, 0x4a3550), the pick viewed |
+| 0x8b, 0x8c, 0x8e | the view's camera mode 0, 3, 1 (0x40ae70) |
+| 0x8f | the camera dialog (0x40bb00) |
+| 0x93 | ShowCursor with the flag; the flag then whether the count went below 0 ([0x5e0ca0]) |
+| 0x94 | "Marker # n" and the view target's place to stdout (0x4a3220) |
+| 0x95 | the teleport (0x4a37a0, editor.md) |
+| 0x97 | the software renderer's mip mapping toggled (0x557f70), "MIP Mapping Enabled / Disabled" in the message panel |
+| 0x98 | zModel's zone mode stepped 0, 1, 2 ([0x5ea1d0]): "App Zone Switching Enabled", "Camera Zone Switching Enabled", "Zone Switching Disabled" |
+| 0x9a | the game editor (0x40e430; ours on Shift+F12, editor.md S4) |
+| 0x9d | the vehicle editor (0x4b86e0) |
+| 0x9e, 0x9f | the software renderer's mip bias 0.2 up or down, not below 0 (0x535ef0 / 0x535ed0) |
+| 0xa3 | the GameZ Interpreter console on or off (0x4810d0; interp.md) |
+| 0xa4 | the mech lab from the mission (0x448830) |
+
+The software renderer's three (0x97, 0x9e, 0x9f), the two MFC lists and the
+camera dialog stay unported calls. The stealth object answers commands of
+its own while viewed (its vt+0xfc, 0x4a50e0: 0x6b its overlay on or off,
+0x73 the reticle's pick to the message panel, 0xa2 it onto the pilot's
+mech), none bound either.
+
 ## The table
 
-| Command | Default | Handler (exe) | Fires | Still unported when pressed (owner) | Expected (readme, Owen) |
+| Command | Default | Handler (exe) | Fires | Still unported when pressed (owner) | Expected (readme, play) |
 |---|---|---|---|---|---|
 | **Movement** | | | | | |
 | 0x18 Forward throttle | UP | held: PlayerControls::update 0x427d60 | yes | - |  |
@@ -114,11 +152,11 @@ like "next group". The program keeps the exe's bindings and behaviour.
 | 0x6e Toggle MASC | V | Mech::command 0x41be80 | yes | - |  |
 | **Weapon** | | | | | |
 | 0x3d Fire weapon | SPACE | held: PlayerControls::update 0x427d60 | yes | - |  |
-| 0x2a Next weapon group | ] | Mech::command 0x41be80 | yes | - | readme: next weapon group; Owen: next weapon |
-| 0x2b Previous weapon group | [ | Mech::command 0x41be80 | yes | - | readme: previous weapon group; Owen: previous weapon |
+| 0x2a Next weapon group | ] | Mech::command 0x41be80 | yes | - | readme: next weapon group; next weapon |
+| 0x2b Previous weapon group | [ | Mech::command 0x41be80 | yes | - | readme: previous weapon group; previous weapon |
 | 0x26 Previous Weapon in Group | Ctrl-[ | Mech::command 0x41be80 | yes | - | readme 1.2: previous weapon in a group (1.0: next) |
 | 0x25 Next Weapon in Group | Ctrl-] | Mech::command 0x41be80 | yes | - | readme 1.2: next weapon in a group (1.0: previous) |
-| 0x27 Next weapon | ENTER | Mech::command 0x41be80 | yes | - | Owen: jumps to the next weapon group |
+| 0x27 Next weapon | ENTER | Mech::command 0x41be80 | yes | - | jumps to the next weapon group |
 | 0x2c Weapon Group 1 | F1 | Mech::command 0x41be80 | yes | - |  |
 | 0x2d Weapon Group 2 | F2 | Mech::command 0x41be80 | yes | - |  |
 | 0x2e Weapon Group 3 | F3 | Mech::command 0x41be80 | yes | - |  |
@@ -130,12 +168,12 @@ like "next group". The program keeps the exe's bindings and behaviour.
 | 0x34 Assign weapon to group 4 | ShiftF4 | Mech::command 0x41be80 | yes | - |  |
 | 0x35 Assign weapon to group 5 | ShiftF5 | Mech::command 0x41be80 | yes | - |  |
 | 0x28 Toggle fire mode | \ | Mech::command 0x41be80 | yes | - (#14..#17: look.md, cockpit-sounds.md) |  |
-| 0x39 Alpha Strike | NUMPAD ENTER | Mech::command 0x41be80 | yes | - | Owen: fires every weapon at once |
+| 0x39 Alpha Strike | NUMPAD ENTER | Mech::command 0x41be80 | yes | - | fires every weapon at once |
 | 0x41 Flush Coolant | F | Mech::command 0x41be80 | yes | - |  |
 | 0x40 Override Thermal Shutdown | O | Mech::command 0x41be80 | yes | - |  |
 | 0x3b Jettison ammo | ShiftK | Mech::command 0x41be80 | yes | - |  |
 | **View** | | | | | |
-| 0x61 Cycle Camera Mode | X | the app, 0x40dba0 | yes | camera 0x40b310 (mac 2); camera 0x502da0 (mac 2); the controls' view state 0x426780 (mac 2) | Owen: starts inside, X to third person |
+| 0x61 Cycle Camera Mode | X | the app, 0x40dba0 | yes | camera 0x40b310 (mac 2); camera 0x502da0 (mac 2); the controls' view state 0x426780 (mac 2) | starts inside, X to third person |
 | 0x62 Look Left | AltNUMPAD 4 | Mech::command 0x41be80 | yes | - (#14..#17: look.md, cockpit-sounds.md) |  |
 | 0x63 Look Right | AltNUMPAD 6 | Mech::command 0x41be80 | yes | - (#14..#17: look.md, cockpit-sounds.md) |  |
 | 0x64 Look Up | AltNUMPAD 2 | Mech::command 0x41be80 | yes | - (#14..#17: look.md, cockpit-sounds.md) |  |

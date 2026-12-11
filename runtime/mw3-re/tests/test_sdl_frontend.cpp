@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <functional>
 #include <cctype>
 #include <cmath>
@@ -31,17 +32,43 @@
 #include <thread>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <atomic>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#include <cstdlib>
+namespace {
+int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }
+int unsetenv(const char* name) { return _putenv_s(name, ""); }
+}  // namespace
 #endif
 #include <set>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#if MW3_HAVE_LIBARCHIVE
+#if defined(_WIN32)  // archive_entry.h brings in <windows.h>: none of its macros (max, near, small) past here
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+#include <archive.h>
+#include <archive_entry.h>
+#if defined(_WIN32)
+#undef near
+#undef far
+#undef small
+#endif
+#endif
 #include "mech3/source_map.h"
 #include "mech3/patch_import.h"
+#include "frontend/sdl/sdl_games.h"
 #include "frontend/sdl/sdl_update.h"
 #include "frontend/sdl/sdl_restart.h"
 #include "frontend/sdl/sdl_render3d.h"
@@ -59,6 +86,12 @@
 #include "frontend/sdl/sdl_fit.h"
 #include "frontend/sdl/font_search.h"
 #include "frontend/sdl/launcher.h"
+#include "count_server.h"  // the kit's stand-in counts server
+#include "rekit/update.h"
+#include "rekit/hash.h"
+#include "test_keys.h"
+#include "frontend/sdl/movie_import.h"
+#include "frontend/sdl/vulkan_check.h"
 #include "frontend/sdl/launcher_notes.h"
 #include "frontend/sdl/crash_report.h"
 #include "frontend/sdl/log_start.h"
@@ -69,6 +102,13 @@
 #include "frontend/sdl/sdl_input.h"
 #include "mech3/controls_cfg.h"
 #include "frontend/sdl/sdl_install.h"
+#include "frontend/sdl/mw3_old_installs.h"
+#include "frontend/sdl/mw3_recipe.h"
+#include "frontend/sdl/launcher_own.h"
+#include "mech3/game_setup.h"
+#include "rekit/game_folder.h"
+#include "rekit/status.h"
+#include "upgrades/settings/rumble.h"
 #include "upgrades/settings/upgrades.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/sdl_sound.h"
@@ -99,6 +139,8 @@
 #include "mech3/mission.h"
 #include "mech3/options.h"
 #include "mech3/pilot.h"
+#include "frontend/sdl/system_pickers.h"
+#include "platform/pointer_hands_off.h"
 #include "platform/platform.h"
 #include "platform/render3d.h"
 #include "platform/silent_sound.h"
@@ -504,6 +546,66 @@ TEST(config_value_keeps_line_endings) {
   EXPECT(text() == "k=v\n");
 #endif
   std::filesystem::remove_all(dir, ec);
+}
+
+// The launcher's own copies (launcher_own.h, launcher split b1) do what the game's do: mw3.cfg's line editor byte for
+// byte on the same files, crc32 on the same bytes, any_case on the same tree, path_from_config on the same lines.
+TEST(launcher_own_copies_do_as_the_games) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_own";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir + "/a", ec), fs::create_directories(dir + "/b", ec);
+  auto text = [](const std::string& d) {
+    std::ifstream f(d + "/mw3.cfg", std::ios::binary);
+    std::stringstream b;
+    b << f.rdbuf();
+    return b.str();
+  };
+  const char* const starts[] = {"install=X\r\nwidemenus=1\r\nmod=a\r\n", "install=X\nwidemenus=1\n", "a=1\r\nb=2\nc=3\r\nd=4", "", nullptr};
+  int same = 0, cases = 0;
+  for (const char* start : starts) {
+    for (const auto& [k, v] : std::vector<std::pair<std::string, std::string>>{{"widemenus", "0"}, {"b", "5"}, {"new", "1"}, {"install", ""}}) {
+      for (const char* d : {"/a", "/b"}) {
+        fs::remove(dir + d + "/mw3.cfg", ec);
+        if (start) std::ofstream(dir + d + "/mw3.cfg", std::ios::binary) << start;
+      }
+      const bool ra = sdlfe::save_config_value(dir + "/a", k, v), rb = sdlfe::own::save_config_value(dir + "/b", k, v);
+      ++cases, same += ra == rb && text(dir + "/a") == text(dir + "/b");
+    }
+  }
+  for (const char* in : {"rel/game", "/abs/../game", ""}) {
+    for (const char* d : {"/a", "/b"}) std::ofstream(dir + d + "/mw3.cfg", std::ios::binary) << "x=1\n";
+    const bool ra = sdlfe::save_install(dir + "/a", in), rb = sdlfe::own::save_install(dir + "/b", in);
+    ++cases, same += ra == rb && text(dir + "/a") == text(dir + "/b");
+  }
+  ++cases, same += sdlfe::own::save_config_value("", "k", "v") == sdlfe::save_config_value("", "k", "v");
+  std::printf("  mw3.cfg: %d of %d the same\n", same, cases);
+  EXPECT(same == cases);
+  // crc32: the notes' seen-once text and bytes of every value, from 0 and chained.
+  std::string bytes;
+  for (int i = 0; i < 4096; ++i) bytes.push_back(static_cast<char>((i * 131 + 7) & 0xff));
+  bool crc_same = true;
+  for (size_t n : {size_t(0), size_t(1), size_t(17), bytes.size()})
+    crc_same = crc_same && sdlfe::own::crc32(0, bytes.data(), n) == zutl_zar::crc32(0, bytes.data(), n) &&
+               sdlfe::own::crc32(0x12345678u, bytes.data(), n) == zutl_zar::crc32(0x12345678u, bytes.data(), n);
+  EXPECT(crc_same && sdlfe::own::crc32(0xffffffffu, "123456789", 9) == 0x0376e6e7u);  // CRC-32/MPEG-2's check value
+  // any_case: by its own name, by its letters, a root by its letters, none.
+  fs::create_directories(dir + "/game/ZBD/c1", ec), fs::create_directories(dir + "/game/Music", ec);
+  std::ofstream(dir + "/game/ZBD/SoundsL.zbd") << "x";
+  int found = 0, asked = 0;
+  for (const auto& [root, rel] : std::vector<std::pair<std::string, std::string>>{
+           {dir + "/game", "zbd/soundsl.zbd"}, {dir + "/game", "music"}, {dir + "/game", "MUSIC"}, {dir + "/game/zbd", "C1"},
+           {dir + "/game", "zbd/c2"}, {dir + "/game", ""}, {dir + "/GAME", "zbd"}, {dir + "/none", "zbd"}, {"", dir + "/game"}}) {
+    const std::string mine = sdlfe::own::any_case(root, rel), theirs = zutl::any_case(root, rel);
+    ++asked, found += mine == theirs;
+    if (mine != theirs) std::printf("  any_case %s + %s: %s, the game's %s\n", root.c_str(), rel.c_str(), mine.c_str(), theirs.c_str());
+  }
+  EXPECT(found == asked && !sdlfe::own::any_case(dir + "/game", "zbd/soundsl.zbd").empty());
+  for (const char* line : {"C:/Games/MW3", "/Users/x/Spiel \xc3\xa4", "\xe4\xf6", ""})
+    EXPECT(sdlfe::own::path_from_config(line) == zutl::path_from_config(line));
+  EXPECT(sdlfe::own::narrow_paths_utf8() == zutl::narrow_paths_utf8());
+  if (!check::failures) fs::remove_all(dir, ec);
 }
 
 TEST(sdl_input_scancodes_map_to_dik_codes) {
@@ -918,7 +1020,7 @@ TEST(sdl_input_t16000m_twist_reaches_rz) {
     EXPECT(in.open(platform::Input::kJoystick));
     std::printf("  T.16000M: axes from %s\n", in.axis_source());
     static const char* const kFrom[3] = {"its HID descriptor", "the known sticks' table", "mw3.cfg's joystick_axes="};
-    EXPECT(std::string(in.axis_source()) == kFrom[how]);  // the log's word for it, each in its turn
+    EXPECT(std::string(in.axis_source()) == kFrom[how]);  // The log's word for it, each in its turn
     uint32_t flags = 0, axes = 0;
     in.joystick_caps(&flags, &axes);
     EXPECT(axes == 4);
@@ -1031,6 +1133,55 @@ TEST(sdl_input_stick_taken_out_reads_centred) {
   SDL_DetachVirtualJoystick(id);
 }
 
+// FIX (B) (2026-11-20, for MW1's remake too): a stick plugged in after the
+// start is opened by zInput's poll with the users asked for meanwhile, the
+// arrival taken once; its buttons 11..15 read and bind as 1..10 do (the
+// original stops at 10, which the probes' path keeps).
+TEST(sdl_input_stick_plugged_in_later_and_its_high_buttons) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  const zfix::Options saved = zfix::options();
+  zfix::options().fixed = true;
+  sdlfe::SdlInput in;
+  in.hid_usages = [](SDL_Joystick*) { return std::vector<uint16_t>{}; };
+  zin::State& s = zin::state();
+  platform::Input* was = s.di;
+  s.di = &in;
+  s.started = 1, s.joy_flags = 0, s.joy_users = 0, s.joy_wanted = 0, s.joy_arrived = false;
+  EXPECT(zin::joy_init(0) == 0);  // the start: no stick
+  zin::joy_use();                 // the start's own use
+  zin::joy_use(), zin::joy_unuse();  // a screen's, given back
+  zin::poll(false);
+  EXPECT(!zin::joy_present() && !zin::joy_take_arrival());
+  const SDL_JoystickID id = attach_stick("mw3 test late stick", 4, 15, 1);
+  pump(in);
+  zin::poll(false);
+  std::printf("  plugged in: present %d, flags %d, users %d\n", zin::joy_present(), s.joy_flags, s.joy_users);
+  EXPECT(zin::joy_present() && s.joy_flags == 1 && s.joy_users == 1);
+  EXPECT(zin::joy_take_arrival() && !zin::joy_take_arrival());
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  SDL_SetJoystickVirtualButton(v, 12, true);  // button 13
+  SDL_UpdateJoysticks();
+  zin::poll(false);
+  EXPECT(zin::joy_button(13) == zin::kPressed && zin::joy_wait_button(false) == 13);
+  char name[64] = {};
+  zin::make_joy_names();
+  EXPECT(std::strcmp(zin::joy_button_name(15, name, sizeof name), "Button 15") == 0);
+  SDL_SetJoystickVirtualButton(v, 12, false);
+  SDL_UpdateJoysticks();
+  zin::poll(false);
+  zfix::options().fixed = false;  // the original: 1..10 only
+  SDL_SetJoystickVirtualButton(v, 12, true);
+  SDL_UpdateJoysticks();
+  zin::poll(false);
+  EXPECT(zin::joy_button(13) == zin::kPressed && zin::joy_wait_button(false) == 0);
+  zin::joy_close();
+  s.di = was;
+  s.started = 0, s.joy_flags = 0, s.joy_users = 0;
+  zfix::options() = saved;
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
 TEST(sdl_input_virtual_gamepad_reads_as_directinput_xinput) {
   EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
   SDL_VirtualJoystickDesc d;
@@ -1125,6 +1276,141 @@ TEST(sdl_input_virtual_gamepad_through_zinput_drives_the_axes) {
   SDL_DetachVirtualJoystick(id);
 }
 
+// mw3-re #14: a pad's d-pad and triggers are buttons 11..16 (up, right,
+// down, left, left trigger, right trigger); the controls screen's wait
+// (0x0051dd20) finds them, and they get their names. A bound direction leaves
+// the hat (the free look) and a bound trigger the Z axis; unbound, both work
+// as before. With the fixes off (the original's path) only 1..10 count.
+TEST(sdl_input_issue14_pad_dpad_and_triggers_are_buttons) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.name = "mw3 test pad";
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  const zfix::Options saved = zfix::options();
+  zfix::options().fixed = true;
+  zin::init(0xa7, "DefaultCmdMap");
+  zin::make_joy_names();
+  sdlfe::SdlInput in;
+  platform::Input* was = zin::state().di;
+  zin::state().di = &in;
+  EXPECT(zin::joy_init(0) == 1 && zin::joy_gamepad());
+  const int16_t kRest = -32768, kThird = -10923;  // a virtual pad's trigger: -32768 released, 32767 down
+  auto set = [&](bool up, bool right, int16_t lt, int16_t rt) {
+    SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_DPAD_UP, up);
+    SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, right);
+    SDL_SetJoystickVirtualAxis(v, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, lt);
+    SDL_SetJoystickVirtualAxis(v, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, rt);
+    SDL_UpdateJoysticks();
+    return zin::joy_read(false);
+  };
+  set(false, false, kRest, kRest);
+  const platform::JoyState* j = set(true, true, kThird, 32767);  // the left trigger a third down
+  EXPECT(j != nullptr);
+  const int32_t z_both = j ? j->z : 0;
+  std::printf("  unbound: pov %u, z %d, buttons 11..16 %x %x %x %x %x %x\n", j ? j->pov[0] : 0, z_both,
+              j ? j->buttons[10] : 0, j ? j->buttons[11] : 0, j ? j->buttons[12] : 0, j ? j->buttons[13] : 0,
+              j ? j->buttons[14] : 0, j ? j->buttons[15] : 0);
+  EXPECT(j && j->pov[0] == 4500 && z_both < -400);  // up-right on the hat; the right trigger pulls Z down
+  EXPECT(zin::joy_button(11) == zin::kPressed && zin::joy_button(12) == zin::kPressed);
+  EXPECT(zin::joy_button(13) == 0 && zin::joy_button(14) == 0);
+  EXPECT(zin::joy_button(15) == 0 && zin::joy_button(16) == zin::kPressed);  // a third is not a press
+  char name[64] = {};
+  EXPECT(std::strcmp(zin::joy_button_name(11, name, sizeof name), "D-pad Up") == 0);
+  EXPECT(std::strcmp(zin::joy_button_name(16, name, sizeof name), "Right Trigger") == 0);
+  EXPECT(std::strcmp(zin::joy_button_name(3, name, sizeof name), "Button 3") == 0);
+  set(false, false, kRest, kRest);
+  set(false, false, kRest, 32767);
+  EXPECT(zin::joy_wait_button(false) == 16);  // the controls screen binds the right trigger
+  zin::bind_joy(11, 0x27);  // the d-pad's up: Next weapon
+  zin::bind_joy(16, 0x3d);  // the right trigger: fire
+  set(false, false, kRest, kRest);
+  j = set(true, true, kThird, 32767);
+  std::printf("  bound up and the right trigger: pov %u, z %d (unbound %d)\n", j ? j->pov[0] : 0, j ? j->z : 0, z_both);
+  EXPECT(j && j->pov[0] == 9000);  // right only: up is a button now
+  EXPECT(j && j->z > 250 && j->z < 400);  // the left trigger alone, a third up
+  EXPECT(zin::joy_button(11) == zin::kPressed && zin::command(0x27) == zin::kPressed &&
+         zin::command(0x3d) == zin::kPressed);
+  j = set(false, false, kRest, 32767);
+  EXPECT(j && j->pov[0] == 0xffffffffu && j->z == 0);  // the bound trigger moves nothing
+  zfix::options().fixed = false;  // the original: buttons 1..10, the hat and Z as they were
+  set(false, false, kRest, kRest);
+  j = set(true, true, kThird, 32767);
+  EXPECT(j && j->pov[0] == 4500 && j->z == z_both);
+  EXPECT(zin::joy_wait_button(false) == 0);
+  zfix::options() = saved;
+  zin::joy_close();
+  zin::state().di = was;
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
+// Issue #16 (a DualSense on the Mac, a DualSense and an XInput pad on
+// Windows: "rumble works but I can't bind any controls"): a pad that rumbles
+// is taken exclusive and foreground (cooperative level 5, as zInput asks for
+// a force-feedback stick). Refused at the start because the window had not
+// the focus yet, or taken away at a focus loss, it read "not acquired" for
+// good: zInput takes it again only on "input lost" (0x0051dc20). Here the
+// pad is refused, then the focus comes; then a focus loss and its return;
+// each time a button reaches zInput.
+namespace {
+bool g_pad16_focus = false;
+}
+TEST(sdl_input_issue16_a_rumble_pad_comes_back_with_the_focus) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.name = "mw3 issue16 pad";
+  d.Rumble = [](void*, Uint16, Uint16) { return true; };
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  {
+    sdlfe::SdlInput in;
+    in.has_focus = [] { return g_pad16_focus; };
+    g_pad16_focus = false;
+    zin::State& s = zin::state();
+    platform::Input* was = s.di;
+    s.di = &in;
+    s.started = 1, s.joy_flags = 0, s.joy_users = 0, s.joy_wanted = 0, s.joy_arrived = false;
+    s.joy_flags = zin::joy_init(0) != 0 ? 1 : 0;
+    zin::joy_use();
+    EXPECT(zin::joy_present() && zin::force_feedback() != 0);
+    auto press = [&](int frames_after) {  // button 1 (south) pressed, read after `frames_after` polls
+      for (int i = 0; i < frames_after; ++i) zin::poll(false);
+      SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_SOUTH, true);
+      SDL_UpdateJoysticks();
+      zin::poll(false);
+      const int32_t b = zin::joy_wait_button(false);
+      SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_SOUTH, false);
+      SDL_UpdateJoysticks();
+      zin::poll(false);
+      return b;
+    };
+    const int32_t unfocused = press(2);
+    g_pad16_focus = true;
+    const int32_t focused = press(2);
+    SDL_Event ev{};
+    ev.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    in.on_event(ev);
+    g_pad16_focus = false;
+    const int32_t away = press(2);
+    g_pad16_focus = true;
+    ev.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    in.on_event(ev);
+    const int32_t back = press(2);
+    std::printf("  issue 16 pad: unfocused %d, focus came %d, away %d, back %d\n", unfocused, focused, away, back);
+    EXPECT(unfocused == 0 && focused == 1 && away == 0 && back == 1);
+    zin::joy_close();
+    s.di = was;
+    s.started = 0, s.joy_flags = 0, s.joy_users = 0;
+  }
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
 // Force feedback as rumble (FIX (A), sdl_force.h): the shipped force_eff.ifr
 // read as IFORCE2 reads it (18 records), the exe's names found with '_' for
 // ' ' ("i_fall" names nothing), a compound as its parts; a part on the slow
@@ -1212,6 +1498,62 @@ TEST(sdl_force_device_plays_the_ifr_effects_as_rumble) {
     zutl::mounts() = kept;
     in.close(platform::Input::kJoystick);
   }
+  SDL_CloseJoystick(j);
+  SDL_DetachVirtualJoystick(id);
+}
+
+// Ours (issue #22): RUMBLE off plays no effect at all, and switching it off stops one that is playing (the pad
+// told 0 at once); on again, what is still playing comes back.
+TEST(sdl_force_device_rumble_switch_off_plays_nothing) {
+  if (!std::filesystem::exists(std::string(MW3_GAME_DIR) + "/force_eff.ifr")) return;
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.name = "mw3 rumble switch pad";
+  d.Rumble = [](void*, Uint16 low, Uint16 high) {
+    ++g_rumbled.calls, g_rumbled.low = low, g_rumbled.high = high;
+    return true;
+  };
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  SDL_Joystick* j = SDL_OpenJoystick(id);
+  const bool was = upgrades::rumble::on();
+  {
+    sdlfe::SdlInput in;
+    EXPECT(in.open(platform::Input::kJoystick));
+    const zutl::Mounts kept = zutl::mounts();
+    zutl::mounts() = zutl::Mounts{};
+    zutl::mount(MW3_GAME_DIR);
+    sdlfe::SdlForceDevice dev([&in] { return in.joystick(); });
+    dev.now_ms = [] { return g_ms; };
+    EXPECT(dev.load("force_eff.ifr"));
+    upgrades::rumble::set(true);
+    upgrades::rumble::changed() = [&dev] { dev.refresh(); };
+    const auto jets = dev.create("jets1"), recoil = dev.create("Recoil");
+    EXPECT(jets.size() == 1 && recoil.size() == 1);
+    g_rumbled = {};
+    dev.start(jets[0]);  // infinite: on until stopped
+    const uint16_t jets_high = dev.last().high;
+    EXPECT(jets_high > 0 && g_rumbled.high == jets_high);
+    upgrades::rumble::set(false);  // the options' ACCEPT with RUMBLE off: stopped at once
+    sdlfe::SdlForceDevice::Rumble r = dev.last();
+    std::printf("  off: low %u high %u ms %u, the pad told %u %u\n", r.low, r.high, r.ms, g_rumbled.low, g_rumbled.high);
+    EXPECT(r.low == 0 && r.high == 0 && r.ms == 0 && g_rumbled.low == 0 && g_rumbled.high == 0);
+    dev.set_gain(recoil[0], 10000);
+    dev.start(recoil[0]);  // a new effect while off: nothing
+    EXPECT(dev.last().low == 0 && dev.last().high == 0 && g_rumbled.low == 0 && g_rumbled.high == 0);
+    g_ms += 1000;  // the recoil over; the jets still on
+    upgrades::rumble::set(true);  // on again: the jets come back, the recoil does not
+    r = dev.last();
+    std::printf("  on again: low %u high %u ms %u\n", r.low, r.high, r.ms);
+    EXPECT(r.high == jets_high && r.low == 0 && r.ms == 0xffffffffu && g_rumbled.high == jets_high);
+    dev.stop(jets[0]);
+    EXPECT(dev.last().high == 0 && dev.last().low == 0);
+    upgrades::rumble::changed() = nullptr;
+    zutl::mounts() = kept;
+    in.close(platform::Input::kJoystick);
+  }
+  upgrades::rumble::set(was);
   SDL_CloseJoystick(j);
   SDL_DetachVirtualJoystick(id);
 }
@@ -1554,6 +1896,214 @@ TEST(sdl_mission_start_drops_the_launch_click) {
   button(false);
 }
 
+// Issue #15 ("it's stuck at the middle and had to move it very far, only then
+// the reticle respond"): the mission's mouse line in mw3.log says how much
+// motion SDL gave, how many counts reached zInput and how many were left after
+// MOUSE SENSITIVITY. Slow motion here (0.4 px an event, every event under a
+// pixel, a 1280-wide window: half a count each, sensitivity 0.5) is all kept.
+TEST(sdl_issue15_mission_mouse_line_counts_slow_motion) {
+  sdlfe::SdlInput in;
+  sdlfe::SdlPump pump(&in, nullptr);
+  bool mission = false;
+  in.windowed = [] { return false; };
+  in.in_mission = [&] { return mission; };
+  in.window_size = [](int* w, int* h) { *w = 1280, *h = 960; };
+  in.set_cooperative_level(platform::Input::kMouse, 5);
+  EXPECT(in.open(platform::Input::kMouse) && in.acquire(platform::Input::kMouse) == 0);
+  zin::State& z = zin::state();
+  platform::Input* const di_was = z.di;
+  const bool open_was = z.mouse_open;
+  const uint32_t acq_was = z.mouse_acquired;
+  const float ax = z.accel_x, ay = z.accel_y;
+  const int32_t sw = z.width, sh = z.height;
+  z.di = &in, z.mouse_open = true, z.mouse_acquired = 1, z.accel_x = z.accel_y = 0.5f, z.frac_x = z.frac_y = 0.0f;
+  zin::mouse_set_screen(640, 480);
+  platform::MouseState ms;
+  in.mouse_state(&ms);
+  mission = true;
+  zin::mouse_read(false);  // the mission's first frame
+  for (int i = 0; i < 400; ++i) {
+    SDL_Event e{};
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.xrel = 0.4f;
+    pump.handle(e);
+    zin::mouse_read(false);
+  }
+  mission = false;
+  z.accel_x = z.accel_y = 1.3f;  // CoreState::leave's, before the line
+  in.mouse_state(&ms);  // out of the mission: the line is said
+  const sdlfe::SdlInput::MotionStats& st = in.motion_stats();
+  const double moved = z.moved - st.moved_at_start;
+  std::printf("  issue 15: %llu events (%llu under a pixel), %.1f px, %.0f counts, %.0f after the sensitivity\n",
+              static_cast<unsigned long long>(st.events), static_cast<unsigned long long>(st.small), st.sdl, st.counts, moved);
+  EXPECT(st.events == 400 && st.small == 400);
+  EXPECT(std::fabs(st.sdl - 160.0) < 0.01);
+  EXPECT(std::fabs(st.counts - 80.0) <= 1.0);  // 400 x 0.4 x 640 / 1280
+  EXPECT(std::fabs(moved - 40.0) <= 1.0);      // x 0.5
+  EXPECT(st.accel_x == 0.5f && st.accel_y == 0.5f);  // the mission's own in the line, not the menus' 1.3
+  z.di = di_was, z.mouse_open = open_was, z.mouse_acquired = acq_was, z.accel_x = ax, z.accel_y = ay;
+  z.frac_x = z.frac_y = 0.0f;
+  if (sw > 0 && sh > 0) zin::mouse_set_screen(sw, sh);
+}
+
+// Issue #10, PRECISE MOUSE (2026-11-28; input.md section 15): a slow diagonal, 0.3 px right and 0.1 px down an
+// event on a 1280-wide window (0.15 and 0.05 counts a read, sensitivity 0.5). On, every read moves the aim along the
+// diagonal (3 to 1) and the reads add up to the whole motion; the pointer (view 2's place) moves each read. Off, the
+// original's: the same whole counts, the scaled motion and place from them (whole-pixel steps, one axis at a time).
+TEST(sdl_issue10_precise_mouse_slow_diagonal) {
+  struct Run {
+    std::vector<int32_t> dx, dy;
+    std::vector<float> fdx, fdy, fx;
+    bool original = true;  // fdx, fdy, fx as the original makes them from the whole counts
+  };
+  auto run = [](bool precise, bool fixed) {
+    Run r;
+    sdlfe::SdlInput in;
+    sdlfe::SdlPump pump(&in, nullptr);
+    bool mission = false;
+    in.windowed = [] { return false; };
+    in.in_mission = [&] { return mission; };
+    in.window_size = [](int* w, int* h) { *w = 1280, *h = 960; };
+    in.set_cooperative_level(platform::Input::kMouse, 5);
+    EXPECT(in.open(platform::Input::kMouse) && in.acquire(platform::Input::kMouse) == 0);
+    const zfix::Options fix_was = zfix::options();
+    zfix::options().fixed = fixed, zfix::options().precise_mouse = precise;
+    zin::State& z = zin::state();
+    platform::Input* const di_was = z.di;
+    const bool open_was = z.mouse_open;
+    const uint32_t acq_was = z.mouse_acquired;
+    const float ax = z.accel_x, ay = z.accel_y;
+    const int32_t sw = z.width, sh = z.height;
+    z.di = &in, z.mouse_open = true, z.mouse_acquired = 1, z.accel_x = z.accel_y = 0.5f, z.frac_x = z.frac_y = 0.0f;
+    zin::mouse_set_screen(640, 480);
+    zin::mouse_centre();
+    platform::MouseState ms;
+    in.mouse_state(&ms);
+    mission = true;
+    zin::mouse_read(false);
+    for (int i = 0; i < 400; ++i) {
+      SDL_Event e{};
+      e.type = SDL_EVENT_MOUSE_MOTION;
+      e.motion.xrel = 0.3f, e.motion.yrel = 0.1f;
+      pump.handle(e);
+      zin::mouse_read(false);
+      const zin::MouseInfo& m = z.mouse;
+      r.dx.push_back(m.dx), r.dy.push_back(m.dy), r.fdx.push_back(m.fdx), r.fdy.push_back(m.fdy), r.fx.push_back(m.fx);
+      r.original = r.original && m.fdx == static_cast<float>(m.dx) * z.scale_x &&
+                   m.fdy == static_cast<float>(m.dy) * z.scale_y &&
+                   m.fx == static_cast<float>(m.x - z.centre_x) * z.scale_x;
+    }
+    mission = false;
+    in.mouse_state(&ms);
+    z.di = di_was, z.mouse_open = open_was, z.mouse_acquired = acq_was, z.accel_x = ax, z.accel_y = ay;
+    z.frac_x = z.frac_y = 0.0f, z.pos_frac_x = z.pos_frac_y = 0.0f, z.exact = false;
+    if (sw > 0 && sh > 0) zin::mouse_set_screen(sw, sh);
+    zfix::options() = fix_was;
+    return r;
+  };
+  const Run on = run(true, true), off = run(false, true), probe = run(true, false), plain = run(false, false);
+  const float sx = 1.0f / 320, sy = 1.0f / 240;  // mouse_set_screen(640, 480)'s scales
+  double sum_x = 0, sum_y = 0;
+  bool diagonal = true, pointer_moves = true;
+  for (size_t i = 0; i < on.fdx.size(); ++i) {
+    sum_x += on.fdx[i] / sx, sum_y += on.fdy[i] / sy;
+    diagonal = diagonal && std::fabs(on.fdx[i] / sx - 0.075f) < 1e-4f && std::fabs(on.fdy[i] / sy - 0.025f) < 1e-4f;
+    if (i > 0) pointer_moves = pointer_moves && on.fx[i] > on.fx[i - 1];
+  }
+  size_t off_still = 0, off_one_axis = 0;
+  for (size_t i = 0; i < off.fdx.size(); ++i) {
+    off_still += off.fdx[i] == 0 && off.fdy[i] == 0;
+    off_one_axis += (off.fdx[i] == 0) != (off.fdy[i] == 0);
+  }
+  std::printf("  precise: every read along the diagonal %d, sums %.2f, %.2f px; pointer moves each read %d\n", diagonal,
+              sum_x, sum_y, pointer_moves);
+  std::printf("  off: %zu of 400 reads still, %zu on one axis; original %d; probe original %d\n", off_still, off_one_axis,
+              off.original, probe.original);
+  EXPECT(diagonal && pointer_moves);
+  EXPECT(std::fabs(sum_x - 30.0) < 0.05 && std::fabs(sum_y - 10.0) < 0.05);  // 400 x 0.3 x 640/1280 x 0.5
+  EXPECT(on.dx == off.dx && on.dy == off.dy);  // the whole counts the original reads, untouched
+  EXPECT(!on.original && off.original && probe.original);
+  EXPECT(probe.dx == plain.dx && probe.fdx == plain.fdx && probe.fx == plain.fx);  // the probes: the switch unread
+  EXPECT(off_still > 200 && off_one_axis > 0);
+  int32_t off_x = 0;
+  for (const int32_t d : off.dx) off_x += d;
+  EXPECT(std::abs(off_x - 30) <= 1);  // the same distance, in whole steps
+}
+
+// Issue #15, RAW MOUSE (2026-11-21; input.md section 14): on, a held
+// mouse asks SDL for the counts (the system scale hint "0"), off for the
+// system's speed ("1"), switched at once. With a raw source (the Mac's
+// GCMouse) its counts are the motion and SDL's (the system's curve) dropped;
+// while it is silent SDL's are taken past 16 frame pixels, none lost.
+TEST(sdl_issue15_raw_mouse) {
+  const char* hint_was = SDL_GetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE);
+  const std::string keep = hint_was ? hint_was : "";
+  sdlfe::SdlInput in;
+  sdlfe::SdlPump pump(&in, nullptr);
+  bool raw = true;
+  float qx = 0, qy = 0;
+  int takes = 0;
+  in.windowed = [] { return false; };
+  in.in_mission = [] { return true; };
+  in.window_size = [](int* w, int* h) { *w = 1280, *h = 960; };  // half a frame pixel a window pixel
+  in.raw_mouse = [&] { return raw; };
+  in.set_cooperative_level(platform::Input::kMouse, 5);
+  EXPECT(in.open(platform::Input::kMouse) && in.acquire(platform::Input::kMouse) == 0);
+  platform::MouseState ms;
+  auto hint = [] {
+    const char* h = SDL_GetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE);
+    return std::string(h ? h : "");
+  };
+  auto motion = [&](float x, float y) {
+    SDL_Event e{};
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.xrel = x, e.motion.yrel = y;
+    pump.handle(e);
+  };
+  in.mouse_state(&ms);
+  EXPECT(in.captured() && hint() == "0");
+  raw = false;
+  in.mouse_state(&ms);
+  EXPECT(hint() == "1");  // off: the system's speed, at once
+  motion(10, -4);
+  EXPECT(in.mouse_state(&ms) == 0 && ms.x == 5 && ms.y == -2);  // no source: SDL's
+  raw = true;
+  in.mouse_state(&ms);
+  EXPECT(hint() == "0");
+  motion(10, -4);
+  EXPECT(in.mouse_state(&ms) == 0 && ms.x == 5 && ms.y == -2);  // on, no source (Windows, Linux): SDL's counts
+  in.raw_counts = [&](float* x, float* y) {
+    ++takes;
+    *x = qx, *y = qy, qx = qy = 0;
+    return *x != 0 || *y != 0;
+  };
+  int sx = 0, sy = 0;
+  for (int i = 0; i < 10; ++i) {  // the source's counts; SDL's accelerated motion dropped
+    motion(30, 12);
+    qx = 4, qy = -2;
+    EXPECT(in.mouse_state(&ms) == 0);
+    sx += ms.x, sy += ms.y;
+  }
+  std::printf("  raw source: %d, %d (40 x 0.5, -20 x 0.5)\n", sx, sy);
+  EXPECT(sx == 20 && sy == -10);
+  sx = sy = 0;
+  for (int i = 0; i < 100; ++i) {  // silent (a trackpad): SDL's slow motion, all of it
+    motion(0.4f, 0.2f);
+    EXPECT(in.mouse_state(&ms) == 0);
+    sx += ms.x, sy += ms.y;
+  }
+  std::printf("  source silent: %d, %d of SDL's 20, 10\n", sx, sy);
+  EXPECT(sx >= 19 && sx <= 20 && sy >= 9 && sy <= 10);
+  motion(50, 50);
+  qx = 6;
+  EXPECT(in.mouse_state(&ms) == 0 && ms.x == 3 && ms.y == 0);  // back: SDL's dropped again
+  raw = false;
+  const int before = takes;
+  motion(8, 8);
+  EXPECT(in.mouse_state(&ms) == 0 && ms.x == 4 && ms.y == 4 && takes == before);  // off: the source not read
+  SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, hint_was ? keep.c_str() : nullptr);
+}
+
 // Playtest (1.1.0): "there's no cursor when I edit [in the] Battlesport editor
 // ... I expected to be able to click the buttons." The game editor up in a
 // mission lets the mouse go, fullscreen too, and zInput's mouse is put where
@@ -1592,7 +2142,7 @@ TEST(sdl_editor_frees_the_mouse) {
   move(100, 230, 9, 9);
   EXPECT(in.mouse_state(&ms) == 0 && puts == 1 && cx == 100 && cy == 230 && ms.x == 0 && ms.y == 0);
   button(true);
-  EXPECT(in.mouse_state(&ms) == 0 && ms.buttons[0]);  // the click is the game's (the panel's pick)
+  EXPECT(in.mouse_state(&ms) == 0 && ms.buttons[0]);  // The click is the game's (the panel's pick)
   button(false);
   in.mouse_state(&ms);
   // The pause over the editor: not the mission, the menus' rules (fullscreen: held).
@@ -2025,7 +2575,7 @@ TEST(sdl_render_keeps_a_shown_frame) {
 // A mission's colour clear is off (start_mission): a new back buffer, at the first frame or after
 // a size change, still starts a defined black where no draw reaches. Metal's undefined memory
 // happened to be magenta; anything but the defined colour fails here.
-// FIX (bug), Owen 2026-11-04: what no draw covers in a mission takes the fog's colour; black with fog off.
+// FIX (bug), 2026-11-04: what no draw covers in a mission takes the fog's colour; black with fog off.
 TEST(mission_frame_fill_is_the_fogs_colour) {
   const zmod::Fog kept = zmod::fog();
   const float tan[3] = {0.8f, 0.5f, 0.25f};
@@ -2107,6 +2657,43 @@ TEST(sdl_render_new_frame_is_defined_with_the_colour_clear_off) {
   std::printf("restored: %dx%d, same %d\n", bw, bh, back == held);
   EXPECT(bw == hw && bh == hh && back == held);
   r->drop_frame();
+}
+
+// An opaque draw whose diffuse alpha is 0 (Pirate's Moon's untextured batches, 0x005984e0
+// packs the material's colour with no alpha: harmless on the exe's 16-bit target) shows its colour in the window,
+// so a shot (--shot, "the window as shown") is opaque there too. It was saved with the frame's alpha 0: viewers laid
+// it over white, the "white band" at the horizon of MW3's worlds converted for PM (their horizon's fog-coloured ring; MW1, 2026-11-18).
+TEST(sdl_render_shot_is_opaque_where_a_draw_left_alpha_0) {
+  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return;
+  sdlfe::SdlWindow w;
+  EXPECT(w.init(true));
+  w.create("mw3 shot alpha test", 640, 480);
+  sdlfe::SdlRender3D* r = w.render();
+  r->set_viewport(0, 0, 640, 480);
+  r->clear(true, 20, 40, 60);
+  r->begin_scene();
+  const auto v = [](float x, float y) {
+    platform::TLVertex t{};
+    t.sx = x, t.sy = y, t.sz = 0.5f, t.rhw = 1.0f, t.diffuse = 0x00767f77u, t.specular = 0xff000000u;
+    return t;
+  };
+  platform::DrawState s;  // opaque, untextured: indexed_flat's (0x005a0ea0)
+  const platform::TLVertex band[4] = {v(0, 200), v(640, 200), v(640, 280), v(0, 280)};
+  r->draw(platform::Primitive::kFan, band, 4, s);
+  r->end_scene();
+  const std::string bmp = std::string(MW3_TEST_TMP_ROOT) + "/sdl_shot_alpha.bmp";
+  std::remove(bmp.c_str());
+  r->capture_next(bmp.c_str());
+  r->present();
+  SDL_Surface* got = SDL_LoadBMP(bmp.c_str());
+  if (!got) return;  // no GPU on this runner
+  Uint8 cr = 0, cg = 0, cb = 0, ca = 0, kr = 0, kg = 0, kb = 0, ka = 0;
+  SDL_ReadSurfacePixel(got, got->w / 2, got->h / 2, &cr, &cg, &cb, &ca);  // the band
+  SDL_ReadSurfacePixel(got, got->w / 2, got->h / 8, &kr, &kg, &kb, &ka);  // the clear
+  std::printf("band %d %d %d alpha %d, clear %d %d %d alpha %d\n", cr, cg, cb, ca, kr, kg, kb, ka);
+  EXPECT(cr == 0x76 && cg == 0x7f && cb == 0x77);  // its colour, as the window shows it
+  EXPECT(ca == 255 && ka == 255);                   // and opaque in the file
+  SDL_DestroySurface(got);
 }
 
 TEST(sdl_layer_rgba_table_matches_the_bits) {
@@ -2720,7 +3307,7 @@ TEST(sdl_host_image_release_counts_and_frees) {
 // opaque by the overlay's rule (app_engine, sdl_platform's upload) at every
 // level, full health blue (hud.md section 16). Seven parts' blue outlines are
 // the colour of the translucent blue fill under them (0x001f); drawn
-// see-through until opaque writes ended the fill's record (Owen's playtest:
+// see-through until opaque writes ended the fill's record (the playtest:
 // only the right arm, 0x003f, showed).
 TEST(sdl_host_damage_diagram_shows_every_part) {
   if (!std::filesystem::exists(std::string(MW3_GAME_DIR) + "/zbd/rimage.zbd")) return;
@@ -3207,6 +3794,22 @@ TEST(sdl_install_any_case_finds_the_files) {
   EXPECT(in_named_mount);
 }
 
+// Issue #10: mw3 started on its own finds its game folder's files first (the mark above its program).
+TEST(sdl_install_own_game_files_from_the_program) {
+  namespace fs = std::filesystem;
+  const std::string g = std::string(MW3_TEST_TMP) + "/own_files/MechWarrior 3", bin = g + "/mw3/mw3.app/Contents/Resources";
+  std::error_code ec;
+  fs::remove_all(std::string(MW3_TEST_TMP) + "/own_files", ec);
+  fs::create_directories(bin, ec);
+  EXPECT(sdlfe::own_game_files("mw3", bin).empty());  // no mark
+  std::ofstream(g + "/rebuild-game-folder.txt") << "# a game's folder\ngame=mw3\n";
+  EXPECT(sdlfe::own_game_files("mw3", bin).empty());  // no install/ yet
+  fs::create_directories(g + "/install", ec);
+  EXPECT(fs::path(sdlfe::own_game_files("mw3", bin)) == fs::path(g + "/install").make_preferred());
+  EXPECT(sdlfe::own_game_files("pm", bin).empty());  // another game's folder
+  fs::remove_all(std::string(MW3_TEST_TMP) + "/own_files", ec);
+}
+
 TEST(sdl_install_is_found_and_saved) {
   namespace fs = std::filesystem;
   const std::string game = MW3_GAME_DIR, tmp = std::string(MW3_TEST_TMP) + "/sdl_install";
@@ -3252,6 +3855,16 @@ TEST(sdl_install_is_found_and_saved) {
   }
   // Each line keeps its own ending and the new one takes the file's first (save_config_value, since 1.1.0).
   EXPECT(cfg == "install=/new\r\nassets=/a\r\nwindowed=1\n");
+  // A relative folder is saved absolute: the app starts elsewhere (PR #1, dj0nes).
+  EXPECT(sdlfe::save_install(tmp, "rel/./mw3"));
+  cfg.clear();
+  if (std::FILE* f = std::fopen((tmp + "/mw3.cfg").c_str(), "rb")) {
+    char buf[256];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) cfg.append(buf, n);
+    std::fclose(f);
+  }
+  const std::string want = "install=" + (fs::current_path() / "rel" / "mw3").string();
+  EXPECT(cfg.rfind(want, 0) == 0 && cfg.size() > want.size() && (cfg[want.size()] == '\r' || cfg[want.size()] == '\n'));
   fs::remove_all(tmp);
 }
 
@@ -3488,6 +4101,61 @@ TEST(sdl_keypad_types_an_address) {
 #endif
 }
 
+// A run no player is at (pointer_hands_off.h) types the same whatever the real keyboard is doing. With the host's
+// Caps Lock on (faked: SDL_SetModState), zInput's 'b' is 'b' hands-off (the tests, hidden and scripted runs), and 'B'
+// in a player's run, as before. (The lobby tests typed their pilots "BEST" and "TEST" with the Mac's Caps Lock on.)
+TEST(sdl_hands_off_runs_ignore_the_host_caps_lock) {
+  sdlfe::SdlZinHost host(nullptr);
+  zin::set_host(&host);
+  const SDL_Keymod was = SDL_GetModState();
+  const bool hands_off = platform::pointer_hands_off();
+  SDL_SetModState(SDL_KMOD_CAPS);
+  platform::set_pointer_hands_off(true);
+  const uint32_t off = zin::key_char(0x30);  // DIK_B
+  platform::set_pointer_hands_off(false);
+  const uint32_t player = zin::key_char(0x30);
+  platform::set_pointer_hands_off(hands_off);
+  SDL_SetModState(was);  // the state it found: the next tests type as before
+  zin::set_host(nullptr);
+  std::printf("  Caps Lock on: hands-off '%c', a player's '%c'\n", static_cast<char>(off), static_cast<char>(player));
+  EXPECT(off == 'b' && player == 'B' && SDL_GetModState() == was);
+}
+
+// No system picker opens in a run no player is at (system_pickers.h): every ask answered at once as cancelled
+// (SDL's: a list whose first is null), the opener never reached; in a player's run the opener is. SDL's own opener is
+// swapped for a stand-in first, so this test can never put a picker on the screen, whatever the guard does.
+TEST(sdl_no_picker_opens_in_a_hands_off_run) {
+  auto& opener = sdlfe::picker_opener();
+  const auto real = opener;
+  int opened = 0;
+  opener = [&](const sdlfe::PickerAsk&) { ++opened; };
+  struct Got {
+    int calls = 0;
+    bool cancelled = false;
+  };
+  auto done = [](void* user, const char* const* list, int) {
+    auto* g = static_cast<Got*>(user);
+    ++g->calls;
+    g->cancelled = list && !list[0];
+  };
+  const bool hands_off = platform::pointer_hands_off();
+  platform::set_pointer_hands_off(true);
+  Got g;
+  int refused = 0;
+  for (sdlfe::PickerKind k : {sdlfe::PickerKind::kOpenFile, sdlfe::PickerKind::kOpenFolder, sdlfe::PickerKind::kSaveFile})
+    refused += !sdlfe::open_picker({k, done, &g});
+  const int opened_off = opened;
+  platform::set_pointer_hands_off(false);
+  Got p;
+  const bool asked = sdlfe::open_picker({sdlfe::PickerKind::kOpenFile, done, &p});
+  platform::set_pointer_hands_off(hands_off);
+  opener = real;
+  std::printf("  hands-off: %d of 3 refused, %d answered cancelled, %d opened; a player's: opened %d\n", refused, g.calls,
+              opened_off, opened - opened_off);
+  EXPECT(refused == 3 && g.calls == 3 && g.cancelled && opened_off == 0);
+  EXPECT(asked && opened == 1 && p.calls == 0);
+}
+
 TEST(sdl_window_shape_maps_the_mouse_through_the_frame) {
   auto near = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
   float x = 0, y = 0;
@@ -3671,6 +4339,12 @@ pid_t spawn_bin(const char* bin, const std::vector<std::string>& args, const std
   return err == 0 ? pid : -1;
 }
 pid_t spawn_mw3(const std::vector<std::string>& args, const std::string& log) { return spawn_bin(MW3_BIN, args, log); }
+// A stand-in mw3's first line: the launcher's asks, its --status (b2: MechWarrior 3's panel) and its --setup (b3: GAME
+// FILES' look, install, copies and add), answered by the real mw3, so the stand-in's own steps (its log, its args.txt)
+// are only a start's. Its last line is our program version (kVersionLine), without which the launcher never runs a
+// program for its status.
+const std::string kAsksAsMw3 = std::string("case \"$1\" in --status|--setup) exec \"") + MW3_BIN + "\" \"$@\";; esac\n";
+const std::string kVersionLine = std::string("# MW3-PROGRAM") + "-VERSION:v0.0.0-test" + std::string(1, '\0') + "\n";
 // mw3launcher, the launcher's own program (docs/launcher.md, The two programs).
 // A stale mw3pm beside the build's launcher would make PIRATE'S MOON a live
 // entry and move every key walk: none, unless a test names its stand-in.
@@ -3680,6 +4354,14 @@ pid_t spawn_launcher(const std::vector<std::string>& args, const std::string& lo
   const pid_t pid = spawn_bin(MW3_LAUNCHER_BIN, args, log);
   if (!named) unsetenv("MW3_PM_BIN");
   return pid;
+}
+// The games' own find screen (launcher split b6): launcher.cpp's older path is built into mw3 and mw3pm only
+// (MW3_GAME_FIND_SCREEN), so its checks run through the game's program, its --launcher-shot drawn once.
+// MechWarrior 3's here; Pirate's Moon's (MW3PM_BIN, the pm branch's suite) through spawn_bin, as this is MW3's only there.
+pid_t spawn_find_screen(const char* bin, const std::vector<std::string>& args, const std::string& log) {
+  std::vector<std::string> a = {"--nosound"};
+  a.insert(a.end(), args.begin(), args.end());
+  return spawn_bin(bin, a, log);
 }
 // waitpid with a limit: a launcher that never quits is killed and fails its
 // test, where a bare wait would hang the whole run.
@@ -3700,7 +4382,7 @@ bool waited(pid_t pid, int* status, int seconds = 120) {
 
 // The program confines its names (zutl::Mounts::confined): a dialog named
 // "..\\secret.zrd" is refused though the file sits beside the write dir, and
-// the log says so; a dialog the game has still loads.
+// The log says so; a dialog the game has still loads.
 TEST(sdl_program_names_stay_inside_the_game_folders) {
   if (!have_fonts()) return;
   const std::string root = std::string(MW3_TEST_TMP) + "/sdl_confined";
@@ -4652,7 +5334,7 @@ TEST(sdl_program_multiplayer_mods_button_ticks_and_starts_again) {
 #endif
 
 #if !defined(_WIN32)  // posix_spawn, waitpid
-// Mods in multiplayer (Owen, 2026-11-11; upgrades/mods/ia_mods.h, mp_mods.h), the real program on loopback. A
+// Mods in multiplayer (2026-11-11; upgrades/mods/ia_mods.h, mp_mods.h), the real program on loopback. A
 // hosts from multiplayer's entry (--entry mp --entry-mp: the main menu opens MULTIPLAYER itself) with the mod
 // Big Guns ticked. Three joiners in turn, through the screens: one on a plain start (no mods) is turned back and
 // told it does not have Big Guns; one in the entry with another copy of the mod is told its copy differs; one in
@@ -4755,7 +5437,7 @@ TEST(sdl_two_processes_multiplayer_mods_match_or_turn_back) {
 #endif
 
 #if !defined(_WIN32)  // posix_spawn, waitpid
-// Owen, 2026-11-11: "we use the original for the assets only": which version of the original a player's files
+// 2026-11-11: "we use the original for the assets only": which version of the original a player's files
 // are never keeps two players apart; both play 1.2 as the rebuild makes it (mech3/patch12.h). The real program
 // on loopback, a host on 1.0's files and a joiner on 1.2's, then the other way round: the joiner gets into the
 // lobby (the session's version word is the rebuild's, the same on both; nothing compares the data), is not
@@ -5578,6 +6260,7 @@ TEST(sdl_lobby_host_alone_starts_a_game) {
 // machine decides hits on its own mech: B's own health falls, and A's view
 // of B (its states' damaged parts) agrees with it.
 TEST(sdl_network_damage_point_blank) {
+  const int failures_before = check::failures;
   const std::string install = MW3_GAME_DIR;
   std::error_code ec;
   if (!std::filesystem::exists(install + "/zbd/mechlib.zbd", ec)) return;
@@ -5653,6 +6336,31 @@ TEST(sdl_network_damage_point_blank) {
   EXPECT(b_own >= 0 && b_own < 0.95f);                 // A's shots hit B on B's machine
   EXPECT(a_sees_b >= 0 && std::fabs(a_sees_b - b_own) < 0.02f);  // and A's view of B carries it
   EXPECT(a_own > 0.999f);                              // B never fired
+  // A failure says what each machine saw (2026-11-29: one under a loaded night's suites left nothing to read): its
+  // network lines (the join, the players in), and its soak lines every 10 s of the clock, the last with 2 s left and
+  // the game's end: shots, positions, health.
+  if (check::failures > failures_before)
+    for (const char* who : {"a", "b"}) {
+      const std::string text = read(dir + "/" + who + ".log");
+      std::vector<std::string> said;
+      std::string last_live;
+      bool first = true;
+      for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        float clock = -1;
+        const bool soak = std::sscanf(line.c_str(), "mw3: soak %*lld rss %*zu clock %f", &clock) == 1;
+        if (soak && clock >= 2.0f) last_live = line;
+        if (line.find("mw3: network:") == 0 || line.find("mw3: soak game over") == 0 ||
+            (soak && (first || (clock >= 0 && std::fmod(clock, 10.0f) < 0.25f))))
+          said.push_back(line);
+        if (soak) first = false;
+      }
+      if (!last_live.empty()) said.push_back("(the last with 2 s left) " + last_live);
+      std::printf("  %s.log:\n", who);
+      for (size_t i = 0; i < said.size() && i < 40; ++i) std::printf("    %s\n", said[i].substr(0, 240).c_str());
+    }
 }
 #endif
 
@@ -5936,7 +6644,7 @@ TEST(sdl_program_bugfixes_switch) {
 // nothing to say for 1.2 data with music. 1.0's data and a mix need no note
 // either: they load as 1.2 (docs/patch12.md); only data of an unknown
 // version is told about the patch. The music is any CD track's file.
-// The launcher's window is 16:9 unless --window gave a size (Owen, 2026-11-10):
+// The launcher's window is 16:9 unless --window gave a size (2026-11-10):
 // the game's own 1280x960 default is not handed to it.
 TEST(launcher_window_is_16_9_by_default) {
   sdlfe::LauncherOptions lo;
@@ -5995,7 +6703,7 @@ TEST(launcher_long_path_fits_the_button) {
   EXPECT(sdlfe::fit_middle(ready + path, ready.size(), 10, chars) == ready + "...");  // too narrow: the words alone
 }
 
-// The launcher's one picker (Owen, 2026-11-02: one option): an image or a
+// The launcher's one picker (2026-11-02: one option): an image or a
 // download is itself the source; any other file stands for its folder
 // (Mech3.exe or any file of an installed copy, zbd\ and video\ up one, or a
 // disc's folder); a .bin with its .cue beside it is the .cue.
@@ -6101,9 +6809,9 @@ TEST(sdl_program_launcher_screens) {
   std::filesystem::remove_all(dir, ec);
   std::filesystem::create_directories(dir + "/wd", ec);
   std::filesystem::create_directories(dir + "/wd2", ec);
-  // The first entry hovered (Owen, the PC's fresh install): the ripple only
-  // round a round badge; a square plate lights its edge (at edge_x, edge_y,
-  // the plate's top, the 640 block 107 in) in amber instead.
+  // The first entry hovered (the PC's fresh install): a square plate lights its edge (at edge_x, edge_y,
+  // the plate's top, the 640 block 107 in) in amber. The main screen's panels (2026-11-24): MW3's PLAY, at the
+  // right of the first, lights too, no ripple.
   struct Shot {
     const char* screen;
     bool none;
@@ -6111,9 +6819,9 @@ TEST(sdl_program_launcher_screens) {
     const char* hover;
     int edge_x, edge_y;
   };
-  for (const Shot& s : {Shot{"main", false, "screen main: MECHWARRIOR 3, PIRATE'S MOON, GAME FILES, UPDATES, QUIT\n", "hover MECHWARRIOR 3: ripple\n", -1, -1},
-                        Shot{"setup", true, "screen find: FIND THE GAME, BACK\n", "hover FIND THE GAME: edge\n", 427, 222},
-                        Shot{"pick", true, "screen find: FIND THE GAME, BACK\n", "hover FIND THE GAME: edge\n", 427, 222},
+  for (const Shot& s : {Shot{"main", false, "screen main: MECHWARRIOR 3, MECHWARRIOR 3 SETTINGS, PIRATE'S MOON, PIRATE'S MOON SETTINGS, MECHWARRIOR 1 ORIGINAL, MECHWARRIOR 1 ORIGINAL SETTINGS, MECHWARRIOR 1, MECHWARRIOR 1 SETTINGS, INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, CHECK FOR UPDATES, QUIT\n", "hover MECHWARRIOR 3: edge\n", 712, 110},
+                        Shot{"setup", true, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, BACK\n", "hover FIND THE GAME: edge\n", 427, 222},
+                        Shot{"pick", true, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, BACK\n", "hover FIND THE GAME: edge\n", 427, 222},
                         Shot{"work", false, "launcher: Found MechWarrior 3", "hover CANCEL: edge\n", 427, 372},
                         Shot{"notes", false, "screen notes: ADD FROM MY DISC, OK\n", "hover ADD FROM MY DISC: edge\n", 427, 318},
                         Shot{"disc", false, "screen notes: ADD FROM MY DISC, OK\n", "hover ADD FROM MY DISC: edge\n", 427, 318}}) {
@@ -6144,95 +6852,70 @@ TEST(sdl_program_launcher_screens) {
                   text.find(s.says) != std::string::npos);
       if (c) SDL_DestroySurface(c);
     }
-    EXPECT(img && img->w == 854 && img->h == 480 && lit > n / 5);  // 16:9 (Owen, 2026-11-08): more dark sky, 24% lit at least
+    EXPECT(img && img->w == 854 && img->h == 480 && lit > n / 5);  // 16:9 (2026-11-08): more dark sky, 24% lit at least
     EXPECT(text.find(s.says) != std::string::npos);
     EXPECT(text.find(s.hover) != std::string::npos && edge);
+    // The setup screens name the game they set up, not the launcher (2026-11-22: the kit names no game); the cards keep its title.
+    EXPECT((text.find("launcher: header MECHWARRIOR 3\n") != std::string::npos) == (std::string(s.screen) != "main"));
     if (img) SDL_DestroySurface(img);
   }
 }
 
-// BEFORE YOU PLAY by measure (Owen's playtest, W3): an install with no movies, no music and an empty
+// The mouse on the launcher (2026-11-24): the panels scroll under it with the wheel and by the scrollbar, the button
+// it is over follows the list, a click opens a game's page and its BACK comes back to the list as it was scrolled, and
+// a scrollbar drag let go over PLAY starts nothing.
+TEST(sdl_program_launcher_follows_the_mouse) {
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_mouse";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir + "/wd", ec);
+  setenv("MW3_LAUNCHER_FRAMES", "400", 1);
+  // A step prints what it found under the mouse as it came; the moves by a pixel let the list settle (it scrolls smoothly).
+  const std::string settle = "move 712,130;move 712,131;move 712,132;move 712,133;";
+  setenv("MW3_LAUNCHER_MOUSE",
+         ("click 427,395;" + settle + "move 1,1;"                     // BEFORE YOU PLAY's OK; over MW3's PLAY
+          "move 712,130;wheel -3;" + settle + "move 2,2;"                           // scrolled: another game's button
+          "move 712,130;wheel 20;" + settle + "move 3,3;"                           // back at the top
+          "down 808,130;move 808,131;up 712,130;" + settle + "move 4,4;"  // the scrollbar taken, let go over PLAY: no press
+          "down 808,130;move 808,260;up 808,260;" + settle + "move 5,5;"  // dragged down
+          "click 577,345;move 427,400;click 427,400;" + settle + "move 6,6")  // a gear, its page's BACK
+             .c_str(),
+         1);
+  const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--window", "854x480", "--nosound", "--hidden"}, dir + "/launcher.log");
+  unsetenv("MW3_LAUNCHER_MOUSE"), unsetenv("MW3_LAUNCHER_FRAMES");
+  int status = 0;
+  EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  std::ifstream f(dir + "/launcher.log");
+  std::vector<std::string> over;  // what each step found under the mouse as it came, and the screens between
+  for (std::string line; std::getline(f, line);) {
+    if (const size_t at = line.find("mouse: "); at != std::string::npos) over.push_back(line.substr(at + 7));
+    else if (line.find("launcher: screen ") != std::string::npos) over.push_back(line.substr(line.find("screen "), 11));
+  }
+  for (const std::string& o : over) std::printf("  %s\n", o.c_str());
+  const auto at = [&](const char* step) {
+    for (const std::string& o : over)
+      if (o.rfind(std::string("move ") + step + ", ", 0) == 0) return o.substr(o.find("over ") + 5);
+    return std::string("no step");
+  };
+  EXPECT(at("1,1") == "MECHWARRIOR 3" && at("3,3") == "MECHWARRIOR 3" && at("4,4") == "MECHWARRIOR 3");
+  for (const char* scrolled : {"2,2", "5,5"}) EXPECT(at(scrolled) != "MECHWARRIOR 3" && at(scrolled) != "nothing" && at(scrolled) != "no step");
+  EXPECT(at("6,6") == at("5,5"));
+  EXPECT(std::count(over.begin(), over.end(), "screen game") == 1 && std::count(over.begin(), over.end(), "screen main") == 2);
+  EXPECT(std::none_of(over.begin(), over.end(), [](const std::string& o) { return o.rfind("screen work", 0) == 0; }));
+}
+
+// BEFORE YOU PLAY by measure (the playtest, W3): an install with no movies, no music and an empty
 // soundsH.zbd under a long settings folder (a long user name), ADD FROM MY DISC having answered "No disc in a
 // drive ...". The status line is under the notes and all of it above the button, at a size still read; before,
-// it was drawn at a fixed place over the notes' last lines. Three cases: those two notes; a third with them
-// (two operations' missions gone); Pirate's Moon's own notes (its empty soundsH.zbd and no music, the folder
-// in the music note longer still: Owen's own case).
+// it was drawn at a fixed place over the notes' last lines. Two cases: those two notes; a third with them
+// (two operations' missions gone). Drawn by mw3's own find screen (b6); Pirate's Moon's own notes, the reported
+// case, by mw3pm's (sdl_pm_find_screen_notes_fit_above_the_buttons, the pm branch).
+void notes_fit_case(const char* bin, const char* name, const std::vector<std::string>& without, const char* screen, int want,
+                    const char* says);
 TEST(sdl_program_launcher_notes_fit_above_the_buttons) {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  if (!fs::exists(std::string(MW3_GAME_DIR) + "/zbd/reader.zbd", ec)) return;
-  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher notes";
-  const std::string wd = dir + "/A Player With A Rather Long Name/AppData/Roaming/MicroProse/MechWarrior 3";
-  const fs::path pm_game = fs::path(MW3_GAME_DIR).parent_path() / "pm";
-  // An install of links to `from`, without its movies, its soundsH.zbd empty, and without the zbd folders named.
-  auto stage = [&](const fs::path& from, const std::string& to, const std::vector<std::string>& without) {
-    fs::create_directories(to + "/zbd", ec);
-    for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
-      std::string n = it->path().filename().string();
-      for (char& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      if (n != "zbd" && n != "video") fs::create_symlink(fs::absolute(it->path()), to + "/" + it->path().filename().string(), ec);
-    }
-    for (fs::directory_iterator it(from / "zbd", ec), end; !ec && it != end; it.increment(ec)) {
-      const std::string n = it->path().filename().string();
-      if (n != "soundsH.zbd" && std::find(without.begin(), without.end(), n) == without.end())
-        fs::create_symlink(fs::absolute(it->path()), to + "/zbd/" + n, ec);
-    }
-    std::ofstream(to + "/zbd/soundsH.zbd") << "";
-  };
-  struct Case {
-    const char* name;
-    std::vector<std::string> without;
-    const char* screen;
-    int notes;
-    const char* says;
-  };
-  for (const Case& c : {Case{"two notes", {}, "disc", 2, "no movies (they stayed on the CD) and no music"},
-                        Case{"three notes", {"c3", "c4"}, "disc", 3, "The missions of operations 3 and 4 are missing or empty"},
-                        Case{"Pirate's Moon", {}, "pmdisc", 2, "ADD FROM MY DISC puts the disc's copy in your settings folder"}}) {
-    const bool pm = std::string(c.screen) == "pmdisc";
-    if (pm && !fs::is_regular_file(pm_game / "Mech3.exe", ec)) continue;
-    fs::remove_all(dir, ec);
-    stage(MW3_GAME_DIR, wd + "/install", c.without);
-    if (pm) {
-      stage(pm_game, dir + "/pm game", {});
-      std::ofstream(wd + "/mw3.cfg") << "pm_install=" << dir << "/pm game\n";
-      setenv("MW3_PM_WRITE_DIR", (wd + "/Pirate's Moon").c_str(), 1);
-      setenv("MW3_PM_BIN", "/usr/bin/true", 1);
-    }
-    const std::string bmp = dir + "/notes.bmp", log = dir + "/notes.log";
-    int status = 0;
-    const pid_t pid = spawn_launcher({"--write-dir", wd, "--launcher-shot", bmp, "--launcher-screen", c.screen}, log);
-    EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    if (pm) unsetenv("MW3_PM_WRITE_DIR"), unsetenv("MW3_PM_BIN");
-    std::ifstream f(log);
-    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const size_t at = text.find("mw3: launcher: notes: ");
-    const std::string line = at == std::string::npos ? std::string() : text.substr(at, text.find('\n', at) - at);
-    int notes = 0, size = 0, width = 0, status_y = 0, add_y = 0, ok_y = 0;
-    const int got = std::sscanf(line.c_str(), "mw3: launcher: notes: %d at size %d and width %d, the status line at y %d, ADD FROM MY DISC at %d, OK at %d",
-                                &notes, &size, &width, &status_y, &add_y, &ok_y);
-    std::printf("  %s: %s\n", c.name, line.c_str());
-    EXPECT(text.find(c.says) != std::string::npos && text.find("soundsH.zbd is empty") != std::string::npos);
-    EXPECT(got == 6 && notes == c.notes && line.find("above the buttons") != std::string::npos);
-    EXPECT(size >= 12 && add_y == 318 && ok_y == 384);          // read without effort, the buttons where they were
-    EXPECT(status_y > 162 + 4 * size && status_y + 14 <= 312);  // under the notes' lines, above ADD FROM MY DISC
-    // Drawn: the status line's amber is on its own rows, under the notes (the picture behind has warm pixels
-    // of its own, so the rows above are not counted).
-    SDL_Surface* img = SDL_LoadBMP(bmp.c_str());
-    SDL_Surface* cs = img ? SDL_ConvertSurface(img, SDL_PIXELFORMAT_ARGB8888) : nullptr;
-    int on_row = 0;
-    auto amberish = [](uint32_t p) {  // the status line's colour, not the notes' white
-      const int r = p >> 16 & 0xff, g = p >> 8 & 0xff, b = p & 0xff;
-      return r > 190 && g > 130 && r - g > 25 && r - b > 35;
-    };
-    for (int y = status_y; cs && y < status_y + 16; ++y)
-      for (int x = 200; x < 654; ++x) on_row += amberish(static_cast<const uint32_t*>(cs->pixels)[y * (cs->pitch / 4) + x]);
-    std::printf("  %s: the status line's colour: %d pixels on its rows\n", c.name, on_row);
-    EXPECT(cs && on_row > 100);
-    if (cs) SDL_DestroySurface(cs);
-    if (img) SDL_DestroySurface(img);
-  }
-  fs::remove_all(dir, ec);
+  if (!std::filesystem::exists(std::string(MW3_GAME_DIR) + "/zbd/reader.zbd")) return;
+  notes_fit_case(MW3_BIN, "two notes", {}, "disc", 2, "no movies (they stayed on the CD) and no music");
+  notes_fit_case(MW3_BIN, "three notes", {"c3", "c4"}, "disc", 3, "The missions of operations 3 and 4 are missing or empty");
 }
 
 // A plain mw3 start (docs/games-layout.md): straight into the game when an
@@ -6244,7 +6927,7 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/plain_start";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
-  for (const char* d : {"/wd", "/wd2", "/wd3", "/wd4", "/disc"}) std::filesystem::create_directories(dir + d, ec);
+  for (const char* d : {"/wd", "/wd2", "/wd3", "/wd4", "/wd5", "/disc"}) std::filesystem::create_directories(dir + d, ec);
   auto run = [&](const std::vector<std::string>& args, const std::string& log, bool launcher = false) {
     const pid_t pid = launcher ? spawn_launcher(args, log) : spawn_mw3(args, log);
     int status = 0;
@@ -6258,15 +6941,22 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
   const std::string a = run({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound"}, dir + "/a.log");
   EXPECT(a.find("mw3: start only: install ") != std::string::npos && a.find("(none yet)") == std::string::npos &&
          a.find("launcher:") == std::string::npos);
+  // A first start's copy taken at once is a fresh setup, noted for the start check's count (the kit's docs/counts.md).
+  const std::string note = std::string("/") + rekit::kFirstSetupName;
+  EXPECT(std::filesystem::exists(dir + "/wd" + note));
   // The launcher's main screen is mw3launcher's (quit after 20 frames), and
   // mw3 knows no --launcher any more.
   const std::string b = run({"--write-dir", dir + "/wd2", "--window", "640x480", "--nosound"}, dir + "/b.log", true);
   EXPECT(run({"--launcher", "--write-dir", dir + "/wd2"}, dir + "/b2.log") == "(failed)");
   EXPECT(b.find("launcher: Found MechWarrior 3") != std::string::npos && b.find("start only") == std::string::npos);
-  // None: the find screen alone (QUIT after 20 frames: no game).
+  // None: the find screen alone (QUIT after 20 frames: no game). No catalog asked (the original files' check below).
   setenv("MW3_FIND_INSTALL", "1", 1);
+  setenv("MW3_ORIGINAL_CATALOG", "", 1);
   const std::string c = run({"--write-dir", dir + "/wd3", "--window", "640x480", "--nosound"}, dir + "/c.log");
+  unsetenv("MW3_ORIGINAL_CATALOG");
   EXPECT(c.find("no install found: the find screen") != std::string::npos && c.find("start only") == std::string::npos);
+  EXPECT(c.find("original: not asked (MW3_ORIGINAL_CATALOG)") != std::string::npos);
+  EXPECT(!std::filesystem::exists(dir + "/wd3" + note));  // quit with no files: nothing set up
   // None, and a disc's files picked: looked at, installed, on into the game.
   const std::string patch = std::string(MW3_GAME_DIR) + "/../patch-1.2/MechWarrior-3_Patch_Win_EN_Patch-12-US";
   if (std::filesystem::exists(patch + "/data1.cab")) {
@@ -6280,6 +6970,18 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
     EXPECT(d.find("no install found: the find screen") != std::string::npos && d.find("is installed in") != std::string::npos &&
            d.find("mw3: start only: install " + dir + "/wd4/install") != std::string::npos &&
            std::filesystem::exists(dir + "/wd4/install/mw3-install.txt"));
+    EXPECT(std::filesystem::exists(dir + "/wd4" + note));  // the find screen's pick: a fresh setup
+    // The next start, mw3.cfg naming the pick now: nothing noted.
+    std::filesystem::remove(dir + "/wd4" + note, ec);
+    const std::string d2 = run({"--write-dir", dir + "/wd4", "--window", "640x480", "--nosound"}, dir + "/d2.log");
+    EXPECT(d2.find("mw3: start only: install " + dir + "/wd4/install") != std::string::npos && !std::filesystem::exists(dir + "/wd4" + note));
+    // mw3.cfg's copy gone: the find screen again and the pick installed, but mw3.cfg named one before: nothing noted.
+    std::ofstream(dir + "/wd5/mw3.cfg") << "install=" << dir << "/gone\n";
+    setenv("MW3_LAUNCHER_PICK", (dir + "/disc").c_str(), 1);
+    const std::string e = run({"--write-dir", dir + "/wd5", "--window", "640x480", "--nosound"}, dir + "/e.log");
+    unsetenv("MW3_LAUNCHER_PICK");
+    EXPECT(e.find("The find screen.") != std::string::npos && e.find("mw3: start only: install " + dir + "/wd5/install") != std::string::npos &&
+           !std::filesystem::exists(dir + "/wd5" + note));
     std::ifstream cfg(dir + "/wd4/mw3.cfg");
     const std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
     EXPECT(text.find("install=" + dir + "/wd4/install") != std::string::npos);
@@ -6287,6 +6989,503 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
   unsetenv("MW3_FIND_INSTALL");
   unsetenv("MW3_LAUNCHER_FRAMES");
   unsetenv("MW3_START_ONLY");
+}
+
+// A player's own start without game files (ours, 2026-11-27; docs/launcher.md, The original game files): the search
+// first; nothing found, the find screen asks about the original game files the launcher's signed catalog lists, and
+// DOWNLOAD fetches them (size and SHA-256 checked), installs them as a pick, plays, and deletes the download. A local
+// catalog stands in (MW3_ORIGINAL_CATALOG, file:///, signed by a test key); the 1.2 patch's disc files, zipped, for
+// the original.
+TEST(sdl_program_plain_start_downloads_the_original_files) {
+  const std::string patch = std::string(MW3_GAME_DIR) + "/../patch-1.2/MechWarrior-3_Patch_Win_EN_Patch-12-US";
+  if (!std::filesystem::exists(patch + "/data1.cab")) return;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/plain_download";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir + "/wd", ec);
+  std::filesystem::create_directories(dir + "/served", ec);
+  const std::string zip = dir + "/served/MW3-disc.zip";
+  {
+    struct archive* a = archive_write_new();
+    archive_write_set_format_zip(a);
+    EXPECT(archive_write_open_filename(a, zip.c_str()) == ARCHIVE_OK);
+    for (const char* n : {"data1.hdr", "data1.cab"}) {
+      std::ifstream in(patch + "/" + n, std::ios::binary);
+      const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      struct archive_entry* e = archive_entry_new();
+      std::string upper = n;
+      for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      archive_entry_set_pathname(e, upper.c_str());
+      archive_entry_set_size(e, static_cast<la_int64_t>(bytes.size()));
+      archive_entry_set_filetype(e, AE_IFREG);
+      archive_entry_set_perm(e, 0644);
+      archive_write_header(a, e);
+      archive_write_data(a, bytes.data(), bytes.size());
+      archive_entry_free(e);
+    }
+    archive_write_close(a);
+    archive_write_free(a);
+  }
+  const std::string sum = rekit::sha256_path_hex(zip);
+  const std::string text = "{\"revision\": 1, \"games\": [{\"key\": \"mw3\", \"original\": [{\"url\": \"file://" + zip +
+                           "\", \"sha256\": \"" + sum + "\", \"size\": " + std::to_string(std::filesystem::file_size(zip)) +
+                           ", \"name\": \"MW3-disc.zip\", \"note\": \"a check\"}]}]}";
+  const std::string cat = dir + "/catalog.json";
+  std::ofstream(cat, std::ios::binary) << text;
+  std::ofstream(cat + ".sig", std::ios::binary) << test_keys::sign(text, 1);
+  setenv("MW3_START_ONLY", "1", 1);
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  setenv("MW3_LAUNCHER_FRAMES", "1800", 1);  // about 30 s: a launcher that never goes on quits and fails, not hangs
+  setenv("MW3_ORIGINAL_CATALOG", ("file://" + cat).c_str(), 1);
+  setenv("MW3_ORIGINAL_KEY", test_keys::public_key(1).c_str(), 1);
+  setenv("MW3_LAUNCHER_DOWNLOAD", "1", 1);
+  const std::string log = dir + "/run.log";
+  const pid_t pid = spawn_mw3({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound"}, log);
+  for (const char* v : {"MW3_START_ONLY", "MW3_FIND_INSTALL", "MW3_LAUNCHER_FRAMES", "MW3_ORIGINAL_CATALOG", "MW3_ORIGINAL_KEY", "MW3_LAUNCHER_DOWNLOAD"})
+    unsetenv(v);
+  int status = 0;
+  EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  std::ifstream f(log);
+  const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  const auto has = [&t](const std::string& w) { return t.find(w) != std::string::npos; };
+  EXPECT(has("no install found: the find screen") && has("original: 1 sources offered") && has("original: no copy found on this computer"));
+  EXPECT(has("original: downloaded MW3-disc.zip") && has("original: MW3-disc.zip deleted"));
+  EXPECT(has("mw3: start only: install " + dir + "/wd/install") && std::filesystem::exists(dir + "/wd/install/mw3-install.txt"));
+  EXPECT(!std::filesystem::exists(std::filesystem::temp_directory_path() / "rekit-original-mech3"));  // the kit's folder gone
+  if (!has("mw3: start only: install ")) std::printf("%s\n", t.substr(t.size() > 3000 ? t.size() - 3000 : 0).c_str());
+}
+
+// Launcher split b6 piece 2 (decided 2026-11-26): a start with no copy named takes the copy the launcher's panel shows
+// (the status's where, mw3_status_find), not mw3.cfg's first. The launcher's games place (games_mw3=, its INSTALL's
+// folder) holds a copy and mw3.cfg names another: --status and a plain start both take the place's, and mw3.cfg keeps
+// its own (a copy of the game's own folders is never saved over it, issue #10).
+TEST(sdl_program_plain_start_takes_the_copy_the_status_shows) {
+  namespace fs = std::filesystem;
+  const fs::path mw10 = fs::path(MW3_GAME_DIR).parent_path() / "mw3-1.0";
+  std::error_code ec;
+  if (!fs::is_directory(mw10 / "zbd", ec)) return;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/plain_start_status", wd = dir + "/wd", place = dir + "/games/MechWarrior 3";
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd, ec), fs::create_directories(place, ec);
+  fs::create_directory_symlink(MW3_GAME_DIR, place + "/install", ec);
+  const std::string cfg = "install=" + mw10.string() + "\ngames_mw3=" + place + "\n";
+  std::ofstream(wd + "/mw3.cfg") << cfg;
+  auto run = [&](const std::vector<std::string>& args, const std::string& log) {
+    int status = 0;
+    const bool ok = waited(spawn_mw3(args, log), &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    std::ifstream f(log);
+    return ok ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()) : std::string("(failed)");
+  };
+  setenv("MW3_FIND_INSTALL", "1", 1);  // no development copy: the two copies only
+  setenv("MW3_START_ONLY", "1", 1);
+  const std::string where = place + "/install";
+  const std::string st = run({"--status", "--write-dir", wd}, dir + "/status.json");
+  const std::string start = run({"--write-dir", wd, "--window", "640x480", "--nosound"}, dir + "/start.log");
+  unsetenv("MW3_START_ONLY");
+  unsetenv("MW3_FIND_INSTALL");
+  std::ifstream cf(wd + "/mw3.cfg");
+  const std::string after((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+  std::printf("plain start and status: status %d, start %d, mw3.cfg kept %d\n", st.find("\"where\": \"" + where + "\"") != std::string::npos,
+              start.find("mw3: start only: install " + where + "\n") != std::string::npos, after == cfg);
+  EXPECT(st.find("\"where\": \"" + where + "\"") != std::string::npos && st.find("\"state\": \"ready\"") != std::string::npos);
+  EXPECT(start.find("mw3: start only: install " + where + "\n") != std::string::npos && start.find("screen find") == std::string::npos);
+  EXPECT(after == cfg);
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// The launcher contract (re-setup-kit's DESIGN.md): --status prints one JSON
+// line and exits 0 without a window or a log; --setup shows the find screen
+// alone whatever is found, exits 0 once a pick is installed (saved to
+// mw3.cfg), 1 when the player quits it.
+// A game's own folder (2026-11-22, the launcher's CHANGE FOLDER): <folder>/install its game files, its music in
+// <folder>/music beside them, found by the game (no "No music yet" note); the same layout without the folder's
+// mark is someone's folder, not looked in.
+TEST(sdl_program_finds_music_in_its_own_folder) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/own_folder_music";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  for (const char* g : {"/ours", "/theirs"}) {
+    fs::create_directories(dir + g + "/music", ec);
+    fs::create_directory_symlink(MW3_GAME_DIR, dir + g + "/install", ec);
+    std::ofstream(dir + g + "/music/track02.wav") << "x";
+  }
+  std::ofstream(dir + "/ours/rebuild-game-folder.txt") << "# x\ngame=mw3\n";
+  fs::create_directories(dir + "/wd", ec);
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  auto run = [&](const std::string& g) {
+    int status = 0;
+    const std::string log = dir + g + ".log";
+    EXPECT(waited(spawn_mw3({"--install", dir + g + "/install", "--write-dir", dir + "/wd", "--hidden", "--nosound", "--frames", "10"}, log), &status) &&
+           WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  const std::string ours = run("/ours"), theirs = run("/theirs");
+  unsetenv("MW3_FIND_INSTALL");
+  std::printf("music in its own folder: found %d; without the mark, not looked in %d\n", ours.find("note: No music:") == std::string::npos,
+              theirs.find("note: No music:") != std::string::npos);
+  EXPECT(ours.find("note: No music:") == std::string::npos && theirs.find("note: No music:") != std::string::npos);
+  fs::remove_all(dir, ec);
+}
+
+TEST(sdl_program_status_and_setup_answer_the_launcher) {
+  const std::string dir = std::string(MW3_TEST_TMP) + "/status_setup";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  for (const char* d : {"/wd", "/wd2", "/wd3", "/wd4", "/disc"}) std::filesystem::create_directories(dir + d, ec);
+  auto run = [&](const std::vector<std::string>& args, const std::string& log, int* code) {
+    int status = 0;
+    *code = waited(spawn_mw3(args, log), &status) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  int code = -1;
+  rekit::Status st;
+  const std::string a = run({"--status", "--write-dir", dir + "/wd"}, dir + "/a.log", &code);
+  std::printf("  status: %s", a.c_str());
+  EXPECT(code == 0 && rekit::parse_status(a, &st) && st.game == "mech3" && st.state == rekit::Status::kReady &&
+         !st.where.empty() && st.data == "1.2");
+  EXPECT(!std::filesystem::exists(dir + "/wd/mw3.log") && !std::filesystem::exists(dir + "/wd/mw3.cfg"));
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  std::filesystem::create_directories(dir + "/drives/empty", ec);
+  setenv("MW3_DISC_DRIVES", (dir + "/drives").c_str(), 1);  // no drive holds the disc
+  const std::string b = run({"--status", "--write-dir", dir + "/wd2"}, dir + "/b.log", &code);
+  EXPECT(code == 0 && rekit::parse_status(b, &st) && st.state == rekit::Status::kMissing && st.where.empty());
+  // A disc in a drive (2026-11-27): this game's (by its DATA1.HDR's list) offered, not taken (ready, the search's note),
+  // looked at no further; Pirate's Moon's disc there is not MechWarrior 3's.
+  const std::string mw3_hdr = std::string(MW3_GAME_DIR) + "/../patch-1.2/MechWarrior-3_Patch_Win_EN_Patch-12-US/data1.hdr";
+  const std::string pm_hdr = std::string(MW3_GAME_DIR) + "/../pm-disc/iso/DATA1.HDR";
+  if (std::filesystem::exists(mw3_hdr) && std::filesystem::exists(pm_hdr)) {
+    std::filesystem::create_directories(dir + "/drives/PM", ec);
+    std::filesystem::copy_file(pm_hdr, dir + "/drives/PM/DATA1.HDR", ec);
+    const std::string pm_only = run({"--status", "--write-dir", dir + "/wd2"}, dir + "/pm-disc.log", &code);
+    EXPECT(code == 0 && rekit::parse_status(pm_only, &st) && st.state == rekit::Status::kMissing && st.where.empty());
+    std::filesystem::create_directories(dir + "/drives/MW3", ec);
+    std::filesystem::copy_file(mw3_hdr, dir + "/drives/MW3/DATA1.HDR", ec);
+    const std::string disc = run({"--status", "--write-dir", dir + "/wd2"}, dir + "/disc.log", &code);
+    std::printf("  a disc in a drive: %s", disc.c_str());
+    EXPECT(code == 0 && rekit::parse_status(disc, &st) && st.state == rekit::Status::kReady && st.where == dir + "/drives/MW3" &&
+           st.note == "found by the search, not set up yet" && st.data.empty());
+    EXPECT(!std::filesystem::exists(dir + "/wd2/mw3.cfg"));  // nothing saved
+  } else {
+    std::printf("  a disc in a drive: no disc headers in game/: skipped\n");
+  }
+  unsetenv("MW3_DISC_DRIVES");
+  // --setup, quit after 20 frames: cancelled, even with the game found.
+  setenv("MW3_LAUNCHER_FRAMES", "20", 1);
+  unsetenv("MW3_FIND_INSTALL");
+  const std::string c = run({"--setup", "--write-dir", dir + "/wd3", "--window", "640x480", "--nosound"}, dir + "/c.log", &code);
+  EXPECT(code == 1 && c.find("mw3: --setup: cancelled") != std::string::npos);
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  const std::string patch = std::string(MW3_GAME_DIR) + "/../patch-1.2/MechWarrior-3_Patch_Win_EN_Patch-12-US";
+  if (std::filesystem::exists(patch + "/data1.cab")) {
+    std::filesystem::copy_file(patch + "/data1.hdr", dir + "/disc/DATA1.HDR", ec);
+    std::filesystem::copy_file(patch + "/data1.cab", dir + "/disc/DATA1.CAB", ec);
+    setenv("MW3_LAUNCHER_FRAMES", "1800", 1);
+    setenv("MW3_LAUNCHER_PICK", (dir + "/disc").c_str(), 1);
+    const std::string d = run({"--setup", "--write-dir", dir + "/wd4", "--window", "640x480", "--nosound"}, dir + "/d.log", &code);
+    unsetenv("MW3_LAUNCHER_PICK");
+    std::printf("  setup from a disc: exit %d\n", code);
+    EXPECT(code == 0 && d.find("mw3: --setup: " + dir + "/wd4/install") != std::string::npos && d.find("start only") == std::string::npos);
+    std::ifstream cfg(dir + "/wd4/mw3.cfg");
+    const std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+    EXPECT(text.find("install=" + dir + "/wd4/install") != std::string::npos);
+    const std::string e = run({"--status", "--write-dir", dir + "/wd4"}, dir + "/e.log", &code);
+    EXPECT(code == 0 && rekit::parse_status(e, &st) && st.state == rekit::Status::kReady && st.where == dir + "/wd4/install");
+  }
+  unsetenv("MW3_FIND_INSTALL");
+  unsetenv("MW3_LAUNCHER_FRAMES");
+  // The asks a launcher serves through mw3 itself (2026-11-25; rekit/sdl/setup_serve.h): no window, JSON lines, the
+  // last one done; nothing written but by an install (and its install=).
+  EXPECT(rekit::parse_status(a, &st) && st.setup == rekit::kServedSetup);
+  auto said = [](const std::string& log) {
+    rekit::SetupMessage m, line;
+    for (size_t at = 0; at < log.size();) {
+      const size_t end = std::min(log.find('\n', at), log.size());
+      if (rekit::parse_setup_message(log.substr(at, end - at), &line) && line.done) m = line;
+      at = end + 1;
+    }
+    return m;
+  };
+  namespace fs = std::filesystem;
+  const std::string wd = dir + "/wd5", into = (fs::path(wd) / "install").make_preferred().string(), game = MW3_GAME_DIR;
+  auto ask = [&](std::vector<std::string> what, const char* name) {
+    what.insert(what.begin(), "--setup");
+    for (const char* x : {"--write-dir", wd.c_str()}) what.push_back(x);
+    return said(run(what, dir + "/" + name + ".log", &code));
+  };
+  rekit::SetupMessage m = ask({"--describe"}, "describe");
+  EXPECT(code == rekit::kSetupReady && m.ok && m.title == "MechWarrior 3" && m.into == into && m.pick_words.find("Mech3.exe") != std::string::npos);
+  // No data folder from the system (XDG_DATA_HOME set but empty on Linux, no HOME; 2026-11-29): the platform's
+  // default made and used, said; refused only when that cannot be made or written either, the folder named, never
+  // served with an empty folder (the install would go to ".new" in the working folder) or played with nothing saved.
+  {
+    const char* had_home = std::getenv("HOME");
+    const std::string old_home = had_home ? had_home : "", home = dir + "/no_folder_home";
+#if defined(__APPLE__)
+    const std::string base = home + "/Library/Application Support";
+#else
+    const std::string base = home + "/.local/share";
+#endif
+    const std::string fallback = (fs::path(base) / "BattleTech" / "MechWarrior 3").string();
+    fs::remove_all(home, ec);
+    fs::create_directories(home, ec);
+    setenv("HOME", home.c_str(), 1);
+    setenv("XDG_DATA_HOME", "", 1);
+    setenv("MW3_USUAL_FOLDER", "", 1);
+    m = said(run({"--setup", "--describe"}, dir + "/no_data_folder.log", &code));
+    EXPECT(code == rekit::kSetupReady && m.ok && m.into == (fs::path(fallback) / "install").make_preferred().string());
+    const std::string start = run({"--install", game, "--hidden", "--nosound", "--frames", "1"}, dir + "/fallback_start.log", &code);
+    EXPECT(code == 0 && start.find("using " + fallback) != std::string::npos && fs::is_directory(fallback, ec));
+    fs::remove_all(home, ec);
+    fs::create_directories(home, ec);
+    fs::permissions(home, fs::perms::owner_read | fs::perms::owner_exec, ec);  // nothing can be made there
+    m = said(run({"--setup", "--describe"}, dir + "/no_data_folder_ro.log", &code));
+    EXPECT(code == rekit::kSetupFailed && m.done && !m.ok && m.summary == "The data folder cannot be used.");
+    const std::string no_folder = run({"--hidden", "--nosound", "--frames", "1"}, dir + "/no_data_folder_start.log", &code);
+    EXPECT(code == 1 && no_folder.find(fallback + " cannot be made or written") != std::string::npos);
+    fs::permissions(home, fs::perms::owner_all, ec);
+    unsetenv("MW3_USUAL_FOLDER");
+    unsetenv("XDG_DATA_HOME");
+    if (had_home) setenv("HOME", old_home.c_str(), 1);
+    else unsetenv("HOME");
+  }
+  // A verb this game does not know (a newer launcher's): the kit's refusal, never the find screen (2026-11-28).
+  m = ask({"--a-later-verb"}, "later_verb");
+  EXPECT(code == rekit::kSetupFailed && m.done && !m.ok && m.summary == "not a setup this game answers");
+  m = ask({"--search"}, "search");  // the start's places: the development copy here
+  EXPECT(code == rekit::kSetupReady && m.ok && fs::equivalent(m.path, game, ec));
+  // A player's installed copy (2026-11-28): read where it is, set up by the look itself (the kit's contract).
+  m = ask({"--look", game + "/Mech3.exe"}, "look");
+  EXPECT(code == rekit::kSetupReady && m.ok && m.in_place && m.words.find("An installed copy of MechWarrior 3") == 0 &&
+         fs::equivalent(m.where, game, ec) && m.into.empty());
+  m = ask({"--install", game}, "in_place");
+  EXPECT(code == rekit::kSetupReady && m.ok && fs::equivalent(m.where, game, ec) && m.summary.find("played where it is") != std::string::npos &&
+         !fs::exists(into, ec));
+  fs::remove_all(wd, ec);
+  // An older rebuild's copy (its mw3-install.txt): offered, then copied in.
+  const std::string old = dir + "/old";
+  fs::create_directories(old, ec);
+  for (const auto& e : fs::directory_iterator(game, ec)) fs::create_symlink(e.path(), old + "/" + e.path().filename().string(), ec);
+  std::ofstream(old + "/mw3-install.txt") << "x";
+  m = ask({"--look", old}, "look_old");
+  EXPECT(code == rekit::kSetupReady && m.ok && !m.in_place && m.into == into && !fs::exists(wd, ec));
+  m = ask({"--look", dir + "/wd"}, "nothing");
+  EXPECT(code == rekit::kSetupFailed && !m.ok && m.summary.find("No copy of MechWarrior 3 was found in wd.") == 0);
+  if (fs::exists(game + "/../pm/zbd/reader.zbd")) {
+    m = ask({"--install", game + "/../pm"}, "pm");
+    EXPECT(code == rekit::kSetupFailed && !m.ok && m.summary.find("This is MechWarrior 3: Pirate's Moon, a game of its own") == 0 && !fs::exists(wd, ec));
+  }
+  m = ask({"--install", old}, "install");
+  std::printf("  served install: exit %d, %s\n", code, m.summary.c_str());
+  EXPECT(code == rekit::kSetupReady && m.ok && m.where == into && fs::is_regular_file(into + "/zbd/reader.zbd"));
+  std::ifstream saved(wd + "/mw3.cfg");
+  EXPECT(std::string((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>()).find("install=" + into + "\n") != std::string::npos);
+  m = ask({"--look", into}, "own");
+  EXPECT(code == rekit::kSetupReady && m.ok && m.in_place && m.where == into);
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  const std::string f = run({"--status", "--write-dir", wd}, dir + "/f.log", &code);
+  unsetenv("MW3_FIND_INSTALL");
+  EXPECT(code == 0 && rekit::parse_status(f, &st) && st.state == rekit::Status::kReady && st.where == into);
+  std::filesystem::remove_all(dir, ec);
+}
+
+// The status looks where the launcher looked (2026-11-26, docs/launcher-split.md b2): the start check's notes first
+// (notes_once), what the copy lacks as its --copies row says it, a copy offered rather than taken noted, the card
+// INSTALL's folder and this program's own marked game folder ahead of mw3.cfg's; and a --status with --setup beside
+// it answers the status alone (a launcher's child never reaches a screen or a served ask).
+TEST(sdl_program_status_finds_as_the_launcher) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/status_finds", game = MW3_GAME_DIR;
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto run = [&](const std::string& bin, const std::vector<std::string>& args, const std::string& name, int* code) {
+    int status = 0;
+    const std::string log = dir + "/" + name + ".log";
+    *code = waited(spawn_bin(bin.c_str(), args, log), &status) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  // A copy without its zbd\soundsH.zbd: the start check's one warning.
+  const std::string x = dir + "/x";
+  fs::create_directories(x + "/zbd", ec);
+  for (const auto& e : fs::directory_iterator(game, ec)) {
+    const std::string n = e.path().filename().string();
+    if (n != "zbd" && n != "video") fs::create_symlink(e.path(), x + "/" + n, ec);
+  }
+  for (const auto& e : fs::directory_iterator(game + "/zbd", ec)) {
+    std::string n = e.path().filename().string(), low = n;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low != "soundsh.zbd") fs::create_symlink(e.path(), x + "/zbd/" + n, ec);
+  }
+  fs::create_directories(dir + "/wd", ec);
+  std::ofstream(dir + "/wd/mw3.cfg") << "install=" << x << "\n";
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  int code = -1;
+  rekit::Status st;
+  const std::string a = run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "a", &code);
+  std::printf("  status: %s", a.c_str());
+  EXPECT(code == 0 && rekit::parse_status(a, &st) && st.where == x && st.note.empty() && st.notes_once == 1 && st.notes.size() == 2);
+  if (st.notes.size() == 2) EXPECT(st.notes[0].find("Its zbd\\soundsH.zbd is missing") == 0 && st.notes[1].find("Your install has no movies") == 0);
+  EXPECT(st.lacks == std::vector<std::string>({"music", "movies"}) && st.missing.empty());
+  {  // the same words as its --copies row, from the same code
+    rekit::SetupMessage m, row;
+    const std::string c = run(MW3_BIN, {"--setup", "--copies", "--write-dir", dir + "/wd"}, "copies", &code);
+    for (size_t at = 0; at < c.size();) {
+      const size_t end = std::min(c.find('\n', at), c.size());
+      if (rekit::parse_setup_message(c.substr(at, end - at), &m) && !m.done && m.copy == x) row = m;
+      at = end + 1;
+    }
+    EXPECT(row.copy == x && row.copy_missing == st.lacks);
+  }
+  // The card INSTALL's folder set but empty: mw3.cfg's copy, a player's own, read where it is (2026-11-28); an older
+  // rebuild's copy (its mw3-install.txt) offered, not taken (issue #10); with the folder's install/, that one.
+  fs::create_directories(dir + "/g", ec);
+  std::ofstream(dir + "/wd/mw3.cfg") << "install=" << x << "\ngames_mw3=" << dir << "/g\n";
+  EXPECT(rekit::parse_status(run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "b", &code), &st) && st.where == x && st.note.empty());
+  std::ofstream(x + "/mw3-install.txt") << "x";
+  EXPECT(rekit::parse_status(run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "b2", &code), &st) && st.where == x &&
+         st.note == "found by the search, not set up yet");
+  fs::remove(x + "/mw3-install.txt", ec);
+  fs::create_directory_symlink(game, dir + "/g/install", ec);
+  EXPECT(rekit::parse_status(run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "c", &code), &st) &&
+         st.where == dir + "/g/install" && st.note.empty() && st.notes_once == 0);
+  // This program in a marked game folder: its install/ first, ahead of mw3.cfg's; another game's mark, not.
+  const std::string own = dir + "/games/MechWarrior 3", bin = own + "/mw3-status-own";
+  fs::create_directories(own, ec);
+  fs::copy_file(MW3_BIN, bin, ec);
+  fs::permissions(bin, fs::perms::owner_all, ec);
+  fs::create_directory_symlink(game, own + "/install", ec);
+  std::ofstream(dir + "/wd/mw3.cfg") << "install=" << x << "\n";
+  std::ofstream(own + "/" + sdlfe::kGameFolderMark) << "game=mw3\n";
+  EXPECT(rekit::parse_status(run(bin, {"--status", "--write-dir", dir + "/wd"}, "d", &code), &st) && fs::equivalent(st.where, own + "/install", ec) &&
+         st.note.empty());
+  std::ofstream(own + "/" + sdlfe::kGameFolderMark) << "game=pm\n";
+  EXPECT(rekit::parse_status(run(bin, {"--status", "--write-dir", dir + "/wd"}, "e", &code), &st) && st.where == x);
+  fs::remove(own + "/" + sdlfe::kGameFolderMark, ec);
+  EXPECT(rekit::parse_status(run(bin, {"--status", "--write-dir", dir + "/wd"}, "f", &code), &st) && st.where == x);
+  // --status beside --setup, either order: the status line alone, nothing opened or written.
+  for (const auto& args : {std::vector<std::string>{"--status", "--setup", "--write-dir", dir + "/wd2"},
+                           std::vector<std::string>{"--setup", "--search", "--status", "--write-dir", dir + "/wd2"}}) {
+    const std::string s = run(MW3_BIN, args, "g", &code);
+    EXPECT(code == 0 && rekit::parse_status(s, &st) && st.game == "mech3" && s.find("\"done\"") == std::string::npos &&
+           !fs::exists(dir + "/wd2", ec));
+  }
+  unsetenv("MW3_FIND_INSTALL");
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// A launcher's extras served by mw3 (2026-11-25, docs/launcher-split.md a3): the status's notes, user and play; GAME
+// FILES' copies; ADD FROM MY DISC from a cue sheet (the music); the movies converted as a first-run step through the
+// importer's stand-in (MW3_IMPORTER); an unknown step refused.
+TEST(sdl_program_serves_the_launchers_extras) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/served_extras";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto run = [&](const std::vector<std::string>& args, const std::string& name, int* code) {
+    int status = 0;
+    const std::string log = dir + "/" + name + ".log";
+    *code = waited(spawn_mw3(args, log), &status) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  struct Said {
+    rekit::SetupMessage done;
+    std::vector<rekit::SetupMessage> rows, steps;
+  };
+  auto said = [](const std::string& log) {
+    Said s;
+    rekit::SetupMessage m;
+    for (size_t at = 0; at < log.size();) {
+      const size_t end = std::min(log.find('\n', at), log.size());
+      if (rekit::parse_setup_message(log.substr(at, end - at), &m)) {
+        if (m.done) s.done = m;
+        else (m.copy.empty() ? s.steps : s.rows).push_back(m);
+      }
+      at = end + 1;
+    }
+    return s;
+  };
+  // A cd folder as the converter test has it: the game's zbd, two AVIs.
+  fs::create_directories(dir + "/cd/video", ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", dir + "/cd/zbd", ec);
+  for (const char* m : {"/cd/video/C1.AVI", "/cd/video/INTRO.AVI"}) std::ofstream(dir + m) << "x";
+  fs::create_directories(dir + "/wd", ec);
+  // The launcher's card INSTALL's folder holds the cd as its own install/, in use (b2: the launcher's order); mw3.cfg's
+  // install= another copy.
+  fs::create_directories(dir + "/games", ec);
+  fs::create_directory_symlink(dir + "/cd", dir + "/games/install", ec);
+  fs::create_directory_symlink(MW3_GAME_DIR, dir + "/other", ec);
+  std::ofstream(dir + "/wd/mw3.cfg") << "install=" << dir << "/other\ngames_mw3=" << dir << "/games\n";
+  const std::string cd = dir + "/games/install";
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  int code = -1;
+  rekit::Status st;
+  const std::string importer = dir + "/mw3import";
+  std::ofstream(importer) << "#!/bin/sh\nS=; W=\nwhile [ $# -gt 0 ]; do case \"$1\" in --install) S=$2; shift;; --write-dir) W=$2; shift;; esac; shift; done\n"
+                             "mkdir -p \"$W/video\"; echo progress 0 2; K=0\nfor F in \"$S\"/video/*.AVI; do N=$(basename \"$F\" .AVI | tr A-Z a-z); "
+                             ": > \"$W/video/$N.fmv\"; K=$((K+1)); echo progress $K 2 $N; done\n";
+  fs::permissions(importer, fs::perms::owner_all, ec);
+  // No importer beside the program: nothing pending (b4: the launcher's own count had it so).
+  setenv("MW3_IMPORTER", "", 1);
+  EXPECT(rekit::parse_status(run({"--status", "--write-dir", dir + "/wd"}, "status none", &code), &st) && code == 0 && st.pending.empty());
+  setenv("MW3_IMPORTER", importer.c_str(), 1);
+  EXPECT(rekit::parse_status(run({"--status", "--write-dir", dir + "/wd"}, "status", &code), &st) && code == 0);
+  unsetenv("MW3_IMPORTER");
+  std::printf("  notes %zu, user %d, play %d, pending %zu\n", st.notes.size(), st.user == dir + "/wd", st.play, st.pending.size());
+  EXPECT(st.play == rekit::kPlayOptions && st.user == dir + "/wd" && !st.notes.empty() && st.notes[0].find("No music yet") == 0);
+  EXPECT(st.pending == std::vector<std::string>({"movies"}));
+  EXPECT(!fs::exists(dir + "/wd/mw3.log"));
+  // The copies: the one in use first, what it lacks.
+  Said c = said(run({"--setup", "--copies", "--write-dir", dir + "/wd"}, "copies", &code));
+  EXPECT(code == rekit::kSetupReady && c.done.ok && !c.rows.empty());
+  if (!c.rows.empty())
+    EXPECT(c.rows[0].copy == cd && c.rows[0].copy_in_use && c.rows[0].copy_missing == std::vector<std::string>({"music", "the 1.2 patch"}) &&
+           c.rows[0].copy_missing == st.lacks);
+  EXPECT(c.rows.size() == 2 && c.rows.back().copy == dir + "/other" && !c.rows.back().copy_in_use && c.rows.back().copy_data == "1.2");
+  // ADD FROM MY DISC: a cue sheet's audio track as the music; asked again, nothing is lacking.
+  fs::create_directories(dir + "/disc", ec);
+  {
+    std::string audio(2352 * 160, '\0');
+    for (size_t i = 0; i < audio.size(); ++i) audio[i] = static_cast<char>(i * 7);
+    std::ofstream(dir + "/disc/t1.bin", std::ios::binary) << std::string(2352 * 30, '\0');
+    std::ofstream(dir + "/disc/t2.bin", std::ios::binary) << audio;
+    std::ofstream(dir + "/disc/disc.cue") << "FILE \"t1.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"
+                                             "FILE \"t2.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n";
+  }
+  Said a = said(run({"--setup", "--add", dir + "/disc/disc.cue", "--write-dir", dir + "/wd"}, "add", &code));
+  std::printf("  add: exit %d, %s\n", code, a.done.summary.c_str());
+  EXPECT(code == rekit::kSetupReady && a.done.ok && a.done.summary == "1 music track was added." && fs::is_regular_file(dir + "/wd/music/track02.wav"));
+  a = said(run({"--setup", "--add", dir + "/disc/disc.cue", "--write-dir", dir + "/wd"}, "add2", &code));
+  EXPECT(code == rekit::kSetupReady && a.done.ok && a.done.summary == "The game files in use lack nothing a disc has.");
+  c = said(run({"--setup", "--copies", "--write-dir", dir + "/wd"}, "copies2", &code));
+  EXPECT(!c.rows.empty() && c.rows[0].copy_missing == std::vector<std::string>({"the 1.2 patch"}));  // the music added counts
+  // The movies, through the importer's stand-in, as the launcher's convert_movies does.
+  setenv("MW3_IMPORTER", importer.c_str(), 1);
+  const Said f = said(run({"--setup", "--first-run", "movies", "--write-dir", dir + "/wd"}, "movies", &code));
+  unsetenv("MW3_IMPORTER");
+  EXPECT(code == rekit::kSetupReady && f.done.ok && f.done.summary == "2 movies converted for this computer." && !f.steps.empty() &&
+         f.steps.back().stage == "Converting the movies (2 of 2)");
+  EXPECT(fs::exists(dir + "/wd/video/c1.fmv") && fs::exists(dir + "/wd/video/intro.fmv"));
+  EXPECT(rekit::parse_status(run({"--status", "--write-dir", dir + "/wd"}, "status2", &code), &st) && st.pending.empty() && st.notes.empty());
+  // A movie ADD FROM MY DISC put in the user folder's video\ (b4: as the launcher counted them): pending again, then
+  // converted by the same step.
+  std::ofstream(dir + "/wd/video/C2.AVI") << "x";
+  setenv("MW3_IMPORTER", importer.c_str(), 1);
+  EXPECT(rekit::parse_status(run({"--status", "--write-dir", dir + "/wd"}, "status3", &code), &st) && st.pending == std::vector<std::string>({"movies"}));
+  const Said f2 = said(run({"--setup", "--first-run", "movies", "--write-dir", dir + "/wd"}, "movies2", &code));
+  EXPECT(f2.done.ok && fs::exists(dir + "/wd/video/c2.fmv") &&
+         rekit::parse_status(run({"--status", "--write-dir", dir + "/wd"}, "status4", &code), &st) && st.pending.empty());
+  unsetenv("MW3_IMPORTER");
+  const Said bad = said(run({"--setup", "--first-run", "maps", "--write-dir", dir + "/wd"}, "maps", &code));
+  EXPECT(code == rekit::kSetupFailed && !bad.done.ok && bad.done.summary == "There is no first-run step maps.");
+  // Nothing set up: nothing to add to, said.
+  const Said none = said(run({"--setup", "--add", dir + "/disc/disc.cue", "--write-dir", dir + "/wd3"}, "none", &code));
+  EXPECT(code == rekit::kSetupFailed && none.done.summary.find("not set up yet") != std::string::npos && !fs::exists(dir + "/wd3/music"));
+  unsetenv("MW3_FIND_INSTALL");
+  if (!check::failures) fs::remove_all(dir, ec);
 }
 
 // Mods by campaign, step 1 (upgrades/mods/campaign_entries.h): a start moves
@@ -6623,7 +7822,7 @@ TEST(sdl_program_mission_switch_stays_and_mods_comes_back_alive) {
   fs::remove_all(dir, ec);
 }
 
-// The MODS screen's six buttons (Owen's playtest, W5), in the real program at 4:3 and 16:9: the mouse over
+// The MODS screen's six buttons (the playtest, W5), in the real program at 4:3 and 16:9: the mouse over
 // IMPORT says its line in the two note lines; a click on a mod's name chooses it and changes no tick; a click
 // on its box ticks it for the campaign (written to that campaign's mods.txt); MISSIONS puts the campaign's
 // missions in the left box, BACK the campaigns again, INFO the campaign's info.
@@ -7052,7 +8251,7 @@ TEST(sdl_program_instant_action_mods_pilot_and_straight_in) {
   fs::remove_all(dir, ec);
 }
 
-// Playtest W6 (dev 4's steps, Owen's picture): Instant Action at 16:9, its MODS tab, BACK. The box's lines and the
+// Playtest W6 (dev 4's steps, the picture): Instant Action at 16:9, its MODS tab, BACK. The box's lines and the
 // map and scenario bars are one image the wide layout stretches; the button's own looks kept the 640 one, and its
 // refresh as the screen came back put it on, drawn at the 640 places (the labels stayed right). The screen logs the
 // width its images show: the same after MODS > BACK as before, with no mods (the empty tick screen) and with one, and
@@ -7181,7 +8380,7 @@ TEST(sdl_program_launcher_window_goes_on_to_the_game) {
 // stand-in with the install and this start's options, as `script` says
 // (it keeps its arguments; READY writes the ready file, DONE its end's
 // mark, which it also writes when it reaches the script's end). The launcher ends at
-// the game's first frame and leaves it running (Owen, 2026-11-01); a game
+// the game's first frame and leaves it running (2026-11-01); a game
 // that ends first or is slow leaves it up. Hidden, without sound.
 namespace {
 struct LauncherRun {
@@ -7212,7 +8411,7 @@ LauncherRun run_launcher_with(const std::string& name, const std::string& script
     for (size_t at; (at = body.find("STATUS")) != std::string::npos;)  // the game's status line, beside the ready file
       body.replace(at, 6, "R=; P=; for A in \"$@\"; do [ \"$P\" = --ready-file ] && R=$A; P=$A; done; "
                           "printf 'Importing your movies (first start only): 3 of 19...' > \"$R.status\"");
-    sh << "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" << dir << "/args.txt\"\n" << body << "\n: > \"" << done << "\"\n";
+    sh << "#!/bin/sh\n" << kAsksAsMw3 << "printf '%s\\n' \"$@\" > \"" << dir << "/args.txt\"\n" << body << "\n: > \"" << done << "\"\n" << kVersionLine;
   }
   std::filesystem::permissions(game, std::filesystem::perms::owner_all, ec);
   setenv("MW3_GAME_BIN", game.c_str(), 1);
@@ -7239,6 +8438,11 @@ LauncherRun run_launcher_with(const std::string& name, const std::string& script
   return out;
 }
 bool has(const std::string& text, const char* what) { return text.find(what) != std::string::npos; }
+// b6 piece 2 (2026-11-26): PLAY passes a game serving its setup no copy (the game finds its status's itself): started
+// with options only, and `dir` the copy in use, as the panel shows it.
+bool started_on(const LauncherRun& r, const std::string& dir) {
+  return !r.args.empty() && r.args[0].rfind("--", 0) == 0 && has(r.log, ("launcher: Found MechWarrior 3 at " + dir + ".\n").c_str());
+}
 }  // namespace
 
 TEST(sdl_program_launcher_starts_mw3_as_its_own_program) {
@@ -7247,19 +8451,155 @@ TEST(sdl_program_launcher_starts_mw3_as_its_own_program) {
   std::printf("launcher -> game: %zu arguments; the launcher ended %d with the game still running %d, the game ended later %d\n",
               r.args.size(), r.exited, r.game_alive, r.game_finished);
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_game";
-  EXPECT(r.args.size() == 9 && r.args[0] == MW3_GAME_DIR && r.args[1] == "--write-dir" && r.args[2] == dir + "/wd" &&
-         r.args[3] == "--window" && r.args[4] == "640x480" && r.args[5] == "--nosound" && r.args[6] == "--hidden" &&
-         r.args[7] == "--ready-file");
+  // No copy passed (b6 piece 2, 2026-11-26): the game finds the one its status shows itself.
+  EXPECT(r.args.size() == 8 && r.args[0] == "--write-dir" && r.args[1] == dir + "/wd" && r.args[2] == "--window" &&
+         r.args[3] == "640x480" && r.args[4] == "--nosound" && r.args[5] == "--hidden" && r.args[6] == "--ready-file");
   EXPECT(r.exited && r.game_alive && r.game_finished);
   EXPECT(has(r.log, "the game's first frame") && has(r.log, "the launcher closes") && !has(r.log, "MechWarrior 3 exited"));
 }
 
-// In an AppImage the launcher waits for the game: its end would unmount what
-// the game is running from (docs/linux.md, Packaging).
+// The mouse's settings across starts (2026-11-25: a player's settings stay as set): MOUSE SENSITIVITY, RAW MOUSE and
+// INVERT MOUSE set on the real screens, each step its own program, the folder the usual one (MW3_USUAL_FOLDER).
+// A: the menus' options, then a battle (Instant Action), left by the pause's QUIT. B: a new start, another pilot, the
+// battle plays with A's. C: a third pilot, the pause's options changed, resumed, quit. D: both DEFAULT buttons of the
+// controls screen ACCEPTed, then a battle with C's. E: a start and an end with nothing touched, by itself and through
+// the launcher. After each, the two saved files hold them; CoreState::leave's 1.3 for the menus never reaches them.
+// The folder starts with an older version's rawmouse=1, which the Mac ignores (its own key, rawmouse_mac=).
+TEST(sdl_program_mouse_settings_stay_across_starts) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/mouse settings", wd = dir + "/usual";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd, ec);
+  setenv("MW3_USUAL_FOLDER", wd.c_str(), 1);
+  auto text_of = [&](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::string t((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    t.erase(std::remove(t.begin(), t.end(), '\0'), t.end());  // settings.reg may be UTF-16
+    return t;
+  };
+  auto saved = [&](const char* name) -> std::string {  // settings.reg's value
+    const std::string t = text_of(wd + "/settings.reg"), key = std::string("\"") + name + "\"=hex:";
+    const size_t at = t.find(key);
+    return at == std::string::npos ? "" : t.substr(at + key.size(), 11);
+  };
+  auto click = [](int x, int y, int frame) {
+    return std::vector<std::string>{"--click-at", std::to_string(x) + "," + std::to_string(y) + "@" + std::to_string(frame)};
+  };
+  auto tap = [](int dik, int frame) { return std::vector<std::string>{"--tap", std::to_string(dik) + "@" + std::to_string(frame)}; };
+  using Steps = std::vector<std::vector<std::string>>;
+  // Instant Action from the main menu at `at`: a new pilot of one letter, ACCEPT twice, LAUNCH; in the battle by at + 1000.
+  auto battle = [&](Steps* v, int at, int letter) {
+    v->insert(v->end(), {click(60, 210, at), tap(letter, at + 50), click(420, 320, at + 80), click(420, 320, at + 180), click(570, 435, at + 700)});
+  };
+  // The game options' rows: the slider pressed `pixel` along its bar, INVERT MOUSE and RAW MOUSE turned over, ACCEPT.
+  auto set_rows = [&](Steps* v, int at, int pixel) {
+    v->insert(v->end(), {click(250 + pixel, 369, at), click(338, 310, at + 30), click(331, 399, at + 60), click(425, 320, at + 100)});
+  };
+  auto run = [&](const char* name, int frames, const Steps& steps) {
+    std::vector<std::string> args = {"--install", MW3_GAME_DIR, "-nofmv", "--hidden", "--nosound", "--no-import", "--frame-ms", "33",
+                                     "--seed", "1", "--frames", std::to_string(frames)};
+    for (const auto& st : steps) args.insert(args.end(), st.begin(), st.end());
+    const std::string log = dir + "/" + name + ".log";
+    int status = 0;
+    EXPECT(waited(spawn_mw3(args, log), &status, 240) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return text_of(log);
+  };
+  auto said = [](const std::string& log, const char* what) {  // the last mission line's
+    const size_t at = log.rfind("mw3: mouse over the mission:");
+    return at != std::string::npos && log.find(what, at) < log.find('\n', at);
+  };
+  const bool raw0 = zfix::kRawMouseDefault;
+  const char* const raw_a = raw0 ? "raw mouse off" : "raw mouse on";
+  const char* const raw_c = raw0 ? "raw mouse on" : "raw mouse off";
+  const std::string key = zfix::kRawMouseKey;
+  const std::string cfg_a = key + (raw0 ? "=0" : "=1"), cfg_c = key + (raw0 ? "=1" : "=0");
+  auto files = [&](const char* what, const char* x, const char* y, const std::string& cfg) {
+    const bool ok = saved("MouseAccelX") == x && saved("MouseAccelY") == y && has(text_of(wd + "/mw3.cfg"), cfg.c_str());
+    std::printf("  %s: saved X %s Y %s, %s%s\n", what, saved("MouseAccelX").c_str(), saved("MouseAccelY").c_str(), cfg.c_str(), ok ? "" : " NOT AS SET");
+    return ok;
+  };
+  const char *const kTenth = "cd,cc,cc,3d", *const kMinusTenth = "cd,cc,cc,bd", *const k24 = "9a,99,19,40";
+
+  // An older version's file: ACCEPT saved rawmouse=1 for players who never chose it. The Mac starts from its
+  // default, off, so A's turn sets it on (and B keeps it on); elsewhere rawmouse=1 is read, so A's turn sets it off.
+  std::ofstream(wd + "/mw3.cfg") << "rawmouse=1\n";
+  auto old_line_kept = [&] { return !zfix::kRawMouseMac || text_of(wd + "/mw3.cfg").find("\nrawmouse=1\n") != std::string::npos; };
+  // A
+  Steps a = {click(60, 360, 60)};
+  set_rows(&a, 150, 2);
+  battle(&a, 400, 30);
+  a.insert(a.end(), {tap(1, 1400), click(133, 141, 1480)});
+  const std::string la = run("a", 1700, a);
+  EXPECT(said(la, "SENSITIVITY 0.10/-0.10") && said(la, raw_a));
+  EXPECT(files("A, the menus' options", kTenth, kMinusTenth, cfg_a));
+  // B
+  Steps b;
+  battle(&b, 120, 48);
+  b.insert(b.end(), {tap(1, 1120), click(133, 141, 1200)});
+  const std::string lb = run("b", 1400, b);
+  EXPECT(said(lb, "SENSITIVITY 0.10/-0.10") && said(lb, raw_a));
+  EXPECT(files("B, a new start, another pilot", kTenth, kMinusTenth, cfg_a));
+  // C
+  Steps c;
+  battle(&c, 120, 46);
+  c.insert(c.end(), {tap(1, 1120), click(133, 310, 1200)});  // the pause, OPTIONS
+  set_rows(&c, 1300, 94);                                    // 2.4, not inverted, RAW MOUSE back
+  c.insert(c.end(), {click(65, 57, 1500), tap(1, 1650), click(133, 141, 1730)});  // RESUME, the pause again, QUIT
+  const std::string lc = run("c", 1900, c);
+  const size_t first = lc.find("mw3: mouse over the mission:");  // into the pause: still A's
+  EXPECT(first != std::string::npos && lc.find("SENSITIVITY 0.10/-0.10", first) < lc.find('\n', first));
+  EXPECT(said(lc, "SENSITIVITY 2.40/2.40") && said(lc, raw_c));
+  EXPECT(files("C, the pause's options", k24, k24, cfg_c));
+  // D
+  Steps d = {click(60, 360, 60), click(420, 140, 150), click(44, 441, 260), click(423, 340, 320),   // CONTROLS, MOUSE DEFAULT, ACCEPT
+             click(420, 140, 440), click(200, 441, 550), click(423, 340, 610), click(493, 406, 730)};  // again, JOYSTICK DEFAULT; BACK
+  battle(&d, 850, 32);
+  d.insert(d.end(), {tap(1, 1850), click(133, 141, 1930)});
+  const std::string ld = run("d", 2100, d);
+  EXPECT(said(ld, "SENSITIVITY 2.40/2.40") && said(ld, raw_c));
+  EXPECT(files("D, the controls' defaults", k24, k24, cfg_c));
+  // E
+  run("e", 200, {});
+  EXPECT(files("E, nothing touched", k24, k24, cfg_c));
+  const std::string game = dir + "/game.sh", elog = dir + "/launched.log", end = dir + "/launched.done";
+  std::ofstream(game) << "#!/bin/sh\n" << kAsksAsMw3 << "\"" << MW3_BIN << "\" \"$@\" -nofmv --frame-ms 33 --frames 200 > \"" << elog << "\" 2>&1\n: > \"" << end << "\"\n" << kVersionLine;
+  fs::permissions(game, fs::perms::owner_all, ec);
+  setenv("MW3_GAME_BIN", game.c_str(), 1);
+  setenv("MW3_NO_IMPORT", "1", 1);
+  int status = 0;
+  EXPECT(waited(spawn_launcher({"--hidden", "--nosound", "--window", "640x480", "--launcher-play"}, dir + "/launcher.log"), &status, 120));
+  for (int i = 0; i < 300 && !fs::exists(end, ec); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  unsetenv("MW3_GAME_BIN");
+  unsetenv("MW3_NO_IMPORT");
+  EXPECT(fs::exists(end, ec) && has(text_of(elog), "mw3: closed, result 0"));
+  EXPECT(has(text_of(elog), ("write dir " + wd + "\n").c_str()));  // the folder a direct start used
+  EXPECT(files("E, through the launcher", k24, k24, cfg_c));
+  EXPECT(old_line_kept());  // the Mac leaves the old line as it was
+  unsetenv("MW3_USUAL_FOLDER");
+  fs::remove_all(dir, ec);
+}
+
+// In an AppImage the launcher waits for the game: its end would unmount what the game is running from (docs/linux.md,
+// Packaging). Only its own AppImage's mount counts (own_appimage: /proc/self/exe inside $APPDIR, 2026-11-28), so on
+// Linux the stand-in mount is the build folder, which holds the launcher and the stand-in game; elsewhere an APPIMAGE
+// in the environment is never this program's, and the launcher closes at the game's first frame as usual. The image's
+// folder is the test's own: the search reads the folder an AppImage is in, and at "/" it read the whole root (on the
+// Mac /home is the automounter's; a stuck one hung the status, 2026-11-29).
 TEST(sdl_program_launcher_waits_for_the_game_in_an_appimage) {
-  const LauncherRun r = run_launcher_with("launcher_game_image", "READY\nsleep 2", nullptr, {{"APPIMAGE", "/x.AppImage"}});
+  const std::string image_dir = std::string(MW3_TEST_TMP) + "/launcher_game_image_dir";
+  std::error_code ec;
+  std::filesystem::create_directories(image_dir, ec);
+  const std::string mount = std::filesystem::path(MW3_LAUNCHER_BIN).parent_path().string();
+  const LauncherRun r = run_launcher_with("launcher_game_image", "READY\nsleep 2", nullptr,
+                                          {{"APPIMAGE", image_dir + "/x.AppImage"}, {"APPDIR", mount}});
+#if defined(__linux__)
   EXPECT(r.exited && !r.game_alive && r.game_finished);
   EXPECT(has(r.log, "the game's first frame") && has(r.log, "MechWarrior 3 exited (0)"));
+#else
+  EXPECT(r.exited && r.game_alive && r.game_finished);  // closed while the game ran on
+  EXPECT(has(r.log, "the game's first frame") && !has(r.log, "MechWarrior 3 exited ("));
+#endif
 }
 
 // The data folder elsewhere (docs/program.md): the three programs' starts with
@@ -7308,7 +8648,7 @@ TEST(sdl_program_data_folder_pointer_and_move) {
   EXPECT(text(to + "/pilots/a.pil") == "pilot" && !std::filesystem::exists(usual + "/pilots"));
   // The next launcher reads the pointer and passes the folder to the game.
   const std::string game = dir + "/game.sh", args = dir + "/args.txt";
-  std::ofstream(game) << "#!/bin/sh\necho \"$@\" > " << args << "\nexit 0\n";
+  std::ofstream(game) << "#!/bin/sh\n" << kAsksAsMw3 << "echo \"$@\" > " << args << "\nexit 0\n" << kVersionLine;
   std::filesystem::permissions(game, std::filesystem::perms::owner_all, ec);
   setenv("MW3_GAME_BIN", game.c_str(), 1);
   setenv("MW3_NO_IMPORT", "1", 1);
@@ -7344,42 +8684,139 @@ TEST(sdl_program_launcher_stays_when_the_game_fails_or_is_slow) {
   EXPECT(!has(again.log, "exited (93)") && !has(again.log, "closed with an error"));
 }
 
-// The launcher for v1.0 (Owen and the lead, 2026-11-02; docs/launcher.md):
+// The launcher for v1.0 (2026-11-02; docs/launcher.md):
 // the games and QUIT only; MECHWARRIOR 3 without its files opens the find
 // screen (FIND THE GAME, BACK; no Setup, Search, Folder or Patch); a game
 // found there starts at once, through the notes when the install lacks
 // movies or music (their ADD FROM MY DISC), the notes' OK the start.
+// Issue #10 (2026-11-23): the game installed on another drive (its card's folder, games_mw3=), mw3.cfg's install=
+// still naming an older rebuild's copy (left on C:). The game folder's own install/ is used first; without one,
+// the older copy is offered and copied in (MW3_LAUNCHER_GO presses INSTALL), never used in place or touched.
+TEST(sdl_program_launcher_takes_the_game_folders_own_files_first) {
+  namespace fs = std::filesystem;
+  auto setup = [](bool own) {
+    return [own](const std::string& d) {
+      const std::string g = d + "/drive/MechWarrior 3";
+      std::error_code ec;
+      fs::create_directories(g, ec);
+      std::ofstream(g + "/rebuild-game-folder.txt") << "# a game's folder\ngame=mw3\n";
+      if (own) fs::create_directory_symlink(MW3_GAME_DIR, g + "/install", ec);
+      // The older rebuild's copy: the game's files linked in, with the mark its copying left (mw3-install.txt).
+      const std::string old = d + "/old/install";
+      fs::create_directories(old, ec);
+      for (const auto& e : fs::directory_iterator(MW3_GAME_DIR, ec))
+        fs::create_symlink(e.path(), old + "/" + e.path().filename().string(), ec);
+      std::ofstream(old + "/mw3-install.txt") << "x";
+      std::ofstream(d + "/wd/mw3.cfg") << "install=" << old << "\ngames_mw3=" << g << "\n";
+    };
+  };
+  const auto env = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_GO", "1"},
+                                                                  {"MW3_LAUNCHER_FRAMES", "1800"}};
+  const LauncherRun a = run_launcher_with("launcher_own_files", "READY\nsleep 2", nullptr, env, setup(true));
+  const std::string ga = std::string(MW3_TEST_TMP) + "/launcher_own_files/drive/MechWarrior 3";
+  std::printf("own files: started with %s\n", a.args.empty() ? "-" : a.args[0].c_str());
+  EXPECT(a.exited && started_on(a, fs::path(ga + "/install").make_preferred().string()));
+  EXPECT(!has(a.log, "offered to copy them in") && !has(a.log, "copied from"));
+  const LauncherRun b = run_launcher_with("launcher_own_files_old", "READY\nsleep 2", nullptr, env, setup(false));
+  const std::string gb = std::string(MW3_TEST_TMP) + "/launcher_own_files_old/drive/MechWarrior 3";
+  std::error_code ec;
+  const std::string in_use = "Found MechWarrior 3 1.2 at " + fs::path(gb + "/install").make_preferred().string() + ".";
+  std::printf("old copy only: offered %d, copied %d, in use after %d\n", has(b.log, "offered to copy them in"),
+              has(b.log, "copied from"), has(b.log, in_use.c_str()));
+  // The copy's notes (no music yet) end on the games, as a player's pick does (W13): nothing started.
+  EXPECT(b.exited && has(b.log, "offered to copy them in") && has(b.log, "copied from") && has(b.log, in_use.c_str()));
+  EXPECT(fs::exists(gb + "/install/mw3-install.txt", ec) && fs::is_directory(std::string(MW3_GAME_DIR) + "/zbd", ec));
+  std::ifstream cfg(std::string(MW3_TEST_TMP) + "/launcher_own_files_old/wd/mw3.cfg");
+  const std::string cfg_text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+  EXPECT(cfg_text.find("install=" + gb + "/install") != std::string::npos);
+}
+
 TEST(sdl_program_launcher_finds_the_game_then_plays) {
   auto screen = [](const std::string& log, const char* line) { return log.find(line) != std::string::npos; };
   const auto none = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_FRAMES", "20"}};
   // No install: the games, then the find screen; nothing started.
   const LauncherRun a = run_launcher_with("launcher_v1_none", "READY\nsleep 1", nullptr, none);
-  std::printf("no install: main %d, find %d, game started %d\n", screen(a.log, "screen main: MECHWARRIOR 3, PIRATE'S MOON, GAME FILES, UPDATES, QUIT\n"),
-              screen(a.log, "screen find: FIND THE GAME, BACK\n"), !a.args.empty());
+  std::printf("no install: main %d, find %d, game started %d\n", screen(a.log, "screen main: MECHWARRIOR 3, MECHWARRIOR 3 SETTINGS, PIRATE'S MOON, PIRATE'S MOON SETTINGS, MECHWARRIOR 1 ORIGINAL, MECHWARRIOR 1 ORIGINAL SETTINGS, MECHWARRIOR 1, MECHWARRIOR 1 SETTINGS, INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, CHECK FOR UPDATES, QUIT\n"),
+              screen(a.log, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, BACK\n"), !a.args.empty());
   EXPECT(a.exited && a.args.empty());
-  EXPECT(screen(a.log, "screen main: MECHWARRIOR 3, PIRATE'S MOON, GAME FILES, UPDATES, QUIT\n") && screen(a.log, "screen find: FIND THE GAME, BACK\n"));
+  EXPECT(screen(a.log, "screen main: MECHWARRIOR 3, MECHWARRIOR 3 SETTINGS, PIRATE'S MOON, PIRATE'S MOON SETTINGS, MECHWARRIOR 1 ORIGINAL, MECHWARRIOR 1 ORIGINAL SETTINGS, MECHWARRIOR 1, MECHWARRIOR 1 SETTINGS, INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, CHECK FOR UPDATES, QUIT\n") && screen(a.log, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, BACK\n"));
   for (const char* gone : {"SETUP", "SEARCH AGAIN", "A FOLDER INSTEAD", "APPLY THE 1.2 PATCH", "POINT TO YOUR GAME",
                            "A DISC IMAGE OR DOWNLOAD", ", A FOLDER,", "THE DISC'S FOLDER"})
     EXPECT(!screen(a.log, gone));
-  // Found (an installed copy picked), music there: straight into the game.
+  // Found (an installed copy picked, played where it is: 2026-11-28, was copied in), music there: straight
+  // into the game.
+  auto copied = [](const char* name) { return std::string(MW3_TEST_TMP) + "/" + name + "/wd/install"; };
+  // An older rebuild's copy (the game's files linked in, its copying's mw3-install.txt): copied in, never read in place.
+  auto rebuild_copy = [](const std::string& at) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::remove_all(at, ec);
+    fs::create_directories(at, ec);
+    for (const auto& e : fs::directory_iterator(MW3_GAME_DIR, ec)) fs::create_symlink(e.path(), at + "/" + e.path().filename().string(), ec);
+    std::ofstream(at + "/mw3-install.txt") << "x";
+    return at;
+  };
   const auto pick = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_PICK", MW3_GAME_DIR},
                                                                    {"MW3_LAUNCHER_FRAMES", "1800"}};
   const LauncherRun b = run_launcher_with("launcher_v1_music", "READY\nsleep 2", nullptr, pick, [](const std::string& d) {
     std::filesystem::create_directories(d + "/wd/music");
     std::ofstream(d + "/wd/music/track02.wav") << "x";
   });
-  EXPECT(b.exited && !b.args.empty() && b.args[0] == MW3_GAME_DIR && screen(b.log, "the game's first frame"));
+  EXPECT(b.exited && started_on(b, MW3_GAME_DIR) && screen(b.log, "the game's first frame"));
+  EXPECT(!screen(b.log, "copied from") && !std::filesystem::exists(copied("launcher_v1_music")));
   EXPECT(!screen(b.log, "screen notes:"));
+  // The game's own folder (2026-11-22; picked at its card's first DOWNLOAD since CHANGE FOLDER left the find screen
+  // 2026-11-28, MW3_LAUNCHER_FILES_TO standing in): a folder holding someone's file gets a "MechWarrior 3" folder of
+  // the game's own inside it, a copy made there (an older rebuild's), its mark, the user folder's mw3.cfg naming it;
+  // someone's file untouched. A "MechWarrior 3" folder that is not ours: refused.
+  {
+    namespace fs = std::filesystem;
+    const std::string to = std::string(MW3_TEST_TMP) + "/launcher_v1_to_drive", game = to + "/MechWarrior 3";
+    std::error_code ec;
+    fs::remove_all(to, ec);
+    fs::create_directories(to, ec);
+    std::ofstream(to + "/someone.txt") << "theirs";
+    auto into = pick;
+    into[1].second = rebuild_copy(std::string(MW3_TEST_TMP) + "/launcher_v1_old_copy");  // MW3_LAUNCHER_PICK
+    into.push_back({"MW3_LAUNCHER_FILES_TO", to});
+    const LauncherRun e = run_launcher_with("launcher_v1_to", "READY\nsleep 2", nullptr, into, [](const std::string& d) {
+      std::filesystem::create_directories(d + "/wd/music");
+      std::ofstream(d + "/wd/music/track02.wav") << "x";
+    });
+    std::ifstream cfg(std::string(MW3_TEST_TMP) + "/launcher_v1_to/wd/mw3.cfg");
+    const std::string cfg_text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+    std::printf("game folder: started from %s, marked %d, cfg %d\n", e.args.empty() ? "-" : e.args[0].c_str(),
+                fs::exists(game + "/rebuild-game-folder.txt", ec), cfg_text.find("install=" + game + "/install") != std::string::npos);
+    EXPECT(e.exited && started_on(e, game + "/install") && screen(e.log, "the game's first frame"));
+    EXPECT(fs::exists(game + "/install/mw3-install.txt", ec) && fs::exists(game + "/rebuild-game-folder.txt", ec));
+    EXPECT(cfg_text.find("install=" + game + "/install") != std::string::npos);
+    EXPECT(!fs::exists(std::string(MW3_TEST_TMP) + "/launcher_v1_to/wd/install", ec));  // nothing in the user folder
+    std::ifstream theirs(to + "/someone.txt");
+    std::string word;
+    theirs >> word;
+    EXPECT(word == "theirs");
+    // Someone's own "MechWarrior 3" folder in the picked one: refused, nothing copied, nothing started.
+    fs::remove_all(to, ec);
+    fs::create_directories(game, ec);
+    std::ofstream(game + "/notes.txt") << "theirs";
+    auto refuse = into;
+    refuse[2].second = "300";  // MW3_LAUNCHER_FRAMES
+    const LauncherRun f = run_launcher_with("launcher_v1_to_theirs", "READY\nsleep 2", nullptr, refuse);
+    EXPECT(f.exited && f.args.empty() && screen(f.log, "Nothing was copied") && !fs::exists(game + "/install", ec) &&
+           fs::exists(game + "/notes.txt", ec) && !fs::exists(game + "/rebuild-game-folder.txt", ec));
+    fs::remove_all(to, ec);
+  }
   // Found, no music: the notes first (ADD FROM MY DISC, OK), their OK the start.
   const LauncherRun c = run_launcher_with("launcher_v1_notes", "READY\nsleep 2", nullptr, pick);
-  EXPECT(c.exited && !c.args.empty() && c.args[0] == MW3_GAME_DIR && screen(c.log, "the game's first frame"));
+  EXPECT(c.exited && started_on(c, MW3_GAME_DIR) && screen(c.log, "the game's first frame"));
   EXPECT(screen(c.log, "screen notes: ADD FROM MY DISC, OK\n") && screen(c.log, "note: No music yet"));
   EXPECT(c.log.find("screen notes:") < c.log.find("the game's first frame"));
-  // W13 (Owen, 2026-11-12): a player's pick (no check's click on MECHWARRIOR 3 after it) ends on the games,
+  // W13 (2026-11-12): a player's pick (no check's click on MECHWARRIOR 3 after it) ends on the games,
   // with nothing started, so Pirate's Moon can be added first; the notes' OK goes back to them too.
   auto stay = pick;
   stay.push_back({"MW3_LAUNCHER_NO_PLAY", "1"});
-  stay[2].second = "120";  // MW3_LAUNCHER_FRAMES: about 2 s on the games, then QUIT
+  // MW3_LAUNCHER_FRAMES: pick's own 1800, as the install takes them (its record of the files hashes all 700 MB) before
+  // the notes and the games; then QUIT.
   const LauncherRun w = run_launcher_with("launcher_v1_w13_stays", "READY\nsleep 2", nullptr, stay);
   const size_t notes = w.log.find("screen notes:");
   const size_t main_after = notes == std::string::npos ? notes : w.log.find("screen main: MECHWARRIOR 3", notes);
@@ -7399,12 +8836,743 @@ TEST(sdl_program_launcher_finds_the_game_then_plays) {
   const LauncherRun d = run_launcher_with("launcher_v1_cd", "READY\nsleep 2", nullptr, pick_cd);
   std::printf("a CD-type install: notes %d, both missing %d, started %d\n", screen(d.log, "screen notes: ADD FROM MY DISC, OK\n"),
               screen(d.log, "no movies (they stayed on the CD) and no music"), !d.args.empty());
-  EXPECT(d.exited && !d.args.empty() && d.args[0] == cd);
+  EXPECT(d.exited && started_on(d, cd));  // played where it is, as any installed copy
   EXPECT(screen(d.log, "screen notes: ADD FROM MY DISC, OK\n") && screen(d.log, "no movies (they stayed on the CD) and no music"));
   std::filesystem::remove_all(cd, ec);
 }
 
-// The movies converted in the launcher (Owen's first start sat 44 s on
+// A game with a newer release splits its card's button (2026-11-22: "the main button can be play, and there
+// can be a divider on the end"): PLAY, then that game's UPDATE as the next button, its end. Pirate's Moon and MW1
+// Remake installed older, their releases newer.
+TEST(sdl_program_launcher_splits_play_with_its_update) {
+  const auto lay = [](const std::string& d) {
+    namespace fs = std::filesystem;
+    for (const auto& [key, prog, tag] : {std::tuple<std::string, std::string, std::string>{"pm", "mw3pm", "pm-v1.2.3"},
+                                        {"mw1", "mw1", "mw1-v1.0.7"}}) {
+      fs::create_directories(d + "/games/" + key);
+      std::ofstream(d + "/games/" + key + "/" + prog) << "#!/bin/sh\nexit 0\n";
+      fs::permissions(d + "/games/" + key + "/" + prog, fs::perms::owner_all);
+      std::ofstream(d + "/games/" + key + "/rebuild-game.txt") << "# x\ngame=" << key << "\ntag=" << tag << "\nfile=x\nsha256=x\nfrom=github\n";
+    }
+    fs::create_directories(d + "/api");
+    fs::create_directories(d + "/wd/music");  // music there: no notes screen before the cards
+    std::ofstream(d + "/wd/music/track02.wav") << "x";
+#if defined(__APPLE__)
+    const std::string tail = "-mac.dmg";
+#else
+    const std::string tail = "-x86_64.AppImage";
+#endif
+    for (const auto& [repo, tag, stem] : {std::tuple<std::string, std::string, std::string>{"mech3-pm-re", "pm-v1.2.5", "PM-Rebuild-"},
+                                         {"mech1-remake-re", "mw1-v1.0.9", "MW1-Remake-"}})
+      std::ofstream(d + "/api/" + repo + ".json") << "[{\"tag_name\": \"" << tag << "\", \"draft\": false, \"prerelease\": false, \"body\": \"x\", "
+                                                  << "\"assets\": [{\"name\": \"" << stem << tag << tail << "\", \"size\": 1000, \"browser_download_url\": \"file://" << d
+                                                  << "/x\"}, {\"name\": \"SHA256SUMS\", \"size\": 10, \"browser_download_url\": \"file://" << d << "/s\"}]}]";
+  };
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_split";
+  const LauncherRun r = run_launcher_with("launcher_split", "exit 0", nullptr,
+                                          {{"MW3_GAMES_API", "file://" + dir + "/api/{repo}.json"}, {"MW3_GAMES_DIR", dir + "/games"},
+                                           {"MW3_LAUNCHER_FRAMES", "240"}},
+                                          lay, false);
+  const size_t at = r.log.rfind("screen main: ");
+  const std::string line = at == std::string::npos ? std::string() : r.log.substr(at, r.log.find('\n', at) - at);
+  std::printf("split: %s\n", line.c_str());
+  EXPECT(line.find("PIRATE'S MOON, PIRATE'S MOON UPDATE, ") != std::string::npos);
+  EXPECT(line.find("PIRATE'S MOON UPDATE, PIRATE'S MOON SETTINGS, MECHWARRIOR 1 ORIGINAL, MECHWARRIOR 1 ORIGINAL SETTINGS, MECHWARRIOR 1, MECHWARRIOR 1 UPDATE, MECHWARRIOR 1 SETTINGS, ") != std::string::npos);
+  EXPECT(line.find("MECHWARRIOR 3 UPDATE") == std::string::npos);  // beside this program: no update of its own
+}
+
+// CHECK FOR UPDATES on a launcher left open (2026-11-24): everything asked again in place. The launcher's and Pirate's
+// Moon's lists have nothing new at the start, then (before the press) something: the start finds nothing, the button finds both, the panel gets its UPDATE, and the box offers the launcher or all of it. UPDATE ALL
+// takes the games first (here a download that is not there: it stops, the launcher not touched).
+TEST(sdl_program_launcher_rechecks_while_open) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+#if defined(__APPLE__)
+  const std::string tail = "-mac.dmg";
+#else
+  const std::string tail = "-x86_64.AppImage";
+#endif
+  auto rel = [&](const std::string& tag, const std::string& stem) {
+    return "[{\"tag_name\": \"" + tag + "\", \"draft\": false, \"prerelease\": false, \"body\": \"x\", \"assets\": [{\"name\": \"" + stem + tail +
+           "\", \"size\": 1000, \"browser_download_url\": \"file:///nowhere/x\"}, {\"name\": \"SHA256SUMS\", \"size\": 10, \"browser_download_url\": \"file:///nowhere/s\"}]}]";
+  };
+  struct Case {
+    const char* name;
+    bool launcher, game, all;
+  };
+  for (const Case& c : {Case{"both", true, true, false}, Case{"all", true, true, true}, Case{"game", false, true, false}, Case{"none", false, false, false}}) {
+    const std::string name = std::string("launcher_recheck_") + c.name, d = std::string(MW3_TEST_TMP) + "/" + name;
+    std::vector<std::thread> feeds;
+    std::vector<std::pair<std::string, std::string>> env = {{"MW3_GAMES_API", "file://" + d + "/api/{repo}.json"}, {"MW3_GAMES_DIR", d + "/games"},
+                                                            {"MW3_UPDATE_API", "file://" + d + "/api/launcher.json"}, {"MW3_LAUNCHER_FRAMES", "400"},
+                                                            {"MW3_LAUNCHER_FRAMES_HOLD", "checks"},  // the answers read below
+                                                            {"MW3_LAUNCHER_NAV", "next,prev,prev,press"}, {"MW3_LAUNCHER_NAV_LATE", d + "/go"}};
+    if (c.all) env.push_back({"MW3_LAUNCHER_UPDATE_ALL", "1"});
+    const LauncherRun r = run_launcher_with(
+        name, "exit 0", nullptr, env,
+        [&](const std::string& dir) {
+          fs::create_directories(dir + "/games/pm"), fs::create_directories(dir + "/api"), fs::create_directories(dir + "/wd/music");
+          std::ofstream(dir + "/wd/music/track02.wav") << "x";
+          std::ofstream(dir + "/games/pm/mw3pm") << "#!/bin/sh\nexit 0\n";
+          fs::permissions(dir + "/games/pm/mw3pm", fs::perms::owner_all);
+          std::ofstream(dir + "/games/pm/rebuild-game.txt") << "# x\ngame=pm\ntag=pm-v1.2.3\nfile=x\nsha256=x\nfrom=github\n";
+          std::ofstream(dir + "/games/rebuild-games.txt") << "# x\n";
+          for (const char* repo : {"mech3-re", "mech1-remake-re", "mech1-re", "inception-re", "inception-remake-re"}) std::ofstream(dir + "/api/" + repo + ".json") << "[]";
+          std::ofstream(dir + "/api/mech3-pm-re.json") << rel("pm-v1.2.3", "PM-Rebuild-pm-v1.2.3");
+          std::ofstream(dir + "/api/launcher.json") << rel("v0.0.1", "MW3-Rebuild-0.0.1");
+          feeds.emplace_back([dir, c, rel] {  // once the start has had its answers: the new releases, then the press
+            for (int i = 0; i < 400; ++i) {
+              std::ifstream f(dir + "/launcher.log");
+              const std::string log((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+              if (has(log, "Pirate's Moon 1.2.3 is the newest") && has(log, "update check at the start: ")) break;
+              std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (c.game) std::ofstream(dir + "/api/mech3-pm-re.json") << rel("pm-v1.2.5", "PM-Rebuild-pm-v1.2.5");
+            if (c.launcher) std::ofstream(dir + "/api/launcher.json") << rel("v98.1.0", "MW3-Rebuild-98.1.0");
+            std::ofstream(dir + "/go") << "x";
+          });
+        },
+        false);
+    for (std::thread& t : feeds) t.join();
+    const size_t pressed = r.log.find("launcher: update check at the start");
+    const std::string before = r.log.substr(0, std::min(pressed, r.log.size())), after = r.log.substr(std::min(pressed, r.log.size()));
+    const size_t at = r.log.find("launcher: updates: ");
+    std::printf("  %s: %s\n", c.name, at == std::string::npos ? "(nothing said)" : r.log.substr(at + 19, r.log.find('\n', at) - at - 19).c_str());
+    EXPECT(r.exited && has(before, "launcher: ") && !has(before, "PIRATE'S MOON UPDATE") && has(after, "CHECK FOR UPDATES, QUIT\n"));
+    EXPECT(has(after, "PIRATE'S MOON UPDATE, ") == c.game && has(after, "UPDATE AVAILABLE 98.1.0") == c.launcher);
+    EXPECT(has(after, "launcher: updates: Ready to update: Pirate's Moon 1.2.5.\n") == c.game);
+    EXPECT(has(after, "launcher: updates: Everything is up to date.\n") == (!c.game && !c.launcher));
+    EXPECT(has(after, "UPDATE AVAILABLE 98.1.0, UPDATE ALL, UPDATE LAUNCHER, NOT NOW\n") == c.launcher);
+    EXPECT(has(after, "screen work") == c.all && !has(r.log, "Downloaded and checked") && !has(after, "launcher: update: Could not"));
+    if (c.all) {  // Pirate's Moon's failed download ended it, on the games, the launcher not asked for
+      const size_t work = std::min(after.find("screen work"), after.size());  // none: the check below fails, the run goes on
+      std::printf("    %s\n", after.substr(work, 600).c_str());
+      EXPECT(work < after.size() && has(after.substr(work), "screen main: "));
+    }
+    if (!check::failures) fs::remove_all(d, ec);
+  }
+}
+
+// GAME FILES' list (2026-11-24, docs/launcher.md, The copies on this computer): every copy found, the one in use
+// first and marked, each with what the game would lack with it. MW3: mw3.cfg's 1.0 copy in use (it lacks the 1.2
+// patch) and the development 1.2 copy found beside it. The games' own find screen's (b6): mw3's here, mw3pm's
+// in sdl_pm_find_screen_lists_its_copy (the pm branch).
+TEST(sdl_program_launcher_lists_the_copies) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_copies";
+  const fs::path mw10 = fs::path(MW3_GAME_DIR).parent_path() / "mw3-1.0";
+  std::error_code ec;
+  if (!fs::is_directory(mw10 / "zbd", ec)) {
+    std::printf("launcher copies: no game/mw3-1.0: skipped\n");
+    return;
+  }
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir + "/wd", ec);
+  std::ofstream(dir + "/wd/mw3.cfg") << "install=" << mw10.string() << "\n";
+  auto shot = [&](const char* bin, const std::string& wd, const char* screen) {
+    const std::string log = dir + "/" + screen + ".log";
+    const pid_t pid = spawn_find_screen(bin, {"--write-dir", wd, "--launcher-shot", dir + "/" + screen + ".bmp", "--launcher-screen", screen}, log);
+    int status = 0;
+    EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  const std::string mw3 = shot(MW3_BIN, dir + "/wd", "copies");
+  const std::string in_use = "copy " + mw10.string() + ": 1.0, in use, missing ";
+  std::printf("launcher copies: MW3 in use listed %d (the 1.2 patch %d), the other %d\n", has(mw3, in_use.c_str()),
+              has(mw3, "the 1.2 patch\n"), has(mw3, ("copy " + std::string(MW3_GAME_DIR) + ": 1.2").c_str()));
+  EXPECT(has(mw3, in_use.c_str()) && has(mw3, "the 1.2 patch\n"));
+  EXPECT(has(mw3, ("copy " + std::string(MW3_GAME_DIR) + ": 1.2").c_str()));
+  EXPECT(has(mw3, "screen copies: IN USE, COPY 2, PICK A FILE, PICK A FOLDER, BACK\n"));
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// The launcher alone and an older MechWarrior 3 or Pirate's Moon (launcher split b6, docs/launcher-split.md): one whose
+// program does not serve its setup ("setup": 1) has its files found, checked and copied in by itself, after its update;
+// the launcher no longer does that. Untagged stand-ins of both (MW3's --status without "setup", PM's none): mw3.cfg's
+// install= (a 1.0 copy, which a check would say lacks the 1.2 patch) and pm_install= taken unchecked, no notes, PLAY
+// starting the game with that copy; GAME FILES, and PLAY with no copy named, say to update it (no repo asked here).
+TEST(sdl_program_launcher_takes_older_games_unchecked) {
+  namespace fs = std::filesystem;
+  const fs::path mw10 = fs::path(MW3_GAME_DIR).parent_path() / "mw3-1.0", pm = fs::path(MW3_GAME_DIR).parent_path() / "pm";
+  std::error_code ec;
+  if (!fs::is_directory(mw10 / "zbd", ec) || !fs::is_regular_file(pm / "Mech3.exe", ec)) {
+    std::printf("older games: no game/mw3-1.0 or game/pm: skipped\n");
+    return;
+  }
+  auto older = [](const std::string& path, const std::string& body) {
+    std::ofstream(path, std::ios::binary) << "#!/bin/sh\n" << body << "exit 0\n" << kVersionLine;
+    fs::permissions(path, fs::perms::owner_all);
+  };
+  auto run = [&](const char* name, bool named, const std::string& nav, bool play) {
+    const std::string d = std::string(MW3_TEST_TMP) + "/" + name;
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"MW3_GAME_BIN", d + "/older-mw3"}, {"MW3_PM_BIN", d + "/older-pm"}, {"MW3_PM_WRITE_DIR", d + "/pmwd"},
+        {"MW3_LAUNCHER_FRAMES", "240"}, {"MW3_LAUNCHER_NAV", nav}};
+    return run_launcher_with(name, "exit 0", nullptr, env, [&](const std::string& at) {
+      older(at + "/older-mw3", "[ \"$1\" = --status ] && echo '{\"kit\": 1, \"game\": \"mech3\", \"version\": \"v1.5.0\", "
+                               "\"files\": {\"state\": \"missing\"}}' && exit 0\nprintf '%s\\n' \"$@\" > '" + at + "/args.txt'\n");
+      older(at + "/older-pm", "");
+      if (named) std::ofstream(at + "/wd/mw3.cfg") << "install=" << mw10.string() << "\npm_install=" << pm.string() << "\n";
+    }, play);
+  };
+  // Named: taken as they are; MW3's page's GAME FILES (its gear, then the page's first) says to update it.
+  const LauncherRun a = run("launcher_older_a", true, "next,next,press,next,press", false);
+  const bool took = has(a.log, ("MechWarrior 3 at " + mw10.string() + " (an older program: not checked)").c_str()) &&
+                    has(a.log, ("Pirate's Moon at " + pm.string() + " (not checked here)").c_str());
+  std::printf("older games: taken %d, notes %d, GAME FILES said %d\n", took, has(a.log, "launcher: note: "),
+              has(a.log, "MechWarrior 3 does not set up its game files here: said"));
+  EXPECT(a.exited && took && !has(a.log, "launcher: note: ") && !has(a.log, "the 1.2 patch") && !has(a.log, "Found MechWarrior 3 1.0"));
+  EXPECT(has(a.log, "MechWarrior 3 does not set up its game files here: said") && !has(a.log, "screen setup"));
+  // PLAY: the game started with that copy.
+  const LauncherRun p = run("launcher_older_p", true, "", true);
+  std::printf("older games: PLAY started with %s\n", p.args.empty() ? "nothing" : p.args.front().c_str());
+  EXPECT(p.exited && !p.args.empty() && p.args.front() == mw10.string());
+  // None named: PLAY says to update it, no find screen and nothing searched.
+  const LauncherRun n = run("launcher_older_n", false, "next,press", false);
+  EXPECT(n.exited && has(n.log, "no MechWarrior 3 install found") && has(n.log, "MechWarrior 3 does not set up its game files here: said"));
+  EXPECT(!has(n.log, "screen setup") && !has(n.log, "copy "));
+  // And Pirate's Moon's PLAY (MW3's PLAY and gear, then its PLAY): the same.
+  const LauncherRun m = run("launcher_older_m", false, "next,next,next,press", false);
+  EXPECT(m.exited && has(m.log, "no Pirate's Moon install found") && has(m.log, "Pirate's Moon does not set up its game files here: said"));
+  if (!check::failures)
+    for (const char* name : {"launcher_older_a", "launcher_older_p", "launcher_older_n", "launcher_older_m"})
+      fs::remove_all(std::string(MW3_TEST_TMP) + "/" + name, ec);
+}
+
+// Copies installed without the launcher (2026-11-24, docs/launcher.md): Pirate's Moon's own record in its user folder
+// links it at the start (a development build's never); its gear's page links another by hand, unlinks one (not
+// linked again by itself) and uninstalls the launcher's copy, with its game files only when asked and only a folder
+// our copying made (here the files are links to game/pm, which stays whole).
+// INSTALL FROM A DOWNLOADED FILE's check (sdlfe::games::check_file, rekit's SHA-256 since b6): the file's sum, and
+// the SHA256SUMS beside it matched, mismatched or missing.
+TEST(sdl_games_check_file_reads_its_sums) {
+  namespace fs = std::filesystem;
+  using FC = sdlfe::games::FileCheck;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/games_check_file";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  const std::string file = dir + "/Game-x.zip", abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  std::ofstream(file, std::ios::binary) << "abc";
+  const FC none = sdlfe::games::check_file(file);
+  EXPECT(none.kind == FC::kNoSums && none.sha256 == abc && none.words.find("no SHA256SUMS") != std::string::npos);
+  std::ofstream(dir + "/SHA256SUMS") << abc << "  Game-x.zip\n";
+  const FC ok = sdlfe::games::check_file(file);
+  EXPECT(ok.kind == FC::kMatches && ok.sha256 == abc);
+  std::ofstream(dir + "/SHA256SUMS") << std::string(64, '0') << "  Game-x.zip\n";
+  EXPECT(sdlfe::games::check_file(file).kind == FC::kMismatch);
+  std::ofstream(dir + "/SHA256SUMS") << abc << "  Other.zip\n";
+  EXPECT(sdlfe::games::check_file(file).kind == FC::kNoSums);
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+TEST(sdl_program_launcher_links_and_uninstalls) {
+  namespace fs = std::filesystem;
+  const std::string pm_files = (fs::path(MW3_GAME_DIR).parent_path() / "pm").string();
+  std::error_code ec;
+  if (!fs::is_regular_file(pm_files + "/Mech3.exe", ec)) {
+    std::printf("links: no game/pm: skipped\n");
+    return;
+  }
+  auto fake = [](const std::string& path, const std::string& stamp) {
+    fs::create_directories(fs::path(path).parent_path());
+    std::ofstream(path, std::ios::binary) << "#!/bin/sh\nexit 0\n" << std::string(1, '\0') << "MW3-PROGRAM-" << "VERSION:" << stamp << std::string(1, '\0');
+    fs::permissions(path, fs::perms::owner_all);
+  };
+  auto lay = [&](const std::string& d, const std::string& record, const std::string& cfg) {
+    fs::create_directories(d + "/api"), fs::create_directories(d + "/games"), fs::create_directories(d + "/pmwd");
+    fs::create_directories(d + "/wd/music");
+    std::ofstream(d + "/wd/music/track02.wav") << "x";
+    for (const char* repo : {"mech3-re", "mech3-pm-re", "mech1-remake-re", "mech1-re", "inception-re", "inception-remake-re"})
+      std::ofstream(d + "/api/" + repo + ".json") << "[]";
+    fake(d + "/elsewhere/mw3pm", "pm-v1.2.6"), fake(d + "/later/mw3pm", "pm-v1.2.7"), fake(d + "/dev/mw3pm", "pm-v1.2.7-3-gabc");
+    if (!record.empty()) std::ofstream(d + "/pmwd/rebuild-program.txt") << "# x\ngame=pm\nprogram=" << d << record << "\nversion=x\n";
+    fake(d + "/mw1home/mw1", "mw1-v1.1.0");  // MechWarrior 1 Remake's record, in BattleTech/MechWarrior 1 Remake beside MW3's
+    fs::create_directories(d + "/usual/MechWarrior 1 Remake");
+    std::ofstream(d + "/usual/MechWarrior 1 Remake/rebuild-program.txt") << "# x\ngame=mw1\nprogram=" << d << "/mw1home/mw1\nversion=x\n";
+    fake(d + "/mw1rhome/mw1r", "mw1r-v1.0.0");  // MechWarrior 1 Rebuild's (2026-11-25)
+    fs::create_directories(d + "/usual/MechWarrior 1 Rebuild");
+    std::ofstream(d + "/usual/MechWarrior 1 Rebuild/rebuild-program.txt") << "# x\ngame=mw1r\nprogram=" << d << "/mw1rhome/mw1r\nversion=x\n";
+    std::ofstream(d + "/wd/mw3.cfg") << cfg;
+  };
+  auto env = [](const std::string& d, const std::string& nav, const std::string& pick, bool asked = true) {
+    std::vector<std::pair<std::string, std::string>> e = {{"MW3_GAMES_DIR", d + "/games"},
+                                                          {"MW3_PM_WRITE_DIR", d + "/pmwd"}, {"MW3_USUAL_FOLDER", d + "/usual/MechWarrior 3"},
+                                                          {"MW3_LAUNCHER_FRAMES", "240"}, {"MW3_LAUNCHER_NAV", nav}};
+    if (!pick.empty()) e.push_back({"MW3_LAUNCHER_PICKER", "path:" + pick});
+    if (asked) e.push_back({"MW3_GAMES_API", "file://" + d + "/api/{repo}.json"});  // else not set at all: no repo asked
+    return e;
+  };
+  auto cfg = [](const std::string& d) {
+    std::ifstream f(d + "/wd/mw3.cfg");
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  const std::string gear = "next,next,next,next,press";  // MW3's PLAY and gear, Pirate's Moon's PLAY, its gear
+  // Its record: linked at the start; the gear's LINK ANOTHER COPY takes the newer one picked.
+  const std::string a = std::string(MW3_TEST_TMP) + "/launcher_links_a";
+  const LauncherRun ra = run_launcher_with("launcher_links_a", "exit 0", nullptr, env(a, gear + ",next,next,next,press", a + "/later"),
+                                           [&](const std::string& d) { lay(d, "/elsewhere/mw3pm", ""); }, false);
+  std::printf("links: found %d, page %d, picked %d\n", has(ra.log, "games: pm: found "), has(ra.log, "screen game: GAME FILES, UNLINK, LINK ANOTHER COPY, INSTALL FROM A DOWNLOADED FILE, BACK"),
+              has(ra.log, ("link " + a + "/later: " + a + "/later/mw3pm pm-v1.2.7").c_str()));
+  EXPECT(ra.exited && has(ra.log, ("games: pm: found " + a + "/elsewhere/mw3pm (its record), linked").c_str()));
+  EXPECT(has(ra.log, ("games: mw1: found " + a + "/mw1home/mw1 (its record), linked").c_str()));
+  EXPECT(has(ra.log, ("games: mw1r: found " + a + "/mw1rhome/mw1r (its record), linked").c_str()));
+  EXPECT(has(ra.log, "PIRATE'S MOON, PIRATE'S MOON SETTINGS, ") && has(ra.log, "screen game: GAME FILES, UNLINK, LINK ANOTHER COPY, INSTALL FROM A DOWNLOADED FILE, BACK\n"));
+  EXPECT(has(ra.log, ("games: pm: link " + a + "/later: " + a + "/later/mw3pm pm-v1.2.7").c_str()));
+  EXPECT(has(cfg(a), ("link_pm=" + a + "/later/mw3pm").c_str()));
+  // A development build's record links nothing; a pick that is not the game links nothing. No repo asked (as offline):
+  // a game not here has its gear at once (while its repo is asked it waits, in case it is COMING SOON).
+  const std::string b = std::string(MW3_TEST_TMP) + "/launcher_links_b";
+  const LauncherRun rb = run_launcher_with("launcher_links_b", "exit 0", nullptr, env(b, "next,next,next,press,next,press", b + "/api/mech3-re.json", false),
+                                           [&](const std::string& d) { lay(d, "/dev/mw3pm", ""); }, false);
+  std::printf("links: development build %d, a wrong pick %d\n", has(rb.log, "games: pm: not installed"), has(rb.log, ": not this game"));
+  EXPECT(rb.exited && has(rb.log, "games: pm: not installed") && has(rb.log, "screen game: LINK A COPY ALREADY INSTALLED, INSTALL FROM A DOWNLOADED FILE, BACK\n"));
+  EXPECT(has(rb.log, "/api/mech3-re.json: not this game") && !has(cfg(b), "link_pm=/"));
+  // An AppImage carries its version packed: it is asked (--status). The launcher in MW3 alone's hands that to its game.
+  const std::string i = std::string(MW3_TEST_TMP) + "/launcher_links_i";
+  const LauncherRun ri = run_launcher_with("launcher_links_i", "exit 0", nullptr, env(i, "", ""),
+                                           [&](const std::string& d) {
+                                             lay(d, "/elsewhere/PM.AppImage", "");
+                                             std::ofstream(d + "/elsewhere/PM.AppImage")
+                                                 << "#!/bin/sh\n[ \"$1\" = --status ] || exit 2\necho '{\"kit\": 1, \"game\": \"mech3-pm\", \"version\": "
+                                                    "\"pm-v1.2.7\", \"files\": {\"state\": \"ready\"}}'\n";
+                                             fs::permissions(d + "/elsewhere/PM.AppImage", fs::perms::owner_all);
+                                           }, false);
+  EXPECT(ri.exited && has(ri.log, ("games: pm: found " + i + "/elsewhere/PM.AppImage (its record), linked").c_str()));
+  {
+    const std::string game = i + "/game.sh", out = i + "/handed.txt";
+    // Not kAsksAsMw3: this game records what it is handed, --status included (the launcher passes it on).
+    std::ofstream(game) << "#!/bin/sh\n" << "echo \"$@\" > '" << out << "'\n" << kVersionLine;
+    fs::permissions(game, fs::perms::owner_all);
+    setenv("MW3_GAME_BIN", game.c_str(), 1);
+    for (const char* args : {"--status", "/x/install --write-dir /x/wd --ready-file /x/r"}) {
+      fs::remove(out, ec);
+      const int rc = std::system(("'" + std::string(MW3_LAUNCHER_BIN) + "' " + args + " > /dev/null 2>&1").c_str());
+      std::ifstream f(out);
+      std::string line;
+      std::getline(f, line);
+      EXPECT(rc == 0 && line == args);
+    }
+    unsetenv("MW3_GAME_BIN");
+  }
+  // UNLINK: forgotten, and its record no longer links it.
+  const std::string c = std::string(MW3_TEST_TMP) + "/launcher_links_c";
+  const LauncherRun rc = run_launcher_with("launcher_links_c", "exit 0", nullptr, env(c, gear + ",next,next,press", ""),
+                                           [&](const std::string& d) { lay(d, "/elsewhere/mw3pm", "link_pm=" + d + "/elsewhere/mw3pm\n"); }, false);
+  std::printf("links: unlinked %d, kept %d\n", has(rc.log, "games: pm: unlinked "), fs::is_regular_file(c + "/elsewhere/mw3pm", ec));
+  EXPECT(rc.exited && has(rc.log, ("games: pm: unlinked " + c + "/elsewhere/mw3pm").c_str()) && fs::is_regular_file(c + "/elsewhere/mw3pm", ec));
+  EXPECT(has(cfg(c), ("unlinked_pm=" + c + "/elsewhere/mw3pm").c_str()) && !has(cfg(c), "link_pm=/"));
+  EXPECT(has(rc.log.substr(rc.log.find("games: pm: unlinked ")), "games: pm: not installed"));
+  // UNINSTALL, the program only: the launcher's copy goes, its game files stay.
+  auto installed = [&](const std::string& d) {
+    lay(d, "", "pm_install=" + d + "/pmwd/install\n");
+    fs::remove(d + "/usual/MechWarrior 1 Remake/rebuild-program.txt");  // no MechWarrior 1 Remake here (it plays PM's files)
+    fake(d + "/games/pm/mw3pm", "pm-v1.2.6");
+    std::ofstream(d + "/games/pm/rebuild-game.txt") << "# x\ngame=pm\ntag=pm-v1.2.6\nfile=x\nsha256=x\nfrom=github\n";
+    std::ofstream(d + "/games/rebuild-games.txt") << "# x\n";
+    // A record naming the launcher's own copy (a 1.3.5 game it started): never linked as one installed without it.
+    std::ofstream(d + "/pmwd/rebuild-program.txt") << "# x\ngame=pm\nprogram=" << d << "/games/pm/mw3pm\nversion=pm-v1.2.6\n";
+    fs::create_directories(d + "/pmwd/install");  // the game files as our copying leaves them (links to game/pm here)
+    for (const auto& e : fs::directory_iterator(pm_files)) fs::create_symlink(e.path(), d + "/pmwd/install/" + e.path().filename().string());
+    std::ofstream(d + "/pmwd/install/mw3-install.txt") << "x\n";
+  };
+  const std::string e = std::string(MW3_TEST_TMP) + "/launcher_links_e";
+  const LauncherRun re = run_launcher_with("launcher_links_e", "exit 0", nullptr, env(e, gear + ",next,next,press,next,press", ""), installed, false);
+  std::printf("uninstall: confirm %d, done %d, program gone %d, files kept %d\n",
+              has(re.log, "screen game: UNINSTALL, UNINSTALL AND REMOVE GAME FILES, KEEP IT"), has(re.log, "Pirate's Moon was uninstalled. "),
+              !fs::exists(e + "/games/pm", ec), fs::is_regular_file(e + "/pmwd/install/mw3-install.txt", ec));
+  EXPECT(re.exited && has(re.log, "screen game: GAME FILES, UNINSTALL, LINK A COPY ALREADY INSTALLED, INSTALL FROM A DOWNLOADED FILE, BACK\n"));
+  EXPECT(has(re.log, "screen game: UNINSTALL, UNINSTALL AND REMOVE GAME FILES, KEEP IT\n") && has(re.log, "Pirate's Moon was uninstalled. "));
+  EXPECT(!fs::exists(e + "/games/pm", ec) && !fs::exists(e + "/games/.pm.old", ec) && fs::is_regular_file(e + "/pmwd/install/mw3-install.txt", ec));
+  // ... and with its game files: the folder of links goes, game/pm stays whole.
+  const std::string f = std::string(MW3_TEST_TMP) + "/launcher_links_f";
+  const LauncherRun rf = run_launcher_with("launcher_links_f", "exit 0", nullptr, env(f, gear + ",next,next,press,next,next,press", ""), installed, false);
+  std::printf("uninstall with files: done %d, files gone %d, game/pm whole %d\n", has(rf.log, "uninstalled, with its game files"),
+              !fs::exists(f + "/pmwd/install", ec), fs::is_regular_file(pm_files + "/Mech3.exe", ec));
+  EXPECT(rf.exited && has(rf.log, "Pirate's Moon was uninstalled, with its game files.") && !fs::exists(f + "/games/pm", ec));
+  EXPECT(!fs::exists(f + "/pmwd/install", ec) && !fs::exists(f + "/pmwd/.install.removing", ec) && fs::is_regular_file(pm_files + "/Mech3.exe", ec));
+  EXPECT(!has(cfg(f), "pm_install=/"));
+  EXPECT(!has(re.log, "games: pm: found") && has(re.log, "games: pm: installed pm-v1.2.6"));
+  // One the player unlinked, still there, plays the same files: they are not offered.
+  const std::string g = std::string(MW3_TEST_TMP) + "/launcher_links_g";
+  const LauncherRun rg = run_launcher_with("launcher_links_g", "exit 0", nullptr, env(g, gear + ",next,next,press", ""),
+                                           [&](const std::string& d) {
+                                             installed(d);
+                                             std::ofstream(d + "/wd/mw3.cfg", std::ios::app) << "unlinked_pm=" << d << "/elsewhere/mw3pm\n";
+                                           }, false);
+  EXPECT(rg.exited && has(rg.log, "screen game: UNINSTALL, KEEP IT\n"));
+  // A linked copy uninstalled (2026-11-24): an AppImage goes to the trash (a check's here), its link with it, its game
+  // files kept; KEEP IT keeps it all.
+  for (const bool go : {true, false}) {
+    const std::string h = std::string(MW3_TEST_TMP) + (go ? "/launcher_links_h" : "/launcher_links_k");
+    const std::string app = h + "/elsewhere/PM.AppImage";
+    auto e2 = env(h, gear + ",next,next,next,press," + (go ? "next,press" : "prev,press"), "");
+    e2.push_back({"MW3_LAUNCHER_TRASH", h + "/trash"});
+    const LauncherRun rh = run_launcher_with(go ? "launcher_links_h" : "launcher_links_k", "exit 0", nullptr, e2,
+                                             [&](const std::string& d) {
+                                               installed(d);
+                                               fs::remove_all(d + "/games/pm"), fs::create_directories(d + "/trash");
+                                               std::ofstream(app) << "#!/bin/sh\n[ \"$1\" = --status ] || exit 2\necho '{\"kit\": 1, \"game\": \"mech3-pm\", \"version\": "
+                                                                     "\"pm-v1.2.7\", \"files\": {\"state\": \"ready\"}}'\n";
+                                               fs::permissions(app, fs::perms::owner_all);
+                                               std::ofstream(d + "/wd/mw3.cfg", std::ios::app) << "link_pm=" << app << "\n";
+                                             }, false);
+    std::printf("uninstall a linked copy: gone %d, in the trash %d\n", !fs::exists(app, ec), fs::exists(h + "/trash/PM.AppImage", ec));
+    EXPECT(rh.exited && has(rh.log, "screen game: GAME FILES, UNLINK, UNINSTALL LINKED, LINK ANOTHER COPY, INSTALL FROM A DOWNLOADED FILE, BACK\n"));
+    EXPECT(has(rh.log, "screen game: UNINSTALL, UNINSTALL AND REMOVE GAME FILES, KEEP IT\n") && fs::exists(h + "/pmwd/install/mw3-install.txt", ec));
+    EXPECT(fs::exists(app, ec) == !go && fs::exists(h + "/trash/PM.AppImage", ec) == go && has(cfg(h), "link_pm=/") == !go);
+    if (go) EXPECT(has(rh.log, "Pirate's Moon was uninstalled. ") && has(rh.log.substr(rh.log.find("screen game: UNINSTALL, ")), "games: pm: not installed"));
+  }
+  {  // how a copy would go: its whole package, its own uninstaller, or not from here
+    using Rm = sdlfe::games::Removal;
+    const auto kPm = upgrades::update::Game::kPm;
+    const std::string w = std::string(MW3_TEST_TMP) + "/launcher_removal";
+    fs::remove_all(w, ec);
+    auto put = [&](const std::string& f) { fs::create_directories(fs::path(w + "/" + f).parent_path()), std::ofstream(w + "/" + f) << "x"; return w + "/" + f; };
+#if defined(_WIN32)
+    const std::string pm = "mw3pm.exe", mw3 = "mw3.exe";
+#else
+    const std::string pm = "mw3pm", mw3 = "mw3";
+#endif
+    const std::string in_app = put("P.app/Contents/MacOS/" + pm), loose = put("loose/" + pm), setup = put("setup/" + pm);
+    const Rm a1 = sdlfe::games::removal_of(in_app, kPm);
+    EXPECT(a1.how == Rm::kTrash && fs::path(a1.path).filename() == "P.app");
+    put("P.app/Contents/MacOS/" + mw3);  // an older launcher's package: MechWarrior 3 in it too
+    EXPECT(sdlfe::games::removal_of(in_app, kPm).how == Rm::kNone && has(sdlfe::games::removal_of(in_app, kPm).why, "MechWarrior 3"));
+    put("loose/unins000.exe");  // no .dat: not a Setup's
+    EXPECT(sdlfe::games::removal_of(loose, kPm).how == Rm::kNone && !sdlfe::games::removal_of(loose, kPm).why.empty());
+    put("setup/unins000.exe"), put("setup/unins000.dat");
+    const Rm a2 = sdlfe::games::removal_of(setup, kPm);
+    EXPECT(a2.how == Rm::kSetup && fs::path(a2.path).filename() == "unins000.exe");
+    put("setup/rebuild-game.txt");  // the launcher's own folder: its UNINSTALL's, not this
+    EXPECT(sdlfe::games::removal_of(setup, kPm).how == Rm::kNone);
+    std::string err;
+    EXPECT(!sdlfe::games::remove_linked(setup, kPm, a2, &err) && fs::exists(setup, ec));  // asked again: not what it was
+    if (!check::failures) fs::remove_all(w, ec);
+  }
+  // A program's record: a released build's only.
+  const std::string r = std::string(MW3_TEST_TMP) + "/launcher_links_r", rec = r + "/rebuild-program.txt";
+  fs::create_directories(r);
+  sdlfe::games::record_self(r, upgrades::update::Game::kPm, "pm-v1.2.7-3-gabc");
+  EXPECT(!fs::exists(rec, ec));
+  sdlfe::games::record_self(r, upgrades::update::Game::kPm, "pm-v1.2.7");
+  std::ifstream rf2(rec);
+  const std::string said((std::istreambuf_iterator<char>(rf2)), std::istreambuf_iterator<char>());
+  EXPECT(has(said, "game=pm\n") && has(said, ("program=" + sdlfe::games::self_path() + "\n").c_str()) && has(said, "version=pm-v1.2.7\n"));
+}
+
+// The panels (2026-11-24, docs/launcher.md): a game whose repo has no release says COMING SOON (MW1's ORIGINAL
+// here), one whose repo has one offers DOWNLOAD (Inception Remake, its own panel once it has a release), and a game
+// on the setup kit's contract beside the launcher (Inception Rebuild, a stand-in) shows its --status; its PLAY starts
+// it plain.
+TEST(sdl_program_launcher_family_cards) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_families";
+  const auto lay = [](const std::string& d) {
+    fs::create_directories(d + "/api");
+    fs::create_directories(d + "/games");
+    fs::create_directories(d + "/wd/music");  // music there: no notes screen before the cards
+    std::ofstream(d + "/wd/music/track02.wav") << "x";
+#if defined(__APPLE__)
+    const std::string tail = "-mac.dmg";
+#else
+    const std::string tail = "-x86_64.AppImage";
+#endif
+    for (const char* repo : {"mech3-pm-re", "mech1-remake-re", "mech1-re", "inception-re"}) std::ofstream(d + "/api/" + repo + ".json") << "[]";
+    std::ofstream(d + "/api/inception-remake-re.json")
+        << "[{\"tag_name\": \"chirm-v0.1.0\", \"draft\": false, \"prerelease\": false, \"body\": \"x\", \"assets\": [{\"name\": "
+        << "\"CHI-Remake-chirm-v0.1.0" << tail << "\", \"size\": 1000, \"browser_download_url\": \"file://" << d << "/x\"}, "
+        << "{\"name\": \"SHA256SUMS\", \"size\": 10, \"browser_download_url\": \"file://" << d << "/s\"}]}]";
+    std::ofstream sh(d + "/chi");
+    sh << "#!/bin/sh\nif [ \"$1\" = --status ]; then echo '{\"kit\": 1, \"game\": \"inception\", \"version\": \"0.1.0\", "
+          "\"files\": {\"state\": \"ready\", \"where\": \"/games/chi\"}, \"first_run\": {\"pending\": []}, \"needs\": []}'; exit 0; fi\n"
+       << "printf '%s\\n' \"$#\" > \"" << d << "/chi-ran\"\nexit 0\n";
+    sh.close();
+    fs::permissions(d + "/chi", fs::perms::owner_all);
+  };
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir + "/wd", ec);
+  lay(dir);
+  // Drawn once (its repos asked first): each game's line.
+  setenv("MW3_GAMES_API", ("file://" + dir + "/api/{repo}.json").c_str(), 1), setenv("MW3_GAMES_DIR", (dir + "/games").c_str(), 1);
+  setenv("MW3_CHI_BIN", (dir + "/chi").c_str(), 1);
+  const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--launcher-shot", dir + "/main.bmp", "--launcher-screen", "main"}, dir + "/shot.log");
+  for (const char* v : {"MW3_GAMES_API", "MW3_GAMES_DIR", "MW3_CHI_BIN"}) unsetenv(v);
+  int status = 0;
+  EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  std::ifstream sf(dir + "/shot.log");
+  const std::string shot((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+  auto entry = [&](const std::string& name) {
+    const size_t at = shot.find("entry " + name + ": ");
+    return at == std::string::npos ? std::string() : shot.substr(at, shot.find('\n', at) - at);
+  };
+  std::printf("families:\n  %s\n  %s\n  %s\n", entry("MECHWARRIOR 1 ORIGINAL").c_str(), entry("INCEPTION ORIGINAL").c_str(),
+              entry("INCEPTION REMAKE").c_str());
+  EXPECT(entry("MECHWARRIOR 1 ORIGINAL") == "entry MECHWARRIOR 1 ORIGINAL: Coming soon");
+  EXPECT(entry("INCEPTION ORIGINAL") == "entry INCEPTION ORIGINAL: Ready \xc2\xb7 0.1.0: /games/chi");
+  EXPECT(entry("INCEPTION REMAKE").rfind("entry INCEPTION REMAKE: Not installed: DOWNLOAD gets 0.1.0", 0) == 0);
+  EXPECT(has(shot, "games: chi: status ready"));
+  EXPECT(has(shot, "INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, INCEPTION REMAKE, INCEPTION REMAKE SETTINGS, CHECK FOR UPDATES"));  // the remake's panel, its release out
+  // Run: Inception's PLAY (MW3's PLAY, then it: the games with no release greyed and skipped) starts the stand-in
+  // plain. (The remake's own panel comes when its repo answers, on a thread: the shot above checks it.)
+  const LauncherRun r = run_launcher_with("launcher_families_run", "exit 0", nullptr,
+                                          {{"MW3_GAMES_API", "file://" + dir + "/api/{repo}.json"}, {"MW3_GAMES_DIR", dir + "/games"},
+                                           {"MW3_CHI_BIN", dir + "/chi"}, {"MW3_LAUNCHER_FRAMES", "240"},
+                                           {"MW3_LAUNCHER_NAV", "next,next,next,press"}},  // MW3, its gear, Inception
+                                          [&](const std::string& d) { fs::create_directories(d + "/wd/music"), std::ofstream(d + "/wd/music/track02.wav") << "x"; },
+                                          false);
+  std::ifstream ran(dir + "/chi-ran");
+  std::string args;
+  std::getline(ran, args);
+  std::printf("  started %d with %s arguments\n", fs::exists(dir + "/chi-ran"), args.c_str());
+  EXPECT(r.exited && has(r.log, "focus INCEPTION ORIGINAL\n") && has(r.log, "Inception Rebuild exited (0)"));
+  EXPECT(args == "0");  // plain: its own setup opens when its game files are missing
+}
+
+// The games catalog fetched (b7, docs/launcher.md, The games catalog): a stand-in's catalog adds a game (its badge
+// fetched beside it), flips Inception's remake to released and removes MechWarrior 1 Rebuild (not installed: gone)
+// and Inception (installed: shown, and it still plays); an entry under another owner and one for a newer launcher
+// left out. Then offline with that cache, and offline with none (the built-in catalog).
+TEST(sdl_program_launcher_takes_a_fetched_catalog) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_catalog";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  for (const char* d : {"/api", "/games", "/cat/art", "/wd/music", "/wd2/music"}) fs::create_directories(dir + d, ec);
+  for (const char* w : {"/wd", "/wd2"}) std::ofstream(dir + w + "/music/track02.wav") << "x";
+#if defined(__APPLE__)
+  const std::string tail = "-mac.dmg";
+#else
+  const std::string tail = "-x86_64.AppImage";
+#endif
+  for (const char* repo : {"mech3-pm-re", "mech1-remake-re", "mech1-re", "inception-re", "inception-remake-re"}) std::ofstream(dir + "/api/" + repo + ".json") << "[]";
+  std::ofstream(dir + "/api/battletech-re.json")
+      << "[{\"tag_name\": \"btech-v0.1.0\", \"draft\": false, \"prerelease\": false, \"body\": \"x\", \"assets\": [{\"name\": "
+      << "\"BT-btech-v0.1.0" << tail << "\", \"size\": 1000, \"browser_download_url\": \"file://" << dir << "/x\"}, "
+      << "{\"name\": \"SHA256SUMS\", \"size\": 10, \"browser_download_url\": \"file://" << dir << "/s\"}]}]";
+  fs::copy_file(std::string(MW3_ASSETS_FOR_TESTS) + "/launcher/badge_mw3.png", dir + "/cat/art/badge_bt.png", ec);
+  auto entry = [](const std::string& key, const std::string& family, int order, const std::string& state, const std::string& name,
+                  const std::string& title, const std::string& button, const std::string& repo, const std::string& prefix,
+                  const std::string& program, const std::string& stem, const std::string& badge, const std::string& min = "1.5.2") {
+    return "{\"key\": \"" + key + "\", \"family\": \"" + family + "\", \"order\": " + std::to_string(order) + ", \"state\": \"" + state +
+           "\", \"name\": \"" + name + "\", \"title\": \"" + title + "\", \"heading\": \"" + title + "\", \"button\": \"" + button +
+           "\", \"description\": \"A line.\", \"repo\": \"" + repo + "\", \"tag_prefix\": \"" + prefix + "\", \"program\": \"" + program +
+           "\", \"assets\": {\"windows\": \"" + stem + "-{tag}-win64.zip\", \"mac\": \"" + stem + "-{tag}-mac.dmg\", \"linux\": \"" + stem +
+           "-{tag}-x86_64.AppImage\"}, \"badge\": \"" + badge + "\", \"min_launcher\": \"" + min + "\"}";
+  };
+  std::ofstream(dir + "/cat/games.json")
+      << "{\"catalog\": 1, \"revision\": 2, \"families\": [{\"key\": \"bt\", \"name\": \"BattleTech\", \"order\": 4}], \"games\": ["
+      << entry("mw1r", "mw1", 3, "removed", "MechWarrior 1 Rebuild", "MECHWARRIOR 1: REVERSE ENGINEERED", "MECHWARRIOR 1 ORIGINAL", "mech1-re",
+               "mw1r-v", "mw1r", "MW1-Rebuild", "badge_mw1o.png")
+      << ", " << entry("chi", "inception", 5, "removed", "Inception Rebuild", "THE CRESCENT HAWK'S INCEPTION", "INCEPTION ORIGINAL",
+                       "inception-re", "chi-v", "chi", "CHI-Rebuild", "badge_inception.png")
+      << ", {\"panel_before_release\": false, " << entry("chirm", "inception", 6, "released", "Inception Remake", "INCEPTION REMAKE", "INCEPTION REMAKE",
+                                                           "inception-remake-re", "chirm-v", "chirm", "CHI-Remake", "badge_inception.png").substr(1)
+      << ", " << entry("btech", "bt", 7, "released", "BattleTech Rebuild", "BATTLETECH", "BATTLETECH", "battletech-re", "btech-v", "btech", "BT", "badge_bt.png")
+      << ", " << entry("evil", "bt", 8, "released", "E", "E", "EVIL", "someoneelse/evil-re", "e-v", "e", "E", "badge_bt.png")
+      << ", " << entry("future", "bt", 9, "released", "F", "F", "FUTURE", "future-re", "f-v", "f", "F", "badge_bt.png", "99.0.0") << "]}";
+  {
+    std::ofstream sh(dir + "/chi");
+    sh << "#!/bin/sh\nif [ \"$1\" = --status ]; then echo '{\"kit\": 1, \"game\": \"inception\", \"version\": \"0.1.0\", "
+          "\"files\": {\"state\": \"ready\", \"where\": \"/games/chi\"}, \"first_run\": {\"pending\": []}, \"needs\": []}'; exit 0; fi\n"
+       << "printf '%s\\n' \"$#\" > \"" << dir << "/chi-ran\"\nexit 0\n";
+  }
+  fs::permissions(dir + "/chi", fs::perms::owner_all);
+  auto read = [](const std::string& f) {
+    std::ifstream in(f);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  // The others' programs not taken from beside the launcher (a build folder may hold them).
+  static const char* const kOthers[] = {"MW3_PM_BIN", "MW3_MW1_BIN", "MW3_MW1R_BIN", "MW3_CHIRM_BIN"};
+  auto shot = [&](const std::string& wd, const std::string& url, const std::string& name) {
+    setenv("MW3_GAMES_API", ("file://" + dir + "/api/{repo}.json").c_str(), 1), setenv("MW3_GAMES_DIR", (dir + "/games").c_str(), 1);
+    setenv("MW3_CHI_BIN", (dir + "/chi").c_str(), 1), setenv("MW3_CATALOG_URL", url.c_str(), 1);
+    for (const char* v : kOthers) setenv(v, "", 1);
+    const pid_t pid = spawn_launcher({"--write-dir", wd, "--launcher-shot", dir + "/" + name + ".bmp", "--launcher-screen", "main"}, dir + "/" + name + ".log");
+    for (const char* v : {"MW3_GAMES_API", "MW3_GAMES_DIR", "MW3_CHI_BIN", "MW3_CATALOG_URL"}) unsetenv(v);
+    for (const char* v : kOthers) unsetenv(v);
+    int status = 0;
+    EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return read(dir + "/" + name + ".log");
+  };
+  auto line = [](const std::string& log, const std::string& head) {
+    const size_t at = log.find(head);
+    return at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+  };
+  const std::string fetched = shot(dir + "/wd", "file://" + dir + "/cat/games.json", "fetched");
+  std::printf("fetched catalog:\n  %s\n  %s\n  %s\n  %s\n", line(fetched, "catalog: revision").c_str(), line(fetched, "entry BATTLETECH").c_str(),
+              line(fetched, "entry INCEPTION ORIGINAL").c_str(), line(fetched, "entry INCEPTION REMAKE").c_str());
+  EXPECT(has(fetched, "catalog: revision 2 cached") && has(fetched, "catalog: revision 2, fetched (7 games)"));
+  EXPECT(has(fetched, "left out: games (evil): its repo someoneelse/evil-re is not under telltaleatheist"));
+  EXPECT(has(fetched, "left out: games (future): it needs launcher 99.0.0 or newer"));
+  EXPECT(line(fetched, "entry BATTLETECH").rfind("entry BATTLETECH: Not installed: DOWNLOAD gets 0.1.0", 0) == 0);
+  EXPECT(line(fetched, "entry INCEPTION REMAKE") == "entry INCEPTION REMAKE: Coming soon");  // released in the catalog, its repo has none yet
+  EXPECT(line(fetched, "entry INCEPTION ORIGINAL") == "entry INCEPTION ORIGINAL: Ready \xc2\xb7 0.1.0: /games/chi");
+  const std::string main_screen = line(fetched, "screen main: ");
+  std::printf("  %s\n", main_screen.c_str());
+  EXPECT(has(main_screen, "INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, INCEPTION REMAKE, BATTLETECH, BATTLETECH SETTINGS, CHECK FOR UPDATES"));
+  EXPECT(!main_screen.empty() && !has(main_screen, "MECHWARRIOR 1 ORIGINAL"));  // removed, not installed: no panel
+  EXPECT(fs::exists(dir + "/wd/catalog/games.json") && fs::exists(dir + "/wd/catalog/badge_bt.png"));
+  EXPECT(!has(fetched, "not found\n"));  // its badge drawn from the cache
+  // Offline with that cache: the same.
+  const std::string cached = shot(dir + "/wd", "file://" + dir + "/missing.json", "cached");
+  EXPECT(has(cached, "missing.json: ") && has(cached, "catalog: revision 2, fetched (7 games)") && line(cached, "screen main: ") == main_screen);
+  // Offline with none: the built-in one, as before.
+  const std::string none = shot(dir + "/wd2", "file://" + dir + "/missing.json", "builtin");
+  std::printf("  offline, no cache: %s\n", line(none, "catalog: the built-in").c_str());
+  std::printf("  %s\n", line(none, "screen main: ").c_str());
+  EXPECT(has(none, "catalog: the built-in one (revision 1)") && has(line(none, "screen main: "), "MECHWARRIOR 1 ORIGINAL, MECHWARRIOR 1, INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, CHECK FOR UPDATES"));
+  EXPECT(!has(none, "BATTLETECH") && !has(line(none, "screen main: "), "INCEPTION REMAKE"));  // coming_soon, no release: no panel
+  // Inception, removed but installed, still plays: its PLAY (MW3's PLAY, its gear, then Inception: the others greyed).
+  const LauncherRun r = run_launcher_with("launcher_catalog_run", "exit 0", nullptr,
+                                          {{"MW3_GAMES_API", "file://" + dir + "/api/{repo}.json"}, {"MW3_GAMES_DIR", dir + "/games"},
+                                           {"MW3_CHI_BIN", dir + "/chi"}, {"MW3_CATALOG_URL", "file://" + dir + "/cat/games.json"},
+                                           {"MW3_LAUNCHER_FRAMES", "240"}, {"MW3_LAUNCHER_NAV", "next,next,next,press"}, {"MW3_PM_BIN", ""},
+                                           {"MW3_MW1_BIN", ""}, {"MW3_MW1R_BIN", ""}, {"MW3_CHIRM_BIN", ""}},
+                                          [&](const std::string& d) { fs::create_directories(d + "/wd/music"), std::ofstream(d + "/wd/music/track02.wav") << "x"; },
+                                          false);
+  std::printf("  removed, installed: started %d\n", static_cast<int>(fs::exists(dir + "/chi-ran")));
+  for (size_t at = 0; (at = r.log.find("focus ", at)) != std::string::npos; ++at) std::printf("    %s\n", r.log.substr(at, r.log.find('\n', at) - at).c_str());
+  EXPECT(r.exited && has(r.log, "catalog: revision 2, fetched (7 games)") && has(r.log, "focus INCEPTION ORIGINAL\n") && has(r.log, "Inception Rebuild exited (0)"));
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// A kit game that serves its setup (its status says `"setup": 1`; re-setup-kit's rekit/sdl/setup_serve.h) has its game
+// files found and copied in on the launcher's own screens; its own setup window never opens. A stand-in answers.
+TEST(sdl_program_launcher_sets_a_kit_game_up) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  auto stand_in = [](const std::string& root, const char* found, const char* look, const char* key = "chi", const char* id = "inception") {
+    std::error_code err;
+    fs::remove_all(root, err);
+    fs::create_directories(root + "/api"), fs::create_directories(root + "/games");
+    for (const char* repo : {"mech3-re", "mech3-pm-re", "mech1-remake-re", "mech1-re", "inception-re", "inception-remake-re"})
+      std::ofstream(root + "/api/" + repo + ".json") << "[]";
+    std::ofstream sh(root + "/" + key);
+    sh << "#!/bin/sh\nR='" << root << "'\necho \"$*\" >> \"$R/asked\"\n"
+       << "case \"$1 $2\" in\n"
+          "'--status ') NOTE=; if [ -f \"$R/done\" ]; then ST=ready; elif [ -f \"$R/searched\" ]; then ST=ready; NOTE='found by the search, not set up yet'; else ST=missing; fi\n"
+          "  echo '{\"kit\": 1, \"game\": \"" << id << "\", \"version\": \"0.2.0\", \"files\": {\"state\": \"'$ST'\"}, \"first_run\": "
+          "{\"pending\": []}, \"needs\": [], \"note\": \"'\"$NOTE\"'\", \"setup\": 1}';;\n"
+          "'--setup --describe') echo '{\"done\": true, \"ok\": true, \"title\": \"T\", \"pick_words\": \"a download\", \"find_sub\": "
+          "\"A download (.zip)\", \"find_words\": \"Show us your own copy.\"}';;\n"
+          "'--setup --search') echo '{\"done\": true, \"ok\": true" << found << "}';;\n"
+          "'--setup --look') echo 'a log line'; echo '{\"done\": false, \"at\": 500000, \"stage\": \"Looking\", \"message\": \"\"}'\n"
+          "  echo '{\"done\": true, " << look << "}';;\n"
+          "'--setup --install') echo '{\"done\": false, \"at\": 250000, \"stage\": \"Copying\", \"message\": \"x\"}'; : > \"$R/done\"\n"
+          "  echo '{\"done\": true, \"ok\": true, \"where\": \"/user/install\", \"summary\": \"Inception is set up.\"}';;\n"
+          "*) echo \"plain $#\" >> \"$R/started\";;\nesac\nexit 0\n";
+    sh.close();
+    fs::permissions(root + "/" + key, fs::perms::owner_all);
+  };
+  auto run = [](const std::string& root, const char* name, const std::string& nav, std::vector<std::pair<std::string, std::string>> more) {
+    std::vector<std::pair<std::string, std::string>> env{{"MW3_GAMES_API", "file://" + root + "/api/{repo}.json"}, {"MW3_GAMES_DIR", root + "/games"},
+                                                         {"MW3_LAUNCHER_FRAMES", "400"}, {"MW3_LAUNCHER_NAV", nav}};
+    if (!std::filesystem::exists(root + "/games/chi")) env.push_back({"MW3_CHI_BIN", root + "/chi"});  // else the launcher's own copy
+    for (auto& e : more) env.push_back(e);
+    return run_launcher_with(name, "exit 0", nullptr, env, [](const std::string& d) {
+      fs::create_directories(d + "/wd/music"), std::ofstream(d + "/wd/music/track02.wav") << "x";
+    }, false);
+  };
+  auto read = [](const std::string& f) {
+    std::ifstream in(f);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  const std::string found = ", \"path\": \"/copy/CHI.zip\"", look = "\"ok\": true, \"words\": \"A download of Inception.\", \"into\": \"/user/install\"";
+  // PLAY, FIND THE GAME (the first button): its search's find on the plate, INSTALL, then the game, plain.
+  const std::string a = std::string(MW3_TEST_TMP) + "/launcher_kit_a";
+  stand_in(a, found.c_str(), look.c_str());
+  const LauncherRun r = run(a, "launcher_kit_a_run", "next,next,next,press,next,press", {{"MW3_LAUNCHER_GO", "1"}});
+  const std::string asked = read(a + "/asked"), started = read(a + "/started");
+  std::printf("kit setup: asked %d lines, started \"%s\"\n", static_cast<int>(std::count(asked.begin(), asked.end(), '\n')), started.c_str());
+  EXPECT(r.exited && has(r.log, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, BACK") && has(r.log, "found plate: CHI.zip (A download of Inception.)"));
+  EXPECT(has(r.log, "game files into /user/install") && has(r.log, "work: INSTALLING INCEPTION REBUILD") && has(r.log, "Inception is set up."));
+  EXPECT(asked.find("--setup --search\n--setup --look /copy/CHI.zip\n--setup --install /copy/CHI.zip\n--status\n") != std::string::npos);
+  EXPECT(started == "plain 0\n");
+  // Nothing found: the picker, whose file goes to the game as it is (no folder taken for it); CHANGE FOLDER's folder asked for.
+  const std::string b = std::string(MW3_TEST_TMP) + "/launcher_kit_b", to = b + "/drive";
+  stand_in(b, "", look.c_str());
+  fs::create_directories(to);
+  std::ofstream(b + "/BTECH.EXE") << "x";
+  const LauncherRun p = run(b, "launcher_kit_b_run", "next,next,next,press,next,press",
+                            {{"MW3_LAUNCHER_GO", "1"}, {"MW3_LAUNCHER_PICKER", "path:" + b + "/BTECH.EXE"}, {"MW3_LAUNCHER_FILES_TO", to}});
+  const std::string asked_b = read(b + "/asked");
+  EXPECT(p.exited && has(p.log, "picker asked for") && has(asked_b, ("--setup --look " + b + "/BTECH.EXE\n").c_str()));
+  EXPECT(has(asked_b, ("--setup --install " + b + "/BTECH.EXE --folder " + to + "\n").c_str()));  // empty: the game's as it is
+  // Refused: why on the find screen; nothing installed or started.
+  const std::string c = std::string(MW3_TEST_TMP) + "/launcher_kit_c";
+  stand_in(c, found.c_str(), "\"ok\": false, \"summary\": \"No copy of it there.\"");
+  const LauncherRun n = run(c, "launcher_kit_c_run", "next,next,next,press,next,press", {{"MW3_LAUNCHER_GO", "1"}});
+  EXPECT(n.exited && has(n.log, "No copy of it there.") && !has(read(c + "/asked"), "--install") && read(c + "/started").empty());
+  // Its files in already (2026-11-24): the gear's GAME FILES opens a picker, never the search, which finds the copy in
+  // use and goes home; the pick, a .zip, is copied in. The same .zip given to LINK A COPY is game files too.
+  const std::string in_use = ", \"path\": \"/user/install\"";
+  std::string gone[2];
+  int which = 0;
+  for (const char* nav : {"next,next,next,next,press,next,press,next,press", "next,next,next,next,press,next,next,next,press"}) {
+    const std::string e = gone[which] = std::string(MW3_TEST_TMP) + "/launcher_kit_ready" + std::to_string(which);
+    stand_in(e, in_use.c_str(), look.c_str());
+    std::ofstream(e + "/done") << "x";
+    std::ofstream(e + "/CHI.zip") << "x";
+    if (which == 1) {  // installed by the launcher: LINK A COPY is there
+      fs::create_directories(e + "/games/chi");
+      fs::rename(e + "/chi", e + "/games/chi/chi");
+      std::ofstream(e + "/games/chi/rebuild-game.txt") << "# x\ngame=chi\ntag=chi-v1.0.0\nfile=x\nsha256=x\nfrom=github\n";
+      std::ofstream(e + "/games/rebuild-games.txt") << "# x\n";
+    }
+    const LauncherRun g = run(e, ("launcher_kit_ready_run" + std::to_string(which)).c_str(), nav,
+                              {{"MW3_LAUNCHER_GO", "1"}, {"MW3_LAUNCHER_PICKER", "path:" + e + "/CHI.zip"}});
+    const std::string asked_e = read(e + "/asked");
+    EXPECT(g.exited && has(g.log, which ? "screen game: GAME FILES, UNINSTALL, LINK A COPY ALREADY INSTALLED, INSTALL FROM A DOWNLOADED FILE, BACK\n" : "screen game: GAME FILES, BACK\n") && has(g.log, "screen find: PICK A FILE, PICK A FOLDER, BACK\n"));
+    EXPECT(has(g.log, "the file picker asked for") && !has(asked_e, "--search") && has(asked_e, ("--setup --install " + e + "/CHI.zip\n").c_str()));
+    EXPECT(has(g.log, "Inception is set up."));
+    ++which;
+  }
+  // Found by its own search, not set up (2026-11-25): MechWarrior 1 Rebuild says ready with that note, and PLAY goes
+  // through the launcher's screens all the same; set up after, it starts.
+  const std::string s = std::string(MW3_TEST_TMP) + "/launcher_kit_searched";
+  stand_in(s, found.c_str(), look.c_str(), "mw1r", "mech1");
+  std::ofstream(s + "/searched") << "x";
+  const LauncherRun q = run(s, "launcher_kit_searched_run", "next,next,next,press,next,press", {{"MW3_LAUNCHER_GO", "1"}, {"MW3_CHI_BIN", ""}, {"MW3_MW1R_BIN", s + "/mw1r"}});
+  const std::string asked_s = read(s + "/asked"), started_s = read(s + "/started");
+  std::printf("kit setup, found by its search: started \"%s\"\n%s", started_s.c_str(), asked_s.c_str());
+  EXPECT(q.exited && has(q.log, "Game files found, not set up yet") && has(q.log, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, BACK"));
+  EXPECT(has(q.log, "work: INSTALLING MECHWARRIOR 1 REBUILD") && has(asked_s, "--setup --install /copy/CHI.zip\n--status\n") && started_s == "plain 0\n");
+  // A program is a game's own by its --status: Inception's is not MechWarrior 1 Rebuild's, whatever mw3.cfg says.
+  const std::string w = std::string(MW3_TEST_TMP) + "/launcher_kit_wrong";
+  stand_in(w, found.c_str(), look.c_str());
+  for (const char* game : {"mw1r", "chi"}) {
+    const LauncherRun l = run_launcher_with("launcher_kit_wrong_run", "exit 0", nullptr,
+                                            {{"MW3_GAMES_API", "file://" + w + "/api/{repo}.json"}, {"MW3_GAMES_DIR", w + "/games"}, {"MW3_LAUNCHER_FRAMES", "60"}},
+                                            [&](const std::string& d) {
+                                              fs::create_directories(d + "/wd/music"), std::ofstream(d + "/wd/music/track02.wav") << "x";
+                                              std::ofstream(d + "/wd/mw3.cfg") << "link_" << game << "=" << w << "/chi\n";
+                                            }, false);
+    const bool refused = has(l.log, ("the linked " + w + "/chi is gone or not this game's now").c_str());
+    std::printf("kit setup: Inception linked as %s: refused %d\n", game, refused);
+    EXPECT(l.exited && refused == !std::strcmp(game, "mw1r"));
+  }
+  for (const std::string& d : {a, b, c, gone[0], gone[1], s, w})
+    if (!check::failures) fs::remove_all(d, ec);
+}
+
+// A present that does not wait for the display (macOS: a window not on screen) does not run away: 1.5.0 drew some 950
+// frames a second behind a fullscreen game, and its drawables took tens of gigabytes. MW3_LAUNCHER_UNPACED stands in.
+TEST(sdl_program_launcher_never_runs_away) {
+  const LauncherRun r = run_launcher_with("launcher_unpaced", "exit 0", nullptr, {{"MW3_LAUNCHER_UNPACED", "1"}, {"MW3_LAUNCHER_FRAMES", "600"}},
+                                          [](const std::string& d) {
+                                            std::filesystem::create_directories(d + "/wd/music");
+                                            std::ofstream(d + "/wd/music/track02.wav") << "x";
+                                          }, false);
+  const size_t at = r.log.find("600 frames, ");
+  const double fps = at == std::string::npos ? -1 : std::atof(r.log.c_str() + at + 12);
+  std::printf("unpaced: %.1f frames a second\n", fps);
+  EXPECT(r.exited && fps > 10 && fps < 600);  // a tenth over the display's, at most a 500 Hz one's
+}
+
+// The movies converted in the launcher (a first start sat 44 s on
 // "Starting MechWarrior 3..." while mw3 did it): a found install's AVIs go
 // through the importer (here a stand-in, MW3_IMPORTER, as mw3import: its
 // "progress K N name" lines, the .fmv files) on the work screen before the
@@ -7439,7 +9607,178 @@ TEST(sdl_program_launcher_converts_the_movies_before_the_game) {
   EXPECT(r.exited && !r.args.empty() && seen(r.log, "work: CONVERTING THE MOVIES") && seen(r.log, "the game's first frame"));
   EXPECT(r.log.find("work: CONVERTING THE MOVIES") < r.log.find("the game's first frame"));
   EXPECT(std::filesystem::exists(wd + "/video/c1.fmv") && std::filesystem::exists(wd + "/video/intro.fmv"));
+  // b4: through mw3's --setup --first-run movies, its stages as the launcher's own convert said them.
+  EXPECT(seen(r.log, "games: mw3: --setup --first-run") && seen(r.log, "work stage: Converting the movies (2 of 2)\n") &&
+         seen(r.log, "2 movies converted for this computer."));
+  // Told not to (MW3_NO_IMPORT, as --no-import): the status's pending movies left alone, the game started.
+  auto plain = env;
+  plain.push_back({"MW3_NO_IMPORT", "1"});
+  const LauncherRun n = run_launcher_with("launcher_convert_none", "READY\nsleep 1", nullptr, plain, music);
+  const std::string nwd = std::string(MW3_TEST_TMP) + "/launcher_convert_none/wd";
+  EXPECT(n.exited && !n.args.empty() && !seen(n.log, "work: CONVERTING THE MOVIES") && !seen(n.log, "--setup --first-run") &&
+         !std::filesystem::exists(nwd + "/video/c1.fmv"));
+  // The game files in a folder of the game's own (2026-11-22; MW3_LAUNCHER_FILES_TO standing in for its card's first
+  // DOWNLOAD, the pick an older rebuild's copy so it is copied there): the converted movies there too, beside
+  // install/, none in the user folder; the music looked for there as well (a track there: no notes).
+  std::ofstream(root + "/cd/mw3-install.txt") << "x";
+  const std::string to = root + "/drive", game = to + "/MechWarrior 3";
+  auto into = env;
+  into.push_back({"MW3_LAUNCHER_FILES_TO", to});
+  const LauncherRun g = run_launcher_with("launcher_convert_to", "READY\nsleep 1", nullptr, into, [game](const std::string&) {
+    std::filesystem::create_directories(game + "/music");  // the game's folder as its card's INSTALL left it: ours, marked
+    std::ofstream(game + "/rebuild-games.txt") << "# x\n";
+    std::ofstream(game + "/rebuild-game-folder.txt") << "# x\ngame=mw3\n";
+    std::ofstream(game + "/music/track02.wav") << "x";
+  });
+  const std::string wd2 = std::string(MW3_TEST_TMP) + "/launcher_convert_to/wd";
+  std::printf("convert into the game's folder: .fmv there %d, none in the user folder %d, no music note %d\n",
+              std::filesystem::exists(game + "/video/c1.fmv") && std::filesystem::exists(game + "/video/intro.fmv"),
+              !std::filesystem::exists(wd2 + "/video", ec), !seen(g.log, "note: No music yet"));
+  EXPECT(g.exited && !g.args.empty() && seen(g.log, "work: CONVERTING THE MOVIES") && seen(g.log, "the game's first frame"));
+  EXPECT(std::filesystem::exists(game + "/video/c1.fmv") && std::filesystem::exists(game + "/video/intro.fmv"));
+  EXPECT(!std::filesystem::exists(wd2 + "/video", ec) && !seen(g.log, "note: No music yet"));
   std::filesystem::remove_all(root, ec);
+}
+
+// The importer's progress as it comes (seen on Arch Linux, 1.1.1: "converting movies kinda gets
+// stuck"): SDL's process pipes are non-blocking, and the reader took the first empty read for the
+// end, then waited for the importer to finish with the bar where it stood and CANCEL deaf. A
+// stand-in importer pausing between its lines: every line heard; a stop at the first movie kills
+// it before the last is made.
+TEST(sdl_importer_progress_is_followed_while_it_pauses) {
+  const std::string root = std::string(MW3_TEST_TMP) + "/importer_pauses";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root + "/cd/VIDEO", ec);
+  std::filesystem::create_directories(root + "/wd", ec);
+  for (const char* m : {"A.AVI", "B.AVI", "C.AVI"}) std::ofstream(root + "/cd/VIDEO/" + m) << "x";
+  const std::string importer = root + "/mw3import";
+  {
+    std::ofstream sh(importer);
+    sh << "#!/bin/sh\nS=; W=\nwhile [ $# -gt 0 ]; do case \"$1\" in --install) S=$2; shift;; --write-dir) W=$2; shift;; esac; shift; done\n"
+          "mkdir -p \"$W/video\"; : > \"$W/stand-in-ran\"; sleep 0.3; echo progress 0 3; K=0\nfor N in a b c; do sleep 0.3; : > \"$W/video/$N.fmv\"; "
+          "K=$((K+1)); echo progress $K 3 $N; done\n";
+  }
+  std::filesystem::permissions(importer, std::filesystem::perms::owner_all, ec);
+  // In SDL's own environment: importer_path reads SDL_getenv, whose copy an earlier test in the same
+  // process has already made (a setenv then goes unseen, and build/mw3import ran on the fake AVIs).
+  SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "MW3_IMPORTER", importer.c_str(), true);
+  std::vector<std::string> heard;
+  EXPECT(sdlfe::movies_missing(root + "/cd", root + "/wd") == 3);
+  const int all = sdlfe::run_importer(root + "/cd", root + "/wd", [&](int done, int total, const std::string& name) {
+    heard.push_back(std::to_string(done) + "/" + std::to_string(total) + (name.empty() ? "" : " " + name));
+    return true;
+  });
+  std::string said;
+  for (const std::string& h : heard) said += (said.empty() ? "" : ", ") + h;
+  std::printf("  the whole import: %d, heard %s\n", all, said.c_str());
+  EXPECT(std::filesystem::exists(root + "/wd/stand-in-ran"));  // the stand-in, not a real mw3import
+  EXPECT(all == 0 && heard == (std::vector<std::string>{"0/3", "1/3 a", "2/3 b", "3/3 c"}));
+  EXPECT(sdlfe::movies_missing(root + "/cd", root + "/wd") == 0);
+  std::filesystem::remove_all(root + "/wd/video", ec);
+  heard.clear();
+  const uint64_t t0 = SDL_GetTicks();
+  const int stopped = sdlfe::run_importer(root + "/cd", root + "/wd", [&](int done, int, const std::string&) {
+    heard.push_back(std::to_string(done));
+    return done < 1;  // CANCEL as the first movie is done
+  });
+  const uint64_t took = SDL_GetTicks() - t0;
+  const bool c_made = std::filesystem::exists(root + "/wd/video/c.fmv");
+  std::printf("  stopped at the first: %d, heard %zu, %llu ms, the last made %d\n", stopped, heard.size(),
+              static_cast<unsigned long long>(took), c_made);
+  EXPECT(stopped == 1 && heard.size() == 2 && !c_made && took < 2000);  // (the stand-in shell's sleep holds the pipe a moment)
+  SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "MW3_IMPORTER");
+  std::filesystem::remove_all(root, ec);
+}
+
+// An install's VIDEO beside the converted movies' video on a case-sensitive disk (the install and
+// the data in one folder): every case of the folder is read, by the launcher's count and by
+// mw3import, so a movie left over after a stopped or failed run is still found (zutl::any_case
+// took the exact "video", the converted ones, and the AVIs were never seen again).
+// A compact original's movie (docs/compact.md): <name>.webm beside its .flac and .fmvh counts as one to convert until
+// its .fmv is made, as an .avi does.
+TEST(sdl_compact_movies_count_as_missing) {
+  const std::string root = std::string(MW3_TEST_TMP) + "/compact_movies";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root + "/video", ec);
+  for (const char* m : {"c1.webm", "c1.flac", "c1.fmvh", "c2.webm", "c2.flac", "c2.fmvh"}) std::ofstream(root + "/video/" + m) << "x";
+  EXPECT(sdlfe::movies_missing(root, root) == 2);
+  std::ofstream(root + "/video/c1.fmv") << "x";
+  EXPECT(sdlfe::movies_missing(root, root) == 1);
+  std::filesystem::remove_all(root, ec);
+}
+
+TEST(sdl_movies_found_in_every_case_of_the_video_folder) {
+  const char* cs = SDL_getenv("MW3_CASE_TMP");  // a case-sensitive folder (a disk image on the Mac)
+  const std::string root = (cs ? std::string(cs) : std::string(MW3_TEST_TMP)) + "/video_cases";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root + "/VIDEO", ec);
+  std::filesystem::create_directories(root + "/video", ec);
+  for (const char* m : {"A.AVI", "B.AVI"}) std::ofstream(root + "/VIDEO/" + m) << "not an avi";
+  std::ofstream(root + "/video/a.fmv") << "x";
+  const bool two = std::filesystem::exists(root + "/VIDEO/A.AVI") && std::filesystem::exists(root + "/video/a.fmv") &&
+                   !std::filesystem::equivalent(root + "/VIDEO", root + "/video", ec);
+  if (!two) {  // a case-insensitive disk (the Mac's usual): one folder, nothing to check
+    std::printf("  this disk folds case: skipped\n");
+    std::filesystem::remove_all(root, ec);
+    return;
+  }
+  const int missing = sdlfe::movies_missing(root, root);
+  std::printf("  folders %zu, missing %d\n", sdlfe::video_dirs(root).size(), missing);
+  EXPECT(sdlfe::video_dirs(root).size() == 2 && missing == 1);
+#ifdef MW3_IMPORT_BIN
+  const std::string cmd = std::string(MW3_IMPORT_BIN) + " --install '" + root + "' --write-dir '" + root + "' --missing 2>/dev/null";
+  std::string out;
+  if (FILE* p = popen(cmd.c_str(), "r")) {
+    char line[256];
+    while (std::fgets(line, sizeof line, p)) out += line;
+    pclose(p);
+  }
+  std::printf("  mw3import: %s", out.substr(0, out.find('\n') + 1).c_str());
+  EXPECT(out.rfind("progress 0 1\n", 0) == 0);  // b alone (it fails to convert: not an AVI)
+#endif
+  std::filesystem::remove_all(root, ec);
+}
+
+// No Vulkan on Linux (a player on Arch, 1.1.1: the game's fatal box, "No supported SDL_GPU backend
+// found!", until lib32-vulkan-intel brought the 64-bit driver along): the launcher, whose window needs
+// no Vulkan, says what to install at its start and on PLAY, and never starts the game without it;
+// TRY AGAIN checks again. MW3_VULKAN_CHECK answers for the checks (any system).
+TEST(sdl_vulkan_help_names_the_packages) {
+  const std::string none = sdlfe::vulkan_help(sdlfe::Vulkan::kOk);
+  const std::string loader = sdlfe::vulkan_help(sdlfe::Vulkan::kNoLoader), driver = sdlfe::vulkan_help(sdlfe::Vulkan::kNoDriver);
+  auto has = [](const std::string& t, const char* w) { return t.find(w) != std::string::npos; };
+  EXPECT(none.empty());
+  for (const std::string* t : {&loader, &driver})
+    for (const char* w : {"64-bit", "not the lib32", "vulkan-icd-loader", "vulkan-intel", "vulkan-radeon", "nvidia-utils",
+                          "libvulkan1", "mesa-vulkan-drivers", "vulkan-loader"})
+      EXPECT(has(*t, w));
+  EXPECT(has(loader, "no Vulkan library") && has(driver, "no Vulkan driver"));
+  setenv("MW3_VULKAN_CHECK", "noloader", 1);
+  EXPECT(sdlfe::vulkan_check() == sdlfe::Vulkan::kNoLoader);
+  setenv("MW3_VULKAN_CHECK", "nodriver", 1);
+  EXPECT(sdlfe::vulkan_check() == sdlfe::Vulkan::kNoDriver);
+  unsetenv("MW3_VULKAN_CHECK");
+#if !defined(__linux__)
+  EXPECT(sdlfe::vulkan_check() == sdlfe::Vulkan::kOk);  // only Linux draws through Vulkan
+#endif
+}
+
+TEST(sdl_program_launcher_says_what_vulkan_needs_and_holds_play) {
+  auto count = [](const std::string& log, const std::string& w) {
+    int n = 0;
+    for (size_t at = 0; (at = log.find(w, at)) != std::string::npos; ++at) ++n;
+    return n;
+  };
+  const auto env = std::vector<std::pair<std::string, std::string>>{
+      {"MW3_VULKAN_CHECK", "nodriver"}, {"MW3_LAUNCHER_FRAMES", "60"}, {"MW3_LAUNCHER_NAV", "next,press"}};
+  const LauncherRun r = run_launcher_with("launcher_vulkan", "READY\nsleep 1", nullptr, env);
+  const int said = count(r.log, "needs Vulkan graphics"), again = count(r.log, "Vulkan checked again: still missing");
+  std::printf("  said %d times, checked again %d, the game started %d, exited %d\n", said, again, !r.args.empty(), r.exited);
+  EXPECT(r.exited && r.args.empty() && !r.game_finished);  // the game never started
+  EXPECT(said >= 2 && again == 1);                           // at the start, on PLAY and on TRY AGAIN
 }
 
 // The system's picker blocks while it comes up (about a second on the Mac, 9 s
@@ -7452,20 +9791,26 @@ TEST(sdl_program_launcher_says_the_picker_is_opening_before_it_asks) {
   std::filesystem::remove_all(dir, ec);
   std::filesystem::create_directories(dir + "/wd", ec);
   const std::string shot = dir + "/ask.bmp";
+  // INSTALL FROM A DOWNLOADED FILE pressed on the main screen (b5: before, the raw port's PLAY ORIGINAL asked for its
+  // folder here); music there, so no first notes come before it.
+  std::filesystem::create_directories(dir + "/wd/music", ec);
+  std::ofstream(dir + "/wd/music/track02.wav") << "x";
+  setenv("MW3_LAUNCHER_INSTALL_FILE", "1", 1);
+  setenv("MW3_GAMES_DIR", (dir + "/games").c_str(), 1);  // never this computer's own games folder
   setenv("MW3_LAUNCHER_PICKER", "cancel", 1);
   setenv("MW3_LAUNCHER_PICKER_SHOT", shot.c_str(), 1);
   setenv("MW3_LAUNCHER_FRAMES", "20", 1);
-  const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--launcher-mw1", "--window", "640x480", "--nosound", "--hidden"},
-                                   dir + "/launcher.log");
+  const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound", "--hidden"}, dir + "/launcher.log");
   unsetenv("MW3_LAUNCHER_FRAMES");
   unsetenv("MW3_LAUNCHER_PICKER_SHOT");
   unsetenv("MW3_LAUNCHER_PICKER");
+  unsetenv("MW3_GAMES_DIR"), unsetenv("MW3_LAUNCHER_INSTALL_FILE");
   int status = 0;
   const bool exited = waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0;
   std::ifstream f(dir + "/launcher.log");
   const std::string log((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   const size_t frame = log.find("first frame shown"), notice = log.find("the picker's notice shown"),
-               asked = log.find("the folder picker asked for"), answered = log.find("the picker answered (cancelled)");
+               asked = log.find("the file picker asked for"), answered = log.find("the picker answered (cancelled)");
   std::printf("the picker's notice: exited %d, first frame %d, notice %d, asked %d, answered %d\n", exited, frame != std::string::npos,
               notice != std::string::npos, asked != std::string::npos, answered != std::string::npos);
   EXPECT(exited);
@@ -7488,15 +9833,805 @@ TEST(sdl_program_launcher_says_the_picker_is_opening_before_it_asks) {
   std::filesystem::remove_all(dir, ec);
 }
 
-// GAME FILES (Owen, 2026-11-02): the find screen at any time, by keys or a
+// The movies' Indeo codec loaded safely (2026-11-28; Windows' helper loads it): a private copy in the user folder is
+// what is loaded; the build MW3 shipped from anywhere; another build from a player's own copy, but never from an
+
+// all-users family folder every user can write (refused, said, no copy left).
+TEST(sdl_indeo_codec_is_a_checked_private_copy) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/indeo_codec";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const std::string shared = dir + "/Program Files/BattleTech", wd = dir + "/user";
+  const std::string family = shared + "/MechWarrior 3/install", own = dir + "/MicroProse/MechWarrior 3";
+  for (const std::string& d : {family, own, wd}) fs::create_directories(d, ec);
+  const std::string shipped = std::string(MW3_GAME_DIR) + "/Ir50_32.dll";
+  if (!fs::exists(shipped, ec)) return;
+  std::string why;
+  // The shipped build, in the shared family folder (named in lower case there): its private copy.
+  fs::copy_file(shipped, family + "/ir50_32.dll", ec);
+  std::string got = sdlfe::safe_codec(family, wd, {shared}, &why);
+  EXPECT(got == wd + "/codec/Ir50_32.dll" && why.empty() && rekit::sha256_path_hex(got) == sdlfe::kIndeoSha256);
+  // Another build there: refused, said, the copy gone.
+  std::ofstream(family + "/ir50_32.dll", std::ios::trunc) << "planted";
+  got = sdlfe::safe_codec(family, wd, {shared}, &why);
+  std::printf("  planted: %s\n", why.c_str());
+  EXPECT(got.empty() && why.find("is not the one MechWarrior 3 shipped") != std::string::npos && !fs::exists(wd + "/codec/Ir50_32.dll", ec));
+  // Another build in a player's own copy (outside every shared folder): loaded from its private copy, as before.
+  std::ofstream(own + "/Ir50_32.dll") << "another country's";
+  got = sdlfe::safe_codec(own, wd, {shared}, &why);
+  std::ifstream f(got);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  EXPECT(got == wd + "/codec/Ir50_32.dll" && why.empty() && text == "another country's");
+  // None in the install, or no user folder: nothing.
+  EXPECT(sdlfe::safe_codec(wd, wd, {shared}, &why).empty() && sdlfe::safe_codec(own, "", {shared}, &why).empty());
+  auto u8p = [](const std::string& x) { return fs::u8path(x); };
+  // A user folder and an install named outside ASCII (a player Jörg; UTF-8 throughout, never the ANSI code page): the
+  // codec is found, copied, checked and its path given back in UTF-8 as it is on disk.
+  const std::string named = dir + "/J\xc3\xb6rg \xc3\x9cmlaut \xe6\x97\xa5\xe6\x9c\xac";
+  const std::string named_install = named + "/MechWarrior 3", named_wd = named + "/AppData/BattleTech/MechWarrior 3";
+  for (const std::string& d : {named_install, named_wd})
+    fs::create_directories(u8p(d), ec);
+  fs::copy_file(shipped, u8p(named_install) / "Ir50_32.dll", ec);
+  got = sdlfe::safe_codec(named_install, named_wd, {shared}, &why);
+  std::printf("  named: %s\n", got.c_str());
+  EXPECT(got == named_wd + "/codec/Ir50_32.dll" && why.empty() &&
+         fs::is_regular_file(u8p(got), ec));
+  // Planted there, inside an all-users family folder named outside ASCII: refused all the same.
+  std::ofstream(u8p(named_install) / "Ir50_32.dll", std::ios::trunc) << "planted";
+  got = sdlfe::safe_codec(named_install, named_wd, {named}, &why);
+  EXPECT(got.empty() && why.find(named_install) != std::string::npos);
+  fs::remove_all(dir, ec);
+}
+
+// One variable set for a test's spawned programs, put back as it was after.
+struct ProcessEnvVar {
+  std::string name, old;
+  bool had = false;
+  ProcessEnvVar(const char* n, const char* v) : name(n) {
+    if (const char* o = std::getenv(n)) had = true, old = o;
+    setenv(n, v, 1);
+  }
+  ~ProcessEnvVar() { had ? (void)setenv(name.c_str(), old.c_str(), 1) : (void)unsetenv(name.c_str()); }
+};
+
+// An AppImage's variables inherited (2026-11-28): the launcher's AppImage starts a copy of MW3 from a tarball, which
+// gets its APPIMAGE and APPDIR. That copy is no AppImage: not its install kind, its in-game UPDATE's target, its
+// program_dir or its mount (own_appimage, as the kit's self_path). Only a program inside $APPDIR runs from $APPIMAGE.
+TEST(sdl_own_appimage_never_an_inherited_one) {
+  const char* launcher = "/home/p/Applications/BattleTech-x86_64.AppImage";
+  // A tarball copy started by the launcher's AppImage: not one.
+  EXPECT(sdlfe::own_appimage("/home/p/Games/MechWarrior 3/mw3", launcher, "/tmp/.mount_BattlaBc12").empty());
+  // MW3's own AppImage: its program inside its mount.
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", "/home/p/Mech3-x86_64.AppImage", "/tmp/.mount_Mech3xY9") ==
+         "/home/p/Mech3-x86_64.AppImage");
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", "/home/p/Mech3-x86_64.AppImage", "/tmp/.mount_Mech3xY9/") ==
+         "/home/p/Mech3-x86_64.AppImage");
+  // A mount whose name only begins like the program's folder: not its own.
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", launcher, "/tmp/.mount_Mech3").empty());
+  // Half the variables, or none: not one.
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", nullptr, "/tmp/.mount_Mech3xY9").empty());
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", launcher, nullptr).empty());
+  // This test program, with the launcher's variables inherited: none of its own (on Linux through /proc/self/exe).
+  ProcessEnvVar ai("APPIMAGE", launcher), ad("APPDIR", "/tmp/.mount_BattlaBc12");
+  EXPECT(sdlfe::own_appimage().empty());
+}
+
+// The game's folder L (2026-11-28; the kit's DESIGN.md, Where a game lives, and Existing installs): a folder package's
+// L marked on a start, the user folder's install/ (MW3's own copy) moved into L/install once and mw3.cfg following;
+// a player's copy, a folder holding other files and a development build never touched.
+// The game the launcher starts sees MW3_LAUNCHER_WATCHES only when the launcher shows its crash box (a mount's game);
+// otherwise not at all, so the game shows its own (an empty value had turned it off, and no box showed).
+TEST(sdl_launcher_watch_reaches_the_game_only_when_watching) {
+  auto child_env = [] {
+#if defined(_WIN32)
+    const char* args[] = {"cmd.exe", "/c", "set", nullptr};
+#else
+    const char* args[] = {"/usr/bin/env", nullptr};
+#endif
+    std::string out;
+    if (SDL_Process* p = SDL_CreateProcess(args, true)) {
+      size_t n = 0;
+      int code = -1;
+      if (void* d = SDL_ReadProcess(p, &n, &code)) out.assign(static_cast<const char*>(d), n), SDL_free(d);
+      SDL_DestroyProcess(p);
+    }
+    return out;
+  };
+  const bool had = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES") != nullptr;
+  const std::string was = had ? SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES") : "";
+  SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES", "1", true);  // a watched game started before
+  sdlfe::games::tell_game_watched(false);
+  const std::string unwatched = child_env();
+  EXPECT(unwatched.find("PATH") != std::string::npos);  // the child ran and printed its environment
+  EXPECT(unwatched.find("MW3_LAUNCHER_WATCHES") == std::string::npos);
+  sdlfe::games::tell_game_watched(true);
+  const std::string watched = child_env();
+  EXPECT(watched.find("MW3_LAUNCHER_WATCHES=1") != std::string::npos);
+  std::printf("  unwatched child: %s; watched child: %s\n",
+              unwatched.find("MW3_LAUNCHER_WATCHES") == std::string::npos ? "no variable" : "has it",
+              watched.find("MW3_LAUNCHER_WATCHES=1") != std::string::npos ? "=1" : "missing");
+  if (had) SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES", was.c_str(), true);
+  else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES");
+}
+
+// The game's files left in an earlier game folder X of ours (docs/upgrade-audit.md, gap 6): an older update installed
+// the program in place in its old default (Program Files, or the user's Programs folder), the game moved its files
+// there, the next update moved the program into the family folder. They follow into L's (Setup-made, empty) install/,
+// the movies too, music/ never; X goes once empty. Not: L's install/ holding its own, a program still in X, another
+// game's mark.
+TEST(sdl_game_folder_takes_an_earlier_game_folders_install) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_earlier";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  // X in the old default under `programs`, L in the family folder beside it, the user folder with a pilot and
+  // install= naming X's copy.
+  struct Layout { fs::path x, l, wd; };
+  auto layout = [&](const std::string& name, const char* programs, const char* key) {
+    const fs::path top = dir / name / programs;
+    Layout o{top / "MechWarrior 3 Rebuild", top / "BattleTech" / "MechWarrior 3", dir / name / "user"};
+    put(o.x / "rebuild-game-folder.txt", std::string("# ours\ngame=") + key + "\n");
+    put(o.x / "install" / "mw3-install.txt", "ours\n"), put(o.x / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+    put(o.x / "video" / "intro.fmv", "converted"), fs::create_directories(o.x / "music");
+    put(o.l / "mw3", "program");
+    put(o.l / "rebuild-files.sha256", rekit::sha256_path_hex(o.l / "mw3") + "  mw3\n");
+    put(o.l / "rebuild-game-folder.txt", "game=mw3\n");
+    fs::create_directories(o.l / "install"), fs::create_directories(o.l / "video");  // the Setup's [Dirs]
+    put(o.wd / "pilots" / "Deathstalker.mw3", "pilot");
+    sdlfe::save_install(o.wd.string(), (o.x / "install").string());
+    return o;
+  };
+  auto settle = [&](const Layout& o, const char* tag) {
+    const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(o.wd.string(), (o.x / "install").string(), o.l.string());
+    for (const std::string& line : g.log) std::printf("  %s: %s\n", tag, line.c_str());
+    return g;
+  };
+  for (const char* programs : {"Program Files", "Local/Programs"}) {
+    const Layout o = layout(std::string("a-") + (programs[0] == 'P' ? "pf" : "local"), programs, "mw3");
+    const sdlfe::GameFolderSettle g = settle(o, programs);
+    EXPECT(text(o.l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(o.l / "video" / "intro.fmv") == "converted");
+    EXPECT(!fs::exists(o.x) && g.install == (o.l / "install").make_preferred().string() &&
+           text(o.wd / "mw3.cfg").find("install=" + g.install) != std::string::npos);
+    EXPECT(text(o.wd / "pilots" / "Deathstalker.mw3") == "pilot");
+    EXPECT(settle(o, "again").install.empty());  // nothing more
+  }
+  // X's music holding tracks: never moved, X and its mark stay with it.
+  {
+    const Layout o = layout("b", "Program Files", "mw3");
+    put(o.x / "music" / "track02.ogg", "disc");
+    settle(o, "b");
+    EXPECT(text(o.l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(o.x / "music" / "track02.ogg") == "disc" &&
+           fs::exists(o.x / "rebuild-game-folder.txt") && !fs::exists(o.x / "install") && !fs::exists(o.x / "video"));
+  }
+  // L's install/ holding files of its own: no merge, both kept, install= unchanged.
+  {
+    const Layout o = layout("c", "Program Files", "mw3");
+    put(o.l / "install" / "mw3-install.txt", "L's own\n");
+    const sdlfe::GameFolderSettle g = settle(o, "c");
+    EXPECT(g.install.empty() && text(o.x / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
+           text(o.l / "install" / "mw3-install.txt") == "L's own\n" &&
+           text(o.wd / "mw3.cfg").find("install=" + (o.x / "install").string()) != std::string::npos);
+  }
+  // A program still in X (a copy installed there), or another game's mark: nothing touched.
+  for (const char* what : {"program", "mark"}) {
+    const Layout o = layout(std::string("d-") + what, "Program Files", what[0] == 'm' ? "pm" : "mw3");
+    if (what[0] == 'p') put(o.x / "mw3.exe", "an installed copy");
+    const sdlfe::GameFolderSettle g = settle(o, what);
+    EXPECT(g.install.empty() && text(o.x / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && fs::is_empty(o.l / "install"));
+  }
+  fs::remove_all(dir, ec);
+}
+
+#if defined(__APPLE__)
+// A move whose checked copy is in L but whose source could not all be removed (on Windows a file held open, or no
+// right to delete; here an immutable file stands in): install= names L's copy at once, the leftover is recorded in the
+// user folder and retried at each start, only files whose checked copy is in L removed; the earlier game folder goes
+// once its leftovers do. A file of someone else's in the leftover stays, and the record with it.
+TEST(sdl_game_folder_retries_what_a_move_left_behind) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_left_behind";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  const fs::path top = dir / "Program Files", x = top / "MechWarrior 3 Rebuild", l = top / "BattleTech" / "MechWarrior 3",
+                 wd = dir / "user", held = x / "install" / "zbd" / "c1" / "gamez.zbd";
+  put(x / "rebuild-game-folder.txt", "game=mw3\n");
+  put(x / "install" / "mw3-install.txt", "ours\n"), put(held, "z"), put(x / "install" / "Mech3.exe.dat", "e");
+  put(l / "mw3", "program");
+  put(l / "rebuild-files.sha256", rekit::sha256_path_hex(l / "mw3") + "  mw3\n");
+  put(l / "rebuild-game-folder.txt", "game=mw3\n"), fs::create_directories(l / "install");
+  put(wd / "pilots" / "Deathstalker.mw3", "pilot");
+  sdlfe::save_install(wd.string(), (x / "install").string());
+  EXPECT(::chflags(held.c_str(), UF_IMMUTABLE) == 0);
+  auto settle = [&](const char* tag) {
+    const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd.string(), text(wd / "mw3.cfg").find("install=" + (x / "install").string()) !=
+                                                                                         std::string::npos ? (x / "install").string() : (l / "install").string(),
+                                                                    l.string());
+    for (const std::string& line : g.log) std::printf("  %s: %s\n", tag, line.c_str());
+    return g;
+  };
+  const sdlfe::GameFolderSettle first = settle("held");
+  bool by_hand = false, retried = false;
+  for (const std::string& line : first.log)
+    by_hand = by_hand || line.find("by hand") != std::string::npos, retried = retried || line.find("tried again at each start") != std::string::npos;
+  EXPECT(!by_hand && retried);  // one word for it: the game tries again, not the player by hand
+  EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
+         text(wd / "mw3.cfg").find("install=" + (l / "install").make_preferred().string()) != std::string::npos);
+  EXPECT(fs::exists(held) && fs::exists(wd / "install-left-behind.txt") && fs::exists(x / "rebuild-game-folder.txt"));
+  // Said once in the corner (MenuHooks::start_note), then retried quietly.
+  EXPECT(first.waiting.size() == 1 && first.waiting[0] == (x / "install").string());
+  const std::string said = sdlfe::mw3_settle_note(wd.string(), first.waiting);
+  EXPECT(said.find((x / "install").string()) != std::string::npos && said.find("tried again at the next start") != std::string::npos);
+  const sdlfe::GameFolderSettle again = settle("still held");  // tried again, still there: the record stays
+  EXPECT(fs::exists(held) && fs::exists(wd / "install-left-behind.txt"));
+  EXPECT(again.waiting == first.waiting && sdlfe::mw3_settle_note(wd.string(), again.waiting).empty());
+  // Released (the file closed): removed at the next start, the earlier game folder with it, the record gone.
+  ::chflags(held.c_str(), 0);
+  put(x / "install" / "zbd" / "c1" / "mine.txt", "someone's");  // nothing of L's: kept
+  put(x / "install" / "zbd" / "c1" / "same.txt", "AB"), put(l / "install" / "zbd" / "c1" / "same.txt", "CD");  // L's differs
+  settle("released");
+  EXPECT(!fs::exists(held) && text(x / "install" / "zbd" / "c1" / "mine.txt") == "someone's" &&
+         text(x / "install" / "zbd" / "c1" / "same.txt") == "AB" && fs::exists(wd / "install-left-behind.txt") && fs::exists(x));
+  fs::remove(x / "install" / "zbd" / "c1" / "mine.txt"), fs::remove(x / "install" / "zbd" / "c1" / "same.txt");
+  const sdlfe::GameFolderSettle cleared = settle("cleared");
+  EXPECT(!fs::exists(x) && !fs::exists(wd / "install-left-behind.txt") && text(wd / "pilots" / "Deathstalker.mw3") == "pilot");
+  EXPECT(cleared.waiting.empty() && sdlfe::mw3_settle_note(wd.string(), cleared.waiting).empty() &&
+         !fs::exists(wd / "install-left-said.txt"));
+  // A record line for any other place (the record is a file anyone can edit), even one holding exactly L's files:
+  // dropped, nothing removed. Also one into another folder than L's.
+  const fs::path elsewhere = dir / "Documents" / "install", other_x = dir / "Somewhere" / "MechWarrior 3 Rebuild" / "install";
+  put(elsewhere / "zbd" / "c1" / "gamez.zbd", "z"), put(elsewhere / "mw3-install.txt", "ours\n");
+  put(other_x / "zbd" / "c1" / "gamez.zbd", "z"), put(other_x.parent_path() / "rebuild-game-folder.txt", "game=mw3\n");
+  put(wd / "install-left-behind.txt", elsewhere.string() + "\t" + (l / "install").string() + "\n" + other_x.string() + "\t" +
+                                          (dir / "Documents").string() + "\n" + (wd / "pilots").string() + "\t" + (l / "install").string() + "\n");
+  settle("untrusted");
+  EXPECT(text(elsewhere / "zbd" / "c1" / "gamez.zbd") == "z" && text(other_x / "zbd" / "c1" / "gamez.zbd") == "z" &&
+         text(wd / "pilots" / "Deathstalker.mw3") == "pilot" && !fs::exists(wd / "install-left-behind.txt"));
+  ::chflags(held.c_str(), 0);
+  fs::remove_all(dir, ec);
+}
+#endif
+
+#endif  // !_WIN32 (the old-installs tests run on Windows too: the PC run)
+// The old-installs tests' environment (ProcessEnvVar is the POSIX block's): set for the test, put back after.
+struct OldInstallsEnv {
+  std::string name, old;
+  bool had = false;
+  OldInstallsEnv(const char* n, const char* v) : name(n) {
+    if (const char* o = std::getenv(n)) had = true, old = o;
+    setenv(n, v, 1);
+  }
+  ~OldInstallsEnv() { had ? (void)setenv(name.c_str(), old.c_str(), 1) : (void)unsetenv(name.c_str()); }
+};
+
+// Old installs no uninstaller points to (ours, 2026-11-29; mw3_old_installs.h): under a check the machine's folders
+// come only from MW3_OLD_INSTALLS_ROOT (none without it); the built-in table is tools/package/known-files.txt and the
+// kit takes it; at a start an earlier Setup's folder loses only what is ours, a registered one, the launcher's (no
+// unins000.*) and this install's own stay, and what stayed is said once.
+TEST(sdl_old_installs_at_the_start) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "old_installs";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  EXPECT(std::getenv("RE_KIT_TEST") != nullptr);
+  unsetenv("MW3_OLD_INSTALLS_ROOT");
+  {
+    const sdlfe::OldInstallPlaces none = sdlfe::mw3_old_install_places();
+    EXPECT(none.programs.empty() && none.roots.empty());  // a check never looks at the machine's own folders
+  }
+  const fs::path root = dir / "machine", wd = dir / "user", own = dir / "own" / "MechWarrior 3";
+  OldInstallsEnv stand_in("MW3_OLD_INSTALLS_ROOT", root.string().c_str());
+  const sdlfe::OldInstallPlaces places = sdlfe::mw3_old_install_places();
+  EXPECT(places.programs == (std::vector<std::string>{(root / "pf64").string(), (root / "pf32").string(), (root / "userpf").string()}));
+  EXPECT(places.roots == (std::vector<std::string>{(root / "pf64" / "BattleTech").string(), (root / "userpf" / "BattleTech").string()}));
+  // The table built in is the file beside known_files.py, and the kit takes it whole.
+  std::string table_file = text(fs::path(MW3_ASSETS_FOR_TESTS).parent_path() / "tools" / "package" / "known-files.txt");
+  table_file.erase(std::remove(table_file.begin(), table_file.end(), '\r'), table_file.end());  // a CRLF checkout (core.autocrlf): the built-in text is LF
+  EXPECT(std::string(sdlfe::mw3_known_files_text()) == table_file);
+  rekit::OldInstallGame game;
+  std::string why;
+  EXPECT(sdlfe::mw3_old_install_game(places, wd.string(), &game, &why));
+  EXPECT(why.empty() && game.known_files.size() > 300 && game.key == "mw3" && game.app_ids.size() == 2 && game.folders.size() == 5);
+  EXPECT(game.players == (std::vector<std::string>{"music", "video"}) && game.user_folder == wd.string());
+  // An earlier Setup's folders: one whole, one with a file changed and a save, one registered, the launcher's.
+  auto setup_folder = [&](const fs::path& d, bool unins) {
+    put(d / "mw3.exe", "program"), put(d / "data" / "a.txt", "alpha");
+    put(d / "rebuild-files.sha256", rekit::sha256_path_hex(d / "mw3.exe") + "  mw3.exe\n" + rekit::sha256_path_hex(d / "data" / "a.txt") + "  data/a.txt\n");
+    put(d / "rebuild-game-folder.txt", "game=mw3\n");
+    if (unins) put(d / "unins000.dat", "dat"), put(d / "unins000.exe", "exe");
+  };
+  const fs::path whole = root / "pf64" / "MechWarrior 3 Rebuild", changed = root / "pf32" / "MechWarrior 3 Rebuild",
+                 registered = root / "userpf" / "MechWarrior 3 Rebuild", launcher = root / "userpf" / "BattleTech" / "MechWarrior 3";
+  setup_folder(whole, true), setup_folder(changed, true), setup_folder(registered, true), setup_folder(launcher, false);
+  setup_folder(own, true);
+#if !defined(_WIN32)
+  // One this user can't write (an all-users folder): left whole, said once, retried quietly after. (Windows: an ACL,
+  // not these bits; the kit's Windows run and the Setup twins cover it.)
+  const fs::path locked = root / "pf64" / "BattleTech" / "MechWarrior 3";
+  setup_folder(locked, true);
+  fs::permissions(locked / "data", fs::perms::owner_write, fs::perm_options::remove);
+  fs::permissions(locked, fs::perms::owner_write, fs::perm_options::remove);
+#endif
+  put(changed / "data" / "a.txt", "alpha, edited"), put(changed / "music" / "track02.ogg", "rip");
+  game.registered = [&] { return std::vector<fs::path>{registered}; };
+  const sdlfe::OldInstallsStart first = sdlfe::mw3_clear_old_installs(game, own.string(), wd.string());
+  for (const std::string& line : first.log) std::printf("  %s\n", line.c_str());
+  EXPECT(!fs::exists(whole));
+  EXPECT(text(changed / "data" / "a.txt") == "alpha, edited" && text(changed / "music" / "track02.ogg") == "rip" &&
+         !fs::exists(changed / "mw3.exe") && !fs::exists(changed / "unins000.exe"));
+  EXPECT(fs::exists(registered / "mw3.exe") && fs::exists(launcher / "mw3.exe") && fs::exists(own / "mw3.exe") && fs::exists(own / "unins000.exe"));
+  EXPECT(first.note.find(changed.string()) != std::string::npos && first.note.find(whole.string()) == std::string::npos);
+#if !defined(_WIN32)
+  EXPECT(fs::exists(locked / "mw3.exe") && fs::exists(locked / "unins000.exe") && first.note.find(locked.string()) != std::string::npos);
+#endif
+  const sdlfe::OldInstallsStart second = sdlfe::mw3_clear_old_installs(game, own.string(), wd.string());
+  for (const std::string& line : second.log) std::printf("  again: %s\n", line.c_str());
+  EXPECT(second.note.empty() && fs::exists(registered / "mw3.exe"));
+#if !defined(_WIN32)
+  EXPECT(fs::exists(locked / "mw3.exe") && fs::exists(wd / rekit::kOldInstallsSaid));
+  fs::permissions(locked, fs::perms::owner_write, fs::perm_options::add);
+  fs::permissions(locked / "data", fs::perms::owner_write, fs::perm_options::add);
+#endif
+  fs::remove_all(dir, ec);
+}
+
+// The places check for a Windows run (2026-11-29): what the real lookups name, the real folders only read and never
+// handed to clear_old_installs. Each candidate printed with what is in it (unins000.*, the record, the mark). On the
+// Mac and Linux the lookups name nothing; on Windows the three program folders and the roots, five folders a root.
+TEST(sdl_old_installs_real_places_listed) {
+  namespace fs = std::filesystem;
+  const char* kit = std::getenv("RE_KIT_TEST");
+  const std::string kept = kit ? kit : "";
+  unsetenv("RE_KIT_TEST");  // the real lookups: read here, nothing cleared
+  const sdlfe::OldInstallPlaces places = sdlfe::mw3_old_install_places();
+  if (kit) setenv("RE_KIT_TEST", kept.c_str(), 1);
+  EXPECT(std::getenv("RE_KIT_TEST") != nullptr || !kit);
+  rekit::OldInstallGame game;
+  std::string why;
+  EXPECT(sdlfe::mw3_old_install_game(places, MW3_TEST_TMP, &game, &why));
+  std::error_code ec;
+  for (const std::string& p : places.programs) std::printf("  program folder: %s\n", p.c_str());
+  for (const std::string& r : places.roots) std::printf("  family root: %s\n", r.c_str());
+  for (const std::string& f : game.folders) {
+    const fs::path d(f);
+    std::printf("  candidate: %s: %s%s%s%s\n", f.c_str(), fs::is_directory(d, ec) ? "there" : "none",
+                fs::exists(d / "unins000.exe", ec) || fs::exists(d / "unins000.dat", ec) ? ", unins000" : "",
+                fs::exists(d / "rebuild-files.sha256", ec) ? ", record" : "", fs::exists(d / rekit::kGameFolderMark, ec) ? ", mark" : "");
+  }
+#if defined(_WIN32)
+  EXPECT(places.programs.size() >= 2 && !places.roots.empty());
+  EXPECT(game.folders.size() == places.programs.size() + places.roots.size());
+#else
+  EXPECT(places.programs.empty() && places.roots.empty() && game.folders.empty());
+#endif
+}
+#if !defined(_WIN32)
+
+// A second user of an all-users install (docs/upgrade-audit.md): the first user's start filled L's install/ and video/;
+// the second user's has nothing of its own to move, reads L's copy in place (the game folder's own, ahead of anything
+// else) and its converted movies, and nothing is imported or written to mw3.cfg.
+TEST(sdl_game_folder_second_user_reads_l_in_place) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_second_user";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  const fs::path l = dir / "Program Files" / "BattleTech" / "MechWarrior 3", wd2 = dir / "user2";
+  put(l / "mw3", "program");
+  put(l / "rebuild-files.sha256", rekit::sha256_path_hex(l / "mw3") + "  mw3\n");
+  put(l / "rebuild-game-folder.txt", "game=mw3\n");
+  put(l / "install" / "mw3-install.txt", "ours\n"), put(l / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  put(l / "install" / "video" / "intro.avi", "the original's movie"), put(l / "video" / "intro.fmv", "converted");
+  fs::create_directories(wd2);
+  const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd2.string(), "", (l / "mw3").string());
+  for (const std::string& line : g.log) std::printf("  user 2: %s\n", line.c_str());
+  EXPECT(g.install.empty() && !fs::exists(wd2 / "install") && !fs::exists(wd2 / "video") && !fs::exists(wd2 / "mw3.cfg"));
+  const std::string own = sdlfe::own_game_files("mw3", (l / "mw3").string());
+  EXPECT(fs::path(own) == (l / "install").make_preferred());
+  const std::string media = sdlfe::media_dir(own, wd2.string());
+  EXPECT(fs::path(media) == l && sdlfe::movies_missing(own, media) == 0);
+  fs::remove_all(dir, ec);
+}
+
+// Never a folder into itself (review, 2026-11-29): a record line or a move whose two ends are one folder (a portable
+// copy, its user folder L; or the same folder spelled another way) or one inside the other removes nothing. Each start
+// on its own layout; the game files stay whole.
+TEST(sdl_game_folder_never_clears_or_moves_a_folder_into_itself) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_into_itself";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  const auto make_l = [&](const fs::path& l, bool files) {
+    put(l / "mw3", "program");
+    put(l / "rebuild-files.sha256", rekit::sha256_path_hex(l / "mw3") + "  mw3\n");
+    put(l / "rebuild-game-folder.txt", "game=mw3\n"), fs::create_directories(l / "install");
+    if (files) put(l / "install" / "mw3-install.txt", "ours\n"), put(l / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  };
+  const auto settle = [&](const char* tag, const fs::path& wd, const fs::path& cfg, const fs::path& l) {
+    const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd.string(), cfg.string(), l.string());
+    for (const std::string& line : g.log) std::printf("  %s: %s\n", tag, line.c_str());
+  };
+  // A: a portable copy, its user folder L: "L/install -> L/install" in the record.
+  const fs::path la = dir / "a" / "BattleTech" / "MechWarrior 3";
+  make_l(la, true);
+  sdlfe::save_install(la.string(), (la / "install").string());
+  put(la / "install-left-behind.txt", (la / "install").string() + "\t" + (la / "install").string() + "\n");
+  settle("same", la, la / "install", la);
+  EXPECT(text(la / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(la / "install" / "mw3-install.txt") == "ours\n");
+  EXPECT(!fs::exists(la / "install-left-behind.txt"));  // never clearable: dropped
+  // B: the same folder spelled another way (a file system that ignores case: the Mac's, Windows').
+  put(dir / "case" / "Aa", "");
+  if (fs::exists(dir / "case" / "aA", ec)) {
+    const fs::path lb = dir / "b" / "BattleTech" / "MechWarrior 3", wb = dir / "b" / "battletech" / "mechwarrior 3";
+    make_l(lb, true);
+    sdlfe::save_install(wb.string(), (wb / "install").string());
+    put(wb / "install-left-behind.txt", (wb / "install").string() + "\t" + (lb / "install").string() + "\n");
+    settle("two spellings", wb, wb / "install", lb);
+    EXPECT(text(lb / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(lb / "install" / "mw3-install.txt") == "ours\n");
+  }
+  // C: L inside the user folder's install/, the same file in both: the record's line removes neither.
+  const fs::path wc = dir / "c" / "user", lc = wc / "install" / "BattleTech" / "MechWarrior 3";
+  put(wc / "install" / "mw3-install.txt", "ours\n"), put(wc / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  make_l(lc, true);
+  sdlfe::save_install(wc.string(), (wc / "install").string());
+  put(wc / "install-left-behind.txt", (wc / "install").string() + "\t" + (lc / "install").string() + "\n");
+  settle("nested", wc, wc / "install", lc);
+  EXPECT(text(wc / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(lc / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
+         text(lc / "mw3") == "program");
+  // D: the same with L's install/ empty: the move would fill it and then remove its source, L with it.
+  const fs::path wd = dir / "d" / "user", ld = wd / "install" / "BattleTech" / "MechWarrior 3";
+  put(wd / "install" / "mw3-install.txt", "ours\n"), put(wd / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  make_l(ld, false);
+  sdlfe::save_install(wd.string(), (wd / "install").string());
+  settle("nested move", wd, wd / "install", ld);
+  EXPECT(text(wd / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(ld / "mw3") == "program" && fs::is_empty(ld / "install"));
+  fs::remove_all(dir, ec);
+}
+
+TEST(sdl_game_folder_takes_the_user_folders_install) {  // and its movies and music (upgrade-audit.md)
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/game_folder_settle";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  auto package = [&](const fs::path& l) {  // a tarball's folder: its program and its own record
+    put(l / "mw3", "program");
+    put(l / "rebuild-files.sha256", rekit::sha256_path_hex(l / "mw3") + "  mw3\n");
+  };
+  auto user_copy = [&](const fs::path& wd) {
+    put(wd / "install" / "mw3-install.txt", "ours\n");
+    put(wd / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  // A folder package: marked, the copy moved, mw3.cfg following; the movies an earlier version converted follow the
+  // game's files (media_dir is L now), never converted again (docs/upgrade-audit.md, gap 1). The user folder's music/
+  // stays: players put their own rips there, and it is read before L's.
+  fs::path l = fs::path(dir) / "a" / "MechWarrior 3", wd = fs::path(dir) / "a" / "user";
+  package(l), user_copy(wd);
+  put(wd / "install" / "video" / "intro.avi", "the original's movie");
+  put(wd / "video" / "intro.fmv", "converted"), put(wd / "music" / "track02.ogg", "music");
+  put(wd / "pilots" / "Deathstalker.mw3", "pilot");
+  EXPECT(sdlfe::movies_missing((wd / "install").string(), wd.string()) == 0);
+  sdlfe::save_install(wd.string(), (wd / "install").string());
+  sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd.string(), (wd / "install").string(), l.string());
+  for (const std::string& line : g.log) std::printf("  a: %s\n", line.c_str());
+  EXPECT(g.folder == l.string() && text(l / "rebuild-game-folder.txt").find("game=mw3\n") != std::string::npos);
+  EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && !fs::exists(wd / "install"));
+  EXPECT(text(l / "video" / "intro.fmv") == "converted" && !fs::exists(wd / "video"));
+  EXPECT(text(wd / "music" / "track02.ogg") == "music" && !fs::exists(l / "music"));
+  EXPECT(sdlfe::media_dir((l / "install").string(), wd.string()) == l.string() &&
+         sdlfe::movies_missing((l / "install").string(), sdlfe::media_dir((l / "install").string(), wd.string())) == 0);
+  EXPECT(text(wd / "pilots" / "Deathstalker.mw3") == "pilot");  // the user folder's own stay
+  // The game's files already in L (an earlier start), the movies still in the user folder: they follow now. L's own
+  // movies already there: both stay, read where they are, nothing removed.
+  {
+    const fs::path l2 = fs::path(dir) / "a2" / "MechWarrior 3", wd2 = fs::path(dir) / "a2" / "user";
+    package(l2), put(l2 / "rebuild-game-folder.txt", "game=mw3\n"), put(l2 / "install" / "mw3-install.txt", "ours\n");
+    put(wd2 / "video" / "intro.fmv", "converted"), put(wd2 / "music" / "track02.ogg", "mine"), put(l2 / "music" / "track03.ogg", "L's");
+    sdlfe::save_install(wd2.string(), (l2 / "install").string());
+    const sdlfe::GameFolderSettle g2 = sdlfe::mw3_settle_game_folder(wd2.string(), (l2 / "install").string(), l2.string());
+    for (const std::string& line : g2.log) std::printf("  a2: %s\n", line.c_str());
+    EXPECT(text(l2 / "video" / "intro.fmv") == "converted" && !fs::exists(wd2 / "video"));
+    EXPECT(text(wd2 / "music" / "track02.ogg") == "mine" && text(l2 / "music" / "track03.ogg") == "L's");
+    // L's video already holding movies: the user folder's stay, nothing removed on either side.
+    put(wd2 / "video" / "c1.fmv", "the user folder's");
+    sdlfe::mw3_settle_game_folder(wd2.string(), (l2 / "install").string(), l2.string());
+    EXPECT(text(wd2 / "video" / "c1.fmv") == "the user folder's" && text(l2 / "video" / "intro.fmv") == "converted");
+    // Both read in play, the user folder's first on a clash (the player's own); the music a disc install writes goes
+    // to L only while the user folder has none.
+    put(l2 / "music" / "track02.ogg", "L's 2");
+    const zutl::Mounts kept = zutl::mounts();
+    zutl::mounts() = zutl::Mounts{};
+    zutl::mount((l2 / "install").string()), zutl::mount(l2.string()), zutl::set_write_dir(wd2.string());
+    std::printf("  a2: track02 %s, track03 %s\n", zutl::find("music/track02.ogg").c_str(), zutl::find("music/track03.ogg").c_str());
+    EXPECT(text(zutl::find("music/track02.ogg")) == "mine" && text(zutl::find("music/track03.ogg")) == "L's");
+    EXPECT(sdlfe::disc_music_dir(l2.string(), wd2.string()).empty());
+    fs::remove_all(wd2 / "music");
+    EXPECT(sdlfe::disc_music_dir(l2.string(), wd2.string()) == (l2 / "music").string());
+    zutl::mounts() = kept;
+  }
+  EXPECT(g.install == (l / "install").make_preferred().string() && text(wd / "mw3.cfg").find("install=" + g.install) != std::string::npos);
+  EXPECT(sdlfe::mw3_default_out(wd.string(), l.string()) == (l / "install").make_preferred().string());
+  // Again: nothing more.
+  g = sdlfe::mw3_settle_game_folder(wd.string(), g.install, l.string());
+  EXPECT(g.install.empty() && fs::exists(l / "install" / "mw3-install.txt"));
+  // mw3.cfg naming a player's copy elsewhere (chosen since): nothing behind their back, the user folder's stays, mw3.cfg too.
+  l = fs::path(dir) / "b" / "MechWarrior 3", wd = fs::path(dir) / "b" / "user";
+  package(l), user_copy(wd);
+  const std::string players = (fs::path(dir) / "b" / "MicroProse" / "MechWarrior 3").string();
+  sdlfe::save_install(wd.string(), players);
+  g = sdlfe::mw3_settle_game_folder(wd.string(), players, l.string());
+  EXPECT(fs::exists(wd / "install" / "mw3-install.txt") && !fs::exists(l / "install") && g.install.empty() &&
+         text(wd / "mw3.cfg").find("install=" + players) != std::string::npos);
+  // The user folder's install/ without MW3's mark: not moved.
+  l = fs::path(dir) / "c" / "MechWarrior 3", wd = fs::path(dir) / "c" / "user";
+  package(l), user_copy(wd), fs::remove(wd / "install" / "mw3-install.txt");
+  g = sdlfe::mw3_settle_game_folder(wd.string(), "", l.string());
+  EXPECT(fs::exists(wd / "install" / "zbd" / "c1" / "gamez.zbd") && !fs::exists(l / "install"));
+  // A folder holding other files (unpacked into the original's folder): the user folder, nothing moved or marked.
+  l = fs::path(dir) / "d" / "MechWarrior 3", wd = fs::path(dir) / "d" / "user";
+  package(l), user_copy(wd), put(l / "Mech3.exe", "the original");
+  g = sdlfe::mw3_settle_game_folder(wd.string(), "", l.string());
+  for (const std::string& line : g.log) std::printf("  d: %s\n", line.c_str());
+  EXPECT(g.folder.empty() && fs::exists(wd / "install" / "mw3-install.txt") && !fs::exists(l / "rebuild-game-folder.txt") &&
+         sdlfe::mw3_default_out(wd.string(), l.string()) == (wd / "install").make_preferred().string());
+  // A development build: nothing.
+  {
+    ProcessEnvVar dev("MW3_INSTALL_KIND", "dev");
+    l = fs::path(dir) / "e" / "MechWarrior 3", wd = fs::path(dir) / "e" / "user";
+    package(l), user_copy(wd);
+    g = sdlfe::mw3_settle_game_folder(wd.string(), "", l.string());
+    EXPECT(g.folder.empty() && fs::exists(wd / "install" / "mw3-install.txt"));
+  }
+  fs::remove_all(dir, ec);
+}
+
+
+// 2026-11-28 (was 11-21's copy first): an installed copy the search finds (here a folder dropped beside the program)
+// is played where it is, nothing copied or written into it; mw3launcher's MECHWARRIOR 3 takes it the same way. An
+// older rebuild's own copy (its mw3-install.txt) is still offered to be copied into <write dir>/install first; once
+// copied, a plain start goes straight in, and its plate, clicked, picks other files instead.
+TEST(sdl_program_a_found_install_is_read_in_place) {
+  // A player's start (no --hidden): its find screen drawn offscreen, never a window on the desktop.
+  ProcessEnvVar no_window("SDL_VIDEO_DRIVER", "dummy");
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/found_copy";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const std::string drop = dir + "/My MW3 Copy";
+  for (const char* d : {"/bin", "/wd", "/My MW3 Copy/video"}) fs::create_directories(dir + d, ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", drop + "/zbd", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", drop + "/Mech3Msg.dll", ec);
+  auto run = [&](const std::vector<std::string>& args, const std::string& log, int* code) {
+    int status = 0;
+    *code = waited(spawn_mw3(args, log), &status, 300) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  setenv("MW3_SEARCH_PROGRAM_DIR", (dir + "/bin/").c_str(), 1);
+  setenv("MW3_START_ONLY", "1", 1);
+  setenv("MW3_LAUNCHER_FRAMES", "3600", 1);
+  setenv("MW3_LAUNCHER_GO", "1", 1);
+  auto listing = [](const std::string& d) {
+    std::vector<std::string> names;
+    std::error_code e;
+    for (const auto& x : fs::directory_iterator(d, e)) names.push_back(x.path().filename().string());
+    std::sort(names.begin(), names.end());
+    return names;
+  };
+  const std::vector<std::string> before = listing(drop);
+  int code = -1;
+  const std::string p = run({"--write-dir", dir + "/wdp", "--window", "640x480", "--nosound"}, dir + "/p.log", &code);
+  std::printf("  a player's copy: offered %d, copied %d, started where it is %d, written into %d\n",
+              p.find("offers to copy it in") != std::string::npos, p.find("copied from") != std::string::npos,
+              p.find("start only: install " + drop) != std::string::npos, listing(drop) != before);
+  EXPECT(code == 0 && p.find("offers to copy it in") == std::string::npos && p.find("copied from") == std::string::npos);
+  EXPECT(p.find("mw3: start only: install " + drop) != std::string::npos && !fs::exists(dir + "/wdp/install", ec) &&
+         listing(drop) == before);
+  // An older rebuild's copy: offered and copied in.
+  std::ofstream(drop + "/mw3-install.txt") << "x";
+  const std::string a = run({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound"}, dir + "/a.log", &code);
+  std::printf("  a rebuild's copy: offered %d, copied %d, started from the copy %d\n", a.find("offers to copy it in") != std::string::npos,
+              a.find("copied from") != std::string::npos, a.find("start only: install " + dir + "/wd/install") != std::string::npos);
+  EXPECT(code == 0 && a.find("mw3: found " + drop + ": the find screen offers to copy it in") != std::string::npos);
+  EXPECT(a.find("copied from") != std::string::npos && a.find("mw3: start only: install " + dir + "/wd/install") != std::string::npos);
+  EXPECT(fs::exists(dir + "/wd/install/zbd/reader.zbd") && !fs::is_symlink(dir + "/wd/install/zbd"));
+  // The original deleted: the copy stands, a plain start goes straight in.
+  fs::remove_all(drop, ec);
+  const std::string b = run({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound"}, dir + "/b.log", &code);
+  EXPECT(code == 0 && b.find("offers to copy") == std::string::npos &&
+         b.find("mw3: start only: install " + dir + "/wd/install") != std::string::npos);
+  // The player's choice wins (2026-11-21): the find's plate clicked, another copy picked, that one played where it is.
+  const std::string other = dir + "/Other Copy";
+  fs::create_directories(other + "/video", ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", other + "/zbd", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", other + "/Mech3Msg.dll", ec);
+  fs::create_directories(drop + "/video", ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", drop + "/zbd", ec);
+  std::ofstream(drop + "/mw3-install.txt") << "x";
+  setenv("MW3_LAUNCHER_PICK_OTHER", "1", 1);
+  setenv("MW3_LAUNCHER_PICKER", ("path:" + other + "/Mech3Msg.dll").c_str(), 1);
+  const std::string d = run({"--write-dir", dir + "/wd2", "--window", "640x480", "--nosound"}, dir + "/d.log", &code);
+  unsetenv("MW3_LAUNCHER_PICK_OTHER");
+  unsetenv("MW3_LAUNCHER_PICKER");
+  std::printf("  plate clicked: picker %d, the pick copied %d, played where it is %d\n", d.find("picker asked for") != std::string::npos,
+              d.find("copied from Other Copy") != std::string::npos, d.find("start only: install " + other) != std::string::npos);
+  EXPECT(code == 0 && d.find("found plate: My MW3 Copy") != std::string::npos && d.find("picker asked for") != std::string::npos);
+  EXPECT(d.find("copied from") == std::string::npos && d.find("mw3: start only: install " + other) != std::string::npos);
+  fs::remove_all(drop, ec);
+  unsetenv("MW3_START_ONLY");
+  // mw3launcher: MECHWARRIOR 3 with a player's copy elsewhere takes it where it is, then back to the games.
+  fs::create_directories(drop + "/video", ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", drop + "/zbd", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", drop + "/Mech3Msg.dll", ec);
+  const auto env = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"}, {"MW3_SEARCH_PROGRAM_DIR", dir + "/bin/"},
+                                                                  {"MW3_LAUNCHER_FRAMES", "1800"}, {"MW3_LAUNCHER_GO", "1"},
+                                                                  {"MW3_LAUNCHER_NAV", "next,press"}};
+  unsetenv("MW3_FIND_INSTALL");
+  unsetenv("MW3_SEARCH_PROGRAM_DIR");
+  unsetenv("MW3_LAUNCHER_FRAMES");
+  unsetenv("MW3_LAUNCHER_GO");
+  const LauncherRun c = run_launcher_with("found_copy_launcher", "READY", nullptr, env, nullptr, false);
+  const std::string cwd = std::string(MW3_TEST_TMP) + "/found_copy_launcher/wd";
+  const std::string at = " at " + fs::path(drop).make_preferred().string() + ".";  // "Found MechWarrior 3 (...) at <it>."
+  std::printf("  launcher: copied %d, in use where it is %d\n", c.log.find("copied from") != std::string::npos,
+              c.log.find(at) != std::string::npos);
+  EXPECT(c.exited && c.log.find("copied from") == std::string::npos && c.log.find(at) != std::string::npos &&
+         !fs::exists(cwd + "/install", ec));
+  fs::remove_all(dir, ec);
+}
+
+// A player's copy read in place, then uninstalled or moved (2026-11-28): mw3.cfg's install= names nothing, or a
+// folder no longer whole. A plain start says so in plain words on the find screen (its search, then the picker),
+// never starts the game on it; --status carries the same words for the launcher. A rebuild's own copy left
+// incomplete is the game's own box's, as before.
+TEST(sdl_program_a_copy_read_in_place_gone_opens_the_find_screen) {
+  // A player's start (no --hidden): its find screen drawn offscreen, never a window on the desktop.
+  ProcessEnvVar no_window("SDL_VIDEO_DRIVER", "dummy");
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/copy_gone";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const std::string copy = dir + "/My MW3 Copy";
+  for (const char* d : {"/bin", "/wd", "/My MW3 Copy/video"}) fs::create_directories(dir + d, ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", copy + "/zbd", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", copy + "/Mech3Msg.dll", ec);
+  auto run = [&](const std::vector<std::string>& args, const std::string& log, int* code) {
+    int status = 0;
+    *code = waited(spawn_mw3(args, log), &status, 300) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  const std::vector<std::string> args = {"--write-dir", dir + "/wd", "--window", "640x480", "--nosound", "--no-import"};
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  setenv("MW3_SEARCH_PROGRAM_DIR", (dir + "/bin/").c_str(), 1);
+  setenv("MW3_START_ONLY", "1", 1);
+  setenv("MW3_LAUNCHER_FRAMES", "600", 1);
+  setenv("MW3_ORIGINAL_CATALOG", "", 1);  // the download not asked: the search, then the picker
+  setenv("MW3_LAUNCHER_PICKER", "cancel", 1);
+  EXPECT(sdlfe::save_install(dir + "/wd", copy));
+  int code = -1;
+  const std::string set = run(args, dir + "/set.log", &code);  // set up: played where it is
+  EXPECT(code == 0 && set.find("mw3: start only: install " + copy) != std::string::npos);
+  const std::string shown = fs::path(copy).make_preferred().string();
+  // Gone: the plain words, the find screen, nothing started.
+  fs::remove_all(copy, ec);
+  const std::string gone = "MechWarrior 3's game files are gone from " + shown + ".";
+  const std::string a = run(args, dir + "/gone.log", &code);
+  std::printf("  gone: said %d, on the find screen %d, started %d\n", a.find("mw3: " + gone + " The find screen.") != std::string::npos,
+              a.find("mw3: launcher: status " + gone + " Find it, or pick another copy.") != std::string::npos,
+              a.find("start only: install") != std::string::npos);
+  EXPECT(code == 0 && a.find("mw3: " + gone + " The find screen.") != std::string::npos);
+  EXPECT(a.find("mw3: launcher: status " + gone + " Find it, or pick another copy.") != std::string::npos &&
+         a.find("start only: install") == std::string::npos);
+  rekit::Status st;
+  const std::string sa = run({"--status", "--write-dir", dir + "/wd"}, dir + "/status.log", &code);
+  EXPECT(code == 0 && rekit::parse_status(sa, &st) && st.state != rekit::Status::kReady && st.note == gone);
+  // Partly gone (its zbd removed): "no longer complete", the same screen.
+  fs::create_directories(copy + "/video", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", copy + "/Mech3Msg.dll", ec);
+  const std::string b = run(args, dir + "/partly.log", &code);
+  const std::string partly = "mw3: MechWarrior 3's game files in " + shown + " are no longer complete";
+  std::printf("  partly: said %d, started %d\n", b.find(partly) != std::string::npos, b.find("start only: install") != std::string::npos);
+  EXPECT(code == 0 && b.find(partly) != std::string::npos && b.find("start only: install") == std::string::npos);
+  // A rebuild's own copy left incomplete: not these words (the game's own box, as before).
+  std::ofstream(copy + "/mw3-install.txt") << "x";
+  const std::string c = run(args, dir + "/own.log", &code);
+  EXPECT(c.find("no longer complete") == std::string::npos && c.find("are gone from") == std::string::npos);
+  for (const char* v : {"MW3_FIND_INSTALL", "MW3_SEARCH_PROGRAM_DIR", "MW3_START_ONLY", "MW3_LAUNCHER_FRAMES", "MW3_ORIGINAL_CATALOG",
+                        "MW3_LAUNCHER_PICKER"})
+    unsetenv(v);
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// Shift held at a plain start (2026-11-21): the find screen with the files in use said and PLAY to go on
+// with them; FIND THE GAME opens the picker (the copy in use is no answer), and the pick is played where it is.
+TEST(sdl_program_shift_at_start_chooses_the_files_again) {
+  // A player's start (no --hidden): its find screen drawn offscreen, never a window on the desktop.
+  ProcessEnvVar no_window("SDL_VIDEO_DRIVER", "dummy");
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/shift_start";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const std::string other = dir + "/Other Copy";
+  fs::create_directories(other + "/video", ec);
+  fs::create_directories(dir + "/wd", ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", other + "/zbd", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", other + "/Mech3Msg.dll", ec);
+  EXPECT(sdlfe::save_install(dir + "/wd", MW3_GAME_DIR));
+  auto run = [&](const std::vector<std::string>& args, const std::string& log, int* code) {
+    int status = 0;
+    *code = waited(spawn_mw3(args, log), &status, 300) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  const std::vector<std::string> args = {"--write-dir", dir + "/wd", "--window", "640x480", "--nosound", "--no-import"};
+  setenv("MW3_START_ONLY", "1", 1);
+  setenv("MW3_LAUNCHER_FRAMES", "3600", 1);
+  int code = -1;
+  const std::string plain = run(args, dir + "/plain.log", &code);  // no Shift: straight in
+  EXPECT(code == 0 && plain.find("screen find:") == std::string::npos && plain.find("Shift held") == std::string::npos);
+  setenv("MW3_SHIFT_HELD", "1", 1);
+  setenv("MW3_LAUNCHER_NAV", "prev,press", 1);  // PLAY: on with the files in use
+  const std::string a = run(args, dir + "/a.log", &code);
+  EXPECT(code == 0 && a.find("Shift held at the start") != std::string::npos && a.find("FIND THE GAME, PICK A FILE, PICK A FOLDER, ADD FROM MY DISC, PLAY") != std::string::npos);
+  EXPECT(a.find(std::string("mw3: start only: install ") + MW3_GAME_DIR) != std::string::npos);
+  // FIND THE GAME: the copies on this computer (2026-11-24), their PICK A FILE (before BACK, the last), the picker,
+  // another copy, played where it is (2026-11-28; was INSTALL, copied in).
+  setenv("MW3_LAUNCHER_NAV", "next,press,prev,prev,prev,press", 1);
+  setenv("MW3_LAUNCHER_PICKER", ("path:" + other + "/Mech3Msg.dll").c_str(), 1);
+  setenv("MW3_LAUNCHER_GO", "1", 1);
+  const std::string b = run(args, dir + "/b.log", &code);
+  for (const char* v : {"MW3_SHIFT_HELD", "MW3_LAUNCHER_NAV", "MW3_LAUNCHER_PICKER", "MW3_LAUNCHER_GO", "MW3_START_ONLY", "MW3_LAUNCHER_FRAMES"})
+    unsetenv(v);
+  std::printf("  shift: play on %d; find: picker %d, copied %d, started where it is %d\n",
+              a.find(std::string("start only: install ") + MW3_GAME_DIR) != std::string::npos, b.find("picker asked for") != std::string::npos,
+              b.find("copied from Other Copy") != std::string::npos, b.find("start only: install " + other) != std::string::npos);
+  EXPECT(b.find("screen copies: IN USE") != std::string::npos && b.find("focus PICK A FILE") != std::string::npos);
+  EXPECT(code == 0 && b.find("picker asked for") != std::string::npos && b.find("copied from") == std::string::npos);
+  EXPECT(b.find("mw3: start only: install " + other) != std::string::npos && !fs::exists(dir + "/wd/install", ec));
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// GAME FILES (2026-11-02): the find screen at any time, by keys or a
 // pad as by the mouse (MW3_LAUNCHER_NAV); with the install in use lacking
-// its music, ADD FROM MY DISC there too. A repick to a copy used where it
-// is: the launcher's own earlier copy (<write dir>/install, no longer
-// pointed at) is removed, mw3.cfg points at the new one, back to the games.
+// its music, ADD FROM MY DISC there too. A repick of an installed copy:
+// played where it is (2026-11-28, was copied in), mw3.cfg pointing there,
+// the launcher's own earlier copy (<write dir>/install, its marker) removed,
+// back to the games.
 TEST(sdl_program_launcher_game_files_repicks) {
   auto seen = [](const std::string& log, const std::string& line) { return log.find(line) != std::string::npos; };
   const auto keys = std::vector<std::pair<std::string, std::string>>{
-      {"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_FRAMES", "20"}, {"MW3_LAUNCHER_NAV", "next,next,press"}};
+      {"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_FRAMES", "20"}, {"MW3_LAUNCHER_NAV", "next,next,press,next,press"}};  // MW3's PLAY, its gear, its page's GAME FILES
   // The launcher's own copy in use: its data linked from the development copy.
   auto own_copy = [](const std::string& d) {
     std::error_code ec;
@@ -7508,25 +10643,52 @@ TEST(sdl_program_launcher_game_files_repicks) {
   };
   const LauncherRun a = run_launcher_with("launcher_files_keys", "READY", nullptr, keys, own_copy, false);
   std::printf("GAME FILES by keys: focus %d, find screen %d\n", seen(a.log, "focus GAME FILES"),
-              seen(a.log, "screen find: FIND THE GAME, ADD FROM MY DISC, BACK\n"));
+              seen(a.log, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, ADD FROM MY DISC, BACK\n"));
   EXPECT(a.exited && a.args.empty());
-  EXPECT(seen(a.log, "screen main: MECHWARRIOR 3, PIRATE'S MOON, GAME FILES, UPDATES, QUIT\n") && seen(a.log, "focus MECHWARRIOR 3\n") &&
-         seen(a.log, "focus GAME FILES\n") && seen(a.log, "screen find: FIND THE GAME, ADD FROM MY DISC, BACK\n"));
-  // GAME FILES, then the development copy picked (used where it is).
+  EXPECT(seen(a.log, "screen main: MECHWARRIOR 3, MECHWARRIOR 3 SETTINGS, PIRATE'S MOON, PIRATE'S MOON SETTINGS, MECHWARRIOR 1 ORIGINAL, MECHWARRIOR 1 ORIGINAL SETTINGS, MECHWARRIOR 1, MECHWARRIOR 1 SETTINGS, INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, CHECK FOR UPDATES, QUIT\n") && seen(a.log, "focus MECHWARRIOR 3\n") &&
+         seen(a.log, "focus GAME FILES\n") && seen(a.log, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, ADD FROM MY DISC, BACK\n"));
+  // GAME FILES, then the development copy picked (played where it is).
   const auto repick = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"},
-                                                                     {"MW3_LAUNCHER_FRAMES", "600"},
-                                                                     {"MW3_LAUNCHER_NAV", "next,next,press"},
+                                                                     {"MW3_LAUNCHER_FRAMES", "1800"},
+                                                                     {"MW3_LAUNCHER_NAV", "next,next,press,next,press"},
                                                                      {"MW3_LAUNCHER_PICK", MW3_GAME_DIR}};
   const LauncherRun b = run_launcher_with("launcher_files_repick", "READY", nullptr, repick, own_copy, false);
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_files_repick";
   std::ifstream cfg(dir + "/wd/mw3.cfg");
   const std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
-  const std::string after = b.log.substr(std::min(b.log.find("no longer used"), b.log.size()));
-  std::printf("repick: removed %d, cfg %d, back to the games %d\n", seen(b.log, "is no longer used: removed"),
-              seen(text, std::string("install=") + MW3_GAME_DIR), seen(after, "screen main:"));
-  EXPECT(b.exited && b.args.empty() && seen(b.log, "is no longer used: removed") && !std::filesystem::exists(dir + "/wd/install"));
-  EXPECT(seen(text, std::string("install=") + MW3_GAME_DIR));
-  EXPECT(seen(b.log, "no longer used") && seen(after, "screen main:"));
+  const std::string after = b.log.substr(std::min(b.log.find("is no longer used: removed"), b.log.size()));
+  std::printf("repick: copied %d, cfg %d, earlier copy removed %d, back to the games %d\n", seen(b.log, "copied from"),
+              seen(text, std::string("install=") + MW3_GAME_DIR), !std::filesystem::exists(dir + "/wd/install"), seen(after, "screen main:"));
+  EXPECT(b.exited && b.args.empty() && !seen(b.log, "copied from") && !std::filesystem::exists(dir + "/wd/install"));
+  EXPECT(seen(text, std::string("install=") + MW3_GAME_DIR) && std::filesystem::exists(std::string(MW3_GAME_DIR) + "/zbd/reader.zbd"));
+  EXPECT(seen(after, "screen main:"));
+}
+
+// The launcher's earlier copy that is a link (2026-11-28 review): its mark is the target's, so nothing is removed through
+// it; the target survives and the log says "left: it is a link".
+TEST(sdl_program_launcher_never_removes_through_a_link) {
+  auto seen = [](const std::string& log, const std::string& line) { return log.find(line) != std::string::npos; };
+  auto linked_copy = [](const std::string& d) {
+    std::error_code ec;
+    std::filesystem::create_directories(d + "/elsewhere/video", ec);
+    std::filesystem::create_directories(d + "/wd", ec);
+    std::filesystem::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", d + "/elsewhere/zbd", ec);
+    std::ofstream(d + "/elsewhere/mw3-install.txt") << "test\n";
+    std::ofstream(d + "/elsewhere/video/intro.avi") << "x";
+    std::filesystem::create_directory_symlink(d + "/elsewhere", d + "/wd/install", ec);
+    std::ofstream(d + "/wd/mw3.cfg") << "install=" << d << "/wd/install\n";
+  };
+  const auto repick = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"},
+                                                                     {"MW3_LAUNCHER_FRAMES", "1800"},
+                                                                     {"MW3_LAUNCHER_NAV", "next,next,press,next,press"},
+                                                                     {"MW3_LAUNCHER_PICK", MW3_GAME_DIR}};
+  const LauncherRun r = run_launcher_with("launcher_files_link", "READY", nullptr, repick, linked_copy, false);
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_files_link";
+  std::printf("a linked earlier copy: left %d, target whole %d, link kept %d\n", seen(r.log, "is no longer used: left: it is a link"),
+              std::filesystem::exists(dir + "/elsewhere/video/intro.avi"), std::filesystem::is_symlink(dir + "/wd/install"));
+  EXPECT(r.exited && seen(r.log, "is no longer used: left: it is a link") && !seen(r.log, "is no longer used: removed"));
+  EXPECT(std::filesystem::exists(dir + "/elsewhere/mw3-install.txt") && std::filesystem::exists(dir + "/elsewhere/video/intro.avi"));
+  EXPECT(std::filesystem::exists(std::string(MW3_GAME_DIR) + "/zbd/reader.zbd"));
 }
 
 // The game's own status before its first frame (its first start's movie
@@ -7541,10 +10703,9 @@ TEST(sdl_program_launcher_shows_the_games_status) {
          !has(r.log, "no first frame from the game after") && has(r.log, "the launcher closes"));
 }
 
-// The launcher's sounds (lead's launcher list, item 4; docs/launcher.md):
-// the main menu's own rollover and select (sounds.zrd's MAINMENU set:
-// sfx_button2.wav, sfx_button6.wav) read from the install's sound archive,
-// none of ours. Skipped where the machine has no audio device.
+// The launcher's sounds (lead's launcher list, item 4; docs/launcher.md): its own rollover and select since b6
+// (assets/launcher's hover.wav and click.wav, 2026-11-26; before, the game's sfx_button2 and sfx_button6 from the
+// install's sound archive), with no install found. Skipped where the machine has no audio device.
 TEST(sdl_program_launcher_plays_the_menus_sounds) {
   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return;
   const bool device = SDL_GetNumAudioDrivers() > 0 && std::string(SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "") != "dummy";
@@ -7557,7 +10718,13 @@ TEST(sdl_program_launcher_plays_the_menus_sounds) {
   const std::string log = dir + "/sounds.log";
   setenv("MW3_LAUNCHER_MUTE", "1", 1);  // played at no volume (the machine may be streaming)
   setenv("MW3_LAUNCHER_FRAMES", "5", 1);
+  setenv("MW3_FIND_INSTALL", "1", 1);  // no game files: the sounds need none
+  const std::string home_was = std::getenv("HOME") ? std::getenv("HOME") : "";
+  std::filesystem::create_directories(dir + "/home", ec);
+  setenv("HOME", (dir + "/home").c_str(), 1);  // nothing of this computer's for a search to find
   const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--window", "640x480", "--hidden"}, log);
+  setenv("HOME", home_was.c_str(), 1);
+  unsetenv("MW3_FIND_INSTALL");
   unsetenv("MW3_LAUNCHER_FRAMES");
   unsetenv("MW3_LAUNCHER_MUTE");
   int status = 0;
@@ -7566,7 +10733,9 @@ TEST(sdl_program_launcher_plays_the_menus_sounds) {
   const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   const size_t at = text.find("the menu's sounds from ");
   std::printf("launcher sounds: %s\n", at == std::string::npos ? "none" : text.substr(at, text.find('\n', at) - at).c_str());
-  EXPECT(at != std::string::npos && text.find("(2 of 2)", at) != std::string::npos && text.find("/zbd/sounds", at) != std::string::npos);
+  const size_t eol = at == std::string::npos ? at : text.find('\n', at);
+  EXPECT(at != std::string::npos && text.substr(at, eol - at).find("assets/launcher (2 of 2)") != std::string::npos);
+  EXPECT(text.find("Found MechWarrior 3 at") == std::string::npos);  // and no game files were found
 }
 
 // A check that loses its window's focus still runs to its end (lead, after
@@ -7637,46 +10806,176 @@ TEST(sdl_program_mouse_waits_for_the_focus) {
 }
 
 #if !defined(_WIN32)
-// The MechWarrior (1989) entry (lead's launcher list, item 3;
-// docs/launcher.md): shown when Elthial's port is found (here a stand-in
-// script by MW3_MW1_PORT), started as its own script starts it
-// (`mechwarrior <game dir> <capture dir>`, the saves in
-// MECHWARRIOR_SAVE_DIRECTORY, both under the write dir's mw1) with the
-// folder mw3.cfg's mw1_game= keeps; the launcher waits for it.
-TEST(sdl_program_launcher_starts_mechwarrior_1989) {
+// MECHWARRIOR 1 (MechWarrior 1 Remake's `mw1` beside the launcher, here a stand-in script by MW3_MW1_BIN; docs/launcher.md,
+// MechWarrior 1). It needs MW3 and Pirate's Moon, as the launcher sees them (greyed and said otherwise), and the 1989
+// game. A Remake that serves its setup (its status says setup 1, launcher split b5) has its MechWarrior (1989) found
+// and copied in on the launcher's screens through its own setup, and is started with the others' copies (--with). An
+// older one is started with the three installs as before, mw3.cfg's mw1_game= taken as it is; without one, its PLAY
+// offers its update (the finder that gave it one went with the raw port in b5), or says so. Nothing else is started.
+TEST(sdl_program_launcher_starts_mechwarrior_1) {
+  namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_mw1";
+  const std::string mw3 = MW3_GAME_DIR, pm = (fs::path(MW3_GAME_DIR).parent_path() / "pm").string();
   std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir + "/wd", ec);
-  std::filesystem::create_directories(dir + "/game", ec);
+  if (!fs::is_regular_file(pm + "/Mech3.exe", ec)) {
+    std::printf("launcher mw1: no game/pm: skipped\n");
+    return;
+  }
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir + "/wd", ec);
+  fs::create_directories(dir + "/game", ec);
   std::ofstream(dir + "/game/BTECH.EXE") << "x";
+  const std::string mw1 = dir + "/mw1", pm_bin = dir + "/mw3pm";
+  // The stand-in: its status (only with `served` there: an older Remake answers none), its served setup's asks, and a
+  // plain start's arguments, each logged.
   {
-    std::ofstream cfg(dir + "/wd/mw3.cfg");
-    cfg << "mw1_game=" << dir << "/game\n";
+    std::ofstream sh(mw1);
+    sh << "#!/bin/sh\nR='" << dir << "'\n"
+       << "case \"$1\" in\n"
+          "--status) echo \"$*\" >> \"$R/asked\"; [ -f \"$R/served\" ] || exit 0\n"
+          "  if [ -f \"$R/has1989\" ]; then F='{\"state\": \"ready\", \"where\": \"'$R'/game\"}'; "
+          "else F='{\"state\": \"missing\", \"missing\": [\"MechWarrior (1989)\"]}'; fi\n"
+          "  echo '{\"kit\": 1, \"game\": \"mech1-remake\", \"version\": \"mw1-v1.2.0\", \"files\": '\"$F\"', \"first_run\": {\"pending\": []}, "
+          "\"needs\": [\"mech3-pm\", \"mech3\"], \"setup\": 1, \"play\": 1}'; exit 0;;\n"
+          "--setup) echo \"$*\" >> \"$R/asked\"; case \"$2\" in\n"
+          "  --describe) echo '{\"done\": true, \"ok\": true, \"title\": \"MechWarrior (1989)\", \"pick_words\": \"its folder or a download\", "
+          "\"find_sub\": \"A download (.zip)\", \"find_words\": \"Show us your MechWarrior (1989).\"}';;\n"
+          "  --search) echo '{\"done\": true, \"ok\": true}';;\n"
+          "  --look) echo '{\"done\": true, \"ok\": true, \"words\": \"MechWarrior (1989) folder.\", \"into\": \"'$R'/game\"}';;\n"
+          "  --install) : > \"$R/has1989\"; echo '{\"done\": true, \"ok\": true, \"where\": \"'$R'/game\", \"summary\": \"MechWarrior (1989) is set up.\"}';;\n"
+          "  esac; exit 0;;\nesac\necho \"$*\" > \"$R/args.txt\"\nexit 0\n";
+    sh << "MW3-PROGRAM" << "-VERSION:mw1-v1.0.0" << '\0';  // its version as a build holds it, read by the launcher
   }
-  const std::string port = dir + "/mechwarrior";
+  std::ofstream(pm_bin) << "#!/bin/sh\nexit 0\n";
+  fs::permissions(mw1, fs::perms::owner_all, ec);
+  fs::permissions(pm_bin, fs::perms::owner_all, ec);
+  setenv("MW3_PM_WRITE_DIR", (dir + "/pmwd").c_str(), 1);  // never the player's own
+  auto read = [](const std::string& f) {
+    std::ifstream in(f);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  auto seen = [](const std::string& log, const std::string& w) { return log.find(w) != std::string::npos; };
+  // --launcher-mw1: MECHWARRIOR 1 pressed once. `served`: the stand-in answers as a b5 Remake; `extra`: more env.
+  auto run = [&](bool installs, const char* name, bool mw1_set, bool served, std::vector<std::pair<std::string, std::string>> extra = {}) {
+    {
+      std::ofstream cfg(dir + "/wd/mw3.cfg", std::ios::trunc);
+      if (mw1_set) cfg << "mw1_game=" << dir << "/game\n";
+      if (installs) cfg << "install=" << mw3 << "\npm_install=" << pm << "\n";
+    }
+    for (const char* f : {"/args.txt", "/asked", "/served"}) fs::remove(dir + f, ec);
+    if (served) std::ofstream(dir + "/served") << "x";
+    std::vector<std::pair<std::string, std::string>> env{{"MW3_MW1_BIN", mw1}, {"MW3_PM_BIN", pm_bin}, {"MW3_FIND_INSTALL", "1"}};
+    for (auto& e : extra) env.push_back(e);
+    for (auto& [k, v] : env) setenv(k.c_str(), v.c_str(), 1);
+    const std::string log = dir + "/" + name + ".log";
+    const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--launcher-mw1", "--window", "640x480", "--nosound", "--hidden"}, log);
+    for (auto& e : env) unsetenv(e.first.c_str());
+    int status = 0;
+    EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return read(log);
+  };
+  // An older Remake (no status answer), the three there: started with them, as before.
   {
-    std::ofstream sh(port);
-    sh << "#!/bin/sh\necho \"$1|$2|$MECHWARRIOR_SAVE_DIRECTORY\" > \"$2/args.txt\"\nexit 0\n";
+    const std::string text = run(true, "ready", true, false);
+    const std::string args = read(dir + "/args.txt");
+    std::printf("launcher mw1 older: given \"%s\"\n", args.substr(0, args.find('\n')).c_str());
+    EXPECT(seen(text, "MechWarrior 1 at " + mw1) && seen(text, "entry MECHWARRIOR 1: Ready, mw1-v1.0.0: " + dir + "/game"));
+    EXPECT(seen(text, ", MechWarrior 1 mw1-v1.0.0\n") && seen(text, "MechWarrior 1 exited (0)"));
+    // No MW1 Rebuild: its INSTALL (greyed here: a check run asks no server).
+    EXPECT(seen(text, "entry MECHWARRIOR 1 ORIGINAL: Not installed: Can't reach the server: the gear"));
+    EXPECT(args.rfind("--install " + pm + " --mw3-install ", 0) == 0 && seen(args, " --mw1-game " + dir + "/game --no-launcher"));
   }
-  std::filesystem::permissions(port, std::filesystem::perms::owner_all, ec);
-  setenv("MW3_MW1_PORT", port.c_str(), 1);
-  const std::string log = dir + "/mw1.log";
-  const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--launcher-mw1", "--window", "640x480", "--nosound", "--hidden"}, log);
-  unsetenv("MW3_MW1_PORT");
-  int status = 0;
-  EXPECT(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  std::ifstream f(log);
-  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  std::ifstream af(dir + "/wd/mw1/captures/args.txt");
-  std::string args;
-  std::getline(af, args);
-  std::printf("launcher mw1: found %d, started %d, exited %d; it was given \"%s\"\n",
-              text.find("MechWarrior (1989) port at") != std::string::npos, text.find("MechWarrior (1989) started") != std::string::npos,
-              text.find("MechWarrior (1989) exited (0)") != std::string::npos, args.c_str());
-  EXPECT(text.find("MechWarrior (1989) port at " + port) != std::string::npos);
-  EXPECT(text.find("MechWarrior (1989) exited (0)") != std::string::npos);
-  EXPECT(args == dir + "/game|" + dir + "/wd/mw1/captures|" + dir + "/wd/mw1/saves");
+  // No MW3 named (Pirate's Moon may still be found on this machine): said on its line, and a press starts nothing.
+  {
+    const std::string text = run(false, "needs", true, false);
+    EXPECT(seen(text, "entry MECHWARRIOR 1: Not ready: needs MechWarrior 3") && !seen(text, "MechWarrior 1 started"));
+    EXPECT(!fs::exists(dir + "/args.txt"));
+  }
+  // The three there but no MechWarrior (1989) kept: an older Remake can't be given one now. Said on its line and on
+  // PLAY (no update known in a check run: no server), nothing started.
+  {
+    const std::string text = run(true, "too_old", false, false);
+    EXPECT(seen(text, "entry MECHWARRIOR 1: Not set up: update MechWarrior 1 Remake to find your MechWarrior (1989)"));
+    EXPECT(seen(text, "MechWarrior 1 Remake mw1-v1.0.0 cannot be given its MechWarrior (1989): said"));
+    EXPECT(!seen(text, "MechWarrior 1 started") && !fs::exists(dir + "/args.txt"));
+  }
+  // A Remake that serves its setup, its 1989 game in: its status asked with the others' copies, started with them;
+  // no install of the launcher's own given.
+  {
+    std::ofstream(dir + "/has1989") << "x";
+    const std::string text = run(true, "served", false, true);
+    const std::string args = read(dir + "/args.txt"), asked = read(dir + "/asked");
+    std::printf("launcher mw1 served: asked \"%s\", given \"%s\"\n", asked.substr(0, asked.find('\n')).c_str(), args.substr(0, args.find('\n')).c_str());
+    EXPECT(seen(asked, "--status --with mech3=") && seen(asked, " --with mech3-pm=" + pm + "\n"));
+    EXPECT(seen(text, "entry MECHWARRIOR 1: Ready, mw1-v1.0.0: " + dir + "/game") && seen(text, "MechWarrior 1 exited (0)"));
+    EXPECT(args.rfind("--with mech3=", 0) == 0 && seen(args, " --with mech3-pm=" + pm + " --no-launcher --window 640x480 --nosound --hidden"));
+    EXPECT(!seen(args, "--mw1-game") && !seen(args, "--mw3-install") && !seen(asked, "--setup"));
+    // Without MW3 the launcher's own view says what it needs, whatever the Remake's status says of its own files.
+    const std::string none = run(false, "served_needs", false, true);
+    EXPECT(seen(none, "entry MECHWARRIOR 1: Not ready: needs MechWarrior 3") && !fs::exists(dir + "/args.txt"));
+  }
+  // Its 1989 game not in yet: PLAY opens its own setup on the launcher's screens; the pick (MW3_LAUNCHER_PICK) looked
+  // at and installed by the Remake itself, then the game started.
+  {
+    fs::remove(dir + "/has1989", ec);
+    const std::string text = run(true, "served_setup", false, true, {{"MW3_LAUNCHER_PICK", dir + "/game"}});
+    const std::string asked = read(dir + "/asked"), args = read(dir + "/args.txt");
+    EXPECT(seen(text, "entry MECHWARRIOR 1: Not found yet: click to find your MechWarrior (1989)"));
+    EXPECT(seen(text, "games: mw1: its game files, on the launcher's screens") && seen(text, "work: INSTALLING MECHWARRIOR 1 REMAKE"));
+    EXPECT(seen(asked, "--setup --describe\n") && seen(asked, "--setup --look " + dir + "/game\n") && seen(asked, "--setup --install " + dir + "/game"));
+    EXPECT(seen(text, "MechWarrior (1989) is set up.") && seen(args, "--with mech3-pm=" + pm));
+  }
+  // GAME FILES (MW3_LAUNCHER_FILES=mw1) on a Remake that serves its setup: its own setup, on the launcher's screens.
+  {
+    const std::string text = run(true, "served_files", false, true, {{"MW3_LAUNCHER_FILES", "mw1"}, {"MW3_LAUNCHER_FRAMES", "30"}});
+    EXPECT(seen(text, "games: mw1: its game files, on the launcher's screens"));
+  }
+  unsetenv("MW3_PM_WRITE_DIR");
+}
+
+// An older Remake without its MechWarrior (1989) and a newer release out (here a stand-in list, MW3_GAMES_API): its
+// PLAY starts its update, not a dead end (b5).
+TEST(sdl_program_launcher_offers_an_older_remake_its_update) {
+  namespace fs = std::filesystem;
+  const std::string mw3 = MW3_GAME_DIR, pm = (fs::path(MW3_GAME_DIR).parent_path() / "pm").string();
+  std::error_code ec;
+  if (!fs::is_regular_file(pm + "/Mech3.exe", ec)) {
+    std::printf("launcher mw1 update: no game/pm: skipped\n");
+    return;
+  }
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_mw1_update";
+  const auto lay = [&](const std::string& d) {
+    fs::create_directories(d + "/games/mw1");
+    std::ofstream(d + "/games/mw1/mw1") << "#!/bin/sh\necho \"$*\" >> \"" << d << "/mw1-ran\"\nexit 0\n";
+    fs::permissions(d + "/games/mw1/mw1", fs::perms::owner_all);
+    std::ofstream(d + "/games/mw1/rebuild-game.txt") << "# x\ngame=mw1\ntag=mw1-v1.0.7\nfile=x\nsha256=x\nfrom=github\n";
+    fs::create_directories(d + "/api");
+    for (const char* repo : {"mech3-re", "mech3-pm-re", "mech1-re", "inception-re", "inception-remake-re"}) std::ofstream(d + "/api/" + repo + ".json") << "[]";
+#if defined(__APPLE__)
+    const std::string tail = "-mac.dmg";
+#else
+    const std::string tail = "-x86_64.AppImage";
+#endif
+    std::ofstream(d + "/api/mech1-remake-re.json") << "[{\"tag_name\": \"mw1-v1.0.9\", \"draft\": false, \"prerelease\": false, \"body\": \"x\", "
+                                                   << "\"assets\": [{\"name\": \"MW1-Remake-mw1-v1.0.9" << tail << "\", \"size\": 1000, \"browser_download_url\": \"file://" << d
+                                                   << "/x\"}, {\"name\": \"SHA256SUMS\", \"size\": 10, \"browser_download_url\": \"file://" << d << "/s\"}]}]";
+    fs::create_directories(d + "/wd/music");
+    std::ofstream(d + "/wd/music/track02.wav") << "x";
+    std::ofstream(d + "/wd/mw3.cfg") << "install=" << mw3 << "\npm_install=" << pm << "\n";
+  };
+  const std::string pm_bin = dir + "-pm";
+  std::ofstream(pm_bin) << "#!/bin/sh\nexit 0\n";
+  fs::permissions(pm_bin, fs::perms::owner_all, ec);
+  const LauncherRun r = run_launcher_with("launcher_mw1_update", "exit 0", nullptr,
+                                          {{"MW3_GAMES_API", "file://" + dir + "/api/{repo}.json"}, {"MW3_GAMES_DIR", dir + "/games"},
+                                           {"MW3_PM_BIN", pm_bin}, {"MW3_PM_WRITE_DIR", dir + "/pmwd"}, {"MW3_MW1_BIN", ""},
+                                           {"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_FRAMES", "300"}, {"MW3_LAUNCHER_NAV_LATE", "1"},
+                                           {"MW3_LAUNCHER_NAV", "next,next,next,next,next,press"}},  // MW1 ORIGINAL greyed: passed over
+                                          lay, false);
+  for (size_t at = 0; (at = r.log.find("focus ", at)) != std::string::npos; ++at) std::printf("    %s\n", r.log.substr(at, r.log.find('\n', at) - at).c_str());
+  EXPECT(r.exited && r.log.find("focus MECHWARRIOR 1\n") != std::string::npos);
+  EXPECT(r.log.find("cannot be given its MechWarrior (1989): its update offered") != std::string::npos);
+  EXPECT(r.log.find("work: UPDATING MECHWARRIOR 1 REMAKE") != std::string::npos && !fs::exists(dir + "/mw1-ran"));
 }
 #endif
 
@@ -7684,7 +10983,7 @@ TEST(sdl_program_launcher_starts_mechwarrior_1989) {
 // PIRATE'S MOON (docs/launcher.md): "Coming later" with no mw3pm beside the
 // launcher; with one, started on the folder pm_install= keeps, with nothing of
 // MW3's, in a folder any player might pick; a pm_install= that no longer holds
-// the game goes back to asking, and the setting stays.
+// the game: not started, the setting stays (an older program, b6: not looked for elsewhere).
 TEST(sdl_program_launcher_starts_pirates_moon) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher pm's caf\xc3\xa9";
   std::error_code ec;
@@ -7750,13 +11049,32 @@ TEST(sdl_program_launcher_starts_pirates_moon) {
   const std::string home_was = std::getenv("HOME") ? std::getenv("HOME") : "";
   std::filesystem::create_directories(dir + "/emptyhome", ec);
   setenv("HOME", (dir + "/emptyhome").c_str(), 1);
-  EXPECT(run("gone").find("not there") != std::string::npos);
+  EXPECT(run("gone").find("no Pirate's Moon install found") != std::string::npos);
   setenv("HOME", home_was.c_str(), 1);
   EXPECT(!std::filesystem::exists(dir + "/args.txt", ec));
   std::ifstream kept(dir + "/wd/mw3.cfg");
   std::string line;
   std::getline(kept, line);
   EXPECT(line == "pm_install=" + dir + "/gone");
+  // Our own copy first (2026-11-24, issue #10's rule): with the game in Pirate's Moon's own folder (its install), an
+  // older pm_install= elsewhere that still holds it is passed over, and mw3.cfg follows ours.
+  std::filesystem::remove(dir + "/args.txt", ec);
+  std::filesystem::create_directories(dir + "/pmwd/install", ec);  // a folder of its own, its contents linked
+  for (const auto& e : std::filesystem::directory_iterator(install, ec))
+    std::filesystem::create_symlink(e.path(), dir + "/pmwd/install/" + e.path().filename().string(), ec);
+  cfg(install.string());
+  text = run("own");
+  args.clear();
+  {
+    std::ifstream af(dir + "/args.txt");
+    for (std::string a; std::getline(af, a);) args.push_back(a);
+  }
+  std::ifstream after(dir + "/wd/mw3.cfg");
+  const std::string after_cfg((std::istreambuf_iterator<char>(after)), std::istreambuf_iterator<char>());
+  std::printf("launcher pm own copy first: started on %s\n", args.size() > 1 ? args[1].c_str() : "?");
+  EXPECT(args.size() >= 2 && args[0] == "--install" && args[1] == dir + "/pmwd/install");
+  EXPECT(text.find("Pirate's Moon in our folder " + dir + "/pmwd/install, not " + install.string() + ": ours in use") != std::string::npos);
+  EXPECT(after_cfg.find("pm_install=" + dir + "/pmwd/install\n") != std::string::npos);
   unsetenv("MW3_PM_BIN");
   unsetenv("MW3_PM_WRITE_DIR");
 }
@@ -7767,8 +11085,8 @@ TEST(sdl_program_launcher_starts_pirates_moon) {
 // 3, sitting 1): a HOME with a Wine prefix holding MechWarrior 3 and, under
 // Pirate's Moon's folder name, MechWarrior 3's data again (searched first),
 // and a Mac CrossOver bottle holding Pirate's Moon. Each game's search lists its own places; read by
-// map_source, Pirate's Moon is the bottle's and never the MW3 copy. The
-// launcher with no pm_install= finds it, saves it, and starts it there.
+// map_source, Pirate's Moon is the bottle's and never the MW3 copy. Since b6 the launcher does not search for an
+// older Pirate's Moon (no "setup": 1): with no pm_install= it says to update it, nothing copied or started.
 TEST(sdl_program_launcher_finds_pirates_moon) {
   namespace fs = std::filesystem;
   const fs::path mw3 = fs::path(MW3_GAME_DIR), pmdir = mw3.parent_path() / "pm";
@@ -7811,12 +11129,14 @@ TEST(sdl_program_launcher_finds_pirates_moon) {
   fs::permissions(pm, fs::perms::owner_all, ec);
   setenv("MW3_PM_BIN", pm.c_str(), 1);
   setenv("MW3_PM_WRITE_DIR", (dir + "/pmwd").c_str(), 1);
+  setenv("MW3_LAUNCHER_GO", "1", 1);
   const std::string log = dir + "/launcher.log";
   const pid_t pid = spawn_launcher({"--write-dir", dir + "/wd", "--launcher-pm", "--window", "640x480", "--hidden", "--nosound"}, log);
   int status = 0;
   EXPECT(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   unsetenv("MW3_PM_BIN");
   unsetenv("MW3_PM_WRITE_DIR");
+  unsetenv("MW3_LAUNCHER_GO");
   setenv("HOME", home_was.c_str(), 1);
   std::ifstream lf(log);
   const std::string text((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
@@ -7827,19 +11147,27 @@ TEST(sdl_program_launcher_finds_pirates_moon) {
     std::ifstream af(dir + "/args.txt");
     for (std::string a; std::getline(af, a);) args.push_back(a);
   }
-  EXPECT(text.find("Pirate's Moon found at " + bottle.string()) != std::string::npos);
-  EXPECT(cfg.find("pm_install=" + bottle.string()) != std::string::npos);
-  EXPECT(args.size() >= 2 && args[0] == "--install" && args[1] == bottle.string());
+  const std::string copy = dir + "/pmwd/install";
+  std::printf("launcher finds pm: searched %d, copied %d, started %d\n", text.find("Pirate's Moon found at ") != std::string::npos,
+              fs::exists(copy, ec), !args.empty());
+  EXPECT(text.find("no Pirate's Moon install found") != std::string::npos);
+  EXPECT(text.find("Pirate's Moon found at ") == std::string::npos && text.find("found plate: ") == std::string::npos);
+  EXPECT(cfg.find("pm_install=") == std::string::npos && !fs::exists(copy, ec) && args.empty());
 }
 #endif
 
 #if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
 // MechWarrior 3's PLAY checked before it starts, as Pirate's Moon's (lead 2026-11-10): an install without
 // Mech3Msg.dll is logged and handed to mw3, which says so in its own box; one missing a world shows its note once
-// (its OK pressed by --launcher-play) and starts, the next start only logging it.
+// (its OK pressed by --launcher-play) and starts, the next start only logging it. An older program (no "setup": 1)
+// is not checked by the launcher since b6: mw3.cfg's copy is handed over as it is, its own start says what is wrong.
 TEST(sdl_program_launcher_checks_mechwarrior3) {
   namespace fs = std::filesystem;
   std::error_code ec;
+  if (!fs::is_regular_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", ec)) {  // a checkout without game/ linked in
+    std::printf("launcher mw3 checks: no game/mw3-1.2: skipped\n");
+    return;
+  }
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher mw3 checks";
   fs::remove_all(dir, ec);
   fs::create_directories(dir + "/wd", ec);
@@ -7855,8 +11183,12 @@ TEST(sdl_program_launcher_checks_mechwarrior3) {
     return to.string();
   };
   const std::string game = dir + "/mw3";
-  std::ofstream(game) << "#!/bin/sh\necho started >> \"" << dir << "/started.txt\"\nexit 0\n";
-  fs::permissions(game, fs::perms::owner_all, ec);
+  auto stand_in = [&](bool ours) {  // ours: answers its status as mw3 (b2); else an older program, checked as before
+    std::ofstream(game) << "#!/bin/sh\n" << (ours ? kAsksAsMw3 : "") << "echo started >> \"" << dir << "/started.txt\"\nexit 0\n"
+                        << (ours ? kVersionLine : "");
+    fs::permissions(game, fs::perms::owner_all, ec);
+  };
+  stand_in(false);
   setenv("MW3_GAME_BIN", game.c_str(), 1);
   setenv("MW3_NO_IMPORT", "1", 1);
   setenv("MW3_LAUNCHER_FRAMES", "300", 1);  // a refused start ends here
@@ -7875,21 +11207,58 @@ TEST(sdl_program_launcher_checks_mechwarrior3) {
     std::ifstream f(log);
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   };
-  std::string text = run(copy("nomsg", "Mech3Msg.dll"), "nomsg");
-  EXPECT(text.find("MechWarrior 3 cannot start") != std::string::npos && starts() == 1);  // mw3's own box says it
+  const std::string nomsg = copy("nomsg", "Mech3Msg.dll");
+  std::string text = run(nomsg, "nomsg");
+  EXPECT(text.find("(an older program: not checked)") != std::string::npos && text.find("cannot start") == std::string::npos &&
+         starts() == 1);  // mw3's own box says it
+  // From its status (b2): its find takes the copy, its start check's refusal is mw3's own to say; started, no notes.
+  stand_in(true);
+  text = run(nomsg, "nomsg status");
+  EXPECT(text.find("games: mw3: status ready") != std::string::npos && text.find("Found MechWarrior 3 at " + nomsg + ".") != std::string::npos &&
+         text.find("notes shown") == std::string::npos && starts() == 2);
   const std::string noc2 = copy("noc2", "zbd/c2/gamez.zbd");
   text = run(noc2, "first");
   EXPECT(text.find("note: The missions of operation 2 are missing") != std::string::npos &&
-         text.find("MechWarrior 3's notes shown") != std::string::npos && starts() == 2);
+         text.find("MechWarrior 3's notes shown") != std::string::npos && starts() == 3);
   text = run(noc2, "second");
-  EXPECT(text.find("note: The missions of operation 2") != std::string::npos && text.find("notes shown") == std::string::npos && starts() == 3);
+  EXPECT(text.find("note: The missions of operation 2") != std::string::npos && text.find("notes shown") == std::string::npos && starts() == 4);
   for (const char* k : {"MW3_GAME_BIN", "MW3_NO_IMPORT", "MW3_LAUNCHER_FRAMES"}) unsetenv(k);
   fs::remove_all(dir, ec);
 }
 #endif
+#endif  // !_WIN32: the updater's own tests, from here to the Mac's install, run on Windows too (curl.exe, file://)
 
 // The updater's fetch (docs/launcher.md, Updates, sitting 1): the system's curl as a child, its arguments an array.
 // A file:// fixture read only when allowed (checks), a missing one said in curl's words, an http address refused.
+// 2026-11-23: the launcher's checks flashed a console for each curl on Windows. A helper program starts
+// quietly (on Windows SDL's background flag, CREATE_NO_WINDOW) and its real exit code still comes back (the flag
+// alone reports 0, and curl's code is how a failed check is told).
+TEST(sdl_update_helpers_start_quietly_with_their_exit_code) {
+#if defined(_WIN32)
+  const char* comspec = std::getenv("ComSpec");
+  const std::string shell = comspec ? comspec : "C:\\Windows\\System32\\cmd.exe";
+  const char* args[] = {shell.c_str(), "/c", "exit 3", nullptr};
+#else
+  const char* args[] = {"/bin/sh", "-c", "exit 3", nullptr};
+#endif
+  const SDL_PropertiesID props = SDL_CreateProperties();
+  SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, const_cast<char**>(args));
+  SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER, SDL_PROCESS_STDIO_NULL);
+  SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
+  SDL_Process* p = sdlfe::start_quiet(props);
+  SDL_DestroyProperties(props);
+  EXPECT(p != nullptr);
+  if (!p) return;
+#if defined(_WIN32)
+  EXPECT(SDL_GetBooleanProperty(SDL_GetProcessProperties(p), SDL_PROP_PROCESS_BACKGROUND_BOOLEAN, false));  // no console
+#endif
+  int code = -1;
+  EXPECT(sdlfe::wait_quiet(p, true, &code));
+  std::printf("  exit code %d\n", code);
+  EXPECT(code == 3);
+  SDL_DestroyProcess(p);
+}
+
 TEST(sdl_update_fetch_by_curl) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -7968,6 +11337,97 @@ TEST(sdl_update_download_and_its_check) {
   fs::remove_all(dir, ec);
 }
 
+// The lists asked for a repo (2026-11-22): git.owenmorgan.com's Forgejo (limit=) then GitHub (per_page=, the
+// home downloads come from first); in checks MW3_UPDATE_API / MW3_GAMES_API name one list (GitHub's) or two.
+TEST(sdl_release_lists_both_homes) {
+  const auto l = sdlfe::release_lists(nullptr, "mech3-pm-re", 20);
+  EXPECT(l.size() == 2 && l[0].url == "https://git.owenmorgan.com/api/v1/repos/telltaleatheist/mech3-pm-re/releases?limit=40" &&
+         !l[0].download_first && l[1].url == "https://api.github.com/repos/telltaleatheist/mech3-pm-re/releases?per_page=20" &&
+         l[1].download_first);
+  const auto one = sdlfe::release_lists("file:///t/{repo}.json", "mech1-re", 20);
+  EXPECT(one.size() == 1 && one[0].url == "file:///t/mech1-re.json" && one[0].download_first);
+  const auto two = sdlfe::release_lists("file:///b/{repo}.json|file:///g/{repo}.json", "mech1-re", 20);
+  EXPECT(two.size() == 2 && two[0].url == "file:///b/mech1-re.json" && !two[0].download_first && two[1].url == "file:///g/mech1-re.json" &&
+         two[1].download_first);
+}
+
+// Both homes (2026-11-22): a release in both downloads from GitHub's copy (here gh/) and falls back to the
+// backup's (bk/, git.owenmorgan.com) only when GitHub's fails: its file gone, or not its checksum; GitHub's
+// SHA256SUMS missing, the backup's line used for GitHub's file; the homes' lines disagreeing, nothing taken; a cancel
+// never tries the other home.
+TEST(sdl_update_download_falls_back_to_the_backup) {
+  namespace fs = std::filesystem;
+  namespace u = upgrades::update;
+  std::error_code ec;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "update_download_homes";
+  fs::remove_all(dir, ec);
+  const char* names[] = {"MW3-Rebuild-Setup-9.0.0.exe", "MW3-Rebuild-9.0.0-mac.dmg", "MW3-Rebuild-9.0.0-x86_64.AppImage"};
+  const std::string ours = names[u::this_platform() == u::Platform::kWindows ? 0 : u::this_platform() == u::Platform::kMac ? 1 : 2];
+  const std::string bytes(200000, 'q');
+  const std::string sum = mech3::sha256_hex(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+  const auto put = [&](const char* home, const std::string& name, const std::string& text) {
+    fs::create_directories(dir / home, ec);
+    std::ofstream(dir / home / name, std::ios::binary) << text;
+  };
+  const auto url = [&](const char* home, const std::string& n) { return "file://" + (dir / home / n).string(); };
+  const auto lay = [&]() {
+    fs::remove_all(dir, ec);
+    for (const char* home : {"gh", "bk"}) put(home, ours, bytes), put(home, "SHA256SUMS", sum + "  " + ours + "\n");
+  };
+  u::Release r;
+  r.tag = "v9.0.0";
+  r.assets = {{ours, url("gh", ours), bytes.size()}, {"SHA256SUMS", url("gh", "SHA256SUMS"), 0}};
+  r.other_homes = {{{ours, url("bk", ours), bytes.size()}, {"SHA256SUMS", url("bk", "SHA256SUMS"), 0}}};
+  setenv("MW3_UPDATE_API", "file:///fixture", 1);
+  const std::string to = (dir / "download").string();
+  // Both there: GitHub's (the backup's file removed afterwards would not matter; its copy is never read).
+  lay();
+  fs::remove(dir / "bk" / ours, ec);
+  sdlfe::Downloaded d = sdlfe::download_update(r, to, nullptr);
+  EXPECT(d.ok);
+  // GitHub's file gone: the backup's.
+  lay();
+  fs::remove(dir / "gh" / ours, ec);
+  d = sdlfe::download_update(r, to, nullptr);
+  std::printf("  github's gone: %s\n", d.words.c_str());
+  EXPECT(d.ok && fs::file_size(d.path, ec) == bytes.size());
+  // GitHub's file damaged: not its checksum, the backup's taken.
+  lay();
+  put("gh", ours, std::string(200000, 'x'));
+  d = sdlfe::download_update(r, to, nullptr);
+  EXPECT(d.ok && mech3::sha256_path_hex(d.path) == sum);
+  // GitHub without SHA256SUMS: its file checked against the backup's line (the backup's file gone, so GitHub's served).
+  lay();
+  fs::remove(dir / "gh" / "SHA256SUMS", ec), fs::remove(dir / "bk" / ours, ec);
+  d = sdlfe::download_update(r, to, nullptr);
+  EXPECT(d.ok);
+  // No line for it anywhere (GitHub's SHA256SUMS listed but gone, the backup's without the file): nothing taken,
+  // GitHub's reason said.
+  lay();
+  fs::remove(dir / "gh" / "SHA256SUMS", ec), put("bk", "SHA256SUMS", sum + "  other.dmg\n");
+  d = sdlfe::download_update(r, to, nullptr);
+  std::printf("  no line: %s\n", d.words.c_str());
+  EXPECT(!d.ok && d.words.rfind("Could not download the release's SHA256SUMS: ", 0) == 0 && !fs::exists(fs::path(to) / ours));
+  // Neither home lists a SHA256SUMS: nothing downloaded.
+  u::Release no_sums = r;
+  no_sums.assets.pop_back(), no_sums.other_homes[0].pop_back();
+  d = sdlfe::download_update(no_sums, to, nullptr);
+  EXPECT(!d.ok && d.words.find("no SHA256SUMS") != std::string::npos && !fs::exists(fs::path(to) / ours));
+  // Both files gone: GitHub's reason.
+  lay();
+  fs::remove(dir / "gh" / ours, ec), fs::remove(dir / "bk" / ours, ec);
+  d = sdlfe::download_update(r, to, nullptr);
+  EXPECT(!d.ok && d.words.rfind("The download stopped: ", 0) == 0 && !fs::exists(fs::path(to) / ours));
+  // Cancelled on GitHub's: the backup is not tried.
+  lay();
+  int calls = 0;
+  d = sdlfe::download_update(r, to, [&](double) { return ++calls, false; });
+  EXPECT(!d.ok && d.cancelled && calls == 1);
+  unsetenv("MW3_UPDATE_API");
+  fs::remove_all(dir, ec);
+}
+
+#if !defined(_WIN32)  // the rest of the launcher's tests: posix_spawn, FIFOs
 #if defined(__APPLE__)
 // The Mac's install (sitting 4): a real DMG holding a new app, attached read-only, its app swapped in for the old
 // one (MW3_UPDATE_TARGET in place of the running app), detached; a target that is not our app, or a DMG without one,
@@ -8030,8 +11490,8 @@ TEST(sdl_update_installs_the_mac_app) {
 #endif
 
 #if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
-// UPDATES on the main screen (sitting 1): the releases list asked (MW3_UPDATE_API, a fixture), its verdict on the
-// status line: a newer package release, none newer, an answer that isn't one; PM's releases and drafts left out.
+// CHECK FOR UPDATES on the main screen (sitting 1; in place since 2026-11-24): the releases list asked
+// (MW3_UPDATE_API, a fixture), its verdict in a box when newer, else on the status line: a newer package release, none newer, an answer that isn't one; PM's releases and drafts left out.
 TEST(sdl_program_launcher_checks_for_updates) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -8043,7 +11503,7 @@ TEST(sdl_program_launcher_checks_for_updates) {
     return std::string("{\"tag_name\":\"") + tag + "\",\"draft\":" + (draft ? "true" : "false") +
            ",\"prerelease\":false,\"body\":\"## Fixes\\r\\n- **Lasers** hit again\\n- The `c1m2` crash\",\"assets\":[]}";
   };
-  // The newer release with this platform's package and its SHA256SUMS (sitting 3: DOWNLOAD AND INSTALL pressed).
+  // The newer release with this platform's package and its SHA256SUMS (sitting 3: DOWNLOAD AND UPDATE pressed).
   namespace u = upgrades::update;
   const char* names[] = {"MW3-Rebuild-Setup-98.1.0.exe", "MW3-Rebuild-98.1.0-mac.dmg", "MW3-Rebuild-98.1.0-x86_64.AppImage"};
   const std::string ours = names[u::this_platform() == u::Platform::kWindows ? 0 : u::this_platform() == u::Platform::kMac ? 1 : 2];
@@ -8055,14 +11515,26 @@ TEST(sdl_program_launcher_checks_for_updates) {
                                                    (dir / ours).string() + "\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"file://" +
                                                    (dir / "SHA256SUMS").string() + "\"}]");
   std::ofstream(dir / "newer.json") << "[" << rel("pm-v99.0.0", false) << "," << rel("v99.0.0", true) << "," << newest << "]";
-  std::ofstream(dir / "older.json") << "[" << rel("v0.0.1", false) << "]";
+  std::string older = newest;  // an older release with its bundle (one without is never the update)
+  older.replace(older.find("v98.1.0"), 7, "v0.0.1");
+  std::ofstream(dir / "older.json") << "[" << older << "]";
   std::ofstream(dir / "broken.json") << "<html>API rate limit exceeded</html>";
   setenv("MW3_LAUNCHER_FRAMES", "240", 1);
-  setenv("MW3_LAUNCHER_NAV", "next,next,next,press", 1);  // MECHWARRIOR 3, GAME FILES, UPDATES (PM greyed, skipped)
+  setenv("MW3_LAUNCHER_FRAMES_HOLD", "checks", 1);  // the answers read below, however long a loaded machine takes
+  setenv("MW3_LAUNCHER_NAV", "next,prev,prev,press", 1);  // MECHWARRIOR 3, then back round: QUIT, UPDATES
   unsetenv("MW3_PM_BIN");
-  auto run = [&](const char* name) {
-    setenv("MW3_UPDATE_API", ("file://" + (dir / (std::string(name) + ".json")).string()).c_str(), 1);
-    if (std::string(name) == "newer") setenv("MW3_LAUNCHER_UPDATE_GO", "1", 1);
+  // `name`: one list, or two as the backup's and GitHub's ("older|newer"; "missing" answers nothing).
+  auto run = [&](const char* spec) {
+    std::string api, name = spec;
+    for (size_t at = 0, bar; at <= name.size(); at = bar + 1) {
+      bar = name.find('|', at);
+      if (bar == std::string::npos) bar = name.size();
+      api += (at ? "|" : "") + ("file://" + (dir / (name.substr(at, bar - at) + ".json")).string());
+    }
+    std::replace(name.begin(), name.end(), '|', '_');
+    const bool is_newer = name.find("newer") != std::string::npos;  // 98.1.0 on either home
+    setenv("MW3_UPDATE_API", api.c_str(), 1);
+    if (is_newer) setenv("MW3_LAUNCHER_UPDATE_GO", "1", 1);
     else unsetenv("MW3_LAUNCHER_UPDATE_GO");
     const std::string tmp_was = std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "";
     fs::create_directories(dir / "tmp", ec);
@@ -8073,7 +11545,10 @@ TEST(sdl_program_launcher_checks_for_updates) {
     EXPECT(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     if (tmp_was.empty()) unsetenv("TMPDIR");
     else setenv("TMPDIR", tmp_was.c_str(), 1);
-    if (std::string(name) == "newer") EXPECT(fs::exists(dir / "tmp" / "MW3-Rebuild-update" / ours, ec));
+    if (is_newer) {
+      EXPECT(fs::exists(dir / "tmp" / "MW3-Rebuild-update" / ours, ec));
+      fs::remove(dir / "tmp" / "MW3-Rebuild-update" / ours, ec);
+    }
     std::ifstream f(log);
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (text.find("launcher: update: ") == std::string::npos)  // where the steps went
@@ -8081,21 +11556,218 @@ TEST(sdl_program_launcher_checks_for_updates) {
         std::printf("    %s\n", text.substr(a, text.find('\n', a) - a).c_str());
     const size_t at = text.find("launcher: update: ");
     const std::string said = at == std::string::npos ? "(none)" : text.substr(at + 18, text.find('\n', at) - at - 18);
-    std::printf("  %s: %s\n", name, said.c_str());
-    if (std::string(name) == "newer")  // sitting 2: the notes and the question
-      EXPECT(text.find("screen update: <, >, DOWNLOAD AND INSTALL, NOT NOW\n") != std::string::npos &&
+    std::printf("  %s: %s\n", spec, said.c_str());
+    if (is_newer)  // sitting 2: the notes and the question
+      EXPECT(text.find("QUIT, UPDATE AVAILABLE 98.1.0, UPDATE LAUNCHER, NOT NOW\n") != std::string::npos &&  // the box over the games
              text.find("update notes: Fixes\n") != std::string::npos && text.find("update notes: \xe2\x80\xa2 Lasers hit again\n") != std::string::npos &&
              text.find("update notes: \xe2\x80\xa2 The c1m2 crash\n") != std::string::npos &&
              text.find("launcher: update: Downloaded and checked: " + ours + ".\n") != std::string::npos &&
              text.find("cannot replace itself") != std::string::npos);  // run from the build, not an app or an AppImage: refused
     else
-      EXPECT(text.find("screen update:") == std::string::npos);
+      EXPECT(text.find("UPDATE LAUNCHER") == std::string::npos && text.find("screen update:") == std::string::npos);
     return said;
   };
   EXPECT(run("newer").rfind("MechWarrior 3 Rebuild 98.1.0 is out (this is ", 0) == 0);
   EXPECT(run("older").rfind("This is the newest MechWarrior 3 Rebuild (", 0) == 0);
-  EXPECT(run("broken").find("GitHub's answer could not be read") != std::string::npos);
-  for (const char* k : {"MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_NAV", "MW3_UPDATE_API", "MW3_LAUNCHER_UPDATE_GO"}) unsetenv(k);
+  EXPECT(run("broken").find("the releases list could not be read") != std::string::npos);
+  // Both homes (2026-11-22), the backup's list then GitHub's: the newest on either; one home down is fine.
+  EXPECT(run("older|newer").rfind("MechWarrior 3 Rebuild 98.1.0 is out (this is ", 0) == 0);  // newest on GitHub only
+  EXPECT(run("newer|older").rfind("MechWarrior 3 Rebuild 98.1.0 is out (this is ", 0) == 0);  // on the backup only
+  EXPECT(run("newer|missing").rfind("MechWarrior 3 Rebuild 98.1.0 is out (this is ", 0) == 0);  // GitHub down
+  EXPECT(run("missing|older").rfind("This is the newest MechWarrior 3 Rebuild (", 0) == 0);  // the backup down
+  EXPECT(run("missing|broken").find("Could not check for updates") == 0);
+  for (const char* k : {"MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_FRAMES_HOLD", "MW3_LAUNCHER_NAV", "MW3_UPDATE_API", "MW3_LAUNCHER_UPDATE_GO"}) unsetenv(k);
+  fs::remove_all(dir, ec);
+}
+
+// MW3_LAUNCHER_FRAMES_HOLD=checks (2026-11-28): a check that answers after the frames run out. The update list is a
+// FIFO written 5 s after the start, the run 60 frames: held, the run waits and logs the verdict; unset, it quits
+// first with none (the "older" intermittent on a loaded machine). POSIX only (mkfifo), as this section is.
+TEST(sdl_program_launcher_frames_hold_waits_for_a_late_check) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "launcher_frames_hold";
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir / "wd", ec);
+  std::ofstream(dir / "wd" / "mw3.cfg") << "install=" << MW3_GAME_DIR << "\n";
+  const fs::path fifo = dir / "list.json";
+  auto run = [&](bool hold) {
+    fs::remove(fifo, ec);
+    EXPECT(mkfifo(fifo.c_str(), 0600) == 0);
+    std::atomic<bool> stop{false};
+    std::thread late([&] {  // the answer, 5 s on, only to a reader still there (never blocks on one gone)
+      for (int i = 0; i < 100 && !stop; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const int fd = open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+      if (fd >= 0) (void)!write(fd, "[]", 2), close(fd);
+    });
+    setenv("MW3_UPDATE_API", ("file://" + fifo.string()).c_str(), 1);
+    setenv("MW3_LAUNCHER_FRAMES", "60", 1);
+    if (hold) setenv("MW3_LAUNCHER_FRAMES_HOLD", "checks", 1);
+    else unsetenv("MW3_LAUNCHER_FRAMES_HOLD");
+    const std::string log = (dir / (hold ? "held.log" : "unheld.log")).string();
+    const auto t0 = std::chrono::steady_clock::now();
+    const pid_t pid = spawn_launcher({"--write-dir", (dir / "wd").string(), "--window", "640x480", "--hidden", "--nosound"}, log);
+    int status = 0;
+    EXPECT(pid > 0 && waited(pid, &status, 60) && WIFEXITED(status));
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    stop = true;
+    late.join();
+    { const int fd = open(fifo.c_str(), O_RDONLY | O_NONBLOCK); if (fd >= 0) close(fd); }  // a check thread's open let go
+    std::ifstream f(log);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const bool verdict = text.find("update check at the start: ") != std::string::npos;
+    std::printf("  %s: %.1f s, verdict %s\n", hold ? "held" : "unheld", secs, verdict ? "logged" : "none");
+    return std::make_pair(verdict, secs);
+  };
+  const auto held = run(true);
+  EXPECT(held.first && held.second >= 4.5);  // waited for the answer
+  const auto unheld = run(false);
+  EXPECT(!unheld.first && unheld.second < 4.5);  // the plain quit, before it
+  for (const char* k : {"MW3_UPDATE_API", "MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_FRAMES_HOLD"}) unsetenv(k);
+  fs::remove_all(dir, ec);
+}
+
+// The launcher's own update asked at every start (2026-11-23), on a thread, never a prompt: a newer release
+// shows an amber UPDATE AVAILABLE <v> in the header's top right, reached by the keys after QUIT
+// and opening the UPDATE screen; the same version, or a failed check, leaves the footer as it is (a failure in the
+// log only). A hidden run without MW3_UPDATE_API asks nothing.
+TEST(sdl_program_launcher_offers_its_own_update_at_start) {
+  namespace fs = std::filesystem;
+  namespace u = upgrades::update;
+  std::error_code ec;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "launcher_self_update";
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir / "wd", ec);
+  std::ofstream(dir / "wd" / "mw3.cfg") << "install=" << MW3_GAME_DIR << "\n";
+  // This build's own version, as the footer says it: the release "the same" carries it (a build between releases
+  // counts as its last release).
+  std::string version;
+  if (FILE* p = popen((std::string("'") + MW3_LAUNCHER_BIN + "' --version").c_str(), "r")) {
+    char buf[256] = {};
+    if (std::fgets(buf, sizeof buf, p)) version = buf;
+    pclose(p);
+  }
+  while (!version.empty() && (version.back() == '\n' || version.back() == '\r')) version.pop_back();
+  version = version.substr(version.rfind(' ') + 1);
+  std::string same_tag = version.substr(0, version.find('-'));
+  if (same_tag.empty() || same_tag[0] != 'v') same_tag = "v" + same_tag;
+  const char* names[] = {"MW3-Rebuild-Setup-%s.exe", "MW3-Rebuild-%s-mac.dmg", "MW3-Rebuild-%s-x86_64.AppImage"};
+  const char* name_f = names[u::this_platform() == u::Platform::kWindows ? 0 : u::this_platform() == u::Platform::kMac ? 1 : 2];
+  const auto rel = [&](const std::string& tag) {
+    char name[128];
+    std::snprintf(name, sizeof name, name_f, u::plain_version(tag).c_str());
+    return "[{\"tag_name\":\"" + tag + "\",\"draft\":false,\"prerelease\":false,\"body\":\"## New\\n- A new card\",\"assets\":[{\"name\":\"" +
+           name + "\",\"size\":10,\"browser_download_url\":\"file:///nowhere/" + name + "\"}]}]";
+  };
+  std::ofstream(dir / "newer.json") << rel("v98.1.0");
+  std::ofstream(dir / "same.json") << rel(same_tag);
+  const auto slurp = [](const fs::path& p) {
+    std::ifstream f(p);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  const auto line_of = [](const std::string& text, const std::string& head) {
+    const size_t at = text.rfind(head);
+    return at == std::string::npos ? std::string() : text.substr(at, text.find('\n', at) - at);
+  };
+  unsetenv("MW3_PM_BIN");
+  // A run: the list (or none: "-"), the steps once the check has answered, its log.
+  const auto run = [&](const std::string& name, const std::string& list, const std::string& steps) {
+    if (list == "-") unsetenv("MW3_UPDATE_API");
+    else setenv("MW3_UPDATE_API", ("file://" + (dir / (list + ".json")).string()).c_str(), 1);
+    setenv("MW3_LAUNCHER_FRAMES", "400", 1);
+    setenv("MW3_LAUNCHER_FRAMES_HOLD", "checks", 1);  // the check's answer read below, however long a loaded machine takes
+    if (steps.empty()) unsetenv("MW3_LAUNCHER_NAV"), unsetenv("MW3_LAUNCHER_NAV_LATE");
+    else setenv("MW3_LAUNCHER_NAV", steps.c_str(), 1), setenv("MW3_LAUNCHER_NAV_LATE", "1", 1);
+    const std::string log = (dir / (name + ".log")).string();
+    const pid_t pid = spawn_launcher({"--write-dir", (dir / "wd").string(), "--window", "640x480", "--hidden", "--nosound"}, log);
+    int status = 0;
+    EXPECT(pid > 0 && waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (const char* k : {"MW3_UPDATE_API", "MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_FRAMES_HOLD", "MW3_LAUNCHER_NAV", "MW3_LAUNCHER_NAV_LATE"}) unsetenv(k);
+    return slurp(log);
+  };
+  // Newer: the footer is the button, in the main screen's list after QUIT; the keys reach it.
+  std::string steps;
+  for (int i = 0; i < 16; ++i) steps += i ? ",next" : "next";
+  const std::string newer = run("newer", "newer", steps);
+  const std::string main_list = line_of(newer, "screen main: ");
+  std::printf("  newer: %s\n  %s\n", line_of(newer, "update check at the start: ").c_str(), main_list.c_str());
+  EXPECT(has(newer, "launcher: update check at the start: MechWarrior 3 Rebuild 98.1.0 is out"));
+  EXPECT(has(newer, "launcher: header UPDATE AVAILABLE 98.1.0\n"));
+  EXPECT(has(main_list, "QUIT, UPDATE AVAILABLE 98.1.0"));
+  int k = 0, reached = 0;
+  for (size_t at = newer.find("launcher: focus "); at != std::string::npos; at = newer.find("launcher: focus ", at + 1)) {
+    ++k;
+    if (newer.compare(at, 32, "launcher: focus UPDATE AVAILABLE") == 0) {
+      reached = k;
+      break;
+    }
+  }
+  std::printf("  reached by the keys after %d steps\n", reached);
+  EXPECT(reached > 0);
+  EXPECT(!has(newer, "screen update:"));  // never opened by itself
+  // Pressed: the UPDATE screen with the release's notes.
+  std::string press;
+  for (int i = 0; i < reached; ++i) press += "next,";
+  const std::string pressed = run("pressed", "newer", press + "press");
+  EXPECT(has(pressed, "screen update: UPDATE, BACK\n") && has(pressed, "update notes: \xe2\x80\xa2 A new card\n"));
+  EXPECT(!has(pressed, "launcher: update: Downloaded"));  // nothing downloaded until the player says so
+  // The same version, and a failed check: the footer stays the version; the failure only in the log.
+  for (const char* list : {"same", "missing"}) {
+    const std::string text = run(list, list, "");
+    std::printf("  %s: %s\n", list, line_of(text, "update check at the start: ").c_str());
+    EXPECT(has(text, "launcher: update check at the start: "));
+    EXPECT(!has(text, "UPDATE AVAILABLE") && has(text, "launcher: footer BattleTech launcher"));
+  }
+  EXPECT(has(slurp(dir / "same.log"), "This is the newest MechWarrior 3 Rebuild ("));
+  EXPECT(has(slurp(dir / "missing.log"), "update check at the start: Could not check for updates"));
+  // A check run with no stand-in: nothing asked.
+  const std::string quiet = run("quiet", "-", "");
+  EXPECT(has(quiet, "update check at the start: not asked in a check run") && !has(quiet, "update check at file") &&
+         !has(quiet, "api.github.com") && !has(quiet, "git.owenmorgan.com"));
+  // A shot is a check run too (found when the screens' shot asked GitHub and drew the footer button).
+  {
+    const std::string log = (dir / "shot.log").string();
+    const pid_t pid = spawn_launcher({"--write-dir", (dir / "wd").string(), "--launcher-shot", (dir / "main.bmp").string(), "--launcher-screen", "main"}, log);
+    int status = 0;
+    EXPECT(pid > 0 && waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    const std::string shot = slurp(log);
+    // (Its games' check still asks the network in a shot: that gate is the games', on --hidden only.)
+    EXPECT(has(shot, "update check at the start: not asked in a check run") && !has(shot, "UPDATE AVAILABLE") &&
+           !has(shot, "update check at https"));
+  }
+  fs::remove_all(dir, ec);
+}
+
+// A quit never waits on the network (lead 2026-11-23): with both start checks stuck on a list that never answers
+// (a FIFO nobody writes, so curl waits in its open for good), the launcher quits in moments, not after the curl
+// timeouts (20 s for its own check, 15 s for each game's), the stuck curls stopped (stop_asking).
+TEST(sdl_program_launcher_quits_without_waiting_on_the_network) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "launcher_quit_stalled";
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir / "wd", ec);
+  std::ofstream(dir / "wd" / "mw3.cfg") << "install=" << MW3_GAME_DIR << "\n";
+  const fs::path fifo = dir / "never.json";
+  EXPECT(::mkfifo(fifo.c_str(), 0600) == 0);
+  setenv("MW3_UPDATE_API", ("file://" + fifo.string()).c_str(), 1);
+  setenv("MW3_GAMES_API", ("file://" + fifo.string()).c_str(), 1);
+  setenv("MW3_GAMES_DIR", (dir / "games").c_str(), 1);
+  setenv("MW3_LAUNCHER_FRAMES", "30", 1);  // quit about half a second in, both checks still waiting
+  unsetenv("MW3_PM_BIN");
+  const std::string log = (dir / "quit.log").string();
+  const auto t0 = std::chrono::steady_clock::now();
+  const pid_t pid = spawn_launcher({"--write-dir", (dir / "wd").string(), "--window", "640x480", "--hidden", "--nosound"}, log);
+  int status = 0;
+  const bool ended = pid > 0 && waited(pid, &status, 60);
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  for (const char* k : {"MW3_UPDATE_API", "MW3_GAMES_API", "MW3_GAMES_DIR", "MW3_LAUNCHER_FRAMES"}) unsetenv(k);
+  std::ifstream f(log);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  std::printf("  quit after %.1f s; stopped: %d\n", s, has(text, "the launcher is closing"));
+  EXPECT(ended && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  EXPECT(s < 5.0);
+  EXPECT(has(text, "update check at file://") && has(text, "the launcher is closing"));  // its own check: stopped
   fs::remove_all(dir, ec);
 }
 #endif
@@ -8104,7 +11776,8 @@ TEST(sdl_program_launcher_checks_for_updates) {
 // The combined package's layouts (release.md, Packages with Pirate's Moon): the launcher with mw3 and mw3pm beside it
 // in a program folder (Windows' and a zip's), a Mac app's Contents/MacOS (with its Info.plist; SDL's base path is
 // Resources there, the launcher looks beside its own executable), and an AppImage's usr/bin. Each shows both games
-// with their programs' versions (read from the files) and starts each.
+// with their programs' versions (read from the files) and their data (from their status: since b6 the launcher reads
+// no game files, so the stand-ins serve their setup as the games do) and starts each.
 TEST(sdl_program_package_layouts_find_both_games) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -8134,10 +11807,19 @@ TEST(sdl_program_package_layouts_find_both_games) {
                                                            "<key>CFBundleExecutable</key><string>mw3launcher</string></dict></plist>\n";
     }
     fs::copy_file(MW3_LAUNCHER_BIN, l.bin / "mw3launcher", fs::copy_options::overwrite_existing, ec);
-    for (const auto& [game, version] : {std::pair<const char*, const char*>{"mw3", "v1.1.0"}, {"mw3pm", "pm-v1.0.1"}}) {
-      // A script that says which ran, its file carrying the version tag after a comment.
-      std::ofstream(l.bin / game, std::ios::binary) << "#!/bin/sh\necho " << game << " >> \"" << (l.bin / "started.txt").string() << "\"\nexit 0\n# "
-                                                    << tag << version << std::string(1, '\0') << "\n";
+    struct Stand {
+      const char *game, *version, *id, *data;
+      fs::path install;
+    };
+    for (const Stand& g : {Stand{"mw3", "v1.1.0", "mech3", "1.2", MW3_GAME_DIR}, Stand{"mw3pm", "pm-v1.0.1", "mech3-pm", "1.0", pm_game}}) {
+      // A script that answers its status (ready, its data) and says when it was started, its file carrying the
+      // version tag after a comment.
+      std::ofstream(l.bin / g.game, std::ios::binary)
+          << "#!/bin/sh\nif [ \"$1\" = --status ]; then echo '{\"kit\": 1, \"game\": \"" << g.id << "\", \"version\": \"" << g.version
+          << "\", \"files\": {\"state\": \"ready\", \"where\": \"" << g.install.string() << "\", \"data\": \"" << g.data
+          << "\"}, \"first_run\": {\"pending\": []}, \"needs\": [], \"setup\": 1, \"play\": 1}'; exit 0; fi\n"
+          << "echo " << g.game << " >> \"" << (l.bin / "started.txt").string() << "\"\nexit 0\n# " << tag << g.version << std::string(1, '\0') << "\n";
+      const char* game = g.game;
       fs::permissions(l.bin / game, fs::perms::owner_all, ec);
     }
     std::string text;
@@ -8163,7 +11845,7 @@ TEST(sdl_program_package_layouts_find_both_games) {
 #endif
 
 #if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
-// Owen's hard rule for the combined package (2026-11-09): reinstalling never touches a player's mods, pilots, saves,
+// The hard rule for the combined package (2026-11-09): reinstalling never touches a player's mods, pilots, saves,
 // settings or imported data. A package's program folder (launcher, mw3, mw3pm) used, then replaced by a new one through
 // the updater's own swap (upgrades::update::swap_in, as its install does), and both games started from each through PLAY: MechWarrior 3's data folder (moved
 // elsewhere by its pointer, MY DATA FOLDER) and Pirate's Moon's settings folder keep every file byte for byte, and
@@ -8278,7 +11960,9 @@ TEST(sdl_program_package_upgrade_keeps_the_players_files) {
 // Each game's line with its data's version and its program's (docs/launcher.md,
 // Pirate's Moon, sitting 5): each program's version read from its file
 // (mw3_version_tag), never by running it; a file without one left out. A tag
-// across the read's 1 MB chunks is found, and the real mw3's is its --version's.
+// across the read's 1 MB chunks is found, and the real mw3's is its --version's. The stand-ins answer no --status
+// (older programs): since b6 their data is not read here, so their lines name the program alone; the real mw3's
+// status names its data.
 TEST(sdl_program_launcher_shows_each_games_versions) {
   namespace fs = std::filesystem;
   const fs::path pm_game = fs::path(MW3_GAME_DIR).parent_path() / "pm";
@@ -8308,8 +11992,8 @@ TEST(sdl_program_launcher_shows_each_games_versions) {
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   };
   std::string text = run("both");
-  const std::string mw3_line = "entry MECHWARRIOR 3: Ready, official: data 1.2, program v9.9.9, " + std::string(MW3_GAME_DIR);
-  const std::string pm_line = "entry PIRATE'S MOON: Ready, official: data 1.0, program pm-v8.8.8, " + pm_game.string();
+  const std::string mw3_line = "entry MECHWARRIOR 3: Ready, official: program v9.9.9, " + std::string(MW3_GAME_DIR);
+  const std::string pm_line = "entry PIRATE'S MOON: Ready, official: program pm-v8.8.8, " + pm_game.string();
   std::printf("  %s\n  %s\n", mw3_line.c_str(), pm_line.c_str());
   EXPECT(text.find(mw3_line) != std::string::npos && text.find(pm_line) != std::string::npos);
   // The package's own version on the footer: the launcher's tag (its log's first line) without its "v".
@@ -8318,13 +12002,13 @@ TEST(sdl_program_launcher_shows_each_games_versions) {
     const size_t at = text.find(head);
     std::string v = at == std::string::npos ? std::string() : text.substr(at + head.size(), text.find(',', at) - at - head.size());
     if (v.size() > 1 && v[0] == 'v') v.erase(0, 1);
-    std::printf("  footer: MechWarrior 3 Rebuild %s\n", v.c_str());
-    EXPECT(!v.empty() && text.find("footer MechWarrior 3 Rebuild " + v + "\n") != std::string::npos);
+    std::printf("  footer: BattleTech launcher %s\n", v.c_str());
+    EXPECT(!v.empty() && text.find("footer BattleTech launcher " + v + "\n") != std::string::npos);
   }
   // A program file without one (a script, an older build): left out, and never run.
   setenv("MW3_PM_BIN", program("mw3pm", "#!/bin/sh\necho ran > \"" + dir + "/ran.txt\"\n").c_str(), 1);
   text = run("none");
-  EXPECT(text.find("entry PIRATE'S MOON: Ready, modified (program): data 1.0, " + pm_game.string()) != std::string::npos &&
+  EXPECT(text.find("entry PIRATE'S MOON: Ready, modified (program): " + pm_game.string()) != std::string::npos &&
          text.find("Pirate's Moon unknown") != std::string::npos && !fs::exists(dir + "/ran.txt", ec));
   // The real mw3: its file's version is its --version's.
   setenv("MW3_GAME_BIN", MW3_BIN, 1);
@@ -8341,7 +12025,7 @@ TEST(sdl_program_launcher_shows_each_games_versions) {
   EXPECT(!real.empty() && text.find(std::string("entry MECHWARRIOR 3: Ready, ") + (release ? "official" : "modified (program)") +
                                     ": data 1.2, program " + real + ", ") != std::string::npos);
   // mod= lines left in mw3.cfg are not spoken of (a start from here is the original: mods by campaign);
-  // Pirate's Moon's data with a file changed is named, nothing refused.
+  // an older Pirate's Moon's changed data is not read here (b6: its own status names it, sdl_pm_status_checks_its_copy).
   std::ofstream(dir + "/wd/mw3.cfg", std::ios::app) << "mod=one\nmod=two\n";
   setenv("MW3_GAME_BIN", program("mw3", tag + "v9.9.9" + std::string(1, '\0')).c_str(), 1);
   const fs::path changed = fs::path(dir) / "pm changed";
@@ -8354,22 +12038,21 @@ TEST(sdl_program_launcher_shows_each_games_versions) {
   std::ofstream(dir + "/wd/mw3.cfg", std::ios::app) << "pm_install=" << changed.string() << "\n";
   setenv("MW3_PM_BIN", program("mw3pm", tag + "pm-v8.8.8" + std::string(1, '\0')).c_str(), 1);
   text = run("mods");
-  EXPECT(text.find("entry MECHWARRIOR 3: Ready, official: data 1.2, program v9.9.9, " + std::string(MW3_GAME_DIR)) != std::string::npos);
+  EXPECT(text.find("entry MECHWARRIOR 3: Ready, official: program v9.9.9, " + std::string(MW3_GAME_DIR)) != std::string::npos);
   EXPECT(text.find("mods on") == std::string::npos && text.find("mod on") == std::string::npos);
-  EXPECT(text.find("entry PIRATE'S MOON: Ready, modified (data): data unknown (a mod?), program pm-v8.8.8, " + changed.string()) !=
-         std::string::npos);
+  EXPECT(text.find("entry PIRATE'S MOON: Ready, official: program pm-v8.8.8, " + changed.string()) != std::string::npos);
   for (const char* k : {"MW3_GAME_BIN", "MW3_PM_BIN", "MW3_PM_WRITE_DIR", "MW3_LAUNCHER_FRAMES"}) unsetenv(k);
   fs::remove_all(dir, ec);
 }
 #endif
 
 #if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
-// GAME FILES for Pirate's Moon (docs/launcher.md, Pirate's Moon, sitting 4),
-// each button on PM's own folder ("MicroProse/Pirate's Moon" beside the usual
-// MechWarrior 3 folder), MechWarrior 3's settings and install untouched:
-// PIRATE'S MOON with none found installs the picked disc image and starts it;
-// MechWarrior 3 picked there is said, not taken; ADD FROM MY DISC brings back
-// the music and the sounds; MY DATA FOLDER moves PM's folder, its install with it.
+// GAME FILES for Pirate's Moon (docs/launcher.md, Pirate's Moon, sitting 4), on PM's own folder (beside the usual
+// MechWarrior 3 folder), MechWarrior 3's settings and install untouched. An older Pirate's Moon (no "setup": 1, b6):
+// PIRATE'S MOON with none found, and its GAME FILES, say to update it, nothing installed; MY DATA FOLDER (the
+// launcher's own) moves PM's folder, its install with it, and PLAY starts it from there. Installing from the disc
+// image, MechWarrior 3 refused, ADD FROM MY DISC and the no-music question are mw3pm's own find screen's
+// (sdl_pm_find_screen_game_files, MW3PM_BIN).
 TEST(sdl_program_launcher_game_files_pirates_moon) {
   namespace fs = std::filesystem;
   const fs::path game = fs::path(MW3_GAME_DIR).parent_path();
@@ -8412,48 +12095,56 @@ TEST(sdl_program_launcher_game_files_pirates_moon) {
   };
   const std::string install = pmwd + "/install";
 
-  // PIRATE'S MOON, none found: its find screen, the image installed into its own folder, started there.
-  std::string log = run("install", {{"MW3_LAUNCHER_PICK", cue}, {"MW3_LAUNCHER_FRAMES", "7200"}}, true);
-  std::printf("  install: %s\n", log.find("Pirate's Moon 1.0 is installed") != std::string::npos ? "installed" : "?");
-  EXPECT(log.find("MechWarrior 3: Pirate's Moon 1.0 is installed in " + install) != std::string::npos);
-  EXPECT(fs::exists(install + "/mw3-install.txt", ec) && fs::exists(pmwd + "/music/track02.wav", ec));
-  EXPECT(args().size() >= 2 && args()[0] == "--install" && args()[1] == install);
-  EXPECT(args().size() >= 5 && args()[3] == "--write-dir" && args()[4] == pmwd);  // its own, the usual one
-  EXPECT(text(wd + "/mw3.cfg").find("pm_install=" + install) != std::string::npos &&
-         text(wd + "/mw3.cfg").find("install=" + std::string(MW3_GAME_DIR)) != std::string::npos);
+  // PIRATE'S MOON, none found: said to update it; nothing installed or started.
+  std::string log = run("install", {{"MW3_LAUNCHER_PICK", cue}, {"MW3_LAUNCHER_FRAMES", "300"}}, true);
+  EXPECT(log.find("Pirate's Moon does not set up its game files here: said") != std::string::npos);
+  EXPECT(!fs::exists(install, ec) && args().empty() && text(wd + "/mw3.cfg").find("pm_install=") == std::string::npos);
   EXPECT(!fs::exists(wd + "/install", ec) && !fs::exists(wd + "/music", ec) && !fs::exists(usual + "/install", ec));
 
-  // MechWarrior 3 picked in Pirate's Moon's GAME FILES: said, not taken.
-  log = run("mw3", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_PICK", MW3_GAME_DIR}, {"MW3_LAUNCHER_FRAMES", "60"}}, false);
-  EXPECT(log.find("This is MechWarrior 3, not Pirate's Moon") != std::string::npos &&
-         text(wd + "/mw3.cfg").find("pm_install=" + install) != std::string::npos);
+  // A copy in its own folder (as mw3pm's own find screen leaves one), with its music: taken unchecked. Hard links of
+  // game/pm's files (MY DATA FOLDER moves only real files; removing a link leaves game/pm whole); copies if the
+  // test folder is on another volume.
+  fs::create_directories(pmwd + "/music", ec);
+  for (const auto& e : fs::recursive_directory_iterator(fs::canonical(game / "pm", ec), ec)) {
+    const fs::path to = fs::path(install) / fs::relative(e.path(), fs::canonical(game / "pm", ec));
+    if (e.is_directory()) fs::create_directories(to, ec);
+    else if (std::error_code h; fs::create_hard_link(e.path(), to, h), h) fs::copy_file(e.path(), to, ec);
+  }
+  std::ofstream(install + "/mw3-install.txt") << "pm\n";
+  std::ofstream(pmwd + "/music/track02.wav") << "x";
+  std::ofstream(wd + "/mw3.cfg", std::ios::app) << "pm_install=" << install << "\n";
+  // Its GAME FILES: said to update it, pm_install= kept.
+  log = run("files", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_PICK", MW3_GAME_DIR}, {"MW3_LAUNCHER_FRAMES", "60"}}, false);
+  EXPECT(log.find("Pirate's Moon does not set up its game files here: said") != std::string::npos &&
+         log.find("This is MechWarrior 3") == std::string::npos && text(wd + "/mw3.cfg").find("pm_install=" + install) != std::string::npos);
 
-  // ADD FROM MY DISC: no music and an empty soundsH.zbd in the install; both from the image, the install untouched.
-  fs::remove_all(pmwd + "/music", ec);
-  fs::remove(install + "/zbd/soundsH.zbd", ec);
-  std::fclose(std::fopen((install + "/zbd/soundsH.zbd").c_str(), "wb"));
-  log = run("add", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_ADD", cue}, {"MW3_LAUNCHER_FRAMES", "2400"}}, false);
-  std::printf("  add: %s\n", log.find("sounds were added") != std::string::npos ? "sounds added" : "?");
-  EXPECT(log.find("Pirate's Moon's sounds were added from the disc") != std::string::npos);
-  EXPECT(fs::exists(pmwd + "/music/track02.wav", ec) && fs::file_size(install + "/zbd/soundsH.zbd", ec) == 0 &&
-         fs::file_size(pmwd + "/zbd/soundsH.zbd", ec) == fs::file_size(game / "pm" / "zbd" / "soundsH.zbd", ec));
-  EXPECT(!fs::exists(wd + "/zbd", ec) && !fs::exists(wd + "/music", ec));
-
+  // MY DATA FOLDER is on its GAME FILES screen, which only a Pirate's Moon serving its setup opens: from here a
+  // stand-in answering its status from the user folder it is asked with (its copy in that folder's install/).
+  rekit::Status served;
+  served.game = "mech3-pm", served.version = "pm-v9.9.9", served.state = rekit::Status::kReady, served.where = "@W@/install";
+  served.data = "1.0", served.setup = rekit::kServedSetup, served.play = rekit::kPlayOptions, served.user = "@W@";
+  std::ofstream(dir + "/status.json") << rekit::status_json(served) << "\n";
+  std::ofstream(pm) << "#!/bin/sh\nW=; P=; for A in \"$@\"; do [ \"$P\" = --write-dir ] && W=$A; P=$A; done\n"
+                    << "if [ \"$1\" = --status ]; then sed \"s#@W@#$W#g\" '" << dir << "/status.json'; exit 0; fi\n"
+                    << "for a in \"$@\"; do echo \"$a\"; done > \"" << dir << "/args.txt\"\nexit 0\n" << kVersionLine;
   // MY DATA FOLDER: Pirate's Moon's moved, its install with it; MechWarrior 3's left where it is.
   const std::string to = dir + "/drive/pm";
   log = run("move", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_MOVE_TO", to}, {"MW3_LAUNCHER_MOVE_OLD", "remove"},
                      {"MW3_LAUNCHER_FRAMES", "600"}}, false);
   EXPECT(text(pmwd + "/" + mech3::data_folder::kPointer) == to + "\n");
-  EXPECT(fs::exists(to + "/install/mw3-install.txt", ec) && fs::exists(to + "/zbd/soundsH.zbd", ec) && !fs::exists(install, ec));
+  EXPECT(fs::exists(to + "/install/mw3-install.txt", ec) && fs::exists(to + "/music/track02.wav", ec) && !fs::exists(install, ec));
   EXPECT(text(wd + "/mw3.cfg").find("pm_install=" + to + "/install") != std::string::npos);
   EXPECT(!fs::exists(usual + "/" + mech3::data_folder::kPointer, ec) &&
          text(wd + "/mw3.cfg").find("install=" + std::string(MW3_GAME_DIR)) != std::string::npos);
-  // And started from there, its notes none (the sounds and music came along).
+  // And started from there, its notes none (not checked here).
   fs::remove(dir + "/args.txt", ec);
   log = run("after", {}, true);
-  EXPECT(args().size() >= 2 && args()[1] == to + "/install" && log.find("note: Its zbd") == std::string::npos);
+  // No copy passed (b6 piece 2): it finds the one its status shows, the moved install.
+  const std::vector<std::string> av = args();
+  EXPECT(av.size() >= 1 && av[0] == "--no-launcher" && std::find(av.begin(), av.end(), "--install") == av.end());
+  EXPECT(log.find("Pirate's Moon at " + to + "/install: ready") != std::string::npos && log.find("note: Its zbd") == std::string::npos);
   // Its own folder handed on: the moved one, by its pointer (mw3pm alone fell back to the usual).
-  EXPECT(args().size() >= 5 && args()[3] == "--write-dir" && args()[4] == to);
+  EXPECT(av.size() >= 3 && av[1] == "--write-dir" && av[2] == to);
 
   setenv("HOME", home_was.c_str(), 1);
   unsetenv("MW3_USUAL_FOLDER");
@@ -8464,11 +12155,10 @@ TEST(sdl_program_launcher_game_files_pirates_moon) {
 #endif
 
 #if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
-// Pirate's Moon checked before it starts (docs/launcher.md, Pirate's Moon,
-// sitting 3), each case game/pm by links with a file gone or emptied: what
-// stops it is said and nothing starts; notes are shown once (BEFORE YOU PLAY,
-// its OK pressed by --launcher-pm), then only logged; the disc's soundsH.zbd
-// in PM's settings folder counts. Neither the install nor that folder written.
+// Pirate's Moon checked before it starts (docs/launcher.md, Pirate's Moon, sitting 3), each case game/pm by links
+// with a file gone or emptied. Since b6 an older Pirate's Moon (no "setup": 1) is not checked by the launcher: each
+// copy is started as it is, no notes, neither the install nor its folder written. The checks themselves (what stops
+// it said, notes once, the disc's soundsH.zbd counted) are mw3pm's own find screen's (sdl_pm_find_screen_checks).
 TEST(sdl_program_launcher_checks_pirates_moon) {
   namespace fs = std::filesystem;
   const fs::path game = fs::path(MW3_GAME_DIR).parent_path() / "pm";
@@ -8521,34 +12211,268 @@ TEST(sdl_program_launcher_checks_pirates_moon) {
     return out;
   };
 
-  // What stops it: said, nothing started.
+  // No Mech3Msg.dll, an empty soundsH.zbd, a missing world: each started as it is, nothing said or noted.
   std::string text = run(copy("nomsg", "Mech3Msg.dll", ""), "nomsg");
-  EXPECT(text.find("cannot start") != std::string::npos && text.find("no Mech3Msg.dll") != std::string::npos && starts() == 0);
-  // A note: shown once with its OK, then started; the next start only logs it.
+  EXPECT(text.find("(not checked here)") != std::string::npos && text.find("cannot start") == std::string::npos && starts() == 1);
   const std::string quiet = copy("quiet", "", "zbd/soundsH.zbd"), before = listing(quiet);
   text = run(quiet, "first");
-  EXPECT(text.find("note: Its zbd\\soundsH.zbd is empty") != std::string::npos &&
-         text.find("Pirate's Moon's notes shown") != std::string::npos && starts() == 1);
+  // (MechWarrior 3's own status may note its music: the real mw3 beside the launcher, not this check's.)
+  EXPECT(text.find("soundsH") == std::string::npos && text.find("Pirate's Moon's notes shown") == std::string::npos && starts() == 2);
+  text = run(copy("noop", "zbd/c3/gamez.zbd", "zbd/soundsH.zbd"), "noop");
+  EXPECT(text.find("The missions of operation 3") == std::string::npos && starts() == 3);
   std::ifstream cf(dir + "/wd/mw3.cfg");
   const std::string cfg((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-  EXPECT(cfg.find("pm_notes=") != std::string::npos);
-  text = run(quiet, "second");
-  EXPECT(text.find("note: Its zbd\\soundsH.zbd") != std::string::npos && text.find("notes shown") == std::string::npos &&
-         starts() == 2);
-  // Another note is shown again.
-  text = run(copy("noop", "zbd/c3/gamez.zbd", "zbd/soundsH.zbd"), "noop");
-  EXPECT(text.find("The missions of operation 3") != std::string::npos && text.find("notes shown") != std::string::npos && starts() == 3);
-  // The disc's sounds in PM's settings folder: no note.
-  EXPECT(!fs::exists(dir + "/pmwd", ec));  // nothing written there by the launcher
-  fs::create_directories(dir + "/pmwd/zbd", ec);
-  fs::create_symlink(game / "zbd" / "soundsH.zbd", dir + "/pmwd/zbd/soundsH.zbd", ec);
-  text = run(quiet, "sounds");
-  EXPECT(text.find("soundsH") == std::string::npos && text.find("Found MechWarrior 3: Pirate's Moon") != std::string::npos &&
-         starts() == 4);
+  EXPECT(cfg.find("pm_notes=") == std::string::npos && !fs::exists(dir + "/pmwd", ec));  // nothing written by the launcher
   EXPECT(listing(quiet) == before && fs::file_size(quiet + "/zbd/soundsH.zbd", ec) == 0);
   unsetenv("MW3_PM_BIN");
   unsetenv("MW3_PM_WRITE_DIR");
   fs::remove_all(dir, ec);
+}
+#endif
+
+#if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
+// MechWarrior 3's and Pirate's Moon's panels from their --status (b2, docs/launcher-split.md): stand-ins answering
+// "setup": 1 with what the real games say. Pirate's Moon's notes shown once under the same pm_notes= hash the
+// launcher's own check gave (saved hashes stay valid), the copy and what it lacks as reported, ours followed in
+// mw3.cfg; MechWarrior 3's copy offered when its note says its search found it, its notes in the order before (the
+// start check's last). An answer without "setup": 1 (an older program) is not checked by the launcher since b6 (no
+// notes); that its own check's pm_notes= hash equals the status's is mw3pm's find screen's (sdl_pm_find_screen_checks).
+TEST(sdl_program_launcher_panels_from_the_status) {
+  namespace fs = std::filesystem;
+  const fs::path game = fs::path(MW3_GAME_DIR).parent_path() / "pm";
+  std::error_code ec;
+  if (!fs::is_regular_file(game / "Mech3.exe", ec)) return;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher status panels", wd = dir + "/wd", pmwd = dir + "/pmwd";
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd, ec);
+  const std::string quiet = dir + "/quiet";  // Pirate's Moon with its soundsH.zbd emptied
+  fs::create_directories(quiet, ec);
+  for (const auto& e : fs::recursive_directory_iterator(game)) {
+    const std::string rel = fs::relative(e.path(), game).generic_string();
+    if (e.is_directory()) fs::create_directories(fs::path(quiet) / rel);
+    else if (rel == "zbd/soundsH.zbd") std::fclose(std::fopen((fs::path(quiet) / rel).string().c_str(), "wb"));
+    else fs::create_symlink(e.path(), fs::path(quiet) / rel);
+  }
+  auto stand_in = [&](const std::string& name) {  // its status from <name>.json, a start counted in started.txt
+    const std::string bin = dir + "/" + name;
+    std::ofstream(bin) << "#!/bin/sh\nif [ \"$1\" = --status ]; then cat \"" << dir << "/" << name << ".json\"; exit 0; fi\n"
+                       << "echo " << name << " >> \"" << dir << "/started.txt\"\nexit 0\n" << kVersionLine;
+    fs::permissions(bin, fs::perms::owner_all, ec);
+    return bin;
+  };
+  auto answer = [&](const std::string& name, const rekit::Status& st) { std::ofstream(dir + "/" + name + ".json") << rekit::status_json(st) << "\n"; };
+  auto starts = [&]() {
+    std::ifstream f(dir + "/started.txt");
+    int n = 0;
+    for (std::string l; std::getline(f, l);) ++n;
+    return n;
+  };
+  auto run = [&](std::vector<std::string> args, const char* name) {
+    args.insert(args.begin(), {"--write-dir", wd});
+    const std::string log = dir + "/" + name + ".log";
+    const pid_t pid = spawn_launcher(args, log);
+    int status = 0;
+    EXPECT(pid > 0 && waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  auto cfg = [&](const std::string& key) {
+    std::ifstream f(wd + "/mw3.cfg");
+    for (std::string l; std::getline(f, l);)
+      if (l.rfind(key + "=", 0) == 0) return l.substr(key.size() + 1);
+    return std::string();
+  };
+  const std::vector<std::string> pm_play = {"--launcher-pm", "--window", "640x480", "--hidden", "--nosound"};
+  setenv("MW3_PM_BIN", stand_in("mw3pm").c_str(), 1);
+  setenv("MW3_PM_WRITE_DIR", pmwd.c_str(), 1);
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  // What the real mw3pm says of it: check_install's warning and the music's note, all shown once; what it lacks.
+  rekit::Status pm;
+  pm.game = "mech3-pm", pm.version = "pm-v9.9.9", pm.state = rekit::Status::kReady, pm.where = quiet, pm.data = "1.0";
+  pm.setup = rekit::kServedSetup, pm.play = rekit::kPlayOptions, pm.user = pmwd;
+  pm.notes = mech3::setup::check_install(quiet, pmwd, true).warnings;
+  for (const std::string& n : sdlfe::launcher_notes("", false, true, (fs::path(pmwd) / "music").make_preferred().string())) pm.notes.push_back(n);
+  pm.notes_once = static_cast<int>(pm.notes.size()), pm.lacks = {"music", "full-quality sounds"};
+  // An older mw3pm: no "setup": 1, its files not found; mw3.cfg's pm_install= taken unchecked (b6), no notes.
+  rekit::Status older;
+  older.game = "mech3-pm", older.version = "pm-v1.2.10";
+  answer("mw3pm", older);
+  std::ofstream(wd + "/mw3.cfg") << "pm_install=" << quiet << "\n";
+  std::string text = run(pm_play, "older");
+  EXPECT(text.find("notes shown") == std::string::npos && starts() == 1 && cfg("pm_notes").empty() &&
+         text.find("games: pm: lacks") == std::string::npos);
+  // Its status: its notes shown once, under pm_notes=; the next start only logs them.
+  answer("mw3pm", pm);
+  text = run(pm_play, "status");
+  const std::string hash = cfg("pm_notes");
+  EXPECT(text.find("games: pm: status ready") != std::string::npos && text.find("games: pm: lacks music, full-quality sounds") != std::string::npos &&
+         text.find("note: Its zbd\\soundsH.zbd is empty") != std::string::npos && text.find("Pirate's Moon's notes shown") != std::string::npos &&
+         starts() == 2 && !hash.empty());
+  text = run(pm_play, "status again");
+  std::printf("  pm_notes= %s from the status, %s the next start\n", hash.c_str(), cfg("pm_notes").c_str());
+  EXPECT(text.find("notes shown") == std::string::npos && starts() == 3 && cfg("pm_notes") == hash);
+  // Where its status says, with no pm_install=: in use, and mw3.cfg follows it; found by its search: offered.
+  std::ofstream(wd + "/mw3.cfg") << "";
+  text = run({"--launcher-shot", dir + "/main.bmp", "--launcher-screen", "main"}, "where");
+  EXPECT(text.find("Pirate's Moon at " + quiet + ": ready") != std::string::npos &&
+         text.find("entry PIRATE'S MOON: Ready") != std::string::npos && cfg("pm_install") == quiet);
+  rekit::Status found = pm;
+  found.note = "found by the search, not set up yet";
+  answer("mw3pm", found);
+  std::ofstream(wd + "/mw3.cfg") << "";
+  text = run({"--launcher-shot", dir + "/main.bmp", "--launcher-screen", "main"}, "found");
+  EXPECT(text.find("Pirate's Moon found at " + quiet + ": offered, not taken") != std::string::npos && cfg("pm_install").empty());
+  unsetenv("MW3_PM_BIN");
+  // MechWarrior 3: its copy as reported (offered by its note), its notes screen in the order before, the check's last.
+  rekit::Status mw3;
+  mw3.game = "mech3", mw3.version = "v9.9.9", mw3.state = rekit::Status::kReady, mw3.where = MW3_GAME_DIR, mw3.data = "1.2";
+  mw3.setup = rekit::kServedSetup, mw3.play = rekit::kPlayOptions, mw3.user = wd, mw3.lacks = {"music"};
+  mw3.notes = {"A start check's note."};
+  for (const std::string& n : sdlfe::launcher_notes("1.2", false, true, (fs::path(wd) / "music").make_preferred().string())) mw3.notes.push_back(n);
+  mw3.notes_once = 1;
+  answer("mw3", mw3);
+  setenv("MW3_GAME_BIN", stand_in("mw3").c_str(), 1);
+  text = run({"--launcher-shot", dir + "/notes.bmp", "--launcher-screen", "notes"}, "mw3 notes");
+  const size_t music = text.find("note: No music yet"), check = text.find("note: A start check's note.");
+  EXPECT(text.find("games: mw3: status ready") != std::string::npos && text.find("games: mw3: lacks music") != std::string::npos &&
+         text.find(std::string("Found MechWarrior 3 1.2 at ") + MW3_GAME_DIR + ".") != std::string::npos &&
+         music != std::string::npos && check != std::string::npos && music < check);
+  mw3.note = "found by the search, not set up yet";
+  answer("mw3", mw3);
+  text = run({"--launcher-shot", dir + "/main.bmp", "--launcher-screen", "main"}, "mw3 found");
+  EXPECT(text.find(std::string("the game files at ") + MW3_GAME_DIR + ": offered to copy them in") != std::string::npos);
+  EXPECT(starts() == 3);  // no stand-in started by a status or a shot
+  for (const char* k : {"MW3_GAME_BIN", "MW3_PM_WRITE_DIR", "MW3_FIND_INSTALL"}) unsetenv(k);
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+#endif
+
+#if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
+// GAME FILES through the game (b3, docs/launcher-split.md): MechWarrior 3's ADD FROM MY DISC by the real mw3 (its
+// --setup --add, the launcher's own screens): a cue sheet's music added; a data-only image, no audio tracks: NO MUSIC
+// ADDED asked, the status still wanting the music; a stopped add: never asked. Pirate's Moon by a scripted mw3pm
+// (its answers files the test writes): a look, then GO: its --install with its own user folder, pm_install= after;
+// MechWarrior 3 shown there: its sentence, nothing installed; its --copies on the list; an add whose disc has no
+// music: asked; a stopped one: not.
+TEST(sdl_program_launcher_game_files_through_the_game) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher files served", wd = dir + "/wd", pmwd = dir + "/pmwd";
+  fs::remove_all(dir, ec);
+  for (const std::string& d : {wd, pmwd, dir + "/disc", dir + "/home"}) fs::create_directories(d, ec);
+  auto text = [](const std::string& path) {
+    std::ifstream in(path);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  auto run = [&](const char* name, const std::vector<std::pair<const char*, std::string>>& env, std::vector<std::string> more = {}) {
+    for (const auto& [k, v] : env) setenv(k, v.c_str(), 1);
+    std::vector<std::string> args = {"--write-dir", wd, "--window", "640x480", "--hidden", "--nosound"};
+    args.insert(args.end(), more.begin(), more.end());
+    const std::string log = dir + "/" + name + ".log";
+    int status = 0;
+    EXPECT(waited(spawn_launcher(args, log), &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (const auto& [k, v] : env) unsetenv(k);
+    return text(log);
+  };
+  const std::string home_was = std::getenv("HOME") ? std::getenv("HOME") : "";
+  setenv("HOME", (dir + "/home").c_str(), 1);  // nothing of this computer's for a search to find
+  setenv("MW3_NO_IMPORT", "1", 1);
+  std::ofstream(wd + "/mw3.cfg") << "install=" << MW3_GAME_DIR << "\n";
+
+  // MechWarrior 3 through the real mw3: no music anywhere, so ADD FROM MY DISC wants it.
+  {
+    std::string audio(2352 * 160, '\0');
+    for (size_t i = 0; i < audio.size(); ++i) audio[i] = static_cast<char>(i * 7);
+    std::ofstream(dir + "/disc/t1.bin", std::ios::binary) << std::string(2352 * 30, '\0');
+    std::ofstream(dir + "/disc/t2.bin", std::ios::binary) << audio;
+    std::ofstream(dir + "/disc/music.cue") << "FILE \"t1.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"
+                                              "FILE \"t2.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n";
+    std::ofstream(dir + "/disc/data.cue") << "FILE \"t1.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+  }
+  const std::string mw3 = dir + "/mw3", stopped = dir + "/mw3-stopped";
+  std::ofstream(mw3) << "#!/bin/sh\n" << kAsksAsMw3 << "exit 0\n" << kVersionLine;
+  rekit::SetupMessage stop;
+  stop.done = true, stop.cancelled = true, stop.summary = "Stopped.";
+  std::ofstream(stopped) << "#!/bin/sh\n[ \"$1 $2\" = \"--setup --add\" ] && { echo '" << rekit::setup_message_json(stop) << "'; exit 1; }\n"
+                         << kAsksAsMw3 << "exit 0\n" << kVersionLine;
+  for (const std::string& b : {mw3, stopped}) fs::permissions(b, fs::perms::owner_all, ec);
+  setenv("MW3_GAME_BIN", mw3.c_str(), 1);
+  std::string log = run("mw3 data only", {{"MW3_LAUNCHER_ADD", dir + "/disc/data.cue"}, {"MW3_LAUNCHER_FRAMES", "600"}});
+  std::printf("  mw3 data-only disc: asked %d\n", log.find("no music added:") != std::string::npos);
+  EXPECT(log.find("games: mw3: --setup --add") != std::string::npos && log.find("no music added:") != std::string::npos &&
+         log.find("screen confirm: PLAY WITHOUT MUSIC") != std::string::npos && !fs::exists(wd + "/music", ec));
+  setenv("MW3_GAME_BIN", stopped.c_str(), 1);
+  log = run("mw3 stopped", {{"MW3_LAUNCHER_ADD", dir + "/disc/music.cue"}, {"MW3_LAUNCHER_FRAMES", "600"}});
+  EXPECT(log.find("games: mw3: --setup --add") != std::string::npos && log.find("no music added:") == std::string::npos &&
+         log.find("PLAY WITHOUT MUSIC") == std::string::npos && !fs::exists(wd + "/music", ec));
+  setenv("MW3_GAME_BIN", mw3.c_str(), 1);
+  log = run("mw3 music", {{"MW3_LAUNCHER_ADD", dir + "/disc/music.cue"}, {"MW3_LAUNCHER_FRAMES", "600"}});
+  std::printf("  mw3 cue's music: added %d\n", log.find("1 music track was added.") != std::string::npos);
+  EXPECT(log.find("1 music track was added.") != std::string::npos && log.find("no music added:") == std::string::npos &&
+         fs::is_regular_file(wd + "/music/track02.wav", ec) && log.find("games: mw3: status ready") != std::string::npos);
+  unsetenv("MW3_GAME_BIN");
+
+  // Pirate's Moon through a scripted mw3pm: each ask's answer from <verb>.json, its asks in asks.txt; a <verb>.after
+  // becomes its status once it answers (an install sets it up).
+  const std::string pm = dir + "/mw3pm", picked = dir + "/pm-pick", where = dir + "/pm-installed";
+  fs::create_directories(picked, ec), fs::create_directories(where, ec);  // where its status says: there (b6: a status's
+                                                                          // copy is matched on disk)
+  std::ofstream(pm) << "#!/bin/sh\nD='" << dir << "'\n"
+                    << "if [ \"$1\" = --status ]; then cat \"$D/status.json\"; exit 0; fi\n"
+                    << "if [ \"$1\" = --setup ]; then shift; echo \"$@\" >> \"$D/asks.txt\"; v=${1#--}\n"
+                    << "  [ -f \"$D/$v.after\" ] && cp \"$D/$v.after\" \"$D/status.json\"; cat \"$D/$v.json\"; exit 0; fi\n"
+                    << "echo \"$@\" > \"$D/started.txt\"\nexit 0\n" << kVersionLine;
+  fs::permissions(pm, fs::perms::owner_all, ec);
+  auto put = [&](const std::string& name, const std::string& json) { std::ofstream(dir + "/" + name) << json << "\n"; };
+  rekit::Status none;
+  none.game = "mech3-pm", none.version = "pm-v9.9.9", none.state = rekit::Status::kMissing, none.setup = rekit::kServedSetup;
+  none.play = rekit::kPlayOptions, none.user = pmwd;
+  rekit::Status ready = none;
+  ready.state = rekit::Status::kReady, ready.where = where, ready.data = "1.0", ready.lacks = {"music"};
+  put("status.json", rekit::status_json(none));
+  put("install.after", rekit::status_json(ready));
+  rekit::SetupMessage look, install;
+  look.done = look.ok = true, look.words = "The Pirate's Moon disc.", look.path = picked, look.into = pmwd + "/install";
+  install.done = install.ok = true, install.words = look.words, install.where = where;
+  install.summary = "MechWarrior 3: Pirate's Moon 1.0 is installed in " + where + ".";
+  put("look.json", rekit::setup_message_json(look));
+  put("install.json", rekit::setup_message_json(install));
+  setenv("MW3_PM_BIN", pm.c_str(), 1);
+  setenv("MW3_PM_WRITE_DIR", pmwd.c_str(), 1);
+  log = run("pm install", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_PICK", picked}, {"MW3_LAUNCHER_GO", "1"}, {"MW3_LAUNCHER_NO_PLAY", "1"},
+                           {"MW3_LAUNCHER_FRAMES", "600"}});
+  const std::string asks = text(dir + "/asks.txt");
+  std::printf("  pm asks: %s", asks.c_str());
+  EXPECT(asks == "--look " + picked + " --write-dir " + pmwd + "\n--install " + picked + " --write-dir " + pmwd + "\n");
+  EXPECT(log.find("found plate: pm-pick (The Pirate's Moon disc.)") != std::string::npos &&
+         log.find(install.summary) != std::string::npos && text(wd + "/mw3.cfg").find("pm_install=" + where + "\n") != std::string::npos &&
+         !fs::exists(dir + "/started.txt", ec));
+  // MechWarrior 3 shown in Pirate's Moon's GAME FILES: its own sentence, nothing installed.
+  fs::remove(dir + "/asks.txt", ec);
+  rekit::SetupMessage other;
+  other.done = true, other.summary = "This is MechWarrior 3, not Pirate's Moon: give it under MECHWARRIOR 3's GAME FILES.";
+  put("look.json", rekit::setup_message_json(other));
+  log = run("pm other", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_PICK", MW3_GAME_DIR}, {"MW3_LAUNCHER_GO", "1"}, {"MW3_LAUNCHER_FRAMES", "300"}});
+  EXPECT(log.find(other.summary) != std::string::npos && text(dir + "/asks.txt").find("--install") == std::string::npos);
+  // Its copies on GAME FILES' list.
+  rekit::SetupMessage row, end;
+  row.copy = where, row.copy_data = "1.0", row.copy_in_use = true, row.copy_missing = {"music"};
+  end.done = end.ok = true;
+  put("copies.json", rekit::setup_message_json(row) + "\n" + rekit::setup_message_json(end));
+  log = run("pm copies", {}, {"--launcher-shot", dir + "/copies.bmp", "--launcher-screen", "pmcopies"});
+  EXPECT(log.find("copy " + where + ": 1.0, in use, missing music") != std::string::npos);
+  // ADD FROM MY DISC: a disc with no music, asked; a stopped add, not.
+  rekit::SetupMessage added;
+  added.done = added.ok = true, added.summary = "There is no music on that disc.";
+  put("add.json", rekit::setup_message_json(added));
+  log = run("pm add", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_ADD", picked}, {"MW3_LAUNCHER_FRAMES", "300"}});
+  EXPECT(log.find("games: pm: --setup --add") != std::string::npos && log.find("no music added: There is no music on that disc.") != std::string::npos);
+  put("add.json", rekit::setup_message_json(stop));
+  log = run("pm add stopped", {{"MW3_LAUNCHER_FILES", "pm"}, {"MW3_LAUNCHER_ADD", picked}, {"MW3_LAUNCHER_FRAMES", "300"}});
+  EXPECT(log.find("games: pm: --setup --add") != std::string::npos && log.find("no music added:") == std::string::npos);
+  for (const char* k : {"MW3_PM_BIN", "MW3_PM_WRITE_DIR", "MW3_NO_IMPORT"}) unsetenv(k);
+  setenv("HOME", home_was.c_str(), 1);
+  if (!check::failures) fs::remove_all(dir, ec);
 }
 #endif
 
@@ -8756,6 +12680,246 @@ TEST(sdl_render3d_core_critical_defaults_stay_opt_in) {
   EXPECT(assets.empty());
   EXPECT(hud.mode == "original" && hud.artwork.empty() && hud.text);
 }
+
+#if !defined(_WIN32)  // posix_spawn
+// The notes test's one case (above), on `bin`'s own find screen: shared by both games' suites, Pirate's Moon's with
+// its own folder and its mw3.cfg's install= (screen "pmdisc").
+void notes_fit_case(const char* bin, const char* name, const std::vector<std::string>& without, const char* screen, int want,
+                    const char* says) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher notes";
+  const std::string wd = dir + "/A Player With A Rather Long Name/AppData/Roaming/MicroProse/MechWarrior 3";
+  const fs::path pm_game = fs::path(MW3_GAME_DIR).parent_path() / "pm";
+  const bool pm = std::string(screen) == "pmdisc";
+  // An install of links to `from`, without its movies, its soundsH.zbd empty, and without the zbd folders named.
+  auto stage = [&](const fs::path& from, const std::string& to, const std::vector<std::string>& gone) {
+    fs::create_directories(to + "/zbd", ec);
+    for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
+      std::string n = it->path().filename().string();
+      for (char& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (n != "zbd" && n != "video") fs::create_symlink(fs::absolute(it->path()), to + "/" + it->path().filename().string(), ec);
+    }
+    for (fs::directory_iterator it(from / "zbd", ec), end; !ec && it != end; it.increment(ec)) {
+      const std::string n = it->path().filename().string();
+      if (n != "soundsH.zbd" && std::find(gone.begin(), gone.end(), n) == gone.end())
+        fs::create_symlink(fs::absolute(it->path()), to + "/zbd/" + n, ec);
+    }
+    std::ofstream(to + "/zbd/soundsH.zbd") << "";
+  };
+  fs::remove_all(dir, ec);
+  if (!pm) stage(MW3_GAME_DIR, wd + "/install", without);
+  std::string own_wd = wd;
+  if (pm) {  // mw3pm's own folder and its mw3.cfg's install=
+    stage(pm_game, dir + "/pm game", {});
+    own_wd = wd + "/Pirate's Moon";
+    fs::create_directories(own_wd, ec);
+    std::ofstream(own_wd + "/mw3.cfg") << "install=" << dir << "/pm game\n";
+  }
+  const std::string bmp = dir + "/notes.bmp", log = dir + "/notes.log";
+  int status = 0;
+  const pid_t pid = spawn_bin(bin, {"--nosound", "--write-dir", own_wd, "--launcher-shot", bmp, "--launcher-screen", screen}, log);
+  EXPECT(waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  std::ifstream f(log);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  const size_t at = text.find("mw3: launcher: notes: ");
+  const std::string line = at == std::string::npos ? std::string() : text.substr(at, text.find('\n', at) - at);
+  int notes = 0, size = 0, width = 0, status_y = 0, add_y = 0, ok_y = 0;
+  const int got = std::sscanf(line.c_str(), "mw3: launcher: notes: %d at size %d and width %d, the status line at y %d, ADD FROM MY DISC at %d, OK at %d",
+                              &notes, &size, &width, &status_y, &add_y, &ok_y);
+  std::printf("  %s: %s\n", name, line.c_str());
+  EXPECT(text.find(says) != std::string::npos && text.find("soundsH.zbd is empty") != std::string::npos);
+  EXPECT(got == 6 && notes == want && line.find("above the buttons") != std::string::npos);
+  EXPECT(size >= 12 && add_y == 318 && ok_y == 384);          // read without effort, the buttons where they were
+  EXPECT(status_y > 162 + 4 * size && status_y + 14 <= 312);  // under the notes' lines, above ADD FROM MY DISC
+  // Drawn: the status line's amber is on its own rows, under the notes (the picture behind has warm pixels
+  // of its own, so the rows above are not counted).
+  SDL_Surface* img = SDL_LoadBMP(bmp.c_str());
+  SDL_Surface* cs = img ? SDL_ConvertSurface(img, SDL_PIXELFORMAT_ARGB8888) : nullptr;
+  int on_row = 0;
+  auto amberish = [](uint32_t p) {  // the status line's colour, not the notes' white
+    const int r = p >> 16 & 0xff, g = p >> 8 & 0xff, b = p & 0xff;
+    return r > 190 && g > 130 && r - g > 25 && r - b > 35;
+  };
+  for (int y = status_y; cs && y < status_y + 16; ++y)
+    for (int x = 200; x < 654; ++x) on_row += amberish(static_cast<const uint32_t*>(cs->pixels)[y * (cs->pitch / 4) + x]);
+  std::printf("  %s: the status line's colour: %d pixels on its rows\n", name, on_row);
+  EXPECT(cs && on_row > 100);
+  if (cs) SDL_DestroySurface(cs);
+  if (img) SDL_DestroySurface(img);
+  fs::remove_all(dir, ec);
+}
+#if defined(MW3PM_BIN)
+// Pirate's Moon's own find screen and checks (launcher split b6): what the launcher did for Pirate's Moon before
+// b6 is mw3pm's now, so these run against mw3pm (MW3PM_BIN, which the pm branch's suite defines), each with its own
+// user folder (--write-dir) and an empty HOME, so no install of the machine's is found or touched.
+namespace pmbin {
+std::string read(const std::string& path) {
+  std::ifstream in(path);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+bool in(const std::string& text, const std::string& what) { return text.find(what) != std::string::npos; }
+// mw3pm with `args`, the env's pairs set for the run; its log, and its exit in *code (-1: did not end).
+std::string run(const std::string& log, const std::vector<std::string>& args,
+                const std::vector<std::pair<const char*, std::string>>& env, int* code, int seconds = 120) {
+  for (const auto& [k, v] : env) setenv(k, v.c_str(), 1);
+  int status = 0;
+  const bool ended = waited(spawn_bin(MW3PM_BIN, args, log), &status, seconds) && WIFEXITED(status);
+  *code = ended ? WEXITSTATUS(status) : -1;
+  for (const auto& [k, v] : env) unsetenv(k);
+  return read(log);
+}
+}  // namespace pmbin
+
+// BEFORE YOU PLAY's notes on mw3pm's own find screen: its empty soundsH.zbd and no music, the folder in the music note
+// longer still (the reported case); above the buttons, as MechWarrior 3's (sdl_program_launcher_notes_fit_above_the_buttons).
+TEST(sdl_pm_find_screen_notes_fit_above_the_buttons) {
+  if (!std::filesystem::is_regular_file(std::filesystem::path(MW3_GAME_DIR).parent_path() / "pm" / "Mech3.exe")) return;
+  notes_fit_case(MW3PM_BIN, "Pirate's Moon", {}, "pmdisc", 2, "ADD FROM MY DISC puts the disc's copy in your settings folder");
+}
+
+// mw3pm's list of the copies (docs/launcher.md, The copies on this computer): its own mw3.cfg's install=, in use.
+TEST(sdl_pm_find_screen_lists_its_copy) {
+  namespace fs = std::filesystem;
+  const fs::path pm = fs::path(MW3_GAME_DIR).parent_path() / "pm";
+  std::error_code ec;
+  if (!fs::is_regular_file(pm / "Mech3.exe", ec)) return;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/pm_copies";
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir + "/pmwd", ec), fs::create_directories(dir + "/home", ec);
+  std::ofstream(dir + "/pmwd/mw3.cfg") << "install=" << pm.string() << "\n";
+  int code = -1;
+  const std::string log = pmbin::run(dir + "/pmcopies.log", {"--nosound", "--write-dir", dir + "/pmwd", "--launcher-shot",
+                                                              dir + "/pmcopies.bmp", "--launcher-screen", "pmcopies"},
+                                     {{"HOME", dir + "/home"}, {"MW3_FIND_INSTALL", "1"}}, &code);
+  std::printf("  pm copies: listed in use %d\n", pmbin::in(log, "copy " + pm.string() + ": 1.0, in use"));
+  EXPECT(code == 0 && pmbin::in(log, "copy " + pm.string() + ": 1.0, in use") &&
+         pmbin::in(log, "screen copies: IN USE, PICK A FILE, PICK A FOLDER, BACK\n"));
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// Pirate's Moon checks its own copy and says so in its --status (the launcher contract; before b6 the launcher's
+// own checks, sdl_program_launcher_checks_pirates_moon): no Mech3Msg.dll stops it (files incomplete, its words);
+// an empty soundsH.zbd and a missing world are notes, the launcher's to show once (notes_once;
+// sdl_program_launcher_panels_from_the_status); the disc's soundsH.zbd in its own folder counts; a changed file
+// makes its data "unknown". Each copy game/pm by links, a file gone, emptied or changed; none of them written.
+TEST(sdl_pm_status_checks_its_copy) {
+  namespace fs = std::filesystem;
+  const fs::path game = fs::path(MW3_GAME_DIR).parent_path() / "pm";
+  std::error_code ec;
+  if (!fs::is_regular_file(game / "Mech3.exe", ec) || !fs::is_regular_file(game / "zbd" / "soundsH.zbd", ec)) return;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/pm status checks";
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir + "/home", ec);
+  auto copy = [&](const std::string& name, const std::string& gone, const std::string& empty, const std::string& changed) {
+    const fs::path to = fs::path(dir) / name;
+    fs::create_directories(to, ec);
+    for (const auto& e : fs::recursive_directory_iterator(game, ec)) {
+      const std::string rel = fs::relative(e.path(), game).generic_string();
+      if (rel == gone) continue;
+      if (e.is_directory()) fs::create_directories(to / rel, ec);
+      else if (rel == empty) std::ofstream(to / rel) << "";
+      else if (rel == changed) std::ofstream(to / rel) << "changed";
+      else fs::create_symlink(e.path(), to / rel, ec);
+    }
+    return to.string();
+  };
+  auto listing = [&](const std::string& d) {
+    std::string out;
+    for (const auto& e : fs::recursive_directory_iterator(d, ec)) out += e.path().string() + "\n";
+    return out;
+  };
+  // Its --status with `install` as its mw3.cfg's (and `wd` set up by `prepare`).
+  auto status = [&](const std::string& install, const std::string& name, const std::function<void(const std::string&)>& prepare = {}) {
+    const std::string wd = dir + "/wd " + name;
+    fs::create_directories(wd, ec);
+    std::ofstream(wd + "/mw3.cfg") << "install=" << install << "\n";
+    if (prepare) prepare(wd);
+    int code = -1;
+    const std::string out = pmbin::run(dir + "/" + name + ".json", {"--status", "--write-dir", wd},
+                                       {{"HOME", dir + "/home"}, {"MW3_FIND_INSTALL", "1"}}, &code);
+    EXPECT(code == 0 && pmbin::in(out, "\"game\": \"mech3-pm\""));
+    return out;
+  };
+  const std::string nomsg = status(copy("nomsg", "Mech3Msg.dll", "", ""), "nomsg");
+  EXPECT(pmbin::in(nomsg, "\"state\": \"incomplete\"") && pmbin::in(nomsg, "Pirate's Moon cannot start"));
+  const std::string quiet = copy("quiet", "", "zbd/soundsH.zbd", ""), before = listing(quiet);
+  const std::string q = status(quiet, "quiet");
+  std::printf("  pm status: no dll stops it %d; empty sounds noted %d\n", pmbin::in(nomsg, "cannot start"), pmbin::in(q, "soundsH.zbd is empty"));
+  EXPECT(pmbin::in(q, "\"state\": \"ready\"") && pmbin::in(q, "\"data\": \"1.0\"") && pmbin::in(q, "soundsH.zbd is empty") &&
+         pmbin::in(q, "\"notes_once\": "));
+  const std::string noop = status(copy("noop", "zbd/c3/gamez.zbd", "zbd/soundsH.zbd", ""), "noop");
+  EXPECT(pmbin::in(noop, "The missions of operation 3"));
+  // The disc's soundsH.zbd in its own folder (ADD FROM MY DISC's): no note of it.
+  const std::string disc = status(quiet, "disc", [&](const std::string& wd) {
+    fs::create_directories(wd + "/zbd", ec);
+    fs::create_symlink(game / "zbd" / "soundsH.zbd", wd + "/zbd/soundsH.zbd", ec);
+  });
+  EXPECT(pmbin::in(disc, "\"state\": \"ready\"") && !pmbin::in(disc, "soundsH.zbd is empty"));
+  const std::string changed = status(copy("changed", "", "", "force_eff.ifr"), "changed");
+  // A changed file: ready, its data's version unknown, which a status leaves out (the kit's "" is unknown).
+  EXPECT(pmbin::in(changed, "\"state\": \"ready\"") && !pmbin::in(changed, "\"data\": "));
+  EXPECT(listing(quiet) == before && fs::file_size(quiet + "/zbd/soundsH.zbd", ec) == 0);
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
+// Pirate's Moon's GAME FILES are its own find screen's (mw3pm --setup; before b6 the launcher's,
+// sdl_program_launcher_game_files_pirates_moon): MechWarrior 3 picked there is said, not taken; the picked disc image
+// installed into its own folder (its music beside it, mw3.cfg's install=, its --status's copy); ADD FROM MY DISC
+// brings back the music and the sounds, into its folder, the install untouched; a pick with no music asks, and PLAY
+// WITHOUT MUSIC goes on with the install.
+TEST(sdl_pm_find_screen_game_files) {
+  namespace fs = std::filesystem;
+  const fs::path game = fs::path(MW3_GAME_DIR).parent_path();
+  const std::string cue = (game / "pm-disc" / "MechWarrior 3 - Pirate's Moon (Expansion Pack) (USA).cue").string();
+  const std::string iso = (game / "pm-disc" / "pm.iso").string();
+  std::error_code ec;
+  if (!fs::is_regular_file(cue, ec) || !fs::is_regular_file(iso, ec) || !fs::is_regular_file(game / "pm" / "zbd" / "soundsH.zbd", ec))
+    return;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/pm find files", wd = dir + "/wd", install = wd + "/install";
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd, ec), fs::create_directories(dir + "/home", ec);
+  auto setup = [&](const char* name, std::vector<std::pair<const char*, std::string>> env, int* code) {
+    env.push_back({"HOME", dir + "/home"}), env.push_back({"MW3_FIND_INSTALL", "1"}), env.push_back({"MW3_NO_IMPORT", "1"});
+    return pmbin::run(dir + "/" + name + ".log", {"--setup", "--write-dir", wd, "--window", "640x480", "--hidden", "--nosound"}, env,
+                      code, 600);
+  };
+  int code = -1;
+  // MechWarrior 3 picked: said, not taken.
+  if (fs::is_directory(game / "mw3-1.2" / "zbd", ec)) {
+    const std::string log = setup("mw3", {{"MW3_LAUNCHER_PICK", (game / "mw3-1.2").string()}, {"MW3_LAUNCHER_FRAMES", "120"}}, &code);
+    EXPECT(code == rekit::kSetupCancelled && pmbin::in(log, "This is MechWarrior 3, not Pirate's Moon"));
+    EXPECT(!pmbin::in(pmbin::read(wd + "/mw3.cfg"), "install=") && !fs::exists(install, ec));
+  }
+  // The image installed into its own folder, under its own header.
+  std::string log = setup("install", {{"MW3_LAUNCHER_PICK", cue}, {"MW3_LAUNCHER_FRAMES", "7200"}}, &code);
+  std::printf("  pm install: %s\n", pmbin::in(log, "Pirate's Moon 1.0 is installed") ? "installed" : "?");
+  EXPECT(code == rekit::kSetupReady && pmbin::in(log, "MechWarrior 3: Pirate's Moon 1.0 is installed in " + install) &&
+         pmbin::in(log, "mw3: --setup: " + install + "\n"));
+  EXPECT(pmbin::in(log, "launcher: header MECHWARRIOR 3: PIRATE'S MOON\n") && !pmbin::in(log, "launcher: header MECHWARRIOR 3\n"));
+  EXPECT(fs::exists(install + "/mw3-install.txt", ec) && fs::exists(wd + "/music/track02.wav", ec));
+  EXPECT(pmbin::in(pmbin::read(wd + "/mw3.cfg"), "install=" + install + "\n"));
+  const std::string st = pmbin::run(dir + "/status.json", {"--status", "--write-dir", wd}, {{"HOME", dir + "/home"}, {"MW3_FIND_INSTALL", "1"}}, &code);
+  EXPECT(code == 0 && pmbin::in(st, "\"state\": \"ready\", \"where\": \"" + install + "\"") && pmbin::in(st, "\"user\": \"" + wd + "\""));
+  // ADD FROM MY DISC: no music and an empty soundsH.zbd in the install; both from the image, the install untouched.
+  fs::remove_all(wd + "/music", ec);
+  fs::remove(install + "/zbd/soundsH.zbd", ec);
+  std::ofstream(install + "/zbd/soundsH.zbd") << "";
+  log = setup("add", {{"MW3_LAUNCHER_ADD", cue}, {"MW3_LAUNCHER_FRAMES", "2400"}}, &code);
+  std::printf("  pm add: %s\n", pmbin::in(log, "sounds were added") ? "sounds added" : "?");
+  EXPECT(pmbin::in(log, "Pirate's Moon's sounds were added from the disc"));
+  EXPECT(fs::exists(wd + "/music/track02.wav", ec) && fs::file_size(install + "/zbd/soundsH.zbd", ec) == 0 &&
+         fs::file_size(wd + "/zbd/soundsH.zbd", ec) == fs::file_size(game / "pm" / "zbd" / "soundsH.zbd", ec));
+  // No music in a pick: a question, never an error; PLAY WITHOUT MUSIC goes on with the install (2026-11-24).
+  fs::rename(wd + "/music", wd + "/music-away", ec);
+  log = setup("nomusic", {{"MW3_LAUNCHER_ADD", iso}, {"MW3_LAUNCHER_NAV_DIALOG", "press"}, {"MW3_LAUNCHER_FRAMES", "600"}}, &code);
+  std::printf("  pm no music: asked %d\n", pmbin::in(log, "no music added: There is no music in that"));
+  EXPECT(pmbin::in(log, "screen confirm: PLAY WITHOUT MUSIC, PICK A FILE, PICK A FOLDER, BACK"));
+  EXPECT(code == rekit::kSetupReady && pmbin::in(log, "mw3: --setup: " + install + "\n") && !fs::exists(wd + "/music", ec));
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+#endif  // MW3PM_BIN
+#endif
 
 #if !defined(_WIN32)  // posix_spawn's std::system
 // A first start (no InGameVMode saved) plays 16:9, or the screen's own shape, at the desktop's size: mode 16
@@ -9045,7 +13209,7 @@ TEST(sdl_program_valve_map_c1m1_and_c1m3) {
   EXPECT(has(strider, "aiv.zrd `strider_01` vlist #1: to 1 when health <= 0 (items 5, 6)"));
   EXPECT(has(strider, "valves.zrd: [cross_river](#v-cross-river)'s condition (any member nonzero)"));
   // The page committed in the repository is this tool's (regenerate it, never edit it by hand).
-  const fs::path repo = fs::path(install).parent_path().parent_path();
+  const fs::path repo = fs::path(__FILE__).parent_path().parent_path();  // this checkout (MW3_GAME_DIR may be another's)
   std::ifstream c(repo / "docs/valves/c1m1.md", std::ios::binary);
   const std::string committed((std::istreambuf_iterator<char>(c)), std::istreambuf_iterator<char>());
   std::printf("  docs/valves/c1m1.md as made: %d\n", committed == m1);
@@ -9053,3 +13217,635 @@ TEST(sdl_program_valve_map_c1m1_and_c1m3) {
   fs::remove_all(dir, ec);
 }
 #endif
+
+#if !defined(_WIN32)  // posix_spawn (ours, not on Windows)
+// Issue #19 (ours, under SMALL FIXES): the briefing's, pause's and salvage's
+// buttons sound; with --original they are silent as the exe's (menus.md section 14).
+TEST(sdl_program_issue19_menu_sounds) {
+  if (!have_fonts()) return;
+  const auto run = [](const char* name, std::vector<std::string> more) {
+    const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_issue19_" + name;
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::vector<std::string> args = {MW3_BIN, "--install", MW3_GAME_DIR, "--no-launcher", "--hidden", "--no-mods", "--no-wide-menus",
+                                     "-nofmv", "--verbose", "--seed", "3", "--frame-ms", "33", "--write-dir", dir};
+    args.insert(args.end(), more.begin(), more.end());
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    std::vector<std::string> env_s = {"SDL_AUDIODRIVER=dummy", "SDL_MAC_BACKGROUND_APP=1", "MW3_SOUND_LOG=1"};
+    for (char** e = environ; *e; ++e)
+      if (std::strncmp(*e, "SDL_AUDIODRIVER=", 16) != 0 && std::strncmp(*e, "MW3_SOUND_LOG=", 14) != 0) env_s.push_back(*e);
+    std::vector<char*> envp;
+    for (std::string& e : env_s) envp.push_back(e.data());
+    envp.push_back(nullptr);
+    const std::string out = dir + "/run.log";
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    pid_t pid = 0;
+    const int err = posix_spawn(&pid, MW3_BIN, &fa, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&fa);
+    EXPECT(err == 0);
+    if (err) return std::string();
+    int status = 0;
+    bool quit = false;
+    const auto start = std::chrono::steady_clock::now();
+    while (!quit && std::chrono::steady_clock::now() - start < std::chrono::seconds(120)) {
+      quit = waitpid(pid, &status, WNOHANG) == pid;
+      if (!quit) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    if (!quit) kill(pid, SIGKILL), waitpid(pid, &status, 0);
+    EXPECT(quit && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::ifstream f(out);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  // The sounds a menu asked for between two lines of the log.
+  const auto between = [](const std::string& log, const char* from, const char* to) {
+    const size_t a = log.find(from);
+    EXPECT(a != std::string::npos);
+    if (a == std::string::npos) return std::vector<std::string>();
+    const size_t b = to ? log.find(to, a) : std::string::npos;
+    std::vector<std::string> l;
+    std::istringstream s(log.substr(a, b == std::string::npos ? b : b - a));
+    for (std::string line; std::getline(s, line);)
+      if (line.rfind("mw3: menu sound ", 0) == 0) l.push_back(line.substr(16));
+    return l;
+  };
+  const auto has = [](const std::vector<std::string>& l, const char* s) { return std::find(l.begin(), l.end(), s) != l.end(); };
+  const std::vector<std::string> mission = {"--briefing", "c1m1", "--hover-at", "150,435@2450", "--click-at", "556,435@2600",
+                                            "--tap", "0x01@3000:3003", "--hover-at", "300,300@3100", "--hover-at", "58,63@3130",
+                                            "--click-at", "58,63@3200", "--frames", "3300"};
+  const std::vector<std::string> salvage = {"--briefing", "c1m2", "--click-at", "430,435@2600", "--hover-at", "60,130@2700",
+                                            "--click-at", "60,152@2760", "--click-at", "565,435@2900", "--frames", "3000"};
+  const std::string on = run("on", mission);
+  const auto brief = between(on, "state Load State", "state Core State"), pause = between(on, "state Pause State", nullptr);
+  std::printf("  briefing %zu sounds, pause %zu\n", brief.size(), pause.size());
+  EXPECT(has(brief, "menu_rollover plays") && has(brief, "menu_select plays"));
+  EXPECT(has(pause, "menu_rollover plays") && has(pause, "menu_select plays"));
+  const std::string sal = run("salvage", salvage);
+  const auto picked = between(sal, "state Salvage State", nullptr);
+  for (const std::string& s : picked) std::printf("  salvage: %s\n", s.c_str());
+  EXPECT(has(picked, "box_rollover plays"));
+  EXPECT(has(picked, "icon_select plays"));
+  std::vector<std::string> off = mission;
+  off.push_back("--original");
+  const std::string log_off = run("off", off);
+  EXPECT(between(log_off, "state Load State", "state Core State").empty());
+#if defined(MW3_PM_SUITE)
+  EXPECT(has(between(log_off, "state Pause State", nullptr), "menu_rollover plays"));  // PM's exe loads MENU for its pause (0x0049600b)
+#else
+  EXPECT(between(log_off, "state Pause State", nullptr).empty());
+#endif
+  off = salvage, off.push_back("--original");
+  EXPECT(between(run("salvage_off", off), "state Salvage State", nullptr).empty());
+}
+#endif
+
+#if !defined(_WIN32)  // the in-game menu's runs: posix_spawn, setenv, waitpid (ours, not on Windows)
+// The setup menu inside the game (kit step 5; rekit/sdl/game_menu.h, docs/in-game-menu.md): opened over MechWarrior
+// 3's own frames by the checks' MW3_MENU_AT (mw3_main.cpp, MenuPause), keys pressed in it, a shot of it, then closed.
+namespace ingame {
+std::string read(const std::string& path) {
+  std::ifstream in(path);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+bool in(const std::string& text, const std::string& what) { return text.find(what) != std::string::npos; }
+const std::string kUnset = "\x01unset";  // run's env: the variable taken away for the run
+// mw3 with `args`, the env's pairs set (or kUnset: unset) for the run and put back after; its log, and its exit in
+// *code (-1: did not end).
+std::string run(const std::string& log, const std::vector<std::string>& args,
+                const std::vector<std::pair<const char*, std::string>>& env, int* code, int seconds = 240,
+                const char* bin = MW3_BIN) {
+  std::vector<std::pair<const char*, std::optional<std::string>>> was;
+  for (const auto& [k, v] : env) {
+    const char* old = std::getenv(k);
+    was.push_back({k, old ? std::optional<std::string>(old) : std::nullopt});
+    if (v == kUnset) unsetenv(k);
+    else setenv(k, v.c_str(), 1);
+  }
+  const pid_t pid = spawn_bin(bin, args, log);
+  for (const auto& [k, v] : was) v ? (void)setenv(k, v->c_str(), 1) : (void)unsetenv(k);
+  int status = 0;
+  *code = waited(pid, &status, seconds) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  return read(log);
+}
+// A 32-bit BMP's pixel at (x, y) from the top as 0xRRGGBB; -1 when it cannot be read.
+long bmp_pixel_in(const std::string& d, int x, int y);
+long bmp_pixel(const std::string& path, int x, int y) { return bmp_pixel_in(read(path), x, y); }
+// A pixel of a BMP already read (bmp_pixel reads the file for each).
+long bmp_pixel_in(const std::string& d, int x, int y) {
+  if (d.size() < 54 || d[0] != 'B' || d[1] != 'M' || static_cast<uint8_t>(d[28]) != 32) return -1;
+  auto u32 = [&](size_t at) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(d[at]) | static_cast<uint8_t>(d[at + 1]) << 8 |
+                                 static_cast<uint8_t>(d[at + 2]) << 16 | static_cast<uint8_t>(d[at + 3]) << 24);
+  };
+  const int32_t w = static_cast<int32_t>(u32(18)), h = static_cast<int32_t>(u32(22));
+  if (x < 0 || y < 0 || x >= w || y >= std::abs(h)) return -1;
+  const size_t at = u32(10) + (static_cast<size_t>(h > 0 ? h - 1 - y : y) * w + x) * 4;
+  if (at + 3 > d.size()) return -1;
+  return static_cast<long>(static_cast<uint8_t>(d[at + 2])) << 16 | static_cast<uint8_t>(d[at + 1]) << 8 | static_cast<uint8_t>(d[at]);
+}
+// The menu drawn in a 1280x960 shot: its page panel's inside (the kit's panel color, #141920) where the game has
+// none of its own.
+bool menu_in_shot(const std::string& path) {
+  const long p = bmp_pixel(path, 760, 650);
+  const int r = static_cast<int>(p >> 16 & 0xff), g = static_cast<int>(p >> 8 & 0xff), b = static_cast<int>(p & 0xff);
+  std::printf("  %s at the panel: %06lx\n", path.substr(path.rfind('/') + 1).c_str(), p);
+  return p >= 0 && std::abs(r - 20) <= 6 && std::abs(g - 25) <= 6 && std::abs(b - 32) <= 6;
+}
+// The game's badge in the header (menu_theme, badge_mw3.png beside the program), in a 1280x960 shot (the kit's
+// 1280x720 frame centred 120 lower): the medallion fills its 40-unit box at 204,206, and the title moves 54 to the
+// right of it, so the amber SETUP line under the title starts past x 252. Without the badge the title starts at 204
+// (measured 2026-11-28: amber left of 252 138 pixels without, 2 with; the box 764 pixels off the band without, 1220).
+bool badge_in_shot(const std::string& path) {
+  const std::string shot = read(path);
+  int left = 0, right = 0, box = 0;
+  for (int y = 200; y < 260; ++y)
+    for (int x = 196; x < 420; ++x) {
+      const long p = bmp_pixel_in(shot, x, y);
+      if (p < 0) continue;
+      const int r = static_cast<int>(p >> 16 & 0xff), g = static_cast<int>(p >> 8 & 0xff), b = static_cast<int>(p & 0xff);
+      if (r > 200 && g > 130 && b < 90) ++(x < 252 ? left : right);  // the accent's amber
+      if (x >= 204 && x < 244 && y >= 206 && y < 246 && (std::abs(r - 17) >= 10 || std::abs(g - 21) >= 10 || std::abs(b - 28) >= 10))
+        ++box;  // off the header band
+    }
+  std::printf("  %s at the badge: amber left %d, right %d; box %d of 1600 off the band\n",
+              path.substr(path.rfind('/') + 1).c_str(), left, right, box);
+  return left <= 10 && right > 100 && box > 1000;
+}
+// MW3_MENU_SHOTS_TO=DIR: the test's shots copied there before its folder goes (to look at them).
+void keep_shots(const std::string& dir) {
+  const char* to = std::getenv("MW3_MENU_SHOTS_TO");
+  if (!to || !*to) return;
+  std::error_code ec;
+  std::filesystem::create_directories(to, ec);
+  for (const auto& f : std::filesystem::directory_iterator(dir, ec))
+    if (f.path().extension() == ".bmp")
+      std::filesystem::copy_file(f.path(), std::filesystem::path(to) / (std::filesystem::path(dir).filename().string() + "-" + f.path().filename().string()),
+                                 std::filesystem::copy_options::overwrite_existing, ec);
+}
+// The number after `what` in the log ("" when it is not there: NaN).
+double after(const std::string& log, const std::string& what) {
+  const size_t at = log.find(what);
+  return at == std::string::npos ? std::nan("") : std::atof(log.c_str() + at + what.size());
+}
+}  // namespace ingame
+
+// In the main menu: RESET SETTINGS asked and confirmed, the header showing the game's badge. MechWarrior 3's options are back to the loader's defaults at
+// once (settings.reg written by the game's own writer), the rebuild's keys in mw3.cfg gone and its install= kept, the
+// old ones copied to Backups first; the game held while the menu was up, and drawn under it.
+TEST(sdl_menu_in_game_main_menu_reset_settings) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_main", wd = dir + "/wd";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd);
+  std::ofstream(wd + "/settings.reg") << "Windows Registry Editor Version 5.00\n\n"
+                                         "[HKEY_CURRENT_USER\\SOFTWARE\\MicroProse\\MechWarrior 3\\1.0]\n"
+                                         "\"GameIntensity\"=dword:00000002\n\"SoundVolume\"=hex:00,00,80,3e\n";
+  std::ofstream(wd + "/mw3.cfg") << "install=" << MW3_GAME_DIR << "\nwidemenus=0\nupgrade_water=0\nrumble=0\n";
+  int code = 0;
+  const std::string log = ingame::run(dir + "/run.log", {"--write-dir", wd, "--frames", "200", "-nofmv", "--hidden", "--nosound"},
+                                      {{"RE_KIT_TEST", "1"}, {"MW3_MENU_AT", "60:ddddreue"}, {"MW3_MENU_SHOT", dir + "/menu.bmp"},
+                                       {"MW3_MENU_SHOT_AFTER", "20"}, {"MW3_MENU_CLOSE", "1"}},
+                                      &code);
+  const std::string reg = ingame::read(wd + "/settings.reg"), cfg = ingame::read(wd + "/mw3.cfg");
+  std::printf("  exit %d, reset %d, intensity 1 %d, volume 0.5 %d, cfg [%s]\n", code,
+              ingame::in(log, "mw3: menu: settings reset to their defaults\n"), ingame::in(reg, "\"GameIntensity\"=dword:00000001"),
+              ingame::in(reg, "\"SoundVolume\"=hex:00,00,00,3f"), cfg.c_str());
+  EXPECT(code == 0);
+  EXPECT(ingame::in(log, "mw3: menu: opened at game frame 60") && ingame::in(log, "mw3: menu: settings reset to their defaults\n"));
+  EXPECT(ingame::in(log, "mw3: menu: the game resumed: 0 game frames"));
+  EXPECT(ingame::in(reg, "\"GameIntensity\"=dword:00000001") && ingame::in(reg, "\"SoundVolume\"=hex:00,00,00,3f"));
+  EXPECT(ingame::in(reg, "\"ActiveCtlCfg\""));  // the controls written too (the default map)
+  EXPECT(ingame::in(cfg, std::string("install=") + MW3_GAME_DIR) && !ingame::in(cfg, "widemenus") &&
+         !ingame::in(cfg, "upgrade_water") && !ingame::in(cfg, "rumble"));
+  bool backed_up = false;
+  for (const auto& d : fs::directory_iterator(wd + "/Backups", ec))
+    backed_up = backed_up || ingame::in(ingame::read((d.path() / "settings.reg").string()), "dword:00000002");
+  EXPECT(backed_up);
+  EXPECT(ingame::menu_in_shot(dir + "/menu.bmp"));
+  EXPECT(ingame::in(log, "mw3: menu: badge badge_mw3.png\n") && ingame::badge_in_shot(dir + "/menu.bmp"));
+  ingame::keep_shots(dir);
+  fs::remove_all(dir, ec);
+}
+
+// In a campaign mission (the Core State, reached as a player does: --campaign-chain): the menu holds the game by the
+// window's own deactivation, so no frame runs and the mission's clock does not move while it is up, and the first
+// frame after it steps a frame's time, not the time away. The campaign then plays on to its wins.
+TEST(sdl_menu_in_game_mission_holds_the_clock) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_mission", wd = dir + "/wd";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd);
+  int code = 0;
+  const std::string log =
+      ingame::run(dir + "/run.log", {"--campaign-chain", "1", "--nosound", "--hidden", "--write-dir", wd, "--seed", "1999"},
+                  {{"RE_KIT_TEST", "1"}, {"MW3_MENU_IN_MISSION", "1"}, {"MW3_MENU_AT", "90"},
+                   {"MW3_MENU_SHOT", dir + "/menu.bmp"}, {"MW3_MENU_SHOT_AFTER", "120"}, {"MW3_MENU_CLOSE", "1"}},
+                  &code, 600);
+  const double mission = ingame::after(log, "of mission time while it was up (mission time ");
+  const double step = ingame::after(log, "mw3: menu: the first frame after it: a step of ");
+  const double away = ingame::after(log, "s; the timer's total ");
+  std::printf("  exit %d, mission time %.3f s, the timer %.3f s on while up, first step %.3f s, chain done %d\n", code, mission,
+              away, step, ingame::in(log, "mw3: chain done at"));
+  EXPECT(code == 0);
+  EXPECT(ingame::in(log, "mw3: menu: the game resumed: 0 game frames and 0.000 s of mission time while it was up"));
+  EXPECT(mission > 0 && away > 0.5);  // in the mission, and the menu up for a while (120 of its frames at about 60 a second)
+  EXPECT(step >= 0 && step < 0.2);    // the time away not caught up (the timer's clamp is 0.125 s)
+  EXPECT(ingame::in(log, "mw3: chain done at"));
+  EXPECT(ingame::menu_in_shot(dir + "/menu.bmp"));
+  fs::remove_all(dir, ec);
+}
+
+// CHECK MY FILES on an install with no record of its files: MechWarrior 3's own check (game_setup.h own_check), the
+// 28 data files against 1.0's and 1.2's sizes and CRCs. The install as found has none; a copy (its files linked, one
+// damaged, one gone) has those two, in plain words.
+TEST(sdl_menu_in_game_own_check) {
+  namespace fs = std::filesystem;
+  if (!fs::exists(std::string(MW3_GAME_DIR) + "/zbd/c3/anim.zbd")) return;
+  const std::vector<std::string> clean = mech3::setup::own_check(MW3_GAME_DIR, "");
+  for (const auto& p : clean) std::printf("  as found: %s\n", p.c_str());
+  EXPECT(clean.empty());
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_own_check";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  for (const auto& f : fs::recursive_directory_iterator(MW3_GAME_DIR, ec)) {
+    const fs::path to = dir / fs::relative(f.path(), MW3_GAME_DIR);
+    if (f.is_directory()) fs::create_directories(to, ec);
+    else if (f.is_regular_file()) fs::create_symlink(f.path(), to, ec);
+  }
+  const fs::path anim = fs::path(dir) / "zbd/c3/anim.zbd";
+  fs::remove(anim, ec);
+  fs::copy_file(fs::path(MW3_GAME_DIR) / "zbd/c3/anim.zbd", anim, ec);
+  {
+    std::fstream f(anim, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(100);
+    f.put('\x5a');
+  }
+  fs::remove(fs::path(dir) / "zbd/c3/readerm2.zbd", ec);  // in 1.0 and 1.2; not one start_check needs
+  const std::vector<std::string> bad = mech3::setup::own_check(dir, "");
+  for (const auto& p : bad) std::printf("  damaged: %s\n", p.c_str());
+  EXPECT(bad.size() == 2);
+  EXPECT(std::find(bad.begin(), bad.end(), "zbd\\c3\\anim.zbd is not as MechWarrior 3 1.0 or 1.2 has it (damaged, or changed by a mod).") != bad.end());
+  EXPECT(std::find(bad.begin(), bad.end(), "zbd\\c3\\readerm2.zbd is missing.") != bad.end());
+  // A file the game cannot start without: that alone, as its start says it.
+  fs::remove(fs::path(dir) / "Mech3Msg.dll", ec);
+  const std::vector<std::string> cannot = mech3::setup::own_check(dir, "");
+  EXPECT(cannot.size() == 1 && cannot[0].find("Mech3Msg.dll") != std::string::npos);
+  fs::remove_all(dir, ec);
+}
+
+// The menu's CHANGE restarts on the find screen and then plays (--choose-files), never into --setup's find-and-exit.
+TEST(sdl_menu_in_game_change_restarts_to_choose) {
+  using V = std::vector<std::string>;
+  sdlfe::RestartTo to;
+  to.choose_files = true;
+  const V first = sdlfe::restart_args({"--write-dir", "w", "--windowed", "-nofmv"}, to);
+  EXPECT((first == V{"--write-dir", "w", "--windowed", "-nofmv", "--choose-files", "--restarted"}));
+  EXPECT((sdlfe::restart_args(first, sdlfe::RestartTo{}) == V{"--write-dir", "w", "--windowed", "-nofmv", "--restarted"}));
+}
+
+// UPDATES on the kit's engine (docs/in-game-menu.md, UPDATES): a stand-in world of file:/// addresses, a catalog and
+// a MechWarrior 3 v9.9.0 release whose SHA256SUMS is signed with the kit's test key 1 (MW3_UPDATE_WORLD), only its
+// DIR/install replaceable (an unpacked folder, MW3_INSTALL_KIND=folder).
+namespace ingame {
+std::string make_update_world(const std::string& root) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  auto put = [](const fs::path& p, const std::string& text) {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary) << text;
+  };
+  auto url = [](const fs::path& p) { return "file://" + p.generic_string(); };
+  const fs::path r(root);
+  const std::string cat = "{\"catalog\": 1, \"counts\": \"\", \"homes\": [{\"key\": \"github\", \"releases\": \"" +
+                          url(r / "github" / "{repo}.json") + "\", \"order\": 1}], \"games\": []}";
+  put(r / "catalog.json", cat), put(r / "catalog.json.sig", test_keys::sign(cat, 1));
+  // The release's file by its own name (as the packaging names it), so a wrong name in update_file is caught.
+#if defined(_WIN32)
+  const std::string named = "Mech3-v9.9.0-win64.zip";
+#elif defined(__APPLE__)
+  const std::string named = "Mech3-v9.9.0-mac.dmg";
+#else
+  const std::string named = "Mech3-v9.9.0-x86_64.AppImage";
+#endif
+  const std::string payload = "the new MechWarrior 3", sums = rekit::sha256_hex(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()) + "  " + named + "\n";
+  const fs::path d = r / "github" / "v9.9.0";
+  put(d / named, payload), put(d / "SHA256SUMS", sums), put(d / "SHA256SUMS.sig", test_keys::sign(sums, 1));
+  std::string assets;
+  for (const std::string& f : {named, std::string("SHA256SUMS"), std::string("SHA256SUMS.sig")})
+    assets += std::string(assets.empty() ? "" : ",") + "{\"name\": \"" + f + "\", \"size\": " + std::to_string(fs::file_size(d / f)) +
+              ", \"browser_download_url\": \"" + url(d / f) + "\"}";
+  put(r / "github" / "mech3-re.json", "[{\"tag_name\": \"v9.9.0\", \"body\": \"## Fixes\\n- The stand-in's one note.\", "
+                                      "\"html_url\": \"https://example.org/v9.9.0\", \"assets\": [" + assets + "]}]");
+  put(r / "install" / "mw3", "the installed program");
+  return test_keys::public_key(1);
+}
+}  // namespace ingame
+
+// Started alone (no RE_LAUNCHER, not a kit test run): the kit's start-up check finds v9.9.0 and says so in the corner
+// (the update notice, kit d094522), the game running on; the menu's keys then open the prompt over the main menu, the
+// game held; the prompt's UPDATE NOW reaches the page's close question (CLOSE AND UPDATE), which is left unanswered,
+// so nothing is downloaded or replaced.
+TEST(sdl_menu_in_game_update_prompt_when_started_alone) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_update_alone", wd = dir + "/wd";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd);
+  const std::string key = ingame::make_update_world(dir + "/world");
+  int code = 0;
+  const std::string log = ingame::run(
+      dir + "/run.log", {"--write-dir", wd, "--frames", "200", "-nofmv", "--hidden", "--nosound"},
+      {{"RE_KIT_TEST", ingame::kUnset}, {"RE_LAUNCHER", ingame::kUnset}, {"MW3_UPDATE_WORLD", dir + "/world"}, {"MW3_UPDATE_KEY", key},
+       {"MW3_INSTALL_KIND", "folder"}, {"MW3_MENU_AT", "notice"}, {"MW3_MENU_KEYS", "e@30"},
+       {"MW3_MENU_SHOT", dir + "/prompt.bmp@20;" + dir + "/close.bmp@45"}, {"MW3_MENU_CLOSE", "1"}},
+      &code);
+  const size_t notice = log.find("mw3: menu: the update notice: MechWarrior 3 9.9.0 ("),
+               pressed = log.find("mw3: menu: its keys pressed at the update notice"),
+               prompt = log.find("mw3: menu: the update prompt: MechWarrior 3 9.9.0");
+  std::printf("  exit %d, notice %d, keys %d, prompt %d, update now %d, held %d\n", code, notice != std::string::npos,
+              pressed != std::string::npos, prompt != std::string::npos, ingame::in(log, "mw3: menu: the update prompt: UPDATE NOW"),
+              ingame::in(log, "mw3: menu: the game resumed: 0 game frames"));
+  EXPECT(code == 0);
+  EXPECT(notice != std::string::npos && pressed != std::string::npos && prompt != std::string::npos);
+  EXPECT(notice < pressed && pressed < prompt);  // the prompt waits for the keys, never over the game by itself
+  EXPECT(ingame::in(log, "mw3: menu: the update prompt: UPDATE NOW") && !ingame::in(log, "mw3: menu: UPDATE NOW:"));
+  EXPECT(ingame::in(log, "mw3: menu: the game resumed: 0 game frames"));
+  EXPECT(ingame::read(dir + "/world/install/mw3") == "the installed program" && !fs::exists(wd + "/Backups"));
+  EXPECT(fs::file_size(dir + "/prompt.bmp", ec) > 1000000 && fs::file_size(dir + "/close.bmp", ec) > 1000000);
+  ingame::keep_shots(dir);
+  fs::remove_all(dir, ec);
+}
+
+// Counts (the kit's docs/counts.md; docs/in-game-menu.md, Counts): a fresh setup's install sent once by the start check,
+// to a stand-in server (MW3_COUNTS_TO; a stand-in world never counts at the site), with every field; a second start
+// sends nothing; mw3.cfg's send_counts=0 sends nothing and says so.
+TEST(sdl_program_counts_install_once_and_the_switch) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_program_counts", wd = dir + "/wd", off = dir + "/wd-off";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd), fs::create_directories(off);
+  const std::string key = ingame::make_update_world(dir + "/world");
+  count_server::Server site(count_server::Server::kAnswer);
+  std::ofstream(off + "/mw3.cfg") << "send_counts=0\n";
+  auto start = [&](const std::string& w, const std::string& name) {
+    int code = 0;
+    const std::string log = ingame::run(
+        // 600 frames: a quick hidden run's quit stops a count still in flight (the record is kept, the count lost)
+        dir + "/" + name + ".log", {"--write-dir", w, "--frames", "600", "-nofmv", "--hidden", "--nosound"},
+        {{"RE_KIT_TEST", ingame::kUnset}, {"RE_LAUNCHER", ingame::kUnset}, {"MW3_UPDATE_WORLD", dir + "/world"}, {"MW3_UPDATE_KEY", key},
+         {"MW3_INSTALL_KIND", "folder"}, {"MW3_COUNTS_TO", site.url()}, {"REKIT_LOCAL_HTTP", "1"}},
+        &code);
+    EXPECT(code == 0);
+    for (size_t at = 0; (at = log.find("rekit: ", at)) != std::string::npos; ++at)  // the kit's lines: the check and the count
+      std::printf("    %s: %s\n", name.c_str(), log.substr(at, log.find('\n', at) - at).c_str());
+    return log;
+  };
+  // The start-up check off (the update check would come first and a quick run's quit stop it, the count with it):
+  // the start check goes straight to the count.
+  for (const std::string& w : {wd, off}) {
+    rekit::UpdatePrefs p;
+    p.ask_at_start = false;
+    rekit::write_update_prefs(w, p);
+  }
+  rekit::note_first_setup(wd);
+  start(wd, "first");
+  const std::string version = rekit::read_update_prefs(wd).last_version;
+  auto asked = site.asked();
+  std::printf("  version %s, %zu request(s)%s%s\n", version.c_str(), asked.size(), asked.empty() ? "" : ": ", asked.empty() ? "" : asked[0].c_str());
+  EXPECT(!version.empty() && !fs::exists(wd + "/" + rekit::kFirstSetupName));
+  EXPECT(asked.size() == 1 && !asked.empty() &&
+         asked[0] == "GET /launcher/hit?kind=install&game=mw3&from=&to=" + version + "&launcher=game&via=game&src=none HTTP/1.1");
+  start(wd, "second");
+  EXPECT(site.asked().size() == 1);
+  rekit::note_first_setup(off);
+  const std::string said = start(off, "off");
+  EXPECT(site.asked().size() == 1 && ingame::in(said, "rekit: count: the install not sent (the counts are off)"));
+  EXPECT(rekit::read_update_prefs(off).last_version == version);
+  fs::remove_all(dir, ec);
+}
+
+// Started by the launcher (RE_LAUNCHER): no prompt of the game's own (the launcher updates it). The UPDATES page's
+// CHECK NOW finds v9.9.0 and shows it with its notes.
+TEST(sdl_menu_in_game_update_page_under_the_launcher) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_update_launcher", wd = dir + "/wd";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd);
+  const std::string key = ingame::make_update_world(dir + "/world");
+  int code = 0;
+  const std::string log = ingame::run(
+      dir + "/run.log", {"--write-dir", wd, "--frames", "200", "-nofmv", "--hidden", "--nosound"},
+      {{"RE_KIT_TEST", ingame::kUnset}, {"RE_LAUNCHER", "2.2.0"}, {"MW3_UPDATE_WORLD", dir + "/world"}, {"MW3_UPDATE_KEY", key},
+       {"MW3_INSTALL_KIND", "folder"}, {"MW3_MENU_AT", "90:drde"}, {"MW3_MENU_SHOT", dir + "/page.bmp@150"}, {"MW3_MENU_CLOSE", "1"}},
+      &code);
+  const size_t checked = log.find("mw3: menu: checked: ");
+  const std::string said = checked == std::string::npos ? "" : log.substr(checked, log.find('\n', checked) - checked);
+  std::printf("  exit %d, [%s], prompt %d\n", code, said.c_str(), ingame::in(log, "update prompt"));
+  EXPECT(code == 0);
+  EXPECT(!ingame::in(log, "the update prompt") && !ingame::in(log, "the update notice"));
+  EXPECT(ingame::in(log, "mw3: menu: CHECK NOW") && ingame::in(said, "9.9.0"));
+  EXPECT(fs::file_size(dir + "/page.bmp", ec) > 1000000);
+  ingame::keep_shots(dir);
+  fs::remove_all(dir, ec);
+}
+
+// UPGRADES where the game has no way to it yet (its first frame, before the main menu's options page exists): the entry
+// dimmed with its note, and Enter on it leaves the menu open with nothing pushed.
+TEST(sdl_menu_in_game_upgrades_unavailable_at_the_start) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_upgrades_unavailable", wd = dir + "/wd";  // (the start)
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd);
+  int code = 0;
+  const std::string log = ingame::run(
+      dir + "/run.log", {"-nofmv", "--frames", "60", "--nosound", "--hidden", "--write-dir", wd},
+      {{"RE_KIT_TEST", "1"}, {"MW3_MENU_AT", "1:dddddde"}, {"MW3_MENU_SHOT", dir + "/menu.bmp@10"}, {"MW3_MENU_CLOSE", "1"}},
+      &code, 300);
+  std::printf("  exit %d, not available %d, picked %d\n", code,
+              ingame::in(log, "mw3: menu: the game's UPGRADES is not available: In the main menu or a mission"),
+              ingame::in(log, "mw3: menu: UPGRADES:"));
+  EXPECT(code == 0);
+  EXPECT(ingame::in(log, "mw3: menu: the game's UPGRADES is not available: In the main menu or a mission"));
+  EXPECT(!ingame::in(log, "mw3: menu: UPGRADES:") && !ingame::in(log, "mw3: menu: the game's UPGRADES\n"));
+  EXPECT(ingame::menu_in_shot(dir + "/menu.bmp"));
+  ingame::keep_shots(dir);
+  fs::remove_all(dir, ec);
+}
+
+// The setup kit's settings file (rekit/settings.h; docs/in-game-menu.md, The kit's settings file): REPORT A PROBLEM's
+// page comes from the file beside the program, not the compiled fallback. A release-like copy (the program in a folder of its own with the file beside it, as each package has it, its report_url changed) opens the file's address; the build's own copy (beside the build's program, from assets/) is read by a development run and names the game's issues.
+TEST(sdl_menu_in_game_report_page_from_the_shipped_settings) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_report_shipped", prog = dir + "/prog";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(prog);
+  fs::create_directories(dir + "/wd1");
+  fs::create_directories(dir + "/wd2");
+  // The shipped file as assets/ has it, its report page changed (a fresh name: a copied program is a new path).
+  std::string shipped = ingame::read(std::string(MW3_ASSETS_FOR_TESTS) + "/setup-kit-settings.json");
+#if defined(MW3_PM_SUITE)
+  const std::string ours = "https://github.com/telltaleatheist/mech3-pm-re/issues";  // Pirate's Moon's own
+#else
+  const std::string ours = "https://github.com/telltaleatheist/mech3-re/issues";
+#endif
+  const std::string theirs = "https://example.com/shipped-report";
+  EXPECT(shipped.find("\"report_url\": \"" + ours + "\"") != std::string::npos);
+  shipped.replace(shipped.find(ours), ours.size(), theirs);
+  std::ofstream(prog + "/setup-kit-settings.json") << shipped;
+  const std::string bin = prog + "/" + fs::path(MW3_BIN).filename().string();  // mw3, or Pirate's Moon's mw3pm
+  fs::copy_file(MW3_BIN, bin, ec);
+  EXPECT(!ec);
+  const std::vector<std::pair<const char*, std::string>> env = {{"RE_KIT_TEST", "1"}, {"MW3_MENU_AT", "60:ddrdde"},
+                                                                {"MW3_MENU_SHOT", dir + "/report.bmp@20"}, {"MW3_MENU_CLOSE", "1"}};
+  int code = 0, built = 0;
+  const std::string log = ingame::run(dir + "/run.log", {"-nofmv", "--frames", "200", "--nosound", "--hidden", "--write-dir", dir + "/wd1"},
+                                      env, &code, 300, bin.c_str());
+  const std::string dev = ingame::run(dir + "/dev.log", {"-nofmv", "--frames", "200", "--nosound", "--hidden", "--write-dir", dir + "/wd2"},
+                                      env, &built, 300);
+  const std::string build_file = (fs::path(MW3_BIN).parent_path() / "setup-kit-settings.json").string();
+  std::printf("  release-like: exit %d, read %d, opened theirs %d | development: exit %d, read %d, opened ours %d\n", code,
+              ingame::in(log, "mw3: settings: read " + prog + "/setup-kit-settings.json"),
+              ingame::in(log, "mw3: menu: open the report page: " + theirs + "\n"), built,
+              ingame::in(dev, "mw3: settings: read " + build_file), ingame::in(dev, "mw3: menu: open the report page: " + ours + "\n"));
+  EXPECT(code == 0 && built == 0);
+  EXPECT(ingame::in(log, "mw3: settings: read " + prog + "/setup-kit-settings.json"));
+  EXPECT(ingame::in(log, "mw3: menu: open the report page: " + theirs + "\n"));
+  EXPECT(ingame::in(log, "mw3: menu: (a check) not opened: " + theirs + "\n"));  // no browser in a check
+  EXPECT(ingame::in(dev, "mw3: settings: read " + build_file));
+  EXPECT(ingame::in(dev, "mw3: menu: open the report page: " + ours + "\n"));
+  EXPECT(ingame::menu_in_shot(dir + "/report.bmp"));
+  ingame::keep_shots(dir);
+  fs::remove_all(dir, ec);
+}
+
+// A player's own setup-kit-settings.json in the write dir (the data folder) is read after the shipped one and wins:
+// its report_url is the page REPORT A PROBLEM opens; the shipped file's other values stand.
+TEST(sdl_menu_in_game_player_settings_override_the_shipped) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_menu_in_game_player_settings", wd = dir + "/wd";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd);
+  const std::string mine = "https://example.com/player-report";
+  std::ofstream(wd + "/setup-kit-settings.json") << "{\n  \"version\": 1,\n  \"report_url\": \"" << mine << "\"\n}\n";
+  int code = 0;
+  const std::string log = ingame::run(dir + "/run.log", {"-nofmv", "--frames", "200", "--nosound", "--hidden", "--write-dir", wd},
+                                      {{"RE_KIT_TEST", "1"}, {"MW3_MENU_AT", "60:ddrdde"}, {"MW3_MENU_SHOT", dir + "/report.bmp@20"},
+                                       {"MW3_MENU_CLOSE", "1"}},  // (the menu closes after its last shot)
+                                      &code, 300);
+  const std::string build_file = (fs::path(MW3_BIN).parent_path() / "setup-kit-settings.json").string();
+  const size_t shipped_at = log.find("mw3: settings: read " + build_file), player_at = log.find("mw3: settings: read " + wd + "/setup-kit-settings.json");
+  std::printf("  exit %d, shipped read %d, player's read after it %d, opened the player's %d\n", code, shipped_at != std::string::npos,
+              player_at != std::string::npos && player_at > shipped_at, ingame::in(log, "mw3: menu: open the report page: " + mine + "\n"));
+  EXPECT(code == 0);
+  EXPECT(shipped_at != std::string::npos && player_at != std::string::npos && player_at > shipped_at);
+  EXPECT(ingame::in(log, "mw3: menu: open the report page: " + mine + "\n"));
+  EXPECT(!ingame::in(log, "mw3: menu: open the report page: https://github.com/"));
+  fs::remove_all(dir, ec);
+}
+#endif  // !_WIN32 (the in-game menu)
+
+// Portable (rekit/portable.h, 2026-11-30; the Mac reads the mark through the kit's test build): a copy with
+// portable.txt beside its program keeps its files in <program folder>/user-data. Its first start copies in, never moves,
+// the player's pilots, saved controls, key bindings and settings.reg from the usual folder (mw3.cfg stays out: it holds
+// paths), says so once, and writes nothing in the usual folder. A pointer there (MY DATA FOLDER) is followed, read
+// only. A copy whose folder can't be written uses the usual folder and says why in the corner once.
+#include "frontend/sdl/data_folder_start.h"
+#include "rekit/portable.h"
+TEST(mw3_portable_start_copies_the_saves_in_once) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path top = fs::path(MW3_TEST_TMP) / "mw3_portable", L = top / "MechWarrior 3", home = top / "home";
+  fs::remove_all(top, ec);
+  std::vector<std::pair<std::string, std::string>> was;
+  for (const char* n : {"REKIT_PORTABLE_ANY_SYSTEM", "MW3_USUAL_FOLDER", "HOME", "XDG_DATA_HOME"}) was.push_back({n, std::getenv(n) ? std::getenv(n) : "\x01"});
+  setenv("REKIT_PORTABLE_ANY_SYSTEM", "1", 1), setenv("HOME", home.c_str(), 1), setenv("XDG_DATA_HOME", (home / "share").c_str(), 1);
+  unsetenv("MW3_USUAL_FOLDER");
+  sdlfe::portable_at_start();  // this binary's own folder, unmarked: off; the test's copy is set below
+  const fs::path usual = fs::path(rekit::user_data_base()) / "BattleTech" / "MechWarrior 3";
+  auto put = [&](const fs::path& p, const std::string& text) {
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream(p, std::ios::binary) << text;
+  };
+  put(usual / "pilots" / "Jose.mw3", "a pilot");
+  put(usual / "configs" / "Mad Cat.mw3", "a saved loadout");
+  put(usual / "keys" / "mine.zrd", "key bindings");
+  put(usual / "settings.reg", "options");
+  put(usual / "mw3.cfg", "install=" + (usual / "install").string() + "\n");
+  put(L / "mw3", "the program");
+  put(L / rekit::kPortableMark, "keeps this copy's files in its folder\n");
+  auto listing = [&](const fs::path& d) {
+    std::string s;
+    for (fs::recursive_directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) s += it->path().string() + "\n";
+    return s;
+  };
+  const std::string usual_before = listing(usual);
+  rekit::use_portable(rekit::portable_mode(L.string()));
+  std::string dir;
+  EXPECT(sdlfe::data_folder_at_start(&dir, false));
+  const std::string note = sdlfe::portable_start_note();
+  std::printf("write dir %s\nnote: %s\n", dir.c_str(), note.c_str());
+  EXPECT(fs::path(dir) == L / rekit::kPortableData);
+  // Nothing past here with a folder outside the test's (a broken portable branch gives SDL's real pref path, which
+  // ignores HOME; a launcher test's break once wrote mw3.cfg into it, 2026-11-30).
+  if (dir.rfind(top.string(), 0) != 0) {
+    rekit::use_portable(rekit::Portable{});
+    for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+    return;
+  }
+  for (const char* f : {"pilots/Jose.mw3", "configs/Mad Cat.mw3", "keys/mine.zrd", "settings.reg"}) EXPECT(fs::is_regular_file(L / rekit::kPortableData / f, ec));
+  EXPECT(!fs::exists(L / rekit::kPortableData / "mw3.cfg", ec));
+  EXPECT(note.find("copied here from " + usual.string()) != std::string::npos);
+  EXPECT(listing(usual) == usual_before && fs::is_regular_file(usual / "pilots" / "Jose.mw3", ec));  // copied, never moved
+  // Once: the next start says nothing and copies nothing.
+  fs::remove(L / rekit::kPortableData / "settings.reg", ec);
+  EXPECT(sdlfe::data_folder_at_start(&dir, false) && sdlfe::portable_start_note().empty() && !fs::exists(L / rekit::kPortableData / "settings.reg", ec));
+  // A pointer in the usual folder: its folder's saves come in (read only).
+  const fs::path L2 = top / "second" / "MechWarrior 3", moved = top / "D" / "MechWarrior 3 Data";
+  put(L2 / rekit::kPortableMark, "portable\n");
+  put(moved / mech3::data_folder::kMarker, "ours\n");
+  put(moved / "pilots" / "Elsewhere.mw3", "a moved pilot");
+  put(usual / mech3::data_folder::kPointer, moved.string() + "\n");
+  const std::string usual_before2 = listing(usual), moved_before = listing(moved);
+  rekit::use_portable(rekit::portable_mode(L2.string()));
+  EXPECT(sdlfe::data_folder_at_start(&dir, false));
+  std::printf("note with a pointer: %s\n", sdlfe::portable_start_note().c_str());
+  EXPECT(fs::is_regular_file(L2 / rekit::kPortableData / "pilots" / "Elsewhere.mw3", ec) && !fs::exists(L2 / rekit::kPortableData / "pilots" / "Jose.mw3", ec));
+  EXPECT(listing(usual) == usual_before2 && listing(moved) == moved_before);
+  // Can't be written: the usual folder (MW3_USUAL_FOLDER stands in), the note in the corner once for this copy.
+  const fs::path L3 = top / "locked" / "MechWarrior 3", stand_in = top / "usual";
+  put(L3 / rekit::kPortableMark, "portable\n");
+  fs::create_directories(stand_in, ec);
+  fs::permissions(L3, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
+  setenv("MW3_USUAL_FOLDER", stand_in.c_str(), 1);
+  rekit::use_portable(rekit::portable_mode(L3.string()));
+  sdlfe::portable_start_note().clear();
+  EXPECT(sdlfe::data_folder_at_start(&dir, false) && fs::path(dir) == stand_in);
+  std::printf("note when locked: %s\n", sdlfe::portable_start_note().c_str());
+  EXPECT(sdlfe::portable_start_note().find("can't be written") != std::string::npos);
+  sdlfe::portable_start_note().clear();
+  EXPECT(sdlfe::data_folder_at_start(&dir, false) && sdlfe::portable_start_note().empty());
+  fs::permissions(L3, fs::perms::owner_write, fs::perm_options::add, ec);
+  rekit::use_portable(rekit::Portable{});
+  for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+  fs::remove_all(top, ec);
+}

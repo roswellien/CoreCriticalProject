@@ -21,6 +21,8 @@ Emulator check of the conventions: `tests/differential/explore/render_matrix.py`
   clipper recomputes its outcodes; order left, right, top, bottom, right and
   bottom exclusive; crossing points are perspective-correct for every
   attribute.
+- The unused frustum clippers (0x534bf0, 0x530d90, 0x531d90, 0x5331e0; S16-S18, 2026-11-14): `zmodel/gmod_clipfrustum`,
+  preserved and unwired; see "The unused frustum clippers" in section 6.
 - Fog maths (0x555640, 0x555a70) and the transparent queue, sort and flush
   (0x57dec0, 0x57e110): `zmodel/gmod_fogcalc`, `zvideo/zvid_ddd3d`,
   `render-fogsort.md`. The model-level fog test is a conservative bound over
@@ -79,7 +81,7 @@ Emulator check of the conventions: `tests/differential/explore/render_matrix.py`
   `zvideo/zvid_ddd3d`, `mech3/app_states`, render-shadows.md. Identical to
   the original at 24 bits (blank images, the default) and with the filler at
   53 bits (`shadow_state().precision`; k53 the default: in play the shadows
-  show, Owen 2026-10-20). Correction:
+  show, 2026-10-20). Correction:
   0x51fee0 sums column 2 and the translation's z in another order
   (`zmth::multiply` now bit-exact).
 - Lens flares, the Direct3D path (ported 2026-10-25, item 18:
@@ -539,6 +541,7 @@ come from the asm, Ghidra drops the fastcall registers.
 | [0x72f3d0] / [0x72f3d4] / [0x72f3d8] | 0x57eeb0 / 0x57f2a0 / 0x57f860 | textured with projected shadows (multi-pass) | count, texture / flags, count, texture |
 | [0x72f3bc] | 0x57caa0 | textured, white vertices: puffers without colours (0x567720), weather (0x5a5a03); ported | count, texture record, priority (unused), opacity, overlay |
 | [0x72f3cc] / [0x72f3dc] | 0x57ea20 / 0x57fe20 | one projected-light triangle from 0x547740 (correction: not puffers; render-shadows.md) | light, flags, count, texture, priority, opacity, overlay / light, flags, count, texture |
+| [0x72f3b4] | 0x57c2f0 | untextured, a packed colour per vertex; nothing reads the slot (The unused vertex-colour draw) | points, colours, alpha, count, priority (unused), overlay |
 
 `alpha` = `ftol(material alpha * opacity [0x74a26c])`; `opacity` = the
 pushed node opacity as a float; `overlay` = [0x74a268] (node flag
@@ -647,6 +650,46 @@ repo; the slot meanings fit every call's arguments]**.
 - No alpha test, no colour key, linear filtering, perspective correction
   on. Dithering and the 16-bit back buffer are not reproduced (play-accurate,
   not bit-identical).
+
+### Mipmaps (ours)
+
+The original made every texture with one level (0x57b130: no MIPMAP caps, no
+mip count), with LINEAR min and mag filters, so a minified texture aliases:
+distant ground and walls shimmer as the view moves. The port's GPU path
+(`SdlRender3D`; a picture change under the rendering rule, no game logic
+touched) gives every texture `create_texture` makes its full chain of
+levels, built on the CPU at upload (`platform::mip_chain`,
+src/platform/mipmaps.cpp), samples them trilinearly with 8x anisotropy, and
+rebuilds them on a reload (`update_texture`). Screen images stay one level:
+the 2D layer's frame (`create_screen_texture`, which carries the menus, the
+HUD and every zTwoD screen) is a texel a pixel and sharp-sampled.
+
+The levels are box-filtered, each colour weighted by its alpha so the colour
+key's clear black (texture_rgba writes key texels as 0) never darkens an
+edge. Alpha by kind, measured on the full size:
+
+- Opaque: 255 throughout.
+- A hard cut-out (every alpha 0 or 255, some 0: colour keys, the fences
+  FFENCE01/02): each level keeps the same share of solid texels, the most
+  covered first, the rest clear. No fade, no thickening.
+- A soft-edged cut-out (some 0, under a quarter strictly between: the dry
+  trees' and shrubs' 4444 alpha planes): each level's alpha scaled so the
+  same share at least half (alpha-tested coverage, as Castano 2010, taken by
+  rank so ties can't thicken a branch), those solid, the rest a fringe
+  scaled as the least covered one kept is to the half, four times as steep,
+  held under it. The game blends rather than alpha-tests, so a branch's
+  texels left at half alpha showed the far trees half see-through.
+- Anything else (smoke, glass, the alpha planes with broad gradients): the
+  average.
+
+The level bias is the shader's (fog.w of the fragment uniforms;
+`set_mip_bias`), because SDL's Metal backend ignores the sampler's
+mip_lod_bias. MW3 sets none; Pirate's Moon's common.gw MipBias -1 goes
+there on `pm`. Before and after (c1, `--fly c1 --look 90 10` from the default
+place; the dry trees `--pos 420 45 1290 --look 0 10`; the fences and shrubs
+`--pos -2690 5 -1420 --look 180 6`): the far ground's speckle gone and its
+grain kept, the trees and shrubs as dark and whole as before, the fences the
+same. Tests: mw3tests `mip_chain_*`.
 
 ## 5. Lighting, fog, colour
 
@@ -831,7 +874,7 @@ caster's texture, drawn by the multipass functions (0x57eeb0..: the base
 pass, then one multiply-blend pass per shadow). The caster's own node turns
 shadows off while it is drawn (0x526a70 around 0x4f4ab0's model draw). At
 a 24-bit FPU the images come out blank (white); in play (Windows 11 +
-DDrawCompat) the shadows show, so the FPU is at 53 bits there (Owen,
+DDrawCompat) the shadows show, so the FPU is at 53 bits there (
 2026-10-20). Details,
 projected lights (flag 0x40) included: `render-shadows.md`. Separately,
 many objects carry **fake shadow polygons**: untextured black with material
@@ -984,6 +1027,86 @@ invisible magenta tree and white dock helpers; hardware fog starting at
 32 m versus 500 in software; fog colour = sky band colour per world; the
 sun only darkens; fog relying on the shadow code to be switched on.
 
+### The unused frustum clippers (S16-S18, 2026-11-14)
+
+Four clippers nothing in the release calls, jumps to or points at, beside the Direct3D draw's own: a whole-frustum
+clip in camera space, positions only (0x534bf0, not a Ghidra function: it hides after 0x5331e0's end at 0x534be6),
+with the first three corners copied out (0x530d90), with texture coordinates (0x531d90), and with texture coordinates
+and colours (0x5331e0). ECX is the clip struct (the mask at +0x00: 0x10 near, 0x20 far; near +0x0c, far +0x18, read
+through [0x740304] and [0x740310] too), EDX the positions; the count pointer is the last argument. In order:
+- x and y are scaled by the projection's cotangents (0x521db0), so the side planes are x = +-z and y = +-z.
+- The near plane (mask 0x10): wholly behind it, dropped; partly, cut, every cut measured from the previous corner
+  whichever way the edge goes (t = (near - zp) / (zc - zp), each value `prev + (cur - prev) t`).
+- With `tri` given, the first three corners (as the near cut left them) are copied out and scaled back.
+- Outcodes: 0x10 behind the near plane, 0x20 beyond the far one (when the mask has it), 1 / 2 for x below -z / above
+  z, 4 / 8 for y. All sharing a bit: dropped. None: done (scaled back).
+- Each side whose bit any corner has, in the order left, right, bottom, top: a corner leaving is cut from the
+  previous corner by t, one entering from the current corner by 1 - t (t still measured from the previous: for x = -z,
+  (-xp - zp) / ((zc - zp) + (xc - xp)); for x = z, (xp - zp) / ((zc - zp) - (xc - xp))); the cut's coordinate on
+  that axis is set to exactly -z or z, and its outcode keeps only the bits later sides read.
+- The passes ping-pong between the caller's arrays and the clipper's own (64 corners, unchecked); the result is
+  copied back when it ends in its own, and scaled back. The far plane never cuts.
+Quirks, kept: 0x530d90 carries its texture coordinates through the near cut only, then copies 9 floats of them back
+(the corners' copy's count at the texture coordinates' stride) and drops them for the sides. FIX (bug): a polygon the
+near plane cut and nothing else is copied back (the exe returns the caller's arrays as they were, with the new
+count); FIX (A): 0x530d90 copies only the floats its cut made (the exe copies its stack past a three- or four-corner
+polygon). `test_clipfrustum.py` against the exe: 3,000 random polygons through each of the four (corners planted on
+the planes among them), every bit equal at 24 bits but a NaN's sign (a 0/0 cut along an edge lying in a plane: the
+x87's 0xffc00000, the port's 0x7fc00000); 10 of 10 breaks. At 53 bits the floats agree within 1e-4, and one polygon
+in 3,000, with a corner exactly on a plane, takes another branch: the exe compares a cut's z still in the register
+(unrounded at 53) with its stored copy. Nothing runs these, so the port keeps the 24-bit result.
+
+### The unused zModel helpers (S19, 2026-11-14)
+
+Seven more zModel functions nothing calls, jumps to or points at (the audit's "large zModel functions"), all real
+logic, ported unwired:
+- 0x53a740 (`polygon_planar`, ECX n, EDX points): Newell's normal summed over the edges and the middle of the corners;
+  every corner within 0.005 of the plane through the middle (a NaN distance passes: fcomp's unordered).
+- 0x53a1a0 (`polygon_concave`, ECX &n, EDX points): the normal of the first three corners; only one within 0.99 of an
+  axis turns the polygon (a quarter turn about y or x, a whole turn more about x when z is negative) through the
+  matrix stack (0x5226e0); z is dropped; a corner from the fourth on on the other side of the first edge than the
+  third makes it concave, and ten lines are printed. The exe indexes the "vertex %d" lines by 3 i bytes, not floats
+  (FIX (bug): the right corner shown).
+- 0x53b050 (`model_add_light`, ECX model, EDX a light as written, then n and the points): a light record (zmod::Light,
+  0x4c bytes) added to the model's list (+0x40, count +0x20) with realloc. Type 0: one point, the first. Type 1: its
+  +0x08 halved; the first edge (of +0x0c, or n) at least two spacings (+0x10) long gets k = its length / spacing
+  points from one end to the other, after the caller's first two points are lowered by 0.1. None found, or another
+  type: nothing added. FIX (A): the record's +0x18 and +0x28 words take the light's low halves (the exe's high halves
+  are its stack); the closing edge is filled toward the first point (the exe reads the point after the last); no edge
+  past the points is walked.
+- 0x53d130 is 0x53cf10 (`project_point`, hud.md section 14) written again with its outcode set; the port's
+  project_point already is it. 0x53d360 (`project_points`, n points): the same transform, then each point projected,
+  not clamped: outcodes ORed, and one behind the near plane put across the screen's top (0x53cf10 uses the bottom).
+- 0x53de50 / 0x53df00 (`translate_below`, `untranslate_two`, ECX v): the matrix under the stack's top moved by its
+  rotation times v, and the top and that one moved back; the sum (x m0 + y m3) + z m6 stored before it moves the
+  place.
+`test_zmodel_unused.py` against the exe at 24 bits: 2,000 polygons through both checks (815 planar, 1,015 concave),
+2,000 lights (types 0, 1 and another), 2,000 points to the screen, 2,000 moves, all identical.
+
+S21 (2026-11-15), the last four, a material pair and its model loops, ported unwired in gmod_matl / gmod_const:
+- 0x5374b0 (`material_set_flag2`, ECX the material, EDX on): the material's flag 2 (bit 9 of its first word) set to
+  on's low bit; 0 for no material. Nothing else in the release sets or reads flag 2.
+- 0x5374d0 (`material_unload`): a textured material with flag 2 has its texture's chain unloaded (0x5190e0,
+  `zimg::chain_unload`: while an entry is loaded, its image freed by 0x5185f0, which spares the default image, and
+  the entry set to reload, state 3; then its mip), then each of its cycle's frames' chains.
+- 0x53bb90 / 0x53bbd0 (`model_set_flag2`, `model_unload_textures`, ECX the model): the two on each textured
+  polygon's material. FIX (A): a polygon without a material is skipped (the exe reads its flags through null).
+So flag 2 marks a material whose textures may be dropped and loaded again later; nothing marks any. `test_s21_preserve.py`
+against the exe: 600 random sets of entries (mip chains, states 0..3), materials (cycles of 0..3 frames) and
+models through each, the images freed logged on both sides: identical; 9 breaks with the pick and pair below.
+
+### The unused vertex-colour draw (S20, 2026-11-14)
+
+0x579f50 fills [0x72f3b4] with 0x57c2f0, but nothing in the release reads the slot (the sweep found it; so are the
+render-state setters [0x72f3a0] 0x57bbc0, [0x72f3a4] 0x57bc00, [0x72f3a8] 0x57bc40 and [0x72f380] 0x5779d0, which are
+Direct3D calls and labelled replaced). 0x57c2f0 is 0x57bf80 with a colour per vertex: ECX the points (x, y, depth;
+rhw = depth), EDX one display-packed colour each, unpacked with the alpha the same way; then alpha, count, an unused
+priority and the overlay flag. With alpha under 255 the polygon goes to the transparent queue (or the overlay list as type
+0); otherwise it is built in the opaque buffer and drawn flat, or copied to the overlay list as type 2 (the only
+user of that type), the buffer filled even when the list is full. Quirk, kept: points and colours are read last to
+first, so the polygon's winding is reversed. Ported (`zvid::draw_vertex_colors`), unwired; `test_drawtable.py` runs it
+among the live draws against the exe (3 of 3 breaks).
+
 ### (c) Open: a parked vehicle's edges flicker on c1m2 (playtest #22)
 
 Found while looking for #22's ground blink (tools/analysis/blinks.py on
@@ -994,7 +1117,7 @@ frame and come back (30 to 60 a frame), where the ground and the mechs
 around it show none. Likely coplanar faces in the vehicle's model fighting
 in depth (two polygons of one surface at equal sz), not the ground. Not
 traced yet: which model, whether its polygons share a plane, whether the
-original shows it too (Owen's PC, the same spot).
+original shows it too (the reference PC, the same spot).
 
 ## 7. Porting order
 
@@ -1037,7 +1160,7 @@ Shaped by the code above; each step is checkable on its own.
    (0x541df0), the overlay list and the full-screen quad. Puffers (0x5496c0) are ported
    (puffers.md).
 9. The software renderer (0x481290 strategy, 0x53e050, span code) is not
-   ported (Owen, 2026-10-25): hardware textures only; a software look, if
+   ported (2026-10-25): hardware textures only; a software look, if
    ever wanted, is a shader pass on the GPU path (CLAUDE.md, Rendering).
 
 For the viewer now (`tools/viewer`), in order of visible effect: material

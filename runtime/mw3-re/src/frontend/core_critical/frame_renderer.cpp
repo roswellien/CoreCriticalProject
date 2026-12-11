@@ -1767,11 +1767,13 @@ public:
         std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     photo_detail_time_.hold(held, wall_seconds);
   }
-  void viewport(int *x, int *y, int *width, int *height) const override {
+  // Always known here: set_viewport keeps it, so true (Render3D::viewport's false means unknown).
+  bool viewport(int *x, int *y, int *width, int *height) const override {
     *x = viewport_[0];
     *y = viewport_[1];
     *width = viewport_[2];
     *height = viewport_[3];
+    return true;
   }
   void set_viewport(int x, int y, int width, int height) override {
     if (width < 1 || height < 1) {

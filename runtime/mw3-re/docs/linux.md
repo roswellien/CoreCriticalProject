@@ -2,7 +2,7 @@
 
 The rebuild on Linux: the same program as on the Mac and Windows (SDL3, its
 GPU API through Vulkan), built with GCC, packaged as an AppImage. Checked in
-WSL2 (Ubuntu 24.04) on Owen's PC (2026-10-31).
+WSL2 (Ubuntu 24.04) on the reference PC (2026-10-31).
 
 ## Building
 
@@ -12,8 +12,8 @@ prefix, at the Mac build's versions:
 
 | Library | Version | Source |
 | --- | --- | --- |
-| SDL3 | 3.4.12 | github.com/libsdl-org/SDL, release-3.4.12 |
-| SDL3_ttf | 3.2.2 | github.com/libsdl-org/SDL_ttf, release-3.2.2 (`-DSDLTTF_VENDORED=ON`: its own FreeType and HarfBuzz, fetched by its `external/download.sh`) |
+| SDL3 | 3.4.20 | github.com/libsdl-org/SDL, release-3.4.20 |
+| SDL3_ttf | 3.2.2 | github.com/libsdl-org/SDL_ttf, release-3.2.2, with FreeType 2.14.3 built in (`tools/deps/build_deps.sh linux`, docs/deps.md). A `-DSDLTTF_VENDORED=ON` build (its own FreeType 2.13.2 and HarfBuzz 8.5.0) draws TTF text a few pixels apart from the Mac's and the package's (2026-11-23) |
 | SDL3_sound | 3.2.0 | github.com/icculus/SDL_sound, v3.2.0 |
 
 SDL3 needs the usual development headers for its X11, Wayland and audio
@@ -64,7 +64,7 @@ movies need it: the 32-bit Indeo helper (`mw3indeo`) is Windows-only.
 
 - The write dir (settings, pilots, saves, the imported movies and music):
   `SDL_GetPrefPath("MicroProse", "MechWarrior 3")`, which is
-  `~/.local/share/MicroProse/MechWarrior 3/` (XDG_DATA_HOME's).
+  `~/.local/share/BattleTech/MechWarrior 3/` (XDG_DATA_HOME's).
 - The install finder (sdl_install.cpp, `install_candidates`) looks, besides
   mw3.cfg's `install=` and the program's own folder, in a Windows install
   under Wine, Proton or Lutris: `$WINEPREFIX` (else `~/.wine`), each Steam
@@ -98,7 +98,7 @@ GitHub releases (continuous). In the AppDir:
   libraries' licence files;
 - the desktop entry and icon (tools/linux: `mw3.desktop`, `mw3.png`, our
   emblem at 256). The entry's Name is "MechWarrior 3" (the launcher
-  installed under the game's name, Owen 2026-11-01); the AppImage's file
+  installed under the game's name, 2026-11-01); the AppImage's file
   keeps MW3-Rebuild-... (release.md).
 
 Vulkan, X11, Wayland and the audio servers stay the system's: SDL loads them
@@ -133,7 +133,7 @@ shows.
 ## FFmpeg (mw3import)
 
 The package's FFmpeg is a minimal LGPL 2.1 build from its pinned release
-source (Owen, 2026-10-31): `tools/deps/build_deps.sh linux` (docs/deps.md)
+source (2026-10-31): `tools/deps/build_deps.sh linux` (docs/deps.md)
 builds it with SDL3, SDL3_ttf (FreeType inside) and SDL3_sound into
 `build-deps/linux/prefix`, which `make-appimage.sh` takes as PREFIX
 (pkg-config finds FFmpeg there; the licence files come from the sources).
@@ -150,3 +150,57 @@ missing, FFmpeg's x86 assembly.
 
 Checked under WSL (2026-10-31): the AppImage's `--import --movie INTRO`
 converted the 19 movies in 35 s (0.22 GB) and played the intro.
+
+## The movies' conversion on a player's machine (2026-11-14, for 1.1.2)
+
+A player on Arch with 1.1.1: "converting movies kinda gets stuck, but I don't think it really changes
+anything". SDL's process pipes are non-blocking (SDL_PROP_PROCESS_STDOUT_POINTER), and the launcher's
+reader (`run_importer`, movie_import.cpp) and mw3's first-run reader (first_run_import.cpp) took the
+first empty read, SDL_IO_STATUS_NOT_READY, for the end: then they sat in SDL_WaitProcess until
+mw3import was done. The bar stayed where it was (often at the start), CANCEL did nothing, and every
+movie was still converted. `read_child` now waits on NOT_READY and stops only at the end
+(`sdl_importer_progress_is_followed_while_it_pauses`: a stand-in pausing between its lines, every
+line heard and a stop at the first movie kills it; 1.1.1's read heard nothing and could not stop it).
+The importer itself was fine there: the 1.1.1 AppImage's mw3import converted the 19 movies in 36 s
+under WSL (ext4), progress lines and all.
+
+Second, on a case-sensitive disk an install's VIDEO and the converted movies' video can sit in one
+folder (the install and the data in one place). `zutl::any_case` takes an exact "video", so with one
+there both the launcher's count and mw3import saw no AVIs: 1.1.1's importer converted 0 of 2 in such a
+folder. Both now read every folder named video in any case (`video_dirs`; mw3import inline), a movie
+in two counted once (`sdl_movies_found_in_every_case_of_the_video_folder`, skipped on a disk that
+folds case; run under WSL, and the fixed importer converted both).
+
+## Vulkan
+
+The game draws through SDL_GPU, which on Linux is Vulkan. Without it mw3's window fails ("No
+supported SDL_GPU backend found!"); a player fixed it by installing lib32-vulkan-intel, which brought
+the 64-bit driver with it. The launcher draws with SDL's renderer and needs no Vulkan, so it checks at
+its start (`vulkan_check`, vulkan_check.cpp): libvulkan.so.1 not loading is the loader missing,
+SDL_GPUSupportsShaderFormats(SPIRV, "vulkan") false is no usable driver. Either way it shows what to
+install (64-bit, not lib32: Arch vulkan-icd-loader with vulkan-intel, vulkan-radeon or nvidia-utils;
+Debian or Ubuntu libvulkan1 and mesa-vulkan-drivers; Fedora vulkan-loader and mesa-vulkan-drivers)
+with TRY AGAIN and BACK, and PLAY checks again before starting the game. mw3's fatal box adds the same
+text. Nothing is bundled (no lavapipe). MW3_VULKAN_CHECK=noloader|nodriver|ok answers for the checks
+(`sdl_vulkan_help_names_the_packages`, `sdl_program_launcher_says_what_vulkan_needs_and_holds_play`).
+Under WSL the real check found Vulkan, and with VK_ICD_FILENAMES pointing at nothing said "no Vulkan
+driver".
+
+**Out of memory on NVIDIA (issue #7, 2026-11-23).** A player on Fedora with NVIDIA's 620 driver crashed
+entering a mission from the mech lab: "the frame's readback failed at its buffer: Failed to bind memory
+for buffer!", then a fault inside libnvidia-glcore. The cause was ours: each texture upload mapped the
+staging buffer with cycle, and with the uploads of a load all in flight SDL's Vulkan backend made and
+kept a new 1.2 MB transfer buffer for each (host-visible memory, never given back). Measured through
+MoltenVK (`SDL_GPU_DRIVER=vulkan`, docs/windows.md): 4,075 MB for c2m1 against 333 MB now; Metal 156 to
+142 MB. The uploads now go one after another into a 4 MB staging buffer, cycled only when it is full
+(`SdlRender3D::map_tex_staging`); c1m1 frame 700 identical before and after on Metal and Vulkan.
+
+For players' graphics reports: mw3.log's "GPU:" line names the card and driver (Vulkan and D3D12 give
+the driver's version; Metal none). MW3_GPU_DEBUG=1 asks for the backend's validation (Vulkan's layers,
+the D3D12 debug layer) where the system has it, and falls back without it; without the layer installed
+nothing validates though the device is made in debug mode (the log says "asked for"). On the reference PC
+(2026-11-23, RTX 3090 Ti): D3D12's debug layer reports only #820 (the frame target's clear colour is not
+its creation's), Vulkan had no layer; the old upload path took 4.2 GB under Vulkan there too and none
+extra under D3D12, which recycles the buffers. A Windows build has no SPIR-V without glslang, so Windows
+players are on D3D12. MW3_GPU_COUNT=N prints every
+N frames the textures alive, the uploads and readbacks since, and the process's memory.

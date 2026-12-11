@@ -88,7 +88,11 @@ with the game (the frame clock's FIX (B), fixes.md).
 An action's slots: +0 its vtable, +4 the next. The base's (0x005c6130):
 step false (0x00493110), start nothing (0x0040baf0), end nothing
 (0x0049bfd0), and a run-to-end (0x00493120: its own clock 0x00575d30) that
-nothing calls.
+nothing calls: started at 0, then stepped by the seconds since its start
+(the milliseconds x 0.001f, each kept as a double) until a step answers
+false, then ended. Ported for preservation (`zfmv::Action::run_to_end`,
+`Host::clock_ms`); `test_fmv_run.py`: 2000 runs on a scripted clock, every
+time identical at 24 and 53 bits.
 
 ### Images (vtable 0x005cf850)
 
@@ -107,7 +111,7 @@ LOADIMAGE does not show its image: the next flip that copies the 2D surface
 does (0x0057a850's blit). In SPLASH that is the WAIT's end, so the logos
 appear as the 4 seconds end, while the main menu loads, and the wait shows
 what the screen held before (the intro movie's last frame, or black with
-`-nofmv`). Not yet checked on the original (Owen's PC).
+`-nofmv`). Not yet checked on the original (the reference PC).
 
 ### The wait (vtable 0x005cf820)
 
@@ -284,7 +288,7 @@ its own clock's frame changes, and with sound the stream answers the sound's
 frame. The two 15 fps clocks start on the same step, so each ask falls on the
 sound's own frame change; with a play cursor that moves in its device's
 periods (WASAPI 10 ms, CoreAudio 23 ms; DirectSound's likewise) the ask lands
-just before or after it in a regular beat. Owen's PC, the intro: one frame in
+just before or after it in a regular beat. The reference PC, the intro: one frame in
 three repeated and one skipped, through the Indeo helper and the converted
 files alike, the whole movie long. FIX (bug), behind `bugs`: with a streamed
 sound the step asks for the sound's frame each time it runs and shows a frame
@@ -345,7 +349,7 @@ for each `video\*.AVI` of the install, into the write dir's `video` folder
 
 The 19 movies of the install convert in about a minute (INTRO to 60 MB from
 82 MB). fmv.zrd also names c3m3, c1win, c2win and c3win, which neither
-the disc (MechWarrior 3 (USA), 1999) nor the 1.0 or 1.2 install has: the
+The disc (MechWarrior 3 (USA), 1999) nor the 1.0 or 1.2 install has: the
 disc's VIDEO folder is the same 19 files, byte for byte. The `.fmv` is written last, so its presence marks a movie done;
 `--missing` converts only the movies without one, and prints `progress K N
 name` after each. The `.fmv` is written in binary mode, so a Windows-made
@@ -386,7 +390,22 @@ and the install has `Ir50_32.dll` (or `--vfw-helper EXE`;
 `--no-vfw-helper` skips it) and prints `movies through the Indeo helper`;
 the first-run import then does not run. A helper that does not start,
 lacks the codec or stops answering falls back to the importer's files
-(`movies not through the Indeo helper (why)`), as before. On macOS there is
+(`movies not through the Indeo helper (why)`), as before. The codec the
+helper loads (2026-11-28, `sdlfe::safe_codec`) is a private copy in the
+user folder (`<user folder>/codec/Ir50_32.dll`), hashed after copying, so
+the file checked is the file loaded. MechWarrior 3's own build (sha256
+56760e0e..., the same in 1.0 and 1.2; Pirate's Moon ships none) loads from
+anywhere. Another build loads from a player's own copy as before (a disc of
+another country may carry one), but never from an all-users family folder,
+which every user of the computer can write: there it is refused, the log
+says so (`movies: the Indeo codec in ... is not the one MechWarrior 3
+shipped`), and the movies play from their converted copies. Names outside
+ASCII (a user folder `C:\Users\Jörg\...`) stay UTF-8 the whole way:
+`safe_codec` builds its paths with u8 conversions, mw3 starts the helper
+through SDL (CreateProcessW), and the helper reads its command line wide
+(CommandLineToArgvW) and opens with LoadLibraryW and
+AVIStreamOpenFromFileW, never the ANSI calls, so it does not lean on the
+UTF-8 manifest (which Windows before 10 1903 ignores). On macOS there is
 no 32-bit x86 to run the codec, so the movies stay the importer's (FFmpeg
 from Homebrew, for developers).
 
@@ -447,7 +466,7 @@ kept by `--original` like the menus themselves) the movies play on the
 menus' wide canvas (853x480 at 16:9), where 0x005773e0's stretch over the
 whole target drew every 640x480 movie and still image a third too wide.
 `GameEngine::fmv_stretch`, over the whole of a buffer wider than 4:3, keeps
-the picture's shape instead: the original's 4:3 screen centred at the
+The picture's shape instead: the original's 4:3 screen centred at the
 buffer's height with black sides, the whole image stretched over it as it
 was over a 4:3 target, or, for a movie stretch whose black bars are baked
 into its frame, its picture rows at the buffer's width with bars above and
@@ -489,7 +508,7 @@ converts and measures every distinct `video\*.AVI` of the folders given with
 `mw3import --shapes` (the program's own measurement on the imported files).
 Our numbers, not the game's data. Run on the 1.2 and 1.0 installs and the
 disc: 57 files, 19 distinct (the same bytes everywhere), and the two lines of
-Owen's PC cache, measured through Windows' Indeo codec, come out the same
+The reference PC cache, measured through Windows' Indeo codec, come out the same
 (`intro/2737/640x480 0:79-400`, `c3m5/751/640x480 0:whole`). The
 multiplayer maps have no movies, and Pirate's Moon none at all.
 
@@ -500,7 +519,7 @@ frame by frame (the importer's MovieStream, or the helper's Video for
 Windows under the helper's lock). Before each frame it waits while any
 movie plays, so the movie that started it plays at once, whole, and the
 measurement runs after it ends, in the menus, about 700 frames a second on
-the Mac. Until 2026-11-02 it ran beside the play: on Owen's PC, through
+The Mac. Until 2026-11-02 it ran beside the play: on the reference PC, through
 the Indeo helper, it took the helper's lock frame after frame and the
 player waited for it, so every movie's first play froze for 10 to 30 s
 (the intro 32 s). The result goes into the write dir's `movie-shapes.txt`,
@@ -508,7 +527,7 @@ a line a movie: `<name>/<frames>/<w>x<h>` and its runs (`0:79-400`,
 `1022:whole`), read at the next start after the table, so a line there
 wins over the table's. A play that started before the shape was known
 stays whole up to the first run start after it is (`MovieShapePlay`), so
-the picture changes size only at a cut, at once, never mid-shot. One movie
+The picture changes size only at a cut, at once, never mid-shot. One movie
 is measured at a time; another opened meanwhile is measured on a later
 play. The `--movie` debug start measures first (with no wait), so its shots
 are the final look.

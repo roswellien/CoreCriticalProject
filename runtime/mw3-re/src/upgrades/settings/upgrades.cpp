@@ -63,13 +63,18 @@ const std::vector<const char*>& small_fixes_list() {
       "TAG's strike lands where the target is, not was.",
       "A held beam stays on a moving mech after release.",
       "A destroyed weapon's selection moves to a working one.",
+      "A weapon's loop sound stops when firing stops.",
       "A mech re-placed where it stands keeps to its ground.",
+      "Torso auto return keeps the torso within its twist.",
+      "Pause, salvage and briefing buttons have sounds.",
       "A mission's last animation can be waited for.",
       "An animation whose object is missing waits its turn.",
       "Leaving c4b mission 5's or 6's area fails it.",
       "c2 mission 3's objective waits for its two Fireflies.",
       "The Sunder Alternate B loads all 360 LRM 20 missiles.",
       "The Strider has its recoil slide (a number typed as text).",
+      "The Vulture's DESERT camo has its cockpit canopy.",
+      "A lancemate waiting for the field base point says so.",
   };
   return l;
 }

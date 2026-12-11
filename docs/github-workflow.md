@@ -470,6 +470,10 @@ that it brings the release history back into integration. Do not push a merge,
 reset, rebase or force-push directly onto either shared branch. Synchronization
 does not add an exception for unrelated new work to target `main`.
 
+`runtime/mw3-re` takes upstream mech3-re's work about weekly as a git subtree; how to
+pull it, settle conflicts and land it (merge commit only) is in
+[runtime/mw3-re/CORE_CRITICAL.md](../runtime/mw3-re/CORE_CRITICAL.md).
+
 ## Checks and enforcement
 
 The bootstrap-check workflow already runs on both pushes and pull requests,

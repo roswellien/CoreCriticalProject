@@ -64,6 +64,8 @@ void MainMenuButton::on_left_up() {
     if (kind == kNewCampaign && run.select(LauncherRun::kCampaign)) return;
     if (kind == kTraining && run.select(LauncherRun::kTraining)) return;
   }
+  // Ours (2026-11-11, playtest W9): INSTANT ACTION on a plain run opens unmodded, whatever ticks the
+  // last session left: mods are turned on by the player each time, on its MODS screen (ia_mods.h).
   if (enabled) {
     Control::on_left_up();
     notify(1, 0);

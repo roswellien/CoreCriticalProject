@@ -271,9 +271,21 @@ class Render3D {
   virtual int32_t create_named_texture(const char*, int width, int height, const uint8_t* rgba,
                                        uint8_t type) { return create_texture(width, height, rgba, type); }
   virtual void release_texture(int32_t handle) = 0;
+  // Ours: a screen image (the 2D layer's frame), a texel a pixel, so one level; else as create_texture, whose
+  // textures carry mip levels on a GPU (platform/mipmaps.h).
+  virtual int32_t create_screen_texture(int width, int height, const uint8_t* rgba) {
+    return create_texture(width, height, rgba, 1);
+  }
+  // Ours: the textures' level bias (Pirate's Moon's common.gw MipBias; 0 for MW3), negative the sharper.
+  virtual void set_mip_bias(float bias) { (void)bias; }
   // 0x0057baa0's reload: new pixels for a texture create_texture made, same size.
   virtual void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) = 0;
   virtual void set_viewport(int x, int y, int width, int height) = 0;  // Viewport3::SetViewport2
+  // Ours: the viewport set_viewport last set, so a caller that changes it can put it back. False when unknown.
+  virtual bool viewport(int* x, int* y, int* width, int* height) const {
+    (void)x, (void)y, (void)width, (void)height;
+    return false;
+  }
   // The frame clear (0x005777f0): colour when asked, depth always to 0 (reversed).
   virtual void clear(bool color, uint8_t r, uint8_t g, uint8_t b) = 0;
   // The depth inside a rect (left, top, right, bottom: pixels, exclusive)
@@ -316,6 +328,9 @@ class Render3D {
   // Complete queued host rendering and surface asynchronous failures before a
   // window mutation, readback, world teardown or final timing report.
   virtual void drain() {}
+  // Ours: the draws so far sent on (a 2D layer laid over them); for the front ends' Screen2D, which draws
+  // through any renderer.
+  virtual void flush() {}
   virtual void present() = 0;      // Flip, or the windowed Blt (0x0057a850 / 0x00577130)
   // FIX (A): the back buffer read back (DirectDraw's Lock read it in the exe;
   // a GPU frame has to be downloaded): 0xAARRGGBB, top row first, at the

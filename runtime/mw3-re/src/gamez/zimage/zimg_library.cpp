@@ -188,6 +188,16 @@ static Texture* find_ordinary_image(int list, const char* name) {
   return nullptr;
 }
 
+bool has_texture(const char* name) {
+  for (int list = 0; list < 2; ++list)
+    for (Library* lib : g_libraries[list]) {
+      if (!lib || !open(*lib) || !lib->entries) continue;
+      for (int i = 0; i < lib->header.texture_count; ++i)
+        if (crt::msvc_stricmp(lib->entries[i].name, name) == 0) return true;
+    }
+  return false;
+}
+
 Texture* load_stock_image(const char* name) {
   mech3::StockReadScope scope;
   const State saved = g_state;

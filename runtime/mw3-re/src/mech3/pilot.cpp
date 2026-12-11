@@ -127,7 +127,7 @@ std::string pilot_skin_fingerprint(const std::string& pilot_path) {
   const std::string path = zutl::write_path(pilot_path.c_str());
   std::error_code ec;
   const auto size = fs::file_size(path, ec);
-  return !ec && size <= kMaxPilotFileForSkins ? sha256_file_hex(path) : std::string{};
+  return !ec && size <= kMaxPilotFileForSkins ? sha256_path_hex(path) : std::string{};
 }
 
 template <typename Callback>

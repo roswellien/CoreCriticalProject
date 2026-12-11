@@ -4,6 +4,16 @@
 `build-mac/dist/MechWarrior 3.app` (the app as installed: CFBundleName and
 the display name "MechWarrior 3") and
 `build-mac/dist/MW3-Rebuild-<git describe>-mac.dmg`. Run from the repo root.
+MechWarrior 3 alone (`MW3_PKG_STEM=Mech3`, 2026-11-28) makes two images of
+the same signed app: `Mech3-*-mac.dmg` holds the game's folder,
+`MechWarrior 3/MechWarrior 3.app`, beside `Read me.txt` and the Applications
+link, so the folder dragged to Applications is the game's (the setup kit's
+DESIGN.md, Where a game lives); `MW3-alone-*-mac.dmg` is flat (the app at the
+root) for released copies' updates (release.md, Old names). An app already
+dragged straight into Applications moves itself into
+`BattleTech/MechWarrior 3` at its next plain start and starts again from there
+(the kit's `move_loose_mac_app_at_start`; a start with arguments, a hidden or
+scripted run never moves).
 The release form is `tools/macos/make_app.sh --deps` (after
 `tools/deps/build_deps.sh mac`, docs/deps.md): universal (arm64, x86_64),
 macOS 12 and later, against the libraries built from their release sources
@@ -30,32 +40,77 @@ THIRD-PARTY.txt describes the `--deps` build.
 - `Info.plist`: bundle id `com.owenmorgan.mw3rebuild`, the version from
   git, `LSMinimumSystemVersion` from the binary (see below), games
   category.
-- Signed **ad hoc** (`codesign -s -`): the code is sealed, but no identity
-  or name is in the signature (Owen, 2026-10-30: the releases are not
-  Developer ID signed and not notarized, for his privacy; he publishes as
-  Owen Morgan). `tools/macos/mw3.entitlements` grants nothing: the app needs
-  no exception. The DMG is not signed.
-- An explicit opt-in, `--identity "<IDENTITY>"`, signs with a keychain
-  identity, the hardened runtime and a secure timestamp instead; never used
-  for releases.
+- Signed and notarized (see Signing, below): every Mach-O, then the app,
+  then the DMG. `tools/macos/mw3.entitlements` grants nothing: the app needs
+  no exception.
 
 The game's files, settings and saves go to the write dir,
-`~/Library/Application Support/MicroProse/MechWarrior 3/`, as for the
+`~/Library/Application Support/BattleTech/MechWarrior 3/`, as for the
 development build; with no console, nothing else changes on the Mac (the
 terminal shows the output when it is started from one).
 
+## Building it yourself
+
+`tools/macos/install_app.sh` builds the app from source and puts it in
+`/Applications` (`~/Applications` when that is not writable; `--to DIR` for
+another folder) in one step: it installs whatever Homebrew formulae are
+missing (cmake, ninja, sdl3, sdl3_ttf, sdl3_sound, libarchive), runs
+`make_app.sh`, and replaces an earlier copy of this app (one with another bundle id is left alone). With the game installed
+(mw3.cfg's `install=`, or `--exe path/to/Mech3.exe`), the app's icon is the
+player's own Mech3.exe's, read by `tools/macos/exe_icon.py` (its 32x32 image
+scaled by nearest neighbour) and the bundle signed ad hoc again; without one
+it keeps the placeholder. No game art is in the repo.
+
+Homebrew's libraries can name each other `@rpath/<file>` (libbrotlidec
+names libbrotlicommon so): `make_app.sh` finds those beside the library that
+loads them, or in Homebrew's lib, and bundles them too. Before that, the app
+stopped at launch with "Library not loaded: @rpath/libbrotlicommon.1.dylib".
+
+## Signing (2026-11-26)
+
+Releases are Developer ID signed and notarized from the next one on (every
+release before was signed ad hoc, with no identity, and macOS asked once
+before the first open). `make_app.sh` does it through the setup kit's
+`extern/re-setup-kit/tools/macos/sign_notarize.sh`, the script every game's
+build and the launcher's use (the kit's README, Mac signing). It takes the
+identity and the notary profile from the environment, so no name or team ID
+is ever in the repo: `RE_SIGN_IDENTITY` (the keychain's Developer ID
+Application identity, its name or SHA-1) and `RE_NOTARY_PROFILE` (a
+`xcrun notarytool store-credentials` profile); the `MW3_SIGN_IDENTITY`,
+`MW3_NOTARY_PROFILE` and `MW3_ALLOW_UNSIGNED` names are read too. This
+replaces the 2026-10-30 rule (ad hoc, no identity in the signature): the
+legal name and team ID appear only in the Developer ID signature of the Mac
+packages; nowhere else (release.md, Privacy).
+
+- Signed: every Mach-O inside the app (the libraries, then mw3 and
+  mw3import with `mw3.entitlements`), then the app, with the hardened runtime
+  and a secure timestamp. Then the DMG.
+- Notarized: the DMG, `notarytool submit --wait`; Accepted is stapled to the
+  DMG and to the app beside it, `stapler validate`, and `spctl` must say
+  "Notarized Developer ID" for both. A rejection prints Apple's log and fails
+  the build.
+- A build that would not be notarized (no identity, no profile, or the
+  profile not in the keychain) is refused before anything is built unless
+  `RE_ALLOW_UNSIGNED=1` (development builds; `install_app.sh` sets it). Its
+  README.txt keeps the right-click > Open paragraph; a notarized one says it
+  opens like any other app (`[notarized]`/`[unsigned]` in
+  tools/macos/README.txt, picked by make_app.sh).
+
 ## The first open
 
-An app without a Developer ID signature and notarization is blocked by
-Gatekeeper on its first open. The player opens it once by right-click (or
-Control-click) > Open > Open, or after a blocked attempt, System Settings >
-Privacy & Security > "Open Anyway"; macOS remembers it after that. The
-README says so.
+A notarized app opens like any other. A build that is not (one built with
+`install_app.sh`, or any earlier release) is blocked by Gatekeeper on
+its first open. The player opens it once by right-click (or Control-click)
+> Open > Open, or after a blocked attempt, System Settings > Privacy &
+Security > "Open Anyway"; macOS remembers it after that. That build's README
+says so. Gatekeeper checks only what carries the quarantine flag (a
+browser's download): a game the launcher downloads and installs itself has
+none.
 
 ## Which macOS it runs on, and Intel Macs
 
 With `--deps` (2026-10-31): **macOS 12 or later, Apple silicon and Intel**.
-SDL3 3.4.12, SDL3_ttf 3.2.2 (FreeType 2.13.2 built in, no HarfBuzz) and
+SDL3 3.4.20, SDL3_ttf 3.2.2 (FreeType 2.14.3 built in, no HarfBuzz) and
 SDL3_sound 3.2.0, three libraries in place of Homebrew's ten. Checked: every
 binary in the bundle x86_64 + arm64 with minimum 12.0 (`LSMinimumSystemVersion`
 12.0), only the bundle's rpath, the signature ad hoc with no team; with
