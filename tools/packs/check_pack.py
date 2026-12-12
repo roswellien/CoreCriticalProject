@@ -35,8 +35,9 @@ HUD_PROFILE = "modular-hud-v1"
 MAX_HUD_REGISTRY_BYTES = 1_048_576
 MAX_HUD_DECODED_BYTES = 536_870_912
 COCKPIT_MARKS_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/cockpit-marks-v1.schema.json"
-# A marks file names at most 64 glass materials and 16 screens, so a few KiB is
-# plenty; the bound only stops the check from reading a huge file into memory.
+# A marks file names at most 64 glass materials, 16 screens and 64 damage materials,
+# so a few KiB is plenty; the bound only stops the check from reading a huge file into
+# memory.
 MAX_COCKPIT_MARKS_BYTES = 65_536
 
 # Contract 1, "Data only": a pack never carries anything that can run.
@@ -558,7 +559,8 @@ def _hud_registry_problems(
 def _cockpit_marks_problems(
     pack_folder: Path, visual: dict[str, Any], index: int, file_table: dict[str, Any]
 ) -> list[Problem]:
-    """Check a cockpit's marks file: bounded, link-free, schema-valid, unique slots.
+    """Check a cockpit's marks file: bounded, link-free, schema-valid, unique slots and
+    damage materials marked once.
 
     The marked names are not matched against the mesh here: "mesh" and "materials" are
     binary prepared-model files. The runtime matches them when it loads the cockpit.
@@ -604,6 +606,20 @@ def _cockpit_marks_problems(
             message = f"{where}: screen slot {slot} appears more than once"
             return [Problem("cockpit-marks-invalid", message)]
         seen_slots.add(slot)
+    # Damage materials: each once, and never also glass or a screen (a damage
+    # batch is hidden at rest, so it cannot also be drawn as one of those).
+    screen_materials = {screen["material"] for screen in marks.get("screens", [])}
+    glass_or_screen = set(marks["glass"]) | screen_materials
+    seen_damage = set()
+    for entry in marks.get("damage", []):
+        material = entry["material"]
+        if material in seen_damage:
+            message = f"{where}: damage material {material!r} appears more than once"
+            return [Problem("cockpit-marks-invalid", message)]
+        if material in glass_or_screen:
+            message = f"{where}: damage material {material!r} is also marked as glass or a screen"
+            return [Problem("cockpit-marks-invalid", message)]
+        seen_damage.add(material)
     return []
 
 

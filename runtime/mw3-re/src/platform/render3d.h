@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -103,6 +104,23 @@ struct ModelDrawContext {
   bool second_pass = false;
 };
 
+// Ours (#971): one native texture of the live cockpit, copied by value from
+// zvid::D3DTexture (zvid_ddd3d.h): its renderer handle and D3DTADDRESS
+// addressing. handle -1 means none.
+struct CockpitNativeTexture {
+  int32_t handle = -1;
+  uint8_t address_u = 1, address_v = 1;  // 1 wrap, 3 clamp
+};
+// Ours (#971): the native cockpit subtree's live state for one HD cockpit draw.
+// Plain values only; no native pointer reaches the renderer.
+struct CockpitLiveState {
+  std::array<bool, 3> cracks{}, dings{};  // crack01..03, ding01..03 active
+  std::array<bool, 3> hcracks{};          // hcrack01..03 (shown until their crack is)
+  std::array<CockpitNativeTexture, 3> crack_textures{}, ding_textures{};
+  // Screen slot 0/1/2 = the current frame of cpit_ania/b/c.
+  std::array<CockpitNativeTexture, 3> screen_textures{};
+};
+
 // Borrowed native material scope. Valid only inside the synchronous model
 // scope; never store these pointers in a render-worker packet or GPU resource.
 struct MaterialDrawContext {
@@ -201,6 +219,16 @@ class Render3D {
   virtual cc::geometry::Submission submit_prepared_geometry(const ModelDrawContext&,
                                                             const cc::geometry::Fog&) {
     return cc::geometry::Submission::unsupported;
+  }
+  // Ours (#971): a pack's HD cockpit for this native cockpit root (a borrowed
+  // zcls::Node). True only when the renderer will draw it in place of the
+  // root's whole native subtree; every other renderer answers false.
+  virtual bool wants_prepared_cockpit(const void* /*root*/) const { return false; }
+  // Draws the HD cockpit at context.node's pose. False when nothing was drawn,
+  // and the caller then draws the native subtree in the same frame.
+  virtual bool submit_prepared_cockpit(const ModelDrawContext&, const cc::geometry::Fog&,
+                                       const CockpitLiveState&) {
+    return false;
   }
   virtual cc::geometry::Submission submit_model_geometry(
       std::shared_ptr<const cc::geometry::Resource>, const ModelDrawContext&,

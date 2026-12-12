@@ -16,6 +16,9 @@
 #include "gamez/zclass/object3d.h"
 #include "mech3/mech.h"
 #include "gamez/zmodel/gmod_init.h"
+#include "gamez/zmodel/gmod_matl.h"
+#include "gamez/zmodel/gmod_cull.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_geometry.h"
 #include "gamez/zmodel/gmod_light.h"
@@ -4252,6 +4255,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "parallax_checks.inc"
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
+#include "prepared_cockpit_checks.inc"
 #include "ultrawide_checks.inc"
 #include "lens_flare_checks.inc"
 #include "fsr_probe_checks.inc"
@@ -6258,6 +6262,8 @@ int main(int argc, char **argv) {
                     "mismatch");
       }
       check_gpu_prepared(window, backend);
+      check_gpu_prepared_batch_extensions(window, backend);
+      check_gpu_prepared_cockpit(window, backend);
       check_gpu_prepared_skin_eviction(window, backend);
     } else if (prepared_check) {
       if (material_check && threaded_checks) {

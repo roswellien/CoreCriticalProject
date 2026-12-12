@@ -2,7 +2,7 @@ find_path(MW3_VULKAN_HEADERS vulkan/vulkan_core.h REQUIRED
   HINTS ENV VULKAN_SDK PATH_SUFFIXES Include include)
 find_program(GLSLANG glslangValidator REQUIRED)
 
-add_library(mw3ccvulkan OBJECT frame_renderer.cpp prepared_models.cpp)
+add_library(mw3ccvulkan OBJECT frame_renderer.cpp prepared_models.cpp prepared_cockpits.cpp)
 target_compile_features(mw3ccvulkan PRIVATE cxx_std_20)
 target_compile_definitions(mw3ccvulkan PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(mw3ccvulkan PRIVATE

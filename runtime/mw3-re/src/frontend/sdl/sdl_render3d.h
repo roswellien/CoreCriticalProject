@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,6 +53,13 @@ struct PreparedModelBinding {
   // Ours (#682): origin belongs to this binding, never inferred from its paths.
   std::shared_ptr<const platform::prepared::PackModelSource> pack_source;
 };
+// Ours (#971): a pack's HD cockpit for one roster model (contract 4, Cockpits).
+// Normals and materials belong to the cockpit, never to the per-LOD model lists.
+struct PreparedCockpitBinding {
+  std::string model, mesh, textures, marks;
+  std::optional<std::string> normals, materials;
+  std::shared_ptr<const platform::prepared::PackModelSource> pack_source;
+};
 struct PreparedNormalBinding {
   std::string chassis, lod, path;
 };
@@ -92,6 +100,7 @@ struct CoreCriticalAssets {
   std::vector<PreparedNormalBinding> normals;
   std::vector<PreparedMaterialBinding> materials;
   std::vector<PreparedSkinBinding> skins;
+  std::vector<PreparedCockpitBinding> cockpits;
   std::string skin_catalog;
   bool sun_explicit = false;
   DisplayMode display_mode = DisplayMode::automatic;
@@ -131,7 +140,7 @@ struct CoreCriticalAssets {
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
            !lens_flare_explicit && mech_normals == "light" &&
            textures.empty() && models.empty() && normals.empty() &&
-           materials.empty() && skins.empty() && skin_catalog.empty() &&
+           materials.empty() && skins.empty() && cockpits.empty() && skin_catalog.empty() &&
            lighting == "off" && sun_azimuth == "45" &&
            sun_elevation == "35" && sun_test_strength == "0" &&
            sun_test_ambient == "0" && sun_test_disc_degrees == "0";

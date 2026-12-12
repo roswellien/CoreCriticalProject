@@ -108,8 +108,12 @@ zcls::Node* hud_model(int32_t roster) {
   // Ours: an added mech may declare a borrowed stock cockpit. A stock roster
   // has no declaration, so it loads its own cockpit exactly as before. A
   // refused share returns null and the caller keeps its no-cockpit fallback.
-  return resolve_mech_resource(roster, "cockpit", "hud", name, load_in_group_3,
-                               load_stock_hud_in_group_3, nullptr);
+  zcls::Node* cockpit = resolve_mech_resource(roster, "cockpit", "hud", name, load_in_group_3,
+                                              load_stock_hud_in_group_3, nullptr);
+  // Ours (#971): mark the tree make_cockpit will hang under the torso, so the
+  // HD cockpit hook can tell it from any other library root (cls_node.h).
+  if (cockpit) cockpit->loaded_as_cockpit = true;
+  return cockpit;
 }
 
 // Mech3.exe 1.2 @ 0x004844b0

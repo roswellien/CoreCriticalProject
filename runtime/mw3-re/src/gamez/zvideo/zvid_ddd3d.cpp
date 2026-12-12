@@ -3,6 +3,7 @@
 #include "platform/loading.hpp"
 
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -491,6 +492,14 @@ cc::geometry::Submission submit_prepared_geometry_for_current_view(
   if (!receiver) return cc::geometry::Submission::unsupported;
   const ProducerBindingScope producer_view(receiver);
   return receiver->submit_prepared_geometry(context, fog);
+}
+bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
+                                              const platform::ModelDrawContext& context,
+                                              const cc::geometry::Fog& fog,
+                                              const platform::CockpitLiveState& live) {
+  if (!receiver) return false;
+  const ProducerBindingScope producer_view(receiver);
+  return receiver->submit_prepared_cockpit(context, fog, live);
 }
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
@@ -1303,6 +1312,39 @@ void texture_rgba(const zimg::Texture& image, int32_t alpha, uint8_t* rgba) {
     q &= 0xffff;
     o[0] = expand(q, ra), o[1] = expand(q, ga), o[2] = expand(q, ba), o[3] = expand(q, aa);
   }
+}
+
+bool read_full_precision_texture(const char* name, int32_t* width, int32_t* height,
+                                 std::vector<uint32_t>* rgba) {
+  if (!name || !width || !height || !rgba) return false;
+  // As load_group does around its reads: the world and mech libraries (list
+  // 0) first, then the image library. find_in_list reads a new copy, which
+  // is freed here; the texture table and the game's own copies are untouched.
+  zimg::open_all(0);
+  zimg::Texture* found = zimg::find_in_list(0, name);
+  zimg::close_all(0);
+  if (!found) found = zimg::find_in_list(1, name);
+  if (!found) return false;
+  // Freed on every way out, a failed allocation below included.
+  const std::unique_ptr<zimg::Texture, void (*)(zimg::Texture*)> image(found, zimg::free_texture);
+  const bool usable = image->pixels && image->palette_count == 0 && (image->flags & zimg::kTwoBytes) &&
+                      image->width > 0 && image->height > 0 &&
+                      std::uint64_t(image->pixel_count) >= std::uint64_t(image->width) * image->height;
+  if (!usable) return false;
+  const ChannelMasks& m = g_masks;
+  const auto* px = static_cast<const uint16_t*>(image->pixels);
+  const std::size_t n = std::size_t(image->width) * image->height;
+  rgba->resize(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const uint32_t p = px[i];
+    uint32_t alpha = 0xff;
+    if (image->flags & zimg::kAlpha) alpha = image->alpha ? image->alpha[i] : (p != 0 ? 0xff : 0);
+    (*rgba)[i] = uint32_t(expand(p, m.r)) | uint32_t(expand(p, m.g)) << 8 |
+                 uint32_t(expand(p, m.b)) << 16 | alpha << 24;
+  }
+  *width = image->width;
+  *height = image->height;
+  return true;
 }
 
 // Follows texture_rgba's branches. Format 1 copies the display format, which

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -75,6 +76,7 @@ std::unique_ptr<VulkanFrameRenderer> make_renderer(
     const sdlfe::CoreCriticalQuality &quality = {},
     const sdlfe::CoreCriticalAssets &assets = {});
 
+struct PreparedBatchDraw;
 namespace testing {
 struct NamedTextureTestState {
   unsigned width{}, height{}, source_width{}, source_height{};
@@ -99,8 +101,17 @@ StagingTestState staging_state(VulkanFrameRenderer &renderer);
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
 std::optional<std::array<float, 3>> displayed_ground_albedo(VulkanFrameRenderer &renderer);
+// #971, checks only: what reads a cockpit decal picture by name at full
+// precision (zvid::read_full_precision_texture by default).
+using DecalPictureReader =
+    std::function<bool(const char *, std::int32_t *, std::int32_t *, std::vector<std::uint32_t> *)>;
+void set_decal_picture_reader(VulkanFrameRenderer &renderer, DecalPictureReader reader);
 // Checks only: the prepared skin cache's decoded-byte budget.
 void set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes);
+// #971: emit one prepared batch draw into the current scene through the GPU
+// prepared path (or its cpu-reference oracle), as a cockpit draw does.
+void emit_prepared_batch_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDraw &draw,
+                                  const ::platform::ModelDrawContext &context);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).
 std::size_t pending_skin_retirements(VulkanFrameRenderer &renderer);
 // The projection {near, ax, ay, cx, cy, far} of the producer scene's last GPU model draw.

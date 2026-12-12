@@ -30,6 +30,15 @@ struct ProducerViewObservation {
   unsigned first{}, count{}, logical_draws{};
   bool sun_tl{}, height_binding{}, combined{}, tl_combine{}, failed{};
   bool prepared_model{}; // #771: the draw takes the mech normal strength.
+  // #971: the draw's producer (0 unspecified, 1 cockpit) and stable key, and
+  // the blend, mode words, colour factor and sampler a prepared draw chose.
+  std::uint8_t producer{};
+  std::uintptr_t key_instance{};
+  std::uint64_t key_generation{};
+  std::uint32_t key_batch{};
+  bool key_valid{}, blended{}, depth_write{};
+  std::array<std::uint32_t, 4> mode{};
+  std::uint32_t instance_color{}, sampler{};
 };
 
 class ProducerViewObserver {
