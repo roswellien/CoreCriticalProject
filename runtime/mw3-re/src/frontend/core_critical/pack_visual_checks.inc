@@ -660,6 +660,37 @@ static void check_pack_cockpit_loads(const WritePack &write_pack,
         zcls::tree_destroy(hud);
     }
 
+    // The loaded cockpit for model alpha, found the way the renderer finds it:
+    // through a cockpit root hung under an alpha mech's torso.
+    const auto alpha_cockpit = [](const cc_mw3_re::PreparedModels &models) {
+        const auto mech_asset = std::make_shared<zcls::SourceAsset>();
+        mech_asset->name = "mech_alpha.flt";
+        const auto hud_asset = std::make_shared<zcls::SourceAsset>();
+        hud_asset->name = "mech_alpha_hud.flt";
+        std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> mech(zcls::object3d_create(),
+                                                                 zcls::tree_destroy);
+        auto *torso = zcls::object3d_create();
+        auto *hud = zcls::object3d_create();
+        require(mech && torso && hud && zcls::object3d_add_child(mech.get(), torso) == 0 &&
+                    zcls::object3d_add_child(torso, hud) == 0,
+                "Cockpit lookup fixture allocation failed");
+        mech->source_asset = torso->source_asset = mech_asset;
+        mech->source_asset_root = true;
+        hud->source_asset = hud_asset;
+        hud->source_asset_root = hud->loaded_as_cockpit = true;
+        const auto *found = models.cockpits().binding_for(hud);
+        require(found, "The loaded alpha cockpit was not found");
+        return found;
+    };
+    // Batch 1 of the fixture mesh is drawn with material "screen".
+    const auto screen_slot_of_batch_1 = [](const cc_mw3_re::PreparedCockpits::Cockpit &loaded) {
+        std::optional<unsigned> slot;
+        for (const auto &[screen_slot, batch] : loaded.screens)
+            if (batch == 1)
+                slot = screen_slot;
+        return slot;
+    };
+
     // The screen mark wins over glass for a material marked as both.
     payloads["cockpit.marks"] =
         R"({"version":1,"glass":["glass","screen"],"screens":[{"slot":3,"material":"screen"}]})";
@@ -667,6 +698,32 @@ static void check_pack_cockpit_loads(const WritePack &write_pack,
         sdlfe::CoreCriticalAssets options;
         auto both = load("cockpit_both", Json::array({cockpit}), options, diagnostics);
         require(both->loaded_assets().cockpits == 1, "A screen marked as glass dropped");
+        const auto &loaded = *alpha_cockpit(*both);
+        require(screen_slot_of_batch_1(loaded) == 3U &&
+                    std::find(loaded.glass.begin(), loaded.glass.end(), std::size_t{1}) ==
+                        loaded.glass.end() &&
+                    loaded.glass == std::vector<std::size_t>{2},
+                "A material marked as both screen and glass was not drawn as the screen");
+    }
+
+    // A material marked for two screen slots keeps the first, with one
+    // warning, and the binding stays.
+    payloads["cockpit.marks"] =
+        R"({"version":1,"glass":["glass"],"screens":[{"slot":4,"material":"screen"},)"
+        R"({"slot":2,"material":"screen"}]})";
+    {
+        sdlfe::CoreCriticalAssets options;
+        auto twice = load("cockpit_twice", Json::array({cockpit}), options, diagnostics);
+        require(twice->loaded_assets().cockpits == 1 &&
+                    screen_slot_of_batch_1(*alpha_cockpit(*twice)) == 4U &&
+                    alpha_cockpit(*twice)->screens.size() == 1,
+                "A material marked for two screen slots did not keep its first slot");
+        const auto warning = diagnostics.find("cockpit-marks-invalid");
+        require(warning != std::string::npos &&
+                    diagnostics.find("cockpit-marks-invalid", warning + 1) == std::string::npos &&
+                    diagnostics.find("screen slots 4 and 2; keeping slot 4") != std::string::npos &&
+                    diagnostics.find("cockpit-load-failed") == std::string::npos,
+                "A material marked for two screen slots was not warned about once");
     }
 
     struct Drop {

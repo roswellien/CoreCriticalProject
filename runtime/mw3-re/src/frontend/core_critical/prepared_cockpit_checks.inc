@@ -106,6 +106,9 @@ struct NativeState {
 // Native draws the walk reached: the name of each node handed to the model
 // draw callback, which submits it through the owned geometry handoff.
 std::vector<std::string> g_native_draws;
+// A node the callback still records but does not submit (case 11: its
+// texture is released, so drawing it natively would throw as well).
+std::string g_native_draw_not_submitted;
 
 struct Tree {
     std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> mech{zcls::object3d_create(),
@@ -260,7 +263,8 @@ struct Walk {
         zmod::walk_state() = {};
         zmod::walk_state().draw = [](zcls::Node *node, std::uint32_t) -> int32_t {
             g_native_draws.emplace_back(node->name());
-            zmod::submit_geometry(*node);
+            if (g_native_draw_not_submitted != node->name())
+                zmod::submit_geometry(*node);
             return 0;
         };
         zmod::draw_state() = {};
@@ -571,5 +575,57 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
                           g_native_draws.size());
             throw std::runtime_error(message);
         }
+    }
+    for (const char *mode : {"partial", "cpu-reference"}) {
+        // 11. A fault while emitting: the crack picture is released, as #496
+        //     frees textures under video-memory pressure, so bind_texture
+        //     refuses the decal after the opaque, screen and glass batches
+        //     were already emitted. The cockpit is disabled for the session,
+        //     none of its batches stay in the frame, and the native subtree
+        //     draws that same frame. The frame number stays put so the screen
+        //     cycle shows the same picture in both renders compared.
+        auto renderer = make(mode, {binding_for(pack)});
+        Walk walk;
+        Tree tree(*renderer);
+        // One good frame first uploads the HD textures, so the released slot
+        // is not handed straight back to one of them.
+        zcls::node_set_active(tree.crack, 0);
+        zcls::frames().frame = 1999;
+        walk.render(*renderer, tree);
+        const auto good_batches = renderer->geometry_statistics().cockpit_batches;
+        renderer->release_texture(tree.crack_picture.handle);
+        zcls::node_set_active(tree.crack, 1);
+        g_native_draw_not_submitted = "crack01";
+        zcls::frames().frame = 2000;
+        std::vector<std::uint32_t> faulted, native_after;
+        bool escaped = false;
+        try {
+            faulted = walk.render(*renderer, tree);
+        } catch (const std::exception &) {
+            escaped = true;
+        }
+        const auto faulted_native = g_native_draws;
+        if (!escaped)
+            native_after = walk.render(*renderer, tree);
+        g_native_draw_not_submitted.clear();
+        require(!escaped, "A cockpit emission fault escaped the scene walk");
+        if (renderer->wants_prepared_cockpit(tree.root)) {
+            char message[200];
+            std::snprintf(message, sizeof message,
+                          "A cockpit emission fault did not disable the HD cockpit (%s): %llu "
+                          "batches, %zu native",
+                          mode,
+                          (unsigned long long)renderer->geometry_statistics().cockpit_batches,
+                          faulted_native.size());
+            throw std::runtime_error(message);
+        }
+        require(good_batches == quads.size() && faulted_native.size() == 3 &&
+                    g_native_draws == faulted_native &&
+                    renderer->geometry_statistics().cockpit_batches == good_batches,
+                "A cockpit emission fault did not draw the native subtree that frame");
+        require(faulted == native_after,
+                "A cockpit emission fault left HD cockpit batches in the frame");
+        require(rgb(faulted[glass_pixel]) == 0x00ff00U,
+                "The native glass was not drawn after a cockpit emission fault");
     }
 }

@@ -975,14 +975,16 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
 - **Screens.** Screen slots 0, 1 and 2 show the current frames of the stock animations
   `cpit_ania`, `cpit_anib` and `cpit_anic`. A slot whose animation is missing shows its own
   HD texture, and slots 3 to 15 always do. A material marked both as glass and as a screen is
-  a screen.
+  a screen. A material marked for two screen slots keeps the first, and a warning is logged.
 - **Load-time drops.** The runtime also drops a cockpit binding when it loads it, and the
   mech shows its native cockpit, if: the `marks` file is unreadable, over 64 KiB or fails
   `cockpit-marks-v1` (a byte order mark, a duplicate or unknown key, `version` not 1,
   `glass` not 1 to 64 unique names, or screen slots not unique from 0 to 15); a marked
   material is not in the mesh; the mesh or textures can't be read; or the mesh version is
   not accepted. These drops are logged only, as `cockpit-load-failed` with the reason. They
-  are not in `--content-report`, which never decodes meshes.
+  are not in `--content-report`, which never decodes meshes. The same code is also logged,
+  worded "disabled for session after a draw fault", when drawing a loaded cockpit fails at
+  runtime; the native cockpit is then drawn for the rest of the session.
 
 ### Rules
 

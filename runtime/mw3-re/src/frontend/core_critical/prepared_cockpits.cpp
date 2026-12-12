@@ -146,9 +146,19 @@ const std::string &batch_material(const PreparedCockpits::Cockpit &cockpit, std:
 // is in the mesh. A screen material wins over glass (both are allowed by the
 // schema; the screen is the more specific mark).
 void resolve_marks(PreparedCockpits::Cockpit &cockpit, const CockpitMarks &marks) {
+    // The schema makes slots unique, not materials. A material marked for two
+    // slots can show only one picture, so it keeps the first slot it is listed
+    // for; the binding still loads, with one warning.
     std::map<std::string, unsigned> screen_slots;
-    for (const auto &[slot, material] : marks.screens)
-        screen_slots.emplace(material, slot);
+    for (const auto &[slot, material] : marks.screens) {
+        const auto [kept, inserted] = screen_slots.emplace(material, slot);
+        if (!inserted)
+            sdlfe::log::line(sdlfe::log::Level::warn,
+                             "cockpit-marks-invalid: Pack visuals %s: %s cockpit marks material "
+                             "`%s` for screen slots %u and %u; keeping slot %u\n",
+                             cockpit.pack.c_str(), cockpit.model.c_str(), material.c_str(),
+                             kept->second, slot, kept->second);
+    }
     const std::set<std::string> glass(marks.glass.begin(), marks.glass.end());
     std::set<std::string> found;
     for (std::size_t index = 0; index < cockpit.mesh.batches.size(); ++index) {
@@ -398,9 +408,11 @@ void PreparedCockpits::disable(const Cockpit &cockpit, const std::exception &err
     if (cockpit.disabled)
         return;
     cockpit.disabled = true;
+    // The same code as a load-time drop (contract 4 lists one cockpit code),
+    // but worded so a pack author can tell a draw fault from a broken file.
     sdlfe::log::line(sdlfe::log::Level::warn,
-                     "cockpit-load-failed: Pack visuals %s: %s cockpit disabled for session: %s; "
-                     "using native cockpit\n",
+                     "cockpit-load-failed: Pack visuals %s: %s cockpit disabled for session "
+                     "after a draw fault: %s; using native cockpit\n",
                      cockpit.pack.c_str(), cockpit.model.c_str(), error.what());
 }
 

@@ -96,9 +96,11 @@ class PreparedCockpits {
     std::vector<PreparedBatchDraw> draw(const Cockpit &cockpit,
                                         const ::platform::ModelDrawContext &context,
                                         const ::platform::CockpitLiveState &live) const;
+    // A draw fault at runtime: turns the cockpit off for the session with one
+    // logged warning, so every later frame draws the native cockpit.
+    void disable(const Cockpit &cockpit, const std::exception &error) const;
 
   private:
-    void disable(const Cockpit &cockpit, const std::exception &error) const;
     std::vector<Cockpit> cockpits_;
     mutable std::set<std::string> noted_root_names_;
 };

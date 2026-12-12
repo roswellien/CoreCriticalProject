@@ -53,10 +53,46 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   if (draws.empty())
     return false;
   ensure_geometry_scene();
-  for (const auto &draw : draws)
-    emit_gpu_prepared(draw, context, fog);
+  // Emission can still throw: a native screen or decal texture freed under
+  // video-memory pressure (#496) makes bind_texture refuse it, and a bad
+  // transform or projection is refused too. A throw here would escape the
+  // scene walk every frame, so it disables the cockpit instead and the
+  // native subtree draws this frame. Emission only appends to the scene and
+  // counters, so cutting them back to where they were removes every batch
+  // this cockpit already emitted; textures it bound stay bound and unused.
+  const EmissionMark mark = emission_mark();
+  try {
+    for (const auto &draw : draws)
+      emit_gpu_prepared(draw, context, fog);
+  } catch (const std::exception &error) {
+    rewind_emission(mark);
+    cockpits.disable(*cockpit, error);
+    return false;
+  }
   geometry_statistics_.cockpit_batches += draws.size();
   return true;
+}
+
+// Where the scene and the prepared-draw counters stood before an emission
+// that may have to be taken back (submit_prepared_cockpit).
+struct EmissionMark {
+  std::size_t draws{}, order{}, vertices{};
+  std::uint64_t batches{}, gpu_vertices{}, reference_vertices{}, clipped_triangles{};
+};
+
+EmissionMark emission_mark() const {
+  return {scene_.draws.size(), scene_.order.size(), scene_.vertices.size(), prepared_batches_,
+          gpu_prepared_vertices_, prepared_reference_vertices_, cpu_clipped_triangles_};
+}
+
+void rewind_emission(const EmissionMark &mark) {
+  scene_.draws.erase(scene_.draws.begin() + std::ptrdiff_t(mark.draws), scene_.draws.end());
+  scene_.order.erase(scene_.order.begin() + std::ptrdiff_t(mark.order), scene_.order.end());
+  scene_.vertices.resize(mark.vertices);
+  prepared_batches_ = mark.batches;
+  gpu_prepared_vertices_ = mark.gpu_vertices;
+  prepared_reference_vertices_ = mark.reference_vertices;
+  cpu_clipped_triangles_ = mark.clipped_triangles;
 }
 
 void ensure_geometry_scene() {
