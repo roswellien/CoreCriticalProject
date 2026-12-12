@@ -5,6 +5,15 @@ type has (`mech_<name>_hud.flt` in mechlib, made by 0x00430ad0's second half,
 mech-build.md) carries two things that change while you play: cracks and
 dings on the glass, and small animated screens.
 
+## With a pack's HD cockpit (ours, #971)
+
+When a mech pack's HD cockpit is drawn (docs/packs/contracts.md, Cockpits), these
+nodes stay loaded and keep running, but none of them is drawn. Their state feeds the
+HD cockpit instead: an active crack01..03 or ding01..03 draws its own picture as a
+decal on the HD glass, and the current frame of cpit_ania, cpit_anib and cpit_anic
+shows on HD screen slots 0, 1 and 2. The screens still step once per drawn frame by
+the same material cycle, and stay frozen in photo draws.
+
 ## Cracks and dings
 
 The cockpit tree, Mad Cat and Owens alike:
