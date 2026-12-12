@@ -53,12 +53,17 @@ struct PreparedBatchDraw {
     std::int32_t native_texture = -1;
     std::uint8_t native_address_u = 1, native_address_v = 1;
     bool texture_alpha = false; // alpha from the texture too, for transparent decals
-    // #971: a crack decal, whose picture is a quarter crack to mirror into a
-    // star (make_decal_image); a ding decal's picture is centred.
+    // #971: a crack decal, whose picture is a quarter crack faded from its
+    // impact corner (make_decal_image); a ding decal's picture is centred.
     bool quarter_crack_decal = false;
     // #971: drawn without scene lighting, as the native crack and ding
     // pictures show: lit, the grey-white HD pictures darken into smudges.
     bool unlit = false;
+    // #971: a cockpit damage batch's texture name. The renderer draws the
+    // texture libraries' full-precision picture it names (damage_library_name)
+    // with its alpha when they hold one (an HD bank's cpit_crack01, say);
+    // otherwise the batch's own HD texture, opaque, since BWTEX1 has no alpha.
+    const std::string *library_texture{};
     PreparedDrawIdentity identity{};
 };
 struct PreparedModelDraw {

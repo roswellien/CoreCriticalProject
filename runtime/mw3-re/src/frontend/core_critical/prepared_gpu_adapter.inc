@@ -67,11 +67,26 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   std::vector<testing::ProducerViewObservation> held_observations;
   deferred_producer_observations_ = &held_observations;
   try {
-    prepare_cockpit_decal_textures(live);
+    if (cockpit->damage.empty())
+      prepare_cockpit_decal_textures(live);
+    else
+      for (const auto &[piece, index] : cockpit->damage)
+        cockpit_library_texture(damage_library_name(
+            cockpit->textures.images.at(cockpit->textures.bindings.at(index)).name));
     for (auto &draw : draws) {
       // Only crack and ding decals draw a native picture with its alpha.
       if (draw.texture_alpha && draw.native_texture >= 0)
         draw.native_texture = cockpit_decal_texture(draw.native_texture, draw.quarter_crack_decal);
+      // A damage batch takes the library's full-precision picture of its
+      // texture's name, with its alpha and clamped edges, when there is one.
+      if (draw.library_texture) {
+        const auto picture = cockpit_library_texture(damage_library_name(*draw.library_texture));
+        if (picture >= 0) {
+          draw.native_texture = picture;
+          draw.native_address_u = draw.native_address_v = 3;
+          draw.texture_alpha = true;
+        }
+      }
       emit_gpu_prepared(draw, context, fog);
     }
   } catch (const std::exception &error) {
@@ -104,6 +119,47 @@ struct CockpitDecalTexture {
 std::map<std::pair<std::int32_t, bool>, CockpitDecalTexture> cockpit_decal_textures_;
 std::vector<testing::ProducerViewObservation> *deferred_producer_observations_ = nullptr;
 testing::DecalPictureReader decal_picture_reader_ = zvid::read_full_precision_texture;
+
+// Ours (#971): the texture libraries' full-precision picture a cockpit damage
+// batch draws, by the name its texture names (damage_library_name: an
+// installed HD bank's cpit_crack01 with its 8-bit alpha, say), or -1 when no
+// library holds that name. Read once per
+// name on the first cockpit frame and kept at its full size, 8-bit.
+struct CockpitLibraryTexture {
+  std::int32_t handle = -1;
+  std::uint64_t version = 0;
+};
+std::map<std::string, CockpitLibraryTexture> cockpit_library_textures_;
+
+std::int32_t cockpit_library_texture(const std::string &name) {
+  const auto known = cockpit_library_textures_.find(name);
+  if (known != cockpit_library_textures_.end()) {
+    const auto &cached = known->second;
+    if (cached.handle < 0)
+      return -1;
+    if (std::size_t(cached.handle) < textures_.size() &&
+        !textures_[cached.handle].pixels.empty() &&
+        textures_[cached.handle].version == cached.version)
+      return cached.handle;
+  }
+  auto &cached = cockpit_library_textures_[name];
+  cached = {};
+  std::vector<std::uint32_t> pixels;
+  std::int32_t width = 0, height = 0;
+  if (name.empty() || !decal_picture_reader_ ||
+      !decal_picture_reader_(name.c_str(), &width, &height, &pixels) || width <= 0 ||
+      height <= 0 || pixels.size() != std::size_t(width) * std::size_t(height)) {
+    MW3_LOG(I, "Prepared cockpit damage texture %s: no library picture; drawn opaque\n",
+            name.c_str());
+    return -1;
+  }
+  MW3_LOG(I, "Prepared cockpit damage texture %s: full-precision library image %dx%d\n",
+          name.c_str(), width, height);
+  cached.handle = create_owned_texture(width, height, std::move(pixels), vk::TextureSource::guest,
+                                       mw34::texture_staging::Pack16::none);
+  cached.version = textures_.at(cached.handle).version;
+  return cached.handle;
+}
 
 // Every crack and ding picture the cockpit has is made ready on the first
 // cockpit frame (the marks are hidden then), so the library read and the
@@ -150,7 +206,7 @@ std::int32_t cockpit_decal_texture(std::int32_t source_handle, bool quarter) {
           from_library ? "full-precision library image" : "uploaded pixels",
           from_library ? library_width : int(uploaded.width),
           from_library ? library_height : int(uploaded.height), image.width, image.height,
-          quarter ? " as a mirrored star" : "");
+          quarter ? " as a quarter crack" : "");
   // A changed picture gets a new slot. The old copy may be bound by draws
   // already in this scene, and releasing or rewriting it now would flush the
   // scene mid-emission (#395), so it is released at the next scene boundary.

@@ -691,6 +691,22 @@ static void check_pack_cockpit_loads(const WritePack &write_pack,
         return slot;
     };
 
+    // A damage material is drawn only with its piece: kept out of the opaque
+    // batches, glass and screens.
+    payloads["cockpit.marks"] =
+        R"({"version":1,"glass":["glass"],"damage":[{"material":"frame","piece":"hcrack02"}]})";
+    {
+        sdlfe::CoreCriticalAssets options;
+        auto damaged = load("cockpit_damage", Json::array({cockpit}), options, diagnostics);
+        const auto &loaded = *alpha_cockpit(*damaged);
+        require(loaded.damage.size() == 1 && loaded.damage[0].second == 0 &&
+                    loaded.damage[0].first == cc_mw3_re::DamagePiece::hcrack02 &&
+                    std::find(loaded.opaque.begin(), loaded.opaque.end(), std::size_t{0}) ==
+                        loaded.opaque.end() &&
+                    loaded.screens.empty() && loaded.glass == std::vector<std::size_t>{2},
+                "A damage material was not kept apart with its piece");
+    }
+
     // The screen mark wins over glass for a material marked as both.
     payloads["cockpit.marks"] =
         R"({"version":1,"glass":["glass","screen"],"screens":[{"slot":3,"material":"screen"}]})";
@@ -758,6 +774,26 @@ static void check_pack_cockpit_loads(const WritePack &write_pack,
         {"oversize", "cockpit.marks", oversize, "over 65536 bytes"},
         {"missing_material", "cockpit.marks", R"({"version":1,"glass":["visor"]})",
          "marks material `visor` is not in the mesh"},
+        {"damage_piece", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"frame","piece":"crack04"}]})",
+         "names no known piece"},
+        {"damage_shape", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"frame"}]})",
+         "exactly `material` and `piece`"},
+        {"damage_repeat", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"frame","piece":"crack01"},)"
+         R"({"material":"frame","piece":"ding01"}]})",
+         "`damage` lists `frame` twice"},
+        {"damage_glass", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"glass","piece":"crack01"}]})",
+         "is also marked as glass or a screen"},
+        {"damage_screen", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"screens":[{"slot":0,"material":"screen"}],)"
+         R"("damage":[{"material":"screen","piece":"ding02"}]})",
+         "is also marked as glass or a screen"},
+        {"damage_missing", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"crack","piece":"crack01"}]})",
+         "marks material `crack` is not in the mesh"},
         {"bwmesh4", "cockpit.mesh", prepared_fixture::cockpit_mesh(4, quads),
          "cockpit-mesh-version: BWMESH4 is skinned"},
         {"bwmesh7", "cockpit.mesh", prepared_fixture::cockpit_mesh(7, quads),

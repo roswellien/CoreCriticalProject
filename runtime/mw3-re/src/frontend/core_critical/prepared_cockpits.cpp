@@ -169,11 +169,15 @@ void resolve_marks(PreparedCockpits::Cockpit &cockpit, const CockpitMarks &marks
                              kept->second, slot, kept->second);
     }
     const std::set<std::string> glass(marks.glass.begin(), marks.glass.end());
+    const std::map<std::string, DamagePiece> damage(marks.damage.begin(), marks.damage.end());
     std::set<std::string> found;
     for (std::size_t index = 0; index < cockpit.mesh.batches.size(); ++index) {
         const auto &material = batch_material(cockpit, index);
         found.insert(material);
-        if (const auto screen = screen_slots.find(material); screen != screen_slots.end())
+        // read_cockpit_marks keeps damage materials apart from glass and screens.
+        if (const auto piece = damage.find(material); piece != damage.end())
+            cockpit.damage.emplace_back(piece->second, index);
+        else if (const auto screen = screen_slots.find(material); screen != screen_slots.end())
             cockpit.screens.emplace_back(screen->second, index);
         else if (glass.count(material))
             cockpit.glass.push_back(index);
@@ -184,6 +188,9 @@ void resolve_marks(PreparedCockpits::Cockpit &cockpit, const CockpitMarks &marks
         if (!found.count(name))
             marks_invalid("marks material `" + name + "` is not in the mesh");
     for (const auto &[slot, name] : marks.screens)
+        if (!found.count(name))
+            marks_invalid("marks material `" + name + "` is not in the mesh");
+    for (const auto &[name, piece] : marks.damage)
         if (!found.count(name))
             marks_invalid("marks material `" + name + "` is not in the mesh");
 }
@@ -325,7 +332,7 @@ CockpitMarks read_cockpit_marks(const std::string &text) {
     if (!document.is_object())
         marks_invalid("the marks are not a JSON object");
     for (const auto &[key, value] : document.items())
-        if (key != "version" && key != "glass" && key != "screens")
+        if (key != "version" && key != "glass" && key != "screens" && key != "damage")
             marks_invalid("unknown marks key `" + key + "`");
     const auto version = document.find("version");
     if (version == document.end() || !version->is_number_integer() || *version != 1)
@@ -360,7 +367,58 @@ CockpitMarks read_cockpit_marks(const std::string &text) {
                                                               "a screen `material`"));
         }
     }
+    if (const auto damage = document.find("damage"); damage != document.end()) {
+        if (!damage->is_array() || damage->size() > 64)
+            marks_invalid("`damage` must list at most 64 materials");
+        std::set<std::string> screen_names;
+        for (const auto &[slot, name] : marks.screens)
+            screen_names.insert(name);
+        std::set<std::string> damage_names;
+        for (const auto &entry : *damage) {
+            if (!entry.is_object() || entry.size() != 2 || !entry.contains("material") ||
+                !entry.contains("piece"))
+                marks_invalid("a damage entry must have exactly `material` and `piece`");
+            auto name = marks_material(entry.at("material"), "a damage `material`");
+            const auto &piece_name = entry.at("piece");
+            const auto piece =
+                piece_name.is_string() ? damage_piece(piece_name.get<std::string>()) : std::nullopt;
+            if (!piece)
+                marks_invalid("damage material `" + name +
+                              "` names no known piece (crack01..03, ding01..03, hcrack01..03)");
+            if (!damage_names.insert(name).second)
+                marks_invalid("`damage` lists `" + name + "` twice");
+            if (glass_names.count(name) || screen_names.count(name))
+                marks_invalid("damage material `" + name + "` is also marked as glass or a screen");
+            marks.damage.emplace_back(std::move(name), *piece);
+        }
+    }
     return marks;
+}
+
+std::optional<DamagePiece> damage_piece(const std::string &name) {
+    static const std::map<std::string, DamagePiece> pieces{
+        {"crack01", DamagePiece::crack01},   {"crack02", DamagePiece::crack02},
+        {"crack03", DamagePiece::crack03},   {"ding01", DamagePiece::ding01},
+        {"ding02", DamagePiece::ding02},     {"ding03", DamagePiece::ding03},
+        {"hcrack01", DamagePiece::hcrack01}, {"hcrack02", DamagePiece::hcrack02},
+        {"hcrack03", DamagePiece::hcrack03}};
+    const auto found = pieces.find(name);
+    if (found == pieces.end())
+        return std::nullopt;
+    return found->second;
+}
+
+std::string damage_library_name(const std::string &texture_name) {
+    return texture_name.substr(0, texture_name.find('@'));
+}
+
+bool damage_piece_shown(DamagePiece piece, const ::platform::CockpitLiveState &live) {
+    const auto index = unsigned(piece);
+    if (index < 3)
+        return live.cracks[index];
+    if (index < 6)
+        return live.dings[index - 3];
+    return live.hcracks[index - 6];
 }
 
 float decal_edge_fade(float u, float v) {
@@ -371,6 +429,15 @@ float decal_edge_fade(float u, float v) {
     return 1.f - t * t * (3.f - 2.f * t);
 }
 
+float decal_corner_fade(float u, float v, float impact_u, float impact_v) {
+    // 0 at the impact corner, 1 along the far end of its two edges.
+    const float distance =
+        std::sqrt((u - impact_u) * (u - impact_u) + (v - impact_v) * (v - impact_v));
+    constexpr float fade_start = .65f, fade_end = 1.f;
+    const float t = std::clamp((distance - fade_start) / (fade_end - fade_start), 0.f, 1.f);
+    return 1.f - t * t * (3.f - 2.f * t);
+}
+
 DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned width,
                             unsigned height, DecalLayout layout) {
     if (width == 0 || height == 0 || pixels.size() != std::size_t(width) * height)
@@ -378,8 +445,7 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
     const auto channel = [](std::uint32_t pixel, unsigned index) {
         return float((pixel >> (8 * index)) & 255U);
     };
-    // The picture as drawn: the source itself, or the quarter mirrored into
-    // a star of twice its size with the impact corner meeting at the centre.
+    // A quarter crack's impact corner: the one holding the most alpha.
     bool impact_left = false, impact_top = false;
     if (layout == DecalLayout::quarter) {
         const unsigned box_w = std::max(1U, width / 8), box_h = std::max(1U, height / 8);
@@ -401,26 +467,13 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
                     impact_top = top;
                 }
     }
-    const bool star = layout == DecalLayout::quarter;
-    const unsigned virtual_w = star ? 2 * width : width, virtual_h = star ? 2 * height : height;
-    // Mirrors one axis of the star back onto the quarter: the half nearer the
-    // impact keeps the quarter's orientation with its impact edge at the
-    // star's centre line, the other half is its mirror image.
-    const auto source_index = [](unsigned position, unsigned size, bool impact_low) {
-        if (position < size)
-            return impact_low ? size - 1 - position : position;
-        return impact_low ? position - size : 2 * size - 1 - position;
-    };
-    const auto texel = [&](unsigned x, unsigned y) {
-        const unsigned sx = star ? source_index(x, width, impact_left) : x;
-        const unsigned sy = star ? source_index(y, height, impact_top) : y;
-        return pixels[std::size_t(sy) * width + sx];
-    };
+    const unsigned source_w = width, source_h = height;
+    const auto texel = [&](unsigned x, unsigned y) { return pixels[std::size_t(y) * width + x]; };
     DecalImage image;
-    image.width = std::clamp(virtual_w, kDecalImageMinSize, kDecalImageMaxSize);
-    image.height = std::clamp(virtual_h, kDecalImageMinSize, kDecalImageMaxSize);
+    image.width = std::clamp(source_w, kDecalImageMinSize, kDecalImageMaxSize);
+    image.height = std::clamp(source_h, kDecalImageMinSize, kDecalImageMaxSize);
     const std::size_t count = std::size_t(image.width) * image.height;
-    const bool shrink_x = virtual_w > image.width, shrink_y = virtual_h > image.height;
+    const bool shrink_x = source_w > image.width, shrink_y = source_h > image.height;
     // Colour is weighted by alpha so the colour hidden under transparent
     // texels does not bleed in as a fringe.
     struct Accumulator {
@@ -463,9 +516,9 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
     };
     std::vector<std::array<float, 4>> resampled(count);
     for (unsigned y = 0; y < image.height; ++y) {
-        const auto rows = taps(y, image.height, virtual_h, shrink_y);
+        const auto rows = taps(y, image.height, source_h, shrink_y);
         for (unsigned x = 0; x < image.width; ++x) {
-            const auto columns = taps(x, image.width, virtual_w, shrink_x);
+            const auto columns = taps(x, image.width, source_w, shrink_x);
             Accumulator sum;
             for (const auto &row : rows)
                 for (const auto &column : columns)
@@ -479,9 +532,9 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
     // When a small picture is enlarged, a box blur of the alpha, half a
     // source texel wide each way, rounds the one-bit staircase bilinear
     // filtering alone leaves. A picture as large as the copy is not blurred.
-    const int radius_x = image.width > virtual_w ? std::max(1, int(image.width / virtual_w / 2)) : 0;
+    const int radius_x = image.width > source_w ? std::max(1, int(image.width / source_w / 2)) : 0;
     const int radius_y =
-        image.height > virtual_h ? std::max(1, int(image.height / virtual_h / 2)) : 0;
+        image.height > source_h ? std::max(1, int(image.height / source_h / 2)) : 0;
     const int w = int(image.width), h = int(image.height);
     std::vector<float> across(count), blurred(count);
     for (int y = 0; y < h; ++y)
@@ -505,7 +558,11 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             const std::size_t index = std::size_t(y) * w + x;
-            const float fade = decal_edge_fade((x + .5f) / float(w), (y + .5f) / float(h));
+            const float u = (x + .5f) / float(w), v = (y + .5f) / float(h);
+            const float fade = layout == DecalLayout::quarter
+                                   ? decal_corner_fade(u, v, impact_left ? 0.f : 1.f,
+                                                       impact_top ? 0.f : 1.f)
+                                   : decal_edge_fade(u, v);
             const auto &colour = resampled[index];
             image.pixels[index] = byte(colour[0]) | byte(colour[1]) << 8 | byte(colour[2]) << 16 |
                                   byte(blurred[index] * fade) << 24;
@@ -637,7 +694,20 @@ PreparedCockpits::draw(const Cockpit &cockpit, const ::platform::ModelDrawContex
             draw.tint_rgb = kCockpitGlassTint;
             draws.push_back(std::move(draw));
         }
-        // One decal per active crack or ding slot with a native picture.
+        // Damage batches show exactly while their native piece would: unlit,
+        // untinted, and with the library picture's alpha when there is one.
+        for (const auto &[piece, index] : cockpit.damage) {
+            if (!damage_piece_shown(piece, live))
+                continue;
+            auto draw = batch_draw(index, true);
+            draw.unlit = true;
+            draw.library_texture = &batch_material(cockpit, index);
+            draws.push_back(std::move(draw));
+        }
+        if (!cockpit.damage.empty())
+            return draws;
+        // Without damage batches: one decal per active crack or ding slot with
+        // a native picture.
         struct ActiveDecal {
             unsigned slot;
             ::platform::CockpitNativeTexture texture;

@@ -19,6 +19,7 @@ constexpr uint32_t kActive = 4;
 // stock cockpit tree (runtime/mw3-re/docs/cockpit-damage.md).
 constexpr const char *kCrackNodes[3] = {"crack01", "crack02", "crack03"};
 constexpr const char *kDingNodes[3] = {"ding01", "ding02", "ding03"};
+constexpr const char *kPaneNodes[3] = {"hcrack01", "hcrack02", "hcrack03"};
 constexpr const char *kScreenNodes[3] = {"cpit_ania", "cpit_anib", "cpit_anic"};
 
 // A node draws only when it and every ancestor up to the cockpit root are
@@ -63,6 +64,8 @@ platform::CockpitLiveState read_cockpit_live_state(zcls::Node &root) {
             live.crack_textures[slot] = native_texture(material->texture);
         const auto *ding = zcls::node_find_in_tree(&root, kDingNodes[slot]);
         live.dings[slot] = ding && active_up_to(ding, &root);
+        const auto *pane = zcls::node_find_in_tree(&root, kPaneNodes[slot]);
+        live.hcracks[slot] = pane && active_up_to(pane, &root);
         if (const auto *material = first_material(ding))
             live.ding_textures[slot] = native_texture(material->texture);
     }

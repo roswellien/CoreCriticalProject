@@ -113,7 +113,7 @@ std::string g_native_draw_not_submitted;
 struct Tree {
     std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> mech{zcls::object3d_create(),
                                                             zcls::tree_destroy};
-    zcls::Node *torso{}, *root{}, *glass{}, *screen{}, *grill{}, *crack{};
+    zcls::Node *torso{}, *root{}, *glass{}, *screen{}, *grill{}, *crack{}, *pane{};
     std::shared_ptr<zcls::SourceAsset> mech_asset = std::make_shared<zcls::SourceAsset>();
     std::shared_ptr<zcls::SourceAsset> hud_asset = std::make_shared<zcls::SourceAsset>();
     NativeQuad glass_quad{kGlass}, screen_quad{kScreen0},
@@ -149,6 +149,8 @@ struct Tree {
         screen = add("cpit_ania", root, hud_asset);
         grill = add("grill", root, hud_asset);
         crack = add("crack01", grill, hud_asset);
+        // The pane piece crack01 replaces: shown at rest, no native model.
+        pane = add("hcrack01", grill, hud_asset);
         glass->model = &glass_quad.model;
         screen->model = &screen_quad.model;
         crack->model = &crack_quad.model;
@@ -176,7 +178,7 @@ struct Tree {
         screen_quad.material.flags = 1 | 4;
         screen_quad.material.cycle = &cycle;
         screen_quad.material.texture = &screen_entries[0];
-        for (auto *node : {mech.get(), torso, root, glass, screen, grill, crack}) {
+        for (auto *node : {mech.get(), torso, root, glass, screen, grill, crack, pane}) {
             node->set_flags(node->flags() | 0x80004U);
             node->put<std::uint32_t>(0x2c, node->get<std::uint32_t>(0x2c) & ~1U);
         }
@@ -339,26 +341,31 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
             middle_row.insert(soft.pixels[std::size_t(soft.height / 2) * soft.width + x] >> 24);
         require(middle_row.size() > 32, "A one-bit decal edge was not smoothed");
         // A quarter crack (its impact the one opaque texel, in either corner)
-        // mirrors into a star with the impact at the centre.
+        // stays a quarter: opaque at its impact corner, faded out at the far
+        // corner and along the far edges.
         for (const unsigned impact : {15U, 0U}) {
             std::vector<std::uint32_t> quarter(16, 0x00ffffffU);
             quarter[impact] = 0xffffffffU;
-            const auto star =
+            const auto image =
                 cc_mw3_re::make_decal_image(quarter, 4, 4, cc_mw3_re::DecalLayout::quarter);
-            const auto star_alpha = [&](unsigned x, unsigned y) {
-                return star.pixels[std::size_t(y) * star.width + x] >> 24;
+            const auto image_alpha = [&](unsigned x, unsigned y) {
+                return image.pixels[std::size_t(y) * image.width + x] >> 24;
             };
-            const unsigned centre = star.width / 2;
-            require(star.width == cc_mw3_re::kDecalImageMinSize &&
-                        star_alpha(centre, centre) > 200 && star_alpha(centre - 1, centre - 1) > 200 &&
-                        star_alpha(star.width / 8, star.height / 8) == 0 &&
-                        star_alpha(0, centre) == 0,
-                    "A quarter crack was not mirrored into a star with its impact at the centre");
+            const unsigned last = image.width - 1, near_impact = impact == 0 ? 4 : last - 4,
+                           far = impact == 0 ? last : 0;
+            require(image.width == cc_mw3_re::kDecalImageMinSize &&
+                        image_alpha(near_impact, near_impact) > 128 &&
+                        image_alpha(far, far) == 0 && image_alpha(far, last / 2) == 0 &&
+                        image_alpha(last / 2, far) == 0,
+                    "A quarter crack did not keep its impact corner or fade from it");
         }
+        require(cc_mw3_re::decal_corner_fade(.9f, .9f, 1.f, 1.f) == 1.f &&
+                    cc_mw3_re::decal_corner_fade(0.f, 1.f, 1.f, 1.f) == 0.f &&
+                    cc_mw3_re::decal_corner_fade(0.f, 0.f, 1.f, 1.f) == 0.f,
+                "The quarter crack fade is wrong");
         // A large picture is shrunk to the maximum size by averaging.
         const std::vector<std::uint32_t> big(2048 * 2048, 0xff808080U);
-        const auto shrunk = cc_mw3_re::make_decal_image(big, 2048, 2048,
-                                                        cc_mw3_re::DecalLayout::quarter);
+        const auto shrunk = cc_mw3_re::make_decal_image(big, 2048, 2048);
         require(shrunk.width == cc_mw3_re::kDecalImageMaxSize &&
                     shrunk.height == cc_mw3_re::kDecalImageMaxSize &&
                     (shrunk.pixels[std::size_t(512) * 1024 + 512] & 0xffffffU) == 0x808080U &&
@@ -518,9 +525,9 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
         }
         //    Its size follows 0.4 x the glass's smaller extent across the eye
         //    for a crack: the 5-unit glass at depth 3 gives a 2-unit decal,
-        //    13 pixels a side (up to 17 counted: filtering softens its rim). Its alpha fades out before the quad's edges, so
-        //    what shows is a round patch inside that square: no square
-        //    border, no corners.
+        //    13 pixels a side (up to 17 counted: filtering softens its rim).
+        //    The crack is a quarter faded with the distance from its impact
+        //    corner, so the far corner of that square stays clear.
         {
             int left = 64, right = -1, top = 64, bottom = -1;
             std::size_t visible = 0;
@@ -546,7 +553,7 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
             }
             const int width = right - left + 1, height = bottom - top + 1;
             if (!(visible > 4 && width >= 8 && width <= 17 && height >= 8 && height <= 17 &&
-                  double(visible) < 0.9 * width * height)) {
+                  double(visible) < 0.95 * width * height)) {
                 char message[200];
                 std::snprintf(message, sizeof message,
                               "A crack decal's size or edge fade is wrong (%s): %d x %d pixels, "
@@ -797,5 +804,79 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
                 "The full-precision library picture was not preferred for the decal");
         require(std::abs(channel(uploaded, 16) - channel(uploaded, 8)) < 30,
                 "Without a library picture the decal did not use the uploaded pixels");
+    }
+    for (const char *mode : {"partial", "cpu-reference"}) {
+        // 14. Damage batches placed by the pack. "cpit_crack01@crack01"
+        //     follows crack01 and takes the library's picture "cpit_crack01"
+        //     (left half opaque red, right half clear); "pane" follows hcrack01 and has
+        //     no library picture, so it draws its own HD texture, opaque.
+        //     Hidden or shown exactly as the native piece, gone again on reset,
+        //     and no fallback decal is drawn.
+        const CockpitQuad crack_piece{"cpit_crack01@crack01", {-4.5f, 2.f, 3}, {2, 0, 0},
+                                      {0, 1.5f, 0}};
+        const CockpitQuad pane_piece{"pane", {-4.5f, 3.6f, 3}, {2, 0, 0}, {0, 1, 0}};
+        const std::string damage_marks =
+            R"({"version":1,"glass":["glass"],"screens":[{"slot":0,"material":"screen0"}],)"
+            R"("damage":[{"material":"cpit_crack01@crack01","piece":"crack01"},)"
+            R"({"material":"pane","piece":"hcrack01"}]})";
+        std::vector<std::uint16_t> colors = kColors;
+        colors.push_back(0x07e0); // the crack piece's own texture: green, never shown
+        colors.push_back(0xffe0); // the pane: yellow
+        const auto damage_pack =
+            write_pack(files, "damage", {kFrame, kScreen0, kScreen1, kScreen5, kGlass, crack_piece,
+                                         pane_piece},
+                       colors, damage_marks);
+        auto renderer = make(mode, {binding_for(damage_pack)});
+        cc_mw3_re::testing::set_decal_picture_reader(
+            *renderer, [](const char *name, std::int32_t *width, std::int32_t *height,
+                          std::vector<std::uint32_t> *rgba) {
+                if (std::string_view(name) != "cpit_crack01")
+                    return false;
+                *width = *height = 8;
+                rgba->assign(64, 0x000000ffU); // red, alpha 0
+                for (unsigned y = 0; y < 8; ++y)
+                    for (unsigned x = 0; x < 4; ++x)
+                        (*rgba)[y * 8 + x] = 0xff0000ffU; // left half opaque
+                return true;
+            });
+        Walk walk;
+        Tree tree(*renderer);
+        const auto crack_left = pixel_at(-4.f, 2.75f), crack_right = pixel_at(-2.9f, 2.75f);
+        const auto pane_pixel = pixel_at(-3.5f, 4.1f);
+        const auto blue = [&]() { return walk.render(*renderer, tree, 0, 255); };
+        const auto batches = [&]() { return renderer->geometry_statistics().cockpit_batches; };
+        zcls::node_set_active(tree.crack, 0);
+        const auto before_rest = batches();
+        const auto rest = blue();
+        const auto rest_batches = batches() - before_rest;
+        zcls::node_set_active(tree.crack, 1);
+        zcls::node_set_active(tree.pane, 0); // cpit_effects_explosion hides the pane
+        const auto before_hit = batches();
+        const auto hit = blue();
+        const auto hit_batches = batches() - before_hit;
+        zcls::node_set_active(tree.crack, 0);
+        zcls::node_set_active(tree.pane, 1);
+        const auto reset = blue();
+        char message[240];
+        std::snprintf(message, sizeof message,
+                      "Cockpit damage batches are wrong (%s): rest %06x/%06x/%06x %llu batches, "
+                      "hit %06x/%06x/%06x %llu batches",
+                      mode, unsigned(rgb(rest[crack_left])), unsigned(rgb(rest[crack_right])),
+                      unsigned(rgb(rest[pane_pixel])), (unsigned long long)rest_batches,
+                      unsigned(rgb(hit[crack_left])), unsigned(rgb(hit[crack_right])),
+                      unsigned(rgb(hit[pane_pixel])), (unsigned long long)hit_batches);
+        // At rest: no crack (the clear colour shows), the pane drawn yellow.
+        require(rgb(rest[crack_left]) == 0x0000ffU && rgb(rest[crack_right]) == 0x0000ffU &&
+                    rgb(rest[pane_pixel]) == 0xffff00U,
+                message);
+        // Hit: the crack's opaque half red, its clear half shows the clear
+        // colour (texture alpha blends), and the pane is hidden.
+        require(rgb(hit[crack_left]) == 0xff0000U && rgb(hit[crack_right]) == 0x0000ffU &&
+                    rgb(hit[pane_pixel]) == 0x0000ffU,
+                message);
+        // Six batches each time (five cockpit batches and one damage batch):
+        // no decal is drawn for the active crack.
+        require(rest_batches == 6 && hit_batches == 6, message);
+        require(reset == rest, "A reset left the cockpit damage batch shown");
     }
 }

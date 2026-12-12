@@ -69,7 +69,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | error | Pack check |
 | `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target, `name` and overlapping LODs (skins; no `lod` covers both), a target's cockpit, or the typed HUD profile | error | Pack check |
 | `visual-field-forbidden` | A visual has a field its kind does not allow: `lod` or `name` on a `cockpit` | error | Pack check |
-| `cockpit-marks-invalid` | A cockpit's `marks` file is bad JSON, fails its schema or repeats a screen slot | error | Pack check |
+| `cockpit-marks-invalid` | A cockpit's `marks` file is bad JSON, fails its schema, repeats a screen slot or a damage material, or marks a damage material as glass or a screen too | error | Pack check |
 | `cockpit-min-engine-missing` | A pack with a cockpit binding has no `min_engine_version` | error | Pack check |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
@@ -932,15 +932,19 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
 - **Roles.** `mesh` and `textures` are a prepared model's files, as for a `model`;
   `normals` and `materials` are optional. `marks` is a `cockpit-marks-v1` JSON file,
   [schema](schemas/cockpit-marks-v1.schema.json): `version` 1, `glass`, the material
-  names that form the glass surface (at least one), and optional `screens`, each a
-  `slot` from 0 to 15 and a `material` name. A slot appears at most once.
+  names that form the glass surface (at least one), optional `screens`, each a
+  `slot` from 0 to 15 and a `material` name, and optional `damage`, each a `material`
+  name and the native damage `piece` it follows: `crack01` to `crack03`, `ding01` to
+  `ding03` or `hcrack01` to `hcrack03`. A slot appears at most once. Several damage
+  materials may follow one piece, but a damage material appears once and is never also
+  glass or a screen. Marks without `damage` stay valid.
 - **Space.** The HD mesh is authored in the torso node's space, the space the native
   cockpit already uses, so the runtime applies no placement transform.
 - **One per target.** A pack holds at most one `cockpit` per target; a second is
   `visual-duplicate-binding`. A cockpit has no `lod` and no `name`; either is
   `visual-field-forbidden`.
-- **Marks.** The pack checks validate the marks file's shape and slots
-  (`cockpit-marks-invalid`). They do not match the names against the mesh, because
+- **Marks.** The pack checks validate the marks file's shape, its slots and its damage
+  materials (`cockpit-marks-invalid`). They do not match the names against the mesh, because
   `mesh` and `materials` are binary prepared files. The runtime checks the names when
   it loads the HD cockpit, and the mech exporter writes them from the scene.
 - **The runtime drops only the binding.** At runtime a cockpit binding with the wrong
@@ -968,17 +972,26 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
   BWMESH 7 needs the Orion guard batches, so neither can be a cockpit. Placement frames are
   ignored, and every batch is drawn every frame.
 - **Materials.** A cockpit's `materials` file uses the asset id `<model>:cockpit`.
-- **Glass and damage.** Glass is drawn see-through with one fixed tint. When the native
-  cockpit shows a crack or a ding, its picture is drawn on the glass with its own
-  transparency, and it clears when the native mark does. The picture is read from the texture
-  libraries at full precision, so an installed HD texture pack's picture is used with its
-  full alpha; the stock picture is used only when no library has one. The stock crack picture
-  is a quarter crack with the impact in a corner, so it is mirrored into a whole star with the
-  impact at the centre; a ding is drawn as it is. The picture fades out toward its edges, so
-  no square border shows, and it is drawn without scene lighting, as the native marks are.
-  Measured against the smaller extent of the glass in the plane facing the eye, a crack is
-  40% of it and a ding 25%, and each of the three crack and three ding slots has its own fixed
-  place. A pack cannot name its own crack or ding pictures yet.
+- **Glass.** Glass is drawn see-through with one fixed tint.
+- **Damage.** A `damage` material is drawn exactly while the native piece it follows
+  would show: `crack01` to `crack03` and `ding01` to `ding03` appear when the head is hit
+  and clear on reset, and `hcrack01` to `hcrack03`, the pane pieces a crack replaces, show
+  until their crack appears. Damage is drawn without scene lighting and without the glass
+  tint, after the glass. When the texture libraries hold a picture named by the batch's
+  texture, its name up to any `@` (`cpit_crack01@crack02` names `cpit_crack01`, from an
+  installed HD texture pack, say), that picture is drawn at full precision with its own
+  alpha; the `@` lets several pieces, each its own material, draw one picture. Otherwise
+  the batch's own HD texture is drawn, opaque, since BWTEX1 textures have no alpha.
+- **Damage without `damage` marks.** A cockpit whose marks have no `damage` gets decals
+  instead: when the native cockpit shows a crack or a ding, its picture is drawn on the glass
+  with its own transparency and clears when the native mark does. The picture is read from
+  the texture libraries at full precision (an installed HD texture pack's, with its full
+  alpha); the uploaded stock picture is used only when no library has one. The stock crack
+  picture is a quarter crack with the impact in a corner; the decal keeps it so, faded out
+  with the distance from that corner. A ding is centred and fades toward its edges. Decals
+  are drawn without scene lighting. Measured against the smaller extent of the glass in the
+  plane facing the eye, a crack decal is 40% of it and a ding 25%, and each of the three
+  crack and three ding slots has its own fixed place.
 - **Screens.** Screen slots 0, 1 and 2 show the current frames of the stock animations
   `cpit_ania`, `cpit_anib` and `cpit_anic`. A slot whose animation is missing shows its own
   HD texture, and slots 3 to 15 always do. A material marked both as glass and as a screen is
@@ -987,7 +1000,8 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
 - **Load-time drops.** The runtime also drops a cockpit binding when it loads it, and the
   mech shows its native cockpit, if: the `marks` file is unreadable, over 64 KiB or fails
   `cockpit-marks-v1` (a byte order mark, a duplicate or unknown key, `version` not 1,
-  `glass` not 1 to 64 unique names, or screen slots not unique from 0 to 15); a marked
+  `glass` not 1 to 64 unique names, screen slots not unique from 0 to 15, an unknown damage
+  piece, or a damage material listed twice or also marked as glass or a screen); a marked
   material is not in the mesh; the mesh or textures can't be read; or the mesh version is
   not accepted. These drops are logged only, as `cockpit-load-failed` with the reason. They
   are not in `--content-report`, which never decodes meshes. The same code is also logged,

@@ -115,6 +115,7 @@ struct CockpitNativeTexture {
 // Plain values only; no native pointer reaches the renderer.
 struct CockpitLiveState {
   std::array<bool, 3> cracks{}, dings{};  // crack01..03, ding01..03 active
+  std::array<bool, 3> hcracks{};          // hcrack01..03 (shown until their crack is)
   std::array<CockpitNativeTexture, 3> crack_textures{}, ding_textures{};
   // Screen slot 0/1/2 = the current frame of cpit_ania/b/c.
   std::array<CockpitNativeTexture, 3> screen_textures{};

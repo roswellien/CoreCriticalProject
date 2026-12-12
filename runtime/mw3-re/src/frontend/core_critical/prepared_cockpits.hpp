@@ -32,15 +32,14 @@ struct PreparedBatchDraw;
 // sheen.
 constexpr float kCockpitGlassOpacity = 0.13f;
 constexpr std::uint32_t kCockpitGlassTint = 0xE6EEF2; // 0xRRGGBB, a faint cool white
-// Decal sizes, as fractions of the smaller extent of the glass measured in the
-// plane facing the eye, set against the native marks (2026-12-12). The
-// Bushwacker's dings are 0.14 to 0.21 units across on a window 0.65 units
-// tall, about a quarter of it, so a ding is 0.25. Its crack quarters reach
-// 0.23 to 0.46 units, but along a pane edge and faint at their far end; a
-// crack decal mirrors the quarter into a whole star, four times its area, so
-// it is 0.4: lines about a sixth of the extent long each way from the impact
-// once faded, the native crack's dense part. Each slot keeps the place it had
-// (kDecalPlacementFraction), so every decal stays on the glass.
+// Fallback decal sizes, as fractions of the smaller extent of the glass
+// measured in the plane facing the eye, set against the native marks
+// (2026-12-12). The Bushwacker's dings are 0.14 to 0.21 units across on a
+// window 0.65 units tall, about a quarter of it, so a ding is 0.25. Its crack
+// quarters reach 0.23 to 0.46 units from their impact corner, faint at the far
+// end; a crack decal is the quarter itself, its side the crack's reach, 0.4.
+// Each slot keeps the place it had (kDecalPlacementFraction), so every decal
+// stays on the glass.
 constexpr double kCrackDecalFraction = 0.4;
 constexpr double kDingDecalFraction = 0.25;
 // The decal slots' offsets from the glass centre are in units of this
@@ -67,9 +66,11 @@ constexpr bool cockpit_mesh_version_accepted(unsigned version) {
 //
 // The stock crack picture (cpit_crack01) is a quarter of a radial crack, its
 // impact in one corner; the native crack quads map it as is, with the impact
-// at a corner of a window pane. A decal floats on the glass, so a quarter
-// layout mirrors the picture into a 2 x 2 star with the impact at the centre
-// (the impact corner is the one holding the most alpha). Dings are centred.
+// at a corner of a window pane. A decal has no pane to anchor to, so a quarter
+// layout keeps the picture as it is, impact in its corner (the corner holding
+// the most alpha), and fades it out with the distance from that corner rather
+// than from the centre. Dings are centred. Decals are only the fallback for a
+// cockpit whose marks place no damage batches of their own.
 constexpr unsigned kDecalImageMinSize = 256;
 constexpr unsigned kDecalImageMaxSize = 1024;
 enum class DecalLayout { centred, quarter };
@@ -82,11 +83,31 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
 // The radial edge fade: 1 inside half the decal's radius, 0 from 0.9 of it
 // outwards, smooth between. `u` and `v` run 0..1 across the decal.
 float decal_edge_fade(float u, float v);
+// A quarter crack's fade: 1 out to 0.65 of the side from the impact corner
+// (impact_u, impact_v, each 0 or 1), 0 from a whole side away, smooth between.
+float decal_corner_fade(float u, float v, float impact_u, float impact_v);
 
-// cockpit-marks-v1: which HD materials are glass and which feed screen slots.
+// The native damage piece a cockpit-marks-v1 `damage` material follows: the
+// stock cockpit's crack01..03 and ding01..03 (shown when the head is hit) and
+// hcrack01..03 (pane pieces, hidden while their crack shows).
+enum class DamagePiece : std::uint8_t {
+    crack01, crack02, crack03, ding01, ding02, ding03, hcrack01, hcrack02, hcrack03
+};
+std::optional<DamagePiece> damage_piece(const std::string &name);
+// Whether the native piece shows in this frame's live state.
+bool damage_piece_shown(DamagePiece piece, const ::platform::CockpitLiveState &live);
+// The texture-library picture a damage batch's texture names: its name up to
+// any `@`. Materials are texture names and each damage material follows one
+// piece, so three crack pieces drawing cpit_crack01 are cpit_crack01@crack01,
+// cpit_crack01@crack02 and cpit_crack01@crack03.
+std::string damage_library_name(const std::string &texture_name);
+
+// cockpit-marks-v1: which HD materials are glass, which feed screen slots and
+// which follow a native damage piece.
 struct CockpitMarks {
     std::vector<std::string> glass;
     std::vector<std::pair<unsigned, std::string>> screens; // slot 0..15, material
+    std::vector<std::pair<std::string, DamagePiece>> damage;
 };
 // Throws PackVisualError("cockpit-marks-invalid", why) on any rule break.
 CockpitMarks read_cockpit_marks(const std::string &text);
@@ -110,9 +131,12 @@ class PreparedCockpits {
         ::platform::prepared::Normals normals;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
-        // Draw order: opaque batches, then screens, then glass, then decals.
+        // Draw order: opaque batches, then screens, glass, damage, then decals.
         std::vector<std::size_t> opaque, glass;
         std::vector<std::pair<unsigned, std::size_t>> screens; // slot, batch
+        // Batches drawn only while their native damage piece shows. When there
+        // are none, damage is drawn as decals on the glass instead.
+        std::vector<std::pair<DamagePiece, std::size_t>> damage;
         // Root-space glass geometry for the crack and ding decals: the
         // area-weighted centroid and every glass vertex position.
         std::array<double, 3> glass_centroid{};
