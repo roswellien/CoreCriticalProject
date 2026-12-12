@@ -7,8 +7,9 @@ namespace MW3RemasterLauncher.Core;
 // Install-time checks for a cockpit visual's marks file (contract 4, Cockpits).
 public static partial class PackCheck
 {
-    // A marks file names at most 64 glass materials and 16 screens, so a few KiB is
-    // plenty; the bound only stops the check from reading a huge file into memory.
+    // A marks file names at most 64 glass materials, 16 screens and 64 damage materials,
+    // so a few KiB is plenty; the bound only stops the check from reading a huge file
+    // into memory.
     private const long MaxCockpitMarksBytes = 65_536;
 
     internal static JsonDocument LoadCockpitMarksSchemaDocument()

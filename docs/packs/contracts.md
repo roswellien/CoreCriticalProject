@@ -935,8 +935,8 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
   names that form the glass surface (at least one), optional `screens`, each a
   `slot` from 0 to 15 and a `material` name, and optional `damage`, each a `material`
   name and the native damage `piece` it follows: `crack01` to `crack03`, `ding01` to
-  `ding03` or `hcrack01` to `hcrack03`. A slot appears at most once. Several damage
-  materials may follow one piece, but a damage material appears once and is never also
+  `ding03` or `hcrack01` to `hcrack03`, at most 64 entries. A slot appears at most once.
+  Several damage materials may follow one piece, but a damage material appears once and is never also
   glass or a screen. Marks without `damage` stay valid.
 - **Space.** The HD mesh is authored in the torso node's space, the space the native
   cockpit already uses, so the runtime applies no placement transform.
@@ -977,11 +977,15 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
   would show: `crack01` to `crack03` and `ding01` to `ding03` appear when the head is hit
   and clear on reset, and `hcrack01` to `hcrack03`, the pane pieces a crack replaces, show
   until their crack appears. Damage is drawn without scene lighting and without the glass
-  tint, after the glass. When the texture libraries hold a picture named by the batch's
-  texture, its name up to any `@` (`cpit_crack01@crack02` names `cpit_crack01`, from an
-  installed HD texture pack, say), that picture is drawn at full precision with its own
-  alpha; the `@` lets several pieces, each its own material, draw one picture. Otherwise
-  the batch's own HD texture is drawn, opaque, since BWTEX1 textures have no alpha.
+  tint, after the glass. When the texture libraries hold a picture with alpha named by the
+  batch's texture, its name up to any `@` (`cpit_crack01@crack02` names `cpit_crack01`,
+  from an installed HD texture pack, say), that picture is drawn with its own alpha, at
+  full precision up to 1024 texels a side; the `@` lets several pieces, each its own
+  material, draw one picture. The name is matched case-insensitively against every
+  loaded texture library, world and image libraries included, as the game matches
+  texture names, so a damage texture meant to draw its own art needs a name no library
+  holds. Otherwise, or when the library picture has no alpha or can't be loaded, the
+  batch's own HD texture is drawn, opaque, since BWTEX1 textures have no alpha.
 - **Damage without `damage` marks.** A cockpit whose marks have no `damage` gets decals
   instead: when the native cockpit shows a crack or a ding, its picture is drawn on the glass
   with its own transparency and clears when the native mark does. The picture is read from

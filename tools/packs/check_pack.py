@@ -35,8 +35,9 @@ HUD_PROFILE = "modular-hud-v1"
 MAX_HUD_REGISTRY_BYTES = 1_048_576
 MAX_HUD_DECODED_BYTES = 536_870_912
 COCKPIT_MARKS_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/cockpit-marks-v1.schema.json"
-# A marks file names at most 64 glass materials and 16 screens, so a few KiB is
-# plenty; the bound only stops the check from reading a huge file into memory.
+# A marks file names at most 64 glass materials, 16 screens and 64 damage materials,
+# so a few KiB is plenty; the bound only stops the check from reading a huge file into
+# memory.
 MAX_COCKPIT_MARKS_BYTES = 65_536
 
 # Contract 1, "Data only": a pack never carries anything that can run.
