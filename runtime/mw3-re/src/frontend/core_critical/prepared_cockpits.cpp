@@ -5,6 +5,7 @@
 #include "frontend/sdl/log.h"
 #include "gamez/zclass/cls_node.h"
 #include "platform/prepared_pack_visuals.h"
+#include "renderer/donor_retarget.hpp"
 
 #include "../../../third_party/nlohmann-json/json.hpp"
 
@@ -18,7 +19,104 @@
 
 namespace cc_mw3_re {
 namespace {
+namespace math = mw34::donor;
+using ::platform::prepared::Matrix;
 using ::platform::prepared::PackVisualError;
+
+// Where each damage decal sits on the glass, in decal sizes along the
+// eye-facing right and up axes: three crack slots, then three ding slots.
+// Fixed and spread out so several hits don't stack on one spot.
+constexpr std::array<std::array<double, 2>, 6> kDecalSlotOffsets{{
+    {-0.55, 0.30}, {0.50, 0.20}, {0.00, -0.40}, {0.45, -0.30}, {-0.45, -0.25}, {0.10, 0.45}}};
+
+// One unit quad shared by every decal, centred on the origin in z = 0 and
+// facing +z, UV 0..1. Its address never changes, as the GPU geometry cache
+// (keyed by batch address) needs.
+const ::platform::prepared::Batch &decal_quad() {
+    static const ::platform::prepared::Batch quad = [] {
+        ::platform::prepared::Batch batch;
+        batch.owner = batch.visibility = "cockpit-decal";
+        const auto corner = [](float x, float y) {
+            return ::platform::prepared::Vertex{x - 0.5f, y - 0.5f, 0, 0, 0, 1, x, 1 - y};
+        };
+        batch.vertices = {corner(0, 0), corner(1, 0), corner(1, 1),
+                          corner(0, 0), corner(1, 1), corner(0, 1)};
+        return batch;
+    }();
+    return quad;
+}
+
+math::Vec cross(const math::Vec &a, const math::Vec &b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+double dot(const math::Vec &a, const math::Vec &b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+// The eye-facing frame the decals are laid out in, in cockpit-root space.
+struct DecalFrame {
+    math::Vec centre, normal, right, up;
+    double size{};
+};
+
+// Nothing when the eye sits on the glass centroid or the glass has no extent
+// across the eye's view (seen edge-on): the decal basis would be undefined.
+std::optional<DecalFrame> decal_frame(const PreparedCockpits::Cockpit &cockpit,
+                                      const Matrix &root_camera) {
+    const auto eye = math::point(math::inverse(root_camera), {0, 0, 0});
+    const math::Vec centroid{cockpit.glass_centroid[0], cockpit.glass_centroid[1],
+                             cockpit.glass_centroid[2]};
+    const math::Vec toward_eye{eye[0] - centroid[0], eye[1] - centroid[1], eye[2] - centroid[2]};
+    const double distance = std::sqrt(dot(toward_eye, toward_eye));
+    if (!(distance > 1e-5))
+        return std::nullopt;
+    DecalFrame frame;
+    frame.centre = centroid;
+    frame.normal = {toward_eye[0] / distance, toward_eye[1] / distance, toward_eye[2] / distance};
+    // Root +y is up unless the eye looks along it (within 10 degrees).
+    const double cos_10_degrees = 0.98480775301220806;
+    const math::Vec up_reference = std::abs(frame.normal[1]) > cos_10_degrees
+                                       ? math::Vec{0, 0, 1}
+                                       : math::Vec{0, 1, 0};
+    frame.right = math::unit(cross(up_reference, frame.normal));
+    frame.up = cross(frame.normal, frame.right);
+    // The glass's extent across the eye's view: its vertices projected on the
+    // decal's right and up axes (owner decision on the decal size).
+    double low_right = 0, high_right = 0, low_up = 0, high_up = 0;
+    for (const auto &vertex : cockpit.glass_vertices) {
+        const math::Vec offset{vertex[0] - centroid[0], vertex[1] - centroid[1],
+                               vertex[2] - centroid[2]};
+        const double along_right = dot(offset, frame.right), along_up = dot(offset, frame.up);
+        low_right = std::min(low_right, along_right);
+        high_right = std::max(high_right, along_right);
+        low_up = std::min(low_up, along_up);
+        high_up = std::max(high_up, along_up);
+    }
+    frame.size = kDecalSizeFraction * std::min(high_right - low_right, high_up - low_up);
+    if (!(frame.size > 1e-4))
+        return std::nullopt;
+    return frame;
+}
+
+// The decal quad's model matrix in cockpit-root space: scaled to the decal
+// size, lifted toward the eye off the glass, and moved to its slot.
+Matrix decal_matrix(const DecalFrame &frame, unsigned slot) {
+    const double lift = 0.02 * frame.size + 0.002;
+    const auto &offset = kDecalSlotOffsets[slot];
+    math::Vec centre;
+    for (unsigned axis = 0; axis < 3; ++axis)
+        centre[axis] = frame.centre[axis] + frame.normal[axis] * lift +
+                       (frame.right[axis] * offset[0] + frame.up[axis] * offset[1]) * frame.size;
+    const double size = frame.size;
+    return {frame.right[0] * size, frame.up[0] * size, frame.normal[0], centre[0],
+            frame.right[1] * size, frame.up[1] * size, frame.normal[1], centre[1],
+            frame.right[2] * size, frame.up[2] * size, frame.normal[2], centre[2],
+            0,                     0,                  0,                1};
+}
+
+bool finite(const Matrix &matrix) {
+    return std::all_of(matrix.begin(), matrix.end(), [](double value) { return std::isfinite(value); });
+}
 
 [[noreturn]] void marks_invalid(const std::string &why) {
     throw PackVisualError("cockpit-marks-invalid", why);
@@ -289,6 +387,149 @@ PreparedCockpits::PreparedCockpits(
                              "using native cockpit\n",
                              pack.c_str(), binding.model.c_str(), code.c_str(), error.what());
         }
+    }
+}
+
+void PreparedCockpits::disable(const Cockpit &cockpit, const std::exception &error) const {
+    if (cockpit.disabled)
+        return;
+    cockpit.disabled = true;
+    sdlfe::log::line(sdlfe::log::Level::warn,
+                     "cockpit-load-failed: Pack visuals %s: %s cockpit disabled for session: %s; "
+                     "using native cockpit\n",
+                     cockpit.pack.c_str(), cockpit.model.c_str(), error.what());
+}
+
+std::vector<PreparedBatchDraw>
+PreparedCockpits::draw(const Cockpit &cockpit, const ::platform::ModelDrawContext &context,
+                       const ::platform::CockpitLiveState &live) const {
+    try {
+        const auto owner = cockpit_owner(static_cast<const zcls::Node *>(context.node));
+        if (!owner || owner->model != cockpit.model)
+            throw std::runtime_error("HD cockpit root is no longer under its mech");
+        // The HD mesh is authored in torso-node space and the native root sits
+        // at the torso origin (make_cockpit places it at 0,0,0), so the root's
+        // pose is the mesh's pose; placement frames are ignored (contract 4).
+        const auto camera = prepared_nodes::from_native(context.model_to_camera);
+        const auto world = prepared_nodes::from_native(context.model_to_world);
+        const auto identity = [&](std::size_t batch) {
+            return PreparedDrawIdentity{true, reinterpret_cast<std::uintptr_t>(owner->mech_root),
+                                        owner->mech_root->fixture_life, std::uint32_t(batch)};
+        };
+        const auto batch_draw = [&](std::size_t index, bool native_screen) {
+            PreparedBatchDraw draw;
+            draw.batch = &cockpit.mesh.batches[index];
+            draw.texture = &cockpit.textures.images.at(cockpit.textures.bindings[index]);
+            draw.camera = camera;
+            draw.world = world;
+            draw.identity = identity(index);
+            // A native screen frame takes no HD normal map or surface material.
+            if (native_screen)
+                return draw;
+            if (!cockpit.normals.bindings.empty() &&
+                cockpit.normals.bindings[index] != ::platform::prepared::no_normal)
+                draw.normal = &cockpit.normals.images.at(cockpit.normals.bindings[index]);
+            if (index < cockpit.height_bindings.size())
+                draw.height_binding = cockpit.height_bindings[index];
+            const auto &materials = cockpit.surface_materials;
+            if (materials && index < materials->bindings.size()) {
+                const auto record = materials->bindings[index];
+                if (record != ::mw34::materials::no_surface_material &&
+                    record < materials->records.size())
+                    draw.surface_material = materials->records[record].get();
+            }
+            return draw;
+        };
+        std::vector<PreparedBatchDraw> draws;
+        for (const auto index : cockpit.opaque)
+            draws.push_back(batch_draw(index, false));
+        for (const auto &[slot, index] : cockpit.screens) {
+            // Slots 0-2 show the stock screen animations; a slot whose animation
+            // is missing, and every slot from 3, shows its own HD texture.
+            const bool animated = slot < live.screen_textures.size() &&
+                                  live.screen_textures[slot].handle >= 0;
+            auto draw = batch_draw(index, animated);
+            if (animated) {
+                draw.native_texture = live.screen_textures[slot].handle;
+                draw.native_address_u = live.screen_textures[slot].address_u;
+                draw.native_address_v = live.screen_textures[slot].address_v;
+            }
+            draws.push_back(std::move(draw));
+        }
+        for (const auto index : cockpit.glass) {
+            auto draw = batch_draw(index, false);
+            draw.opacity = kCockpitGlassOpacity;
+            draw.tint_rgb = kCockpitGlassTint;
+            draws.push_back(std::move(draw));
+        }
+        // One decal per active crack or ding slot with a native picture.
+        struct ActiveDecal {
+            unsigned slot;
+            ::platform::CockpitNativeTexture texture;
+        };
+        std::vector<ActiveDecal> active;
+        bool missing_picture = false;
+        for (unsigned slot = 0; slot < 3; ++slot) {
+            if (live.cracks[slot]) {
+                if (live.crack_textures[slot].handle >= 0)
+                    active.push_back({slot, live.crack_textures[slot]});
+                else
+                    missing_picture = true;
+            }
+            if (live.dings[slot]) {
+                if (live.ding_textures[slot].handle >= 0)
+                    active.push_back({slot + 3, live.ding_textures[slot]});
+                else
+                    missing_picture = true;
+            }
+        }
+        if (missing_picture && !cockpit.logged_missing_decal) {
+            cockpit.logged_missing_decal = true;
+            MW3_LOG(W, "Prepared cockpit %s: an active crack or ding has no native picture; "
+                       "no decal for it\n",
+                    cockpit.model.c_str());
+        }
+        if (!active.empty()) {
+            const auto frame = cockpit.glass.empty() ? std::nullopt : decal_frame(cockpit, camera);
+            std::vector<PreparedBatchDraw> decals;
+            bool degenerate = !frame;
+            for (const auto &decal : active) {
+                if (degenerate)
+                    break;
+                const auto local = decal_matrix(*frame, decal.slot);
+                PreparedBatchDraw draw;
+                draw.batch = &decal_quad();
+                draw.camera = math::product(camera, local);
+                draw.world = math::product(world, local);
+                if (!finite(local) || !finite(draw.camera) || !finite(draw.world)) {
+                    degenerate = true;
+                    break;
+                }
+                draw.native_texture = decal.texture.handle;
+                draw.native_address_u = decal.texture.address_u;
+                draw.native_address_v = decal.texture.address_v;
+                draw.texture_alpha = true;
+                draw.identity = identity(cockpit.mesh.batches.size() + decal.slot);
+                decals.push_back(std::move(draw));
+            }
+            // A degenerate frame skips this frame's decals only; the rest of
+            // the cockpit still draws and nothing is disabled.
+            if (degenerate) {
+                if (!cockpit.logged_decal_skip) {
+                    cockpit.logged_decal_skip = true;
+                    MW3_LOG(W, "Prepared cockpit %s: glass seen edge-on or from its centre; "
+                               "damage decals skipped while it is\n",
+                            cockpit.model.c_str());
+                }
+            } else {
+                for (auto &decal : decals)
+                    draws.push_back(std::move(decal));
+            }
+        }
+        return draws;
+    } catch (const std::exception &error) {
+        disable(cockpit, error);
+        return {};
     }
 }
 

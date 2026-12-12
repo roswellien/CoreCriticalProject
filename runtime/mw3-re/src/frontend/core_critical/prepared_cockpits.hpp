@@ -24,6 +24,16 @@ struct Node;
 
 namespace cc_mw3_re {
 
+struct PreparedBatchDraw;
+
+// The glass is see-through with one fixed tint (owner, 2026-12-11; no texture
+// alpha in the HD format). Start values; tune once from the live capture.
+constexpr float kCockpitGlassOpacity = 0.35f;
+constexpr std::uint32_t kCockpitGlassTint = 0xC8DCE6; // 0xRRGGBB, a pale blue-grey
+// A crack or ding decal is this fraction of the smaller extent of the glass,
+// measured in the plane facing the eye (owner, 2026-12-11).
+constexpr double kDecalSizeFraction = 0.4;
+
 // The marks file is small JSON; anything larger is refused before it is read.
 constexpr std::uint64_t kCockpitMarksMaxBytes = 65536;
 // BWMESH 4 is skinned and BWMESH 7 needs the Orion hip-guard batches; neither
@@ -67,6 +77,7 @@ class PreparedCockpits {
         std::array<double, 3> glass_centroid{};
         std::vector<std::array<double, 3>> glass_vertices;
         mutable bool disabled{};
+        mutable bool logged_decal_skip{}, logged_missing_decal{};
     };
 
     PreparedCockpits() = default;
@@ -78,8 +89,16 @@ class PreparedCockpits {
     std::size_t size() const { return cockpits_.size(); }
     // The loaded, enabled cockpit for this native cockpit root, or null.
     const Cockpit *binding_for(const zcls::Node *root) const;
+    // The draws for one frame at context.node's pose, in draw order: opaque
+    // batches, screens, glass, then decals. Everything is built before any is
+    // emitted. Empty after a runtime fault, which disables the cockpit for the
+    // session so the native cockpit is drawn instead.
+    std::vector<PreparedBatchDraw> draw(const Cockpit &cockpit,
+                                        const ::platform::ModelDrawContext &context,
+                                        const ::platform::CockpitLiveState &live) const;
 
   private:
+    void disable(const Cockpit &cockpit, const std::exception &error) const;
     std::vector<Cockpit> cockpits_;
     mutable std::set<std::string> noted_root_names_;
 };

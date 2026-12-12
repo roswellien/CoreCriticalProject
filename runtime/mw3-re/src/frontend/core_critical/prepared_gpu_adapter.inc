@@ -30,6 +30,35 @@ submit_prepared_geometry(const ::platform::ModelDrawContext &context,
   return cc::geometry::Submission::submitted;
 }
 
+// Ours (#971): a pack's HD cockpit, drawn at the native cockpit root in place
+// of its whole subtree. The scene walk asks once per visible library root.
+bool wants_prepared_cockpit(const void *root) const override {
+  return geometry_mode_ != cc::geometry::Mode::legacy &&
+         prepared_.cockpits().binding_for(static_cast<const zcls::Node *>(root));
+}
+
+bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
+                             const cc::geometry::Fog &fog,
+                             const ::platform::CockpitLiveState &live) override {
+  // Runs inside the guest scene walk and does host float and double math.
+  VisualFloatScope preserve;
+  validate_damage_tint(context);
+  if (geometry_mode_ == cc::geometry::Mode::legacy)
+    return false;
+  auto &cockpits = prepared_.cockpits();
+  const auto *cockpit = cockpits.binding_for(static_cast<const zcls::Node *>(context.node));
+  if (!cockpit)
+    return false;
+  const auto draws = cockpits.draw(*cockpit, context, live);
+  if (draws.empty())
+    return false;
+  ensure_geometry_scene();
+  for (const auto &draw : draws)
+    emit_gpu_prepared(draw, context, fog);
+  geometry_statistics_.cockpit_batches += draws.size();
+  return true;
+}
+
 void ensure_geometry_scene() {
   ensure_extent();
   if (scene_.hud && !scene_.draws.empty()) {
