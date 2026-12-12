@@ -1,0 +1,574 @@
+// #971: a pack's HD cockpit through the real cockpit walk. An asset-free mech
+// root -> torso -> cockpit tree is walked with zcls::render_node, so the hook
+// in render_object3d, the live-state reader and the renderer's cockpit path
+// all run as in the game. Every fixture file is written here, in a temporary
+// folder, and removed afterwards.
+
+namespace cockpit_checks {
+
+using prepared_fixture::CockpitQuad;
+
+// Camera space is x right, y down, z forward; the fixture's projection maps
+// x/z * 20 + 32 to a pixel, so z = 3 spans x -4.8..4.8 across 64 pixels.
+const CockpitQuad kFrame{"frame", {-4, -1, 3}, {2, 0, 0}, {0, 2, 0}};
+const CockpitQuad kScreen0{"screen0", {-1, -4, 3}, {2, 0, 0}, {0, 2, 0}};
+const CockpitQuad kScreen1{"screen1", {-4, -4, 3}, {2, 0, 0}, {0, 2, 0}};
+const CockpitQuad kScreen5{"screen5", {2, -4, 3}, {2, 0, 0}, {0, 2, 0}};
+const CockpitQuad kGlass{"glass", {-1, -1, 3}, {5, 0, 0}, {0, 5, 0}};
+
+// Pixel centre of a point at depth 3.
+std::size_t pixel_at(float x, float y) {
+    const int column = int(x / 3 * 20 + 32), row = int(y / 3 * 20 + 32);
+    return std::size_t(row) * 64 + std::size_t(column);
+}
+std::uint32_t rgb(std::uint32_t pixel) { return pixel & 0xffffffU; }
+
+struct PackFiles {
+    std::filesystem::path folder;
+    std::vector<std::filesystem::path> written;
+    ~PackFiles() {
+        std::error_code error;
+        for (const auto &file : written)
+            std::filesystem::remove(file, error);
+        std::filesystem::remove(folder, error);
+    }
+    std::string write(const std::string &name, const std::string &bytes) {
+        const auto path = folder / name;
+        std::ofstream(path, std::ios::binary) << bytes;
+        written.push_back(path);
+        return path.u8string();
+    }
+};
+
+// One native node with a single quad (two triangles) drawn with `material`.
+struct NativeQuad {
+    std::array<float, 12> positions{};
+    std::array<float, 8> uvs{0, 0, 1, 0, 1, 1, 0, 1};
+    std::array<std::uint32_t, 6> indices{0, 1, 2, 0, 2, 3};
+    zmod::Material material{};
+    std::array<zmod::Polygon, 2> polygons{};
+    zmod::Model model{};
+    explicit NativeQuad(const CockpitQuad &quad) {
+        for (unsigned corner = 0; corner < 4; ++corner) {
+            const float along_right = corner == 1 || corner == 2 ? 1.f : 0.f;
+            const float along_up = corner >= 2 ? 1.f : 0.f;
+            for (unsigned axis = 0; axis < 3; ++axis)
+                positions[corner * 3 + axis] = quad.origin[axis] +
+                                               along_right * quad.right[axis] +
+                                               along_up * quad.up[axis];
+        }
+        material.alpha = 255;
+        for (unsigned index = 0; index < 2; ++index) {
+            auto &polygon = polygons[index];
+            polygon.flags = 3 | 0x100; // Three corners, two-sided.
+            polygon.vertex_indices = &indices[index * 3];
+            polygon.uvs = uvs.data();
+            polygon.material = &material;
+        }
+        model.vertices = positions.data();
+        model.polygons = polygons.data();
+        const std::uint32_t vertex_count = 4, polygon_count = 2;
+        std::memcpy(model.header + 0x14, &vertex_count, sizeof vertex_count);
+        std::memcpy(model.header + 0x10, &polygon_count, sizeof polygon_count);
+    }
+};
+
+// The native state a walk touches, restored on exit.
+struct NativeState {
+    std::unique_ptr<zcls::SceneWalk> scene = std::make_unique<zcls::SceneWalk>(zcls::scene_walk());
+    zmod::WalkState walk = zmod::walk_state();
+    zmod::DrawState draw = zmod::draw_state();
+    zmod::Lighting lighting = zmod::lighting();
+    zmod::Fog fog = zmod::fog();
+    zmod::Zones zones = zmod::zones();
+    zmth::MatrixStack stack = zmth::matrix_stack();
+    zmth::View view = zmth::view();
+    zmth::Projection projection = zmth::projection();
+    platform::Render3D *renderer = zvid::render3d();
+    std::uint32_t frame = zcls::frames().frame;
+    float dt = ztimer::state().dt;
+    ~NativeState() {
+        zvid::set_render3d(renderer);
+        zcls::scene_walk() = *scene;
+        zmod::walk_state() = walk;
+        zmod::draw_state() = draw;
+        zmod::lighting() = lighting;
+        zmod::fog() = fog;
+        zmod::zones() = zones;
+        zmth::matrix_stack() = stack;
+        zmth::view() = view;
+        zmth::projection() = projection;
+        zcls::frames().frame = frame;
+        ztimer::state().dt = dt;
+    }
+};
+
+// Native draws the walk reached: the name of each node handed to the model
+// draw callback, which submits it through the owned geometry handoff.
+std::vector<std::string> g_native_draws;
+
+struct Tree {
+    std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> mech{zcls::object3d_create(),
+                                                            zcls::tree_destroy};
+    zcls::Node *torso{}, *root{}, *glass{}, *screen{}, *grill{}, *crack{};
+    std::shared_ptr<zcls::SourceAsset> mech_asset = std::make_shared<zcls::SourceAsset>();
+    std::shared_ptr<zcls::SourceAsset> hud_asset = std::make_shared<zcls::SourceAsset>();
+    NativeQuad glass_quad{kGlass}, screen_quad{kScreen0},
+        crack_quad{{"crack", {2, 2, 3}, {1, 0, 0}, {0, 1, 0}}};
+    zvid::D3DTexture screen_frames[2]{}, crack_picture{};
+    zimg::TextureEntry screen_entries[2]{}, crack_entry{};
+    zimg::TextureEntry *cycle_textures[2]{&screen_entries[0], &screen_entries[1]};
+    zmod::Cycle cycle{};
+
+    zcls::Node *add(const char *name, zcls::Node *parent,
+                    const std::shared_ptr<zcls::SourceAsset> &asset) {
+        auto *node = zcls::object3d_create();
+        require(node && zcls::object3d_add_child(parent, node) == 0,
+                "Cockpit fixture hierarchy failed");
+        zcls::node_set_name(node, name);
+        node->source_asset = asset;
+        return node;
+    }
+    // Native textures are made by this renderer: screen frames red then
+    // green, and an ARGB1555 crack picture whose second texel is transparent.
+    Tree(cc_mw3_re::VulkanFrameRenderer &renderer, bool opaque_crack = false) {
+        require(bool(mech), "Cockpit fixture allocation failed");
+        mech_asset->name = "mech_fixture.flt";
+        hud_asset->name = "mech_fixture_hud.flt";
+        zcls::node_set_name(mech.get(), "fixture");
+        mech->source_asset = mech_asset;
+        mech->source_asset_root = true;
+        torso = add("torso", mech.get(), mech_asset);
+        root = add("cockpit", torso, hud_asset);
+        root->source_asset_root = true;
+        glass = add("window", root, hud_asset);
+        screen = add("cpit_ania", root, hud_asset);
+        grill = add("grill", root, hud_asset);
+        crack = add("crack01", grill, hud_asset);
+        glass->model = &glass_quad.model;
+        screen->model = &screen_quad.model;
+        crack->model = &crack_quad.model;
+        glass_quad.material.g = 255; // The native glass is pure green.
+        const std::array<std::uint8_t, 4> red{255, 0, 0, 255}, green{0, 255, 0, 255};
+        screen_frames[0].handle = renderer.create_texture(1, 1, red.data(), 1);
+        screen_frames[1].handle = renderer.create_texture(1, 1, green.data(), 1);
+        const std::array<std::uint8_t, 8> crack_texels{
+            255, 255, 255, 255, 255, 255, 255, std::uint8_t(opaque_crack ? 255 : 0)};
+        crack_picture.handle = renderer.create_texture(2, 1, crack_texels.data(), 5);
+        crack_picture.type = 5;
+        crack_picture.address_u = crack_picture.address_v = 3;
+        for (int index = 0; index < 2; ++index)
+            screen_entries[index].surface = &screen_frames[index];
+        crack_entry.surface = &crack_picture;
+        crack_quad.material.flags = 1;
+        crack_quad.material.texture = &crack_entry;
+        // CycleTextureSetOn's shape (runtime/mw3-re/docs/cockpit-damage.md).
+        cycle.looping = 1;
+        cycle.frame = 0xffffffffU;
+        cycle.speed = 1.f;
+        cycle.texture_count = 2;
+        cycle.added = 2;
+        cycle.textures = cycle_textures;
+        screen_quad.material.flags = 1 | 4;
+        screen_quad.material.cycle = &cycle;
+        screen_quad.material.texture = &screen_entries[0];
+        for (auto *node : {mech.get(), torso, root, glass, screen, grill, crack}) {
+            node->set_flags(node->flags() | 0x80004U);
+            node->put<std::uint32_t>(0x2c, node->get<std::uint32_t>(0x2c) & ~1U);
+        }
+    }
+    ~Tree() {
+        for (auto *node : {glass, screen, crack})
+            if (node)
+                node->model = nullptr;
+        for (auto *quad : {&glass_quad, &screen_quad, &crack_quad})
+            quad->model.invalidate_render_geometry();
+    }
+};
+
+struct Pack {
+    std::string mesh, textures, marks, normals;
+};
+
+// A cockpit pack's files for `quads`, one HD texture colour per quad.
+Pack write_pack(PackFiles &files, const std::string &prefix, const std::vector<CockpitQuad> &quads,
+                const std::vector<std::uint16_t> &colors, const std::string &marks,
+                bool normals = false) {
+    std::vector<std::string> names;
+    for (const auto &quad : quads)
+        names.push_back(quad.owner);
+    Pack pack;
+    pack.mesh = files.write(prefix + ".mesh", prepared_fixture::cockpit_mesh(2, quads));
+    pack.textures = files.write(prefix + ".tex", prepared_fixture::cockpit_textures(names, colors));
+    pack.marks = files.write(prefix + ".marks", marks);
+    if (normals) {
+        // A tilted normal for every batch, one image per batch named after its
+        // albedo (read_normals pairs them by name): a visible change against
+        // the vertex normals.
+        prepared_fixture::Bytes out;
+        out.value.assign("BWNRM2\0\0", 8);
+        out.u32(std::uint32_t(quads.size()));
+        out.u32(std::uint32_t(quads.size()));
+        for (std::uint32_t index = 0; index < quads.size(); ++index)
+            out.u32(index);
+        const std::uint32_t pixel = 0xffd980d9;
+        std::uint64_t hash = 0xcbf29ce484222325ULL;
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            hash ^= std::uint8_t(pixel >> shift);
+            hash *= 0x100000001b3ULL;
+        }
+        for (const auto &name : names) {
+            out.name(name.c_str());
+            out.u32(1);
+            out.u32(1);
+            out.u64(hash);
+            out.u32(pixel);
+        }
+        pack.normals = files.write(prefix + ".nrm", out.value);
+    }
+    return pack;
+}
+
+sdlfe::PreparedCockpitBinding binding_for(const Pack &pack, const std::string &model = "fixture") {
+    auto source = std::make_shared<platform::prepared::PackModelSource>();
+    source->pack = "cockpit-fixture";
+    auto files = std::make_shared<platform::prepared::PackFileSet>();
+    for (const auto *path : {&pack.mesh, &pack.textures, &pack.marks, &pack.normals})
+        if (!path->empty())
+            files->files.emplace(*path, std::filesystem::file_size(std::filesystem::u8path(*path)));
+    source->files = files;
+    sdlfe::PreparedCockpitBinding binding{model, pack.mesh, pack.textures, pack.marks, {}, {},
+                                          nullptr};
+    if (!pack.normals.empty()) {
+        binding.normals = pack.normals;
+        source->normals = pack.normals;
+    }
+    binding.pack_source = std::move(source);
+    return binding;
+}
+
+// One walk of the tree from the mech root at an identity pose and view.
+struct Walk {
+    NativeState saved;
+    zmth::Mat34 identity{{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
+    Walk() {
+        auto &walk = zcls::scene_walk();
+        walk.camera = nullptr;
+        walk.hidden_surface = walk.ring = walk.recompute = walk.overlay = walk.morph = 0;
+        walk.opacity_top = walk.color_top = -1;
+        zmod::walk_state() = {};
+        zmod::walk_state().draw = [](zcls::Node *node, std::uint32_t) -> int32_t {
+            g_native_draws.emplace_back(node->name());
+            zmod::submit_geometry(*node);
+            return 0;
+        };
+        zmod::draw_state() = {};
+        zmod::draw_state().clip.near_z = 1;
+        zmod::draw_state().clip.far_z = 10;
+        zmod::draw_state().opacity = 1;
+        zmod::fog().on = 0;
+        zmod::zones().mode = 0;
+        zmod::set_tint(nullptr, 0.f);
+        zmth::view().view = identity;
+        auto &projection = zmth::projection();
+        projection = {};
+        projection.near_z = 1;
+        projection.far_z = 10;
+        projection.fx_near = projection.fy_near = 20;
+        projection.cx = projection.cy = 32;
+        ztimer::state().dt = 1.f;
+    }
+    std::vector<std::uint32_t> render(cc_mw3_re::VulkanFrameRenderer &renderer, Tree &tree,
+                                      std::uint8_t red = 255, std::uint8_t blue = 0) {
+        zvid::set_render3d(&renderer);
+        g_native_draws.clear();
+        zmth::matrix_stack() = {};
+        zmth::matrix_stack().slot[0] = zmth::matrix_stack().slot[1] = &identity;
+        zmth::matrix_stack().top = 1;
+        renderer.clear(true, red, 0, blue);
+        zcls::render_node(tree.mech.get(), 1);
+        std::vector<std::uint32_t> pixels;
+        int width{}, height{};
+        require(renderer.read_back(&pixels, &width, &height) && width == 64 && height == 64,
+                "Cockpit fixture readback lost its extent");
+        return pixels;
+    }
+};
+
+const std::string kMarks =
+    R"({"version":1,"glass":["glass"],"screens":[{"slot":0,"material":"screen0"},)"
+    R"({"slot":1,"material":"screen1"},{"slot":5,"material":"screen5"}]})";
+// RGB565: frame red, screens blue / magenta / cyan, glass white.
+const std::vector<std::uint16_t> kColors{0xf800, 0x001f, 0xf81f, 0x07ff, 0xffff};
+
+} // namespace cockpit_checks
+
+void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backend) {
+    using namespace cockpit_checks;
+    require(SDL_SetWindowSize(window, 64, 64) && SDL_SyncWindow(window), SDL_GetError());
+    PackFiles files;
+    files.folder = std::filesystem::temp_directory_path() /
+                   ("cc-gpu-cockpit-" + std::to_string(SDL_GetPerformanceCounter()));
+    require(std::filesystem::create_directory(files.folder),
+            "Cockpit fixture directory already exists");
+    const std::vector<CockpitQuad> quads{kFrame, kScreen0, kScreen1, kScreen5, kGlass};
+    const auto pack = write_pack(files, "cockpit", quads, kColors, kMarks);
+    const auto make = [&](const char *mode, std::vector<sdlfe::PreparedCockpitBinding> cockpits,
+                          const char *lighting = "off", const char *azimuth = "45",
+                          bool debug_normals = false) {
+        sdlfe::CoreCriticalAssets options;
+        options.geometry = mode;
+        options.cockpits = std::move(cockpits);
+        options.lighting = lighting;
+        options.geometry_debug_normals = debug_normals;
+        if (std::string_view(lighting) != "off") {
+            options.sun_explicit = true;
+            options.sun_azimuth = azimuth;
+            options.sun_elevation = "35";
+        }
+        auto renderer = make_check_renderer(window, backend, {}, options);
+        renderer->set_viewport(0, 0, 64, 64);
+        return renderer;
+    };
+    const auto rows_for = [](producer_view_checks::Observer &observer) {
+        std::vector<producer_view_checks::Observation> cockpit_rows;
+        for (const auto &row : observer.rows(producer_view_checks::Stage::append))
+            if (row.producer == 1)
+                cockpit_rows.push_back(row);
+        return cockpit_rows;
+    };
+    const std::size_t glass_pixel = pixel_at(0.5f, 0.f);
+    const std::size_t screen0_pixel = pixel_at(0.f, -3.f);
+    const std::size_t screen1_pixel = pixel_at(-3.f, -3.f);
+    const std::size_t screen5_pixel = pixel_at(3.f, -3.f);
+    std::map<std::string, std::vector<std::uint32_t>> baselines;
+
+    for (const char *mode : {"partial", "gpu", "cpu-reference"}) {
+        // 1. HD drawn, native not drawn; in gpu the native cycled screen
+        //    would throw without the binding.
+        auto renderer = make(mode, {binding_for(pack)});
+        Walk walk;
+        Tree tree(*renderer);
+        zcls::node_set_active(tree.crack, 0);
+        producer_view_checks::Observer observer;
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, &observer),
+                "Cockpit observer unsupported");
+        zcls::frames().frame = 1000;
+        const auto red_background = walk.render(*renderer, tree);
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, nullptr),
+                "Cockpit observer removal failed");
+        const auto statistics = renderer->geometry_statistics();
+        require(statistics.cockpit_batches == quads.size() && g_native_draws.empty(),
+                "The HD cockpit did not replace the native cockpit subtree");
+        for (const auto pixel : red_background)
+            require(rgb(pixel) != 0x00ff00U, "A native cockpit polygon was drawn under the HD one");
+        // 2. Glass: see-through with the tint, blended, tagged cockpit.
+        const auto blue_background = walk.render(*renderer, tree, 0, 255);
+        require(rgb(red_background[glass_pixel]) != rgb(blue_background[glass_pixel]),
+                "The HD cockpit glass was not see-through");
+        const auto rows = rows_for(observer);
+        require(rows.size() == quads.size(), "Cockpit draws were not tagged cockpit");
+        std::set<std::uint32_t> batches;
+        unsigned blended_rows = 0;
+        for (const auto &row : rows) {
+            require(row.key_valid &&
+                        row.key_instance == reinterpret_cast<std::uintptr_t>(tree.mech.get()) &&
+                        row.key_generation == tree.mech->fixture_life,
+                    "A cockpit draw lost its stable key");
+            batches.insert(row.key_batch);
+            if (row.blended) {
+                ++blended_rows;
+                require(!row.depth_write && row.mode[1] == (4U | (2U << 8) | (3U << 16)),
+                        "The cockpit glass lost its blend or tint");
+            }
+        }
+        require(blended_rows == 1 && batches == std::set<std::uint32_t>{0, 1, 2, 3, 4},
+                "Cockpit batch keys or blend rows are wrong");
+        // 4. Screens: slot 0 follows the native cycle, slot 5 keeps its own
+        //    texture; a photo draw keeps the frozen frame.
+        require(rgb(red_background[screen0_pixel]) == 0xff0000U,
+                "Screen slot 0 does not show the native animation's frame");
+        require(rgb(red_background[screen5_pixel]) == 0x00ffffU,
+                "Screen slot 5 does not show its own HD texture");
+        require(rgb(red_background[screen1_pixel]) == 0xff00ffU,
+                "Screen slot 1 with no native animation lost its HD texture");
+        zcls::frames().frame = 1001;
+        require(rgb(walk.render(*renderer, tree)[screen0_pixel]) == 0x00ff00U,
+                "Screen slot 0 did not follow the stepped native cycle");
+        zcls::frames().frame = 1002;
+        {
+            zcls::interp::PhotoDrawScope photo(0.f);
+            require(rgb(walk.render(*renderer, tree)[screen0_pixel]) == 0x00ff00U,
+                    "A photo draw stepped the cockpit screen");
+        }
+        //    Only cpit_anib: slot 1 animates and slot 0 keeps its own texture.
+        zcls::node_set_name(tree.screen, "cpit_anib");
+        tree.screen_quad.material.texture = &tree.screen_entries[0];
+        tree.cycle.index = 0;
+        zcls::frames().frame = 1003;
+        const auto anib = walk.render(*renderer, tree);
+        require(rgb(anib[screen1_pixel]) == 0xff0000U && rgb(anib[screen0_pixel]) == 0x0000ffU,
+                "The fixed screen slots did not follow cpit_anib");
+        zcls::node_set_name(tree.screen, "cpit_ania");
+        // 3. Decal: an active crack shows its picture with its transparency
+        //    on the glass, and clears on reset.
+        zcls::node_set_active(tree.crack, 0);
+        zcls::frames().frame = 1004;
+        const auto no_crack = walk.render(*renderer, tree);
+        zcls::node_set_active(tree.crack, 1);
+        const auto cracked = walk.render(*renderer, tree);
+        Tree opaque_tree(*renderer, true);
+        const auto opaque_crack = walk.render(*renderer, opaque_tree);
+        // Only the glass area: the second tree's screen cycle runs on its own.
+        std::size_t footprint = 0, shown = 0, see_through = 0;
+        for (std::size_t pixel = 0; pixel < no_crack.size(); ++pixel) {
+            const std::size_t column = pixel % 64, row = pixel / 64;
+            const bool on_glass = column > pixel_at(-1.f, 0.f) % 64 &&
+                                  column < pixel_at(4.f, 0.f) % 64 &&
+                                  row > pixel_at(0.f, -1.f) / 64 && row < pixel_at(0.f, 4.f) / 64;
+            if (!on_glass || rgb(opaque_crack[pixel]) == rgb(no_crack[pixel]))
+                continue;
+            ++footprint;
+            if (rgb(cracked[pixel]) == rgb(no_crack[pixel]))
+                ++see_through;
+            else
+                ++shown;
+        }
+        require(footprint > 6 && shown > 2 && see_through > 2,
+                "An active crack did not show its picture with its transparency");
+        zcls::node_set_active(tree.crack, 0);
+        require(walk.render(*renderer, tree) == no_crack, "A reset crack left its decal");
+        // 10. Identity: the decal is keyed after the mesh batches, and a new
+        //     life for the mech root gives a new generation.
+        zcls::node_set_active(tree.crack, 1);
+        producer_view_checks::Observer decal_observer;
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, &decal_observer),
+                "Cockpit decal observer unsupported");
+        walk.render(*renderer, tree);
+        const auto old_life = tree.mech->fixture_life;
+        zcls::fixture_source_begin(tree.mech.get());
+        walk.render(*renderer, tree);
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, nullptr),
+                "Cockpit decal observer removal failed");
+        bool decal_keyed = false, new_generation = false;
+        for (const auto &row : rows_for(decal_observer)) {
+            decal_keyed = decal_keyed || (row.key_batch == quads.size() + 0 && row.blended);
+            new_generation = new_generation || (row.key_generation == tree.mech->fixture_life &&
+                                                row.key_generation != old_life);
+        }
+        require(decal_keyed && new_generation, "Cockpit decal key or generation is wrong");
+        // 5. An inactive root draws nothing, HD or native.
+        const auto before_inactive = renderer->geometry_statistics().cockpit_batches;
+        zcls::node_set_active(tree.root, 0);
+        walk.render(*renderer, tree);
+        require(renderer->geometry_statistics().cockpit_batches == before_inactive &&
+                    g_native_draws.empty(),
+                "An inactive cockpit root still drew");
+        zcls::node_set_active(tree.root, 1);
+        baselines[mode] = no_crack;
+    }
+    // The cpu-reference oracle agrees with the GPU paths.
+    for (const char *mode : {"partial", "gpu"}) {
+        const auto &gpu = baselines.at(mode), &reference = baselines.at("cpu-reference");
+        for (std::size_t pixel = 0; pixel < gpu.size(); ++pixel)
+            for (unsigned shift : {0U, 8U, 16U})
+                require(std::abs(int((gpu[pixel] >> shift) & 255) -
+                                 int((reference[pixel] >> shift) & 255)) <= 2,
+                        "GPU and cpu-reference HD cockpits differ");
+    }
+
+    {
+        // 1 (strict): without a binding, gpu mode throws on the native cycled
+        // screen, which the HD cockpit kept out of the walk above.
+        auto renderer = make("gpu", {});
+        Walk walk;
+        Tree tree(*renderer);
+        bool threw = false;
+        try {
+            walk.render(*renderer, tree);
+        } catch (const std::runtime_error &error) {
+            threw = std::string_view(error.what()).find("Strict GPU geometry") == 0;
+        }
+        require(threw, "The fixture's native cockpit no longer exercises strict gpu");
+    }
+    {
+        // 6. No binding: the native cockpit is drawn exactly as before the
+        //    hook (a root that is no library root never reaches it).
+        auto renderer = make("partial", {});
+        Walk walk;
+        Tree tree(*renderer);
+        const auto hooked = walk.render(*renderer, tree);
+        const auto drawn = g_native_draws;
+        tree.root->source_asset_root = false;
+        const auto pre_hook = walk.render(*renderer, tree);
+        require(hooked == pre_hook && drawn == g_native_draws && drawn.size() == 3 &&
+                    renderer->geometry_statistics().cockpit_batches == 0,
+                "With no binding the native cockpit changed");
+        require(rgb(hooked[glass_pixel]) == 0x00ff00U, "The native glass was not drawn");
+    }
+    {
+        // 7. Legacy geometry with a binding: the renderer declines and the
+        //    walk hands every native piece to the model draw callback.
+        auto renderer = make("legacy", {binding_for(pack)});
+        Walk walk;
+        Tree tree(*renderer);
+        require(!renderer->wants_prepared_cockpit(tree.root),
+                "Legacy geometry accepted an HD cockpit");
+        walk.render(*renderer, tree);
+        require(g_native_draws.size() == 3 &&
+                    renderer->geometry_statistics().cockpit_batches == 0,
+                "Legacy geometry did not draw the native cockpit");
+    }
+    {
+        // 8. A cockpit-only pack is lit: the sun and its normal map reach it.
+        const auto lit_pack = write_pack(files, "lit", quads, kColors, kMarks, true);
+        const auto opaque_pixel = pixel_at(-3.f, 0.f);
+        const auto sample = [&](const char *azimuth, bool normals, bool debug) {
+            auto renderer = make("partial", {binding_for(normals ? lit_pack : pack)}, "normal",
+                                 azimuth, debug);
+            Walk walk;
+            Tree tree(*renderer);
+            zcls::node_set_active(tree.crack, 0);
+            const auto pixels = walk.render(*renderer, tree);
+            if (renderer->geometry_statistics().cockpit_batches != quads.size()) {
+                char message[160];
+                std::snprintf(message, sizeof message,
+                              "A lit cockpit-only pack did not draw: %llu batches, %zu native",
+                              (unsigned long long)renderer->geometry_statistics().cockpit_batches,
+                              g_native_draws.size());
+                throw std::runtime_error(message);
+            }
+            return rgb(pixels[opaque_pixel]);
+        };
+        require(sample("45", false, false) != sample("225", false, false),
+                "The sun direction did not reach the HD cockpit");
+        require(sample("45", true, true) != sample("45", false, true),
+                "The cockpit normal map did not reach the HD cockpit");
+    }
+    {
+        // 9. Glass with no extent across the eye's view (collapsed to a point;
+        //    a line seen from the side still has extent both ways): an active
+        //    crack draws no decal, everything else still draws, and the
+        //    binding stays enabled.
+        auto flat_glass = kGlass;
+        flat_glass.right = flat_glass.up = {0, 0, 0};
+        const auto flat_pack = write_pack(files, "flat", {kFrame, kScreen0, kScreen1, kScreen5,
+                                                          flat_glass},
+                                          kColors, kMarks);
+        auto renderer = make("partial", {binding_for(flat_pack)});
+        Walk walk;
+        Tree tree(*renderer);
+        walk.render(*renderer, tree);
+        walk.render(*renderer, tree);
+        if (renderer->geometry_statistics().cockpit_batches != 2 * quads.size() ||
+            !g_native_draws.empty()) {
+            char message[160];
+            std::snprintf(message, sizeof message,
+                          "Degenerate glass disabled the HD cockpit or drew a decal: %llu "
+                          "batches, %zu native",
+                          (unsigned long long)renderer->geometry_statistics().cockpit_batches,
+                          g_native_draws.size());
+            throw std::runtime_error(message);
+        }
+    }
+}
