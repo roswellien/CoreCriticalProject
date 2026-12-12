@@ -1365,6 +1365,9 @@ public:
     if (verified != scenery_placeholder::replacement_count)
       MW3_LOG(W, "[SCENERY_PLACEHOLDER] c1 archive or slot proof unavailable; using stock scenery\n");
   }
+  bool enhanced_campaign_lighting() const noexcept override {
+    return campaign_enabled_ && base_lighting_.enabled;
+  }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
     missile_nozzles_.clear();  // ours (#895): no rocket outlives its mission

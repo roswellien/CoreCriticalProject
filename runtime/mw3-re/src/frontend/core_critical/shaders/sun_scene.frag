@@ -272,6 +272,21 @@ float skyDiscVisibility(vec3 ray,bool texturedDome) {
     float sampledTransmission=mix(1.0,overcastTransmission,cover);
     return mix(overcastTransmission,sampledTransmission,textureWeight);
 }
+float cloudHash(vec2 p) {
+    return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);
+}
+float cloudNoise(vec2 p) {
+    vec2 i=floor(p),f=fract(p);
+    vec2 u=f*f*(3.0-2.0*f);
+    return mix(mix(cloudHash(i),cloudHash(i+vec2(1.0,0.0)),u.x),
+               mix(cloudHash(i+vec2(0.0,1.0)),cloudHash(i+vec2(1.0,1.0)),u.x),u.y);
+}
+float cloudyNightCover(vec3 ray) {
+    vec2 p=ray.xz/(max(ray.y,0.0)+0.35);
+    float n=cloudNoise(p*2.6)*0.55+cloudNoise(p*5.4+vec2(7.3,2.9))*0.30+
+            cloudNoise(p*11.0+vec2(13.1,19.7))*0.15;
+    return smoothstep(0.28,0.78,n);
+}
 // The scene target may be RGB565: dither smooth sky/haze gradients by about
 // one 5-bit step so they do not band into visible contours.
 vec3 skyDither(vec3 c) {
@@ -393,14 +408,23 @@ void shadeScene() {
         // The original sky is a textured cloud ring plus untextured far polygons, and one
         // of those covers the zenith (seen with MW34_SKY_DEBUG=1 on c1m1). The host routes
         // every untextured far polygon here as the "horizon band". Procedural sources
-        // (skyTint.w 2..6) depend only on the view ray, not on cloud artwork, so the band
+        // (skyTint.w 2..7) depend only on the view ray, not on cloud artwork, so the band
         // takes the dome's formula too. Otherwise the zenith polygon stays flat haze and
         // meets the dome's gradient at a hard polygon edge. Below horizon_low both equal
         // the haze, so the low horizon band is unchanged.
         bool proceduralSky=sun.skyTint.w>1.5;
         if(sun.extra.w<2.5||proceduralSky){
+            bool cloudyNight=sun.skyTint.w>6.5;
+            float cloudCover=0.0;
             vec3 base;
-            if(sun.skyTint.w>5.5){
+            if(cloudyNight){
+                float height=pow(clamp(v.y,0.0,1.0),0.45);
+                base=mix(vec3(0.12,0.16,0.26),vec3(0.015,0.025,0.055),height);
+                base*=sun.skyTint.rgb*sun.skyGrade.x*mix(sun.skyGrade.y,1.0,pow(side,1.5));
+                cloudCover=cloudyNightCover(v);
+                vec3 cloudTint=mix(vec3(0.045,0.058,0.085),vec3(0.022,0.030,0.048),height);
+                base=mix(base,cloudTint,cloudCover*0.78);
+            }else if(sun.skyTint.w>5.5){
                 // An opaque particulate canopy, not water-bearing storm clouds.
                 float height=pow(clamp(v.y,0.0,1.0),0.45);
                 base=mix(haze, sun.skyTint.rgb*sun.skyGrade.x*0.55, height);
@@ -419,9 +443,13 @@ void shadeScene() {
                 base=legacy;
             }
             float l=dot(base,vec3(0.2126,0.7152,0.0722));
-            base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*skyGlowAmount(v,side);
-            if(sun.sunColor.w>0.0)
-                base+=skyDiscColor(v,skyDiscVisibility(v,true));
+            float glowAtten=cloudyNight?mix(1.0,0.6,cloudCover):1.0;
+            base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*(skyGlowAmount(v,side)*glowAtten);
+            if(sun.sunColor.w>0.0){
+                float discVisibility=skyDiscVisibility(v,true);
+                if(cloudyNight)discVisibility*=mix(0.85,0.35,cloudCover);
+                base+=skyDiscColor(v,discVisibility);
+            }
             // Elevation-only blend into the haze. Below horizon_low the dome equals the haze exactly,
             // matching the horizon band it overlaps at the same far depth.
             float f=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);

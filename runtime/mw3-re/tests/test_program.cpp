@@ -4544,6 +4544,25 @@ TEST(mission_c4m2_rain_made_and_drawn_headless) {
   EXPECT(seen.gone_after);
 }
 
+TEST(campaign_rain_uses_private_random_state) {
+  const ztwod::WeatherHooks keep_hooks = ztwod::weather_hooks();
+  ztwod::weather_hooks() = ztwod::WeatherHooks{};
+  {
+    crt::PhotoFrameRandom guard;
+    const uint32_t sim_before = crt::msvc_rand_state();
+    const uint32_t drawn_before = crt::msvc_drawn_rand_state();
+    ztwod::Rain private_rain(16, 947u);
+    private_rain.reset(0);
+    EXPECT(crt::msvc_rand_state() == sim_before);
+    EXPECT(crt::msvc_drawn_rand_state() == drawn_before);
+    ztwod::Rain legacy_rain(16);
+    legacy_rain.reset(0);
+    EXPECT(crt::msvc_rand_state() == sim_before);
+    EXPECT(crt::msvc_drawn_rand_state() != drawn_before);
+  }
+  ztwod::weather_hooks() = keep_hooks;
+}
+
 // c4b mission 4's snow (0x005a5ad0, 0x005a5b40): 100 flakes, gravity 0.2,
 // wind 0.1, alpha_gradient 1 0.25; flakes 1 to 3 pixels thick by depth.
 TEST(mission_c4b_m4_snow_made_and_drawn_headless) {

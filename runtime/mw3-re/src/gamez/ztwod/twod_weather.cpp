@@ -28,7 +28,6 @@ WeatherState g_state;
 bool g_hold_tint_until_step = false;
 // [0x0072f348]: a Direct3D device (the draw functions' own test).
 bool hardware() { return zrndr::device_fog().active != 0; }
-int32_t rnd() { return g_hooks.rand ? g_hooks.rand() : crt::msvc_rand(); }
 const Rect* screen_rect() {
   static Rect r;
   if (g_hooks.screen_rect) return g_hooks.screen_rect();
@@ -44,7 +43,8 @@ WeatherState& weather_state() { return g_state; }
 // 16-bit colours and an alpha plane (type 0xb, +9 |= 0x20), its record clamped
 // both ways. FIX (A): the planes are zeroed (malloc'd in the exe, and only the
 // first row is ever written, by the draw).
-Weather::Weather(int32_t particles) : ManagerObject(0, 0) {
+Weather::Weather(int32_t particles, std::optional<uint32_t> private_seed)
+    : ManagerObject(0, 0), private_rand_(private_seed) {
   capacity = count = particles;
   streaks.assign(static_cast<size_t>(particles > 0 ? particles : 0), WeatherStreak{});
   pos[0].assign(static_cast<size_t>(particles > 0 ? 3 * particles : 0), 0.0f);
@@ -73,6 +73,14 @@ Weather::~Weather() {
   }
   delete image;  // 0x00517b10
   image = nullptr;
+}
+
+int32_t Weather::rnd() {
+  if (private_rand_) {
+    *private_rand_ = *private_rand_ * 214013u + 2531011u;
+    return static_cast<int32_t>((*private_rand_ >> 16) & 0x7fffu);
+  }
+  return g_hooks.rand ? g_hooks.rand() : crt::msvc_rand();
 }
 
 // Mech3.exe 1.2 @ 0x005a56e0. Depth 0.5..1; x and y -1..0.5, either one below
@@ -174,7 +182,7 @@ void Weather::draw_in_rect() {
 }
 
 // Mech3.exe 1.2 @ 0x005a60a0
-Rain::Rain(int32_t particles) : Weather(particles) {
+Rain::Rain(int32_t particles, std::optional<uint32_t> private_seed) : Weather(particles, private_seed) {
   x8c = 1;
   x90 = 20.0f;
   x94 = 400.0f;
@@ -271,7 +279,8 @@ void Weather::project(int32_t i, const WeatherMotion& m, float& k1) {
 void Rain::update(float dt) {
   if (flags & kHidden) return;
   WeatherMotion m;
-  if (!motion(dt, g_state.rain, m)) return;
+  WeatherClock& clock = has_private_seed() ? private_clock_ : g_state.rain;
+  if (!motion(dt, clock, m)) return;
   for (int32_t i = 0; i < count; ++i) {
     float k1;
     project(i, m, k1);
