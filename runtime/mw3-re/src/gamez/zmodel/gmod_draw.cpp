@@ -1,6 +1,7 @@
 #include "gamez/zmodel/gmod_draw.h"
 #include "platform/render3d.h"
 #include "gamez/zmodel/gmod_geometry.h"
+#include "gamez/zmodel/gmod_detail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -933,7 +934,11 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   s.default_model = type == 0 ? 1 : 0;
   // The owned geometry handoff precedes every rendering-related vertex loop.
   // This initial family has no model lights, morphs or material cycles.
-  if (submit_geometry(*node)) {
+  // Ours (#1003): carved terrain walls go to the GPU path first; the CPU then
+  // draws the model's other polygons below, so the whole-model handoff is
+  // skipped for it.
+  const std::vector<uint8_t>* carved = draw_detail_walls_on_gpu(*node);
+  if (!carved && submit_geometry(*node)) {
     s.clip.mask = mask;
     zvid::device_state().primitive = 6;
     return 0;
@@ -1014,7 +1019,10 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       renderer->begin_model_draw(context);
     }
   }
-  for (int32_t i = 0; i < polys; ++i) draw_polygon(m, m.polygons[i], needs, receiver, projected, cache, n);
+  for (int32_t i = 0; i < polys; ++i) {
+    if (carved && (*carved)[i]) continue;  // ours (#1003): drawn on the GPU path
+    draw_polygon(m, m.polygons[i], needs, receiver, projected, cache, n);
+  }
   zvid::device_state().primitive = 6;
   return 0;
 }

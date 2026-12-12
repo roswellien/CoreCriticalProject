@@ -36,6 +36,7 @@
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
+#include "renderer/geometry/terrain_detail.hpp"
 #include "renderer/headlight_original_binding.hpp"
 #include "renderer/headlight_spotlight.hpp"
 #include "renderer/material_normals.hpp"
@@ -77,6 +78,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <charconv>
 #include <cstdarg>
 #include <cmath>
+#include <map>
 #include <chrono>
 #include <unordered_set>
 #include <set>
@@ -447,6 +449,85 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
   return pixels;
 }
 
+// Ours (#1003, prototype): world-space copies of the draw-only terrain for
+// the sun shadow map. Terrain models are already in world space (identity
+// transform). Each mesh is cut into square tiles of kTileSize metres (by
+// triangle centre), so the shadow pass draws only the tiles that can reach
+// the map around the camera instead of whole models; a tile also stays under
+// the 65535 vertices the unindexed shadow draw allows. Vertices are stored
+// relative to the tile centre, which keeps the floats small and gives the
+// map's in-range test a position and a radius. A tile casts only while its
+// mesh matches the game's model in the current world, which is known once the
+// model has been drawn (looked up) at least once.
+std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
+    const cc::geometry::TerrainDetail &detail) {
+  constexpr double kTileSize = 40.0;
+  constexpr std::size_t kMaxPieceVertices = 65535 / 3 * 3;
+  std::vector<vk::Renderer::TerrainShadowCaster> casters;
+  std::uint64_t piece_index = 0;
+  for (const auto &entry : detail.meshes()) {
+    const auto &mesh = entry.mesh;
+    // Triangle corner positions per tile, in world space.
+    std::map<std::pair<long, long>, std::vector<std::array<float, 3>>> tiles;
+    for (const auto &triangles : mesh->polygons)
+      for (std::size_t first = 0; first + 2 < triangles.size(); first += 3) {
+        std::array<std::array<float, 3>, 3> corners{};
+        double centre_x = 0, centre_z = 0;
+        for (int k = 0; k < 3; ++k) {
+          const float *p = &mesh->positions[3 * triangles[first + k].position];
+          corners[k] = {p[0], p[1], p[2]};
+          centre_x += p[0] / 3.0;
+          centre_z += p[2] / 3.0;
+        }
+        auto &tile = tiles[{long(std::floor(centre_x / kTileSize)),
+                            long(std::floor(centre_z / kTileSize))}];
+        tile.insert(tile.end(), corners.begin(), corners.end());
+      }
+    for (const auto &[cell, corners] : tiles) {
+      for (std::size_t start = 0; start < corners.size(); start += kMaxPieceVertices) {
+        const std::size_t end = std::min(corners.size(), start + kMaxPieceVertices);
+        double low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
+        for (std::size_t i = start; i < end; ++i)
+          for (int axis = 0; axis < 3; ++axis) {
+            low[axis] = std::min(low[axis], double(corners[i][axis]));
+            high[axis] = std::max(high[axis], double(corners[i][axis]));
+          }
+        const double centre[3] = {(low[0] + high[0]) / 2, (low[1] + high[1]) / 2,
+                                  (low[2] + high[2]) / 2};
+        vk::Renderer::TerrainShadowCaster caster;
+        // A key range of its own, apart from the geometry cache's hashes.
+        caster.geometry.key = 0xC1D0'0000'0000'0000ull | piece_index;
+        caster.geometry.hash = 0xC1D0'0000'0000'0000ull | piece_index;
+        ++piece_index;
+        caster.world = {1, 0, 0, float(centre[0]), 0, 1, 0, float(centre[1]),
+                        0, 0, 1, float(centre[2])};
+        double radius_squared = 0;
+        caster.geometry.vertices.reserve(end - start);
+        for (std::size_t i = start; i < end; ++i) {
+          const double x = corners[i][0] - centre[0], y = corners[i][1] - centre[1],
+                       z = corners[i][2] - centre[2];
+          radius_squared = std::max(radius_squared, x * x + y * y + z * z);
+          caster.geometry.vertices.push_back(
+              {float(x), float(y), float(z), 0, 1, 0, 0, 0});
+        }
+        caster.radius = float(std::sqrt(radius_squared));
+        caster.matched = entry.matched;
+        casters.push_back(std::move(caster));
+      }
+    }
+  }
+  return casters;
+}
+
+cc::geometry::TerrainDetail load_terrain_detail(const std::string &path) {
+  if (path.empty())
+    return {};
+  auto detail = cc::geometry::TerrainDetail::load(path);
+  MW3_LOG(I, "[TERRAIN-DETAIL] loaded %zu refined terrain models from %s\n",
+          detail.model_count(), path.c_str());
+  return detail;
+}
+
 cc::geometry::Mode parse_geometry(const std::string &mode) {
   if (mode == "legacy")
     return cc::geometry::Mode::legacy;
@@ -520,6 +601,7 @@ public:
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
+        terrain_detail_(load_terrain_detail(assets.terrain_detail)),
         prepared_cache_enabled_(bridge_config_.prepared_cache),
         local_staging_budget_(local_staging_budget) {
     if (!local_staging_budget_ || local_staging_budget_ > staging::native_budget_bytes)
@@ -1677,6 +1759,10 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+    if (!terrain_detail_.empty())
+      MW3_LOG(I, "[TERRAIN-DETAIL] %llu of %zu refined terrain models matched the world; %llu GPU model draws (all models)\n",
+              (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
+              (unsigned long long)geometry_statistics_.submitted_models);
     const auto quality = quality_statistics();
     MW3_LOG(
         I,
@@ -3187,10 +3273,14 @@ private:
         vk::Renderer::ColorTarget::rgba8, std::move(source), quality_,
         !prepared_.empty() || geometry_mode_ != cc::geometry::Mode::legacy ||
             lighting_.enabled,
-        display_lighting(), geometry_mode_ != cc::geometry::Mode::legacy,
+        display_lighting(),
+        // #1003: draw-only terrain walls use the native geometry shaders
+        // even when the original models stay on the CPU path.
+        geometry_mode_ != cc::geometry::Mode::legacy || !terrain_detail_.empty(),
         bridge_config_);
     renderer_->set_health_session(health_session_);
     renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
+    renderer_->set_terrain_shadow_casters(terrain_shadow_casters(terrain_detail_));
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -3983,6 +4073,9 @@ private:
   PreparedModels prepared_;
   const cc::geometry::Mode geometry_mode_;
   const bool geometry_debug_;
+  const cc::geometry::TerrainDetail terrain_detail_;
+  // How many stock terrain models drew the refined mesh, for the shutdown log.
+  mutable uint64_t terrain_detail_models_{};
   cc::geometry::Statistics geometry_statistics_;
   struct NativeGeometry {
     std::weak_ptr<const cc::geometry::Resource> source;

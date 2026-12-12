@@ -87,6 +87,9 @@ struct CoreCriticalAssets {
   unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
   bool geometry_debug_normals = false;
+  // Ours (#1003, prototype): a refined terrain sidecar (terrain_detail.py), drawn
+  // in place of the matching stock terrain models; the simulation keeps theirs.
+  std::string terrain_detail;
   std::string textures;
   std::vector<PreparedModelBinding> models;
   std::vector<PreparedNormalBinding> normals;
@@ -129,6 +132,7 @@ struct CoreCriticalAssets {
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
+           terrain_detail.empty() &&
            !lens_flare_explicit && mech_normals == "light" &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && skin_catalog.empty() &&

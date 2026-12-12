@@ -386,22 +386,13 @@ std::vector<cc::geometry::Material> copy_rigid_materials(
     return materials;
 }
 
-bool submit_geometry(zcls::Node &node) {
-    auto *renderer = zvid::render3d();
-    if (!renderer || renderer->geometry_mode() == cc::geometry::Mode::legacy)
-        return false;
-    PreserveFloat preserve;
-    auto &model = *node.model;
-    const auto unsupported = [&] {
-        renderer->note_cpu_model_geometry();
-        if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
-            throw std::runtime_error("Strict GPU geometry: unsupported model family");
-        return false;
-    };
+// The model draw context and fog of the current view, for a GPU handoff of
+// `model` drawn for `node`. False without a model matrix.
+static bool current_draw_context(zcls::Node &node, const Model &model,
+                          platform::ModelDrawContext &context, cc::geometry::Fog &fog_state) {
     auto &stack = zmth::matrix_stack();
-    if (!stack.top) return unsupported();
+    if (!stack.top) return false;
     const auto &projection = zmth::projection();
-    platform::ModelDrawContext context;
     context.node = &node;
     context.model_to_world = stack.below().m;
     context.model_to_camera = stack.matrix().m;
@@ -426,7 +417,6 @@ bool submit_geometry(zcls::Node &node) {
     context.source_vertices = model.count(0x14);
     context.source_polygons = model.count(0x10);
     const auto &source_fog = render_fog();
-    cc::geometry::Fog fog_state;
     fog_state.enabled = source_fog.on != 0;
     std::copy_n(render_fog_color(), 3, fog_state.color.begin());
     fog_state.near_range = source_fog.near_range;
@@ -436,6 +426,24 @@ bool submit_geometry(zcls::Node &node) {
     const auto edge = render_fog_edge();
     fog_state.edge_start = edge.start;
     fog_state.edge_inverse_range = edge.inverse_range;
+    return true;
+}
+
+bool submit_geometry(zcls::Node &node) {
+    auto *renderer = zvid::render3d();
+    if (!renderer || renderer->geometry_mode() == cc::geometry::Mode::legacy)
+        return false;
+    PreserveFloat preserve;
+    auto &model = *node.model;
+    const auto unsupported = [&] {
+        renderer->note_cpu_model_geometry();
+        if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
+            throw std::runtime_error("Strict GPU geometry: unsupported model family");
+        return false;
+    };
+    platform::ModelDrawContext context;
+    cc::geometry::Fog fog_state;
+    if (!current_draw_context(node, model, context, fog_state)) return unsupported();
     // Prepared assets own their materials. Admit their rigid draw before stock
     // registration and all native vertex/polygon loops, retaining effect-bearing
     // producers until their side effects have an explicit GPU contract.
@@ -474,5 +482,27 @@ bool submit_geometry(zcls::Node &node) {
         cc::geometry::Submission::submitted)
         return unsupported();
     return true;
+}
+bool submit_detail_walls(zcls::Node &node, const Model &walls,
+                         const std::shared_ptr<const cc::geometry::Resource> &resource) {
+    auto *renderer = zvid::render3d();
+    if (!renderer || !resource) return false;
+    PreserveFloat preserve;
+    // Stock model packets do not carry sky state; the sky stays on the CPU path.
+    if (zvid::draw_state().native_sky) return false;
+    platform::ModelDrawContext context;
+    cc::geometry::Fog fog_state;
+    if (!current_draw_context(node, walls, context, fog_state)) return false;
+    context.draw_only_detail = true;
+    if (context.morphing || context.overlay || context.second_pass || !context.ordinary)
+        return false;
+    // Textures load lazily; recheck the (few) materials every draw.
+    for (std::uint32_t index = 0; index < walls.count(0x10); ++index)
+        if (!raw_polygon_supported(walls.polygons[index])) return false;
+    if (!far_plane_safe(*resource, context, draw_state().clip.far_z, *renderer)) return false;
+    const auto materials = copy_rigid_materials(walls, *resource);
+    return zvid::submit_model_geometry_for_current_view(renderer, resource, context, materials,
+                                                        fog_state) ==
+           cc::geometry::Submission::submitted;
 }
 } // namespace zmod
