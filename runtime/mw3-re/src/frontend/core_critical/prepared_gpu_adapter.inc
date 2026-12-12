@@ -71,10 +71,23 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     if (!std::isfinite(value))
       throw std::runtime_error("Nonfinite prepared projection");
   const auto geometry = prepared_geometry(*source.batch);
-  const auto texture = prepared_texture(*source.texture, source.texture_owner);
-  const auto normal = source.normal && lighting_.normals
+  // Ours (#971): a native texture handle shares the renderer's texture table,
+  // so bind_texture serves both. Its batch takes no HD normal map.
+  const bool native_texture = source.native_texture >= 0;
+  const auto texture = native_texture
+                           ? source.native_texture
+                           : prepared_texture(*source.texture, source.texture_owner);
+  const auto normal = source.normal && lighting_.normals && !native_texture
                           ? prepared_normal(*source.normal, source.normal_owner)
                           : -1;
+  const float opacity = context.opacity * source.opacity;
+  // Glass and decals blend and skip depth writes, as a fading node does.
+  const bool blended = opacity < 1.f || source.texture_alpha;
+  const bool damage_tint = context.damage_tint_weight > 0.f;
+  const vk::DrawProducer producer =
+      source.identity.cockpit ? vk::DrawProducer::cockpit : vk::DrawProducer::unspecified;
+  const vk::DrawStableKey stable_key{source.identity.instance, source.identity.generation,
+                                     source.identity.batch, source.identity.cockpit};
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
     // This deliberately slow oracle evaluates the same modern fog/material
     // policy and hardware clipping inputs, independently of the GPU stream.
@@ -91,10 +104,16 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     cc::geometry::Material material;
     material.texture = texture;
     material.color = source.batch->color;
+    if (native_texture) {
+      material.address_u = source.native_address_u;
+      material.address_v = source.native_address_v;
+    }
     NativeGroundRangeAdmission admission;
     admission.height_binding = source.height_binding;
+    auto batch_context = context;
+    batch_context.opacity = opacity;
     const auto first = scene_.draws.size();
-    emit_reference_geometry(reference, {material}, context, source.camera,
+    emit_reference_geometry(reference, {material}, batch_context, source.camera,
                             source.world, fog, {admission}, false);
     for (auto index = first; index < scene_.draws.size(); ++index) {
       auto &draw = scene_.draws[index];
@@ -111,9 +130,33 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       draw.push.mode[0] &= ~512U;
       if (context.damage_tint_weight == 0.f)
         draw.push.mode[2] = 2U;
+      // emit_reference_geometry keys only on the node opacity; a decal also
+      // blends. Keep the cull byte it chose.
+      draw.key = {blended, 5, 6, 1, 7, !blended, draw.key.cull, 0};
+      if (source.texture_alpha) {
+        if (damage_tint)
+          draw.push.mode[0] |= 512U; // Selects texture alpha under a damage tint.
+        else
+          draw.push.mode[2] = 4U | (2U << 8); // Texture alpha x diffuse alpha.
+      }
+      // The TL vertex shader makes a textured draw's diffuse white, as the
+      // GPU branch's does, so the tint takes the same texture x TFACTOR route.
+      // Under a damage tint the shader forces texture x diffuse and the glass
+      // tint is dropped on both branches.
+      if (source.tint_rgb && !damage_tint) {
+        draw.push.mode[1] = 4U | (2U << 8) | (3U << 16);
+        for (unsigned channel = 0; channel < 3; ++channel)
+          draw.push.factor[channel] =
+              float((*source.tint_rgb >> (16 - 8 * channel)) & 255U) / 255.f;
+      }
+      draw.producer = producer;
+      draw.stable_key = stable_key;
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
       if (normal >= 0)
         draw.normal_texture = int(bind_texture(normal, false));
+      // emit_reference_geometry pushes without observing; observe here so
+      // cpu-reference checks see the same append rows as the GPU branch.
+      observe_producer_draw(draw);
     }
     prepared_reference_vertices_ += reference.vertices.size();
   } else {
@@ -143,7 +186,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       instance->has_world_to_camera = true;
     }
     instance->sun_normal = mw34::sun::normal_matrix(source.world);
-    instance->color = source.batch->color;
+    instance->color = source.tint_rgb ? (*source.tint_rgb & 0x00ffffffU) : source.batch->color;
     instance->geometry_near = context.clip_near;
     instance->geometry_fog0 = {fog.near_range, fog.inverse_range,
                                fog.low_altitude, fog.inverse_altitude};
@@ -160,9 +203,11 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     vk::Draw draw{};
     draw.producer_view = producer_view_;
     // Same key as prepare_draw: a fading node blends and skips depth writes.
-    draw.key = {context.opacity < 1.f, 5, 6, 1, 7, context.opacity >= 1.f, 1, 0};
+    draw.key = {blended, 5, 6, 1, 7, !blended, 1, 0};
     // Prepared model draws do not use mode.w for alpha testing.
-    draw.push.mode[3] = prepared_opacity_bits(context.opacity);
+    draw.push.mode[3] = prepared_opacity_bits(opacity);
+    draw.producer = producer;
+    draw.stable_key = stable_key;
     apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                            group_load_epoch_, textures_.at(texture).version);
     draw.model = std::move(instance);
@@ -171,19 +216,33 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     draw.texture = int(bind_texture(texture, false));
     if (normal >= 0)
       draw.normal_texture = int(bind_texture(normal, false));
-    draw.sampler = 3U | (1U << 4) | (1U << 8) | 0x10000U;
+    // A native texture keeps the addressing its native polygon used, so a
+    // clamped crack picture doesn't bleed its border across the decal.
+    const unsigned address_u = native_texture ? source.native_address_u : 1U;
+    const unsigned address_v = native_texture ? source.native_address_v : 1U;
+    draw.sampler = 3U | (address_u << 4) | (address_v << 8) | 0x10000U;
     draw.push.target[0] = float(scene_.width);
     draw.push.target[1] = float(scene_.height);
     std::copy(fog.color.begin(), fog.color.end(), draw.push.fog);
     // Flag 256 tells the shared native-geometry vertex shader that mode.w holds
     // node opacity for this draw rather than a native normal-orientation marker.
     draw.push.mode[0] = 2U | 4U | 256U | (fog.active() && !geometry_debug_ ? 16U : 0U);
-    draw.push.mode[1] = 4U | (2U << 8);
-    draw.push.mode[2] = 2U; // Diffuse alpha: RGB565 textures carry none of their own.
-    if (context.damage_tint_weight > 0.f) {
+    // Texture x diffuse; the vertex shader makes diffuse white when textured,
+    // so the colour factor (instance->color) is unused unless a tint selects
+    // texture x TFACTOR (argument 3) instead. The lit path takes its albedo
+    // from the same operation, and alpha stays the diffuse (opacity) alpha.
+    draw.push.mode[1] = source.tint_rgb ? 4U | (2U << 8) | (3U << 16) : 4U | (2U << 8);
+    // Diffuse alpha: RGB565 textures carry none of their own. A decal's native
+    // texture does, so it modulates texture alpha by the diffuse alpha.
+    draw.push.mode[2] = source.texture_alpha ? 4U | (2U << 8) : 2U;
+    if (damage_tint) {
+      // The shader forces texture x diffuse under a damage tint, so a glass
+      // tint is dropped; bit 512 keeps a decal's texture alpha.
       draw.push.mode[0] |= 128U;
       draw.push.mode[1] = pack_damage_tint_rgb(context.damage_tint_rgb);
       draw.push.mode[2] = std::bit_cast<std::uint32_t>(context.damage_tint_weight);
+      if (source.texture_alpha)
+        draw.push.mode[0] |= 512U;
     }
     draw.scissor = producer_scissor();
     apply_fixture_observation(draw, capture_fixture_prepared(source, texture));

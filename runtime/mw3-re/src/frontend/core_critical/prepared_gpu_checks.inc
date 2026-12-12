@@ -754,6 +754,174 @@ void check_gpu_prepared_fade(SDL_Window *window, sdlfe::RendererBackend backend,
     }
 }
 
+// #971: the per-batch draw extensions a cockpit uses (opacity, tint, a native
+// texture with its own alpha and addressing, and the producer key), on the GPU
+// prepared path and its cpu-reference oracle. Driven through the renderer's
+// own emit_gpu_prepared with a one-batch fixture at a hand-set projection.
+void check_gpu_prepared_batch_extensions(SDL_Window *window, sdlfe::RendererBackend backend) {
+    require(SDL_SetWindowSize(window, 64, 64) && SDL_SyncWindow(window), SDL_GetError());
+    std::istringstream mesh_input(prepared_fixture::mesh(2));
+    const auto mesh = platform::prepared::read_mesh(mesh_input);
+    std::istringstream texture_input(prepared_fixture::textures());
+    const auto textures = platform::prepared::read_textures(texture_input);
+    const platform::prepared::Matrix identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    platform::ModelDrawContext context;
+    context.ordinary = true;
+    context.model_to_camera = context.model_to_world = matrix.data();
+    context.near_z = context.clip_near = 1;
+    context.far_z = 5;
+    context.fx_near = context.fy_near = 20;
+    context.cx = context.cy = 32;
+    struct Case {
+        const char *name;
+        float opacity = 1.f;
+        std::optional<std::uint32_t> tint;
+        float damage_tint = 0.f;
+        bool native = false;
+    };
+    const std::vector<Case> cases{{"default"},
+                                  {"opacity", .3f},
+                                  {"tint", 1.f, 0x40c080},
+                                  {"tint+damage", 1.f, 0x40c080, .5f},
+                                  {"native decal", 1.f, std::nullopt, 0.f, true}};
+    using Pixels = std::vector<std::uint32_t>;
+    // [mode][case][background]
+    std::vector<std::vector<std::array<Pixels, 2>>> results;
+    for (const char *mode : {"partial", "cpu-reference"}) {
+        sdlfe::CoreCriticalAssets options;
+        options.geometry = mode;
+        auto renderer = make_check_renderer(window, backend, {}, options);
+        renderer->set_viewport(0, 0, 64, 64);
+        // A 2x1 native ARGB texture: texel 0 opaque white, texel 1 fully
+        // transparent. Both are byte-order symmetric.
+        const std::array<std::uint8_t, 8> texels{255, 255, 255, 255, 0, 0, 0, 0};
+        const auto native = renderer->create_texture(2, 1, texels.data(), 5);
+        auto &mode_results = results.emplace_back();
+        for (const auto &test : cases) {
+            cc_mw3_re::PreparedBatchDraw draw;
+            draw.batch = &mesh.batches[0];
+            draw.texture = &textures.images[0];
+            draw.camera = draw.world = identity;
+            draw.opacity = test.opacity;
+            draw.tint_rgb = test.tint;
+            if (test.native) {
+                draw.native_texture = native;
+                draw.native_address_u = draw.native_address_v = 3;
+                draw.texture_alpha = true;
+            }
+            draw.identity = {true, 0x1234, 7, 2};
+            context.damage_tint_weight = test.damage_tint;
+            context.damage_tint_rgb[0] = test.damage_tint > 0 ? 1.f : 0.f;
+            auto &backgrounds = mode_results.emplace_back();
+            for (unsigned background = 0; background < 2; ++background) {
+                producer_view_checks::Observer observer;
+                require(cc_mw3_re::testing::observe_producer_views(*renderer, &observer),
+                        "Batch extension observer unsupported");
+                renderer->clear(true, background ? 0 : 255, 0, background ? 255 : 0);
+                cc_mw3_re::testing::emit_prepared_batch_for_test(*renderer, draw, context);
+                int width{}, height{};
+                require(renderer->read_back(&backgrounds[background], &width, &height) &&
+                            width == 64 && height == 64,
+                        "Batch extension readback lost its extent");
+                require(cc_mw3_re::testing::observe_producer_views(*renderer, nullptr),
+                        "Batch extension observer removal failed");
+                const auto rows = observer.rows(producer_view_checks::Stage::append);
+                require(!rows.empty(), "Batch extension draw was not observed");
+                for (const auto &row : rows) {
+                    char message[256];
+                    std::snprintf(message, sizeof message,
+                                  "Batch extension draw state is wrong: geometry=%s case=%s",
+                                  mode, test.name);
+                    const bool blended = test.opacity < 1.f || test.native;
+                    bool good = row.producer == 1 && row.key_valid &&
+                                row.key_instance == 0x1234 && row.key_generation == 7 &&
+                                row.key_batch == 2 && row.blended == blended &&
+                                row.depth_write == !blended;
+                    if (test.damage_tint > 0)
+                        good = good && (row.mode[0] & 128U);
+                    // Both branches tint through texture x TFACTOR; only the
+                    // GPU branch carries the factor in its model instance.
+                    if (test.tint && !test.damage_tint)
+                        good = good && row.mode[1] == (4U | (2U << 8) | (3U << 16)) &&
+                               (std::string_view(mode) != "partial" ||
+                                row.instance_color == *test.tint);
+                    if (test.native && !test.damage_tint)
+                        good = good && row.mode[2] == (4U | (2U << 8)) &&
+                               ((row.sampler >> 4) & 15U) == 3U &&
+                               ((row.sampler >> 8) & 15U) == 3U;
+                    if (!test.native && !test.tint && test.opacity == 1.f)
+                        good = good && row.mode[2] == 2U && ((row.sampler >> 4) & 15U) == 1U;
+                    require(good, message);
+                }
+            }
+        }
+        renderer->release_texture(native);
+    }
+    const auto same = [](std::uint32_t a, std::uint32_t b) { return (a & 0xffffff) == (b & 0xffffff); };
+    const std::array<std::uint32_t, 2> clear_colors{0x00ff0000U, 0x000000ffU};
+    for (std::size_t mode = 0; mode < results.size(); ++mode) {
+        const auto &opaque = results[mode][0];
+        std::size_t covered = 0;
+        for (std::size_t pixel = 0; pixel < opaque[0].size(); ++pixel) {
+            const bool inside = !same(opaque[0][pixel], clear_colors[0]);
+            covered += inside;
+            // Opaque: the background never shows through.
+            if (inside)
+                require(same(opaque[0][pixel], opaque[1][pixel]),
+                        "An opaque prepared batch showed its background");
+        }
+        require(covered > 10, "Batch extension fixture drew no useful witness");
+        std::size_t see_through = 0, transparent = 0, solid = 0;
+        for (std::size_t pixel = 0; pixel < opaque[0].size(); ++pixel) {
+            if (same(opaque[0][pixel], clear_colors[0]))
+                continue;
+            const auto &faded = results[mode][1];
+            see_through += !same(faded[0][pixel], faded[1][pixel]);
+            const auto &decal = results[mode][4];
+            if (same(decal[0][pixel], clear_colors[0]) && same(decal[1][pixel], clear_colors[1]))
+                ++transparent;
+            else if (!same(decal[0][pixel], clear_colors[0]) &&
+                     !same(decal[1][pixel], clear_colors[1]))
+                ++solid;
+        }
+        require(see_through > 10, "A batch with opacity 0.3 was not see-through");
+        require(transparent > 3 && solid > 3,
+                "A native decal texture lost its transparency or its opaque texels");
+        const auto &plain = results[mode][0][0], &tinted = results[mode][2][0];
+        bool tint_changed = false;
+        for (std::size_t pixel = 0; pixel < plain.size(); ++pixel)
+            tint_changed = tint_changed || !same(plain[pixel], tinted[pixel]);
+        if (!tint_changed) {
+            char message[256];
+            std::snprintf(message, sizeof message,
+                          "A batch tint did not change the textured colour: mode=%zu "
+                          "centre plain=0x%08x tinted=0x%08x",
+                          mode, unsigned(plain[32 * 64 + 32]), unsigned(tinted[32 * 64 + 32]));
+            throw std::runtime_error(message);
+        }
+    }
+    // The cpu-reference oracle agrees with the GPU branch, including a glass
+    // tint dropped under a damage tint.
+    for (std::size_t test = 0; test < cases.size(); ++test)
+        for (unsigned background = 0; background < 2; ++background) {
+            const auto &gpu = results[0][test][background];
+            const auto &reference = results[1][test][background];
+            for (std::size_t pixel = 0; pixel < gpu.size(); ++pixel)
+                for (unsigned shift : {0U, 8U, 16U})
+                    if (std::abs(int((gpu[pixel] >> shift) & 255) -
+                                 int((reference[pixel] >> shift) & 255)) > 2) {
+                        char message[256];
+                        std::snprintf(message, sizeof message,
+                                      "GPU and cpu-reference batch extensions differ: case=%s "
+                                      "background=%u pixel=(%zu,%zu) gpu=0x%08x reference=0x%08x",
+                                      cases[test].name, background, pixel % 64, pixel / 64,
+                                      unsigned(gpu[pixel]), unsigned(reference[pixel]));
+                        throw std::runtime_error(message);
+                    }
+        }
+}
+
 void check_gpu_prepared(SDL_Window *window, sdlfe::RendererBackend backend) {
     const auto folder = std::filesystem::temp_directory_path() /
                         ("cc-gpu-prepared-" + std::to_string(SDL_GetPerformanceCounter()));

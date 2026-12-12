@@ -1510,6 +1510,12 @@ public:
     renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     renderer_->update_lighting_settings(display_lighting());
   }
+  void emit_prepared_batch_for_test(const PreparedBatchDraw &draw,
+                                    const ::platform::ModelDrawContext &context) {
+    VisualFloatScope preserve;
+    ensure_geometry_scene();
+    emit_gpu_prepared(draw, context, prepared_fog());
+  }
   void set_skin_cache_budget_for_test(std::size_t bytes) const {
     prepared_.set_skin_cache_budget_for_test(bytes);
   }
@@ -2307,6 +2313,16 @@ private:
     observation.height_binding = bool(draw.height_binding);
     observation.prepared_model = draw.prepared_model;
     observation.surface_eye = draw.surface_eye;
+    observation.producer = std::uint8_t(draw.producer);
+    observation.key_instance = draw.stable_key.instance;
+    observation.key_generation = draw.stable_key.generation;
+    observation.key_batch = draw.stable_key.batch;
+    observation.key_valid = draw.stable_key.valid;
+    observation.blended = draw.key.blend != 0;
+    observation.depth_write = draw.key.zwrite != 0;
+    std::copy(std::begin(draw.push.mode), std::end(draw.push.mode), observation.mode.begin());
+    observation.instance_color = draw.model ? draw.model->color : 0;
+    observation.sampler = draw.sampler;
     if (draw.sun_tl) {
       observation.camera_world = draw.sun_tl->camera_world;
       observation.projection = draw.sun_tl->projection;
@@ -2746,6 +2762,7 @@ private:
           mw34::materials::same_height_binding(previous.height_binding, draw.height_binding) &&
           previous.sampler == draw.sampler &&
           previous.prepared_model == draw.prepared_model &&
+          previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
@@ -4308,6 +4325,15 @@ void testing::set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t b
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     typed->set_skin_cache_budget_for_test(bytes);
+}
+
+void testing::emit_prepared_batch_for_test(VulkanFrameRenderer &renderer,
+                                           const PreparedBatchDraw &draw,
+                                           const ::platform::ModelDrawContext &context) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->emit_prepared_batch_for_test(draw, context);
 }
 
 std::size_t testing::pending_skin_retirements(VulkanFrameRenderer &renderer) {

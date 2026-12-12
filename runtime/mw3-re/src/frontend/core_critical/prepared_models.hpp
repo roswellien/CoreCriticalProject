@@ -18,6 +18,15 @@ original_headlight_socket(const ::platform::ModelDrawContext &context,
                           const std::string &attachment,
                           std::vector<std::uintptr_t> *ancestry = nullptr);
 
+// Ours (#971): which producer made a prepared draw and its stable identity, for
+// the later motion-vector work. The key never includes draw order.
+struct PreparedDrawIdentity {
+    bool cockpit{};
+    std::uintptr_t instance{};  // the mech instance root's address
+    std::uint64_t generation{}; // that node's fixture_life: new on spawn, reuse and load
+    std::uint32_t batch{};      // HD batch index; decals follow the mesh batches
+};
+
 struct PreparedBatchDraw {
     const ::platform::prepared::Batch *batch{};
     const ::platform::prepared::Image *texture{};
@@ -35,6 +44,16 @@ struct PreparedBatchDraw {
     std::vector<::platform::prepared::Matrix> donor_world;
     const std::vector<::platform::prepared::Vertex> &cpu_vertices() const;
     std::vector<mw34::skinning::Bone> donor_bones;
+    // Ours (#971): per-batch extensions for the HD cockpit. The defaults keep
+    // every model draw exactly as before.
+    float opacity = 1.f;                   // multiplied by the node's opacity
+    std::optional<std::uint32_t> tint_rgb; // 0xRRGGBB, multiplies the texture colour
+    // A renderer texture handle (the native textures' own table) drawn instead
+    // of `texture`, with its D3DTADDRESS addressing: 1 wrap, 3 clamp.
+    std::int32_t native_texture = -1;
+    std::uint8_t native_address_u = 1, native_address_v = 1;
+    bool texture_alpha = false; // alpha from the texture too, for transparent decals
+    PreparedDrawIdentity identity{};
 };
 struct PreparedModelDraw {
     bool replace{};
