@@ -2339,6 +2339,11 @@ private:
     observation.stage = testing::ProducerViewStage::append;
     observation.scene_draws = scene_.draws.size();
     observation.pending_local_packets = pending_local_packets_.size();
+    // An HD cockpit's rows wait until its emission succeeds (prepared_gpu_adapter.inc).
+    if (deferred_producer_observations_) {
+      deferred_producer_observations_->push_back(observation);
+      return;
+    }
     producer_observer_->producer(observation);
   }
   void observe_producer_packet(const vk::Scene& scene, std::uint64_t packet, bool local) {

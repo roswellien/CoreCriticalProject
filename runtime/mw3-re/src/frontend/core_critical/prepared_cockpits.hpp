@@ -33,8 +33,9 @@ struct PreparedBatchDraw;
 constexpr float kCockpitGlassOpacity = 0.13f;
 constexpr std::uint32_t kCockpitGlassTint = 0xE6EEF2; // 0xRRGGBB, a faint cool white
 // A crack or ding decal is this fraction of the smaller extent of the glass,
-// measured in the plane facing the eye (owner, 2026-12-11).
-constexpr double kDecalSizeFraction = 0.4;
+// measured in the plane facing the eye (owner, 2026-12-11; halved from 0.4 on
+// 2026-12-12, when the live capture showed the decals far too large).
+constexpr double kDecalSizeFraction = 0.2;
 
 // The marks file is small JSON; anything larger is refused before it is read.
 constexpr std::uint64_t kCockpitMarksMaxBytes = 65536;
@@ -43,6 +44,25 @@ constexpr std::uint64_t kCockpitMarksMaxBytes = 65536;
 constexpr bool cockpit_mesh_version_accepted(unsigned version) {
     return version == 1 || version == 2 || version == 3 || version == 5 || version == 6;
 }
+
+// The picture a crack or ding decal draws, made once from the stock picture
+// (owner, 2026-12-12). The stock pictures are small with one-bit alpha, so
+// drawn across the glass they show blocky steps and their square border. This
+// copy is resampled to at least kDecalImageMinSize texels a side with smooth
+// alpha (bilinear, alpha-weighted colour, then a light alpha blur), and its
+// alpha fades to 0 toward the edges with a radial falloff, so no edge of the
+// quad shows. Pixels are RGBA bytes packed little-endian (R in the low byte),
+// as the renderer's texture table holds them.
+constexpr unsigned kDecalImageMinSize = 256;
+struct DecalImage {
+    unsigned width{}, height{};
+    std::vector<std::uint32_t> pixels;
+};
+DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned width,
+                            unsigned height);
+// The radial edge fade: 1 inside half the decal's radius, 0 from 0.9 of it
+// outwards, smooth between. `u` and `v` run 0..1 across the decal.
+float decal_edge_fade(float u, float v);
 
 // cockpit-marks-v1: which HD materials are glass and which feed screen slots.
 struct CockpitMarks {

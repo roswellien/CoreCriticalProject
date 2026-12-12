@@ -49,7 +49,7 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   const auto *cockpit = cockpits.binding_for(static_cast<const zcls::Node *>(context.node));
   if (!cockpit)
     return false;
-  const auto draws = cockpits.draw(*cockpit, context, live);
+  auto draws = cockpits.draw(*cockpit, context, live);
   if (draws.empty())
     return false;
   ensure_geometry_scene();
@@ -60,17 +60,72 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   // native subtree draws this frame. Emission only appends to the scene and
   // counters, so cutting them back to where they were removes every batch
   // this cockpit already emitted; textures it bound stay bound and unused.
+  //
+  // Producer observations are held back until the emission succeeds, so an
+  // observer never sees a row for a batch that was taken back.
   const EmissionMark mark = emission_mark();
+  std::vector<testing::ProducerViewObservation> held_observations;
+  deferred_producer_observations_ = &held_observations;
   try {
-    for (const auto &draw : draws)
+    for (auto &draw : draws) {
+      // Only crack and ding decals draw a native picture with its alpha.
+      if (draw.texture_alpha && draw.native_texture >= 0)
+        draw.native_texture = cockpit_decal_texture(draw.native_texture);
       emit_gpu_prepared(draw, context, fog);
+    }
   } catch (const std::exception &error) {
+    deferred_producer_observations_ = nullptr;
     rewind_emission(mark);
     cockpits.disable(*cockpit, error);
     return false;
   }
+  deferred_producer_observations_ = nullptr;
+  if (producer_observer_)
+    for (const auto &observation : held_observations)
+      producer_observer_->producer(observation);
   geometry_statistics_.cockpit_batches += draws.size();
   return true;
+}
+
+// Ours (#971): the smoothed, edge-faded copy of a stock crack or ding
+// picture a decal draws (make_decal_image says why). Made the first time the
+// picture is drawn and again whenever its texels change; nothing else draws
+// these copies, so no other texture's filtering or look changes. A released
+// picture is refused exactly as bind_texture refuses it.
+struct CockpitDecalTexture {
+  std::int32_t handle = -1;
+  std::uint64_t source_version = 0, version = 0;
+};
+std::map<std::int32_t, CockpitDecalTexture> cockpit_decal_textures_;
+std::vector<testing::ProducerViewObservation> *deferred_producer_observations_ = nullptr;
+
+std::int32_t cockpit_decal_texture(std::int32_t source_handle) {
+  const auto &source = textures_.at(source_handle);
+  if (source.pixels.empty())
+    throw std::runtime_error("mw3-re draw references a released texture");
+  auto &cached = cockpit_decal_textures_[source_handle];
+  // The copy is still ours only while its slot keeps the version we gave it;
+  // a slot released and reused by another texture is never written to.
+  const bool copy_alive = cached.handle >= 0 &&
+                          std::size_t(cached.handle) < textures_.size() &&
+                          !textures_[cached.handle].pixels.empty() &&
+                          textures_[cached.handle].version == cached.version;
+  if (copy_alive && cached.source_version == source.version)
+    return cached.handle;
+  const auto source_version = source.version;
+  auto image = make_decal_image(source.pixels, source.width, source.height);
+  // A changed picture gets a new slot. The old copy may be bound by draws
+  // already in this scene, and releasing or rewriting it now would flush the
+  // scene mid-emission (#395), so it is released at the next scene boundary.
+  if (copy_alive)
+    retiring_skin_textures_.push_back(cached.handle);
+  // Smooth alpha stays 8-bit: never narrowed to a 16-bit format.
+  cached.handle = create_owned_texture(int(image.width), int(image.height),
+                                       std::move(image.pixels), vk::TextureSource::guest,
+                                       mw34::texture_staging::Pack16::none);
+  cached.version = textures_.at(cached.handle).version;
+  cached.source_version = source_version;
+  return cached.handle;
 }
 
 // Where the scene and the prepared-draw counters stood before an emission

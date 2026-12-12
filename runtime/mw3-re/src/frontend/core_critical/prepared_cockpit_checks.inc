@@ -310,6 +310,39 @@ const std::vector<std::uint16_t> kColors{0xf800, 0x001f, 0xf81f, 0x07ff, 0xffff}
 
 void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backend) {
     using namespace cockpit_checks;
+    {
+        // 12. The decal picture: an opaque 2 x 1 stock picture is enlarged to
+        //     the minimum size with smooth alpha, opaque in the middle, and
+        //     transparent along every edge and in every corner.
+        const std::vector<std::uint32_t> opaque_white(2, 0xffffffffU);
+        const auto image = cc_mw3_re::make_decal_image(opaque_white, 2, 1);
+        require(image.width == cc_mw3_re::kDecalImageMinSize &&
+                    image.height == cc_mw3_re::kDecalImageMinSize &&
+                    image.pixels.size() == std::size_t(image.width) * image.height,
+                "A small decal picture was not enlarged to the minimum size");
+        const auto alpha = [&](unsigned x, unsigned y) {
+            return image.pixels[std::size_t(y) * image.width + x] >> 24;
+        };
+        const unsigned last = image.width - 1, middle = image.width / 2;
+        require(alpha(middle, middle) == 255 && (image.pixels[0] & 0xffffffU) == 0xffffffU,
+                "The decal picture lost its opaque middle or its colour");
+        for (unsigned along = 0; along <= last; ++along)
+            require(alpha(along, 0) == 0 && alpha(along, last) == 0 && alpha(0, along) == 0 &&
+                        alpha(last, along) == 0,
+                    "A decal picture edge is not transparent");
+        // One-bit alpha comes out with soft steps: a hard 2-texel edge gets
+        // in-between alpha values across it.
+        const std::vector<std::uint32_t> half{0xffffffffU, 0x00ffffffU};
+        const auto soft = cc_mw3_re::make_decal_image(half, 2, 1);
+        std::set<std::uint32_t> middle_row;
+        for (unsigned x = 0; x < soft.width; ++x)
+            middle_row.insert(soft.pixels[std::size_t(soft.height / 2) * soft.width + x] >> 24);
+        require(middle_row.size() > 32, "A one-bit decal edge was not smoothed");
+        require(cc_mw3_re::decal_edge_fade(.5f, .5f) == 1.f &&
+                    cc_mw3_re::decal_edge_fade(1.f, .5f) == 0.f &&
+                    cc_mw3_re::decal_edge_fade(0.f, 0.f) == 0.f,
+                "The decal edge fade is wrong");
+    }
     require(SDL_SetWindowSize(window, 64, 64) && SDL_SyncWindow(window), SDL_GetError());
     PackFiles files;
     files.folder = std::filesystem::temp_directory_path() /
@@ -434,13 +467,67 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
             if (!on_glass || rgb(opaque_crack[pixel]) == rgb(no_crack[pixel]))
                 continue;
             ++footprint;
-            if (rgb(cracked[pixel]) == rgb(no_crack[pixel]))
+            // The decal picture is smoothed and filtered, so its transparent
+            // half shows as pixels much closer to the bare glass than the
+            // opaque picture's, not as exactly equal ones.
+            int opaque_change = 0, crack_change = 0;
+            for (unsigned shift : {0U, 8U, 16U}) {
+                opaque_change += std::abs(int((opaque_crack[pixel] >> shift) & 255) -
+                                          int((no_crack[pixel] >> shift) & 255));
+                crack_change += std::abs(int((cracked[pixel] >> shift) & 255) -
+                                         int((no_crack[pixel] >> shift) & 255));
+            }
+            if (2 * crack_change < opaque_change)
                 ++see_through;
             else
                 ++shown;
         }
-        require(footprint > 6 && shown > 2 && see_through > 2,
-                "An active crack did not show its picture with its transparency");
+        if (!(footprint > 6 && shown > 2 && see_through > 2)) {
+            char message[200];
+            std::snprintf(message, sizeof message,
+                          "An active crack did not show its picture with its transparency (%s): "
+                          "%zu footprint, %zu shown, %zu see-through",
+                          mode, footprint, shown, see_through);
+            throw std::runtime_error(message);
+        }
+        //    Its size follows 0.2 x the glass's smaller extent across the eye:
+        //    the 5-unit glass at depth 3 gives a 1-unit decal, 6.7 pixels a side.
+        //    Its alpha fades out before the quad's edges, so what shows is a
+        //    round patch inside that square: no square border, no corners.
+        {
+            int left = 64, right = -1, top = 64, bottom = -1;
+            std::size_t visible = 0;
+            for (std::size_t pixel = 0; pixel < no_crack.size(); ++pixel) {
+                // The glass area only, as above.
+                const std::size_t glass_column = pixel % 64, glass_row = pixel / 64;
+                if (!(glass_column > pixel_at(-1.f, 0.f) % 64 &&
+                      glass_column < pixel_at(4.f, 0.f) % 64 &&
+                      glass_row > pixel_at(0.f, -1.f) / 64 && glass_row < pixel_at(0.f, 4.f) / 64))
+                    continue;
+                bool differs = false;
+                for (unsigned shift : {0U, 8U, 16U})
+                    differs = differs || std::abs(int((opaque_crack[pixel] >> shift) & 255) -
+                                                  int((no_crack[pixel] >> shift) & 255)) > 8;
+                if (!differs)
+                    continue;
+                ++visible;
+                const int column = int(pixel % 64), row = int(pixel / 64);
+                left = std::min(left, column);
+                right = std::max(right, column);
+                top = std::min(top, row);
+                bottom = std::max(bottom, row);
+            }
+            const int width = right - left + 1, height = bottom - top + 1;
+            if (!(visible > 4 && width >= 3 && width <= 7 && height >= 3 && height <= 7 &&
+                  double(visible) < 0.9 * width * height)) {
+                char message[200];
+                std::snprintf(message, sizeof message,
+                              "A crack decal's size or edge fade is wrong (%s): %d x %d pixels, "
+                              "%zu shown",
+                              mode, width, height, visible);
+                throw std::runtime_error(message);
+            }
+        }
         zcls::node_set_active(tree.crack, 0);
         require(walk.render(*renderer, tree) == no_crack, "A reset crack left its decal");
         // 10. Identity: the decal is keyed after the mesh batches, and a new

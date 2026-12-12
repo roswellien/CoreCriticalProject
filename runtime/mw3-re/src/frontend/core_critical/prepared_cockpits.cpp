@@ -15,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 
 namespace cc_mw3_re {
@@ -352,6 +353,96 @@ CockpitMarks read_cockpit_marks(const std::string &text) {
         }
     }
     return marks;
+}
+
+float decal_edge_fade(float u, float v) {
+    // 0 at the centre, 1 at the middle of an edge, about 1.41 in a corner.
+    const float radius = 2.f * std::sqrt((u - .5f) * (u - .5f) + (v - .5f) * (v - .5f));
+    constexpr float fade_start = .5f, fade_end = .9f;
+    const float t = std::clamp((radius - fade_start) / (fade_end - fade_start), 0.f, 1.f);
+    return 1.f - t * t * (3.f - 2.f * t);
+}
+
+DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned width,
+                            unsigned height) {
+    if (width == 0 || height == 0 || pixels.size() != std::size_t(width) * height)
+        throw std::runtime_error("Cockpit decal picture has no pixels");
+    const auto channel = [](std::uint32_t pixel, unsigned index) {
+        return float((pixel >> (8 * index)) & 255U);
+    };
+    DecalImage image;
+    image.width = std::max(width, kDecalImageMinSize);
+    image.height = std::max(height, kDecalImageMinSize);
+    const std::size_t count = std::size_t(image.width) * image.height;
+    // Bilinear resample with the edge texels clamped, as the stock decal's
+    // clamped addressing samples it. Colour is weighted by alpha so the
+    // colour hidden under transparent texels does not bleed in as a fringe.
+    std::vector<std::array<float, 4>> resampled(count);
+    for (unsigned y = 0; y < image.height; ++y) {
+        const float source_y = (y + .5f) * float(height) / float(image.height) - .5f;
+        const float clamped_y = std::clamp(source_y, 0.f, float(height - 1));
+        const unsigned y0 = unsigned(clamped_y), y1 = std::min(y0 + 1, height - 1);
+        const float fy = clamped_y - float(y0);
+        for (unsigned x = 0; x < image.width; ++x) {
+            const float source_x = (x + .5f) * float(width) / float(image.width) - .5f;
+            const float clamped_x = std::clamp(source_x, 0.f, float(width - 1));
+            const unsigned x0 = unsigned(clamped_x), x1 = std::min(x0 + 1, width - 1);
+            const float fx = clamped_x - float(x0);
+            const std::array<std::pair<std::size_t, float>, 4> taps{
+                {{std::size_t(y0) * width + x0, (1 - fx) * (1 - fy)},
+                 {std::size_t(y0) * width + x1, fx * (1 - fy)},
+                 {std::size_t(y1) * width + x0, (1 - fx) * fy},
+                 {std::size_t(y1) * width + x1, fx * fy}}};
+            float alpha = 0, plain_weight = 0;
+            std::array<float, 3> weighted{}, plain{};
+            for (const auto &[index, weight] : taps) {
+                const float texel_alpha = channel(pixels[index], 3) * weight;
+                alpha += texel_alpha;
+                plain_weight += weight;
+                for (unsigned c = 0; c < 3; ++c) {
+                    weighted[c] += channel(pixels[index], c) * texel_alpha;
+                    plain[c] += channel(pixels[index], c) * weight;
+                }
+            }
+            auto &out = resampled[std::size_t(y) * image.width + x];
+            for (unsigned c = 0; c < 3; ++c)
+                out[c] = alpha > 0 ? weighted[c] / alpha : plain[c] / plain_weight;
+            out[3] = alpha;
+        }
+    }
+    // A box blur of the alpha, half a source texel wide each way, rounds the
+    // one-bit staircase that bilinear filtering alone leaves at this scale.
+    const int radius_x = std::max(1, int(image.width / width / 2));
+    const int radius_y = std::max(1, int(image.height / height / 2));
+    std::vector<float> across(count), blurred(count);
+    const int w = int(image.width), h = int(image.height);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float sum = 0;
+            for (int k = -radius_x; k <= radius_x; ++k)
+                sum += resampled[std::size_t(y) * w + std::clamp(x + k, 0, w - 1)][3];
+            across[std::size_t(y) * w + x] = sum / float(2 * radius_x + 1);
+        }
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float sum = 0;
+            for (int k = -radius_y; k <= radius_y; ++k)
+                sum += across[std::size_t(std::clamp(y + k, 0, h - 1)) * w + x];
+            blurred[std::size_t(y) * w + x] = sum / float(2 * radius_y + 1);
+        }
+    image.pixels.resize(count);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const std::size_t index = std::size_t(y) * w + x;
+            const float fade = decal_edge_fade((x + .5f) / float(w), (y + .5f) / float(h));
+            const auto byte = [](float value) {
+                return std::uint32_t(std::lround(std::clamp(value, 0.f, 255.f)));
+            };
+            const auto &colour = resampled[index];
+            image.pixels[index] = byte(colour[0]) | byte(colour[1]) << 8 | byte(colour[2]) << 16 |
+                                  byte(blurred[index] * fade) << 24;
+        }
+    return image;
 }
 
 std::optional<CockpitOwner> cockpit_owner(const zcls::Node *cockpit_root) {
