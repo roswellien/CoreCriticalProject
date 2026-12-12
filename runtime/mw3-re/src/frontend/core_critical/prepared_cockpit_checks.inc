@@ -720,11 +720,19 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
         zcls::frames().frame = 2000;
         std::vector<std::uint32_t> faulted, native_after;
         bool escaped = false;
+        // The rows of batches taken back must never reach an observer.
+        producer_view_checks::Observer fault_observer;
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, &fault_observer),
+                "Cockpit fault observer unsupported");
         try {
             faulted = walk.render(*renderer, tree);
         } catch (const std::exception &) {
             escaped = true;
         }
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, nullptr),
+                "Cockpit fault observer removal failed");
+        require(rows_for(fault_observer).empty(),
+                "A cockpit emission fault left producer rows for its taken-back batches");
         const auto faulted_native = g_native_draws;
         if (!escaped)
             native_after = walk.render(*renderer, tree);
@@ -878,5 +886,90 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
         // no decal is drawn for the active crack.
         require(rest_batches == 6 && hit_batches == 6, message);
         require(reset == rest, "A reset left the cockpit damage batch shown");
+    }
+    {
+        // 15. Damage batches under sun lighting, and the library picture rules.
+        const CockpitQuad crack_piece{"cpit_crack01@crack01", {-4.5f, 2.f, 3}, {2, 0, 0},
+                                      {0, 1.5f, 0}};
+        const CockpitQuad pane_piece{"pane", {-4.5f, 3.6f, 3}, {2, 0, 0}, {0, 1, 0}};
+        const std::string damage_marks =
+            R"({"version":1,"glass":["glass"],"screens":[{"slot":0,"material":"screen0"}],)"
+            R"("damage":[{"material":"cpit_crack01@crack01","piece":"crack01"},)"
+            R"({"material":"pane","piece":"hcrack01"}]})";
+        std::vector<std::uint16_t> colors = kColors;
+        colors.push_back(0x07e0); // the crack piece's own texture: green
+        colors.push_back(0xffe0); // the pane: yellow
+        const auto damage_pack =
+            write_pack(files, "damage15", {kFrame, kScreen0, kScreen1, kScreen5, kGlass,
+                                           crack_piece, pane_piece},
+                       colors, damage_marks);
+        const auto crack_left = pixel_at(-4.f, 2.75f), pane_pixel = pixel_at(-3.5f, 4.1f);
+        struct Frames {
+            std::vector<std::uint32_t> rest, hit;
+            bool enabled{};
+        };
+        const auto run = [&](const char *lighting, const char *azimuth,
+                             cc_mw3_re::testing::DecalPictureReader reader) {
+            auto renderer = make("partial", {binding_for(damage_pack)}, lighting, azimuth);
+            cc_mw3_re::testing::set_decal_picture_reader(*renderer, std::move(reader));
+            Walk walk;
+            Tree tree(*renderer);
+            Frames frames;
+            zcls::node_set_active(tree.crack, 0);
+            frames.rest = walk.render(*renderer, tree, 0, 255);
+            zcls::node_set_active(tree.crack, 1);
+            zcls::node_set_active(tree.pane, 0);
+            frames.hit = walk.render(*renderer, tree, 0, 255);
+            frames.enabled = renderer->wants_prepared_cockpit(tree.root);
+            return frames;
+        };
+        const auto red_crack = [](const char *name, std::int32_t *width, std::int32_t *height,
+                                  std::vector<std::uint32_t> *rgba) {
+            if (std::string_view(name) != "cpit_crack01")
+                return false;
+            *width = *height = 8;
+            rgba->assign(64, 0x000000ffU);
+            for (unsigned y = 0; y < 8; ++y)
+                for (unsigned x = 0; x < 4; ++x)
+                    (*rgba)[y * 8 + x] = 0xff0000ffU;
+            return true;
+        };
+        //     Unlit: the damage pixels do not change with the sun's direction
+        //     (the lit frame batch does, case 8).
+        const auto east = run("normal", "45", red_crack), west = run("normal", "225", red_crack);
+        require(rgb(east.hit[crack_left]) == 0xff0000U &&
+                    east.hit[crack_left] == west.hit[crack_left] &&
+                    rgb(east.rest[pane_pixel]) == 0xffff00U &&
+                    east.rest[pane_pixel] == west.rest[pane_pixel],
+                "Cockpit damage batches were lit by the sun");
+        //     An opaque library picture is not used (the pane keeps its own
+        //     yellow), and a library picture that can't be made (here too
+        //     wide to shrink) falls back to the batch's own green texture
+        //     without disabling the cockpit.
+        const auto fallback =
+            run("off", "45", [](const char *name, std::int32_t *width, std::int32_t *height,
+                                std::vector<std::uint32_t> *rgba) {
+                if (std::string_view(name) == "pane") {
+                    *width = *height = 4;
+                    rgba->assign(16, 0xffff00ffU); // opaque magenta
+                    return true;
+                }
+                if (std::string_view(name) == "cpit_crack01") {
+                    *width = 70000;
+                    *height = 1;
+                    rgba->assign(70000, 0x800000ffU); // half-transparent red
+                    return true;
+                }
+                return false;
+            });
+        char message[200];
+        std::snprintf(message, sizeof message,
+                      "Cockpit damage library fallbacks are wrong: pane %06x, crack %06x, "
+                      "enabled %d",
+                      unsigned(rgb(fallback.rest[pane_pixel])),
+                      unsigned(rgb(fallback.hit[crack_left])), int(fallback.enabled));
+        require(rgb(fallback.rest[pane_pixel]) == 0xffff00U &&
+                    rgb(fallback.hit[crack_left]) == 0x00ff00U && fallback.enabled,
+                message);
     }
 }

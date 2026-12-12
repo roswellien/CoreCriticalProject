@@ -438,13 +438,117 @@ float decal_corner_fade(float u, float v, float impact_u, float impact_v) {
     return 1.f - t * t * (3.f - 2.f * t);
 }
 
+namespace {
+
+// One output texel's taps along one axis: the source texels it covers (an
+// area average, when the picture shrinks) or the two bilinear taps around it
+// (clamped edges, as the stock decal's clamped addressing samples it). At most
+// `count` taps; a shrink of more than kMaxTaps to one is refused up front.
+struct AxisTaps {
+    static constexpr unsigned kMaxTaps = 64;
+    unsigned first = 0, count = 0;
+    float weights[kMaxTaps]{};
+};
+
+std::vector<AxisTaps> axis_taps(unsigned out_size, unsigned in_size) {
+    std::vector<AxisTaps> result(out_size);
+    const float ratio = float(in_size) / float(out_size);
+    const bool shrink = in_size > out_size;
+    for (unsigned out = 0; out < out_size; ++out) {
+        auto &taps = result[out];
+        if (shrink) {
+            const unsigned first = unsigned(std::floor(out * ratio));
+            const unsigned last = std::min(in_size, unsigned(std::ceil((out + 1) * ratio)));
+            if (last - first > AxisTaps::kMaxTaps)
+                throw std::runtime_error("Cockpit picture shrinks too far");
+            taps.first = first;
+            taps.count = last - first;
+            for (unsigned k = 0; k < taps.count; ++k)
+                taps.weights[k] = 1.f;
+            continue;
+        }
+        const float position = std::clamp((out + .5f) * ratio - .5f, 0.f, float(in_size - 1));
+        const unsigned low = unsigned(position);
+        const float along = position - float(low);
+        taps.first = low;
+        taps.count = low + 1 < in_size ? 2 : 1;
+        taps.weights[0] = 1 - along;
+        taps.weights[1] = along;
+        if (taps.count == 1)
+            taps.weights[0] = 1;
+    }
+    return result;
+}
+
+// The picture resampled to out_w x out_h, RGBA as floats (alpha 0..255). Colour
+// is weighted by alpha so the colour hidden under transparent texels does not
+// bleed in as a fringe.
+std::vector<std::array<float, 4>> resample_picture(const std::vector<std::uint32_t> &pixels,
+                                                   unsigned width, unsigned height,
+                                                   unsigned out_w, unsigned out_h) {
+    const auto columns = axis_taps(out_w, width);
+    const auto rows = axis_taps(out_h, height);
+    std::vector<std::array<float, 4>> resampled(std::size_t(out_w) * out_h);
+    for (unsigned y = 0; y < out_h; ++y) {
+        const auto &row = rows[y];
+        for (unsigned x = 0; x < out_w; ++x) {
+            const auto &column = columns[x];
+            float alpha = 0, weight = 0;
+            std::array<float, 3> weighted{}, plain{};
+            for (unsigned j = 0; j < row.count; ++j)
+                for (unsigned i = 0; i < column.count; ++i) {
+                    const auto pixel =
+                        pixels[std::size_t(row.first + j) * width + column.first + i];
+                    const float tap = row.weights[j] * column.weights[i];
+                    const float texel_alpha = float(pixel >> 24) * tap;
+                    alpha += texel_alpha;
+                    weight += tap;
+                    for (unsigned c = 0; c < 3; ++c) {
+                        const float value = float((pixel >> (8 * c)) & 255U);
+                        weighted[c] += value * texel_alpha;
+                        plain[c] += value * tap;
+                    }
+                }
+            auto &out = resampled[std::size_t(y) * out_w + x];
+            for (unsigned c = 0; c < 3; ++c)
+                out[c] = alpha > 0 ? weighted[c] / alpha : plain[c] / weight;
+            out[3] = alpha / weight;
+        }
+    }
+    return resampled;
+}
+
+std::uint32_t pack_rgba(const std::array<float, 4> &colour, float alpha) {
+    const auto byte = [](float value) {
+        return std::uint32_t(std::lround(std::clamp(value, 0.f, 255.f)));
+    };
+    return byte(colour[0]) | byte(colour[1]) << 8 | byte(colour[2]) << 16 | byte(alpha) << 24;
+}
+
+} // namespace
+
+DecalImage fit_picture(const std::vector<std::uint32_t> &pixels, unsigned width, unsigned height,
+                       unsigned max_size) {
+    if (width == 0 || height == 0 || pixels.size() != std::size_t(width) * height)
+        throw std::runtime_error("Cockpit picture has no pixels");
+    DecalImage image;
+    image.width = std::min(width, max_size);
+    image.height = std::min(height, max_size);
+    if (image.width == width && image.height == height) {
+        image.pixels = pixels;
+        return image;
+    }
+    const auto resampled = resample_picture(pixels, width, height, image.width, image.height);
+    image.pixels.resize(resampled.size());
+    for (std::size_t index = 0; index < resampled.size(); ++index)
+        image.pixels[index] = pack_rgba(resampled[index], resampled[index][3]);
+    return image;
+}
+
 DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned width,
                             unsigned height, DecalLayout layout) {
     if (width == 0 || height == 0 || pixels.size() != std::size_t(width) * height)
         throw std::runtime_error("Cockpit decal picture has no pixels");
-    const auto channel = [](std::uint32_t pixel, unsigned index) {
-        return float((pixel >> (8 * index)) & 255U);
-    };
     // A quarter crack's impact corner: the one holding the most alpha.
     bool impact_left = false, impact_top = false;
     if (layout == DecalLayout::quarter) {
@@ -454,7 +558,7 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
             for (unsigned y = 0; y < box_h; ++y)
                 for (unsigned x = 0; x < box_w; ++x) {
                     const unsigned sx = left ? x : width - 1 - x, sy = top ? y : height - 1 - y;
-                    sum += channel(pixels[std::size_t(sy) * width + sx], 3);
+                    sum += double(pixels[std::size_t(sy) * width + sx] >> 24);
                 }
             return sum;
         };
@@ -467,94 +571,43 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
                     impact_top = top;
                 }
     }
-    const unsigned source_w = width, source_h = height;
-    const auto texel = [&](unsigned x, unsigned y) { return pixels[std::size_t(y) * width + x]; };
     DecalImage image;
-    image.width = std::clamp(source_w, kDecalImageMinSize, kDecalImageMaxSize);
-    image.height = std::clamp(source_h, kDecalImageMinSize, kDecalImageMaxSize);
+    image.width = std::clamp(width, kDecalImageMinSize, kDecalImageMaxSize);
+    image.height = std::clamp(height, kDecalImageMinSize, kDecalImageMaxSize);
     const std::size_t count = std::size_t(image.width) * image.height;
-    const bool shrink_x = source_w > image.width, shrink_y = source_h > image.height;
-    // Colour is weighted by alpha so the colour hidden under transparent
-    // texels does not bleed in as a fringe.
-    struct Accumulator {
-        float alpha = 0, weight = 0;
-        std::array<float, 3> weighted{}, plain{};
-        void add(std::uint32_t pixel, float tap_weight) {
-            const float texel_alpha = float((pixel >> 24) & 255U) * tap_weight;
-            alpha += texel_alpha;
-            weight += tap_weight;
-            for (unsigned c = 0; c < 3; ++c) {
-                const float value = float((pixel >> (8 * c)) & 255U);
-                weighted[c] += value * texel_alpha;
-                plain[c] += value * tap_weight;
-            }
-        }
-    };
-    // Per axis: the texels one output texel covers (area average when the
-    // picture shrinks) or the two bilinear taps around it (clamped edges, as
-    // the stock decal's clamped addressing samples it).
-    struct Tap {
-        unsigned index;
-        float weight;
-    };
-    const auto taps = [](unsigned out, unsigned out_size, unsigned in_size, bool shrink) {
-        std::vector<Tap> result;
-        const float ratio = float(in_size) / float(out_size);
-        if (shrink) {
-            const unsigned first = unsigned(std::floor(out * ratio));
-            const unsigned last = std::min(in_size, unsigned(std::ceil((out + 1) * ratio)));
-            for (unsigned index = first; index < last; ++index)
-                result.push_back({index, 1.f});
-            return result;
-        }
-        const float position = std::clamp((out + .5f) * ratio - .5f, 0.f, float(in_size - 1));
-        const unsigned low = unsigned(position), high = std::min(low + 1, in_size - 1);
-        const float along = position - float(low);
-        result.push_back({low, 1 - along});
-        result.push_back({high, along});
-        return result;
-    };
-    std::vector<std::array<float, 4>> resampled(count);
-    for (unsigned y = 0; y < image.height; ++y) {
-        const auto rows = taps(y, image.height, source_h, shrink_y);
-        for (unsigned x = 0; x < image.width; ++x) {
-            const auto columns = taps(x, image.width, source_w, shrink_x);
-            Accumulator sum;
-            for (const auto &row : rows)
-                for (const auto &column : columns)
-                    sum.add(texel(column.index, row.index), row.weight * column.weight);
-            auto &out = resampled[std::size_t(y) * image.width + x];
-            for (unsigned c = 0; c < 3; ++c)
-                out[c] = sum.alpha > 0 ? sum.weighted[c] / sum.alpha : sum.plain[c] / sum.weight;
-            out[3] = sum.alpha / sum.weight;
-        }
-    }
+    const auto resampled = resample_picture(pixels, width, height, image.width, image.height);
     // When a small picture is enlarged, a box blur of the alpha, half a
     // source texel wide each way, rounds the one-bit staircase bilinear
     // filtering alone leaves. A picture as large as the copy is not blurred.
-    const int radius_x = image.width > source_w ? std::max(1, int(image.width / source_w / 2)) : 0;
-    const int radius_y =
-        image.height > source_h ? std::max(1, int(image.height / source_h / 2)) : 0;
+    const int radius_x = image.width > width ? std::max(1, int(image.width / width / 2)) : 0;
+    const int radius_y = image.height > height ? std::max(1, int(image.height / height / 2)) : 0;
     const int w = int(image.width), h = int(image.height);
-    std::vector<float> across(count), blurred(count);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            float sum = 0;
-            for (int k = -radius_x; k <= radius_x; ++k)
-                sum += resampled[std::size_t(y) * w + std::clamp(x + k, 0, w - 1)][3];
-            across[std::size_t(y) * w + x] = sum / float(2 * radius_x + 1);
-        }
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            float sum = 0;
-            for (int k = -radius_y; k <= radius_y; ++k)
-                sum += across[std::size_t(std::clamp(y + k, 0, h - 1)) * w + x];
-            blurred[std::size_t(y) * w + x] = sum / float(2 * radius_y + 1);
-        }
+    std::vector<float> alpha(count);
+    for (std::size_t index = 0; index < count; ++index)
+        alpha[index] = resampled[index][3];
+    if (radius_x > 0) {
+        std::vector<float> across(count);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float sum = 0;
+                for (int k = -radius_x; k <= radius_x; ++k)
+                    sum += alpha[std::size_t(y) * w + std::clamp(x + k, 0, w - 1)];
+                across[std::size_t(y) * w + x] = sum / float(2 * radius_x + 1);
+            }
+        alpha.swap(across);
+    }
+    if (radius_y > 0) {
+        std::vector<float> down(count);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float sum = 0;
+                for (int k = -radius_y; k <= radius_y; ++k)
+                    sum += alpha[std::size_t(std::clamp(y + k, 0, h - 1)) * w + x];
+                down[std::size_t(y) * w + x] = sum / float(2 * radius_y + 1);
+            }
+        alpha.swap(down);
+    }
     image.pixels.resize(count);
-    const auto byte = [](float value) {
-        return std::uint32_t(std::lround(std::clamp(value, 0.f, 255.f)));
-    };
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             const std::size_t index = std::size_t(y) * w + x;
@@ -563,9 +616,7 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
                                    ? decal_corner_fade(u, v, impact_left ? 0.f : 1.f,
                                                        impact_top ? 0.f : 1.f)
                                    : decal_edge_fade(u, v);
-            const auto &colour = resampled[index];
-            image.pixels[index] = byte(colour[0]) | byte(colour[1]) << 8 | byte(colour[2]) << 16 |
-                                  byte(blurred[index] * fade) << 24;
+            image.pixels[index] = pack_rgba(resampled[index], alpha[index] * fade);
         }
     return image;
 }
@@ -603,9 +654,10 @@ PreparedCockpits::PreparedCockpits(
             const auto &loaded = cockpits_.back();
             MW3_LOG(I,
                     "Prepared cockpit loaded: %s from %s, BWMESH%u, %zu batches, %zu glass, "
-                    "%zu screens\n",
+                    "%zu screens, %zu damage\n",
                     loaded.model.c_str(), loaded.pack.c_str(), loaded.mesh.version,
-                    loaded.mesh.batches.size(), loaded.glass.size(), loaded.screens.size());
+                    loaded.mesh.batches.size(), loaded.glass.size(), loaded.screens.size(),
+                    loaded.damage.size());
         } catch (const std::exception &error) {
             std::string code;
             if (const auto *problem = dynamic_cast<const PackVisualError *>(&error))

@@ -71,6 +71,8 @@ bool get_active_surface_key(SurfaceKey *out);
 #undef DrawState // Win32's DrawState macro conflicts with platform::DrawState.
 
 #include <algorithm>
+#include <cctype>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <cfenv>
@@ -1568,6 +1570,7 @@ public:
     reset_pending_ = true;
     prepared_.clear_skin_cache();
     retire_skin_textures();
+    release_cockpit_picture_textures();
     ++group_load_epoch_;
     prepared_bone_history_.clear();
     for (const auto &[index, handle] : surface_normal_textures_)

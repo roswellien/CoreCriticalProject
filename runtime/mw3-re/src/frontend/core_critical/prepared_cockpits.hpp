@@ -80,6 +80,11 @@ struct DecalImage {
 };
 DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned width,
                             unsigned height, DecalLayout layout = DecalLayout::centred);
+// A picture area-averaged down to at most max_size texels a side (alpha-
+// weighted colour), or returned as it is when it already fits. Used for the
+// library pictures cockpit damage batches draw.
+DecalImage fit_picture(const std::vector<std::uint32_t> &pixels, unsigned width, unsigned height,
+                       unsigned max_size);
 // The radial edge fade: 1 inside half the decal's radius, 0 from 0.9 of it
 // outwards, smooth between. `u` and `v` run 0..1 across the decal.
 float decal_edge_fade(float u, float v);

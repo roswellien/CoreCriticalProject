@@ -52,7 +52,6 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   auto draws = cockpits.draw(*cockpit, context, live);
   if (draws.empty())
     return false;
-  ensure_geometry_scene();
   // Emission can still throw: a native screen or decal texture freed under
   // video-memory pressure (#496) makes bind_texture refuse it, and a bad
   // transform or projection is refused too. A throw here would escape the
@@ -62,11 +61,18 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   // this cockpit already emitted; textures it bound stay bound and unused.
   //
   // Producer observations are held back until the emission succeeds, so an
-  // observer never sees a row for a batch that was taken back.
-  const EmissionMark mark = emission_mark();
+  // observer never sees a row for a batch that was taken back. The scope
+  // clears the pointer to the local list however this function is left.
   std::vector<testing::ProducerViewObservation> held_observations;
+  struct HeldObservationScope {
+    std::vector<testing::ProducerViewObservation> *&slot;
+    ~HeldObservationScope() { slot = nullptr; }
+  } held_scope{deferred_producer_observations_};
   deferred_producer_observations_ = &held_observations;
+  std::optional<EmissionMark> mark;
   try {
+    // The pictures first: making one may flush the scene (create_owned_texture
+    // does when a slot is still bound), so the mark is taken only after them.
     if (cockpit->damage.empty())
       prepare_cockpit_decal_textures(live);
     else
@@ -87,11 +93,14 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
           draw.texture_alpha = true;
         }
       }
-      emit_gpu_prepared(draw, context, fog);
     }
+    ensure_geometry_scene();
+    mark = emission_mark();
+    for (const auto &draw : draws)
+      emit_gpu_prepared(draw, context, fog);
   } catch (const std::exception &error) {
-    deferred_producer_observations_ = nullptr;
-    rewind_emission(mark);
+    if (mark)
+      rewind_emission(*mark);
     cockpits.disable(*cockpit, error);
     return false;
   }
@@ -107,11 +116,12 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
 // (make_decal_image says how it is made). Its source is the picture as its
 // texture library holds it, read again by name at full precision: with an HD
 // texture bank installed that is the HD picture with its 8-bit alpha, which
-// the game's own upload narrows to ARGB4444. Only when no library has it are
-// the uploaded pixels used. Made once per picture (and again if the uploaded
-// texture changes); nothing else draws these copies, so no other texture's
-// filtering or look changes. A released picture is refused exactly as
-// bind_texture refuses it.
+// the game's own upload narrows to ARGB4444. The uploaded pixels are used when
+// no library has it or the read is unusable. Made once per picture (and again
+// if the uploaded texture changes); nothing else draws these copies, so no
+// other texture's filtering or look changes. Only a released picture disables
+// the cockpit, exactly as bind_texture refuses it; a copy that can't be made
+// falls back to drawing the uploaded picture itself.
 struct CockpitDecalTexture {
   std::int32_t handle = -1;
   std::uint64_t source_version = 0, version = 0;
@@ -122,43 +132,94 @@ testing::DecalPictureReader decal_picture_reader_ = zvid::read_full_precision_te
 
 // Ours (#971): the texture libraries' full-precision picture a cockpit damage
 // batch draws, by the name its texture names (damage_library_name: an
-// installed HD bank's cpit_crack01 with its 8-bit alpha, say), or -1 when no
-// library holds that name. Read once per
-// name on the first cockpit frame and kept at its full size, 8-bit.
+// installed HD bank's cpit_crack01 with its 8-bit alpha, say), or -1 for the
+// batch's own texture. The lookup is case-insensitive across every loaded
+// texture library, as the game's own is, so the cache is keyed by the
+// lowercased name. Only a picture that carries alpha is used: an opaque
+// library texture whose name happens to match keeps the pack's own art. Read
+// once per name on the first cockpit frame, area-averaged down to at most
+// kDecalImageMaxSize a side, 8-bit. A picture that can't be made is logged
+// once and falls back to the batch's own texture.
 struct CockpitLibraryTexture {
   std::int32_t handle = -1;
   std::uint64_t version = 0;
 };
 std::map<std::string, CockpitLibraryTexture> cockpit_library_textures_;
 
-std::int32_t cockpit_library_texture(const std::string &name) {
+std::int32_t cockpit_library_texture(const std::string &texture_name) {
+  std::string name = texture_name;
+  std::transform(name.begin(), name.end(), name.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  const auto alive = [&](const CockpitLibraryTexture &copy) {
+    return copy.handle >= 0 && std::size_t(copy.handle) < textures_.size() &&
+           !textures_[copy.handle].pixels.empty() &&
+           textures_[copy.handle].version == copy.version;
+  };
   const auto known = cockpit_library_textures_.find(name);
   if (known != cockpit_library_textures_.end()) {
-    const auto &cached = known->second;
-    if (cached.handle < 0)
-      return -1;
-    if (std::size_t(cached.handle) < textures_.size() &&
-        !textures_[cached.handle].pixels.empty() &&
-        textures_[cached.handle].version == cached.version)
-      return cached.handle;
+    if (known->second.handle < 0 || alive(known->second))
+      return known->second.handle;
   }
   auto &cached = cockpit_library_textures_[name];
+  const auto previous = cached;
   cached = {};
   std::vector<std::uint32_t> pixels;
   std::int32_t width = 0, height = 0;
   if (name.empty() || !decal_picture_reader_ ||
       !decal_picture_reader_(name.c_str(), &width, &height, &pixels) || width <= 0 ||
       height <= 0 || pixels.size() != std::size_t(width) * std::size_t(height)) {
-    MW3_LOG(I, "Prepared cockpit damage texture %s: no library picture; drawn opaque\n",
+    MW3_LOG(I, "Prepared cockpit damage texture %s: no library picture; the batch draws its "
+               "own texture\n",
             name.c_str());
     return -1;
   }
-  MW3_LOG(I, "Prepared cockpit damage texture %s: full-precision library image %dx%d\n",
-          name.c_str(), width, height);
-  cached.handle = create_owned_texture(width, height, std::move(pixels), vk::TextureSource::guest,
-                                       mw34::texture_staging::Pack16::none);
-  cached.version = textures_.at(cached.handle).version;
+  const bool carries_alpha = std::any_of(pixels.begin(), pixels.end(),
+                                         [](std::uint32_t pixel) { return pixel >> 24 != 255U; });
+  if (!carries_alpha) {
+    MW3_LOG(I, "Prepared cockpit damage texture %s: the library picture has no alpha; the "
+               "batch draws its own texture\n",
+            name.c_str());
+    return -1;
+  }
+  try {
+    auto picture = fit_picture(pixels, unsigned(width), unsigned(height), kDecalImageMaxSize);
+    cached.handle = create_owned_texture(int(picture.width), int(picture.height),
+                                         std::move(picture.pixels), vk::TextureSource::guest,
+                                         mw34::texture_staging::Pack16::none);
+    cached.version = textures_.at(cached.handle).version;
+    MW3_LOG(I, "Prepared cockpit damage texture %s: full-precision library image %dx%d, "
+               "drawn %ux%u\n",
+            name.c_str(), width, height, textures_.at(cached.handle).width,
+            textures_.at(cached.handle).height);
+  } catch (const std::exception &error) {
+    cached = {};
+    MW3_LOG(W, "Prepared cockpit damage texture %s: the library picture %dx%d could not be "
+               "made (%s); the batch draws its own texture\n",
+            name.c_str(), width, height, error.what());
+    return -1;
+  }
+  // As for decal copies: an old copy still alive (a slot republished by a
+  // later path without new pixels) is released at the next scene boundary,
+  // never mid-emission (#395).
+  if (alive(previous))
+    retiring_skin_textures_.push_back(previous.handle);
   return cached.handle;
+}
+
+// Mission teardown (reset_scene_resources): the cached copies and misses
+// belong to the mission's libraries, so they are freed and forgotten.
+void release_cockpit_picture_textures() {
+  const auto release = [&](std::int32_t handle, std::uint64_t version) {
+    if (handle >= 0 && std::size_t(handle) < textures_.size() &&
+        textures_[handle].version == version)
+      textures_[handle] = {};
+  };
+  for (const auto &[name, copy] : cockpit_library_textures_)
+    release(copy.handle, copy.version);
+  for (const auto &[key, copy] : cockpit_decal_textures_)
+    release(copy.handle, copy.version);
+  cockpit_library_textures_.clear();
+  cockpit_decal_textures_.clear();
 }
 
 // Every crack and ding picture the cockpit has is made ready on the first
@@ -186,38 +247,53 @@ std::int32_t cockpit_decal_texture(std::int32_t source_handle, bool quarter) {
                           textures_[cached.handle].version == cached.version;
   if (copy_alive && cached.source_version == source.version)
     return cached.handle;
+  // A copy that could not be made draws the uploaded picture until it changes.
+  if (cached.handle == source_handle && cached.source_version == source.version)
+    return source_handle;
   const auto source_version = source.version;
   const std::string name = source.name;
   std::vector<std::uint32_t> library_pixels;
   std::int32_t library_width = 0, library_height = 0;
-  const bool from_library = !name.empty() && decal_picture_reader_ &&
-                            decal_picture_reader_(name.c_str(), &library_width, &library_height,
-                                                  &library_pixels);
+  const bool from_library =
+      !name.empty() && decal_picture_reader_ &&
+      decal_picture_reader_(name.c_str(), &library_width, &library_height, &library_pixels) &&
+      library_width > 0 && library_height > 0 &&
+      library_pixels.size() == std::size_t(library_width) * std::size_t(library_height);
   const auto layout = quarter ? DecalLayout::quarter : DecalLayout::centred;
   // Read through textures_ again: the library read may run game code, and
   // `source` must not be held across it.
   const auto &uploaded = textures_.at(source_handle);
-  auto image = from_library ? make_decal_image(library_pixels, unsigned(library_width),
-                                               unsigned(library_height), layout)
-                            : make_decal_image(uploaded.pixels, uploaded.width, uploaded.height,
-                                               layout);
-  MW3_LOG(I, "Prepared cockpit decal picture %s: %s %dx%d, drawn %ux%u%s\n",
-          name.empty() ? "(unnamed)" : name.c_str(),
-          from_library ? "full-precision library image" : "uploaded pixels",
-          from_library ? library_width : int(uploaded.width),
-          from_library ? library_height : int(uploaded.height), image.width, image.height,
-          quarter ? " as a quarter crack" : "");
+  const int shown_width = from_library ? library_width : int(uploaded.width);
+  const int shown_height = from_library ? library_height : int(uploaded.height);
+  const auto old_handle = cached.handle;
+  try {
+    auto image = from_library ? make_decal_image(library_pixels, unsigned(library_width),
+                                                 unsigned(library_height), layout)
+                              : make_decal_image(uploaded.pixels, uploaded.width,
+                                                 uploaded.height, layout);
+    MW3_LOG(I, "Prepared cockpit decal picture %s: %s %dx%d, drawn %ux%u%s\n",
+            name.empty() ? "(unnamed)" : name.c_str(),
+            from_library ? "full-precision library image" : "uploaded pixels", shown_width,
+            shown_height, image.width, image.height, quarter ? " as a quarter crack" : "");
+    // Smooth alpha stays 8-bit: never narrowed to a 16-bit format.
+    cached.handle = create_owned_texture(int(image.width), int(image.height),
+                                         std::move(image.pixels), vk::TextureSource::guest,
+                                         mw34::texture_staging::Pack16::none);
+    cached.version = textures_.at(cached.handle).version;
+  } catch (const std::exception &error) {
+    MW3_LOG(W, "Prepared cockpit decal picture %s: its copy could not be made (%s); the "
+               "uploaded picture is drawn\n",
+            name.empty() ? "(unnamed)" : name.c_str(), error.what());
+    cached.handle = source_handle;
+    cached.version = 0;
+  }
+  cached.source_version = source_version;
   // A changed picture gets a new slot. The old copy may be bound by draws
   // already in this scene, and releasing or rewriting it now would flush the
-  // scene mid-emission (#395), so it is released at the next scene boundary.
-  if (copy_alive)
-    retiring_skin_textures_.push_back(cached.handle);
-  // Smooth alpha stays 8-bit: never narrowed to a 16-bit format.
-  cached.handle = create_owned_texture(int(image.width), int(image.height),
-                                       std::move(image.pixels), vk::TextureSource::guest,
-                                       mw34::texture_staging::Pack16::none);
-  cached.version = textures_.at(cached.handle).version;
-  cached.source_version = source_version;
+  // scene mid-emission (#395), so it is released at the next scene boundary,
+  // and only once its replacement exists.
+  if (copy_alive && old_handle != cached.handle)
+    retiring_skin_textures_.push_back(old_handle);
   return cached.handle;
 }
 
@@ -234,9 +310,11 @@ EmissionMark emission_mark() const {
 }
 
 void rewind_emission(const EmissionMark &mark) {
-  scene_.draws.erase(scene_.draws.begin() + std::ptrdiff_t(mark.draws), scene_.draws.end());
-  scene_.order.erase(scene_.order.begin() + std::ptrdiff_t(mark.order), scene_.order.end());
-  scene_.vertices.resize(mark.vertices);
+  // The mark is taken after every step that may flush, so the scene only grew
+  // since; the bounds are kept anyway rather than trusted.
+  scene_.draws.resize(std::min(scene_.draws.size(), mark.draws));
+  scene_.order.resize(std::min(scene_.order.size(), mark.order));
+  scene_.vertices.resize(std::min(scene_.vertices.size(), mark.vertices));
   prepared_batches_ = mark.batches;
   gpu_prepared_vertices_ = mark.gpu_vertices;
   prepared_reference_vertices_ = mark.reference_vertices;
