@@ -29,7 +29,7 @@ bool active_up_to(const zcls::Node *node, const zcls::Node *root) {
             return false;
         if (node == root)
             return true;
-        if (node->parent_count() < 1)
+        if (node->parent_count() < 1 || !node->parents)
             return false;
         node = node->parents[0];
     }
@@ -89,9 +89,9 @@ platform::CockpitLiveState read_cockpit_live_state(zcls::Node &root) {
 }
 
 bool draw_prepared_cockpit(zcls::Node &root) {
-    // Only a library tree's root can be a cockpit root; everything else, and
-    // every renderer without a loaded cockpit for it, stops at this one query.
-    if (!root.source_asset_root)
+    // Only the tree hud_model loaded can be a cockpit root; everything else,
+    // and every renderer without a loaded cockpit for it, stops at this test.
+    if (!root.loaded_as_cockpit)
         return false;
     auto *renderer = zvid::render3d();
     if (!renderer || renderer->geometry_mode() == cc::geometry::Mode::legacy ||

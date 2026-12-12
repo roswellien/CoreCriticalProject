@@ -597,6 +597,7 @@ static void check_pack_cockpit_loads(const WritePack &write_pack,
         mech->source_asset_root = true;
         hud->source_asset = hud_asset;
         hud->source_asset_root = true;
+        hud->loaded_as_cockpit = true; // As mech3::hud_model marks it.
         const auto owner = cc_mw3_re::cockpit_owner(hud);
         require(owner && owner->model == "alpha" && owner->mech_root == mech.get(),
                 "An own cockpit was not keyed by its mech");
@@ -624,6 +625,31 @@ static void check_pack_cockpit_loads(const WritePack &write_pack,
         mech_asset->name = "mech_alpha.flt";
         own->source_asset_root = true;
         require(!cc_mw3_re::cockpit_owner(own), "A node of the mech's own tree was a cockpit");
+        // The live false match: lod_switch hangs the distance-LOD tree's clone
+        // (its own library root, asset mech_alpha_1.flt) under the mech root,
+        // so by asset and parent it looks like a cockpit under a torso. Only
+        // the tree hud_model loaded is one.
+        {
+            const auto lod_asset = std::make_shared<zcls::SourceAsset>();
+            lod_asset->name = "mech_alpha_1.flt";
+            auto *lod = zcls::object3d_create();
+            require(lod && zcls::object3d_add_child(mech.get(), lod) == 0,
+                    "Cockpit owner fixture could not hang the LOD tree");
+            lod->source_asset = lod_asset;
+            lod->source_asset_root = true;
+            require(!cc_mw3_re::cockpit_owner(lod) && !valid->cockpits().binding_for(lod),
+                    "A distance-LOD mech tree under the mech root was taken as a cockpit");
+            lod->loaded_as_cockpit = true;
+            require(cc_mw3_re::cockpit_owner(lod)->model == "alpha",
+                    "The LOD fixture does not otherwise pass as a cockpit");
+            require(zcls::object3d_remove_child(mech.get(), lod) == 0,
+                    "Cockpit owner fixture could not detach the LOD tree");
+            zcls::tree_destroy(lod);
+        }
+        hud->loaded_as_cockpit = false;
+        require(!cc_mw3_re::cockpit_owner(hud),
+                "A cockpit-shaped tree hud_model did not load was taken as a cockpit");
+        hud->loaded_as_cockpit = true;
         require(zcls::object3d_add_child(other.get(), hud) == 0 && hud->parent_count() == 2,
                 "Cockpit owner fixture could not share the root");
         require(!cc_mw3_re::cockpit_owner(hud), "A shared root was taken as a cockpit");

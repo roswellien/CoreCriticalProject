@@ -114,6 +114,7 @@ struct CockpitTree {
     torso = add("torso", mech.get(), mech_asset);
     root = add("cockpit", torso, hud_asset);
     root->source_asset_root = true;
+    root->loaded_as_cockpit = true;  // as mech3::hud_model marks it
     glass = add("window", root, hud_asset);
     screen = add("cpit_ania", root, hud_asset);
     grill = add("grill", root, hud_asset);
@@ -218,24 +219,56 @@ TEST(cockpit_hook_false_draws_the_native_subtree) {
   WalkFixture fixture;
   CockpitTree tree;
   fixture.renderer.cockpit_root = tree.root;
-  // The pre-971 path: a root that is no library root is never offered.
-  tree.root->source_asset_root = false;
+  // The pre-971 path: a root hud_model did not load is never offered.
+  tree.root->loaded_as_cockpit = false;
   fixture.render(tree);
   const auto expected = g_drawn;
   const auto expected_texture = tree.screen_piece.material.texture;
   EXPECT(fixture.renderer.queries == 0);
   EXPECT(expected.size() == 4 && drew("window") && drew("cpit_ania") && drew("crack01"));
   // Answering false: the same native draws in the same order.
-  tree.root->source_asset_root = true;
+  tree.root->loaded_as_cockpit = true;
   tree.screen_piece.material.texture = &tree.screen_entries[0];
   fixture.render(tree);
   EXPECT(fixture.renderer.queries == 1 && fixture.renderer.submits == 0);
   EXPECT(g_drawn == expected);
   EXPECT(tree.screen_piece.material.texture == expected_texture);
-  // Legacy geometry stops before the query.
+  // The live state was not read: reading it steps the screen cycle, which
+  // would leave index 1 and this frame even though frame 0's picture is the
+  // same one.
+  EXPECT(tree.cycle.index == 0.0f && tree.cycle.frame == 0xffffffffu);
+  // Legacy geometry stops before the query, and steps nothing either.
   fixture.renderer.mode = cc::geometry::Mode::legacy;
   fixture.render(tree);
   EXPECT(fixture.renderer.queries == 1 && g_drawn == expected);
+  EXPECT(tree.cycle.index == 0.0f && tree.cycle.frame == 0xffffffffu);
+}
+
+TEST(cockpit_hook_ignores_a_distance_lod_tree) {
+  WalkFixture fixture;
+  CockpitTree tree;
+  // lod_switch hangs the distance-LOD tree's clone under the mech root: a
+  // library root of another asset of the same mech, as a cockpit is under the
+  // torso. hud_model never loaded it, so it is never offered and its subtree
+  // draws natively, even to a renderer that would take it.
+  auto lod_asset = std::make_shared<zcls::SourceAsset>();
+  lod_asset->name = "mech_alpha_1.flt";
+  zcls::Node* lod = tree.add("alpha_lod", tree.mech.get(), lod_asset);
+  lod->source_asset_root = true;
+  zcls::Node* lod_part = tree.add("lod_part", lod, lod_asset);
+  NativePiece lod_piece;
+  lod_part->model = &lod_piece.model;
+  for (zcls::Node* node : {lod, lod_part}) {
+    node->set_flags(node->flags() | 0x80004u);
+    node->put<uint32_t>(0x2c, node->get<uint32_t>(0x2c) & ~1u);
+  }
+  zcls::node_set_active(tree.root, 0);
+  fixture.renderer.cockpit_root = lod;
+  fixture.renderer.answer = true;
+  fixture.render(tree);
+  lod_part->model = nullptr;
+  EXPECT(fixture.renderer.queries == 0 && fixture.renderer.submits == 0);
+  EXPECT(g_drawn.size() == 1 && drew("lod_part"));
 }
 
 TEST(cockpit_hook_true_skips_the_native_subtree) {

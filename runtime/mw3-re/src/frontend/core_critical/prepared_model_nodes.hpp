@@ -26,6 +26,8 @@ inline const zcls::Node *source_root(const zcls::Node *node, bool allow_detached
         // mech tree. Their highest same-asset node is still a usable visual root.
         if (root->parent_count() == 0)
             return allow_detached_subtree ? root : nullptr;
+        if (!root->parents || !root->parents[0])
+            return nullptr;
         if (root->parents[0]->source_asset != node->source_asset)
             return allow_detached_subtree ? root : nullptr;
         root = root->parents[0];

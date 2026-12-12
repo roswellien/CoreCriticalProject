@@ -141,6 +141,7 @@ struct Tree {
         torso = add("torso", mech.get(), mech_asset);
         root = add("cockpit", torso, hud_asset);
         root->source_asset_root = true;
+        root->loaded_as_cockpit = true; // As mech3::hud_model marks it.
         glass = add("window", root, hud_asset);
         screen = add("cpit_ania", root, hud_asset);
         grill = add("grill", root, hud_asset);
@@ -493,13 +494,13 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
     }
     {
         // 6. No binding: the native cockpit is drawn exactly as before the
-        //    hook (a root that is no library root never reaches it).
+        //    hook (a root hud_model did not load never reaches it).
         auto renderer = make("partial", {});
         Walk walk;
         Tree tree(*renderer);
         const auto hooked = walk.render(*renderer, tree);
         const auto drawn = g_native_draws;
-        tree.root->source_asset_root = false;
+        tree.root->loaded_as_cockpit = false;
         const auto pre_hook = walk.render(*renderer, tree);
         require(hooked == pre_hook && drawn == g_native_draws && drawn.size() == 3 &&
                     renderer->geometry_statistics().cockpit_batches == 0,

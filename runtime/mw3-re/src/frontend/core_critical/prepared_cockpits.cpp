@@ -345,11 +345,15 @@ CockpitMarks read_cockpit_marks(const std::string &text) {
 }
 
 std::optional<CockpitOwner> cockpit_owner(const zcls::Node *cockpit_root) {
-    // A cockpit root is the root of its own library tree (mechlib_load flags
-    // it, cls_mechlib.cpp:216-224), hung directly on the mech's torso.
-    if (!cockpit_root || !cockpit_root->source_asset_root || !cockpit_root->source_asset)
+    // A cockpit root is the tree mech3::hud_model loaded for a mech (its own
+    // _hud.flt or a borrowed stock cockpit), hung directly on the mech's torso
+    // by Torso::set_cockpit. The load flag is what identifies it: a distance-LOD
+    // tree (mech_<chassis>_1.flt) hung under the mech root by lod_switch is
+    // also a library root under another asset of the same mech.
+    if (!cockpit_root || !cockpit_root->loaded_as_cockpit || !cockpit_root->source_asset_root ||
+        !cockpit_root->source_asset)
         return std::nullopt;
-    if (cockpit_root->parent_count() != 1 || !cockpit_root->parents[0])
+    if (cockpit_root->parent_count() != 1 || !cockpit_root->parents || !cockpit_root->parents[0])
         return std::nullopt;
     const zcls::Node *torso = cockpit_root->parents[0];
     if (!torso->source_asset || torso->source_asset == cockpit_root->source_asset)

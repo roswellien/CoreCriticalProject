@@ -51,6 +51,12 @@ struct Node {                      // 0xd4-byte pool slot
   std::shared_ptr<const SourceAsset> source_asset;
   bool source_asset_root = false;
   std::string source_asset_root_name; // Original name survives a death rename.
+  // Ours (#971): set by mech3::hud_model on the cockpit tree it returns, the
+  // mech's own _hud.flt or a borrowed stock cockpit. Only such a root can be
+  // replaced by a pack's HD cockpit; a distance-LOD mech tree hung under the
+  // mech root looks the same by asset and parent, so the flag tells them apart.
+  // Never copied by copy_node_base: a clone is not the loaded cockpit.
+  bool loaded_as_cockpit = false;
   uint32_t source_model_vertices = 0;
   int32_t prepared_skin_index = 0; // Host-only per-instance visual selection.
   std::uint64_t fixture_life = 0; // Never serialized or copied by copy_node_base.
