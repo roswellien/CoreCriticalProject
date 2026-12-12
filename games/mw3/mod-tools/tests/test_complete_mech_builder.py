@@ -84,7 +84,9 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 with self.subTest(lod=suffix, field=field):
                     value = json.loads(original)
                     values = value["models"][0][field]
-                    sample = values[0] if values else {"x": 0, "y": 0, "z": 1}
+                    # Repeat a point the model already has, so the cockpit's
+                    # vertex box still holds its explicit eye.
+                    sample = values[0] if values else value["models"][0]["vertices"][0]
                     values.extend([sample] * (1024 - len(values)))
                     if field == "morphs":
                         value["models"][0]["vertices"] = [sample] * 1024
@@ -595,6 +597,38 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 "control",
             ),
             ("payload/visuals/colour.bwtex", lambda b: b[:20], "prepared"),
+            # An own cockpit needs an explicit eye inside its own model.
+            (
+                "payload/mod/zbd/dfn_bastion.zrd",
+                lambda b: b.replace(b'"camera" ("attach" ("desired_pos" (0.0 0.02 0.0)))\n', b""),
+                "cockpit eye (camera attach desired_pos) is required",
+            ),
+            (
+                "payload/mod/zbd/dfn_bastion.zrd",
+                lambda b: b.replace(b"(0.0 0.02 0.0)", b"(0.0 2.0 0.0)"),
+                "cockpit eye is the game default",
+            ),
+            (
+                "payload/mod/zbd/dfn_bastion.zrd",
+                lambda b: b.replace(b"(0.0 0.02 0.0)", b"(0.0 5.0 0.0)"),
+                "cockpit eye is outside the cockpit",
+            ),
+            # Cockpit materials use own images, and no payload image may replace a
+            # stock cockpit image (existing rules, cockpit cases).
+            (
+                "payload/mod/zbd/mechlib/materials.json",
+                lambda b: b.replace(
+                    b"[", b'[{"Textured": {"texture_name": "cpit_anib", "ptr": 1}},', 1
+                ),
+                "own named image",
+            ),
+            (
+                "payload/mod/zbd/named-overlays.json",
+                lambda b: b.replace(
+                    b'"images": [', b'"images": [{"name": "cpit_anib", "file": "icons/grey.zimg"},'
+                ),
+                "cannot replace another mech/global image: cpit_anib",
+            ),
         ]
         for i, (name, mutate, message) in enumerate(mutations):
             with self.subTest(mutation=name, expected=message):
@@ -625,6 +659,156 @@ class CompleteMechBuilderTests(unittest.TestCase):
         os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
         "requires the built native checker and admitted stock",
     )
+    def test_own_cockpit_eye_is_finite_and_inside_by_margin(self):
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        stock = Path(os.environ["MW3_COMPLETE_STOCK"])
+        builder = self.builder()
+        source = self.root / "eye-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        definition = source / "payload/mod/zbd/dfn_bastion.zrd"
+        original = definition.read_bytes()
+        fixture_eye = b"(0.0 0.02 0.0)"
+        self.assertIn(fixture_eye, original)
+
+        def check_eye(name, eye, message=None):
+            definition.write_bytes(original.replace(fixture_eye, eye))
+            output = self.root / name
+            with self.subTest(eye=eye, expected=message or "admitted"):
+                if message is None:
+                    archive = builder.build_complete_mech(
+                        source, output, native_runtime=runtime, stock_root=stock
+                    )
+                    self.assertTrue(archive.is_file())
+                    return
+                with self.assertRaises(pack_builder.PackBuildError) as refused:
+                    builder.build_complete_mech(
+                        source, output, native_runtime=runtime, stock_root=stock
+                    )
+                self.assertIn(message.lower(), str(refused.exception).lower())
+                self.assertEqual(list(output.glob("*.mw3pack")), [])
+
+        # 1e999 overflows the reader's float to infinity on either axis.
+        check_eye("plus-infinity", b"(1e999 0.02 0.0)", "cockpit eye is not finite")
+        check_eye("minus-infinity", b"(0.0 0.02 -1e999)", "cockpit eye is not finite")
+        # The fixture cockpit's box is x and z -0.075..0.075. The eye may sit up to
+        # 0.25 outside it, edge included: 0.325 is admitted and 0.326 is not.
+        check_eye("margin-edge", b"(0.325 0.02 0.0)")
+        check_eye("margin-edge-opposite", b"(-0.325 0.02 0.325)")
+        check_eye("past-margin", b"(0.326 0.02 0.0)", "cockpit eye is outside the cockpit")
+
+        # A rotated facade part with no vertices must not stretch the cockpit box:
+        # model_box would mirror its unset box into an infinite one.
+        cockpit_path = source / "payload/mod/zbd/mechlib/mech_bastion_hud.flt.json"
+        cockpit = json.loads(cockpit_path.read_text(encoding="utf-8"))
+        empty_model = dict(cockpit["models"][0])
+        empty_model.update(
+            model_type="Facade",
+            vertices=[],
+            polygons=[],
+            polygons_ptr=0,
+            vertices_ptr=0,
+            bbox_diag=0,
+        )
+        cockpit["models"].append(empty_model)
+        empty_node = json.loads(json.dumps(cockpit["nodes"][0]))
+        empty_node.update(
+            name="bastion_empty", model_index=1, parent_indices=[0], child_indices=[], index=2
+        )
+        transform = empty_node["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        transform["rotate"] = {"x": 0.3, "y": 0.4, "z": 0.5}
+        cockpit["nodes"][0]["child_indices"] = [1]
+        cockpit["nodes"].append(empty_node)
+        cockpit_path.write_text(json.dumps(cockpit), encoding="utf-8")
+        check_eye("empty-part-in-box", fixture_eye)
+        check_eye("empty-part-far", b"(0.0 5.0 0.0)", "cockpit eye is outside the cockpit")
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
+    def test_cockpit_is_own_or_borrowed_and_may_carry_an_hd_visual(self):
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        stock = Path(os.environ["MW3_COMPLETE_STOCK"])
+        builder = self.builder()
+
+        def build(source, name):
+            return builder.build_complete_mech(
+                source, self.root / name, native_runtime=runtime, stock_root=stock
+            )
+
+        def refused(source, name, message):
+            with self.assertRaises(pack_builder.PackBuildError) as refusal:
+                build(source, name)
+            self.assertIn(message.lower(), str(refusal.exception).lower())
+            self.assertEqual(list((self.root / name).glob("*.mw3pack")), [])
+
+        # Borrow Orion's stock cockpit. Its cage node is the stock tree's root,
+        # and the stock eye is kept, so no own cockpit tree is needed.
+        source = self.root / "borrow-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        mod = source / "payload/mod/zbd"
+        own_cockpit = mod / "mechlib/mech_bastion_hud.flt.json"
+        own_cockpit_bytes = own_cockpit.read_bytes()
+        shares_path = mod / "mech-stock-shares.json"
+        shares = json.loads(shares_path.read_text(encoding="utf-8"))
+        shares["shares"].append(
+            {"mech": "bastion", "kind": "cockpit", "slot": "hud", "stock": "mech_orion_hud"}
+        )
+        shares_path.write_text(json.dumps(shares, indent=2) + "\n", encoding="utf-8")
+        definition = mod / "dfn_bastion.zrd"
+        # Drop the eye too: a borrowed cockpit may omit it.
+        borrowed_definition = definition.read_bytes().replace(
+            b'("bastion_cage")', b'("mech_orion_hud.flt")'
+        )
+        eye_line = b'"camera" ("attach" ("desired_pos" (0.0 0.02 0.0)))\n'
+        self.assertIn(eye_line, borrowed_definition)
+        definition.write_bytes(borrowed_definition.replace(eye_line, b""))
+        own_cockpit.unlink()
+        self.assertTrue(build(source, "borrowed").is_file())
+        # Own and borrowed together is ambiguous.
+        own_cockpit.write_bytes(own_cockpit_bytes)
+        refused(source, "both", "cockpit.hud: both own and shared")
+        # Neither own nor borrowed leaves the mech without a cockpit.
+        own_cockpit.unlink()
+        shares["shares"].pop()
+        shares_path.write_text(json.dumps(shares, indent=2) + "\n", encoding="utf-8")
+        refused(source, "neither", "cockpit.hud: missing own resource or explicit stock share")
+
+        # An own cockpit with one HD cockpit visual is admitted and packaged.
+        source = self.root / "visual-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        visuals = source / "payload/visuals"
+        (visuals / "cockpit.bwmesh").write_bytes(b"placeholder cockpit mesh")
+        (visuals / "cockpit.bwtex").write_bytes(b"placeholder cockpit textures")
+        marks = {"version": 1, "glass": ["bastion_glass"]}
+        (visuals / "cockpit_marks.json").write_text(json.dumps(marks), encoding="utf-8")
+        manifest_path = source / "payload/pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["min_engine_version"] = "1.0.0"
+        cockpit_visual = {
+            "target": "mech-model:bastion",
+            "kind": "cockpit",
+            "needs_gameplay": True,
+            "files": {
+                "mesh": "visuals/cockpit.bwmesh",
+                "textures": "visuals/cockpit.bwtex",
+                "marks": "visuals/cockpit_marks.json",
+            },
+        }
+        manifest["visuals"].append(cockpit_visual)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        archive = build(source, "hd-cockpit")
+        with zipfile.ZipFile(archive) as packed:
+            self.assertIn("visuals/cockpit_marks.json", packed.namelist())
+        # A second cockpit visual on the same model is refused.
+        manifest["visuals"].append(cockpit_visual)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        refused(source, "two-cockpits", "one own cockpit visual")
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
     def test_native_leg_topology(self):
         source = self.root / "source"
         shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
@@ -647,6 +831,14 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 ("zero-thigh", "zero-length leg segments"),
                 ("lateral-thigh", "zero-length leg segments"),
                 ("zero-calf", "zero-length leg segments"),
+                # "lateral-calf" leaves the ankle at (1, 0, 0) in the calf frame: an
+                # X-only segment the YZ length refuses. "rotated-lateral-calf" gives
+                # lthigh a Matrix transform holding a half turn about Z, so the ankle
+                # is (0.5, 0, 0) in the calf frame only when inverse_point's rotation
+                # terms are applied; ignoring them would give about (-0.5, 3.8, 0),
+                # which the YZ length would admit.
+                ("lateral-calf", "zero-length leg segments"),
+                ("rotated-lateral-calf", "zero-length leg segments"),
             ):
                 with self.subTest(lod=lod, case=case):
                     tree = json.loads(original)
@@ -669,12 +861,28 @@ class CompleteMechBuilderTests(unittest.TestCase):
                         nodes[indices[parent]]["child_indices"].append(index)
                     elif case == "cycle":
                         foot["child_indices"].append(indices["hip"])
+                    elif case == "rotated-lateral-calf":
+                        # Half turn about Z on lthigh: r00 = r11 = -1, r22 = 1, the
+                        # other rotation entries 0, the r3x entries the translation.
+                        matrix = {
+                            "r00": -1, "r01": 0, "r02": 0,
+                            "r10": 0, "r11": -1, "r12": 0,
+                            "r20": 0, "r21": 0, "r22": 1,
+                            "r30": -1, "r31": -0.6, "r32": 0,
+                        }  # fmt: skip
+                        thigh = nodes[indices["lthigh"]]
+                        thigh["data"]["Object3d"]["transform"] = {"Matrix": matrix}
+                        transform = foot["data"]["Object3d"]["transform"]
+                        transform["RotateTranslateScale"]["translate"] = dict(
+                            zip("xyz", (-1.5, 1.3, 0.2))
+                        )
                     else:
-                        child = foot if case == "zero-calf" else calf
+                        child = foot if case in ("zero-calf", "lateral-calf") else calf
                         position = {
                             "zero-thigh": (0, 0, 0),
                             "lateral-thigh": (1, 0, 0),
                             "zero-calf": (-1, -2.5, 0.2),
+                            "lateral-calf": (0, -2.5, 0.2),
                         }[case]
                         transform = child["data"]["Object3d"]["transform"]
                         transform["RotateTranslateScale"]["translate"] = dict(zip("xyz", position))

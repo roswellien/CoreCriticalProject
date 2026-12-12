@@ -1,0 +1,178 @@
+using System.IO;
+using System.Text.Json.Nodes;
+using MW3RemasterLauncher.Core;
+
+namespace CoreCriticalModStudio.Core;
+
+public sealed record InspectedObject(string Name, string Material, int Triangles);
+public sealed record SourceInspection(int Lod, IReadOnlyList<InspectedObject> Objects,
+    string Geometry);
+public sealed record BridgeConversion(string Output, string Report);
+
+/// <summary>Runs one bridge command; the caller owns the geometry's temporary folder.</summary>
+public sealed class BridgeClient
+{
+    // Blender has a 300-second deadline inside the bridge; the extra minute covers Python
+    // startup and writing the normalized scene JSON.
+    public static readonly TimeSpan InspectTimeout = TimeSpan.FromMinutes(6);
+
+    // Conversion exports up to two Blender LODs sequentially, so double the inspect deadline.
+    public static readonly TimeSpan ConvertTimeout = TimeSpan.FromMinutes(12);
+
+    private readonly string bridgePath;
+    private readonly Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run;
+
+    public BridgeClient(ModStudioLayout layout)
+    {
+        bridgePath = layout.BridgePath;
+        var client = new ContentToolClient(layout.PythonExecutable);
+        run = (arguments, timeout, cancellation) =>
+            client.RunAsync(arguments, cancellation, timeout);
+    }
+
+    // The runner seam exercises argument construction and error handling without Python or Blender.
+    public BridgeClient(string bridgePath,
+        Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run)
+    {
+        this.bridgePath = bridgePath;
+        this.run = run;
+    }
+
+    public async Task<SourceInspection> InspectAsync(string projectPath, int lod,
+        string geometryPath, string? blender, CancellationToken cancellation = default)
+    {
+        if (lod is < 0 or > 1) throw new ArgumentOutOfRangeException(nameof(lod));
+        var arguments = new List<string>
+        {
+            "-I", bridgePath, "inspect-source", "--project", Path.GetFullPath(projectPath),
+            "--lod", lod.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "--geometry-out", Path.GetFullPath(geometryPath)
+        };
+        if (!string.IsNullOrWhiteSpace(blender)) arguments.AddRange(["--blender", blender]);
+        JsonObject result;
+        try
+        {
+            result = await run(arguments, InspectTimeout, cancellation);
+        }
+        catch (ContentToolException error)
+        {
+            throw BridgeException.FromResult(error.Result, error);
+        }
+        if (result["ok"]?.GetValue<bool>() != true) throw BridgeException.FromResult(result);
+        var actualLod = result["lod"]?.GetValue<int>();
+        var geometry = result["geometry"]?.GetValue<string>();
+        if (actualLod != lod || result["objects"] is not JsonArray objects
+            || string.IsNullOrWhiteSpace(geometry)
+            || !Path.GetFullPath(geometry).Equals(Path.GetFullPath(geometryPath),
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                "The bridge returned an unexpected LOD or geometry path.");
+        var summaries = new List<InspectedObject>();
+        foreach (var item in objects)
+        {
+            var name = item?["name"]?.GetValue<string>();
+            var material = item?["material"]?.GetValue<string>();
+            var triangles = item?["triangles"]?.GetValue<int>();
+            if (string.IsNullOrWhiteSpace(name) || material is null || triangles is null or < 0)
+                throw new InvalidDataException("The bridge returned an invalid object summary.");
+            summaries.Add(new InspectedObject(name, material, triangles.Value));
+        }
+        return new SourceInspection(lod, summaries, geometry);
+    }
+
+    public async Task<BridgeConversion> ConvertAsync(string projectPath, string outputPath,
+        string? blender, CancellationToken cancellation = default)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+            throw new ArgumentException("Project path must not be empty.", nameof(projectPath));
+        if (string.IsNullOrWhiteSpace(outputPath))
+            throw new ArgumentException("Output path must not be empty.", nameof(outputPath));
+
+        var fullProject = Path.GetFullPath(projectPath);
+        var expectedOutput = Path.TrimEndingDirectorySeparator(Path.GetFullPath(outputPath));
+        var expectedReport = Path.Combine(expectedOutput, "report.json");
+
+        var arguments = new List<string>
+        {
+            "-I", bridgePath, "convert", "--project", fullProject, "--output", expectedOutput
+        };
+        if (!string.IsNullOrWhiteSpace(blender)) arguments.AddRange(["--blender", blender]);
+
+        JsonObject result;
+        try
+        {
+            result = await run(arguments, ConvertTimeout, cancellation);
+        }
+        catch (ContentToolException error)
+        {
+            throw BridgeException.FromResult(error.Result, error);
+        }
+
+        if (result["ok"] is not JsonValue okValue || !okValue.TryGetValue<bool>(out var ok))
+            throw new InvalidDataException("The bridge returned a malformed conversion response.");
+        if (!ok) throw BridgeException.FromResult(result);
+
+        if (result["output"] is not JsonValue outputValue
+            || !outputValue.TryGetValue<string>(out var output)
+            || string.IsNullOrWhiteSpace(output)
+            || result["report"] is not JsonValue reportValue
+            || !reportValue.TryGetValue<string>(out var report)
+            || string.IsNullOrWhiteSpace(report))
+        {
+            throw new InvalidDataException(
+                "The bridge returned a malformed conversion output or report path.");
+        }
+
+        string normalizedOutput;
+        string normalizedReport;
+        try
+        {
+            if (!Path.IsPathFullyQualified(output) || !Path.IsPathFullyQualified(report))
+                throw new InvalidDataException(
+                    "The bridge returned a non-absolute conversion output or report path.");
+            normalizedOutput = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output));
+            normalizedReport = Path.GetFullPath(report);
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException
+            or PathTooLongException)
+        {
+            throw new InvalidDataException(
+                "The bridge returned an invalid conversion output or report path.", error);
+        }
+
+        if (!normalizedOutput.Equals(expectedOutput, StringComparison.OrdinalIgnoreCase)
+            || !normalizedReport.Equals(expectedReport, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                "The bridge returned an unexpected conversion output or report path.");
+        }
+
+        return new BridgeConversion(normalizedOutput, normalizedReport);
+    }
+}
+
+public sealed class BridgeException : IOException
+{
+    public string Context { get; }
+    public string Detail { get; }
+
+    public BridgeException(string context, string message, Exception? inner = null)
+        : base(string.IsNullOrEmpty(context) ? message : $"{context}: {message}", inner)
+    {
+        Context = context;
+        Detail = message;
+    }
+
+    public static BridgeException FromResult(JsonObject result, Exception? inner = null)
+    {
+        var context = result["context"] is JsonValue contextValue
+            && contextValue.TryGetValue<string>(out var contextText)
+            ? contextText
+            : "bridge";
+        var message = result["message"] is JsonValue messageValue
+            && messageValue.TryGetValue<string>(out var messageText)
+            ? messageText
+            : "The bridge rejected the request.";
+        return new BridgeException(context, message, inner);
+    }
+}

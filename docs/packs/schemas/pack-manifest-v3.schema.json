@@ -112,13 +112,13 @@
           "minLength": 3,
           "maxLength": 80
         },
-        "kind": { "enum": ["model", "skin", "environment", "ui", "music", "cinematic"] },
+        "kind": { "enum": ["model", "skin", "cockpit", "environment", "ui", "music", "cinematic"] },
         "lod": {
-          "description": "For a model or skin: 0 is close, 1 distant. Required for models; optional for skins, where omission serves both LODs.",
+          "description": "For a model or skin: 0 is close, 1 distant. Required for models; optional for skins, where omission serves both LODs. Not allowed on a cockpit.",
           "enum": [0, 1]
         },
         "name": {
-          "description": "For a skin: the name shown in the Mech Lab.",
+          "description": "For a skin: the name shown in the Mech Lab. Not allowed on a cockpit.",
           "type": "string",
           "minLength": 1,
           "maxLength": 64

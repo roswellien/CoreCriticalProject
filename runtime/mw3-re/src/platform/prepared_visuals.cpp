@@ -1,4 +1,5 @@
 #include "platform/prepared_visuals.h"
+#include "frontend/core_critical/renderer/donor_retarget.hpp"
 #include "platform/loading.hpp"
 #include "frontend/core_critical/renderer/normal_codec.hpp"
 #include "frontend/core_critical/renderer/surface_materials.hpp"
@@ -117,10 +118,13 @@ void placement(Reader &reader, std::string &name, std::array<float, 3> &offset) 
 Rig read_rig(Reader &reader) {
     Rig rig;
     const auto bones = reader.u32(), references = reader.u32(), flags = reader.u32();
-    if (!bones || bones > 256 || !references || references > 128 || flags > 1)
+    if (!bones || bones > 256 || !references || references > 128 || flags > 3)
         Reader::fail("invalid rig counts or flags");
     reader.need(40 + uint64_t(bones) * 196 + uint64_t(references) * 160);
-    rig.ground_reference = flags != 0;
+    rig.ground_reference = flags == 1;
+    rig.source_joint_pose = flags >= 2;
+    rig.authored_arm_rest = flags == 3;
+
     rig.hip_drop = reader.f64();
     for (auto &value : rig.walk_x)
         value = reader.f64();
@@ -408,6 +412,18 @@ void validate_mech_rig(const Mesh &mesh) {
                              "rthigh", "lcalf", "rcalf"})
         if (!references.count(name))
             throw std::runtime_error(std::string("Prepared donor rig is missing a required source reference: ") + name);
+
+    if (mesh.rig.authored_arm_rest) {
+        mw34::donor::Rig arm_rig;
+        arm_rig.source_joint_pose = mesh.rig.source_joint_pose;
+        arm_rig.authored_arm_rest = mesh.rig.authored_arm_rest;
+
+        for (const auto &bone : mesh.rig.bones) {
+            arm_rig.bones.push_back({bone.name, bone.control, bone.parent, bone.rest});
+        }
+
+        mw34::donor::validate_arm_rest(arm_rig);
+    }
 }
 
 mw34::materials::SurfaceMaterialPack

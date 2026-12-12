@@ -191,36 +191,63 @@ namespace MW3RemasterLauncherTests
                             Array.Empty<byte>())).ToLowerInvariant()
                     }
                 };
+                // A cockpit's marks role must hold real marks JSON; the empty placeholder
+                // would fail the marks check, so it gets its own file.
+                void WriteMarks(string marksJson)
+                {
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(marksJson);
+                    File.WriteAllBytes(Path.Combine(temporary.FullName, "marks.json"), bytes);
+                    fileTable["marks.json"] = new
+                    {
+                        bytes = bytes.Length,
+                        sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                            bytes)).ToLowerInvariant()
+                    };
+                }
+                const string validMarks =
+                    """{"version":1,"glass":["canopy_glass"],"screens":[{"slot":0,"material":"radar"}]}""";
+                WriteMarks(validMarks);
                 Dictionary<string, object> Visual(string kind, string target, params string[] roles)
                 {
                     var visual = new Dictionary<string, object>
                     {
                         ["kind"] = kind,
                         ["target"] = target,
-                        ["files"] = roles.ToDictionary(role => role, _ => "visual.txt")
+                        ["files"] = roles.ToDictionary(role => role,
+                            role => role == "marks" ? "marks.json" : "visual.txt")
                     };
                     if (kind == "model") visual["lod"] = 0;
                     if (kind == "skin") visual["name"] = "Test skin";
                     return visual;
                 }
-                void Check(Dictionary<string, object>[] visuals, params string[] expectedCodes)
+                void CheckManifest(Dictionary<string, object>[] visuals, string minEngineVersion,
+                    string[] expectedCodes)
                 {
-                    var manifest = new
+                    var manifest = new Dictionary<string, object>
                     {
-                        schema_version = 3,
-                        game_id = "mw3",
-                        id = "visual-kind-test",
-                        name = "Visual kind test",
-                        version = "1.0.0",
-                        files = fileTable,
-                        visuals
+                        ["schema_version"] = 3,
+                        ["game_id"] = "mw3",
+                        ["id"] = "visual-kind-test",
+                        ["name"] = "Visual kind test",
+                        ["version"] = "1.0.0",
+                        ["files"] = fileTable,
+                        ["visuals"] = visuals
                     };
+                    // null leaves the field out.
+                    if (minEngineVersion != null) manifest["min_engine_version"] = minEngineVersion;
                     File.WriteAllText(Path.Combine(temporary.FullName, "pack.json"),
                         JsonSerializer.Serialize(manifest));
                     var actual = PackCheck.CheckPack(temporary.FullName).Select(problem => problem.Code).ToArray();
                     Assert(actual.SequenceEqual(expectedCodes),
                         $"Visual kind check expected [{string.Join(", ", expectedCodes)}], got [{string.Join(", ", actual)}].");
                 }
+                void Check(Dictionary<string, object>[] visuals, params string[] expectedCodes) =>
+                    CheckManifest(visuals, null, expectedCodes);
+                // A pack with a cockpit binding must name its minimum engine release.
+                void CheckCockpit(Dictionary<string, object>[] visuals, params string[] expectedCodes) =>
+                    CheckManifest(visuals, "1.0.0", expectedCodes);
+                Dictionary<string, object> Cockpit(string target = "mech-model:thor") =>
+                    Visual("cockpit", target, "mesh", "textures", "marks");
 
                 Dictionary<string, object> Skin(int? lod, string name = "Test skin",
                     string target = "mech-model:thor")
@@ -276,6 +303,8 @@ namespace MW3RemasterLauncherTests
                     Check(new[] { Visual("environment", target, "registry") });
                 foreach (var kind in new[] { "ui", "music", "cinematic" })
                     Check(new[] { Visual(kind, "game:mw3", "registry") });
+                CheckCockpit(new[] { Visual("cockpit", "mech-model:thor", "mesh", "textures", "marks",
+                    "normals", "materials") });
 
                 // Exercise schema/table drift without changing the shipped schema.
                 var kindTable = (System.Collections.IDictionary)typeof(PackCheck).GetField("VisualKinds",
@@ -308,6 +337,88 @@ namespace MW3RemasterLauncherTests
                     Check(new[] { first, second },
                         "visual-field-missing", "visual-field-missing", "visual-duplicate-binding");
                 }
+
+                // Contract 4, Cockpits: the same codes as tools/packs/check_pack.py.
+                foreach (var field in new[] { "lod", "name" })
+                {
+                    var cockpit = Cockpit();
+                    cockpit[field] = field == "lod" ? (object)0 : "Cockpit";
+                    CheckCockpit(new[] { cockpit }, "visual-field-forbidden");
+                }
+                CheckCockpit(new[] { Visual("cockpit", "mech-model:thor", "mesh", "textures") },
+                    "visual-role-missing");
+                CheckCockpit(new[] { Cockpit("world:c1") }, "visual-kind-target-mismatch");
+                CheckCockpit(new[] { Cockpit(), Cockpit() }, "visual-duplicate-binding");
+                CheckCockpit(new[] { Cockpit(), Cockpit("mech-model:atlas") });
+                Check(new[] { Cockpit() }, "cockpit-min-engine-missing");
+                foreach (var badMarks in new[]
+                {
+                    "{not json",
+                    """{"version":1,"version":1,"glass":["a"]}""",
+                    """{"version":1,"glass":[]}""",
+                    """{"version":2,"glass":["a"]}""",
+                    """{"version":1,"glass":["a"],"lights":[]}""",
+                    """{"version":1,"glass":["a"],"screens":[{"slot":16,"material":"s"}]}""",
+                    """{"version":1,"glass":["a"],"screens":[{"slot":2,"material":"s"},{"slot":2,"material":"t"}]}"""
+                })
+                {
+                    WriteMarks(badMarks);
+                    try { CheckCockpit(new[] { Cockpit() }, "cockpit-marks-invalid"); }
+                    catch (Exception error) { throw new Exception($"Marks {badMarks}: {error.Message}", error); }
+                }
+
+                // The 64 KiB marks cap: valid marks padded with trailing spaces, so only
+                // the size can refuse them.
+                const int marksCap = 64 * 1024;
+                const string smallMarks = """{"version":1,"glass":["a"]}""";
+                WriteMarks(smallMarks + new string(' ', marksCap - smallMarks.Length));
+                CheckCockpit(new[] { Cockpit() });
+                WriteMarks(smallMarks + new string(' ', marksCap - smallMarks.Length + 1));
+                CheckCockpit(new[] { Cockpit() }, "cockpit-marks-invalid");
+                WriteMarks(validMarks);
+
+                // A marks file reached through a link is refused, as a HUD registry is.
+                // Link targets sit outside this pack in their own temporary folder.
+                var outside = Directory.CreateTempSubdirectory("MW3CockpitMarksTarget-");
+                try
+                {
+                    var marksFile = Path.Combine(temporary.FullName, "marks.json");
+                    var marksTarget = Path.Combine(outside.FullName, "marks.json");
+                    File.Copy(marksFile, marksTarget);
+                    // A junction needs no symlink privilege, so the parent-folder case always runs.
+                    var linkedFolder = Path.Combine(temporary.FullName, "linked");
+                    PackEntryTickChecks.CreateJunction(linkedFolder, outside.FullName);
+                    try
+                    {
+                        fileTable["linked/marks.json"] = fileTable["marks.json"];
+                        var throughJunction = Cockpit();
+                        ((Dictionary<string, string>)throughJunction["files"])["marks"] =
+                            "linked/marks.json";
+                        CheckCockpit(new[] { throughJunction }, "cockpit-marks-invalid");
+                    }
+                    finally
+                    {
+                        fileTable.Remove("linked/marks.json");
+                        Directory.Delete(linkedFolder);
+                    }
+                    File.Delete(marksFile);
+                    bool linked = true;
+                    try { File.CreateSymbolicLink(marksFile, marksTarget); }
+                    catch (Exception error) when (
+                        error is UnauthorizedAccessException or IOException)
+                    {
+                        Console.WriteLine("NOT RUN cockpit marks file link " +
+                            "(no symlink privilege): " + error.Message);
+                        linked = false;
+                    }
+                    if (linked)
+                    {
+                        try { CheckCockpit(new[] { Cockpit() }, "cockpit-marks-invalid"); }
+                        finally { File.Delete(marksFile); }
+                    }
+                }
+                finally { outside.Delete(recursive: true); }
+                WriteMarks(validMarks);
 
                 var manifestPath = Path.Combine(temporary.FullName, "pack.json");
                 var validJson = File.ReadAllText(manifestPath);

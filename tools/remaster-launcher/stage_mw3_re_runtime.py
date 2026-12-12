@@ -648,6 +648,21 @@ def _source_capabilities(source):
             and _file_contains_bytes(main_source, b"a.cc_assets.missile_exhaust =")
             and _file_contains_bytes(renderer_source, b"config.missile_exhaust = ")):
         caps.append(("missile-exhaust", (1,)))
+    # The launcher maps the whole prepared-ui-v1 profile to "ui-artwork" v1. That covers HUD sprite
+    # packs, passed as --cc-hud-artwork roots, and menu packs, whose HD background is passed as
+    # --cc-menu-background. Declare it only when main parses both into the HUD options and the
+    # runtime loads both (#936); without it the launcher never offers HUD or menu pack updates, and
+    # a runtime missing either path must not be offered a pack it would reject at launch.
+    hud_source = source / "runtime/mw3-re/src/frontend/sdl/gpu_hud.cpp"
+    platform_source = source / "runtime/mw3-re/src/frontend/sdl/sdl_platform.cpp"
+    if (_file_contains_bytes(main_source, b'"--cc-hud-artwork"')
+            and _file_contains_bytes(main_source, b"a.hud.artwork.emplace_back(")
+            and _file_contains_bytes(hud_source, b"for (const auto& directory : options.artwork)")
+            and _file_contains_bytes(main_source, b'"--cc-menu-background"')
+            and _file_contains_bytes(main_source, b"a.hud.menu_background =")
+            and _file_contains_bytes(platform_source,
+                                     b"platform::load_menu_background(options.menu_background)")):
+        caps.append(("ui-artwork", (1,)))
     return tuple(caps)
 
 

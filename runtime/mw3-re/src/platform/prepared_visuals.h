@@ -38,6 +38,8 @@ struct Rig {
     std::array<double, 2> walk_x{}, walk_z{};
     std::vector<Bone> bones;
     std::vector<Reference> references;
+    bool source_joint_pose = false;
+    bool authored_arm_rest = false;
 };
 struct Batch {
     std::string owner, visibility, placement_frame, joint_frame, anchor_control;

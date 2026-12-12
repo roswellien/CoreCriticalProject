@@ -17,6 +17,7 @@ new topic file is added only when none fits, and is listed below.
 | [`heap.md`](heap.md) | Allocating and freeing memory |
 | [`objects.md`](objects.md) | Object constructors and the game's list of numbered objects |
 | [`startup.md`](startup.md) | The C runtime startup that runs before the game's own code |
+| [`terrain.md`](terrain.md) | Testing points against terrain and other world-model polygons |
 | [`textures.md`](textures.md) | Loading textures from the game's texture banks |
 
 ## Repeating the work

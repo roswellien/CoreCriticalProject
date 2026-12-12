@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "example-broken",
+  "name": "Example: cockpit marks repeat a slot",
+  "version": "1.0.0",
+  "min_engine_version": "1.0.0",
+  "author": "Core Critical examples",
+  "description": "A cockpit whose marks file gives screen slot 0 twice.",
+  "visuals": [
+    {
+      "target": "mech-model:thor",
+      "kind": "cockpit",
+      "files": {
+        "mesh": "visuals/thor_cockpit.bwmesh",
+        "textures": "visuals/thor_cockpit.bwtex",
+        "marks": "visuals/thor_cockpit_marks.json"
+      }
+    }
+  ],
+  "files": {
+    "visuals/thor_cockpit.bwmesh": {
+      "sha256": "8b21991c3952fa155b5a2462cc083884db8d53585afdd170b4cbed2e6a89e349",
+      "bytes": 82
+    },
+    "visuals/thor_cockpit.bwtex": {
+      "sha256": "0f3e1ed9090db6cf959ce6b36818d00ca1c974c058053891946d57181ddd38b9",
+      "bytes": 83
+    },
+    "visuals/thor_cockpit_marks.json": {
+      "sha256": "d5619d5fa4ca1bfb563ff9a24803fa4873ca816295eeb43df12ceb4351799cbd",
+      "bytes": 217
+    }
+  }
+}

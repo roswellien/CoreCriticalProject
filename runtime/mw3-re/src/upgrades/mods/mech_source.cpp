@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <nlohmann-json/json.hpp>
 #include <numeric>
@@ -38,7 +39,7 @@
 #include "mech3/mods.h"
 #include "mech3/patch12.h"
 #include "mech3/weapon.h"
-#include "platform/prepared_visuals.h"
+#include "platform/prepared_model_emission.h"
 #include "upgrades/mods/anim_defs.h"
 #include "upgrades/mods/content_io.h"
 #include "upgrades/mods/mech_stock_shares.h"
@@ -170,6 +171,92 @@ std::unique_ptr<Tree> model(const fs::path &root, const std::string &path,
     inventory(*result, result->root);
     return result;
 }
+namespace math = mw34::donor;
+// A node's pose in its tree's space: its parents' transforms applied over its
+// own. poses caches each node's result, so use one map per tree.
+math::Mat tree_pose(std::map<const zcls::Node *, math::Mat> &poses, const zcls::Node *node) {
+    if (const auto found = poses.find(node); found != poses.end())
+        return found->second;
+    const auto *m = zcls::object3d_matrix(const_cast<zcls::Node *>(node));
+    const math::Mat local = {m[0], m[3], m[6], m[9],  m[1], m[4], m[7], m[10],
+                             m[2], m[5], m[8], m[11], 0,    0,    0,    1};
+    const bool has_parent = node->parent_count() == 1;
+    const math::Mat pose =
+        has_parent ? math::product(tree_pose(poses, node->parents[0]), local) : local;
+    poses[node] = pose;
+    return pose;
+}
+// A borrowed cockpit (stock share cockpit.hud) is the stock tree <stock>.flt,
+// read from the admitted stock mechlib only, as hud_model reads it in the game.
+std::unique_ptr<Tree> stock_cockpit(const std::vector<std::string> &stocks,
+                                    const std::string &stock) {
+    auto result = std::make_unique<Tree>();
+    {
+        StockReadScope scope(stocks);
+        zcls::MechLib library;
+        zutl_zar::init(library.archive);
+        const std::string name = stock + ".flt";
+        if (zcls::mechlib_open(library, "zbd\\mechlib.zbd"))
+            result->root = zcls::mechlib_load(library, name.c_str());
+        zcls::mechlib_close(library);
+        zutl_zar::destroy(library.archive);
+    }
+    require(result->root != nullptr, stock + ": borrowed stock cockpit failed native read");
+    draw_workspace(result->root);
+    inventory(*result, result->root);
+    return result;
+}
+// The cockpit view's eye is the definition's camera -> attach -> desired_pos,
+// which make_cameras reads into the cockpit camera (player_view.cpp). The game
+// defaults it to (0, 2, 0), so a forgotten eye still loads and sits wherever
+// that lands. An own cockpit must therefore set it, inside its own model.
+void cockpit_eye(zrdr::Node *reader, const Tree &cockpit) {
+    float eye[3] = {};
+    zrdr::Node *camera = zrdr::find(reader, "camera");
+    zrdr::Node *attach = camera ? zrdr::find(camera, "attach") : nullptr;
+    require(attach && zrdr::get_vec3(attach, "desired_pos", eye),
+            "cockpit eye (camera attach desired_pos) is required");
+    require(std::isfinite(eye[0]) && std::isfinite(eye[1]) && std::isfinite(eye[2]),
+            "cockpit eye is not finite");
+    const bool game_default = eye[0] == 0.0f && eye[1] == 2.0f && eye[2] == 0.0f;
+    require(!game_default, "cockpit eye is the game default; set it explicitly");
+    // The box around every cockpit vertex, in the cockpit tree's space.
+    constexpr double kUnset = std::numeric_limits<double>::infinity();
+    double lowest[3] = {kUnset, kUnset, kUnset}, highest[3] = {-kUnset, -kUnset, -kUnset};
+    std::map<const zcls::Node *, math::Mat> poses;
+    for (const auto &[name, node] : cockpit.nodes) {
+        // Skip a model with no vertices: model_box would leave the box unset,
+        // and a facade (type 1) then mirrors that unset box to an infinite one
+        // that would hold any eye. It would also write a non-finite centre
+        // into the model header.
+        if (!node->model || node->model->count(0x14) == 0)
+            continue;
+        float box[6] = {float(kUnset),  float(kUnset),  float(kUnset),
+                        float(-kUnset), float(-kUnset), float(-kUnset)};
+        zmod::model_box(node->model, box);
+        if (!(box[0] <= box[3]))
+            continue;
+        const auto pose = tree_pose(poses, node);
+        for (int corner = 0; corner != 8; ++corner) {
+            const double point[3] = {box[(corner & 1) ? 3 : 0], box[(corner & 2) ? 4 : 1],
+                                     box[(corner & 4) ? 5 : 2]};
+            for (int axis = 0; axis != 3; ++axis) {
+                const double placed = pose[axis * 4] * point[0] + pose[axis * 4 + 1] * point[1] +
+                                      pose[axis * 4 + 2] * point[2] + pose[axis * 4 + 3];
+                lowest[axis] = std::min(lowest[axis], placed);
+                highest[axis] = std::max(highest[axis], placed);
+            }
+        }
+    }
+    // A box test only catches a forgotten or grossly misplaced eye; the margin
+    // lets an eye sit just inside a thin canopy shell.
+    constexpr double kEyeMargin = 0.25;
+    bool inside = lowest[0] <= highest[0];
+    for (int axis = 0; axis != 3; ++axis)
+        inside = inside && eye[axis] >= lowest[axis] - kEyeMargin &&
+                 eye[axis] <= highest[axis] + kEyeMargin;
+    require(inside, "cockpit eye is outside the cockpit");
+}
 // Leg::setup reads feet in hip space and Leg::reach writes hip-frame targets
 // directly. All stock controllers use hip-parented feet; nesting them under
 // calves applies the leg transform a second time.
@@ -214,11 +301,13 @@ void rig(const Tree &tree, const std::string &label, bool distant) {
                                         (m[8] * z + m[7] * y) + m[6] * x};
         };
         const auto ankle = inverse_point(calf, inverse_point(thigh, {foot[9], foot[10], foot[11]}));
-        const auto thigh_length = std::hypot(calf[10], calf[11]);
-        const auto calf_length = std::hypot(ankle[1], ankle[2]);
-        require(std::isfinite(thigh_length) && std::isfinite(calf_length) && thigh_length > .001 &&
-                    calf_length > .001,
-                label + ": zero-length leg segments");
+        // Leg::setup sums in float as sqrt(y * y + z * z); hypot's extra range
+        // would admit lengths the solver itself computes differently.
+        const auto thigh_length = std::sqrt(calf[10] * calf[10] + calf[11] * calf[11]);
+        const auto calf_length = std::sqrt(ankle[1] * ankle[1] + ankle[2] * ankle[2]);
+        require(std::isfinite(thigh_length) && std::isfinite(calf_length),
+                label + ": non-finite leg segments");
+        require(thigh_length > .001 && calf_length > .001, label + ": zero-length leg segments");
     }
 }
 void motion(MechAnim &anim, const Nodes &nodes, const std::string &name) {
@@ -279,9 +368,28 @@ void definition_shapes(zrdr::Node *tree) {
                     std::string("duplicate definition name: ") + key);
             auto *body = &node->list[i + 1];
             if (std::string(key) == "skins") {
-                for (int k = 1; k < body->list[0].i; ++k)
-                    require(body->list[k].type == zrdr::String,
-                            "complete v1 skin entries must be explicit own texture names");
+                const auto named_texture = [](const zrdr::Node &entry) {
+                    return entry.type == zrdr::String && entry.s && entry.s[0] != '\0';
+                };
+                const bool damage = std::string_view(node->list[i].s) == "damage";
+                const int primary_size = node->list[2].list[0].i;
+                if (damage)
+                    require(i != 1 && body->list[0].i == primary_size,
+                            "damage skin must match the primary skin slot count");
+                if (i != 1 && !damage) {
+                    require(primary_size > 1 && body->list[0].i == 2 &&
+                                named_texture(body->list[1]),
+                            "alternate skin requires one suffix and a nonempty primary skin");
+                    continue;
+                }
+                for (int k = 1; k < body->list[0].i; ++k) {
+                    const auto &entry = body->list[k];
+                    const bool alias = entry.type == zrdr::List && entry.list[0].i == 3 &&
+                                       named_texture(entry.list[1]) && named_texture(entry.list[2]);
+                    require(named_texture(entry) || alias ||
+                                (damage && entry.type == zrdr::Int && entry.i == 0),
+                            "invalid skin texture, alias, or damage slot");
+                }
             }
             if (std::string(key) != "configurations")
                 continue;
@@ -315,6 +423,12 @@ void definition_shapes(zrdr::Node *tree) {
         }
     }
 }
+enum class WeaponUse { fitted, burst_projectile };
+
+bool has_lab_mass(const WeaponLab &lab) {
+    return lab.weight[0] > 0 || lab.weight[1] > 0;
+}
+
 struct Context {
     fs::path payload, root;
     std::string roster, model_name;
@@ -497,6 +611,21 @@ struct Context {
              found ? "explicit stock service"
                    : "intentionally absent stock WAV (optional native sound)");
     }
+    void projectile_model_animation(const std::string &name) {
+        const auto normalized = content_io::lower(name);
+        const auto key = "model-animation/" + normalized;
+        if (!absent_services.count(key)) {
+            service("effect", name);
+            return;
+        }
+        // The native flyout attaches its tracer model when MODEL_ANIMATION is null.
+        // Absence differs from an authored stock animation with missing node resources.
+        require(!stock_effects.empty(), "no admitted stock worlds");
+        require(!stock_effect_names.count(normalized),
+                "stock projectile model animation is present " + name);
+        used_services.insert(key);
+        note("model animation", name, "intentionally absent stock flyout animation");
+    }
     std::shared_ptr<zrdr::Node> stock_reader(const char *name) {
         StockReadScope scope(stocks);
         auto saved = std::move(zrdr::state());
@@ -576,10 +705,16 @@ struct Context {
                 stock_images.insert(content_io::lower(bank.library.entries[i].name));
         }
     }
-    void weapon(const std::string &name) {
+    void weapon(const std::string &name, WeaponUse use = WeaponUse::fitted) {
         const auto key = content_io::lower(name);
-        if (weapons.count(key))
+        const auto require_fitted_mass = [&](const WeaponLab &lab) {
+            require(use == WeaponUse::burst_projectile || has_lab_mass(lab),
+                    "stock weapon has no native lab mass " + name);
+        };
+        if (const auto found = weapons.find(key); found != weapons.end()) {
+            require_fitted_mass(found->second);
             return;
+        }
         auto reader = stock_reader("zbd/weapons.zrd");
         auto *list = zrdr::find(reader.get(), "BALLISTICS");
         require(list && list->type == zrdr::List, "stock weapon reader is missing BALLISTICS");
@@ -623,7 +758,10 @@ struct Context {
         // observations, never simulated API success or resources used in play.
         zwep::Effect effect;
         zwep::read_effect(body, &effect, "FIRE");
-        zwep::read_effect(body, &effect, "FLYOUT");
+        zwep::read_effect(body, &effect, "FLYOUT", [](const char *value) -> void * {
+            dependency_sink->emplace_back("model-animation", value);
+            return nullptr;
+        });
         if (auto *impact = zrdr::find(body, "IMPACT"))
             for (const auto &soil : zmod::soil_names())
                 zwep::read_effect(impact, &effect, soil.c_str());
@@ -636,8 +774,7 @@ struct Context {
             lab.slots[i] = type.lab[i].slots;
         }
         lab.ammo_weight = type.tons_per_round;
-        require(lab.weight[0] > 0 || lab.weight[1] > 0,
-                "stock weapon has no native lab mass " + name);
+        require_fitted_mass(lab);
         weapons.emplace(key, lab);
         for (const auto &[kind, target] : dependencies)
             note("weapon reference", target, "native " + kind + " lookup (validation follows)");
@@ -645,10 +782,13 @@ struct Context {
         for (const auto &[kind, target] : dependencies) {
             require(kind != "procedural-effect",
                     "complete v1 cannot validate procedural weapon effect " + target);
-            service(kind, target);
+            if (kind == "model-animation")
+                projectile_model_animation(target);
+            else
+                service(kind, target);
         }
         if (const char *burst = zrdr::get_string(zrdr::find(body, "BURST"), "wep"))
-            weapon(burst);
+            weapon(burst, WeaponUse::burst_projectile);
         if (const char *strike = zrdr::get_string(body, "U_DESIGNATE_AIRSTRIKE"))
             weapon(strike);
     }
@@ -656,10 +796,12 @@ struct Context {
                   const Nodes &nodes, const Nodes *low_nodes = nullptr) {
         identifier(name, kind == "voice" ? 63 : 31);
         const auto found = shares.find(kind + "/" + slot);
-        const bool own = kind == "motion"   ? fs::exists(root / ("zbd/motion/" + name + ".json"))
-                         : kind == "effect" ? effects.count(name) != 0
-                         : kind == "voice"  ? own_sound(name, true)
-                                            : own_image(name);
+        const auto own_cockpit_tree = root / ("zbd/mechlib/" + name + ".flt.json");
+        const bool own = kind == "motion"    ? fs::exists(root / ("zbd/motion/" + name + ".json"))
+                         : kind == "effect"  ? effects.count(name) != 0
+                         : kind == "voice"   ? own_sound(name, true)
+                         : kind == "cockpit" ? fs::exists(own_cockpit_tree)
+                                             : own_image(name);
         require(!(own && found != shares.end()),
                 kind + "." + slot + ": both own and shared: " + name);
         require(own || found != shares.end(),
@@ -691,9 +833,23 @@ struct Context {
 };
 void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &distant) {
     std::set<int> seen;
+    bool seen_cockpit = false;
     require(manifest.contains("visuals") && manifest["visuals"].is_array(),
             "missing HD visual bindings");
     for (const auto &v : manifest["visuals"]) {
+        // One optional HD cockpit (contract 4, Cockpits). The pack check validates
+        // its roles and marks; nothing here can decode it yet (issue 971), but
+        // its files are read so admission counts them as traversed.
+        if (v.at("kind") == "cockpit") {
+            require(v.at("target") == "mech-model:" + c.model_name &&
+                        v.value("needs_gameplay", false) == true && !seen_cockpit,
+                    "complete source allows one own cockpit visual with needs_gameplay true");
+            seen_cockpit = true;
+            for (const auto &[role, path] : v.at("files").items())
+                read(c.payload, path.get<std::string>(), 256 * 1024 * 1024);
+            c.note("visual", "cockpit", "payload, roles and marks checked by the pack check");
+            continue;
+        }
         require(v.at("kind") == "model" && v.at("target") == "mech-model:" + c.model_name &&
                     v.at("needs_gameplay") == true && v.at("lod").is_number_integer(),
                 "complete source requires own model visuals with needs_gameplay true");
@@ -712,6 +868,12 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
         platform::prepared::validate_mech_rig(mesh);
         const auto textures = platform::prepared::read_textures(tex_stream);
         platform::prepared::validate_bindings(mesh, textures);
+        if (files.contains("emission")) {
+            const std::string path = files.at("emission");
+            std::istringstream emission_stream(read(c.payload, path, mw34::emission::maximum_bytes),
+                                               std::ios::binary);
+            platform::prepared::read_model_emission(emission_stream, mesh, textures);
+        }
         if (files.contains("normals")) {
             auto normal_stream = stream("normals");
             platform::prepared::read_normals(normal_stream, textures);
@@ -719,21 +881,10 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
         for (const auto &ref : mesh.rig.references)
             require(nodes.count(ref.name),
                     "HD LOD " + std::to_string(lod) + ": missing reference control " + ref.name);
-        namespace math = mw34::donor;
         std::map<const zcls::Node *, math::Mat> poses;
-        const auto world = [&](const auto &self, const zcls::Node *node) -> math::Mat {
-            if (poses.count(node))
-                return poses.at(node);
-            const auto *m = zcls::object3d_matrix(const_cast<zcls::Node *>(node));
-            math::Mat local = {m[0], m[3], m[6], m[9],  m[1], m[4], m[7], m[10],
-                               m[2], m[5], m[8], m[11], 0,    0,    0,    1};
-            return poses[node] = node->parent_count() == 1
-                                     ? math::product(self(self, node->parents[0]), local)
-                                     : local;
-        };
         for (const auto &ref : mesh.rig.references) {
             const auto expected =
-                math::product(math::product(math::axis(), world(world, nodes.at(ref.name))),
+                math::product(math::product(math::axis(), tree_pose(poses, nodes.at(ref.name))),
                               math::inverse(math::axis()));
             for (size_t i = 0; i < expected.size(); ++i)
                 require(std::abs(expected[i] - ref.rest[i]) < .0001,
@@ -750,6 +901,24 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
     require(seen.size() == 2, "complete mech requires HD LOD 0 and 1");
 }
 } // namespace
+
+void mech_source_detail::check_stock_weapon_closure(
+    const std::vector<std::string> &stock_roots, const std::vector<std::string> &services,
+    const std::vector<std::string> &fitted, const StockWeaponFixture &fixture) {
+    std::vector<std::string> notes;
+    Context context;
+    context.notes = &notes;
+    context.stocks = stock_roots;
+    context.services.insert(services.begin(), services.end());
+    context.absent_services.insert(fixture.absent_services.begin(), fixture.absent_services.end());
+    context.services.insert(fixture.absent_services.begin(), fixture.absent_services.end());
+    context.stock_nodes["fixture"].insert(fixture.world_nodes.begin(), fixture.world_nodes.end());
+    context.stock_effect_names.insert(fixture.animation_names.begin(), fixture.animation_names.end());
+    context.stock_effects.try_emplace("fixture");
+    for (const auto &name : fitted)
+        context.weapon(name);
+    require(context.used_services == context.services, "unused/untraversed stock service declaration");
+}
 
 std::string check_mech_source(const fs::path &source, const std::vector<std::string> &stocks,
                               std::vector<std::string> *notes) {
@@ -773,7 +942,20 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         c.notes = notes;
         c.stocks = stocks;
         c.recipe = document(read(source, "mech-source.json", 128 * 1024));
-        shape(c.recipe, {"version", "roster", "model", "stock_services", "soils"});
+        std::set<std::string> omissions;
+        if (c.recipe.contains("omissions")) {
+            const auto &entries = c.recipe.at("omissions");
+            require(entries.is_array() && entries.size() <= 2, "omissions must be an array with size <= 2");
+            for (const auto &entry : entries) {
+                require(entry.is_string(), "each omission entry must be a string");
+                const std::string name = identifier(entry);
+                require(name == "narc_visual" || name == "chassis_voice", "omission must be either 'narc_visual' or 'chassis_voice'");
+                require(omissions.insert(name).second, "omissions must be unique");
+            }
+            shape(c.recipe, {"version", "roster", "model", "stock_services", "soils", "omissions"});
+        } else {
+            shape(c.recipe, {"version", "roster", "model", "stock_services", "soils"});
+        }
         require(c.recipe["version"].is_number_integer() && c.recipe["version"] == 1,
                 "unsupported mech source version");
         c.roster = identifier(c.recipe["roster"], 40);
@@ -836,12 +1018,16 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                         name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.-") ==
                             std::string::npos,
                     "unsafe stock service name");
-            require(kind == "sound" || kind == "effect" || kind == "node" || kind == "weapon",
+            require(kind == "sound" || kind == "effect" || kind == "node" || kind == "weapon" ||
+                        kind == "model-animation",
                     "unsupported stock service kind");
             require(c.services.insert(kind + "/" + name).second, "duplicate stock service");
             const auto origin = identifier(entry["source"]);
-            require(origin == "stock" || (origin == "absent" && kind == "sound"),
-                    "only optional native sounds may be intentionally absent");
+            if (kind == "model-animation")
+                require(origin == "absent", "model-animation must declare an absent stock flyout");
+            else
+                require(origin == "stock" || (origin == "absent" && kind == "sound"),
+                        "only optional native sounds or flyout model animations may be absent");
             if (origin == "absent")
                 c.absent_services.insert(kind + "/" + name);
         }
@@ -937,8 +1123,15 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                         "material requires an own named image");
         auto close = model(c.root, "zbd/mechlib/mech_" + c.model_name + ".flt.json", materials);
         auto distant = model(c.root, "zbd/mechlib/mech_" + c.model_name + "_1.flt.json", materials);
-        auto cockpit =
-            model(c.root, "zbd/mechlib/mech_" + c.model_name + "_hud.flt.json", materials);
+        // The cockpit is the mech's own tree or a borrowed stock one, never both
+        // (resource refuses both and neither).
+        const std::string cockpit_name = "mech_" + c.model_name + "_hud";
+        c.resource("cockpit", "hud", cockpit_name, close->nodes);
+        const auto cockpit_share = c.shares.find("cockpit/hud");
+        const bool own_cockpit = cockpit_share == c.shares.end();
+        auto cockpit = own_cockpit
+                           ? model(c.root, "zbd/mechlib/" + cockpit_name + ".flt.json", materials)
+                           : stock_cockpit(c.stocks, cockpit_share->second.stock);
         rig(*close, "LOD 0", false);
         rig(*distant, "LOD 1", true);
         visuals(c, manifest, *close, *distant);
@@ -966,9 +1159,19 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 "definition has no usable configuration");
         const auto *cage = zrdr::get_string(zrdr::find(reader, "hud"), "cage");
         require(cage && cockpit->nodes.count(cage),
-                "definition HUD cage is missing from own cockpit");
+                "definition HUD cage is missing from the cockpit");
+        // A borrowed cockpit keeps the stock mech's eye, so only an own cockpit
+        // needs one of its own.
+        if (own_cockpit)
+            cockpit_eye(reader, *cockpit);
         for (const auto *fp : *dfn.firepoints) {
-            require(fp && fp->name && parents.count(part_name(fp->part)), "invalid firepoint part");
+            require(fp && fp->name, "invalid firepoint part");
+            const std::string_view logical_name = part_name(fp->part);
+            // Side-torso slots share the native torso object in part_by_id.
+            const std::string physical_name =
+                logical_name == "ltorso" || logical_name == "rtorso" ? "torso"
+                                                                  : std::string(logical_name);
+            require(parents.count(physical_name), "invalid firepoint part");
             require(std::isfinite(fp->radius) && fp->radius >= 0 && std::isfinite(fp->share) &&
                         fp->share >= 0,
                     std::string(fp->name) + ": invalid firepoint radius/share");
@@ -977,7 +1180,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 require(found != tree->nodes.end(),
                         std::string("both LODs require firepoint ") + fp->name);
                 const auto *node = found->second;
-                const auto *part = tree->nodes.at(part_name(fp->part));
+                const auto *part = tree->nodes.at(physical_name);
                 while (node != part && node->parent_count() == 1)
                     node = node->parents[0];
                 require(node == part, std::string("firepoint has wrong parent part: ") + fp->name);
@@ -1000,7 +1203,9 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         lab_values = &c.weapons;
         set_weapon_lab([](const char *name) -> const WeaponLab * {
             const auto found = lab_values->find(content_io::lower(name));
-            return found == lab_values->end() ? nullptr : &found->second;
+            if (found == lab_values->end() || !has_lab_mass(found->second))
+                return nullptr;
+            return &found->second;
         });
         for (auto *config : dfn.configs->configs) {
             config->recount();
@@ -1022,11 +1227,19 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                     }
                 }
         }
-        if (dfn.skins)
+        if (dfn.skins) {
+            const auto check_skin_image = [&](const SkinEntry &entry) {
+                require(entry.name && entry.alt && c.own_image(entry.name) && c.own_image(entry.alt),
+                        "skin texture missing from payload");
+            };
             for (const auto *skin : dfn.skins->skins)
                 for (const auto *entry : skin->entries)
-                    require(c.own_image(entry->name) && c.own_image(entry->alt),
-                            "skin texture missing from payload");
+                    check_skin_image(*entry);
+            if (const auto *damage = dfn.skins->damage)
+                for (const auto *entry : damage->entries)
+                    if (entry->name || entry->alt)
+                        check_skin_image(*entry);
+        }
         const auto *animations = zrdr::find(reader, "animations");
         auto *motion_node = zrdr::find(const_cast<zrdr::Node *>(animations), "motion");
         // Match load_animations' native defaults and forced bounds before
@@ -1180,6 +1393,11 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             bool required = std::string(slot) == "eject" || std::string(slot) == "narc";
             for (const auto *config : dfn.configs->configs)
                 required |= std::string(slot) == "jumpjets" && config->jump_jets() > 0;
+            if (std::string_view(slot) == "narc" && omissions.count("narc_visual")) {
+                require(!body, "NARC visual omission conflicts with canned effect");
+                c.note("canned", slot, "explicitly omitted");
+                continue;
+            }
             require(body || !required, std::string("missing required canned effect ") + slot);
             if (!body)
                 continue;
@@ -1210,7 +1428,15 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 const auto slot = std::string(part) + "_" + use;
                 c.resource("effect", slot, c.model_name + "_" + slot, close->nodes);
             }
-        c.resource("voice", "model", "mech_" + c.model_name, close->nodes);
+        const auto voice = "mech_" + c.model_name;
+        if (omissions.count("chassis_voice")) {
+            require(!c.own_sound(voice, true), "own voice overlay conflicts with chassis_voice omission");
+            require(!c.shares.count("voice/model"), "shared voice overlay conflicts with chassis_voice omission");
+            require(!c.stock_sounds.count(voice), "stock voice sound conflicts with chassis_voice omission");
+            c.note("voice.model", voice, "explicitly omitted");
+        } else {
+            c.resource("voice", "model", voice, close->nodes);
+        }
         for (const char *colour : {"red", "green", "yellow", "grey"})
             c.resource("icon", colour, "icon_" + c.roster + "_" + colour, close->nodes);
         for (const char *sound :
