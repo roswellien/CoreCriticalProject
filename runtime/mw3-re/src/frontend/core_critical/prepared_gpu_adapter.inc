@@ -139,6 +139,11 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
   // Ours (#971): a native texture handle shares the renderer's texture table,
   // so bind_texture serves both. Its batch takes no HD normal map.
   const bool native_texture = source.native_texture >= 0;
+  // D3D addressing as the native draw packs it (frame_renderer's draw): 3 is
+  // clamp and anything else wraps, so no stray value reaches the next nibble
+  // of draw.sampler.
+  const unsigned address_u = native_texture && source.native_address_u == 3U ? 3U : 1U;
+  const unsigned address_v = native_texture && source.native_address_v == 3U ? 3U : 1U;
   const auto texture = native_texture
                            ? source.native_texture
                            : prepared_texture(*source.texture, source.texture_owner);
@@ -170,8 +175,8 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     material.texture = texture;
     material.color = source.batch->color;
     if (native_texture) {
-      material.address_u = source.native_address_u;
-      material.address_v = source.native_address_v;
+      material.address_u = std::uint8_t(address_u);
+      material.address_v = std::uint8_t(address_v);
     }
     NativeGroundRangeAdmission admission;
     admission.height_binding = source.height_binding;
@@ -283,8 +288,6 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       draw.normal_texture = int(bind_texture(normal, false));
     // A native texture keeps the addressing its native polygon used, so a
     // clamped crack picture doesn't bleed its border across the decal.
-    const unsigned address_u = native_texture ? source.native_address_u : 1U;
-    const unsigned address_v = native_texture ? source.native_address_v : 1U;
     draw.sampler = 3U | (address_u << 4) | (address_v << 8) | 0x10000U;
     draw.push.target[0] = float(scene_.width);
     draw.push.target[1] = float(scene_.height);

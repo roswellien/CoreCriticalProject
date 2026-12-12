@@ -27,9 +27,11 @@ namespace cc_mw3_re {
 struct PreparedBatchDraw;
 
 // The glass is see-through with one fixed tint (owner, 2026-12-11; no texture
-// alpha in the HD format). Start values; tune once from the live capture.
-constexpr float kCockpitGlassOpacity = 0.35f;
-constexpr std::uint32_t kCockpitGlassTint = 0xC8DCE6; // 0xRRGGBB, a pale blue-grey
+// alpha in the HD format). The first values, 0.35 and 0xC8DCE6, laid a heavy
+// grey-blue haze over the view in the live capture; these keep only a faint
+// sheen.
+constexpr float kCockpitGlassOpacity = 0.13f;
+constexpr std::uint32_t kCockpitGlassTint = 0xE6EEF2; // 0xRRGGBB, a faint cool white
 // A crack or ding decal is this fraction of the smaller extent of the glass,
 // measured in the plane facing the eye (owner, 2026-12-11).
 constexpr double kDecalSizeFraction = 0.4;
