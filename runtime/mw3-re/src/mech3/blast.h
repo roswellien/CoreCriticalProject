@@ -55,7 +55,9 @@ float blast_radius_for(BlastType type);
 // a mech's torso when it dies, or the torso or hip a lost arm or leg came
 // off. The blast keeps its starting distance from that node, so the fire and
 // smoke go down with a falling mech and walk on with one that lost an arm,
-// instead of hanging where it was (owner, 2026-12-12). The node must live as
+// instead of hanging where it was (owner, 2026-12-12). The offset is kept in
+// the node's own frame, so it turns and tips with the node: a lost arm's smoke
+// stays at that shoulder when the mech turns round. The node must live as
 // long as the mission; a mech's parts do (its wreck stays).
 void blast_object_died(BlastType type, void* world_node, void* follow_node = nullptr);
 
@@ -71,9 +73,9 @@ struct ActiveBlast {
   float start = 0;
   BlastType type = BlastType::Sprite;
   // The node the blast moves with (a zcls::Node*), or null for one that
-  // stays where it started, and the blast's world offset from that node.
+  // stays where it started, and the blast's place in that node's frame.
   void* follow = nullptr;
-  float follow_offset[3] = {};
+  float follow_local[3] = {};
 };
 
 // Two reports of one blast: a death, its script and the sprite it draws. A

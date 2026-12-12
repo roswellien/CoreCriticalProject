@@ -896,8 +896,33 @@ struct DiedObject {
   float position[3];
   BlastType type;
   void* follow;              // null, or the node the blast moves with
-  float follow_offset[3];    // the blast's world offset from that node
+  float follow_local[3];     // the blast's place in that node's frame
 };
+
+// A world point in a node's own frame: the inverse of zcls::node_world_point,
+// found from where the node's three unit axes land in the world. A mech
+// part's frame is a rotation (perhaps scaled) and a move, so each axis is
+// perpendicular to the others and the point's coordinate along one axis is its
+// projection on it divided by that axis's length squared. False when a node
+// has a degenerate axis or no frame.
+bool world_to_node_frame(zcls::Node* node, const float world[3], float local[3]) {
+  float origin[3] = {0.0f, 0.0f, 0.0f};
+  if (zcls::node_world_point(node, origin) != 0) return false;
+  for (int axis = 0; axis < 3; ++axis) {
+    float tip[3] = {0.0f, 0.0f, 0.0f};
+    tip[axis] = 1.0f;
+    if (zcls::node_world_point(node, tip) != 0) return false;
+    float along = 0.0f, length2 = 0.0f;
+    for (int c = 0; c < 3; ++c) {
+      const float direction = tip[c] - origin[c];
+      along += (world[c] - origin[c]) * direction;
+      length2 += direction * direction;
+    }
+    if (!(length2 > 1e-8f)) return false;
+    local[axis] = along / length2;
+  }
+  return true;
+}
 std::vector<DiedObject>& died_objects() {
   static std::vector<DiedObject> died;
   return died;
@@ -972,12 +997,9 @@ void blast_object_died(BlastType type, void* world_node, void* follow_node) {
   DiedObject died{};
   died.type = type;
   zcls::node_world_position(static_cast<zcls::Node*>(world_node), died.position);
-  if (follow_node) {
-    float anchor[3];
-    zcls::node_world_position(static_cast<zcls::Node*>(follow_node), anchor);
+  if (follow_node &&
+      world_to_node_frame(static_cast<zcls::Node*>(follow_node), died.position, died.follow_local))
     died.follow = follow_node;
-    for (int c = 0; c < 3; ++c) died.follow_offset[c] = died.position[c] - anchor[c];
-  }
   died_objects().push_back(died);
 }
 
@@ -1071,20 +1093,17 @@ void draw_blasts() {
       // the sprite drew, say) gives the blast its type.
       if (earlier.type == BlastType::Sprite && type != BlastType::Sprite) earlier.type = type;
       // ... and a death that knows what to move with gives it that too.
-      if (died && died->follow && !earlier.follow) {
+      if (died && died->follow && !earlier.follow &&
+          world_to_node_frame(static_cast<zcls::Node*>(died->follow), earlier.blast.position,
+                              earlier.follow_local))
         earlier.follow = died->follow;
-        for (int c = 0; c < 3; ++c) {
-          const float anchor = blast.position[c] - died->follow_offset[c];
-          earlier.follow_offset[c] = earlier.blast.position[c] - anchor;
-        }
-      }
       note("merged", source, blast, type, earlier.blast.id);
       return;
     }
     ActiveBlast started{blast, now, type};
     if (died && died->follow) {
       started.follow = died->follow;
-      for (int c = 0; c < 3; ++c) started.follow_offset[c] = died->follow_offset[c];
+      for (int c = 0; c < 3; ++c) started.follow_local[c] = died->follow_local[c];
     }
     active.push_back(started);
     note("started", source, blast, type, 0);
@@ -1126,9 +1145,9 @@ void draw_blasts() {
   // part of the blast, is unchanged.
   for (ActiveBlast& blast : active) {
     if (!blast.follow) continue;
-    float anchor[3];
-    if (zcls::node_world_position(static_cast<zcls::Node*>(blast.follow), anchor) != 0) continue;
-    for (int c = 0; c < 3; ++c) blast.blast.position[c] = anchor[c] + blast.follow_offset[c];
+    float place[3] = {blast.follow_local[0], blast.follow_local[1], blast.follow_local[2]};
+    if (zcls::node_world_point(static_cast<zcls::Node*>(blast.follow), place) != 0) continue;
+    for (int c = 0; c < 3; ++c) blast.blast.position[c] = place[c];
   }
   const FlameView view = current_flame_view();
   std::vector<BlastParticle> smoke, fire;
