@@ -1120,8 +1120,29 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     sdlfe::CoreCriticalAssets deferred;
     log.clear();
     register_selected_pack_visuals(directory.string(), {"deferred"}, {}, deferred, log);
-    require(deferred.models.empty() && log_count(log, "not handled here yet") == 5,
+    require(deferred.models.empty() && log_count(log, "not handled here yet") == 4,
             "Deferred kinds were not recognised and logged");
+    // #971: a valid cockpit binding registers for its roster model.
+    require(deferred.cockpits.size() == 1 && deferred.cockpits[0].model == "thor" &&
+                deferred.cockpits[0].marks == deferred.cockpits[0].mesh &&
+                deferred.cockpits[0].pack_source &&
+                deferred.cockpits[0].pack_source->pack == "deferred" &&
+                !deferred.cockpits[0].normals && !deferred.cockpits[0].materials,
+            "A valid cockpit binding was not registered for its model");
+    // The first pack listed with a cockpit for a model wins, as for models.
+    write_pack("cockpit_first", Json::array({cockpit}));
+    write_pack("cockpit_second", Json::array({cockpit}));
+    sdlfe::CoreCriticalAssets cockpit_order;
+    log.clear();
+    register_selected_pack_visuals(directory.string(), {"cockpit_first", "cockpit_second"}, {},
+                                   cockpit_order, log);
+    require(cockpit_order.cockpits.size() == 1 &&
+                cockpit_order.cockpits[0].pack_source->pack == "cockpit_first" &&
+                log_count(log, "cockpit skipped; first selection from cockpit_first wins") == 1,
+            "A second cockpit for the same model was not skipped");
+    // A pack with only a cockpit still asks for the Core Critical assets path.
+    require(!cockpit_order.empty() && cockpit_order.models.empty(),
+            "A cockpit-only pack left the prepared assets empty");
     model.erase("needs_gameplay");
     model["options"] = {{"headlights", Json::object()}};
     write_pack("options", Json::array({model}));
@@ -1137,7 +1158,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     sdlfe::CoreCriticalAssets dropped;
     log.clear();
     register_selected_pack_visuals(directory.string(), {"dropped"}, {}, dropped, log);
-    require(dropped.models.size() == 1 &&
+    require(dropped.models.size() == 1 && dropped.cockpits.empty() &&
                 log_count(log, "cockpit dropped: visual-field-forbidden") == 1 &&
                 log_count(log, "not handled here yet") == 0,
             "A broken cockpit binding was not dropped alone with its reason");

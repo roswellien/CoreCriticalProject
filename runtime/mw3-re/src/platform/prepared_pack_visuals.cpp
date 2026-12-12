@@ -445,7 +445,7 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                                       fault.message);
                     continue;
                 }
-                if (visual.kind != "model" && visual.kind != "skin") {
+                if (visual.kind != "model" && visual.kind != "skin" && visual.kind != "cockpit") {
                     if (unsupported.insert(visual.kind).second)
                         log.push_back("Pack visuals " + id + ": " + visual.kind +
                                       " not handled here yet");
