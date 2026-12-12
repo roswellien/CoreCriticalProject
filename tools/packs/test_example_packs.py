@@ -465,9 +465,25 @@ class VisualKindRules(unittest.TestCase):
         manifest["min_engine_version"] = "1.0.0"
         return manifest
 
+    DAMAGE_MARKS = {
+        "version": 1,
+        "glass": ["canopy_glass"],
+        "damage": [
+            {"material": "crack_a", "piece": "crack01"},
+            {"material": "crack_b", "piece": "crack01"},
+            {"material": "ding_a", "piece": "ding03"},
+            {"material": "pane_a", "piece": "hcrack02"},
+        ],
+    }
+
     def test_cockpit_shapes_are_valid(self) -> None:
-        # Screens are optional; glass alone is a complete marks file.
-        for marks in (self.VALID_MARKS, {"version": 1, "glass": ["canopy_glass"]}):
+        # Screens and damage are optional; glass alone is a complete marks file.
+        # Several damage materials may follow one piece.
+        for marks in (
+            self.VALID_MARKS,
+            {"version": 1, "glass": ["canopy_glass"]},
+            self.DAMAGE_MARKS,
+        ):
             with self.subTest(marks=marks):
                 manifest = self.cockpit_manifest([self.cockpit()])
                 self.assertEqual(self.codes_for(manifest, self.cockpit_payloads(marks)), [])
@@ -517,6 +533,35 @@ class VisualKindRules(unittest.TestCase):
                 "version": 1,
                 "glass": ["a"],
                 "screens": [{"slot": 2, "material": "s"}, {"slot": 2, "material": "t"}],
+            },
+            "unknown damage piece": {
+                "version": 1,
+                "glass": ["a"],
+                "damage": [{"material": "d", "piece": "crack04"}],
+            },
+            "damage entry without a piece": {
+                "version": 1,
+                "glass": ["a"],
+                "damage": [{"material": "d"}],
+            },
+            "repeated damage material": {
+                "version": 1,
+                "glass": ["a"],
+                "damage": [
+                    {"material": "d", "piece": "crack01"},
+                    {"material": "d", "piece": "ding01"},
+                ],
+            },
+            "damage material also glass": {
+                "version": 1,
+                "glass": ["a"],
+                "damage": [{"material": "a", "piece": "crack01"}],
+            },
+            "damage material also a screen": {
+                "version": 1,
+                "glass": ["a"],
+                "screens": [{"slot": 0, "material": "s"}],
+                "damage": [{"material": "s", "piece": "ding02"}],
             },
         }
         for label, marks in bad_marks.items():

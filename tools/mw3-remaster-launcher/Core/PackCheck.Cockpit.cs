@@ -79,6 +79,28 @@ public static partial class PackCheck
                         $"{where}: screen slot {slot} appears more than once") };
             }
         }
+        // Damage materials: each once, and never also glass or a screen (a damage
+        // batch is hidden at rest, so it cannot also be drawn as one of those).
+        if (marks.TryGetProperty("damage", out var damage))
+        {
+            var glassOrScreen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var glass in marks.GetProperty("glass").EnumerateArray())
+                glassOrScreen.Add(glass.GetString()!);
+            if (marks.TryGetProperty("screens", out var screenList))
+                foreach (var screen in screenList.EnumerateArray())
+                    glassOrScreen.Add(screen.GetProperty("material").GetString()!);
+            var seenDamage = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in damage.EnumerateArray())
+            {
+                var material = entry.GetProperty("material").GetString()!;
+                if (!seenDamage.Add(material))
+                    return new() { new("cockpit-marks-invalid",
+                        $"{where}: damage material '{material}' appears more than once") };
+                if (glassOrScreen.Contains(material))
+                    return new() { new("cockpit-marks-invalid",
+                        $"{where}: damage material '{material}' is also marked as glass or a screen") };
+            }
+        }
         return new();
     }
 }
