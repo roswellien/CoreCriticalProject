@@ -79,6 +79,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-skin-lod-fallback` | A selected named skin has only one winning LOD; its file serves the other LOD too | warning | Runtime |
 | `visual-skin-name-replaced` | A skin's report name needs a safe replacement for display | warning | Runtime |
 | `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
+| `cockpit-screen-slot-repeated` | A cockpit's `marks` file names one material for two screen slots; the first slot is kept and the cockpit loads | warning | Runtime |
 | `cockpit-load-failed` | An HD cockpit's files fail to load, its marks are bad or name a material the mesh lacks, or its mesh version can't be a cockpit; the mech shows its native cockpit | warning | Runtime |
 | `hud-binding-invalid` | A typed HUD binding fails its closed binding schema | error | Pack check |
 | `hud-profile-unsupported` | Unsupported HUD profile | error | Pack check |
@@ -969,13 +970,15 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
 - **Materials.** A cockpit's `materials` file uses the asset id `<model>:cockpit`.
 - **Glass and damage.** Glass is drawn see-through with one fixed tint. When the native
   cockpit shows a crack or a ding, its stock picture is drawn on the glass with its own
-  transparency, and it clears when the native mark does. Each decal is 40% of the smaller
-  extent of the glass measured in the plane facing the eye, and each of the three crack and
-  three ding slots has its own fixed place.
+  transparency, and it clears when the native mark does. The picture is smoothed when it is
+  enlarged and fades out toward its edges, so no square border shows. Each decal is 20% of
+  the smaller extent of the glass measured in the plane facing the eye, and each of the three
+  crack and three ding slots has its own fixed place.
 - **Screens.** Screen slots 0, 1 and 2 show the current frames of the stock animations
   `cpit_ania`, `cpit_anib` and `cpit_anic`. A slot whose animation is missing shows its own
   HD texture, and slots 3 to 15 always do. A material marked both as glass and as a screen is
-  a screen. A material marked for two screen slots keeps the first, and a warning is logged.
+  a screen. A material marked for two screen slots keeps the first, and the runtime logs
+  `cockpit-screen-slot-repeated`; the cockpit still loads.
 - **Load-time drops.** The runtime also drops a cockpit binding when it loads it, and the
   mech shows its native cockpit, if: the `marks` file is unreadable, over 64 KiB or fails
   `cockpit-marks-v1` (a byte order mark, a duplicate or unknown key, `version` not 1,

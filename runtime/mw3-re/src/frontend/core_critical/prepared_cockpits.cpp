@@ -155,8 +155,9 @@ void resolve_marks(PreparedCockpits::Cockpit &cockpit, const CockpitMarks &marks
         const auto [kept, inserted] = screen_slots.emplace(material, slot);
         if (!inserted)
             sdlfe::log::line(sdlfe::log::Level::warn,
-                             "cockpit-marks-invalid: Pack visuals %s: %s cockpit marks material "
-                             "`%s` for screen slots %u and %u; keeping slot %u\n",
+                             "cockpit-screen-slot-repeated: Pack visuals %s: %s cockpit marks "
+                             "material `%s` for screen slots %u and %u; the cockpit loads and "
+                             "keeps slot %u\n",
                              cockpit.pack.c_str(), cockpit.model.c_str(), material.c_str(),
                              kept->second, slot, kept->second);
     }

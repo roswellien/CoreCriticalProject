@@ -718,10 +718,13 @@ static void check_pack_cockpit_loads(const WritePack &write_pack,
                     screen_slot_of_batch_1(*alpha_cockpit(*twice)) == 4U &&
                     alpha_cockpit(*twice)->screens.size() == 1,
                 "A material marked for two screen slots did not keep its first slot");
-        const auto warning = diagnostics.find("cockpit-marks-invalid");
+        const auto warning = diagnostics.find("cockpit-screen-slot-repeated");
         require(warning != std::string::npos &&
-                    diagnostics.find("cockpit-marks-invalid", warning + 1) == std::string::npos &&
-                    diagnostics.find("screen slots 4 and 2; keeping slot 4") != std::string::npos &&
+                    diagnostics.find("cockpit-screen-slot-repeated", warning + 1) ==
+                        std::string::npos &&
+                    diagnostics.find("cockpit-marks-invalid") == std::string::npos &&
+                    diagnostics.find("screen slots 4 and 2; the cockpit loads and keeps slot 4") !=
+                        std::string::npos &&
                     diagnostics.find("cockpit-load-failed") == std::string::npos,
                 "A material marked for two screen slots was not warned about once");
     }
