@@ -18,11 +18,14 @@
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_init.h"
+#include "gamez/zmodel/gmod_light.h"
 #include "gamez/zmodel/gmod_matl.h"
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "mech3/options.h"
 
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -39,7 +42,7 @@ struct CockpitRenderer : platform::Render3D {
   mutable unsigned queries = 0;
   unsigned submits = 0;
   platform::ModelDrawContext context{};
-  std::array<float, 12> world{};
+  std::array<float, 12> world{}, camera{};
   platform::CockpitLiveState live{};
 
   cc::geometry::Mode geometry_mode() const override { return mode; }
@@ -54,6 +57,7 @@ struct CockpitRenderer : platform::Render3D {
     ++submits;
     context = draw;
     std::memcpy(world.data(), draw.model_to_world, sizeof world);
+    if (draw.model_to_camera) std::memcpy(camera.data(), draw.model_to_camera, sizeof camera);
     live = state;
     return true;
   }
@@ -204,6 +208,79 @@ struct WalkFixture {
     zmth::matrix_stack().slot[0] = zmth::matrix_stack().slot[1] = &parent;
     zmth::matrix_stack().top = 1;
     zcls::render_node(tree.mech.get(), 1);
+  }
+};
+
+// A camera, its window and an empty world, as tests/test_camera_visual_far.cpp
+// builds them, so zcls::render_subtree runs its own camera setup (camera_update,
+// set_camera, the view matrix and the culling walk in mode 2) before the hook.
+// The camera sits at (0, 0, 10) looking down -z at the cockpit.
+struct CameraRig {
+  mech3::Rect old_render = mech3::render();
+  zmod::Lighting old_lighting = zmod::lighting();
+  zmod::LightList old_lights = zmod::light_list();
+  zmod::ViewPolygon old_polygon = zmod::view_polygon();
+  zcls::WorldRenderHooks old_hooks = zcls::world_render_hooks();
+  zcls::Node camera_node{}, window_node{}, world_node{};
+  zcls::Camera camera{};
+  zcls::Window window{};
+  zcls::World world{};
+  zcls::Partition partitions[25]{};
+  zcls::Partition* rows[5]{};
+
+  CameraRig() {
+    zcls::world_render_hooks() = {};
+    mech3::set_render_origin(0, 0);
+    mech3::set_render_size(640, 480);
+    zmod::draw_state().shadows = 0;
+    camera_node.put<int32_t>(0x34, 1);
+    camera_node.data = &camera;
+    window_node.put<int32_t>(0x34, 3);
+    window_node.data = &window;
+    world_node.put<int32_t>(0x34, 2);
+    world_node.data = &world;
+    camera.nodes[0] = &world_node;
+    camera.nodes[1] = &window_node;
+    for (int row = 0; row < 5; ++row) rows[row] = &partitions[row * 5];
+    camera.put(0xd8, 1.0f);
+    camera.put(0xdc, 1.0f);
+    EXPECT(zcls::camera_set_clip(&camera_node, 1.0f, 800.0f) == 0);
+    window.put<int32_t>(8, 640);
+    window.put<int32_t>(12, 480);
+    world.rows = rows;
+    world.put(0x34, -2000.0f);
+    world.put(0x38, -2000.0f);
+    world.put(0x44, 2000.0f);
+    world.put(0x48, 2000.0f);
+    world.put(0x64, 4000.0f);
+    world.put(0x68, 4000.0f);
+    world.put(0x74, 1.0f / 4000.0f);
+    world.put(0x78, 1.0f / 4000.0f);
+    world.put<int32_t>(0x88, 1);
+    world.put<int32_t>(0x8c, 1);
+    EXPECT(zcls::camera_set_fov_angles(&camera_node, 1.0f, 0.8f) == 0);
+    EXPECT(zcls::camera_set_position(&camera_node, 0.0f, 0.0f, 10.0f) == 0);
+    EXPECT(zcls::camera_set_rotation(&camera_node, 0.0f, 0.0f, 0.0f) == 0);
+  }
+  ~CameraRig() {
+    zmod::retire_world_lights(&world);
+    zcls::world_render_hooks() = old_hooks;
+    mech3::render() = old_render;
+    zmod::lighting() = old_lighting;
+    zmod::light_list() = old_lights;
+    zmod::view_polygon() = old_polygon;
+  }
+  // Every node of the tree gets bounds around the cockpit, so the culling walk
+  // keeps it: a valid bounding sphere, and a box (flag 0x100) for when a moved
+  // ancestor makes the walk rebuild the sphere (it skips a node with no box).
+  static void place_in_view(zcls::Node* node) {
+    const float sphere[4] = {0.0f, 0.0f, 0.0f, 50.0f};
+    std::memcpy(node->raw + 0x64, sphere, sizeof sphere);
+    const float box[6] = {-20.0f, -20.0f, -20.0f, 20.0f, 20.0f, 20.0f};
+    std::memcpy(node->raw + 0x74, box, sizeof box);
+    node->set_flags(node->flags() | 0x100u);
+    for (int32_t child = 0; child < node->child_count(); ++child)
+      place_in_view(node->children[child]);
   }
 };
 
@@ -375,4 +452,38 @@ TEST(cockpit_hook_inactive_root_and_identity_local) {
   fixture.render(tree);
   EXPECT(fixture.renderer.submits == 2 && fixture.renderer.world == implicit);
   EXPECT(implicit[9] == 5.f && implicit[10] == 6.f && implicit[11] == 7.f);
+}
+
+TEST(cockpit_hook_through_render_subtree_with_a_camera) {
+  WalkFixture fixture;
+  CameraRig rig;
+  CockpitTree tree;
+  CameraRig::place_in_view(tree.mech.get());
+  fixture.renderer.cockpit_root = tree.root;
+  const float local[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0.5f, 1.5f, 2.5f};
+  EXPECT(zcls::object3d_set_matrix(tree.root, local) == 0);
+  zcls::frames().frame = 300;
+  // Answering false: the whole native subtree draws, nothing is submitted.
+  g_drawn.clear();
+  EXPECT(zcls::render_subtree(&rig.camera_node, tree.mech.get(), 1) == 0);
+  EXPECT(fixture.renderer.queries == 1 && fixture.renderer.submits == 0);
+  EXPECT(g_drawn.size() == 4 && drew("window") && drew("cpit_ania") && drew("crack01") &&
+         drew("ding01"));
+  // Answering true: the HD cockpit is submitted at the root's world pose and
+  // the camera's view, and no native piece draws.
+  fixture.renderer.answer = true;
+  g_drawn.clear();
+  EXPECT(zcls::render_subtree(&rig.camera_node, tree.mech.get(), 1) == 0);
+  EXPECT(fixture.renderer.queries == 2 && fixture.renderer.submits == 1);
+  EXPECT(g_drawn.empty());
+  const auto& context = fixture.renderer.context;
+  EXPECT(context.node == tree.root && context.world_to_camera != nullptr);
+  EXPECT(fixture.renderer.world[9] == 0.5f && fixture.renderer.world[10] == 1.5f &&
+         fixture.renderer.world[11] == 2.5f);
+  // Camera space is x right, y down, z forward: the camera 10 units up +z
+  // looking down -z sees the root at (0.5, -1.5, 7.5).
+  const auto& camera = fixture.renderer.camera;
+  EXPECT(std::abs(camera[9] - 0.5f) < 1e-4f && std::abs(camera[10] + 1.5f) < 1e-4f &&
+         std::abs(camera[11] - 7.5f) < 1e-4f);
+  EXPECT(fixture.renderer.live.cracks[0] && fixture.renderer.live.screen_textures[0].handle == 11);
 }
