@@ -95,6 +95,73 @@ inline std::string mesh(unsigned version, uint32_t color = 0xffffffff,
         }
     return out.value;
 }
+// Ours (#971): one flat quad of an HD cockpit fixture, two triangles with UVs
+// 0..1, owned by `owner`. Positions are torso-node space.
+struct CockpitQuad {
+    std::string owner;
+    std::array<float, 3> origin{}, right{1, 0, 0}, up{0, 1, 0}, normal{0, 0, 1};
+};
+// A multi-batch prepared mesh, one batch per quad. BWMESH4 and BWMESH7 are
+// written as a bare magic plus junk: a cockpit refuses them before decoding.
+inline std::string cockpit_mesh(unsigned version, const std::vector<CockpitQuad> &quads) {
+    Bytes out;
+    out.value = std::string("BWMESH") + char('0' + version) + '\0';
+    out.u32(uint32_t(quads.size()));
+    if (version == 4 || version == 7) {
+        out.value += std::string(64, '\x7f');
+        return out.value;
+    }
+    for (const auto &quad : quads) {
+        out.name(quad.owner.c_str());
+        if (version != 1)
+            out.name(quad.owner.c_str());
+        const int placements = version == 3 ? 1 : version == 5 ? 2 : version == 6 ? 3 : 0;
+        for (int i = 0; i < placements; ++i) {
+            out.name("");
+            out.f32(0);
+            out.f32(0);
+            out.f32(0);
+        }
+        out.u32(6);
+        out.u32(0xffffffff);
+        const auto corner = [&](float along_right, float along_up) {
+            for (unsigned axis = 0; axis < 3; ++axis)
+                out.f32(quad.origin[axis] + along_right * quad.right[axis] +
+                        along_up * quad.up[axis]);
+            for (const auto value : quad.normal)
+                out.f32(value);
+            out.f32(along_right);
+            out.f32(along_up);
+        };
+        corner(0, 0);
+        corner(1, 0);
+        corner(1, 1);
+        corner(0, 0);
+        corner(1, 1);
+        corner(0, 1);
+    }
+    return out.value;
+}
+// BWTEX1 with one 1x1 RGB565 image per name, image i bound to batch i.
+inline std::string cockpit_textures(const std::vector<std::string> &names,
+                                    const std::vector<uint16_t> &colors = {}) {
+    Bytes out;
+    out.value.assign("BWTEX1\0\0", 8);
+    out.u32(uint32_t(names.size()));
+    out.u32(uint32_t(names.size()));
+    for (uint32_t index = 0; index < names.size(); ++index)
+        out.u32(index);
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        out.name(names[index].c_str());
+        out.u32(1);
+        out.u32(1);
+        out.u64(0);
+        const uint16_t color = index < colors.size() ? colors[index] : uint16_t(0xffff);
+        out.value += char(color & 255);
+        out.value += char(color >> 8);
+    }
+    return out.value;
+}
 inline std::string textures() {
     Bytes out;
     out.value.assign("BWTEX1\0\0", 8);

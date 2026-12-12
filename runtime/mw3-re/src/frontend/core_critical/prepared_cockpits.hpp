@@ -1,0 +1,87 @@
+#pragma once
+
+// Ours (#971): a mech pack's HD cockpit (contract 4, Cockpits), loaded from the
+// pack's files and drawn in first person in place of the native cockpit subtree.
+// A binding that fails to load is dropped alone, with a logged reason, and the
+// native cockpit is drawn instead.
+
+#include "frontend/sdl/sdl_render3d.h"
+#include "platform/prepared_visuals.h"
+#include "renderer/surface_materials.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace zcls {
+struct Node;
+}
+
+namespace cc_mw3_re {
+
+// The marks file is small JSON; anything larger is refused before it is read.
+constexpr std::uint64_t kCockpitMarksMaxBytes = 65536;
+// BWMESH 4 is skinned and BWMESH 7 needs the Orion hip-guard batches; neither
+// can be a cockpit.
+constexpr bool cockpit_mesh_version_accepted(unsigned version) {
+    return version == 1 || version == 2 || version == 3 || version == 5 || version == 6;
+}
+
+// cockpit-marks-v1: which HD materials are glass and which feed screen slots.
+struct CockpitMarks {
+    std::vector<std::string> glass;
+    std::vector<std::pair<unsigned, std::string>> screens; // slot 0..15, material
+};
+// Throws PackVisualError("cockpit-marks-invalid", why) on any rule break.
+CockpitMarks read_cockpit_marks(const std::string &text);
+
+// Which mech a native cockpit root hangs under. The cockpit is keyed by the
+// mech's roster model, never by the _hud.flt name: a borrowed cockpit loads
+// another mech's file (mech_lib.cpp:105-113) but still hangs under this mech's
+// torso (Torso::set_cockpit, mech_parts.cpp:756-768).
+struct CockpitOwner {
+    std::string model;
+    const zcls::Node *mech_root{};
+};
+std::optional<CockpitOwner> cockpit_owner(const zcls::Node *cockpit_root);
+
+class PreparedCockpits {
+  public:
+    struct Cockpit {
+        std::string model, pack;
+        ::platform::prepared::Mesh mesh;
+        ::platform::prepared::Textures textures;
+        ::platform::prepared::Normals normals;
+        std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
+        std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
+        // Draw order: opaque batches, then screens, then glass, then decals.
+        std::vector<std::size_t> opaque, glass;
+        std::vector<std::pair<unsigned, std::size_t>> screens; // slot, batch
+        // Root-space glass geometry for the crack and ding decals: the
+        // area-weighted centroid and every glass vertex position.
+        std::array<double, 3> glass_centroid{};
+        std::vector<std::array<double, 3>> glass_vertices;
+        mutable bool disabled{};
+    };
+
+    PreparedCockpits() = default;
+    PreparedCockpits(const std::vector<sdlfe::PreparedCockpitBinding> &bindings,
+                     const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget);
+
+    // Loaded cockpits only; dropped bindings never count.
+    bool empty() const { return cockpits_.empty(); }
+    std::size_t size() const { return cockpits_.size(); }
+    // The loaded, enabled cockpit for this native cockpit root, or null.
+    const Cockpit *binding_for(const zcls::Node *root) const;
+
+  private:
+    std::vector<Cockpit> cockpits_;
+    mutable std::set<std::string> noted_root_names_;
+};
+
+} // namespace cc_mw3_re

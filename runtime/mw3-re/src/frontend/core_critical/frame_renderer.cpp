@@ -460,15 +460,6 @@ cc::geometry::Mode parse_geometry(const std::string &mode) {
       "--cc-geometry supports legacy, partial, gpu or cpu-reference");
 }
 
-sdlfe::CoreCriticalAssets
-sanitize_prepared_assets(sdlfe::CoreCriticalAssets assets) {
-  if (assets.models.empty()) {
-    assets.lighting = "off";
-    assets.normals.clear();
-  }
-  return assets;
-}
-
 class FrameRenderer;
 } // namespace
 

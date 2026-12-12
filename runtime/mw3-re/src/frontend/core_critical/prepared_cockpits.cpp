@@ -1,0 +1,316 @@
+#include "prepared_cockpits.hpp"
+#include "prepared_model_nodes.hpp"
+#include "prepared_models.hpp"
+
+#include "frontend/sdl/log.h"
+#include "gamez/zclass/cls_node.h"
+#include "platform/prepared_pack_visuals.h"
+
+#include "../../../third_party/nlohmann-json/json.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <string_view>
+
+namespace cc_mw3_re {
+namespace {
+using ::platform::prepared::PackVisualError;
+
+[[noreturn]] void marks_invalid(const std::string &why) {
+    throw PackVisualError("cockpit-marks-invalid", why);
+}
+
+// cockpit-marks-v1's material names: 1 to 64 characters.
+std::string marks_material(const nlohmann::json &value, const std::string &where) {
+    if (!value.is_string())
+        marks_invalid(where + " is not a material name");
+    const auto name = value.get<std::string>();
+    if (name.empty() || name.size() > 64)
+        marks_invalid(where + " must be 1 to 64 characters");
+    return name;
+}
+
+std::array<double, 3> position(const ::platform::prepared::Vertex &vertex) {
+    return {vertex[0], vertex[1], vertex[2]};
+}
+
+// The name of the HD material batch `index` is drawn with (contract 4: a
+// batch's material is its bound BWTEX1 image's name).
+const std::string &batch_material(const PreparedCockpits::Cockpit &cockpit, std::size_t index) {
+    return cockpit.textures.images.at(cockpit.textures.bindings.at(index)).name;
+}
+
+// Splits the batches into the draw lists and checks that every marked material
+// is in the mesh. A screen material wins over glass (both are allowed by the
+// schema; the screen is the more specific mark).
+void resolve_marks(PreparedCockpits::Cockpit &cockpit, const CockpitMarks &marks) {
+    std::map<std::string, unsigned> screen_slots;
+    for (const auto &[slot, material] : marks.screens)
+        screen_slots.emplace(material, slot);
+    const std::set<std::string> glass(marks.glass.begin(), marks.glass.end());
+    std::set<std::string> found;
+    for (std::size_t index = 0; index < cockpit.mesh.batches.size(); ++index) {
+        const auto &material = batch_material(cockpit, index);
+        found.insert(material);
+        if (const auto screen = screen_slots.find(material); screen != screen_slots.end())
+            cockpit.screens.emplace_back(screen->second, index);
+        else if (glass.count(material))
+            cockpit.glass.push_back(index);
+        else
+            cockpit.opaque.push_back(index);
+    }
+    for (const auto &name : marks.glass)
+        if (!found.count(name))
+            marks_invalid("marks material `" + name + "` is not in the mesh");
+    for (const auto &[slot, name] : marks.screens)
+        if (!found.count(name))
+            marks_invalid("marks material `" + name + "` is not in the mesh");
+}
+
+// The decals are centred on the glass: the area-weighted centroid of its
+// triangles, or the plain vertex mean when the glass has no area.
+void measure_glass(PreparedCockpits::Cockpit &cockpit) {
+    std::array<double, 3> weighted{}, mean{};
+    double total_area = 0;
+    for (const auto index : cockpit.glass) {
+        const auto &vertices = cockpit.mesh.batches[index].vertices;
+        for (std::size_t first = 0; first + 2 < vertices.size(); first += 3) {
+            const auto a = position(vertices[first]);
+            const auto b = position(vertices[first + 1]);
+            const auto c = position(vertices[first + 2]);
+            const std::array<double, 3> ab{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const std::array<double, 3> ac{c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            const std::array<double, 3> cross{ab[1] * ac[2] - ab[2] * ac[1],
+                                              ab[2] * ac[0] - ab[0] * ac[2],
+                                              ab[0] * ac[1] - ab[1] * ac[0]};
+            const double area =
+                0.5 * std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+            for (unsigned axis = 0; axis < 3; ++axis)
+                weighted[axis] += area * (a[axis] + b[axis] + c[axis]) / 3;
+            total_area += area;
+        }
+        for (const auto &vertex : vertices) {
+            cockpit.glass_vertices.push_back(position(vertex));
+            for (unsigned axis = 0; axis < 3; ++axis)
+                mean[axis] += vertex[axis];
+        }
+    }
+    if (total_area > 0) {
+        for (unsigned axis = 0; axis < 3; ++axis)
+            cockpit.glass_centroid[axis] = weighted[axis] / total_area;
+    } else if (!cockpit.glass_vertices.empty()) {
+        for (unsigned axis = 0; axis < 3; ++axis)
+            cockpit.glass_centroid[axis] = mean[axis] / double(cockpit.glass_vertices.size());
+    }
+}
+
+std::string read_all(std::istream &input) {
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+PreparedCockpits::Cockpit
+load_cockpit(const sdlfe::PreparedCockpitBinding &binding,
+             const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget) {
+    if (!binding.pack_source || !binding.pack_source->files)
+        throw std::runtime_error("cockpit binding has no pack files");
+    const auto &files = *binding.pack_source->files;
+    PreparedCockpits::Cockpit cockpit;
+    cockpit.model = binding.model;
+    cockpit.pack = binding.pack_source->pack;
+
+    auto mesh_payload = ::platform::prepared::read_pack_payload(files, binding.mesh);
+    auto &mesh_input = *mesh_payload.input;
+    // Refuse the two mesh versions a cockpit can't use before decoding them;
+    // read_mesh would accept both. Then rewind so read_mesh sees the magic again.
+    char magic[8]{};
+    mesh_input.read(magic, sizeof magic);
+    if (mesh_input.gcount() == std::streamsize(sizeof magic) &&
+        std::string_view(magic, 6) == "BWMESH" && !magic[7]) {
+        if (magic[6] == '4')
+            throw PackVisualError("cockpit-mesh-version", "BWMESH4 is skinned");
+        if (magic[6] == '7')
+            throw PackVisualError("cockpit-mesh-version",
+                                  "BWMESH7 needs the Orion hip-guard batches");
+    }
+    mesh_input.clear();
+    mesh_input.seekg(0);
+    cockpit.mesh = ::platform::prepared::read_mesh(mesh_input);
+    if (!cockpit_mesh_version_accepted(cockpit.mesh.version))
+        throw PackVisualError("cockpit-mesh-version", "BWMESH" +
+                                                          std::to_string(cockpit.mesh.version) +
+                                                          " is not a cockpit mesh version");
+    auto textures_payload = ::platform::prepared::read_pack_payload(files, binding.textures);
+    cockpit.textures = ::platform::prepared::read_textures(*textures_payload.input);
+    ::platform::prepared::validate_bindings(cockpit.mesh, cockpit.textures);
+
+    const auto marks_file = files.files.find(binding.marks);
+    if (marks_file == files.files.end())
+        throw PackVisualError("visual-file-undeclared", "Schema 3 payload was not admitted");
+    if (marks_file->second > kCockpitMarksMaxBytes)
+        marks_invalid("the marks file is over " + std::to_string(kCockpitMarksMaxBytes) +
+                      " bytes");
+    auto marks_payload = ::platform::prepared::read_pack_payload(files, binding.marks);
+    resolve_marks(cockpit, read_cockpit_marks(read_all(*marks_payload.input)));
+
+    if (binding.normals) {
+        auto normals_payload = ::platform::prepared::read_pack_payload(files, *binding.normals);
+        cockpit.normals =
+            ::platform::prepared::read_normals(*normals_payload.input, cockpit.textures);
+    }
+    if (binding.materials) {
+        auto materials_payload =
+            ::platform::prepared::read_pack_payload(files, *binding.materials);
+        auto loaded = load_surface_materials(
+            cockpit.mesh, cockpit.textures, cockpit.normals, *materials_payload.input,
+            materials_payload.bytes, binding.model + ":cockpit", mesh_payload.sha256,
+            materials_payload.sha256, budget);
+        cockpit.surface_materials = std::move(loaded.pack);
+        cockpit.height_bindings = std::move(loaded.height_bindings);
+    }
+    // As for models, a bound albedo supplies the final material colour.
+    for (auto &batch : cockpit.mesh.batches)
+        batch.color = 0xffffffff;
+    measure_glass(cockpit);
+    return cockpit;
+}
+
+} // namespace
+
+CockpitMarks read_cockpit_marks(const std::string &text) {
+    if (text.compare(0, 3, "\xef\xbb\xbf") == 0)
+        marks_invalid("the marks file starts with a UTF-8 byte order mark");
+    nlohmann::json document;
+    bool duplicate_key = false;
+    try {
+        std::vector<std::set<std::string>> keys;
+        document = nlohmann::json::parse(
+            text, [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value) {
+                if (depth > 64)
+                    throw std::runtime_error("the marks nest more than 64 levels deep");
+                if (event == nlohmann::json::parse_event_t::object_start)
+                    keys.emplace_back();
+                if (event == nlohmann::json::parse_event_t::key &&
+                    !keys.back().insert(value.get<std::string>()).second)
+                    duplicate_key = true;
+                if (event == nlohmann::json::parse_event_t::object_end)
+                    keys.pop_back();
+                return true;
+            });
+    } catch (const std::exception &error) {
+        marks_invalid(std::string("the marks are not valid JSON: ") + error.what());
+    }
+    if (duplicate_key)
+        marks_invalid("the marks repeat a key");
+    if (!document.is_object())
+        marks_invalid("the marks are not a JSON object");
+    for (const auto &[key, value] : document.items())
+        if (key != "version" && key != "glass" && key != "screens")
+            marks_invalid("unknown marks key `" + key + "`");
+    const auto version = document.find("version");
+    if (version == document.end() || !version->is_number_integer() || *version != 1)
+        marks_invalid("`version` must be 1");
+    const auto glass = document.find("glass");
+    if (glass == document.end() || !glass->is_array() || glass->empty() || glass->size() > 64)
+        marks_invalid("`glass` must list 1 to 64 materials");
+    CockpitMarks marks;
+    std::set<std::string> glass_names;
+    for (const auto &entry : *glass) {
+        auto name = marks_material(entry, "a `glass` entry");
+        if (!glass_names.insert(name).second)
+            marks_invalid("`glass` lists `" + name + "` twice");
+        marks.glass.push_back(std::move(name));
+    }
+    if (const auto screens = document.find("screens"); screens != document.end()) {
+        if (!screens->is_array() || screens->size() > 16)
+            marks_invalid("`screens` must list at most 16 slots");
+        std::set<unsigned> slots;
+        for (const auto &screen : *screens) {
+            if (!screen.is_object() || screen.size() != 2 || !screen.contains("slot") ||
+                !screen.contains("material"))
+                marks_invalid("a screen must have exactly `slot` and `material`");
+            const auto &slot = screen.at("slot");
+            if (!slot.is_number_integer() || slot.get<std::int64_t>() < 0 ||
+                slot.get<std::int64_t>() > 15)
+                marks_invalid("a screen `slot` must be an integer from 0 to 15");
+            const auto number = unsigned(slot.get<std::int64_t>());
+            if (!slots.insert(number).second)
+                marks_invalid("screen slot " + std::to_string(number) + " appears more than once");
+            marks.screens.emplace_back(number, marks_material(screen.at("material"),
+                                                              "a screen `material`"));
+        }
+    }
+    return marks;
+}
+
+std::optional<CockpitOwner> cockpit_owner(const zcls::Node *cockpit_root) {
+    // A cockpit root is the root of its own library tree (mechlib_load flags
+    // it, cls_mechlib.cpp:216-224), hung directly on the mech's torso.
+    if (!cockpit_root || !cockpit_root->source_asset_root || !cockpit_root->source_asset)
+        return std::nullopt;
+    if (cockpit_root->parent_count() != 1 || !cockpit_root->parents[0])
+        return std::nullopt;
+    const zcls::Node *torso = cockpit_root->parents[0];
+    if (!torso->source_asset || torso->source_asset == cockpit_root->source_asset)
+        return std::nullopt;
+    const zcls::Node *mech_root = prepared_nodes::source_root(torso);
+    if (!mech_root || !mech_root->source_asset)
+        return std::nullopt;
+    const auto key = prepared_nodes::mech_asset_key(mech_root->source_asset->name);
+    if (!key)
+        return std::nullopt;
+    return CockpitOwner{std::string(key->chassis), mech_root};
+}
+
+PreparedCockpits::PreparedCockpits(
+    const std::vector<sdlfe::PreparedCockpitBinding> &bindings,
+    const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget) {
+    for (const auto &binding : bindings) {
+        const auto pack = binding.pack_source ? binding.pack_source->pack : std::string{};
+        try {
+            cockpits_.push_back(load_cockpit(binding, budget));
+            const auto &loaded = cockpits_.back();
+            MW3_LOG(I,
+                    "Prepared cockpit loaded: %s from %s, BWMESH%u, %zu batches, %zu glass, "
+                    "%zu screens\n",
+                    loaded.model.c_str(), loaded.pack.c_str(), loaded.mesh.version,
+                    loaded.mesh.batches.size(), loaded.glass.size(), loaded.screens.size());
+        } catch (const std::exception &error) {
+            std::string code;
+            if (const auto *problem = dynamic_cast<const PackVisualError *>(&error))
+                code = problem->code + ": ";
+            else if (dynamic_cast<const std::filesystem::filesystem_error *>(&error))
+                code = "file-missing: ";
+            sdlfe::log::line(sdlfe::log::Level::warn,
+                             "cockpit-load-failed: Pack visuals %s: %s cockpit dropped: %s%s; "
+                             "using native cockpit\n",
+                             pack.c_str(), binding.model.c_str(), code.c_str(), error.what());
+        }
+    }
+}
+
+const PreparedCockpits::Cockpit *PreparedCockpits::binding_for(const zcls::Node *root) const {
+    if (cockpits_.empty())
+        return nullptr;
+    const auto owner = cockpit_owner(root);
+    if (!owner)
+        return nullptr;
+    const auto found = std::find_if(cockpits_.begin(), cockpits_.end(), [&](const auto &cockpit) {
+        return cockpit.model == owner->model;
+    });
+    if (found == cockpits_.end() || found->disabled)
+        return nullptr;
+    // Own cockpits are named mech_<model>_hud.flt; a stock-share borrow can be
+    // any mechlib tree. Say once which other trees are replaced, so a wrong
+    // match under the torso shows in the log.
+    const auto &name = root->source_asset->name;
+    if (!std::string_view(name).ends_with("_hud.flt") && noted_root_names_.insert(name).second)
+        MW3_LOG(I, "Prepared cockpit for %s replaces native tree %s (not a _hud.flt name)\n",
+                found->model.c_str(), name.c_str());
+    return &*found;
+}
+
+} // namespace cc_mw3_re

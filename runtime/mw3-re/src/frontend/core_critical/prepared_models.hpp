@@ -4,6 +4,7 @@
 #include "frontend/sdl/sdl_render3d.h"
 #include "platform/prepared_model_emission.h"
 #include "renderer/surface_materials.hpp"
+#include "prepared_cockpits.hpp"
 #include "prepared_skin_cache.hpp"
 
 #include "renderer/prepared_skinning.hpp"
@@ -48,6 +49,25 @@ struct PreparedTextureResources {
 
 using PreparedMaterialBinding = sdlfe::PreparedMaterialBinding;
 
+// Optional surface materials and their height bindings for one prepared mesh,
+// shared by models and cockpits. `expected_asset_id` is "<model>:close",
+// "<model>:distance" or "<model>:cockpit".
+struct LoadedSurfaceMaterials {
+    std::shared_ptr<::mw34::materials::SurfaceMaterialPack> pack;
+    std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
+};
+LoadedSurfaceMaterials load_surface_materials(
+    const ::platform::prepared::Mesh &mesh, const ::platform::prepared::Textures &textures,
+    const ::platform::prepared::Normals &normals, std::istream &input, std::uint64_t sidecar_bytes,
+    const std::string &expected_asset_id, const std::string &source_sha,
+    const std::string &sidecar_sha,
+    const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget);
+
+// The assets the prepared models are built from. With no pack models and no
+// pack cockpits, prepared lighting and model normals have nothing to light, so
+// both are turned off.
+sdlfe::CoreCriticalAssets sanitize_prepared_assets(sdlfe::CoreCriticalAssets assets);
+
 class PreparedModels {
   public:
     struct CpuStatistics {
@@ -56,9 +76,9 @@ class PreparedModels {
     const CpuStatistics &cpu_statistics() const { return cpu_statistics_; }
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
-    bool empty() const { return models_.empty(); }
+    bool empty() const { return models_.empty() && cockpits_.empty(); }
     struct LoadedAssets {
-        std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{};
+        std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{}, cockpits{};
     };
     LoadedAssets loaded_assets() const;
     std::uint64_t surface_decoded_bytes() const { return surface_budget_->used(); }
@@ -66,6 +86,7 @@ class PreparedModels {
         return surface_budget_;
     }
     bool has_binding(const ::platform::ModelDrawContext &context) const;
+    const PreparedCockpits &cockpits() const { return cockpits_; }
     const ::platform::prepared::Image *named_texture(const char *name) const;
     PreparedTextureResources
     resources_for_assets(const std::vector<std::string> &source_assets) const;
@@ -123,6 +144,7 @@ class PreparedModels {
     const Model *model_for_asset(const std::string &source_asset) const;
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;
+    PreparedCockpits cockpits_;
     mutable PreparedSkinCache skin_cache_;
     mutable bool warned_skin_eviction_{};
     const bool cpu_profile_ = sdlfe::cpu_profile_requested();
