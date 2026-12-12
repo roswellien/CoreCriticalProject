@@ -212,22 +212,6 @@ Matrix placed(const Matrix &root, const Poses &poses, const Batch &batch) {
     return result;
 }
 
-math::Rig rig_for(const platform::prepared::Rig &source) {
-    math::Rig rig;
-    rig.ground_reference = source.ground_reference;
-    rig.source_joint_pose = source.source_joint_pose;
-    rig.authored_arm_rest = source.authored_arm_rest;
-
-    rig.hip_drop = source.hip_drop;
-    rig.walk_x = source.walk_x;
-    rig.walk_z = source.walk_z;
-    for (const auto &bone : source.bones)
-        rig.bones.push_back({bone.name, bone.control, bone.parent, bone.rest});
-    for (const auto &reference : source.references)
-        rig.reference.emplace(reference.name, reference.rest);
-    return rig;
-}
-
 math::Pose donor_pose(const math::Rig &rig, const Poses &poses) {
     const auto axis = math::axis(), inverse_axis = math::inverse(axis);
     Poses display;
@@ -852,7 +836,7 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     math::Pose donor;
     if (selected->mesh.version == 4) {
         sdlfe::CpuInterval retarget(cpu_profile_ ? &cpu_statistics_.retarget_ticks : nullptr);
-        donor = donor_pose(rig_for(selected->mesh.rig), live.poses);
+        donor = donor_pose(platform::prepared::rig_for(selected->mesh.rig), live.poses);
     }
     std::array<float, 2> guard_weights{};
     const auto &guard_fit = selected->mesh.guard_fit;
@@ -1020,7 +1004,7 @@ PreparedModels::donor_headlight_socket_impl(const platform::ModelDrawContext &co
             }
         }
     }
-    const auto rig = rig_for(selected->mesh.rig);
+    const auto rig = platform::prepared::rig_for(selected->mesh.rig);
     const auto donor = donor_pose(rig, live.poses);
     if (static_cast<std::size_t>(bone_index) >= donor.world.size())
         return std::nullopt;
