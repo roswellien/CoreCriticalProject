@@ -313,6 +313,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       }
       draw.producer = producer;
       draw.stable_key = stable_key;
+      // An unlit draw takes no sun view (vk_scene sun_lit), as on the GPU branch.
+      if (source.unlit)
+        draw.sun_tl.reset();
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
       if (normal >= 0)
         draw.normal_texture = int(bind_texture(normal, false));
@@ -334,7 +337,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
           reinterpret_cast<std::uintptr_t>(context.node),
           reinterpret_cast<std::uintptr_t>(source.batch), source.donor_bones);
     }
-    instance->gpu_vertices = instance->sun_eligible = true;
+    instance->gpu_vertices = true;
+    // A model draw is lit only when it is sun-eligible (vk_scene sun_lit).
+    instance->sun_eligible = !source.unlit;
     instance->camera = matrix_rows(source.camera);
     instance->sun_world = matrix_rows(source.world);
     if (const auto *view = context.world_to_camera) {

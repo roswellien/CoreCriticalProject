@@ -56,6 +56,9 @@ struct PreparedBatchDraw {
     // #971: a crack decal, whose picture is a quarter crack to mirror into a
     // star (make_decal_image); a ding decal's picture is centred.
     bool quarter_crack_decal = false;
+    // #971: drawn without scene lighting, as the native crack and ding
+    // pictures show: lit, the grey-white HD pictures darken into smudges.
+    bool unlit = false;
     PreparedDrawIdentity identity{};
 };
 struct PreparedModelDraw {

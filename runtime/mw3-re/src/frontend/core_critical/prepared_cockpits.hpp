@@ -33,15 +33,16 @@ struct PreparedBatchDraw;
 constexpr float kCockpitGlassOpacity = 0.13f;
 constexpr std::uint32_t kCockpitGlassTint = 0xE6EEF2; // 0xRRGGBB, a faint cool white
 // Decal sizes, as fractions of the smaller extent of the glass measured in the
-// plane facing the eye. With the HD pictures (2026-12-12) they follow the
-// native marks: the Bushwacker's crack quarters reach 0.23 to 0.46 units from
-// their impact on a window 0.65 units tall, and its dings are 0.14 to 0.21
-// units across. A crack decal is the quarter mirrored into a whole star, so
-// 0.6 shows lines out to about a fifth of the extent from the impact once the
-// edge fade is applied; a ding is 0.3. Each slot keeps the place it had
+// plane facing the eye, set against the native marks (2026-12-12). The
+// Bushwacker's dings are 0.14 to 0.21 units across on a window 0.65 units
+// tall, about a quarter of it, so a ding is 0.25. Its crack quarters reach
+// 0.23 to 0.46 units, but along a pane edge and faint at their far end; a
+// crack decal mirrors the quarter into a whole star, four times its area, so
+// it is 0.4: lines about a sixth of the extent long each way from the impact
+// once faded, the native crack's dense part. Each slot keeps the place it had
 // (kDecalPlacementFraction), so every decal stays on the glass.
-constexpr double kCrackDecalFraction = 0.6;
-constexpr double kDingDecalFraction = 0.3;
+constexpr double kCrackDecalFraction = 0.4;
+constexpr double kDingDecalFraction = 0.25;
 // The decal slots' offsets from the glass centre are in units of this
 // fraction of the extent (the decal size they were placed with, 2026-12-11).
 constexpr double kDecalPlacementFraction = 0.4;

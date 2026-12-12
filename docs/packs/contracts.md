@@ -975,9 +975,10 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
   full alpha; the stock picture is used only when no library has one. The stock crack picture
   is a quarter crack with the impact in a corner, so it is mirrored into a whole star with the
   impact at the centre; a ding is drawn as it is. The picture fades out toward its edges, so
-  no square border shows. Measured against the smaller extent of the glass in the plane
-  facing the eye, a crack is 60% of it and a ding 30%, and each of the three crack and three
-  ding slots has its own fixed place. A pack cannot name its own crack or ding pictures yet.
+  no square border shows, and it is drawn without scene lighting, as the native marks are.
+  Measured against the smaller extent of the glass in the plane facing the eye, a crack is
+  40% of it and a ding 25%, and each of the three crack and three ding slots has its own fixed
+  place. A pack cannot name its own crack or ding pictures yet.
 - **Screens.** Screen slots 0, 1 and 2 show the current frames of the stock animations
   `cpit_ania`, `cpit_anib` and `cpit_anic`. A slot whose animation is missing shows its own
   HD texture, and slots 3 to 15 always do. A material marked both as glass and as a screen is

@@ -516,9 +516,9 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
                           mode, footprint, shown, see_through);
             throw std::runtime_error(message);
         }
-        //    Its size follows 0.6 x the glass's smaller extent across the eye
-        //    for a crack: the 5-unit glass at depth 3 gives a 3-unit decal,
-        //    20 pixels a side. Its alpha fades out before the quad's edges, so
+        //    Its size follows 0.4 x the glass's smaller extent across the eye
+        //    for a crack: the 5-unit glass at depth 3 gives a 2-unit decal,
+        //    13 pixels a side (up to 17 counted: filtering softens its rim). Its alpha fades out before the quad's edges, so
         //    what shows is a round patch inside that square: no square
         //    border, no corners.
         {
@@ -545,7 +545,7 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
                 bottom = std::max(bottom, row);
             }
             const int width = right - left + 1, height = bottom - top + 1;
-            if (!(visible > 4 && width >= 12 && width <= 20 && height >= 12 && height <= 20 &&
+            if (!(visible > 4 && width >= 8 && width <= 17 && height >= 8 && height <= 17 &&
                   double(visible) < 0.9 * width * height)) {
                 char message[200];
                 std::snprintf(message, sizeof message,

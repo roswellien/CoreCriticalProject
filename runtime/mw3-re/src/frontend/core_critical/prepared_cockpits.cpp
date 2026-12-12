@@ -685,6 +685,7 @@ PreparedCockpits::draw(const Cockpit &cockpit, const ::platform::ModelDrawContex
                 draw.native_address_v = decal.texture.address_v;
                 draw.texture_alpha = true;
                 draw.quarter_crack_decal = crack_slot(decal.slot);
+                draw.unlit = true;
                 draw.identity = identity(cockpit.mesh.batches.size() + decal.slot);
                 decals.push_back(std::move(draw));
             }
