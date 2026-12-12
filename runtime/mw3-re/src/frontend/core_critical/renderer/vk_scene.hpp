@@ -1409,6 +1409,20 @@ public:
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
   std::uint64_t soft_depth_copy_count{}; // depth copies for soft sprite edges (#892)
+  // Ours (#1003, prototype): terrain that casts sun shadows. The game draws
+  // terrain on its CPU path, which only receives the sun shadow map; these
+  // world-space copies of the draw-only terrain meshes are drawn into the map
+  // as well, so cliffs (and carved rock) shade themselves and the ground.
+  // `world` places each copy's centred vertices back in the world.
+  struct TerrainShadowCaster {
+    ModelGeometry geometry;
+    std::array<float, 12> world{};
+    // Distance from the centre (world's translation) to the farthest vertex.
+    float radius{};
+  };
+  void set_terrain_shadow_casters(std::vector<TerrainShadowCaster> casters) {
+    terrain_shadow_casters_ = std::move(casters);
+  }
   void set_lens_flare_sky(bool enabled) {
     flare_sky_requested_ = enabled && bridge_config.lens_flare;
     flare_sky_generation_ = 0;
@@ -2107,6 +2121,14 @@ private:
           throw std::runtime_error(
               "GPU model draw without the enabled model path");
         ModelBuffer *b = model_buffer_or_skip(*d.model->geometry);
+        if (b && !b->uploaded &&
+            std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
+          model_pending.push_back(b);
+      }
+    // Terrain shadow casters upload once, on the first frame with sun shadows.
+    if (lighting_settings.shadows)
+      for (const auto &caster : terrain_shadow_casters_) {
+        ModelBuffer *b = model_buffer_or_skip(caster.geometry);
         if (b && !b->uploaded &&
             std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
           model_pending.push_back(b);
@@ -3893,6 +3915,24 @@ private:
       if ((i.sun_world[3] - m[3]) * fx + (i.sun_world[11] - m[11]) * fz > 0)
         ++ahead;
     }
+    unsigned terrain_triangles = 0;
+    for (const auto &caster : terrain_shadow_casters_) {
+      const auto found = model_buffers.find(caster.geometry.key);
+      if (found == model_buffers.end() || !found->second.local.buffer)
+        continue;
+      const auto rows = mw34::sun::shadow_caster(frame.view, caster.world);
+      // rows[3] and rows[7] are the tile centre across the map, -1..1 over
+      // +-shadow_range. A tile further out than its own radius cannot touch
+      // the map: the sun's orthographic projection clips it sideways.
+      const double terrain_margin = margin + caster.radius / sun.shadow_range;
+      if (std::abs(rows[3]) > terrain_margin || std::abs(rows[7]) > terrain_margin) {
+        ++outside;
+        continue;
+      }
+      found->second.last_used_frame = render_frame_;
+      terrain_triangles += found->second.count / 3;
+      frame.casters.push_back({found->second.local.buffer, found->second.count, rows});
+    }
     frame.active = !frame.casters.empty();
     if (!frame.active)
       return reuse();
@@ -3933,9 +3973,10 @@ private:
       MW3_LOG(
           I,
           "Sun shadow scene %llu: camera %.2f %.2f %.2f forward %.3f %.3f, "
-          "casters %zu (%u ahead, %u outside region), texel %.4f\n",
+          "casters %zu (%u ahead, %u outside region), texel %.4f, "
+          "terrain triangles %u\n",
           (unsigned long long)sun_shadow_scenes, m[3], m[7], m[11], fx, fz,
-          frame.casters.size(), ahead, outside, frame.view.texel);
+          frame.casters.size(), ahead, outside, frame.view.texel, terrain_triangles);
       // Projection contract: screen = centre + scale * camera.xy / camera.z for
       // both receiver kinds.
       const auto &tp = camera->projection;
@@ -4174,6 +4215,7 @@ private:
     std::uint64_t last_used_frame{};
   };
   std::map<std::uint64_t, ModelBuffer> model_buffers;
+  std::vector<TerrainShadowCaster> terrain_shadow_casters_;
   // Counts render() calls; the clock for ModelBuffer::last_used_frame.
   std::uint64_t render_frame_{};
   // Frames a model or texture must go undrawn before it may be freed to make

@@ -11,6 +11,10 @@
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
 
+namespace cc::geometry {
+struct DetailMesh;  // ours (#1003): renderer/geometry/terrain_detail.hpp
+}
+
 // What the rebuilt Direct3D layer (zvid_ddd3d.c, docs/render.md section 4)
 // needs from the machine: stands in for IDirect3DDevice3 and the DirectDraw
 // surfaces behind it. The game keeps its own transform, cull, clip and
@@ -101,6 +105,10 @@ struct ModelDrawContext {
   bool ordinary = false, morphing = false, overlay = false;
   uint32_t source_vertices = 0, source_polygons = 0;
   bool second_pass = false;
+  // Ours (#1003, prototype): the carved walls of a draw-only refined terrain
+  // model. Only drawn, never read by the simulation, so the GPU path may take
+  // them even when the original models stay on the CPU path (legacy mode).
+  bool draw_only_detail = false;
 };
 
 // Borrowed native material scope. Valid only inside the synchronous model
@@ -208,6 +216,15 @@ class Render3D {
     return cc::geometry::Submission::unsupported;
   }
   virtual void note_cpu_model_geometry() {}
+  // Ours (#1003, prototype): a refined, draw-only mesh for a terrain model
+  // (cc::geometry::TerrainDetail), or nullptr to draw the model as it is.
+  // `positions` is the model's own vertex array (x, y, z each), read only to
+  // recognise the model; it is not kept.
+  virtual std::shared_ptr<const cc::geometry::DetailMesh> detailed_model_mesh(
+      const char* /*node_name*/, const float* /*positions*/, uint32_t /*position_count*/,
+      uint32_t /*polygon_count*/) const {
+    return {};
+  }
   virtual bool wants_model_context() const { return false; }
   // Neutral consumers may ignore transport. Core supplies its owned value and
   // CPU-packet cleanup in the consumer step; these defaults claim no such work.

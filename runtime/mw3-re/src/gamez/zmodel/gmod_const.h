@@ -33,6 +33,8 @@ struct Polygon {                 // 0x24 bytes
   uint32_t material_index = 0;
 };
 
+struct DetailDraw;  // ours (#1003): gmod_detail.cpp
+
 struct Model {                   // 0x60-byte slot
   uint8_t header[0x5c];          // as read; counts at +0x0c..+0x20
   uint32_t link;                 // +0x5c  free link, or the data's file offset
@@ -50,10 +52,18 @@ struct Model {                   // 0x60-byte slot
   // Lazily allocated only for authenticated retained fixture sources. Weak
   // consumers detect mutation/destruction without retaining a Model*.
   mutable std::shared_ptr<const int> fixture_revision;
+  // Ours (#1003): the draw-only refined terrain copy (gmod_detail.h) and
+  // whether it has been looked up / was drawn last. Host fields like the above.
+  std::shared_ptr<DetailDraw> detail_draw;
+  bool detail_looked_up = false, detail_was_drawn = false;
   void invalidate_render_geometry() noexcept {
     fixture_revision.reset();
     render_geometry.reset();
     render_materials.clear();
+    // Look the refined copy up again: a changed model (a crater) no longer
+    // matches it, and a reused slot may hold a different model.
+    detail_draw.reset();
+    detail_looked_up = false;
   }
   uint32_t count(int off) const;
 };

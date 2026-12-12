@@ -691,11 +691,36 @@ bool authenticated_deferred_world_draw() const {
          !(textures_[binding->texture].surface_key < binding->key);
 }
 
+// Ours (#1003, prototype): the carved walls of a draw-only refined terrain
+// model. Their ranges and polygons belong to the draw-only wall model, not to
+// node->model, so nothing here may read the original model (its polygon
+// numbers mean other polygons). They take their texture's normal map and
+// surface parameters but no parallax height binding: the carved triangles
+// are the depth that parallax would otherwise imitate, and the parallax
+// ground path is tied to the original model's own geometry.
+std::vector<NativeGroundRangeAdmission> draw_only_detail_admissions(
+    const std::shared_ptr<const cc::geometry::Resource> &resource,
+    const std::vector<cc::geometry::Material> &materials) {
+  std::vector<NativeGroundRangeAdmission> admissions(resource->ranges.size());
+  for (std::size_t index = 0; index < resource->ranges.size(); ++index) {
+    const auto &material = materials[index];
+    admissions[index].polygon = resource->ranges[index].polygon;
+    if (material.texture < 0) continue;
+    const auto &slot = textures_.at(std::size_t(material.texture));
+    admissions[index].normal_index = surface_normal_index(slot.surface_key, true, material.texture);
+    admissions[index].surface_parameters =
+        native_surface_parameters(slot.surface_key, material.texture);
+  }
+  return admissions;
+}
+
 std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
     const std::shared_ptr<const cc::geometry::Resource> &resource,
     const ::platform::ModelDrawContext &context,
     const std::vector<cc::geometry::Material> &materials) {
   VisualFloatScope preserve;
+  if (context.draw_only_detail)
+    return draw_only_detail_admissions(resource, materials);
   // This scope is synchronous even when submit_model_geometry precedes the
   // normal begin_model_draw callback. Restore the caller's existing scope.
   struct Restore {

@@ -40,7 +40,8 @@ endif()
 # The rebuilt game and engine. No platform or engine types in here: the front end
 # (SDL3, with Godot as the fallback) talks to it through src/platform.
 add_library(cc_geometry_resources STATIC
-  src/frontend/core_critical/renderer/geometry/resource.cpp)
+  src/frontend/core_critical/renderer/geometry/resource.cpp
+  src/frontend/core_critical/renderer/geometry/terrain_detail.cpp)
 target_compile_features(cc_geometry_resources PUBLIC cxx_std_17)
 if(MSVC)
   target_compile_options(cc_geometry_resources PRIVATE /EHsc)
@@ -54,6 +55,7 @@ add_library(mw3core STATIC
   src/mech3/replay_run.cpp  # ours (#289): mw3 --replay3d's log, map checks and session
   src/mech3/replay_hooks.cpp  # ours (#289): what a 3D replay changes in the game's frame
   src/gamez/zmodel/gmod_geometry.cpp
+  src/gamez/zmodel/gmod_detail.cpp
   src/platform/prepared_visuals.cpp
   src/platform/prepared_hud.cpp
   src/platform/prepared_menu_background.cpp

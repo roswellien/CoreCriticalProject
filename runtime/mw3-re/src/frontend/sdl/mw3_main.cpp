@@ -393,6 +393,7 @@ void usage() {
       "    [--cc-menu-background FILE] [--cc-menu-background-renderer cpu|gpu (default gpu)]\n"
       "    [--cc-menu-observe]\n"
       "    [--cc-geometry legacy|partial|gpu|cpu-reference] [--cc-geometry-debug normals]\n"
+      "    [--cc-terrain-detail FILE (prototype; refined draw-only terrain)]\n"
       "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
       "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
@@ -706,6 +707,8 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.render_thread = value == "1";
     } else if (s == "--cc-geometry" && next(1))
       a.cc_assets.geometry = argv[++i];
+    else if (s == "--cc-terrain-detail" && next(1))
+      a.cc_assets.terrain_detail = argv[++i];
     else if (s == "--cc-geometry-debug" && next(1)) {
       if (std::string(argv[++i]) != "normals") {
         std::fprintf(stderr,"--cc-geometry-debug supports normals\n");

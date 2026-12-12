@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -46,6 +47,7 @@ class DebugMissionState : public mech3::State {
   FrameRenderer* render_;
   DebugMissionOptions o_;
   int frame_ = 0;
+  uint64_t timing_start_ = 0;  // performance counter at the first timed frame
   bool loaded_ = false;
 };
 

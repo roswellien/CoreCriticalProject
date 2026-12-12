@@ -1,6 +1,7 @@
 #include "gamez/zmodel/gmod_draw.h"
 #include "platform/render3d.h"
 #include "gamez/zmodel/gmod_geometry.h"
+#include "gamez/zmodel/gmod_detail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -901,7 +902,10 @@ int32_t screen_reject(const ClipPlanes& rect, int32_t count) {
 // left (0x10 near, 0x20 far, 0xf sides). Always returns 0.
 int32_t draw_model(zcls::Node* node, uint32_t mask) {
   DrawState& s = g_state;
-  Model& m = *node->model;
+  // Ours (#1003): a refined terrain copy when the renderer has one; it is only
+  // drawn, node->model stays what the simulation reads.
+  Model& drawn = drawn_model(*node);
+  const bool drawing_detail = &drawn != node->model;
   zmth::Mat34 local;  // [ebp-0xd0]
   zmth::push(&local);
   struct MatrixScope {
@@ -912,7 +916,7 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   l.cam = clip3d_buffers().cam;
   l.rec = reinterpret_cast<float(*)[8]>(clip2d().work);
   l.normals = g_buf.poly_normal;
-  const int32_t type = field<int32_t>(m, 0);
+  const int32_t type = field<int32_t>(drawn, 0);
   if (type == 2) {
     if (auto* renderer = zvid::render3d(); renderer &&
         renderer->geometry_mode() != cc::geometry::Mode::legacy) {
@@ -920,24 +924,29 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
         throw std::runtime_error("Strict GPU geometry: point model is not implemented");
     }
-    draw_points(m);
+    draw_points(drawn);
     s.default_model = 0;
     return 0;
   }
   float n[3] = {};  // [ebp-0x24]: the polygon normal, a facade's centre before
   if (type == 1) {
-    facade_top(m, n);
+    facade_top(drawn, n);
   } else {
     zmth::load_model_view();
   }
   s.default_model = type == 0 ? 1 : 0;
   // The owned geometry handoff precedes every rendering-related vertex loop.
   // This initial family has no model lights, morphs or material cycles.
-  if (submit_geometry(*node)) {
+  // The GPU handoff registers node->model, so a refined copy stays on this path.
+  if (!drawing_detail && submit_geometry(*node)) {
     s.clip.mask = mask;
     zvid::device_state().primitive = 6;
     return 0;
   }
+  // Ours (#1003): a refined copy's carved walls go to the GPU path and the CPU
+  // draws the rest of the copy; without the GPU path, the original model.
+  Model* detail_rest = drawing_detail ? draw_detail_walls_on_gpu(*node) : nullptr;
+  Model& m = detail_rest ? *detail_rest : *node->model;
   uint32_t needs = 0;  // uninitialised stack in the original when there are no polygons
   if (field<int32_t>(m, 0x10) > 0) {
     needs = model_needs(field<uint32_t>(m, 8), reinterpret_cast<const float*>(m.header + 0x48), field<float>(m, 0x54));
