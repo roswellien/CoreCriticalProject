@@ -67,10 +67,11 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   std::vector<testing::ProducerViewObservation> held_observations;
   deferred_producer_observations_ = &held_observations;
   try {
+    prepare_cockpit_decal_textures(live);
     for (auto &draw : draws) {
       // Only crack and ding decals draw a native picture with its alpha.
       if (draw.texture_alpha && draw.native_texture >= 0)
-        draw.native_texture = cockpit_decal_texture(draw.native_texture);
+        draw.native_texture = cockpit_decal_texture(draw.native_texture, draw.quarter_crack_decal);
       emit_gpu_prepared(draw, context, fog);
     }
   } catch (const std::exception &error) {
@@ -87,23 +88,40 @@ bool submit_prepared_cockpit(const ::platform::ModelDrawContext &context,
   return true;
 }
 
-// Ours (#971): the smoothed, edge-faded copy of a stock crack or ding
-// picture a decal draws (make_decal_image says why). Made the first time the
-// picture is drawn and again whenever its texels change; nothing else draws
-// these copies, so no other texture's filtering or look changes. A released
-// picture is refused exactly as bind_texture refuses it.
+// Ours (#971): the copy of a crack or ding picture a decal draws
+// (make_decal_image says how it is made). Its source is the picture as its
+// texture library holds it, read again by name at full precision: with an HD
+// texture bank installed that is the HD picture with its 8-bit alpha, which
+// the game's own upload narrows to ARGB4444. Only when no library has it are
+// the uploaded pixels used. Made once per picture (and again if the uploaded
+// texture changes); nothing else draws these copies, so no other texture's
+// filtering or look changes. A released picture is refused exactly as
+// bind_texture refuses it.
 struct CockpitDecalTexture {
   std::int32_t handle = -1;
   std::uint64_t source_version = 0, version = 0;
 };
-std::map<std::int32_t, CockpitDecalTexture> cockpit_decal_textures_;
+std::map<std::pair<std::int32_t, bool>, CockpitDecalTexture> cockpit_decal_textures_;
 std::vector<testing::ProducerViewObservation> *deferred_producer_observations_ = nullptr;
+testing::DecalPictureReader decal_picture_reader_ = zvid::read_full_precision_texture;
 
-std::int32_t cockpit_decal_texture(std::int32_t source_handle) {
+// Every crack and ding picture the cockpit has is made ready on the first
+// cockpit frame (the marks are hidden then), so the library read and the
+// resampling do not land on the frame of the first head hit.
+void prepare_cockpit_decal_textures(const ::platform::CockpitLiveState &live) {
+  for (unsigned slot = 0; slot < 3; ++slot)
+    for (const auto &[texture, quarter] :
+         {std::pair{live.crack_textures[slot], true}, std::pair{live.ding_textures[slot], false}})
+      if (texture.handle >= 0 && std::size_t(texture.handle) < textures_.size() &&
+          !textures_[texture.handle].pixels.empty())
+        cockpit_decal_texture(texture.handle, quarter);
+}
+
+std::int32_t cockpit_decal_texture(std::int32_t source_handle, bool quarter) {
   const auto &source = textures_.at(source_handle);
   if (source.pixels.empty())
     throw std::runtime_error("mw3-re draw references a released texture");
-  auto &cached = cockpit_decal_textures_[source_handle];
+  auto &cached = cockpit_decal_textures_[{source_handle, quarter}];
   // The copy is still ours only while its slot keeps the version we gave it;
   // a slot released and reused by another texture is never written to.
   const bool copy_alive = cached.handle >= 0 &&
@@ -113,7 +131,26 @@ std::int32_t cockpit_decal_texture(std::int32_t source_handle) {
   if (copy_alive && cached.source_version == source.version)
     return cached.handle;
   const auto source_version = source.version;
-  auto image = make_decal_image(source.pixels, source.width, source.height);
+  const std::string name = source.name;
+  std::vector<std::uint32_t> library_pixels;
+  std::int32_t library_width = 0, library_height = 0;
+  const bool from_library = !name.empty() && decal_picture_reader_ &&
+                            decal_picture_reader_(name.c_str(), &library_width, &library_height,
+                                                  &library_pixels);
+  const auto layout = quarter ? DecalLayout::quarter : DecalLayout::centred;
+  // Read through textures_ again: the library read may run game code, and
+  // `source` must not be held across it.
+  const auto &uploaded = textures_.at(source_handle);
+  auto image = from_library ? make_decal_image(library_pixels, unsigned(library_width),
+                                               unsigned(library_height), layout)
+                            : make_decal_image(uploaded.pixels, uploaded.width, uploaded.height,
+                                               layout);
+  MW3_LOG(I, "Prepared cockpit decal picture %s: %s %dx%d, drawn %ux%u%s\n",
+          name.empty() ? "(unnamed)" : name.c_str(),
+          from_library ? "full-precision library image" : "uploaded pixels",
+          from_library ? library_width : int(uploaded.width),
+          from_library ? library_height : int(uploaded.height), image.width, image.height,
+          quarter ? " as a mirrored star" : "");
   // A changed picture gets a new slot. The old copy may be bound by draws
   // already in this scene, and releasing or rewriting it now would flush the
   // scene mid-emission (#395), so it is released at the next scene boundary.

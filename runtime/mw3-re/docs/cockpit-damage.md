@@ -10,10 +10,19 @@ dings on the glass, and small animated screens.
 When a mech pack's HD cockpit is drawn (docs/packs/contracts.md, Cockpits), these
 nodes stay loaded and keep running, but none of them is drawn. Their state feeds the
 HD cockpit instead: an active crack01..03 or ding01..03 draws its own picture as a
-decal on the HD glass (a copy enlarged with smooth alpha and faded to nothing at its
-edges, 20% of the glass's smaller extent across the eye's view), and the current frame of cpit_ania, cpit_anib and cpit_anic
+decal on the HD glass, and the current frame of cpit_ania, cpit_anib and cpit_anic
 shows on HD screen slots 0, 1 and 2. The screens still step once per drawn frame by
 the same material cycle, and stay frozen in photo draws.
+
+The decal is a copy of the picture made once. It is read again by name from the
+texture libraries at full precision: the game's own upload narrows a picture with an
+alpha plane to ARGB4444 (as Direct3D 6 did), which turns an HD texture bank's 2048 x
+2048 cpit_crack01 into 4-bit colour and 16 alpha levels. The native crack quads map
+cpit_crack01, a quarter crack, as it is, with its impact (u = 1, v = 1) at a corner of
+a window pane; a decal floats on the glass, so the quarter is mirrored into a whole
+star with the impact at its centre. cpit_ding01 is centred and drawn as it is. The copy
+fades to nothing at its edges. A crack decal is 60% and a ding 30% of the glass's
+smaller extent across the eye's view.
 
 ## Cracks and dings
 

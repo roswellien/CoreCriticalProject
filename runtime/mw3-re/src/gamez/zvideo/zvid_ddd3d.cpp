@@ -1313,6 +1313,39 @@ void texture_rgba(const zimg::Texture& image, int32_t alpha, uint8_t* rgba) {
   }
 }
 
+bool read_full_precision_texture(const char* name, int32_t* width, int32_t* height,
+                                 std::vector<uint32_t>* rgba) {
+  if (!name || !width || !height || !rgba) return false;
+  // As load_group does around its reads: the world and mech libraries (list
+  // 0) first, then the image library. find_in_list reads a new copy, which
+  // is freed here; the texture table and the game's own copies are untouched.
+  zimg::open_all(0);
+  zimg::Texture* image = zimg::find_in_list(0, name);
+  zimg::close_all(0);
+  if (!image) image = zimg::find_in_list(1, name);
+  if (!image) return false;
+  const bool usable = image->pixels && image->palette_count == 0 && (image->flags & zimg::kTwoBytes) &&
+                      image->width > 0 && image->height > 0 &&
+                      std::uint64_t(image->pixel_count) >= std::uint64_t(image->width) * image->height;
+  if (usable) {
+    const ChannelMasks& m = g_masks;
+    const auto* px = static_cast<const uint16_t*>(image->pixels);
+    const std::size_t n = std::size_t(image->width) * image->height;
+    rgba->resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const uint32_t p = px[i];
+      uint32_t alpha = 0xff;
+      if (image->flags & zimg::kAlpha) alpha = image->alpha ? image->alpha[i] : (p != 0 ? 0xff : 0);
+      (*rgba)[i] = uint32_t(expand(p, m.r)) | uint32_t(expand(p, m.g)) << 8 |
+                   uint32_t(expand(p, m.b)) << 16 | alpha << 24;
+    }
+    *width = image->width;
+    *height = image->height;
+  }
+  zimg::free_texture(image);
+  return usable;
+}
+
 // Follows texture_rgba's branches. Format 1 copies the display format, which
 // is RGB565 (ChannelMasks' default and every caller of its setter); display
 // masks of RGB555 would not be RGB565 data.

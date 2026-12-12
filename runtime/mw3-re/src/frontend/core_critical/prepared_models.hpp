@@ -53,6 +53,9 @@ struct PreparedBatchDraw {
     std::int32_t native_texture = -1;
     std::uint8_t native_address_u = 1, native_address_v = 1;
     bool texture_alpha = false; // alpha from the texture too, for transparent decals
+    // #971: a crack decal, whose picture is a quarter crack to mirror into a
+    // star (make_decal_image); a ding decal's picture is centred.
+    bool quarter_crack_decal = false;
     PreparedDrawIdentity identity{};
 };
 struct PreparedModelDraw {

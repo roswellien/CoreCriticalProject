@@ -969,11 +969,15 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
   ignored, and every batch is drawn every frame.
 - **Materials.** A cockpit's `materials` file uses the asset id `<model>:cockpit`.
 - **Glass and damage.** Glass is drawn see-through with one fixed tint. When the native
-  cockpit shows a crack or a ding, its stock picture is drawn on the glass with its own
-  transparency, and it clears when the native mark does. The picture is smoothed when it is
-  enlarged and fades out toward its edges, so no square border shows. Each decal is 20% of
-  the smaller extent of the glass measured in the plane facing the eye, and each of the three
-  crack and three ding slots has its own fixed place.
+  cockpit shows a crack or a ding, its picture is drawn on the glass with its own
+  transparency, and it clears when the native mark does. The picture is read from the texture
+  libraries at full precision, so an installed HD texture pack's picture is used with its
+  full alpha; the stock picture is used only when no library has one. The stock crack picture
+  is a quarter crack with the impact in a corner, so it is mirrored into a whole star with the
+  impact at the centre; a ding is drawn as it is. The picture fades out toward its edges, so
+  no square border shows. Measured against the smaller extent of the glass in the plane
+  facing the eye, a crack is 60% of it and a ding 30%, and each of the three crack and three
+  ding slots has its own fixed place. A pack cannot name its own crack or ding pictures yet.
 - **Screens.** Screen slots 0, 1 and 2 show the current frames of the stock animations
   `cpit_ania`, `cpit_anib` and `cpit_anic`. A slot whose animation is missing shows its own
   HD texture, and slots 3 to 15 always do. A material marked both as glass and as a screen is

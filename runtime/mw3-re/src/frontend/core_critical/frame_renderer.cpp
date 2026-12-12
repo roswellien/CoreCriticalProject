@@ -1516,6 +1516,9 @@ public:
     ensure_geometry_scene();
     emit_gpu_prepared(draw, context, prepared_fog());
   }
+  void set_decal_picture_reader_for_test(testing::DecalPictureReader reader) {
+    decal_picture_reader_ = std::move(reader);
+  }
   void set_skin_cache_budget_for_test(std::size_t bytes) const {
     prepared_.set_skin_cache_budget_for_test(bytes);
   }
@@ -4325,6 +4328,12 @@ testing::StagingTestState testing::staging_state(VulkanFrameRenderer &renderer) 
     return typed->staging_state_for_test();
 }
 
+void testing::set_decal_picture_reader(VulkanFrameRenderer &renderer, DecalPictureReader reader) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_decal_picture_reader_for_test(std::move(reader));
+}
 void testing::set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
     if (!typed)

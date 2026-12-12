@@ -57,7 +57,7 @@ double dot(const math::Vec &a, const math::Vec &b) {
 // The eye-facing frame the decals are laid out in, in cockpit-root space.
 struct DecalFrame {
     math::Vec centre, normal, right, up;
-    double size{};
+    double extent{}; // the glass's smaller extent across the eye's view
 };
 
 // Nothing when the eye sits on the glass centroid or the glass has no extent
@@ -93,22 +93,29 @@ std::optional<DecalFrame> decal_frame(const PreparedCockpits::Cockpit &cockpit,
         low_up = std::min(low_up, along_up);
         high_up = std::max(high_up, along_up);
     }
-    frame.size = kDecalSizeFraction * std::min(high_right - low_right, high_up - low_up);
-    if (!(frame.size > 1e-4))
+    frame.extent = std::min(high_right - low_right, high_up - low_up);
+    if (!(kDingDecalFraction * frame.extent > 1e-4))
         return std::nullopt;
     return frame;
+}
+
+// Slots 0-2 are cracks, 3-5 dings.
+bool crack_slot(unsigned slot) {
+    return slot < 3;
 }
 
 // The decal quad's model matrix in cockpit-root space: scaled to the decal
 // size, lifted toward the eye off the glass, and moved to its slot.
 Matrix decal_matrix(const DecalFrame &frame, unsigned slot) {
-    const double lift = 0.02 * frame.size + 0.002;
+    const double size =
+        (crack_slot(slot) ? kCrackDecalFraction : kDingDecalFraction) * frame.extent;
+    const double lift = 0.02 * size + 0.002;
+    const double placement = kDecalPlacementFraction * frame.extent;
     const auto &offset = kDecalSlotOffsets[slot];
     math::Vec centre;
     for (unsigned axis = 0; axis < 3; ++axis)
         centre[axis] = frame.centre[axis] + frame.normal[axis] * lift +
-                       (frame.right[axis] * offset[0] + frame.up[axis] * offset[1]) * frame.size;
-    const double size = frame.size;
+                       (frame.right[axis] * offset[0] + frame.up[axis] * offset[1]) * placement;
     return {frame.right[0] * size, frame.up[0] * size, frame.normal[0], centre[0],
             frame.right[1] * size, frame.up[1] * size, frame.normal[1], centre[1],
             frame.right[2] * size, frame.up[2] * size, frame.normal[2], centre[2],
@@ -365,58 +372,118 @@ float decal_edge_fade(float u, float v) {
 }
 
 DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned width,
-                            unsigned height) {
+                            unsigned height, DecalLayout layout) {
     if (width == 0 || height == 0 || pixels.size() != std::size_t(width) * height)
         throw std::runtime_error("Cockpit decal picture has no pixels");
     const auto channel = [](std::uint32_t pixel, unsigned index) {
         return float((pixel >> (8 * index)) & 255U);
     };
+    // The picture as drawn: the source itself, or the quarter mirrored into
+    // a star of twice its size with the impact corner meeting at the centre.
+    bool impact_left = false, impact_top = false;
+    if (layout == DecalLayout::quarter) {
+        const unsigned box_w = std::max(1U, width / 8), box_h = std::max(1U, height / 8);
+        const auto corner_alpha = [&](bool left, bool top) {
+            double sum = 0;
+            for (unsigned y = 0; y < box_h; ++y)
+                for (unsigned x = 0; x < box_w; ++x) {
+                    const unsigned sx = left ? x : width - 1 - x, sy = top ? y : height - 1 - y;
+                    sum += channel(pixels[std::size_t(sy) * width + sx], 3);
+                }
+            return sum;
+        };
+        double best = -1;
+        for (const bool left : {false, true})
+            for (const bool top : {false, true})
+                if (const double sum = corner_alpha(left, top); sum > best) {
+                    best = sum;
+                    impact_left = left;
+                    impact_top = top;
+                }
+    }
+    const bool star = layout == DecalLayout::quarter;
+    const unsigned virtual_w = star ? 2 * width : width, virtual_h = star ? 2 * height : height;
+    // Mirrors one axis of the star back onto the quarter: the half nearer the
+    // impact keeps the quarter's orientation with its impact edge at the
+    // star's centre line, the other half is its mirror image.
+    const auto source_index = [](unsigned position, unsigned size, bool impact_low) {
+        if (position < size)
+            return impact_low ? size - 1 - position : position;
+        return impact_low ? position - size : 2 * size - 1 - position;
+    };
+    const auto texel = [&](unsigned x, unsigned y) {
+        const unsigned sx = star ? source_index(x, width, impact_left) : x;
+        const unsigned sy = star ? source_index(y, height, impact_top) : y;
+        return pixels[std::size_t(sy) * width + sx];
+    };
     DecalImage image;
-    image.width = std::max(width, kDecalImageMinSize);
-    image.height = std::max(height, kDecalImageMinSize);
+    image.width = std::clamp(virtual_w, kDecalImageMinSize, kDecalImageMaxSize);
+    image.height = std::clamp(virtual_h, kDecalImageMinSize, kDecalImageMaxSize);
     const std::size_t count = std::size_t(image.width) * image.height;
-    // Bilinear resample with the edge texels clamped, as the stock decal's
-    // clamped addressing samples it. Colour is weighted by alpha so the
-    // colour hidden under transparent texels does not bleed in as a fringe.
+    const bool shrink_x = virtual_w > image.width, shrink_y = virtual_h > image.height;
+    // Colour is weighted by alpha so the colour hidden under transparent
+    // texels does not bleed in as a fringe.
+    struct Accumulator {
+        float alpha = 0, weight = 0;
+        std::array<float, 3> weighted{}, plain{};
+        void add(std::uint32_t pixel, float tap_weight) {
+            const float texel_alpha = float((pixel >> 24) & 255U) * tap_weight;
+            alpha += texel_alpha;
+            weight += tap_weight;
+            for (unsigned c = 0; c < 3; ++c) {
+                const float value = float((pixel >> (8 * c)) & 255U);
+                weighted[c] += value * texel_alpha;
+                plain[c] += value * tap_weight;
+            }
+        }
+    };
+    // Per axis: the texels one output texel covers (area average when the
+    // picture shrinks) or the two bilinear taps around it (clamped edges, as
+    // the stock decal's clamped addressing samples it).
+    struct Tap {
+        unsigned index;
+        float weight;
+    };
+    const auto taps = [](unsigned out, unsigned out_size, unsigned in_size, bool shrink) {
+        std::vector<Tap> result;
+        const float ratio = float(in_size) / float(out_size);
+        if (shrink) {
+            const unsigned first = unsigned(std::floor(out * ratio));
+            const unsigned last = std::min(in_size, unsigned(std::ceil((out + 1) * ratio)));
+            for (unsigned index = first; index < last; ++index)
+                result.push_back({index, 1.f});
+            return result;
+        }
+        const float position = std::clamp((out + .5f) * ratio - .5f, 0.f, float(in_size - 1));
+        const unsigned low = unsigned(position), high = std::min(low + 1, in_size - 1);
+        const float along = position - float(low);
+        result.push_back({low, 1 - along});
+        result.push_back({high, along});
+        return result;
+    };
     std::vector<std::array<float, 4>> resampled(count);
     for (unsigned y = 0; y < image.height; ++y) {
-        const float source_y = (y + .5f) * float(height) / float(image.height) - .5f;
-        const float clamped_y = std::clamp(source_y, 0.f, float(height - 1));
-        const unsigned y0 = unsigned(clamped_y), y1 = std::min(y0 + 1, height - 1);
-        const float fy = clamped_y - float(y0);
+        const auto rows = taps(y, image.height, virtual_h, shrink_y);
         for (unsigned x = 0; x < image.width; ++x) {
-            const float source_x = (x + .5f) * float(width) / float(image.width) - .5f;
-            const float clamped_x = std::clamp(source_x, 0.f, float(width - 1));
-            const unsigned x0 = unsigned(clamped_x), x1 = std::min(x0 + 1, width - 1);
-            const float fx = clamped_x - float(x0);
-            const std::array<std::pair<std::size_t, float>, 4> taps{
-                {{std::size_t(y0) * width + x0, (1 - fx) * (1 - fy)},
-                 {std::size_t(y0) * width + x1, fx * (1 - fy)},
-                 {std::size_t(y1) * width + x0, (1 - fx) * fy},
-                 {std::size_t(y1) * width + x1, fx * fy}}};
-            float alpha = 0, plain_weight = 0;
-            std::array<float, 3> weighted{}, plain{};
-            for (const auto &[index, weight] : taps) {
-                const float texel_alpha = channel(pixels[index], 3) * weight;
-                alpha += texel_alpha;
-                plain_weight += weight;
-                for (unsigned c = 0; c < 3; ++c) {
-                    weighted[c] += channel(pixels[index], c) * texel_alpha;
-                    plain[c] += channel(pixels[index], c) * weight;
-                }
-            }
+            const auto columns = taps(x, image.width, virtual_w, shrink_x);
+            Accumulator sum;
+            for (const auto &row : rows)
+                for (const auto &column : columns)
+                    sum.add(texel(column.index, row.index), row.weight * column.weight);
             auto &out = resampled[std::size_t(y) * image.width + x];
             for (unsigned c = 0; c < 3; ++c)
-                out[c] = alpha > 0 ? weighted[c] / alpha : plain[c] / plain_weight;
-            out[3] = alpha;
+                out[c] = sum.alpha > 0 ? sum.weighted[c] / sum.alpha : sum.plain[c] / sum.weight;
+            out[3] = sum.alpha / sum.weight;
         }
     }
-    // A box blur of the alpha, half a source texel wide each way, rounds the
-    // one-bit staircase that bilinear filtering alone leaves at this scale.
-    const int radius_x = std::max(1, int(image.width / width / 2));
-    const int radius_y = std::max(1, int(image.height / height / 2));
-    std::vector<float> across(count), blurred(count);
+    // When a small picture is enlarged, a box blur of the alpha, half a
+    // source texel wide each way, rounds the one-bit staircase bilinear
+    // filtering alone leaves. A picture as large as the copy is not blurred.
+    const int radius_x = image.width > virtual_w ? std::max(1, int(image.width / virtual_w / 2)) : 0;
+    const int radius_y =
+        image.height > virtual_h ? std::max(1, int(image.height / virtual_h / 2)) : 0;
     const int w = int(image.width), h = int(image.height);
+    std::vector<float> across(count), blurred(count);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             float sum = 0;
@@ -432,13 +499,13 @@ DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned w
             blurred[std::size_t(y) * w + x] = sum / float(2 * radius_y + 1);
         }
     image.pixels.resize(count);
+    const auto byte = [](float value) {
+        return std::uint32_t(std::lround(std::clamp(value, 0.f, 255.f)));
+    };
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             const std::size_t index = std::size_t(y) * w + x;
             const float fade = decal_edge_fade((x + .5f) / float(w), (y + .5f) / float(h));
-            const auto byte = [](float value) {
-                return std::uint32_t(std::lround(std::clamp(value, 0.f, 255.f)));
-            };
             const auto &colour = resampled[index];
             image.pixels[index] = byte(colour[0]) | byte(colour[1]) << 8 | byte(colour[2]) << 16 |
                                   byte(blurred[index] * fade) << 24;
@@ -617,6 +684,7 @@ PreparedCockpits::draw(const Cockpit &cockpit, const ::platform::ModelDrawContex
                 draw.native_address_u = decal.texture.address_u;
                 draw.native_address_v = decal.texture.address_v;
                 draw.texture_alpha = true;
+                draw.quarter_crack_decal = crack_slot(decal.slot);
                 draw.identity = identity(cockpit.mesh.batches.size() + decal.slot);
                 decals.push_back(std::move(draw));
             }

@@ -32,10 +32,19 @@ struct PreparedBatchDraw;
 // sheen.
 constexpr float kCockpitGlassOpacity = 0.13f;
 constexpr std::uint32_t kCockpitGlassTint = 0xE6EEF2; // 0xRRGGBB, a faint cool white
-// A crack or ding decal is this fraction of the smaller extent of the glass,
-// measured in the plane facing the eye (owner, 2026-12-11; halved from 0.4 on
-// 2026-12-12, when the live capture showed the decals far too large).
-constexpr double kDecalSizeFraction = 0.2;
+// Decal sizes, as fractions of the smaller extent of the glass measured in the
+// plane facing the eye. With the HD pictures (2026-12-12) they follow the
+// native marks: the Bushwacker's crack quarters reach 0.23 to 0.46 units from
+// their impact on a window 0.65 units tall, and its dings are 0.14 to 0.21
+// units across. A crack decal is the quarter mirrored into a whole star, so
+// 0.6 shows lines out to about a fifth of the extent from the impact once the
+// edge fade is applied; a ding is 0.3. Each slot keeps the place it had
+// (kDecalPlacementFraction), so every decal stays on the glass.
+constexpr double kCrackDecalFraction = 0.6;
+constexpr double kDingDecalFraction = 0.3;
+// The decal slots' offsets from the glass centre are in units of this
+// fraction of the extent (the decal size they were placed with, 2026-12-11).
+constexpr double kDecalPlacementFraction = 0.4;
 
 // The marks file is small JSON; anything larger is refused before it is read.
 constexpr std::uint64_t kCockpitMarksMaxBytes = 65536;
@@ -45,21 +54,30 @@ constexpr bool cockpit_mesh_version_accepted(unsigned version) {
     return version == 1 || version == 2 || version == 3 || version == 5 || version == 6;
 }
 
-// The picture a crack or ding decal draws, made once from the stock picture
-// (owner, 2026-12-12). The stock pictures are small with one-bit alpha, so
-// drawn across the glass they show blocky steps and their square border. This
-// copy is resampled to at least kDecalImageMinSize texels a side with smooth
-// alpha (bilinear, alpha-weighted colour, then a light alpha blur), and its
-// alpha fades to 0 toward the edges with a radial falloff, so no edge of the
-// quad shows. Pixels are RGBA bytes packed little-endian (R in the low byte),
-// as the renderer's texture table holds them.
+// The picture a crack or ding decal draws, made once per picture (owner,
+// 2026-12-12) from the full-precision library image (an installed HD texture
+// bank's when there is one), or from the uploaded pixels when no library has
+// it. The copy is resampled to kDecalImageMinSize..kDecalImageMaxSize texels a
+// side: area-averaged when it shrinks, bilinear with a light alpha blur when
+// it grows (a small one-bit-alpha picture), colour weighted by alpha so no
+// fringe bleeds in. Its alpha then fades to 0 toward the edges with a radial
+// falloff, so no edge of the quad shows. Pixels are RGBA bytes packed
+// little-endian (R in the low byte), as the renderer's texture table holds them.
+//
+// The stock crack picture (cpit_crack01) is a quarter of a radial crack, its
+// impact in one corner; the native crack quads map it as is, with the impact
+// at a corner of a window pane. A decal floats on the glass, so a quarter
+// layout mirrors the picture into a 2 x 2 star with the impact at the centre
+// (the impact corner is the one holding the most alpha). Dings are centred.
 constexpr unsigned kDecalImageMinSize = 256;
+constexpr unsigned kDecalImageMaxSize = 1024;
+enum class DecalLayout { centred, quarter };
 struct DecalImage {
     unsigned width{}, height{};
     std::vector<std::uint32_t> pixels;
 };
 DecalImage make_decal_image(const std::vector<std::uint32_t> &pixels, unsigned width,
-                            unsigned height);
+                            unsigned height, DecalLayout layout = DecalLayout::centred);
 // The radial edge fade: 1 inside half the decal's radius, 0 from 0.9 of it
 // outwards, smooth between. `u` and `v` run 0..1 across the decal.
 float decal_edge_fade(float u, float v);

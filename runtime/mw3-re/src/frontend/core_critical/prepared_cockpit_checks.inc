@@ -338,6 +338,32 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
         for (unsigned x = 0; x < soft.width; ++x)
             middle_row.insert(soft.pixels[std::size_t(soft.height / 2) * soft.width + x] >> 24);
         require(middle_row.size() > 32, "A one-bit decal edge was not smoothed");
+        // A quarter crack (its impact the one opaque texel, in either corner)
+        // mirrors into a star with the impact at the centre.
+        for (const unsigned impact : {15U, 0U}) {
+            std::vector<std::uint32_t> quarter(16, 0x00ffffffU);
+            quarter[impact] = 0xffffffffU;
+            const auto star =
+                cc_mw3_re::make_decal_image(quarter, 4, 4, cc_mw3_re::DecalLayout::quarter);
+            const auto star_alpha = [&](unsigned x, unsigned y) {
+                return star.pixels[std::size_t(y) * star.width + x] >> 24;
+            };
+            const unsigned centre = star.width / 2;
+            require(star.width == cc_mw3_re::kDecalImageMinSize &&
+                        star_alpha(centre, centre) > 200 && star_alpha(centre - 1, centre - 1) > 200 &&
+                        star_alpha(star.width / 8, star.height / 8) == 0 &&
+                        star_alpha(0, centre) == 0,
+                    "A quarter crack was not mirrored into a star with its impact at the centre");
+        }
+        // A large picture is shrunk to the maximum size by averaging.
+        const std::vector<std::uint32_t> big(2048 * 2048, 0xff808080U);
+        const auto shrunk = cc_mw3_re::make_decal_image(big, 2048, 2048,
+                                                        cc_mw3_re::DecalLayout::quarter);
+        require(shrunk.width == cc_mw3_re::kDecalImageMaxSize &&
+                    shrunk.height == cc_mw3_re::kDecalImageMaxSize &&
+                    (shrunk.pixels[std::size_t(512) * 1024 + 512] & 0xffffffU) == 0x808080U &&
+                    shrunk.pixels[std::size_t(512) * 1024 + 512] >> 24 == 255,
+                "A large decal picture was not shrunk to the maximum size");
         require(cc_mw3_re::decal_edge_fade(.5f, .5f) == 1.f &&
                     cc_mw3_re::decal_edge_fade(1.f, .5f) == 0.f &&
                     cc_mw3_re::decal_edge_fade(0.f, 0.f) == 0.f,
@@ -490,10 +516,11 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
                           mode, footprint, shown, see_through);
             throw std::runtime_error(message);
         }
-        //    Its size follows 0.2 x the glass's smaller extent across the eye:
-        //    the 5-unit glass at depth 3 gives a 1-unit decal, 6.7 pixels a side.
-        //    Its alpha fades out before the quad's edges, so what shows is a
-        //    round patch inside that square: no square border, no corners.
+        //    Its size follows 0.6 x the glass's smaller extent across the eye
+        //    for a crack: the 5-unit glass at depth 3 gives a 3-unit decal,
+        //    20 pixels a side. Its alpha fades out before the quad's edges, so
+        //    what shows is a round patch inside that square: no square
+        //    border, no corners.
         {
             int left = 64, right = -1, top = 64, bottom = -1;
             std::size_t visible = 0;
@@ -518,7 +545,7 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
                 bottom = std::max(bottom, row);
             }
             const int width = right - left + 1, height = bottom - top + 1;
-            if (!(visible > 4 && width >= 3 && width <= 7 && height >= 3 && height <= 7 &&
+            if (!(visible > 4 && width >= 12 && width <= 20 && height >= 12 && height <= 20 &&
                   double(visible) < 0.9 * width * height)) {
                 char message[200];
                 std::snprintf(message, sizeof message,
@@ -714,5 +741,61 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
                 "A cockpit emission fault left HD cockpit batches in the frame");
         require(rgb(faulted[glass_pixel]) == 0x00ff00U,
                 "The native glass was not drawn after a cockpit emission fault");
+    }
+    {
+        // 13. The decal picture comes from the texture library by name at full
+        //     precision (an HD bank's picture) when the library has it, and
+        //     from the uploaded pixels only when it has not. Here the stock
+        //     upload is white and the "library" picture red.
+        const auto decal_colour = [&](bool library_has_it) {
+            auto renderer = make("partial", {binding_for(pack)});
+            Walk walk;
+            Tree tree(*renderer, true);
+            const std::array<std::uint8_t, 8> white{255, 255, 255, 255, 255, 255, 255, 255};
+            tree.crack_picture.handle =
+                renderer->create_named_texture("cpit_crack01", 2, 1, white.data(), 5);
+            std::vector<std::string> asked;
+            cc_mw3_re::testing::set_decal_picture_reader(
+                *renderer, [&](const char *name, std::int32_t *width, std::int32_t *height,
+                               std::vector<std::uint32_t> *rgba) {
+                    asked.emplace_back(name);
+                    if (!library_has_it)
+                        return false;
+                    *width = *height = 8;
+                    rgba->assign(64, 0xff0000ffU); // opaque red
+                    return true;
+                });
+            zcls::node_set_active(tree.crack, 0);
+            const auto bare = walk.render(*renderer, tree);
+            zcls::node_set_active(tree.crack, 1);
+            const auto cracked = walk.render(*renderer, tree);
+            require(asked == std::vector<std::string>{"cpit_crack01"},
+                    "The decal picture was not read by its name once");
+            // The decal pixel that changed most from the bare glass.
+            std::uint32_t strongest = 0;
+            int strongest_change = -1;
+            for (std::size_t pixel = 0; pixel < bare.size(); ++pixel) {
+                int change = 0;
+                for (unsigned shift : {0U, 8U, 16U})
+                    change += std::abs(int((cracked[pixel] >> shift) & 255) -
+                                       int((bare[pixel] >> shift) & 255));
+                if (rgb(cracked[pixel]) != rgb(bare[pixel]) && change > strongest_change) {
+                    strongest_change = change;
+                    strongest = cracked[pixel];
+                }
+            }
+            require(strongest_change > 0, "The test crack decal did not draw");
+            return strongest;
+        };
+        const auto library = decal_colour(true), uploaded = decal_colour(false);
+        const auto channel = [](std::uint32_t pixel, unsigned shift) {
+            return int((pixel >> shift) & 255);
+        };
+        // Read-back pixels are 0xAARRGGBB as rgb() compares them elsewhere.
+        require(channel(library, 16) > channel(library, 8) + 60 &&
+                    channel(library, 16) > channel(library, 0) + 60,
+                "The full-precision library picture was not preferred for the decal");
+        require(std::abs(channel(uploaded, 16) - channel(uploaded, 8)) < 30,
+                "Without a library picture the decal did not use the uploaded pixels");
     }
 }
