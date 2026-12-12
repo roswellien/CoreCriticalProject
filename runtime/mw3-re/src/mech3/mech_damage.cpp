@@ -200,7 +200,14 @@ void Mech::die() {
   // Ours (#939): the modern blast. A centre torso destroyed outright (or a
   // nuke) sets killed_by_nuke and the mech explodes where it stands, which the
   // blast shows as its reactor going critical; otherwise it falls.
-  blast_object_died(killed_by_nuke ? BlastType::MechBlast : BlastType::MechFall, node);
+  // The blast goes down with the torso as the mech falls (owner, 2026-12-12:
+  // smoke hung where the mech had been).
+  MechPart* torso = part_by_id(*this, kTorso);
+  // It starts at the torso too: an offset from the mech's own node would sink
+  // into the ground as the torso drops.
+  void* blast_node = torso && torso->node ? torso->node : node;
+  blast_object_died(killed_by_nuke ? BlastType::MechBlast : BlastType::MechFall, blast_node,
+                    torso ? torso->node : nullptr);
   DamageCalls& c = calls();
   World& w = world();
   if (attacker && c.killer_notify) c.killer_notify(attacker, *this);

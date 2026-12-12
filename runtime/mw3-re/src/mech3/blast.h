@@ -50,7 +50,14 @@ float blast_radius_for(BlastType type);
 // zcls::Node*) is where it happened. These calls cover deaths whose scripts
 // have names no pattern can tell (a vehicle's death script is named in its
 // own record: truck_explode, apc) or that draw no blast sprite.
-void blast_object_died(BlastType type, void* world_node);
+//
+// `follow_node`, when given, is a node the blast stays with after it starts:
+// a mech's torso when it dies, or the torso or hip a lost arm or leg came
+// off. The blast keeps its starting distance from that node, so the fire and
+// smoke go down with a falling mech and walk on with one that lost an arm,
+// instead of hanging where it was (owner, 2026-12-12). The node must live as
+// long as the mission; a mech's parts do (its wreck stays).
+void blast_object_died(BlastType type, void* world_node, void* follow_node = nullptr);
 
 // The effect system's hook (zeff::AnimRunHooks::started): remember a death or
 // explosion script that began, for the next draw_blasts to place, and tell the
@@ -63,6 +70,10 @@ struct ActiveBlast {
   platform::Blast blast;
   float start = 0;
   BlastType type = BlastType::Sprite;
+  // The node the blast moves with (a zcls::Node*), or null for one that
+  // stays where it started, and the blast's world offset from that node.
+  void* follow = nullptr;
+  float follow_offset[3] = {};
 };
 
 // Two reports of one blast: a death, its script and the sprite it draws. A

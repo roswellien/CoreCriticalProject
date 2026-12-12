@@ -895,6 +895,8 @@ std::vector<StartedScript>& started_scripts() {
 struct DiedObject {
   float position[3];
   BlastType type;
+  void* follow;              // null, or the node the blast moves with
+  float follow_offset[3];    // the blast's world offset from that node
 };
 std::vector<DiedObject>& died_objects() {
   static std::vector<DiedObject> died;
@@ -963,13 +965,19 @@ bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float 
   return distance2 < same * same;
 }
 
-void blast_object_died(BlastType type, void* world_node) {
+void blast_object_died(BlastType type, void* world_node, void* follow_node) {
   if (!world_node || type == BlastType::None) return;
   platform::Render3D* renderer = zvid::render3d();
   if (!renderer || !renderer->wants_modern_blasts() || died_objects().size() >= 64) return;
   DiedObject died{};
   died.type = type;
   zcls::node_world_position(static_cast<zcls::Node*>(world_node), died.position);
+  if (follow_node) {
+    float anchor[3];
+    zcls::node_world_position(static_cast<zcls::Node*>(follow_node), anchor);
+    died.follow = follow_node;
+    for (int c = 0; c < 3; ++c) died.follow_offset[c] = died.position[c] - anchor[c];
+  }
   died_objects().push_back(died);
 }
 
@@ -1055,16 +1063,30 @@ void draw_blasts() {
                   blast.radius, static_cast<unsigned long long>(blast.id), static_cast<unsigned long long>(into));
     renderer->note_blast(line);
   };
-  auto add = [&](const platform::Blast& blast, BlastType type, const char* source) {
+  auto add = [&](const platform::Blast& blast, BlastType type, const char* source,
+                 const DiedObject* died = nullptr) {
     for (ActiveBlast& earlier : active) {
       if (!same_blast(earlier, blast, now)) continue;
       // A later report that knows more about what exploded (a death after
       // the sprite drew, say) gives the blast its type.
       if (earlier.type == BlastType::Sprite && type != BlastType::Sprite) earlier.type = type;
+      // ... and a death that knows what to move with gives it that too.
+      if (died && died->follow && !earlier.follow) {
+        earlier.follow = died->follow;
+        for (int c = 0; c < 3; ++c) {
+          const float anchor = blast.position[c] - died->follow_offset[c];
+          earlier.follow_offset[c] = earlier.blast.position[c] - anchor;
+        }
+      }
       note("merged", source, blast, type, earlier.blast.id);
       return;
     }
-    active.push_back(ActiveBlast{blast, now, type});
+    ActiveBlast started{blast, now, type};
+    if (died && died->follow) {
+      started.follow = died->follow;
+      for (int c = 0; c < 3; ++c) started.follow_offset[c] = died->follow_offset[c];
+    }
+    active.push_back(started);
     note("started", source, blast, type, 0);
   };
   // Reported deaths first, then scripts: they know what exploded, so the
@@ -1075,7 +1097,7 @@ void draw_blasts() {
     for (int c = 0; c < 3; ++c) blast.position[c] = died.position[c];
     blast.radius = blast_radius_for(died.type);
     blast.id = next_script_id++;
-    add(blast, died.type, "death");
+    add(blast, died.type, "death", &died);
   }
   died_objects().clear();
   for (const StartedScript& script : started_scripts()) {
@@ -1099,6 +1121,15 @@ void draw_blasts() {
   if (active.size() > kMaxActiveBlasts)
     active.erase(active.begin(), active.begin() + static_cast<std::ptrdiff_t>(active.size() - kMaxActiveBlasts));
   if (active.empty()) return;
+  // Blasts that move with a node take its position this frame. Only the
+  // position changes: the time since the start, and so every closed-form
+  // part of the blast, is unchanged.
+  for (ActiveBlast& blast : active) {
+    if (!blast.follow) continue;
+    float anchor[3];
+    if (zcls::node_world_position(static_cast<zcls::Node*>(blast.follow), anchor) != 0) continue;
+    for (int c = 0; c < 3; ++c) blast.blast.position[c] = anchor[c] + blast.follow_offset[c];
+  }
   const FlameView view = current_flame_view();
   std::vector<BlastParticle> smoke, fire;
   for (const ActiveBlast& blast : active) {

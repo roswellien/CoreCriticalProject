@@ -334,8 +334,13 @@ void MechPart::lose_contents() {
 // Elemental); the owner's effects play; the contents are lost.
 void MechPart::destroy(int variant, int fly) {
   if (destroyed || !mech) return;
-  if (id == kLeftArm || id == kRightArm || id == kLeftThigh || id == kRightThigh)
-    blast_object_died(BlastType::Component, node);  // ours (#939): the modern blast
+  if ((id == kLeftArm || id == kRightArm || id == kLeftThigh || id == kRightThigh) && mech) {
+    // Ours (#939): the modern blast, staying with the part the limb came off
+    // (the torso for an arm, the hip for a leg) rather than the limb, which
+    // flies away.
+    MechPart* socket = part_by_id(*mech, id == kLeftArm || id == kRightArm ? kTorso : kHip);
+    blast_object_died(BlastType::Component, node, socket ? socket->node : nullptr);
+  }
   Mech& m = *mech;
   if (g_calls.weapons_lost) g_calls.weapons_lost(m, id);
   Vec3 from{}, x{}, vel{};
