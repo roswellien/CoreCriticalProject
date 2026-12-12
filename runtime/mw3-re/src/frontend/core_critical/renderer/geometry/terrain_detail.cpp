@@ -9,7 +9,9 @@
 namespace cc::geometry {
 namespace {
 
-constexpr char kMagic[8] = {'C', 'C', 'T', 'D', 'T', 'L', '0', '2'};
+constexpr char kMagic[8] = {'C', 'C', 'T', 'D', 'T', 'L', '0', '3'};
+// Polygon flag bits; any other bit set means a newer writer than this reader.
+constexpr std::uint32_t kPolygonCarved = 1;
 constexpr std::size_t kNameBytes = 32;
 // Bounds well above C1 that still stop a corrupt count from allocating
 // gigabytes. The model draw has its own, smaller vertex limit (checked there).
@@ -63,11 +65,14 @@ bool same_source_positions(const std::vector<float> &sidecar, const float *game,
                            std::uint32_t game_count) {
     if (!game || sidecar.size() != std::size_t(game_count) * 3)
         return false;
-    for (std::size_t i = 0; i < sidecar.size(); ++i) {
-        const float tolerance = 1e-3f * std::max(1.f, std::fabs(game[i]));
-        if (!(std::fabs(sidecar[i] - game[i]) <= tolerance))
+    // An absolute centimetre: the sidecar's copy went through a JSON
+    // extraction that may print a float with fewer digits than it needs, and
+    // C1 coordinates (up to a few thousand metres) keep float32 steps far
+    // below this. A relative tolerance would allow metres at those distances.
+    constexpr float kTolerance = 0.01f;
+    for (std::size_t i = 0; i < sidecar.size(); ++i)
+        if (!(std::fabs(sidecar[i] - game[i]) <= kTolerance))
             return false;
-    }
     return true;
 }
 
@@ -76,7 +81,7 @@ TerrainDetail TerrainDetail::load(const std::string &path) {
     char magic[sizeof kMagic];
     reader.bytes(magic, sizeof magic);
     if (std::memcmp(magic, kMagic, sizeof kMagic) != 0)
-        throw std::runtime_error("Terrain detail: not a CCTDTL02 file");
+        throw std::runtime_error("Terrain detail: not a CCTDTL03 file (rebuild it with terrain_detail.py)");
     const std::uint32_t model_count = bounded_count(reader, kMaxModels, "model count");
     TerrainDetail detail;
     for (std::uint32_t model_index = 0; model_index < model_count; ++model_index) {
@@ -98,9 +103,15 @@ TerrainDetail TerrainDetail::load(const std::string &path) {
         reader.floats(mesh->normals,
                       bounded_count(reader, kMaxRefinedCount, "normal count for " + name));
         mesh->polygons.resize(source_polygons);
-        for (auto &corners : mesh->polygons) {
+        mesh->carved.resize(source_polygons);
+        for (std::uint32_t polygon = 0; polygon < source_polygons; ++polygon) {
+            auto &corners = mesh->polygons[polygon];
             const std::uint32_t triangles =
                 bounded_count(reader, kMaxRefinedCount, "triangle count for " + name);
+            const std::uint32_t flags = reader.u32();
+            if (flags & ~kPolygonCarved)
+                throw std::runtime_error("Terrain detail: unknown polygon flags in " + name);
+            mesh->carved[polygon] = (flags & kPolygonCarved) != 0;
             corners.resize(std::size_t(triangles) * 3);
             for (auto &corner : corners) {
                 corner.position = reader.u32();
@@ -132,10 +143,10 @@ std::shared_ptr<const DetailMesh> TerrainDetail::find(const char *name, const fl
     if (found == models_.end())
         return {};
     const Model &model = found->second;
-    if (model.mesh->polygons.size() != polygon_count ||
-        !same_source_positions(model.source_positions, positions, position_count))
-        return {};
-    return model.mesh;
+    const bool matches = model.mesh->polygons.size() == polygon_count &&
+                         same_source_positions(model.source_positions, positions, position_count);
+    model.matched->store(matches, std::memory_order_relaxed);
+    return matches ? model.mesh : nullptr;
 }
 
 } // namespace cc::geometry

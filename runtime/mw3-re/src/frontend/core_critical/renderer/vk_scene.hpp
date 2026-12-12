@@ -1419,6 +1419,10 @@ public:
     std::array<float, 12> world{};
     // Distance from the centre (world's translation) to the farthest vertex.
     float radius{};
+    // True while the mesh this tile came from matches the game's model in the
+    // current world (cc::geometry::TerrainDetail::find): another operation's
+    // or a crater-changed model casts nothing.
+    std::shared_ptr<const std::atomic<bool>> matched;
   };
   void set_terrain_shadow_casters(std::vector<TerrainShadowCaster> casters) {
     terrain_shadow_casters_ = std::move(casters);
@@ -3917,6 +3921,8 @@ private:
     }
     unsigned terrain_triangles = 0;
     for (const auto &caster : terrain_shadow_casters_) {
+      if (!caster.matched || !caster.matched->load(std::memory_order_relaxed))
+        continue;
       const auto found = model_buffers.find(caster.geometry.key);
       if (found == model_buffers.end() || !found->second.local.buffer)
         continue;

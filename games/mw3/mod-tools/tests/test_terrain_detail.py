@@ -67,6 +67,10 @@ def ridged_field():
     return terrain_detail.HeightField(size, size, values)
 
 
+# Per model name, the polygon flags of the last sidecar read.
+carved_flags = {}
+
+
 def read_sidecar(data):
     """{name: (positions, triangles)} with each triangle as three position indices."""
     assert data[:8] == terrain_detail.SIDECAR_MAGIC
@@ -74,6 +78,7 @@ def read_sidecar(data):
     (model_count,) = struct.unpack_from("<I", data, offset)
     offset += 4
     models = {}
+    carved_flags.clear()
     for _ in range(model_count):
         name = data[offset : offset + 32].rstrip(b"\0").decode("ascii")
         offset += 32
@@ -88,14 +93,17 @@ def read_sidecar(data):
         (normal_count,) = struct.unpack_from("<I", data, offset)
         offset += 4 + 12 * normal_count
         triangles = []
+        flags = []
         for _ in range(source_polygons):
-            (triangle_count,) = struct.unpack_from("<I", data, offset)
-            offset += 4
+            triangle_count, polygon_flags = struct.unpack_from("<II", data, offset)
+            flags.append(polygon_flags)
+            offset += 8
             for _ in range(triangle_count):
                 corners = [struct.unpack_from("<II5f", data, offset + 28 * k) for k in range(3)]
                 triangles.append([corner[0] for corner in corners])
                 offset += 84
         models[name] = (positions, triangles)
+        carved_flags[name] = flags
     assert offset == len(data)
     return models
 
@@ -175,6 +183,14 @@ class TerrainCarvingTests(unittest.TestCase):
         # Bit-identical points on both sides: the two models share every vertex
         # along the edge, so no crack can open between them.
         self.assertEqual(south, east)
+
+    def test_carved_polygons_are_flagged_even_without_new_triangles(self):
+        # With a target edge longer than the walls, nothing is cut, but the
+        # walls still move: the runtime must still know they are carved.
+        written_models, statistics, _, _ = build(target_edge=50.0)
+        self.assertEqual(statistics.wall_triangles_out, statistics.wall_triangles_in)
+        self.assertEqual(carved_flags["g1"], [terrain_detail.POLYGON_CARVED])
+        self.assertEqual(carved_flags["g2"], [terrain_detail.POLYGON_CARVED])
 
     def test_smaller_target_edge_makes_more_triangles(self):
         _, coarse, _, _ = build(target_edge=4.0)

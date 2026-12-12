@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -31,6 +32,10 @@ struct DetailMesh {
     // Per source polygon: its triangles, three corners each, in source corner
     // order (the model draw reverses corners before drawing, as for any polygon).
     std::vector<std::vector<DetailCorner>> polygons;
+    // Per source polygon: 1 when it was carved. The runtime draws carved
+    // polygons' triangles on the GPU path and skips them in the game's own
+    // model; every other polygon draws from the game's model unchanged.
+    std::vector<std::uint8_t> carved;
     std::uint32_t position_count() const { return std::uint32_t(positions.size() / 3); }
     std::uint32_t normal_count() const { return std::uint32_t(normals.size() / 3); }
 };
@@ -43,10 +48,18 @@ class TerrainDetail {
 
     bool empty() const { return models_.empty(); }
     std::size_t model_count() const { return models_.size(); }
-    // Every refined mesh, by model name (for sun shadow casters).
-    std::vector<std::shared_ptr<const DetailMesh>> meshes() const {
-        std::vector<std::shared_ptr<const DetailMesh>> all;
-        for (const auto &[name, model] : models_) all.push_back(model.mesh);
+    // Every refined mesh with its "matched" flag (for sun shadow casters).
+    // The flag turns on when find() matched the mesh to the game's model and
+    // off when a later lookup no longer matches (another operation, a crater),
+    // so casters follow what the world actually contains. It is set on the
+    // game thread and read by the render thread.
+    struct MeshEntry {
+        std::shared_ptr<const DetailMesh> mesh;
+        std::shared_ptr<const std::atomic<bool>> matched;
+    };
+    std::vector<MeshEntry> meshes() const {
+        std::vector<MeshEntry> all;
+        for (const auto &[name, model] : models_) all.push_back({model.mesh, model.matched});
         return all;
     }
 
@@ -61,13 +74,14 @@ class TerrainDetail {
     struct Model {
         std::vector<float> source_positions;
         std::shared_ptr<const DetailMesh> mesh;
+        std::shared_ptr<std::atomic<bool>> matched = std::make_shared<std::atomic<bool>>(false);
     };
     std::map<std::string, Model> models_;
 };
 
-// True when the game model still has exactly the positions the sidecar was
-// built from (within a millimetre; the sidecar's copy went through a JSON
-// extraction that may print a float with fewer digits than it needs).
+// True when the game model still has the positions the sidecar was built from,
+// each within a centimetre (the sidecar's copy went through a JSON extraction
+// that may print a float with fewer digits than it needs).
 bool same_source_positions(const std::vector<float> &sidecar, const float *game,
                            std::uint32_t game_count);
 

@@ -52,16 +52,16 @@ struct Model {                   // 0x60-byte slot
   // Lazily allocated only for authenticated retained fixture sources. Weak
   // consumers detect mutation/destruction without retaining a Model*.
   mutable std::shared_ptr<const int> fixture_revision;
-  // Ours (#1003): the draw-only refined terrain copy (gmod_detail.h) and
-  // whether it has been looked up / was drawn last. Host fields like the above.
+  // Ours (#1003): the carved, draw-only terrain walls (gmod_detail.h) and
+  // whether they have been looked up. Host fields like the above.
   std::shared_ptr<DetailDraw> detail_draw;
-  bool detail_looked_up = false, detail_was_drawn = false;
+  bool detail_looked_up = false;
   void invalidate_render_geometry() noexcept {
     fixture_revision.reset();
     render_geometry.reset();
     render_materials.clear();
-    // Look the refined copy up again: a changed model (a crater) no longer
-    // matches it, and a reused slot may hold a different model.
+    // Look the carved walls up again: a changed model (a crater) no longer
+    // matches them, and a reused slot may hold a different model.
     detail_draw.reset();
     detail_looked_up = false;
   }

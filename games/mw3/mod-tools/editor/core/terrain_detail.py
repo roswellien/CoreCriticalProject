@@ -50,15 +50,21 @@ from pathlib import Path
 
 # Sidecar layout, little-endian. Read by the renderer's terrain detail loader
 # (runtime/mw3-re/src/frontend/core_critical/renderer/geometry/terrain_detail.cpp):
-#   magic "CCTDTL02", u32 model count, then per model:
+#   magic "CCTDTL03", u32 model count, then per model:
 #     char[32] name (NUL padded), u32 source vertex count, u32 source polygon count,
 #     source positions (3 floats each, used to check the game's model matches),
 #     u32 position count, positions (3 floats each),
 #     u32 normal count, normals (3 floats each),
-#     then per source polygon: u32 triangle count, and per triangle three corners
-#     of u32 position index, u32 normal index, then u, v, r, g, b floats.
+#     then per source polygon: u32 triangle count, u32 flags (bit 0: carved),
+#     and per triangle three corners of u32 position index, u32 normal index,
+#     then u, v, r, g, b floats.
 # Triangle corners are in source polygon order (the game reverses them to draw).
-SIDECAR_MAGIC = b"CCTDTL02"
+# The runtime draws carved polygons' triangles on its GPU path and every other
+# polygon from the game's own model; uncarved triangles are still written for
+# the sun shadow casters. A carved polygon may keep its triangle count (small
+# walls already under the target edge are only moved), so the flag is explicit.
+SIDECAR_MAGIC = b"CCTDTL03"
+POLYGON_CARVED = 1
 NAME_BYTES = 32
 
 # Largest detailed model written, in positions and in normals. The runtime
@@ -677,6 +683,10 @@ def pack_model(name, model, polygons, normals_by_position):
             packed.append(list(reversed(corners)))
         packed_polygons.append(packed)
     detailed.polygons = packed_polygons
+    carved_flags = [
+        POLYGON_CARVED if any(triangle[0]["carved"] for triangle in triangles) else 0
+        for triangles in polygons
+    ]
     if not detailed.fits_draw_buffers():
         return None, detailed
 
@@ -691,8 +701,8 @@ def pack_model(name, model, polygons, normals_by_position):
     output += struct.pack("<I", len(detailed.normals))
     for normal in detailed.normals:
         output += struct.pack("<3f", *normal)
-    for triangles in detailed.polygons:
-        output += struct.pack("<I", len(triangles))
+    for triangles, flags in zip(detailed.polygons, carved_flags):
+        output += struct.pack("<II", len(triangles), flags)
         for triangle in triangles:
             for corner in triangle:
                 output += struct.pack("<II5f", *corner)

@@ -19,15 +19,19 @@ the original terrain for ground height, shots, collision and craters
 - Carving fades to zero at edges shared with anything not carved (rims, valley
   floors, water, map borders), and shared corners and edge points are computed
   once, so carved walls meet their neighbours without cracks.
-- The runtime option `--cc-terrain-detail FILE` loads the sidecar. The model
-  draw (`zmod::draw_model`) swaps in a draw-only copy of each matching terrain
-  model (`gmod_detail.cpp`). The copy's carved wall triangles go to the GPU
-  geometry path, even in legacy geometry mode, and the CPU draws the rest. A
-  model a crater has changed goes back to its original shape.
+- The runtime option `--cc-terrain-detail FILE` loads the sidecar (format
+  `CCTDTL03`, which flags carved polygons explicitly). For each matching
+  terrain model, the model draw (`zmod::draw_model`, `gmod_detail.cpp`) hands
+  the carved polygons' triangles to the GPU geometry path, even in legacy
+  geometry mode, and draws every other polygon from the game's own model,
+  skipping the carved ones. The CPU draw therefore keeps the original
+  polygons, materials and baked light. Without the GPU path, or once a crater
+  changes the model, the whole original model draws.
 - The carved terrain also casts sun shadows (`--cc-sun-shadows 1`): the
   renderer cuts the sidecar meshes into 40 m tiles and draws only the tiles
-  that can reach the shadow map. Before this, terrain only received sun
-  shadows.
+  that can reach the shadow map. A tile casts only while its model matches
+  the game's model in the current world, which is known once that model has
+  been drawn. Before this, terrain only received sun shadows.
 
 ## Building and running
 
@@ -61,7 +65,13 @@ exited cleanly.
   the drawn rock.
 - C1 only; other operations need their own extraction and height masters.
 - Carved walls skip the parallax height effect (the triangles are the depth);
-  they keep their normal maps.
+  they keep their normal maps. A polygon that is only partly steep is handed
+  over whole, so its flat triangles lose parallax too. With a strict native
+  material sidecar, carved walls draw without normal maps.
+- The game culls a node by its original bounds, so a carved bulge (at most
+  0.5 m) at the screen edge can be culled a moment early.
+- A cliff casts no terrain shadow until its model has been drawn once in the
+  mission.
 - Ground is not carved: 27 km² of C1 ground would need 60–250 million
   pre-built triangles for 0.1 m bumps. Ground depth is planned as GPU
   tessellation near the camera (renderer roadmap WP11).

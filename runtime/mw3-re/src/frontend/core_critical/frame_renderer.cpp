@@ -456,14 +456,17 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
 // the map around the camera instead of whole models; a tile also stays under
 // the 65535 vertices the unindexed shadow draw allows. Vertices are stored
 // relative to the tile centre, which keeps the floats small and gives the
-// map's in-range test a position and a radius.
+// map's in-range test a position and a radius. A tile casts only while its
+// mesh matches the game's model in the current world, which is known once the
+// model has been drawn (looked up) at least once.
 std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
     const cc::geometry::TerrainDetail &detail) {
   constexpr double kTileSize = 40.0;
   constexpr std::size_t kMaxPieceVertices = 65535 / 3 * 3;
   std::vector<vk::Renderer::TerrainShadowCaster> casters;
   std::uint64_t piece_index = 0;
-  for (const auto &mesh : detail.meshes()) {
+  for (const auto &entry : detail.meshes()) {
+    const auto &mesh = entry.mesh;
     // Triangle corner positions per tile, in world space.
     std::map<std::pair<long, long>, std::vector<std::array<float, 3>>> tiles;
     for (const auto &triangles : mesh->polygons)
@@ -508,6 +511,7 @@ std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
               {float(x), float(y), float(z), 0, 1, 0, 0, 0});
         }
         caster.radius = float(std::sqrt(radius_squared));
+        caster.matched = entry.matched;
         casters.push_back(std::move(caster));
       }
     }
