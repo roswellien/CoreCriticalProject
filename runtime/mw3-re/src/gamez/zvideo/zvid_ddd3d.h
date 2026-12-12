@@ -74,6 +74,11 @@ class ProducerBindingScope {
 cc::geometry::Submission submit_prepared_geometry_for_current_view(
     platform::Render3D* receiver, const platform::ModelDrawContext& context,
     const cc::geometry::Fog& fog);
+// Ours (#971): the HD cockpit draw, with the same producer binding.
+bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
+                                              const platform::ModelDrawContext& context,
+                                              const cc::geometry::Fog& fog,
+                                              const platform::CockpitLiveState& live);
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
     std::shared_ptr<const cc::geometry::Resource> source,

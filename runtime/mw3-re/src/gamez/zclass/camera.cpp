@@ -25,6 +25,7 @@
 #include "gamez/zclass/object3d.h"
 #include "gamez/zerror/zerr.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmodel/gmod_cockpit.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
@@ -482,8 +483,14 @@ int32_t render_object3d(Node* node, int32_t mode) {
       visible = zmod::hidden_surface(nf(node, 0x64), *nf(node, 0x70));
     if (visible) {
       node->set_flags(node->flags() | kDrawn);
-      draw_model_of(node, mask);
-      draw_children(node, mask);
+      // Ours (#971): a pack's HD cockpit replaces the whole native cockpit
+      // subtree. The root's world matrix is on top of the stack here: pushed
+      // above, or the parent's when data flag 8 (identity local) pushed none,
+      // which is then the same matrix.
+      if (!zmod::draw_prepared_cockpit(*node)) {
+        draw_model_of(node, mask);
+        draw_children(node, mask);
+      }
     }
     if (caster) zmod::set_shadows(saved_shadows);
     if (overlay) g_walk.overlay = 0, zmod::set_overlay(0);

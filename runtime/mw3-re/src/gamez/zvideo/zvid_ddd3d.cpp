@@ -492,6 +492,14 @@ cc::geometry::Submission submit_prepared_geometry_for_current_view(
   const ProducerBindingScope producer_view(receiver);
   return receiver->submit_prepared_geometry(context, fog);
 }
+bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
+                                              const platform::ModelDrawContext& context,
+                                              const cc::geometry::Fog& fog,
+                                              const platform::CockpitLiveState& live) {
+  if (!receiver) return false;
+  const ProducerBindingScope producer_view(receiver);
+  return receiver->submit_prepared_cockpit(context, fog, live);
+}
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
     std::shared_ptr<const cc::geometry::Resource> source,

@@ -53,6 +53,7 @@ add_library(mw3core STATIC
   src/mech3/replay_puppet.cpp  # ours (#289): a logged mech posed by the game's own animation
   src/mech3/replay_run.cpp  # ours (#289): mw3 --replay3d's log, map checks and session
   src/mech3/replay_hooks.cpp  # ours (#289): what a 3D replay changes in the game's frame
+  src/gamez/zmodel/gmod_cockpit.cpp
   src/gamez/zmodel/gmod_geometry.cpp
   src/platform/prepared_visuals.cpp
   src/platform/prepared_hud.cpp
@@ -765,6 +766,7 @@ add_executable(mw3tests
   tests/test_fixes.cpp
   tests/test_visual_distance.cpp
   tests/test_camera_visual_far.cpp
+  tests/test_cockpit_hook.cpp  # Ours (#971): the HD cockpit scene-walk hook
   tests/test_lance.cpp
   tests/test_nav.cpp
   tests/test_hunt.cpp
