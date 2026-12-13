@@ -4,7 +4,8 @@
  *
  * The MechWarrior 3 weapons.json, world (gamez) and mech checks, and the turret table: the tools are assets/js/weapon-check.js,
  * assets/js/gamez-check.js, assets/js/gamez-zbd.js (with mech3ax-gamez.wasm and mech3ax-LICENSE.txt beside gamez-edit.js), assets/js/gamez-edit.js, assets/js/mech-check.js, assets/js/reader-zbd.js, assets/js/stock-diff.js (with stock-worlds.json beside it), assets/js/turret-edit.js and assets/js/missile-edit.js with assets/css/weapon-check.css, enqueued for this template only (functions.php). It reads the files in the browser; nothing is uploaded or kept.
- * Source: mech3-re, tools/weapon-patch/web/.
+ * Source: mech3-re, tools/weapon-patch/web/. The weapon patch's download button at the top needs the theme's
+ * re_latest_release with RE_WEAPON_PATCH_TAGS; without it the button goes to the GitHub releases.
  */
 get_header();
 ?>
@@ -31,7 +32,34 @@ get_header();
 		  <?php
 	  endif;
   endwhile;
+  // The weapon patch's newest release, asked by the server (the theme's functions.php re_latest_release, by tag).
+  $wpr = defined( 'RE_WEAPON_PATCH_TAGS' ) ? re_latest_release( 'mech3-re', RE_WEAPON_PATCH_TAGS ) : null;
+  $wpz = $wpr ? re_release_file( 'mech3-re', array( '^mw3-weapon-patch-v.*\.zip$' ), RE_WEAPON_PATCH_TAGS ) : null;
+  $wpt = $wpr && ! empty( $wpr['published'] ) ? strtotime( $wpr['published'] ) : 0;
   ?>
+  <section class="main-dl" id="weapon-patch">
+    <h2 class="display">The weapon patch</h2>
+    <p class="what">For the original <code>Mech3.exe</code> 1.2: more weapons in the mech lab, a turret's
+      <code>PITCH</code>, <code>ECM_HIDE</code> and <code>FLYOUT_HEALTH_DECIMALS</code>. Unzip it to its own folder and
+      drag your game folder onto <code>install.cmd</code>; updating from an earlier version is the same drag.</p>
+    <div class="btns">
+      <?php if ( $wpz ) : ?>
+        <a class="btn primary" href="<?php echo esc_url( $wpz['url'] ); ?>"><b>Download <?php echo esc_html( preg_replace( '/^weapon-patch-/', '', $wpr['tag'] ) ); ?></b><span>Windows .zip · <?php echo esc_html( number_format( $wpz['size'] / 1024 ) ); ?> KB</span></a>
+        <a class="btn minor" href="<?php echo esc_url( $wpr['url'] ); ?>"><b>What's new</b><span>Release notes</span></a>
+      <?php else : ?>
+        <a class="btn primary" href="https://github.com/telltaleatheist/mech3-re/releases?q=weapon-patch"><b>Download</b><span>On GitHub</span></a>
+      <?php endif; ?>
+    </div>
+    <?php if ( $wpt ) : ?>
+      <p class="under">Released <time id="wp-when" datetime="<?php echo esc_attr( gmdate( 'c', $wpt ) ); ?>"><?php echo esc_html( wp_date( 'F j, Y \a\t g:i a T', $wpt, new DateTimeZone( 'America/New_York' ) ) ); ?></time>. The button always gives the newest version, straight from GitHub.</p>
+      <script>
+        (function () { // the release time in the visitor's own time zone
+          var t = document.getElementById('wp-when'), d = new Date(t.getAttribute('datetime'));
+          if (!isNaN(d)) t.textContent = d.toLocaleString(undefined, { year: 'numeric', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+        })();
+      </script>
+    <?php endif; ?>
+  </section>
   <div id="weapon-check"><p>This check needs JavaScript.</p></div>
   <h2 class="display" id="world">World files (gamez and anim)</h2>
   <p>Give it the zips unzbd writes for a world's gamez.zbd and anim.zbd (or their folders, or one folder holding
