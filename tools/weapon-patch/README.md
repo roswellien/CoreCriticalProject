@@ -153,7 +153,7 @@ To check a row file first, against your own `reader.zbd`, DLL and exe:
 
     python tools/weapon-patch/proxy_install.py check "<game folder>" rows.txt
 
-`package/make_zip.py` makes the release zip, and refuses a DLL that isn't the tested one. `package/test_install_cmd.py` runs both scripts on Windows `cmd` with dummy files.
+`package/make_zip.py` makes the release zip, and refuses a DLL that isn't the tested one. `package/test_install_cmd.py` runs both scripts on Windows `cmd` with dummy files. A release goes up as `weapon-patch-vX.Y.Z` with `gh release create ... --latest=false`, so the MechWarrior 3 Rebuild's own release stays the repository's latest (the site's buttons for the game choose by tag, but other links to `releases/latest` don't).
 
 ## The patched copy
 
