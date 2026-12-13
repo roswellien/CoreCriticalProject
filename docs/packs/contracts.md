@@ -538,10 +538,10 @@ Both install the same folder tree; the container is only how the files travel.
   that runtime's version and cannot say what the launcher itself can install. So the entry's
   `minimum_runtime_version` must also be higher than every legacy runtime version ever
   published; store-container packs are then offered to bundled-runtime installs only.
-- Today `tools/remaster-launcher/build_environment_packs.py --container store` and
-  `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack) write
-  the store container, and the builder's default is still `zip`. The lighting repackager
-  follows in [issue 836](https://github.com/roswellien/CoreCriticalProject/issues/836).
+- Today `tools/remaster-launcher/build_environment_packs.py --container store`,
+  `tools/remaster-launcher/repackage_environment_lighting.py --container store` and
+  `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack)
+  write the store container. Both `--container` options still default to `zip`.
 
 ### Settled questions
 
