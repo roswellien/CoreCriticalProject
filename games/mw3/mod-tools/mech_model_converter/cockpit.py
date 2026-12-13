@@ -7,9 +7,12 @@ the cockpit in the mech's world rest pose, aligned with the exterior; this modul
 it. NumPy-free: the native base is cockpit_base.py. See docs/packs/mech-model-converter.md.
 """
 
+import hashlib
+import json
 import math
 import struct
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -515,8 +518,287 @@ def material_images(materials, labels, base_dir, glb, budget):
     return images
 
 
+# ---------------------------------------------------------------------------------------
+# The whole cockpit: outputs, self-check, report and the atomic file publish
+# ---------------------------------------------------------------------------------------
+
+
+@dataclass
+class CockpitOutputs:
+    files: dict  # relative path -> bytes, the report included
+    report: dict
+
+
+def _json(value, compact=False):
+    if compact:
+        return json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    return (json.dumps(value, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def file_names(model):
+    return {
+        "mesh": f"{model}-cockpit.bwmesh",
+        "textures": f"{model}-cockpit.bwtex",
+        "marks": f"{model}-cockpit-marks.json",
+        "visual": "cockpit-visual.json",
+        "report": "cockpit-report.json",
+        "tree": f"mech_{model}_hud.flt.json",
+        "materials": "materials.json",
+        "overlays": "named-overlays.json",
+    }
+
+
+def build_cockpit(
+    project, scene, base_scene, base_dir, *, glb=None, materials=None, overlays=None, budget=None
+):
+    """Every cockpit output as bytes, self-checked; no file is read or written here.
+
+    `project` must already have passed core._project. `materials`/`overlays` are the parsed
+    --materials-input/--overlays-input (generate and authored modes).
+    """
+    budget = budget if budget is not None else Budget()
+    cockpit = project["cockpit"]
+    model = project["model"]
+    mode = cockpit["base"]["mode"]
+    names = file_names(model)
+    hd = hd_cockpit(project, scene, base_dir, glb=glb, budget=budget)
+    check_hd(hd)
+    texts, values = format_eye(hd.eye)
+    files = {
+        names["mesh"]: hd.mesh,
+        names["textures"]: hd.textures,
+        names["marks"]: _json(hd.marks),
+    }
+    visual = {"target": f"mech-model:{model}", "kind": "cockpit"}
+    warnings = [
+        "Set min_engine_version in pack.json to the first release that supports cockpit "
+        "visuals (check_pack.py cockpit-min-engine-missing).",
+    ]
+    native = None
+    if mode == "stock":
+        warnings.append(
+            "Stock mode writes no native base. Add needs_gameplay: true to the visual entry "
+            "for a complete new mech that borrows a stock cockpit; leave it out for a "
+            "replacement pack. The damage cross-check relies on the stock cockpit's nine "
+            "damage nodes."
+        )
+        low = [min(c[0][a] for v in hd.triangles.values() for c in v) for a in range(3)]
+        high = [max(c[0][a] for v in hd.triangles.values() for c in v) for a in range(3)]
+        inside = all(low[a] - 0.25 <= values[a] <= high[a] + 0.25 for a in range(3))
+        if not inside:
+            warnings.append("The stock eye is outside the HD cockpit's box grown by 0.25.")
+        box = {"min": low, "max": high, "source": "hd", "eye_inside": inside}
+    else:
+        visual["needs_gameplay"] = True
+        from . import cockpit_base
+
+        native = cockpit_base.native_base(
+            project,
+            hd,
+            base_dir,
+            materials=materials,
+            overlays=overlays,
+            base_scene=base_scene,
+            glb=glb,
+            budget=budget,
+        )
+        tree_bytes = _json(native.tree, compact=True)
+        require_cockpit(
+            len(tree_bytes) <= 16 * 1024 * 1024,
+            "cockpit.base",
+            "cockpit-limit",
+            "the base JSON exceeds the native 16 MiB text limit",
+        )
+        materials_bytes = _json(native.materials, compact=True)
+        files[names["tree"]] = tree_bytes
+        files[names["materials"]] = materials_bytes
+        files[names["overlays"]] = _json(native.overlays)
+        for image, data in native.images.items():
+            files[f"images/{image}.zimg"] = data
+        # The self-check reads the encoded files back, not the objects that made them.
+        cockpit_base.check_base(
+            json.loads(tree_bytes),
+            json.loads(materials_bytes),
+            native.images,
+            hd.marks,
+            model,
+            core.cockpit_cage(project),
+            native.first_material,
+        )
+        cockpit_base.eye_precheck(native.box, texts, values)
+        low, high = native.box
+        box = {"min": list(low), "max": list(high), "source": "native", "eye_inside": True}
+    visual["files"] = {
+        "mesh": f"visuals/{names['mesh']}",
+        "textures": f"visuals/{names['textures']}",
+        "marks": f"visuals/{names['marks']}",
+    }
+    files[names["visual"]] = _json(visual)
+    report = {
+        "version": 1,
+        "model": model,
+        "mode": mode,
+        "eye": {
+            "source": hd.source_eye,
+            "torso": texts,
+            "definition_line": definition_line(texts),
+            "box": dict(box, margin=0.25),
+        },
+        "batches": [
+            dict(batch, role=_role_name(core.cockpit_roles(cockpit).get(batch["source"])))
+            for batch in hd.batches
+        ],
+        "warnings": warnings,
+    }
+    if mode == "stock":
+        report["stock_fit"] = {"offset": hd.offset, "scale": hd.scale}
+    else:
+        report["eye"]["cage_line"] = f'"hud" ("cage" ("{core.cockpit_cage(project)}"))'
+        report["native"] = {
+            "nodes": len(native.tree["nodes"]),
+            "models": len(native.tree["models"]),
+            "triangles": native.triangles,
+            "materials_appended": len(native.materials) - native.first_material,
+            "images": sorted(native.images),
+        }
+    report["files"] = {
+        name: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        for name, data in sorted(files.items())
+    }
+    files[names["report"]] = _json(report)
+    return CockpitOutputs(files, report)
+
+
+def _role_name(role):
+    if role is None:
+        return "static"
+    if role == "glass":
+        return "glass"
+    return f"{role[0]} {role[1]}"
+
+
+def _read_input(path, flag):
+    try:
+        return read_json(Path(path), 16 * 1024 * 1024)
+    except (ConversionError, OSError, ValueError) as error:
+        raise CockpitError(flag, "cockpit-base-invalid", str(error)) from error
+
+
+def convert_cockpit(
+    project_path, output, *, blender=None, materials_input=None, overlays_input=None
+):
+    """Convert a project's cockpit into a fresh output directory, all files or none.
+
+    Relative paths resolve against the project; no game or profile root is inferred.
+    """
+    project_path, output = Path(project_path).resolve(), Path(output).resolve()
+    try:
+        project = read_json(project_path)
+        core._project(project)
+    except CockpitError:
+        raise
+    except (
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ) as error:
+        raise ConversionError(f"project {project_path.name}: {error}") from error
+    require_cockpit(
+        "cockpit" in project,
+        project_path.name,
+        "cockpit-section-missing",
+        "add a cockpit section to convert a cockpit",
+    )
+    cockpit = project["cockpit"]
+    base = cockpit["base"]
+    mode = base["mode"]
+    base_inputs = materials_input is not None or overlays_input is not None
+    require_cockpit(
+        mode != "stock" or not base_inputs,
+        "cockpit.base",
+        "cockpit-base-invalid",
+        "stock mode writes no native base; leave out --materials-input and --overlays-input",
+    )
+    require_cockpit(
+        mode == "stock" or materials_input is not None,
+        "--materials-input",
+        "cockpit-base-invalid",
+        "the final distance materials.json from build_mech_base.py is required",
+    )
+    require_cockpit(
+        not output.exists(), output, "cockpit-output-exists", "choose a fresh directory"
+    )
+    folder = project_path.parent
+    inputs = [project_path, folder / cockpit["source"]]
+    if mode == "authored":
+        inputs.append(folder / base.get("source", cockpit["source"]))
+    inputs += [folder / m["image"] for m in cockpit["materials"].values() if "image" in m]
+    inputs += [Path(p) for p in (materials_input, overlays_input) if p is not None]
+    require_cockpit(
+        all(output != p.resolve() and output not in p.resolve().parents for p in inputs),
+        output,
+        "cockpit-output-exists",
+        "the output folder contains an input",
+    )
+    materials = _read_input(materials_input, "--materials-input") if materials_input else None
+    overlays = _read_input(overlays_input, "--overlays-input") if overlays_input else None
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="mech-cockpit-", dir=output.parent) as temporary:
+        temporary = Path(temporary)
+        budget = Budget()
+        scene, glb = load_scene(
+            project_path, cockpit["source"], cockpit, "cockpit", blender, temporary, budget
+        )
+        base_scene = None
+        if mode == "authored":
+            base_scene, _ = load_scene(
+                project_path,
+                base.get("source", cockpit["source"]),
+                base,
+                "cockpit-base",
+                blender,
+                temporary,
+                budget,
+            )
+        try:
+            outputs = build_cockpit(
+                project,
+                scene,
+                base_scene,
+                folder,
+                glb=glb,
+                materials=materials,
+                overlays=overlays,
+                budget=budget,
+            )
+        except CockpitError:
+            raise
+        except (OSError, ValueError, KeyError, IndexError, TypeError, struct.error) as error:
+            raise ConversionError(f"cockpit: {error}") from error
+        staging = temporary / "payload"
+        for name, data in outputs.files.items():
+            path = staging / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        require_cockpit(
+            not output.exists(),
+            output,
+            "cockpit-output-exists",
+            "output appeared during conversion",
+        )
+        staging.rename(output)
+    return outputs.report
+
+
 __all__ = [
     "ConversionError",
+    "CockpitOutputs",
+    "build_cockpit",
+    "convert_cockpit",
     "CockpitError",
     "HdCockpit",
     "check_hd",

@@ -858,5 +858,140 @@ class CockpitBaseTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, code)
 
 
+class CockpitCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.project, scene = fixture()
+        (self.root / "scene.json").write_text(json.dumps(scene))
+        self.project["cockpit"] = cockpit_section()
+        (self.root / "cockpit.json").write_text(json.dumps(cockpit_scene()))
+        (self.root / "materials.json").write_text(json.dumps(WHITE))
+        self.write()
+
+    def write(self):
+        (self.root / "project.json").write_text(json.dumps(self.project))
+
+    def run_cockpit(self, output="out", **kwargs):
+        kwargs.setdefault("materials_input", self.root / "materials.json")
+        return cockpit.convert_cockpit(self.root / "project.json", self.root / output, **kwargs)
+
+    def test_outputs_report_and_determinism(self):
+        report = self.run_cockpit()
+        files = sorted(
+            str(p.relative_to(self.root / "out")).replace("\\", "/")
+            for p in (self.root / "out").rglob("*")
+            if p.is_file()
+        )
+        self.assertEqual(
+            files,
+            [
+                "cockpit-report.json",
+                "cockpit-visual.json",
+                "images/walker_ck.zimg",
+                "images/walker_dg.zimg",
+                "images/walker_s0.zimg",
+                "materials.json",
+                "mech_walker_hud.flt.json",
+                "named-overlays.json",
+                "walker-cockpit-marks.json",
+                "walker-cockpit.bwmesh",
+                "walker-cockpit.bwtex",
+            ],
+        )
+        self.assertEqual(report["eye"]["torso"], ["0.0", "0.0", "0.0"])
+        self.assertEqual(
+            report["eye"]["definition_line"], '"camera" ("attach" ("desired_pos" (0.0 0.0 0.0)))'
+        )
+        self.assertEqual(report["eye"]["cage_line"], '"hud" ("cage" ("walker_cage"))')
+        visual = json.loads((self.root / "out/cockpit-visual.json").read_text("utf-8"))
+        self.assertEqual(visual["needs_gameplay"], True)
+        self.assertEqual(visual["files"]["marks"], "visuals/walker-cockpit-marks.json")
+        for name, entry in report["files"].items():
+            data = (self.root / "out" / name).read_bytes()
+            self.assertEqual(entry["bytes"], len(data))
+        self.run_cockpit("again")
+        for name in files:
+            self.assertEqual(
+                (self.root / "out" / name).read_bytes(), (self.root / "again" / name).read_bytes()
+            )
+
+    def test_refusals_publish_nothing(self):
+        def refused(code, output, **kwargs):
+            with self.assertRaises(CockpitError) as raised:
+                self.run_cockpit(output, **kwargs)
+            self.assertEqual(raised.exception.code, code, str(raised.exception))
+            self.assertFalse((self.root / output).exists())
+
+        (self.root / "taken").mkdir()
+        with self.assertRaises(CockpitError) as raised:
+            self.run_cockpit("taken")
+        self.assertEqual(raised.exception.code, "cockpit-output-exists")
+        refused("cockpit-base-invalid", "no-materials", materials_input=None)
+        # An eye far outside the base box fails after conversion; nothing is published.
+        (self.root / "cockpit.json").write_text(json.dumps(cockpit_scene(eye=(0, 0, 9))))
+        refused("cockpit-eye-outside", "far-eye")
+        (self.root / "cockpit.json").write_text(json.dumps(cockpit_scene()))
+        self.project["cockpit"]["base"] = {"mode": "stock", "stock_eye": [0, 1.75, 0]}
+        self.write()
+        refused("cockpit-base-invalid", "stock-inputs")
+        del self.project["cockpit"]
+        self.write()
+        refused("cockpit-section-missing", "missing")
+        leftovers = [p.name for p in self.root.iterdir() if p.name.startswith("mech-cockpit-")]
+        self.assertEqual(leftovers, [])
+
+    def test_output_containing_an_input_is_refused(self):
+        # A path the output folder would hold is never written over or hidden.
+        with self.assertRaises(CockpitError) as raised:
+            cockpit.convert_cockpit(
+                self.root / "project.json",
+                self.root / "new",
+                materials_input=self.root / "new/materials.json",
+            )
+        self.assertEqual(raised.exception.code, "cockpit-output-exists")
+        self.assertFalse((self.root / "new").exists())
+
+    def test_stock_mode_writes_no_base(self):
+        self.project["cockpit"]["base"] = {"mode": "stock", "stock_eye": [0, 1.75, 0]}
+        self.write()
+        report = self.run_cockpit(materials_input=None)
+        self.assertEqual(report["stock_fit"], {"offset": [0.0, 1.75, 0.0], "scale": 1.0})
+        names = sorted(p.name for p in (self.root / "out").iterdir())
+        self.assertEqual(
+            names,
+            [
+                "cockpit-report.json",
+                "cockpit-visual.json",
+                "walker-cockpit-marks.json",
+                "walker-cockpit.bwmesh",
+                "walker-cockpit.bwtex",
+            ],
+        )
+        visual = json.loads((self.root / "out/cockpit-visual.json").read_text("utf-8"))
+        self.assertNotIn("needs_gameplay", visual)
+
+    def test_command_line(self):
+        script = Path(__file__).resolve().parents[1] / "convert_mech_cockpit.py"
+        base = [sys.executable, "-B", str(script), str(self.root / "project.json")]
+        good = subprocess.run(
+            base + [str(self.root / "cli"), "--materials-input", str(self.root / "materials.json")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertIn("walker cockpit (generate) written to", good.stdout)
+        self.assertIn("eye 0.0 0.0 0.0", good.stdout)
+        bad = subprocess.run(
+            base + [str(self.root / "cli2")], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("mech-cockpit-converter: --materials-input: cockpit-base-invalid", bad.stderr)
+        usage = subprocess.run(base, capture_output=True, text=True, check=False)
+        self.assertEqual(usage.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
