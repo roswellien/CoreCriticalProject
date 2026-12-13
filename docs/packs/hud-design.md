@@ -174,16 +174,17 @@ data out, for this value only.
 
 The owner settled the details the same day:
 
-- **Contents.** Weapon names only. No ammunition, damage or destroyed-weapon state.
+- **Contents.** Weapon names, and whether each weapon is destroyed. No ammunition or
+  other damage state.
 - **When it is published.** Only while the enemy is both targeted by the player and
-  in range. At any other time the value is absent, and an element bound to it shows
+  inside the player mech's sensor range. At any other time the value is absent, and an element bound to it shows
   nothing.
 - **Not drawn by the shipped HUD.** Neither the original HUD nor Core Critical's own
   HUD displays enemy loadout. The runtime only publishes the value as a hook, for a
   pack to pull and show if it chooses.
 
-One detail remains for the element contract: which range "in range" means, such as
-the player's sensor range or the radar's current range setting.
+"Sensor range" is the player mech's sensor range, not the radar's current range
+setting. The element contract must name the source value for it.
 
 **Order.** Unchanged from 2026-11-28. PR #959 removes the blocker that section names:
 damage static no longer forces the whole-frame fallback once it merges.
