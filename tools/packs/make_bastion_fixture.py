@@ -3,18 +3,29 @@
 Geometry is thirteen independently dimensioned cuboids with an angular cockpit.
 All rest transforms, gait keys, colors, pixels and PCM samples are formulas here.
 The seven one-shots and 33 effects are explicit runtime stock shares, never bytes.
+The cockpit (HD and native) is built by the mech cockpit converter from a formula
+scene, so the fixture also exercises that tool; it needs Pillow and NumPy
+(tools/release/mod-tools-requirements.txt and the muzzle studio's requirements).
 Run from the repository root. Generated fixture data is source, not a game export.
+--output DIR writes a copy elsewhere (the drift test compares it with the fixture).
 """
 
+import argparse
 import json
 import math
 import struct
+import sys
 import wave
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2] / "tests/fixtures/complete-mech"
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / "tests/fixtures/complete-mech"
 PAYLOAD = ROOT / "payload"
 MOD = PAYLOAD / "mod"
+# Native y of the torso node in the rest pose: hip (0, 5, 0) plus torso (0, 1.3, 0).
+TORSO_HEIGHT = 6.3
+# The cockpit eye in torso space, the definition's camera attach offset.
+COCKPIT_EYE = (0.0, 0.02, 0.0)
 
 
 def put(path, value):
@@ -271,26 +282,189 @@ def prepared(lod):
     return out
 
 
+def cockpit_project():
+    """A converter project for Bastion: its rig in donor space and an HD cockpit section.
+
+    The LOD entries only satisfy the project shape; the fixture's exterior bytes come from
+    prepared() above, and build_cockpit reads no LOD or cockpit source file.
+    """
+
+    def display(pos):
+        return (-pos[2], -pos[0], pos[1])
+
+    world = {}
+    for name, parent, pos, size in PARTS:
+        previous = world.get(parent, (0, 0, 0))
+        world[name] = tuple(a + b for a, b in zip(previous, pos))
+    bone_names = {
+        "hip": "Pelvis",
+        "torso": "Torso_Twist",
+        "head": "Torso_Head",
+        "larm": "Upperarm_Left",
+        "rarm": "Upperarm_Right",
+        "lhand": "Forearm_Left",
+        "rhand": "Forearm_Right",
+        "lthigh": "Thigh_Left",
+        "rthigh": "Thigh_Right",
+        "lcalf": "Calf_Left",
+        "rcalf": "Calf_Right",
+        "lfoot": "Foot0_Left",
+        "rfoot": "Foot0_Right",
+    }
+    names = [part[0] for part in PARTS]
+    bones = [
+        {
+            "name": bone_names[name],
+            "control": name,
+            "parent": names.index(parent) if parent else -1,
+            "rest": matrix(display(world[name])),
+        }
+        for name, parent, pos, size in PARTS
+    ]
+    references = [{"name": name, "rest": matrix(display(world[name]))} for name in names]
+    lod = {
+        "source": "unused.json",
+        "parts": {"body": {"bone": "Pelvis", "visibility": {"hip": "hip"}}},
+        "controls": names,
+        "emitters": names,
+    }
+    return {
+        "version": 1,
+        "model": "bastion",
+        "motion_donor": "thor",
+        "target_height": 6.65,
+        "donor_height": 6.65,
+        "normalization": {"axes": ["+X", "+Y", "+Z"], "units": 1, "offset": [0, 0, 0]},
+        "rig": {
+            "bones": bones,
+            "references": references,
+            "hip_drop": 0,
+            "walk_x": [0, 0],
+            "walk_z": [0, 0],
+            "ground_reference": False,
+        },
+        "lods": [lod, lod],
+        "materials": {"Bastion blue": {"color": [0.3, 0.6, 0.8]}},
+        "cockpit": {
+            "source": "cockpit.json",
+            "cage": "bastion_cage",
+            "materials": {
+                "Frame": {"color": [0.32, 0.36, 0.4], "output_name": "bastion_cpit_frame"},
+                "Glass": {"color": [0.7, 0.8, 0.85], "output_name": "bastion_cpit_glass"},
+                "Screen": {"color": [0.1, 0.45, 0.25], "output_name": "bastion_cpit_screen0"},
+            },
+            "glass": ["Glass"],
+            "screens": [{"slot": 0, "material": "Screen"}],
+            "base": {"mode": "generate", "target_triangles": 200},
+        },
+    }
+
+
+def cockpit_scene():
+    """The cockpit in the mech's world rest pose, donor axes (+X forward, +Z up).
+
+    Authored in torso space below, then placed: donor = (-z, -x, y + torso height).
+    The frame is an open-fronted box x -0.25..0.25, y -0.25..0.25, z -0.5..0.25 facing
+    inwards; the glass and a screen sit inside it, in front of the eye.
+    """
+
+    def donor_direction(vector):
+        x, y, z = vector
+        return [-z, -x, y]
+
+    def donor(point):
+        direction = donor_direction(point)
+        return [direction[0], direction[1], direction[2] + TORSO_HEIGHT]
+
+    def quad(corners, material):
+        objects = []
+        for triangle in (
+            (corners[0], corners[1], corners[2]),
+            (corners[0], corners[2], corners[3]),
+        ):
+            a, b, c = triangle
+            ab = [b[k] - a[k] for k in range(3)]
+            ac = [c[k] - a[k] for k in range(3)]
+            normal = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ]
+            vertices = [
+                {"position": donor(p), "normal": donor_direction(normal), "uv": uv, "weights": []}
+                for p, uv in zip(triangle, ([0, 0], [1, 0], [1, 1]))
+            ]
+            objects.append(
+                {"name": "cockpit_" + material.lower(), "material": material, "vertices": vertices}
+            )
+        return objects
+
+    x0, x1, y0, y1, z0, z1 = -0.25, 0.25, -0.25, 0.25, -0.5, 0.25
+    # Each face's corners run counter-clockwise seen from inside the box.
+    faces = [
+        [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)],  # back, facing -z
+        [(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)],  # left, facing +x
+        [(x1, y0, z1), (x1, y0, z0), (x1, y1, z0), (x1, y1, z1)],  # right, facing -x
+        [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)],  # floor, facing +y
+        [(x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0)],  # roof, facing -y
+    ]
+    objects = []
+    for face in faces:
+        objects += quad(face, "Frame")
+    objects += quad(
+        [(-0.2, -0.15, -0.45), (0.2, -0.15, -0.45), (0.2, 0.2, -0.45), (-0.2, 0.2, -0.45)], "Glass"
+    )
+    objects += quad(
+        [(0.05, -0.2, -0.3), (0.2, -0.2, -0.3), (0.2, -0.1, -0.3), (0.05, -0.1, -0.3)], "Screen"
+    )
+    # Merge the per-quad objects of one material into one object per material.
+    merged = {}
+    for obj in objects:
+        merged.setdefault(
+            obj["name"], {"name": obj["name"], "material": obj["material"], "vertices": []}
+        )
+        merged[obj["name"]]["vertices"] += obj["vertices"]
+    return {
+        "version": 1,
+        "objects": list(merged.values()),
+        "markers": {"cockpit_eye": donor(COCKPIT_EYE)},
+    }
+
+
+def build_cockpit(materials, overlays):
+    """The converter's HD cockpit and native base for Bastion."""
+    sys.path.insert(0, str(REPO / "games/mw3/mod-tools"))
+    from mech_model_converter import cockpit, core
+
+    project = cockpit_project()
+    core._project(project)
+    return cockpit.build_cockpit(
+        project, cockpit_scene(), None, ROOT, materials=materials, overlays=overlays
+    )
+
+
+def use_root(root):
+    global ROOT, PAYLOAD, MOD
+    ROOT = Path(root)
+    PAYLOAD = ROOT / "payload"
+    MOD = PAYLOAD / "mod"
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT, help="fixture folder to write")
+    use_root(parser.parse_args().output)
     put(
         MOD / "mod.txt",
         "name=Bastion authored complete mech\nfor=mw3 1.2\nmech=bastion tech=sphere mass=50 class=medium model=bastion title=Bastion\n",
     )
-    put(
-        MOD / "zbd/mechlib/materials.json",
-        [{"Colored": {"color": rgb(75, 150, 200), "alpha": 255}}],
-    )
+    exterior_materials = [{"Colored": {"color": rgb(75, 150, 200), "alpha": 255}}]
     for lod in (0, 1):
         put(
             MOD / ("zbd/mechlib/mech_bastion" + ("_1" if lod else "") + ".flt.json"),
             native_tree(lod),
         )
         put(PAYLOAD / ("visuals/distant.bwmesh" if lod else "visuals/close.bwmesh"), prepared(lod))
-    cockpit = native_tree(0)
-    cockpit["nodes"] = cockpit["nodes"][:1]
-    cockpit["nodes"][0].update(name="bastion_cage", child_indices=[], model_index=0, index=1)
-    cockpit["models"] = [native_model((0.15, 0.1, 0.15))]
-    put(MOD / "zbd/mechlib/mech_bastion_hud.flt.json", cockpit)
     put(
         PAYLOAD / "visuals/colour.bwtex",
         b"BWTEX1\0\0"
@@ -299,16 +473,14 @@ def main():
         + name32("bastion_blue")
         + struct.pack("<IIQ4H", 2, 2, 0, 0x5D3F, 0x5D3F, 0x3BB7, 0x5D3F),
     )
-    put(
-        MOD / "zbd/dfn_bastion.zrd",
-        """"version" (2)
+    definition = """"version" (2)
 "chicken" (false)
 "max_turn_rate" (2.4)
 "accel_rate" (0.6) "decel_rate" (1.4) "turn_accel_factor" (1.5)
 "lod_range" (35.0 30.0)
 "torso_limits" (-20.0 20.0 90.0)
 "hud" ("cage" ("bastion_cage"))
-"camera" ("attach" ("desired_pos" (0.0 0.02 0.0)))
+{eye_line}
 "skins" ("Bastion Blue" ())
 "animations" ("canned" (
  "eject" ("bastion_eject" "node" ("bastion_print.flt") "ofs" (0.0 6.0 0.0))
@@ -323,8 +495,7 @@ def main():
  "equipment" (("sink" "torso") ("sink" "torso"))
  "weapons" (("MGUN" "firepoint01" "group" (1) "ammo" (200 "part" ("ltorso")))
             ("MGUN" "firepoint02" "group" (2)))))
-""",
-    )
+"""
     for gait in ["stand", "step", "walk", "trot", "run", "limp"]:
         parts = []
         for part, x, y in [("hip", 0, 5), ("torso", 0, 6.3), ("lfoot", -1, 0.5), ("rfoot", 1, 0.5)]:
@@ -433,7 +604,20 @@ def main():
         overlays["images"].append(
             {"name": f"icon_bastion_{colour}", "file": f"icons/{colour}.zimg"}
         )
-    put(MOD / "zbd/named-overlays.json", overlays)
+    # The cockpit converter appends its materials and images after the exterior's.
+    cockpit = build_cockpit(exterior_materials, overlays)
+    files = cockpit.files
+    put(MOD / "zbd/mechlib/materials.json", files["materials.json"])
+    put(MOD / "zbd/mechlib/mech_bastion_hud.flt.json", files["mech_bastion_hud.flt.json"])
+    put(MOD / "zbd/named-overlays.json", files["named-overlays.json"])
+    for name, data in files.items():
+        if name.startswith("images/"):
+            put(MOD / name, data)
+    put(PAYLOAD / "visuals/cockpit.bwmesh", files["bastion-cockpit.bwmesh"])
+    put(PAYLOAD / "visuals/cockpit.bwtex", files["bastion-cockpit.bwtex"])
+    put(PAYLOAD / "visuals/cockpit-marks.json", files["bastion-cockpit-marks.json"])
+    eye_line = cockpit.report["eye"]["definition_line"]
+    put(MOD / "zbd/dfn_bastion.zrd", definition.replace("{eye_line}", eye_line))
     # Own footprint outcomes avoid world-dependent stock footprint omissions.
     # A real colored plate node, activated by an OnCall native animation.
     footprint = native_tree(0)
@@ -619,6 +803,9 @@ def main():
             "name": "Bastion authored fixture",
             "version": "0.1.0",
             "gameplay": {"root": "mod"},
+            # The first release with cockpit visuals is assigned at release time; the
+            # fixture uses the builder test's development value.
+            "min_engine_version": "1.0.0",
             "visuals": [
                 {
                     "target": "mech-model:bastion",
@@ -631,6 +818,18 @@ def main():
                     },
                 }
                 for lod in (0, 1)
+            ]
+            + [
+                {
+                    "target": "mech-model:bastion",
+                    "kind": "cockpit",
+                    "needs_gameplay": True,
+                    "files": {
+                        "mesh": "visuals/cockpit.bwmesh",
+                        "textures": "visuals/cockpit.bwtex",
+                        "marks": "visuals/cockpit-marks.json",
+                    },
+                }
             ],
         },
     )

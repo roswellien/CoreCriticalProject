@@ -29,6 +29,18 @@
     {
       "name": "icon_bastion_grey",
       "file": "icons/grey.zimg"
+    },
+    {
+      "name": "bastion_ck",
+      "file": "images/bastion_ck.zimg"
+    },
+    {
+      "name": "bastion_dg",
+      "file": "images/bastion_dg.zimg"
+    },
+    {
+      "name": "bastion_s0",
+      "file": "images/bastion_s0.zimg"
     }
   ]
 }
