@@ -50,7 +50,13 @@ built against, by their number in [contracts.md](contracts.md).
 ### C. Runtime: visual discovery
 
 - **Owns:** `runtime/mw3-re/src/frontend/core_critical/` and
-  `runtime/mw3-re/src/platform/prepared_*`.
+  `runtime/mw3-re/src/platform/prepared_*`. For the modular HUD
+  ([hud-design.md](hud-design.md)) it also owns `runtime/mw3-re/src/upgrades/hud/`, the
+  GPU HUD and its SDL seams (`runtime/mw3-re/src/frontend/sdl/gpu_hud*`,
+  `hud_selection_adapter.*` and `sdl_twod_host.*`), the marked HUD seams in the files
+  that mirror the original game (`runtime/mw3-re/src/mech3/hud.*`, `app_hud.*`,
+  `mech_hud.*`), `tools/vulkan-hud/`, and their tests, `runtime/mw3-re/tests/test_gpu_hud.cpp`
+  among them.
 - **Uses:** contracts 1, 2, 3 and 4.
 - **Delivers:**
   - the runtime reading a pack's `visuals` section itself, in place of flags worked out
@@ -60,6 +66,10 @@ built against, by their number in [contracts.md](contracts.md).
   - the visual half of the content report.
 - **Shared file:** `runtime/mw3-re/src/mech3/mech_reader.cpp` builds the Mech Lab's skin
   list. Stream C changes that one function; stream B does not touch it.
+- **Shared file:** `runtime/mw3-re/src/upgrades/mods/content_report.cpp` writes the whole
+  content report. Stream C changes only the code that writes the `hud` section and the UI
+  binding fields; stream B owns the rest of the file. HUD plan tasks 4 and 6 (issues 721
+  and 899) landed this way.
 
 ### D. Launcher
 
@@ -78,8 +88,9 @@ built against, by their number in [contracts.md](contracts.md).
 
 ### E. Authoring tools
 
-- **Owns:** `games/mw3/mod-tools/`. It builds on workstream A's `tools/packs/` and asks A
-  for changes there.
+- **Owns:** `games/mw3/mod-tools/`, including the named HUD artwork exporter of HUD plan
+  task 8. It builds on workstream A's `tools/packs/` and asks A for changes there. The
+  exporter may read `tools/vulkan-hud/` but changes there are stream C's.
 - **Uses:** contracts 1, 3 and 4.
 - **Delivers:** a pack builder that writes `pack.json` and the file hashes, a checker
   that runs the runtime's content report on a pack folder, starter packs, and Mod Studio
