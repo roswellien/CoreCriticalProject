@@ -194,7 +194,19 @@ def native_tree(lod):
                 "index": 1 if size else 0,
             }
         )
-    return {"nodes": nodes, "models": models}
+    tree = {"nodes": nodes, "models": models}
+    box_flags(tree)
+    return tree
+
+
+def box_flags(tree):
+    """Give every node the bbox flags the native tree needs to draw it (the cockpit
+    converter's rule: bbox_model with a model, bbox_child with a boxed child, bbox_node on
+    either; see mech_model_converter/cockpit_base.py box_flags)."""
+    sys.path.insert(0, str(REPO / "games/mw3/mod-tools"))
+    from mech_model_converter.cockpit_base import apply_box_flags
+
+    apply_box_flags(tree)
 
 
 def name32(value):
@@ -377,11 +389,13 @@ def cockpit_scene():
         return [direction[0], direction[1], direction[2] + TORSO_HEIGHT]
 
     def quad(corners, material):
+        """Two triangles over four corners. Each corner keeps its own UV, so the texture runs
+        across the quad without a seam on the diagonal."""
         objects = []
-        for triangle in (
-            (corners[0], corners[1], corners[2]),
-            (corners[0], corners[2], corners[3]),
-        ):
+        corner_uvs = ([0, 0], [1, 0], [1, 1], [0, 1])
+        for indices in ((0, 1, 2), (0, 2, 3)):
+            triangle = [corners[i] for i in indices]
+            uvs = [corner_uvs[i] for i in indices]
             a, b, c = triangle
             ab = [b[k] - a[k] for k in range(3)]
             ac = [c[k] - a[k] for k in range(3)]
@@ -392,7 +406,7 @@ def cockpit_scene():
             ]
             vertices = [
                 {"position": donor(p), "normal": donor_direction(normal), "uv": uv, "weights": []}
-                for p, uv in zip(triangle, ([0, 0], [1, 0], [1, 1]))
+                for p, uv in zip(triangle, uvs)
             ]
             objects.append(
                 {"name": "cockpit_" + material.lower(), "material": material, "vertices": vertices}
@@ -400,13 +414,14 @@ def cockpit_scene():
         return objects
 
     x0, x1, y0, y1, z0, z1 = -0.25, 0.25, -0.25, 0.25, -0.5, 0.25
-    # Each face's corners run counter-clockwise seen from inside the box.
+    # Each face's corners run counter-clockwise seen from inside the box, so its winding
+    # normal points in, toward the eye: the native renderer culls faces seen from behind.
     faces = [
-        [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)],  # back, facing -z
-        [(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)],  # left, facing +x
-        [(x1, y0, z1), (x1, y0, z0), (x1, y1, z0), (x1, y1, z1)],  # right, facing -x
-        [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)],  # floor, facing +y
-        [(x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0)],  # roof, facing -y
+        [(x0, y1, z1), (x1, y1, z1), (x1, y0, z1), (x0, y0, z1)],  # back, facing -z
+        [(x0, y1, z0), (x0, y1, z1), (x0, y0, z1), (x0, y0, z0)],  # left, facing +x
+        [(x1, y1, z1), (x1, y1, z0), (x1, y0, z0), (x1, y0, z1)],  # right, facing -x
+        [(x0, y0, z1), (x1, y0, z1), (x1, y0, z0), (x0, y0, z0)],  # floor, facing +y
+        [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)],  # roof, facing -y
     ]
     objects = []
     for face in faces:
@@ -625,6 +640,7 @@ def main():
     footprint["nodes"][0].update(name="bastion_print.flt", child_indices=[], model_index=0, index=1)
     footprint["nodes"][0]["flags"]["active"] = False
     footprint["models"] = [native_model((0.8, 0.02, 1.2))]
+    box_flags(footprint)
     footprint["materials"] = [{"Colored": {"color": rgb(90, 80, 65), "alpha": 180}}]
     put(MOD / "zbd/anim/bastion_print.flt.json", footprint)
     for slot in [

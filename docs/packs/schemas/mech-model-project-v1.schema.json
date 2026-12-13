@@ -124,7 +124,7 @@
               "properties": {
                 "mode": {"const": "authored"},
                 "target_triangles": {"type": "integer", "minimum": 12, "maximum": 1000, "default": 400},
-                "source": {"type": "string", "minLength": 1},
+                "source": {"type": "string", "pattern": "\\.([Bb][Ll][Ee][Nn][Dd]|[Gg][Ll][Bb]|[Jj][Ss][Oo][Nn])$"},
                 "collection": {"type": "string", "minLength": 1},
                 "objects": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
               }

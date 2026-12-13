@@ -31,6 +31,10 @@
       "file": "icons/grey.zimg"
     },
     {
+      "name": "bastion_g0",
+      "file": "images/bastion_g0.zimg"
+    },
+    {
       "name": "bastion_ck",
       "file": "images/bastion_ck.zimg"
     },

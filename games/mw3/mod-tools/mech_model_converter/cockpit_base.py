@@ -24,14 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import core
-from .cockpit import material_images, scene_corners, torso_transform
+from .cockpit import GAME_DEFAULT_EYE, material_images, scene_corners, torso_transform
 from .data import CockpitError, require_cockpit
 
 MOD_TOOLS = Path(__file__).resolve().parents[1]
 DEFAULT_TRIANGLES = {"generate": 200, "authored": 400}
-# The glass pane's native opacity (0-255). The HD cockpit draws its own fixed tint; this
-# only keeps the HD-off view through the canopy open.
-GLASS_ALPHA = 96
+# The glass pane's native alpha (0-255), the uniform alpha of its own picture. The HD
+# cockpit draws its own fixed tint (opacity 0.13); stock cpit_window averages 18 and peaks
+# at 145. This keeps the HD-off view through the canopy open while the pane still shows.
+GLASS_ALPHA = 56
 # Native draw/shadow workspace (gmod_draw.h kModelVerts = 1024): triangle-aligned chunks of
 # 1023 corners keep each model under it, as build_mech_base.py does.
 CHUNK_CORNERS = 1023
@@ -67,6 +68,8 @@ SCREEN_NODES = ("cpit_ania", "cpit_anib", "cpit_anic")
 # (prepared_cockpits.cpp decal_quad: corner (x, y) gets uv (x, 1 - y)): bottom-left,
 # bottom-right, top-right, top-left.
 QUAD_UVS = ((0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0))
+# The glass picture is one colour, so any UVs inside it do.
+GLASS_UVS = ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))
 
 
 def _mod_tools():
@@ -248,39 +251,73 @@ def _rgb565(red, green, blue):
     return ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3)
 
 
+# Crack ray directions from the impact corner into the picture, as whole-number vectors so
+# the art needs only square roots (correctly rounded everywhere) and comes out
+# byte-identical on every platform; atan2 and friends differ in their last digits.
+CRACK_RAYS = ((-64, -3), (-62, -17), (-55, -31), (-45, -46), (-31, -56), (-16, -62), (-3, -64))
+
+
 def crack_picture(size=64):
     """A quarter of a radial crack, impact in the bottom-right corner (the corner the decal
-    path finds by its alpha), like the stock picture's layout. Formula-drawn."""
+    path finds by its alpha), like the stock picture's layout. Formula-drawn.
+
+    Thin, partly transparent rays and two broken rings. The rays fade in over the first few
+    texels from the impact, so they don't merge into a solid patch there, and fade out
+    toward the far edges.
+    """
     colours, alpha = [], []
-    impact = (size - 1, size - 1)
-    rays = [math.radians(a) for a in (186, 199, 214, 228, 241, 257, 266)]
+    impact = size - 1
+    rays = []
+    for dx, dy in CRACK_RAYS:
+        length = math.sqrt(dx * dx + dy * dy)
+        rays.append((dx / length, dy / length))
     for y in range(size):
         for x in range(size):
-            dx, dy = x - impact[0], y - impact[1]
-            distance = math.hypot(dx, dy)
-            angle = math.atan2(dy, dx) % (2 * math.pi)
-            ray = min(abs(angle - r) * distance for r in rays)
-            ring = min(abs(distance - r) for r in (size * 0.3, size * 0.62))
-            line = max(0.0, 1.5 - ray) + (max(0.0, 1.2 - ring) if ray < size * 0.18 else 0)
-            fade = max(0.0, 1 - distance / (size * 1.35))
-            value = min(1.0, line) * fade
-            alpha.append(round(255 * value))
-            colours.append(_rgb565(232, 236, 240) if value > 0 else 0)
+            px, py = x - impact, y - impact
+            distance = math.sqrt(px * px + py * py)
+            # Distance from the nearest ray line (texels), for points ahead of the impact.
+            ray = min(abs(px * uy - py * ux) if px * ux + py * uy > 0 else size for ux, uy in rays)
+            line = max(0.0, 1 - ray / 0.75)
+            ring = min(abs(distance - size * 0.3), abs(distance - size * 0.62))
+            if ray < size * 0.08:
+                line = max(line, 0.6 * max(0.0, 1 - ring / 0.6))
+            near = min(1.0, distance / 8)
+            far = max(0.0, 1 - distance / (size * 1.4))
+            value = line * near * far
+            alpha.append(round(200 * value))
+            colours.append(_rgb565(220, 226, 232) if value > 0 else 0)
     return size, size, colours, alpha
 
 
 def ding_picture(size=32):
-    """A centred impact mark fading to transparent at its edges. Formula-drawn."""
+    """A centred impact mark fading to transparent at its edges. Formula-drawn, with only
+    square roots, so it is byte-identical on every platform."""
     colours, alpha = [], []
     centre = (size - 1) / 2
     for y in range(size):
         for x in range(size):
-            distance = math.hypot(x - centre, y - centre) / (size / 2)
-            value = max(0.0, 1 - distance) ** 1.5
+            dx, dy = x - centre, y - centre
+            distance = math.sqrt(dx * dx + dy * dy) / (size / 2)
+            remaining = max(0.0, 1 - distance)
+            value = remaining * math.sqrt(remaining)
             shade = round(90 + 120 * max(0.0, 1 - distance * 2))
             alpha.append(round(230 * value))
             colours.append(_rgb565(shade, shade, shade + 10) if value > 0 else 0)
     return size, size, colours, alpha
+
+
+def glass_picture(colour, alpha=None):
+    """The native glass pane's own picture: one colour with a uniform alpha plane.
+
+    The native draw takes a face's transparency only from a texture's alpha (stock glass is
+    the textured cpit_window, mean alpha 18 of 255): a Colored material's alpha is not used
+    on the Core Critical geometry path (gmod_geometry.cpp copy_rigid_materials writes
+    alpha 0xff), so a translucent Colored pane would not show as glass.
+    """
+    alpha = GLASS_ALPHA if alpha is None else alpha
+    size = 8
+    value = _rgb565(colour["r"], colour["g"], colour["b"])
+    return size, size, [value] * (size * size), [alpha] * (size * size)
 
 
 def _power_of_two(value):
@@ -521,12 +558,15 @@ def check_overlays_input(overlays):
     invalid = "cockpit-base-invalid"
     require_cockpit(
         isinstance(overlays, dict)
-        and overlays.get("version") == 1
+        and type(overlays.get("version")) is int
+        and overlays["version"] == 1
         and isinstance(overlays.get("images", []), list)
-        and isinstance(overlays.get("sounds", []), list),
+        and isinstance(overlays.get("sounds", []), list)
+        and all(isinstance(entry, dict) for entry in overlays.get("images", []))
+        and all(isinstance(entry, dict) for entry in overlays.get("sounds", [])),
         "--overlays-input",
         invalid,
-        "expected a named-overlays version 1 object",
+        "expected a named-overlays version 1 object with object entries",
     )
 
 
@@ -536,9 +576,22 @@ def check_overlays_input(overlays):
 
 
 def native_base(
-    project, hd, base_dir, *, materials, overlays=None, base_scene=None, glb=None, budget=None
+    project,
+    hd,
+    base_dir,
+    *,
+    materials,
+    overlays=None,
+    base_scene=None,
+    glb=None,
+    base_glb=None,
+    budget=None,
 ):
-    """Build the native base for `generate` or `authored` mode from the converted HD cockpit."""
+    """Build the native base for `generate` or `authored` mode from the converted HD cockpit.
+
+    `glb` is the HD cockpit's GLB and `base_glb` an authored base's own GLB, for materials
+    that take their colour from the source (source_base_color).
+    """
     build_mech_base, simplify_module = _mod_tools()
     from .cockpit import format_eye
 
@@ -585,7 +638,12 @@ def native_base(
             label: c for label, c in hd.triangles.items() if roles.get(label) in (None, "glass")
         }
     labels = sorted(source, key=lambda label: core.cockpit_output_name(cockpit, label))
-    images = material_images(cockpit["materials"], labels, base_dir, glb, budget) if labels else {}
+    colour_source = base_glb if base_glb is not None else glb
+    images = (
+        material_images(cockpit["materials"], labels, base_dir, colour_source, budget)
+        if labels
+        else {}
+    )
     parts = {label: _sampled(source[label], images[label], build_mech_base) for label in labels}
     if mode == "generate" and labels:
         counts = [len(parts[label]) // 3 for label in labels]
@@ -623,40 +681,45 @@ def native_base(
         tree_nodes[index]["index"] = 1
         models.append(_model(polygons))
 
-    def attach_chunks(index, corners_with_material):
-        """Triangles [(corner positions, material)] in chunks of at most 1023 corners."""
-        for chunk_number, start in enumerate(
-            range(0, len(corners_with_material), CHUNK_CORNERS // 3)
-        ):
-            chunk = corners_with_material[start : start + CHUNK_CORNERS // 3]
+    def attach_chunks(index, polygons):
+        """Triangles [(corner positions, material, uvs or None)] in chunks of at most 1023
+        corners."""
+        for chunk_number, start in enumerate(range(0, len(polygons), CHUNK_CORNERS // 3)):
+            chunk = polygons[start : start + CHUNK_CORNERS // 3]
             if chunk_number == 0:
-                attach(index, [(positions, material, None) for positions, material in chunk])
+                attach(index, chunk)
             else:
-                name = f"{tree_nodes[index]['name']}_base{chunk_number:03}"
-                add(name, index, [(positions, material, None) for positions, material in chunk])
+                add(f"{tree_nodes[index]['name']}_base{chunk_number:03}", index, chunk)
 
     dbase = add("dbase", 1)
     glass_node = add("g1", 1)
     # dbase faces: opaque Colored materials, reused by RGB (build_mech_base.native_model).
     static = []
     for label in labels:
-        if roles.get(label) is None:
+        # A part of only slivers can collapse to nothing in the decimator; it adds no faces.
+        if roles.get(label) is None and parts[label]:
             dbase_model = build_mech_base.native_model(parts[label], materials)
             vertices = dbase_model["vertices"]
             for polygon in dbase_model["polygons"]:
                 positions = [[vertices[i][a] for a in "xyz"] for i in polygon["vertex_indices"]]
-                static.append((positions, polygon["materials"][0]["material_index"]))
+                static.append((positions, polygon["materials"][0]["material_index"], None))
     if static:
         attach_chunks(dbase, static)
+    # The glass pane: a Textured material per glass material with its own see-through
+    # picture (glass_picture), named <model>_g<n>.
     glass = []
-    for label in labels:
-        if roles.get(label) == "glass":
-            colour = _average_colour(images[label])
-            materials.append({"Colored": {"color": colour, "alpha": GLASS_ALPHA}})
-            material = len(materials) - 1
-            corners = parts[label]
-            for start in range(0, len(corners), 3):
-                glass.append(([list(corners[start + k][0]) for k in range(3)], material))
+    zimgs = {}
+    glass_labels = [label for label in labels if roles.get(label) == "glass"]
+    for number, label in enumerate(glass_labels):
+        name = f"{model}_g{number}"
+        width, height, colours, alpha = glass_picture(_average_colour(images[label]))
+        zimgs[name] = zimg(width, height, colours, alpha)
+        materials.append(textured(name))
+        material = len(materials) - 1
+        corners = parts[label]
+        for start in range(0, len(corners), 3):
+            positions = [list(corners[start + k][0]) for k in range(3)]
+            glass.append((positions, material, GLASS_UVS))
     require_cockpit(
         glass, "cockpit.base", "cockpit-base-invalid", "the base has no glass triangles"
     )
@@ -667,7 +730,6 @@ def native_base(
     quads = decal_quads(hd_glass, eye)
     picture_names = {"crack": f"{model}_ck", "ding": f"{model}_dg"}
     picture_materials = {}
-    zimgs = {}
     for kind, picture in (("crack", crack_picture()), ("ding", ding_picture())):
         name = picture_names[kind]
         width, height, colours, alpha = picture
@@ -714,9 +776,42 @@ def native_base(
         )
         overlays["images"].append({"name": name, "file": f"images/{name}.zimg"})
     tree = {"nodes": tree_nodes, "models": models}
+    apply_box_flags(tree)
     box = _bounds(tree)
     triangles = sum(len(p["vertex_indices"]) - 2 for m in models for p in m["polygons"])
     return NativeBase(tree, materials, overlays, zimgs, box, triangles, first_material)
+
+
+def box_flags(tree, index):
+    """The bounding-box flags node `index` needs: (bbox_model, bbox_child, bbox_node).
+
+    The native tree keeps a node's box only through these flags: node_bound_box
+    (gamez/zclass/class.cpp) rebuilds a changed node's box from its model box when
+    bbox_model is set and from its children's boxes when bbox_child is set, and clears
+    bbox_node when neither is; render_object3d (camera.cpp) then skips a node without
+    bbox_node. Stock trees set bbox_model exactly on nodes with a model, bbox_child on
+    nodes with a boxed child and bbox_node on either.
+    """
+    nodes, models = tree["nodes"], tree["models"]
+    node = nodes[index]
+    model_index = node["model_index"]
+    has_model = (
+        model_index is not None and model_index >= 0 and bool(models[model_index]["vertices"])
+    )
+    has_child_box = any(box_flags(tree, child)[2] for child in node["child_indices"])
+    return has_model, has_child_box, has_model or has_child_box
+
+
+def apply_box_flags(tree):
+    """Set every node's bbox flags from its model and children (box_flags)."""
+    for index, node in enumerate(tree["nodes"]):
+        flags = {key: value for key, value in node["flags"].items() if value}
+        for key in ("bbox_model", "bbox_child", "bbox_node"):
+            flags.pop(key, None)
+        for key, wanted in zip(("bbox_model", "bbox_child", "bbox_node"), box_flags(tree, index)):
+            if wanted:
+                flags[key] = True
+        node["flags"] = dict(sorted(flags.items()))
 
 
 def _bounds(tree):
@@ -835,7 +930,8 @@ def check_base(tree, materials, images, marks, model, cage, first_material=0):
         _fail(name in images, f"image {name} was not written")
         data = images[name]
         flags, width, height, _aux, palette, stretch = struct.unpack_from("<IHHIHH", data)
-        expected_flags = ZIMG_WITH_ALPHA if name.endswith(("_ck", "_dg")) else ZIMG_RGB565
+        screen = name[len(model) + 1 :].startswith("s")
+        expected_flags = ZIMG_RGB565 if screen else ZIMG_WITH_ALPHA
         _fail(flags == expected_flags, f"image {name} has zimg flags {flags}")
         size = 16 + width * height * 2 + (width * height if flags & ZIMG_FULL_ALPHA else 0)
         _fail(
@@ -846,8 +942,16 @@ def check_base(tree, materials, images, marks, model, cage, first_material=0):
             and len(data) == size,
             f"image {name} is not a valid zimg",
         )
+    for index, node in enumerate(nodes):
+        wanted = box_flags(tree, index)
+        have = tuple(
+            bool(node["flags"].get(key)) for key in ("bbox_model", "bbox_child", "bbox_node")
+        )
+        _fail(have == wanted, f"{node['name']} has the wrong bbox flags (the node would not draw)")
     for entry in marks.get("damage", []):
         index = index_of(entry["piece"])
+        # As gmod_cockpit.cpp active_up_to: every node up to the root must be active,
+        # and the chain must reach the root within 64 steps.
         for _ in range(64):
             _fail(
                 nodes[index]["flags"].get("active", False),
@@ -856,6 +960,9 @@ def check_base(tree, materials, images, marks, model, cage, first_material=0):
             if index == 0:
                 break
             index = parent(index)
+            _fail(index is not None, f"damage piece {entry['piece']} does not reach the root")
+        else:
+            _fail(False, f"damage piece {entry['piece']} does not reach the root")
 
 
 def eye_precheck(box, eye_texts, eye_values):
@@ -867,7 +974,7 @@ def eye_precheck(box, eye_texts, eye_values):
         "the eye is not finite",
     )
     require_cockpit(
-        tuple(eye_values) != (0.0, 2.0, 0.0),
+        tuple(eye_values) != GAME_DEFAULT_EYE,
         "cockpit eye",
         "cockpit-eye-default",
         f"({' '.join(eye_texts)}) is the game default; move cockpit_eye",

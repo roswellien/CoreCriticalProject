@@ -7,6 +7,7 @@ mech_orion.flt.json; nothing from it is written anywhere but a temporary folder)
 """
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -120,8 +121,16 @@ class CockpitSectionTests(unittest.TestCase):
             (lambda c: c.update(objects=["a", "a"]), invalid, "cockpit"),
             (lambda c: c.update(source="cockpit.fbx"), "cockpit-source-invalid", "cockpit"),
             (lambda c: c.update(materials={}), invalid, "cockpit.materials"),
-            (lambda c: c["materials"]["Frame"].update(image="x.png"), invalid, "Frame"),
-            (lambda c: c["materials"]["Frame"].update(color=[2, 0, 0]), invalid, "Frame"),
+            (
+                lambda c: c["materials"]["Frame"].update(image="x.png"),
+                invalid,
+                "cockpit material Frame",
+            ),
+            (
+                lambda c: c["materials"]["Frame"].update(color=[2, 0, 0]),
+                invalid,
+                "cockpit material Frame",
+            ),
             (lambda c: c.update(glass=[]), invalid, "cockpit.glass"),
             (lambda c: c["screens"][0].update(slot=16), invalid, "cockpit.screens[0].slot"),
             (lambda c: c["screens"][0].update(slot=True), invalid, "cockpit.screens[0].slot"),
@@ -664,18 +673,45 @@ class CockpitBaseTests(unittest.TestCase):
         self.assertEqual(base.materials[0], WHITE[0])
         self.assertEqual(base.first_material, 1)
         appended = [m["Textured"]["texture_name"] for m in base.materials if "Textured" in m]
-        self.assertEqual(appended, ["walker_ck", "walker_dg", "walker_s0"])
-        glass = [m for m in base.materials if m.get("Colored", {}).get("alpha") == 96]
-        self.assertEqual(len(glass), 1)
-        # zimg flags: crack and ding carry kAlpha so the 3D paths use their alpha plane.
-        self.assertEqual(struct.unpack_from("<I", base.images["walker_ck"])[0], 11)
-        self.assertEqual(struct.unpack_from("<I", base.images["walker_dg"])[0], 11)
+        self.assertEqual(appended, ["walker_g0", "walker_ck", "walker_dg", "walker_s0"])
+        # The glass is a Textured pane with its own see-through picture: a Colored
+        # material's alpha is dropped on the geometry path.
+        self.assertFalse(any(m.get("Colored", {}).get("alpha", 255) != 255 for m in base.materials))
+        glass_alpha = base.images["walker_g0"][16 + 64 * 2 :]
+        self.assertEqual(set(glass_alpha), {cockpit_base.GLASS_ALPHA})
+        glass = base.tree["models"][self.node(base, "g1")["model_index"]]
+        self.assertTrue(all(p["uvs_ptr"] == 1 for p in glass["polygons"]))
+        # zimg flags: glass, crack and ding carry kAlpha so the 3D paths use their alpha.
+        for name in ("walker_g0", "walker_ck", "walker_dg"):
+            self.assertEqual(struct.unpack_from("<I", base.images[name])[0], 11)
         self.assertEqual(struct.unpack_from("<I", base.images["walker_s0"])[0], 1)
+        # Box flags: bbox_model on nodes with a model, bbox_child on nodes with a boxed
+        # child, bbox_node on either (a node without them is never drawn).
+        flags = {node["name"]: node["flags"] for node in base.tree["nodes"]}
+        self.assertEqual(
+            flags["walker_cage"],
+            {"active": True, "bbox_child": True, "bbox_node": True, "tree_valid": True},
+        )
+        self.assertEqual(
+            flags["g1"],
+            {
+                "active": True,
+                "bbox_child": True,
+                "bbox_model": True,
+                "bbox_node": True,
+                "tree_valid": True,
+            },
+        )
+        self.assertEqual(
+            flags["crack01"],
+            {"active": True, "bbox_model": True, "bbox_node": True, "tree_valid": True},
+        )
+        self.assertEqual(flags["hcrack01"], {"active": True, "tree_valid": True})
         self.assertEqual(
             base.overlays["images"],
             [
                 {"name": name, "file": f"images/{name}.zimg"}
-                for name in ("walker_ck", "walker_dg", "walker_s0")
+                for name in ("walker_g0", "walker_ck", "walker_dg", "walker_s0")
             ],
         )
         crack = base.tree["models"][self.node(base, "crack01")["model_index"]]
@@ -714,6 +750,28 @@ class CockpitBaseTests(unittest.TestCase):
         np.testing.assert_allclose(corners.mean(axis=0), centre, atol=2e-6)
         np.testing.assert_allclose(np.ptp(corners @ right), size, atol=2e-6)
 
+    def test_decal_constants_match_the_runtime(self):
+        folder = REPO / "runtime/mw3-re/src/frontend/core_critical"
+        header = (folder / "prepared_cockpits.hpp").read_text("utf-8")
+        source = (folder / "prepared_cockpits.cpp").read_text("utf-8")
+
+        def constant(name):
+            match = re.search(rf"{name} = ([0-9.]+);", header)
+            self.assertIsNotNone(match, name)
+            return float(match.group(1))
+
+        self.assertEqual(constant("kCrackDecalFraction"), cockpit_base.CRACK_DECAL_FRACTION)
+        self.assertEqual(constant("kDingDecalFraction"), cockpit_base.DING_DECAL_FRACTION)
+        self.assertEqual(constant("kDecalPlacementFraction"), cockpit_base.DECAL_PLACEMENT_FRACTION)
+        offsets = re.search(r"kDecalSlotOffsets\{\{(.*?)\}\};", source, re.S)
+        self.assertIsNotNone(offsets)
+        pairs = re.findall(r"\{(-?[0-9.]+), (-?[0-9.]+)\}", offsets.group(1))
+        self.assertEqual(
+            tuple((float(x), float(y)) for x, y in pairs), cockpit_base.DECAL_SLOT_OFFSETS
+        )
+        self.assertIn("const double lift = 0.02 * size + 0.002;", source)
+        self.assertIn("cos_10_degrees = 0.98480775301220806", source)
+
     def test_budget_and_edge_cases(self):
         project = copy.deepcopy(self.project)
         project["cockpit"]["base"]["target_triangles"] = 12
@@ -738,12 +796,21 @@ class CockpitBaseTests(unittest.TestCase):
         self.assertEqual(self.node(base, "dbase")["model_index"], -1)
         # A closed screen (normals cancel) faces the eye instead.
         scene = cockpit_scene()
-        screen = scene["objects"][2]
         flipped = triangle([(1, -1, 0), (1, -1, 1), (1, 0, 0)], "Screen")
         scene["objects"].append(flipped)
         hd, base = self.build(scene)
         self.check(hd, base)
-        self.assertIsNotNone(screen)
+        quad = base.tree["models"][self.node(base, "cpit_ania")["model_index"]]
+        corners = [[v[axis] for axis in "xyz"] for v in quad["vertices"]]
+        a, b, c = corners[0], corners[1], corners[2]
+        winding = [
+            (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]),
+            (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]),
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+        ]
+        centre = [sum(p[axis] for p in corners) / 4 for axis in range(3)]
+        toward_eye = [hd.eye[axis] - centre[axis] for axis in range(3)]
+        self.assertGreater(sum(winding[k] * toward_eye[k] for k in range(3)), 0)
         # The eye on the glass centroid has no decal frame.
         with self.assertRaises(CockpitError) as raised:
             self.build(cockpit_scene(eye=(2, 0, -1 / 3)))
@@ -803,8 +870,6 @@ class CockpitBaseTests(unittest.TestCase):
         self.assertEqual(base.overlays["images"][0], {"name": "icon", "file": "i"})
 
     def test_self_check_refuses_broken_trees(self):
-        project = copy.deepcopy(self.project)
-        project["cockpit"]["damage"] = []
         hd, base = self.build()
         marks = dict(hd.marks, damage=[{"material": "walker_x", "piece": "hcrack02"}])
 
@@ -900,6 +965,7 @@ class CockpitCommandTests(unittest.TestCase):
                 "cockpit-visual.json",
                 "images/walker_ck.zimg",
                 "images/walker_dg.zimg",
+                "images/walker_g0.zimg",
                 "images/walker_s0.zimg",
                 "materials.json",
                 "mech_walker_hud.flt.json",
@@ -920,6 +986,7 @@ class CockpitCommandTests(unittest.TestCase):
         for name, entry in report["files"].items():
             data = (self.root / "out" / name).read_bytes()
             self.assertEqual(entry["bytes"], len(data))
+            self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
         self.run_cockpit("again")
         for name in files:
             self.assertEqual(
@@ -1002,6 +1069,123 @@ class CockpitCommandTests(unittest.TestCase):
         self.assertEqual(usage.returncode, 2)
 
 
+class CockpitRefusalTests(unittest.TestCase):
+    """Inputs that once escaped as raw exceptions now refuse with a code."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.project, _ = fixture()
+        self.project["cockpit"] = cockpit_section()
+        core._project(self.project)
+
+    def code(self, work):
+        with self.assertRaises(CockpitError) as raised:
+            work()
+        return raised.exception.code
+
+    def test_float32_range_and_scene_field_types(self):
+        huge = cockpit_scene(eye=(1e300, 0, 0))
+        self.assertEqual(
+            self.code(lambda: cockpit.hd_cockpit(self.project, huge, Path("."))),
+            "cockpit-geometry-invalid",
+        )
+        stock = copy.deepcopy(self.project)
+        stock["cockpit"]["base"] = {"mode": "stock", "stock_eye": [1e39, 0, 0]}
+        self.assertEqual(
+            self.code(lambda: cockpit.hd_cockpit(stock, cockpit_scene(), Path("."))),
+            "cockpit-geometry-invalid",
+        )
+        scene = cockpit_scene()
+        scene["objects"][0]["name"] = ["not", "text"]
+        self.assertEqual(
+            self.code(lambda: cockpit.hd_cockpit(self.project, scene, Path("."))),
+            "cockpit-geometry-invalid",
+        )
+
+    def test_budgets_and_images_are_coded(self):
+        scene = cockpit_scene()
+        with patch.object(core.Budget, "corners", side_effect=ConversionError("x: over budget")):
+            self.assertEqual(
+                self.code(lambda: cockpit.hd_cockpit(self.project, scene, Path("."))),
+                "cockpit-limit",
+            )
+        project = copy.deepcopy(self.project)
+        project["cockpit"]["materials"]["Frame"] = {
+            "image": "missing.png",
+            "output_name": "walker_cpit_frame",
+        }
+        self.assertEqual(
+            self.code(lambda: cockpit.hd_cockpit(project, scene, self.root)),
+            "cockpit-source-invalid",
+        )
+
+    def test_overlays_input_shape(self):
+        for overlays in (
+            {"version": True, "images": []},
+            {"version": 1, "images": [123]},
+            {"version": 1, "sounds": [None]},
+        ):
+            with self.subTest(overlays=overlays):
+                self.assertEqual(
+                    self.code(lambda: cockpit_base.check_overlays_input(overlays)),
+                    "cockpit-base-invalid",
+                )
+
+    def test_cage_and_authored_source_names(self):
+        for cage in ("dbase_base001", "G1_BASE002"):
+            project = copy.deepcopy(self.project)
+            project["cockpit"]["cage"] = cage
+            self.assertEqual(self.code(lambda: core._project(project)), "cockpit-name-invalid")
+        project = copy.deepcopy(self.project)
+        project["cockpit"]["source"] = "cockpit.blend"
+        project["cockpit"]["base"] = {"mode": "authored", "source": "./cockpit.blend"}
+        self.assertEqual(self.code(lambda: core._project(project)), "cockpit-section-invalid")
+
+    def test_blender_timeout_and_deep_json(self):
+        executable = self.root / "blender.exe"
+        executable.touch()
+        (self.root / "cockpit.blend").touch()
+        (self.root / "project.json").write_text(json.dumps(self.project))
+
+        def hang(command, **kwargs):
+            raise subprocess.TimeoutExpired(command, 30)
+
+        with patch.object(core.subprocess, "run", hang):
+            self.assertEqual(
+                self.code(
+                    lambda: cockpit.load_scene(
+                        self.root / "project.json",
+                        "cockpit.blend",
+                        {},
+                        "cockpit",
+                        executable,
+                        self.root,
+                        core.Budget(),
+                    )
+                ),
+                "cockpit-source-invalid",
+            )
+        deep = self.root / "deep.json"
+        deep.write_text("[" * 100000 + "]" * 100000)
+        self.assertEqual(
+            self.code(lambda: cockpit._read_input(deep, "--materials-input")),
+            "cockpit-base-invalid",
+        )
+
+    def test_outward_faces_are_reported(self):
+        hd = cockpit.hd_cockpit(self.project, cockpit_scene(), Path("."))
+        inward = cockpit.facing_away(hd, self.project)
+        scene = cockpit_scene()
+        for vertex in scene["objects"][0]["vertices"]:
+            vertex["position"] = [-v for v in vertex["position"]]
+        flipped = cockpit.facing_away(
+            cockpit.hd_cockpit(self.project, scene, Path(".")), self.project
+        )
+        self.assertEqual({inward, flipped}, {0.0, 1.0})
+
+
 class BastionFixtureTests(unittest.TestCase):
     def test_bastion_fixture_is_current(self):
         """tests/fixtures/complete-mech is generated; rerun tools/packs/make_bastion_fixture.py
@@ -1016,6 +1200,11 @@ class BastionFixtureTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             names = sorted(p.relative_to(generated) for p in generated.rglob("*") if p.is_file())
             self.assertIn(Path("payload/visuals/cockpit.bwmesh"), names)
+            # Every checked-in file is generated, except the two hand-written ones: a file
+            # the generator no longer writes must be deleted from the fixture too.
+            hand_written = {Path("README.md"), Path("payload/LICENSE.txt")}
+            checked = {p.relative_to(fixture_root) for p in fixture_root.rglob("*") if p.is_file()}
+            self.assertEqual(checked - hand_written, set(names), "stale or missing fixture files")
             for name in names:
                 with self.subTest(file=str(name)):
                     checked_in = fixture_root / name

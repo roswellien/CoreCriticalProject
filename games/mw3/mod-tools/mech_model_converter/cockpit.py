@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import struct
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -95,9 +96,22 @@ def _finite_vector(value, length, context):
     return [float(v) for v in value]
 
 
-def _direction(transform, value, context):
-    """A normal through the inverse transpose of `transform`, unit length."""
-    inv = inverse(transform)
+FLOAT32_MAX = 3.402823466e38
+
+
+def _float32(values, context):
+    """Refuse values a float32 field cannot hold (BWMESH2 corners, the eye's text)."""
+    require_cockpit(
+        all(math.isfinite(v) and abs(v) <= FLOAT32_MAX for v in values),
+        context,
+        "cockpit-geometry-invalid",
+        "a value exceeds float32 range",
+    )
+    return values
+
+
+def _direction(inv, value, context):
+    """A normal through the inverse transpose: `inv` is the transform's inverse."""
     result = [sum(inv[k * 4 + row] * value[k] for k in range(3)) for row in range(3)]
     length = math.sqrt(sum(v * v for v in result))
     require_cockpit(
@@ -161,8 +175,14 @@ def scene_corners(scene, config, materials, transform, context, budget):
             "cockpit-geometry-invalid",
             "expected triangle corners",
         )
-        budget.corners(len(obj["vertices"]), context, "prepared")
+        try:
+            budget.corners(len(obj["vertices"]), context, "prepared")
+        except CockpitError:
+            raise
+        except ConversionError as error:
+            raise CockpitError(context, "cockpit-limit", str(error)) from error
     mirrored = _determinant(transform) < 0
+    inv = inverse(transform)  # for the normals, once per scene
     corners = {}
     names = set()
     for obj in scene["objects"]:
@@ -173,6 +193,12 @@ def scene_corners(scene, config, materials, transform, context, budget):
             "objects need name, material and vertices",
         )
         label, material = obj["name"], obj["material"]
+        require_cockpit(
+            isinstance(label, str) and isinstance(material, str),
+            context,
+            "cockpit-geometry-invalid",
+            "object name and material must be text",
+        )
         at = f"{context}, object {label}, material {material}"
         names.add(label)
         require_cockpit(
@@ -203,7 +229,7 @@ def scene_corners(scene, config, materials, transform, context, budget):
                     "expected position, normal, uv and weights",
                 )
                 position = point(transform, _finite_vector(vertex["position"], 3, where))
-                direction = _direction(transform, _finite_vector(vertex["normal"], 3, where), where)
+                direction = _direction(inv, _finite_vector(vertex["normal"], 3, where), where)
                 uv = _finite_vector(vertex["uv"], 2, where)
                 require_cockpit(
                     all(abs(v) <= 3.402823466e38 for v in position + uv),
@@ -265,7 +291,15 @@ def load_scene(project_path, source_value, config, selector, blender, temporary,
             scene = read_json(source, 512 * 1024 * 1024)
     except CockpitError:
         raise
-    except (ConversionError, OSError, ValueError, KeyError, TypeError) as error:
+    except (
+        ConversionError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RecursionError,
+        subprocess.TimeoutExpired,
+    ) as error:
         # blender_export.py names the eye code in its own refusal text.
         code = "cockpit-eye-ambiguous" if "cockpit-eye-ambiguous" in str(error) else None
         raise CockpitError(where, code or "cockpit-source-invalid", str(error)) from error
@@ -327,16 +361,16 @@ def hd_cockpit(project, scene, base_dir, *, glb=None, budget=None):
         f"add an empty named {EYE_MARKER} at the eye position",
     )
     source_eye = [float(v) for v in marker]
-    eye = point(transform, source_eye)
+    eye = _float32(point(transform, source_eye), "cockpit eye")
     offset, scale = [0.0, 0.0, 0.0], 1.0
     if base["mode"] == "stock":
         # Replacement fit: the eye lands on the stock eye; scale only when asked.
-        stock = [float(v) for v in base["stock_eye"]]
+        stock = _float32([float(v) for v in base["stock_eye"]], "cockpit.base.stock_eye")
         scale = float(base.get("scale", 1))
         offset = [stock[axis] - eye[axis] for axis in range(3)]
         for label, values in corners.items():
             corners[label] = [
-                ([stock[a] + scale * (p[a] - eye[a]) for a in range(3)], n, uv)
+                (_float32([stock[a] + scale * (p[a] - eye[a]) for a in range(3)], label), n, uv)
                 for p, n, uv in values
             ]
         eye = stock
@@ -365,8 +399,10 @@ def hd_cockpit(project, scene, base_dir, *, glb=None, budget=None):
         f"{len(batches)} batches, at most {core.MAX_BATCHES}",
     )
     mesh = write_mesh2(batches)
-    textures = core.write_textures(
-        cockpit["materials"], used, base_dir, bindings, glb=glb, budget=budget
+    textures = _images(
+        lambda: core.write_textures(
+            cockpit["materials"], used, base_dir, bindings, glb=glb, budget=budget
+        )
     )
     require_cockpit(
         len(mesh) <= 512 * 1024 * 1024 and len(textures) <= 512 * 1024 * 1024,
@@ -476,6 +512,7 @@ def read_textures(data):
         images.append((label, width, height, reader.take(width * height * 2)))
     reader.finish()
     reader.check(all(index < count for index in bindings), "invalid texture binding")
+    reader.check(len({image[0] for image in images}) == count, "duplicate texture names")
     return list(bindings), images
 
 
@@ -507,10 +544,27 @@ def check_hd(hd):
     return batches, bindings, images
 
 
+def _images(work):
+    """Run an image step with coded errors: sizes and budgets are cockpit-limit; a missing,
+    unreadable or alpha image, or source_base_color without a GLB, is cockpit-source-invalid.
+    """
+    try:
+        return work()
+    except CockpitError:
+        raise
+    except ConversionError as error:
+        text = str(error)
+        limits = ("dimensions", "exceeds", "budget")
+        code = "cockpit-limit" if any(word in text for word in limits) else "cockpit-source-invalid"
+        raise CockpitError("cockpit images", code, text) from error
+    except OSError as error:
+        raise CockpitError("cockpit images", "cockpit-source-invalid", str(error)) from error
+
+
 def material_images(materials, labels, base_dir, glb, budget):
     """Decode the assigned images of `labels` the way BWTEX1 stores them: label ->
     (width, height, RGB565 bytes, flipped top to bottom)."""
-    records = core._textures(materials, labels, Path(base_dir), glb, budget)
+    records = _images(lambda: core._textures(materials, labels, Path(base_dir), glb, budget))
     images = {}
     for label, record in zip(labels, records):
         width, height, _identity = struct.unpack_from("<IIQ", record, 32)
@@ -549,7 +603,16 @@ def file_names(model):
 
 
 def build_cockpit(
-    project, scene, base_scene, base_dir, *, glb=None, materials=None, overlays=None, budget=None
+    project,
+    scene,
+    base_scene,
+    base_dir,
+    *,
+    glb=None,
+    base_glb=None,
+    materials=None,
+    overlays=None,
+    budget=None,
 ):
     """Every cockpit output as bytes, self-checked; no file is read or written here.
 
@@ -574,6 +637,13 @@ def build_cockpit(
         "Set min_engine_version in pack.json to the first release that supports cockpit "
         "visuals (check_pack.py cockpit-min-engine-missing).",
     ]
+    away = facing_away(hd, project)
+    if away > 0.5:
+        warnings.append(
+            f"{round(away * 100)}% of the cockpit's static faces point away from the eye "
+            "(by their winding). The native renderer culls back faces, so with HD off they "
+            "would not draw from inside; check the faces' winding and normals."
+        )
     native = None
     if mode == "stock":
         warnings.append(
@@ -600,6 +670,7 @@ def build_cockpit(
             overlays=overlays,
             base_scene=base_scene,
             glb=glb,
+            base_glb=base_glb,
             budget=budget,
         )
         tree_bytes = _json(native.tree, compact=True)
@@ -669,6 +740,35 @@ def build_cockpit(
     return CockpitOutputs(files, report)
 
 
+def facing_away(hd, project):
+    """The share of the static (role-less) HD faces' area that faces away from the eye.
+
+    Faces are judged by their winding, as the native renderer culls them. A cockpit is seen
+    from inside, so most of its faces should face the eye; the tool cannot know intent and
+    only warns.
+    """
+    roles = core.cockpit_roles(project["cockpit"])
+    away = total = 0.0
+    for label, corners in hd.triangles.items():
+        if roles.get(label) is not None:
+            continue
+        for start in range(0, len(corners), 3):
+            a, b, c = (corners[start + k][0] for k in range(3))
+            ab = [b[i] - a[i] for i in range(3)]
+            ac = [c[i] - a[i] for i in range(3)]
+            cross = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ]
+            area = math.sqrt(sum(v * v for v in cross)) / 2
+            toward_eye = [hd.eye[i] - (a[i] + b[i] + c[i]) / 3 for i in range(3)]
+            total += area
+            if sum(cross[i] * toward_eye[i] for i in range(3)) < 0:
+                away += area
+    return away / total if total > 0 else 0.0
+
+
 def _role_name(role):
     if role is None:
         return "static"
@@ -680,7 +780,7 @@ def _role_name(role):
 def _read_input(path, flag):
     try:
         return read_json(Path(path), 16 * 1024 * 1024)
-    except (ConversionError, OSError, ValueError) as error:
+    except (ConversionError, OSError, ValueError, RecursionError) as error:
         raise CockpitError(flag, "cockpit-base-invalid", str(error)) from error
 
 
@@ -753,9 +853,9 @@ def convert_cockpit(
         scene, glb = load_scene(
             project_path, cockpit["source"], cockpit, "cockpit", blender, temporary, budget
         )
-        base_scene = None
+        base_scene = base_glb = None
         if mode == "authored":
-            base_scene, _ = load_scene(
+            base_scene, base_glb = load_scene(
                 project_path,
                 base.get("source", cockpit["source"]),
                 base,
@@ -771,13 +871,22 @@ def convert_cockpit(
                 base_scene,
                 folder,
                 glb=glb,
+                base_glb=base_glb,
                 materials=materials,
                 overlays=overlays,
                 budget=budget,
             )
         except CockpitError:
             raise
-        except (OSError, ValueError, KeyError, IndexError, TypeError, struct.error) as error:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+            OverflowError,
+            struct.error,
+        ) as error:
             raise ConversionError(f"cockpit: {error}") from error
         staging = temporary / "payload"
         for name, data in outputs.files.items():

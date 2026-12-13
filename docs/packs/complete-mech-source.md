@@ -144,7 +144,12 @@ dead without it), the nodes `crack01`-`03`, `ding01`-`03` and `hcrack01`-`03` (t
 cockpit reads them every frame), crack and ding quads with a textured first material
 (the HD decals use that picture; native image names hold at most 19 bytes), and for each
 `cpit_ania`/`b`/`c` screen node a textured quad whose material no other polygon uses
-(the screen animation changes that material). The converter generates all of these.
+(the screen animation changes that material). Every node needs its bounding box flags
+(`bbox_model` with a model, `bbox_child` with a boxed child, `bbox_node` on either) or it
+and its children never draw; see-through glass needs a texture with alpha, since a
+Colored material's alpha is not drawn; and faces seen from the eye must be wound
+counter-clockwise, as the renderer culls the others. The converter generates all of
+these.
 
 Motion JSON keeps the historical Mech3AX field order: named rotation fields
 `x, y, z, w` are written in file order and read by the native sampler as

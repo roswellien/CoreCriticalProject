@@ -38,7 +38,7 @@ def main():
             materials_input=args.materials_input,
             overlays_input=args.overlays_input,
         )
-    except (ConversionError, OSError, ValueError) as error:
+    except (ConversionError, OSError, ValueError, OverflowError) as error:
         print(f"mech-cockpit-converter: {error}", file=sys.stderr)
         return 1
     eye = " ".join(report["eye"]["torso"])

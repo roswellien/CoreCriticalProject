@@ -166,13 +166,17 @@ definition line, cage line, box, batches, hashes). In `generate` and `authored` 
 also `mech_<model>_hud.flt.json`, `materials.json` (the `--materials-input` table with the
 cockpit's materials appended; existing indices never move), `named-overlays.json` and
 `images/`. The native cockpit holds the cage, `grill` (the crack animation's root), `dbase`
-(face colours sampled from the HD textures), `g1` (the glass, see-through at alpha 96),
-textured `crack01`-`03` and `ding01`-`03` quads laid out where the HD decals go, empty
-`hcrack01`-`03`, and one textured quad per marked screen slot 0-2 with its own material.
-Its images are formula-drawn crack (`<model>_ck`) and ding (`<model>_dg`) pictures with
-alpha (zimg flags 11) and screen frames (`<model>_s0`-`s2`, flags 1); native image names
-hold at most 19 bytes. Every node uses the `Initial` transform and every model at most
-1,024 vertices.
+(face colours sampled from the HD textures), `g1` (the glass: a textured pane whose own
+picture, `<model>_g0`.., is one colour at alpha 56, since the native draw takes
+transparency only from a texture), textured `crack01`-`03` and `ding01`-`03` quads laid
+out where the HD decals go, empty `hcrack01`-`03`, and one textured quad per marked screen
+slot 0-2 with its own material. Its images are formula-drawn crack (`<model>_ck`) and ding
+(`<model>_dg`) pictures and the glass pictures, all with alpha (zimg flags 11), and screen
+frames (`<model>_s0`-`s2`, flags 1); native image names hold at most 19 bytes and Textured
+materials carry a non-zero `ptr` (the game reads the name only then). Every node uses the
+`Initial` transform and every model at most 1,024 vertices. Each node carries the bounding
+box flags the game needs to draw it: `bbox_model` with a model, `bbox_child` with a boxed
+child, `bbox_node` on either; without them a node and its children never draw.
 
 **Checks.** Before publishing, the command reads its own files back: the mesh with the
 native reader's rules, the textures, the marks with the pack checker's rules and the
@@ -180,7 +184,10 @@ runtime's name match, and the native cockpit's nodes, materials, UVs and images.
 `damage` piece must have its native node, shown up to the root. The eye, rounded to six
 decimals, must not be the game default (0, 2, 0) and must lie inside the native cockpit's
 box grown by 0.25, as admission requires; `stock` mode only warns when the stock eye is
-outside the HD cockpit's box.
+outside the HD cockpit's box. The report also warns when most of the cockpit's static faces
+point away from the eye by their winding: the native renderer culls faces seen from
+behind, and a cockpit is seen from inside, so its faces should be wound counter-clockwise
+as seen from the eye.
 
 | Code | Meaning |
 | --- | --- |

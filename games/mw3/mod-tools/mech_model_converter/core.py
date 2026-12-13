@@ -8,6 +8,7 @@ and limb removal. They are deliberately separate project assignments.
 import hashlib
 import json
 import math
+import os
 import re
 import struct
 import subprocess
@@ -297,15 +298,17 @@ def _material_map(materials, field, prefix, maximum, check):
         )
         if field == "materials":
             name(material.get("output_name", label), context)
+        # LOD errors keep their historical bare-label context; cockpit errors name the map.
+        where = label if field == "materials" else context
         check(
             len(set(material) - {"output_name"}) == 1,
-            label,
+            where,
             "choose image, color or source_base_color",
         )
         if "image" in material:
             check(
                 isinstance(material["image"], str) and material["image"],
-                label,
+                where,
                 "image path required",
             )
         if "color" in material and field == "materials":
@@ -318,11 +321,11 @@ def _material_map(materials, field, prefix, maximum, check):
                 and len(values) == 3
                 and all(type(v) in (int, float) and math.isfinite(v) for v in values)
                 and all(0 <= v <= 1 for v in values),
-                label,
+                where,
                 "color must be three numbers 0–1",
             )
         if "source_base_color" in material:
-            check(material["source_base_color"] is True, label, "source_base_color must be true")
+            check(material["source_base_color"] is True, where, "source_base_color must be true")
 
 
 def cockpit_output_name(cockpit, label):
@@ -492,8 +495,11 @@ def _cockpit_section(project):
         _selection(base, source, "cockpit.base", check)
         # A base that shares the cockpit's file must select its own meshes, or the whole
         # file (cockpit, and perhaps the exterior LODs) would become the base.
+        same_file = os.path.normcase(os.path.normpath(source)) == os.path.normcase(
+            os.path.normpath(cockpit["source"])
+        )
         check(
-            source != cockpit["source"] or "collection" in base or "objects" in base,
+            not same_file or "collection" in base or "objects" in base,
             "cockpit.base",
             "an authored base in the cockpit's own source needs collection or objects",
         )
@@ -517,8 +523,10 @@ def _cockpit_section(project):
     else:
         cage = cockpit_cage(project)
         require_cockpit(safe_name(cage), "cockpit.cage", naming, "expected safe name of 1–31 bytes")
+        # The converter also names extra 1,023-corner chunks dbase_base001.., g1_base001..
         require_cockpit(
-            cage.lower() not in COCKPIT_NODES,
+            cage.lower() not in COCKPIT_NODES
+            and not cage.lower().startswith(("dbase_base", "g1_base")),
             "cockpit.cage",
             naming,
             f"{cage} is a node name the converter generates",
