@@ -34,17 +34,23 @@ class ObservedLights {
   // is applied here so installed catalogs keep working without being rebuilt.
   // After playing c1m2 with the modern blast on 2026-12-09 the owner found all
   // fire and explosions dimmed a little too far: every gain here, the game
-  // lights' and the fireball's went up 1.5 times (0.03 to 0.045).
+  // lights' and the fireball's went up 1.5 times (0.03 to 0.045). On
+  // 2026-12-13, after the night rain demo, the owner asked for fires and
+  // explosions brighter again and lighting farther: 0.045 to 0.07, and every
+  // fire light's reach times fire_reach_scale.
   static constexpr unsigned fire_kind = 6;
-  static constexpr double fire_gain = 0.045;
+  static constexpr double fire_gain = 0.07;
+  // How much farther a fire's or explosion's light (and its soft glow) reaches
+  // than the catalog's reach (28 for a burning fire, 45 for a blast).
+  static constexpr float fire_reach_scale = 1.4f;
   // A burning fire (a wreck's flames, fire_f*) is lit separately from an
   // explosion flash (nuke*): at 0.03 the owner found a burning wreck gave
   // almost no light, even at night (2026-12-06). The catalog tells them apart
   // only by reach: prepare_effect_lights.py gives fire 28 and explosions 45.
   static constexpr float burning_fire_max_radius = 36.0f;
-  // Brings a burning fire's light to 0.75 (0.5 before the 2026-12-09 raise):
-  // a clear warm pool at night, still below sunlight by day.
-  static constexpr double burning_fire_gain = 0.3;
+  // Brings a burning fire's light to about 1.1 (0.5 before the 2026-12-09
+  // raise, 0.75 before the 2026-12-13 one): a clear warm pool at night.
+  static constexpr double burning_fire_gain = 0.45;
   // Emitter kind 5 is a weapon impact flash (impact*, laser_impact_*,
   // starbursts). Its catalog strength reaches 2.6 and lit a bright orange pool
   // around a hit mech; the same comparison chose 0.3, bringing it to about 0.8
@@ -144,7 +150,7 @@ public:
     std::vector<FireGlow> glows;
     for (size_t index = first_fire; index < lights.size(); ++index) {
       const Light &light = lights[index].light;
-      const bool burning_fire = light.start[3] <= burning_fire_max_radius;
+      const bool burning_fire = light.start[3] <= burning_fire_max_radius * fire_reach_scale;
       const double glow_power =
           burning_fire ? light.color[3] * (fire_gain / burning_fire_gain) : light.color[3];
       glows.push_back(FireGlow{{light.start[0], light.start[1], light.start[2]},
@@ -359,7 +365,7 @@ private:
         c.light.start[axis] = middle;
         c.light.end[axis] = middle; // a point light must have end equal to start
       }
-      c.light.start[3] = look.radius;
+      c.light.start[3] = look.radius * fire_reach_scale;
       c.light.end[3] = 0.f;
       c.light.color = {look.color[0], look.color[1], look.color[2],
                        static_cast<float>(brightest)};
