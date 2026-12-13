@@ -21,6 +21,7 @@
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zimage/zimg_texture.h"
+#include "gamez/zinput/zinput.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_fog.h"
@@ -6276,6 +6277,7 @@ int main(int argc, char **argv) {
       check_hemisphere_mid_scene_flush(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
+      check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
