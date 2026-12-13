@@ -528,6 +528,331 @@ void check_pack_visuals_selection_file() {
 
 }
 
+// Ours (#971): loading a registered cockpit, and every load-time drop. Each drop
+// logs cockpit-load-failed with its reason and leaves the pack's model loaded.
+template <typename WritePack>
+static void check_pack_cockpit_loads(const WritePack &write_pack,
+                                     std::map<std::string, std::string> &payloads,
+                                     const std::filesystem::path &directory,
+                                     const nlohmann::json &model) {
+    using Json = nlohmann::json;
+    using prepared_fixture::CockpitQuad;
+    const std::vector<CockpitQuad> quads{
+        {"frame", {-1, -1, 2}, {2, 0, 0}, {0, 0.5f, 0}},
+        {"screen", {-0.5f, -0.4f, 2}, {1, 0, 0}, {0, 0.4f, 0}},
+        {"glass", {-1, 0.1f, 2}, {2, 0, 0}, {0, 0.9f, 0}}};
+    const std::vector<std::string> names{"frame", "screen", "glass"};
+    const std::string valid_marks =
+        R"({"version":1,"glass":["glass"],"screens":[{"slot":0,"material":"screen"}]})";
+    payloads["cockpit.mesh"] = prepared_fixture::cockpit_mesh(2, quads);
+    payloads["cockpit.tex"] = prepared_fixture::cockpit_textures(names);
+    payloads["cockpit.marks"] = valid_marks;
+    const Json cockpit{{"kind", "cockpit"},
+                       {"target", "mech-model:alpha"},
+                       {"files",
+                        {{"mesh", "cockpit.mesh"},
+                         {"textures", "cockpit.tex"},
+                         {"marks", "cockpit.marks"}}}};
+    const auto load = [&](const std::string &id, const Json &visuals,
+                          sdlfe::CoreCriticalAssets &options, std::string &diagnostics) {
+        write_pack(id, visuals);
+        std::vector<std::string> log;
+        register_selected_pack_visuals(directory.string(), {id}, {}, options, log);
+        std::unique_ptr<cc_mw3_re::PreparedModels> loaded;
+        diagnostics = capture_visual_stderr([&] {
+            loaded = std::make_unique<cc_mw3_re::PreparedModels>(options, options.materials);
+        });
+        return loaded;
+    };
+
+    // A valid BWMESH2 cockpit loads with all its batches, which also proves the
+    // mesh stream is rewound after the version peek.
+    sdlfe::CoreCriticalAssets valid_options;
+    std::string diagnostics;
+    auto valid = load("cockpit_valid", Json::array({cockpit, model}), valid_options, diagnostics);
+    require(valid->loaded_assets().cockpits == 1 && valid->loaded_assets().lods == 1 &&
+                diagnostics.find("cockpit-load-failed") == std::string::npos,
+            "A valid pack cockpit did not load");
+
+    // cockpit_owner: keyed by the mech the cockpit hangs under, never by the
+    // native cockpit's own file name.
+    {
+        const auto mech_asset = std::make_shared<zcls::SourceAsset>();
+        mech_asset->name = "mech_alpha.flt";
+        const auto hud_asset = std::make_shared<zcls::SourceAsset>();
+        hud_asset->name = "mech_alpha_hud.flt";
+        std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> mech(zcls::object3d_create(),
+                                                                 zcls::tree_destroy);
+        std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> other(zcls::object3d_create(),
+                                                                  zcls::tree_destroy);
+        auto *torso = zcls::object3d_create();
+        auto *hud = zcls::object3d_create();
+        auto *own = zcls::object3d_create();
+        require(mech && other && torso && hud && own &&
+                    zcls::object3d_add_child(mech.get(), torso) == 0 &&
+                    zcls::object3d_add_child(torso, hud) == 0 &&
+                    zcls::object3d_add_child(torso, own) == 0,
+                "Cockpit owner fixture allocation failed");
+        mech->source_asset = torso->source_asset = own->source_asset = mech_asset;
+        mech->source_asset_root = true;
+        hud->source_asset = hud_asset;
+        hud->source_asset_root = true;
+        hud->loaded_as_cockpit = true; // As mech3::hud_model marks it.
+        const auto owner = cc_mw3_re::cockpit_owner(hud);
+        require(owner && owner->model == "alpha" && owner->mech_root == mech.get(),
+                "An own cockpit was not keyed by its mech");
+        hud_asset->name = "mech_thor_hud.flt";
+        require(cc_mw3_re::cockpit_owner(hud)->model == "alpha",
+                "A borrowed cockpit was keyed by its file name");
+        hud_asset->name = "stock_cockpit.flt";
+        require(cc_mw3_re::cockpit_owner(hud)->model == "alpha",
+                "A borrowed stock tree was not keyed by its mech");
+        // The note is an info line, so it goes to stdout.
+        const auto note = capture_visual_stream(stdout, [&] {
+            require(valid->cockpits().binding_for(hud) && valid->cockpits().binding_for(hud),
+                    "A borrowed stock tree did not find its mech's cockpit");
+        });
+        require(std::count(note.begin(), note.end(), '\n') == 1 &&
+                    note.find("stock_cockpit.flt (not a _hud.flt name)") != std::string::npos,
+                "A non-_hud.flt cockpit root was not noted once");
+        mech_asset->name = "mech_alpha_1.flt";
+        require(cc_mw3_re::cockpit_owner(hud)->model == "alpha",
+                "The distance LOD name was not mapped to its roster model");
+        mech_asset->name = "mech_beta.flt";
+        require(cc_mw3_re::cockpit_owner(hud)->model == "beta" &&
+                    !valid->cockpits().binding_for(hud),
+                "A cockpit was used for another mech");
+        mech_asset->name = "mech_alpha.flt";
+        own->source_asset_root = true;
+        require(!cc_mw3_re::cockpit_owner(own), "A node of the mech's own tree was a cockpit");
+        // The live false match: lod_switch hangs the distance-LOD tree's clone
+        // (its own library root, asset mech_alpha_1.flt) under the mech root,
+        // so by asset and parent it looks like a cockpit under a torso. Only
+        // the tree hud_model loaded is one.
+        {
+            const auto lod_asset = std::make_shared<zcls::SourceAsset>();
+            lod_asset->name = "mech_alpha_1.flt";
+            auto *lod = zcls::object3d_create();
+            require(lod && zcls::object3d_add_child(mech.get(), lod) == 0,
+                    "Cockpit owner fixture could not hang the LOD tree");
+            lod->source_asset = lod_asset;
+            lod->source_asset_root = true;
+            require(!cc_mw3_re::cockpit_owner(lod) && !valid->cockpits().binding_for(lod),
+                    "A distance-LOD mech tree under the mech root was taken as a cockpit");
+            lod->loaded_as_cockpit = true;
+            require(cc_mw3_re::cockpit_owner(lod)->model == "alpha",
+                    "The LOD fixture does not otherwise pass as a cockpit");
+            require(zcls::object3d_remove_child(mech.get(), lod) == 0,
+                    "Cockpit owner fixture could not detach the LOD tree");
+            zcls::tree_destroy(lod);
+        }
+        hud->loaded_as_cockpit = false;
+        require(!cc_mw3_re::cockpit_owner(hud),
+                "A cockpit-shaped tree hud_model did not load was taken as a cockpit");
+        hud->loaded_as_cockpit = true;
+        require(zcls::object3d_add_child(other.get(), hud) == 0 && hud->parent_count() == 2,
+                "Cockpit owner fixture could not share the root");
+        require(!cc_mw3_re::cockpit_owner(hud), "A shared root was taken as a cockpit");
+        require(zcls::object3d_remove_child(other.get(), hud) == 0 &&
+                    zcls::object3d_remove_child(torso, hud) == 0 && hud->parent_count() == 0,
+                "Cockpit owner fixture could not detach the root");
+        require(!cc_mw3_re::cockpit_owner(hud), "A detached root was taken as a cockpit");
+        zcls::tree_destroy(hud);
+    }
+
+    // The loaded cockpit for model alpha, found the way the renderer finds it:
+    // through a cockpit root hung under an alpha mech's torso.
+    const auto alpha_cockpit = [](const cc_mw3_re::PreparedModels &models) {
+        const auto mech_asset = std::make_shared<zcls::SourceAsset>();
+        mech_asset->name = "mech_alpha.flt";
+        const auto hud_asset = std::make_shared<zcls::SourceAsset>();
+        hud_asset->name = "mech_alpha_hud.flt";
+        std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> mech(zcls::object3d_create(),
+                                                                 zcls::tree_destroy);
+        auto *torso = zcls::object3d_create();
+        auto *hud = zcls::object3d_create();
+        require(mech && torso && hud && zcls::object3d_add_child(mech.get(), torso) == 0 &&
+                    zcls::object3d_add_child(torso, hud) == 0,
+                "Cockpit lookup fixture allocation failed");
+        mech->source_asset = torso->source_asset = mech_asset;
+        mech->source_asset_root = true;
+        hud->source_asset = hud_asset;
+        hud->source_asset_root = hud->loaded_as_cockpit = true;
+        const auto *found = models.cockpits().binding_for(hud);
+        require(found, "The loaded alpha cockpit was not found");
+        return found;
+    };
+    // Batch 1 of the fixture mesh is drawn with material "screen".
+    const auto screen_slot_of_batch_1 = [](const cc_mw3_re::PreparedCockpits::Cockpit &loaded) {
+        std::optional<unsigned> slot;
+        for (const auto &[screen_slot, batch] : loaded.screens)
+            if (batch == 1)
+                slot = screen_slot;
+        return slot;
+    };
+
+    // A damage material is drawn only with its piece: kept out of the opaque
+    // batches, glass and screens.
+    payloads["cockpit.marks"] =
+        R"({"version":1,"glass":["glass"],"damage":[{"material":"frame","piece":"hcrack02"}]})";
+    {
+        sdlfe::CoreCriticalAssets options;
+        auto damaged = load("cockpit_damage", Json::array({cockpit}), options, diagnostics);
+        const auto &loaded = *alpha_cockpit(*damaged);
+        require(loaded.damage.size() == 1 && loaded.damage[0].second == 0 &&
+                    loaded.damage[0].first == cc_mw3_re::DamagePiece::hcrack02 &&
+                    std::find(loaded.opaque.begin(), loaded.opaque.end(), std::size_t{0}) ==
+                        loaded.opaque.end() &&
+                    loaded.screens.empty() && loaded.glass == std::vector<std::size_t>{2},
+                "A damage material was not kept apart with its piece");
+    }
+
+    // The screen mark wins over glass for a material marked as both.
+    payloads["cockpit.marks"] =
+        R"({"version":1,"glass":["glass","screen"],"screens":[{"slot":3,"material":"screen"}]})";
+    {
+        sdlfe::CoreCriticalAssets options;
+        auto both = load("cockpit_both", Json::array({cockpit}), options, diagnostics);
+        require(both->loaded_assets().cockpits == 1, "A screen marked as glass dropped");
+        const auto &loaded = *alpha_cockpit(*both);
+        require(screen_slot_of_batch_1(loaded) == 3U &&
+                    std::find(loaded.glass.begin(), loaded.glass.end(), std::size_t{1}) ==
+                        loaded.glass.end() &&
+                    loaded.glass == std::vector<std::size_t>{2},
+                "A material marked as both screen and glass was not drawn as the screen");
+    }
+
+    // A material marked for two screen slots keeps the first, with one
+    // warning, and the binding stays.
+    payloads["cockpit.marks"] =
+        R"({"version":1,"glass":["glass"],"screens":[{"slot":4,"material":"screen"},)"
+        R"({"slot":2,"material":"screen"}]})";
+    {
+        sdlfe::CoreCriticalAssets options;
+        auto twice = load("cockpit_twice", Json::array({cockpit}), options, diagnostics);
+        require(twice->loaded_assets().cockpits == 1 &&
+                    screen_slot_of_batch_1(*alpha_cockpit(*twice)) == 4U &&
+                    alpha_cockpit(*twice)->screens.size() == 1,
+                "A material marked for two screen slots did not keep its first slot");
+        const auto warning = diagnostics.find("cockpit-screen-slot-repeated");
+        require(warning != std::string::npos &&
+                    diagnostics.find("cockpit-screen-slot-repeated", warning + 1) ==
+                        std::string::npos &&
+                    diagnostics.find("cockpit-marks-invalid") == std::string::npos &&
+                    diagnostics.find("screen slots 4 and 2; the cockpit loads and keeps slot 4") !=
+                        std::string::npos &&
+                    diagnostics.find("cockpit-load-failed") == std::string::npos,
+                "A material marked for two screen slots was not warned about once");
+    }
+
+    struct Drop {
+        std::string name, file, bytes, reason;
+    };
+    std::string oversize = valid_marks;
+    oversize.resize(cc_mw3_re::kCockpitMarksMaxBytes + 1, ' ');
+    std::string many_glass = R"({"version":1,"glass":[)";
+    for (int index = 0; index < 65; ++index)
+        many_glass += (index ? ",\"g" : "\"g") + std::to_string(index) + "\"";
+    many_glass += "]}";
+    const std::vector<Drop> drops{
+        {"bom", "cockpit.marks", "\xef\xbb\xbf" + valid_marks, "byte order mark"},
+        {"duplicate", "cockpit.marks", R"({"version":1,"version":1,"glass":["glass"]})",
+         "repeat a key"},
+        {"unknown", "cockpit.marks", R"({"version":1,"glass":["glass"],"extra":1})",
+         "unknown marks key"},
+        {"version", "cockpit.marks", R"({"version":2,"glass":["glass"]})", "must be 1"},
+        {"empty_glass", "cockpit.marks", R"({"version":1,"glass":[]})", "1 to 64 materials"},
+        {"many_glass", "cockpit.marks", many_glass, "1 to 64 materials"},
+        {"repeat_glass", "cockpit.marks", R"({"version":1,"glass":["glass","glass"]})", "twice"},
+        {"repeat_slot", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"screens":[{"slot":1,"material":"screen"},)"
+         R"({"slot":1,"material":"frame"}]})",
+         "appears more than once"},
+        {"slot_16", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"screens":[{"slot":16,"material":"screen"}]})",
+         "0 to 15"},
+        {"oversize", "cockpit.marks", oversize, "over 65536 bytes"},
+        {"missing_material", "cockpit.marks", R"({"version":1,"glass":["visor"]})",
+         "marks material `visor` is not in the mesh"},
+        {"damage_piece", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"frame","piece":"crack04"}]})",
+         "names no known piece"},
+        {"damage_shape", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"frame"}]})",
+         "exactly `material` and `piece`"},
+        {"damage_repeat", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"frame","piece":"crack01"},)"
+         R"({"material":"frame","piece":"ding01"}]})",
+         "`damage` lists `frame` twice"},
+        {"damage_glass", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"glass","piece":"crack01"}]})",
+         "is also marked as glass or a screen"},
+        {"damage_screen", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"screens":[{"slot":0,"material":"screen"}],)"
+         R"("damage":[{"material":"screen","piece":"ding02"}]})",
+         "is also marked as glass or a screen"},
+        {"damage_missing", "cockpit.marks",
+         R"({"version":1,"glass":["glass"],"damage":[{"material":"crack","piece":"crack01"}]})",
+         "marks material `crack` is not in the mesh"},
+        {"bwmesh4", "cockpit.mesh", prepared_fixture::cockpit_mesh(4, quads),
+         "cockpit-mesh-version: BWMESH4 is skinned"},
+        {"bwmesh7", "cockpit.mesh", prepared_fixture::cockpit_mesh(7, quads),
+         "cockpit-mesh-version: BWMESH7 needs the Orion hip-guard batches"},
+        {"unreadable_mesh", "cockpit.mesh",
+         prepared_fixture::cockpit_mesh(2, quads).substr(0, 60), "cockpit dropped:"},
+        {"corrupt_textures", "cockpit.tex", "BWTEX9\0\0", "cockpit dropped:"},
+        {"unfit_textures", "cockpit.tex", prepared_fixture::cockpit_textures({"frame"}),
+         "mesh/texture batch mismatch"}};
+    for (const auto &drop : drops) {
+        const auto saved = payloads;
+        payloads["cockpit.marks"] = valid_marks;
+        payloads[drop.file] = drop.bytes;
+        sdlfe::CoreCriticalAssets options;
+        auto dropped = load("cockpit_" + drop.name, Json::array({cockpit, model}), options,
+                            diagnostics);
+        payloads = saved;
+        const auto occurrences = [&](const std::string &text) {
+            std::size_t count = 0;
+            for (auto at = diagnostics.find(text); at != std::string::npos;
+                 at = diagnostics.find(text, at + text.size()))
+                ++count;
+            return count;
+        };
+        const auto message =
+            "A broken cockpit (" + drop.name + ") was not dropped alone with its reason";
+        require(options.cockpits.size() == 1 && dropped->loaded_assets().cockpits == 0 &&
+                    dropped->loaded_assets().lods == 1 &&
+                    occurrences("cockpit-load-failed: Pack visuals cockpit_" + drop.name +
+                                ": alpha cockpit dropped: ") == 1 &&
+                    occurrences("cockpit-load-failed") == 1 && occurrences(drop.reason) >= 1 &&
+                    occurrences("; using native cockpit") == 1,
+                message.c_str());
+    }
+    payloads["cockpit.marks"] = valid_marks;
+
+    // A cockpit-only pack keeps prepared lighting: the cockpit is lit like a model.
+    sdlfe::CoreCriticalAssets lit;
+    lit.lighting = "normal";
+    std::vector<std::string> log;
+    write_pack("cockpit_only", Json::array({cockpit}));
+    register_selected_pack_visuals(directory.string(), {"cockpit_only"}, {}, lit, log);
+    const auto sanitized = cc_mw3_re::sanitize_prepared_assets(lit);
+    require(sanitized.lighting == "normal", "A cockpit-only pack turned prepared lighting off");
+    std::unique_ptr<cc_mw3_re::PreparedModels> cockpit_only;
+    capture_visual_stderr([&] {
+        cockpit_only = std::make_unique<cc_mw3_re::PreparedModels>(sanitized, sanitized.materials);
+    });
+    require(!cockpit_only->empty() && cockpit_only->loaded_assets().lods == 0,
+            "A cockpit-only pack left the prepared models empty");
+    sdlfe::CoreCriticalAssets bare;
+    bare.lighting = "normal";
+    require(cc_mw3_re::sanitize_prepared_assets(bare).lighting == "off",
+            "Prepared lighting stayed on with no models and no cockpits");
+    // Later packs in this check must not carry the cockpit files.
+    for (const char *file : {"cockpit.mesh", "cockpit.tex", "cockpit.marks"})
+        payloads.erase(file);
+}
+
 static void check_pack_visuals(const std::string &rework_case = "") {
     using Json = nlohmann::json;
     namespace fs = std::filesystem;
@@ -1120,8 +1445,29 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     sdlfe::CoreCriticalAssets deferred;
     log.clear();
     register_selected_pack_visuals(directory.string(), {"deferred"}, {}, deferred, log);
-    require(deferred.models.empty() && log_count(log, "not handled here yet") == 5,
+    require(deferred.models.empty() && log_count(log, "not handled here yet") == 4,
             "Deferred kinds were not recognised and logged");
+    // #971: a valid cockpit binding registers for its roster model.
+    require(deferred.cockpits.size() == 1 && deferred.cockpits[0].model == "thor" &&
+                deferred.cockpits[0].marks == deferred.cockpits[0].mesh &&
+                deferred.cockpits[0].pack_source &&
+                deferred.cockpits[0].pack_source->pack == "deferred" &&
+                !deferred.cockpits[0].normals && !deferred.cockpits[0].materials,
+            "A valid cockpit binding was not registered for its model");
+    // The first pack listed with a cockpit for a model wins, as for models.
+    write_pack("cockpit_first", Json::array({cockpit}));
+    write_pack("cockpit_second", Json::array({cockpit}));
+    sdlfe::CoreCriticalAssets cockpit_order;
+    log.clear();
+    register_selected_pack_visuals(directory.string(), {"cockpit_first", "cockpit_second"}, {},
+                                   cockpit_order, log);
+    require(cockpit_order.cockpits.size() == 1 &&
+                cockpit_order.cockpits[0].pack_source->pack == "cockpit_first" &&
+                log_count(log, "cockpit skipped; first selection from cockpit_first wins") == 1,
+            "A second cockpit for the same model was not skipped");
+    // A pack with only a cockpit still asks for the Core Critical assets path.
+    require(!cockpit_order.empty() && cockpit_order.models.empty(),
+            "A cockpit-only pack left the prepared assets empty");
     model.erase("needs_gameplay");
     model["options"] = {{"headlights", Json::object()}};
     write_pack("options", Json::array({model}));
@@ -1137,10 +1483,12 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     sdlfe::CoreCriticalAssets dropped;
     log.clear();
     register_selected_pack_visuals(directory.string(), {"dropped"}, {}, dropped, log);
-    require(dropped.models.size() == 1 &&
+    require(dropped.models.size() == 1 && dropped.cockpits.empty() &&
                 log_count(log, "cockpit dropped: visual-field-forbidden") == 1 &&
                 log_count(log, "not handled here yet") == 0,
             "A broken cockpit binding was not dropped alone with its reason");
+
+    check_pack_cockpit_loads(write_pack, payloads, directory, model);
 
     auto noisy = write_pack("noisy", Json::array());
     for (int index = 0; index < 100; ++index)

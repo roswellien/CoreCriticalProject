@@ -90,6 +90,8 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
     for (const auto &model : assets.models)
         owners.emplace(std::make_pair(model.chassis, model.lod), "explicit --cc-model");
     std::map<size_t, std::array<std::string, 2>> skin_owners;
+    // Ours (#971): one HD cockpit per roster model; the first pack listed wins, as for models.
+    std::map<std::string, std::string> cockpit_owners;
     PackVisualBudget budget;
     for (auto binding : select_pack_visuals(library, ids, mounted_mod_roots, log, selection_lines)) {
         auto &visual = binding.visual;
@@ -130,6 +132,30 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
             assets.models.push_back({model, lod, visual.files.at("mesh"),
                                      visual.files.at("textures"), std::move(source)});
             owners.emplace(key, binding.pack);
+        } else if (visual.kind == "cockpit") {
+            const auto found = cockpit_owners.find(model);
+            if (found != cockpit_owners.end()) {
+                log.push_back("Pack visuals " + binding.pack + ": " + visual.target +
+                              " cockpit skipped; first selection from " + found->second + " wins");
+                continue;
+            }
+            if (!admit_pack_visual(binding, budget, log))
+                continue;
+            auto source = std::make_shared<PackModelSource>();
+            source->pack = binding.pack;
+            source->files = binding.files;
+            const auto optional_role = [&](const char *role) -> std::optional<std::string> {
+                const auto file = visual.files.find(role);
+                if (file == visual.files.end())
+                    return std::nullopt;
+                return file->second;
+            };
+            source->normals = optional_role("normals");
+            source->materials = optional_role("materials");
+            assets.cockpits.push_back({model, visual.files.at("mesh"), visual.files.at("textures"),
+                                       visual.files.at("marks"), source->normals,
+                                       source->materials, std::move(source)});
+            cockpit_owners.emplace(model, binding.pack);
         } else {
             auto found = std::find_if(catalog.begin(), catalog.end(), [&](const auto &skin) {
                 return skin.chassis == model && skin.name == visual.name;
