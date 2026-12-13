@@ -24,6 +24,7 @@ struct TextureMemoryRow {
   unsigned width{}, height{};
   std::uint64_t bytes{};
   bool sixteen_bit{};
+  bool normal_qualifies{};
 };
 
 // The driver's own figures for device-local memory (VK_EXT_memory_budget),
@@ -55,6 +56,7 @@ inline std::string texture_memory_line(const char *reason,
   constexpr std::size_t kLargestSizes = 8;
   std::array<std::uint64_t, kSourceCount> source_bytes{};
   std::uint64_t total_bytes = 0, sixteen_bit_bytes = 0;
+  std::uint64_t qualifying_normal_bytes = 0;
   std::size_t image_count = 0;
   struct SizeTotal {
     std::size_t count{};
@@ -66,6 +68,8 @@ inline std::string texture_memory_line(const char *reason,
     total_bytes += row.bytes;
     if (row.sixteen_bit)
       sixteen_bit_bytes += row.bytes;
+    if (row.source == TextureSource::normal && row.normal_qualifies)
+      qualifying_normal_bytes += row.bytes;
     if (row.width == 0)
       continue;
     ++image_count;
@@ -106,6 +110,8 @@ inline std::string texture_memory_line(const char *reason,
             std::to_string(size.second) + " n=" + std::to_string(size_total.count) + " " +
             mib_tenths(size_total.bytes) + " MiB";
   }
+  line += "; normal qualifying " + mib_tenths(qualifying_normal_bytes) + " MiB of " +
+          mib_tenths(source_bytes.at(std::size_t(TextureSource::normal))) + " MiB";
   return line;
 }
 

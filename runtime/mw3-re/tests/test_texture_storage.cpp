@@ -42,14 +42,16 @@ void check_memory_line_totals() {
   const std::vector<TextureMemoryRow> rows{
       {TextureSource::guest, 256, 256, 256 * 256 * 4, false},
       {TextureSource::guest, 256, 256, 256 * 256 * 2, true},
-      {TextureSource::prepared_skin, 512, 512, 512 * 512 * 4, false},
+      {TextureSource::prepared_skin, 512, 512, 512 * 512 * 4, false, true},
       {TextureSource::normal, 1024, 512, 1024 * 512 * 4, false},
+      {TextureSource::normal, 1024, 256, 1024 * 256 * 4, false, true},
       // The parallax height images arrive as one total with no size.
       {TextureSource::height, 0, 0, 3 * kMiB / 2, false},
   };
   const std::string sources =
-      "textures 4.8 MiB in 4, 16-bit 0.1 MiB; guest 0.3, skin 1.0, normal 2.0, canvas 0.0, "
-      "height 1.5 MiB; top: 1024x512 n=1 2.0 MiB, 512x512 n=1 1.0 MiB, 256x256 n=2 0.3 MiB";
+      "textures 5.8 MiB in 5, 16-bit 0.1 MiB; guest 0.3, skin 1.0, normal 3.0, canvas 0.0, "
+      "height 1.5 MiB; top: 1024x512 n=1 2.0 MiB, 1024x256 n=1 1.0 MiB, 512x512 n=1 "
+      "1.0 MiB, 256x256 n=2 0.3 MiB; normal qualifying 1.0 MiB of 3.0 MiB";
   check_equal(mw34::vkscene::texture_memory_line("mission preload", rows, 8 * kMiB,
                                                  DriverFigures{3072 * kMiB, 6144 * kMiB}),
               "mw3: texture memory (mission preload): tracked 8.0 MiB, driver usage 3072.0 of "
@@ -66,7 +68,7 @@ void check_memory_line_sizes() {
   check_equal(mw34::vkscene::texture_memory_line("empty", {}, 0, std::nullopt),
               "mw3: texture memory (empty): tracked 0.0 MiB, driver figures unavailable; "
               "textures 0.0 MiB in 0, 16-bit 0.0 MiB; guest 0.0, skin 0.0, normal 0.0, "
-              "canvas 0.0, height 0.0 MiB; top: none",
+              "canvas 0.0, height 0.0 MiB; top: none; normal qualifying 0.0 MiB of 0.0 MiB",
               "Memory line with no textures");
   // Ten sizes of equal total: only the eight largest sizes are listed, larger first.
   std::vector<TextureMemoryRow> rows;

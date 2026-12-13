@@ -51,6 +51,7 @@
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
+#include "normal_storage.hpp"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
 #include "platform/wsi_surface.hpp"
@@ -1800,6 +1801,7 @@ public:
                 cached_texture.source = texture_ref.source;
             }
 
+            bool normal_qualifies = false;
             {
                 mw34::timing::ScopedDuration texture_staging_timer(
                     gpu_resource_timing_.texture_upload_target());
@@ -1814,6 +1816,9 @@ public:
                                                        texture_ref.pixels32.data(),
                                                        texture_ref.pixels32.size(),
                                                        cached_texture.pack);
+                    if (texture_ref.source == TextureSource::normal)
+                        normal_qualifies = mw34::normal_storage::qualifies_for_two_channels(
+                            texture_ref.pixels32.data(), texture_ref.pixels32.size());
                 } else {
                     stage_16bit(staging_destination, texture_ref);
                 }
@@ -1826,7 +1831,8 @@ public:
                     gpu_resource_timing_.enabled ? &preload_record_nanoseconds_ : nullptr);
                 pending_preload_textures_.push_back(
                     {texture_ref.key, texture_ref.hash, next_source_rgb565_hash,
-                     next_source_rgba8_hash, texture_ref.width, texture_ref.height});
+                     next_source_rgba8_hash, texture_ref.width, texture_ref.height,
+                     normal_qualifies});
                 begin_preload_batch();
                 barrier(cached_texture.image,
                         cached_texture.valid
@@ -2228,13 +2234,17 @@ private:
       ensure(texUpload, std::max<VkDeviceSize>(texBytes, 4),
              VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
       auto *staging = static_cast<unsigned char *>(texUpload.mapped);
-      for (const auto &upload : changed) {
+      for (auto &upload : changed) {
         const auto &t = *upload.ref;
-        if (t.format == TexFormat::rgba8888)
+        if (t.format == TexFormat::rgba8888) {
           mw34::texture_staging::stage_rgba8(staging + upload.offset, t.pixels32.data(),
                                              t.pixels32.size(), upload.pack);
-        else
+          if (t.source == TextureSource::normal)
+            upload.normal_qualifies = mw34::normal_storage::qualifies_for_two_channels(
+                t.pixels32.data(), t.pixels32.size());
+        } else {
           stage_16bit(staging + upload.offset, t);
+        }
       }
     }
     ShadowFrame localShadowFrame;
@@ -2773,6 +2783,7 @@ private:
                VK_IMAGE_ASPECT_COLOR_BIT);
         generate_mips(*c);
         c->hash = t->hash;
+        c->normal_qualifies = upload.normal_qualifies;
         c->valid = true;
         ++uploads;
       }
@@ -3595,6 +3606,8 @@ private:
     TextureSource source{};
     // How the image stores texels: RGBA8, or one of the 16-bit formats (#518).
     mw34::texture_staging::Pack16 pack{};
+    // Qualification belongs to the uploaded contents and follows their version.
+    bool normal_qualifies{};
   };
   // One texture a frame uploads: the format it was staged in and where its
   // staged texels start in the shared upload buffer.
@@ -3603,6 +3616,7 @@ private:
     const TextureRef *ref{};
     mw34::texture_staging::Pack16 pack{};
     VkDeviceSize offset{};
+    bool normal_qualifies{};
   };
 #include "parallax_gpu.inc"
   cc_mw3_re::platform::VulkanLoader loader;
@@ -4412,6 +4426,7 @@ private:
   struct PendingPreloadTexture {
     std::uint64_t key{}, hash{}, source_rgb565_hash{}, source_rgba8_hash{};
     unsigned width{}, height{};
+    bool normal_qualifies{};
   };
   static constexpr VkDeviceSize kPreloadBatchCap = 64ULL * 1024 * 1024;
   VkDeviceSize preload_batch_cap_{kPreloadBatchCap};
@@ -4463,6 +4478,7 @@ private:
       texture.hash = pending.hash;
       texture.source_rgb565_hash = pending.source_rgb565_hash;
       texture.source_rgba8_hash = pending.source_rgba8_hash;
+      texture.normal_qualifies = pending.normal_qualifies;
       texture.valid = true;
       mip_levels_uploaded += texture.levels - 1;
       ++uploads;
@@ -6147,6 +6163,7 @@ private:
     ensure(texUpload, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     const std::uint32_t one = 0xffffffffu;
     const std::uint32_t flat_norm = 0xffff8080u;
+    flatNormal.normal_qualifies = mw34::normal_storage::qualifies_for_two_channels(&flat_norm, 1);
     std::memcpy(texUpload.mapped, &one, 4);
     std::memcpy(static_cast<char *>(texUpload.mapped) + 4, &flat_norm, 4);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
