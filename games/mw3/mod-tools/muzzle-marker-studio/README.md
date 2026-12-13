@@ -28,7 +28,8 @@ model's configured forward axis. Select a headlight and use **Move on model**
 or XYZ to reposition it. Drag the tip of the yellow arrow to aim into open
 space. Orbit for a better angle and press Esc during the drag to restore the
 previous direction. You can also use **Aim on model** to pick a second surface
-point or enter Aim X, Y, and Z and choose **Apply aim**.
+point. To enter a direction numerically, fill in Direction X, Y, and Z and
+choose **Apply aim**. Studio normalizes the vector to unit length.
 
 **Save markers** keeps headlights and firepoints together in the editable
 draft. **Export headlights** saves a separate `.mw3-headlights.json` with up

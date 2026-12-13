@@ -488,12 +488,16 @@ function installAimHandle() {
         const old = drag;
         drag = null;
         if (handle.hasPointerCapture(old.id)) handle.releasePointerCapture(old.id);
-        if (selected !== old.marker) return;
-        if (cancel) {
-            writeAim(old.original);
-            status("Headlight aim restored.");
-        } else {
-            status("Headlight aim updated.");
+        if (cancel || selected !== old.marker) {
+            old.marker.direction = old.original;
+        }
+        if (selected === old.marker) {
+            writeAim(old.marker.direction);
+            if (cancel) {
+                status("Headlight aim restored.");
+            } else {
+                status("Headlight aim updated.");
+            }
         }
     }
 
