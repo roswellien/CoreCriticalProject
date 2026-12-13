@@ -172,12 +172,18 @@ data out, for this value only.
   that grant contributes to the match check. A visual-only pack that names the value
   gets nothing in a match without the grant.
 
-Two details stay open for the element contract:
+The owner settled the details the same day:
 
-- What "loadout" contains: weapon names only, or also ammunition and destroyed
-  weapons, which are live state.
-- Whether the value needs a sensor condition, such as the target being in sensor
-  range or seen, before it is published.
+- **Contents.** Weapon names only. No ammunition, damage or destroyed-weapon state.
+- **When it is published.** Only while the enemy is both targeted by the player and
+  in range. At any other time the value is absent, and an element bound to it shows
+  nothing.
+- **Not drawn by the shipped HUD.** Neither the original HUD nor Core Critical's own
+  HUD displays enemy loadout. The runtime only publishes the value as a hook, for a
+  pack to pull and show if it chooses.
+
+One detail remains for the element contract: which range "in range" means, such as
+the player's sensor range or the radar's current range setting.
 
 **Order.** Unchanged from 2026-11-28. PR #959 removes the blocker that section names:
 damage static no longer forces the whole-frame fallback once it merges.
