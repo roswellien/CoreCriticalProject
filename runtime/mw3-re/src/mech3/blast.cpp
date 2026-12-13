@@ -154,9 +154,11 @@ void colour_fan(FlameFan& fan, std::uint32_t diffuse, std::uint32_t specular) {
 // from the camera, which settles the drawing order of a blast's overlapping
 // sheets (the transparent queue sorts by depth). `mirror` flips it left to
 // right, so two blasts of one sheet do not look the same.
+// `width` narrows (below 1) or widens the frame across the screen; its height
+// stays 2 x half_size.
 bool camera_sheet(const FlameView& view, const float centre[3], float half_size, float push,
                   bool mirror, platform::BlastSheet sheet, const SheetFrame& frame, FlameFan& out,
-                  float& depth) {
+                  float& depth, float width = 1.0f) {
   ViewVertex middle = to_view(view, centre, 0, 0);
   middle.p[2] += push * view.z_scale;
   // Which way the world's up runs on screen here: the sign of the screen y
@@ -173,7 +175,7 @@ bool camera_sheet(const FlameView& view, const float centre[3], float half_size,
   ViewVertex quad[4];
   for (int i = 0; i < 4; ++i) {
     quad[i] = middle;
-    quad[i].p[0] += corner_x[i] * half_size * view.fx_near;
+    quad[i].p[0] += corner_x[i] * half_size * width * view.fx_near;
     quad[i].p[1] += corner_y[i] * half_size * view.fy_near;
     // A corner on the screen's up side shows the frame's top edge (v 0).
     const bool upper = corner_y[i] * view.fy_near * up_sign > 0.0f;
@@ -250,10 +252,10 @@ class Collector {
   // A frame of a flipbook sheet: drawn in the sheet's own colours, faded by
   // `opacity`.
   void sheet(platform::BlastSheet sheet, const SheetFrame& frame, const float centre[3], float half_size,
-             float push, bool mirror, float opacity) {
+             float push, bool mirror, float opacity, float width = 1.0f) {
     if (!(opacity > 0.004f)) return;
     BlastParticle particle;
-    if (!camera_sheet(view_, centre, half_size, push, mirror, sheet, frame, particle.fan, particle.depth))
+    if (!camera_sheet(view_, centre, half_size, push, mirror, sheet, frame, particle.fan, particle.depth, width))
       return;
     colour_fan(particle.fan, pack_colour(1.0f, 1.0f, 1.0f, opacity), pack_frame_blend(sheet, frame));
     particle.kind = platform::EffectSpriteKind::BlastSheet;
@@ -648,6 +650,12 @@ float fade_in(float t, float start, float seconds) {
 constexpr float kPlumePerFlame = 1.9f;
 constexpr float kPlumeOpacity = 0.7f;
 constexpr float kPlumeLead = 3.0f;
+// A fallen mech's flames (SheetBlast::burn_from_torso): this wide for their
+// height, their foot this far (in flame heights) under the torso's middle,
+// and drawn this many metres nearer the camera than the torso.
+constexpr float kTorsoFlameWidth = 0.45f;
+constexpr float kTorsoFlameSink = 0.25f;
+constexpr float kTorsoFlamePush = -1.5f;
 
 class SheetBlast {
  public:
@@ -711,37 +719,59 @@ class SheetBlast {
   // down at `end`, and from a few seconds before it pale smoke plumes take
   // turns rising over them, as the blast's own smoke thins away.
   void burn(float start, float end, float size) {
+    burn_from(start, end, size, ground_, 1.0f, push_for(SheetPart::Flames));
+  }
+
+  // A fallen mech's fire: narrower and taller than a vehicle's, rising from
+  // its centre torso (the blast's place, which follows the torso) rather than
+  // standing on the ground around it, and drawn a little nearer the camera
+  // so the wreck does not hide it (owner, 2026-12-13: the fire sat behind the
+  // mech and was wider than it).
+  void burn_from_torso(float start, float end, float size) {
+    burn_from(start, end, size, b_.position[1] - radius_ * size * kTorsoFlameSink, kTorsoFlameWidth,
+              kTorsoFlamePush);
+  }
+
+ private:
+  // The flames sheet standing on `base`, `width` times as wide as it is tall.
+  void burn_from(float start, float end, float size, float base, float width, float push) {
     if (t_ < start || (t_ >= end && !keep_burning_)) return;
     const float fade_in = std::min(1.0f, (t_ - start) / 0.3f);
     const float fade_out = keep_burning_ ? 1.0f : std::min(1.0f, (end - t_) / 1.5f);
-    play_on_ground(platform::BlastSheet::FlamesBurning, SheetPart::Flames, start, size, fade_in * fade_out);
-    if (keep_burning_) burning_plumes(end - kPlumeLead, size);
+    float centre[3] = {b_.position[0], base + radius_ * size * kSheetGroundLift, b_.position[2]};
+    draw(platform::BlastSheet::FlamesBurning, SheetPart::Flames, start, centre, size, fade_in * fade_out, width,
+         push);
+    if (keep_burning_) burning_plumes(end - kPlumeLead, size * width, base);
   }
 
-  // Two pale plumes taking turns from `start`, each rising and breaking up
-  // over its clip, for a fire that keeps burning.
-  void burning_plumes(float start, float flame_size) {
+  // Two pale plumes taking turns from `start`, each rising from `base` and
+  // breaking up over its clip, for a fire that keeps burning.
+  void burning_plumes(float start, float flame_size, float base) {
     using platform::BlastSheet;
     if (t_ < start) return;
     const float plume_seconds = platform::blast_sheet_info(BlastSheet::SmokeWisp).seconds;
     const float since = t_ - start;
     const float first = std::min(1.0f, since / 2.0f);
+    const float plume_size = flame_size * kPlumePerFlame;
+    float centre[3] = {b_.position[0], base + radius_ * plume_size * kSheetGroundLift, b_.position[2]};
     for (int k = 0; k < 2; ++k) {
       const float phase = std::fmod(since + 0.5f * plume_seconds * static_cast<float>(k), plume_seconds);
       const float ends = std::min(1.0f, phase / 0.8f) * std::min(1.0f, (plume_seconds - phase) / 0.8f);
-      play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, t_ - phase, flame_size * kPlumePerFlame,
-                     first * ends * kPlumeOpacity);
+      draw(BlastSheet::SmokeWisp, SheetPart::Wisp, t_ - phase, centre, plume_size, first * ends * kPlumeOpacity);
     }
   }
+
+ public:
 
 
  private:
   void draw(platform::BlastSheet sheet, SheetPart part, float start, const float centre[3], float size,
-            float opacity) {
+            float opacity, float width = 1.0f, float push = std::numeric_limits<float>::quiet_NaN()) {
     SheetFrame frame;
     if (!sheet_frame_at(sheet, t_ - start, frame)) return;
     const bool mirror = random01(b_.id, kSheetSalt, static_cast<int>(part), 0) < 0.5f;
-    out_.sheet(sheet, frame, centre, radius_ * size, push_for(part), mirror, opacity);
+    out_.sheet(sheet, frame, centre, radius_ * size, std::isfinite(push) ? push : push_for(part), mirror, opacity,
+               width);
   }
 
   // The blast's position moved `side` R sideways, in a direction that
@@ -890,7 +920,7 @@ void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, flo
       blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.4f);
       sheet_secondaries(b, radius, t, 3, out);
       blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.1f, 2.0f);
-      blast.burn(0.8f, 10.0f, 0.65f);
+      blast.burn_from_torso(0.8f, 10.0f, 0.6f);
       blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 0.9f, 1.8f, 0.15f, 0.4f,
                         fade_in(t, 0.9f, 0.6f));
       blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 4.0f, 1.6f, fade_in(t, 4.0f, 1.0f));
