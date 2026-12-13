@@ -1,12 +1,14 @@
 #include "terrain_detail.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 
 namespace cc::geometry {
 namespace {
@@ -21,14 +23,12 @@ constexpr std::uint32_t kMaxModels = 100'000;
 constexpr std::uint32_t kMaxSourceCount = 65'535;
 constexpr std::uint32_t kMaxRefinedCount = 1'000'000;
 
-// Reads a sidecar. A full read loads the whole file into memory first:
-// hundreds of megabytes read value by value through a stream would take
-// seconds. A skimming read keeps the stream and seeks past the refined
-// meshes, so startup reads only names, counts and original positions.
+// Reads a sidecar from a stream. Arrays are read in blocks (whole polygons'
+// corners at a time), and skimming seeks past the refined meshes, so startup
+// reads only names, counts and original positions.
 class Reader {
   public:
-    Reader(const std::string &path, bool whole_file)
-        : file_(path, std::ios::binary | std::ios::ate) {
+    explicit Reader(const std::string &path) : file_(path, std::ios::binary | std::ios::ate) {
         if (!file_)
             throw std::runtime_error("Terrain detail: cannot open " + path);
         const std::streamoff size = file_.tellg();
@@ -36,19 +36,11 @@ class Reader {
             throw std::runtime_error("Terrain detail: cannot read " + path);
         size_ = std::size_t(size);
         file_.seekg(0);
-        if (whole_file) {
-            data_.resize(size_);
-            if (!file_.read(data_.data(), std::streamsize(size_)))
-                throw std::runtime_error("Terrain detail: cannot read " + path);
-            buffered_ = true;
-        }
     }
     void bytes(void *out, std::size_t size) {
         if (size > size_ - at_)
             throw std::runtime_error("Terrain detail: file ends early");
-        if (buffered_)
-            std::memcpy(out, data_.data() + at_, size);
-        else if (!file_.read(static_cast<char *>(out), std::streamsize(size)))
+        if (!file_.read(static_cast<char *>(out), std::streamsize(size)))
             throw std::runtime_error("Terrain detail: cannot read the file");
         at_ += size;
     }
@@ -56,19 +48,11 @@ class Reader {
         if (size > size_ - at_)
             throw std::runtime_error("Terrain detail: file ends early");
         at_ += size;
-        if (!buffered_)
-            file_.seekg(std::streamoff(at_));
+        file_.seekg(std::streamoff(at_));
     }
     std::uint32_t u32() {
         std::uint32_t value{};
         bytes(&value, sizeof value);
-        return value;
-    }
-    float finite_float() {
-        float value{};
-        bytes(&value, sizeof value);
-        if (!std::isfinite(value))
-            throw std::runtime_error("Terrain detail: non-finite value");
         return value;
     }
     void floats(std::vector<float> &out, std::uint32_t triples) {
@@ -82,9 +66,7 @@ class Reader {
 
   private:
     std::ifstream file_;
-    std::vector<char> data_;
     std::size_t size_ = 0, at_ = 0;
-    bool buffered_ = false;
 };
 
 std::uint32_t bounded_count(Reader &reader, std::uint32_t limit, const std::string &what) {
@@ -129,15 +111,18 @@ struct ParsedModel {
     std::shared_ptr<const DetailMesh> mesh; // nullptr unless meshes are kept
 };
 
-// Each corner of a refined triangle: position and normal index, u, v, r, g, b.
+// Each corner of a refined triangle: position and normal index, u, v, r, g, b,
+// little-endian, exactly DetailCorner's layout on the platforms built for.
 constexpr std::size_t kCornerBytes = 2 * sizeof(std::uint32_t) + 5 * sizeof(float);
+static_assert(sizeof(DetailCorner) == kCornerBytes && std::is_standard_layout_v<DetailCorner>,
+              "DetailCorner must match the sidecar's corner layout");
 
 // Reads a sidecar. With `keep_meshes` everything is read and checked. Without
 // it only names, counts and original positions are read (and the layout
 // checked); the refined meshes are skipped, so startup stays quick and only
 // the identities stay in memory.
 std::vector<ParsedModel> parse_sidecar(const std::string &path, bool keep_meshes) {
-    Reader reader(path, keep_meshes);
+    Reader reader(path);
     char magic[sizeof kMagic];
     reader.bytes(magic, sizeof magic);
     if (std::memcmp(magic, kMagic, sizeof kMagic) != 0)
@@ -188,17 +173,20 @@ std::vector<ParsedModel> parse_sidecar(const std::string &path, bool keep_meshes
                 if (flags & ~kPolygonCarved)
                     throw std::runtime_error("Terrain detail: unknown polygon flags in " + name);
                 mesh->carved[polygon] = (flags & kPolygonCarved) != 0;
+                // DetailCorner has the file's corner layout, so a polygon's
+                // corners are copied in one go and checked afterwards:
+                // millions of corners read one value at a time stalled the
+                // first terrain draw for seconds.
                 corners.resize(std::size_t(triangles) * 3);
-                for (auto &corner : corners) {
-                    corner.position = reader.u32();
-                    corner.normal = reader.u32();
+                reader.bytes(corners.data(), corners.size() * sizeof(DetailCorner));
+                for (const auto &corner : corners) {
                     if (corner.position >= mesh->position_count() ||
                         corner.normal >= mesh->normal_count())
                         throw std::runtime_error("Terrain detail: corner index outside " + name);
-                    corner.u = reader.finite_float();
-                    corner.v = reader.finite_float();
-                    for (float &channel : corner.color)
-                        channel = reader.finite_float();
+                    if (!std::isfinite(corner.u) || !std::isfinite(corner.v) ||
+                        !std::isfinite(corner.color[0]) || !std::isfinite(corner.color[1]) ||
+                        !std::isfinite(corner.color[2]))
+                        throw std::runtime_error("Terrain detail: non-finite value");
                 }
             }
             model.mesh = std::move(mesh);
@@ -255,8 +243,10 @@ void TerrainDetail::report(bool error, const std::string &message) const {
 void TerrainDetail::load_meshes(File &file) const {
     // Checked at startup, so a failure here means the file changed since: draw
     // this operation's terrain as authored rather than end the game. Size and
-    // write time catch a rewritten file even when its original positions are
-    // unchanged, so a mesh drawn earlier and one loaded now always agree.
+    // write time catch an ordinary rewrite even when the original positions
+    // are unchanged; they are not a content hash (hashing hundreds of
+    // megabytes would slow the load). The renderer keys shadow tiles by cut
+    // generation, so a reloaded mesh never reuses buffers from an earlier one.
     // The world has changed either way: another operation's meshes are no
     // longer drawn and must not cast shadows here, whether or not this file
     // loads. They are released only after this file is read, so a slow read
@@ -277,6 +267,7 @@ void TerrainDetail::load_meshes(File &file) const {
         file.failed = true;
         report(true, file.path + ": " + why + "; drawing that operation's original terrain");
     };
+    const auto started = std::chrono::steady_clock::now();
     std::vector<ParsedModel> parsed;
     try {
         if (file_stamp(file.path) != file.stamp)
@@ -300,7 +291,13 @@ void TerrainDetail::load_meshes(File &file) const {
     for (auto &model : parsed)
         file.models.at(model.name).slot->set_mesh(std::move(model.mesh));
     file.loaded = true;
-    report(false, "loaded " + std::to_string(parsed.size()) + " refined meshes from " + file.path);
+    // The load stalls the game thread at the world's first terrain draw, so
+    // its length is worth seeing in the log.
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
+    report(false, "loaded " + std::to_string(parsed.size()) + " refined meshes from " + file.path +
+                      " in " + std::to_string(milliseconds) + " ms");
 }
 
 std::shared_ptr<const DetailMesh> TerrainDetail::find(const char *name, const float *positions,

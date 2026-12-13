@@ -1433,6 +1433,10 @@ public:
     // and load it again (another world, then this one) between two frames;
     // the tiles are cut again then rather than kept from the old object.
     std::weak_ptr<const cc::geometry::DetailMesh> built_from;
+    // Counts the times the tiles were cut. It is part of every tile's buffer
+    // key, so tiles cut from a reloaded mesh never reuse a resident buffer
+    // filled from the earlier one, whatever the file now holds.
+    std::uint32_t generation{};
     std::vector<TerrainShadowCaster> tiles;
   };
   void set_terrain_shadow_sources(std::vector<TerrainShadowSource> sources) {
@@ -4741,8 +4745,7 @@ private:
   // matches the world, frees them once it stops matching, and says whether it
   // casts now. Tiles are 40 m on the ground and stay under the 65535 vertices
   // the unindexed shadow draw allows. Their buffers are keyed apart from the
-  // geometry cache's hashes, by source and tile, so a source cut again (its
-  // world loaded again) finds its earlier buffers if they are still resident.
+  // geometry cache's hashes, by cut generation, source and tile.
   bool refresh_terrain_shadow_source(TerrainShadowSource &source, std::size_t source_index) {
     const bool matched = source.slot && source.slot->matched.load(std::memory_order_acquire);
     // The game thread may release the mesh (another operation loaded) just
@@ -4763,22 +4766,26 @@ private:
     constexpr std::size_t kMaxTileCorners = 65535;
     constexpr std::uint64_t kTerrainShadowKeys = 0xC1D0'0000'0000'0000ull;
     const auto pieces = cc::geometry::shadow_tiles(*mesh, kTileSize, kMaxTileCorners);
-    // Keys hold the source in bits 16-47 and the piece in bits 0-15. One
-    // terrain model spans a few hundred tiles at most; a mesh beyond the key
-    // range casts no terrain shadow rather than share another's buffers (it
-    // counts as cut, with no tiles, so it is not cut again every frame).
+    // Keys hold the cut generation in bits 40-47 (it wraps after 256 reloads
+    // of one world, long after the earlier buffers have been freed), the
+    // source in bits 16-39 and the piece in bits 0-15. One terrain model
+    // spans a few hundred tiles at most; a mesh beyond the key range casts no
+    // terrain shadow rather than share another's buffers (it counts as cut,
+    // with no tiles, so it is not cut again every frame).
     constexpr std::size_t kMaxPieces = 1u << 16;
-    constexpr std::uint64_t kMaxSources = std::uint64_t(1) << 32;
+    constexpr std::uint64_t kMaxSources = std::uint64_t(1) << 24;
     const bool in_key_range = pieces.size() <= kMaxPieces && source_index < kMaxSources;
     source.built = true;
     source.built_from = mesh;
+    const std::uint64_t generation = source.generation++ & 0xff;
     if (!in_key_range)
       return true;
     source.tiles.reserve(pieces.size());
     for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
       const auto &piece = pieces[piece_index];
       TerrainShadowCaster caster;
-      caster.geometry.key = kTerrainShadowKeys | (std::uint64_t(source_index) << 16) | piece_index;
+      caster.geometry.key = kTerrainShadowKeys | (generation << 40) |
+                            (std::uint64_t(source_index) << 16) | piece_index;
       caster.geometry.hash = caster.geometry.key;
       caster.world = {1, 0, 0, piece.centre[0], 0, 1, 0, piece.centre[1],
                       0, 0, 1, piece.centre[2]};

@@ -71,6 +71,16 @@ exited cleanly.
   0.5 m) at the screen edge can be culled a moment early.
 - A cliff casts no terrain shadow until its model has been drawn once in the
   mission.
+- Loading a world's sidecar stalls the game thread at that world's first
+  terrain draw (seconds on a slow drive, see above); it is not read in the
+  background yet. The sidecars are large and uncompressed.
+- A model a crater replaced keeps casting the carved shadow until the new
+  model is drawn and looked up; around a world switch the render thread may
+  draw one frame of shadows from the previous state.
+- A sidecar rewritten after startup is caught by its size and write time, not
+  a content hash.
+- Heights for C2–C4 come from the HD normal maps (or, for five textures, the
+  albedo), not reviewed height masters.
 - Ground is not carved: 27 km² of C1 ground would need 60–250 million
   pre-built triangles for 0.1 m bumps. Ground depth is planned as GPU
   tessellation near the camera (renderer roadmap WP11).
@@ -136,4 +146,36 @@ behind a graphics setting, the same way it adds `--cc-environment-pack`. The
 sidecars are 21–460 MB uncompressed (see below), so they would want
 compression in the pack. Packs are not built or published by this change.
 
-SIZES_AND_TIMINGS
+### Sizes, frame time and memory
+
+All measured on the RX 9070 with the installed HD packs, `--cc-lighting
+normal`, parallax high, sun shadows on, uncapped (`--cc-vsync 0`), free camera
+at a carved cliff under a low sun, mean over frames 300–1500.
+
+| World | Sidecar | Carved triangles | Original ms | Carved ms |
+| --- | --- | --- | --- | --- |
+| c1 (cliff view) | 155 MB | 1,604,000 | 0.68 | 0.56 |
+| c1 (trim view) | | | 0.68 | 1.04 |
+| c2 | 281 MB | 2,910,000 | 0.40 | 0.65 |
+| c3 | 457 MB | 4,739,000 | 0.99 | 1.42–1.44 |
+| c4 | 21 MB | 219,000 | 0.96 | 1.00 |
+| c4b | 60 MB | 616,000 | 0.45 | 0.58 |
+
+Single runs vary: the c1 cliff view came out faster carved, and one early c3
+pair swung by 1.3 ms in each direction, so c3 was repeated twice (the range
+shown). Carving costs up to about 0.45 ms where a lot of carved wall is in
+view.
+
+Playing c3 (the largest sidecar) peaked at 9.9 GB of working set against
+9.3 GB without carving: about 0.6 GB for the meshes, their GPU draw copies and
+the shadow tiles.
+
+The first terrain draw of a world waits while that world's sidecar loads:
+8.4 s for c2 and 14.7 s for c3 on the drive used here, which reads these
+files at about 40 MB/s when they are not cached. Reading is the whole cost;
+parsing is a block copy and a check per corner.
+
+Missions c1m2, c2m1, c3m1, c4m1 and c4bm4 ran with the launcher's full pack
+set and every sidecar given, each loading only its own world's file, with no
+errors and a clean exit. With no sidecar given, a c2 frame is pixel-identical
+to the same frame from the #1005 build.
