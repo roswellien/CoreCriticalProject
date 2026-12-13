@@ -589,22 +589,35 @@ def _cockpit_marks_problems(
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("cockpit-marks-invalid", f"{where}: supply valid marks JSON ({error})")]
-    schema = json.loads(COCKPIT_MARKS_SCHEMA_PATH.read_text(encoding="utf-8"))
     try:
-        violations = json_schema_subset.find_violations(marks, schema)
+        violations = cockpit_marks_violations(marks)
     except RecursionError as error:
         # Marks that parse can still be nested too deeply for the schema walk.
         return [Problem("cockpit-marks-invalid", f"{where}: nest the marks less deeply ({error})")]
     if violations:
+        return [Problem("cockpit-marks-invalid", f"{where}: {violations[0]}")]
+    return []
+
+
+def cockpit_marks_violations(marks: Any) -> list[str]:
+    """The cockpit-marks-v1 rules for parsed marks: the schema, then each slot number
+    once and each damage material once and never also glass or a screen.
+
+    Returns problem texts without a file location; empty means valid. The mech cockpit
+    converter checks its own marks with this, so both tools apply the same rules. Raises
+    RecursionError for marks nested too deeply for the schema walk.
+    """
+    schema = json.loads(COCKPIT_MARKS_SCHEMA_PATH.read_text(encoding="utf-8"))
+    violations = json_schema_subset.find_violations(marks, schema)
+    if violations:
         detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
-        return [Problem("cockpit-marks-invalid", f"{where}: fix the marks ({detail})")]
+        return [f"fix the marks ({detail})"]
     # JSON Schema cannot say "each slot number once", so check it here.
     seen_slots = set()
     for screen in marks.get("screens", []):
         slot = screen["slot"]
         if slot in seen_slots:
-            message = f"{where}: screen slot {slot} appears more than once"
-            return [Problem("cockpit-marks-invalid", message)]
+            return [f"screen slot {slot} appears more than once"]
         seen_slots.add(slot)
     # Damage materials: each once, and never also glass or a screen (a damage
     # batch is hidden at rest, so it cannot also be drawn as one of those).
@@ -614,11 +627,9 @@ def _cockpit_marks_problems(
     for entry in marks.get("damage", []):
         material = entry["material"]
         if material in seen_damage:
-            message = f"{where}: damage material {material!r} appears more than once"
-            return [Problem("cockpit-marks-invalid", message)]
+            return [f"damage material {material!r} appears more than once"]
         if material in glass_or_screen:
-            message = f"{where}: damage material {material!r} is also marked as glass or a screen"
-            return [Problem("cockpit-marks-invalid", message)]
+            return [f"damage material {material!r} is also marked as glass or a screen"]
         seen_damage.add(material)
     return []
 
