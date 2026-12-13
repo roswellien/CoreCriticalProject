@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "frontend/core_critical/renderer/normal_storage.hpp"
 #include "frontend/core_critical/renderer/resource_timing.hpp"
 #include "frontend/core_critical/renderer/texture_memory_report.hpp"
 #include "frontend/core_critical/renderer/texture_staging.hpp"
@@ -111,6 +112,45 @@ unsigned replicate(unsigned value, unsigned bits) {
 }
 std::uint32_t texel(unsigned red, unsigned green, unsigned blue, unsigned alpha) {
   return red | green << 8 | blue << 16 | alpha << 24;
+}
+
+void check_normal_storage() {
+  namespace normal = mw34::normal_storage;
+
+  const std::array<std::uint32_t, 2> flat = {texel(128, 128, 255, 255), texel(128, 128, 255, 255)};
+  check(normal::qualifies_for_two_channels(flat.data(), flat.size()), "Flat normal map qualifies");
+
+  const std::array<std::uint32_t, 2> translucent = {texel(128, 128, 255, 255),
+                                                    texel(128, 128, 255, 254)};
+  check(!normal::qualifies_for_two_channels(translucent.data(), translucent.size()),
+        "One alpha 254 texel rejects the map");
+
+  const std::uint32_t blue_two_off = texel(204, 128, 228, 255);
+  check(normal::qualifies_for_two_channels(&blue_two_off, 1), "Blue two bytes off qualifies");
+
+  const std::uint32_t blue_three_off = texel(204, 128, 227, 255);
+  check(!normal::qualifies_for_two_channels(&blue_three_off, 1),
+        "Blue three bytes off rejects the map");
+
+  const std::uint32_t neutral = texel(128, 128, 255, 255);
+  check(normal::qualifies_for_two_channels(&neutral, 1), "Neutral texel qualifies");
+
+  const std::uint32_t blue_zero = texel(128, 128, 0, 255);
+  check(!normal::qualifies_for_two_channels(&blue_zero, 1),
+        "Neutral texel with blue zero rejects the map");
+
+  const std::array<std::uint32_t, 3> odd = {texel(128, 128, 255, 255), texel(204, 128, 230, 255),
+                                            texel(128, 204, 224, 255)};
+  check(!normal::qualifies_for_two_channels(odd.data(), odd.size()),
+        "Odd map checks the final texel");
+
+  const std::array<std::uint32_t, 3> pack_input = {texel(1, 2, 30, 40), texel(51, 62, 70, 80),
+                                                   texel(91, 102, 110, 120)};
+  std::array<unsigned char, 7> packed = {0, 0, 0, 0, 0, 0, 0xa5};
+  normal::pack_two_channels(packed.data(), pack_input.data(), pack_input.size());
+
+  const std::array<unsigned char, 7> expected = {1, 2, 51, 62, 91, 102, 0xa5};
+  check(packed == expected, "Packer writes red then green for every texel");
 }
 
 // Every 16-bit value of one format, widened one way into RGBA8, packs back to
@@ -283,6 +323,7 @@ int main() {
   check_memory_line_totals();
   check_memory_line_sizes();
   check_periodic_gate();
+  check_normal_storage();
   check_pack_formats();
   check_staging_sizes();
   check_sources_and_rule();
