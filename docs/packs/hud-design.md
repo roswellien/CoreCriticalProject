@@ -186,6 +186,23 @@ The owner settled the details the same day:
 "Sensor range" is the player mech's sensor range, not the radar's current range
 setting. The element contract must name the source value for it.
 
+**Layout decisions.** The owner took the recommendations for the layout contract in
+[section 10](#10-decisions-for-the-owner):
+
+- Decision 3: visual packs may move, scale, recolor and hide pieces, under section 3's
+  limits, without changing the match hash. Existing `hud.zrd` mods keep their current
+  classification.
+- Decision 5: the first pack wins a piece's whole layout record; artwork is resolved
+  separately. No field-by-field merging.
+- Decision 6: shared lights and damage art have one skin per shared key in v1.
+  Per-piece skins may come later as an optional extension.
+- Decision 7: packs do not move the reticle or zoom window and do not change native
+  piece order. They may size, tint and hide the indicators, and added elements get
+  two ordered layers.
+
+Decisions 4 and 8 are settled for enemy loadout above; the rest of the element value
+list stays for the element contract.
+
 **Order.** Unchanged from 2026-11-28. PR #959 removes the blocker that section names:
 damage static no longer forces the whole-frame fallback once it merges.
 
