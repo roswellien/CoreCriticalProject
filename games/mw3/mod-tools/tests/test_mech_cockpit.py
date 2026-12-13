@@ -8,15 +8,22 @@ mech_orion.flt.json; nothing from it is written anywhere but a temporary folder)
 
 import copy
 import json
+import math
+import os
+import re
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mech_model_converter import ConversionError, convert, core
-from mech_model_converter.data import CockpitError
-from test_mech_model_converter import fixture
+from mech_model_converter import ConversionError, cockpit, convert, core
+from mech_model_converter.data import CockpitError, identity, multiply, point
+from mech_model_converter.glb import Glb
+from test_mech_model_converter import fixture, glb_bytes, glb_fixture
 
 REPO = Path(__file__).resolve().parents[4]
 
@@ -33,6 +40,38 @@ def cockpit_section():
         "glass": ["Canopy"],
         "screens": [{"slot": 0, "material": "Screen"}],
         "base": {"mode": "generate"},
+    }
+
+
+def triangle(points, material, name="Cockpit", normal=None):
+    """One normalized-scene object: a triangle with its face normal unless one is given."""
+    if normal is None:
+        a, b, c = points
+        ab = [b[k] - a[k] for k in range(3)]
+        ac = [c[k] - a[k] for k in range(3)]
+        normal = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ]
+    uvs = ([0, 0], [1, 0], [0, 1])
+    vertices = [
+        {"position": list(p), "normal": list(normal), "uv": list(uv), "weights": []}
+        for p, uv in zip(points, uvs)
+    ]
+    return {"name": name, "material": material, "vertices": vertices}
+
+
+def cockpit_scene(eye=(0.0, 0.0, 0.0)):
+    """Identity-torso scene: frame, canopy and screen triangles around the eye."""
+    return {
+        "version": 1,
+        "objects": [
+            triangle([(1, 0, 0), (0, 1, 0), (0, 0, 1)], "Frame"),
+            triangle([(2, -1, -1), (2, 1, -1), (2, 0, 1)], "Canopy"),
+            triangle([(1, -1, 0), (1, 0, 0), (1, -1, 1)], "Screen"),
+        ],
+        "markers": {"cockpit_eye": list(eye)},
     }
 
 
@@ -179,6 +218,257 @@ class CockpitSectionTests(unittest.TestCase):
         self.assertEqual(
             schema["$defs"]["cockpit"]["required"], ["source", "materials", "glass", "base"]
         )
+
+
+class CockpitHdTests(unittest.TestCase):
+    def setUp(self):
+        self.project, _ = fixture()
+        self.project["cockpit"] = cockpit_section()
+        core._project(self.project)
+
+    def convert(self, scene=None, project=None):
+        return cockpit.hd_cockpit(project or self.project, scene or cockpit_scene(), Path("."))
+
+    def test_axis_map_matches_the_runtime(self):
+        header = (
+            REPO / "runtime/mw3-re/src/frontend/core_critical/renderer/donor_retarget.hpp"
+        ).read_text("utf-8")
+        match = re.search(r"inline Mat axis\(\) \{ return \{([^}]*)\}; \}", header)
+        self.assertIsNotNone(match)
+        values = [float(v) for v in match.group(1).split(",")]
+        self.assertEqual(values, cockpit.NATIVE_TO_DONOR)
+        self.assertEqual(multiply(cockpit.DONOR_TO_NATIVE, cockpit.NATIVE_TO_DONOR), identity())
+
+    def test_world_rest_pose_to_torso_space(self):
+        # Hand-computed: N maps source (4, 5, 6) to donor (-11, -6, 13) (axes -Z,-X,+Y,
+        # units 2, offset 1,2,3). The torso rest is a 90 degree turn about donor +Z at
+        # (1, 2, 3); undoing it gives (-8, 12, 10); native axes (-y, z, -x) = (-12, 10, 8).
+        project = copy.deepcopy(self.project)
+        project["normalization"] = {"axes": ["-Z", "-X", "+Y"], "units": 2, "offset": [1, 2, 3]}
+        torso = next(r for r in project["rig"]["references"] if r["name"] == "torso")
+        torso["rest"] = [0, -1, 0, 1, 1, 0, 0, 2, 0, 0, 1, 3, 0, 0, 0, 1]
+        transform = cockpit.torso_transform(project)
+        for actual, expected in zip(point(transform, [4, 5, 6]), [-12, 10, 8]):
+            self.assertAlmostEqual(actual, expected, places=9)
+        # Source +Y is donor +Z after N; the turn keeps it; native +Y.
+        direction = cockpit._direction(transform, [0, 1, 0], "test")
+        for actual, expected in zip(direction, [0, 1, 0]):
+            self.assertAlmostEqual(actual, expected, places=9)
+        scene = cockpit_scene(eye=(4, 5, 6))
+        hd = self.convert(scene, project)
+        for actual, expected in zip(hd.eye, [-12, 10, 8]):
+            self.assertAlmostEqual(actual, expected, places=6)
+
+    def test_mirrored_normalization_swaps_winding(self):
+        plain = self.convert().triangles["Frame"]
+        project = copy.deepcopy(self.project)
+        project["normalization"]["axes"] = ["+X", "+Y", "-Z"]
+        mirrored = self.convert(project=project).triangles["Frame"]
+        # Identity torso: native = (-y, z, -x) of the donor point.
+        self.assertEqual(
+            [c[0] for c in plain], [[-0.0, 0.0, -1.0], [-1.0, 0.0, -0.0], [-0.0, 1.0, -0.0]]
+        )
+        self.assertEqual(
+            [c[0] for c in mirrored], [[-0.0, 0.0, -1.0], [-0.0, -1.0, -0.0], [-1.0, -0.0, -0.0]]
+        )
+
+    def test_bwmesh2_textures_and_marks(self):
+        hd = self.convert()
+        batches, bindings, images = cockpit.check_hd(hd)
+        self.assertEqual(
+            [(owner, visibility, len(corners)) for owner, visibility, corners in batches],
+            [
+                ("cockpit", "walker_cpit_frame", 3),
+                ("cockpit", "walker_cpit_glass", 3),
+                ("cockpit", "walker_cpit_screen0", 3),
+            ],
+        )
+        self.assertEqual(bindings, [0, 1, 2])
+        self.assertEqual([image[0] for image in images], [b[1] for b in batches])
+        self.assertEqual(
+            hd.marks,
+            {
+                "version": 1,
+                "glass": ["walker_cpit_glass"],
+                "screens": [{"slot": 0, "material": "walker_cpit_screen0"}],
+            },
+        )
+        self.assertEqual(hd.mesh[:8], b"BWMESH2\0")
+        self.assertEqual(struct.unpack_from("<I", hd.mesh, 8), (3,))
+        with patch.object(core, "MAX_CORNERS", 3):
+            scene = cockpit_scene()
+            scene["objects"].append(triangle([(1, 0, 1), (0, 1, 1), (0, 0, 2)], "Frame"))
+            self.assertEqual(len(cockpit.read_mesh2(self.convert(scene).mesh)), 4)
+        with patch.object(core, "MAX_BATCHES", 2), self.assertRaises(CockpitError) as raised:
+            self.convert()
+        self.assertEqual(raised.exception.code, "cockpit-limit")
+
+    def test_scene_refusals(self):
+        def refused(mutate, code):
+            scene = cockpit_scene()
+            mutate(scene)
+            with self.assertRaises(CockpitError) as raised:
+                self.convert(scene)
+            self.assertEqual(raised.exception.code, code, str(raised.exception))
+
+        refused(lambda s: s.pop("markers"), "cockpit-eye-missing")
+        refused(lambda s: s["markers"].update(other=[0, 0, 0]), "cockpit-geometry-invalid")
+        refused(lambda s: s["objects"].pop(), "cockpit-mark-unused")
+        refused(lambda s: s["objects"][0].update(material="Steel"), "cockpit-material-unmapped")
+        refused(
+            lambda s: s["objects"][0]["vertices"][0].update(normal=[0, 0, 0]),
+            "cockpit-geometry-invalid",
+        )
+        refused(lambda s: s["objects"][0]["vertices"].pop(), "cockpit-geometry-invalid")
+        project = copy.deepcopy(self.project)
+        project["cockpit"]["objects"] = ["Other"]
+        with self.assertRaises(CockpitError) as raised:
+            self.convert(project=project)
+        self.assertEqual(raised.exception.code, "cockpit-source-invalid")
+
+    def test_eye_text_and_definition_line(self):
+        texts, values = cockpit.format_eye([-0.0, 0.019999999999999574, -1.2345678])
+        self.assertEqual(texts, ["0.0", "0.02", "-1.234568"])
+        self.assertEqual(values[1], struct.unpack("<f", struct.pack("<f", 0.02))[0])
+        self.assertEqual(
+            cockpit.definition_line(texts),
+            '"camera" ("attach" ("desired_pos" (0.0 0.02 -1.234568)))',
+        )
+        self.assertEqual(cockpit.format_eye([1e-7, 2, 1e-6])[0], ["0.0", "2.0", "0.000001"])
+
+    def test_stock_mode_fits_the_stock_eye(self):
+        project = copy.deepcopy(self.project)
+        project["cockpit"]["base"] = {"mode": "stock", "stock_eye": [0, 1.75, 0], "scale": 2}
+        scene = cockpit_scene(eye=(1, 0, 0))
+        hd = self.convert(scene, project)
+        self.assertEqual(hd.eye, [0.0, 1.75, 0.0])
+        # Source (1, 0, 0) is native (0, 0, -1); the frame corner (0, 1, 0) is native
+        # (-1, 0, 0): one unit to the side of the eye, two after scaling.
+        self.assertEqual(hd.offset, [0.0, 1.75, 1.0])
+        frame = hd.triangles["Frame"]
+        self.assertEqual(frame[0][0], [0.0, 1.75, 0.0])
+        for actual, expected in zip(frame[1][0], [-2.0, 1.75, 2.0]):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_glb_markers(self):
+        document, binary = glb_fixture()
+        document["nodes"].append({"name": "cockpit_eye", "translation": [1, 2, 3]})
+        document["scenes"][0]["nodes"].append(2)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "eye.glb"
+            path.write_bytes(glb_bytes(document, binary))
+            self.assertEqual(Glb(path).markers("cockpit_eye"), [[1.0, 2.0, 3.0]])
+            self.assertEqual(Glb(path).markers("missing"), [])
+            document["nodes"].append({"name": "cockpit_eye"})
+            document["scenes"][0]["nodes"].append(3)
+            path.write_bytes(glb_bytes(document, binary))
+            self.assertEqual(len(Glb(path).markers("cockpit_eye")), 2)
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_CONVERTER_READER"), "set MW3_CONVERTER_READER for native round trip"
+    )
+    def test_native_reader_reads_the_cockpit(self):
+        hd = self.convert()
+        with tempfile.TemporaryDirectory() as folder:
+            mesh, textures = Path(folder) / "c.bwmesh", Path(folder) / "c.bwtex"
+            mesh.write_bytes(hd.mesh)
+            textures.write_bytes(hd.textures)
+            command = [os.environ["MW3_CONVERTER_READER"], "--check", str(mesh), str(textures)]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("BWMESH2: 3 batches; BWTEX1: 3 images", result.stdout)
+            mesh.write_bytes(hd.mesh[:-1])
+            broken = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertNotEqual(broken.returncode, 0)
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COCKPIT_STOCK"), "set MW3_COCKPIT_STOCK for the stock round trip"
+    )
+    def test_stock_cockpit_round_trip(self):
+        """Place the Orion cockpit in donor world the way the runtime would and convert it back.
+
+        Pins the axis signs against real data; reads your own decoded files only.
+        """
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "muzzle-marker-studio"))
+        from build_firepoint_pack import local_frame
+
+        stock = Path(os.environ["MW3_COCKPIT_STOCK"])
+        controller = json.loads((stock / "mech_orion.flt.json").read_text("utf-8"))
+        hud = json.loads((stock / "mech_orion_hud.flt.json").read_text("utf-8"))
+        nodes = controller["nodes"]
+        names = [node["name"] for node in nodes]
+
+        def world(index):
+            pose = local_frame(nodes[index])
+            while nodes[index]["parent_indices"]:
+                index = nodes[index]["parent_indices"][0]
+                pose = local_frame(nodes[index]) @ pose
+            return [float(v) for v in pose.flatten()]
+
+        torso_native = world(names.index("torso"))
+        hip_native = world(names.index("hip"))
+        axis = cockpit.NATIVE_TO_DONOR
+        inverse_axis = cockpit.DONOR_TO_NATIVE
+        torso_donor = multiply(multiply(axis, torso_native), inverse_axis)
+        place = multiply(axis, torso_native)  # cockpit root space -> donor world
+        objects, natives, window = [], [], []
+        for node in hud["nodes"]:
+            if node["model_index"] is None or node["model_index"] < 0:
+                continue
+            model = hud["models"][node["model_index"]]
+            vertices = [[v["x"], v["y"], v["z"]] for v in model["vertices"]]
+            for polygon in model["polygons"]:
+                ring = [vertices[i] for i in polygon["vertex_indices"]]
+                for k in range(1, len(ring) - 1):
+                    native = [ring[0], ring[k], ring[k + 1]]
+                    ab = [native[1][a] - native[0][a] for a in range(3)]
+                    ac = [native[2][a] - native[0][a] for a in range(3)]
+                    cross = [
+                        ab[1] * ac[2] - ab[2] * ac[1],
+                        ab[2] * ac[0] - ab[0] * ac[2],
+                        ab[0] * ac[1] - ab[1] * ac[0],
+                    ]
+                    if math.sqrt(sum(c * c for c in cross)) < 1e-9:
+                        continue
+                    donor = [point(place, p) for p in native]
+                    normal = point(place, cross, direction=True)
+                    objects.append(triangle(donor, "Frame", normal=normal))
+                    natives.append(native)
+                    # The crack and ding marks sit on the front pane (the g<n> window
+                    # node itself wraps round the sides and back of the canopy).
+                    if node["name"].startswith(("crack", "ding")):
+                        window.extend(native)
+        project = copy.deepcopy(self.project)
+        torso = next(r for r in project["rig"]["references"] if r["name"] == "torso")
+        torso["rest"] = torso_donor
+        project["cockpit"]["glass"] = ["Frame"]
+        project["cockpit"].pop("screens")
+        eye_native = [0.0, 1.75, 0.0]  # the stock Orion definition's eye
+        scene = {
+            "version": 1,
+            "objects": objects,
+            "markers": {"cockpit_eye": point(place, eye_native)},
+        }
+        hd = self.convert(scene, project)
+        converted = hd.triangles["Frame"]
+        self.assertEqual(len(converted), 3 * len(natives))
+        for index, triangle_native in enumerate(natives):
+            for corner in range(3):
+                for axis_index in range(3):
+                    self.assertAlmostEqual(
+                        converted[3 * index + corner][0][axis_index],
+                        triangle_native[corner][axis_index],
+                        delta=1e-5,
+                    )
+        self.assertEqual(cockpit.format_eye(hd.eye)[0], ["0.0", "1.75", "0.0"])
+        # Independent of the conversion: the front-pane marks lie forward (native -z) of
+        # the eye, and in donor world forward (+x) of the torso origin and above the hip.
+        self.assertTrue(window)
+        self.assertLess(sum(p[2] for p in window) / len(window), eye_native[2])
+        window_donor = [point(place, p) for p in window]
+        self.assertGreater(min(p[0] for p in window_donor), torso_donor[3])
+        hip_donor = point(axis, [hip_native[3], hip_native[7], hip_native[11]])
+        self.assertGreater(min(p[2] for p in window_donor), hip_donor[2])
 
 
 if __name__ == "__main__":
