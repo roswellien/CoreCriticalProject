@@ -363,6 +363,11 @@ class MissionLightingTests(unittest.TestCase):
                         build(packs, profile, root / 'output', '1.3.0', container='store')
                 self.assertIn('needs Python 3.14', str(caught.exception))
                 self.assertFalse((root / 'output').exists())
+            with self.subTest(case='availability check without the zstd module'):
+                # A None entry in sys.modules makes `from compression import zstd` raise
+                # ImportError, as on a Python older than 3.14.
+                with mock.patch.dict(sys.modules, {'compression': None}):
+                    self.assertFalse(repackage_environment_lighting.store_container_available())
 
     @unittest.skipUnless(sys.platform=='win32','Uses the actual installed PowerShell resolver')
     def test_training_catalog_reaches_shared_resolver(self):
