@@ -4194,7 +4194,11 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
 
 - **Field bases take damage the way your own mech does.** On the side
   you are on, a field base's hits are scaled by the difficulty like the
-  player's mech's: 70% on easy, 130% on hard (not in multiplayer). A base
+  player's mech's (x0.4 low, x0.7 medium, x1.0 high, from intensity.zrd;
+  not in multiplayer), on top of every vehicle's x2 low and x0.5 high: in
+  all, x0.8 on low, x0.7 on medium and x0.5 on high, so your bases are
+  toughest on high. A field base has one health pool of 75 (no hit
+  locations), no weapons and a top speed of 18 m/s (65 km/h). A base
   hit by your side calls friendly fire on the radio, by anyone else "under
   attack"; one destroyed calls the loss while another still stands.
   (docs/vehicles.md)
