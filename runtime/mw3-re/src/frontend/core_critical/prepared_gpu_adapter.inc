@@ -70,6 +70,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         context.near_z, context.clip_near, context.far_z})
     if (!std::isfinite(value))
       throw std::runtime_error("Nonfinite prepared projection");
+  const auto headlight_lenses = source.source_mesh_sha256.empty()
+                                    ? mw34::headlights::LensPayload{}
+                                    : capture_headlight_lenses(context, source.source_mesh_sha256);
   const auto geometry = prepared_geometry(*source.batch);
   const auto texture = prepared_texture(*source.texture, source.texture_owner);
   const auto normal = source.normal && lighting_.normals
@@ -112,6 +115,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       if (context.damage_tint_weight == 0.f)
         draw.push.mode[2] = 2U;
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
+      apply_headlight_lens_payload(draw, headlight_lenses, true);
       if (normal >= 0)
         draw.normal_texture = int(bind_texture(normal, false));
     }
@@ -187,6 +191,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     }
     draw.scissor = producer_scissor();
     apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
+    apply_headlight_lens_payload(draw, headlight_lenses, true);
     scene_.order.push_back({false, unsigned(scene_.draws.size())});
     scene_.draws.push_back(std::move(draw));
     observe_producer_draw(scene_.draws.back());

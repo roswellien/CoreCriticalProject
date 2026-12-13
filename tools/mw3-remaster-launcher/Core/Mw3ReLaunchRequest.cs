@@ -171,6 +171,8 @@ public static class Mw3ReLaunchRequest
                 ["stock_headlight_catalog"] = preview.StockHeadlightCatalog
             }
         };
+        if (contract.SupportsReplacementHeadlights)
+            ((JsonObject)request["preview"]!)["replacement_headlights"] = true;
         if (preview.MechNormalMaps is not null)
             ((JsonObject)request["preview"]!)["mech_normal_maps"] = preview.MechNormalMaps;
         if (preview.MissileExhaust is bool missileExhaust)
