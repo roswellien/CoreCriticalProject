@@ -990,6 +990,11 @@ bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float 
   return distance2 < same * same;
 }
 
+bool separate_deaths(BlastType earlier, BlastType later) {
+  auto object = [](BlastType type) { return type == BlastType::Vehicle || type == BlastType::Structure; };
+  return object(earlier) && object(later);
+}
+
 void blast_object_died(BlastType type, void* world_node, void* follow_node) {
   if (!world_node || type == BlastType::None) return;
   platform::Render3D* renderer = zvid::render3d();
@@ -1089,6 +1094,7 @@ void draw_blasts() {
                  const DiedObject* died = nullptr) {
     for (ActiveBlast& earlier : active) {
       if (!same_blast(earlier, blast, now)) continue;
+      if (died && earlier.from_death && separate_deaths(earlier.type, type)) continue;
       // A later report that knows more about what exploded (a death after
       // the sprite drew, say) gives the blast its type.
       if (earlier.type == BlastType::Sprite && type != BlastType::Sprite) earlier.type = type;
@@ -1101,6 +1107,7 @@ void draw_blasts() {
       return;
     }
     ActiveBlast started{blast, now, type};
+    started.from_death = died != nullptr;
     if (died && died->follow) {
       started.follow = died->follow;
       for (int c = 0; c < 3; ++c) started.follow_local[c] = died->follow_local[c];

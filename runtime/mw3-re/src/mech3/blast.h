@@ -76,7 +76,17 @@ struct ActiveBlast {
   // stays where it started, and the blast's place in that node's frame.
   void* follow = nullptr;
   float follow_local[3] = {};
+  // Started by a death the game reported (blast_object_died), not a script
+  // or a sprite.
+  bool from_death = false;
 };
+
+// Whether two reported deaths are always separate blasts: each vehicle,
+// field base, turret or building that dies is its own object, so two of them
+// dying close together (a convoy hit by one salvo) are two explosions, not
+// one report twice (owner, 2026-12-12: vehicles only exploded sometimes).
+// A mech's deaths are left to merge, as its arm was reported twice.
+bool separate_deaths(BlastType earlier, BlastType later);
 
 // Two reports of one blast: a death, its script and the sprite it draws. A
 // new blast closer than this to one that started less than kSameBlastSeconds

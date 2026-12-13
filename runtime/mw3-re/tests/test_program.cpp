@@ -14065,6 +14065,12 @@ TEST(modern_blast_types) {
   EXPECT(!mech3::same_blast(earlier, later, 10.2f));
   later.position[0] = 8.0f;
   EXPECT(!mech3::same_blast(earlier, later, 10.0f + mech3::kSameBlastSeconds));  // too late
+  // Two vehicles or buildings dying close together are two blasts; a mech's
+  // own reports, and anything with a sprite or script, still merge.
+  EXPECT(mech3::separate_deaths(BlastType::Vehicle, BlastType::Vehicle));
+  EXPECT(mech3::separate_deaths(BlastType::Vehicle, BlastType::Structure));
+  EXPECT(!mech3::separate_deaths(BlastType::Component, BlastType::Component));
+  EXPECT(!mech3::separate_deaths(BlastType::Sprite, BlastType::Vehicle));
 }
 
 // Ours (#939): each type of blast has its own look, and a reactor going
