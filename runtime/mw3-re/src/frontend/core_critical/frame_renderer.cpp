@@ -1217,6 +1217,9 @@ public:
       return 0;
     return fire_tracker_.live(out, capacity, local_time_);
   }
+  void wreck_fire_areas(const ::platform::Blast *areas, std::size_t count) override {
+    fire_tracker_.set_wreck_areas(areas, count);
+  }
   void note_blast(const char *line) override {
     if (line && blast_lines_logged_ < 400) {
       ++blast_lines_logged_;
@@ -2252,12 +2255,15 @@ public:
       local_lights_observe(vertices, count, state);
       return;
     }
-    // ... and so is a wreck's burning fire once the flipbook sheets are on the
+    // ... and so is a burning wreck's fire once the flipbook sheets are on the
     // GPU: the game side draws looping flames there (burning_fires). Its light
-    // stays, from the same observation.
+    // stays, from the same observation. The same fire sprite where a weapon
+    // hit a living mech is not a wreck's (FireTracker) and is drawn as it is.
+    bool observed = false;
     if (wants_modern_blasts() && blast_sheets_ready() && is_burning_fire_sprite(state)) {
-      local_lights_observe(vertices, count, state);
-      return;
+      observed = true;
+      if (local_lights_observe(vertices, count, state))
+        return;
     }
     // Ours (#895): missile exhaust flames are drawn by the shader from their
     // UVs, adding light over the scene without writing depth.
@@ -2282,7 +2288,8 @@ public:
       shade_trail_puff(vertices, shaded, state.effect_sprite.life_fraction);
       submitted = shaded;
     }
-    local_lights_observe(submitted, count, state);
+    if (!observed)
+      local_lights_observe(submitted, count, state);
     append_draw(primitive, submitted, count, state,
                 state.sharp || (state.depth_always &&
                                 !authenticated_deferred_world_draw()));

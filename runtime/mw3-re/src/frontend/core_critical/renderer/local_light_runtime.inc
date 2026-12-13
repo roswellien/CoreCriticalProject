@@ -1317,16 +1317,18 @@ void local_lights_begin() {
   local_active_ = true;
 }
 
-void local_lights_observe(const TLVertex *vertices, int count,
+// True when the sprite is a burning wreck's fire the game side draws flames
+// for (#939): the caller then leaves the sprite out.
+bool local_lights_observe(const TLVertex *vertices, int count,
                           const DrawState &state) {
   if (!bridge_config_.effect_lights || !local_active_ || state.sharp ||
       state.texture < 0 ||
       state.texture >= static_cast<int>(textures_.size()) || count <= 0) {
-    return;
+    return false;
   }
   auto it = local_catalog_.find(textures_[state.texture].surface_key);
   if (it == local_catalog_.end()) {
-    return;
+    return false;
   }
   if (!vertices || count > 1024) {
     throw std::runtime_error("local_lights_observe: invalid vertex buffer");
@@ -1353,7 +1355,7 @@ void local_lights_observe(const TLVertex *vertices, int count,
                                                    vertices[i].sx, vertices[i].sy,
                                                    vertices[i].sz, failure)
                             .c_str());
-      return;
+      return false;
     }
     points.push_back(point);
   }
@@ -1366,7 +1368,8 @@ void local_lights_observe(const TLVertex *vertices, int count,
   if (mw34::blasts::is_blast(it->second))
     blast_tracker_.observe(sprite, local_time_);
   else if (mw34::blasts::is_burning_fire(it->second))
-    fire_tracker_.observe(sprite, local_time_);
+    return fire_tracker_.observe(sprite, local_time_);
+  return false;
 }
 
 // Whether a draw is a frame of a wreck's burning fire (#939).

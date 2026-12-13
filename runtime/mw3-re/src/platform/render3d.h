@@ -297,6 +297,11 @@ class Render3D {
   // frame; a fire is listed for as long as the game keeps drawing it. The
   // game side draws modern flames there. Only while blast_sheets_ready().
   virtual std::size_t burning_fires(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The burning wrecks the game side draws flames for (#939), each as a place
+  // and, as its radius, how far across the ground its fire reaches; replaces
+  // the last call's. Only a fire sprite inside one is hidden and listed by
+  // burning_fires: elsewhere (a weapon's hit on a living mech) it is drawn.
+  virtual void wreck_fire_areas(const Blast* /*areas*/, std::size_t /*count*/) {}
   // An effect script the game started (its name), counted for the exit log so
   // the scripts behind each death can be matched to a blast type (#939).
   virtual void note_effect_script(const char* /*name*/) {}

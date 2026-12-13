@@ -1197,6 +1197,12 @@ std::vector<BlastParticle> wreck_fire_particles(const platform::Blast& fire, con
 // Everything draw_blasts keeps from frame to frame. It holds the game's nodes
 // (blasts follow a torso), so a mission's unload clears it (clear_blasts)
 // before those nodes are freed.
+// How far across the ground from a wreck's blast its fire can be: the same
+// reach that makes two reports one blast.
+static float wreck_fire_reach(const ActiveBlast& blast) {
+  return std::max(kMinSameBlastDistance, kSameBlastPerRadius * blast.blast.radius);
+}
+
 struct BlastState {
   std::vector<ActiveBlast> active;
   float last_now = 0.0f;
@@ -1322,6 +1328,21 @@ void draw_blasts() {
     if (zcls::node_world_point(static_cast<zcls::Node*>(blast.follow), place) != 0) continue;
     for (int c = 0; c < 3; ++c) blast.blast.position[c] = place[c];
   }
+  // Where each wreck whose blast leaves flames (wreck_burn_end) can be
+  // burning: the renderer hides only the fire sprites there. The same sprite
+  // where a weapon hit a mech that lives on stays the game's own (owner,
+  // 2026-12-13: turned into a wreck's flames, it lay on the ground behind the
+  // mech).
+  {
+    std::vector<platform::Blast> wreck_areas;
+    for (const ActiveBlast& blast : active) {
+      if (wreck_burn_end(blast.type) <= 0.0f) continue;
+      platform::Blast area = blast.blast;
+      area.radius = wreck_fire_reach(blast);
+      wreck_areas.push_back(area);
+    }
+    renderer->wreck_fire_areas(wreck_areas.data(), wreck_areas.size());
+  }
   // Wrecks left burning, with the sheets only (the renderer hides their
   // original fire sprite only then).
   std::vector<std::pair<std::uint64_t, float>>& fire_first_seen = state.fire_first_seen;
@@ -1366,7 +1387,7 @@ void draw_blasts() {
     float nearest2 = 0.0f;
     for (ActiveBlast& blast : active) {
       if (wreck_burn_end(blast.type) <= 0.0f) continue;
-      const float reach = std::max(kMinSameBlastDistance, kSameBlastPerRadius * blast.blast.radius);
+      const float reach = wreck_fire_reach(blast);
       // Across the ground: the blast follows the wreck's torso, the fire
       // gives the ground's height.
       const float dx = blast.blast.position[0] - fires[i].position[0];

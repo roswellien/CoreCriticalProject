@@ -169,15 +169,33 @@ private:
 // the place across the ground it was first seen at, so its flames do not
 // wander as sprites come and go, stands on the bottom of its lowest sprite,
 // and is forgotten once no sprite of it was drawn for kFireForgetSeconds.
+//
+// Only a wreck's fire is tracked. The game plays the same fire sprite where a
+// weapon hits a mech that lives on (the weapon's damage animation, zweapon.cpp
+// play_at): small flames left at the hit point that fall and go out. Turning
+// those into a wreck's looping flames left big fires on the ground behind the
+// mech (owner, 2026-12-13), so the game side names the burning wrecks each
+// frame (set_wreck_areas) and a sprite outside them stays the game's own.
 inline constexpr float kMinSameFireDistance = 12.0f;
 inline constexpr double kFireForgetSeconds = 0.5;
 inline constexpr std::size_t kMaxFires = 32;
 
 class FireTracker {
 public:
-  void observe(const SpriteSize &sprite, double time) {
+  // The burning wrecks the game side is drawing flames for: each one's place
+  // and, as its radius, how far across the ground its fire may reach. Kept
+  // until the next call.
+  void set_wreck_areas(const platform::Blast *areas, std::size_t count) {
+    areas_.assign(areas, areas + count);
+  }
+
+  // Whether a sprite is a wreck's fire: it is then tracked, and the renderer
+  // hides it for the game side's flames. False leaves the sprite to be drawn.
+  bool observe(const SpriteSize &sprite, double time) {
     if (!(sprite.radius > 0) || !std::isfinite(sprite.radius))
-      return;
+      return false;
+    if (!in_wreck_area(sprite))
+      return false;
     if (time < last_time_)
       fires_.clear(); // the clock restarted with a new mission
     last_time_ = time;
@@ -192,12 +210,14 @@ public:
         fire.last_seen = time;
         fire.radius = std::max(fire.radius, sprite.radius);
         fire.ground = std::min(fire.ground, sprite.centre[1] - sprite.radius);
-        return;
+        return true;
       }
     }
-    if (fires_.size() >= kMaxFires)
-      return;
-    fires_.push_back(Fire{next_id_++, sprite.centre, sprite.radius, sprite.centre[1] - sprite.radius, time});
+    // Past the cap a wreck's sprite is still hidden: it is in a wreck whose
+    // blast draws flames anyway.
+    if (fires_.size() < kMaxFires)
+      fires_.push_back(Fire{next_id_++, sprite.centre, sprite.radius, sprite.centre[1] - sprite.radius, time});
+    return true;
   }
 
   // Up to `capacity` fires still burning at `time`, oldest first. The id is
@@ -222,10 +242,21 @@ public:
 
   void clear() {
     fires_.clear();
+    areas_.clear();
     last_time_ = 0;
   }
 
 private:
+  bool in_wreck_area(const SpriteSize &sprite) const {
+    for (const platform::Blast &area : areas_) {
+      const float dx = area.position[0] - sprite.centre[0];
+      const float dz = area.position[2] - sprite.centre[2];
+      if (dx * dx + dz * dz < area.radius * area.radius)
+        return true;
+    }
+    return false;
+  }
+
   void forget(double time) {
     fires_.erase(std::remove_if(fires_.begin(), fires_.end(),
                                 [&](const Fire &f) { return time - f.last_seen > kFireForgetSeconds; }),
@@ -239,6 +270,7 @@ private:
     double last_seen;
   };
   std::vector<Fire> fires_;
+  std::vector<platform::Blast> areas_;
   double last_time_ = 0;
   // Fire ids start far above the blast tracker's, so a fire never shares a
   // blast's random look.

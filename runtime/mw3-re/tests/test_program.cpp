@@ -14042,9 +14042,19 @@ TEST(modern_blast_wreck_fires) {
   // Stacked above the first, as a wreck's fire column is: the same fire.
   const mw34::blasts::SpriteSize near_b{{4.0f, 9.0f, 0.0f}, 3.0f};
   const mw34::blasts::SpriteSize far{{50.0f, 0.0f, 0.0f}, 3.0f};
-  fires.observe(near_a, 1.0);
-  fires.observe(near_b, 1.0);
-  fires.observe(far, 1.0);
+  // Where a weapon hit a mech that lives on: the same sprite, no wreck there.
+  const mw34::blasts::SpriteSize hit{{200.0f, 6.0f, 0.0f}, 1.2f};
+  // Before the game side names any burning wreck, no sprite is a wreck's fire.
+  EXPECT(!fires.observe(near_a, 0.9));
+  platform::Blast wrecks[2]{};
+  wrecks[0].radius = 20.0f;
+  wrecks[1].position[0] = 50.0f;
+  wrecks[1].radius = 20.0f;
+  fires.set_wreck_areas(wrecks, 2);
+  EXPECT(fires.observe(near_a, 1.0));
+  EXPECT(fires.observe(near_b, 1.0));
+  EXPECT(fires.observe(far, 1.0));
+  EXPECT(!fires.observe(hit, 1.0));  // left for the renderer to draw as it is
   platform::Blast out[4];
   EXPECT(fires.live(out, 4, 1.1) == 2);
   EXPECT(out[0].position[0] == 0.0f && out[1].position[0] == 50.0f);
@@ -14059,9 +14069,12 @@ TEST(modern_blast_wreck_fires) {
   fires.observe(far, 120.0);
   EXPECT(fires.live(out, 4, 120.1) == 1);
   EXPECT(fires.live(out, 4, 0.1) == 0);
+  fires.set_wreck_areas(wrecks, 2);
   fires.observe(far, 1.0);
   fires.clear();
   EXPECT(fires.live(out, 4, 1.1) == 0);
+  // A mission's unload forgets the wrecks too.
+  EXPECT(!fires.observe(far, 1.2));
 }
 
 TEST(modern_blast_types) {
