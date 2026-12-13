@@ -193,12 +193,18 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
     // models each belong to one node; a model shared by several nodes would
     // take the first one's name.
     const auto *renderer = zvid::render3d();
-    if (!source.detail_looked_up && renderer) {
+    // Looked up again when ground tessellation has turned on since (the
+    // renderer's device, which decides it, may be created after the first
+    // draws), so visible ground and its tessellated shadow always agree.
+    const bool tessellate_ground = renderer && renderer->tessellated_ground();
+    if (renderer &&
+        (!source.detail_looked_up || source.detail_tessellated != tessellate_ground)) {
         source.detail_looked_up = true;
+        source.detail_tessellated = tessellate_ground;
+        source.detail_draw.reset();
         if (const auto mesh = renderer->detailed_model_mesh(
                 node.name(), source.vertices, source.count(0x14), source.count(0x10)))
-            source.detail_draw =
-                build_detail_draw(source, *mesh, renderer->tessellated_ground());
+            source.detail_draw = build_detail_draw(source, *mesh, tessellate_ground);
     }
     if (source.detail_draw && !source.detail_draw->source_unchanged(source))
         source.detail_draw.reset();

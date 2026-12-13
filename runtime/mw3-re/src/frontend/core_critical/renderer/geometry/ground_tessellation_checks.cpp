@@ -111,20 +111,47 @@ bool before(Vec3 a, Vec3 b) {
     return a.z < b.z;
 }
 
-// groundInterpolate3 for a point on the edge between corners `first` and
-// `second` of a patch: weights by corner. Without fused multiply-adds a
-// two-term sum is the same in either order; the shader marks it precise, but
-// the canonical order also keeps it identical if a compiler fused one product
-// into the addition. This mirror fuses on purpose, the worst case, so the
-// check shows the canonical order is what makes both sides agree.
-Vec3 interpolate_on_edge(const std::array<Vec3, 3> &corners, const std::array<Vec3, 3> &values,
-                         const std::array<float, 3> &weights, int first, int second) {
-    if (before(corners[second], corners[first]))
+// groundActiveCorners: the corners carrying weight in `b`, lowest position
+// first, and how many there are.
+int active_corners(const std::array<Vec3, 3> &p, const std::array<float, 3> &b, int &first,
+                   int &second) {
+    first = 0;
+    second = 1;
+    if (b[0] == 0.f) { first = 1; second = 2; }
+    else if (b[1] == 0.f) { first = 0; second = 2; }
+    else if (b[2] == 0.f) { first = 0; second = 1; }
+    else return 3;
+    if (b[first] == 0.f) return 1;
+    if (b[second] == 0.f) { second = first; return 1; }
+    if (before(p[second], p[first]))
         std::swap(first, second);
-    const Vec3 a = values[first], b = values[second];
-    const float wa = weights[first], wb = weights[second];
-    return {std::fma(a.x, wa, b.x * wb), std::fma(a.y, wa, b.y * wb),
-            std::fma(a.z, wa, b.z * wb)};
+    return 2;
+}
+
+// groundInterpolate3. Without fused multiply-adds a two-term sum is the same
+// in either order; the shader marks it precise, but the canonical order also
+// keeps it identical if a compiler fused one product into the addition. This
+// mirror fuses on purpose, the worst case, so the check shows the canonical
+// order is what makes both sides agree.
+Vec3 interpolate(const std::array<Vec3, 3> &corners, const std::array<Vec3, 3> &values,
+                 const std::array<float, 3> &b) {
+    int first, second;
+    const int count = active_corners(corners, b, first, second);
+    if (count == 1) return values[second];
+    if (count == 2) {
+        const Vec3 a = values[first], c = values[second];
+        const float wa = b[first], wc = b[second];
+        return {std::fma(a.x, wa, c.x * wc), std::fma(a.y, wa, c.y * wc),
+                std::fma(a.z, wa, c.z * wc)};
+    }
+    return values[0] * b[0] + values[1] * b[1] + values[2] * b[2];
+}
+
+// The six corner orders of a patch, as index permutations.
+constexpr int kOrders[6][3] = {{0, 1, 2}, {1, 2, 0}, {2, 0, 1}, {0, 2, 1}, {2, 1, 0}, {1, 0, 2}};
+
+template <typename T> std::array<T, 3> reorder(const std::array<T, 3> &values, int order) {
+    return {values[kOrders[order][0]], values[kOrders[order][1]], values[kOrders[order][2]]};
 }
 
 bool moves(Vec3 normal) { return dot(normal, normal) > 2.25f; }
@@ -213,12 +240,26 @@ void check(const Rules &rules) {
         const float t = std::ldexp(std::floor(unit(random) * 65536.f), -16);
         const std::array<float, 3> weights_a{1.f - t, t, 0.f};
         const std::array<float, 3> weights_b{t, 1.f - t, 0.f};
-        require(same_bits(interpolate_on_edge(corners_a, corners_a, weights_a, 0, 1),
-                          interpolate_on_edge(corners_b, corners_b, weights_b, 0, 1)),
-                "shared edge point positions differ");
-        require(same_bits(move_weight(rules, normals_a, weights_a),
-                          move_weight(rules, normals_b, weights_b)),
-                "shared edge move weights differ");
+        // Every corner order of both patches gives the same point and weight.
+        const Vec3 point = interpolate(corners_a, corners_a, weights_a);
+        const float weight = move_weight(rules, normals_a, weights_a);
+        for (int order = 0; order < 6; ++order) {
+            for (int side = 0; side < 2; ++side) {
+                const auto &corners = side == 0 ? corners_a : corners_b;
+                const auto &normals = side == 0 ? normals_a : normals_b;
+                const auto &weights = side == 0 ? weights_a : weights_b;
+                const auto ordered = reorder(corners, order);
+                const auto ordered_weights = reorder(weights, order);
+                require(same_bits(interpolate(ordered, ordered, ordered_weights), point),
+                        "shared edge point positions differ");
+                require(same_bits(interpolate(ordered, reorder(normals, order), ordered_weights),
+                                  interpolate(corners_a, normals_a, weights_a)),
+                        "shared edge normals differ");
+                require(same_bits(move_weight(rules, reorder(normals, order), ordered_weights),
+                                  weight),
+                        "shared edge move weights differ");
+            }
+        }
         if (!move0 && !move1)
             require(move_weight(rules, normals_a, weights_a) == 0.f,
                     "an edge whose corners stay moved");

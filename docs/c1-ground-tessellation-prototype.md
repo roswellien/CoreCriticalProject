@@ -26,10 +26,12 @@ GPU subdivides the ground instead, only near the camera.
   ground may be displaced and 1 unit where it must stay: on any original edge
   that is not shared by exactly two patch triangles with the same texture
   mapping (texture seams, edges against cliffs, roads, water, models left
-  original, the terrain's open border). C1: 303,800 corners may move, 7,103
-  stay. About 70% of C1's shared ground edges are texture seams (the two sides'
-  texture coordinates differ), so displacement fades to zero within a quarter
-  patch (about 3-4 m) of them.
+  original, the terrain's open border). "Same mapping" means bit-identical
+  texture coordinates: a whole number of repeats apart would sample the same
+  texels in exact arithmetic, but not bit for bit on the GPU. C1: 286,252
+  corners may move, 24,651 stay. About 70% of C1's shared ground edges are
+  texture seams (the two sides' texture coordinates differ), so displacement
+  fades to zero within a quarter patch (about 3-4 m) of them.
 - **Option.** `--cc-ground-tessellation 1` (default 0) needs
   `--cc-terrain-detail` and per-pixel lighting. With it, the model draw
   (`gmod_detail.cpp`) hands ground patches to the GPU path as their own
@@ -67,13 +69,23 @@ GPU subdivides the ground instead, only near the camera.
   texture seams and edges against other terrain stay; whole-repeat texture
   offsets still move.
 - `mw3ground_tessellation_checks` (CTest): the shaders' edge rules, written
-  out in C++ with the same float operations, over 200,000 random shared edges,
-  cameras and corner orders: identical factors (visible and shadow pass),
-  edge points and move weights, with the shader's constants read from
-  `ground_tessellation.glsl`. Removing the canonical corner order or the
-  order-independent factor makes it fail. The GPU's tessellator placing an
-  edge's points identically from both sides is the Vulkan specification's
-  invariance rule; the visual check covers it.
+  out in C++ with the same float operations (edge points with a fused
+  multiply-add, the worst case a compiler could choose), over 200,000 random
+  shared edges and cameras. Within each pass (visible and shadow), both
+  patches of a shared edge get identical factors, and in all six corner orders
+  of either patch identical edge points, normals and "may move" weights, with
+  the active corners picked from the weights as the shader does. The shader's
+  constants are read from `ground_tessellation.glsl`. Removing the canonical
+  corner order or the order-independent factor makes it fail. Not covered:
+  the GPU's tessellator placing an edge's points identically from both sides
+  (the Vulkan specification's invariance rule; the visual check covers it),
+  and bit-identical factors between the visible and shadow passes, which
+  measure the camera distance differently (camera space against world space);
+  that changes the shadow surface by far less than the shadow map's 0.1 m
+  texels and 0.05 bias, and opens no gap within either pass. Ground shadow
+  tiles keep world coordinates, so tiles sharing an edge see identical
+  inputs, and the same height samples: patch edges only let displacement
+  through where both sides' texture coordinates are bit-identical.
 
 ## Measured (RX 9070, HD Operation 1 pack, `--cc-lighting normal --cc-pom high`)
 
@@ -113,6 +125,13 @@ so it stays at full detail.
   feet hidden by the camera angle, and the scripted runs reached different
   moments of the mission, so on and off could not be compared frame for frame.
   By construction the drawn ground is within 0.1 m of where feet are placed.
+- After the review fixes (ground no longer also casting as a flat model, ground
+  shadow tiles in world coordinates, stricter seams), the crack and shadow
+  checks were repeated; the game then started on the integrated Radeon
+  instead of the RX 9070 (the RX 9070 failed the window's surface check that
+  day), so only on-against-off comparisons were made: no background through
+  the ground, shadowed ground 48.5 (on) against 48.3 (off). The frame times
+  above are from the RX 9070, before those fixes, which only remove work.
 
 ## Building and running
 

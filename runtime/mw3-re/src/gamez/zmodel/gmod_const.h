@@ -56,6 +56,10 @@ struct Model {                   // 0x60-byte slot
   // whether they have been looked up. Host fields like the above.
   std::shared_ptr<DetailDraw> detail_draw;
   bool detail_looked_up = false;
+  // Ours (#1006): whether ground tessellation was on when they were looked up.
+  // It turns on once the renderer's device exists, so a model looked up
+  // before that is looked up again.
+  bool detail_tessellated = false;
   void invalidate_render_geometry() noexcept {
     fixture_revision.reset();
     render_geometry.reset();

@@ -182,6 +182,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     const auto &material = materials[range_index];
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.draw_only_detail = context.draw_only_detail;
     draw.geometry_debug_normals = geometry_debug_;
     auto material_instance = std::make_shared<vk::ModelInstance>(*instance);
     material_instance->color = material.color;

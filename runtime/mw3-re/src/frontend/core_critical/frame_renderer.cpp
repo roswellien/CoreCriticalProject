@@ -455,8 +455,9 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
 // transform). Each mesh is cut into square tiles of kTileSize metres (by
 // triangle centre), so the shadow pass draws only the tiles that can reach
 // the map around the camera instead of whole models; a tile also stays under
-// the 65535 vertices the unindexed shadow draw allows. Vertices are stored
-// relative to the tile centre, which keeps the floats small and gives the
+// the 65535 vertices the unindexed shadow draw allows. Vertices of flat tiles
+// are stored relative to the tile centre (ground tiles, #1006, keep world
+// coordinates), which keeps the floats small and gives the
 // map's in-range test a position and a radius. A tile casts only while its
 // mesh matches the game's model in the current world, which is known once the
 // model has been drawn (looked up) at least once.
@@ -521,13 +522,21 @@ std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
           }
         const double centre[3] = {(low[0] + high[0]) / 2, (low[1] + high[1]) / 2,
                                   (low[2] + high[2]) / 2};
+        // Ground tiles keep world coordinates (identity placement): the
+        // tessellation must see each shared patch corner exactly as the
+        // neighbouring tile and the visible pass do. Flat tiles are stored
+        // relative to their centre, which keeps their floats small.
+        const bool world_space = std::get<2>(tile_key) >= 0;
+        const double origin[3] = {world_space ? 0.0 : centre[0], world_space ? 0.0 : centre[1],
+                                  world_space ? 0.0 : centre[2]};
         vk::Renderer::TerrainShadowCaster caster;
         // A key range of its own, apart from the geometry cache's hashes.
         caster.geometry.key = 0xC1D0'0000'0000'0000ull | piece_index;
         caster.geometry.hash = 0xC1D0'0000'0000'0000ull | piece_index;
         ++piece_index;
-        caster.world = {1, 0, 0, float(centre[0]), 0, 1, 0, float(centre[1]),
-                        0, 0, 1, float(centre[2])};
+        caster.world = {1, 0, 0, float(origin[0]), 0, 1, 0, float(origin[1]),
+                        0, 0, 1, float(origin[2])};
+        caster.centre = {float(centre[0]), float(centre[1]), float(centre[2])};
         double radius_squared = 0;
         caster.geometry.vertices.reserve(end - start);
         for (std::size_t i = start; i < end; ++i) {
@@ -535,12 +544,15 @@ std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
           const double x = corner.position[0] - centre[0], y = corner.position[1] - centre[1],
                        z = corner.position[2] - centre[2];
           radius_squared = std::max(radius_squared, x * x + y * y + z * z);
-          caster.geometry.vertices.push_back({float(x), float(y), float(z), corner.normal[0],
+          caster.geometry.vertices.push_back({world_space ? corner.position[0] : float(x),
+                                              world_space ? corner.position[1] : float(y),
+                                              world_space ? corner.position[2] : float(z),
+                                              corner.normal[0],
                                               corner.normal[1], corner.normal[2], corner.uv[0],
                                               corner.uv[1]});
         }
-        // A displaced tile reaches up to 0.1 m further than its flat corners.
-        caster.radius = float(std::sqrt(radius_squared)) + 0.1f;
+        // A displaced ground tile reaches up to 0.1 m beyond its flat corners.
+        caster.radius = float(std::sqrt(radius_squared)) + (world_space ? 0.1f : 0.f);
         caster.matched = entry.matched;
         caster.ground_height = std::get<2>(tile_key);
         caster.tessellation_only = !has_carved;

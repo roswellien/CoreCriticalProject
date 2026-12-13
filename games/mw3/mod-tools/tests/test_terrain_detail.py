@@ -326,18 +326,16 @@ class GroundPatchTests(unittest.TestCase):
             elif 0.0 < position[0] < 64.0:
                 self.assertEqual(length, terrain_detail.MOVABLE_NORMAL_LENGTH, position)
 
-    def test_texture_seams_stay_but_whole_repeats_move(self):
+    def test_texture_seams_stay_even_whole_repeats(self):
         build_ground(second_offset=(0.25, 0.0))
         seam = {record for record in corner_records("g4") if record[0][0] == 64.0}
         self.assertEqual({length for _, length in seam}, {1.0})
 
+        # A whole number of repeats apart samples the same texels in exact
+        # arithmetic, but not bit for bit on the GPU, so it stays too.
         build_ground(second_offset=(1.0, -2.0))
-        repeat = {
-            record
-            for record in corner_records("g4")
-            if record[0][0] == 64.0 and 0.0 < record[0][2] < 64.0
-        }
-        self.assertEqual({length for _, length in repeat}, {terrain_detail.MOVABLE_NORMAL_LENGTH})
+        repeat = {record for record in corner_records("g4") if record[0][0] == 64.0}
+        self.assertEqual({length for _, length in repeat}, {1.0})
 
     def test_edges_shared_with_other_terrain_stay(self):
         # A rock face rising from the ground's x = 128 edge, left original

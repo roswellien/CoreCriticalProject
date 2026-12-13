@@ -603,22 +603,21 @@ def _float32(value):
 
 
 def _same_texture_mapping(first, second):
-    """True when two uses of one edge sample the texture at the same points.
+    """True when two uses of one edge sample the height image at the same points.
 
     Each use is (texture name, uv at the lower welded corner, uv at the higher
-    one). The texture coordinates may differ by a whole number of repeats, the
-    same at both ends, since the textures repeat.
+    one). The texture coordinates must be the same float32 values: a whole
+    number of repeats apart would sample the same texels in exact arithmetic,
+    but the GPU's wrapped coordinate (fract(u + n) against fract(u)) loses
+    bits, so the two sides' heights, and the displaced points, could differ.
     """
     if first[0] != second[0]:
         return False
-    offsets = []
-    for end in (1, 2):
-        for axis in range(2):
-            offset = _float32(first[end][axis]) - _float32(second[end][axis])
-            if offset != round(offset):
-                return False
-            offsets.append(offset)
-    return offsets[0] == offsets[2] and offsets[1] == offsets[3]
+    return all(
+        _float32(first[end][axis]) == _float32(second[end][axis])
+        for end in (1, 2)
+        for axis in range(2)
+    )
 
 
 def _ground_seams(terrain_models, patch_texture_for):

@@ -286,6 +286,9 @@ struct Draw {
   // Renderer::set_ground_heights) of a draw-only ground patch range, drawn
   // through the tessellated ground pipeline; -1 for every other draw.
   int ground_height{-1};
+  // Ours (#1006): part of a draw-only refined terrain model (#1003), which
+  // casts sun shadows through the terrain shadow casters instead.
+  bool draw_only_detail{};
   // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
   // emit these as TL draws with no model, so this flag is what tells them apart
   // from world draws when choosing the mech or the ground normal strength.
@@ -1427,7 +1430,11 @@ public:
   struct TerrainShadowCaster {
     ModelGeometry geometry;
     std::array<float, 12> world{};
-    // Distance from the centre (world's translation) to the farthest vertex.
+    // The tile's centre in the world and the distance from it to the
+    // farthest vertex. Flat tiles store vertices relative to the centre
+    // (world's translation); ground tiles (#1006) keep world coordinates, so
+    // neighbouring tiles tessellate shared edges from identical inputs.
+    std::array<float, 3> centre{};
     float radius{};
     // True while the mesh this tile came from matches the game's model in the
     // current world (cc::geometry::TerrainDetail::find): another operation's
@@ -1467,8 +1474,12 @@ public:
           source.pixels.size() != std::size_t(source.width) * source.height)
         throw std::runtime_error("Ground height image has the wrong size");
     pending_ground_heights_ = std::move(images);
-    if (device)
+    if (device) {
+      // Outside init() frames may be in flight on the shared command pool
+      // and fence the upload reuses.
+      f.vkDeviceWaitIdle(device);
       upload_ground_heights();
+    }
   }
   std::uint64_t ground_tessellated_draws{}, ground_shadow_casters{};
 
@@ -1507,7 +1518,7 @@ private:
       barrier(texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+              VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       texture.valid = true;
       offset += source.pixels.size();
     }
@@ -4139,6 +4150,12 @@ private:
     for (const auto &d : s.draws) {
       if (!d.model || d.model->world || d.model->skin || !d.count || !sun_lit(d))
         continue;
+      // #1006: draw-only terrain (carved walls, ground patches) casts through
+      // the terrain shadow casters below, which hold the same meshes; as a
+      // model caster its whole buffer would also cast flat, under the
+      // displaced ground.
+      if (d.draw_only_detail)
+        continue;
       if (model_skipped_this_frame(d))
         continue;
       const auto &i = *d.model;
@@ -4164,11 +4181,18 @@ private:
       if (found == model_buffers.end() || !found->second.local.buffer)
         continue;
       const auto rows = mw34::sun::shadow_caster(frame.view, caster.world);
-      // rows[3] and rows[7] are the tile centre across the map, -1..1 over
-      // +-shadow_range. A tile further out than its own radius cannot touch
-      // the map: the sun's orthographic projection clips it sideways.
+      // The tile centre across the map, -1..1 over +-shadow_range. A tile
+      // further out than its own radius cannot touch the map: the sun's
+      // orthographic projection clips it sideways.
+      const double local_centre[3] = {double(caster.centre[0]) - caster.world[3],
+                                      double(caster.centre[1]) - caster.world[7],
+                                      double(caster.centre[2]) - caster.world[11]};
+      const double map_x = rows[0] * local_centre[0] + rows[1] * local_centre[1] +
+                           rows[2] * local_centre[2] + rows[3];
+      const double map_y = rows[4] * local_centre[0] + rows[5] * local_centre[1] +
+                           rows[6] * local_centre[2] + rows[7];
       const double terrain_margin = margin + caster.radius / sun.shadow_range;
-      if (std::abs(rows[3]) > terrain_margin || std::abs(rows[7]) > terrain_margin) {
+      if (std::abs(map_x) > terrain_margin || std::abs(map_y) > terrain_margin) {
         ++outside;
         continue;
       }
@@ -4184,8 +4208,12 @@ private:
         const std::array<float, 4> eye{float(m[3] - caster.world[3]),
                                        float(m[7] - caster.world[7]),
                                        float(m[11] - caster.world[11]), 0.f};
-        const double eye_distance =
-            std::sqrt(double(eye[0]) * eye[0] + double(eye[1]) * eye[1] + double(eye[2]) * eye[2]);
+        const double to_centre[3] = {double(m[3]) - caster.centre[0],
+                                     double(m[7]) - caster.centre[1],
+                                     double(m[11]) - caster.centre[2]};
+        const double eye_distance = std::sqrt(to_centre[0] * to_centre[0] +
+                                              to_centre[1] * to_centre[1] +
+                                              to_centre[2] * to_centre[2]);
         if (eye_distance - caster.radius < kGroundFlatBeyond) {
           terrain.ground_height = caster.ground_height;
           terrain.eye = eye;
