@@ -10,7 +10,7 @@ changed.
      box gives the expected messages; a file that isn't a reader.zbd, has no weapons.zrd or only beams gives a plain
      message;
   2. the game's own zbd/reader.zbd, 1.0's and 1.2's (game/mw3-1.0 and game/mw3-1.2 at the top of the repository,
-     each skipped, said so, when it isn't there): the page's STOCK table is make_stock_sums.js's for these files; each
+     each skipped, said so, when it isn't there; test_stock_diff.py checks the stock table itself): each
      reads as unchanged, that version, LRM_BG shootable only as a decimal; LRM_BG set to 1 changes only that (with
      --unzbd: unzbd reads the same edit, with --rezbd: rezbd on unzbd's JSON with that edit gives the page's bytes); a
      modded copy (a weapon changed and one added, a turret given PITCH, a file added) reads as exactly those changes,
@@ -44,7 +44,7 @@ from test_turret_edit import F, zrd_bytes, zrd_value, archive_bytes, archive_fil
 
 page_kit = tt.page_kit
 WEB = HERE / 'web'
-PAGE_FILES = page_kit.PAGE_FILES + ('reader-zbd.js', 'turret-edit.js', 'missile-edit.js')
+PAGE_FILES = page_kit.PAGE_FILES + ('reader-zbd.js', 'stock-diff.js', 'turret-edit.js', 'missile-edit.js')
 GAME = HERE.parents[1] / 'game'
 I = lambda n: ('i', n)  # noqa: E731
 
@@ -152,21 +152,16 @@ for (const [k, [w, cell]] of Object.entries(spec.reviews)) {
 for (const [k, b] of Object.entries(spec.bad)) {
   try { M.open(new Uint8Array(Buffer.from(b, 'base64'))); out.errors[k] = 'no error'; } catch (e) { out.errors[k] = e.message; }
 }
-if (spec.stock) {
-  const S = require(path.join(web, '..', 'make_stock_sums.js'));
-  out.stockSame = JSON.stringify(S.table(spec.stock[0], spec.stock[1])) === JSON.stringify(M.stock());
-}
 fs.writeFileSync(path.join(outDir, 'out.json'), JSON.stringify(out));
 '''
 
 
-def node_run(web, zbd, out, edits, reviews=None, bad=None, stock=None):
+def node_run(web, zbd, out, edits, reviews=None, bad=None):
     out.mkdir(parents=True, exist_ok=True)
     spec = out / 'spec.json'
     spec.write_text(json.dumps({'edits': {k: v[0] for k, v in edits.items()},
                                 'reviews': {k: v[:2] for k, v in (reviews or {}).items()},
-                                'bad': {k: base64.b64encode(v).decode() for k, v in (bad or {}).items()},
-                                'stock': stock}))
+                                'bad': {k: base64.b64encode(v).decode() for k, v in (bad or {}).items()}}))
     r = run(['node', '-e', NODE_RUN, str(web), str(zbd), str(out), str(spec)], timeout=600)
     if r.returncode:
         return None, f'the page\'s code failed: {r.stderr.strip()[-400:]}'
@@ -289,8 +284,7 @@ def check_game(web, tmp, unzbd, rezbd):
         out = tmp / f'game{version}-{web.parent.name}'
         original = reader.read_bytes()
         edits = {'unchanged': ({}, {}), 'LRM_BG to 1': ({'LRM_BG': '1'}, {'LRM_BG': [I(1)]})}
-        stock = [str(p) for p in paths] if all(p.is_file() for p in paths) else None
-        got, err = node_run(web, reader, out, edits, stock=stock)
+        got, err = node_run(web, reader, out, edits)
         if err:
             bad.append(f'game {version}: {err}')
             continue
@@ -300,8 +294,6 @@ def check_game(web, tmp, unzbd, rezbd):
             bad.append(f'game {version}: the game\'s own file reads as changed: {json.dumps(m)[:300]}')
         if [(s['name'], s['health']['state']) for s in m['shootable']] != [('LRM_BG', 'decimal')]:
             bad.append(f'game {version}: shootable: {m["shootable"]}')
-        if stock and not got.get('stockSame'):
-            bad.append(f'game {version}: the page\'s STOCK table isn\'t make_stock_sums.js\'s for the game\'s files')
         base_json = None
         if unzbd:
             base_json, e = tt.unzbd_json(unzbd, reader, out)
@@ -383,7 +375,6 @@ def copy_web(dst, replace=None):
     dst.mkdir(parents=True)
     for f in PAGE_FILES:
         shutil.copyfile(WEB / f, dst / f)
-    shutil.copyfile(HERE / 'make_stock_sums.js', dst.parent / 'make_stock_sums.js')
     if replace:
         f, old, new = replace[:3]
         src = (WEB / f).read_text()
@@ -398,13 +389,10 @@ BREAKS = [  # (file, old, new): parts 1 and 2 must catch each
     ('missile-edit.js', "var n = Number(s), v = { t: R.INT, v: n };", "var n = Number(s), v = { t: R.FLOAT, v: n };"),
     ('missile-edit.js', "return !hasKey(p.def, 'BEAM');", "return true;"),
     ('missile-edit.js', "    if (x.t === R.FLOAT) {", "    if (false) {"),
-    ('missile-edit.js', "return s[1] === sum ? '1.2' : s[0] === sum ? '1.0' : null;", "return s[0] === sum ? '1.2' : s[1] === sum ? '1.0' : null;"),
-    ('missile-edit.js', "out[w[2]][p.name] = crc32(R.writeZrd(p.def));", "out[w[2]][p.name] = crc32(R.writeZrd(list([p.def])));"),
     ('missile-edit.js', "if (hit) hit.at.items.splice(hit.i, 2);", "if (hit) hit.at.items.splice(hit.i, 1);"),
     ('missile-edit.js', "    if (n < 1) return", "    if (n < 0) return"),
     ('missile-edit.js', "&& boxError(r.cells.health)) return;", ") {}"),
     ('missile-edit.js', "if (lim && lim.t === R.LIST && find(lim, 'PITCH'))", "if (lim && lim.t === R.LIST && find(lim, 'YAW'))"),
-    ('missile-edit.js', "    \"weapons.zrd\": [", "    \"weapons.zrdx\": ["),
 ]
 PAGE_BREAKS = [  # part 3 must catch each
     ('missile-edit.js', "inp.addEventListener('input', function () { r.cells.health = inp.value; refresh(); });",
@@ -434,7 +422,7 @@ def main(argv):
         for v in ('1.0', '1.2'):
             if v in done:
                 ok = not [f for f in failures if f.startswith(f'game {v}')]
-                what = 'unchanged, STOCK table, LRM_BG edit, a modded copy\'s changes kept' + (', unzbd' if unzbd else '') + (', rezbd' if rezbd else '')
+                what = 'unchanged, LRM_BG edit, a modded copy\'s changes kept' + (', unzbd' if unzbd else '') + (', rezbd' if rezbd else '')
                 print(f'game {v} reader.zbd: {what if ok else "failures"}')
             else:
                 print(f'no game/mw3-{v}: that part was skipped')

@@ -8,6 +8,7 @@
   var node = typeof module !== 'undefined' && module.exports;
   var R = node ? require('./reader-zbd.js') : root.ReaderZbd;
   var MC = node ? require('./mech-check.js') : root.MechCheck;
+  function SD() { return node ? require('./stock-diff.js') : root.StockDiff; }  // what's already changed (optional on the page)
   var FILE = 'aiTurrets.zrd';
   var FIELDS = ['health', 'yawLo', 'yawHi', 'pitchLo', 'pitchHi'];
   var NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
@@ -211,7 +212,22 @@
     }
     var r = rows(tree);
     if (!r.length) throw new Error('aiTurrets.zrd in this reader.zbd holds no turrets (no TURRET list of names and definitions).');
-    return { archive: archive, index: index, tree: tree, rows: r };
+    return { archive: archive, index: index, tree: tree, rows: r, stock: stockOf(archive.entries[index], tree) };
+  }
+
+  // aiTurrets.zrd and each turret against the game's: { file: stock-diff's zrdFile, turrets: its entries('turrets') },
+  // or null without stock-diff.js.
+  function stockOf(entry, tree) {
+    var sd = SD();
+    return sd ? { file: sd.zrdFile(entry.name, entry.data), turrets: sd.entries('turrets', tree) } : null;
+  }
+
+  function stockGroups(st) {
+    var sd = SD();
+    if (st.file.state === 'stock') return [{ head: 'aiTurrets.zrd is as in ' + sd.baseText(st.file.version) + ': no turret has been changed yet.', items: [] }];
+    var g = sd.entryGroups('turrets', st.turrets);
+    if (!g.length) g.push({ head: 'Every turret is as in the game; something else in aiTurrets.zrd was changed.', items: [] });
+    return g;
   }
 
   // The whole reader.zbd with the edited rows, every other file as it came.
@@ -224,7 +240,7 @@
   function changed(a, b) { return FIELDS.some(function (c) { return (a.cells[c] || '').trim() !== (b.cells[c] || '').trim(); }); }
 
   var api = { open: open, save: save, rows: rows, apply: apply, review: review, boxErrors: boxErrors, show: show,
-              find: find, FIELDS: FIELDS };
+              find: find, stockGroups: stockGroups, FIELDS: FIELDS };
   if (node) { module.exports = api; return; }
   root.TurretEdit = api;
   if (typeof document === 'undefined') return;
@@ -322,6 +338,7 @@
         'A turret\'s row applies to every turret whose name starts with it (tur_srm is tur_srm01 to tur_srm08), in every mission.'
       ].forEach(function (t) { legend.appendChild(el('li', '', t)); });
       work.appendChild(legend);
+      if (opened.stock) work.appendChild(SD().panel(stockGroups(opened.stock)));
       var general = el('div', 'te-general');
       work.appendChild(general);
       var scroll = el('div', 'te-scroll'), table = el('table', 'te-table'), head = el('tr');
@@ -334,7 +351,9 @@
       var inputs = {}, trs = {}, notes = {};
       edited.forEach(function (r, k) {
         var tr = el('tr'), orig = opened.rows[k];
-        tr.appendChild(el('td', 'te-name', r.name));
+        var nameCell = el('td', 'te-name', r.name), was = opened.stock ? opened.stock.turrets.state[r.name] : null;
+        if (was === 'changed' || was === 'added') nameCell.setAttribute('data-was', was);  // shown by the stylesheet, so the cell's text stays the name
+        tr.appendChild(nameCell);
         tr.appendChild(el('td', 'te-weapon', orig.weapon || 'none'));
         inputs[r.at] = {};
         FIELDS.forEach(function (c) {

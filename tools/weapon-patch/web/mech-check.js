@@ -2422,6 +2422,22 @@
       }, 30);
     }
 
+    // What in the given files is already changed from the game's (stock-diff.js, when it is on the page): each reader
+    // file (.zrd.json) by its contents, and Mech3Msg.dll.
+    function stockGroups(files, dll) {
+      var sd = root.StockDiff;
+      if (!sd) return [];
+      var zrds = Object.keys(files).filter(function (f) { return /\.zrd\.json$/i.test(f); });
+      var out = sd.fileGroups(zrds.map(function (f) { return sd.zrdFile(f, files[f]); }));
+      if (dll) {
+        var v = sd.dll(dll[1]);
+        out.push({ head: 'Mech3Msg.dll is ' + (v ? 'the ' + v + ' game\'s own.' : 'not the 1.0 or 1.2 game\'s own (changed, or another language\'s).'), items: [] });
+      }
+      var other = Object.keys(files).length - zrds.length;
+      if (out.length && other) out.push({ head: 'Models, scripts and anim metadata aren\'t compared with the game\'s yet (' + other + ' ' + plural(other, 'file', 'files') + ').', items: [] });
+      return out;
+    }
+
     function item(p) {
       var li = el('li', 'wc-p wc-' + p.severity);
       var head = el('div', 'wc-head');
@@ -2452,6 +2468,8 @@
       });
       sum.appendChild(el('span', '', parts.join(', ') + ' · checked in ' + (ms / 1000).toFixed(1) + ' s'));
       results.appendChild(sum);
+      var already = stockGroups(files, dll);
+      if (already.length) results.appendChild(root.StockDiff.panel(already));
       var order = [];
       ps.forEach(function (p) { if (order.indexOf(p.file) < 0) order.push(p.file); });
       var rank = { error: 0, warning: 1, note: 2 };

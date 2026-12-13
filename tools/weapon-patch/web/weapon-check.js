@@ -995,6 +995,36 @@
   ];
   var FILE_KEYS = { 'weapons.json': 'weapons', 'weapon-rows.txt': 'rows', 'sounds.zrd.json': 'sounds', 'soils.zrd.json': 'soils' };
 
+  // What in the given files is already changed from the game's (stock-diff.js, when it is on the page):
+  // weapons.json's weapons, sounds.zrd.json and soils.zrd.json as files, and Mech3Msg.dll.
+  function stockGroups(state) {
+    var sd = root.StockDiff, out = [];
+    if (!sd) return out;
+    if (state.weapons !== null) {
+      var tree = null;
+      try { tree = sd.fromJson(state.weapons); } catch (e) { tree = null; }
+      if (tree) {
+        var w = sd.entries('weapons', tree), f = sd.zrdFile('weapons.zrd.json', tree);
+        if (f.state === 'stock') out.push({ head: 'weapons.json is as in ' + sd.baseText(f.version) + ': no weapon has been changed yet.', items: [] });
+        else {
+          out.push({ head: 'weapons.json: ' + w.same.length + ' of the game\'s weapons as they were.', items: [] });
+          out = out.concat(sd.entryGroups('weapons', w));
+        }
+      }
+    }
+    [['sounds', 'sounds.zrd.json'], ['soils', 'soils.zrd.json']].forEach(function (k) {
+      if (state[k[0]] === null) return;
+      var r = sd.zrdFile(k[1], state[k[0]]);
+      out.push({ head: k[1] + (r.state === 'stock' ? ' is as in ' + sd.baseText(r.version) + '.' : r.state === 'changed' ?
+        ' is changed from the game\'s.' : ' couldn\'t be read to compare.'), items: [] });
+    });
+    if (state.dll !== null) {
+      var v = sd.dll(state.dll);
+      out.push({ head: 'Mech3Msg.dll is ' + (v ? 'the ' + v + ' game\'s own.' : 'not the 1.0 or 1.2 game\'s own (changed, or another language\'s).'), items: [] });
+    }
+    return out;
+  }
+
   function slotFor(name) {  // a dropped file's slot, by its name
     var n = name.toLowerCase(), key = /\.dll$/.test(n) ? 'dll' : /\.txt$/.test(n) ? 'rows' :
       /^sounds.*\.json$/.test(n) ? 'sounds' : /^soils.*\.json$/.test(n) ? 'soils' : /\.json$/.test(n) ? 'weapons' : null;
@@ -1158,6 +1188,8 @@
       sum.appendChild(el('strong', 'display', errors ? errors + ' ' + plural(errors, 'problem', 'problems') : 'No problems found'));
       if (parts.length) sum.appendChild(el('span', '', parts.join(' · ')));
       results.appendChild(sum);
+      var already = stockGroups(state);
+      if (already.length) results.appendChild(root.StockDiff.panel(already));
 
       var early = ps.filter(function (p) { return p.code === 'S3'; })[0];
       if (early) {

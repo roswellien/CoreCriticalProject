@@ -41,7 +41,7 @@ import test_gamez_page as page_kit  # noqa: E402  (Chrome, Node with WebSocket, 
 
 WEB = HERE / 'web'
 JS = ('reader-zbd.js', 'turret-edit.js', 'mech-check.js', 'weapon-check.js')
-PAGE_FILES = page_kit.PAGE_FILES + ('reader-zbd.js', 'turret-edit.js')
+PAGE_FILES = page_kit.PAGE_FILES + ('reader-zbd.js', 'stock-diff.js', 'turret-edit.js')
 FIELDS = ('health', 'yawLo', 'yawHi', 'pitchLo', 'pitchHi')
 
 # ---- this test's own reader and writer of the formats (mech3ax's archive version one and reader values) ----

@@ -748,11 +748,11 @@
 
     function reset() {  // parse the files again: the world as given, no edits
       files = Check.classify(entries);
-      world = null; known = null; weapons = null; changes = [];
+      world = null; known = null; weapons = null; changes = []; already = null; compared++;
       if (!entries.length) fromZbd = false;
       var have = FILES.every(function (f) { return f in files; });
       if (have) {
-        try { world = worldFromFiles(files); known = recognize(world); } catch (e) {
+        try { world = worldFromFiles(files); known = recognize(world); compareStock(world, known); } catch (e) {
           said = 'These aren\'t valid JSON: ' + (e.message || e) + ' Use the check above to find where.';
         }
       }
@@ -760,6 +760,20 @@
         try { weapons = JSON.parse(files['weapons.json']); } catch (e) { said = 'weapons.json isn\'t valid JSON: use the check above to find where.'; }
       }
       render();
+    }
+
+    // What's already changed in the world as given, against the game's (stock-diff.js, when it is on the page).
+    var already = null, compared = 0;
+    function compareStock(w, name) {
+      var sd = root.StockDiff, mine = ++compared;
+      already = null;
+      if (!sd) return;
+      var hw = sd.hashWorld(w);
+      sd.worlds().then(function (t) {
+        if (mine !== compared) return;
+        already = sd.worldGroups(sd.world(name, hw, t));
+        render();
+      }, function () {});
     }
 
     var ctl = null;
@@ -776,6 +790,7 @@
         return;
       }
       work.appendChild(el('p', 'wc-p ge-world', worldLine(known)));
+      if (already) work.appendChild(root.StockDiff.panel(already, 'Already changed in this world'));
       var form = el('div', 'ge-form');
       work.appendChild(form);
       buildForm(form);

@@ -1191,6 +1191,23 @@
       return li;
     }
 
+    // What's already changed in the gamez given, against the game's world it is most like (stock-diff.js, when it is
+    // on the page). Needs textures, materials, models and nodes.
+    function compareStock(spot) {
+      var sd = root.StockDiff, mine = run;
+      if (!sd || !sd.KINDS.every(function (k) { return own(files, k + '.json'); })) return;
+      var hw;
+      try {
+        var w = {};
+        sd.KINDS.forEach(function (k) { w[k] = JSON.parse(files[k + '.json'].replace(/^\ufeff/, '')); });
+        hw = sd.hashWorld(w);
+      } catch (e) { return; }
+      sd.worlds().then(function (t) {
+        if (mine !== run) return;
+        spot.appendChild(sd.panel(sd.worldGroups(sd.world(null, hw, t)), 'Already changed in this world'));
+      }, function () {});
+    }
+
     function count(ps, sev) { return ps.filter(function (p) { return p.severity === sev; }).length; }
 
     function show(r, ms) {
@@ -1207,6 +1224,9 @@
       });
       sum.appendChild(el('span', '', parts.join(', ') + ' · checked in ' + (ms / 1000).toFixed(1) + ' s'));
       results.appendChild(sum);
+      var spot = el('div');
+      results.appendChild(spot);
+      compareStock(spot);
       var order = FILES.concat(['weapons.json', ANIM_META]);
       ps.forEach(function (p) { if (order.indexOf(p.file) < 0) order.push(p.file); });
       order.forEach(function (f) {

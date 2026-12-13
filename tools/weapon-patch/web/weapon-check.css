@@ -100,5 +100,6 @@
 .wcheck .te-legend { margin-top: 12px; }
 .wcheck .me-already { margin: 12px 0; padding: 4px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .wcheck .me-already h3, .wcheck h3.display { margin: 14px 0 4px; font-size: 18px; }
+.wcheck .te-name[data-was]::after { content: ' ' attr(data-was); margin-left: 6px; color: var(--muted); font-style: italic; font-size: 12px; }
 .wcheck .me-list { columns: 3 14ch; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
 .wcheck .me-all { display: block; margin: 8px 0; color: var(--muted); font-size: 14px; cursor: pointer; }

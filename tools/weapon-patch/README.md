@@ -435,16 +435,43 @@ The weapons check page has a table for it (`web/index.html`, "Your reader.zbd"; 
 
 1. Keep a copy of the game's `zbd/reader.zbd`, modded or not.
 2. Drop it on the table. First it lists what in it differs from the English game's own (1.0 or 1.2): each file, the
-   weapons and turrets added or changed, the shots already shootable, the turrets with `PITCH`. The page holds only
-   checksums of the game's files for this (`make_stock_sums.js` makes them from the game's `reader.zbd`), no game data.
+   weapons and turrets added or changed, the shots already shootable, the turrets with `PITCH` (see "What's already
+   changed" below).
 3. Every weapon that fires a missile is in a row with its health in flight (tick the box above the table for every shot,
    not only missiles). Type a whole number; empty a box for a shot that can't be shot down.
 4. Click Download reader.zbd and put it in the game's `zbd` folder in place of the old one.
 
 Only `weapons.zrd` changes, and in it only the weapons whose box changed: every other mod in the file is kept.
 `test_missile_edit.py` holds `web/missile-edit.js` to a made-up `reader.zbd` and, when there, the game's own 1.0 and 1.2
-files (the stock table, a modded copy's changes kept through an edit), against `unzbd` and `rezbd`, and runs the page
-in a headless Chrome.
+files (a modded copy's changes kept through an edit), against `unzbd` and `rezbd`, and runs the page in a headless
+Chrome.
+
+### What's already changed (every section of the page)
+
+Every section of the weapons check page lists what in the files given to it is already changed from the English game's
+own, 1.0's or 1.2's, so a modder sees their mods before adding to them:
+
+- weapons.json: the weapons added and the weapons changed (and how many are as they were);
+- sounds.zrd.json, soils.zrd.json, and every `.zrd.json` the mech check is given: as in the game, changed, or not one of
+  the game's files;
+- Mech3Msg.dll: the 1.0 or 1.2 game's own, or not (changed, or another language's);
+- the turret table: the turrets added or changed, each marked in its row;
+- reader.zbd (the shootable missiles section): each file changed, added or missing, the weapons and turrets;
+- a world's gamez (the world check and the world editor): each texture, material, model and node changed or added, and
+  how many fewer there are. The world is found by its contents, so a renamed folder doesn't matter.
+
+A reader file is compared by its bytes: a `.zrd.json` is read back the way `rezbd` reads it (a number with a point is
+a decimal), so a file `unzbd` wrote and nobody changed reads as unchanged, re-spaced or not, and a whole number turned
+into a decimal reads as changed (the game reads it differently). A world is compared item by item, as `mech3ax`'s
+JSON. An Object3d node's `signs` is left out: `mech3ax` works it out again when it packs, and renaming one node moves
+it in hundreds of others. A world's JSON written by a much older or newer `mech3ax` than the page's may read as changed
+throughout. Models, scripts, anim and mechlib files aren't compared yet.
+
+The page holds only checksums, never the game's data: `web/stock-diff.js` the crc32 of each reader file of every
+`reader*.zbd`, each weapon and turret, and each `Mech3Msg.dll`; `web/stock-worlds.json` 3 bytes per world item, fetched
+the first time a world is compared. `make_stock_sums.js GAME_1.0 GAME_1.2 --write` makes both from installed games.
+`test_stock_diff.py` holds both to the generator and every section to the game's files, modded copies and an edited
+world, in Node and in a headless Chrome.
 
 ## What it can't do
 
@@ -532,6 +559,7 @@ As of 2026-11-05:
     python tools/weapon-patch/test_gamez_page.py --game GAME
     python tools/weapon-patch/test_turret_edit.py [--game GAME --unzbd P --rezbd P]
     python tools/weapon-patch/test_mech_check.py
+    python tools/weapon-patch/test_stock_diff.py
 
 `test_weapon_check.py` needs Node and no game files: it runs `check_weapons.py` and the page's `web/weapon-check.js` on the same
 made-up files, wants the same output from both, and switches off each of their checks in turn to show the cases catch it. It
