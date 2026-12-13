@@ -5,7 +5,8 @@ void emit_reference_geometry(
     const ::platform::prepared::Matrix &camera,
     const ::platform::prepared::Matrix &world, const cc::geometry::Fog &fog,
     const std::vector<NativeGroundRangeAdmission> &admissions,
-    bool native_fixture_source = true) {
+    bool native_fixture_source = true,
+    const mw34::headlights::LensPayload &headlight_lenses = {}) {
   validate_damage_tint(context);
   const auto normal_matrix = mw34::sun::normal_matrix(camera);
   const auto camera_to_world =
@@ -128,9 +129,12 @@ void emit_reference_geometry(
     // skip its raw fog entry: raw_fog.size() always equals the draw's count.
     draw.raw_fog = std::move(raw_fog);
     if (draw.count) {
-      if (native_fixture_source)
+      if (native_fixture_source) {
         apply_fixture_observation(draw, capture_fixture_range(resource, context, range,
                                                               material.texture));
+        if (context.opacity == 1.f && (material.color >> 24) == 255)
+          apply_headlight_lens_payload(draw, headlight_lenses);
+      }
       scene_.order.push_back({false, unsigned(scene_.draws.size())});
       scene_.draws.push_back(std::move(draw));
     }

@@ -125,8 +125,10 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   if (lighting_.enabled && measuring_terrain_albedo())
     measure_native_terrain(*source, std::max(context.near_z, context.clip_near),
                            context.far_z, materials, camera, world);
+  const auto headlight_lenses = capture_headlight_lenses(context);
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
-    emit_reference_geometry(*source, materials, context, camera, world, fog, admissions);
+    emit_reference_geometry(*source, materials, context, camera, world, fog, admissions, true,
+                            headlight_lenses);
     ++geometry_statistics_.submitted_models;
     return cc::geometry::Submission::submitted;
   }
@@ -201,6 +203,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     draw.push.mode[3] = 0x80000000U; // Modern two-sided normal orientation.
     draw.scissor = producer_scissor();
     apply_fixture_observation(draw, capture_fixture_range(*source, context, range, material.texture));
+    if ((material.color >> 24) == 255)
+      apply_headlight_lens_payload(draw, headlight_lenses);
     scene_.order.push_back({false, unsigned(scene_.draws.size())});
     scene_.draws.push_back(std::move(draw));
   }

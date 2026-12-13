@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "cockpit-marks-v1.schema.json",
   "title": "Cockpit marks, version 1",
-  "description": "The marks role of a cockpit visual. Names are HD mesh material names; the pack checks validate shape and unique slots, and the runtime matches names when it loads the cockpit.",
+  "description": "The marks role of a cockpit visual. Names are HD mesh material names; the pack checks validate shape, unique slots and that no material is marked twice where that is not allowed, and the runtime matches names when it loads the cockpit.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -21,6 +21,37 @@
       "uniqueItems": true,
       "items": {
         "$ref": "#/$defs/material"
+      }
+    },
+    "damage": {
+      "description": "Materials drawn as the cockpit's damage marks. Each follows one native damage piece: shown exactly while that piece of the stock cockpit would show (crack01..03 and ding01..03 appear when the head is hit; hcrack01..03, the pane pieces a crack replaces, hide when their crack appears). Several materials may follow the same piece; each material appears at most once, and never also as glass or a screen.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "material",
+          "piece"
+        ],
+        "properties": {
+          "material": {
+            "$ref": "#/$defs/material"
+          },
+          "piece": {
+            "enum": [
+              "crack01",
+              "crack02",
+              "crack03",
+              "ding01",
+              "ding02",
+              "ding03",
+              "hcrack01",
+              "hcrack02",
+              "hcrack03"
+            ]
+          }
+        }
       }
     },
     "screens": {
