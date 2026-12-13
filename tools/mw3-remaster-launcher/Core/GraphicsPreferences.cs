@@ -6,12 +6,13 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     bool DynamicLighting, bool Shadows, bool Headlights = false,
     bool WaterDetail = true, bool CloudDetail = true,
     bool LoadCache = true, bool Vsync = false, string PomQuality = "off",
-    bool UpscaledCutscenes = true, string MechNormalMaps = "light")
+    bool UpscaledCutscenes = true, string MechNormalMaps = "light", bool MissileExhaust = true)
 {
     public static GraphicsPreferences From(LauncherSettings s) => new(s.Width, s.Height,
         s.WindowMode, s.AntiAliasing, s.AnisotropicFiltering, s.DrawDistance,
         s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail,
-        s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps);
+        s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps,
+        s.MissileExhaust);
 
     public void Validate()
     {
@@ -42,6 +43,7 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.WaterDetail=WaterDetail; s.CloudDetail=CloudDetail;
         s.PomQuality=PomQuality;
         s.MechNormalMaps=MechNormalMaps;
+        s.MissileExhaust=MissileExhaust;
         s.LoadCache=LoadCache;
         s.Vsync=Vsync;
         s.UpscaledCutscenes=UpscaledCutscenes;

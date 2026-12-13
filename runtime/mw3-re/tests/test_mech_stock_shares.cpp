@@ -1,3 +1,6 @@
+#include "gamez/zclass/cls_mechlib.h"
+#include "gamez/zclass/cls_mechlib_json.h"
+#include "gamez/zclass/cls_util.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zeffect/zeff_anim_init.h"
@@ -6,6 +9,7 @@
 #include "gamez/zutil/zutl_zar.h"
 #include "mech3/mech_anim.h"
 #include "mech3/mech_data.h"
+#include "mech3/mech_lib.h"
 #include "mech3/mech_names.h"
 #include "named_resource_fixture.h"
 #include "upgrades/mods/mech_stock_shares.h"
@@ -583,4 +587,69 @@ TEST(stock_shares_reference_effects_refuse_replaced_named_dependencies) {
         // Reference-free shares still get their private original definition.
         EXPECT(zeff::anim_find_stock("orion_destroy"));
     }
+}
+
+namespace {
+// A stock mechlib.zbd holding one cockpit tree, built from the Bastion fixture's
+// authored cockpit (a 0.15-unit cube named bastion_cage) and its one material.
+void write_stock_cockpit_library(const fs::path &stock, const std::string &tree_name) {
+    const fs::path mechlib =
+        fs::path(MW3_SOURCE_DIR).parent_path().parent_path() /
+        "tests/fixtures/complete-mech/payload/mod/zbd/mechlib";
+    std::vector<uint8_t> materials, tree;
+    std::string why;
+    EXPECT(zcls::mechlib_materials_from_json(read(mechlib / "materials.json"), &materials, &why));
+    EXPECT(zcls::mechlib_model_from_json(read(mechlib / "mech_bastion_hud.flt.json"), &tree, &why));
+    // mechlib_open requires this exact version and format.
+    const uint32_t version = 27, format = 1;
+    mech3::StockReadScope scope;
+    zutl_zar::Archive archive;
+    zutl_zar::init(archive);
+    EXPECT(zutl_zar::create(archive, (stock / "zbd/mechlib.zbd").string().c_str()));
+    zutl_zar::add(archive, "version", &version, 4);
+    zutl_zar::add(archive, "format", &format, 4);
+    zutl_zar::add(archive, "materials", materials.data(), uint32_t(materials.size()));
+    zutl_zar::add(archive, tree_name.c_str(), tree.data(), uint32_t(tree.size()));
+    zutl_zar::destroy(archive);
+}
+std::string with_cockpit_share(const std::string &registry, const std::string &stock) {
+    auto text = registry;
+    text.insert(text.size() - 2,
+                ",{\"mech\":\"alpha\",\"kind\":\"cockpit\",\"slot\":\"hud\",\"stock\":\"" +
+                    stock + "\"}");
+    return text;
+}
+} // namespace
+
+TEST(stock_shares_cockpit_borrows_only_the_stock_tree) {
+    StockShareTest fixture;
+    write_stock_cockpit_library(fixture.test.stock, "mech_orion_hud.flt");
+    const auto path = fixture.test.alpha / mech3::kStockShareFile;
+    const auto good = read(path);
+    const auto stock_root = fixture.test.stock.generic_string();
+    // A declared target the stock library does not hold is refused.
+    put(path, with_cockpit_share(good, "mech_missing_hud"));
+    EXPECT(mech3::check_stock_shares(fixture.test.alpha, {stock_root}).find(
+               "alpha cockpit.hud -> mech_missing_hud: unresolved stock target") !=
+           std::string::npos);
+    // Only the hud slot exists for the cockpit kind.
+    auto wrong_slot = with_cockpit_share(good, "mech_orion_hud");
+    wrong_slot.replace(wrong_slot.find("\"hud\""), 5, "\"lod\"");
+    put(path, wrong_slot);
+    EXPECT(mech3::check_stock_shares(fixture.test.alpha, {stock_root}).find(
+               "unknown kind or slot") != std::string::npos);
+    put(path, with_cockpit_share(good, "mech_orion_hud"));
+    EXPECT(mech3::check_stock_shares(fixture.test.alpha, {stock_root}).empty());
+    fixture.mount();
+    fixture.test.start();
+    const int alpha = mech3::mech_index("alpha");
+    EXPECT(mech3::stock_share_target(alpha, "cockpit", "hud") == "mech_orion_hud");
+    // alpha has no cockpit of its own and no library is open, so the tree can
+    // only come from the stock library through the share.
+    zcls::Node *cockpit = mech3::hud_model(alpha);
+    EXPECT(cockpit && std::string(cockpit->name()) == "bastion_cage");
+    if (cockpit)
+        zcls::tree_destroy(cockpit);
+    // A stock roster never consults a share: with no library open it gets nothing.
+    EXPECT(mech3::hud_model(mech3::mech_index("thor")) == nullptr);
 }

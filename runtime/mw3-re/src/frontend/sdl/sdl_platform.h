@@ -94,7 +94,8 @@ class SdlWindow : public platform::Window {
 class SdlScreen2D : public platform::Screen2D {
  public:
   explicit SdlScreen2D(FrameRenderer* render, const HudOptions& hud = {}, SDL_Window* window = nullptr,
-                       const FrameShape* shape = nullptr);
+                       const FrameShape* shape = nullptr,
+                       const HudArtworkSelection& hud_selection = {});
   ~SdlScreen2D() override;
   void begin_overlay_16(const uint16_t*, int width, int height, int pitch) override;
   void cancel_overlay_16() override;

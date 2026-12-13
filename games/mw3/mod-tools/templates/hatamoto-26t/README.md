@@ -27,6 +27,12 @@ Fit the art, then place these four markers with Muzzle Marker Studio. The
 template deliberately contains no donor muzzle coordinates. Feet must remain
 direct children of hip; calves remain children of their same-side thighs.
 
+An own cockpit also needs an explicit eye: add `"camera" ("attach" ("desired_pos"
+(x y z)))` to the definition, inside your cockpit model and not the game default
+(0, 2, 0); the complete checker refuses the build otherwise
+([cockpit and eye](../../../../../docs/packs/complete-mech-source.md#cockpit-and-eye)).
+The template deliberately contains no eye value; it is chosen with the cockpit art.
+
 `source/payload/pack.json` is builder input: it omits generated file/provides
 tables. Add an accurate LICENSE.txt describing the supplied art before building.
 Version 0.1.4 denotes a development candidate, not a released engine capability.

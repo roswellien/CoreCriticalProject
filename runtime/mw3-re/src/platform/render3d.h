@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -40,6 +41,19 @@ struct FlareSpriteDiagnostic {
   float half_size_pixels = 0;  // before clipping, in the producer's screen pixels
 };
 
+// Ours (#895): what an effect sprite is, for the Core Critical renderer's
+// missile exhaust. None for every other draw.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail };
+struct EffectSprite {
+  EffectSpriteKind kind = EffectSpriteKind::None;
+  float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
+};
+// The host-only labels a queued polygon keeps until its queue is flushed.
+struct SpriteLabels {
+  FlareSpriteDiagnostic flare{};
+  EffectSprite effect{};
+};
+
 // The render and texture-stage states the draw functions set (section 4).
 struct DrawState {
   bool native_sky{};
@@ -69,6 +83,7 @@ struct DrawState {
   // kDefault preserves every existing world/HUD sampling policy.
   TextureFilter filter = TextureFilter::kDefault;
   FlareSpriteDiagnostic flare_diagnostic{};
+  EffectSprite effect_sprite{};  // ours (#895)
   DrawQueue queue = DrawQueue::Immediate;
 };
 
@@ -87,6 +102,23 @@ struct ModelDrawContext {
   bool ordinary = false, morphing = false, overlay = false;
   uint32_t source_vertices = 0, source_polygons = 0;
   bool second_pass = false;
+};
+
+// Ours (#971): one native texture of the live cockpit, copied by value from
+// zvid::D3DTexture (zvid_ddd3d.h): its renderer handle and D3DTADDRESS
+// addressing. handle -1 means none.
+struct CockpitNativeTexture {
+  int32_t handle = -1;
+  uint8_t address_u = 1, address_v = 1;  // 1 wrap, 3 clamp
+};
+// Ours (#971): the native cockpit subtree's live state for one HD cockpit draw.
+// Plain values only; no native pointer reaches the renderer.
+struct CockpitLiveState {
+  std::array<bool, 3> cracks{}, dings{};  // crack01..03, ding01..03 active
+  std::array<bool, 3> hcracks{};          // hcrack01..03 (shown until their crack is)
+  std::array<CockpitNativeTexture, 3> crack_textures{}, ding_textures{};
+  // Screen slot 0/1/2 = the current frame of cpit_ania/b/c.
+  std::array<CockpitNativeTexture, 3> screen_textures{};
 };
 
 // Borrowed native material scope. Valid only inside the synchronous model
@@ -111,6 +143,17 @@ struct PlayerHeadlightTick {
   float dt = 0;
   bool shutdown = true;
   uint64_t generation = 0;
+};
+
+// Ours (#895): one rocket body in flight, for the Core Critical missile
+// exhaust. World units; `axis` is a unit vector from the nozzle backwards
+// (the way the flame points). `id` stays the same while that body flies.
+struct MissileExhaust {
+  uint64_t id = 0;
+  float nozzle[3] = {};
+  float axis[3] = {};
+  float length = 0;  // the body's length along its axis
+  float radius = 0;  // the body's largest distance from its axis
 };
 
 struct HeadlightBinding {
@@ -177,6 +220,16 @@ class Render3D {
                                                             const cc::geometry::Fog&) {
     return cc::geometry::Submission::unsupported;
   }
+  // Ours (#971): a pack's HD cockpit for this native cockpit root (a borrowed
+  // zcls::Node). True only when the renderer will draw it in place of the
+  // root's whole native subtree; every other renderer answers false.
+  virtual bool wants_prepared_cockpit(const void* /*root*/) const { return false; }
+  // Draws the HD cockpit at context.node's pose. False when nothing was drawn,
+  // and the caller then draws the native subtree in the same frame.
+  virtual bool submit_prepared_cockpit(const ModelDrawContext&, const cc::geometry::Fog&,
+                                       const CockpitLiveState&) {
+    return false;
+  }
   virtual cc::geometry::Submission submit_model_geometry(
       std::shared_ptr<const cc::geometry::Resource>, const ModelDrawContext&,
       const std::vector<cc::geometry::Material>&, const cc::geometry::Fog&) {
@@ -214,6 +267,13 @@ class Render3D {
   // replay has no player mech, so player_headlight_tick never runs.
   virtual void replay_headlights(const void* const* /*nodes*/, std::size_t /*count*/) {}
   virtual void retire_headlight_node(std::uintptr_t /*node*/) {}
+  // Ours (#895): whether the game should draw missile exhaust flames and
+  // hand over the rocket bodies in flight. Off by default: other renderers
+  // see the original missiles.
+  virtual bool wants_missile_exhaust() const { return false; }
+  // The rocket bodies flying in the view being drawn, replacing the last
+  // call's for that view (one call per world render, so the zoom view too).
+  virtual void missile_exhausts(const MissileExhaust* /*bodies*/, std::size_t /*count*/) {}
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {

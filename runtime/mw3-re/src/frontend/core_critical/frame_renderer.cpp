@@ -32,6 +32,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/lens_flare.hpp"
+#include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -70,6 +71,8 @@ bool get_active_surface_key(SurfaceKey *out);
 #undef DrawState // Win32's DrawState macro conflicts with platform::DrawState.
 
 #include <algorithm>
+#include <cctype>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <cfenv>
@@ -457,15 +460,6 @@ cc::geometry::Mode parse_geometry(const std::string &mode) {
     return cc::geometry::Mode::cpu_reference;
   throw std::runtime_error(
       "--cc-geometry supports legacy, partial, gpu or cpu-reference");
-}
-
-sdlfe::CoreCriticalAssets
-sanitize_prepared_assets(sdlfe::CoreCriticalAssets assets) {
-  if (assets.models.empty()) {
-    assets.lighting = "off";
-    assets.normals.clear();
-  }
-  return assets;
 }
 
 class FrameRenderer;
@@ -1114,7 +1108,8 @@ public:
         (!bridge_config_.native_material_sidecar.empty() ||
          has_environment_pom_sources());
     const auto fixture = capture_fixture_polygon(texture);
-    if (!normal_admission && !fixture)
+    const bool has_headlight_lenses = !native_context_.headlight_lenses.empty();
+    if (!normal_admission && !fixture && !has_headlight_lenses)
       return {};
     if (normal_admission)
       surface_normals_load(); // Reset can make a deferred draw first.
@@ -1126,6 +1121,12 @@ public:
     receipt->version = textures_[texture].version;
     receipt->texture = texture;
     receipt->fixture = fixture;
+    if (has_headlight_lenses) {
+      receipt->headlight_lenses = native_context_.headlight_lenses;
+      receipt->headlight_lens_generation = native_context_.headlight_lens_generation;
+      receipt->headlight_lens_root = native_context_.headlight_lens_root;
+      receipt->headlight_lens_view = native_context_.headlight_lens_view;
+    }
     if (normal_admission) {
       receipt->surface_parameters = native_surface_parameters(key, texture);
       receipt->height_binding = native_height_binding(key, texture);
@@ -1150,7 +1151,8 @@ public:
     native_context_.fingerprint.reset();
   }
   bool wants_material_context() const override {
-    return fixture_producer_enabled() || fixture_trace_run().open() ||
+    return fixture_producer_enabled() || headlight_lens_producer_enabled() ||
+           fixture_trace_run().open() ||
            (lighting_.normals &&
             (!bridge_config_.native_material_sidecar.empty() ||
              has_environment_pom_sources() ||
@@ -1168,6 +1170,33 @@ public:
   void end_material_draw() noexcept override {
     native_context_.material = {};
     native_context_.material_active = false;
+  }
+  bool wants_missile_exhaust() const override { return bridge_config_.missile_exhaust; }
+  // Ours (#895): the rocket bodies of the view being drawn. Only the main
+  // world view feeds the nozzle lights; the zoom view draws the same rockets
+  // again and must not light them twice.
+  void missile_exhausts(const ::platform::MissileExhaust *bodies, std::size_t count) override {
+    // Called from the guest's world render: its arithmetic must not leave
+    // floating-point flags behind.
+    VisualFloatScope float_scope;
+    if (producer_view_.present && producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)
+      return;
+    std::vector<std::uint64_t> keys;
+    keys.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+      keys.push_back(bodies[i].id);
+    const auto ids = missile_light_ids_.assign(keys);
+    missile_nozzles_.clear();
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto &body = bodies[i];
+      mw34::missile_exhaust::Nozzle nozzle;
+      nozzle.id = ids[i];
+      const float behind = body.length * mw34::missile_exhaust::kLightBehindNozzle;
+      for (int c = 0; c < 3; ++c)
+        nozzle.position[c] = body.nozzle[c] + body.axis[c] * behind;
+      missile_nozzles_.push_back(nozzle);
+    }
+    missile_nozzles_frame_ = presented_frames_.load();
   }
   bool replaces_model_geometry() const override {
     return suppress_model_draws_;
@@ -1288,9 +1317,13 @@ public:
       suppress_model_draws_ = true;
       return;
     }
-    const auto draws = prepared_.draw(context, false, lab_preview_lighting_);
-    if (!draws.replace)
+    const bool gpu_skinning = geometry_mode_ != cc::geometry::Mode::legacy &&
+                              geometry_mode_ != cc::geometry::Mode::cpu_reference;
+    const auto draws = prepared_.draw(context, gpu_skinning, lab_preview_lighting_);
+    if (!draws.replace) {
+      capture_native_headlight_lenses(context);
       return;
+    }
     if (benchmark_run_ && benchmark_run_->armed())
       ++benchmark_run_->prepared_model_draws;
     if (scene_.hud && !scene_.draws.empty()) {
@@ -1337,6 +1370,8 @@ public:
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
+    missile_nozzles_.clear();  // ours (#895): no rocket outlives its mission
+    missile_light_ids_.clear();
     // The same mission identity can be loaded with fresh scene resources.
     hemisphere_log_no_terrain();
     terrain_albedo_ = {};
@@ -1487,6 +1522,15 @@ public:
     renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     renderer_->update_lighting_settings(display_lighting());
   }
+  void emit_prepared_batch_for_test(const PreparedBatchDraw &draw,
+                                    const ::platform::ModelDrawContext &context) {
+    VisualFloatScope preserve;
+    ensure_geometry_scene();
+    emit_gpu_prepared(draw, context, prepared_fog());
+  }
+  void set_decal_picture_reader_for_test(testing::DecalPictureReader reader) {
+    decal_picture_reader_ = std::move(reader);
+  }
   void set_skin_cache_budget_for_test(std::size_t bytes) const {
     prepared_.set_skin_cache_budget_for_test(bytes);
   }
@@ -1536,7 +1580,9 @@ public:
     reset_pending_ = true;
     prepared_.clear_skin_cache();
     retire_skin_textures();
+    release_cockpit_picture_textures();
     ++group_load_epoch_;
+    prepared_bone_history_.clear();
     for (const auto &[index, handle] : surface_normal_textures_)
       textures_.at(handle) = {};
     surface_normal_textures_.clear();
@@ -1963,8 +2009,9 @@ public:
   }
 
   void begin_gameplay_world() override {
-    // Only flare composition needs to defer implicit FXAA past the tint.
-    if (!bridge_config_.lens_flare)
+    // Reduced world rendering needs the boundary in every lighting mode.
+    // At 100% only flare composition defers implicit FXAA past the tint.
+    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -1979,14 +2026,15 @@ public:
     if (!gameplay_frame_ || producer_failed_)
       return;
     // Spectator frames may skip camera_draw_flares entirely.
-    draw_pending_lens_flares();
+    if (bridge_config_.lens_flare)
+      draw_pending_lens_flares();
     flush();
     complete_local_light_packets();
     submit_renderer_step([this] { renderer_->end_gameplay_world(); });
   }
 
   void capture_zoom_flare_depth(bool before_zoom, const ::platform::ProducerRect &rect) override {
-    if (!gameplay_frame_ || !pending_flare_view_ || producer_failed_ ||
+    if (!bridge_config_.lens_flare || !gameplay_frame_ || !pending_flare_view_ || producer_failed_ ||
         rect.width <= 0 || rect.height <= 0)
       return;
     const auto &canvas = pending_flare_view_->view.canvas;
@@ -2027,8 +2075,31 @@ public:
         validated_deferred_binding(textures_[state.texture].surface_key,
                                    state.texture))
       ++deferred_material_admissions_;
-    local_lights_observe(vertices, count, state);
-    append_draw(primitive, vertices, count, state,
+    // Ours (#895): missile exhaust flames are drawn by the shader from their
+    // UVs, adding light over the scene without writing depth.
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust) {
+      DrawState flame = state;
+      flame.blend = flame.additive = true;
+      flame.multiply = flame.brighten = flame.subtract = flame.unsupported_blend = false;
+      flame.depth_write = flame.depth_always = false;
+      flame.fog = flame.flat = false;
+      flame.texture = -1;
+      append_draw(primitive, vertices, count, flame, false);
+      return;
+    }
+    // Ours (#895): a missile trail puff is shaded by the sun and its age when
+    // the world is sun lit; every other sprite keeps its colours.
+    TLVertex shaded[4];
+    const TLVertex *submitted = vertices;
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileTrail &&
+        lighting_.enabled && count == 4) {
+      // append_draw's own scope starts after this, so shading keeps one too.
+      VisualFloatScope float_scope;
+      shade_trail_puff(vertices, shaded, state.effect_sprite.life_fraction);
+      submitted = shaded;
+    }
+    local_lights_observe(submitted, count, state);
+    append_draw(primitive, submitted, count, state,
                 state.sharp || (state.depth_always &&
                                 !authenticated_deferred_world_draw()));
   }
@@ -2051,6 +2122,61 @@ public:
   }
 
 private:
+  // Ours (#895): the sun and fill a trail puff is shaded with.
+  mw34::missile_exhaust::TrailLight trail_light() const {
+    // The lit path's own sun direction, colour and fill (the hemisphere sky
+    // when that is on), as uploaded to the GPU (display_lighting: the SDR
+    // ambient gain and the Lab preview's lighting), so a trail puff is lit
+    // like the world around it.
+    const auto sun = mw34::sun::uniform({}, display_lighting());
+    mw34::missile_exhaust::TrailLight light;
+    for (int c = 0; c < 3; ++c) {
+      light.sun_direction[c] = sun.direction[c];
+      light.sun_color[c] = sun.color[c] * sun.direction[3];  // direction.w is the strength
+      light.ambient[c] = sun.ambient[c];
+    }
+    light.warm = bridge_config_.effect_lights;
+    return light;
+  }
+
+  // Ours (#895): each corner of a trail puff gets the colour of the puff's
+  // side facing that way. A corner's screen offset from the puff centre is a
+  // direction across the camera; the producer camera turns it into the world
+  // (columns as in append_draw's capture_tl_view).
+  void shade_trail_puff(const TLVertex *in, TLVertex *out, float life_fraction) const {
+    zmth::Projection projection{};
+    const float *camera = nullptr;
+    if (producer_view_.present) {
+      std::memcpy(&projection, &producer_view_.projection, sizeof projection);
+      camera = producer_view_.camera;
+    } else {
+      projection = zmth::projection();
+      camera = zmth::view().camera.m;
+    }
+    const auto light = trail_light();
+    float centre_x = 0, centre_y = 0;
+    for (int i = 0; i < 4; ++i)
+      centre_x += in[i].sx * 0.25f, centre_y += in[i].sy * 0.25f;
+    for (int i = 0; i < 4; ++i) {
+      out[i] = in[i];
+      if (!(projection.fx_near > 0) || !(projection.fy_near > 0))
+        continue;
+      const float across = (in[i].sx - centre_x) / projection.fx_near;
+      const float down = (in[i].sy - centre_y) / projection.fy_near;
+      float direction[3];
+      for (int axis = 0; axis < 3; ++axis)
+        direction[axis] = camera[axis] * across + camera[3 + axis] * down;
+      const float length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] +
+                                     direction[2] * direction[2]);
+      const float lit = length > 0 ? (direction[0] * light.sun_direction[0] +
+                                      direction[1] * light.sun_direction[1] +
+                                      direction[2] * light.sun_direction[2]) / length
+                                   : 0.0f;
+      out[i].diffuse = mw34::missile_exhaust::pack_corner(
+          mw34::missile_exhaust::trail_corner_colour(lit, life_fraction, light), in[i].diffuse);
+    }
+  }
+
   template <typename Step>
   void submit_renderer_step(Step step) {
     if (worker_)
@@ -2203,6 +2329,16 @@ private:
     observation.height_binding = bool(draw.height_binding);
     observation.prepared_model = draw.prepared_model;
     observation.surface_eye = draw.surface_eye;
+    observation.producer = std::uint8_t(draw.producer);
+    observation.key_instance = draw.stable_key.instance;
+    observation.key_generation = draw.stable_key.generation;
+    observation.key_batch = draw.stable_key.batch;
+    observation.key_valid = draw.stable_key.valid;
+    observation.blended = draw.key.blend != 0;
+    observation.depth_write = draw.key.zwrite != 0;
+    std::copy(std::begin(draw.push.mode), std::end(draw.push.mode), observation.mode.begin());
+    observation.instance_color = draw.model ? draw.model->color : 0;
+    observation.sampler = draw.sampler;
     if (draw.sun_tl) {
       observation.camera_world = draw.sun_tl->camera_world;
       observation.projection = draw.sun_tl->projection;
@@ -2219,6 +2355,11 @@ private:
     observation.stage = testing::ProducerViewStage::append;
     observation.scene_draws = scene_.draws.size();
     observation.pending_local_packets = pending_local_packets_.size();
+    // An HD cockpit's rows wait until its emission succeeds (prepared_gpu_adapter.inc).
+    if (deferred_producer_observations_) {
+      deferred_producer_observations_->push_back(observation);
+      return;
+    }
     producer_observer_->producer(observation);
   }
   void observe_producer_packet(const vk::Scene& scene, std::uint64_t packet, bool local) {
@@ -2605,6 +2746,8 @@ private:
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust)
+      draw.push.mode[0] |= mw34::missile_exhaust::kExhaustFlag;
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse
@@ -2615,8 +2758,20 @@ private:
                             : (state.alpha_modulate ? 4 : 2) | texture;
     draw.scissor = producer_scissor(hud);
     if (native_ground_draw_eligible(state, hud, depth_only, geometry_debug_,
-                                    primitive == Primitive::kPoints))
+                                    primitive == Primitive::kPoints)) {
       apply_fixture_observation(draw, deferred_fixture_observation(state.texture));
+      const bool usable_tl_view =
+          draw.sun_tl && projection.near_z > 0 && projection.fx_near > 0 &&
+          projection.fy_near > 0 && viewport[2] > 0 && viewport[3] > 0 &&
+          std::isfinite(projection.near_z) && std::isfinite(projection.fx_near) &&
+          std::isfinite(projection.fy_near) && std::isfinite(projection.cx) &&
+          std::isfinite(projection.cy) &&
+          std::all_of(draw.sun_tl->camera_world.begin(),
+                      draw.sun_tl->camera_world.end(),
+                      [](float value) { return std::isfinite(value); });
+      if (usable_tl_view && state.texture >= 0)
+        apply_headlight_lens_payload(draw, deferred_headlight_lens_payload(state.texture));
+    }
     if (!scene_.order.empty() && !scene_.order.back().clear) {
       auto &previous = scene_.draws.back();
       if (!previous.model && previous.depth_only == draw.depth_only &&
@@ -2640,6 +2795,7 @@ private:
           mw34::materials::same_height_binding(previous.height_binding, draw.height_binding) &&
           previous.sampler == draw.sampler &&
           previous.prepared_model == draw.prepared_model &&
+          previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
@@ -2933,12 +3089,17 @@ private:
       geometry->vertices.push_back({vertex[0], vertex[1], vertex[2], vertex[3],
                                     vertex[4], vertex[5], vertex[6],
                                     vertex[7]});
+    geometry->bone_indices = batch.donor_indices;
     geometry->hash = 0xcbf29ce484222325ULL;
     const auto *bytes =
         reinterpret_cast<const uint8_t *>(geometry->vertices.data());
     for (size_t i = 0; i < geometry->vertices.size() * sizeof(vk::ModelVertex);
          ++i) {
       geometry->hash ^= bytes[i];
+      geometry->hash *= 0x100000001b3ULL;
+    }
+    for (const auto index : geometry->bone_indices) {
+      geometry->hash ^= index;
       geometry->hash *= 0x100000001b3ULL;
     }
     prepared_geometry_.emplace(&batch, geometry);
@@ -2950,7 +3111,7 @@ private:
     VisualFloatScope guard;
     CpuInterval interval(cpu_profile_ ? &prepared_emit_ticks_ : nullptr);
     if (geometry_mode_ != cc::geometry::Mode::legacy &&
-        source.deformed.empty()) {
+        (source.deformed.empty() || !source.donor_bones.empty())) {
       emit_gpu_prepared(source, context, prepared_fog());
       return;
     }
@@ -3919,6 +4080,7 @@ private:
   std::map<const ::platform::prepared::Batch *,
            std::shared_ptr<const vk::ModelGeometry>>
       prepared_geometry_;
+  mw34::skinning::History prepared_bone_history_;
   std::uint64_t group_load_epoch_{1};
   std::map<int, int32_t> surface_normal_textures_;
   testing::PreloadTestState preload_test_state_;
@@ -4035,6 +4197,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   // are not inferred from development environment variables.
   config.water_detail = assets.water_detail_explicit && assets.water_detail;
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
+  // An older launcher passes no flag: the exhaust stays on, as its setting's default.
+  config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   if (assets.environment) {
     MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",
@@ -4046,9 +4210,9 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   }
   config.dxgi_present = (backend != sdlfe::RendererBackend::core_critical_wsi);
   config.window_mode = "windowed";
-  // Tinted world draws reuse mode.z for tint weight; keeping world scale at
-  // 100% prevents them from entering coverage replay, where mode.z is alpha op.
-  config.world_scale_percent = 100;
+  // The development option is the only source; 100 keeps the original allocation
+  // and rendering path.
+  config.world_scale_percent = assets.world_scale_percent;
   config.remaster_width = 0;
   config.remaster_height = 0;
   config.vsync = assets.vsync;
@@ -4062,6 +4226,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
                               config.vk_validation || config.detail_fixed_time ||
                               config.buffer_growth_trace || config.trace_native_bindings))
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
+  if (assets.benchmark_run && config.world_scale_percent != 100)
+    throw std::runtime_error("Benchmark requires --cc-world-scale 100");
   config.temporal_inputs = false;
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
@@ -4090,6 +4256,10 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   } else if (quality.antialiasing != "off") {
     throw std::runtime_error("--cc-aa supports off, fxaa, ssaa2 or ssaa4");
   }
+  if (config.world_scale_percent < 100 &&
+      (config.samples_x != 1 || config.samples_y != 1))
+    throw std::runtime_error(
+        "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
   if (quality.anisotropy != "1" && quality.anisotropy != "2" &&
       quality.anisotropy != "4" && quality.anisotropy != "8" &&
       quality.anisotropy != "16") {
@@ -4183,11 +4353,26 @@ testing::StagingTestState testing::staging_state(VulkanFrameRenderer &renderer) 
     return typed->staging_state_for_test();
 }
 
+void testing::set_decal_picture_reader(VulkanFrameRenderer &renderer, DecalPictureReader reader) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_decal_picture_reader_for_test(std::move(reader));
+}
 void testing::set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     typed->set_skin_cache_budget_for_test(bytes);
+}
+
+void testing::emit_prepared_batch_for_test(VulkanFrameRenderer &renderer,
+                                           const PreparedBatchDraw &draw,
+                                           const ::platform::ModelDrawContext &context) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->emit_prepared_batch_for_test(draw, context);
 }
 
 std::size_t testing::pending_skin_retirements(VulkanFrameRenderer &renderer) {
@@ -4301,6 +4486,9 @@ bool device_fault_enabled(VulkanFrameRenderer &renderer) {
 bool any_device_fault_owner() { return vk::Renderer::device_fault_owner_for_test() != nullptr; }
 std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().render_frame();
+}
+std::size_t frame_skin_palette_bones(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().frame_skin_bones();
 }
 void free_unused_model_buffers(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames) {
   preload_impl(renderer).backend_for_test().free_unused_model_buffers_for_test(min_age_frames);

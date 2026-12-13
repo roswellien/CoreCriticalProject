@@ -46,6 +46,27 @@
     "games/mw3/mod-tools/mech_model_converter/glb.py",
     "docs/packs/mech-model-converter.md",
     "docs/packs/schemas/mech-model-project-v1.schema.json",
-    "games/mw3/mod-tools/tests/test_mech_model_converter.py"
+    "games/mw3/mod-tools/tests/test_mech_model_converter.py",
+    "games/mw3/mod-tools/complete_mech_builder.py",
+    "games/mw3/mod-tools/pack_builder.py",
+    "games/mw3/mod-tools/pack_checker.py",
+    "games/mw3/mod-tools/studio_bridge.py",
+    "tools/packs/check_pack.py",
+    "tools/packs/fill_file_table.py",
+    "tools/packs/json_schema_subset.py",
+    "docs/packs/schemas/content-report-v1.schema.json",
+    "docs/packs/schemas/hud-artwork-v1.schema.json",
+    "docs/packs/schemas/mech-source-v1.schema.json",
+    "docs/packs/schemas/mech-stock-shares-v1.schema.json",
+    "docs/packs/schemas/named-overlays-v1.schema.json",
+    "docs/packs/schemas/pack-manifest-v3.schema.json",
+    "games/mw3/mod-tools/templates/hatamoto-26t/README.md",
+    "games/mw3/mod-tools/templates/hatamoto-26t/normal-maps.example.json",
+    "games/mw3/mod-tools/templates/hatamoto-26t/project.example.json",
+    "games/mw3/mod-tools/templates/hatamoto-26t/source/mech-source.json",
+    "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/mod.txt",
+    "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/zbd/dfn_hatamoto.zrd",
+    "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/zbd/mech-stock-shares.json",
+    "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/pack.json"
   ]
 }

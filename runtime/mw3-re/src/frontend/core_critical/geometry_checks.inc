@@ -185,46 +185,61 @@ void check_radial_world_visibility() {
     namespace vk = mw34::vkscene;
     constexpr unsigned width = 640, height = 480;
     constexpr unsigned range = 1600;
-    enum class Sample { world, sky, haze, crossing, layered, zoom };
+    enum class Sample {
+        world, tinted, tinted_textured_diffuse_alpha, tinted_textured, sky, haze, crossing, layered, zoom
+    };
     std::vector<std::uint16_t> reference_color, reference_depth;
-    for (const unsigned scale : {100u, 75u}) {
+    unsigned reference_textured_coverage[2]{};
+    struct Configuration {
+        unsigned scale;
+        bool explicit_output_size;
+    };
+    // All configurations produce the same guest-sized output, so they share references.
+    constexpr Configuration configurations[]{{100, true}, {75, true}, {75, false}};
+    for (const auto [scale, explicit_output_size] : configurations) {
         cc_mw3_re::RendererBridgeConfig config;
         config.draw_distance = range;
-        config.remaster_width = width;
-        config.remaster_height = height;
+        if (explicit_output_size) {
+            config.remaster_width = width;
+            config.remaster_height = height;
+        }
         config.world_scale_percent = scale;
         vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,false},
                               false, {}, false, config);
+        // These configurations cover coverage replay, which the game itself will no longer use.
+        if (scale < 100)
+            renderer.set_legacy_world_reconstruction_for_test(true);
         auto sample = [&](float radius, float angle, Sample sample = Sample::world) {
-            vk::Scene scene{};
-            scene.width = width;
-            scene.height = height;
-            scene.has_depth = true;
-            scene.color.assign(width * height, 0x001f);
-            scene.depth.resize(width * height);
+            auto [scene, draw] = make_world_visibility_fixture();
             if (sample == Sample::zoom)
                 for (std::size_t i = 0; i < scene.color.size(); ++i)
                     scene.color[i] = i % width < width/2 ? 0x07e0 : 0x001f;
             // Start with a resident backdrop. A subsequent opaque batch
             // exercises the actual high-resolution coverage replay at 75%.
             renderer.render(scene, true, false);
-            vk::Draw draw{};
-            draw.count = 6;
-            draw.texture = -1;
-            draw.key = {0, 5, 6, 1, 7, 1, 1, 0};
-            draw.push.target[0] = width;
-            draw.push.target[1] = height;
-            draw.push.target[2] = .5f;
-            draw.push.mode[0] = 2;
-            draw.push.mode[1] = draw.push.mode[2] = 2;
-            draw.scissor = {{0,0}, {width,height}};
+            if (sample == Sample::tinted || sample == Sample::tinted_textured_diffuse_alpha ||
+                sample == Sample::tinted_textured) {
+                draw.push.mode[0] |= 128U | 32U;
+                draw.push.mode[3] = 5U | (128U << 8);
+                // A red tint preserves the existing surface-color check.
+                draw.push.mode[1] = 0x0000ffU;
+                // As a float this is about 0.5, a normal tint weight. As an alpha
+                // operation it is SUBTRACT (10) of diffuse from diffuse: alpha 0
+                // discards every pixel, so a replay misreading mode.z covers nothing.
+                // Only flag 512 selects cutout alpha; other tinted draws use vertex alpha 0xff.
+                draw.push.mode[2] = 0x3f00000aU;
+            }
+            if (sample == Sample::tinted_textured_diffuse_alpha || sample == Sample::tinted_textured) {
+                draw.push.mode[0] |= 4U;
+                if (sample == Sample::tinted_textured)
+                    draw.push.mode[0] |= 512U;
+                draw.texture = 0;
+                scene.textures.push_back(vk::TextureRef{1, 1, 2, 2, vk::TexFormat::rgba8888, {},
+                    {0xffffffffU, 0x00ffffffU, 0xffffffffU, 0x00ffffffU}});
+            }
             draw.native_sky = sample == Sample::sky;
             draw.sky = sample == Sample::haze ? 3 : 0;
             auto& view = draw.producer_view;
-            view.present = true;
-            view.purpose = ::platform::ProducerPurpose::MainWorld;
-            view.canvas_available = true;
-            view.canvas = {0, 0, width, height};
             if (sample == Sample::zoom) {
                 view.purpose = ::platform::ProducerPurpose::WorldZoom;
                 view.camera_rect_available = true;
@@ -243,6 +258,12 @@ void check_radial_world_visibility() {
             ::platform::TLVertex vertices[]{vertex(-1,-1,.4f), vertex(width,-1,.8f),
                     vertex(width,height,.25f), vertex(-1,-1,.4f), vertex(width,height,.25f),
                     vertex(-1,height,.5f)};
+            if (sample == Sample::tinted_textured_diffuse_alpha || sample == Sample::tinted_textured) {
+                for (auto &v : vertices) {
+                    v.tu = (v.sx + 1.f) / (width + 1.f);
+                    v.tv = .5f;
+                }
+            }
             auto append = [&](bool sky, float z, std::uint32_t color) {
                 auto layer = draw;
                 layer.native_sky |= sky;
@@ -263,7 +284,8 @@ void check_radial_world_visibility() {
                 scene.draws.back().scissor = {{int(width/2), 0}, {width/2, height}};
                 append(false, depth * .95f, 0xffffff00);  // A farther yellow surface.
             }
-            append(false, depth, 0xffff0000);
+            // Texture alpha must ignore diffuse alpha when flag 512 is set.
+            append(false, depth, sample == Sample::tinted_textured ? 0x00ff0000 : 0xffff0000);
             renderer.render(scene, false, false);
             renderer.fetch_resident(scene);
             unsigned drawn = 0;
@@ -308,7 +330,10 @@ void check_radial_world_visibility() {
                     drawn += r < range;
                 } else if (scene.depth[i]) {
                     ++drawn;
-                    require(scene.color[i] == 0xf800, "Admitted world sample lost its surface color");
+                    // Reconstruction can filter RGB across cutout edges; depth still
+                    // distinguishes passing texels from discarded ones at output resolution.
+                    require(sample == Sample::tinted_textured || scene.color[i] == 0xf800,
+                            "Admitted world sample lost its surface color");
                 } else {
                     require(scene.color[i] == 0x001f, "Culled world sample changed backdrop");
                 }
@@ -329,8 +354,28 @@ void check_radial_world_visibility() {
             }
             return drawn;
         };
+        unsigned angle_index = 0;
         for (float angle : {0.f, .7f}) {
-            require(sample(1150, angle) == width * height, "Near terrain lost radial coverage");
+            const unsigned world_coverage = sample(1150, angle);
+            if (!explicit_output_size)
+                require(world_coverage == width * height && renderer.reduced_world_scenes > 0 &&
+                        renderer.coverage_scenes > 0,
+                        "Reduced world resolution needed an explicit output resolution");
+            require(world_coverage == width * height, "Near terrain lost radial coverage");
+            const unsigned tinted_coverage = sample(1150, angle, Sample::tinted);
+            require(tinted_coverage > 0 && tinted_coverage == world_coverage,
+                    "Tinted draw lost coverage in world coverage replay");
+            const unsigned diffuse_alpha_coverage =
+                sample(1150, angle, Sample::tinted_textured_diffuse_alpha);
+            require(diffuse_alpha_coverage == world_coverage,
+                    "Textured tinted draw without texture alpha lost coverage");
+            const unsigned textured_coverage = sample(1150, angle, Sample::tinted_textured);
+            if (scale == 100)
+                reference_textured_coverage[angle_index] = textured_coverage;
+            require(textured_coverage > 0 && textured_coverage < world_coverage &&
+                    textured_coverage == reference_textured_coverage[angle_index],
+                    "Textured tinted draw changed coverage in world coverage replay");
+            ++angle_index;
             const unsigned retained = sample(1530, angle);
             require(retained >= width * height * .115f && retained <= width * height * .135f, "1530 m coverage should be about 12 percent");
             require(sample(1620, angle) == 0, "Beyond-range world geometry still writes depth");
@@ -349,8 +394,8 @@ void check_radial_world_visibility() {
         resized.depth.resize(32 * 32);
         renderer.render(resized);
         sample(1000, 0, Sample::layered);  // Recreate both the guest and private targets.
-
     }
+    check_gameplay_world_promotion();
 }
 
 // Exercise the actual model submission boundary, including the reference TL

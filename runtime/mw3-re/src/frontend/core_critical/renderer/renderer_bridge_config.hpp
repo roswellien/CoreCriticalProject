@@ -80,6 +80,9 @@ struct RendererBridgeConfig {
   std::optional<double> detail_fixed_time{std::nullopt};
   bool water_detail{false}, cloud_detail{false};
 
+  // Missile exhaust (#895): on unless the launch turned it off.
+  bool missile_exhaust{true};
+
   // Temporal
   bool temporal_inputs{false};
 
@@ -165,18 +168,6 @@ struct RendererBridgeConfig {
         cfg.prepared_cache = false;
       else if (std::strcmp(v, "1") == 0)
         cfg.prepared_cache = true;
-    }
-    if (const char *v = std::getenv("MW34_WORLD_SCALE_PERCENT")) {
-      if (*v) {
-        unsigned res = 0;
-        for (const char *c = v; *c; ++c) {
-          if (*c < '0' || *c > '9' || res > 100)
-            break;
-          res = res * 10 + unsigned(*c - '0');
-        }
-        if (res >= 50 && res <= 100)
-          cfg.world_scale_percent = res;
-      }
     }
     if (const char *v = std::getenv("MW34_DETAIL_FIXED_TIME")) {
       char *end = nullptr;

@@ -77,6 +77,7 @@
 #include "gamez/ztwod/twod_weather.h"
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zweapon/zwep_init.h"
+#include "mech3/missile_exhaust.h"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
 #include "mech3/fixed_step.h"
@@ -13571,7 +13572,10 @@ struct LrmRun {
   std::string names;
 };
 constexpr float kLrmRange = 150.0f;
-static LrmRun lrm_after_lock(bool turn_away) {
+// observe (optional) runs once per counted frame after the LRMs are fired.
+// render (optional) becomes the platform's renderer, so the world is drawn.
+static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& observe = {},
+                             platform::Render3D* render = nullptr) {
   const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   LrmRun r;
   SavedMounts keep;
@@ -13610,6 +13614,7 @@ static LrmRun lrm_after_lock(bool turn_away) {
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
   p.input = &keys;
+  p.render = render;
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -13679,6 +13684,7 @@ static LrmRun lrm_after_lock(bool turn_away) {
         fire_frame = frames;
       }
       if (fire_frame > 0 && frames == fire_frame + 1) keys.key(fire, false);
+      if (fire_frame > 0 && observe) observe(frames - fire_frame);
       if (fire_frame > 0 && frames == fire_frame + 400) {
         mech3::describe_mech(owens, &o);
         r.armor1 = o.armor;
@@ -13708,6 +13714,291 @@ TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
   EXPECT(r.targeted && r.lock_frame > 0 && r.locked);
   EXPECT(std::fabs(r.turned) > 0.14f);  // the reticle off the Owens (8 degrees: 20 m at 150 m)
   EXPECT(r.armor1 < r.armor0);          // and the missiles found it
+}
+
+// Ours (#895): the missile exhaust shades a rocket's smoke trail, so it must
+// tell the trail's puffers from all others. While LRMs fly, every active
+// puffer owned by a flying rocket's animations (Projectile +0x10, +0x14,
+// +0x18) emits at a node of that animation, or at the node it was started at.
+// The LRMs' trail is their FLYOUT model animation's (miss_lo.flt, +0x18:
+// trailpuffer2); they have no FLYOUT ANIMATION or ANIMATION_ATTACHED.
+TEST(mission_c1m1_lrm_trail_puffers_follow_the_shot) {
+  if (!have_game()) return;
+  int frames_with_trails = 0, owned_active = 0, owned_at_anim_node = 0;
+  std::set<std::string> anims, puffer_names;
+  auto in_subtree = [](zcls::Node* n, const std::set<zcls::Node*>& roots) {
+    for (int depth = 0; n && depth < 32; ++depth) {
+      if (roots.count(n)) return true;
+      n = n->parent_count() ? n->parents[0] : nullptr;
+    }
+    return false;
+  };
+  const LrmRun r = lrm_after_lock(true, [&](int) {
+    bool trails_this_frame = false;
+    for (zwep::WeaponDef& def : zwep::state().defs) {
+      if (!def.key || std::string(def.key).rfind("LRM", 0) != 0) continue;
+      for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+        if (shot->state != 1) continue;
+        for (zwep::Handle handle : {shot->flyout_anim, shot->flyout_attached, shot->model_anim}) {
+          auto* anim = static_cast<zeff::AnimDef*>(handle);
+          if (!anim) continue;
+          anims.insert(anim->name());
+          std::set<zcls::Node*> anim_nodes;
+          if (anim->at_node) anim_nodes.insert(anim->at_node);
+          for (int i = 1; i < anim->count(0x10a); ++i)
+            if (anim->nodes && anim->nodes[i].node) anim_nodes.insert(anim->nodes[i].node);
+          for (int i = 1; i < anim->count(0x10c); ++i) {
+            auto* puffer = anim->puffers ? static_cast<zmod::Puffer*>(anim->puffers[i].made) : nullptr;
+            if (!puffer || !puffer->active) continue;
+            puffer_names.insert(reinterpret_cast<const char*>(anim->puffers[i].raw));
+            trails_this_frame = true;
+            ++owned_active;
+            if (in_subtree(puffer->node, anim_nodes)) ++owned_at_anim_node;
+          }
+        }
+      }
+    }
+    frames_with_trails += trails_this_frame;
+  });
+  std::string anim_list, puffer_list;
+  for (const auto& a : anims) anim_list += a + " ";
+  for (const auto& n : puffer_names) puffer_list += n + " ";
+  std::string fx;
+  for (const auto& e : mech3::weapon_fx_log()) fx += e + " ";
+  std::printf("  weapon fx: %s\n", fx.substr(0, 600).c_str());
+  std::printf("  lrm trails: anims [%s] puffers [%s]; %d frames, %d active owned, %d at an anim node\n",
+              anim_list.c_str(), puffer_list.c_str(), frames_with_trails, owned_active, owned_at_anim_node);
+  EXPECT(r.lock_frame > 0);
+  EXPECT(frames_with_trails > 10);
+  EXPECT(owned_active > 0 && owned_at_anim_node == owned_active);
+}
+
+// Ours (#895): with a renderer that wants the missile exhaust, the LRMs'
+// trail puffers and their particles are tagged and no other puffer is; with
+// one that does not, nothing is. The smoke simulation is the same either way.
+TEST(mission_c1m1_lrm_trail_puffers_tagged) {
+  if (!have_game()) return;
+  struct Gpu : platform::Render3D {
+    bool wants = false;
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void begin_scene() override {}
+    void end_scene() override {}
+    int trail_draws[3] = {};  // by platform::DrawQueue
+    int exhaust_draws = 0, exhaust_lists = 0, exhaust_bodies = 0;
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState& s) override {
+      if (s.effect_sprite.kind == platform::EffectSpriteKind::MissileTrail)
+        ++trail_draws[static_cast<int>(s.queue)];
+      if (s.effect_sprite.kind == platform::EffectSpriteKind::MissileExhaust) ++exhaust_draws;
+    }
+    void missile_exhausts(const platform::MissileExhaust*, std::size_t count) override {
+      ++exhaust_lists;
+      exhaust_bodies += static_cast<int>(count);
+    }
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+    bool wants_missile_exhaust() const override { return wants; }
+  };
+  struct Run {
+    int tagged_particles = 0, tagged_puffers = 0, untagged_trail_puffers = 0, wrongly_tagged = 0;
+    int trail_draws[3] = {};
+    int exhaust_draws = 0, exhaust_lists = 0, exhaust_bodies = 0;
+    std::vector<double> smoke;  // per frame: the particle count and their summed positions
+    std::vector<double> weapons;  // per frame and shot: state, age, health, summed vectors
+  };
+  auto run = [](bool wants) {
+    Run r;
+    Gpu gpu;
+    gpu.wants = wants;
+    // The exe never resets the wind's angle and speed (docs/puffers.md), so a
+    // run starts with the last one's; start each from the same calm wind.
+    zmod::puff_state().wind = zmod::Wind{};
+    lrm_after_lock(true, [&](int) {
+      std::set<const zmod::Puffer*> trail;
+      for (zwep::WeaponDef& def : zwep::state().defs) {
+        if (!mech3::is_rocket_key(def.key)) continue;
+        for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+          if (shot->state != 1) continue;
+          for (zwep::Handle handle : {shot->flyout_anim, shot->flyout_attached, shot->model_anim}) {
+            auto* anim = static_cast<zeff::AnimDef*>(handle);
+            for (int i = 1; anim && anim->puffers && i < anim->count(0x10c); ++i)
+              trail.insert(static_cast<const zmod::Puffer*>(anim->puffers[i].made));
+          }
+        }
+      }
+      for (const zmod::Puffer& puffer : zmod::puff_state().puffers) {
+        if (!puffer.active || !puffer.has_prev) continue;
+        const bool tagged = puffer.presentation_tag == zmod::kPuffTagMissileTrail;
+        r.tagged_puffers += tagged;
+        if (trail.count(&puffer) && !tagged) ++r.untagged_trail_puffers;
+        if (!trail.count(&puffer) && tagged) ++r.wrongly_tagged;
+      }
+      // Exact bit patterns, so a changed sign of zero, a NaN or opposite
+      // changes in two components are all seen.
+      const auto bits = [](float value) {
+        std::uint32_t pattern = 0;
+        std::memcpy(&pattern, &value, sizeof pattern);
+        return double(pattern);
+      };
+      r.smoke.push_back(double(zmod::puff_state().particles.size()));
+      for (const zmod::Particle& q : zmod::puff_state().particles) {
+        r.tagged_particles += q.presentation_tag == zmod::kPuffTagMissileTrail;
+        for (const float* field : {q.pos, q.vel, q.accel})
+          for (int axis = 0; axis < 3; ++axis)
+            r.smoke.push_back(bits(field[axis]));
+        for (float value : {q.size, q.age, q.life})
+          r.smoke.push_back(bits(value));
+      }
+      // Every shot of every weapon, so the exhaust's reads are seen to leave
+      // the weapons alone too.
+      for (const zwep::WeaponDef& def : zwep::state().defs) {
+        for (const zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+          r.weapons.push_back(double(shot->state));
+          r.weapons.push_back(bits(shot->age));
+          r.weapons.push_back(bits(shot->health));
+          for (const zwep::Vec3f3* v : {&shot->position, &shot->velocity, &shot->direction})
+            for (float value : {v->x, v->y, v->z})
+              r.weapons.push_back(bits(value));
+        }
+      }
+    }, &gpu);
+    std::copy(std::begin(gpu.trail_draws), std::end(gpu.trail_draws), std::begin(r.trail_draws));
+    r.exhaust_draws = gpu.exhaust_draws, r.exhaust_lists = gpu.exhaust_lists, r.exhaust_bodies = gpu.exhaust_bodies;
+    return r;
+  };
+  const Run on = run(true), off = run(false);
+  std::printf("  trail tags: on %d puffers / %d particles (%d trail untagged, %d wrong); off %d / %d\n",
+              on.tagged_puffers, on.tagged_particles, on.untagged_trail_puffers, on.wrongly_tagged,
+              off.tagged_puffers, off.tagged_particles);
+  EXPECT(on.tagged_particles > 0 && on.tagged_puffers > 0);
+  EXPECT(on.wrongly_tagged == 0);
+  EXPECT(off.tagged_particles == 0 && off.tagged_puffers == 0);
+  EXPECT(on.smoke.size() > 20 && on.smoke == off.smoke);
+  EXPECT(on.weapons.size() > 20 && on.weapons == off.weapons);
+  // The labels reach the renderer, through whichever queue the sprite took.
+  std::printf("  trail draws: immediate %d, transparent %d, overlay %d (off: %d)\n", on.trail_draws[0],
+              on.trail_draws[1], on.trail_draws[2], off.trail_draws[0] + off.trail_draws[1] + off.trail_draws[2]);
+  EXPECT(on.trail_draws[0] + on.trail_draws[1] + on.trail_draws[2] > 0);
+  EXPECT(off.trail_draws[0] + off.trail_draws[1] + off.trail_draws[2] == 0);
+  // The flames are queued and the bodies handed over only when wanted.
+  std::printf("  exhaust: %d flame draws, %d lists with %d bodies (off: %d, %d)\n", on.exhaust_draws,
+              on.exhaust_lists, on.exhaust_bodies, off.exhaust_draws, off.exhaust_lists);
+  EXPECT(on.exhaust_draws > 0 && on.exhaust_bodies > 0);
+  EXPECT(off.exhaust_draws == 0 && off.exhaust_lists == 0);
+}
+
+// Ours (#895): a body's flame is two crossed ribbons and a camera-facing glow,
+// cut at the near plane, with nothing for a body behind the camera.
+TEST(missile_exhaust_flame_geometry) {
+  mech3::FlameView view;  // the camera at the origin looking down +z
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f, view.near_plane = 1.0f;
+  platform::MissileExhaust body;
+  body.id = 7;
+  body.length = 1.0f, body.radius = 0.1f;
+  body.axis[0] = 1.0f;  // flying towards -x, across the view
+  body.nozzle[2] = 10.0f;
+  auto fans = mech3::flame_fans(body, view, 0.0f);
+  EXPECT(fans.size() == 3);
+  int glows = 0;
+  for (const auto& fan : fans) {
+    EXPECT(fan.count == 4);
+    for (int i = 0; i < fan.count; ++i) {
+      EXPECT(fan.v[i].sz > 0.0f && fan.v[i].sz <= 1.0f && fan.v[i].rhw == fan.v[i].sz);
+      EXPECT(fan.v[i].tv >= 0.0f && fan.v[i].tv <= 1.0f);
+    }
+    glows += fan.v[0].tu >= mech3::kFlameGlowU;
+  }
+  EXPECT(glows == 1);
+  // The glow is centred on the nozzle on screen: (0, 0, 10) -> (320, 240).
+  const auto& glow = fans.back();
+  EXPECT(std::fabs(0.5f * (glow.v[0].sx + glow.v[2].sx) - 320.0f) < 1e-3f);
+  EXPECT(std::fabs(0.5f * (glow.v[0].sy + glow.v[2].sy) - 240.0f) < 1e-3f);
+  // Behind the camera: nothing.
+  body.nozzle[2] = -10.0f;
+  EXPECT(mech3::flame_fans(body, view, 0.0f).empty());
+  // Nozzle just in front of the near plane, the flame pointing at the camera:
+  // the ribbons are cut, their kept corners on or beyond the plane; the glow,
+  // all of it inside the plane, is dropped.
+  body.nozzle[2] = 1.5f;
+  body.axis[0] = 0.0f, body.axis[2] = -1.0f;
+  fans = mech3::flame_fans(body, view, 0.0f);
+  EXPECT(fans.size() == 3);  // two cut ribbons and the glow (still in front at 1.5)
+  for (const auto& fan : fans)
+    for (int i = 0; i < fan.count; ++i) EXPECT(fan.v[i].sz <= 1.0f + 1e-5f);
+  body.nozzle[2] = 0.5f;
+  fans = mech3::flame_fans(body, view, 0.0f);
+  EXPECT(fans.empty());  // pointing at the camera from inside the near plane
+  // Flying straight up still makes a flame.
+  body.nozzle[2] = 10.0f;
+  body.axis[2] = 0.0f, body.axis[1] = -1.0f;
+  EXPECT(mech3::flame_fans(body, view, 0.0f).size() == 3);
+}
+
+// Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.
+TEST(missile_exhaust_rocket_keys) {
+  for (const char* key : {"LRM5", "LRM10", "LRM15", "LRM20", "SRM2", "SRM4", "SRM6", "StreakSRM2",
+                          "StreakSRM4", "StreakSRM6", "NARC", "TAG_MISSILE", "LRM_BG"})
+    EXPECT(mech3::is_rocket_key(key));
+  for (const char* key : {"ERLargeLaser", "LANDMINE", "NUKE", "MGUN", "Gauss", "LRM", "lrm5", ""})
+    EXPECT(!mech3::is_rocket_key(key));
+  EXPECT(!mech3::is_rocket_key(nullptr));
+}
+
+// Ours (#895): while the LRMs fly, each flying body has a record whose flame
+// axis points back along its flight and whose nozzle is at the shot (the body
+// as drawn, in world space), and none is left once they have all hit.
+TEST(mission_c1m1_lrm_bodies_listed_while_flying) {
+  if (!have_game()) return;
+  int frames_listed = 0, last_listed = -1, last_frame = 0;
+  float worst_alignment = 1.0f, worst_offset = 0.0f;
+  std::vector<platform::MissileExhaust> bodies;
+  lrm_after_lock(true, [&](int frame) {
+    last_frame = frame;
+    mech3::collect_missile_exhausts(bodies);
+    if (bodies.empty()) return;
+    ++frames_listed;
+    last_listed = frame;
+    for (zwep::WeaponDef& def : zwep::state().defs) {
+      if (!mech3::is_rocket_key(def.key)) continue;
+      for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+        if (shot->state != 1) continue;
+        const uint64_t shot_id = static_cast<uint64_t>(shot - zwep::state().pool.data()) + 1;
+        for (const auto& body : bodies) {
+          if ((body.id >> 8) != shot_id) continue;
+          const float alignment = -(body.axis[0] * shot->direction.x + body.axis[1] * shot->direction.y +
+                                    body.axis[2] * shot->direction.z);
+          worst_alignment = std::min(worst_alignment, alignment);
+          // The nozzle is near the shot's simulated position, this step's
+          // start or end (the drawn pose is blended between them), not at the
+          // model's own origin.
+          const float ends[2][3] = {{shot->position.x, shot->position.y, shot->position.z},
+                                    {shot->next_position.x, shot->next_position.y,
+                                     shot->next_position.z}};
+          float offset = 1e30f;
+          for (const auto& end : ends) {
+            float squared = 0.0f;
+            for (int axis = 0; axis < 3; ++axis)
+              squared += (body.nozzle[axis] - end[axis]) * (body.nozzle[axis] - end[axis]);
+            offset = std::min(offset, std::sqrt(squared));
+          }
+          worst_offset = std::max(worst_offset, offset);
+          // Only the missile itself, not the round mesh beside it in the model.
+          EXPECT(body.length >= 4.0f * body.radius && body.radius < 0.2f);
+        }
+      }
+    }
+  });
+  std::printf("  lrm bodies: listed on %d frames, last on %d of %d; worst axis alignment %.4f; "
+              "worst nozzle offset %.3f\n",
+              frames_listed, last_listed, last_frame, worst_alignment, worst_offset);
+  EXPECT(frames_listed > 10);
+  EXPECT(last_listed > 0 && last_listed < last_frame - 30);  // all gone well before the run ends
+  EXPECT(worst_alignment > 0.9f);
+  EXPECT(worst_offset < 12.0f);
 }
 
 // Ours (#485): a mission polls input once per 1/30 s step, so a drawn frame

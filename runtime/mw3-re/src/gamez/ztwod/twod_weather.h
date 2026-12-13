@@ -120,6 +120,17 @@ struct WeatherLayer : Layer {
 };
 WeatherLayer& weather_layer();
 void weather_tint(uint16_t colour, double alpha);  // 0x005a6730 -> 0x005a6620
+// Ours (#950, docs/fixed-step.md): with the fixed simulation step the
+// animations set the tint once a 1/30 s step, but the layer updates once a
+// drawn frame and the original hides the tint after one update, so only the
+// first frame drawn after each step showed it (a 30 Hz strobe). Held, the tint
+// stays shown until the next step begins (weather_tint_step_begin), so every
+// frame drawn between two steps shows the step's tint. Not held, it is the
+// original's one update.
+void weather_hold_tint_until_step(bool hold);
+// The start of a fixed step: a held tint the last step set is hidden, so the
+// step's animations decide again whether it shows.
+void weather_tint_step_begin();
 void weather_rect(int32_t i, const Rect* r);  // 0x005a6790 -> 0x005a66b0: i < 2 only
 void weather_tick(float dt);                  // 0x005a67c0 -> 0x005a6600: the layer's update
 // Ours (#781): draw frozen weather streaks without motion, resets, swaps or clock mutation.

@@ -225,6 +225,21 @@ lifetimes with max < min (0.8, 0.1): the range runs backwards, still
 0.1..0.8. World wind (world-params.md): base 0, max speed 13, random accel 2,
 random angvel 10 degrees, in every mission.
 
+## Presentation tags (ours, #895)
+
+`Puffer` and `Particle` carry a host-only `presentation_tag`, outside the
+exe's 0xe4 and 0x90 bytes. `PuffHooks::classify` sets a puffer's tag at its
+first update after being switched on (the update that only remembers the
+position), and each particle copies it when emitted. The mission's classifier
+(`mech3::classify_puffer`) answers `kPuffTagMissileTrail` for a puffer owned by
+a flying rocket's animations while the renderer wants the missile exhaust,
+and none otherwise. `particle_draw` labels a tagged puff with
+`zvid::EffectSpriteScope` for the Core Critical renderer, which shades it
+(weapon-effects.md, "Core Critical missile exhaust"). The simulation never
+reads the tag: an LRM run gives the same smoke with tagging on and off
+(`mission_c1m1_lrm_trail_puffers_tagged`, which also resets the wind, since the
+exe never resets its angle and speed between missions).
+
 ## Checks
 
 `test_puffers.py`, the FPU at 24 bits: `exp_neg` on every table step and

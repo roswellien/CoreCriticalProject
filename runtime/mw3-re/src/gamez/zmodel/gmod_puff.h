@@ -58,6 +58,9 @@ struct Puffer {
   float accel[3] = {};             // +0xc0
   float near_start = 0.0f, near_end = 0.0f, near_inv = 0.0f;           // +0xcc..+0xd4  fade in
   float far_start = FLT_MAX, far_end = FLT_MAX, far_inv = 0.0f;        // +0xd8..+0xe0  fade out
+  // Ours (#895), not in the exe's 0xe4 bytes: what PuffHooks::classify said
+  // when the puffer was last switched on (kPuffTagNone, kPuffTagMissileTrail).
+  uint8_t presentation_tag = 0;
 };
 
 // A particle, 0x90 bytes (0x0054a090).
@@ -80,7 +83,13 @@ struct Particle {
   std::vector<PuffColorKey> colors;      // +0x6c
   std::vector<PuffGrowthKey> growth;     // +0x7c
   size_t growth_at;                // +0x8c
+  uint8_t presentation_tag = 0;    // ours (#895): its puffer's tag when it was emitted
 };
+
+// Ours (#895): presentation tags. Only the Core Critical renderer reads them;
+// the simulation never does.
+constexpr uint8_t kPuffTagNone = 0;
+constexpr uint8_t kPuffTagMissileTrail = 1;
 
 // The global wind (world.zrd `global_wind`, docs/world-params.md): a base
 // velocity plus a wandering part of random direction and speed.
@@ -117,6 +126,10 @@ struct PuffHooks {
   void (*destroy_node)(void* ctx, zcls::Node* node) = nullptr;                     // 0x004eaea0
   int32_t (*node_euler)(void* ctx, zcls::Node* node, float out[3]) = nullptr;      // 0x004ed5d0
   int32_t (*node_position)(void* ctx, zcls::Node* node, float out[3]) = nullptr;   // 0x004ed530
+  // Ours (#895): the puffer's presentation tag, asked once each time it is
+  // switched on (its first update after that only remembers the position).
+  // Null tags nothing.
+  uint8_t (*classify)(void* ctx, const Puffer* puffer) = nullptr;
 };
 PuffHooks& puff_hooks();
 

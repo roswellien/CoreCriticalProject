@@ -54,6 +54,19 @@ static class GraphicsPreferencesChecks
             catch (InvalidOperationException) { rejectedLevel = true; }
             if (!rejectedLevel)
                 throw new Exception("An unknown mech normal map level passed validation.");
+            // #895: missile exhaust defaults to on, persists off, and old settings load as on.
+            if (!choice.MissileExhaust || !new LauncherSettings().MissileExhaust)
+                throw new Exception("Missile exhaust must default to on.");
+            (choice with { MissileExhaust = false }).ApplyTo(settings.Current);
+            settings.Save();
+            if (new SettingsManager(root, root).Current.MissileExhaust)
+                throw new Exception("Turning Missile exhaust off did not persist.");
+            var withoutExhaust = JsonNode.Parse(File.ReadAllText(savedSettingsPath))!.AsObject();
+            if (!withoutExhaust.Remove("MissileExhaust"))
+                throw new Exception("The saved settings file has no MissileExhaust entry.");
+            File.WriteAllText(savedSettingsPath, withoutExhaust.ToJsonString());
+            if (!new SettingsManager(root, root).Current.MissileExhaust)
+                throw new Exception("Settings saved before the missile exhaust option must load as on.");
             var headlightStore=new HeadlightBindings(root);
             if(headlightStore.Load()!=new HeadlightBinding())throw new Exception("Fresh headlight settings must default to L");
             var nativeSession=Path.Combine(root,"headlight-native");

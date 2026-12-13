@@ -160,6 +160,20 @@ static class GraphicsSetupUiChecks
             Check(unknownRefused, "Unknown saved mech normal map level was saved after another change.");
             mechNormals.SelectedItem = mechNormals.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == "normal");
             Check(panel.Read().MechNormalMaps == "normal", "Picking a level did not clear the unknown saved level.");
+            // #895: Missile exhaust defaults on, loads a saved choice and, unlike Headlights,
+            // stays usable without Dynamic Lighting because only its ground glow needs it.
+            var missileExhaust = (CheckBox)panel.FindName("ChkMissileExhaust");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true });
+            Check(missileExhaust.IsChecked == true && panel.Read().MissileExhaust, "Missile exhaust must default on.");
+            missileExhaust.IsChecked = false;
+            Check(!panel.Read().MissileExhaust, "Missile exhaust checkbox did not reach graphics preferences.");
+            panel.Load(new LauncherSettings { DynamicLighting = false, MissileExhaust = false });
+            Check(missileExhaust.IsEnabled && missileExhaust.IsChecked == false,
+                "Saved Missile exhaust choice did not load, or the box was disabled without Dynamic Lighting.");
+            missileExhaust.IsChecked = true;
+            Check(missileExhaust.IsEnabled && panel.Read().MissileExhaust,
+                "Missile exhaust could not be turned on without Dynamic Lighting.");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "normal" });
             var master = (CheckBox)panel.FindName("ChkHeadlights");
             var dynamicLighting = (CheckBox)panel.FindName("ChkDynamicLighting");
             Check(master.IsEnabled && master.IsChecked == true && panel.Read().Headlights,
@@ -532,6 +546,7 @@ static class GraphicsSetupUiChecks
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         if(((Grid)finish.FindName("ReviewStep")).Visibility!=Visibility.Visible || finish.GameDirectory!=null ||
                            !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("2560 × 1440") ||
+                           !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Missile exhaust: On") ||
                            ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Sun lens flare:") ||
                            ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Lens flare alpha:") ||
                            !((TextBlock)finish.FindName("ReviewPacks")).Text.Contains("stock content"))

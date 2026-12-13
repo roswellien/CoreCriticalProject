@@ -36,6 +36,7 @@ int32_t jitter(int32_t p, float amp) {
 
 // Mech3.exe 1.2 @ 0x00563c50 (behind 0x00562c80)
 void line16_dashed(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t pixel, int32_t dash) {
+  GeometryScope geometry(observe_line(x0, y0, x1, y1, pixel, nullptr, dash));
   int32_t dy = y1 - y0, sy = 1;
   if (dy < 0) dy = -dy, sy = -1;
   int32_t dx = x1 - x0, sx = 1;
@@ -93,6 +94,10 @@ void line16_clipped(const int32_t c[4], int32_t x0, int32_t y0, int32_t x1, int3
     else if (y1 > c[3]) x1 += crt::msvc_ftol(static_cast<float>(c[3] - y1) * n), y1 = c[3];
     dx = x1 - x0, dy = y1 - y0;
   }
+  // Offer only the post-clip native endpoints; if double-edge truncation escaped the clip or
+  // collapsed to one pixel, decline geometry and let the native pixel loop report directly.
+  GeometryScope geometry(inside(c, x0, y0) && inside(c, x1, y1) && (x0 != x1 || y0 != y1) &&
+                         observe_line(x0, y0, x1, y1, pixel, c, 0));
   int32_t sy = 1, sx = 1;
   if (dy < 0) dy = -dy, sy = -1;
   if (dx < 0) dx = -dx, sx = -1;
@@ -118,6 +123,8 @@ void line16_clipped(const int32_t c[4], int32_t x0, int32_t y0, int32_t x1, int3
 
 // Mech3.exe 1.2 @ 0x00562cb0
 void line16_list(const int32_t* p, int32_t count, const int32_t clip[4], uint16_t pixel) {
+  GeometryScope geometry(count > 1 && p != nullptr && clip != nullptr &&
+                         observe_line_list(p, count, clip, pixel));
   for (int32_t i = 0; i < count; ++i, p += 2) line16_clipped(clip, p[0], p[1], p[2], p[3], pixel);
 }
 
@@ -127,6 +134,7 @@ void pixel16(int32_t x, int32_t y, uint16_t pixel) { put(x, y, pixel); }
 // Mech3.exe 1.2 @ 0x005630c0
 void circle16(int32_t cx, int32_t cy, int32_t r, uint16_t pixel, const int32_t* clip) {
   if (r <= 0) return;
+  GeometryScope geometry(observe_circle(cx, cy, r, pixel, clip));
   int32_t d = 1 - r, x = r;
   for (int32_t y = 0; y <= x; ++y) {
     put_in(clip, cx + x, cy + y, pixel);

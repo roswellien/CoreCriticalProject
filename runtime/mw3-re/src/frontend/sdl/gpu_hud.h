@@ -30,15 +30,19 @@ struct HudOptions {
   // HD menu stage D (menu_sprites.h). Also off when MW3_HD_MENU_SPRITES=0.
   bool menu_sprites = true;
 };
-// Named-artwork selection input (issue 732 task 5 seam). Task 6 builds this
-// value from HudResolution/HudWinner/candidates and the originals/charged
-// images; nothing reads visuals.txt or supplies it at startup yet.
+// Named-artwork selection input (issue 732 task 5 seam), populated at startup
+// from mech3::HudStartupResult via sdlfe::build_hud_artwork_selection.
 struct HudNamedCandidate {
   std::string key;     // public catalogue name (contract 4's catalogue)
   std::string path;    // filesystem path, used only to open the image
   std::string image_path;  // pack-relative path, shared with legacy charge labels
   size_t binding = 0;  // the binding's manifest visual index
   bool valid = false;  // registry-level validation already passed
+};
+struct HudLegacyFileCandidate {
+  uint64_t identity = 0;   // 64-bit FNV-1a sprite identity
+  std::string path;        // filesystem path, used only to open the image
+  std::string image_path;  // pack-relative path, shared with named charge labels
 };
 struct HudLegacyBindingInput {
   size_t binding = 0;  // the binding's manifest visual index
@@ -48,6 +52,10 @@ struct HudLegacyBindingInput {
   // legacy records. First identity wins within the pack's ordered bindings.
   platform::HudArtwork artwork;
   std::map<uint64_t, std::string> image_paths;
+  // Validated legacy file candidates (ascending identity) decoded by GpuHud in
+  // combined standalone -> pack (named then legacy) budget order, avoiding
+  // early overbudget allocations.
+  std::vector<HudLegacyFileCandidate> files;
 };
 struct HudSelectedPackInput {
   std::string source;  // pack id / source identity
@@ -66,12 +74,18 @@ class GpuHud final : public zrndr::DrawObserver {
  public:
   static constexpr uint64_t kMaxFrameResolvedBytes = 32ULL * 1024 * 1024;
   static constexpr uint64_t kMaxFrameResolvedRegions = 4096;
+  static constexpr uint64_t kMaxFrameStrokeVertices = 65536;
+  static constexpr uint64_t kMaxFrameStrokeCommands = 16384;
   static constexpr size_t kDefaultMaxCachedResources = kMaxFrameResolvedRegions + 512;
   static constexpr uint64_t kDefaultMaxCachedResourceBytes = 256ULL * 1024 * 1024;
   static constexpr size_t kMaxReasonKeys = 32;
 
   struct FrameStats {
     uint64_t images{};
+    uint64_t points{};
+    uint64_t spans{};
+    uint64_t lines{};
+    uint64_t circles{};
     uint64_t text_hits{};
     uint64_t resolved_regions{};
     // HD menu stage D: images drawn from a registered high-resolution artwork pack.
@@ -114,6 +128,12 @@ class GpuHud final : public zrndr::DrawObserver {
   void image(const zimg::Texture*, int32_t x, int32_t y, uint16_t key,
              const zrndr::BlitRect*) override;
   void pixel(const uint16_t* destination, uint16_t colour) override;
+  bool line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour, const int32_t *clip,
+            int32_t dash) override;
+  bool line_list(const int32_t *points, int32_t count, const int32_t *clip,
+                 uint16_t colour) override;
+  bool circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour,
+              const int32_t *clip) override;
   void span(const uint16_t* destination, uint32_t count, uint16_t colour) override;
   void resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                        uint32_t pitch_bytes, const char* operation) override;
@@ -206,8 +226,9 @@ class GpuHud final : public zrndr::DrawObserver {
   std::map<NamedCacheKey, std::shared_ptr<const platform::HudImage>> named_cache_;
   bool has_pack_legacy_ = false;
   // Pack/source + image path accepted into the combined byte charge, shared
-  // by named and legacy records (one charge per distinct path, losers too).
-  std::set<ImageKey> charged_paths_;
+  // by named and legacy records (one charge per distinct path, losers too),
+  // with the decoded bytes that charge covered.
+  std::map<ImageKey, uint64_t> charged_paths_;
   std::map<std::string, std::string> native_to_key_;
   uint64_t decoded_bytes_ = 0;
   uint64_t decode_limit_ = platform::kHudDecodeLimitBytes;
@@ -230,8 +251,11 @@ class GpuHud final : public zrndr::DrawObserver {
                                                                  uint64_t identity);
   // Decodes one pack/source+image path once (failures cached too) against the
   // remaining combined decode budget.
+  std::shared_ptr<const platform::HudImage> decode_pack_image(const std::string& source,
+                                                              const std::string& image_path,
+                                                              const std::string& path);
   std::shared_ptr<const platform::HudImage> decode_named(const std::string& source,
-                                                       const HudNamedCandidate& candidate);
+                                                         const HudNamedCandidate& candidate);
   // Charges one already-decoded image against the combined budget, keyed by
   // pack/source + image path and shared with the named records: an already
   // charged path is accepted without charging again, a malformed value is
@@ -243,7 +267,31 @@ class GpuHud final : public zrndr::DrawObserver {
                         size_t legacy_binding);
   void evict_old_resources();
   void remove_resolved_cache_entry(const platform::HudImage* image);
+  struct StrokeVertex {
+    float x, y, alpha;
+  };
+  struct StrokeClip {
+    float left, top, right, bottom;
+  };
+  struct StrokeCommand {
+    platform::Primitive primitive;
+    unsigned first;
+    unsigned count;
+  };
+  struct StrokeBatch {
+    std::vector<platform::TLVertex> vertices;
+    std::vector<StrokeCommand> commands;
+    uint64_t expanded_vertices{};
+    uint64_t vertex_budget{};
+    uint64_t command_budget{};
+  };
+  static bool clip_stroke_strip(const std::vector<StrokeVertex> &strip, const StrokeClip &clip,
+                                uint32_t argb, StrokeBatch &batch);
+  StrokeBatch make_stroke_batch() const;
+  void commit_stroke_batch(const StrokeBatch &batch);
   bool position(const uint16_t* pointer, int& x, int& y) const;
+  bool geometry_bounds(uint16_t colour, const int32_t *clip, int64_t pixel_bounds[4],
+                       float bounds[4]) const;
   int texture(const std::shared_ptr<const platform::HudImage>& image);
   void rectangle(float x0, float y0, float x1, float y1, uint32_t colour, int texture = -1,
                  float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1,
@@ -264,6 +312,8 @@ class GpuHud final : public zrndr::DrawObserver {
   const uint16_t* target_{};
   int width_{}, height_{}, pitch_{};
   float density_{1};
+  float output_pixel_width_{1};
+  uint64_t lines_{}, circles_{};
   uint64_t frame_{}, layers_{}, images_{}, hits_{}, text_hits_{}, points_{}, spans_{},
       resolved_regions_{};
   size_t max_cached_resources_{kDefaultMaxCachedResources};
@@ -271,6 +321,8 @@ class GpuHud final : public zrndr::DrawObserver {
   uint64_t resource_bytes_{};
   uint64_t frame_resolved_bytes_{};
   uint64_t frame_resolved_regions_{};
+  uint64_t frame_stroke_vertices_{};
+  uint64_t frame_stroke_commands_{};
   bool shadow_layer_{};
   bool observation_only_{};
   bool menu_mode_{};

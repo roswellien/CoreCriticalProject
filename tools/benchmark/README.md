@@ -92,7 +92,8 @@ The player picks one of two modes; `run.py` takes the same choice as `--mode`:
 - **Stock settings** (`stock`): the original game's look at the saved resolution and window
   mode, as a baseline for what the upgrades cost. No packs are loaded, so there are no
   upgraded models, skins or normal maps. Lighting and parallax are off, as are dynamic
-  lighting, shadows, headlights, water detail and cloud detail. Anti-aliasing is off,
+  lighting, shadows, headlights, water detail, cloud detail and missile exhaust.
+  Anti-aliasing is off,
   anisotropic filtering is 1, the draw range is the original 800 with the game's own fog,
   and sun glare and lamp glows are off with dynamic lighting. The night scene (c4mp2) gets no forced headlights
   in this mode, so it is dark.

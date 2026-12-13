@@ -253,6 +253,7 @@ static class NativeRuntimeLayoutChecks
             File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
             CheckVsyncProjection(root, descriptor);
             CheckMechNormalMapsProjection(root, descriptor);
+            CheckMissileExhaustProjection(root, descriptor);
             foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
             {
                 var candidate = descriptor.DeepClone().AsObject();
@@ -1199,6 +1200,51 @@ static class NativeRuntimeLayoutChecks
                     rejected = true;
                 }
                 if (!rejected) throw new Exception("An unknown saved mech normal map level was planned.");
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #895: the saved Missile exhaust choice reaches --cc-missile-exhaust only when the runtime
+    /// declares missile-exhaust v1; an older runtime gets neither the wire field nor the flag,
+    /// because it would refuse the unknown option.
+    /// </summary>
+    private static void CheckMissileExhaustProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            if (!new LauncherSettings().MissileExhaust)
+                throw new Exception("Default LauncherSettings.MissileExhaust must be on.");
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("missile-exhaust");
+                else candidate["capabilities"]!["missile-exhaust"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsMissileExhaust != supported)
+                    throw new Exception("Missile exhaust capability version was not respected.");
+                foreach (var enabled in new[] { true, false })
+                {
+                    var settings = new LauncherSettings { MissileExhaust = enabled };
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                        Array.Empty<string>(), Array.Empty<string>(), null);
+                    var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                        Path.GetFullPath(Path.Combine(root, "..", "missile-exhaust-data")), "missile-exhaust-test");
+                    var field = JsonNode.Parse(json)!["preview"]!["missile_exhaust"];
+                    var fieldPresent = field != null;
+                    if (fieldPresent != supported || (supported && field!.GetValue<bool>() != enabled))
+                        throw new Exception("Missile exhaust choice reached an unsupported runtime or was lost.");
+                    var argv = RunMw3RePlanner(json)["argv"]!.AsArray()
+                        .Select(value => value!.GetValue<string>()).ToList();
+                    var expectedValue = enabled ? "1" : "0";
+                    if (argv.Contains("--cc-missile-exhaust") != supported ||
+                        (supported && argv[argv.IndexOf("--cc-missile-exhaust") + 1] != expectedValue))
+                        throw new Exception("Missile exhaust argv did not respect the setting and installed runtime.");
+                }
             }
         }
         finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }

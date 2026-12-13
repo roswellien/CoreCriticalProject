@@ -304,24 +304,49 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
       auto geometry = model_buffers.find(instance.geometry->key);
       if (geometry == model_buffers.end())
         continue;
-      caster.geometry_key = instance.geometry->key;
-      caster.buffer = geometry->second.local.buffer;
-      caster.count = geometry->second.count;
-      caster.world = instance.sun_world;
-      for (const auto &v : instance.geometry->vertices) {
-        mw34::fixture_shadow::Point p{};
-        for (unsigned r = 0; r < 3; ++r)
-          p[r] = caster.world[r * 4] * v.x + caster.world[r * 4 + 1] * v.y +
-                 caster.world[r * 4 + 2] * v.z + caster.world[r * 4 + 3];
-        caster.bounds.add(p);
+      if (instance.skin) {
+        std::uint64_t hash = 0xcbf29ce484222325ULL;
+        for (std::size_t vertex = 0; vertex < instance.geometry->vertices.size(); ++vertex) {
+          const auto &v = instance.geometry->vertices[vertex];
+          const auto &bone = instance.skin->current.at(instance.geometry->bone_indices.at(vertex));
+          std::array<float, 3> local{}, world{};
+          for (unsigned row = 0; row < 3; ++row)
+            local[row] = bone.world[row * 4] * v.x + bone.world[row * 4 + 1] * v.y +
+                         bone.world[row * 4 + 2] * v.z + bone.world[row * 4 + 3];
+          for (unsigned row = 0; row < 3; ++row) {
+            world[row] = instance.sun_world[row * 4] * local[0] +
+                         instance.sun_world[row * 4 + 1] * local[1] +
+                         instance.sun_world[row * 4 + 2] * local[2] +
+                         instance.sun_world[row * 4 + 3];
+            hash ^= std::bit_cast<std::uint32_t>(world[row]);
+            hash *= 0x100000001b3ULL;
+          }
+          caster.bounds.add(world);
+          caster.tl.push_back({world[0], world[1], world[2], 0, 0, 0, v.u, v.v});
+        }
+        caster.count = unsigned(caster.tl.size());
+        caster.world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        key = {0, hash};
+      } else {
+        caster.geometry_key = instance.geometry->key;
+        caster.buffer = geometry->second.local.buffer;
+        caster.count = geometry->second.count;
+        caster.world = instance.sun_world;
+        for (const auto &v : instance.geometry->vertices) {
+          mw34::fixture_shadow::Point p{};
+          for (unsigned r = 0; r < 3; ++r)
+            p[r] = caster.world[r * 4] * v.x + caster.world[r * 4 + 1] * v.y +
+                   caster.world[r * 4 + 2] * v.z + caster.world[r * 4 + 3];
+          caster.bounds.add(p);
+        }
+        if (instance.world && draw.shadow_source && draw.shadow_valid) {
+          key = {draw.shadow_source, 0};
+          caster.valid = draw.shadow_valid;
+        } else
+          key = {instance.shadow_source ? instance.shadow_source
+                                        : instance.geometry->key,
+                 instance.geometry->key};
       }
-      if (instance.world && draw.shadow_source && draw.shadow_valid) {
-        key = {draw.shadow_source, 0};
-        caster.valid = draw.shadow_valid;
-      } else
-        key = {instance.shadow_source ? instance.shadow_source
-                                      : instance.geometry->key,
-               instance.geometry->key};
     } else if (draw.sun_tl) {
       std::uint64_t hash = 0xcbf29ce484222325ULL;
       bool placed = true;
