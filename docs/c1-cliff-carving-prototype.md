@@ -1,4 +1,4 @@
-# Carved C1 cliff walls (prototype, issue 1003)
+# Carved cliff walls (prototype, issues 1003 and 1011)
 
 Operation 1's mesa cliffs are flat walls in the original terrain. This
 prototype gives them real geometric depth, drawn only: the game keeps reading
@@ -63,7 +63,6 @@ exited cleanly.
 
 - Draw-only: shots and mechs meet the original flat wall, up to 0.5 m from
   the drawn rock.
-- C1 only; other operations need their own extraction and height masters.
 - Carved walls skip the parallax height effect (the triangles are the depth);
   they keep their normal maps. A polygon that is only partly steep is handed
   over whole, so its flat triangles lose parallax too. With a strict native
@@ -75,3 +74,66 @@ exited cleanly.
 - Ground is not carved: 27 km² of C1 ground would need 60–250 million
   pre-built triangles for 0.1 m bumps. Ground depth is planned as GPU
   tessellation near the camera (renderer roadmap WP11).
+
+## Every operation (issue 1011)
+
+Issue 1011 carries the carving to C1's rock trims and to operations 2, 3 and
+4. Operation 4 has two worlds, `c4` and `c4b` (missions 4 to 6), so there are
+five sidecars.
+
+### Which textures are carved
+
+`terrain_detail.py --operation <world>` picks the world's carved textures from
+`OPERATION_TEXTURES`; `--texture` still overrides it. The lists come from a
+survey of steep terrain area by texture in each world, then a look at every
+candidate's HD texture. Only natural rock is carved; built walls (bunkers,
+dams, mine pits, concrete, metal panels) stay flat even where they are steep.
+
+| World | Carved | Steep area carved | Left flat (steep) |
+| --- | --- | --- | --- |
+| c1 | `txwall*`, `txtrim01`, `txtrim02` | 729,000 of 737,000 m² | `com*`, `bwall05`, `c1conc*`, `m4*` (built) |
+| c2 | `cave01`–`cave03`, `gwall01`, `gwall02`, `gmoss01`, `rocktop03` | 1,390,000 of 1,626,000 m² | `cave04`, `refwall01`, `canlwal02`, `minepit*`, dams (built); untextured polygons; grass ground |
+| c3 | `wallface01`, `wallface03` | 2,238,000 of 2,328,000 m² | `m5clstwall`, dome, column and concrete walls (built) |
+| c4 | `rockcliff01`, `clifwall01`, `clifwall02`, `rocktop03` | 101,000 of 132,000 m² | station walls (built); `mount01` (ground texture on a few steep triangles) |
+| c4b | `volcano02b`, `volcano03`, `volcano04`, `c4_underground14`, `wallice01` | 305,000 of 376,000 m² | lava (`lava01d`, `lava02d`, `c4_underground15`), ice edges (`edge01`, `edge02`), panelled rock (`c4_underground18`) |
+
+### Height maps
+
+C1 keeps its reviewed height masters. C2–C4 have none, so heights were made
+from the installed HD packs: each texture's HD bank entry gives its colour key,
+the key finds the pack's normal map, and the normal map is integrated into a
+height map (`frankot_chellappa_height` from
+`tools/remaster-launcher/generate_surface_heights.py`). Carving shrinks every
+height map to 24 pixels, so this loses nothing that matters. Five rock textures
+have no HD normal map (`cave03`, `rocktop03` in c2 and c4, `c4_underground14`,
+`volcano04`); their heights come from the albedo's brightness, which is rougher
+and should be replaced by reviewed masters. All of these images are local.
+
+### Loading one operation at a time
+
+Node names such as `g0012` repeat in every world, so a single sidecar can only
+cover one. `--cc-terrain-detail FILE` may now be repeated, once per world. At
+startup every file's layout is checked and only each model's name and original
+positions are kept; the meshes stay on disk. The first time the game draws a
+terrain model whose original positions match a file, that file's meshes load
+and every other file's are released. The original positions, not the name or
+a mission number, decide which world's mesh draws, so the runtime needs no
+operation table and a crater-cut or unknown model still draws as authored.
+Terrain shadow tiles are cut on the render thread only for meshes matched in
+the current world and freed when they stop matching.
+
+A file that is missing or malformed at startup stops the game, as before. One
+that changes or breaks after startup is reported as an error and that world's
+terrain draws as authored.
+
+### Shipping in the environment packs (not done here)
+
+Each operation's environment pack (`com.mw3remaster.textures.operationN`)
+could carry its sidecar, for example `environment/terrain-detail/<world>.bin`
+(two files for operation 4), listed in the pack manifest with its hash. The
+launcher's planner would add one `--cc-terrain-detail` per active pack's file,
+behind a graphics setting, the same way it adds `--cc-environment-pack`. The
+sidecars are 21–460 MB uncompressed (see below), so they would want
+compression in the pack. Packs are not built or published by this change.
+
+SIZES_AND_TIMINGS

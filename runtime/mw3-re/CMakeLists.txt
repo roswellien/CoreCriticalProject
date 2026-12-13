@@ -842,6 +842,14 @@ if(MSVC)
   target_compile_options(mw3geometry_checks PRIVATE /EHsc)
 endif()
 add_test(NAME mw3geometry_checks COMMAND mw3geometry_checks)
+# Draw-only terrain sidecars, one per operation world (#1011).
+add_executable(mw3terrain_detail_checks tests/test_terrain_detail.cpp)
+target_link_libraries(mw3terrain_detail_checks PRIVATE cc_geometry_resources)
+target_include_directories(mw3terrain_detail_checks PRIVATE src)
+if(MSVC)
+  target_compile_options(mw3terrain_detail_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3terrain_detail_checks COMMAND mw3terrain_detail_checks)
 # The HD movie decoder on a clip it makes itself (#559); 77, CTest's skip,
 # when this Windows can't encode H.264/AAC.
 if(WIN32)
