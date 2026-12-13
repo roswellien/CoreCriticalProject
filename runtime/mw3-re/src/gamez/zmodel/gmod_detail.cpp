@@ -180,8 +180,17 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
                 node.name(), source.vertices, source.count(0x14), source.count(0x10)))
             source.detail_draw = build_detail_draw(source, *mesh);
     }
-    if (source.detail_draw && !source.detail_draw->source_unchanged(source))
+    if (source.detail_draw && !source.detail_draw->source_unchanged(source)) {
         source.detail_draw.reset();
+        // Look the changed model up again (#1011): the sidecar then marks its
+        // mesh unmatched, so the carved shape stops casting sun shadows over
+        // the crater. A model whose arrays only moved still matches and is
+        // built again.
+        if (renderer)
+            if (const auto mesh = renderer->detailed_model_mesh(
+                    node.name(), source.vertices, source.count(0x14), source.count(0x10)))
+                source.detail_draw = build_detail_draw(source, *mesh);
+    }
     DetailDraw *draw = source.detail_draw.get();
     if (!draw || !submit_detail_walls(node, draw->walls, draw->resource)) return nullptr;
     return &draw->carved;

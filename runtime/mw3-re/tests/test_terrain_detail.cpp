@@ -156,6 +156,48 @@ void a_file_broken_after_startup_draws_original() {
           "a broken file is not read again");
 }
 
+void a_file_rewritten_after_startup_draws_original() {
+    // Valid, but one model fewer and different refined triangles: nothing of
+    // the new file may be mixed with what startup checked.
+    const auto path =
+        write_sidecar("cc-terrain-detail-rewritten.bin", {{"g0001", 0, 1}, {"g0002", 5, 1}});
+    std::vector<std::string> errors;
+    const auto detail = TerrainDetail::load({path}, [&](bool error, const std::string &message) {
+        if (error)
+            errors.push_back(message);
+    });
+    write_sidecar("cc-terrain-detail-rewritten.bin", {{"g0001", 0, 3}});
+    const auto world = triangle_positions(0);
+    check(!detail.find("g0001", world.data(), 3, 1), "a rewritten file draws the original terrain");
+    check(errors.size() == 1, "a rewritten file is reported as an error");
+    for (const auto &slot : detail.slots())
+        check(!slot->mesh(), "no mesh of a rewritten file is published");
+}
+
+void a_mesh_corrupted_in_place_draws_original() {
+    // Same size and write time, so only the full read can tell: a refined
+    // position becomes NaN, which the startup skim does not read.
+    const auto path = write_sidecar("cc-terrain-detail-corrupt.bin", {{"g0001", 0, 1}});
+    std::vector<std::string> errors;
+    const auto detail = TerrainDetail::load({path}, [&](bool error, const std::string &message) {
+        if (error)
+            errors.push_back(message);
+    });
+    const auto written = std::filesystem::last_write_time(path);
+    {
+        // Header 8 + count 4 + name 32 + counts 8 + source positions 36 +
+        // position count 4: the first refined position.
+        std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(8 + 4 + 32 + 8 + 36 + 4);
+        const std::uint32_t not_a_number = 0x7fc00000;
+        file.write(reinterpret_cast<const char *>(&not_a_number), sizeof not_a_number);
+    }
+    std::filesystem::last_write_time(path, written);
+    const auto world = triangle_positions(0);
+    check(!detail.find("g0001", world.data(), 3, 1), "a corrupted mesh draws the original terrain");
+    check(errors.size() == 1, "a corrupted mesh is reported as an error");
+}
+
 void bad_files_are_refused_at_startup() {
     const auto duplicate = write_sidecar("cc-terrain-detail-dup.bin", {{"g0001", 0}, {"g0001", 1}});
     check(throws({duplicate}), "a name twice in one file is refused");
@@ -192,6 +234,8 @@ void shadow_tiles_split_large_tiles() {
 int main() {
     same_name_in_two_operations();
     a_file_broken_after_startup_draws_original();
+    a_file_rewritten_after_startup_draws_original();
+    a_mesh_corrupted_in_place_draws_original();
     bad_files_are_refused_at_startup();
     shadow_tiles_split_large_tiles();
     if (failures) {

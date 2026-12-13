@@ -78,12 +78,12 @@ class DetailSlot {
 class TerrainDetail {
   public:
     // Reads one sidecar per operation world (terrain_detail.py --operation).
-    // Every file is read in full and checked now, so a missing, malformed or
-    // inconsistent file (or the same path twice) throws at startup: an
-    // explicitly requested option must not silently draw the original
-    // terrain instead. Only each model's name and original positions are
-    // kept; the meshes, hundreds of megabytes per operation, are read again
-    // when the operation's terrain is first drawn (find).
+    // Every file's layout (counts, flags, sizes) is read and checked now, so a
+    // missing, truncated or inconsistent file (or the same path twice) throws
+    // at startup: an explicitly requested option must not silently draw the
+    // original terrain instead. Only each model's name and original positions
+    // are kept; the meshes, hundreds of megabytes per operation, are read and
+    // their values checked when the operation's terrain is first drawn (find).
     // `report` receives what happens later, when meshes load (error true for
     // a file that broke after startup); it may be empty.
     using Report = std::function<void(bool error, const std::string &message)>;
@@ -113,8 +113,18 @@ class TerrainDetail {
         std::uint32_t polygon_count{};
         std::shared_ptr<DetailSlot> slot = std::make_shared<DetailSlot>();
     };
+    // A file's size and last write time, to notice it changed after startup.
+    struct FileStamp {
+        std::uintmax_t size{};
+        long long written{};
+        bool operator!=(const FileStamp &other) const {
+            return size != other.size || written != other.written;
+        }
+    };
+    static FileStamp file_stamp(const std::string &path);
     struct File {
         std::string path;
+        FileStamp stamp;
         std::map<std::string, Model> models; // a name appears at most once per file
         bool loaded{};
         bool failed{}; // the file changed or broke after startup; drawn original

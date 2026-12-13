@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -72,15 +73,10 @@ class Reader {
     }
     void floats(std::vector<float> &out, std::uint32_t triples) {
         out.resize(std::size_t(triples) * 3);
-        if (!buffered_) {
-            bytes(out.data(), out.size() * sizeof(float));
-            for (float value : out)
-                if (!std::isfinite(value))
-                    throw std::runtime_error("Terrain detail: non-finite value");
-            return;
-        }
-        for (float &value : out)
-            value = finite_float();
+        bytes(out.data(), out.size() * sizeof(float));
+        for (float value : out)
+            if (!std::isfinite(value))
+                throw std::runtime_error("Terrain detail: non-finite value");
     }
     bool at_end() const { return at_ == size_; }
 
@@ -95,6 +91,15 @@ std::uint32_t bounded_count(Reader &reader, std::uint32_t limit, const std::stri
     const std::uint32_t count = reader.u32();
     if (!count || count > limit)
         throw std::runtime_error("Terrain detail: invalid " + what);
+    return count;
+}
+
+// A source polygon with fewer than three corners has no triangles: zero is
+// a valid triangle count, unlike the other counts.
+std::uint32_t triangle_count(Reader &reader, const std::string &name) {
+    const std::uint32_t count = reader.u32();
+    if (count > kMaxRefinedCount)
+        throw std::runtime_error("Terrain detail: invalid triangle count for " + name);
     return count;
 }
 
@@ -163,8 +168,7 @@ std::vector<ParsedModel> parse_sidecar(const std::string &path, bool keep_meshes
                 bounded_count(reader, kMaxRefinedCount, "normal count for " + name);
             reader.skip(std::size_t(normals) * 3 * sizeof(float));
             for (std::uint32_t polygon = 0; polygon < source_polygons; ++polygon) {
-                const std::uint32_t triangles =
-                    bounded_count(reader, kMaxRefinedCount, "triangle count for " + name);
+                const std::uint32_t triangles = triangle_count(reader, name);
                 if (reader.u32() & ~kPolygonCarved)
                     throw std::runtime_error("Terrain detail: unknown polygon flags in " + name);
                 reader.skip(std::size_t(triangles) * 3 * kCornerBytes);
@@ -179,8 +183,7 @@ std::vector<ParsedModel> parse_sidecar(const std::string &path, bool keep_meshes
             mesh->carved.resize(source_polygons);
             for (std::uint32_t polygon = 0; polygon < source_polygons; ++polygon) {
                 auto &corners = mesh->polygons[polygon];
-                const std::uint32_t triangles =
-                    bounded_count(reader, kMaxRefinedCount, "triangle count for " + name);
+                const std::uint32_t triangles = triangle_count(reader, name);
                 const std::uint32_t flags = reader.u32();
                 if (flags & ~kPolygonCarved)
                     throw std::runtime_error("Terrain detail: unknown polygon flags in " + name);
@@ -212,6 +215,17 @@ std::vector<ParsedModel> parse_sidecar(const std::string &path, bool keep_meshes
 
 } // namespace
 
+TerrainDetail::FileStamp TerrainDetail::file_stamp(const std::string &path) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error)
+        throw std::runtime_error("Terrain detail: cannot read " + path);
+    const auto written = std::filesystem::last_write_time(path, error);
+    if (error)
+        throw std::runtime_error("Terrain detail: cannot read " + path);
+    return {size, written.time_since_epoch().count()};
+}
+
 TerrainDetail TerrainDetail::load(const std::vector<std::string> &paths, Report report) {
     TerrainDetail detail;
     detail.report_ = std::move(report);
@@ -220,6 +234,7 @@ TerrainDetail TerrainDetail::load(const std::vector<std::string> &paths, Report 
             throw std::runtime_error("Terrain detail: " + paths[index] + " given twice");
         File file;
         file.path = paths[index];
+        file.stamp = file_stamp(file.path);
         for (auto &parsed : parse_sidecar(file.path, false)) {
             Model model;
             model.source_positions = std::move(parsed.source_positions);
@@ -238,44 +253,54 @@ void TerrainDetail::report(bool error, const std::string &message) const {
 }
 
 void TerrainDetail::load_meshes(File &file) const {
-    // Another operation's meshes are no longer drawn: the world has changed.
-    for (auto &other : files_) {
-        if (&other == &file || !other.loaded)
-            continue;
-        for (auto &[name, model] : other.models) {
-            model.slot->set_mesh(nullptr);
-            model.slot->matched.store(false, std::memory_order_relaxed);
+    // Checked at startup, so a failure here means the file changed since: draw
+    // this operation's terrain as authored rather than end the game. Size and
+    // write time catch a rewritten file even when its original positions are
+    // unchanged, so a mesh drawn earlier and one loaded now always agree.
+    // The world has changed either way: another operation's meshes are no
+    // longer drawn and must not cast shadows here, whether or not this file
+    // loads. They are released only after this file is read, so a slow read
+    // never leaves the old world drawn without its carving.
+    const auto release_other_files = [&] {
+        for (auto &other : files_) {
+            if (&other == &file || !other.loaded)
+                continue;
+            for (auto &[name, model] : other.models) {
+                model.slot->set_mesh(nullptr);
+                model.slot->matched.store(false, std::memory_order_release);
+            }
+            other.loaded = false;
         }
-        other.loaded = false;
-    }
+    };
+    const auto changed = [&](const std::string &why) {
+        release_other_files();
+        file.failed = true;
+        report(true, file.path + ": " + why + "; drawing that operation's original terrain");
+    };
     std::vector<ParsedModel> parsed;
     try {
+        if (file_stamp(file.path) != file.stamp)
+            return changed("changed since startup");
         parsed = parse_sidecar(file.path, true);
     } catch (const std::exception &error) {
-        // Checked at startup, so the file changed since: draw this
-        // operation's terrain as authored rather than end the game.
-        file.failed = true;
-        report(true, std::string(error.what()) + "; drawing that operation's original terrain");
-        return;
+        return changed(error.what());
     }
-    std::size_t meshes = 0;
-    for (auto &model : parsed) {
+    // Every model is checked before any mesh is published, so a file is used
+    // whole or not at all.
+    if (parsed.size() != file.models.size())
+        return changed("changed since startup");
+    for (const auto &model : parsed) {
         const auto found = file.models.find(model.name);
         if (found == file.models.end() ||
             found->second.source_positions != model.source_positions ||
-            found->second.polygon_count != model.polygon_count) {
-            file.failed = true;
-            report(true, file.path + " changed since startup; drawing that operation's "
-                                     "original terrain");
-            for (auto &[name, entry] : file.models)
-                entry.slot->set_mesh(nullptr);
-            return;
-        }
-        found->second.slot->set_mesh(std::move(model.mesh));
-        ++meshes;
+            found->second.polygon_count != model.polygon_count)
+            return changed("changed since startup");
     }
+    release_other_files();
+    for (auto &model : parsed)
+        file.models.at(model.name).slot->set_mesh(std::move(model.mesh));
     file.loaded = true;
-    report(false, "loaded " + std::to_string(meshes) + " refined meshes from " + file.path);
+    report(false, "loaded " + std::to_string(parsed.size()) + " refined meshes from " + file.path);
 }
 
 std::shared_ptr<const DetailMesh> TerrainDetail::find(const char *name, const float *positions,
@@ -301,7 +326,7 @@ std::shared_ptr<const DetailMesh> TerrainDetail::find(const char *name, const fl
                 load_meshes(file);
             chosen = model.slot->mesh();
         }
-        model.slot->matched.store(matches && chosen, std::memory_order_relaxed);
+        model.slot->matched.store(matches && chosen, std::memory_order_release);
     }
     return chosen;
 }

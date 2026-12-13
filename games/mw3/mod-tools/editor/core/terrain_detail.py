@@ -351,7 +351,7 @@ def load_height_fields(
     height_directory,
     texture_names,
     relief_pixels=DEFAULT_RELIEF_PIXELS,
-    patterns=("txwall*",),
+    patterns=OPERATION_TEXTURES[DEFAULT_OPERATION],
     sharpness=0.0,
 ):
     """Height fields by texture name, for the rock textures that have a master.
