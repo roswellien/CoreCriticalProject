@@ -254,7 +254,7 @@ def _rgb565(red, green, blue):
 # Crack ray directions from the impact corner into the picture, as whole-number vectors so
 # the art needs only square roots (correctly rounded everywhere) and comes out
 # byte-identical on every platform; atan2 and friends differ in their last digits.
-CRACK_RAYS = ((-64, -3), (-62, -17), (-55, -31), (-45, -46), (-31, -56), (-16, -62), (-3, -64))
+CRACK_RAYS = ((-60, -14), (-62, -27), (-55, -38), (-45, -46), (-37, -56), (-26, -62), (-13, -60))
 
 
 def crack_picture(size=64):
@@ -263,7 +263,8 @@ def crack_picture(size=64):
 
     Thin, partly transparent rays and two broken rings. The rays fade in over the first few
     texels from the impact, so they don't merge into a solid patch there, and fade out
-    toward the far edges.
+    toward the far edges. Away from the impact the picture is clear along every edge: the
+    native texture wraps, so a line along one edge would also show along the opposite one.
     """
     colours, alpha = [], []
     impact = size - 1
@@ -277,14 +278,17 @@ def crack_picture(size=64):
             distance = math.sqrt(px * px + py * py)
             # Distance from the nearest ray line (texels), for points ahead of the impact.
             ray = min(abs(px * uy - py * ux) if px * ux + py * uy > 0 else size for ux, uy in rays)
-            line = max(0.0, 1 - ray / 0.75)
+            line = max(0.0, 1 - ray / 0.9)
             ring = min(abs(distance - size * 0.3), abs(distance - size * 0.62))
             if ray < size * 0.08:
                 line = max(line, 0.6 * max(0.0, 1 - ring / 0.6))
             near = min(1.0, distance / 8)
             far = max(0.0, 1 - distance / (size * 1.4))
-            value = line * near * far
-            alpha.append(round(200 * value))
+            edge = 1.0
+            if distance > 12:
+                edge = max(0.0, min(1.0, x / 3, y / 3, (impact - x) / 3, (impact - y) / 3))
+            value = line * near * far * edge
+            alpha.append(round(220 * value))
             colours.append(_rgb565(220, 226, 232) if value > 0 else 0)
     return size, size, colours, alpha
 
