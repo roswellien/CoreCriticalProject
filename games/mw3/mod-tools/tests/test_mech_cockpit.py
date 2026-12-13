@@ -26,6 +26,10 @@ from mech_model_converter.glb import Glb
 from test_mech_model_converter import fixture, glb_bytes, glb_fixture
 
 REPO = Path(__file__).resolve().parents[4]
+# Generated Bastion motion clips, and how far their floats may differ between platforms.
+# 1e-6 is far below anything visible in a pose and far above last-digit libm differences.
+MOTION_FOLDER = Path("payload/mod/zbd/motion")
+MOTION_FLOAT_TOLERANCE = 1e-6
 
 
 def cockpit_section():
@@ -1016,11 +1020,45 @@ class BastionFixtureTests(unittest.TestCase):
                 with self.subTest(file=str(name)):
                     checked_in = fixture_root / name
                     self.assertTrue(checked_in.is_file(), f"{name} is missing; rerun the generator")
-                    self.assertEqual(
-                        (generated / name).read_bytes(),
-                        checked_in.read_bytes(),
-                        f"{name} drifted; rerun tools/packs/make_bastion_fixture.py",
-                    )
+                    drift_message = f"{name} drifted; rerun tools/packs/make_bastion_fixture.py"
+                    if name.parent == MOTION_FOLDER and name.suffix == ".json":
+                        # The motion clips come from sin/cos, whose last float digits differ
+                        # between the Windows and Linux maths libraries, so these files are
+                        # compared by value within a tiny tolerance instead of byte for byte.
+                        self.assert_json_close(
+                            json.loads((generated / name).read_text(encoding="utf-8")),
+                            json.loads(checked_in.read_text(encoding="utf-8")),
+                            drift_message,
+                        )
+                    else:
+                        self.assertEqual(
+                            (generated / name).read_bytes(),
+                            checked_in.read_bytes(),
+                            drift_message,
+                        )
+
+    def assert_json_close(self, generated, checked_in, message, where="$"):
+        """Compare two parsed JSON values; floats may differ by MOTION_FLOAT_TOLERANCE."""
+        if isinstance(generated, dict) and isinstance(checked_in, dict):
+            self.assertEqual(sorted(generated), sorted(checked_in), f"{message} (keys at {where})")
+            for key in generated:
+                self.assert_json_close(generated[key], checked_in[key], message, f"{where}.{key}")
+        elif isinstance(generated, list) and isinstance(checked_in, list):
+            self.assertEqual(len(generated), len(checked_in), f"{message} (length at {where})")
+            for index, (left, right) in enumerate(zip(generated, checked_in)):
+                self.assert_json_close(left, right, message, f"{where}[{index}]")
+        elif isinstance(generated, float) or isinstance(checked_in, float):
+            both_numbers = all(
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                for value in (generated, checked_in)
+            )
+            self.assertTrue(both_numbers, f"{message} (type at {where})")
+            self.assertTrue(
+                math.isclose(generated, checked_in, rel_tol=0.0, abs_tol=MOTION_FLOAT_TOLERANCE),
+                f"{message} ({where}: {generated!r} != {checked_in!r})",
+            )
+        else:
+            self.assertEqual(generated, checked_in, f"{message} (value at {where})")
 
 
 if __name__ == "__main__":
