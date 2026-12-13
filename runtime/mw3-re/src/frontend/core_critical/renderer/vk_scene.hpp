@@ -243,6 +243,16 @@ struct ModelPush {
 };
 static_assert(sizeof(ModelPush) == 128 && offsetof(ModelPush, camera) == 64 &&
               offsetof(ModelPush, projection) == 112);
+// Ours (#971): the producer of a draw that needs its own transform history
+// later (motion vectors), and its stable identity. Data only today.
+enum class DrawProducer : std::uint8_t { unspecified, cockpit };
+struct DrawStableKey {
+  std::uintptr_t instance{};
+  std::uint64_t generation{};
+  std::uint32_t batch{};
+  bool valid{};
+  bool operator==(const DrawStableKey &) const = default;
+};
 struct Draw {
   unsigned first, count;
   int texture;
@@ -280,6 +290,8 @@ struct Draw {
   // emit these as TL draws with no model, so this flag is what tells them apart
   // from world draws when choosing the mech or the ground normal strength.
   bool prepared_model{};
+  DrawProducer producer{};
+  DrawStableKey stable_key{};
 };
 // True when a draw's normal map uses the mech normal strength rather than the
 // ground strength: prepared mech draws on any geometry path, and non-world
