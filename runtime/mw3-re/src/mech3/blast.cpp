@@ -653,9 +653,9 @@ constexpr float kPlumeLead = 3.0f;
 // A fallen mech's flames (SheetBlast::burn_from_torso): this wide for their
 // height, their foot this far (in flame heights) under the torso's middle,
 // and drawn this many metres nearer the camera than the torso.
-constexpr float kTorsoFlameWidth = 0.45f;
-constexpr float kTorsoFlameSink = 0.25f;
-constexpr float kTorsoFlamePush = -1.5f;
+constexpr float kTorsoFlameWidth = 0.35f;
+constexpr float kTorsoFlameSink = 0.15f;
+constexpr float kTorsoFlamePush = -3.0f;
 
 class SheetBlast {
  public:
@@ -920,7 +920,7 @@ void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, flo
       blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.4f);
       sheet_secondaries(b, radius, t, 3, out);
       blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.1f, 2.0f);
-      blast.burn_from_torso(0.8f, 10.0f, 0.6f);
+      blast.burn_from_torso(0.8f, 10.0f, 1.2f);
       blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 0.9f, 1.8f, 0.15f, 0.4f,
                         fade_in(t, 0.9f, 0.6f));
       blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 4.0f, 1.6f, fade_in(t, 4.0f, 1.0f));
