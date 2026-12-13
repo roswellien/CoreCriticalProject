@@ -1,4 +1,5 @@
 #include "prepared_models.hpp"
+#include "prepared_model_nodes.hpp"
 
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -23,45 +24,9 @@ using platform::prepared::Batch;
 using platform::prepared::Matrix;
 using zcls::Node;
 
-const Node *source_root(const Node *node, bool allow_detached_subtree = false) {
-    const Node *root = node;
-    for (unsigned depth = 0; !root->source_asset_root; ++depth) {
-        if (depth >= 64 || root->parent_count() > 1)
-            return nullptr;
-        // Destroyed parts are attached below the world node after leaving the
-        // mech tree. Their highest same-asset node is still a usable visual root.
-        if (root->parent_count() == 0)
-            return allow_detached_subtree ? root : nullptr;
-        if (root->parents[0]->source_asset != node->source_asset)
-            return allow_detached_subtree ? root : nullptr;
-        root = root->parents[0];
-    }
-    return root;
-}
-
-struct MechAssetKey {
-    std::string_view chassis;
-    bool distance_lod{};
-};
-
-std::optional<MechAssetKey> mech_asset_key(const std::string &asset) {
-    constexpr std::string_view prefix = "mech_";
-    constexpr std::string_view extension = ".flt";
-    const std::string_view name(asset);
-    if (!name.starts_with(prefix) || !name.ends_with(extension))
-        return std::nullopt;
-
-    auto chassis = name.substr(prefix.size(), name.size() - prefix.size() - extension.size());
-    bool distance_lod = false;
-    constexpr std::string_view distance_suffix = "_1";
-    if (chassis.ends_with(distance_suffix)) {
-        chassis.remove_suffix(distance_suffix.size());
-        distance_lod = true;
-    }
-    if (chassis.empty())
-        return std::nullopt;
-    return MechAssetKey{chassis, distance_lod};
-}
+using prepared_nodes::from_native;
+using prepared_nodes::mech_asset_key;
+using prepared_nodes::source_root;
 
 std::string_view source_node_name(const Node *node, const Node *root) {
     if (node == root && root->source_asset_root && !root->source_asset_root_name.empty())
@@ -74,15 +39,6 @@ std::ifstream open(const std::string &path) {
     if (!input)
         throw std::runtime_error("Cannot open prepared visual payload: " + path);
     return input;
-}
-
-Matrix from_native(const float *m) {
-    if (!m)
-        throw std::runtime_error("Prepared model has no native transform");
-    for (int i = 0; i < 12; ++i)
-        if (!std::isfinite(m[i]))
-            throw std::runtime_error("Prepared model has a nonfinite native transform");
-    return {m[0], m[3], m[6], m[9], m[1], m[4], m[7], m[10], m[2], m[5], m[8], m[11], 0, 0, 0, 1};
 }
 
 Matrix local_object_transform(const Node &node) {
@@ -303,6 +259,58 @@ std::optional<Matrix> original_headlight_socket(const platform::ModelDrawContext
     return math::product(root_world, socket->second);
 }
 
+LoadedSurfaceMaterials load_surface_materials(
+    const platform::prepared::Mesh &mesh, const platform::prepared::Textures &textures,
+    const platform::prepared::Normals &normals, std::istream &input, std::uint64_t sidecar_bytes,
+    const std::string &expected_asset_id, const std::string &source_sha,
+    const std::string &sidecar_sha,
+    const std::shared_ptr<mw34::materials::SurfaceDecodedBudget> &budget) {
+    if (sidecar_bytes < 32 || sidecar_bytes > mw34::materials::max_surface_sidecar_bytes)
+        throw std::runtime_error("Prepared height sidecar byte budget exceeded");
+    std::vector<std::string> batch_materials;
+    batch_materials.reserve(mesh.batches.size());
+    for (std::size_t b = 0; b < mesh.batches.size(); ++b) {
+        if (b < textures.bindings.size()) {
+            const auto img_idx = textures.bindings[b];
+            if (img_idx < textures.images.size())
+                batch_materials.push_back(textures.images[img_idx].name);
+            else
+                batch_materials.push_back({});
+        } else {
+            batch_materials.push_back({});
+        }
+    }
+    const uint64_t uv_hash =
+        mw34::materials::compute_mesh_uv_hash(mesh.batches, 0, mesh.batches.size());
+    LoadedSurfaceMaterials loaded;
+    loaded.pack = std::make_shared<mw34::materials::SurfaceMaterialPack>(
+        mw34::materials::read_surface_materials(input, expected_asset_id, uv_hash, batch_materials,
+                                                sidecar_bytes,
+                                                mw34::materials::max_surface_sidecar_bytes, budget));
+    loaded.height_bindings.resize(mesh.batches.size());
+    for (std::size_t b = 0; b < mesh.batches.size(); ++b) {
+        if (normals.bindings.empty() || normals.bindings[b] == platform::prepared::no_normal)
+            continue; // Metadata-only and normal-Off remain compatible.
+        const auto &image = textures.images.at(textures.bindings[b]);
+        const auto &normal_image = normals.images.at(normals.bindings[b]);
+        const mw34::materials::SurfaceKey albedo{
+            image.width, image.height, 1,
+            mw34::materials::normal_hash(image.pixels.data(), image.pixels.size() * 2)};
+        loaded.height_bindings[b] = mw34::materials::resolve_height_binding(
+            loaded.pack, b, source_sha, sidecar_sha, albedo, normal_image.width,
+            normal_image.height, normal_image.hash);
+    }
+    return loaded;
+}
+
+sdlfe::CoreCriticalAssets sanitize_prepared_assets(sdlfe::CoreCriticalAssets assets) {
+    if (assets.models.empty() && assets.cockpits.empty()) {
+        assets.lighting = "off";
+        assets.normals.clear();
+    }
+    return assets;
+}
+
 PreparedModels::LoadedAssets PreparedModels::loaded_assets() const {
     LoadedAssets result;
     result.lods = models_.size();
@@ -312,6 +320,7 @@ PreparedModels::LoadedAssets PreparedModels::loaded_assets() const {
         result.materials += bool(model.surface_materials);
         result.skins += model.skins.size();
     }
+    result.cockpits = cockpits_.size();
     return result;
 }
 
@@ -445,42 +454,13 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                 throw std::runtime_error("Prepared height sidecar byte budget exceeded");
             const auto sidecar_sha = hash_payload(mat->second, from_pack);
             auto input = open_payload(mat->second, from_pack);
-            std::vector<std::string> batch_materials;
-            batch_materials.reserve(model.mesh.batches.size());
-            for (std::size_t b = 0; b < model.mesh.batches.size(); ++b) {
-                if (b < model.textures.bindings.size()) {
-                    const auto img_idx = model.textures.bindings[b];
-                    if (img_idx < model.textures.images.size())
-                        batch_materials.push_back(model.textures.images[img_idx].name);
-                    else
-                        batch_materials.push_back({});
-                } else {
-                    batch_materials.push_back({});
-                }
-            }
-            const uint64_t uv_hash = mw34::materials::compute_mesh_uv_hash(
-                model.mesh.batches, 0, model.mesh.batches.size());
             const std::string expected_asset_id =
                 binding.chassis + (binding.lod == "1" ? ":distance" : ":close");
-            model.surface_materials = std::make_shared<mw34::materials::SurfaceMaterialPack>(
-                mw34::materials::read_surface_materials(
-                    *input, expected_asset_id, uv_hash, batch_materials,
-                    sidecar_bytes,
-                    mw34::materials::max_surface_sidecar_bytes, surface_budget_));
-            model.height_bindings.resize(model.mesh.batches.size());
-            for (std::size_t b = 0; b < model.mesh.batches.size(); ++b) {
-                if (model.normals.bindings.empty() ||
-                    model.normals.bindings[b] == platform::prepared::no_normal)
-                    continue; // Metadata-only and normal-Off remain compatible.
-                const auto &image = model.textures.images.at(model.textures.bindings[b]);
-                const auto &normal_image = model.normals.images.at(model.normals.bindings[b]);
-                const mw34::materials::SurfaceKey albedo{
-                    image.width, image.height, 1,
-                    mw34::materials::normal_hash(image.pixels.data(), image.pixels.size() * 2)};
-                model.height_bindings[b] = mw34::materials::resolve_height_binding(
-                    model.surface_materials, b, source_sha, sidecar_sha, albedo, normal_image.width,
-                    normal_image.height, normal_image.hash);
-            }
+            auto loaded = load_surface_materials(model.mesh, model.textures, model.normals, *input,
+                                                 sidecar_bytes, expected_asset_id, source_sha,
+                                                 sidecar_sha, surface_budget_);
+            model.surface_materials = std::move(loaded.pack);
+            model.height_bindings = std::move(loaded.height_bindings);
             if (hash_payload(binding.mesh, source != nullptr) !=
                     source_sha ||
                 hash_payload(mat->second, from_pack) != sidecar_sha)
@@ -533,7 +513,11 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         throw std::runtime_error("A prepared surface-material selection has no matching model/LOD");
     if (!normals.empty())
         throw std::runtime_error("A prepared normal-map selection has no matching model/LOD");
-    if (options.lighting != "off" && models_.empty() && !has_pack_models)
+    cockpits_ = PreparedCockpits(options.cockpits, surface_budget_);
+    // Cockpits come only from packs (there is no --cc-cockpit), so a pack with
+    // only a cockpit counts as pack visuals for the lighting checks.
+    const bool has_pack_visuals = has_pack_models || !options.cockpits.empty();
+    if (options.lighting != "off" && models_.empty() && !has_pack_visuals)
         throw std::runtime_error("Prepared lighting requires at least one --cc-model selection");
     const bool has_explicit_models = std::any_of(options.models.begin(), options.models.end(),
         [](const auto &binding) { return !binding.pack_source; });
@@ -545,7 +529,8 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             });
         });
     if (options.lighting == "normal") {
-        if ((has_explicit_models && !has_explicit_normals) || (!has_pack_models && options.normals.empty()))
+        if ((has_explicit_models && !has_explicit_normals) ||
+            (!has_pack_visuals && options.normals.empty()))
             throw std::runtime_error("Normal lighting requires --cc-model-normals");
         if (!has_explicit_models && options.normals.empty())
             MW3_LOG(I, "Pack visuals: no model normal maps; default uses model vertex normals\n");

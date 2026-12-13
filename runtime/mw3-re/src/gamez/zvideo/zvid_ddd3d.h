@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <vector>
 
 #include "platform/render3d.h"
 
@@ -74,6 +75,21 @@ class ProducerBindingScope {
 cc::geometry::Submission submit_prepared_geometry_for_current_view(
     platform::Render3D* receiver, const platform::ModelDrawContext& context,
     const cc::geometry::Fog& fog);
+// Ours (#971): a texture's RGBA at the precision its library holds it, read
+// again by name through the texture libraries (so an installed HD texture
+// bank that overrides the library is what is read). The game's own upload
+// narrows an alpha-plane texture to ARGB4444 as Direct3D did; the HD cockpit's
+// crack and ding decals need the full 8-bit alpha plane instead. RGB565
+// colour widened to 8 bits, alpha from the 8-bit plane (or 0/255 for one-bit
+// alpha); pixels packed little-endian with R in the low byte. False when no
+// library has a 16-bit image of that name; nothing is kept or changed.
+bool read_full_precision_texture(const char* name, int32_t* width, int32_t* height,
+                                 std::vector<uint32_t>* rgba);
+// Ours (#971): the HD cockpit draw, with the same producer binding.
+bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
+                                              const platform::ModelDrawContext& context,
+                                              const cc::geometry::Fog& fog,
+                                              const platform::CockpitLiveState& live);
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
     std::shared_ptr<const cc::geometry::Resource> source,
