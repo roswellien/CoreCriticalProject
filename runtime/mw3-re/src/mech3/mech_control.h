@@ -27,6 +27,19 @@ float source_value(int32_t src, const platform::JoyState* j, const zin::MouseInf
 // and the live view (live_view.h) share it so both give the same float result.
 void controls_approach(float& v, float target, float dt);
 
+// Ours (PRECISE MOUSE, issue #10): which of the controls' look inputs this
+// step takes straight from the mouse instead of easing them at 6/s. Only with
+// the option on, both look axes on the mouse, in views 0, 1 and 3, and not
+// while that input's keys are held (a key, a stick and the pointer still ease).
+struct PreciseEase {
+  bool pitch = false, twist = false, look = false;
+};
+PreciseEase controls_precise_ease(int32_t view, bool pitch_key_held, bool twist_key_held);
+
+// Ours (#751): `v` set to `target` when `straight`, else controls_approach.
+// PlayerControls::update and the live view both ease through it.
+void controls_ease(float& v, float target, float dt, bool straight);
+
 // Ours (#751): read_axes' mouse targets (0x00427870, views 0, 1 and 3). The
 // motions are the twist and pitch bindings' deltas this read; a pixel a step is
 // turned into a rate. Views 0 and 3 write the pitch and twist targets, view 1

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mech3/mech_control.h"
 #include "mech3/mech_parts.h"
 
 // Ours (#751 stage 1, experimental): the live view's math (live_view.h), apart
@@ -29,6 +30,7 @@ struct LookState {
 // motion turned into rates, or the stick's positions), then the keys over them.
 struct ControlTargets {
   float pitch = 0, twist = 0, look_pitch = 0, look_yaw = 0;
+  PreciseEase straight;  // PRECISE MOUSE: the inputs the step takes without easing
 };
 
 struct LookStep {

@@ -8,6 +8,7 @@
 
 #include "check.h"
 #include "gamez/zinput/zinput.h"
+#include "gamez/zutil/zfix.h"
 #include "mech3/live_view_math.h"
 #include "mech3/mech.h"
 #include "mech3/mech_control.h"
@@ -39,6 +40,8 @@ class PendingMouse final : public platform::Input {
     *out = platform::MouseState{};
     out->x = pending_x, out->y = pending_y;
     pending_x = pending_y = 0;
+    take_exact();
+    pending_exact_x = pending_exact_y = 0;
     return 0;
   }
   int32_t peek_mouse_motion(platform::MouseState* out) override {
@@ -46,7 +49,19 @@ class PendingMouse final : public platform::Input {
     out->x = pending_x, out->y = pending_y;
     return 0;
   }
+  // PRECISE MOUSE: the read's motion before its whole-count cut, as SdlInput
+  // keeps it: mouse_state hands it to mouse_exact, the peek only looks.
+  bool mouse_exact(float* x, float* y) override {
+    *x = read_exact_x, *y = read_exact_y;
+    return true;
+  }
+  bool peek_mouse_exact(float* x, float* y) override {
+    *x = pending_exact_x, *y = pending_exact_y;
+    return true;
+  }
+  void take_exact() { read_exact_x = pending_exact_x, read_exact_y = pending_exact_y; }
   int32_t pending_x = 0, pending_y = 0;
+  float pending_exact_x = 0, pending_exact_y = 0, read_exact_x = 0, read_exact_y = 0;
 
  private:
   zin::State saved_;
@@ -116,6 +131,66 @@ TEST(live_view_mouse_peek_gives_the_position_the_next_read_leaves) {
   }
 }
 
+// With PRECISE MOUSE the read moves the position by the unrounded motion and
+// keeps its fraction; the peek must give that read's motion and place too.
+TEST(live_view_mouse_peek_matches_the_next_precise_read) {
+  struct PreciseCase {
+    int32_t start_x, counts_x;
+    float exact_x, exact_y, position_fraction;
+  };
+  const PreciseCase cases[] = {
+      {320, 0, 0.4f, -0.3f, 0.0f}, {320, 1, 1.45f, 0.2f, 0.7f}, {638, 2, 2.6f, -1.9f, 0.5f},
+      {1, -3, -3.2f, 0.75f, 0.25f},
+  };
+  const zfix::Options saved = zfix::options();
+  zfix::options().fixed = true;
+  zfix::options().precise_mouse = true;
+  for (const PreciseCase& c : cases) {
+    PendingMouse mouse;
+    zin::State& s = zin::state();
+    zin::mouse_set_accel(1.3f, 1.3f);
+    s.mouse.x = c.start_x, s.mouse.y = 240;
+    s.pos_frac_x = c.position_fraction, s.pos_frac_y = c.position_fraction;
+    mouse.pending_x = c.counts_x;
+    mouse.pending_exact_x = c.exact_x, mouse.pending_exact_y = c.exact_y;
+    zin::MouseInfo peek;
+    zin::mouse_peek(&peek);
+    EXPECT(s.mouse.x == c.start_x && s.pos_frac_x == c.position_fraction);
+    zin::mouse_read(false);
+    EXPECT(s.exact);
+    EXPECT(peek.x == s.mouse.x && peek.y == s.mouse.y);
+    EXPECT(peek.fdx == s.mouse.fdx && peek.fdy == s.mouse.fdy);
+    EXPECT(peek.fx == s.mouse.fx && peek.fy == s.mouse.fy);
+  }
+  zfix::options() = saved;
+}
+
+// PRECISE MOUSE's choice of what the step takes straight, for the live view.
+TEST(live_view_precise_ease_follows_the_option_view_and_keys) {
+  const zfix::Options saved = zfix::options();
+  mech3::AxisBinding* axes = mech3::axis_table().axes;
+  const int32_t kept_twist_source = axes[1].source, kept_pitch_source = axes[2].source;
+  axes[1].source = 9, axes[2].source = 10;  // both look axes on the mouse
+  zfix::options().fixed = true;
+  zfix::options().precise_mouse = false;
+  const mech3::PreciseEase off = mech3::controls_precise_ease(0, false, false);
+  EXPECT(!off.pitch && !off.twist && !off.look);
+  zfix::options().precise_mouse = true;
+  for (int32_t view : {0, 1, 3}) {
+    const mech3::PreciseEase on = mech3::controls_precise_ease(view, false, false);
+    EXPECT(on.pitch && on.twist && on.look);
+  }
+  const mech3::PreciseEase torso_mode = mech3::controls_precise_ease(2, false, false);
+  EXPECT(!torso_mode.pitch && !torso_mode.twist && !torso_mode.look);
+  const mech3::PreciseEase keys = mech3::controls_precise_ease(0, true, true);
+  EXPECT(!keys.pitch && !keys.twist && keys.look);
+  axes[2].source = 2;  // pitch on a stick: the stick eases, so nothing is straight
+  const mech3::PreciseEase stick = mech3::controls_precise_ease(0, false, false);
+  EXPECT(!stick.pitch && !stick.twist && !stick.look);
+  axes[1].source = kept_twist_source, axes[2].source = kept_pitch_source;
+  zfix::options() = saved;
+}
+
 namespace {
 
 constexpr float kStep = 1.0f / 30.0f;
@@ -179,10 +254,10 @@ struct PlayerTorso {
   }
   // The step: PlayerControls::update's easing, animate_torso_hip, Torso::update.
   void step(const mech3::ControlTargets& t) {
-    mech3::controls_approach(controls.pitch, t.pitch, kStep);
-    mech3::controls_approach(controls.twist, t.twist, kStep);
-    mech3::controls_approach(controls.axis_2c, t.look_pitch, kStep);
-    mech3::controls_approach(controls.axis_30, t.look_yaw, kStep);
+    mech3::controls_ease(controls.pitch, t.pitch, kStep, t.straight.pitch);
+    mech3::controls_ease(controls.twist, t.twist, kStep, t.straight.twist);
+    mech3::controls_ease(controls.axis_2c, t.look_pitch, kStep, t.straight.look);
+    mech3::controls_ease(controls.axis_30, t.look_yaw, kStep, t.straight.look);
     torso.set_twist(controls.twist, controls.axis_30);
     torso.set_pitch(controls.pitch, controls.axis_2c);
     torso.update(kStep);
@@ -215,6 +290,13 @@ TEST(live_view_next_look_is_the_steps_own_result) {
       {"rate, pitch lock", false, true, false, 0.0f, 0.3f, 0.0f, 0.2f, {1.0f, 0.5f, 1.0f, 0.0f}},
       {"absolute, stick", true, false, false, 0.3f, -0.1f, 0, 0, {0.8f, -0.6f, 0.0f, 0.0f}},
       {"absolute, near the target", true, false, false, 0.95f, 0.0f, 0, 0, {0.0f, 0.8f, 0, 0}},
+      // A mouse rate past 1 in the absolute mode: SMALL FIXES keeps the target in the limits.
+      {"absolute, mouse rates past 1", true, false, false, 0.2f, 0.0f, 0.1f, 0.0f, {2.5f, -3.0f, 1.8f, -2.2f}},
+      // PRECISE MOUSE: the mouse's inputs taken straight, a held key's eased.
+      {"rate, precise mouse", false, false, false, 0.1f, 0.0f, 0.2f, 0.0f,
+       {-1.2f, 2.4f, 0.6f, -0.9f, {true, true, true}}},
+      {"rate, precise mouse with the twist key", false, false, false, 0.0f, 0.1f, 0, 0,
+       {0.8f, 1.5f, 0, 0, {true, false, true}}},
   };
   for (const TorsoCase& c : cases) {
     PlayerTorso player;

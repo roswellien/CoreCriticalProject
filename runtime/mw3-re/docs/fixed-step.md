@@ -326,6 +326,9 @@ Experimental, #751 stage 1 (a draft test build, not merged or released):
   poses and not placed again (#715); while the live view has set its drawn
   aim it is placed again from the drawn camera
   (`HudZoomWindow::places_own_camera`), or it would trail the live reticle.
+  With PRECISE MOUSE on, the preview takes the same inputs straight as the
+  step (`controls_precise_ease`) and peeks the unrounded motion
+  (`Input::peek_mouse_exact`), so it still predicts the step exactly.
   In the other cameras on the player's mech (tether and the rest) the torso
   and reticle are drawn live and the camera keeps the blend.
   It stands aside (the blend as above) for a camera on anything but the

@@ -169,6 +169,12 @@ class Input {
     *out = MouseState{};
     return kNotAcquired;
   }
+  // Ours (PRECISE MOUSE, zfix precise_mouse): the last mouse_state's motion with its fractions, which its whole counts
+  // round off and carry; false when the host has none (the original's path).
+  virtual bool mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
+  // Ours (#751 with PRECISE MOUSE): the motion with its fractions the next
+  // mouse_exact would give, peeked as peek_mouse_motion is; false as mouse_exact.
+  virtual bool peek_mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
   virtual int32_t joystick_state(JoyState* out) = 0;   // Poll, then GetDeviceState(0x110)
   // Additional profile buttons/triggers share the command state queried by
   // keyboard and joystick bindings. Most input backends have no overlay.
@@ -195,6 +201,15 @@ class Input {
   virtual int32_t joystick_caps(uint32_t* flags, uint32_t* axes) { *flags = *axes = 0; return 0; }
   // Ours: the joystick is a gamepad read in DirectInput's XInput layout (W56).
   virtual bool joystick_gamepad() const { return false; }
+  // Ours, FIX (B): a gamepad's d-pad and triggers are buttons 11..16 too (up,
+  // right, down, left, left trigger, right trigger); bit b set when button b
+  // is bound to a command, which takes that direction off the hat and that
+  // trigger off the Z axis (zin::joy_read gives it before each read).
+  static constexpr int kPadDpadUp = 11, kPadLeftTrigger = 15, kPadRightTrigger = 16;
+  virtual void joystick_bound(uint32_t) {}
+  // Ours, FIX (B): true once when a stick was plugged in while none was open
+  // (zInput then opens it: zin::poll).
+  virtual bool joystick_arrived() { return false; }
   virtual int32_t joystick_object_name(uint32_t, char* name, uint32_t) { name[0] = 0; return kObjectNotFound; }
   virtual int32_t joystick_set_range(uint32_t, int32_t, int32_t) { return kUnsupported; }
   virtual int32_t joystick_get_range(uint32_t, int32_t* min, int32_t* max) { *min = kAxisMin, *max = kAxisMax; return 0; }

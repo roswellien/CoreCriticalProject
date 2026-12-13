@@ -28,10 +28,10 @@ LookStep next_look(const LookState& state, const ControlTargets& targets, float 
   // PlayerControls::update's easing, in its order.
   float pitch = state.controls_pitch, twist = state.controls_twist;
   float look_pitch = state.controls_look_pitch, look_yaw = state.controls_look_yaw;
-  controls_approach(pitch, targets.pitch, dt);
-  controls_approach(twist, targets.twist, dt);
-  controls_approach(look_pitch, targets.look_pitch, dt);
-  controls_approach(look_yaw, targets.look_yaw, dt);
+  controls_ease(pitch, targets.pitch, dt, targets.straight.pitch);
+  controls_ease(twist, targets.twist, dt, targets.straight.twist);
+  controls_ease(look_pitch, targets.look_pitch, dt, targets.straight.look);
+  controls_ease(look_yaw, targets.look_yaw, dt, targets.straight.look);
   // animate_torso_hip hands them to the torso (set_twist, set_pitch).
   LookStep out;
   out.inputs = {twist, pitch, look_yaw, look_pitch};
@@ -223,11 +223,14 @@ void control_targets(const MechControls& controls, const zin::MouseInfo& motion,
     }
     *moved = *still;
   }
+  const bool pitch_key_held = command_held(kPitchUp) || command_held(kPitchDown);
+  const bool twist_key_held = command_held(kTwistLeft) || command_held(kTwistRight);
   for (ControlTargets* t : {still, moved}) {
     if (command_held(kTwistLeft)) t->twist = kTwistKey;
     else if (command_held(kTwistRight)) t->twist = -kTwistKey;
     if (command_held(kPitchUp)) t->pitch = 1.0f;
     else if (command_held(kPitchDown)) t->pitch = -1.0f;
+    t->straight = controls_precise_ease(controls.view, pitch_key_held, twist_key_held);
   }
 }
 

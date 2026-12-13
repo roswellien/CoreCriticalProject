@@ -3,6 +3,7 @@
 #include "platform/loading.hpp"
 
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -492,6 +493,14 @@ cc::geometry::Submission submit_prepared_geometry_for_current_view(
   const ProducerBindingScope producer_view(receiver);
   return receiver->submit_prepared_geometry(context, fog);
 }
+bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
+                                              const platform::ModelDrawContext& context,
+                                              const cc::geometry::Fog& fog,
+                                              const platform::CockpitLiveState& live) {
+  if (!receiver) return false;
+  const ProducerBindingScope producer_view(receiver);
+  return receiver->submit_prepared_cockpit(context, fog, live);
+}
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
     std::shared_ptr<const cc::geometry::Resource> source,
@@ -663,6 +672,9 @@ PointLight& point_light() { return g_light; }
 ChannelMasks& channel_masks() { return g_masks; }
 Display& display() { return g_display; }
 
+// Mech3.exe 1.2 @ 0x00579230 (ECX mode; VideoSetWireFrame, a script command: ported for preservation, the engine's
+// entry left null): the fill mode only, sent at the next scene once something marks it dirty (begin_scene).
+int set_wireframe(int mode) { return g_display.fill_mode = mode, 0; }
 // Mech3.exe 1.2 @ 0x00579240
 int set_dither(int on) { return g_display.dither = on, 0; }
 D3DTexture*& default_texture() { return g_default; }
@@ -749,6 +761,41 @@ void draw_point(const float screen[3], uint32_t color, int32_t alpha) {
   set_texture(nullptr);
   set_shade(1);
   draw_primitive(1, &v, 1);
+}
+
+// Mech3.exe 1.2 @ 0x0057c2f0 ([0x0072f3b4], ECX points, EDX colours): untextured, a display-packed colour per
+// vertex, flat. Nothing calls the slot (docs/render.md, The unused vertex-colour draw): preserved, unwired. The points
+// (x, y, depth) and colours are read last to first, so the polygon's winding is reversed. FIX (A): the device calls
+// go to Render3D.
+void draw_vertex_colors(const float* xyz, const uint32_t* colors, int32_t alpha, int32_t count, int32_t,
+                        int32_t overlay) {
+  TLVertex* dst = g_flat;
+  if (alpha < 0xff) {
+    if (overlay == 0) {
+      dst = queue_transparent(g_state.primitive, count, nullptr);
+    } else {
+      OverlayPoly* p = overlay_slot(0, count, nullptr, 0x68e);
+      dst = p ? p->verts : nullptr;
+    }
+    if (!dst) return;
+  }
+  for (int32_t i = 0; i < count; ++i) {  // tu, tv are left as they were
+    const float* p = xyz + 3 * (count - 1 - i);
+    dst[i].sx = p[0];
+    dst[i].sy = p[1];
+    dst[i].sz = p[2];
+    dst[i].rhw = p[2];
+    dst[i].diffuse = unpack(colors[count - 1 - i], alpha);
+    dst[i].specular = 0xff000000u;
+  }
+  if (alpha < 0xff) return;
+  if (overlay == 0) {
+    set_texture(nullptr);
+    set_shade(1);
+    draw_primitive(g_state.primitive, g_flat, count);
+  } else if (OverlayPoly* p = overlay_slot(2, count, nullptr, 0x665)) {
+    std::memcpy(p->verts, g_flat, sizeof(TLVertex) * count);
+  }
 }
 
 // Mech3.exe 1.2 @ 0x0057c700. Untextured, lit or fogged: the material rgb
@@ -1303,6 +1350,39 @@ void texture_rgba(const zimg::Texture& image, int32_t alpha, uint8_t* rgba) {
     q &= 0xffff;
     o[0] = expand(q, ra), o[1] = expand(q, ga), o[2] = expand(q, ba), o[3] = expand(q, aa);
   }
+}
+
+bool read_full_precision_texture(const char* name, int32_t* width, int32_t* height,
+                                 std::vector<uint32_t>* rgba) {
+  if (!name || !width || !height || !rgba) return false;
+  // As load_group does around its reads: the world and mech libraries (list
+  // 0) first, then the image library. find_in_list reads a new copy, which
+  // is freed here; the texture table and the game's own copies are untouched.
+  zimg::open_all(0);
+  zimg::Texture* found = zimg::find_in_list(0, name);
+  zimg::close_all(0);
+  if (!found) found = zimg::find_in_list(1, name);
+  if (!found) return false;
+  // Freed on every way out, a failed allocation below included.
+  const std::unique_ptr<zimg::Texture, void (*)(zimg::Texture*)> image(found, zimg::free_texture);
+  const bool usable = image->pixels && image->palette_count == 0 && (image->flags & zimg::kTwoBytes) &&
+                      image->width > 0 && image->height > 0 &&
+                      std::uint64_t(image->pixel_count) >= std::uint64_t(image->width) * image->height;
+  if (!usable) return false;
+  const ChannelMasks& m = g_masks;
+  const auto* px = static_cast<const uint16_t*>(image->pixels);
+  const std::size_t n = std::size_t(image->width) * image->height;
+  rgba->resize(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const uint32_t p = px[i];
+    uint32_t alpha = 0xff;
+    if (image->flags & zimg::kAlpha) alpha = image->alpha ? image->alpha[i] : (p != 0 ? 0xff : 0);
+    (*rgba)[i] = uint32_t(expand(p, m.r)) | uint32_t(expand(p, m.g)) << 8 |
+                 uint32_t(expand(p, m.b)) << 16 | alpha << 24;
+  }
+  *width = image->width;
+  *height = image->height;
+  return true;
 }
 
 // Follows texture_rgba's branches. Format 1 copies the display format, which

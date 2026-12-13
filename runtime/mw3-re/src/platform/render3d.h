@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -103,6 +104,23 @@ struct ModelDrawContext {
   bool second_pass = false;
 };
 
+// Ours (#971): one native texture of the live cockpit, copied by value from
+// zvid::D3DTexture (zvid_ddd3d.h): its renderer handle and D3DTADDRESS
+// addressing. handle -1 means none.
+struct CockpitNativeTexture {
+  int32_t handle = -1;
+  uint8_t address_u = 1, address_v = 1;  // 1 wrap, 3 clamp
+};
+// Ours (#971): the native cockpit subtree's live state for one HD cockpit draw.
+// Plain values only; no native pointer reaches the renderer.
+struct CockpitLiveState {
+  std::array<bool, 3> cracks{}, dings{};  // crack01..03, ding01..03 active
+  std::array<bool, 3> hcracks{};          // hcrack01..03 (shown until their crack is)
+  std::array<CockpitNativeTexture, 3> crack_textures{}, ding_textures{};
+  // Screen slot 0/1/2 = the current frame of cpit_ania/b/c.
+  std::array<CockpitNativeTexture, 3> screen_textures{};
+};
+
 // Borrowed native material scope. Valid only inside the synchronous model
 // scope; never store these pointers in a render-worker packet or GPU resource.
 struct MaterialDrawContext {
@@ -202,6 +220,16 @@ class Render3D {
                                                             const cc::geometry::Fog&) {
     return cc::geometry::Submission::unsupported;
   }
+  // Ours (#971): a pack's HD cockpit for this native cockpit root (a borrowed
+  // zcls::Node). True only when the renderer will draw it in place of the
+  // root's whole native subtree; every other renderer answers false.
+  virtual bool wants_prepared_cockpit(const void* /*root*/) const { return false; }
+  // Draws the HD cockpit at context.node's pose. False when nothing was drawn,
+  // and the caller then draws the native subtree in the same frame.
+  virtual bool submit_prepared_cockpit(const ModelDrawContext&, const cc::geometry::Fog&,
+                                       const CockpitLiveState&) {
+    return false;
+  }
   virtual cc::geometry::Submission submit_model_geometry(
       std::shared_ptr<const cc::geometry::Resource>, const ModelDrawContext&,
       const std::vector<cc::geometry::Material>&, const cc::geometry::Fog&) {
@@ -271,9 +299,21 @@ class Render3D {
   virtual int32_t create_named_texture(const char*, int width, int height, const uint8_t* rgba,
                                        uint8_t type) { return create_texture(width, height, rgba, type); }
   virtual void release_texture(int32_t handle) = 0;
+  // Ours: a screen image (the 2D layer's frame), a texel a pixel, so one level; else as create_texture, whose
+  // textures carry mip levels on a GPU (platform/mipmaps.h).
+  virtual int32_t create_screen_texture(int width, int height, const uint8_t* rgba) {
+    return create_texture(width, height, rgba, 1);
+  }
+  // Ours: the textures' level bias (Pirate's Moon's common.gw MipBias; 0 for MW3), negative the sharper.
+  virtual void set_mip_bias(float bias) { (void)bias; }
   // 0x0057baa0's reload: new pixels for a texture create_texture made, same size.
   virtual void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) = 0;
   virtual void set_viewport(int x, int y, int width, int height) = 0;  // Viewport3::SetViewport2
+  // Ours: the viewport set_viewport last set, so a caller that changes it can put it back. False when unknown.
+  virtual bool viewport(int* x, int* y, int* width, int* height) const {
+    (void)x, (void)y, (void)width, (void)height;
+    return false;
+  }
   // The frame clear (0x005777f0): colour when asked, depth always to 0 (reversed).
   virtual void clear(bool color, uint8_t r, uint8_t g, uint8_t b) = 0;
   // The depth inside a rect (left, top, right, bottom: pixels, exclusive)
@@ -316,6 +356,9 @@ class Render3D {
   // Complete queued host rendering and surface asynchronous failures before a
   // window mutation, readback, world teardown or final timing report.
   virtual void drain() {}
+  // Ours: the draws so far sent on (a 2D layer laid over them); for the front ends' Screen2D, which draws
+  // through any renderer.
+  virtual void flush() {}
   virtual void present() = 0;      // Flip, or the windowed Blt (0x0057a850 / 0x00577130)
   // FIX (A): the back buffer read back (DirectDraw's Lock read it in the exe;
   // a GPU frame has to be downloaded): 0xAARRGGBB, top row first, at the

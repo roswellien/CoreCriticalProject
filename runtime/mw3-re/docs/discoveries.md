@@ -83,6 +83,17 @@ From the heat update at 0x4192f0 (details: `heat.md`).
   mech actually shuts off once its animation reaches a stop pose (states 1, 12
   or 13), and a power-down asked for while a flag at +0x584 is set (likely
   mid-air) is ignored.
+- **Shut down on the move and your torso and free look keep turning until you
+  stop.** The power-down zeroes the throttle, the leg turn and the pitch, but
+  not the torso twist or the free look. From the moment you ask, the game stops
+  reading your controls, so the last twist and look you gave carry on (a mouse
+  stroke keeps going, a held key stays held) until the legs come to a stand and
+  the mech actually shuts off, several seconds at speed; the torso stops at its
+  twist limit. Free look can be switched on while shut down, but the look
+  stays still: every control is held at zero until you power up. The legs
+  coast to a stop in about a second. (From the code: the stop 0x426c10, the
+  controls' update 0x426960, the player's 0x427d60. Reported on the rebuild as
+  issue #10; kept as the original.)
 - **Heat can't kill you in multiplayer.** In multiplayer, heat is always on,
   but reaching critical heat never destroys your torso: it only shuts you down
   and resets your heat. In campaign, instant action and training, critical heat
@@ -109,6 +120,26 @@ From the damage code (damage.md).
   to destroy.
 - **Ammo criticals don't explode.** An ammo critical empties the smallest bin;
   no damage follows. CASE in the part blocks it.
+- **On most mechs a "weapon destroyed" critical on an arm does nothing.** The
+  critical looks for weapons by where the 3D model mounts them, and on 14 of
+  the 19 mechs every arm weapon is mounted on the hand, which counts as a part
+  of its own. So the critical finds no weapon, and because a critical replaces
+  the hit's damage, the hit does nothing at all. Only the Cauldron-Born, Owens,
+  Strider, the Shadowcat's right arm and the Champion can lose an arm weapon to
+  a critical. Losing the whole arm still takes its weapons. (damage.md, Which
+  part a weapon belongs to)
+- **Head weapons are hit through the torso.** No mech's model mounts a weapon
+  on the head: weapons the mech lab lists in the head sit on the torso, so a
+  torso critical can destroy them and a head critical never does.
+- **A few weapons can't be hit by criticals at all.** Two of the Champion's
+  centre-torso weapons, two of the Firefly's side-torso weapons and the Thor's
+  head weapon are mounted on the hip in the model, and no critical ever looks
+  at the hip.
+- **The Champion's side-torso weapons ride on its arms.** The mech lab lists
+  firepoints 5 and 6 in the side torsos, but the model mounts them on the arms.
+  Shooting an arm off doesn't destroy them (they belong to the side torso),
+  and they keep firing from the empty space where the arm was. An arm critical
+  can destroy them, though.
 - **Losing one leg kills the mech**; losing an arm or a side torso never does
   (a lost side torso takes its arm with it).
 - **A part can't be destroyed while it has armor.** Structure damage can never
@@ -193,8 +224,15 @@ From the port of the damage code, checked in an emulator against the original
   (docs/playtest.md, S1)
 - **Mechs do get bullet holes, where you hit them.** Every hit on a mech
   stamps one of seven hole shapes (8 or 16 pixels across) into the texture
-  it struck, at the exact spot, copying in that part of the mech's matching
-  "damaged" texture. An eighth hole shape is in the data but is picked only
+  it struck, at the exact spot, copying in that part of a shared "damage"
+  texture of the same size: one set of exposed-machinery images
+  (`mech_damage128x128`, `mech_damage64x128` and so on) that every mech
+  uses, not a damaged copy of each mech's own art. Only the textures a mech's
+  definition pairs with one can take holes: the Thor's 6 of 23 (its `thor_d0x`
+  panels on the torso front and back and one leg), the Firefly's 15 of 29,
+  the Avatar, Blackhawk, Cauldron, Champion, Vulture and Supernova only 4, the
+  Elemental none. Each mech keeps its own copy of those textures, so its
+  holes stay with it for the mission. An eighth hole shape is in the data but is picked only
   once in 32,768 hits, because of how the random pick is scaled. The holes
   only appear on a full install with a 3D card of 8 MB or more. With only
   the 2 MB card textures installed (or a smaller card), the game loads the
@@ -504,6 +542,7 @@ From the gait, the controls, the ground probes, the jump jets and the falls
 
 ## Weapons
 
+- **A machine gun's sound can play on forever.** A weapon's looping sound (the machine guns') runs from the moment you fire until the game lets go of that weapon. Fire a group all together, change the fire mode while still holding the trigger, and then let go: the game lets go of only the weapon now selected, so the group's other machine guns keep sounding to the end of the mission. (MechWarrior 1 Remake's team found it; WeaponGroup::release, docs/fixes.md. The rebuild stops them under Small fixes.)
 From the weapon code (weapons.md).
 
 - **Some "weapon destroyed" voices are missing from the data.** When a
@@ -576,10 +615,13 @@ From the weapon code (weapons.md).
   crash the game before it got that far (see above). Every shipped world's
   diggable ground is textured and every crater keeps its flags, so neither
   shows.
-- **Unused: quicksand weapons.** The same system can sink an animated
+- **Unused: quicksand weapons, left over from Recoil.** MW3 has no
+  quicksand: the code is Recoil's, which shared MW3's GameZ engine and came
+  out first. It can sink an animated
   quicksand pit (seven frames, looping, with its own soil type) where a
-  shot lands, for a weapon with the `QUICKSAND` flag. Every world sets the
-  pits up in `declient.zrd`, but no shipped weapon has the flag. Had one
+  shot lands, for a weapon with the `QUICKSAND` flag. Every world still sets
+  the pits up in `declient.zrd`, but no shipped weapon has the flag, so
+  nothing in MW3 ever makes one. Had one
   been made, it would not trap anything: the pit is covered by a moving lid
   at ground level that mechs walk on like any ground (its soil is none the
   game knows, so it counts as default ground), with the texture repeated
@@ -799,6 +841,17 @@ From the weapon code (weapons.md).
     always have about 67 ms to spare, and the airstrike homes on the mech
     you marked. Flown by the original's own missile code, all four hit a
     mech walking, crossing or running at 20 m/s.
+- **TAG's hum was meant to change pitch, and never does.** When the beam slips from a target onto the ground and
+  its count runs back down, the game retunes its hum (`wep_slaser_on`) by how much of the count is left, and sets
+  it to the bottom as the beam starts and on open sky. But
+  a sound can only be retuned if the sound list marks it `FREQUENCY`, and no sound in MechWarrior 3 or Pirate's
+  Moon has that mark, so DirectSound refuses every retune and the hum stays at its one pitch. The original wrote
+  "DirectSound Error [DSERR_CONTROLUNAVAIL]" to its error log (mech3.err) each time; the rebuild logs the same
+  line. (0x56f280 from TAG's beam 0x581230 and its update; sounds.zrd. The rebuild leaves the pitch alone.)
+  It never worked anywhere, in 1999 either: the game never asks DirectSound for pitch control on this sound, and
+  the range it would have used is a default every sound gets (also in Recoil, the studio's earlier game). That
+  default is absolute, so at low sound quality the hum would have started nearly an octave up. Nobody ever
+  heard it, so nobody can say what it was meant to sound like.
 - **The ERPPC's HUD static lasts 2 seconds** in the data, but the original
   read the first number twice and held it 0.5 s; the rebuild uses the 2 s.
 - **Unused weapon features**: zWeapon supports mines that bounce, lie in wait
@@ -819,9 +872,39 @@ From the weapon code (weapons.md).
 - **What FCS does for missiles is terrain following**: with FCS in the firing
   part (and no ECM on the target), missiles flying under 10 m with ground in
   the way climb (0x5859fb, likely).
+- **For modders: a weapon's speed must be typed as a decimal.** In
+  `weapons.zrd`, a whole number and a decimal sit in the same four bytes, and
+  the weapon loader reads `VELOCITY` as a decimal without asking which was
+  typed. `[900]` comes out as about 0.000...0013 (41 zeros after the point), so the shot never
+  leaves the gun under its own power and drifts with the mech that fired it,
+  muzzle flash, trail and all; `[900.0]` flies (0x583880, `zwep_init`).
+  The same holds for every number the stock file writes with a `.0`. (Found
+  2026-11-23 with a modder's new weapon.)
+- **The Medium and Small Lasers have no firing sound.** Each laser names a sound for its muzzle and one for its
+  beam. These two ask for `wep_slaser_fire_medium` and `wep_slaser_fire_small`, but the sound list calls them
+  `wep_slaser_medium_fire` and `wep_slaser_small_fire`. The game finds no such names and plays nothing at the
+  muzzle; you hear only the beam's hum (`wep_slaser_on`). The recorded firing sounds ship with the game and are
+  never played. (weapons.zrd, `zwep_init`; Pirate's Moon's data the same. The rebuild plays them.)
+- **The missile turret's missiles can't really be shot down.** One weapon, `LRM_BG` (the `triturret` turret's
+  missiles), gives its missiles health so that gunfire can destroy them in flight: `FLYOUT_HEALTH [1.0]`, one
+  point. The loader reads that number as a whole number, so the decimal 1.0 comes out as 1,065,353,216, and no
+  hit wears it down. Anti-missile systems still take them out; they don't use health. (0x583880, `zwep_init`.
+  For modders: write FLYOUT_HEALTH as a whole number, `[1]`.)
+- **For modders: a SALVO multiplies the ammo per ton.** A weapon's `MASS`
+  `ammo` is rounds per ton before the salvo: with a `SALVO`, the game
+  multiplies it by the salvo's `truecount` (the machine gun's 50 is really 200,
+  four rounds a pull). Take the SALVO away and each round weighs four times as
+  much. A loadout that then weighs more than its 'Mech (0.24 t of slack) fails
+  the game's check without a word, and the 'Mech is set up with nothing: no
+  weapons, the base heat sinks, no speed (0x4254d0, 0x414430; mechdef-head.md).
 
 ## Sound
 
+- **The stand-up after a crouch ignores the volume slider.** Its sound
+  (`mech_crouch`) isn't a 3D sound, but the game plays it at your 'Mech's
+  position. The sound code skips any volume setting for a non-3D sound given a
+  position, so it plays at full volume however low you've set the sound. The
+  rebuild gives it its volume (found from a player's report, issue #10).
 - **Medium sound quality is low quality.** The detail setting picks
   `soundsH.zbd`, `soundsM.zbd` or `soundsL.zbd`, but no medium archive ever
   shipped, so the game moves on to the next one: medium loads the 11 kHz
@@ -841,6 +924,14 @@ From the weapon code (weapons.md).
   taunts ("you'll pay", "yeah right", "don't take", "not gonna", "can't do",
   "goodbye", "returning"), the "occupied" calls, the mech's eject voice, and
   36 lines of mission dialogue and one ambient loop. They simply stay silent.
+  When a sound is missing from the archives, the game looks for it as a loose
+  file in `../data/common/sounds`, a folder from the developers' own source
+  tree that no install has. So on the developers' machines these files most
+  likely played, and nobody noticed they were never packed into the archives.
+  Whether all 60 were recorded is unknown (numbered names like `ge5310` to
+  `ge5315` look like takes from a recording session). None are in the 1.0 or
+  1.2 install or in Pirate's Moon, so every copy of the game has been silent
+  there since 1999.
 - **Wingmen never say they are low or out of ammo.** The game looks up
   `dom_low_ammo`, `alan_out_of_ammo` and so on (0x4e7dc0, "%s_%s"), but in
   `sounds.zrd` those six groups list `"PLAY_COUNT" 2` after their name, and
@@ -848,6 +939,21 @@ From the weapon code (weapons.md).
   name, so all six are called "PLAY_COUNT" and the lookups find nothing.
   The rebuild restores them: Dom, Alan and Epona now call out low and empty
   ammo, each line at most twice a mission (a hint to rearm at the MFB).
+- **Three warnings never queue.** In `sounds.zrd` the heat-critical warning
+  (`mech_heat_critical`) and the two gyro calls (`snd_gyro_overload`,
+  `snd_gyro_ok`) say `VOICE_QUEUE` where every other voice says `VOICE`,
+  `QUEUE`. The game knows no such word, so these three are neither voice
+  lines nor queued: they play at once, over whatever the radio is saying.
+- **The AMS's range is written where nothing reads it.** `wep_ams_fire` says
+  `3D` followed by `100.0, 1000.0`, but `3D` is a word by itself and a sound's
+  range is `RANGE`, so the anti-missile gun keeps the default range like any
+  other 3D sound. The numbers look like a range the designers meant it to
+  have.
+- **Names that point nowhere.** The sound group `wep_ppc_impact` picks
+  among `wep_ppc_impact01` to `05`, and no sound has those names (nothing
+  plays the group either, so it is a leftover). One training lesson's chain
+  (`train26`) names `snd_t1212`, which doesn't exist, so the game skips it in
+  silence and the next line follows a second later.
 - **Radio chatter queues newest first.** Lines marked QUEUE wait their turn,
   half a second apart, but the queue is a stack: the most recent line plays
   next, and a line that waited more than 5 seconds is dropped unheard.
@@ -884,6 +990,17 @@ From the weapon code (weapons.md).
   sets the callback).
 
 ## Startup
+
+- **The game keeps two log files beside itself, emptied at every start.**
+  When MW3 opens its window it sends its text output to `mech3.out` and its
+  error output to `mech3.err` in the game's folder (in the temp folder as
+  `gamez.out` / `gamez.err` when the game's folder can't be written), each
+  starting "File started". After a crash, `mech3.err` is the place to look,
+  but it is wiped the next time the game starts (docs/screenshots.md).
+- **There is a screenshot key nobody can press.** The game has a command
+  that saves the screen as a .bmp through a Save dialog (or, inside a
+  multiplayer lobby, as `mw3_a12345.bmp` and the like), but no key is ever
+  bound to it in MW3 1.2 (docs/screenshots.md).
 
 - **The exe checks itself for stat hacks.** The very first thing the game does
   is a CRC-32 over two tables built into `Mech3.exe`: the mech roster (each
@@ -1439,6 +1556,26 @@ From the network code (network-messages.md).
   platform's first aim squashed its launcher flat: still alive and
   targetable, but invisible, so the mission's objective looked impossible. The
   rebuild eases by time and keeps a straight-up turret's shape (W50).
+- **The longer you played, the slower turrets got.** Turrets take turns: each
+  looks for a target, turns and fires only once every N frames, where N is
+  the number of turrets the game has made since it started. That count was
+  never reset, so every mission loaded or restarted (21 more turrets per Op 3
+  mission) made every later turret act less often. Each turn swings the gun
+  only about a tenth of the remaining way, and it fires only when it points
+  within about 27 degrees of you, so a turret facing away might never come
+  round in time. The rebuild counts each mission's turrets from zero.
+- **The two PPC wall turrets at Op 3 Mission 5's gate tunnel "never fire".**
+  `tur_wallppc01` and `02` are turned 180 degrees from every other turret at
+  that gate: they face into the base, and in that mission you come through
+  the tunnel behind them. With the turn rule above (and the freeze above 150
+  fps) they rarely or never swing round; reached from inside the base, as in
+  Missions 1-4 with the boundaries off, they fire at once. Reported by
+  AncientxFreako and herby; turning them round (`rotate` y -3.14 to 0 in
+  the world's nodes) fixes it in the original.
+- **Op 3's factories switch off the PPC wall turrets 4 km away.** Mission 4's
+  factory destruction animations also run `destroy_tur_wallppc01` / `02`: the
+  first factory's fall sets one turret idle, the second's shuts the other
+  down. Leftover wiring; nothing else links them.
 
 - **Some vehicles' starting directions are written down and then ignored.**
   The mission files give a few vehicles a heading (c1m1's two APCs face 110
@@ -1487,6 +1624,25 @@ From the network code (network-messages.md).
   EDITOR" in MW3 is most likely a name from Recoil, built alongside MW3 on the same engine
   and finished first, and not the 1996 BattleSport by Cyclone Studios (read from the
   exes' strings; the two games' overlap as a modder describes it).
+- **Two dozen developer key commands sit behind the keyboard, none bound.**
+  Beside the editor, MW3's key code still has the developers' own commands,
+  but nothing in the release binds a key to them: a frame-rate counter with
+  the mech's number readouts, a debug readout of the camera's zones and of
+  how many scene nodes, models, materials and live shots are in use, a
+  speed control for the game's lowest frame rate (five frames a second at a
+  press), camera modes, "MIP Mapping Enabled / Disabled" and a mip bias for
+  the software renderer, three zone-switching modes ("App Zone Switching
+  Enabled", "Camera Zone Switching Enabled", "Zone Switching Disabled"), a
+  key that hops the camera from mech to mech, a "Marker" that prints where
+  the camera's target stands, the teleport, the vehicle editor, the mech
+  lab from inside a mission, and a "GameZ Interpreter" console that runs
+  mission-script commands as you type them. One toggles a flag on your mech
+  that nothing ever reads (docs/keybindings.md, The debug commands).
+- **Mission animations send messages to a log nobody sees.** A mission's
+  animation can put a line of text on screen for three seconds, and the
+  game keeps the last fifteen in a scrolling log, but the log's lines are
+  never added to anything that draws, so they never appear
+  (docs/twod.md, The line log).
 - **Every mission builds that invisible camera vehicle anyway.** The
   loading screen's "Creating Stealth" step makes it in every mission, campaign,
   Instant Action and multiplayer alike, even though nothing in the release
@@ -1503,6 +1659,18 @@ From the world files (gamez.md).
 - **Deleted objects are still in the files.** Free node slots keep the names of
   objects the level designers deleted without clearing; mission 1's world holds
   1,393 of them.
+- **Modders: adding objects to a world with mech3ax can crash the game.**
+  The free slots form a chain the file stores (in mech3ax, an Empty node's
+  `parent_indices` is its next free slot; the last Empty points at the end of
+  the list). New nodes appended to `nodes.json` sit right where that chain
+  goes next, and the game never checks: when it needs a fresh object (every
+  mission load needs 2,000 to 3,700 of them) it takes the new node, wipes it,
+  and follows its data offset as if it were the next free slot, which crashes
+  or corrupts memory. Every shipped world reaches it while the mission loads;
+  c2 and c4b have only 4 spare slots before it. The fix: set the last Empty's
+  `parent_indices` to the new length of the list (training's t1 has no Empty:
+  set `node_last_free` in metadata.json instead). Reusing an Empty slot for a
+  new object has the same problem. (gamez.md, Adding nodes)
 - **The engine's error messages go nowhere.** The GameZ error reporter
   (0x49bfd0) is an empty stub in the shipped game, so every engine error is
   silent; a broken node is just marked dead and loading carries on.
@@ -1760,13 +1928,24 @@ SUNFIRE, DESERT, WASP, SLATE, JUNGLE, ARCTIC and SPECTRE.
   with a 128x64 mask, which fits only its alternate `supernova18`. Whether the game logs and drops these at run time is
   unverified (it depends on which name the entry loads, +8 or +0xc). The
   rebuild drops the extra slots, so both show their battle damage as drawn.
+- **A mission can give its mechs only the first eight camos.** An AI mech's camo in a mission's vehicle list
+  (`skin` in aiv.zrd) is used only from 1 to 7. 0 and anything above 7 leave the mech in its first camo, so a
+  ninth camo added by a mod can't be put on a mission's mechs. (0x0049fa20)
 - **Variant camos are only suffixes.** Every camo after the first is the
   primary list with `_b`, `_c` ... appended to each texture name; the files
   never list variant textures one by one.
 - **Elementals never show bullet holes**: their damage list is all zeros.
 - **A dead special case**: the texture loader treats an entry named
   `vult_d03_c` specially, but no file makes that name (the Vulture's is
-  `vultur_d03_c`), and no texture library has it.
+  `vultur_d03_c`), and no texture library has it. **What it shows:** a
+  Vulture in its third camo, DESERT, asks for `vultur_d03_c`, the top of its
+  cockpit canopy; no library has it, so the game draws its built-in stand-in
+  for a missing texture there, red and green checks (0x00518f70, the image at
+  0x005ecb40). Seen from outside (the mech lab, an external view, an enemy
+  Vulture), the canopy looks like a placeholder. The other camos are whole.
+  The developers seem to have meant the special case for this texture and
+  misspelt its name. The rebuild's SMALL FIXES makes it work as meant (the
+  canopy takes `vult06_c`).
 - **Five primary textures are missing from every library**: `bushwacker14`,
   `blkhwk16`, `cauldron01`, `cauldron08`, `owens13` (not in `rmechtex*.zbd` or
   `rimage.zbd`). Probably unused by the models; not checked.
@@ -1795,8 +1974,10 @@ From the mech definitions (mechdef-parts.md).
   reads these slots is not known yet.
 - **Firepoints in the dfn name a part, but the game aims from the model.**
   The weapons find their firing part from the 3D model node with the
-  firepoint's name (0x46cb80), not from the `part` written in the file; the
-  file's part is only reached through the config item (0x473220).
+  firepoint's name (0x46cb80), and weapon criticals go by that part too. The
+  `part` written in the file decides which part's loss destroys the weapon,
+  which arm fires in the side views, and the mech lab's location
+  (0x473220). The two differ on every stock mech (see Damage).
 
 ## Mechs: loadouts
 
@@ -1828,6 +2009,16 @@ From the mech definitions (mechdef-configs.md).
 ## Mechs: how a mech is built
 
 From the mech's constructor and the launch (mech-build.md).
+
+- **The game reads mech animations from plain text.** If a motion is
+  missing from `motion.zbd`, MW3 looks for a text file named after it
+  (`<name>.zan`) and reads it: frames, then for each part its rotation in
+  radians and its position, likely how the developers tried animations
+  before packing them. Shipped motions always come from the archive, so a
+  text file can only add a motion the game asks for and doesn't have.
+  The shipped data lacks one the game asks for, the Elemental's limp
+  (`elemental_limp`), so a text file of that name would give it one
+  (docs/motion.md, The text side).
 
 - **Every mech is built from two models.** Each part looks for its node in
   the full model and in the low-detail one (`mech_<name>_1`) and claims
@@ -2403,6 +2594,20 @@ file (docs/assets.md, Data versions):
   through the network, giving up on one only once it is no shorter than
   the best so far. On today's machines that takes milliseconds even in the
   biggest networks (246 points).
+- **The AI path editor's "Add veh to node" never added anything.** It asks
+  for the vehicle type, place, yaw and team, builds the record, then hands it
+  to a step left as a stub that always says no, so nothing is made or saved
+  (Cancel goes down the same path). The rebuild's editor does it properly.
+- **A hidden "Conform" button would drop the AI's path nodes onto the
+  ground.** It puts each node half a metre over the surface beneath it
+  (halfway in a gap under a metre), but the dialog that holds it is never
+  opened.
+- **The AI path editor once had a node inspector, and only its Update
+  button survived.** A small window showed one point of an AI network: its
+  position, which points it leads to and which lead to it. The window
+  itself was cut from the release, but the code behind its Update button is
+  still in the exe, and so is the way the editor linked points: a link
+  is made only when the point at the other end agrees.
 - **There was an AI tester in the game.** A developer dialog for steering a
   unit by hand ("Direct", "Zig Zag", "Circle", "Jump", "Random Move") and
   picking its target ("player", "nearest enemy") is still in the exe behind
@@ -2461,6 +2666,11 @@ file (docs/assets.md, Data versions):
   triggers (`health_below`) fire from the highest threshold down as its
   health drops, all at once when it is destroyed. If two objects share a
   name, only the first gets the triggers.
+- **The lava tubes' second names go unread.** The four delivery sources in
+  operation 4's mission 5 (the c4b world, `quad1` to `quad4`) each carry an
+  `auxname` ("Delivery Source1" and so on) in targets.zrd, a key only the
+  AI's nav points read. Targets never look at it; their HUD name comes from
+  `name`. Nothing is lost in play.
 - **Old formats still load.** The vehicle reader also understands an older
   layout of the AI settings (tags p3, p4, p5, p7) that no shipped mission
   uses, and complains if a file mixes it with the new one.
@@ -2952,6 +3162,23 @@ From the view and its cameras (0x40aca0, 0x430e70; details: `view.md`).
 
 ## Keyboard, mouse and joystick
 
+- **TORSO AUTO RETURN plus the mouse lets the torso spin right round.** Auto
+  return treats the twist input as a position (how far to the limit), but the
+  mouse gives a speed. A quick stroke asks for "several times the limit", and
+  the torso swings past its stop, round to your back and beyond. With a
+  joystick the input never goes past the limit, so stick players never saw it.
+  (From the code as ported: 0x00464e80, 0x00427870; reported on the rebuild
+  as issue #10; fixed in the rebuild under SMALL FIXES.)
+
+- **Bind a key to a command that had none, and it does nothing until you
+  restart the game.** The game hands your mech's commands to their keys once,
+  at the first mission of a run, and skips any command with no key at that
+  moment. SHUTDOWN has no key in many setups, so binding it later (to power
+  down at a field base and repair) did nothing until the game was closed and
+  started again. A command put only on a joystick or mouse button was skipped
+  the same way. (From the code as ported: 0x0051c2b0, 0x00427280. Reported on
+  the rebuild as issues #4 and #10; fixed in the rebuild.)
+
 - **Save your stick setup, unplug the stick, and the mech drives itself.** The game
   only forgets the stick's axes when your controls file exactly matches the
   defaults. Change anything about the throttle axis, even its dead zone, and with
@@ -3155,6 +3382,9 @@ From the weapons' effects (details: `weapon-effects.md`):
   lit the same either way, and the static flag only decides how often lit models are recomputed.
 
 ## Menus
+
+- **The pause, salvage and briefing buttons are silent because their sounds are not there.** The pause dialog asks for `menu_rollover` and `menu_select`, which are in the MENU sound set; the game loads that set with the main menu (0x486580) and unloads it on leaving (0x4857b5), and no mission's set includes it. The salvage screen asks for `box_rollover` (also MENU, and where its lists do not look for it), `icon_select` (MECHLAB, loaded only in the lab, 0x448984) and `lab_select`, which no file defines. The briefing's main buttons name no sounds at all; `brief_rollover` and `brief_select`, defined nowhere either, are only in its route-edit dialog (WAYEDITDIALOG). So all of them play nothing (issue #19). The same in 1.0's data. Pirate's Moon loads the MENU set for its pause menu (its exe's 0x49600b) and so plays those; its salvage and briefing are as MechWarrior 3's.
+- **Leaving the pause menu with Escape silences the mission.** The pause stops every sound that is playing, and only the RESUME button starts them again. Press Escape to leave the pause instead and the wind, the ocean and your own mech's engine hum stay silent from then on; new sounds (weapons, footsteps, hits) still play. Pirate's Moon made Escape do exactly what RESUME does. The rebuild brings the sounds back either way. (0x00493250, 0x00492d70; measured in the rebuild with the original's logic: 5 sounds playing in Op 1 Mission 1 before the pause, none two seconds after Escape.)
 
 From the 2D front end, zTwoD (details: `twod.md`).
 
@@ -3714,7 +3944,18 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   rebuild does nothing), and on a `pilots\` file whose name is 64 characters
   or longer (the rebuild skips it).
 - **The debug menu's campaign jumps use a pilot named "DefaultPlayer"**, the
-  debug Mech Lab start one named "Default Player".
+  debug Mech Lab start one named "Default Player". Each jump also fills the
+  mech bay with what that point of the campaign should have: a Bushwacker
+  alone for the first mission, then by operation the Owens, Firefly, Strider,
+  Shadow Cat, Blackhawk, Orion and Puma. A further jump that no menu lists asks
+  for operation 4's seventh mission, which does not exist: it lands on the sixth.
+- **The hidden debug menu's Options were half wired.** The frame window's menu,
+  removed as the game starts, has Fullscreen, Direct 3D, 320 x 240 and 640 x 480,
+  Joystick, Enable AI and Invincible working; Texture LOD, Sound LOD, Auto
+  Center and Heat Tracking have no code behind them at all, Play CD Tracks is
+  always ticked and greyed, and Third Person View flips a flag nothing reads.
+  The developers' Vehicle Select box switches you to the selected mech even
+  when you press Cancel.
 - **The HUD's lists stop at sixteen:** the weapon list and the equipment
   list each have exactly sixteen lines, ten pixels apart.
 - **The radar has two sizes:** small, a radius of 50 pixels around (55, 55)
@@ -3980,6 +4221,29 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   second press asks for the repair at the chosen point; a third cancels
   it. While a repair is running the first press only gets "occupied".
   (docs/vehicles.md, The mcbwaynet)
+- **The field bases' empty op point locks them for the mission.** Cycling
+  the field bases' points with N or Shift+N comes round to an empty entry
+  at the start of the list. Press MFB on it and the bases are sent nowhere:
+  they never arrive, and the dock refuses every call for the rest of the
+  mission. (The rebuild waits for a real point instead.) (issue #10;
+  docs/vehicles.md, The mcbwaynet)
+
+- **Don't send a lancemate to repair twice.** A lancemate you send to
+  the field bases walks to a point 40 m out, then onto the dock point,
+  powers down and waits for the bases. In the original, a second repair
+  order while he is powered down there (while the bases are closing up
+  after his repair) is taken: it starts his walk again from the
+  beginning, but a powered-down mech cannot walk, so he never powers up
+  again for the rest of the mission. A FOLLOW or FORM ON ME after that
+  says "lead the way" but leaves him standing, because the order under
+  it is the old repair. (The rebuild keeps the repair he already has.)
+  (docs/vehicles.md, The AI at the dock)
+- **A lancemate sent to repair waits about 30 m out while you stand on the
+  field base point; step off it and he walks in.** Every AI pilot keeps about
+  30 m behind a mech standing in his way, and the walk onto the field base
+  point has no time limit, so he stands there without a word for as long as
+  you stay. (The rebuild has him say so, under SMALL FIXES.)
+  (docs/vehicles.md, The AI at the dock)
 
 - **How a field base repair runs.** Once you ask for a repair, the bases
   first drive to their places; then the dock waits until you are within
@@ -4147,6 +4411,32 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   equipment and no weapons. The lesson starts with powering up and
   walking. (docs/mission-plan.md, item 21)
 
+- **Replaying a mission, or loading a saved game, makes the next saves heavier, mission after mission.** (Asked by
+  Freako, who plays the original: crashes that get worse with an old pilot and with each replay.) The pilot file
+  (`pilots\<name>.mw3`) is not what piles up. It holds one record per mission saved (the store, salvage and
+  line-up at that point), so it grows by a few KB a mission through the campaign (a full campaign's is about 72 KB),
+  and replaying a mission does not add to it: a win on a mission already saved asks to replace that save. The game
+  never shortens the file either, so a write shorter than the last leaves the old end behind (184 bytes in one real
+  pilot); the game never reads it. What piles up is in the saved games (`pilots\games\<pilot><op><mission>.mw3`),
+  which hold the mission animations' state: a log of the animations the mission has started. A replayed mission
+  (the pause's REPLAY, or a failed mission's CONTINUE) and a reloaded campaign both read the last save back, and the
+  original's reader logs each restored animation twice: once when it restarts it, and again when it sets a finished,
+  reset or cancelled one back to that state (0x0050b970 with 0x0050bd50). The next save writes both copies, the next
+  read doubles them again, through the operation's missions; a new operation's first mission (and Op 4 Mission 4)
+  reads no save, so it starts clean. A real campaign's saves show it: Op 3's carry 1, 24, 42, 63 and 90 copied
+  records in turn, back to 1 at Op 4's start. Measured in the rebuild, which does the same: one REPLAY per mission
+  against none, Op 1 Mission 4's save is 110 KB instead of 60 KB (219 animation records instead of 121, 98 of them
+  copies), and the restarted mission begins with 49 animations running instead of 8 and 434 more objects live. One
+  REPLAY or six in a mission gives the same: it is each read of a save that adds, and every later mission carries it
+  on. In the shipped campaign this is extra work, not a crash; in a mod with many animations the copies double with
+  every reload or replay within an operation, which plausibly feeds crashes that get worse with use. Starting the
+  operation again from its first mission, or playing it through without reloading, clears it. (docs/save.md, The
+  anim registrants)
+- **MechWarrior 3 can drop a model's textures and load them back, but nothing uses it.** Each material has a spare
+  flag that marks it as one whose textures may be unloaded; code exists to set that flag on every textured part of a
+  model and to free those textures (animated ones' every frame too), leaving them marked to be read from disk again
+  when next needed. Nothing in the game ever sets the flag or calls either, so every texture stays in memory for the
+  whole mission. (docs/render.md, The unused zModel helpers)
 - **The game ships bitmap fonts it never uses.** fonts.zrd lists bitmap
   fonts (images of the 95 printable characters), and the game loads them
   at start-up. Every text you see is drawn with Windows fonts instead
@@ -4316,7 +4606,7 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   the Medium and Large Pulse Lasers use the green and red lasers' flashes. The
   LB-X autocannons' scattered pellets name a missing animation too (`mac_fire`),
   so they fly without one. (From the data: weapons.zrd against every world's
-  anim.zbd. docs/fixes.md, Candidates for Owen)
+  anim.zbd. docs/fixes.md, Candidates)
 - **The developers left their own teleport spots in every operation.** Each
   world's reader.zbd holds a location.zrd, the list a hidden teleport tool
   read (a debug command no key reaches in the release). The spots:
@@ -4364,3 +4654,7 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   `MSG_WPN_M_GUN_LT` where the game reads the weapon's description; the HUD's
   weapon list names them right, from a table of its own. (From the data and
   Mech3Msg.dll: tools/analysis/msg_name_scan.py. docs/fixes.md)
+- **The game carries a weapons section for saved games that is switched off.** The weapon code can save a count of hits that no one fired ("WeaponData") in a section of its own, but the game turns that section off at start-up before the weapons start, so no saved game has ever held it; Pirate's Moon does the same. (0x00583750, 0x004802b1.)
+- **The Vulture's gun pods are not attached to it.** Its two arm pods hang beside its body with a gap, joined to
+  nothing; in play the distance and the motion hide it. Found while turning the mechs into 3D prints, where the pods
+  need a strut to stay on (docs/mechlib.md, 3D printing).

@@ -210,6 +210,23 @@ void controls_approach(float& v, float target, float dt) {
   if (std::fabs(target - n) < kInputSnap) v = target;
 }
 
+PreciseEase controls_precise_ease(int32_t view, bool pitch_key_held, bool twist_key_held) {
+  const AxisBinding* ax = axis_table().axes;
+  const bool mouse_axes = ax[1].source >= 9 && ax[2].source >= 9;
+  const bool mouse_view = view == 0 || view == 1 || view == 3;
+  const bool exact = zfix::precise_mouse_on() && mouse_axes && mouse_view;
+  PreciseEase ease;
+  ease.pitch = exact && !pitch_key_held;
+  ease.twist = exact && !twist_key_held;
+  ease.look = exact;
+  return ease;
+}
+
+void controls_ease(float& v, float target, float dt, bool straight) {
+  if (straight) v = target;
+  else controls_approach(v, target, dt);
+}
+
 void mouse_look_targets(int32_t view, float yaw_motion, float pitch_motion, float dt, float* pitch,
                         float* twist, float* look_pitch, float* look_yaw) {
   const float inv = 1.0f / dt;
@@ -508,10 +525,15 @@ int PlayerControls::update(float dt) {
     }
     set_turn(tn);
     if (!jump_held || jump_in < 0.0f || jump_in > 0.0f) set_jump(jump_in);
-    controls_approach(pitch, p, dt);
-    controls_approach(twist, tw, dt);
-    controls_approach(axis_2c, lp, dt);
-    controls_approach(axis_30, ly, dt);
+    // Ours (PRECISE MOUSE, issue #10; input.md section 15): the mouse's rates in views 0, 1 and 3 taken as they are,
+    // not eased at 6/s, so the aim goes exactly as far as the mouse; a held key, a stick and the pointer still eased.
+    // The live view (#751) works out the same choice (controls_precise_ease).
+    const PreciseEase precise = controls_precise_ease(view, held(kPitchUp) || held(kPitchDown),
+                                                      held(kTwistLeft) || held(kTwistRight));
+    controls_ease(pitch, p, dt, precise.pitch);
+    controls_ease(twist, tw, dt, precise.twist);
+    controls_ease(axis_2c, lp, dt, precise.look);
+    controls_ease(axis_30, ly, dt, precise.look);
     jj_strafe = strafe;
     jj_forward = ahead;
   }
