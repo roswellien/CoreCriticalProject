@@ -808,6 +808,8 @@ mw34::effects::Catalog local_catalog_;
 mw34::effects::ObservedLights local_observed_;
 // Big blasts seen starting, waiting for the game side (#939).
 mw34::blasts::BlastTracker blast_tracker_;
+// The wrecks burning now, for the game side's modern flames (#939).
+mw34::blasts::FireTracker fire_tracker_;
 // Effect scripts the game started over the run, by name (#939's exit log).
 std::map<std::string, std::uint64_t> effect_scripts_;
 // [BLAST] lines written so far; the log stops at 400 so a long fight cannot flood it.
@@ -1140,6 +1142,16 @@ void local_lights_observe(const TLVertex *vertices, int count,
   blast_tracker_.count_look(it->second, sprite);
   if (mw34::blasts::is_blast(it->second))
     blast_tracker_.observe(sprite, local_time_);
+  else if (mw34::blasts::is_burning_fire(it->second))
+    fire_tracker_.observe(sprite, local_time_);
+}
+
+// Whether a draw is a frame of a wreck's burning fire (#939).
+bool is_burning_fire_sprite(const DrawState &state) const {
+  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
+    return false;
+  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
+  return it != local_catalog_.end() && mw34::blasts::is_burning_fire(it->second);
 }
 
 // Whether a draw is a frame of the game's big blast sprite (#939).

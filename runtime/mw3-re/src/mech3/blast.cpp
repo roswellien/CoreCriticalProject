@@ -603,6 +603,20 @@ float push_for(SheetPart part) {
 }
 constexpr std::uint64_t kSheetSalt = 64;
 
+// A wreck left burning (Render3D::burning_fires): the looping flames sheet
+// with pale smoke rising over it, in place of the original fire sprite
+// (owner, 2026-12-13). Its size R is the sprite's radius times this, kept
+// within the bounds; the flames and plume are then sized in R like a blast's.
+constexpr float kWreckFirePerSpriteRadius = 1.6f;
+constexpr float kMinWreckFireRadius = 2.5f;
+constexpr float kMaxWreckFireRadius = 10.0f;
+constexpr float kWreckFlameSize = 0.75f;
+constexpr float kWreckPlumeSize = 1.4f;
+constexpr float kWreckPlumeOpacity = 0.7f;
+constexpr std::uint64_t kWreckFireSalt = 96;
+// A new fire fades in over this long rather than popping in.
+constexpr float kWreckFireFadeIn = 0.5f;
+
 // The frame's centre for a clip standing on the ground, given the point on the
 // ground below it: its frames sit on the bottom edge, inside the 6% margin the
 // sheets keep empty.
@@ -1061,6 +1075,45 @@ std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const Flame
   return particles;
 }
 
+// When a blast's own flames go out (SheetBlast::burn in add_sheet_blast), in
+// seconds after it started; 0 for a blast that leaves none.
+float wreck_burn_end(BlastType type) {
+  switch (type) {
+    case BlastType::Vehicle: return 9.0f;
+    case BlastType::MechFall: return 10.0f;
+    default: return 0.0f;
+  }
+}
+constexpr std::size_t kMaxWreckFires = 32;
+
+std::vector<BlastParticle> wreck_fire_particles(const platform::Blast& fire, const FlameView& view, float now,
+                                                float opacity) {
+  using platform::BlastSheet;
+  std::vector<BlastParticle> particles;
+  if (!(opacity > 0.0f)) return particles;
+  Collector out(view, particles);
+  const float sprite_radius = std::max(fire.radius, 0.5f);
+  const float radius = std::clamp(sprite_radius * kWreckFirePerSpriteRadius, kMinWreckFireRadius, kMaxWreckFireRadius);
+  // The sheets stand on the ground 0.6 R under a blast's place; the original
+  // fire sprite is centred about its own radius above the ground.
+  platform::Blast placed = fire;
+  placed.position[1] = fire.position[1] - sprite_radius + 0.6f * radius;
+  SheetBlast blast(placed, radius, now, out);
+  // The flames loop from the fire's own offset, so two wrecks do not flicker
+  // in step.
+  const float offset = random01(fire.id, kWreckFireSalt, 0, 0) * 10.0f;
+  blast.play_on_ground(BlastSheet::FlamesBurning, SheetPart::Flames, -offset, kWreckFlameSize, opacity);
+  // Two pale plumes taking turns, each rising and breaking up over its clip.
+  const float plume_seconds = platform::blast_sheet_info(BlastSheet::SmokeWisp).seconds;
+  for (int k = 0; k < 2; ++k) {
+    const float phase = std::fmod(now + offset + 0.5f * plume_seconds * static_cast<float>(k), plume_seconds);
+    const float ends = std::min(1.0f, phase / 0.8f) * std::min(1.0f, (plume_seconds - phase) / 0.8f);
+    blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, now - phase, kWreckPlumeSize,
+                         opacity * ends * kWreckPlumeOpacity);
+  }
+  return particles;
+}
+
 void draw_blasts() {
   static std::vector<ActiveBlast> active;
   static float last_now = 0.0f;
@@ -1146,7 +1199,6 @@ void draw_blasts() {
                active.end());
   if (active.size() > kMaxActiveBlasts)
     active.erase(active.begin(), active.begin() + static_cast<std::ptrdiff_t>(active.size() - kMaxActiveBlasts));
-  if (active.empty()) return;
   // Blasts that move with a node take its position this frame. Only the
   // position changes: the time since the start, and so every closed-form
   // part of the blast, is unchanged.
@@ -1156,10 +1208,46 @@ void draw_blasts() {
     if (zcls::node_world_point(static_cast<zcls::Node*>(blast.follow), place) != 0) continue;
     for (int c = 0; c < 3; ++c) blast.blast.position[c] = place[c];
   }
+  // Wrecks left burning, with the sheets only (the renderer hides their
+  // original fire sprite only then).
+  static std::vector<std::pair<std::uint64_t, float>> fire_first_seen;
+  platform::Blast fires[kMaxWreckFires];
+  const std::size_t fire_count = sheets ? renderer->burning_fires(fires, kMaxWreckFires) : 0;
+  {
+    std::vector<std::pair<std::uint64_t, float>> kept;
+    for (std::size_t i = 0; i < fire_count; ++i) {
+      float first = now;
+      for (const auto& seen : fire_first_seen)
+        if (seen.first == fires[i].id && seen.second <= now) first = seen.second;
+      kept.emplace_back(fires[i].id, first);
+    }
+    fire_first_seen.swap(kept);
+  }
+  if (active.empty() && fire_count == 0) return;
   const FlameView view = current_flame_view();
   std::vector<BlastParticle> smoke, fire;
   for (const ActiveBlast& blast : active) {
     for (BlastParticle& particle : blast_particles(blast, view, now, sheets))
+      (particle.kind == platform::EffectSpriteKind::BlastFire ? fire : smoke).push_back(particle);
+  }
+  for (std::size_t i = 0; i < fire_count; ++i) {
+    float opacity = std::min(1.0f, (now - fire_first_seen[i].second) / kWreckFireFadeIn);
+    // A wreck whose own blast still burns (a vehicle's or a fallen mech's
+    // flames, SheetBlast::burn) waits for those to die down, then takes over
+    // as they fade, so the fire is never drawn twice.
+    for (const ActiveBlast& blast : active) {
+      const float burn_end = wreck_burn_end(blast.type);
+      if (burn_end <= 0.0f) continue;
+      const float reach = std::max(kMinSameBlastDistance, kSameBlastPerRadius * blast.blast.radius);
+      float distance2 = 0.0f;
+      for (int c = 0; c < 3; ++c) {
+        const float d = blast.blast.position[c] - fires[i].position[c];
+        distance2 += d * d;
+      }
+      if (distance2 >= reach * reach) continue;
+      opacity = std::min(opacity, std::clamp((now - blast.start - (burn_end - 1.5f)) / 1.5f, 0.0f, 1.0f));
+    }
+    for (BlastParticle& particle : wreck_fire_particles(fires[i], view, now, opacity))
       (particle.kind == platform::EffectSpriteKind::BlastFire ? fire : smoke).push_back(particle);
   }
   // Fire adds light, so its order does not matter. Smoke is blended, but each

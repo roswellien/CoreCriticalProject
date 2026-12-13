@@ -264,6 +264,11 @@ class Render3D {
   // The big blasts that started since the last call, up to `capacity`; the
   // rest wait for the next call. Returns how many were written.
   virtual std::size_t take_blasts(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The fires burning now (#939): each burning wreck's original fire sprite
+  // the renderer hid, as one place and size, up to `capacity`. Asked every
+  // frame; a fire is listed for as long as the game keeps drawing it. The
+  // game side draws modern flames there. Only while blast_sheets_ready().
+  virtual std::size_t burning_fires(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
   // An effect script the game started (its name), counted for the exit log so
   // the scripts behind each death can be matched to a blast type (#939).
   virtual void note_effect_script(const char* /*name*/) {}

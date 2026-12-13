@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "effect_light_catalog.hpp"
+#include "effect_lighting.hpp"
 #include "platform/render3d.h"
 
 namespace mw34::blasts {
@@ -28,6 +29,13 @@ inline constexpr unsigned kCatalogFireKind = 6;
 inline constexpr float kBurningFireReach = 28.0f;
 inline bool is_blast(const effects::Emitter &emitter) {
   return emitter.kind == kCatalogFireKind && emitter.radius != kBurningFireReach;
+}
+// A burning fire's frame (fire_f*): a wreck left burning after it died. With
+// modern blasts and the flipbook sheets loaded it is hidden too, and the game
+// side draws the looping flames sheet in its place (owner, 2026-12-13: the
+// wreck's fire still looked like the old sprites).
+inline bool is_burning_fire(const effects::Emitter &emitter) {
+  return emitter.kind == kCatalogFireKind && emitter.radius == kBurningFireReach;
 }
 
 // A sprite drawn this close to a blast that is still showing belongs to it:
@@ -151,6 +159,79 @@ private:
   std::uint64_t next_id_ = 1;
   std::uint64_t found_ = 0;
   std::map<std::pair<float, float>, LookStats> looks_;
+};
+
+// The fires burning now, from the burning-fire sprites drawn each frame. One
+// wreck draws its fire as several sprites a few metres apart; those within the
+// same distance as a blast's (kSameBlastPerRadius times the larger radius, at
+// least kMinSameFireDistance) are one fire. A fire keeps the place it was
+// first seen at, so its flames do not wander as sprites come and go, and is
+// forgotten once no sprite of it was drawn for kFireForgetSeconds.
+inline constexpr float kMinSameFireDistance = 6.0f;
+inline constexpr double kFireForgetSeconds = 0.5;
+inline constexpr std::size_t kMaxFires = 32;
+
+class FireTracker {
+public:
+  void observe(const SpriteSize &sprite, double time) {
+    if (!(sprite.radius > 0) || !std::isfinite(sprite.radius))
+      return;
+    if (time < last_time_)
+      fires_.clear(); // the clock restarted with a new mission
+    last_time_ = time;
+    forget(time);
+    for (Fire &fire : fires_) {
+      const float same =
+          std::max(kMinSameFireDistance, kSameBlastPerRadius * std::max(fire.radius, sprite.radius));
+      float distance2 = 0;
+      for (int c = 0; c < 3; ++c) {
+        const float d = fire.centre[c] - sprite.centre[c];
+        distance2 += d * d;
+      }
+      if (distance2 < same * same) {
+        fire.last_seen = time;
+        fire.radius = std::max(fire.radius, sprite.radius);
+        return;
+      }
+    }
+    if (fires_.size() >= kMaxFires)
+      return;
+    fires_.push_back(Fire{next_id_++, sprite.centre, sprite.radius, time});
+  }
+
+  // Up to `capacity` fires still burning at `time`, oldest first. The id is
+  // the fire's own, kept while it burns, so its flames keep their look.
+  std::size_t live(platform::Blast *out, std::size_t capacity, double time) {
+    forget(time);
+    const std::size_t count = std::min(capacity, fires_.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      out[i].id = fires_[i].id;
+      for (int c = 0; c < 3; ++c)
+        out[i].position[c] = fires_[i].centre[c];
+      out[i].radius = fires_[i].radius;
+    }
+    return count;
+  }
+
+  std::size_t size() const { return fires_.size(); }
+
+private:
+  void forget(double time) {
+    fires_.erase(std::remove_if(fires_.begin(), fires_.end(),
+                                [&](const Fire &f) { return time - f.last_seen > kFireForgetSeconds; }),
+                 fires_.end());
+  }
+  struct Fire {
+    std::uint64_t id;
+    std::array<float, 3> centre;
+    float radius;
+    double last_seen;
+  };
+  std::vector<Fire> fires_;
+  double last_time_ = 0;
+  // Fire ids start far above the blast tracker's, so a fire never shares a
+  // blast's random look.
+  std::uint64_t next_id_ = 1ull << 32;
 };
 
 } // namespace mw34::blasts

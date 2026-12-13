@@ -79,6 +79,7 @@
 #include "gamez/zweapon/zwep_init.h"
 #include "mech3/missile_exhaust.h"
 #include "mech3/blast.h"
+#include "frontend/core_critical/renderer/blast_tracker.hpp"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
 #include "mech3/fixed_step.h"
@@ -14025,6 +14026,34 @@ TEST(modern_blast_particles) {
 
 // Ours (#939): the shipped death and explosion scripts map to blast types,
 // and a script and the sprite it draws count as one blast.
+// Ours (#939): a wreck's burning fire sprites are hidden and tracked as fires:
+// the sprites of one wreck are one fire, which keeps its place and id while
+// drawn and is forgotten soon after its sprites stop.
+TEST(modern_blast_wreck_fires) {
+  mw34::effects::Emitter burning;
+  burning.kind = mw34::blasts::kCatalogFireKind;
+  burning.radius = mw34::blasts::kBurningFireReach;
+  mw34::effects::Emitter explosion = burning;
+  explosion.radius = 45.0f;
+  EXPECT(mw34::blasts::is_burning_fire(burning) && !mw34::blasts::is_blast(burning));
+  EXPECT(!mw34::blasts::is_burning_fire(explosion) && mw34::blasts::is_blast(explosion));
+  mw34::blasts::FireTracker fires;
+  const mw34::blasts::SpriteSize near_a{{0.0f, 0.0f, 0.0f}, 3.0f};
+  const mw34::blasts::SpriteSize near_b{{4.0f, 0.0f, 0.0f}, 3.0f};
+  const mw34::blasts::SpriteSize far{{50.0f, 0.0f, 0.0f}, 3.0f};
+  fires.observe(near_a, 1.0);
+  fires.observe(near_b, 1.0);
+  fires.observe(far, 1.0);
+  platform::Blast out[4];
+  EXPECT(fires.live(out, 4, 1.1) == 2);
+  EXPECT(out[0].position[0] == 0.0f && out[1].position[0] == 50.0f);
+  const std::uint64_t wreck = out[0].id;
+  // Only the first wreck keeps burning; the other is forgotten after 0.5 s.
+  fires.observe(near_b, 1.4);
+  EXPECT(fires.live(out, 4, 1.7) == 1 && out[0].id == wreck && out[0].position[0] == 0.0f);
+  EXPECT(fires.live(out, 4, 2.5) == 0);
+}
+
 TEST(modern_blast_types) {
   using mech3::BlastType;
   EXPECT(mech3::blast_type_for("mech_deathfall") == BlastType::MechFall);

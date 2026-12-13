@@ -1211,6 +1211,11 @@ public:
   std::size_t take_blasts(::platform::Blast *out, std::size_t capacity) override {
     return blast_tracker_.take(out, capacity);
   }
+  std::size_t burning_fires(::platform::Blast *out, std::size_t capacity) override {
+    if (!wants_modern_blasts() || !blast_sheets_ready())
+      return 0;
+    return fire_tracker_.live(out, capacity, local_time_);
+  }
   void note_blast(const char *line) override {
     if (line && blast_lines_logged_ < 400) {
       ++blast_lines_logged_;
@@ -2230,6 +2235,13 @@ public:
     // Ours (#939): with modern blasts the original blast sprite is not drawn.
     // It is still observed, so the new blast is found and its light remains.
     if (wants_modern_blasts() && is_blast_sprite(state)) {
+      local_lights_observe(vertices, count, state);
+      return;
+    }
+    // ... and so is a wreck's burning fire once the flipbook sheets are on the
+    // GPU: the game side draws looping flames there (burning_fires). Its light
+    // stays, from the same observation.
+    if (wants_modern_blasts() && blast_sheets_ready() && is_burning_fire_sprite(state)) {
       local_lights_observe(vertices, count, state);
       return;
     }
