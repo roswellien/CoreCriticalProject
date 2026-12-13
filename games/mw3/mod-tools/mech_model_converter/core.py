@@ -858,6 +858,71 @@ def _lod(project, lod, scene, base, glb, budget=None):
     return bytes(mesh), bytes(textures), report
 
 
+def _check_blender(blender, context):
+    require(
+        blender is not None and Path(blender).is_file(),
+        context,
+        ".blend requires --blender PATH",
+    )
+    version = subprocess.run(
+        [str(Path(blender).resolve()), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    match = re.search(r"^Blender (\d+)\.(\d+)\.\d+\b", version.stdout, re.MULTILINE)
+    require(
+        version.returncode == 0
+        and match is not None
+        and (4, 2) <= tuple(map(int, match.groups())) < (6, 0),
+        f"{context} Blender",
+        "supported Blender versions are 4.2–5.x",
+    )
+
+
+def blender_scene(blender, source, project_path, selector, temporary, context):
+    """Extract one scene selection with the modder's Blender into the normalized form.
+
+    `selector` is a LOD index, "cockpit" or "cockpit-base" (blender_export.py). Blender runs
+    in background with auto-execution disabled and offline mode before the scene argument.
+    Its version is checked once per output directory.
+    """
+    temporary = Path(temporary)
+    checked = temporary / "blender-version-checked"
+    if not checked.exists():
+        _check_blender(blender, context)
+        checked.touch()
+    intermediate = temporary / f"{selector}.json"
+    log = temporary / f"blender-{selector}.log"
+    command = [
+        str(Path(blender).resolve()),
+        "--background",
+        "--factory-startup",
+        "--disable-autoexec",
+        "--offline-mode",
+        str(source.resolve()),
+        "--python-exit-code",
+        "1",
+        "--python",
+        str(Path(__file__).with_name("blender_export.py")),
+        "--",
+        str(project_path),
+        selector,
+        str(intermediate),
+    ]
+    with log.open("w", encoding="utf-8") as stream:
+        result = subprocess.run(
+            command,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            timeout=300,
+            check=False,
+        )
+    require(result.returncode == 0, f"{context} Blender", log.read_text(encoding="utf-8")[-6000:])
+    return read_json(intermediate, 512 * 1024 * 1024)
+
+
 def convert(project_path, output, *, blender=None):
     """Validate both LODs before publishing a fresh output directory.
 
@@ -897,7 +962,6 @@ def convert(project_path, output, *, blender=None):
         payload = temporary / "payload"
         payload.mkdir()
         reports = []
-        blender_checked = False
         for lod, config in enumerate(project["lods"]):
             source = project_path.parent / config["source"]
             suffix = source.suffix.lower()
@@ -905,62 +969,9 @@ def convert(project_path, output, *, blender=None):
                 budget = Budget()
                 glb = None
                 if suffix == ".blend":
-                    require(
-                        blender is not None and Path(blender).is_file(),
-                        f"LOD {lod}",
-                        ".blend requires --blender PATH",
+                    scene = blender_scene(
+                        blender, source, project_path, str(lod), temporary, f"LOD {lod}"
                     )
-                    if not blender_checked:
-                        version = subprocess.run(
-                            [str(Path(blender).resolve()), "--version"],
-                            capture_output=True,
-                            text=True,
-                            timeout=30,
-                            check=False,
-                        )
-                        match = re.search(
-                            r"^Blender (\d+)\.(\d+)\.\d+\b", version.stdout, re.MULTILINE
-                        )
-                        require(
-                            version.returncode == 0
-                            and match is not None
-                            and (4, 2) <= tuple(map(int, match.groups())) < (6, 0),
-                            f"LOD {lod} Blender",
-                            "supported Blender versions are 4.2–5.x",
-                        )
-                        blender_checked = True
-                    intermediate = temporary / f"lod{lod}.json"
-                    log = temporary / f"blender{lod}.log"
-                    command = [
-                        str(Path(blender).resolve()),
-                        "--background",
-                        "--factory-startup",
-                        "--disable-autoexec",
-                        "--offline-mode",
-                        str(source.resolve()),
-                        "--python-exit-code",
-                        "1",
-                        "--python",
-                        str(Path(__file__).with_name("blender_export.py")),
-                        "--",
-                        str(project_path),
-                        str(lod),
-                        str(intermediate),
-                    ]
-                    with log.open("w", encoding="utf-8") as stream:
-                        result = subprocess.run(
-                            command,
-                            stdout=stream,
-                            stderr=subprocess.STDOUT,
-                            timeout=300,
-                            check=False,
-                        )
-                    require(
-                        result.returncode == 0,
-                        f"LOD {lod} Blender",
-                        log.read_text(encoding="utf-8")[-6000:],
-                    )
-                    scene = read_json(intermediate, 512 * 1024 * 1024)
                 elif suffix == ".glb":
                     glb = Glb(source, budget)
                     scene = glb.scene(config.get("objects"))

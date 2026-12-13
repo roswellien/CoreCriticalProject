@@ -22,9 +22,11 @@ from .data import (
     multiply,
     normalization,
     point,
+    read_json,
     require_cockpit,
     safe_name,
 )
+from .glb import Glb
 
 # Native -> donor axes, row-major: donor (x, y, z) = (-z, -x, y). The same matrix as the
 # runtime's mw34::donor::axis() (runtime/mw3-re/src/frontend/core_critical/renderer/
@@ -218,6 +220,55 @@ def scene_corners(scene, config, materials, transform, context, budget):
             "object selection differs from the extracted scene",
         )
     return corners
+
+
+def load_scene(project_path, source_value, config, selector, blender, temporary, budget):
+    """Read one cockpit selection into the normalized intermediate: (scene, glb or None).
+
+    `selector` is "cockpit" (the HD cockpit, with its cockpit_eye marker) or "cockpit-base"
+    (an authored low-poly base; markers are not read).
+    """
+    context = "cockpit" if selector == "cockpit" else "cockpit.base"
+    source = Path(project_path).parent / source_value
+    where = f"{context} ({source.name})"
+    require_cockpit(
+        source.is_file(), where, "cockpit-source-invalid", f"source file not found: {source_value}"
+    )
+    suffix = source.suffix.lower()
+    glb = None
+    try:
+        if suffix == ".blend":
+            require_cockpit(
+                blender is not None and Path(blender).is_file(),
+                where,
+                "cockpit-source-invalid",
+                ".blend requires --blender PATH",
+            )
+            scene = core.blender_scene(blender, source, project_path, selector, temporary, context)
+        elif suffix == ".glb":
+            glb = Glb(source, budget)
+            scene = glb.scene(config.get("objects"))
+            if selector == "cockpit":
+                found = glb.markers(EYE_MARKER)
+                require_cockpit(
+                    len(found) <= 1,
+                    where,
+                    "cockpit-eye-ambiguous",
+                    f"{len(found)} GLB nodes are named {EYE_MARKER}",
+                )
+                if found:
+                    scene["markers"] = {EYE_MARKER: found[0]}
+        else:
+            scene = read_json(source, 512 * 1024 * 1024)
+    except CockpitError:
+        raise
+    except (ConversionError, OSError, ValueError, KeyError, TypeError) as error:
+        # blender_export.py names the eye code in its own refusal text.
+        code = "cockpit-eye-ambiguous" if "cockpit-eye-ambiguous" in str(error) else None
+        raise CockpitError(where, code or "cockpit-source-invalid", str(error)) from error
+    if selector != "cockpit" and isinstance(scene, dict):
+        scene.pop("markers", None)
+    return scene, glb
 
 
 def write_mesh2(batches):
@@ -472,6 +523,7 @@ __all__ = [
     "definition_line",
     "format_eye",
     "hd_cockpit",
+    "load_scene",
     "material_images",
     "read_mesh2",
     "read_textures",

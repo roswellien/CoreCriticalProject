@@ -471,5 +471,133 @@ class CockpitHdTests(unittest.TestCase):
         self.assertGreater(min(p[2] for p in window_donor), hip_donor[2])
 
 
+class CockpitSceneLoadTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.project, _ = fixture()
+        self.project["cockpit"] = cockpit_section()
+        self.project_path = self.root / "project.json"
+
+    def load(self, source, selector="cockpit", blender=None, config=None):
+        self.project_path.write_text(json.dumps(self.project))
+        work = self.root / "work"
+        work.mkdir(exist_ok=True)
+        return cockpit.load_scene(
+            self.project_path, source, config or {}, selector, blender, work, core.Budget()
+        )
+
+    def test_json_scene_and_base_markers(self):
+        (self.root / "cockpit.json").write_text(json.dumps(cockpit_scene(eye=(1, 2, 3))))
+        scene, glb = self.load("cockpit.json")
+        self.assertIsNone(glb)
+        self.assertEqual(scene["markers"], {"cockpit_eye": [1, 2, 3]})
+        # An authored base's markers are ignored: the eye comes from the HD cockpit only.
+        scene, _ = self.load("cockpit.json", selector="cockpit-base")
+        self.assertNotIn("markers", scene)
+        with self.assertRaises(CockpitError) as raised:
+            self.load("missing.json")
+        self.assertEqual(raised.exception.code, "cockpit-source-invalid")
+
+    def test_glb_eye_marker(self):
+        document, binary = glb_fixture()
+        document["materials"][0]["name"] = "Frame"
+        document["nodes"].append({"name": "cockpit_eye", "translation": [1, 2, 3]})
+        document["scenes"][0]["nodes"].append(2)
+        (self.root / "cockpit.glb").write_bytes(glb_bytes(document, binary))
+        scene, glb = self.load("cockpit.glb")
+        self.assertIsNotNone(glb)
+        self.assertEqual(scene["markers"], {"cockpit_eye": [1.0, 2.0, 3.0]})
+        document["nodes"].append({"name": "cockpit_eye"})
+        document["scenes"][0]["nodes"].append(3)
+        (self.root / "cockpit.glb").write_bytes(glb_bytes(document, binary))
+        with self.assertRaises(CockpitError) as raised:
+            self.load("cockpit.glb")
+        self.assertEqual(raised.exception.code, "cockpit-eye-ambiguous")
+
+    def test_blender_launch_is_offline_and_versioned(self):
+        executable = self.root / "blender.exe"
+        executable.touch()
+        (self.root / "cockpit.blend").touch()
+        launches = []
+
+        def run(command, **kwargs):
+            launches.append(command)
+            if "--version" in command:
+                return subprocess.CompletedProcess(command, 0, "Blender 5.2.2\n", "")
+            scene_argument = str((self.root / "cockpit.blend").resolve())
+            self.assertLess(command.index("--offline-mode"), command.index(scene_argument))
+            self.assertLess(command.index("--disable-autoexec"), command.index(scene_argument))
+            Path(command[-1]).write_text(json.dumps(cockpit_scene()))
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(core.subprocess, "run", run):
+            self.load("cockpit.blend", blender=executable)
+            self.load("cockpit.blend", selector="cockpit-base", blender=executable)
+        # One version check per output, then one extraction per selection.
+        self.assertEqual(len(launches), 3)
+        self.assertEqual([launch[-2] for launch in launches[1:]], ["cockpit", "cockpit-base"])
+        with self.assertRaises(CockpitError) as raised:
+            self.load("cockpit.blend")
+        self.assertEqual(raised.exception.code, "cockpit-source-invalid")
+        with (
+            patch.object(
+                core.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "Blender 4.1.0", ""),
+            ),
+            tempfile.TemporaryDirectory() as fresh,
+            self.assertRaisesRegex(ConversionError, "supported Blender"),
+        ):
+            core.blender_scene(
+                executable, self.root / "cockpit.blend", self.project_path, "cockpit", fresh, "x"
+            )
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_CONVERTER_BLENDER"), "set MW3_CONVERTER_BLENDER for Blender extraction"
+    )
+    def test_blender_cockpit_and_eye_marker(self):
+        blender = os.environ["MW3_CONVERTER_BLENDER"]
+        script = self.root / "scene.py"
+        script.write_text("""import bpy
+from pathlib import Path
+here = Path(__file__).parent
+bpy.ops.wm.read_factory_settings(use_empty=True)
+cockpit = bpy.data.collections.new('Cockpit'); bpy.context.scene.collection.children.link(cockpit)
+mesh = bpy.data.meshes.new('Frame'); mesh.from_pydata([(1,0,0),(0,1,0),(0,0,1)], [], [(0,1,2)])
+mesh.uv_layers.new(); mesh.materials.append(bpy.data.materials.new('Frame'))
+frame = bpy.data.objects.new('Frame', mesh); cockpit.objects.link(frame)
+other = bpy.data.objects.new('Exterior', mesh.copy()); bpy.context.collection.objects.link(other)
+armature = bpy.data.armatures.new('Rig'); rig = bpy.data.objects.new('Rig', armature)
+bpy.context.collection.objects.link(rig); bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT'); bone = armature.edit_bones.new('torso')
+bone.head = (0, 0, 2); bone.tail = (0, 0, 3); bpy.ops.object.mode_set(mode='OBJECT')
+rig.pose.bones['torso'].location = (5, 0, 0)
+eye = bpy.data.objects.new('cockpit_eye', None); bpy.context.collection.objects.link(eye)
+eye.parent = rig; eye.parent_type = 'BONE'; eye.parent_bone = 'torso'
+eye.location = (0.25, -1, 0.5)
+bpy.ops.wm.save_as_mainfile(filepath=str(here / 'cockpit.blend'))
+bpy.data.objects.remove(eye)
+wrong = bpy.data.objects.new('cockpit_eye', mesh.copy()); bpy.context.collection.objects.link(wrong)
+bpy.ops.wm.save_as_mainfile(filepath=str(here / 'wrong.blend'))
+""")
+        command = [blender, "--background", "--factory-startup", "--disable-autoexec"]
+        command += ["--python-exit-code", "1", "--python", str(script)]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.project["cockpit"].update(source="cockpit.blend", collection="Cockpit")
+        scene, _ = self.load("cockpit.blend", blender=blender, config=self.project["cockpit"])
+        self.assertEqual([obj["name"] for obj in scene["objects"]], ["Frame"])
+        eye = scene["markers"]["cockpit_eye"]
+        # Read in the rest pose: the posed bone's 5-unit shift along X must not move it.
+        self.assertEqual(len(eye), 3)
+        self.assertTrue(all(math.isfinite(v) for v in eye))
+        self.assertAlmostEqual(eye[0], 0.25, places=5)
+        with self.assertRaises(CockpitError) as raised:
+            self.load("wrong.blend", blender=blender)
+        self.assertEqual(raised.exception.code, "cockpit-eye-ambiguous")
+
+
 if __name__ == "__main__":
     unittest.main()
