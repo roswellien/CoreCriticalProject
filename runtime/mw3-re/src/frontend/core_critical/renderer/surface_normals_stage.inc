@@ -703,7 +703,8 @@ bool authenticated_deferred_world_draw() const {
 // walls then draw without normal maps (rejected visibly, never a wrong map).
 std::vector<NativeGroundRangeAdmission> draw_only_detail_admissions(
     const std::shared_ptr<const cc::geometry::Resource> &resource,
-    const std::vector<cc::geometry::Material> &materials) {
+    const std::vector<cc::geometry::Material> &materials,
+    const std::vector<int32_t> *context_slot_heights) {
   // native_surface_parameters reads the producer's material scope; give it
   // an empty one rather than whatever the previous draw left behind.
   struct Restore {
@@ -716,6 +717,12 @@ std::vector<NativeGroundRangeAdmission> draw_only_detail_admissions(
   for (std::size_t index = 0; index < resource->ranges.size(); ++index) {
     const auto &material = materials[index];
     admissions[index].polygon = resource->ranges[index].polygon;
+    // #1006: ground patch slots name their height image for the tessellated
+    // pipeline; it is bound by the sidecar's own index, not through the
+    // parallax ground admission above (which checks the original model).
+    const auto material_slot = resource->ranges[index].material_slot;
+    if (context_slot_heights && material_slot < context_slot_heights->size())
+      admissions[index].ground_height = (*context_slot_heights)[material_slot];
     if (material.texture < 0) continue;
     const auto &slot = textures_.at(std::size_t(material.texture));
     admissions[index].normal_index = surface_normal_index(slot.surface_key, true, material.texture);
@@ -731,7 +738,7 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
     const std::vector<cc::geometry::Material> &materials) {
   VisualFloatScope preserve;
   if (context.draw_only_detail)
-    return draw_only_detail_admissions(resource, materials);
+    return draw_only_detail_admissions(resource, materials, context.detail_slot_heights);
   // This scope is synchronous even when submit_model_geometry precedes the
   // normal begin_model_draw callback. Restore the caller's existing scope.
   struct Restore {
@@ -799,6 +806,7 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
 void apply_native_geometry_admission(vk::Draw &draw,
                                      const NativeGroundRangeAdmission &admission) {
   draw.height_binding = admission.height_binding;
+  draw.ground_height = admission.ground_height;
   draw.surface_parameters = admission.surface_parameters;
   if (admission.normal_index >= 0) {
     const bool first_normal_handle =

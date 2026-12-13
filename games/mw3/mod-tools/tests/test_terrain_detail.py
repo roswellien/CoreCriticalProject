@@ -67,18 +67,33 @@ def ridged_field():
     return terrain_detail.HeightField(size, size, values)
 
 
-# Per model name, the polygon flags of the last sidecar read.
+# Per model name, the polygon flags, height image indices and corners of the
+# last sidecar read, and the height images by texture name.
 carved_flags = {}
+polygon_images = {}
+model_details = {}
+height_images = {}
 
 
 def read_sidecar(data):
     """{name: (positions, triangles)} with each triangle as three position indices."""
     assert data[:8] == terrain_detail.SIDECAR_MAGIC
     offset = 8
+    height_images.clear()
+    (image_count,) = struct.unpack_from("<I", data, offset)
+    offset += 4
+    for _ in range(image_count):
+        name = data[offset : offset + 32].rstrip(b"\0").decode("ascii")
+        width, height = struct.unpack_from("<II", data, offset + 32)
+        offset += 40
+        height_images[name] = (width, height, data[offset : offset + width * height])
+        offset += width * height
     (model_count,) = struct.unpack_from("<I", data, offset)
     offset += 4
     models = {}
     carved_flags.clear()
+    polygon_images.clear()
+    model_details.clear()
     for _ in range(model_count):
         name = data[offset : offset + 32].rstrip(b"\0").decode("ascii")
         offset += 32
@@ -91,19 +106,31 @@ def read_sidecar(data):
         ]
         offset += 12 * position_count
         (normal_count,) = struct.unpack_from("<I", data, offset)
-        offset += 4 + 12 * normal_count
+        offset += 4
+        normals = [
+            struct.unpack_from("<3f", data, offset + 12 * index) for index in range(normal_count)
+        ]
+        offset += 12 * normal_count
         triangles = []
         flags = []
+        images = []
+        corners_by_polygon = []
         for _ in range(source_polygons):
-            triangle_count, polygon_flags = struct.unpack_from("<II", data, offset)
+            triangle_count, polygon_flags, image = struct.unpack_from("<IIi", data, offset)
             flags.append(polygon_flags)
-            offset += 8
+            images.append(image)
+            offset += 12
+            polygon_corners = []
             for _ in range(triangle_count):
                 corners = [struct.unpack_from("<II5f", data, offset + 28 * k) for k in range(3)]
                 triangles.append([corner[0] for corner in corners])
+                polygon_corners.append(corners)
                 offset += 84
+            corners_by_polygon.append(polygon_corners)
         models[name] = (positions, triangles)
         carved_flags[name] = flags
+        polygon_images[name] = images
+        model_details[name] = (positions, normals, corners_by_polygon)
     assert offset == len(data)
     return models
 
@@ -203,9 +230,127 @@ class TerrainCarvingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build(target_edge=0.1)
 
+    def test_without_ground_fields_the_sidecar_has_no_height_images(self):
+        build()
+        self.assertEqual(height_images, {})
+        self.assertTrue(
+            all(image == terrain_detail.NO_HEIGHT_IMAGE for image in polygon_images["g1"])
+        )
+
     def test_height_field_wraps_like_a_repeating_texture(self):
         field = ridged_field()
         self.assertAlmostEqual(field.sample(0.3, 0.7), field.sample(1.3, -0.3), places=9)
+
+
+def ground_quad(x0, z0, size, uv_offset=(0.0, 0.0)):
+    """A flat square of ground at y = 0, mapped one texture repeat per 32 m."""
+    corners = [(x0, 0, z0), (x0 + size, 0, z0), (x0 + size, 0, z0 + size), (x0, 0, z0 + size)]
+    model = quad_model(corners, 1)
+    model["polygons"][0]["materials"][0]["uv_coords"] = [
+        {"u": x / 32.0 + uv_offset[0], "v": z / 32.0 + uv_offset[1]} for x, _, z in corners
+    ]
+    return model
+
+
+def ground_scene(second_offset=(0.0, 0.0)):
+    """Two 64 m squares of ground in two models, sharing the edge x = 64."""
+    models = [ground_quad(0, 0, 64), ground_quad(64, 0, 64, second_offset)]
+    nodes = [terrain_node("g4", 0), terrain_node("g5", 1)]
+    return nodes, models
+
+
+def build_ground(second_offset=(0.0, 0.0), patch_edge=16.0, extra=None):
+    nodes, models = ground_scene(second_offset)
+    if extra is not None:
+        extra_nodes, extra_models = extra
+        for node in extra_nodes:
+            node["model_index"] += len(models)
+        nodes += extra_nodes
+        models += extra_models
+    ground_fields = {GROUND_TEXTURE: ridged_field()}
+    data, statistics, written, _ = terrain_detail.build_sidecar(
+        nodes, models, MATERIALS, TEXTURES, {}, 0.5, 0.5, 2.0, ground_fields, patch_edge
+    )
+    return read_sidecar(data), statistics, written
+
+
+def corner_records(name):
+    """(position, normal length) of every corner the model's patches use."""
+    positions, normals, corners_by_polygon = model_details[name]
+    records = set()
+    for polygon in corners_by_polygon:
+        for triangle in polygon:
+            for corner in triangle:
+                normal = normals[corner[1]]
+                length = math.sqrt(sum(value * value for value in normal))
+                records.add((positions[corner[0]], round(length, 3)))
+    return records
+
+
+class GroundPatchTests(unittest.TestCase):
+    def test_ground_is_cut_into_flagged_flat_patches(self):
+        written_models, statistics, written = build_ground()
+        self.assertEqual(written, 2)
+        self.assertEqual(set(height_images), {GROUND_TEXTURE})
+        width, height, pixels = height_images[GROUND_TEXTURE]
+        self.assertEqual((width, height, len(pixels)), (16, 16, 256))
+        self.assertEqual(carved_flags["g4"], [terrain_detail.POLYGON_GROUND_PATCHES])
+        self.assertEqual(polygon_images["g4"], [0])
+        positions, triangles = written_models["g4"]
+        # Each square's two triangles are cut until no edge exceeds 16 m, and
+        # nothing leaves the ground plane: the GPU does the displacing.
+        self.assertGreater(len(triangles), 16)
+        self.assertEqual(statistics.ground.triangles_in, 4)
+        for triangle in triangles:
+            for k in range(3):
+                start, end = positions[triangle[k]], positions[triangle[(k + 1) % 3]]
+                self.assertLessEqual(math.dist(start, end), 16.0 + 1e-4)
+        self.assertTrue(all(position[1] == 0.0 for position in positions))
+
+    def test_shared_edge_points_are_identical_in_both_models(self):
+        build_ground()
+        on_edge_g4 = {record for record in corner_records("g4") if record[0][0] == 64.0}
+        on_edge_g5 = {record for record in corner_records("g5") if record[0][0] == 64.0}
+        # Same points, same "may move" bit: the GPU gets identical inputs on both sides.
+        self.assertEqual(on_edge_g4, on_edge_g5)
+        self.assertEqual(len(on_edge_g4), 5)
+        inner = {record for record in on_edge_g4 if 0.0 < record[0][2] < 64.0}
+        self.assertEqual({length for _, length in inner}, {terrain_detail.MOVABLE_NORMAL_LENGTH})
+
+    def test_open_borders_and_their_corners_stay(self):
+        build_ground()
+        for position, length in corner_records("g4"):
+            on_border = position[0] == 0.0 or position[2] in (0.0, 64.0)
+            if on_border:
+                self.assertEqual(length, 1.0, position)
+            elif 0.0 < position[0] < 64.0:
+                self.assertEqual(length, terrain_detail.MOVABLE_NORMAL_LENGTH, position)
+
+    def test_texture_seams_stay_but_whole_repeats_move(self):
+        build_ground(second_offset=(0.25, 0.0))
+        seam = {record for record in corner_records("g4") if record[0][0] == 64.0}
+        self.assertEqual({length for _, length in seam}, {1.0})
+
+        build_ground(second_offset=(1.0, -2.0))
+        repeat = {
+            record
+            for record in corner_records("g4")
+            if record[0][0] == 64.0 and 0.0 < record[0][2] < 64.0
+        }
+        self.assertEqual({length for _, length in repeat}, {terrain_detail.MOVABLE_NORMAL_LENGTH})
+
+    def test_edges_shared_with_other_terrain_stay(self):
+        # A rock face rising from the ground's x = 128 edge, left original
+        # (no wall height field), so that edge must not move.
+        rock = quad_model([(128, 0, 0), (128, 0, 64), (128, 10, 64), (128, 10, 0)], 0)
+        build_ground(extra=([terrain_node("g6", 0)], [rock]))
+        far_edge = {record for record in corner_records("g5") if record[0][0] == 128.0}
+        self.assertTrue(far_edge)
+        self.assertEqual({length for _, length in far_edge}, {1.0})
+
+    def test_rejects_tiny_patches(self):
+        with self.assertRaises(ValueError):
+            build_ground(patch_edge=0.5)
 
 
 if __name__ == "__main__":

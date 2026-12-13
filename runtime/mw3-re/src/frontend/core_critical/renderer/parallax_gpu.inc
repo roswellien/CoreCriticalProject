@@ -35,12 +35,14 @@ struct MaterialDescriptorKey {
   std::uint64_t normal_key{}, normal_version{}, normal_source_hash{};
   unsigned normal_width{}, normal_height{}, normal_sampler{}, height_sampler{};
   std::optional<HeightImageKey> height;
+  // #1006: the tessellated ground height image (Draw::ground_height), or -1.
+  int ground_height{-1};
   bool operator<(const MaterialDescriptorKey &other) const {
     return std::tie(normal_key, normal_version, normal_source_hash, normal_width,
-                    normal_height, normal_sampler, height_sampler, height) <
+                    normal_height, normal_sampler, height_sampler, height, ground_height) <
            std::tie(other.normal_key, other.normal_version, other.normal_source_hash,
                     other.normal_width, other.normal_height, other.normal_sampler,
-                    other.height_sampler, other.height);
+                    other.height_sampler, other.height, other.ground_height);
   }
 };
 std::map<HeightImageKey, HeightImage> height_images;

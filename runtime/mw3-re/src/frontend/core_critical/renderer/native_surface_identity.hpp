@@ -345,6 +345,9 @@ struct NativeGroundRangeAdmission {
   int normal_index{-1};
   std::array<float, 4> surface_parameters{};
   std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
+  // Ours (#1006): the ground height image of a draw-only ground patch range
+  // to tessellate (vk::Draw::ground_height), or -1.
+  int ground_height{-1};
 };
 
 // Both early emitters consume this completed vector. No scene commands are

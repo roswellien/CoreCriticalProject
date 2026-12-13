@@ -109,6 +109,11 @@ struct ModelDrawContext {
   // model. Only drawn, never read by the simulation, so the GPU path may take
   // them even when the original models stay on the CPU path (legacy mode).
   bool draw_only_detail = false;
+  // Ours (#1006): with draw_only_detail, per material slot of the submitted
+  // resource, the TerrainDetail height image of a ground patch slot to
+  // tessellate, or -1 for an ordinary (carved wall) slot. Borrowed for the
+  // synchronous submission only; nullptr outside draw-only detail.
+  const std::vector<int32_t>* detail_slot_heights = nullptr;
 };
 
 // Borrowed native material scope. Valid only inside the synchronous model
@@ -225,6 +230,10 @@ class Render3D {
       uint32_t /*polygon_count*/) const {
     return {};
   }
+  // Ours (#1006): true when draw-only ground patches are tessellated on the
+  // GPU (the ground tessellation option is on and the GPU supports it).
+  // Otherwise patches draw from the game's own model as before.
+  virtual bool tessellated_ground() const { return false; }
   virtual bool wants_model_context() const { return false; }
   // Neutral consumers may ignore transport. Core supplies its owned value and
   // CPU-packet cleanup in the consumer step; these defaults claim no such work.

@@ -52,7 +52,7 @@ Each row is a distinct package from the master plan. Packages are planned unless
 | Phase 3 · WP08B — additional chassis packs | `additional-chassis-v1`, including Atlas lamps, interior and detached parts, plus prepared UI. Verify pack and asset binding. |
 | Phase 3 · WP08C — settings and launcher UI | Native options/CLI and launcher setting precedence with effective-state UI. Verify precedence and displayed effective configuration. |
 | Phase 4 · WP10 — parallax occlusion mapping | Authenticated BWSFM1 POM with signed height amplitude and decal ordering. Verify negative, zero and positive amplitudes against an analytic oracle with UV error at or below 1.5e-3. |
-| Phase 4 · WP11 — tessellation | Selective tessellation and displacement for terrain/rock patches. Verify bit-identical shared-edge factors and matching shadows. |
+| Phase 4 · WP11 — tessellation | Selective tessellation and displacement for terrain/rock patches. Verify bit-identical shared-edge factors and matching shadows. Prototype for C1 ground (option `--cc-ground-tessellation`): [c1-ground-tessellation-prototype.md](c1-ground-tessellation-prototype.md). |
 | Phase 4 · WP12 — subsurface scattering | Thin transmission and separable bilateral diffusion on RGBA16F. Verify energy conservation and zero armor bleed. |
 | Phase 4 · WP13 — SMAA | SMAA 1x before output-resolution HUD. Verify effect-Off is bit-exact with the Phase 3 baseline. |
 | Phase 5 · WP14 — world scale | Independent 50–100% world render scale with output-resolution HUD. Verify scaling and exact guest depth readback. |

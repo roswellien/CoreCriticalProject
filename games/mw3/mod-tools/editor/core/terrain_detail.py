@@ -36,6 +36,18 @@ every triangle that shares it, even across models and texture seams.
 Texture coordinates and vertex colours are interpolated from the original
 corners, so materials match the original polygon. Shading normals of carved
 walls are computed from the carved shape, so the game's lighting shows it.
+
+Ground (issue 1006): flat ground polygons whose texture matches the ground
+patterns (txgter_1 by default) and has a height master are cut into flat
+patches about `patch_edge` metres across, by the same crack-free edge rule.
+They are not moved here: with the runtime's ground tessellation option, the
+GPU subdivides patches near the camera and displaces them by at most 0.1 m
+from a small copy of the height master stored in the sidecar. Pre-built
+geometry cannot do this: C1 has about 18 km^2 of such ground, and 0.1 m bumps
+need triangles under a metre. Each patch corner carries one bit, "may move",
+in its normal's length (1 = stays, 2 = may move): it is off on edges shared
+with anything that is not a patch with the same texture mapping, and on the
+terrain's open borders, so the GPU leaves those edges exactly in place.
 """
 
 import argparse
@@ -50,12 +62,17 @@ from pathlib import Path
 
 # Sidecar layout, little-endian. Read by the renderer's terrain detail loader
 # (runtime/mw3-re/src/frontend/core_critical/renderer/geometry/terrain_detail.cpp):
-#   magic "CCTDTL03", u32 model count, then per model:
+#   magic "CCTDTL04",
+#   u32 height image count, then per image: char[32] texture name (NUL padded),
+#     u32 width, u32 height, width * height bytes (row by row; 0 = deepest,
+#     255 = highest, 127.5 = the image's mean height),
+#   u32 model count, then per model:
 #     char[32] name (NUL padded), u32 source vertex count, u32 source polygon count,
 #     source positions (3 floats each, used to check the game's model matches),
 #     u32 position count, positions (3 floats each),
 #     u32 normal count, normals (3 floats each),
-#     then per source polygon: u32 triangle count, u32 flags (bit 0: carved),
+#     then per source polygon: u32 triangle count, u32 flags (bit 0: carved,
+#     bit 1: ground patches), i32 height image index (-1 for none),
 #     and per triangle three corners of u32 position index, u32 normal index,
 #     then u, v, r, g, b floats.
 # Triangle corners are in source polygon order (the game reverses them to draw).
@@ -63,9 +80,19 @@ from pathlib import Path
 # polygon from the game's own model; uncarved triangles are still written for
 # the sun shadow casters. A carved polygon may keep its triangle count (small
 # walls already under the target edge are only moved), so the flag is explicit.
-SIDECAR_MAGIC = b"CCTDTL03"
+# Ground patches go to the GPU only with the runtime's ground tessellation
+# option; without it they draw from the game's own model as before. Version 03
+# (no image table, no height index) is still read by the runtime.
+SIDECAR_MAGIC = b"CCTDTL04"
 POLYGON_CARVED = 1
+POLYGON_GROUND_PATCHES = 2
+NO_HEIGHT_IMAGE = -1
 NAME_BYTES = 32
+
+# A ground patch corner that may move has a normal this long; one that must
+# stay has a unit normal. The runtime's tessellation shader reads the bit back
+# from the length and normalises the normal for shading.
+MOVABLE_NORMAL_LENGTH = 2.0
 
 # Largest detailed model written, in positions and in normals. The runtime
 # draws a detailed model's carved walls through its GPU geometry path (limit
@@ -111,6 +138,20 @@ DEFAULT_RELIEF_PIXELS = 24
 # triangles at most 1.75 m on a side so the ledge steps stay steep.
 DEFAULT_LEDGE_SHARPNESS = 4.0
 DEFAULT_TARGET_EDGE = 1.75
+
+# Ground patches (issue 1006). C1 ground polygons are right triangles with
+# 128-256 m legs; halving them until no edge is over 24 m leaves patches with
+# 16 m legs and a 22.6 m long side. A GPU tessellation factor is at most 64,
+# so even the long side can still be cut into 0.35 m pieces near the camera.
+# C1's txgter_1 ground becomes about 300,000 patch triangles at 16 m and
+# 480,000 at a 16 m limit (11 m legs).
+DEFAULT_PATCH_EDGE = 24.0
+DEFAULT_GROUND_TEXTURES = ("txgter_1*",)
+
+# Long side, in pixels, of a ground height image. One txgter_1 repeat covers
+# about 32 m of ground, so 64 pixels is half a metre per pixel: bumps of a
+# metre and up, which 0.25-0.5 m GPU triangles can follow without shimmering.
+DEFAULT_GROUND_HEIGHT_PIXELS = 64
 
 
 def is_terrain_node(node, models):
@@ -317,6 +358,10 @@ class HeightField:
         bottom = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * fx
         return top + (bottom - top) * fy
 
+    def to_bytes(self):
+        """The values as bytes for the sidecar: 0 is -1 (deepest), 255 is 1 (highest)."""
+        return bytes(max(0, min(255, round((value + 1.0) * 127.5))) for value in self.values)
+
 
 def load_height_fields(
     height_directory,
@@ -354,6 +399,8 @@ class CarveStatistics:
         self.other_triangles = 0
         self.largest_push = 0.0
         self.largest_model_vertices = 0
+        # The GroundPatching of the last build, or None without ground patches.
+        self.ground = None
 
 
 def _segment_distance(point, start, end):
@@ -450,7 +497,6 @@ def carve_triangle(corners, carving, field):
     """
     positions = [corner["position"] for corner in corners]
     corner_keys = [weld_key(position) for position in positions]
-    one, zero = Fraction(1), Fraction(0)
     point_index = {}
     points = []
 
@@ -461,21 +507,8 @@ def carve_triangle(corners, carving, field):
     def flat(weights):
         return blend(weights, positions)
 
-    def shared_key(weights):
-        """Where a corner or edge point sits on the original mesh, or None inside."""
-        nonzero = [k for k in range(3) if weights[k] != 0]
-        if len(nonzero) == 1:
-            return ("corner", corner_keys[nonzero[0]])
-        if len(nonzero) == 2:
-            first, second = nonzero
-            t = weights[second]
-            if corner_keys[second] < corner_keys[first]:
-                first, second, t = second, first, 1 - t
-            return ("edge", corner_keys[first], corner_keys[second], t)
-        return None
-
     def carved_position(weights):
-        key = shared_key(weights)
+        key = shared_point_key(weights, corner_keys)
         if key is not None and key in carving.shared_points:
             return carving.shared_points[key]
         uv = blend(weights, [corner["uv"] for corner in corners])
@@ -499,6 +532,30 @@ def carve_triangle(corners, carving, field):
         )
         return point_index[weights]
 
+    triangles = [
+        [add_point(weights) for weights in small]
+        for small in bisect_triangle(positions, carving.target_edge)
+    ]
+    carving.statistics.wall_triangles_in += 1
+    carving.statistics.wall_triangles_out += len(triangles)
+    return points, triangles
+
+
+def bisect_triangle(positions, target_edge):
+    """Small triangles covering a triangle, as triples of exact barycentric weights.
+
+    The triangle is split on its longest edge, at the midpoint, until no edge
+    is longer than `target_edge`. An edge no longer than the target is never
+    split, and a longer one ends up cut into 2^k equal parts with k decided by
+    its length alone, so two triangles sharing an edge always cut it at the
+    same points: the rule that keeps carved walls and ground patches crack-free.
+    Each small triangle keeps the input's winding.
+    """
+    one, zero = Fraction(1), Fraction(0)
+
+    def flat(weights):
+        return [sum(float(weights[k]) * positions[k][axis] for k in range(3)) for axis in range(3)]
+
     def length(weights_a, weights_b):
         offset = subtract(flat(weights_a), flat(weights_b))
         return math.sqrt(dot(offset, offset))
@@ -509,16 +566,180 @@ def carve_triangle(corners, carving, field):
         triangle = pending.pop()
         edges = [(length(triangle[k], triangle[(k + 1) % 3]), k) for k in range(3)]
         longest, k = max(edges)
-        if longest <= carving.target_edge:
-            triangles.append([add_point(weights) for weights in triangle])
+        if longest <= target_edge:
+            triangles.append(triangle)
             continue
         a, b, c = triangle[k], triangle[(k + 1) % 3], triangle[(k + 2) % 3]
         middle = tuple((a[axis] + b[axis]) / 2 for axis in range(3))
         pending.append((a, middle, c))
         pending.append((middle, b, c))
-    carving.statistics.wall_triangles_in += 1
-    carving.statistics.wall_triangles_out += len(triangles)
-    return points, triangles
+    return triangles
+
+
+def shared_point_key(weights, corner_keys):
+    """Where a corner or edge point sits on the original mesh, or None inside.
+
+    The same for every triangle that shares the point, whatever its corner
+    order: an edge point is named by its two welded corners in sorted order
+    and its position along that edge.
+    """
+    nonzero = [k for k in range(3) if weights[k] != 0]
+    if len(nonzero) == 1:
+        return ("corner", corner_keys[nonzero[0]])
+    if len(nonzero) == 2:
+        first, second = nonzero
+        t = weights[second]
+        if corner_keys[second] < corner_keys[first]:
+            first, second, t = second, first, 1 - t
+        return ("edge", corner_keys[first], corner_keys[second], t)
+    return None
+
+
+# ---------------------------------------------------------------- ground patches
+
+
+def _float32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _same_texture_mapping(first, second):
+    """True when two uses of one edge sample the texture at the same points.
+
+    Each use is (texture name, uv at the lower welded corner, uv at the higher
+    one). The texture coordinates may differ by a whole number of repeats, the
+    same at both ends, since the textures repeat.
+    """
+    if first[0] != second[0]:
+        return False
+    offsets = []
+    for end in (1, 2):
+        for axis in range(2):
+            offset = _float32(first[end][axis]) - _float32(second[end][axis])
+            if offset != round(offset):
+                return False
+            offsets.append(offset)
+    return offsets[0] == offsets[2] and offsets[1] == offsets[3]
+
+
+def _ground_seams(terrain_models, patch_texture_for):
+    """The original edges and corners where ground displacement must be zero.
+
+    `terrain_models` is (model, carvable) for every terrain model and
+    `patch_texture_for(model, polygon, carvable)` the polygon's texture name
+    when it becomes ground patches, else None. An edge lets displacement
+    through only when exactly two patch triangles share it with the same
+    texture mapping: the GPU then displaces it identically from both sides.
+    Every other edge a patch touches (shared with a cliff, a road, water, a
+    model left original, a texture seam, or the terrain's open border) stays
+    in place, and so do its end points.
+    """
+    uses_by_edge = {}
+    for model, carvable in terrain_models:
+        for polygon in model.get("polygons", []):
+            texture = patch_texture_for(model, polygon, carvable)
+            positions, uvs, _, _ = polygon_corner_data(model, polygon)
+            if len(positions) < 3:
+                continue
+            is_strip = (polygon.get("flags") or {}).get("tri_strip", False)
+            for triangle in drawn_triangles(len(positions), is_strip):
+                for k in range(3):
+                    first, second = triangle[k], triangle[(k + 1) % 3]
+                    if weld_key(positions[second]) < weld_key(positions[first]):
+                        first, second = second, first
+                    key = (weld_key(positions[first]), weld_key(positions[second]))
+                    use = None
+                    if texture is not None and uvs is not None:
+                        use = (texture, uvs[first], uvs[second])
+                    uses_by_edge.setdefault(key, []).append(use)
+    seam_edges = set()
+    for key, uses in uses_by_edge.items():
+        if not any(use is not None for use in uses):
+            continue
+        continuous = (
+            len(uses) == 2
+            and None not in uses
+            and _same_texture_mapping(uses[0], uses[1])
+        )
+        if not continuous:
+            seam_edges.add(key)
+    seam_corners = {corner for edge in seam_edges for corner in edge}
+    return seam_edges, seam_corners
+
+
+class GroundPatching:
+    """Shared inputs and results of the ground patches, the same for every model."""
+
+    def __init__(self, patch_edge, seam_edges, seam_corners):
+        self.patch_edge = patch_edge
+        self.seam_edges = seam_edges
+        self.seam_corners = seam_corners
+        # Normal (with its "may move" length) of every corner and edge point,
+        # by where it is on the original mesh. Computed by the first triangle
+        # that reaches it and reused by every other, even in other models, so
+        # both sides of a shared edge hand the GPU identical inputs.
+        self.shared_normals = {}
+        self.shared_positions = {}
+        self.triangles_in = 0
+        self.triangles_out = 0
+        self.movable_points = 0
+        self.fixed_points = 0
+
+    def movable(self, key):
+        if key is None:
+            return True
+        if key[0] == "corner":
+            return key[1] not in self.seam_corners
+        return key[1:3] not in self.seam_edges
+
+
+def patch_triangle(corners, patching):
+    """Cut one flat ground triangle into patches; nothing moves here.
+
+    `corners` holds three dicts with position, uv, color and normal (the
+    authored normal, or the face normal). Returns triangles of three point
+    dicts with position, uv, color and normal, in the input's winding; each
+    normal is unit length, or MOVABLE_NORMAL_LENGTH long where the GPU may
+    displace the point.
+    """
+    positions = [corner["position"] for corner in corners]
+    corner_keys = [weld_key(position) for position in positions]
+
+    def blend(weights, values):
+        size = len(values[0])
+        return [sum(float(weights[k]) * values[k][axis] for k in range(3)) for axis in range(size)]
+
+    def point(weights):
+        key = shared_point_key(weights, corner_keys)
+        normal = patching.shared_normals.get(key) if key is not None else None
+        if normal is None:
+            normal = normalized(blend(weights, [corner["normal"] for corner in corners]))
+            if patching.movable(key):
+                normal = [value * MOVABLE_NORMAL_LENGTH for value in normal]
+            if key is not None:
+                patching.shared_normals[key] = normal
+            if dot(normal, normal) > 1.5:
+                patching.movable_points += 1
+            else:
+                patching.fixed_points += 1
+        position = patching.shared_positions.get(key) if key is not None else None
+        if position is None:
+            position = blend(weights, positions)
+            if key is not None:
+                patching.shared_positions[key] = position
+        return {
+            "position": position,
+            "uv": blend(weights, [corner["uv"] for corner in corners]),
+            "color": blend(weights, [corner["color"] for corner in corners]),
+            "normal": normal,
+        }
+
+    triangles = [
+        [point(weights) for weights in small]
+        for small in bisect_triangle(positions, patching.patch_edge)
+    ]
+    patching.triangles_in += 1
+    patching.triangles_out += len(triangles)
+    return triangles
 
 
 def _wall_map(models_with_flags, field_for):
@@ -592,15 +813,21 @@ def _position_key(position):
     return struct.pack("<3f", *position)
 
 
-def carve_model(model, carvable, carving, field_for):
-    """Per source polygon, the drawn triangles: carved walls or the original ones.
+def carve_model(model, carvable, carving, field_for, ground=None):
+    """Per source polygon, the drawn triangles: carved walls, ground patches or the originals.
 
-    Each triangle is three dicts with position, uv, color and either an
-    authored normal or None (carved: computed later from the carved shape).
+    Each triangle is three dicts with position, uv, color, either a normal or
+    None (carved: computed later from the carved shape), and the flags carved
+    and patch. `ground` is (GroundPatching, patch_texture_for) or None.
+    Returns a list of (triangles, patch texture name or None) per polygon.
     """
     result = []
     for polygon in model.get("polygons", []):
         positions, uvs, colors, authored = polygon_corner_data(model, polygon)
+        patch_texture = None
+        if ground is not None:
+            patching, patch_texture_for = ground
+            patch_texture = patch_texture_for(model, polygon, carvable)
         if uvs is None:
             uvs = [[0.0, 0.0] for _ in positions]
         is_strip = (polygon.get("flags") or {}).get("tri_strip", False)
@@ -609,7 +836,22 @@ def carve_model(model, carvable, carving, field_for):
             for triangle in drawn_triangles(len(positions), is_strip):
                 corner_positions = [positions[k] for k in triangle]
                 field = field_for(polygon) if carvable else None
-                if field is not None and is_wall_triangle(corner_positions, polygon):
+                if patch_texture is not None:
+                    face = normalized(outward_normal(*corner_positions))
+                    corners = [
+                        {
+                            "position": positions[k],
+                            "uv": uvs[k],
+                            "color": colors[k],
+                            "normal": authored[k] if authored is not None else face,
+                        }
+                        for k in triangle
+                    ]
+                    for small in patch_triangle(corners, patching):
+                        triangles_out.append(
+                            [dict(point, carved=False, patch=True) for point in small]
+                        )
+                elif field is not None and is_wall_triangle(corner_positions, polygon):
                     corners = [
                         {"position": positions[k], "uv": uvs[k], "color": colors[k]}
                         for k in triangle
@@ -617,7 +859,10 @@ def carve_model(model, carvable, carving, field_for):
                     points, small_triangles = carve_triangle(corners, carving, field)
                     for small in small_triangles:
                         triangles_out.append(
-                            [dict(points[index], normal=None, carved=True) for index in small]
+                            [
+                                dict(points[index], normal=None, carved=True, patch=False)
+                                for index in small
+                            ]
                         )
                 else:
                     carving.statistics.other_triangles += 1
@@ -629,11 +874,12 @@ def carve_model(model, carvable, carving, field_for):
                                 "color": colors[k],
                                 "normal": authored[k] if authored is not None else None,
                                 "carved": False,
+                                "patch": False,
                             }
                             for k in triangle
                         ]
                     )
-        result.append(triangles_out)
+        result.append((triangles_out, patch_texture))
     return result
 
 
@@ -645,7 +891,7 @@ def carved_normals(carved_models):
     """
     sums = {}
     for polygons in carved_models:
-        for triangles in polygons:
+        for triangles, _ in polygons:
             for triangle in triangles:
                 if not triangle[0]["carved"]:
                     continue
@@ -661,10 +907,15 @@ def face_normal_fallback(triangle):
     return normalized(outward_normal(*(corner["position"] for corner in triangle)))
 
 
-def pack_model(name, model, polygons, normals_by_position):
+def pack_model(name, model, polygons, normals_by_position, height_image_index):
+    """The model's sidecar bytes and its DetailedModel; bytes are None when too large.
+
+    `polygons` is carve_model's result; `height_image_index` maps a patch
+    texture name to its index in the sidecar's height image table.
+    """
     detailed = DetailedModel()
     packed_polygons = []
-    for triangles in polygons:
+    for triangles, _ in polygons:
         packed = []
         for triangle in triangles:
             corners = []
@@ -683,10 +934,18 @@ def pack_model(name, model, polygons, normals_by_position):
             packed.append(list(reversed(corners)))
         packed_polygons.append(packed)
     detailed.polygons = packed_polygons
-    carved_flags = [
-        POLYGON_CARVED if any(triangle[0]["carved"] for triangle in triangles) else 0
-        for triangles in polygons
-    ]
+    polygon_flags = []
+    polygon_images = []
+    for triangles, patch_texture in polygons:
+        flags = 0
+        if any(triangle[0]["carved"] for triangle in triangles):
+            flags |= POLYGON_CARVED
+        image = NO_HEIGHT_IMAGE
+        if patch_texture is not None and triangles:
+            flags |= POLYGON_GROUND_PATCHES
+            image = height_image_index[patch_texture]
+        polygon_flags.append(flags)
+        polygon_images.append(image)
     if not detailed.fits_draw_buffers():
         return None, detailed
 
@@ -701,8 +960,8 @@ def pack_model(name, model, polygons, normals_by_position):
     output += struct.pack("<I", len(detailed.normals))
     for normal in detailed.normals:
         output += struct.pack("<3f", *normal)
-    for triangles, flags in zip(detailed.polygons, carved_flags):
-        output += struct.pack("<II", len(triangles), flags)
+    for triangles, flags, image in zip(detailed.polygons, polygon_flags, polygon_images):
+        output += struct.pack("<IIi", len(triangles), flags, image)
         for triangle in triangles:
             for corner in triangle:
                 output += struct.pack("<II5f", *corner)
@@ -717,17 +976,32 @@ def pack_name(name):
 
 
 def build_sidecar(
-    nodes, models, materials, textures, height_fields, out_depth, in_depth, target_edge
+    nodes,
+    models,
+    materials,
+    textures,
+    height_fields,
+    out_depth,
+    in_depth,
+    target_edge,
+    ground_fields=None,
+    patch_edge=DEFAULT_PATCH_EDGE,
 ):
     """The sidecar bytes, carving statistics, models written and models left original.
 
     `height_fields` maps texture file names to HeightField; walls with any
-    other texture stay as authored.
+    other texture stay as authored. `ground_fields` does the same for ground
+    textures cut into patches for the GPU's tessellation; their fields are
+    written into the sidecar. The statistics carry the GroundPatching as
+    `ground` (None without ground fields).
     """
     if out_depth < 0 or in_depth < 0:
         raise ValueError("Carving depth must not be negative")
     if target_edge < 0.25:
         raise ValueError("Target edge length must be at least 0.25 m")
+    if patch_edge < 1.0:
+        raise ValueError("Ground patch edge must be at least 1 m")
+    ground_fields = ground_fields or {}
     terrain_nodes = [node for node in nodes if is_terrain_node(node, models)]
     carvable_names = {
         node["name"] for node in terrain_nodes if is_refinable_terrain_node(node, models)
@@ -735,6 +1009,26 @@ def build_sidecar(
 
     def field_for(polygon):
         return height_fields.get(polygon_texture_name(polygon, materials, textures))
+
+    def patch_texture_for(model, polygon, carvable):
+        """The ground texture a polygon is patched with, or None to leave it."""
+        if not carvable or polygon.get("priority", 0) != 0:
+            return None
+        texture = polygon_texture_name(polygon, materials, textures)
+        if texture not in ground_fields or texture in height_fields:
+            return None
+        positions, uvs, _, _ = polygon_corner_data(model, polygon)
+        if uvs is None or len(positions) < 3:
+            return None
+        # Patches are flat and the GPU pushes them along the normal; a steep
+        # triangle (a bank cut into the ground texture) stays original.
+        if any(is_wall_triangle(triangle, polygon) for triangle in polygon_triangles(model, polygon)):
+            return None
+        return texture
+
+    # Height images by texture name, in a stable order for the sidecar.
+    image_names = sorted(ground_fields)
+    height_image_index = {name: index for index, name in enumerate(image_names)}
 
     # A model that does not fit the draw buffers once carved stays original,
     # which turns its walls into uncarved edges for its neighbours, so repeat
@@ -760,24 +1054,34 @@ def build_sidecar(
             push_sums,
         )
         statistics = carving.statistics
+        ground = None
+        if ground_fields:
+            seam_edges, seam_corners = _ground_seams(pairs, patch_texture_for)
+            patching = GroundPatching(patch_edge, seam_edges, seam_corners)
+            statistics.ground = patching
+            ground = (patching, patch_texture_for)
 
         carved = []
         for node in terrain_nodes:
             if node["name"] in carvable_names:
                 model = models[node["model_index"]]
-                carved.append((node, model, carve_model(model, True, carving, field_for)))
+                carved.append((node, model, carve_model(model, True, carving, field_for, ground)))
         normals_by_position = carved_normals([polygons for _, _, polygons in carved])
 
         packed = []
         too_large = set()
         for node, model, polygons in carved:
-            has_carved_wall = any(
-                triangle[0]["carved"] for triangles in polygons for triangle in triangles
+            has_detail = any(
+                triangle[0]["carved"] or triangle[0]["patch"]
+                for triangles, _ in polygons
+                for triangle in triangles
             )
-            if not has_carved_wall:
-                # Nothing to carve: the original model already draws this.
+            if not has_detail:
+                # Nothing carved or patched: the original model already draws this.
                 continue
-            data, detailed = pack_model(node["name"], model, polygons, normals_by_position)
+            data, detailed = pack_model(
+                node["name"], model, polygons, normals_by_position, height_image_index
+            )
             statistics.largest_model_vertices = max(
                 statistics.largest_model_vertices, len(detailed.positions)
             )
@@ -791,6 +1095,12 @@ def build_sidecar(
         carvable_names -= too_large
 
     output = bytearray(SIDECAR_MAGIC)
+    output += struct.pack("<I", len(image_names))
+    for name in image_names:
+        field = ground_fields[name]
+        output += pack_name(name)
+        output += struct.pack("<II", field.width, field.height)
+        output += field.to_bytes()
     output += struct.pack("<I", len(packed))
     for data in packed:
         output += data
@@ -853,11 +1163,45 @@ def main(argv=None):
         default=DEFAULT_RELIEF_PIXELS,
         help="Long side the height masters are shrunk to; larger keeps finer shapes (default 24)",
     )
+    parser.add_argument(
+        "--ground-texture",
+        action="append",
+        dest="ground_textures",
+        help="Ground texture name pattern to cut into patches for GPU tessellation, "
+        "repeatable (default txgter_1*)",
+    )
+    parser.add_argument(
+        "--no-ground",
+        action="store_true",
+        help="Write no ground patches (the cliff-only sidecar of issue 1003)",
+    )
+    parser.add_argument(
+        "--patch-edge",
+        type=float,
+        default=DEFAULT_PATCH_EDGE,
+        help=f"Longest edge of a ground patch, metres (default {DEFAULT_PATCH_EDGE})",
+    )
+    parser.add_argument(
+        "--ground-height-pixels",
+        type=int,
+        default=DEFAULT_GROUND_HEIGHT_PIXELS,
+        help="Long side of the ground height images written into the sidecar "
+        f"(default {DEFAULT_GROUND_HEIGHT_PIXELS})",
+    )
     arguments = parser.parse_args(argv)
     nodes, models, materials, textures = load_extraction(arguments.gamez_directory)
+    texture_names = [texture.get("name", "") for texture in textures]
+    ground_fields = {}
+    if not arguments.no_ground:
+        ground_fields = load_height_fields(
+            arguments.height_dir,
+            texture_names,
+            arguments.ground_height_pixels,
+            tuple(arguments.ground_textures or DEFAULT_GROUND_TEXTURES),
+        )
     height_fields = load_height_fields(
         arguments.height_dir,
-        [texture.get("name", "") for texture in textures],
+        texture_names,
         arguments.relief_pixels,
         tuple(arguments.textures or ["txwall*"]),
         arguments.ledge_sharpness,
@@ -871,6 +1215,8 @@ def main(argv=None):
         arguments.out_depth,
         arguments.in_depth,
         arguments.target_edge,
+        ground_fields,
+        arguments.patch_edge,
     )
     Path(arguments.output).write_bytes(data)
     print(
@@ -881,6 +1227,13 @@ def main(argv=None):
         f"largest push {statistics.largest_push:.2f} m; "
         f"largest model {statistics.largest_model_vertices} vertices; {len(data) / 1e6:.1f} MB"
     )
+    ground = statistics.ground
+    if ground is not None:
+        print(
+            f"{len(ground_fields)} ground textures; {ground.triangles_in} ground triangles -> "
+            f"{ground.triangles_out} patch triangles; patch points: {ground.movable_points} "
+            f"may move, {ground.fixed_points} stay (seams and borders)"
+        )
     return 0
 
 

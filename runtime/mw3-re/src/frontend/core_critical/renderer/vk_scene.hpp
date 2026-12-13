@@ -50,6 +50,12 @@
 #include "menu_ripple_frag.h"
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
+#include "native_ground_tesc.h"
+#include "native_ground_tese.h"
+#include "native_ground_vert.h"
+#include "shadow_ground_tesc.h"
+#include "shadow_ground_tese.h"
+#include "shadow_ground_vert.h"
 #include "native_texture_identity.hpp"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
@@ -276,6 +282,10 @@ struct Draw {
   std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
   bool geometry_debug_normals{};
   ::platform::ProducerView producer_view{};
+  // Ours (#1006, prototype): index of the ground height image (see
+  // Renderer::set_ground_heights) of a draw-only ground patch range, drawn
+  // through the tessellated ground pipeline; -1 for every other draw.
+  int ground_height{-1};
   // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
   // emit these as TL draws with no model, so this flag is what tells them apart
   // from world draws when choosing the mech or the ground normal strength.
@@ -1423,10 +1433,126 @@ public:
     // current world (cc::geometry::TerrainDetail::find): another operation's
     // or a crater-changed model casts nothing.
     std::shared_ptr<const std::atomic<bool>> matched;
+    // Ours (#1006): the ground height image of a tile of ground patches,
+    // drawn through the tessellated shadow pipeline so its shadow comes from
+    // the displaced ground; -1 for a flat caster. Ground tiles keep their
+    // patch normals and texture coordinates in `geometry`.
+    int ground_height{-1};
+    // A tile of a mesh that has ground patches only: before #1006 it cast no
+    // shadow, so it casts only while the ground is tessellated.
+    bool tessellation_only{};
   };
   void set_terrain_shadow_casters(std::vector<TerrainShadowCaster> casters) {
     terrain_shadow_casters_ = std::move(casters);
   }
+  // Ours (#1006, prototype): true when the device was created with
+  // tessellation shaders for the ground (bridge_config.ground_tessellation,
+  // the lit native geometry path and a GPU that supports it).
+  bool tessellation_active() const { return tessellation_active_.load(); }
+  // The ground height images of the terrain detail sidecar, one byte per
+  // pixel (0 deepest, 255 highest, wrapping). Uploaded once, before the first
+  // frame; Draw::ground_height and TerrainShadowCaster::ground_height index them.
+  struct GroundHeightImage {
+    std::uint32_t width{}, height{};
+    std::vector<std::uint8_t> pixels;
+  };
+  // The device is created later (init(), possibly on the render thread), so
+  // the images wait there and upload at the end of init(); they are only
+  // uploaded when tessellation turned out to be available.
+  void set_ground_heights(std::vector<GroundHeightImage> images) {
+    if (!ground_heights_.empty() || !pending_ground_heights_.empty())
+      throw std::runtime_error("Ground height images are set once");
+    for (const auto &source : images)
+      if (!source.width || !source.height ||
+          source.pixels.size() != std::size_t(source.width) * source.height)
+        throw std::runtime_error("Ground height image has the wrong size");
+    pending_ground_heights_ = std::move(images);
+    if (device)
+      upload_ground_heights();
+  }
+  std::uint64_t ground_tessellated_draws{}, ground_shadow_casters{};
+
+private:
+  std::vector<GroundHeightImage> pending_ground_heights_;
+  void upload_ground_heights() {
+    auto images = std::move(pending_ground_heights_);
+    pending_ground_heights_.clear();
+    if (!tessellation_active_ || images.empty())
+      return;
+    std::size_t total = 0;
+    for (const auto &source : images)
+      total += source.pixels.size();
+    ensure(texUpload, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    ground_heights_.resize(images.size());
+    check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    check(f.vkBeginCommandBuffer(cmd, &bi), "begin ground heights");
+    std::size_t offset = 0;
+    for (std::size_t index = 0; index < images.size(); ++index) {
+      const auto &source = images[index];
+      Tex &texture = ground_heights_[index].texture;
+      image(texture.image, texture.memory, texture.view, source.width, source.height,
+            VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+      texture.width = source.width;
+      texture.height = source.height;
+      std::memcpy(static_cast<char *>(texUpload.mapped) + offset, source.pixels.data(),
+                  source.pixels.size());
+      barrier(texture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      copyIn(texUpload.buffer, offset, texture.image, source.width, source.height,
+             VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      texture.valid = true;
+      offset += source.pixels.size();
+    }
+    check(f.vkEndCommandBuffer(cmd), "end ground heights");
+    check(f.vkResetFences(device, 1, &fence), "reset fence");
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit ground heights");
+    check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL), "wait ground heights");
+    if (shadowGroundSetLayout) {
+      // One shadow-pass descriptor set per image, kept for the session.
+      VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                std::uint32_t(images.size())};
+      VkDescriptorPoolCreateInfo pi{};
+      pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+      pi.maxSets = std::uint32_t(images.size());
+      pi.poolSizeCount = 1;
+      pi.pPoolSizes = &size;
+      check(f.vkCreateDescriptorPool(device, &pi, nullptr, &groundHeightPool),
+            "ground height descriptor pool");
+      for (auto &ground : ground_heights_) {
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = groundHeightPool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &shadowGroundSetLayout;
+        check(f.vkAllocateDescriptorSets(device, &ai, &ground.shadow_set),
+              "ground height descriptor set");
+        VkDescriptorImageInfo info{sampler(kGroundHeightSampler), ground.texture.view,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = ground.shadow_set;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+      }
+    }
+    MW3_LOG(I, "[GROUND-TESSELLATION] %zu ground height images uploaded\n", images.size());
+  }
+
+public:
   void set_lens_flare_sky(bool enabled) {
     flare_sky_requested_ = enabled && bridge_config.lens_flare;
     flare_sky_generation_ = 0;
@@ -2132,6 +2258,8 @@ private:
     // Terrain shadow casters upload once, on the first frame with sun shadows.
     if (lighting_settings.shadows)
       for (const auto &caster : terrain_shadow_casters_) {
+        if (caster.tessellation_only && !tessellation_active_)
+          continue;
         ModelBuffer *b = model_buffer_or_skip(caster.geometry);
         if (b && !b->uploaded &&
             std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
@@ -2629,6 +2757,11 @@ private:
           material_key.normal_source_hash = d.height_binding->normal_hash;
           height_texture = &draw_heights[i]->texture;
         }
+        // #1006: a tessellated ground draw's height image (binding 2).
+        const bool ground_draw = tessellation_active_ && d.ground_height >= 0;
+        if (ground_draw && std::size_t(d.ground_height) >= ground_heights_.size())
+          throw std::runtime_error("Ground height image index out of range");
+        material_key.ground_height = ground_draw ? d.ground_height : -1;
         auto it = normalSets.find(material_key);
         if (it == normalSets.end()) {
           VkDescriptorSetAllocateInfo ai{};
@@ -2654,6 +2787,17 @@ private:
           w.dstBinding = 1;
           w.pImageInfo = &height_info;
           f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+          if (tessellation_active_) {
+            // Every set fills binding 2; only the ground pipeline reads it.
+            VkDescriptorImageInfo ground_info{
+                sampler(kGroundHeightSampler),
+                ground_draw ? ground_heights_[std::size_t(d.ground_height)].texture.view
+                            : white.view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            w.dstBinding = 2;
+            w.pImageInfo = &ground_info;
+            f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+          }
           it = normalSets.emplace(std::move(material_key), set).first;
         }
         drawNormalSets[i] = it->second;
@@ -3080,9 +3224,14 @@ private:
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
+      // #1006: draw-only ground patches go through the tessellated pipeline.
+      const bool ground = tessellation_active_ && d.ground_height >= 0 && model &&
+                          d.model->gpu_vertices && !d.model->world && lit;
+      if (ground)
+        ++ground_tessellated_draws;
       const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
                                          d.model && d.model->gpu_vertices,
-                                         (d.push.mode[3] & 0x80000000U) != 0);
+                                         (d.push.mode[3] & 0x80000000U) != 0, ground);
       f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
@@ -3147,10 +3296,7 @@ private:
           mp.base.factor[3] =
               i.gpu_vertices ? i.geometry_near : i.diagnostic_fog_factor;
         }
-        f.vkCmdPushConstants(cmd, layout,
-                             VK_SHADER_STAGE_VERTEX_BIT |
-                                 VK_SHADER_STAGE_FRAGMENT_BIT,
-                             0, sizeof(ModelPush), &mp);
+        f.vkCmdPushConstants(cmd, layout, push_stages(layout), 0, sizeof(ModelPush), &mp);
         ++model_draws;
         if (i.world)
           ++world_gpu_draws;
@@ -3194,10 +3340,7 @@ private:
             tl.base.target[3] = p.near_z / radial_far;
           }
         }
-        f.vkCmdPushConstants(cmd, layout,
-                             VK_SHADER_STAGE_VERTEX_BIT |
-                                 VK_SHADER_STAGE_FRAGMENT_BIT,
-                             0, sizeof(tl), &tl);
+        f.vkCmdPushConstants(cmd, layout, push_stages(layout), 0, sizeof(tl), &tl);
         if (capture_flare_sky && (d.native_sky || d.sky == 1 || d.sky == 2) &&
             d.key.zenable && d.key.zwrite &&
             view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
@@ -3636,11 +3779,44 @@ private:
   VkDescriptorSetLayout sunSetLayout{}, normalSetLayout{};
   VkShaderModule sunWorldVert{}, sunModelVert{}, sunTlVert{}, sunFrag{},
       nativeGeometryVert{};
+  // Ours (#1006, prototype): tessellated ground. The model push constants and
+  // the sun uniform also reach the tessellation stages while it is active, so
+  // every push on modelLayout uses model_push_stages.
+  // Set once by init(); read by the game thread (tessellated_ground) too.
+  std::atomic<bool> tessellation_active_{false};
+  VkShaderStageFlags model_push_stages{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT};
+  VkShaderStageFlags push_stages(VkPipelineLayout layout) const {
+    return layout == modelLayout ? model_push_stages
+                                 : VkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT |
+                                                      VK_SHADER_STAGE_FRAGMENT_BIT);
+  }
+  VkShaderModule groundVert{}, groundControl{}, groundEvaluation{}, shadowGroundVert{},
+      shadowGroundControl{}, shadowGroundEvaluation{};
+  VkDescriptorSetLayout shadowGroundSetLayout{};
+  VkPipelineLayout shadowGroundLayout{};
+  VkPipeline shadowGroundPipeline{};
+  VkDescriptorPool groundHeightPool{};
+  struct GroundHeight {
+    Tex texture;
+    VkDescriptorSet shadow_set{};
+  };
+  std::vector<GroundHeight> ground_heights_;
+  // Linear, wrapping, level zero: the ground height images repeat like the
+  // ground texture.
+  static constexpr unsigned kGroundHeightSampler = 3U | (1U << 4) | (1U << 8);
+  // Beyond this distance from the camera, metres, the tessellated ground is
+  // flat and untessellated: kGroundFadeEnd + 64 * kGroundSegmentNear in
+  // ground_tessellation.glsl.
+  static constexpr double kGroundFlatBeyond = 150.0 + 64 * 0.25;
   // Optional sun shadow map. Casters are GPU replacement models only.
   struct ShadowCaster {
     VkBuffer buffer{};
     unsigned count{};
     std::array<float, 12> rows{};
+    // Ours (#1006): a ground tile drawn tessellated, with its height image
+    // and the camera in the tile's own space; -1 for a flat caster.
+    int ground_height{-1};
+    std::array<float, 4> eye{};
   };
   struct ShadowFrame {
     bool active{}, reused{};
@@ -3823,6 +3999,65 @@ private:
     check(f.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr,
                                       &shadowPipeline),
           "sun shadow pipeline");
+    if (shadowGroundVert) {
+      // Ours (#1006): ground tiles, tessellated and displaced like the
+      // visible ground (shadow_ground.*). Set 0 holds the tile's height image;
+      // the push adds the camera in the tile's space to the sun-clip rows.
+      VkDescriptorSetLayoutBinding height_binding{
+          0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr};
+      VkDescriptorSetLayoutCreateInfo li{};
+      li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+      li.bindingCount = 1;
+      li.pBindings = &height_binding;
+      check(f.vkCreateDescriptorSetLayout(device, &li, nullptr, &shadowGroundSetLayout),
+            "ground shadow descriptor layout");
+      VkPushConstantRange ground_range{VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                                           VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                                       0, 64};
+      VkPipelineLayoutCreateInfo ground_layout{};
+      ground_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+      ground_layout.setLayoutCount = 1;
+      ground_layout.pSetLayouts = &shadowGroundSetLayout;
+      ground_layout.pushConstantRangeCount = 1;
+      ground_layout.pPushConstantRanges = &ground_range;
+      check(f.vkCreatePipelineLayout(device, &ground_layout, nullptr, &shadowGroundLayout),
+            "ground shadow pipeline layout");
+      std::array<VkPipelineShaderStageCreateInfo, 3> stages{};
+      const VkShaderStageFlagBits stage_bits[3] = {
+          VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+      const VkShaderModule stage_modules[3] = {shadowGroundVert, shadowGroundControl,
+                                               shadowGroundEvaluation};
+      for (int i = 0; i < 3; ++i) {
+        stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[i].stage = stage_bits[i];
+        stages[i].module = stage_modules[i];
+        stages[i].pName = "main";
+      }
+      const std::array<VkVertexInputAttributeDescription, 3> ground_attributes{
+          {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+           {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+           {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
+      VkPipelineVertexInputStateCreateInfo ground_input = vi;
+      ground_input.vertexAttributeDescriptionCount = 3;
+      ground_input.pVertexAttributeDescriptions = ground_attributes.data();
+      VkPipelineInputAssemblyStateCreateInfo patches = ia;
+      patches.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+      VkPipelineTessellationStateCreateInfo tessellation{};
+      tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+      tessellation.patchControlPoints = 3;
+      VkGraphicsPipelineCreateInfo ground = gi;
+      ground.stageCount = 3;
+      ground.pStages = stages.data();
+      ground.pVertexInputState = &ground_input;
+      ground.pInputAssemblyState = &patches;
+      ground.pTessellationState = &tessellation;
+      ground.layout = shadowGroundLayout;
+      check(f.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ground, nullptr,
+                                        &shadowGroundPipeline),
+            "ground shadow pipeline");
+    }
     MW3_LOG(I,
                  "Sun shadows: %ux%u %s map, range +-%.1f, receiver bias %.3f, "
                  "darkness %.2f, %s PCF; GPU replacement models cast\n",
@@ -3923,6 +4158,8 @@ private:
     for (const auto &caster : terrain_shadow_casters_) {
       if (!caster.matched || !caster.matched->load(std::memory_order_relaxed))
         continue;
+      if (caster.tessellation_only && !tessellation_active_)
+        continue;
       const auto found = model_buffers.find(caster.geometry.key);
       if (found == model_buffers.end() || !found->second.local.buffer)
         continue;
@@ -3937,8 +4174,30 @@ private:
       }
       found->second.last_used_frame = render_frame_;
       terrain_triangles += found->second.count / 3;
-      frame.casters.push_back({found->second.local.buffer, found->second.count, rows});
+      ShadowCaster terrain{found->second.local.buffer, found->second.count, rows};
+      if (caster.ground_height >= 0 && shadowGroundPipeline &&
+          std::size_t(caster.ground_height) < ground_heights_.size()) {
+        // #1006: tessellated like the visible ground, around the same camera.
+        // A tile wholly beyond kGroundFlatBeyond metres has no displacement
+        // and factor 1 everywhere (ground_tessellation.glsl), so the flat
+        // pipeline draws exactly the same surface for less.
+        const std::array<float, 4> eye{float(m[3] - caster.world[3]),
+                                       float(m[7] - caster.world[7]),
+                                       float(m[11] - caster.world[11]), 0.f};
+        const double eye_distance =
+            std::sqrt(double(eye[0]) * eye[0] + double(eye[1]) * eye[1] + double(eye[2]) * eye[2]);
+        if (eye_distance - caster.radius < kGroundFlatBeyond) {
+          terrain.ground_height = caster.ground_height;
+          terrain.eye = eye;
+          ++ground_shadow_casters;
+        }
+      }
+      frame.casters.push_back(terrain);
     }
+    // Tessellated ground tiles last, so the pass switches pipelines once;
+    // depth testing makes the drawing order irrelevant to the result.
+    std::stable_partition(frame.casters.begin(), frame.casters.end(),
+                          [](const ShadowCaster &c) { return c.ground_height < 0; });
     frame.active = !frame.casters.empty();
     if (!frame.active)
       return reuse();
@@ -4183,13 +4442,34 @@ private:
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
     VkBuffer bound{};
     const VkDeviceSize zero = 0;
+    bool ground_bound = false;
     for (const auto &c : frame.casters) {
       if (c.buffer != bound) {
         f.vkCmdBindVertexBuffers(cmd, 0, 1, &c.buffer, &zero);
         bound = c.buffer;
       }
-      f.vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 48,
-                           c.rows.data());
+      const bool ground = c.ground_height >= 0;
+      if (ground != ground_bound) {
+        f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            ground ? shadowGroundPipeline : shadowPipeline);
+        ground_bound = ground;
+      }
+      if (ground) {
+        // Sun-clip rows, then the camera in the tile's space (shadow_ground.tesc).
+        std::array<float, 16> push{};
+        std::copy(c.rows.begin(), c.rows.end(), push.begin());
+        std::copy(c.eye.begin(), c.eye.end(), push.begin() + 12);
+        f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowGroundLayout, 0,
+                                  1, &ground_heights_[std::size_t(c.ground_height)].shadow_set,
+                                  0, nullptr);
+        f.vkCmdPushConstants(cmd, shadowGroundLayout,
+                             VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                             0, sizeof push, push.data());
+      } else {
+        f.vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 48,
+                             c.rows.data());
+      }
       f.vkCmdDraw(cmd, c.count, 1, 0, 0);
     }
     f.vkCmdEndRenderPass(cmd);
@@ -5676,6 +5956,23 @@ private:
       if (!supported.shaderClipDistance)
         throw std::runtime_error("GPU geometry requires shaderClipDistance");
       enabled.shaderClipDistance = VK_TRUE;
+      // Ours (#1006): ground tessellation draws on the lit native path only.
+      // Without the feature the ground draws as before (no error: the option
+      // is a visual extra), and the log says why.
+      if (bridge_config.ground_tessellation && lighting_settings.enabled) {
+        if (supported.tessellationShader) {
+          enabled.tessellationShader = VK_TRUE;
+          tessellation_active_ = true;
+          model_push_stages |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                               VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+        } else {
+          MW3_LOG(W, "[GROUND-TESSELLATION] the GPU has no tessellation shaders; "
+                     "ground draws untessellated\n");
+        }
+      } else if (bridge_config.ground_tessellation) {
+        MW3_LOG(W, "[GROUND-TESSELLATION] needs per-pixel lighting; ground draws "
+                   "untessellated\n");
+      }
     }
     dci.pEnabledFeatures = &enabled;
     if (anisotropy() > 1) {
@@ -5991,9 +6288,7 @@ private:
           p.limits.maxVertexInputBindingStride < sizeof(ModelVertex))
         throw std::runtime_error(
             "GPU cannot provide the model vertex/push contract");
-      VkPushConstantRange mr{VK_SHADER_STAGE_VERTEX_BIT |
-                                 VK_SHADER_STAGE_FRAGMENT_BIT,
-                             0, sizeof(ModelPush)};
+      VkPushConstantRange mr{model_push_stages, 0, sizeof(ModelPush)};
       pli.pPushConstantRanges = &mr;
       std::array<VkDescriptorSetLayout, 3> sets{setLayout, VK_NULL_HANDLE,
                                                 VK_NULL_HANDLE};
@@ -6006,9 +6301,13 @@ private:
             std::max(sizeof(mw34::sun::Uniform),
                      sizeof(mw34::effects::Uniform)))
           throw std::runtime_error("Sun uniform range unavailable");
+        // #1006: the tessellated ground's evaluation stage reads the sun
+        // uniform's world and normal matrices and fog.
+        const VkShaderStageFlags sun_stages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            (tessellation_active_ ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : 0);
         const std::array<VkDescriptorSetLayoutBinding, 8> sb{
-            {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1,
-              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, sun_stages, nullptr},
              {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
               nullptr},
              {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -6033,14 +6332,18 @@ private:
             p.limits.maxDescriptorSetSamplers < 7 ||
             p.limits.maxDescriptorSetSampledImages < 7)
           throw std::runtime_error("GPU cannot provide the normal/height descriptor contract");
-        const std::array<VkDescriptorSetLayoutBinding, 2> nb{{
+        // Binding 2 (#1006): the ground height image of a tessellated ground
+        // draw, present only while ground tessellation is active.
+        const std::array<VkDescriptorSetLayoutBinding, 3> nb{{
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
              VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-             VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}};
+             VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+             VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr}}};
         VkDescriptorSetLayoutCreateInfo ni{};
         ni.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        ni.bindingCount = unsigned(nb.size());
+        ni.bindingCount = tessellation_active_ ? 3u : 2u;
         ni.pBindings = nb.data();
         check(f.vkCreateDescriptorSetLayout(device, &ni, nullptr,
                                             &normalSetLayout),
@@ -6091,6 +6394,17 @@ private:
       sunFrag = module(effect_scene_frag_spv, sizeof(effect_scene_frag_spv));
       if (lighting_settings.shadows)
         shadowVert = module(sun_shadow_vert_spv, sizeof(sun_shadow_vert_spv));
+      if (tessellation_active_) {
+        groundVert = module(native_ground_vert_spv, sizeof(native_ground_vert_spv));
+        groundControl = module(native_ground_tesc_spv, sizeof(native_ground_tesc_spv));
+        groundEvaluation = module(native_ground_tese_spv, sizeof(native_ground_tese_spv));
+        if (lighting_settings.shadows) {
+          shadowGroundVert = module(shadow_ground_vert_spv, sizeof(shadow_ground_vert_spv));
+          shadowGroundControl = module(shadow_ground_tesc_spv, sizeof(shadow_ground_tesc_spv));
+          shadowGroundEvaluation =
+              module(shadow_ground_tese_spv, sizeof(shadow_ground_tese_spv));
+        }
+      }
     }
     std::array<VkAttachmentDescription, 2> at{};
     at[0].format =
@@ -6230,6 +6544,9 @@ private:
           "wait");
     white.valid = true;
     flatNormal.valid = true;
+    // #1006: ground height images given before the device existed.
+    if (!pending_ground_heights_.empty())
+      upload_ground_heights();
   }
   unsigned type(VkMemoryRequirements r, VkMemoryPropertyFlags flags) {
     for (unsigned i = 0; i < memory.memoryTypeCount; ++i)
@@ -6668,11 +6985,17 @@ private:
     if (n > (UINT32_MAX - 3U) / 9U)
       throw std::runtime_error("Skinned descriptor pool arithmetic overflow");
     const auto counts = material_descriptor_counts(n);
+    // #1006: with ground tessellation each normal set has a third sampler;
+    // counts[1] covers every set the pool can hold.
+    const std::uint64_t samplers = std::uint64_t(counts[0]) + 4ull * n + 1 +
+                                   (tessellation_active_ ? counts[1] : 0u);
+    if (samplers > UINT32_MAX)
+      throw std::runtime_error("Descriptor pool sampler count overflow");
     if (descriptorPool)
       f.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
     const std::array<VkDescriptorPoolSize, 4> ps{
         // One more sampler for the sun set's soft-edge depth copy (#892).
-        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, counts[0] + 4 * n + 1},
+        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::uint32_t(samplers)},
          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, n + 1},
          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n + 1},
          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * (n + 1)}}};
@@ -6721,21 +7044,24 @@ private:
   VkPipeline pipeline(const PipelineKey &k, bool model = false,
                       bool world = false, bool lit = false,
                       bool native_geometry = false,
-                      bool clockwise_front = false) {
+                      bool clockwise_front = false, bool ground = false) {
     // points uses bit56 (0/1); bit57 distinguishes this private model pipeline.
+    // Bit 63 (#1006): the tessellated ground variant of the native pipeline.
     const std::uint64_t key =
         k.packed() | (model ? (1ULL << 57) : 0ULL) |
         (world ? (1ULL << 58) : 0ULL) | (lit ? (1ULL << 59) : 0ULL) |
         (reconstruction_stage == ReconstructionStage::coverage ? (1ULL << 60)
                                                                : 0ULL) |
         (native_geometry ? (1ULL << 61) : 0ULL) |
-        (clockwise_front ? (1ULL << 62) : 0ULL);
+        (clockwise_front ? (1ULL << 62) : 0ULL) | (ground ? (1ULL << 63) : 0ULL);
     auto it = pipelines.find(key);
     if (it != pipelines.end())
       return it->second;
+    if (ground && (!tessellation_active_ || !native_geometry || !model || !lit))
+      throw std::runtime_error("Tessellated ground needs the lit native model pipeline");
     mw34::timing::ScopedDuration pipeline_miss_timer(
         gpu_resource_timing_.pipeline_target());
-    std::array<VkPipelineShaderStageCreateInfo, 2> st{};
+    std::array<VkPipelineShaderStageCreateInfo, 4> st{};
     for (int i = 0; i < 2; ++i) {
       st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
       st[i].stage =
@@ -6751,6 +7077,21 @@ private:
       if (!i && native_geometry)
         st[i].module = nativeGeometryVert;
       st[i].pName = "main";
+    }
+    // The ground's vertex stage only passes corners on; its control and
+    // evaluation stages tessellate, displace and project (native_ground.*).
+    VkPipelineTessellationStateCreateInfo tessellation{};
+    tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+    tessellation.patchControlPoints = 3;
+    if (ground) {
+      st[0].module = groundVert;
+      for (int i = 2; i < 4; ++i) {
+        st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[i].stage = i == 2 ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
+                             : VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+        st[i].module = i == 2 ? groundControl : groundEvaluation;
+        st[i].pName = "main";
+      }
     }
     VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
     const std::array<VkVertexInputAttributeDescription, 4> va{
@@ -6806,6 +7147,7 @@ private:
     VkPipelineInputAssemblyStateCreateInfo ia{};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                  : ground ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
                            : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -6875,10 +7217,11 @@ private:
     dy.pDynamicStates = dyn.data();
     VkGraphicsPipelineCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pi.stageCount = 2;
+    pi.stageCount = ground ? 4 : 2;
     pi.pStages = st.data();
     pi.pVertexInputState = &vi;
     pi.pInputAssemblyState = &ia;
+    pi.pTessellationState = ground ? &tessellation : nullptr;
     pi.pViewportState = &vps;
     pi.pRasterizationState = &rs;
     pi.pMultisampleState = &ms;
@@ -7440,6 +7783,21 @@ private:
       f.vkDestroyShaderModule(device, sunWorldVert, nullptr);
     if (nativeGeometryVert)
       f.vkDestroyShaderModule(device, nativeGeometryVert, nullptr);
+    for (VkShaderModule ground_module : {groundVert, groundControl, groundEvaluation,
+                                         shadowGroundVert, shadowGroundControl,
+                                         shadowGroundEvaluation})
+      if (ground_module)
+        f.vkDestroyShaderModule(device, ground_module, nullptr);
+    if (shadowGroundPipeline)
+      f.vkDestroyPipeline(device, shadowGroundPipeline, nullptr);
+    if (shadowGroundLayout)
+      f.vkDestroyPipelineLayout(device, shadowGroundLayout, nullptr);
+    if (shadowGroundSetLayout)
+      f.vkDestroyDescriptorSetLayout(device, shadowGroundSetLayout, nullptr);
+    if (groundHeightPool)
+      f.vkDestroyDescriptorPool(device, groundHeightPool, nullptr);
+    for (auto &ground : ground_heights_)
+      destroy(ground.texture);
     if (sunModelVert)
       f.vkDestroyShaderModule(device, sunModelVert, nullptr);
     if (sunTlVert)

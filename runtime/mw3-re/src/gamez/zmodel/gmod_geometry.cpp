@@ -484,7 +484,8 @@ bool submit_geometry(zcls::Node &node) {
     return true;
 }
 bool submit_detail_walls(zcls::Node &node, const Model &walls,
-                         const std::shared_ptr<const cc::geometry::Resource> &resource) {
+                         const std::shared_ptr<const cc::geometry::Resource> &resource,
+                         const std::vector<int32_t> &slot_heights) {
     auto *renderer = zvid::render3d();
     if (!renderer || !resource) return false;
     PreserveFloat preserve;
@@ -494,6 +495,7 @@ bool submit_detail_walls(zcls::Node &node, const Model &walls,
     cc::geometry::Fog fog_state;
     if (!current_draw_context(node, walls, context, fog_state)) return false;
     context.draw_only_detail = true;
+    context.detail_slot_heights = &slot_heights;
     if (context.morphing || context.overlay || context.second_pass || !context.ordinary)
         return false;
     // Textures load lazily; recheck the (few) materials every draw.

@@ -73,5 +73,6 @@ exited cleanly.
 - A cliff casts no terrain shadow until its model has been drawn once in the
   mission.
 - Ground is not carved: 27 km² of C1 ground would need 60–250 million
-  pre-built triangles for 0.1 m bumps. Ground depth is planned as GPU
-  tessellation near the camera (renderer roadmap WP11).
+  pre-built triangles for 0.1 m bumps. Ground depth is GPU tessellation near
+  the camera instead (renderer roadmap WP11, issue 1006):
+  [c1-ground-tessellation-prototype.md](c1-ground-tessellation-prototype.md).

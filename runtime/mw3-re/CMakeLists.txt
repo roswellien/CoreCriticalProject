@@ -842,6 +842,15 @@ if(MSVC)
   target_compile_options(mw3geometry_checks PRIVATE /EHsc)
 endif()
 add_test(NAME mw3geometry_checks COMMAND mw3geometry_checks)
+# Ours (#1006): shared ground patch edges get bit-identical tessellation inputs.
+add_executable(mw3ground_tessellation_checks
+  src/frontend/core_critical/renderer/geometry/ground_tessellation_checks.cpp)
+target_compile_features(mw3ground_tessellation_checks PRIVATE cxx_std_17)
+if(MSVC)
+  target_compile_options(mw3ground_tessellation_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3ground_tessellation_checks COMMAND mw3ground_tessellation_checks
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/core_critical/shaders/ground_tessellation.glsl")
 # The HD movie decoder on a clip it makes itself (#559); 77, CTest's skip,
 # when this Windows can't encode H.264/AAC.
 if(WIN32)

@@ -79,6 +79,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <cstdarg>
 #include <cmath>
 #include <map>
+#include <tuple>
 #include <chrono>
 #include <unordered_set>
 #include <set>
@@ -459,38 +460,64 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
 // map's in-range test a position and a radius. A tile casts only while its
 // mesh matches the game's model in the current world, which is known once the
 // model has been drawn (looked up) at least once.
+//
+// #1006: with ground tessellation (`tessellate_ground`), every mesh casts and
+// ground patch triangles go to tiles of their own, one per height image, that
+// keep each corner's normal (its length is the "may move" bit) and texture
+// coordinates, so the shadow pass tessellates and displaces them like the
+// visible ground. Without it only meshes with carved walls cast, as before
+// ground patches existed, and every triangle casts flat. Without GPU support
+// the renderer skips the ground-only meshes and draws ground tiles flat.
 std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
-    const cc::geometry::TerrainDetail &detail) {
+    const cc::geometry::TerrainDetail &detail, bool tessellate_ground) {
   constexpr double kTileSize = 40.0;
   constexpr std::size_t kMaxPieceVertices = 65535 / 3 * 3;
   std::vector<vk::Renderer::TerrainShadowCaster> casters;
   std::uint64_t piece_index = 0;
+  struct TileCorner {
+    std::array<float, 3> position, normal;
+    std::array<float, 2> uv;
+  };
+  // A tile: its 40 m cell and its ground height image (-1 for flat casters).
+  using TileKey = std::tuple<long, long, int>;
   for (const auto &entry : detail.meshes()) {
     const auto &mesh = entry.mesh;
-    // Triangle corner positions per tile, in world space.
-    std::map<std::pair<long, long>, std::vector<std::array<float, 3>>> tiles;
-    for (const auto &triangles : mesh->polygons)
+    const bool has_carved =
+        std::find(mesh->carved.begin(), mesh->carved.end(), 1) != mesh->carved.end();
+    if (!tessellate_ground && !has_carved)
+      continue;
+    std::map<TileKey, std::vector<TileCorner>> tiles;
+    for (std::size_t polygon = 0; polygon < mesh->polygons.size(); ++polygon) {
+      const auto &triangles = mesh->polygons[polygon];
+      const bool ground = tessellate_ground && polygon < mesh->ground.size() &&
+                          mesh->ground[polygon];
+      const int height_image = ground ? mesh->height_image[polygon] : -1;
       for (std::size_t first = 0; first + 2 < triangles.size(); first += 3) {
-        std::array<std::array<float, 3>, 3> corners{};
+        std::array<TileCorner, 3> corners{};
         double centre_x = 0, centre_z = 0;
         for (int k = 0; k < 3; ++k) {
-          const float *p = &mesh->positions[3 * triangles[first + k].position];
-          corners[k] = {p[0], p[1], p[2]};
+          const auto &corner = triangles[first + k];
+          const float *p = &mesh->positions[3 * corner.position];
+          const float *n = &mesh->normals[3 * corner.normal];
+          corners[k] = {{p[0], p[1], p[2]}, {n[0], n[1], n[2]}, {corner.u, corner.v}};
+          if (!ground)
+            corners[k].normal = {0, 1, 0};
           centre_x += p[0] / 3.0;
           centre_z += p[2] / 3.0;
         }
         auto &tile = tiles[{long(std::floor(centre_x / kTileSize)),
-                            long(std::floor(centre_z / kTileSize))}];
+                            long(std::floor(centre_z / kTileSize)), height_image}];
         tile.insert(tile.end(), corners.begin(), corners.end());
       }
-    for (const auto &[cell, corners] : tiles) {
+    }
+    for (const auto &[tile_key, corners] : tiles) {
       for (std::size_t start = 0; start < corners.size(); start += kMaxPieceVertices) {
         const std::size_t end = std::min(corners.size(), start + kMaxPieceVertices);
         double low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
         for (std::size_t i = start; i < end; ++i)
           for (int axis = 0; axis < 3; ++axis) {
-            low[axis] = std::min(low[axis], double(corners[i][axis]));
-            high[axis] = std::max(high[axis], double(corners[i][axis]));
+            low[axis] = std::min(low[axis], double(corners[i].position[axis]));
+            high[axis] = std::max(high[axis], double(corners[i].position[axis]));
           }
         const double centre[3] = {(low[0] + high[0]) / 2, (low[1] + high[1]) / 2,
                                   (low[2] + high[2]) / 2};
@@ -504,14 +531,19 @@ std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
         double radius_squared = 0;
         caster.geometry.vertices.reserve(end - start);
         for (std::size_t i = start; i < end; ++i) {
-          const double x = corners[i][0] - centre[0], y = corners[i][1] - centre[1],
-                       z = corners[i][2] - centre[2];
+          const auto &corner = corners[i];
+          const double x = corner.position[0] - centre[0], y = corner.position[1] - centre[1],
+                       z = corner.position[2] - centre[2];
           radius_squared = std::max(radius_squared, x * x + y * y + z * z);
-          caster.geometry.vertices.push_back(
-              {float(x), float(y), float(z), 0, 1, 0, 0, 0});
+          caster.geometry.vertices.push_back({float(x), float(y), float(z), corner.normal[0],
+                                              corner.normal[1], corner.normal[2], corner.uv[0],
+                                              corner.uv[1]});
         }
-        caster.radius = float(std::sqrt(radius_squared));
+        // A displaced tile reaches up to 0.1 m further than its flat corners.
+        caster.radius = float(std::sqrt(radius_squared)) + 0.1f;
         caster.matched = entry.matched;
+        caster.ground_height = std::get<2>(tile_key);
+        caster.tessellation_only = !has_carved;
         casters.push_back(std::move(caster));
       }
     }
@@ -1239,6 +1271,9 @@ public:
              has_environment_pom_sources() ||
              bridge_config_.trace_native_bindings));
   }
+  bool tessellated_ground() const override {
+    return renderer_ && renderer_->tessellation_active();
+  }
   bool wants_model_context() const override {
     return scenery_placeholder_enabled_ || !prepared_.empty() || wants_material_context();
   }
@@ -1763,6 +1798,10 @@ public:
       MW3_LOG(I, "[TERRAIN-DETAIL] %llu of %zu refined terrain models matched the world; %llu GPU model draws (all models)\n",
               (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
               (unsigned long long)geometry_statistics_.submitted_models);
+    if (renderer_ && renderer_->tessellation_active())
+      MW3_LOG(I, "[GROUND-TESSELLATION] %llu tessellated ground draws, %llu tessellated shadow casters\n",
+              (unsigned long long)renderer_->ground_tessellated_draws,
+              (unsigned long long)renderer_->ground_shadow_casters);
     const auto quality = quality_statistics();
     MW3_LOG(
         I,
@@ -3280,7 +3319,20 @@ private:
         bridge_config_);
     renderer_->set_health_session(health_session_);
     renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
-    renderer_->set_terrain_shadow_casters(terrain_shadow_casters(terrain_detail_));
+    // #1006: with ground tessellation the ground patches upload their height
+    // images and cast tessellated shadows; without it the casters are the
+    // carved models only, as before.
+    // Built from the requested setting: the device (and whether it has
+    // tessellation) only exists after init(), and the renderer then skips or
+    // flattens the ground tiles itself.
+    renderer_->set_terrain_shadow_casters(
+        terrain_shadow_casters(terrain_detail_, bridge_config_.ground_tessellation));
+    if (bridge_config_.ground_tessellation) {
+      std::vector<vk::Renderer::GroundHeightImage> heights;
+      for (const auto &image : terrain_detail_.height_images())
+        heights.push_back({image.width, image.height, image.pixels});
+      renderer_->set_ground_heights(std::move(heights));
+    }
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -4285,6 +4337,9 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.geometry = assets.geometry;
   config.render_thread = assets.render_thread;
   config.geometry_debug_normals = assets.geometry_debug_normals;
+  if (assets.ground_tessellation && assets.terrain_detail.empty())
+    throw std::runtime_error("--cc-ground-tessellation 1 needs --cc-terrain-detail");
+  config.ground_tessellation = assets.ground_tessellation;
 
   // Quality
   if (!zcls::is_supported_view_distance(quality.draw_distance))

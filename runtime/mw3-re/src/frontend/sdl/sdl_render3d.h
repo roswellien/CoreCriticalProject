@@ -90,6 +90,10 @@ struct CoreCriticalAssets {
   // Ours (#1003, prototype): a refined terrain sidecar (terrain_detail.py), drawn
   // in place of the matching stock terrain models; the simulation keeps theirs.
   std::string terrain_detail;
+  // Ours (#1006, prototype): tessellate the sidecar's ground patches near the
+  // camera on the GPU, displaced by up to 0.1 m (draw-only). Off by default;
+  // without a GPU that supports tessellation the ground draws as before.
+  bool ground_tessellation = false;
   std::string textures;
   std::vector<PreparedModelBinding> models;
   std::vector<PreparedNormalBinding> normals;
@@ -132,7 +136,7 @@ struct CoreCriticalAssets {
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
-           terrain_detail.empty() &&
+           terrain_detail.empty() && !ground_tessellation &&
            !lens_flare_explicit && mech_normals == "light" &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && skin_catalog.empty() &&

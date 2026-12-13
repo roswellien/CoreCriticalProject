@@ -182,8 +182,8 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
                                 2, 1, &normals[sky_draw.index], 0, nullptr);
       f.vkCmdBindVertexBuffers(cmd, 1, 1, &normalBuffer.buffer, &zero);
     }
-    f.vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                         0, sizeof(sky_draw.push), &sky_draw.push);
+    f.vkCmdPushConstants(cmd, layout, push_stages(layout), 0, sizeof(sky_draw.push),
+                         &sky_draw.push);
     f.vkCmdDraw(cmd, sky_draw.count, 1, draw.first, 0);
   }
   f.vkCmdEndRenderPass(cmd);

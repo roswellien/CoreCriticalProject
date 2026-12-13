@@ -35,6 +35,9 @@ bool submit_geometry(zcls::Node &node);
 // Ours (#1003, prototype): the carved wall part of a draw-only refined
 // terrain model (gmod_detail.cpp) through the GPU path, also in legacy mode.
 // `walls` holds those triangles and `resource` their registered geometry.
+// #1006: `slot_heights` gives, per material slot, the height image of a
+// ground patch slot to tessellate, or -1 (see ModelDrawContext).
 bool submit_detail_walls(zcls::Node &node, const Model &walls,
-                         const std::shared_ptr<const cc::geometry::Resource> &resource);
+                         const std::shared_ptr<const cc::geometry::Resource> &resource,
+                         const std::vector<int32_t> &slot_heights);
 } // namespace zmod

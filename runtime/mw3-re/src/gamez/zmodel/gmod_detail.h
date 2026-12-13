@@ -18,6 +18,11 @@
 // has cut it (docs/craters.md), or anything else has changed its arrays. They
 // are also not drawn when the GPU path cannot take them (no GPU model path,
 // the far plane); then the whole original model draws.
+//
+// #1006: with ground tessellation on (Render3D::tessellated_ground), the
+// sidecar's ground patch polygons go to the GPU path the same way, in
+// material slots of their own that the renderer tessellates and displaces;
+// otherwise they draw from the game's own model like any other polygon.
 
 namespace zcls {
 struct Node;
@@ -26,7 +31,8 @@ struct Node;
 namespace zmod {
 
 // With the model view loaded: hands the node's carved wall triangles to the
-// GPU path. Returns, per source polygon, 1 for the polygons the GPU now draws
+// GPU path (and, with ground tessellation, its ground patches). Returns, per
+// source polygon, 1 for the polygons the GPU now draws
 // (the CPU draw must skip them), or nullptr when nothing was handed over and
 // the whole original model is to be drawn.
 const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node);

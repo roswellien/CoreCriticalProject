@@ -38,6 +38,8 @@ struct RendererBridgeConfig {
   std::string geometry{"legacy"};
   bool render_thread{false};
   bool geometry_debug_normals{false};
+  // Ours (#1006, prototype): tessellate the terrain detail's ground patches.
+  bool ground_tessellation{false};
   bool gpu_models{false};
   bool normal_maps_enabled{false};
   // Opt-in parallax occlusion mapping: 0 = off, 1 = low, 2 = high.

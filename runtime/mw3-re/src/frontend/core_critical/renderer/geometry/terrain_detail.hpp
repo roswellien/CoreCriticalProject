@@ -36,6 +36,15 @@ struct DetailMesh {
     // polygons' triangles on the GPU path and skips them in the game's own
     // model; every other polygon draws from the game's model unchanged.
     std::vector<std::uint8_t> carved;
+    // Ours (#1006): per source polygon, 1 when its triangles are flat ground
+    // patches for GPU tessellation, and the index of its height image in
+    // TerrainDetail::height_images() (-1 for none). Patches go to the GPU path
+    // only while ground tessellation is on; otherwise the polygon draws from
+    // the game's model like any other. A patch corner's normal is 2 units
+    // long where the tessellation may displace it and 1 unit where it must
+    // stay (edges shared with other terrain, texture seams, open borders).
+    std::vector<std::uint8_t> ground;
+    std::vector<std::int32_t> height_image;
     std::uint32_t position_count() const { return std::uint32_t(positions.size() / 3); }
     std::uint32_t normal_count() const { return std::uint32_t(normals.size() / 3); }
 };
@@ -46,7 +55,17 @@ class TerrainDetail {
     // requested option must not silently draw the original terrain instead.
     static TerrainDetail load(const std::string &path);
 
+    // Ours (#1006): a ground texture's height, shrunk for displacement:
+    // width * height bytes, row by row; 0 is the deepest, 255 the highest and
+    // 127.5 the image's mean height. Textures repeat, so sample with wrap.
+    struct HeightImage {
+        std::string name;
+        std::uint32_t width{}, height{};
+        std::vector<std::uint8_t> pixels;
+    };
+
     bool empty() const { return models_.empty(); }
+    const std::vector<HeightImage> &height_images() const { return height_images_; }
     std::size_t model_count() const { return models_.size(); }
     // Every refined mesh with its "matched" flag (for sun shadow casters).
     // The flag turns on when find() matched the mesh to the game's model and
@@ -77,6 +96,7 @@ class TerrainDetail {
         std::shared_ptr<std::atomic<bool>> matched = std::make_shared<std::atomic<bool>>(false);
     };
     std::map<std::string, Model> models_;
+    std::vector<HeightImage> height_images_;
 };
 
 // True when the game model still has the positions the sidecar was built from,
