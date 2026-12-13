@@ -4,6 +4,9 @@
 4. If it isn't there, send weapon-patch.log from your game folder. restore.cmd undoes it all the same way.
 
 To update from an older version of the patch, do the same: drop your game folder onto this version's install.cmd.
-It replaces only the patch's IFORCE2.dll, and keeps IFORCE2o.dll and your weapon-rows.txt.
+It replaces only the patch's IFORCE2.dll, and keeps IFORCE2o.dll, your weapon-rows.txt and your
+weapon-patch-settings.txt (it adds that file if you don't have it yet).
 
-Your weapons are in weapon-rows.txt in the game folder. README.md has the rest, including the warnings.
+Your weapons are in weapon-rows.txt in the game folder. The patch's settings, such as ECM_HIDE (ECM hides a mech
+from radar beyond a range), are in weapon-patch-settings.txt there, all off until you turn them on: the file says how.
+README.md has the rest, including the warnings.

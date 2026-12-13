@@ -466,6 +466,12 @@ As of 2026-11-05:
   read-only, and with those really enforced nothing writes to either. It changes nothing on Pirate's Moon's exe, an on-disk patched exe, or an exe that
   differs at any one site, or for an empty or bad row file. Its exports forward to the original. 37 deliberate breaks of its source were all caught. The
   store held 394 items with 127 weapons.
+- **ECM_HIDE (2026-12-12), in the emulator with the built DLL:** the five contact calls go to the stand-in only with
+  the line set, and nothing else in the exe changes; at each call, made-up mechs: an enemy with ECM beyond the range
+  gets no contact, and one inside it, at it, without ECM, an ally, a vehicle that is no mech, or a NaN distance reaches
+  the game's 0x4a9530 with the arguments as pushed and the stack and saved registers as the exe leaves them. Every bad
+  settings line and every relied-on byte that differs leaves ECM as in the original. 19 deliberate breaks were all
+  caught. Not yet run in a real game.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
 - **On a real game, the stand-in with the plain PPC:** on the same two exes, 38 weapons, and the PPC fits, saves, reloads and fires. A bad row leaves the game running as usual with a clear
