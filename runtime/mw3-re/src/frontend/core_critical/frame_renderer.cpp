@@ -1248,9 +1248,10 @@ public:
       return;
     // The sheets are optional art: a bad folder is reported once and the
     // blasts keep their procedural look.
+    // No handle yet: a failed load must not release texture 0.
+    blast_sheet_textures_.fill(-1);
     try {
       const auto images = blast_sheet_loading_.get();
-      blast_sheet_textures_.fill(-1);
       for (std::size_t index = 0; index < images.size(); ++index) {
         const auto &image = *images[index];
         blast_sheet_textures_[index] =

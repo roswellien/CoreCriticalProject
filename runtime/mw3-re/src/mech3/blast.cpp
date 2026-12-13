@@ -160,13 +160,15 @@ bool camera_sheet(const FlameView& view, const float centre[3], float half_size,
                   bool mirror, platform::BlastSheet sheet, const SheetFrame& frame, FlameFan& out,
                   float& depth, float width = 1.0f) {
   ViewVertex middle = to_view(view, centre, 0, 0);
-  middle.p[2] += push * view.z_scale;
   // Which way the world's up runs on screen here: the sign of the screen y
-  // step from the centre to a point above it.
+  // step from the centre to a point above it, both where they really are
+  // (before the push, which would flip it off the screen's middle).
   const float above[3] = {centre[0] + kUp[0], centre[1] + kUp[1], centre[2] + kUp[2]};
   const ViewVertex top = to_view(view, above, 0, 0);
   if (!(middle.p[2] > 0.0f) || !(top.p[2] > 0.0f)) return false;
   const float up_step = top.p[1] / top.p[2] - middle.p[1] / middle.p[2];
+  middle.p[2] += push * view.z_scale;
+  if (!(middle.p[2] > 0.0f)) return false;
   const float up_sign = up_step < 0.0f ? -1.0f : 1.0f;
   const auto& info = platform::blast_sheet_info(sheet);
   const int column = frame.frame % platform::kBlastSheetColumns;
@@ -973,6 +975,7 @@ std::vector<StartedScript>& started_scripts() {
 struct DiedObject {
   float position[3];
   BlastType type;
+  void* node;                // what died: a second report of it is the same blast
   void* follow;              // null, or the node the blast moves with
   float follow_local[3];     // the blast's place in that node's frame
 };
@@ -1070,15 +1073,24 @@ bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float 
 
 bool separate_deaths(BlastType earlier, BlastType later) {
   auto object = [](BlastType type) { return type == BlastType::Vehicle || type == BlastType::Structure; };
-  return object(earlier) && object(later);
+  auto mech_death = [](BlastType type) { return type == BlastType::MechFall || type == BlastType::MechBlast; };
+  if (object(earlier) && object(later)) return true;
+  // A mech that lost a limb and dies a moment later explodes twice: the
+  // limb's small blast must not swallow the death's (#1021 review).
+  return (earlier == BlastType::Component && mech_death(later)) ||
+         (mech_death(earlier) && later == BlastType::Component);
 }
 
 void blast_object_died(BlastType type, void* world_node, void* follow_node) {
   if (!world_node || type == BlastType::None) return;
   platform::Render3D* renderer = zvid::render3d();
   if (!renderer || !renderer->wants_modern_blasts() || died_objects().size() >= 64) return;
+  // Called from the game's death code: the arithmetic below must leave its
+  // floating-point state as it was (#1021 review).
+  const PreserveFloat preserve_float;
   DiedObject died{};
   died.type = type;
+  died.node = world_node;
   zcls::node_world_position(static_cast<zcls::Node*>(world_node), died.position);
   if (follow_node &&
       world_to_node_frame(static_cast<zcls::Node*>(follow_node), died.position, died.follow_local))
@@ -1182,10 +1194,33 @@ std::vector<BlastParticle> wreck_fire_particles(const platform::Blast& fire, con
   return particles;
 }
 
+// Everything draw_blasts keeps from frame to frame. It holds the game's nodes
+// (blasts follow a torso), so a mission's unload clears it (clear_blasts)
+// before those nodes are freed.
+struct BlastState {
+  std::vector<ActiveBlast> active;
+  float last_now = 0.0f;
+  std::uint64_t next_script_id = kScriptBlastIdBase;
+  std::vector<std::pair<std::uint64_t, float>> fire_first_seen;
+};
+BlastState& blast_state() {
+  static BlastState state;
+  return state;
+}
+
+void clear_blasts() {
+  BlastState& state = blast_state();
+  state.active.clear();
+  state.fire_first_seen.clear();
+  started_scripts().clear();
+  died_objects().clear();
+}
+
 void draw_blasts() {
-  static std::vector<ActiveBlast> active;
-  static float last_now = 0.0f;
-  static std::uint64_t next_script_id = kScriptBlastIdBase;
+  BlastState& state = blast_state();
+  std::vector<ActiveBlast>& active = state.active;
+  float& last_now = state.last_now;
+  std::uint64_t& next_script_id = state.next_script_id;
   platform::Render3D* renderer = zvid::render3d();
   if (!renderer || !renderer->wants_modern_blasts()) {
     active.clear();
@@ -1215,7 +1250,14 @@ void draw_blasts() {
                  const DiedObject* died = nullptr) {
     for (ActiveBlast& earlier : active) {
       if (!same_blast(earlier, blast, now)) continue;
+      // A second report of the same dead object (a vehicle's death called
+      // again) is that blast; two objects dying close together are not.
+      if (died && died->node && earlier.source == died->node) {
+        note("merged", source, blast, type, earlier.blast.id);
+        return;
+      }
       if (died && earlier.from_death && separate_deaths(earlier.type, type)) continue;
+      if (died && earlier.from_death && died->follow && earlier.follow && died->follow != earlier.follow) continue;
       // A later report that knows more about what exploded (a death after
       // the sprite drew, say) gives the blast its type.
       if (earlier.type == BlastType::Sprite && type != BlastType::Sprite) earlier.type = type;
@@ -1230,6 +1272,7 @@ void draw_blasts() {
     ActiveBlast started{blast, now, type};
     started.ground = ground_under(blast, std::clamp(blast.radius, kMinRadius, kMaxRadius));
     started.from_death = died != nullptr;
+    started.source = died ? died->node : nullptr;
     if (died && died->follow) {
       started.follow = died->follow;
       for (int c = 0; c < 3; ++c) started.follow_local[c] = died->follow_local[c];
@@ -1263,6 +1306,13 @@ void draw_blasts() {
     for (std::size_t i = 0; i < count; ++i) add(incoming[i], BlastType::Sprite, "sprite");
     if (count < 16) break;
   }
+  // Blasts that are over (and whose wreck was not still burning last frame)
+  // go before their nodes are read.
+  active.erase(std::remove_if(active.begin(), active.end(),
+                              [&](const ActiveBlast& b) {
+                                return now - b.start >= kBlastLifetime && !b.wreck_burning;
+                              }),
+               active.end());
   // Blasts that move with a node take its position this frame. Only the
   // position changes: the time since the start, and so every closed-form
   // part of the blast, is unchanged.
@@ -1274,7 +1324,7 @@ void draw_blasts() {
   }
   // Wrecks left burning, with the sheets only (the renderer hides their
   // original fire sprite only then).
-  static std::vector<std::pair<std::uint64_t, float>> fire_first_seen;
+  std::vector<std::pair<std::uint64_t, float>>& fire_first_seen = state.fire_first_seen;
   platform::Blast fires[kMaxWreckFires];
   const std::size_t fire_count = sheets ? renderer->burning_fires(fires, kMaxWreckFires) : 0;
   {
@@ -1307,20 +1357,28 @@ void draw_blasts() {
   // A fire at a wreck whose own blast leaves flames (a vehicle's or a fallen
   // mech's, SheetBlast::burn) is that blast's: the blast keeps burning for as
   // long as the game's fire does, and the fire is not drawn again on its own.
+  // Each fire belongs to the nearest such blast within reach only, so one
+  // wreck's fire never keeps a neighbour's flames burning (#1021 review).
   std::vector<bool> fire_of_blast(fire_count, false);
-  for (ActiveBlast& blast : active) {
-    blast.wreck_burning = false;
-    if (wreck_burn_end(blast.type) <= 0.0f) continue;
-    const float reach = std::max(kMinSameBlastDistance, kSameBlastPerRadius * blast.blast.radius);
-    for (std::size_t i = 0; i < fire_count; ++i) {
+  for (ActiveBlast& blast : active) blast.wreck_burning = false;
+  for (std::size_t i = 0; i < fire_count; ++i) {
+    ActiveBlast* nearest = nullptr;
+    float nearest2 = 0.0f;
+    for (ActiveBlast& blast : active) {
+      if (wreck_burn_end(blast.type) <= 0.0f) continue;
+      const float reach = std::max(kMinSameBlastDistance, kSameBlastPerRadius * blast.blast.radius);
       // Across the ground: the blast follows the wreck's torso, the fire
       // gives the ground's height.
       const float dx = blast.blast.position[0] - fires[i].position[0];
       const float dz = blast.blast.position[2] - fires[i].position[2];
-      if (dx * dx + dz * dz >= reach * reach) continue;
-      blast.wreck_burning = true;
-      fire_of_blast[i] = true;
+      const float distance2 = dx * dx + dz * dz;
+      if (distance2 >= reach * reach || (nearest && distance2 >= nearest2)) continue;
+      nearest = &blast;
+      nearest2 = distance2;
     }
+    if (!nearest) continue;
+    nearest->wreck_burning = true;
+    fire_of_blast[i] = true;
   }
   active.erase(std::remove_if(active.begin(), active.end(),
                               [&](const ActiveBlast& b) {

@@ -204,6 +204,8 @@ public:
   // the fire's own, kept while it burns, so its flames keep their look. The
   // position's height is the ground the fire stands on.
   std::size_t live(platform::Blast *out, std::size_t capacity, double time) {
+    if (time < last_time_)
+      clear(); // the clock restarted with a new mission
     forget(time);
     const std::size_t count = std::min(capacity, fires_.size());
     for (std::size_t i = 0; i < count; ++i) {
@@ -217,6 +219,11 @@ public:
   }
 
   std::size_t size() const { return fires_.size(); }
+
+  void clear() {
+    fires_.clear();
+    last_time_ = 0;
+  }
 
 private:
   void forget(double time) {

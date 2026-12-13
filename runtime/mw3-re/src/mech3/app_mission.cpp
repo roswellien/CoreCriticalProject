@@ -1937,7 +1937,10 @@ struct WiredMissionHooks : MissionHooks {
   void mech_types_clear() override { mech3::mech_types_forget(); }  // 0x004318e0
   void mech_defs_clear() override { mech3::mech_types_close(); }    // 0x004844b0: mechlib and the definitions
   void sound_set_unload_608dd4() override {}  // the app's +0x14c is never written: no set by that name
-  void effects_free() override { zeff::effects_free(); }   // 0x0050d570
+  void effects_free() override {  // 0x0050d570
+    mech3::clear_blasts();  // ours (#939): before the blasts' nodes and scripts are freed
+    zeff::effects_free();
+  }
   void anims_free() override { zeff::anim_free_all(); }    // 0x0050b380
   void weapons_free() override { zwep::shutdown(mech3::free_weapon_type); }  // 0x00584a60(0x004b0090)
   void view_free(Handle view) override {  // its window (+0x08), then itself: the port's view

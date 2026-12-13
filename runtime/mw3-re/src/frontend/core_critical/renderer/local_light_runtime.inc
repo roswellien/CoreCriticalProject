@@ -1264,6 +1264,7 @@ void local_lights_clear() {
   headlight_candidates_.clear();
   local_observed_.clear();
   blast_tracker_.clear();
+  fire_tracker_.clear();
   local_native_.clear();
   local_active_ = false;
   local_camera_ = {};

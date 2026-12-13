@@ -499,11 +499,15 @@ void check_local_light_core() {
     require(obs.size() == 4, "fire sprites observed separately");
     auto fires = obs.candidates(0.0);
     require(fires.size() == 2, "nearby fire sprites share one light");
-    // A burning fire (reach 28): 2.5 catalog strength * 0.3 = 0.75, below sunlight (0.85..1.35).
-    require(fabs(fires[0].light.color[3] - 0.75f) < 1e-5,
+    // A burning fire (reach 28): 2.5 catalog strength * 0.45 = 1.125, about sunlight
+    // (0.85..1.35; raised by the owner on 2026-12-13, #939).
+    require(fabs(fires[0].light.color[3] - 1.125f) < 1e-5,
             "merged fire strength is one sprite's, not the sum");
-    require(fabs(fires[1].light.color[3] - 0.75f) < 1e-5, "far fire strength");
-    // An explosion flash (reach 45, strength 4) stays at the 0.045 gain: 0.18.
+    require(fabs(fires[1].light.color[3] - 1.125f) < 1e-5, "far fire strength");
+    // Its light reaches 1.4 times the catalog's reach.
+    require(fabs(fires[0].light.start[3] - 28.0f * 1.4f) < 1e-4,
+            "fire light reach is scaled");
+    // An explosion flash (reach 45, strength 4) stays at the 0.07 gain: 0.28.
     {
       ObservedLights blast;
       Emitter nuke = fire;
@@ -511,7 +515,7 @@ void check_local_light_core() {
       nuke.intensity = 4.0f;
       blast.observe(nuke, {{0.0f, 0.0f, 0.0f}}, 0.0);
       const auto flash = blast.candidates(0.0);
-      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.18f) < 1e-5,
+      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.28f) < 1e-5,
               "an explosion flash is dimmed more than a burning fire");
     }
     require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
@@ -535,7 +539,7 @@ void check_local_light_core() {
         chain.observe(fire, {sprite}, 0.0);
       const auto chained = chain.candidates(0.0);
       require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
-                  fabs(chained[0].light.color[3] - 0.75f) < 1e-5,
+                  fabs(chained[0].light.color[3] - 1.125f) < 1e-5,
               "a chain of fire sprites is one fire whatever the order");
     }
     // The ranker rejects malformed lights, so this also proves the merged light is valid.
@@ -576,9 +580,10 @@ void check_local_light_core() {
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
     const auto first = obs.fire_glows(0.0);
     require(first.size() == 1, "one glow per fire");
-    // A burning fire's ground light is 0.75, but its glow keeps the 0.045 gain:
-    // 2.5 x 0.045 = 0.1125.
-    require(fabs(first[0].power - 0.1125f) < 1e-5 && first[0].light_radius == 28.0f,
+    // A burning fire's ground light is 1.125, but its glow keeps the 0.07 gain:
+    // 2.5 x 0.07 = 0.175. The glow follows the light's scaled reach.
+    require(fabs(first[0].power - 0.175f) < 1e-5 &&
+                fabs(first[0].light_radius - 28.0f * 1.4f) < 1e-4,
             "glow carries the fire's glow strength and reach");
     // The first sprite expires; a new one appears a little to the side.
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);
@@ -596,7 +601,7 @@ void check_local_light_core() {
                                    lights[0].source == two[1].source),
             "fire light and glow share an id");
     rank_frame_lights(lights, Point{0.0f, 0.0f, 0.0f}, 64, 16);
-    // An explosion flash glows at its light strength: 4 x 0.03 = 0.12, brighter
+    // An explosion flash glows at its light strength: 4 x 0.07 = 0.28, brighter
     // than a burning fire's glow.
     ObservedLights blast_lights;
     Emitter blast = fire;
@@ -604,7 +609,7 @@ void check_local_light_core() {
     blast.intensity = 4.0f;
     blast_lights.observe(blast, {{0.0f, 0.0f, 0.0f}}, 0.0);
     const auto blast_glows = blast_lights.fire_glows(0.0);
-    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.18f) < 1e-5,
+    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.28f) < 1e-5,
             "an explosion flash glows at its light strength");
     // A wide fire chained from five sprites keeps its id while one end keeps
     // burning and the rest fade, although its middle moves further (from 20

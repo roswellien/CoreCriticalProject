@@ -80,6 +80,9 @@ struct ActiveBlast {
   // Started by a death the game reported (blast_object_died), not a script
   // or a sprite.
   bool from_death = false;
+  // What died, for a death the game reported: a second report of it is this
+  // blast. Only compared, never read.
+  void* source = nullptr;
   // The ground under the blast where it started, kept while it follows a
   // node; not a number for the old estimate from its place (0.6 R under it).
   float ground = std::numeric_limits<float>::quiet_NaN();
@@ -148,5 +151,9 @@ bool sheet_frame_at(platform::BlastSheet sheet, float clip_seconds, SheetFrame& 
 // renderer wants modern blasts, take the new ones, drop the finished ones and
 // queue every live blast's particles as labelled transparent polygons.
 void draw_blasts();
+
+// Forget every blast and pending report: the mission is unloading, and the
+// nodes and scripts they point at are about to be freed.
+void clear_blasts();
 
 }  // namespace mech3

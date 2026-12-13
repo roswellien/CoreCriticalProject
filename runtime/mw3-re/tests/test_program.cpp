@@ -14054,6 +14054,14 @@ TEST(modern_blast_wreck_fires) {
   fires.observe(near_b, 1.4);
   EXPECT(fires.live(out, 4, 1.7) == 1 && out[0].id == wreck && out[0].position[0] == 0.0f);
   EXPECT(fires.live(out, 4, 2.5) == 0);
+  // A new mission restarts the clock: a fire still burning when the last one
+  // ended is forgotten, not carried over until the new clock catches up.
+  fires.observe(far, 120.0);
+  EXPECT(fires.live(out, 4, 120.1) == 1);
+  EXPECT(fires.live(out, 4, 0.1) == 0);
+  fires.observe(far, 1.0);
+  fires.clear();
+  EXPECT(fires.live(out, 4, 1.1) == 0);
 }
 
 TEST(modern_blast_types) {
@@ -14102,6 +14110,10 @@ TEST(modern_blast_types) {
   EXPECT(mech3::separate_deaths(BlastType::Vehicle, BlastType::Structure));
   EXPECT(!mech3::separate_deaths(BlastType::Component, BlastType::Component));
   EXPECT(!mech3::separate_deaths(BlastType::Sprite, BlastType::Vehicle));
+  // A limb lost, then the mech's death a moment later: two blasts, either order.
+  EXPECT(mech3::separate_deaths(BlastType::Component, BlastType::MechFall));
+  EXPECT(mech3::separate_deaths(BlastType::MechBlast, BlastType::Component));
+  EXPECT(!mech3::separate_deaths(BlastType::MechFall, BlastType::MechFall));
 }
 
 // Ours (#939): each type of blast has its own look, and a reactor going
