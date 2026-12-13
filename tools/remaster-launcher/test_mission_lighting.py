@@ -151,7 +151,8 @@ class MissionLightingTests(unittest.TestCase):
             packs, profile, host, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
             result = build(packs, profile, root / 'output', '1.10.0')
             self.assertEqual(result[0]['container'], 'zip')
-            self.assertEqual(json.loads((root/'output/packs.json').read_text())['packs'][0]['container'], 'zip')
+            catalog = json.loads((root/'output/packs.json').read_text())
+            self.assertEqual(catalog['packs'][0]['container'], 'zip')
             installed=root/'installed'
             self.assertEqual(Path(result[0]['path']).name, 'operation1-textures-1.10.0.mw3pack')
             with zipfile.ZipFile(result[0]['path']) as archive:
@@ -297,7 +298,10 @@ class MissionLightingTests(unittest.TestCase):
         import test_pack_store
         # The store writer splits real texture banks and refuses the fixture's
         # 24-byte placeholder.
-        bank = test_pack_store.make_bank([('Alpha', os.urandom(test_pack_store.ENTRY_SIZE)), ('Bravo', os.urandom(test_pack_store.ENTRY_SIZE))])
+        bank = test_pack_store.make_bank([
+            ('Alpha', os.urandom(test_pack_store.ENTRY_SIZE)),
+            ('Bravo', os.urandom(test_pack_store.ENTRY_SIZE)),
+        ])
         bank_path = pack / 'environment/bank.bin'
         bank_path.write_bytes(bank)
         manifest_path = pack / 'pack.json'
@@ -319,7 +323,8 @@ class MissionLightingTests(unittest.TestCase):
                     packs, profile, _, _ = self.repackage_fixture(root, {operation: source_version})
                     self.use_valid_texture_bank(packs[0])
                     zip_result = build(packs, profile, root / 'zip-output', '1.10.0')
-                    store_result = build(packs, profile, root / 'store-output', '1.10.0', container='store')
+                    store_result = build(packs, profile, root / 'store-output', '1.10.0',
+                                         container='store')
                     zip_path = Path(zip_result[0]['path'])
                     store_path = Path(store_result[0]['path'])
                     self.assertTrue(pack_store.is_store(store_path))
@@ -331,7 +336,9 @@ class MissionLightingTests(unittest.TestCase):
                             self.assertEqual(store_archive.read('pack.json'), zip_manifest_bytes)
                             manifest = json.loads(zip_manifest_bytes)
                             for packed_path in manifest['files']:
-                                self.assertEqual(pack_store.read_file(store_archive, packed_path), zip_archive.read(packed_path))
+                                stored_bytes = pack_store.read_file(store_archive, packed_path)
+                                zipped_bytes = zip_archive.read(packed_path)
+                                self.assertEqual(stored_bytes, zipped_bytes)
                     self.assertEqual(store_result[0]['container'], 'store')
                     store_catalog = json.loads((root / 'store-output/packs.json').read_text())['packs']
                     self.assertEqual(store_catalog, store_result)
@@ -350,7 +357,8 @@ class MissionLightingTests(unittest.TestCase):
                 self.assertIn('Unknown pack container', str(caught.exception))
                 self.assertFalse((root / 'output').exists())
             with self.subTest(case='store without zstd'):
-                with mock.patch.object(repackage_environment_lighting, 'store_container_available', return_value=False):
+                with mock.patch.object(repackage_environment_lighting, 'store_container_available',
+                                       return_value=False):
                     with self.assertRaises(ValueError) as caught:
                         build(packs, profile, root / 'output', '1.3.0', container='store')
                 self.assertIn('needs Python 3.14', str(caught.exception))

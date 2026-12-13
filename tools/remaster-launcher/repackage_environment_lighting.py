@@ -61,13 +61,7 @@ def write_zip_pack(partial, manifest_bytes, manifest, generated, source_paths):
 
 
 def write_store_pack(partial, manifest_bytes, manifest, generated, source_paths):
-    """Write the pack as a store container and verify it by rebuilding every file.
-
-    write_store takes source files on disk, so the registry and lighting file,
-    which exist only in memory, are first written into a temporary folder next
-    to the pack; the stat comparison catches a source rewritten, even with the
-    same content, while the store is being written.
-    """
+    """Write the pack as a store container and verify it by rebuilding every file."""
     # Imported here so zip runs need no zstd module.
     import pack_store
     # write_store takes source files on disk, and the registry and lighting
@@ -90,7 +84,9 @@ def write_store_pack(partial, manifest_bytes, manifest, generated, source_paths)
         pack_store.write_store(partial, manifest_bytes, sources)
         for name, source in sources.items():
             after = source.stat()
-            if before[name].st_size != after.st_size or before[name].st_mtime_ns != after.st_mtime_ns:
+            size_changed = before[name].st_size != after.st_size
+            time_changed = before[name].st_mtime_ns != after.st_mtime_ns
+            if size_changed or time_changed:
                 raise ValueError('Source changed while packaging: ' + name)
         # read_store rebuilds every file and checks its size and SHA-256
         # against pack.json.
