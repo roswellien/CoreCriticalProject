@@ -59,10 +59,12 @@ WEAPONS = ['VERSION', [I(2)], 'BALLISTICS', [
     'w_zero', ['FLYOUT_HEALTH', [I(0)]],
     'w_shot', ['DAMAGE', [F(2)], 'FLYOUT', ['MODEL', ['b.flt']]],
     'w_tiny', ['FLYOUT_HEALTH', [F(1e-7)]],  # its text has an exponent: the box can't take it back, so it's left alone
+    'w_tenth', ['FLYOUT_HEALTH', [F(0.1)]],  # shown as 0.1, the float's shortest text
 ]]
 MADE = [tt.MADE[0], ('weapons.zrd', zrd_bytes([WEAPONS]), (30800, b'C:\\w.TMP', 5, b'')), tt.MADE[1], tt.MADE[2]]
-ROWS = [('w_missile', True, 'none'), ('w_dec', True, 'decimal'), ('w_int', False, 'works'), ('w_odd', True, 'odd'),
-        ('w_zero', False, 'zero'), ('w_shot', False, 'none'), ('w_tiny', False, 'decimal')]
+ROWS = [('w_missile', True, 'none', ''), ('w_dec', True, 'decimal', '1.0'), ('w_int', False, 'works', '3'),
+        ('w_odd', True, 'odd', '(lots)'), ('w_zero', False, 'zero', '0'), ('w_shot', False, 'none', ''),
+        ('w_tiny', False, 'decimal', '1e-7'), ('w_tenth', False, 'decimal', '0.1')]
 
 
 def made_bytes():
@@ -77,6 +79,8 @@ EDITS = {
     'whole number removed': ({'w_int': ''}, {'w_int': None}),
     'whole number to 50': ({'w_int': ' 50 '}, {'w_int': [I(50)]}),
     'decimal as it was': ({'w_dec': '1.0'}, {}),
+    'a tenth as it was': ({'w_tenth': '0.1'}, {}),
+    'a tenth to a fifth': ({'w_tenth': '0.2'}, {'w_tenth': [F(0.2)]}),
     'missile to 0.1': ({'w_missile': '0.1'}, {'w_missile': [F(0.1)]}),
     'decimal to 0.5': ({'w_dec': ' 0.5 '}, {'w_dec': [F(0.5)]}),
     'whole number to a decimal': ({'w_int': '2.5'}, {'w_int': [F(2.5)]}),
@@ -145,7 +149,7 @@ const fs = require('fs'), path = require('path');
 const M = require(path.join(web, 'missile-edit.js'));
 const spec = JSON.parse(fs.readFileSync(specFile, 'utf8'));
 const opened = M.open(new Uint8Array(fs.readFileSync(zbd)));
-const out = { rows: opened.rows.map((r) => [r.name, r.missile, r.health.state]), mods: opened.mods,
+const out = { rows: opened.rows.map((r) => [r.name, r.missile, r.health.state, r.health.text]), mods: opened.mods,
               summary: M.summary(opened.mods), reviews: {}, errors: {} };
 function boxes(cells) {
   return opened.rows.map((r) => ({ name: r.name, at: r.at, cells: { health: r.name in cells ? cells[r.name] : r.cells.health } }));
@@ -247,7 +251,7 @@ def check_made(web, tmp):
         bad.append(f'made: already changed: {str(m["files"])[:300]}, base {m["base"]}')
     if [(s['name'], s['health']['state']) for s in m['shootable']] != [('w_dec', 'decimal'), ('w_int', 'works'),
                                                                       ('w_odd', 'odd'), ('w_zero', 'zero'),
-                                                                      ('w_tiny', 'decimal')]:
+                                                                      ('w_tiny', 'decimal'), ('w_tenth', 'decimal')]:
         bad.append(f'made: shootable: {m["shootable"]}')
     if m['turrets']['pitch'] != ['t_both', 't_int']:
         bad.append(f'made: turrets with PITCH: {m["turrets"]["pitch"]}')
@@ -365,7 +369,7 @@ def page_runs(node, port, url, original, want_sha):
     bad = []
     fresh, dl0, worded, filled, dl1, undone, dl2 = got[2], got[3], got[5], got[-5], got[-4], got[-2], got[-1]
     orig = hashlib.sha256(original).hexdigest()
-    if fresh['rows'] != 6 or fresh['disabled'] or fresh['bad'] or 'Files the game doesn\'t have (2)' not in fresh['already']:
+    if fresh['rows'] != 7 or fresh['disabled'] or fresh['bad'] or 'Files the game doesn\'t have (2)' not in fresh['already']:
         bad.append(f'page: as dropped, {fresh}')
     if dl0['sha256'] != orig or dl0['name'] != 'reader.zbd':
         bad.append('page: unchanged, the download isn\'t the very same file')
@@ -404,6 +408,7 @@ BREAKS = [  # (file, old, new): parts 1 and 2 must catch each
     ('missile-edit.js', "if (old.items[0].t === v.t && old.items[0].v === n) return;", "if (old.items[0].v === n) return;"),
     ('missile-edit.js', "return !hasKey(p.def, 'BEAM');", "return true;"),
     ('missile-edit.js', "    if (x.t === R.FLOAT) {", "    if (false) {"),
+    ('missile-edit.js', "text: f32Text(x.v), reads:", "text: R.numberText(x.v), reads:"),
     ('missile-edit.js', "if (hit) hit.at.items.splice(hit.i, 2);", "if (hit) hit.at.items.splice(hit.i, 1);"),
     ('missile-edit.js', "    if (n < 1) return", "    if (n < 0) return"),
     ('missile-edit.js', "&& boxError(r.cells.health)) return;", ") {}"),

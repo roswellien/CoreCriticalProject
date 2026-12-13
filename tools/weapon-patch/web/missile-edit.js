@@ -45,6 +45,14 @@
     for (var i = 0; i < archive.entries.length; i++) if (archive.entries[i].name.toLowerCase() === name.toLowerCase()) return i;
     return -1;
   }
+  // A float as the box shows it: the shortest decimal that is the same float (0.1, not 0.10000000149011612).
+  function f32Text(v) {
+    for (var p = 1; p <= 9; p++) {
+      var x = Number(v.toPrecision(p));
+      if (Math.fround(x) === v) return R.numberText(x);
+    }
+    return R.numberText(v);
+  }
   function tryRead(bytes) { try { return R.readZrd(bytes); } catch (e) { return null; } }
 
   // A weapon's FLYOUT_HEALTH as the game reads it (0x5842ad: fild, so the value is taken as a whole number; the weapon
@@ -59,7 +67,7 @@
     if (x.t === R.FLOAT) {
       var bits = new DataView(new ArrayBuffer(4));
       bits.setFloat32(0, x.v, true);
-      return { state: x.v > 0 ? 'decimal' : 'zero', text: R.numberText(x.v), reads: bits.getInt32(0, true), value: x.v };
+      return { state: x.v > 0 ? 'decimal' : 'zero', text: f32Text(x.v), reads: bits.getInt32(0, true), value: x.v };
     }
     return { state: x.v >= 1 ? 'works' : 'zero', text: String(x.v), reads: x.v, value: x.v };
   }
@@ -67,7 +75,7 @@
   function brief(v) {
     if (v.t === R.STRING) return v.s;
     if (v.t === R.INT) return String(v.v);
-    if (v.t === R.FLOAT) return R.numberText(v.v);
+    if (v.t === R.FLOAT) return f32Text(v.v);
     return '(' + v.items.map(brief).join(' ') + ')';
   }
 
