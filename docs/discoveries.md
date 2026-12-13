@@ -904,6 +904,16 @@ From the weapon code (weapons.md).
   point. The loader reads that number as a whole number, so the decimal 1.0 comes out as 1,065,353,216, and no
   hit wears it down. Anti-missile systems still take them out; they don't use health. (0x583880, `zwep_init`.
   For modders: write FLYOUT_HEALTH as a whole number, `[1]`.)
+- **Pulse lasers deal their damage per second; the other lasers deal it once a shot.** Every `BEAM` weapon is
+  timed unless its BEAM block says `TIMED_DAMAGE [0]` (0x583880 sets both flags together). The plain and ER
+  lasers say so: each shot hands its whole `DAMAGE` to the first thing it touches, even for a single frame. The
+  pulse lasers don't: their `DAMAGE` (4 for the Medium) is per second while the beam stays on the target, less
+  with range (down to 75%) (0x583020). So a missile with `FLYOUT_HEALTH [1]` dies to a single touch from a
+  Medium Laser, while a Medium Pulse Laser swept across it gets only a frame or two of its 3 to 4 a second, and
+  the missile flies on. The beam has to stay on one missile for about a third of a second. (BT-77: in the
+  rebuild at 16 ms a frame, c1m1's LRM10s with FLYOUT_HEALTH 1, a beam held head-on up their path from about
+  380 m: the ER Medium Laser downed the first missile it touched on the first frame; the Medium Pulse Laser took
+  0.05 a frame (3 a second at that range) and about 20 frames to bring one down.)
 - **For modders: a SALVO multiplies the ammo per ton.** A weapon's `MASS`
   `ammo` is rounds per ton before the salvo: with a `SALVO`, the game
   multiplies it by the salvo's `truecount` (the machine gun's 50 is really 200,
