@@ -265,7 +265,7 @@ class Render3D {
   // rest wait for the next call. Returns how many were written.
   virtual std::size_t take_blasts(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
   // The fires burning now (#939): each burning wreck's original fire sprite
-  // the renderer hid, as one place and size, up to `capacity`. Asked every
+  // the renderer hid, as one place (its height the ground under it) and size, up to `capacity`. Asked every
   // frame; a fire is listed for as long as the game keeps drawing it. The
   // game side draws modern flames there. Only while blast_sheets_ready().
   virtual std::size_t burning_fires(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }

@@ -14039,7 +14039,8 @@ TEST(modern_blast_wreck_fires) {
   EXPECT(!mw34::blasts::is_burning_fire(explosion) && mw34::blasts::is_blast(explosion));
   mw34::blasts::FireTracker fires;
   const mw34::blasts::SpriteSize near_a{{0.0f, 0.0f, 0.0f}, 3.0f};
-  const mw34::blasts::SpriteSize near_b{{4.0f, 0.0f, 0.0f}, 3.0f};
+  // Stacked above the first, as a wreck's fire column is: the same fire.
+  const mw34::blasts::SpriteSize near_b{{4.0f, 9.0f, 0.0f}, 3.0f};
   const mw34::blasts::SpriteSize far{{50.0f, 0.0f, 0.0f}, 3.0f};
   fires.observe(near_a, 1.0);
   fires.observe(near_b, 1.0);
@@ -14047,6 +14048,7 @@ TEST(modern_blast_wreck_fires) {
   platform::Blast out[4];
   EXPECT(fires.live(out, 4, 1.1) == 2);
   EXPECT(out[0].position[0] == 0.0f && out[1].position[0] == 50.0f);
+  EXPECT(out[0].position[1] == -3.0f);  // the bottom of its lowest sprite
   const std::uint64_t wreck = out[0].id;
   // Only the first wreck keeps burning; the other is forgotten after 0.5 s.
   fires.observe(near_b, 1.4);

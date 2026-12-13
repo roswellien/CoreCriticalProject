@@ -162,11 +162,13 @@ private:
 };
 
 // The fires burning now, from the burning-fire sprites drawn each frame. One
-// wreck draws its fire as several sprites a few metres apart; those within the
-// same distance as a blast's (kSameBlastPerRadius times the larger radius, at
-// least kMinSameFireDistance) are one fire. A fire keeps the place it was
-// first seen at, so its flames do not wander as sprites come and go, and is
-// forgotten once no sprite of it was drawn for kFireForgetSeconds.
+// wreck draws its fire as a column of sprites, side by side and stacked up;
+// those within the same distance across the ground as a blast's
+// (kSameBlastPerRadius times the larger radius, at least
+// kMinSameFireDistance), whatever their height, are one fire. A fire keeps
+// the place across the ground it was first seen at, so its flames do not
+// wander as sprites come and go, stands on the bottom of its lowest sprite,
+// and is forgotten once no sprite of it was drawn for kFireForgetSeconds.
 inline constexpr float kMinSameFireDistance = 6.0f;
 inline constexpr double kFireForgetSeconds = 0.5;
 inline constexpr std::size_t kMaxFires = 32;
@@ -183,31 +185,32 @@ public:
     for (Fire &fire : fires_) {
       const float same =
           std::max(kMinSameFireDistance, kSameBlastPerRadius * std::max(fire.radius, sprite.radius));
-      float distance2 = 0;
-      for (int c = 0; c < 3; ++c) {
-        const float d = fire.centre[c] - sprite.centre[c];
-        distance2 += d * d;
-      }
-      if (distance2 < same * same) {
+      // Across the ground only: world y is up.
+      const float dx = fire.centre[0] - sprite.centre[0];
+      const float dz = fire.centre[2] - sprite.centre[2];
+      if (dx * dx + dz * dz < same * same) {
         fire.last_seen = time;
         fire.radius = std::max(fire.radius, sprite.radius);
+        fire.ground = std::min(fire.ground, sprite.centre[1] - sprite.radius);
         return;
       }
     }
     if (fires_.size() >= kMaxFires)
       return;
-    fires_.push_back(Fire{next_id_++, sprite.centre, sprite.radius, time});
+    fires_.push_back(Fire{next_id_++, sprite.centre, sprite.radius, sprite.centre[1] - sprite.radius, time});
   }
 
   // Up to `capacity` fires still burning at `time`, oldest first. The id is
-  // the fire's own, kept while it burns, so its flames keep their look.
+  // the fire's own, kept while it burns, so its flames keep their look. The
+  // position's height is the ground the fire stands on.
   std::size_t live(platform::Blast *out, std::size_t capacity, double time) {
     forget(time);
     const std::size_t count = std::min(capacity, fires_.size());
     for (std::size_t i = 0; i < count; ++i) {
       out[i].id = fires_[i].id;
-      for (int c = 0; c < 3; ++c)
-        out[i].position[c] = fires_[i].centre[c];
+      out[i].position[0] = fires_[i].centre[0];
+      out[i].position[1] = fires_[i].ground;
+      out[i].position[2] = fires_[i].centre[2];
       out[i].radius = fires_[i].radius;
     }
     return count;
@@ -225,6 +228,7 @@ private:
     std::uint64_t id;
     std::array<float, 3> centre;
     float radius;
+    float ground;
     double last_seen;
   };
   std::vector<Fire> fires_;

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "mech3/missile_exhaust.h"
@@ -79,6 +80,9 @@ struct ActiveBlast {
   // Started by a death the game reported (blast_object_died), not a script
   // or a sprite.
   bool from_death = false;
+  // The ground under the blast where it started, kept while it follows a
+  // node; not a number for the old estimate from its place (0.6 R under it).
+  float ground = std::numeric_limits<float>::quiet_NaN();
 };
 
 // Whether two reported deaths are always separate blasts: each vehicle,

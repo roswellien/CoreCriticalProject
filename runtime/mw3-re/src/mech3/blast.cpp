@@ -646,8 +646,11 @@ float fade_in(float t, float start, float seconds) {
 
 class SheetBlast {
  public:
-  SheetBlast(const platform::Blast& b, float radius, float t, Collector& out)
-      : b_(b), radius_(radius), t_(t), out_(out) {}
+  // `ground` is the height of the ground under the blast: the clips that
+  // stand on the ground stand there.
+  SheetBlast(const platform::Blast& b, float radius, float t, float ground, Collector& out)
+      : b_(b), radius_(radius), t_(t), ground_(ground), out_(out) {}
+  float ground() const { return ground_; }
 
   // `sheet` playing from `start`, centred on `centre`, faded by `opacity`.
   void play(platform::BlastSheet sheet, SheetPart part, float start, const float centre[3], float size,
@@ -669,7 +672,7 @@ class SheetBlast {
     const float shown = size * ignition_scale(sheet, clip_seconds);
     float centre[3];
     offset(part, 0.0f, centre);
-    centre[1] = ground_under(b_, radius_) + radius_ * (height + shown * kSheetGroundLift);
+    centre[1] = ground_ + radius_ * (height + shown * kSheetGroundLift);
     draw(sheet, part, t_ - clip_seconds, centre, shown, opacity);
   }
 
@@ -680,7 +683,7 @@ class SheetBlast {
     const float shown = size * ignition_scale(sheet, t_ - start);
     float centre[3];
     offset(part, side, centre);
-    centre[1] = ground_under(b_, radius_) + radius_ * shown * kSheetGroundLift;
+    centre[1] = ground_ + radius_ * shown * kSheetGroundLift;
     draw(sheet, part, start, centre, shown, opacity);
   }
 
@@ -723,7 +726,7 @@ class SheetBlast {
   }
 
   const platform::Blast& b_;
-  float radius_, t_;
+  float radius_, t_, ground_;
   Collector& out_;
 };
 
@@ -786,7 +789,7 @@ void sheet_mushroom(const platform::Blast& b, float radius, float t, SheetBlast&
     if (t < start) continue;
     const float cloud_clip = (t - start) / kStemSlowdown;
     const float wander = (random01(b.id, kSheetSalt + 2, k, 0) - 0.5f) * 0.3f * radius;
-    float centre[3] = {b.position[0] + wander, ground_under(b, radius) + stem_top * kStemHeights[k],
+    float centre[3] = {b.position[0] + wander, blast.ground() + stem_top * kStemHeights[k],
                        b.position[2]};
     const float fade = std::min(1.0f, (t - start) / 0.6f) * (1.0f - smoothstep(7.0f, 9.0f, t));
     if (fade <= 0.0f) continue;
@@ -802,9 +805,10 @@ void sheet_mushroom(const platform::Blast& b, float radius, float t, SheetBlast&
   }
 }
 
-void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, float t, Collector& out) {
+void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, float t, float ground,
+                     Collector& out) {
   using platform::BlastSheet;
-  SheetBlast blast(b, radius, t, out);
+  SheetBlast blast(b, radius, t, ground, out);
   switch (type) {
     case BlastType::Component:
     {
@@ -1060,7 +1064,11 @@ std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const Flame
   const Style& style = style_for(blast.type);
   Collector out(view, particles);
   if (sheets) {
-    add_sheet_blast(blast.blast, blast.type, radius, t, out);
+    // A blast that moves with a falling mech keeps the ground it started
+    // over: its fire and dust stay on the ground, not a fixed height under
+    // the torso, which ends up below ground once the mech lies down.
+    const float ground = std::isfinite(blast.ground) ? blast.ground : ground_under(blast.blast, radius);
+    add_sheet_blast(blast.blast, blast.type, radius, t, ground, out);
     // Sparks stay drawn by the shader: a sheet cannot throw them about.
     add_sparks(blast.blast, radius, t, style, out);
     return particles;
@@ -1094,11 +1102,10 @@ std::vector<BlastParticle> wreck_fire_particles(const platform::Blast& fire, con
   Collector out(view, particles);
   const float sprite_radius = std::max(fire.radius, 0.5f);
   const float radius = std::clamp(sprite_radius * kWreckFirePerSpriteRadius, kMinWreckFireRadius, kMaxWreckFireRadius);
-  // The sheets stand on the ground 0.6 R under a blast's place; the original
-  // fire sprite is centred about its own radius above the ground.
-  platform::Blast placed = fire;
-  placed.position[1] = fire.position[1] - sprite_radius + 0.6f * radius;
-  SheetBlast blast(placed, radius, now, out);
+  // The renderer gives the ground under the fire as its height: the bottom
+  // of its lowest sprite.
+  const platform::Blast& placed = fire;
+  SheetBlast blast(placed, radius, now, fire.position[1], out);
   // The flames loop from the fire's own offset, so two wrecks do not flicker
   // in step.
   const float offset = random01(fire.id, kWreckFireSalt, 0, 0) * 10.0f;
@@ -1160,6 +1167,7 @@ void draw_blasts() {
       return;
     }
     ActiveBlast started{blast, now, type};
+    started.ground = ground_under(blast, std::clamp(blast.radius, kMinRadius, kMaxRadius));
     started.from_death = died != nullptr;
     if (died && died->follow) {
       started.follow = died->follow;
