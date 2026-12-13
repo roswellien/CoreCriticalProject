@@ -4,6 +4,7 @@ rem No parenthesised blocks here, and paths only echoed in quotes: a game folder
 setlocal EnableExtensions DisableDelayedExpansion
 set "OURS=%~dp0install-files\IFORCE2-standin.dll"
 set "ROWS=%~dp0install-files\weapon-rows.txt"
+set "SETTINGS=%~dp0install-files\weapon-patch-settings.txt"
 set "FC=%SystemRoot%\System32\fc.exe"
 set "CERTUTIL=%SystemRoot%\System32\certutil.exe"
 set "FINDSTR=%SystemRoot%\System32\findstr.exe"
@@ -42,13 +43,22 @@ if exist "%GAME%\weapon-rows.txt" goto :rows_kept
 copy /b "%ROWS%" "%GAME%\weapon-rows.txt" >nul 2>&1
 if errorlevel 1 goto :cant_rows
 echo   weapon-rows.txt is the list of weapons to add. It adds the plain PPC.
-goto :done
+goto :settings
 :rows_kept
 echo   weapon-rows.txt was already there, so it was kept as it is.
+:settings
+if exist "%GAME%\weapon-patch-settings.txt" goto :settings_kept
+copy /b "%SETTINGS%" "%GAME%\weapon-patch-settings.txt" >nul 2>&1
+if errorlevel 1 goto :cant_settings
+echo   weapon-patch-settings.txt holds the patch's settings, such as ECM_HIDE. All are off.
+goto :done
+:settings_kept
+echo   weapon-patch-settings.txt was already there, so it was kept as it is.
 :done
 echo.
-echo Start the game the way you always do. Each start writes two lines to weapon-patch.log
-echo in the game folder: how many weapons it added or why it added none, and the turrets' PITCH.
+echo Start the game the way you always do. Each start writes three lines to weapon-patch.log
+echo in the game folder: how many weapons it added or why it added none, the turrets' PITCH,
+echo and whether ECM_HIDE is on.
 echo To undo this, use restore.cmd.
 echo.
 pause
@@ -145,6 +155,11 @@ goto :failed
 echo.
 echo PROBLEM: the patch is in, but weapon-rows.txt couldn't be copied, so no weapons will be added.
 echo Copy install-files\weapon-rows.txt to "%GAME%" by hand.
+goto :failed
+:cant_settings
+echo.
+echo PROBLEM: the patch is in, but weapon-patch-settings.txt couldn't be copied, so its settings stay off.
+echo Copy install-files\weapon-patch-settings.txt to "%GAME%" by hand.
 goto :failed
 :failed
 echo.

@@ -28,7 +28,7 @@ if errorlevel 1 goto :cant_rename
 
 echo Restored in "%GAME%":
 echo   The patch's IFORCE2.dll is gone, and your original is IFORCE2.dll again.
-echo   weapon-rows.txt and weapon-patch.log were left there; they do nothing now.
+echo   weapon-rows.txt, weapon-patch-settings.txt and weapon-patch.log were left there; they do nothing now.
 echo.
 echo A loadout saved with a new weapon loses that weapon without the patch, with no message.
 echo.

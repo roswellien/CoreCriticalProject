@@ -1,0 +1,11 @@
+# The weapon patch's settings. A line that starts with # does nothing.
+#
+# ECM_HIDE: a mech carrying ECM can't be seen on its enemies' radar, or picked
+# by their targeting keys, while it is farther away than this many metres. It
+# works both ways: your ECM hides you from the AI too. Closer than that, ECM
+# works as in the original game.
+# To turn it on, delete the # at the start of the ECM_HIDE line below and put
+# in the number of metres you want (1 to 50000). With the # there, ECM works
+# as in the original game.
+#
+# ECM_HIDE 400

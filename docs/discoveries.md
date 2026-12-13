@@ -2651,7 +2651,7 @@ file (docs/assets.md, Data versions):
 - **The Beagle Active Probe finds ambushes.** Two in three of the
   campaign's enemy mechs (106 of 168) start a mission powered down and wait
   for a script to wake them, usually as you come near. Until then they are
-  on your radar but the target keys skip them. A mech with a BAP and its
+  not on your radar and the target keys skip them. A mech with a BAP and its
   radar on active (not passive) can target them while they sleep, unless
   they carry ECM: you see the ambush and can shoot first. That is all the
   BAP does; it adds no range.

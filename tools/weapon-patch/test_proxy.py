@@ -1,10 +1,13 @@
 """The stand-in IFORCE2.dll (proxy/, README.md) against the unpatched exe in the emulator. The built DLL is mapped with
 kernel32 stubbed and its DllMain run; then the same checks as the on-disk patch, with the exe's code pages and the table
 really protected, so a stray write faults. Then the turrets' PITCH: the constructor's redirected call run with made-up
-definitions through the game's own reader and turn limits, against the limits 0x4a4b30 builds directly. Then its
+definitions through the game's own reader and turn limits, against the limits 0x4a4b30 builds directly. Then ECM_HIDE:
+the settings file, and the sensors' five contact calls run through the stand-in with made-up mechs. Then its
 refusals, the installer, and breaks of the source, rebuilt each.
 
-    python tools/weapon-patch/test_proxy.py [--base OTHER.exe]
+    python tools/weapon-patch/test_proxy.py [--base OTHER.exe] [--breaks WORD]
+
+--breaks WORD runs only the breaks whose name holds WORD (the ones for the code that changed).
 
 Needs what test_weapon_patch.py needs, and mingw (i686-w64-mingw32-gcc). Everything built goes in a temporary folder
 under build/ and is deleted.
@@ -24,8 +27,8 @@ import proxy_install as pi  # noqa: E402
 import test_weapon_patch as t  # noqa: E402
 from original import STACK_TOP  # noqa: E402
 from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UcError  # noqa: E402
-from unicorn.x86_const import (UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_EDI, UC_X86_REG_EIP,  # noqa: E402
-                               UC_X86_REG_ESI, UC_X86_REG_ESP)
+from unicorn.x86_const import (UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDI,  # noqa: E402
+                               UC_X86_REG_EIP, UC_X86_REG_ESI, UC_X86_REG_ESP)
 
 pw, ROOT = t.pw, t.ROOT
 GAME_DIR = 'C:\\game\\'
@@ -189,13 +192,14 @@ def unchanged(m, what, want_log, turrets=False):
         out.append(f'{what}: memory left allocated')
     out += protections(m, what)
     lines = m.log.split(b'\r\n')
-    if want_log.encode() not in lines[0] or lines[1:] != ([TURRET_LOG_LINE, b''] if turrets else [b'']):
-        out.append(f'{what}: the log says {m.log!r}, wanted {want_log!r}' + (' and the turrets\' line' if turrets else
-                                                                             ' on one line'))
+    if want_log.encode() not in lines[0] or lines[1:] != ([TURRET_LOG_LINE, ECM_NONE_LINE, b''] if turrets else [b'']):
+        out.append(f'{what}: the log says {m.log!r}, wanted {want_log!r}' + (' and the turrets\' and ECM\'s lines'
+                                                                             if turrets else ' on one line'))
     return out
 
 
 TURRET_LOG_LINE = pi.MARKER + b': ' + TURRET_LOG
+ECM_NONE_LINE = pi.MARKER + b': ECM: as in the original: no weapon-patch-settings.txt it can read'
 
 
 def hooked(m):
@@ -225,7 +229,7 @@ def check_patched(base_bytes, dll, rows):
     base, patched = t.Machine(base_bytes), proxied()
     out = t.fails('DllMain', patched.main_result, 1)
     out += t.fails('the log', patched.log, pi.MARKER + f': weapons in the lab: {total}\r\n'.encode() + TURRET_LOG_LINE +
-                   b'\r\n')
+                   b'\r\n' + ECM_NONE_LINE + b'\r\n')
     out += t.fails('the turret call redirected', hooked(patched), True)
     table = patched.r32(0x48490f)
     out += t.fails('the table is alone in memory', list(patched.allocs), [table & ~0xfff])
@@ -517,15 +521,193 @@ def check_turrets(base_bytes, dll):
         lines = m.log.split(b'\r\n')
         out += t.fails(f'{what}: the weapons', lines[0], pi.MARKER + b': weapons in the lab: 38')
         out += t.fails(f'{what}: the turrets\' line', lines[1:],
-                       [pi.MARKER + b': turrets: no changes: the turret setup differs from Mech3.exe 1.2\'s', b''])
+                       [pi.MARKER + b': turrets: no changes: the turret setup differs from Mech3.exe 1.2\'s',
+                        ECM_NONE_LINE, b''])
         if any(a in TURRET_REL for a in m.changed()):
             out.append(f'{what}: the turret call changed')
+    return out
+
+
+# ---- ECM_HIDE (iforce2_proxy.c, ECM; docs/ai.md, the sensors) ----
+
+CONTACT_MAKE = 0x4a9530
+CONTACT_CALLS = (0x4a9444, 0x4a9512, 0x4a976d, 0x4a9a45, 0x4a9e55)
+CONTACT_REL = {a + 1 + i: 1 for a in CONTACT_CALLS for i in range(4)}
+# Each byte the hook relies on besides the calls (iforce2_proxy.c's ECM_SITES): one differing leaves ECM alone.
+ECM_SITES = (*range(0x4a9530, 0x4a9533), *range(0x4a967d, 0x4a9680), *range(0x4a95d9, 0x4a95e0),
+             *range(0x4a960e, 0x4a9622), *range(0x4a80cf, 0x4a80d2), *range(0x4a8134, 0x4a813a),
+             *(a + i for a in CONTACT_CALLS for i in range(5)))
+SETTINGS = 'weapon-patch-settings.txt'
+MADE = 0x0c0ffee0  # what the stubbed 0x4a9530 answers
+
+
+def ecm_line(text):
+    return pi.MARKER + b': ECM: ' + text.encode()
+
+
+def ecm_hooked(m):
+    """Each contact call's target: 'game' (0x4a9530), 'stand-in' (inside the DLL) or 'other'."""
+    out = []
+    for a in CONTACT_CALLS:
+        to = (a + 5 + m.r32(a + 1)) & 0xffffffff
+        out.append('game' if to == CONTACT_MAKE else 'stand-in' if m.dll_base <= to < m.dll_end else 'other')
+    return out
+
+
+def getter(m, value):
+    """A method that answers value (mov eax, imm32; ret)."""
+    return m.cpu.code(b'\xb8' + struct.pack('<I', value) + b'\xc3')
+
+
+def thing(m, size, slots):
+    """An object whose vtable answers each slot's value."""
+    vt = m.new(0x100)
+    for slot, value in slots.items():
+        m.cpu.u32(vt + slot, getter(m, value))
+    p = m.new(size)
+    m.cpu.u32(p, vt)
+    return p
+
+
+def sensor_case(m, ecm=1, enemy=True, vehicle=True, mech=True, team=True, seen=True):
+    """A record whose observer's team is bit 2, and a seen vehicle (its own vt+0x2c) with its mech."""
+    mech_p = m.new(0x400)
+    m.cpu.u32(mech_p + 0x3cc, ecm & 0xffffffff)
+    v = thing(m, 0x100, {0x50: mech_p if mech else 0})
+    m.cpu.u32(m.r32(v) + 0x2c, getter(m, v if vehicle else 0))
+    m.cpu.u32(v + 0xc8, 0x6 if enemy else 0x1)
+    team_p = m.new(0x100)
+    m.cpu.u32(team_p + 0xc0, 0x4)
+    observer = thing(m, 0x100, {0x28: team_p if team else 0})
+    record = m.new(0x44)
+    m.cpu.u32(record + 4, observer)
+    return record, v if seen else 0
+
+
+def run_contact_call(m, site, record, seen, d2, vis=0x5a5a5a01):
+    """One contact call as the exe makes it: the four arguments pushed, ECX the record, through whatever is at site.
+    0x4a9530 is a stub that records its arguments and answers MADE. Returns (eax, calls, problems)."""
+    if not hasattr(m, 'contact_calls'):  # one stub per machine: each hook added would run it again
+        m.contact_calls = []
+        m.cpu.stub_function(CONTACT_MAKE, lambda c: m.contact_calls.append((c.ecx, c.arg(0), c.arg(1), c.arg(2),
+                                                                            c.arg(3))) or MADE, pop_bytes=0x10)
+    calls = m.contact_calls
+    calls.clear()
+    offset = m.new(12)
+    esp = STACK_TOP - 0x2000
+    m.cpu.write(esp, struct.pack('<IIII', seen, offset, d2, vis))
+    regs = {UC_X86_REG_ESI: 0x1234567, UC_X86_REG_EDI: 0x7654321, UC_X86_REG_EBX: 0x2468ace, UC_X86_REG_EBP: 0x13579bd}
+    for r, v in regs.items():
+        m.cpu.uc.reg_write(r, v)
+    m.cpu.uc.reg_write(UC_X86_REG_ESP, esp)
+    m.cpu.uc.reg_write(UC_X86_REG_ECX, record)
+    m.cpu.uc.emu_start(site, site + 5, count=1_000_000)
+    out = []
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != site + 5:
+        out.append('the call did not come back')
+    if m.cpu.uc.reg_read(UC_X86_REG_ESP) != esp + 0x10:
+        out.append('the stack is not as ret 0x10 leaves it')
+    if any(m.cpu.uc.reg_read(r) != v for r, v in regs.items()):
+        out.append('a saved register differs after the call')
+    if calls and calls != [(record, seen, offset, d2, vis)]:
+        out.append(f'0x4a9530 was called with {calls}, wanted the record and the four arguments as pushed')
+    return m.eax(), len(calls), out
+
+
+# Each: what, sensor_case's arguments, the distance, hidden (True: no contact, 0x4a9530 not called).
+ECM_CASES = [
+    ('an enemy with ECM beyond', {}, 401.0, True),
+    ('an enemy with ECM far beyond', {'ecm': 2}, 3000.0, True),
+    ('an enemy with ECM inside', {}, 399.0, False),
+    ('an enemy with ECM at the range', {}, 400.0, False),
+    ('an enemy without ECM', {'ecm': 0}, 900.0, False),
+    ('an ECM count below 0', {'ecm': -1}, 900.0, False),
+    ('an ally with ECM', {'enemy': False}, 900.0, False),
+    ('no vehicle', {'vehicle': False}, 900.0, False),
+    ('a vehicle that is no mech', {'mech': False}, 900.0, False),
+    ('an observer with no team', {'team': False}, 900.0, False),
+    ('nothing seen', {'seen': False}, 900.0, False),
+]
+
+
+def check_ecm(base_bytes, dll):
+    out = []
+    plain = Proxied(base_bytes, dll, [PPC])
+    out += t.fails('no settings: the calls are the game\'s', ecm_hooked(plain), ['game'] * 5)
+    refusals = {
+        'an empty file': (b'', 'as in the original: no ECM_HIDE line'),
+        'only comments': (b'# ECM_HIDE 400\n\n  # nothing\n', 'as in the original: no ECM_HIDE line'),
+        'a word it doesn\'t know': (b'ECM_HIDE 400\nBAP_RANGE 10\n', 'no changes: weapon-patch-settings.txt line 2'),
+        'lower case': (b'ecm_hide 400\n', 'not a setting it knows'),
+        'no number': (b'ECM_HIDE\n', 'wants ECM_HIDE and a number'),
+        'two numbers': (b'ECM_HIDE 400 500\n', 'wants ECM_HIDE and a number'),
+        '0 metres': (b'ECM_HIDE 0\n', 'not 1 to 50000'),
+        '50001 metres': (b'ECM_HIDE 50001\n', 'not 1 to 50000'),
+        'a decimal': (b'ECM_HIDE 400.5\n', 'not 1 to 50000'),
+        'a minus': (b'ECM_HIDE -400\n', 'not 1 to 50000'),
+        'twice': (b'ECM_HIDE 400\nECM_HIDE 500\n', 'there twice'),
+        'a NUL': (b'ECM_HIDE 400\n\0', 'not plain text'),
+        'too big a file': (b'#' * 0x10001, 'as in the original: no weapon-patch-settings.txt it can read'),
+    }
+    for what, (text, want) in refusals.items():
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
+        lines = m.log.split(b'\r\n')
+        out += t.fails(f'{what}: the weapons', lines[0], pi.MARKER + b': weapons in the lab: 38')
+        out += t.fails(f'{what}: the turrets', lines[1], TURRET_LOG_LINE)
+        if len(lines) != 4 or want.encode() not in lines[2] or not lines[2].startswith(ecm_line('')):
+            out.append(f'{what}: the log says {m.log!r}, wanted an ECM line with {want!r}')
+        out += t.fails(f'{what}: the calls', ecm_hooked(m), ['game'] * 5)
+    shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes().replace(b'\n', b'\r\n')  # as the zip has it
+    m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: shipped})
+    out += t.fails('the shipped settings: the log', m.log.split(b'\r\n')[2], ecm_line('as in the original: no ECM_HIDE line'))
+    out += t.fails('the shipped settings: the calls', ecm_hooked(m), ['game'] * 5)
+    turned_on = shipped.replace(b'# ECM_HIDE 400', b'ECM_HIDE 400')
+    out += t.fails('the shipped settings have the line to turn on', turned_on != shipped, True)
+    for text, metres in ((b'ECM_HIDE 400\n', 400), (b'# hide beyond\r\n  ECM_HIDE\t1   # metres\r\n', 1),
+                         (b'ECM_HIDE 50000', 50000), (turned_on, 400)):
+        m = Proxied(base_bytes, dll, files={SETTINGS: text})
+        want = ecm_line(f'a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres: {metres}')
+        out += t.fails(f'ECM_HIDE {metres}: the log', m.log.split(b'\r\n')[1:], [TURRET_LOG_LINE, want, b''])
+        out += t.fails(f'ECM_HIDE {metres}: the calls', ecm_hooked(m), ['stand-in'] * 5)
+        stray = [a for a in m.changed() if a not in TURRET_REL and a not in CONTACT_REL]
+        if stray:
+            out.append(f'ECM_HIDE {metres}: a change off the calls, at {stray[0]:#x}')
+        out += protections(m, f'ECM_HIDE {metres}')
+    # Each call, with each case: hidden ones make no contact; the rest reach 0x4a9530 with the arguments as pushed.
+    m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: b'ECM_HIDE 400\n'})
+    nan = 0x7fc00000
+    for site in CONTACT_CALLS:
+        for what, case, metres, hidden in ECM_CASES:
+            record, seen = sensor_case(m, **case)
+            eax, calls, problems = run_contact_call(m, site, record, seen, f2u(metres * metres))
+            out += [f'{site:#x}, {what}: {e}' for e in problems]
+            out += t.fails(f'{site:#x}, {what}: 0x4a9530 calls', calls, 0 if hidden else 1)
+            out += t.fails(f'{site:#x}, {what}: the answer', eax, 0 if hidden else MADE)
+        record, seen = sensor_case(m)
+        out += t.fails(f'{site:#x}, a NaN distance: 0x4a9530 calls', run_contact_call(m, site, record, seen, nan)[1], 1)
+    # Without the line, an ECM enemy far off is the game's as ever.
+    for site in CONTACT_CALLS:
+        record, seen = sensor_case(plain)
+        out += t.fails(f'no ECM_HIDE, {site:#x}: 0x4a9530 calls', run_contact_call(plain, site, record, seen,
+                                                                                    f2u(3000.0 ** 2))[1], 1)
+    # Any one byte the hook relies on different: ECM left alone, the rest as usual.
+    for site in ECM_SITES:
+        def edit(cpu, site=site):
+            cpu.write(site, bytes([cpu.read(site, 1)[0] ^ 1]))
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: b'ECM_HIDE 400\n'}, edit=edit)
+        what = f'ECM site {site:#x} different'
+        out += t.fails(f'{what}: the log', m.log.split(b'\r\n'),
+                       [pi.MARKER + b': weapons in the lab: 38', TURRET_LOG_LINE,
+                        ecm_line('no changes: the sensors differ from Mech3.exe 1.2\'s'), b''])
+        if any(a in CONTACT_REL for a in m.changed()):
+            out.append(f'{what}: a contact call changed')
     return out
 
 
 def suite(base_bytes, dll):
     out = check_exports(dll)
     out += check_turrets(base_bytes, dll)
+    out += check_ecm(base_bytes, dll)
     for rows in ([PPC], TWO):
         out += check_patched(base_bytes, dll, rows)
     many = [dict(PPC, name=f'G{i}', tech=3, ammo=True) for i in range(pw.MAX_ROWS_PROXY - pw.OLD_ROWS)]
@@ -584,13 +766,34 @@ BREAKS = COUNT_BREAKS + [
     ('another default low pitch', '{-90.0f, 90.0f}', '{-89.0f, 90.0f}'),
     ("the turrets' line lost", 'log_line("turrets: LIMITS / PITCH in aiTurrets.zrd is read", 0, NULL);', ''),
     ('the turrets left out', '  apply_turrets();\n', '\n'),
+    ('ECM: the hook not put in', 'if (!write_sites(at, value, sizes, CONTACT_CALL_COUNT)) {', 'if (0) {'),
+    ('ECM: a call missed', ', 0x4a9e55u};', '};'),
+    ('ECM: the sites unchecked', 'if (!ecm_sites()) {', 'if (0) {'),
+    ('ECM: a call\'s target unchecked', 'at32(CONTACT_CALLS[i] + 1) != CONTACT_MAKE - (CONTACT_CALLS[i] + 5)', '0'),
+    ('ECM: the last site unchecked', '{0x4a8134, 6, {0x8b, 0x98, 0xcc, 0x03, 0x00, 0x00}},', ''),
+    ('ECM: the range not squared', 'g_ecm_hide2 = (float)metres * (float)metres;', 'g_ecm_hide2 = (float)metres;'),
+    ('ECM: hidden at the range', '!(d2 > g_ecm_hide2)', '!(d2 >= g_ecm_hide2)'),
+    ('ECM: allies hidden too', 'return team && (*(const DWORD*)(vehicle + 0xc8) & *(const DWORD*)(team + 0xc0)) != 0;',
+     'return team != 0;'),
+    ('ECM: no ECM test', 'if (!mech || *(const int*)(mech + 0x3cc) <= 0) return 0;', 'if (!mech) return 0;'),
+    ('ECM: the count unsigned', '*(const int*)(mech + 0x3cc) <= 0', '*(const DWORD*)(mech + 0x3cc) == 0'),
+    ('ECM: no vehicle check', 'if (!vehicle) return 0;', ''),
+    ('ECM: no team check', 'return team && (', 'return ('),
+    ("ECM: the game's call not made", 'return ((ContactFn)CONTACT_MAKE)(record, seen, offset, d2, in_sight);', 'return NULL;'),
+    ('ECM: an argument changed', '(record, seen, offset, d2, in_sight);', '(record, seen, offset, d2, in_sight & 0xff);'),
+    ('ECM: twice taken', 'if (*metres) return "ECM_HIDE is there twice";', ''),
+    ('ECM: the range unchecked', ' || *metres > MAX_ECM_HIDE', ''),
+    ('ECM: any word taken', 'if (!same(words[0], "ECM_HIDE")) return "not a setting it knows (ECM_HIDE)";', ''),
+    ('ECM: the line lost', 'log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);', ''),
+    ('ECM left out', '  apply_ecm();\n', '\n'),
 ]
 
 
-def breaks(folder, base_bytes):
+def breaks(folder, base_bytes, word=None):
     source = (HERE / 'proxy' / 'iforce2_proxy.c').read_text()
     missed = []
-    for what, old, new in BREAKS:
+    chosen = [b for b in BREAKS if word is None or word in b[0]]
+    for what, old, new in chosen:
         if old not in source:
             missed.append(f'{what}: its text is gone')
             continue
@@ -609,7 +812,7 @@ def breaks(folder, base_bytes):
         print(f'  {what}: {found[0] if found else "NOT CAUGHT"}'[:125])
         if not found:
             missed.append(what)
-    return len(BREAKS) - len(missed), missed
+    return len(chosen) - len(missed), missed
 
 
 def main():
@@ -643,7 +846,8 @@ def main():
                 print(' ', f)
             print('FAILED')
             return 1
-        n, missed = breaks(folder, base_bytes)
+        word = sys.argv[sys.argv.index('--breaks') + 1] if '--breaks' in sys.argv else None
+        n, missed = breaks(folder, base_bytes, word)
         print(f'breaks: {n} caught' + (f', missed {missed}' if missed else ''))
         failures += missed
     print('FAILED' if failures else 'all good')

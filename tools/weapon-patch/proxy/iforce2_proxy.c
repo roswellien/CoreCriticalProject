@@ -1,10 +1,11 @@
-// A stand-in for IFORCE2.dll that adds rows to the mech lab's weapon table in memory, and reads a turret's
-// LIMITS / PITCH in aiTurrets.zrd, leaving Mech3.exe untouched on disk. Its exports forward to the renamed
+// A stand-in for IFORCE2.dll that adds rows to the mech lab's weapon table in memory, reads a turret's
+// LIMITS / PITCH in aiTurrets.zrd, and hides an ECM mech from its enemies' sensors beyond ECM_HIDE metres
+// (weapon-patch-settings.txt), leaving Mech3.exe untouched on disk. Its exports forward to the renamed
 // original (iforce2_proxy.def). See ../README.md.
 //
 // It runs before the game's entry point. Whatever goes wrong, it changes nothing, writes why to
-// weapon-patch.log beside it (a line for the weapons, one for the turrets), and lets the game run as it is: it
-// never fails the load.
+// weapon-patch.log beside it (a line each for the weapons, the turrets and ECM), and lets the game run as it
+// is: it never fails the load.
 #include <windows.h>
 
 #define IMAGE 0x400000u
@@ -83,10 +84,10 @@ static char* put_num(char* p, DWORD v) {
   return p;
 }
 
-static char g_log[512];
+static char g_log[1024];
 static DWORD g_log_len;
 
-// A line of this run's log, written by flush_log. Each part's text is short, so two lines fit.
+// A line of this run's log, written by flush_log. Each part's text is short, so three lines fit.
 static void log_line(const char* what, DWORD number, const char* detail) {
   char* p = g_log + g_log_len;
   if (g_log_len > sizeof g_log - 256) return;
@@ -522,6 +523,139 @@ static void apply_turrets(void) {
   log_line("turrets: LIMITS / PITCH in aiTurrets.zrd is read", 0, NULL);
 }
 
+// ---- ECM: ECM_HIDE in weapon-patch-settings.txt (docs/ai.md, the sensors) ----
+
+#define CONTACT_MAKE 0x4a9530u  // thiscall on a sensor record (entity, offset, squared distance, in sight), ret 0x10
+#define MAX_SETTINGS_FILE 0x10000u
+#define MAX_ECM_HIDE 50000u  // the sensors' range in Instant Action
+
+// The five calls that make every sensor contact: 0x4a92c0 both ways, 0x4a9680, 0x4a9980, 0x4a9cf0.
+static const DWORD CONTACT_CALLS[] = {0x4a9444u, 0x4a9512u, 0x4a976du, 0x4a9a45u, 0x4a9e55u};
+#define CONTACT_CALL_COUNT (sizeof CONTACT_CALLS / sizeof CONTACT_CALLS[0])
+
+// Code the hook relies on, as Mech3.exe 1.2 has it.
+static const struct { DWORD at, n; BYTE bytes[20]; } ECM_SITES[] = {
+    {CONTACT_MAKE, 3, {0x6a, 0xff, 0x68}},
+    {0x4a967d, 3, {0xc2, 0x10, 0x00}},  // its ret 0x10
+    {0x4a95d9, 7, {0x8b, 0x03, 0x8b, 0xcb, 0xff, 0x50, 0x2c}},  // the seen one's vehicle: vt+0x2c
+    // the observer [record+4], its vt+0x28's team +0xc0, the seen vehicle's enemies +0xc8
+    {0x4a960e, 20, {0x8b, 0x4f, 0x04, 0x8b, 0x11, 0xff, 0x52, 0x28, 0x8b, 0x80, 0xc0, 0x00, 0x00, 0x00, 0x8b, 0x8d,
+                    0xc8, 0x00, 0x00, 0x00}},
+    {0x4a80cf, 3, {0xff, 0x50, 0x50}},                     // a vehicle's mech: vt+0x50 (0x4a7fd0)
+    {0x4a8134, 6, {0x8b, 0x98, 0xcc, 0x03, 0x00, 0x00}},  // the mech's ECM count +0x3cc
+};
+#define ECM_SITE_COUNT (sizeof ECM_SITES / sizeof ECM_SITES[0])
+
+typedef BYTE*(__thiscall* GetFn)(BYTE* self);
+typedef void*(__thiscall* ContactFn)(BYTE* record, BYTE* seen, void* offset, DWORD d2, DWORD in_sight);
+
+static float g_ecm_hide2;  // ECM_HIDE squared; the hook is only put in with it set
+
+static BYTE* vcall(BYTE* self, DWORD slot) { return ((GetFn)(*(DWORD**)self)[slot / 4])(self); }
+
+static int ecm_sites(void) {
+  DWORD i, j;
+  for (i = 0; i < CONTACT_CALL_COUNT; i++)
+    if (at8(CONTACT_CALLS[i]) != 0xe8 || at32(CONTACT_CALLS[i] + 1) != CONTACT_MAKE - (CONTACT_CALLS[i] + 5)) return 0;
+  for (i = 0; i < ECM_SITE_COUNT; i++)
+    for (j = 0; j < ECM_SITES[i].n; j++)
+      if (at8(ECM_SITES[i].at + j) != ECM_SITES[i].bytes[j]) return 0;
+  return 1;
+}
+
+// Whether the seen one is a mech carrying ECM, an enemy of the observer, beyond ECM_HIDE. The same reads as
+// 0x4a9530's own (its vehicle, the team test) and 0x4a7fd0's (the mech, its ECM).
+static int ecm_hides(BYTE* observer, BYTE* seen, float d2) {
+  BYTE *vehicle, *mech, *team;
+  if (!(d2 > g_ecm_hide2) || !seen || !observer) return 0;
+  vehicle = vcall(seen, 0x2c);
+  if (!vehicle) return 0;
+  mech = vcall(vehicle, 0x50);
+  if (!mech || *(const int*)(mech + 0x3cc) <= 0) return 0;
+  team = vcall(observer, 0x28);
+  return team && (*(const DWORD*)(vehicle + 0xc8) & *(const DWORD*)(team + 0xc0)) != 0;
+}
+
+// No contact, as for one beyond the observer's sensor range; else the game's, the distance's bits passed on.
+static void* __thiscall contact_make(BYTE* record, BYTE* seen, void* offset, DWORD d2, DWORD in_sight) {
+  union {
+    DWORD bits;
+    float f;
+  } d;
+  d.bits = d2;
+  if (ecm_hides(*(BYTE**)(record + 4), seen, d.f)) return NULL;
+  return ((ContactFn)CONTACT_MAKE)(record, seen, offset, d2, in_sight);
+}
+
+// ECM_HIDE <metres> from the settings' text, split in place; NULL is good, *metres 0 when the line is absent.
+static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* line) {
+  char* p = text;
+  char* end = text + size;
+  DWORD i;
+  for (i = 0; i < size; i++) {
+    BYTE c = (BYTE)text[i];
+    if (c >= 0x7f || (c < 0x20 && c != '\t' && c != '\r' && c != '\n')) return "a character that is not plain text";
+  }
+  *metres = 0;
+  *line = 0;
+  while (p < end) {
+    char* words[2];
+    char* stop = p;
+    DWORD n;
+    (*line)++;
+    while (stop < end && *stop != '\n') stop++;
+    *stop = 0;  // the buffer has a byte past the file for this
+    for (i = 0; p + i < stop; i++)
+      if (p[i] == '#') {
+        p[i] = 0;
+        break;
+      }
+    n = split(p, words, 2);
+    p = stop + 1;
+    if (!n) continue;
+    if (!same(words[0], "ECM_HIDE")) return "not a setting it knows (ECM_HIDE)";
+    if (n != 2) return "wants ECM_HIDE and a number of metres";
+    if (*metres) return "ECM_HIDE is there twice";
+    if (!number(words[1], 0, metres) || !*metres || *metres > MAX_ECM_HIDE) return "ECM_HIDE is not 1 to 50000 metres";
+  }
+  return NULL;
+}
+
+static void apply_ecm(void) {
+  char path[MAX_PATH];
+  BYTE* text;
+  DWORD size = 0, metres = 0, line = 0, i, at[CONTACT_CALL_COUNT], value[CONTACT_CALL_COUNT];
+  BYTE sizes[CONTACT_CALL_COUNT];
+  const char* bad;
+  if (!beside("weapon-patch-settings.txt", path, sizeof path) || !(text = read_file(path, MAX_SETTINGS_FILE, &size))) {
+    log_line("ECM: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
+    return;
+  }
+  bad = parse_settings((char*)text, size, &metres, &line);
+  VirtualFree(text, 0, MEM_RELEASE);
+  if (bad) {
+    log_line("ECM: no changes: weapon-patch-settings.txt line", line, bad);
+    return;
+  }
+  if (!metres) {
+    log_line("ECM: as in the original: no ECM_HIDE line", 0, NULL);
+    return;
+  }
+  if (!ecm_sites()) {
+    log_line("ECM: no changes: the sensors differ from Mech3.exe 1.2's", 0, NULL);
+    return;
+  }
+  g_ecm_hide2 = (float)metres * (float)metres;
+  for (i = 0; i < CONTACT_CALL_COUNT; i++)
+    at[i] = CONTACT_CALLS[i] + 1, value[i] = (DWORD)(ULONG_PTR)contact_make - (CONTACT_CALLS[i] + 5), sizes[i] = 4;
+  if (!write_sites(at, value, sizes, CONTACT_CALL_COUNT)) {
+    log_line("ECM: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);
+}
+
 static void apply(void) {
   if (!known_exe()) {
     log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2's)", 0, NULL);
@@ -529,6 +663,7 @@ static void apply(void) {
   }
   apply_weapons();
   apply_turrets();
+  apply_ecm();
 }
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {

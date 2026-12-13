@@ -39,15 +39,15 @@ start: restore it (below) or take it out of quarantine.
 3. Start the game the way you always do, and look for the plain PPC in the mech lab's weapon list.
 4. If it isn't there, send `weapon-patch.log` from your game folder. `restore.cmd` undoes it all the same way.
 
-`install.cmd` needs nothing else installed. It renames the game's `IFORCE2.dll` to `IFORCE2o.dll`, and copies in the stand-in, from `install-files\`, and `weapon-rows.txt`. It stops if the folder has neither `Mech3.exe` nor `Mech3fixup.exe`, if `IFORCE2.dll` is missing, or if the
-`IFORCE2.dll` there is already ours (any version) with no `IFORCE2o.dll`, which means the original was overwritten: put that back first. It keeps a `weapon-rows.txt` that's already there. `restore.cmd` deletes only our own file, and only with `IFORCE2o.dll` there to put back.
+`install.cmd` needs nothing else installed. It renames the game's `IFORCE2.dll` to `IFORCE2o.dll`, and copies in the stand-in, from `install-files\`, `weapon-rows.txt` and `weapon-patch-settings.txt`. It stops if the folder has neither `Mech3.exe` nor `Mech3fixup.exe`, if `IFORCE2.dll` is missing, or if the
+`IFORCE2.dll` there is already ours (any version) with no `IFORCE2o.dll`, which means the original was overwritten: put that back first. It keeps a `weapon-rows.txt` or `weapon-patch-settings.txt` that's already there. `restore.cmd` deletes only our own file, and only with `IFORCE2o.dll` there to put back.
 
-**To update** from an older version, drop your game folder onto the new version's `install.cmd`, the same way. With `IFORCE2o.dll` there, it replaces `IFORCE2.dll` only when that is a stand-in an earlier release shipped (it knows each one's sha256), and keeps `IFORCE2o.dll` and `weapon-rows.txt`. If `IFORCE2.dll` is already this version, it says so and changes nothing. It stops, changing nothing, if `IFORCE2.dll` looks like the game's own (61,440 bytes) while `IFORCE2o.dll` is there too, or is something it doesn't recognize, such as another mod's.
+**To update** from an older version, drop your game folder onto the new version's `install.cmd`, the same way. With `IFORCE2o.dll` there, it replaces `IFORCE2.dll` only when that is a stand-in an earlier release shipped (it knows each one's sha256), and keeps `IFORCE2o.dll`, `weapon-rows.txt` and `weapon-patch-settings.txt` (adding the settings file when it isn't there). If `IFORCE2.dll` is already this version, it says so and changes nothing. It stops, changing nothing, if `IFORCE2.dll` looks like the game's own (61,440 bytes) while `IFORCE2o.dll` is there too, or is something it doesn't recognize, such as another mod's.
 
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
-To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes two lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
-`weapon-rows.txt line 3: family is not 0..14`, and then whether it reads the turrets' `PITCH`. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
+To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes three lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
+`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
 
 ### A turret's up and down limits (PITCH)
 
@@ -87,6 +87,34 @@ The patched copy doesn't read `PITCH`: the exe has no room to spare for it besid
 the same key with TURRET PITCH on (`turretpitch=1` in `mw3.cfg`).
 
 Check the file first (below): `python tools/weapon-patch/check_mech.py aiTurrets.zrd.json`.
+
+### ECM that hides a mech from radar (ECM_HIDE)
+
+In the original game ECM never hides a mech from radar. It scrambles the reticle and the lead circle of anyone aiming
+at it, doubles their missile lock time, stops a Beagle from targeting it while it's powered down, and makes it immune to
+NARC (`docs/discoveries.md`). With the stand-in installed, one line in `weapon-patch-settings.txt` in the game folder
+hides a mech carrying ECM from its enemies beyond a range in metres:
+
+    ECM_HIDE 400
+
+Farther away than that, a mech with ECM is as if it were out of sensor range for its enemies: no blip on the radar, the
+targeting keys skip it, and if it was the target it is dropped (the target goes to the nearest one left, as when a target
+leaves the 1000 m sensor range). It works both ways: an enemy's ECM hides it from you, and yours hides you from the AI's
+targeting. Allies always see each other. At the range or closer nothing changes. Without the line (the file as
+installed has it behind a `#`), or without the file, ECM is as in the original. The number is whole metres, 1 to 50000.
+
+What it doesn't change: a sleeping AI mech still wakes when you come within its sight range (the brain measures that
+distance itself, `docs/ai.md` 0x4e9650 and the brain's frame), so scripted ambushes still spring; it just can't target
+you until you are within `ECM_HIDE`. A C3 network still shares what an ally sees, so an ECM enemy within `ECM_HIDE` of a
+lancemate on your C3 shows on your radar. The ECM's other effects stay as they were.
+
+How: every sensor contact is made by 0x4a9530, from five calls (the player with each other, the lancemates under
+orders, every other pair, both ways). The stand-in points those five calls at its own function, which answers no
+contact when the seen vehicle is a mech whose ECM count (+0x3cc) is above 0, an enemy of the observer (the same team
+test 0x4a9530 makes), and farther than `ECM_HIDE` (squared distance, as the sensors keep it); else it calls 0x4a9530 with
+the same arguments. No contact is what the callers already get for one beyond range. Only with the line set are the calls
+changed. It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on
+differs, its log says so and ECM is as in the original. The patched copy doesn't read it.
 
 ### Building it yourself
 

@@ -12,6 +12,7 @@ from pathlib import Path
 ZIP, SCRATCH = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 OURS = (ZIP / 'install-files' / 'IFORCE2-standin.dll').read_bytes()
 SHIPPED_ROWS = (ZIP / 'install-files' / 'weapon-rows.txt').read_bytes()
+SHIPPED_SETTINGS = (ZIP / 'install-files' / 'weapon-patch-settings.txt').read_bytes()
 ORIGINAL = b'MZ' + bytes(61438)  # the game's is 61,440 bytes; this is a dummy
 OLDER = {Path(a).resolve(): Path(a).read_bytes() for a in sys.argv[3:]}
 failures = [] if OLDER else ['no older stand-in given, so no update was tried']
@@ -58,7 +59,7 @@ def case(what, got, want_code, text, game=None, before=None, after=None):
     failures.extend(problems)
 
 
-for name in ('install.cmd', 'restore.cmd', 'HOW-TO-INSTALL.txt'):  # cmd can lose its labels in a file with bare LFs
+for name in ('install.cmd', 'restore.cmd', 'HOW-TO-INSTALL.txt', 'install-files/weapon-patch-settings.txt'):  # cmd can lose its labels in a file with bare LFs
     data = (ZIP / name).read_bytes()
     if data.count(b'\n') != data.count(b'\r\n'):
         failures.append(f'{name} is not all CRLF')
@@ -66,19 +67,21 @@ for name in ('install.cmd', 'restore.cmd', 'HOW-TO-INSTALL.txt'):  # cmd can los
 
 game = fresh()
 case('a fresh install', run('install.cmd', game), 0, 'Installed in', game,
-     after={'IFORCE2o.dll': ORIGINAL, 'IFORCE2.dll': OURS, 'weapon-rows.txt': SHIPPED_ROWS, 'Mech3.exe': b'dummy exe'})
+     after={'IFORCE2o.dll': ORIGINAL, 'IFORCE2.dll': OURS, 'weapon-rows.txt': SHIPPED_ROWS,
+            'weapon-patch-settings.txt': SHIPPED_SETTINGS, 'Mech3.exe': b'dummy exe'})
 installed = snapshot(game)
 case('install twice', run('install.cmd', game), 0, 'already this version', game, before=installed)
 case('a restore', run('restore.cmd', game), 0, 'Restored in', game,
-     after={'IFORCE2.dll': ORIGINAL, 'weapon-rows.txt': SHIPPED_ROWS})
+     after={'IFORCE2.dll': ORIGINAL, 'weapon-rows.txt': SHIPPED_ROWS, 'weapon-patch-settings.txt': SHIPPED_SETTINGS})
 if (game / 'IFORCE2o.dll').exists():
     failures.append('IFORCE2o.dll left after the restore')
 restored = snapshot(game)
 case('a restore with nothing installed', run('restore.cmd', game), 1, 'nothing to put back', game, before=restored)
 
 (game / 'weapon-rows.txt').write_bytes(b'# my own rows\r\n')
-case('an install over edited rows keeps them', run('install.cmd', game), 0, 'kept', game,
-     after={'weapon-rows.txt': b'# my own rows\r\n', 'IFORCE2.dll': OURS})
+(game / 'weapon-patch-settings.txt').write_bytes(b'ECM_HIDE 400\r\n')
+case('an install over edited rows and settings keeps them', run('install.cmd', game), 0, 'kept', game,
+     after={'weapon-rows.txt': b'# my own rows\r\n', 'weapon-patch-settings.txt': b'ECM_HIDE 400\r\n', 'IFORCE2.dll': OURS})
 run('restore.cmd', game)
 
 game = fresh()
@@ -125,8 +128,8 @@ for path, older in OLDER.items():
     (game / 'weapon-patch.log').write_bytes(b'an old log\r\n')
     before = snapshot(game)
     case(f'an update from {path.parent.name}', run('install.cmd', game), 0, 'Updated in', game,
-         after={**before, 'IFORCE2.dll': OURS})
-    if set(snapshot(game)) != set(before):
+         after={**before, 'IFORCE2.dll': OURS, 'weapon-patch-settings.txt': SHIPPED_SETTINGS})
+    if set(snapshot(game)) != set(before) | {'weapon-patch-settings.txt'}:
         failures.append(f'the update left {sorted(snapshot(game))}')
     updated = snapshot(game)
     case('and again, already current', run('install.cmd', game), 0, 'already this version', game, before=updated)
@@ -136,7 +139,8 @@ for path, older in OLDER.items():
     (game / 'IFORCE2.dll').rename(game / 'IFORCE2o.dll')
     (game / 'IFORCE2.dll').write_bytes(older)
     case(f'an update from {path.parent.name}, no weapon-rows.txt', run('install.cmd', game), 0, 'Updated in', game,
-         after={'IFORCE2.dll': OURS, 'IFORCE2o.dll': ORIGINAL, 'weapon-rows.txt': SHIPPED_ROWS})
+         after={'IFORCE2.dll': OURS, 'IFORCE2o.dll': ORIGINAL, 'weapon-rows.txt': SHIPPED_ROWS,
+                'weapon-patch-settings.txt': SHIPPED_SETTINGS})
 
     game = fresh()
     (game / 'IFORCE2.dll').rename(game / 'IFORCE2o.dll')

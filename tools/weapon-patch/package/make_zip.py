@@ -40,6 +40,7 @@ def make(version, out_dir):
              'restore.cmd': crlf((HERE / 'restore.cmd').read_bytes()),
              'install-files/IFORCE2-standin.dll': dll,
              'install-files/weapon-rows.txt': crlf((TOOLS / 'rows-plain-ppc.txt').read_bytes()),
+             'install-files/weapon-patch-settings.txt': crlf((HERE / 'weapon-patch-settings.txt').read_bytes()),
              'README.md': (TOOLS / 'README.md').read_bytes(),
              'WRITEUP.md': (TOOLS / 'WRITEUP.md').read_bytes(),
              'tools/proxy_install.py': (TOOLS / 'proxy_install.py').read_bytes(),
