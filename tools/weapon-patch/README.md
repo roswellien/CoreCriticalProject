@@ -422,6 +422,30 @@ nor `DESC`.
 the emulator). From reading the code, a weapon then shows as "(null)", but its ammo item passes the null
 on to the lab's list. Neither has been run.
 
+### Shootable missiles, and what's already changed (weapons.zrd, in reader.zbd)
+
+The game can already shoot down a shot in flight: a weapon with `FLYOUT_HEALTH [n]` in `weapons.zrd` gets shots other
+shots can hit (lasers, machine guns, shells, splash), each hit takes its damage off `n`, and at 0 the shot is destroyed
+(docs/weapons.md: the spawn 0x585681, the hand-off 0x583480). The game reads `n` as a whole number (0x5842ad `fild`):
+the one weapon that has it, the turrets' `LRM_BG`, writes `[1.0]`, which reads as 1,065,353,216, so its missiles never
+come down to gunfire (AMS downs missiles another way). `[1]` makes any hit bring one down. Traced in the code, not yet
+seen in a played mission.
+
+The weapons check page has a table for it (`web/index.html`, "Your reader.zbd"; nothing is uploaded):
+
+1. Keep a copy of the game's `zbd/reader.zbd`, modded or not.
+2. Drop it on the table. First it lists what in it differs from the English game's own (1.0 or 1.2): each file, the
+   weapons and turrets added or changed, the shots already shootable, the turrets with `PITCH`. The page holds only
+   checksums of the game's files for this (`make_stock_sums.js` makes them from the game's `reader.zbd`), no game data.
+3. Every weapon that fires a missile is in a row with its health in flight (tick the box above the table for every shot,
+   not only missiles). Type a whole number; empty a box for a shot that can't be shot down.
+4. Click Download reader.zbd and put it in the game's `zbd` folder in place of the old one.
+
+Only `weapons.zrd` changes, and in it only the weapons whose box changed: every other mod in the file is kept.
+`test_missile_edit.py` holds `web/missile-edit.js` to a made-up `reader.zbd` and, when there, the game's own 1.0 and 1.2
+files (the stock table, a modded copy's changes kept through an edit), against `unzbd` and `rezbd`, and runs the page
+in a headless Chrome.
+
 ## What it can't do
 
 - Go past 127 weapons with the stand-in (itself unproven: see What was tested), or 49 with the patched copy, which is 12 new ones. The patched copy has to fit every row

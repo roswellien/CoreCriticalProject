@@ -68,6 +68,27 @@ get_header();
       <a href="https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12">European Union Public Licence 1.2</a>
       (<a href="<?php echo esc_url( get_theme_file_uri( 'assets/js/mech3ax-LICENSE.txt' ) ); ?>">its license text, served with this page</a>), and so is that wasm. The edits on this page are made on the JSON between unpacking and packing.</p>
   </details>
+  <h2 class="display" id="missiles">Your reader.zbd: what's already changed, and shootable missiles</h2>
+  <p>Drop in the game's zbd/reader.zbd, modded or not. First it lists what in it is already changed from
+    the game's own (the 1.0 or 1.2 English release): each file, the weapons and turrets you added or changed, which
+    shots can already be shot down, and which turrets have an up and down limit. Then every weapon that fires a missile
+    is in a table with its FLYOUT_HEALTH: how much damage brings one of its missiles down in flight. Set it,
+    click Download, and you get reader.zbd back with only weapons.zrd changed, and in it only
+    the weapons you changed: every other mod in the file stays as it is. No command line, zip or JSON needed.</p>
+  <div id="missile-edit"><p>This tool needs JavaScript.</p></div>
+  <details class="ge-how">
+    <summary>How this works, and why shots couldn't be shot down before</summary>
+    <p>Everything runs in your browser; your file isn't uploaded. The game can already shoot down a shot in flight: a
+      weapon with FLYOUT_HEALTH gets shots that other shots can hit, and every hit (a laser, a machine gun, a
+      shell, splash) takes its damage off that health; at 0 the shot is destroyed. The game reads that number as a whole
+      number. The one weapon that has it in the game, the turrets' LRM_BG, has it written as
+      1.0, which reads as 1,065,353,216, so those missiles never come down to gunfire (AMS downs them a
+      different way). Written as 1, any hit brings one down. This comes from reading the game's code; it
+      hasn't been checked in a played mission yet.</p>
+    <p>"Already changed" compares each file, each weapon and each turret with the game's own by a checksum: this page
+      holds only those checksums, not the game's data. A file from another language's release may show as changed even
+      if you never touched it.</p>
+  </details>
   <h2 class="display" id="turrets">Edit the turrets (aiTurrets, in reader.zbd)</h2>
   <p>Drop in the game's zbd/reader.zbd and every turret in it shows in a table: its health, how far it turns
     side to side (YAW) and how far it aims up and down (PITCH). Change the numbers in the boxes,
