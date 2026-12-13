@@ -13,6 +13,9 @@ get_header();
   <div class="wrap">
     <div>
       <h1 class="display text"><?php the_title(); ?></h1>
+      <p><strong>For the original 1999 MechWarrior 3</strong> (<code>Mech3.exe</code>, patch 1.2), not for the
+        <a href="<?php echo esc_url( home_url( '/mechwarrior-3/' ) ); ?>">MechWarrior 3 Rebuild</a>: the weapon patch
+        changes the original game, and these tools check and edit the original game's files.</p>
       <p>For MechWarrior 3 1.2 modders. Give it the weapons.json you made with mech3ax's unzbd, and it says what's wrong,
         on which line, and what it does in the game. Add your weapon-rows.txt and the Mech3Msg.dll you play with to check
         your mech-lab rows too, and sounds.zrd.json from the same reader.zbd to check the sound names. Every tool on
