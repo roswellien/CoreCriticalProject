@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mech_model_converter import ConversionError, cockpit, convert, core
+from mech_model_converter import ConversionError, cockpit, cockpit_base, convert, core
 from mech_model_converter.data import CockpitError, identity, multiply, point
 from mech_model_converter.glb import Glb
 from test_mech_model_converter import fixture, glb_bytes, glb_fixture
@@ -597,6 +597,265 @@ bpy.ops.wm.save_as_mainfile(filepath=str(here / 'wrong.blend'))
         with self.assertRaises(CockpitError) as raised:
             self.load("wrong.blend", blender=blender)
         self.assertEqual(raised.exception.code, "cockpit-eye-ambiguous")
+
+
+WHITE = [{"Colored": {"color": {"r": 255, "g": 255, "b": 255}, "alpha": 255}}]
+
+
+class CockpitBaseTests(unittest.TestCase):
+    def setUp(self):
+        self.project, _ = fixture()
+        self.project["cockpit"] = cockpit_section()
+        core._project(self.project)
+
+    def build(self, scene=None, project=None, materials=WHITE, overlays=None, base_scene=None):
+        project = project or self.project
+        core._project(project)
+        hd = cockpit.hd_cockpit(project, scene or cockpit_scene(), Path("."))
+        base = cockpit_base.native_base(
+            project,
+            hd,
+            Path("."),
+            materials=materials,
+            overlays=overlays,
+            base_scene=base_scene,
+            budget=core.Budget(),
+        )
+        return hd, base
+
+    def check(self, hd, base, project=None):
+        project = project or self.project
+        cockpit_base.check_base(
+            base.tree,
+            base.materials,
+            base.images,
+            hd.marks,
+            project["model"],
+            core.cockpit_cage(project),
+            base.first_material,
+        )
+
+    def node(self, base, name):
+        names = [node["name"] for node in base.tree["nodes"]]
+        return base.tree["nodes"][names.index(name)]
+
+    def test_tree_materials_and_images(self):
+        hd, base = self.build()
+        self.check(hd, base)
+        names = [node["name"] for node in base.tree["nodes"]]
+        self.assertEqual(names[:4], ["walker_cage", "grill", "dbase", "g1"])
+        self.assertEqual(
+            names[4:13],
+            ["crack01", "crack02", "crack03", "hcrack01", "hcrack02", "hcrack03"]
+            + ["ding01", "ding02", "ding03"],
+        )
+        self.assertEqual(names[13:], ["cpit_ania"])
+        for node in base.tree["nodes"]:
+            self.assertEqual(node["data"]["Object3d"]["transform"], "Initial")
+            self.assertTrue(node["flags"]["active"])
+        for piece in ("hcrack01", "hcrack02", "hcrack03"):
+            self.assertEqual(self.node(base, piece)["model_index"], -1)
+        self.assertEqual(self.node(base, "cpit_ania")["parent_indices"], [names.index("dbase")])
+        # The input table keeps its indices; the base appends after it.
+        self.assertEqual(base.materials[0], WHITE[0])
+        self.assertEqual(base.first_material, 1)
+        appended = [m["Textured"]["texture_name"] for m in base.materials if "Textured" in m]
+        self.assertEqual(appended, ["walker_ck", "walker_dg", "walker_s0"])
+        glass = [m for m in base.materials if m.get("Colored", {}).get("alpha") == 96]
+        self.assertEqual(len(glass), 1)
+        # zimg flags: crack and ding carry kAlpha so the 3D paths use their alpha plane.
+        self.assertEqual(struct.unpack_from("<I", base.images["walker_ck"])[0], 11)
+        self.assertEqual(struct.unpack_from("<I", base.images["walker_dg"])[0], 11)
+        self.assertEqual(struct.unpack_from("<I", base.images["walker_s0"])[0], 1)
+        self.assertEqual(
+            base.overlays["images"],
+            [
+                {"name": name, "file": f"images/{name}.zimg"}
+                for name in ("walker_ck", "walker_dg", "walker_s0")
+            ],
+        )
+        crack = base.tree["models"][self.node(base, "crack01")["model_index"]]
+        polygon = crack["polygons"][0]
+        self.assertEqual(len(polygon["materials"][0]["uv_coords"]), 4)
+        self.assertEqual(polygon["uvs_ptr"], 1)
+
+    def test_native_image_names_fit_twenty_bytes(self):
+        project = copy.deepcopy(self.project)
+        project["model"] = "abcdefghijklmno"
+        for material in project["cockpit"]["materials"].values():
+            material["output_name"] = material["output_name"].replace("walker", "abcdefghijklmno")
+        hd, base = self.build(project=project)
+        self.check(hd, base, project)
+        self.assertEqual(max(len(name) for name in base.images), 18)
+
+    def test_crack_quad_follows_the_hd_decal_layout(self):
+        import numpy as np
+
+        hd, base = self.build()
+        # Independently evaluated decal_frame/decal_matrix (prepared_cockpits.cpp) for slot 0.
+        glass = np.array([c[0] for c in hd.triangles["Canopy"]])
+        a, b, c = glass
+        centroid = (a + b + c) / 3
+        normal = -centroid / np.linalg.norm(centroid)  # the eye is the origin
+        right = np.cross([0, 1, 0], normal)
+        right /= np.linalg.norm(right)
+        up = np.cross(normal, right)
+        offsets = glass - centroid
+        extent = min(np.ptp(np.append(offsets @ right, 0)), np.ptp(np.append(offsets @ up, 0)))
+        size = 0.4 * extent
+        centre = centroid + normal * (0.02 * size + 0.002)
+        centre += (right * -0.55 + up * 0.30) * 0.4 * extent
+        crack = base.tree["models"][self.node(base, "crack01")["model_index"]]
+        corners = np.array([[v["x"], v["y"], v["z"]] for v in crack["vertices"]])
+        np.testing.assert_allclose(corners.mean(axis=0), centre, atol=2e-6)
+        np.testing.assert_allclose(np.ptp(corners @ right), size, atol=2e-6)
+
+    def test_budget_and_edge_cases(self):
+        project = copy.deepcopy(self.project)
+        project["cockpit"]["base"]["target_triangles"] = 12
+        scene = cockpit_scene()
+        for index in range(4):
+            label = f"Part{index}"
+            project["cockpit"]["materials"][label] = {
+                "color": [0.5, 0.5, 0.5],
+                "output_name": f"walker_part{index}",
+            }
+            for k in range(4):
+                z = index + k * 0.1
+                scene["objects"].append(triangle([(1, 0, z), (0, 1, z), (0, 0, z + 1)], label))
+        with self.assertRaises(CockpitError) as raised:
+            self.build(scene, project)
+        self.assertEqual(raised.exception.code, "cockpit-base-budget")
+        # Every HD material has a role: dbase has no model, and the base is still valid.
+        scene = cockpit_scene()
+        scene["objects"].pop(0)
+        hd, base = self.build(scene)
+        self.check(hd, base)
+        self.assertEqual(self.node(base, "dbase")["model_index"], -1)
+        # A closed screen (normals cancel) faces the eye instead.
+        scene = cockpit_scene()
+        screen = scene["objects"][2]
+        flipped = triangle([(1, -1, 0), (1, -1, 1), (1, 0, 0)], "Screen")
+        scene["objects"].append(flipped)
+        hd, base = self.build(scene)
+        self.check(hd, base)
+        self.assertIsNotNone(screen)
+        # The eye on the glass centroid has no decal frame.
+        with self.assertRaises(CockpitError) as raised:
+            self.build(cockpit_scene(eye=(2, 0, -1 / 3)))
+        self.assertEqual(raised.exception.code, "cockpit-geometry-invalid")
+
+    def test_authored_base(self):
+        project = copy.deepcopy(self.project)
+        project["cockpit"]["base"] = {
+            "mode": "authored",
+            "source": "low.json",
+            "target_triangles": 12,
+        }
+        project["cockpit"]["materials"]["Low paint"] = {
+            "color": [1, 0, 0],
+            "output_name": "walker_low",
+        }
+        base_scene = {
+            "version": 1,
+            "objects": [
+                triangle([(1, 0, 0), (0, 1, 0), (0, 0, 1)], "Low paint", name="Low"),
+                triangle([(2, -1, -1), (2, 1, -1), (2, 0, 1)], "Canopy", name="Low"),
+            ],
+        }
+        hd, base = self.build(project=project, base_scene=base_scene)
+        self.check(hd, base, project)
+        self.assertIn(
+            {"Colored": {"color": {"r": 255, "g": 0, "b": 0}, "alpha": 255}}, base.materials
+        )
+        base_scene["objects"].append(triangle([(1, -1, 0), (1, 0, 0), (1, -1, 1)], "Screen"))
+        with self.assertRaises(CockpitError) as raised:
+            self.build(project=project, base_scene=base_scene)
+        self.assertEqual(raised.exception.code, "cockpit-base-invalid")
+        base_scene["objects"].pop()
+        for _ in range(12):
+            base_scene["objects"].append(triangle([(1, 0, 0), (0, 1, 0), (0, 0, 1)], "Low paint"))
+        with self.assertRaises(CockpitError) as raised:
+            self.build(project=project, base_scene=base_scene)
+        self.assertEqual(raised.exception.code, "cockpit-base-budget")
+
+    def test_inputs(self):
+        translucent = {"Colored": {"color": {"r": 77, "g": 77, "b": 89}, "alpha": 10}}
+        textured = {"Textured": {"texture_name": "walker_paint", "ptr": 0}}
+        hd, base = self.build(materials=[textured, translucent])
+        self.assertEqual(base.materials[:2], [textured, translucent])
+        self.assertEqual(base.first_material, 2)
+        with self.assertRaises(CockpitError) as raised:
+            self.build(materials=[{"Shiny": {}}])
+        self.assertEqual(raised.exception.code, "cockpit-base-invalid")
+        clash = {"version": 1, "images": [{"name": "WALKER_CK", "file": "x.zimg"}]}
+        with self.assertRaises(CockpitError) as raised:
+            self.build(overlays=clash)
+        self.assertEqual(raised.exception.code, "cockpit-base-invalid")
+        kept = {"version": 1, "sounds": [{"name": "s"}], "images": [{"name": "icon", "file": "i"}]}
+        _, base = self.build(overlays=kept)
+        self.assertEqual(base.overlays["sounds"], [{"name": "s"}])
+        self.assertEqual(base.overlays["images"][0], {"name": "icon", "file": "i"})
+
+    def test_self_check_refuses_broken_trees(self):
+        project = copy.deepcopy(self.project)
+        project["cockpit"]["damage"] = []
+        hd, base = self.build()
+        marks = dict(hd.marks, damage=[{"material": "walker_x", "piece": "hcrack02"}])
+
+        def refused(mutate):
+            tree = copy.deepcopy(base.tree)
+            materials = copy.deepcopy(base.materials)
+            mutate(tree, materials)
+            with self.assertRaises(CockpitError) as raised:
+                cockpit_base.check_base(
+                    tree, materials, base.images, marks, "walker", "walker_cage", 1
+                )
+            self.assertEqual(raised.exception.code, "cockpit-self-check")
+
+        def drop_hcrack(tree, materials):
+            tree["nodes"][self.index(tree, "hcrack02")]["name"] = "other"
+
+        def hide_g1(tree, materials):
+            tree["nodes"][self.index(tree, "g1")]["flags"]["active"] = False
+
+        def share_screen(tree, materials):
+            screen = tree["models"][tree["nodes"][self.index(tree, "cpit_ania")]["model_index"]]
+            crack = tree["models"][tree["nodes"][self.index(tree, "crack01")]["model_index"]]
+            crack["polygons"][0]["materials"][0]["material_index"] = screen["polygons"][0][
+                "materials"
+            ][0]["material_index"]
+
+        def no_uvs(tree, materials):
+            crack = tree["models"][tree["nodes"][self.index(tree, "crack01")]["model_index"]]
+            crack["polygons"][0]["materials"][0]["uv_coords"] = None
+
+        def long_name(tree, materials):
+            materials[-1]["Textured"]["texture_name"] = "walker_cpit_screen0"
+
+        for mutate in (drop_hcrack, hide_g1, share_screen, no_uvs, long_name):
+            with self.subTest(mutate=mutate.__name__):
+                refused(mutate)
+
+    @staticmethod
+    def index(tree, name):
+        return [node["name"] for node in tree["nodes"]].index(name)
+
+    def test_eye_precheck(self):
+        box = ((-0.25, -0.25, -0.5), (0.25, 0.25, 0.25))
+        for eye in ([0.5, 0.0, 0.0], [-0.5, 0.0, 0.5]):
+            texts, values = cockpit.format_eye(eye)
+            cockpit_base.eye_precheck(box, texts, values)
+        for eye, code in (
+            ([0.500001, 0, 0], "cockpit-eye-outside"),
+            ([0, 2, 0], "cockpit-eye-default"),
+        ):
+            texts, values = cockpit.format_eye(eye)
+            with self.assertRaises(CockpitError) as raised:
+                cockpit_base.eye_precheck(
+                    ((-5, -5, -5), (5, 5, 5)) if code.endswith("default") else box, texts, values
+                )
+            self.assertEqual(raised.exception.code, code)
 
 
 if __name__ == "__main__":
