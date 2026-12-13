@@ -386,13 +386,10 @@ std::vector<cc::geometry::Material> copy_rigid_materials(
     return materials;
 }
 
-// The model draw context and fog of the current view, for a GPU handoff of
-// `model` drawn for `node`. False without a model matrix.
-static bool current_draw_context(zcls::Node &node, const Model &model,
-                          platform::ModelDrawContext &context, cc::geometry::Fog &fog_state) {
+platform::ModelDrawContext current_model_context(zcls::Node &node) {
     auto &stack = zmth::matrix_stack();
-    if (!stack.top) return false;
     const auto &projection = zmth::projection();
+    platform::ModelDrawContext context;
     context.node = &node;
     context.model_to_world = stack.below().m;
     context.model_to_camera = stack.matrix().m;
@@ -410,13 +407,21 @@ static bool current_draw_context(zcls::Node &node, const Model &model,
       std::copy_n(tint.tint, 3, context.damage_tint_rgb);
       context.damage_tint_weight = tint.tint_weight;
     }
-    context.ordinary = model.count(0) == 0;
-    context.morphing = model.count(0x20) != 0;
+    // Ours (#971): a cockpit root usually has no model of its own; it then
+    // counts as an ordinary, empty model.
+    const Model *model = node.model;
+    context.ordinary = !model || model->count(0) == 0;
+    context.morphing = model && model->count(0x20) != 0;
     context.overlay = draw_state().overlay != 0;
     context.second_pass = draw_state().second_pass != 0;
-    context.source_vertices = model.count(0x14);
-    context.source_polygons = model.count(0x10);
+    context.source_vertices = model ? model->count(0x14) : 0;
+    context.source_polygons = model ? model->count(0x10) : 0;
+    return context;
+}
+
+cc::geometry::Fog current_geometry_fog() {
     const auto &source_fog = render_fog();
+    cc::geometry::Fog fog_state;
     fog_state.enabled = source_fog.on != 0;
     std::copy_n(render_fog_color(), 3, fog_state.color.begin());
     fog_state.near_range = source_fog.near_range;
@@ -426,7 +431,7 @@ static bool current_draw_context(zcls::Node &node, const Model &model,
     const auto edge = render_fog_edge();
     fog_state.edge_start = edge.start;
     fog_state.edge_inverse_range = edge.inverse_range;
-    return true;
+    return fog_state;
 }
 
 bool submit_geometry(zcls::Node &node) {
@@ -441,9 +446,9 @@ bool submit_geometry(zcls::Node &node) {
             throw std::runtime_error("Strict GPU geometry: unsupported model family");
         return false;
     };
-    platform::ModelDrawContext context;
-    cc::geometry::Fog fog_state;
-    if (!current_draw_context(node, model, context, fog_state)) return unsupported();
+    if (!zmth::matrix_stack().top) return unsupported();
+    platform::ModelDrawContext context = current_model_context(node);
+    const cc::geometry::Fog fog_state = current_geometry_fog();
     // Prepared assets own their materials. Admit their rigid draw before stock
     // registration and all native vertex/polygon loops, retaining effect-bearing
     // producers until their side effects have an explicit GPU contract.
@@ -491,9 +496,15 @@ bool submit_detail_walls(zcls::Node &node, const Model &walls,
     PreserveFloat preserve;
     // Stock model packets do not carry sky state; the sky stays on the CPU path.
     if (zvid::draw_state().native_sky) return false;
-    platform::ModelDrawContext context;
-    cc::geometry::Fog fog_state;
-    if (!current_draw_context(node, walls, context, fog_state)) return false;
+    if (!zmth::matrix_stack().top) return false;
+    platform::ModelDrawContext context = current_model_context(node);
+    const cc::geometry::Fog fog_state = current_geometry_fog();
+    // The model counts describe the walls drawn here, not the node's own
+    // terrain model, which the game keeps for simulation.
+    context.ordinary = walls.count(0) == 0;
+    context.morphing = walls.count(0x20) != 0;
+    context.source_vertices = walls.count(0x14);
+    context.source_polygons = walls.count(0x10);
     context.draw_only_detail = true;
     context.detail_slot_heights = &slot_heights;
     if (context.morphing || context.overlay || context.second_pass || !context.ordinary)

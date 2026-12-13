@@ -1,6 +1,7 @@
 #pragma once
 
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
+#include "platform/render3d.h"
 
 #include <cstddef>
 #include <memory>
@@ -29,6 +30,11 @@ std::size_t preflight_rigid_source_bytes(const Model &model);
 RegisteredRigidSource register_rigid_source(const Model &model);
 std::vector<cc::geometry::Material> copy_rigid_materials(
     const Model &model, const cc::geometry::Resource &resource);
+
+// The renderer context and fog for the node on top of the matrix stack, as
+// submit_geometry builds them. The node may have no model (#971).
+platform::ModelDrawContext current_model_context(zcls::Node &node);
+cc::geometry::Fog current_geometry_fog();
 
 // Synchronous rendering handoff. True only after an owned submission succeeds.
 bool submit_geometry(zcls::Node &node);
