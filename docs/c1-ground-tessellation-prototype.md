@@ -66,8 +66,8 @@ GPU subdivides the ground instead, only near the camera.
 - `games/mw3/mod-tools/tests/test_terrain_detail.py`: patches no longer than
   the limit, flagged with their height image; bit-identical points and "may
   move" bits on both sides of a shared edge across models; open borders,
-  texture seams and edges against other terrain stay; whole-repeat texture
-  offsets still move.
+  texture seams, whole-repeat texture offsets and edges against other terrain
+  stay.
 - `mw3ground_tessellation_checks` (CTest): the shaders' edge rules, written
   out in C++ with the same float operations (edge points with a fused
   multiply-add, the worst case a compiler could choose), over 200,000 random
@@ -80,9 +80,12 @@ GPU subdivides the ground instead, only near the camera.
   the GPU's tessellator placing an edge's points identically from both sides
   (the Vulkan specification's invariance rule; the visual check covers it),
   and bit-identical factors between the visible and shadow passes, which
-  measure the camera distance differently (camera space against world space);
-  that changes the shadow surface by far less than the shadow map's 0.1 m
-  texels and 0.05 bias, and opens no gap within either pass. Ground shadow
+  measure the camera distance differently (camera space against world space).
+  Those distances differ only by float rounding, about 1e-7 of their value;
+  a fractional factor then differs by about 1e-5, and the points along an edge
+  move by that fraction of a segment (at most 0.25 m near the camera), a few
+  micrometres, against the shadow map's 0.1 m texels and 0.05 bias. It opens
+  no gap within either pass. Ground shadow
   tiles keep world coordinates, so tiles sharing an edge see identical
   inputs, and the same height samples: patch edges only let displacement
   through where both sides' texture coordinates are bit-identical.
