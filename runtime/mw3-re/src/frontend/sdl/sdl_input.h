@@ -1,9 +1,11 @@
 #pragma once
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "frontend/sdl/sdl_fit.h"
@@ -54,6 +56,7 @@ class SdlInput : public platform::Input {
   int32_t unacquire(Device d) override;
   int32_t keyboard_data(platform::KeyEvent* out, uint32_t* count) override;
   int32_t mouse_state(platform::MouseState* out) override;
+  bool mouse_exact(float* x, float* y) override;  // ours: PRECISE MOUSE (platform.h)
   int32_t joystick_state(platform::JoyState* out) override;
   void set_cooperative_level(Device d, uint32_t flags) override;
   // W54 (ours): mw3.cfg's joystick= (a part of the device's name, any case:
@@ -71,7 +74,9 @@ class SdlInput : public platform::Input {
   const int* axis_slots() const { return slot_; }
   bool unplugged() const { return unplugged_; }
   int32_t joystick_caps(uint32_t* flags, uint32_t* axes) override;
+  bool joystick_arrived() override { return std::exchange(arrived_, false); }
   bool joystick_gamepad() const override { return pad_ != nullptr || (unplugged_ && pad_was_); }
+  void joystick_bound(uint32_t mask) override { bound_ = mask; }
   SDL_Joystick* joystick() const { return joy_; }  // the force feedback's device (sdl_force.h)
   int32_t joystick_object_name(uint32_t ofs, char* name, uint32_t n) override;
   int32_t joystick_set_range(uint32_t ofs, int32_t min, int32_t max) override;
@@ -108,6 +113,8 @@ class SdlInput : public platform::Input {
   const FrameShape* shape = nullptr;
   FrameShape effective_shape() const;
   bool captured() const { return captured_; }
+  // A held mission mouse in a window let go, as the Ctrl+Alt chord does (the browser's lost pointer lock).
+  void let_go();
   bool fitted() const { return shape && (shape->fit || (shape->menu_layout_active && !(in_mission && in_mission()))); }
 
   // FIX (A), ours (docs/input.md, the mouse in a window): in a window the
@@ -126,6 +133,9 @@ class SdlInput : public platform::Input {
   // and zInput's mouse is put where it is, so the panel's lit row, the net
   // editor's picks and the dialogs all point where the player sees.
   std::function<bool()> pointer_free;
+  // Ours: the in-game setup menu up (rekit/sdl/game_menu.h): the mouse let go and the system's cursor shown, in a
+  // mission or a menu, until it closes.
+  std::function<bool()> menu_up;
   bool pointer_is_free() const { return free_; }  // as of the last refresh
   // FIX (A), playtest W4 (sdl_focus.h; docs/input.md, The focus is checked):
   // the window's real focus, asked at every refresh, so a window that came up
@@ -176,6 +186,27 @@ class SdlInput : public platform::Input {
   // Window-pixel motion since the last call, whether or not zInput holds the
   // mouse (for tools such as the free camera; the game reads mouse_state).
   void take_motion(float* x, float* y) { *x = raw_dx_, *y = raw_dy_, raw_dx_ = raw_dy_ = 0; }
+  // Ours (issue #15): what the mouse did over a mission, said in mw3.log at its
+  // end, so a player's log shows where slow motion goes (input.md section 13).
+  struct MotionStats {
+    uint64_t events = 0, small = 0;  // SDL's motion events held by the game; those under a pixel
+    double sdl = 0, counts = 0;      // |x| + |y|: SDL's pixels, the counts handed to zInput
+    double raw = 0;                  // |x| + |y| of the raw source's counts (the Mac's raw mouse)
+    double moved_at_start = 0;       // zInput's `moved` when the mission began
+    float accel_x = 0, accel_y = 0;  // zInput's at its last read (leaving it, CoreState::leave has set the menus' 1.3)
+  };
+  const MotionStats& motion_stats() const { return stats_; }
+
+  // Ours (issue #15, input.md section 14): RAW MOUSE. On, a capture asks SDL
+  // for the mouse's own counts, linear (no SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE)
+  // as DirectInput gave the original; off, the system pointer's speed and
+  // curve (1.1.0 to 1.2.1). SDL's Cocoa motion is the system's either way,
+  // so on the Mac `raw_counts` (sdl_rawmouse.h, GCMouse) gives the counts
+  // since its last call, false with none; while it is silent and SDL moves
+  // (a trackpad, no GCMouse), SDL's motion is taken. Unset: off.
+  std::function<bool()> raw_mouse;
+  std::function<bool(float*, float*)> raw_counts;
+  static constexpr float kRawSilentPx = 16.0f;  // SDL's frame pixels with the raw source silent before SDL's are taken
 
   static constexpr uint32_t kBufferSize = 0x80;  // DIPROP_BUFFERSIZE (0x0051a170)
 
@@ -200,7 +231,9 @@ class SdlInput : public platform::Input {
   void route_wheel(bool eligible);
   void map_axes();
   void neutral(platform::JoyState* out) const;
+  int32_t joystick_result() const;  // issue #16: 0, or "input lost" / "not acquired"
   double pad_axis(int i) const;
+  double trigger(SDL_GamepadAxis a) const { return std::max(0, static_cast<int>(SDL_GetGamepadAxis(pad_, a))) / 32767.0; }
   bool opened_[3] = {};
   bool acquired_[3] = {};
   bool lost_[3] = {};
@@ -225,7 +258,7 @@ class SdlInput : public platform::Input {
   SDL_Keymod chord_held_ = SDL_KMOD_NONE;
   bool chord_armed_ = false, chord_spoiled_ = false;
   bool swallow_[5] = {};  // the recapturing click's buttons, kept from the game until let go
-  // Ours (playtest, Owen): a held mission's mouse comes back with the focus,
+  // Ours (playtest): a held mission's mouse comes back with the focus,
   // no click needed; the click that brought it back (within kActivationNs of
   // the focus) is still not the game's (input.md section 8).
   static constexpr uint64_t kActivationNs = 250000000ull;
@@ -239,7 +272,19 @@ class SdlInput : public platform::Input {
   uint32_t sequence_ = 0;
   bool held_[256] = {};
   float dx_ = 0, dy_ = 0, dz_ = 0;
+  float carry_x_ = 0, carry_y_ = 0;  // ours (PRECISE MOUSE): dx_, dy_'s fractions the last read carried over
+  float exact_x_ = 0, exact_y_ = 0;  // ours: the last read's motion with its fractions (mouse_exact)
   float raw_dx_ = 0, raw_dy_ = 0;
+  bool raw_wanted() const { return raw_mouse && raw_mouse(); }
+  bool raw_source() const { return raw_wanted() && raw_counts; }
+  void take_raw(float rx, float ry, bool got);  // the raw source's counts into dx_, dy_ (or SDL's held, when it is silent)
+  float held_x_ = 0, held_y_ = 0;    // SDL's motion (frame pixels) held while the raw source is in use
+  bool raw_silent_ = false;          // SDL's motion taken: the raw source gave none
+  bool raw_said_ = false;            // The log's line said (once a run)
+  const char* hint_ = nullptr;       // the system scale hint as last set
+  void sync_scale_hint();
+  MotionStats stats_;
+  void motion_report();
   uint8_t buttons_[5] = {};
   uint8_t latched_[5] = {};  // a press not yet read (FIX (A): a click inside one frame)
   InputBindingConfig input_config_;
@@ -270,6 +315,8 @@ class SdlInput : public platform::Input {
   bool pad_was_ = false;    // it was opened as a gamepad
   platform::JoyState last_;  // the last live read
   bool tried_ = false;      // zInput asked for a joystick
+  bool arrived_ = false;    // ours, FIX (B): plugged in with none open (joystick_arrived)
+  uint32_t bound_ = 0;      // ours, FIX (B): the pad's buttons 11..16 bound (joystick_bound)
   std::unique_ptr<ControllerProfileConfig> controller_config_;
   ControllerState controller_state_;
 };

@@ -11,7 +11,11 @@ Visual Studio's headers and libraries.
 - LLVM's clang-cl on the PATH (`scoop install llvm`, or Visual Studio's
   "C++ Clang tools" component).
 - SDL3 and SDL3_ttf: their `-VC.zip` development releases unpacked into
-  `deps\` (git-ignored), e.g. `deps\SDL3-3.4.12`, `deps\SDL3_ttf-3.2.2`.
+  `deps\` (git-ignored), e.g. `deps\SDL3-3.4.20`, `deps\SDL3_ttf-3.2.2`.
+  Then `tools\windows\build_deps_ttf.cmd` builds SDL3_ttf 3.2.2 with
+  FreeType 2.14.3 (as on the Mac and Linux) into `deps\ttf`, which
+  package.cmd requires and build.cmd prefers: the `-VC.zip` DLL's FreeType
+  2.13.2 draws TTF text a few pixels apart (docs/deps.md).
 - Optional, for .ogg, .flac and .mp3 music (without it the music plays
   `.wav` tracks only): SDL3_sound's `SDL3_sound-devel-3.2.0-VC.zip`
   (github.com/icculus/SDL_sound, releases) unpacked into `deps\` as
@@ -39,9 +43,9 @@ to it. `mw3soundcheck --music FILE` plays a music file through the game's
 music player for 3 s and says whether this build decodes it.
 `tools\windows\build.cmd mw3 mw3import` also builds the importer, and its
 build copies FFmpeg's DLLs next to `mw3import.exe`; give a player the two
-exes and all the DLLs in one folder (FFmpeg's are four). On Owen's PC
+exes and all the DLLs in one folder (FFmpeg's are four). On the reference PC
 (2026-10-30): the 19 movies in 29 s; their `.wav` and `.fmv` files are
-the Mac's byte for byte, the `.m1v` differ by FFmpeg build but play either
+The Mac's byte for byte, the `.m1v` differ by FFmpeg build but play either
 way; `--cue` on his MW3 disc image gives track02 (191.9 s) and track03
 (186.1 s).
 
@@ -232,7 +236,16 @@ collects:
   `deps\*` folder's own `LICENSE*`/`COPYING*` files under `licenses\`,
   pl_mpeg's, miniz's, and `licenses\ffmpeg-configuration.txt` (`mw3import
   --version`: FFmpeg's version and configure line, naming the libraries
-  built into its DLLs).
+  built into its DLLs);
+- `portable.txt` (`tools\windows\dist\`), in the portable zip only. After the usual zip, the same folder with
+  `portable.txt` (rekit/portable.h: a copy keeps the player's files in `user-data` beside the programs) becomes
+  `<zip>-portable.zip`, and the mark is deleted again before the Setup is made from the folder (`installer.iss`'s
+  `Excludes` leaves it out too). The usual zip stays unmarked because it is the one every updater fetches: released
+  kits' in-game updates (the catalog's `files.windows`, else the recipe) and launchers' game installs (the catalog's
+  `files`, then `assets`) by exact name, and launchers up to 2.3.3 their own update from any `BattleTech-Launcher-*`
+  ending in `-win64.zip`. None of them strips the mark, so a marked updater zip would turn every copy portable. The
+  portable zip has no catalog, recipe or old-names entry, and its name never ends in `-win64.zip`.
+  `tools/package/test_zip_portable.py` holds `package.cmd`, `installer.iss`, `combined.cmd` and `old_names.py` to that.
 
 **The installer**: then `MW3-Rebuild-Setup-<git describe>.exe` beside the
 zip, made by Inno Setup's compiler from `tools\windows\installer.iss`
@@ -244,11 +257,37 @@ with a Start-menu shortcut to the launcher, mw3launcher.exe ("MechWarrior
 to the read-me, a desktop shortcut to the launcher, "MechWarrior 3" (ticked
 by default), the rebuild's `LICENSE.txt` as its licence page, and
 an uninstaller. The game writes nothing in that folder, so the uninstaller
-leaves `%APPDATA%\MicroProse\MechWarrior 3` (settings, pilots, saves, the
+leaves `%APPDATA%\BattleTech\MechWarrior 3` (settings, pilots, saves, the
 imported movies and music, a disc install) and says so. The same AppId
 every version: a new installer upgrades in place. Without Inno Setup
 `package.cmd` still makes the folder and zip and says no installer was
-made. Inno Setup without administrator rights, through scoop (its extras
+made.
+
+MechWarrior 3 alone's Setup (`/DStem=Mech3`, 2026-11-28, the kit's DESIGN.md,
+Where a game lives) installs into the family folder instead:
+`<root>\MechWarrior 3`, the root being `battletech-root.txt`'s when it is this
+install mode's, else `{autopf}\BattleTech` (only for me by default:
+`PrivilegesRequired=lowest`; all users an option). It writes the folder's mark
+(`rebuild-game-folder.txt`, `game=mw3`), makes `install\` writable by every
+user for an all-users install, and records the folder above as the family
+root (`by=mw3`). The folder page refuses a folder holding anything that is
+not this game's. An earlier MechWarrior 3 alone (the launcher's AppId, all
+users) keeps its scope (found from an only-for-me run, the Setup starts
+again with `/ALLUSERS`). It is installed in place when the Setup runs
+silently with no `/DIR` (an earlier kit's update, which restarts the old
+path) or when it is in a folder the player picked. In its old default,
+`Program Files\MechWarrior 3 Rebuild` (or Program Files (x86), or the user's
+Programs, as the kit's `old_defaults` counts them), it moves: this install
+goes in first, then the old uninstaller removes its own files, the shortcuts
+it took are made again and exact-target taskbar pins are repointed. A copy of
+this AppId left in an old default that way (installed in place by an earlier
+kit's update) moves at its next update, whose Setup gets `/DIR=<family
+root>\MechWarrior 3`: its own uninstaller is now this install's, so the old
+folder loses only the files its `rebuild-files.sha256` names and its old
+`unins000.*`, then the folders left empty; `install\` and anything else stay. The uninstaller
+removes the mark and the folder only when nothing else is left in it.
+
+Inno Setup without administrator rights, through scoop (its extras
 bucket unpacks it into the user's folder, `iscc` on the PATH):
 
     scoop bucket add extras
@@ -284,7 +323,7 @@ that the programs and every DLL load.
 
 
 - The install: `mw3.exe C:\path\to\MechWarrior3`, or an `install=` line in
-  `mw3.cfg` in the write dir (`%APPDATA%\MicroProse\MechWarrior 3\`).
+  `mw3.cfg` in the write dir (`%APPDATA%\BattleTech\MechWarrior 3\`).
 - Any version's data runs (assets.md, Data versions); `mw3` prints which at
   start ("data version 1.2", "1.0", "1.0 with 1.2 files" with the counts, or
   the files that are neither). An install with the 1.2 `Mech3.exe` copied
