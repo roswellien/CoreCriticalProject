@@ -47,8 +47,10 @@
   }
   function tryRead(bytes) { try { return R.readZrd(bytes); } catch (e) { return null; } }
 
-  // A weapon's FLYOUT_HEALTH as the game reads it (0x5842ad: fild, so the value is taken as a whole number):
-  // { state: 'none' | 'works' | 'decimal' | 'zero' | 'odd', text (as the file has it), reads (what the game gets) }.
+  // A weapon's FLYOUT_HEALTH as the game reads it (0x5842ad: fild, so the value is taken as a whole number; the weapon
+  // patch's FLYOUT_HEALTH_DECIMALS reads a decimal as itself):
+  // { state: 'none' | 'works' | 'decimal' | 'zero' | 'odd', text (as the file has it), reads (what the game gets),
+  //   value (what it is with the patch's line) }.
   function health(def) {
     var hit = find(def, KEY);
     if (!hit) return { state: 'none', text: '' };
@@ -57,9 +59,9 @@
     if (x.t === R.FLOAT) {
       var bits = new DataView(new ArrayBuffer(4));
       bits.setFloat32(0, x.v, true);
-      return { state: 'decimal', text: R.numberText(x.v), reads: bits.getInt32(0, true) };
+      return { state: x.v > 0 ? 'decimal' : 'zero', text: R.numberText(x.v), reads: bits.getInt32(0, true), value: x.v };
     }
-    return { state: x.v >= 1 ? 'works' : 'zero', text: String(x.v), reads: x.v };
+    return { state: x.v >= 1 ? 'works' : 'zero', text: String(x.v), reads: x.v, value: x.v };
   }
 
   function brief(v) {
@@ -102,15 +104,20 @@
     return out;
   }
 
-  // The box's own checks: a message, or null.
+  var DECIMAL = /^[+-]?(\d+\.\d*|\.\d+)$/;
+  var NEEDS_LINE = 'needs the weapons patch with the FLYOUT_HEALTH_DECIMALS line in weapon-patch-settings.txt; ' +
+    'without it the game reads a decimal as a whole number of over a billion, and the shot can\'t be shot down.';
+  // The box's own checks: a message, or null. A decimal is allowed; notes() says what it needs.
   function boxError(text) {
     var s = (text || '').trim();
     if (!s) return null;
-    if (/^[+-]?(\d+\.\d*|\.\d+)$/.test(s)) {
-      return '"' + s + '" has a decimal point. The game reads this number as a whole number, so a decimal comes out as ' +
-        'a huge health and the missile can\'t be shot down. Write a whole number, like 1.';
+    if (DECIMAL.test(s)) {
+      var f = Math.fround(Number(s));
+      if (!(f > 0)) return 'Write more than 0. With 0 the shot is shot down the moment it\'s fired; empty the box for a shot that can\'t be shot down.';
+      if (f > MAX) return 'That\'s more than the game can hold (' + MAX + ').';
+      return null;
     }
-    if (!/^[+-]?\d+$/.test(s)) return '"' + s + '" isn\'t a number. Write a whole number, like 1.';
+    if (!/^[+-]?\d+$/.test(s)) return '"' + s + '" isn\'t a number. Write a whole number like 1, or a decimal like 0.1.';
     var n = Number(s);
     if (n < 1) return 'Write 1 or more. With 0 the shot is shot down the moment it\'s fired; empty the box for a shot that can\'t be shot down.';
     if (n > MAX) return 'That\'s more than the game can hold (' + MAX + ').';
@@ -123,22 +130,24 @@
     var err = s === h.text || h.state === 'odd' ? null : boxError(s);  // as the file has it: said below, never blocks the download
     if (err) said.push({ severity: 'error', text: err });
     if (s === h.text && h.state === 'decimal') {
-      said.push({ severity: 'warning', text: 'Written as ' + h.text + ', a decimal: the game reads it as a whole number, ' +
+      said.push({ severity: 'warning', text: 'Written as ' + h.text + ', a decimal: the original game reads it as a whole number, ' +
         h.reads.toLocaleString('en-US') + ', so these shots can\'t be shot down by gunfire (AMS still downs missiles). ' +
-        'Write 1 to make them shootable.' });
+        'With the weapons patch\'s FLYOUT_HEALTH_DECIMALS line it\'s read as ' + h.text + '. Or write 1.' });
+    } else if (!err && s !== h.text && DECIMAL.test(s)) {
+      said.push({ severity: 'warning', text: 'A decimal ' + NEEDS_LINE });
     }
     if (h.state === 'odd') said.push({ severity: 'warning', text: 'Its ' + KEY + ' isn\'t a number in this file, so the table leaves it as it is: ' + h.text });
     return said;
   }
 
-  function put(def, cell) {  // one weapon's FLYOUT_HEALTH to the box: a whole number, or none
+  function put(def, cell) {  // one weapon's FLYOUT_HEALTH to the box: a whole number, a decimal (a float), or none
     var s = (cell || '').trim(), hit = find(def, KEY), h = health(def);
     if (h.state === 'odd' || s === h.text) return;
     if (!s) { if (hit) hit.at.items.splice(hit.i, 2); return; }
-    var n = Number(s), v = { t: R.INT, v: n };
+    var dec = DECIMAL.test(s), n = dec ? Math.fround(Number(s)) : Number(s), v = { t: dec ? R.FLOAT : R.INT, v: n };
     if (hit) {
       var old = valueOf(hit);
-      if (old.items[0].t === R.INT && old.items[0].v === n) return;  // unchanged: not a byte moves
+      if (old.items[0].t === v.t && old.items[0].v === n) return;  // unchanged: not a byte moves
       old.items[0] = v;
     } else def.items.push(str(KEY), list([v]));
   }
@@ -183,8 +192,9 @@
     if (m.shootable.length) {
       out.push({ head: 'Shots that can be shot down (' + KEY + ')', items: m.shootable.map(function (s) {
         var h = s.health;
-        return s.name + ': ' + h.text + (h.state === 'works' ? '' : h.state === 'decimal' ? ' (a decimal, read as ' +
-          h.reads.toLocaleString('en-US') + ': can\'t be shot down)' : h.state === 'zero' ? ' (shot down as it\'s fired)' : ' (not a number)');
+        return s.name + ': ' + h.text + (h.state === 'works' ? '' : h.state === 'decimal' ? ' (a decimal: the original game reads ' +
+          h.reads.toLocaleString('en-US') + ' and it can\'t be shot down; with the weapons patch\'s FLYOUT_HEALTH_DECIMALS, ' +
+          h.text + ')' : h.state === 'zero' ? ' (shot down as it\'s fired)' : ' (not a number)');
       }) });
     }
     if (m.turrets.pitch.length) out.push({ head: 'Turrets with an up and down limit (PITCH; needs the weapons patch) (' + m.turrets.pitch.length + ')', items: m.turrets.pitch });
@@ -218,7 +228,7 @@
 
   var HEADS = [['Weapon', 'The weapon\'s name in weapons.zrd.'],
     ['Fires', 'A missile (it locks on) or another shot (read only).'],
-    ['Health in flight', 'FLYOUT_HEALTH: how much damage brings one of its shots down. Empty: it can\'t be shot down by gunfire. 1: any hit brings it down.']];
+    ['Health in flight', 'FLYOUT_HEALTH: how much damage brings one of its shots down. Empty: it can\'t be shot down by gunfire. 1: one hit from a laser or a gun brings it down; a pulse laser needs a third of a second on it, or a decimal such as 0.1 with the weapons patch.']];
 
   function start(box) {
     var opened = null, edited = [], said = '', busy = false, fileName = 'reader.zbd', all = false;
@@ -281,9 +291,10 @@
 
       work.appendChild(el('h3', 'display', 'Shots that can be shot down'));
       var legend = el('ul', 'wc-notes te-legend');
-      ['Health in flight is how much damage brings one of the weapon\'s shots down. With 1, any hit does: a laser, a machine gun, an autocannon shell, a missile\'s splash.',
+      ['Health in flight is how much damage brings one of the weapon\'s shots down. With 1, one hit does: a laser, a machine gun, an autocannon shell, a missile\'s splash. A model with several missiles in it (miss_lo_4) comes down all at once.',
+        'Pulse lasers are the exception: they do their damage per second while the beam stays on the shot (a Medium Pulse Laser 4 a second, about a tenth of a point a frame), so swept across a missile with 1 they barely scratch it. The other lasers do their whole damage in one touch.',
         'Empty: its shots can\'t be shot down by gunfire (the game\'s default). AMS still downs missiles either way.',
-        'Write a whole number. The game reads this number as a whole number, so a decimal such as 1.0 comes out as over a billion and never works.',
+        'Write a whole number. The original game reads this number as a whole number, so a decimal such as 1.0 comes out as over a billion and never works. With the weapons patch and its FLYOUT_HEALTH_DECIMALS line, a decimal works: 0.1 lets a pulse laser bring a missile down in one frame.',
         'Every other mod in the file is kept: the download changes weapons.zrd only, and in it only the boxes you changed.'
       ].forEach(function (t) { legend.appendChild(el('li', '', t)); });
       work.appendChild(legend);

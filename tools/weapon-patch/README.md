@@ -24,6 +24,7 @@ Made with AI assistance, by Claude.
 | Needs | nothing: the zip's `install.cmd` | Python |
 | Antivirus | **may be flagged** | less likely |
 | A turret's `PITCH` | read | ignored |
+| A decimal `FLYOUT_HEALTH` (`FLYOUT_HEALTH_DECIMALS`) | read | read as a whole number, as the original |
 
 Use the stand-in unless you have a reason not to. Use the patched copy if your antivirus objects, or you want one file
 you can start beside the original.
@@ -46,8 +47,8 @@ start: restore it (below) or take it out of quarantine.
 
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
-To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes three lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
-`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
+To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes four lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
+`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
 
 ### A turret's up and down limits (PITCH)
 
@@ -115,6 +116,30 @@ test 0x4a9530 makes), and farther than `ECM_HIDE` (squared distance, as the sens
 the same arguments. No contact is what the callers already get for one beyond range. Only with the line set are the calls
 changed. It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on
 differs, its log says so and ECM is as in the original. The patched copy doesn't read it.
+
+### A decimal FLYOUT_HEALTH (FLYOUT_HEALTH_DECIMALS)
+
+The game reads a weapon's `FLYOUT_HEALTH` (how much damage brings one of its shots down, below) as a whole number,
+whatever the file says: a decimal such as `[0.5]` or `[1.0]` comes out as over a billion, and the shot can't be shot
+down. So the lowest health that works is 1. That's one hit from a laser or a gun, but a pulse laser does its damage per
+second while the beam stays on the shot (a Medium Pulse Laser 4 a second, about a tenth of a point a frame;
+`docs/discoveries.md`), so swept across a missile it barely scratches it. With the stand-in installed, one line in
+`weapon-patch-settings.txt` has a decimal read as a decimal:
+
+    FLYOUT_HEALTH_DECIMALS
+
+Then `FLYOUT_HEALTH [0.1]` is a tenth of a point, and one frame of any laser or gun brings the shot down. Whole numbers
+read the same with the line or without. It also makes the game's own missile turrets' missiles (`LRM_BG`, written
+`[1.0]`) shootable, as their file meant. Without the line (the file as installed has it behind a `#`), or without the
+file, the game reads it as in the original. An earlier install keeps its own `weapon-patch-settings.txt` when updated,
+so add the line by hand there.
+
+How: the weapon reader (0x583880) loads the value with `fild` at 0x5842cf, whatever its type; the game's own number
+reader (0x556a60) checks the type first (+8: 1 a whole number, 2 a decimal). The stand-in puts a call to its own code
+in place of the `mov eax, [ebx+0x100]` and the `fild` (0x5842c9, nine bytes: the call and four `nop`s). Its code loads a
+decimal with `fld` and anything else with `fild` as before, then does the `mov`. Only with the line set is the code
+changed. It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on
+differs, its log says so and the reader is as in the original. The patched copy doesn't read it.
 
 ### Building it yourself
 
@@ -428,8 +453,11 @@ The game can already shoot down a shot in flight: a weapon with `FLYOUT_HEALTH [
 shots can hit (lasers, machine guns, shells, splash), each hit takes its damage off `n`, and at 0 the shot is destroyed
 (docs/weapons.md: the spawn 0x585681, the hand-off 0x583480). The game reads `n` as a whole number (0x5842ad `fild`):
 the one weapon that has it, the turrets' `LRM_BG`, writes `[1.0]`, which reads as 1,065,353,216, so its missiles never
-come down to gunfire (AMS downs missiles another way). `[1]` makes any hit bring one down. Traced in the code, not yet
-seen in a played mission.
+come down to gunfire (AMS downs missiles another way). `[1]` makes one hit from a laser or a gun bring one down; a model
+with several missiles in it (the LRM15's `miss_lo_4`) comes down all at once. Seen in the original game on 2026-12-13:
+Medium Lasers and lancemates' machine guns brought shootable LRMs down, with AMS off. Pulse lasers barely scratch them
+with `[1]`: they do their damage per second while on the shot. A decimal such as `[0.1]` fixes that, with the stand-in's
+`FLYOUT_HEALTH_DECIMALS` (above).
 
 The weapons check page has a table for it (`web/index.html`, "Your reader.zbd"; nothing is uploaded):
 
@@ -438,7 +466,8 @@ The weapons check page has a table for it (`web/index.html`, "Your reader.zbd"; 
    weapons and turrets added or changed, the shots already shootable, the turrets with `PITCH` (see "What's already
    changed" below).
 3. Every weapon that fires a missile is in a row with its health in flight (tick the box above the table for every shot,
-   not only missiles). Type a whole number; empty a box for a shot that can't be shot down.
+   not only missiles). Type a whole number, or a decimal if the stand-in's `FLYOUT_HEALTH_DECIMALS` is on (the box says
+   so); empty a box for a shot that can't be shot down.
 4. Click Download reader.zbd and put it in the game's `zbd` folder in place of the old one.
 
 Only `weapons.zrd` changes, and in it only the weapons whose box changed: every other mod in the file is kept.
@@ -523,6 +552,14 @@ As of 2026-11-05:
   the game's 0x4a9530 with the arguments as pushed and the stack and saved registers as the exe leaves them. Every bad
   settings line and every relied-on byte that differs leaves ECM as in the original. 19 deliberate breaks were all
   caught. Not yet run in a real game.
+- **FLYOUT_HEALTH_DECIMALS (2026-12-13), in the emulator with the built DLL:** the reader's nine bytes become the call
+  and four `nop`s only with the line set, and nothing else in the exe changes. The reader's own code, run from 0x5842c6
+  to its next jump on made-up values: decimals (0.1, 1.0, 2.5, 0) are stored as themselves and whole numbers (1, 50, -1)
+  as before, the model's pointer is in EAX and the flags as its `test` leaves them, and the stack and saved registers
+  as the exe leaves them. Without the line, every value is stored as the original stores it. Every bad settings line
+  and every relied-on byte that differs leaves the reader as in the original. 16 deliberate breaks were all caught. Not
+  yet run in a real game. (Shootable missiles themselves were, with whole numbers: Medium Lasers and machine guns
+  downed LRMs with `FLYOUT_HEALTH [1]` in the original game, 2026-12-13.)
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
 - **On a real game, the stand-in with the plain PPC:** on the same two exes, 38 weapons, and the PPC fits, saves, reloads and fires. A bad row leaves the game running as usual with a clear

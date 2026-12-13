@@ -1,10 +1,10 @@
 // A stand-in for IFORCE2.dll that adds rows to the mech lab's weapon table in memory, reads a turret's
-// LIMITS / PITCH in aiTurrets.zrd, and hides an ECM mech from its enemies' sensors beyond ECM_HIDE metres
-// (weapon-patch-settings.txt), leaving Mech3.exe untouched on disk. Its exports forward to the renamed
+// LIMITS / PITCH in aiTurrets.zrd, hides an ECM mech from its enemies' sensors beyond ECM_HIDE metres, and reads a
+// decimal FLYOUT_HEALTH as a decimal (both in weapon-patch-settings.txt), leaving Mech3.exe untouched on disk. Its exports forward to the renamed
 // original (iforce2_proxy.def). See ../README.md.
 //
 // It runs before the game's entry point. Whatever goes wrong, it changes nothing, writes why to
-// weapon-patch.log beside it (a line each for the weapons, the turrets and ECM), and lets the game run as it
+// weapon-patch.log beside it (a line each for the weapons, the turrets, ECM and FLYOUT_HEALTH), and lets the game run as it
 // is: it never fails the load.
 #include <windows.h>
 
@@ -587,8 +587,9 @@ static void* __thiscall contact_make(BYTE* record, BYTE* seen, void* offset, DWO
   return ((ContactFn)CONTACT_MAKE)(record, seen, offset, d2, in_sight);
 }
 
-// ECM_HIDE <metres> from the settings' text, split in place; NULL is good, *metres 0 when the line is absent.
-static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* line) {
+// The settings: ECM_HIDE <metres> and FLYOUT_HEALTH_DECIMALS from the text, split in place; NULL is good, *metres
+// and *decimals 0 when their lines are absent.
+static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* decimals, DWORD* line) {
   char* p = text;
   char* end = text + size;
   DWORD i;
@@ -597,6 +598,7 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
     if (c >= 0x7f || (c < 0x20 && c != '\t' && c != '\r' && c != '\n')) return "a character that is not plain text";
   }
   *metres = 0;
+  *decimals = 0;
   *line = 0;
   while (p < end) {
     char* words[2];
@@ -613,7 +615,13 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
     n = split(p, words, 2);
     p = stop + 1;
     if (!n) continue;
-    if (!same(words[0], "ECM_HIDE")) return "not a setting it knows (ECM_HIDE)";
+    if (same(words[0], "FLYOUT_HEALTH_DECIMALS")) {
+      if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";
+      if (*decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";
+      *decimals = 1;
+      continue;
+    }
+    if (!same(words[0], "ECM_HIDE")) return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS)";
     if (n != 2) return "wants ECM_HIDE and a number of metres";
     if (*metres) return "ECM_HIDE is there twice";
     if (!number(words[1], 0, metres) || !*metres || *metres > MAX_ECM_HIDE) return "ECM_HIDE is not 1 to 50000 metres";
@@ -621,20 +629,34 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
   return NULL;
 }
 
-static void apply_ecm(void) {
+// weapon-patch-settings.txt, read once for ECM and FLYOUT_HEALTH: readable 0 when there is none it can read.
+typedef struct {
+  int readable;
+  const char* bad;
+  DWORD line, metres, decimals;
+} Settings;
+
+static void read_settings(Settings* st) {
   char path[MAX_PATH];
   BYTE* text;
-  DWORD size = 0, metres = 0, line = 0, i, at[CONTACT_CALL_COUNT], value[CONTACT_CALL_COUNT];
+  DWORD size = 0;
+  st->readable = 0, st->bad = NULL, st->line = st->metres = st->decimals = 0;
+  if (!beside("weapon-patch-settings.txt", path, sizeof path) || !(text = read_file(path, MAX_SETTINGS_FILE, &size)))
+    return;
+  st->readable = 1;
+  st->bad = parse_settings((char*)text, size, &st->metres, &st->decimals, &st->line);
+  VirtualFree(text, 0, MEM_RELEASE);
+}
+
+static void apply_ecm(const Settings* st) {
+  DWORD metres = st->metres, i, at[CONTACT_CALL_COUNT], value[CONTACT_CALL_COUNT];
   BYTE sizes[CONTACT_CALL_COUNT];
-  const char* bad;
-  if (!beside("weapon-patch-settings.txt", path, sizeof path) || !(text = read_file(path, MAX_SETTINGS_FILE, &size))) {
+  if (!st->readable) {
     log_line("ECM: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
     return;
   }
-  bad = parse_settings((char*)text, size, &metres, &line);
-  VirtualFree(text, 0, MEM_RELEASE);
-  if (bad) {
-    log_line("ECM: no changes: weapon-patch-settings.txt line", line, bad);
+  if (st->bad) {
+    log_line("ECM: no changes: weapon-patch-settings.txt line", st->line, st->bad);
     return;
   }
   if (!metres) {
@@ -656,14 +678,89 @@ static void apply_ecm(void) {
   log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);
 }
 
+
+// ---- FLYOUT_HEALTH: FLYOUT_HEALTH_DECIMALS in weapon-patch-settings.txt ----
+
+// The weapon reader (0x583880) loads FLYOUT_HEALTH's value with fild whatever its type, so a decimal's bits are
+// taken as a whole number (1.0 is 1,065,353,216). The game's own number reader (0x556a60) checks the type first.
+// 0x5842c9's mov eax, [ebx+0x100] and fild [edx+0xc] become a call to flyout_health_load and four nops.
+#define FLYOUT_SITE 0x5842c9u
+
+// Code the hook relies on, as Mech3.exe 1.2 has it: the key, the flag, EDX the value's list, the two
+// instructions replaced, and the test and store after them.
+static const struct { DWORD at, n; BYTE bytes[24]; } FLYOUT_SITES[] = {
+    {0x5842ad, 5, {0xba, 0x20, 0x1f, 0x5f, 0x00}},  // mov edx, "FLYOUT_HEALTH"
+    {0x5f1f20, 14, {'F', 'L', 'Y', 'O', 'U', 'T', '_', 'H', 'E', 'A', 'L', 'T', 'H', 0}},
+    {0x5842bd, 24, {0x8b, 0x4b, 0x6c, 0x83, 0xc9, 0x08, 0x89, 0x4b, 0x6c, 0x8b, 0x50, 0x04, 0x8b, 0x83, 0x00, 0x01,
+                    0x00, 0x00, 0xdb, 0x42, 0x0c, 0x85, 0xc0, 0xd9}},
+    {0x5842d5, 5, {0x9b, 0x80, 0x00, 0x00, 0x00}},  // fstp [ebx+0x80]
+};
+#define FLYOUT_SITE_COUNT (sizeof FLYOUT_SITES / sizeof FLYOUT_SITES[0])
+
+// EDX the value's list (its first item at +8: type, +0xc: value), EBX the definition. A float (type 2) is loaded
+// as it is, anything else with fild as before; then the mov the call replaced.
+__attribute__((naked)) static void flyout_health_load(void) {
+  __asm__(
+      "cmpl $2, 8(%edx)\n\t"
+      "jne 1f\n\t"
+      "flds 12(%edx)\n\t"
+      "jmp 2f\n"
+      "1:\n\t"
+      "fildl 12(%edx)\n"
+      "2:\n\t"
+      "movl 0x100(%ebx), %eax\n\t"
+      "ret");
+}
+
+static int flyout_sites(void) {
+  DWORD i, j;
+  for (i = 0; i < FLYOUT_SITE_COUNT; i++)
+    for (j = 0; j < FLYOUT_SITES[i].n; j++)
+      if (at8(FLYOUT_SITES[i].at + j) != FLYOUT_SITES[i].bytes[j]) return 0;
+  return 1;
+}
+
+static void apply_flyout(const Settings* st) {
+  DWORD at[3], value[3];
+  BYTE sizes[3] = {1, 4, 4};
+  if (!st->readable) {
+    log_line("FLYOUT_HEALTH: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
+    return;
+  }
+  if (st->bad) {
+    log_line("FLYOUT_HEALTH: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+    return;
+  }
+  if (!st->decimals) {
+    log_line("FLYOUT_HEALTH: as in the original: no FLYOUT_HEALTH_DECIMALS line", 0, NULL);
+    return;
+  }
+  if (!flyout_sites()) {
+    log_line("FLYOUT_HEALTH: no changes: the weapon reader differs from Mech3.exe 1.2's", 0, NULL);
+    return;
+  }
+  at[0] = FLYOUT_SITE, value[0] = 0xe8;
+  at[1] = FLYOUT_SITE + 1, value[1] = (DWORD)(ULONG_PTR)flyout_health_load - (FLYOUT_SITE + 5);
+  at[2] = FLYOUT_SITE + 5, value[2] = 0x90909090u;
+  if (!write_sites(at, value, sizes, 3)) {
+    log_line("FLYOUT_HEALTH: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("FLYOUT_HEALTH: a decimal is read as a decimal (FLYOUT_HEALTH_DECIMALS)", 0, NULL);
+}
+
 static void apply(void) {
+  Settings st;
   if (!known_exe()) {
     log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2's)", 0, NULL);
     return;
   }
   apply_weapons();
   apply_turrets();
-  apply_ecm();
+  read_settings(&st);
+  apply_ecm(&st);
+  apply_flyout(&st);
 }
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {

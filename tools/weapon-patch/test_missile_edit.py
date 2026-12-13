@@ -58,10 +58,11 @@ WEAPONS = ['VERSION', [I(2)], 'BALLISTICS', [
     'w_odd', ['LOCK_ON', [I(1)], 'FLYOUT_HEALTH', ['lots']],
     'w_zero', ['FLYOUT_HEALTH', [I(0)]],
     'w_shot', ['DAMAGE', [F(2)], 'FLYOUT', ['MODEL', ['b.flt']]],
+    'w_tiny', ['FLYOUT_HEALTH', [F(1e-7)]],  # its text has an exponent: the box can't take it back, so it's left alone
 ]]
 MADE = [tt.MADE[0], ('weapons.zrd', zrd_bytes([WEAPONS]), (30800, b'C:\\w.TMP', 5, b'')), tt.MADE[1], tt.MADE[2]]
 ROWS = [('w_missile', True, 'none'), ('w_dec', True, 'decimal'), ('w_int', False, 'works'), ('w_odd', True, 'odd'),
-        ('w_zero', False, 'zero'), ('w_shot', False, 'none')]
+        ('w_zero', False, 'zero'), ('w_shot', False, 'none'), ('w_tiny', False, 'decimal')]
 
 
 def made_bytes():
@@ -76,6 +77,11 @@ EDITS = {
     'whole number removed': ({'w_int': ''}, {'w_int': None}),
     'whole number to 50': ({'w_int': ' 50 '}, {'w_int': [I(50)]}),
     'decimal as it was': ({'w_dec': '1.0'}, {}),
+    'missile to 0.1': ({'w_missile': '0.1'}, {'w_missile': [F(0.1)]}),
+    'decimal to 0.5': ({'w_dec': ' 0.5 '}, {'w_dec': [F(0.5)]}),
+    'whole number to a decimal': ({'w_int': '2.5'}, {'w_int': [F(2.5)]}),
+    'whole number to the same as a decimal': ({'w_int': '3.0'}, {'w_int': [F(3.0)]}),
+    'a decimal of 0 ignored': ({'w_missile': '0.0'}, {}),
     'a word ignored': ({'w_missile': 'abc'}, {}),
     'the word in the file left alone': ({'w_odd': '5'}, {}),
     'several': ({'w_missile': '2', 'w_dec': '', 'w_shot': '7', 'w_zero': '1'},
@@ -84,9 +90,13 @@ EDITS = {
 }
 # {name: (weapon, box, [(severity, words in the text)])}
 REVIEWS = {
-    'decimal as it was': ('w_dec', '1.0', [('warning', '1,065,353,216')]),
-    'decimal typed': ('w_missile', '1.5', [('error', 'decimal point')]),
-    'point alone': ('w_missile', '2.', [('error', 'decimal point')]),
+    'decimal as it was': ('w_dec', '1.0', [('warning', 'FLYOUT_HEALTH_DECIMALS line it\'s read as 1')]),
+    'decimal typed': ('w_missile', '1.5', [('warning', 'needs the weapons patch with the FLYOUT_HEALTH_DECIMALS line')]),
+    'a tenth typed': ('w_missile', '0.1', [('warning', 'over a billion')]),
+    'point alone': ('w_missile', '2.', [('warning', 'FLYOUT_HEALTH_DECIMALS')]),
+    'a decimal 0': ('w_missile', '0.0', [('error', 'Write more than 0')]),
+    'a negative decimal': ('w_missile', '-0.5', [('error', 'Write more than 0')]),
+    'a decimal too big': ('w_missile', '3000000000.5', [('error', 'more than the game can hold')]),
     'word': ('w_missile', 'abc', [('error', 'isn\'t a number')]),
     'zero': ('w_missile', '0', [('error', 'Write 1 or more')]),
     'negative': ('w_missile', '-3', [('error', 'Write 1 or more')]),
@@ -236,7 +246,8 @@ def check_made(web, tmp):
             or len(m['files']['missing']) != 176 or m['stock'] or m['base']):
         bad.append(f'made: already changed: {str(m["files"])[:300]}, base {m["base"]}')
     if [(s['name'], s['health']['state']) for s in m['shootable']] != [('w_dec', 'decimal'), ('w_int', 'works'),
-                                                                      ('w_odd', 'odd'), ('w_zero', 'zero')]:
+                                                                      ('w_odd', 'odd'), ('w_zero', 'zero'),
+                                                                      ('w_tiny', 'decimal')]:
         bad.append(f'made: shootable: {m["shootable"]}')
     if m['turrets']['pitch'] != ['t_both', 't_int']:
         bad.append(f'made: turrets with PITCH: {m["turrets"]["pitch"]}')
@@ -354,7 +365,7 @@ def page_runs(node, port, url, original, want_sha):
     bad = []
     fresh, dl0, worded, filled, dl1, undone, dl2 = got[2], got[3], got[5], got[-5], got[-4], got[-2], got[-1]
     orig = hashlib.sha256(original).hexdigest()
-    if fresh['rows'] != 5 or fresh['disabled'] or fresh['bad'] or 'Files the game doesn\'t have (2)' not in fresh['already']:
+    if fresh['rows'] != 6 or fresh['disabled'] or fresh['bad'] or 'Files the game doesn\'t have (2)' not in fresh['already']:
         bad.append(f'page: as dropped, {fresh}')
     if dl0['sha256'] != orig or dl0['name'] != 'reader.zbd':
         bad.append('page: unchanged, the download isn\'t the very same file')
@@ -385,8 +396,12 @@ def copy_web(dst, replace=None):
 
 BREAKS = [  # (file, old, new): parts 1 and 2 must catch each
     ('missile-edit.js', "if (h.state === 'odd' || s === h.text) return;", "if (h.state === 'odd') return;"),
-    ('missile-edit.js', "if (/^[+-]?(\\d+\\.\\d*|\\.\\d+)$/.test(s)) {", "if (false) {"),
-    ('missile-edit.js', "var n = Number(s), v = { t: R.INT, v: n };", "var n = Number(s), v = { t: R.FLOAT, v: n };"),
+    ('missile-edit.js', "    if (DECIMAL.test(s)) {", "    if (false) {"),
+    ('missile-edit.js', "v = { t: dec ? R.FLOAT : R.INT, v: n };", "v = { t: R.INT, v: n };"),
+    ('missile-edit.js', "v = { t: dec ? R.FLOAT : R.INT, v: n };", "v = { t: R.FLOAT, v: n };"),
+    ('missile-edit.js', "if (!(f > 0)) return", "if (!(f >= 0)) return"),
+    ('missile-edit.js', "} else if (!err && s !== h.text && DECIMAL.test(s)) {", "} else if (false) {"),
+    ('missile-edit.js', "if (old.items[0].t === v.t && old.items[0].v === n) return;", "if (old.items[0].v === n) return;"),
     ('missile-edit.js', "return !hasKey(p.def, 'BEAM');", "return true;"),
     ('missile-edit.js', "    if (x.t === R.FLOAT) {", "    if (false) {"),
     ('missile-edit.js', "if (hit) hit.at.items.splice(hit.i, 2);", "if (hit) hit.at.items.splice(hit.i, 1);"),

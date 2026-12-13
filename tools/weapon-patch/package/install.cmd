@@ -50,15 +50,16 @@ echo   weapon-rows.txt was already there, so it was kept as it is.
 if exist "%GAME%\weapon-patch-settings.txt" goto :settings_kept
 copy /b "%SETTINGS%" "%GAME%\weapon-patch-settings.txt" >nul 2>&1
 if errorlevel 1 goto :cant_settings
-echo   weapon-patch-settings.txt holds the patch's settings, such as ECM_HIDE. All are off.
+echo   weapon-patch-settings.txt holds the patch's settings, ECM_HIDE and FLYOUT_HEALTH_DECIMALS. All are off.
 goto :done
 :settings_kept
-echo   weapon-patch-settings.txt was already there, so it was kept as it is.
+echo   weapon-patch-settings.txt was already there, so it was kept as it is. A setting new in this
+echo   version, such as FLYOUT_HEALTH_DECIMALS, can be added to it by hand: README.md says how.
 :done
 echo.
-echo Start the game the way you always do. Each start writes three lines to weapon-patch.log
+echo Start the game the way you always do. Each start writes four lines to weapon-patch.log
 echo in the game folder: how many weapons it added or why it added none, the turrets' PITCH,
-echo and whether ECM_HIDE is on.
+echo whether ECM_HIDE is on, and whether FLYOUT_HEALTH_DECIMALS is.
 echo To undo this, use restore.cmd.
 echo.
 pause

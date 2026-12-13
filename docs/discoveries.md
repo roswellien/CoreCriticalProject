@@ -903,7 +903,9 @@ From the weapon code (weapons.md).
   missiles), gives its missiles health so that gunfire can destroy them in flight: `FLYOUT_HEALTH [1.0]`, one
   point. The loader reads that number as a whole number, so the decimal 1.0 comes out as 1,065,353,216, and no
   hit wears it down. Anti-missile systems still take them out; they don't use health. (0x583880, `zwep_init`.
-  For modders: write FLYOUT_HEALTH as a whole number, `[1]`.)
+  For modders: write FLYOUT_HEALTH as a whole number, `[1]`, or use the weapon patch's `FLYOUT_HEALTH_DECIMALS`,
+  which has a decimal read as a decimal. A player saw `[1]` work in the original game: Medium Lasers and machine guns
+  shot LRMs down, a four-missile model at a time.)
 - **Pulse lasers deal their damage per second; the other lasers deal it once a shot.** Every `BEAM` weapon is
   timed unless its BEAM block says `TIMED_DAMAGE [0]` (0x583880 sets both flags together). The plain and ER
   lasers say so: each shot hands its whole `DAMAGE` to the first thing it touches, even for a single frame. The

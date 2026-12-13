@@ -9,3 +9,15 @@
 # as in the original game.
 #
 # ECM_HIDE 400
+#
+# FLYOUT_HEALTH_DECIMALS: the game reads a weapon's FLYOUT_HEALTH (how much
+# damage brings one of its shots down) as a whole number, so a decimal such as
+# 0.5 or 1.0 comes out as about a billion and the shot can't be shot down.
+# With this line, a decimal is read as a decimal: FLYOUT_HEALTH [0.1] is a
+# tenth of a point, and a pulse laser swept across the shot brings it down.
+# Whole numbers read the same either way. It also makes the game's own
+# missile turret missiles (LRM_BG, FLYOUT_HEALTH [1.0]) shootable, as their
+# file meant.
+# To turn it on, delete the # at the start of the line below.
+#
+# FLYOUT_HEALTH_DECIMALS

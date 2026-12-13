@@ -8,5 +8,6 @@ It replaces only the patch's IFORCE2.dll, and keeps IFORCE2o.dll, your weapon-ro
 weapon-patch-settings.txt (it adds that file if you don't have it yet).
 
 Your weapons are in weapon-rows.txt in the game folder. The patch's settings, such as ECM_HIDE (ECM hides a mech
-from radar beyond a range), are in weapon-patch-settings.txt there, all off until you turn them on: the file says how.
+from radar beyond a range) and FLYOUT_HEALTH_DECIMALS (a decimal FLYOUT_HEALTH such as 0.1 works, so pulse lasers
+can shoot missiles down), are in weapon-patch-settings.txt there, all off until you turn them on: the file says how.
 README.md has the rest, including the warnings.

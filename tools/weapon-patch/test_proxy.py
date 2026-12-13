@@ -3,7 +3,8 @@ kernel32 stubbed and its DllMain run; then the same checks as the on-disk patch,
 really protected, so a stray write faults. Then the turrets' PITCH: the constructor's redirected call run with made-up
 definitions through the game's own reader and turn limits, against the limits 0x4a4b30 builds directly. Then ECM_HIDE:
 the settings file, and the sensors' five contact calls run through the stand-in with made-up mechs. Then its
-refusals, the installer, and breaks of the source, rebuilt each.
+refusals, the installer, and breaks of the source, rebuilt each. Then FLYOUT_HEALTH_DECIMALS: the weapon reader's
+FLYOUT_HEALTH load run on made-up values, with the line and without.
 
     python tools/weapon-patch/test_proxy.py [--base OTHER.exe] [--breaks WORD]
 
@@ -27,8 +28,9 @@ import proxy_install as pi  # noqa: E402
 import test_weapon_patch as t  # noqa: E402
 from original import STACK_TOP  # noqa: E402
 from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UcError  # noqa: E402
-from unicorn.x86_const import (UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDI,  # noqa: E402
-                               UC_X86_REG_EIP, UC_X86_REG_ESI, UC_X86_REG_ESP)
+from unicorn.x86_const import (UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX,  # noqa: E402
+                               UC_X86_REG_EDI, UC_X86_REG_EDX, UC_X86_REG_EFLAGS, UC_X86_REG_EIP, UC_X86_REG_ESI,
+                               UC_X86_REG_ESP)
 
 pw, ROOT = t.pw, t.ROOT
 GAME_DIR = 'C:\\game\\'
@@ -192,14 +194,16 @@ def unchanged(m, what, want_log, turrets=False):
         out.append(f'{what}: memory left allocated')
     out += protections(m, what)
     lines = m.log.split(b'\r\n')
-    if want_log.encode() not in lines[0] or lines[1:] != ([TURRET_LOG_LINE, ECM_NONE_LINE, b''] if turrets else [b'']):
-        out.append(f'{what}: the log says {m.log!r}, wanted {want_log!r}' + (' and the turrets\' and ECM\'s lines'
+    if want_log.encode() not in lines[0] or lines[1:] != ([TURRET_LOG_LINE, ECM_NONE_LINE, FLYOUT_NONE_LINE, b''] if turrets else [b'']):
+        out.append(f'{what}: the log says {m.log!r}, wanted {want_log!r}' + (' and the turrets\', ECM\'s and FLYOUT_HEALTH\'s lines'
                                                                              if turrets else ' on one line'))
     return out
 
 
 TURRET_LOG_LINE = pi.MARKER + b': ' + TURRET_LOG
 ECM_NONE_LINE = pi.MARKER + b': ECM: as in the original: no weapon-patch-settings.txt it can read'
+FLYOUT_NONE_LINE = pi.MARKER + b': FLYOUT_HEALTH: as in the original: no weapon-patch-settings.txt it can read'
+FLYOUT_NO_LINE = pi.MARKER + b': FLYOUT_HEALTH: as in the original: no FLYOUT_HEALTH_DECIMALS line'
 
 
 def hooked(m):
@@ -229,7 +233,7 @@ def check_patched(base_bytes, dll, rows):
     base, patched = t.Machine(base_bytes), proxied()
     out = t.fails('DllMain', patched.main_result, 1)
     out += t.fails('the log', patched.log, pi.MARKER + f': weapons in the lab: {total}\r\n'.encode() + TURRET_LOG_LINE +
-                   b'\r\n' + ECM_NONE_LINE + b'\r\n')
+                   b'\r\n' + ECM_NONE_LINE + b'\r\n' + FLYOUT_NONE_LINE + b'\r\n')
     out += t.fails('the turret call redirected', hooked(patched), True)
     table = patched.r32(0x48490f)
     out += t.fails('the table is alone in memory', list(patched.allocs), [table & ~0xfff])
@@ -522,7 +526,7 @@ def check_turrets(base_bytes, dll):
         out += t.fails(f'{what}: the weapons', lines[0], pi.MARKER + b': weapons in the lab: 38')
         out += t.fails(f'{what}: the turrets\' line', lines[1:],
                        [pi.MARKER + b': turrets: no changes: the turret setup differs from Mech3.exe 1.2\'s',
-                        ECM_NONE_LINE, b''])
+                        ECM_NONE_LINE, FLYOUT_NONE_LINE, b''])
         if any(a in TURRET_REL for a in m.changed()):
             out.append(f'{what}: the turret call changed')
     return out
@@ -654,8 +658,10 @@ def check_ecm(base_bytes, dll):
         lines = m.log.split(b'\r\n')
         out += t.fails(f'{what}: the weapons', lines[0], pi.MARKER + b': weapons in the lab: 38')
         out += t.fails(f'{what}: the turrets', lines[1], TURRET_LOG_LINE)
-        if len(lines) != 4 or want.encode() not in lines[2] or not lines[2].startswith(ecm_line('')):
+        if len(lines) != 5 or want.encode() not in lines[2] or not lines[2].startswith(ecm_line('')):
             out.append(f'{what}: the log says {m.log!r}, wanted an ECM line with {want!r}')
+        elif not lines[3].startswith(pi.MARKER + b': FLYOUT_HEALTH: ') or b'a decimal is read' in lines[3]:
+            out.append(f'{what}: the FLYOUT_HEALTH line says {lines[3]!r}')
         out += t.fails(f'{what}: the calls', ecm_hooked(m), ['game'] * 5)
     shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes().replace(b'\n', b'\r\n')  # as the zip has it
     m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: shipped})
@@ -667,7 +673,7 @@ def check_ecm(base_bytes, dll):
                          (b'ECM_HIDE 50000', 50000), (turned_on, 400)):
         m = Proxied(base_bytes, dll, files={SETTINGS: text})
         want = ecm_line(f'a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres: {metres}')
-        out += t.fails(f'ECM_HIDE {metres}: the log', m.log.split(b'\r\n')[1:], [TURRET_LOG_LINE, want, b''])
+        out += t.fails(f'ECM_HIDE {metres}: the log', m.log.split(b'\r\n')[1:], [TURRET_LOG_LINE, want, FLYOUT_NO_LINE, b''])
         out += t.fails(f'ECM_HIDE {metres}: the calls', ecm_hooked(m), ['stand-in'] * 5)
         stray = [a for a in m.changed() if a not in TURRET_REL and a not in CONTACT_REL]
         if stray:
@@ -698,9 +704,148 @@ def check_ecm(base_bytes, dll):
         what = f'ECM site {site:#x} different'
         out += t.fails(f'{what}: the log', m.log.split(b'\r\n'),
                        [pi.MARKER + b': weapons in the lab: 38', TURRET_LOG_LINE,
-                        ecm_line('no changes: the sensors differ from Mech3.exe 1.2\'s'), b''])
+                        ecm_line('no changes: the sensors differ from Mech3.exe 1.2\'s'), FLYOUT_NO_LINE, b''])
         if any(a in CONTACT_REL for a in m.changed()):
             out.append(f'{what}: a contact call changed')
+    return out
+
+
+# ---- FLYOUT_HEALTH_DECIMALS (iforce2_proxy.c, FLYOUT_HEALTH; docs/discoveries.md) ----
+
+FLYOUT_SITE = 0x5842c9  # mov eax, [ebx+0x100]; fild [edx+0xc]: 9 bytes, the call and four nops
+FLYOUT_REL = {a: 1 for a in range(FLYOUT_SITE, FLYOUT_SITE + 9)}
+READ_FROM, READ_TO = 0x5842c6, 0x5842da  # mov edx, [eax+4] .. the je after the store
+# Each byte the hook relies on (iforce2_proxy.c's FLYOUT_SITES): one differing leaves the reader alone.
+FLYOUT_SITES = (*range(0x5842ad, 0x5842b2), *range(0x5f1f20, 0x5f1f2e), *range(0x5842bd, 0x5842da))
+INT, FLOAT, STRING = 1, 2, 3
+
+
+def flyout_line(text):
+    return pi.MARKER + b': FLYOUT_HEALTH: ' + text.encode()
+
+
+FLYOUT_ON_LINE = flyout_line('a decimal is read as a decimal (FLYOUT_HEALTH_DECIMALS)')
+
+
+def flyout_hooked(m):
+    """What is at the site: 'game' (the original bytes), 'stand-in' (a call into the DLL and four nops), or 'other'."""
+    code = m.cpu.read(FLYOUT_SITE, 9)
+    if code == bytes.fromhex('8b8300010000db420c'):
+        return 'game'
+    to = (FLYOUT_SITE + 5 + m.r32(FLYOUT_SITE + 1)) & 0xffffffff
+    if code[0] == 0xe8 and code[5:] == b'\x90' * 4 and m.dll_base <= to < m.dll_end:
+        return 'stand-in'
+    return 'other'
+
+
+def run_reader(m, kind, value, model=0x5e5e5e5e):
+    """The reader's FLYOUT_HEALTH load as the exe runs it: EAX the key's node (+4 its list: the value's type at +8,
+    the value at +0xc), EBX the definition. Returns (the stored +0x80's bits, EAX, ZF, problems)."""
+    node, lst, d = m.new(0x10), m.new(0x20), m.new(0x200)
+    m.cpu.u32(node + 4, lst)
+    m.cpu.u32(lst + 8, kind)
+    m.cpu.u32(lst + 0xc, value)
+    m.cpu.u32(d + 0x100, model)
+    m.cpu.u32(d + 0x80, 0xdeadbeef)
+    esp = STACK_TOP - 0x2000
+    regs = {UC_X86_REG_ESI: 0x1234567, UC_X86_REG_EDI: 0x7654321, UC_X86_REG_EBP: 0x13579bd}
+    for r, v in regs.items():
+        m.cpu.uc.reg_write(r, v)
+    m.cpu.uc.reg_write(UC_X86_REG_ESP, esp)
+    m.cpu.uc.reg_write(UC_X86_REG_EBX, d)
+    m.cpu.uc.reg_write(UC_X86_REG_EAX, node)
+    m.cpu.uc.emu_start(READ_FROM, READ_TO, count=1_000)
+    out = []
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != READ_TO:
+        out.append('the load did not come back')
+    if m.cpu.uc.reg_read(UC_X86_REG_ESP) != esp:
+        out.append('the stack moved')
+    if any(m.cpu.uc.reg_read(r) != v for r, v in regs.items()) or m.cpu.uc.reg_read(UC_X86_REG_EBX) != d:
+        out.append('a saved register differs')
+    if m.cpu.uc.reg_read(UC_X86_REG_EDX) != lst:
+        out.append('EDX is not the list')
+    zf = bool(m.cpu.uc.reg_read(UC_X86_REG_EFLAGS) & 0x40)
+    return m.r32(d + 0x80), m.eax(), zf, out
+
+
+# Each: what, the item's type and value, the health stored with the line (as a float's bits).
+FLYOUT_CASES = [
+    ('a decimal 0.1', FLOAT, f2u(0.1), f2u(0.1)),
+    ('a decimal 1.0', FLOAT, f2u(1.0), f2u(1.0)),
+    ('a decimal 2.5', FLOAT, f2u(2.5), f2u(2.5)),
+    ('a decimal 0.0', FLOAT, f2u(0.0), f2u(0.0)),
+    ('a whole 1', INT, 1, f2u(1.0)),
+    ('a whole 50', INT, 50, f2u(50.0)),
+    ('a whole -1', INT, 0xffffffff, f2u(-1.0)),
+]
+
+
+def check_flyout(base_bytes, dll):
+    out = []
+    plain = Proxied(base_bytes, dll, [PPC])
+    out += t.fails('no settings: the reader is the game\'s', flyout_hooked(plain), 'game')
+    out += t.fails('no settings: the log', plain.log.split(b'\r\n')[3], FLYOUT_NONE_LINE)
+    refusals = {
+        'an empty file': (b'', 'as in the original: no FLYOUT_HEALTH_DECIMALS line'),
+        'only comments': (b'# FLYOUT_HEALTH_DECIMALS\n', 'as in the original: no FLYOUT_HEALTH_DECIMALS line'),
+        'ECM_HIDE alone': (b'ECM_HIDE 400\n', 'as in the original: no FLYOUT_HEALTH_DECIMALS line'),
+        'with a number': (b'FLYOUT_HEALTH_DECIMALS 1\n', 'no changes: weapon-patch-settings.txt line 1'),
+        'with a word': (b'FLYOUT_HEALTH_DECIMALS on\n', 'wants FLYOUT_HEALTH_DECIMALS alone'),
+        'twice': (b'FLYOUT_HEALTH_DECIMALS\nFLYOUT_HEALTH_DECIMALS\n', 'there twice'),
+        'lower case': (b'flyout_health_decimals\n', 'not a setting it knows'),
+        'a bad ECM_HIDE beside it': (b'FLYOUT_HEALTH_DECIMALS\nECM_HIDE 0\n', 'line 2'),
+        'a word it doesn\'t know': (b'FLYOUT_HEALTH_DECIMALS\nBAP_RANGE 10\n', 'not a setting it knows'),
+    }
+    for what, (text, want) in refusals.items():
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
+        lines = m.log.split(b'\r\n')
+        if len(lines) != 5 or want.encode() not in lines[3] or not lines[3].startswith(flyout_line('')):
+            out.append(f'{what}: the log says {m.log!r}, wanted a FLYOUT_HEALTH line with {want!r}')
+        out += t.fails(f'{what}: the reader', flyout_hooked(m), 'game')
+    shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes().replace(b'\n', b'\r\n')
+    m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: shipped})
+    out += t.fails('the shipped settings: the FLYOUT_HEALTH line', m.log.split(b'\r\n')[3], FLYOUT_NO_LINE)
+    out += t.fails('the shipped settings: the reader', flyout_hooked(m), 'game')
+    turned_on = shipped.replace(b'\r\n# FLYOUT_HEALTH_DECIMALS\r\n', b'\r\nFLYOUT_HEALTH_DECIMALS\r\n')
+    out += t.fails('the shipped settings have the line to turn on', turned_on != shipped, True)
+    both = turned_on.replace(b'# ECM_HIDE 400', b'ECM_HIDE 400')
+    for what, text, ecm in (('the line', b'FLYOUT_HEALTH_DECIMALS\n', False),
+                            ('the line with spaces and a comment', b'  FLYOUT_HEALTH_DECIMALS\t# decimals\r\n', False),
+                            ('the shipped settings turned on', turned_on, False), ('both settings on', both, True)):
+        m = Proxied(base_bytes, dll, files={SETTINGS: text})
+        lines = m.log.split(b'\r\n')
+        out += t.fails(f'{what}: the FLYOUT_HEALTH line', lines[3:], [FLYOUT_ON_LINE, b''])
+        out += t.fails(f'{what}: ECM', ecm_hooked(m), ['stand-in' if ecm else 'game'] * 5)
+        out += t.fails(f'{what}: the reader', flyout_hooked(m), 'stand-in')
+        stray = [a for a in m.changed() if a not in TURRET_REL and a not in FLYOUT_REL and a not in CONTACT_REL]
+        if stray:
+            out.append(f'{what}: a change off the site, at {stray[0]:#x}')
+        out += protections(m, what)
+    # The load itself, with the line and without: a whole number as ever, a decimal as itself only with the line.
+    on = Proxied(base_bytes, dll, files={SETTINGS: b'FLYOUT_HEALTH_DECIMALS\n'})
+    for what, kind, value, want in FLYOUT_CASES:
+        for model in (0x5e5e5e5e, 0):
+            got, eax, zf, problems = run_reader(on, kind, value, model)
+            out += [f'{what}, model {model:#x}: {e}' for e in problems]
+            out += t.fails(f'{what}, model {model:#x}: the health', hex(got), hex(want))
+            out += t.fails(f'{what}, model {model:#x}: EAX the model', eax, model)
+            out += t.fails(f'{what}, model {model:#x}: ZF from the test', zf, model == 0)
+        got = run_reader(plain, kind, value)[0]
+        as_int = struct.unpack('<f', struct.pack('<f', float(struct.unpack('<i', struct.pack('<I', value))[0])))[0]
+        out += t.fails(f'{what} without the line: the game\'s whole number', hex(got), hex(f2u(as_int)))
+    for what, kind in (('a string', STRING), ('a list', 4)):
+        out += t.fails(f'{what}: as the game loads it', hex(run_reader(on, kind, 0x5f1f20)[0]),
+                       hex(run_reader(plain, kind, 0x5f1f20)[0]))
+    # Any one byte the hook relies on different: the reader left alone, the rest as usual.
+    for site in FLYOUT_SITES:
+        def edit(cpu, site=site):
+            cpu.write(site, bytes([cpu.read(site, 1)[0] ^ 1]))
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: b'FLYOUT_HEALTH_DECIMALS\n'}, edit=edit)
+        what = f'FLYOUT_HEALTH site {site:#x} different'
+        out += t.fails(f'{what}: the log', m.log.split(b'\r\n')[3:],
+                       [flyout_line('no changes: the weapon reader differs from Mech3.exe 1.2\'s'), b''])
+        if any(a in FLYOUT_REL for a in m.changed()):
+            out.append(f'{what}: the reader changed')
     return out
 
 
@@ -708,6 +853,7 @@ def suite(base_bytes, dll):
     out = check_exports(dll)
     out += check_turrets(base_bytes, dll)
     out += check_ecm(base_bytes, dll)
+    out += check_flyout(base_bytes, dll)
     for rows in ([PPC], TWO):
         out += check_patched(base_bytes, dll, rows)
     many = [dict(PPC, name=f'G{i}', tech=3, ammo=True) for i in range(pw.MAX_ROWS_PROXY - pw.OLD_ROWS)]
@@ -783,9 +929,25 @@ BREAKS = COUNT_BREAKS + [
     ('ECM: an argument changed', '(record, seen, offset, d2, in_sight);', '(record, seen, offset, d2, in_sight & 0xff);'),
     ('ECM: twice taken', 'if (*metres) return "ECM_HIDE is there twice";', ''),
     ('ECM: the range unchecked', ' || *metres > MAX_ECM_HIDE', ''),
-    ('ECM: any word taken', 'if (!same(words[0], "ECM_HIDE")) return "not a setting it knows (ECM_HIDE)";', ''),
+    ('ECM: any word taken', 'if (!same(words[0], "ECM_HIDE")) return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS)";', ''),
     ('ECM: the line lost', 'log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);', ''),
-    ('ECM left out', '  apply_ecm();\n', '\n'),
+    ('ECM left out', '  apply_ecm(&st);\n', '\n'),
+    ('FLYOUT: the hook not put in', 'if (!write_sites(at, value, sizes, 3)) {', 'if (0) {'),
+    ('FLYOUT: the sites unchecked', 'if (!flyout_sites()) {', 'if (0) {'),
+    ('FLYOUT: the string unchecked', "{0x5f1f20, 14, {'F', 'L', 'Y', 'O', 'U', 'T', '_', 'H', 'E', 'A', 'L', 'T', 'H', 0}},", ''),
+    ('FLYOUT: the store unchecked', '{0x5842d5, 5, {0x9b, 0x80, 0x00, 0x00, 0x00}},', ''),
+    ('FLYOUT: a decimal loaded as a whole number', '"flds 12(%edx)\\n\\t"', '"fildl 12(%edx)\\n\\t"'),
+    ('FLYOUT: every type loaded as a decimal', '"jne 1f\\n\\t"', '"nop\\n\\t"'),
+    ('FLYOUT: the type read from the value', '"cmpl $2, 8(%edx)\\n\\t"', '"cmpl $2, 12(%edx)\\n\\t"'),
+    ('FLYOUT: the model not loaded', '"movl 0x100(%ebx), %eax\\n\\t"', '"xorl %eax, %eax\\n\\t"'),
+    ('FLYOUT: no nops after the call', 'value[2] = 0x90909090u;', 'value[2] = 0x9090900cu;'),
+    ('FLYOUT: the call misaimed', '(FLYOUT_SITE + 5);', '(FLYOUT_SITE + 4);'),
+    ('FLYOUT: twice taken', 'if (*decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";', ''),
+    ('FLYOUT: a value taken', 'if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";', ''),
+    ('FLYOUT: on without the line', 'if (!st->decimals) {', 'if (0) {'),
+    ('FLYOUT: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_HEALTH: no changes', '  if (0) {\n    log_line("FLYOUT_HEALTH: no changes'),
+    ('FLYOUT: the line lost', 'log_line("FLYOUT_HEALTH: a decimal is read as a decimal (FLYOUT_HEALTH_DECIMALS)", 0, NULL);', ''),
+    ('FLYOUT left out', '  apply_flyout(&st);\n', '\n'),
 ]
 
 
