@@ -69,6 +69,22 @@ canvas {
 #viewport.placing canvas {
     cursor: crosshair;
 }
+#aim-handle {
+    position: absolute;
+    z-index: 2;
+    transform: translate(-50%, -50%);
+    width: 1.1rem;
+    height: 1.1rem;
+    padding: 0;
+    border: 2px solid #433719;
+    border-radius: 50%;
+    background: #ffcf59;
+    cursor: grab;
+    touch-action: none;
+}
+#aim-handle:active {
+    cursor: grabbing;
+}
 #empty {
     position: absolute;
     inset: 45% 1rem auto;
@@ -176,4 +192,13 @@ select:disabled,
         border-left: 0;
         border-top: 1px solid #373341;
     }
+}
+
+.pin.headlight-pin {
+    border-color: #ffcf59;
+    color: #ffcf59;
+}
+
+#firepoint-field[hidden] {
+    display: none;
 }
