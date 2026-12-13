@@ -162,14 +162,14 @@ private:
 };
 
 // The fires burning now, from the burning-fire sprites drawn each frame. One
-// wreck draws its fire as a column of sprites, side by side and stacked up;
-// those within the same distance across the ground as a blast's
-// (kSameBlastPerRadius times the larger radius, at least
-// kMinSameFireDistance), whatever their height, are one fire. A fire keeps
+// wreck draws its fire as many small flames (0.7 to 3.4 m across in c1m2)
+// that rise as they burn, spread several metres around it; those within
+// kSameBlastPerRadius times the larger radius across the ground, and never
+// less than kMinSameFireDistance, whatever their height, are one fire. A fire keeps
 // the place across the ground it was first seen at, so its flames do not
 // wander as sprites come and go, stands on the bottom of its lowest sprite,
 // and is forgotten once no sprite of it was drawn for kFireForgetSeconds.
-inline constexpr float kMinSameFireDistance = 6.0f;
+inline constexpr float kMinSameFireDistance = 12.0f;
 inline constexpr double kFireForgetSeconds = 0.5;
 inline constexpr std::size_t kMaxFires = 32;
 

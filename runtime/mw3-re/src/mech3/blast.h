@@ -83,6 +83,9 @@ struct ActiveBlast {
   // The ground under the blast where it started, kept while it follows a
   // node; not a number for the old estimate from its place (0.6 R under it).
   float ground = std::numeric_limits<float>::quiet_NaN();
+  // The game still draws this wreck's fire (Render3D::burning_fires): its
+  // flames keep burning past kBlastLifetime, under rising smoke.
+  bool wreck_burning = false;
 };
 
 // Whether two reported deaths are always separate blasts: each vehicle,

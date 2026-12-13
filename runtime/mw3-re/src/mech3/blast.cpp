@@ -608,11 +608,9 @@ constexpr std::uint64_t kSheetSalt = 64;
 // (owner, 2026-12-13). Its size R is the sprite's radius times this, kept
 // within the bounds; the flames and plume are then sized in R like a blast's.
 constexpr float kWreckFirePerSpriteRadius = 1.6f;
-constexpr float kMinWreckFireRadius = 2.5f;
+constexpr float kMinWreckFireRadius = 4.0f;
 constexpr float kMaxWreckFireRadius = 10.0f;
 constexpr float kWreckFlameSize = 0.75f;
-constexpr float kWreckPlumeSize = 1.4f;
-constexpr float kWreckPlumeOpacity = 0.7f;
 constexpr std::uint64_t kWreckFireSalt = 96;
 // A new fire fades in over this long rather than popping in.
 constexpr float kWreckFireFadeIn = 0.5f;
@@ -644,6 +642,13 @@ float fade_in(float t, float start, float seconds) {
   return std::clamp((t - start) / seconds, 0.0f, 1.0f);
 }
 
+// A burning fire's smoke: plumes this many times the flames' size, at this
+// opacity; a blast's start this long before its own flames would have gone
+// out.
+constexpr float kPlumePerFlame = 1.9f;
+constexpr float kPlumeOpacity = 0.7f;
+constexpr float kPlumeLead = 3.0f;
+
 class SheetBlast {
  public:
   // `ground` is the height of the ground under the blast: the clips that
@@ -651,6 +656,9 @@ class SheetBlast {
   SheetBlast(const platform::Blast& b, float radius, float t, float ground, Collector& out)
       : b_(b), radius_(radius), t_(t), ground_(ground), out_(out) {}
   float ground() const { return ground_; }
+  // The wreck is still burning in the game (Render3D::burning_fires): its
+  // flames keep going past their end, with smoke rising over them.
+  void keep_burning(bool burning) { keep_burning_ = burning; }
 
   // `sheet` playing from `start`, centred on `centre`, faded by `opacity`.
   void play(platform::BlastSheet sheet, SheetPart part, float start, const float centre[3], float size,
@@ -699,11 +707,31 @@ class SheetBlast {
 
   // A fire left burning on the ground from `start` to `end`: it flares up
   // over a third of a second and dies down over its last second and a half.
+  // While the game's wreck keeps burning (keep_burning) the flames do not die
+  // down at `end`, and from a few seconds before it pale smoke plumes take
+  // turns rising over them, as the blast's own smoke thins away.
   void burn(float start, float end, float size) {
-    if (t_ < start || t_ >= end) return;
+    if (t_ < start || (t_ >= end && !keep_burning_)) return;
     const float fade_in = std::min(1.0f, (t_ - start) / 0.3f);
-    const float fade_out = std::min(1.0f, (end - t_) / 1.5f);
+    const float fade_out = keep_burning_ ? 1.0f : std::min(1.0f, (end - t_) / 1.5f);
     play_on_ground(platform::BlastSheet::FlamesBurning, SheetPart::Flames, start, size, fade_in * fade_out);
+    if (keep_burning_) burning_plumes(end - kPlumeLead, size);
+  }
+
+  // Two pale plumes taking turns from `start`, each rising and breaking up
+  // over its clip, for a fire that keeps burning.
+  void burning_plumes(float start, float flame_size) {
+    using platform::BlastSheet;
+    if (t_ < start) return;
+    const float plume_seconds = platform::blast_sheet_info(BlastSheet::SmokeWisp).seconds;
+    const float since = t_ - start;
+    const float first = std::min(1.0f, since / 2.0f);
+    for (int k = 0; k < 2; ++k) {
+      const float phase = std::fmod(since + 0.5f * plume_seconds * static_cast<float>(k), plume_seconds);
+      const float ends = std::min(1.0f, phase / 0.8f) * std::min(1.0f, (plume_seconds - phase) / 0.8f);
+      play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, t_ - phase, flame_size * kPlumePerFlame,
+                     first * ends * kPlumeOpacity);
+    }
   }
 
 
@@ -727,6 +755,7 @@ class SheetBlast {
 
   const platform::Blast& b_;
   float radius_, t_, ground_;
+  bool keep_burning_ = false;
   Collector& out_;
 };
 
@@ -806,9 +835,10 @@ void sheet_mushroom(const platform::Blast& b, float radius, float t, SheetBlast&
 }
 
 void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, float t, float ground,
-                     Collector& out) {
+                     bool wreck_burning, Collector& out) {
   using platform::BlastSheet;
   SheetBlast blast(b, radius, t, ground, out);
+  blast.keep_burning(wreck_burning);
   switch (type) {
     case BlastType::Component:
     {
@@ -1059,7 +1089,7 @@ std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const Flame
                                            bool sheets) {
   std::vector<BlastParticle> particles;
   const float t = now - blast.start;
-  if (!(t >= 0.0f) || t >= kBlastLifetime) return particles;
+  if (!(t >= 0.0f) || (t >= kBlastLifetime && !blast.wreck_burning)) return particles;
   const float radius = std::clamp(blast.blast.radius, kMinRadius, kMaxRadius);
   const Style& style = style_for(blast.type);
   Collector out(view, particles);
@@ -1068,11 +1098,12 @@ std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const Flame
     // over: its fire and dust stay on the ground, not a fixed height under
     // the torso, which ends up below ground once the mech lies down.
     const float ground = std::isfinite(blast.ground) ? blast.ground : ground_under(blast.blast, radius);
-    add_sheet_blast(blast.blast, blast.type, radius, t, ground, out);
+    add_sheet_blast(blast.blast, blast.type, radius, t, ground, blast.wreck_burning, out);
     // Sparks stay drawn by the shader: a sheet cannot throw them about.
     add_sparks(blast.blast, radius, t, style, out);
     return particles;
   }
+  if (t >= kBlastLifetime) return particles;  // the procedural look has no lasting fire
   add_smoke(blast.blast, radius, t, style, out);
   add_dust(blast.blast, radius, t, style, out);
   if (style.mushroom) add_mushroom(blast.blast, radius, t, out);
@@ -1115,8 +1146,8 @@ std::vector<BlastParticle> wreck_fire_particles(const platform::Blast& fire, con
   for (int k = 0; k < 2; ++k) {
     const float phase = std::fmod(now + offset + 0.5f * plume_seconds * static_cast<float>(k), plume_seconds);
     const float ends = std::min(1.0f, phase / 0.8f) * std::min(1.0f, (plume_seconds - phase) / 0.8f);
-    blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, now - phase, kWreckPlumeSize,
-                         opacity * ends * kWreckPlumeOpacity);
+    blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, now - phase, kWreckFlameSize * kPlumePerFlame,
+                         opacity * ends * kPlumeOpacity);
   }
   return particles;
 }
@@ -1202,11 +1233,6 @@ void draw_blasts() {
     for (std::size_t i = 0; i < count; ++i) add(incoming[i], BlastType::Sprite, "sprite");
     if (count < 16) break;
   }
-  active.erase(std::remove_if(active.begin(), active.end(),
-                              [&](const ActiveBlast& b) { return now - b.start >= kBlastLifetime; }),
-               active.end());
-  if (active.size() > kMaxActiveBlasts)
-    active.erase(active.begin(), active.begin() + static_cast<std::ptrdiff_t>(active.size() - kMaxActiveBlasts));
   // Blasts that move with a node take its position this frame. Only the
   // position changes: the time since the start, and so every closed-form
   // part of the blast, is unchanged.
@@ -1225,12 +1251,54 @@ void draw_blasts() {
     std::vector<std::pair<std::uint64_t, float>> kept;
     for (std::size_t i = 0; i < fire_count; ++i) {
       float first = now;
+      bool known = false;
       for (const auto& seen : fire_first_seen)
-        if (seen.first == fires[i].id && seen.second <= now) first = seen.second;
+        if (seen.first == fires[i].id && seen.second <= now) first = seen.second, known = true;
       kept.emplace_back(fires[i].id, first);
+      if (!known) {
+        char line[160];
+        std::snprintf(line, sizeof line, "fire id=%llu ground=(%.1f, %.1f, %.1f) sprite_radius=%.2f",
+                      static_cast<unsigned long long>(fires[i].id), fires[i].position[0], fires[i].position[1],
+                      fires[i].position[2], fires[i].radius);
+        renderer->note_blast(line);
+      }
+    }
+    for (const auto& seen : fire_first_seen) {
+      bool still = false;
+      for (const auto& k : kept) still = still || k.first == seen.first;
+      if (still) continue;
+      char line[96];
+      std::snprintf(line, sizeof line, "fire out id=%llu after %.1f s", static_cast<unsigned long long>(seen.first),
+                    now - seen.second);
+      renderer->note_blast(line);
     }
     fire_first_seen.swap(kept);
   }
+  // A fire at a wreck whose own blast leaves flames (a vehicle's or a fallen
+  // mech's, SheetBlast::burn) is that blast's: the blast keeps burning for as
+  // long as the game's fire does, and the fire is not drawn again on its own.
+  std::vector<bool> fire_of_blast(fire_count, false);
+  for (ActiveBlast& blast : active) {
+    blast.wreck_burning = false;
+    if (wreck_burn_end(blast.type) <= 0.0f) continue;
+    const float reach = std::max(kMinSameBlastDistance, kSameBlastPerRadius * blast.blast.radius);
+    for (std::size_t i = 0; i < fire_count; ++i) {
+      // Across the ground: the blast follows the wreck's torso, the fire
+      // gives the ground's height.
+      const float dx = blast.blast.position[0] - fires[i].position[0];
+      const float dz = blast.blast.position[2] - fires[i].position[2];
+      if (dx * dx + dz * dz >= reach * reach) continue;
+      blast.wreck_burning = true;
+      fire_of_blast[i] = true;
+    }
+  }
+  active.erase(std::remove_if(active.begin(), active.end(),
+                              [&](const ActiveBlast& b) {
+                                return now - b.start >= kBlastLifetime && !b.wreck_burning;
+                              }),
+               active.end());
+  if (active.size() > kMaxActiveBlasts)
+    active.erase(active.begin(), active.begin() + static_cast<std::ptrdiff_t>(active.size() - kMaxActiveBlasts));
   if (active.empty() && fire_count == 0) return;
   const FlameView view = current_flame_view();
   std::vector<BlastParticle> smoke, fire;
@@ -1239,22 +1307,8 @@ void draw_blasts() {
       (particle.kind == platform::EffectSpriteKind::BlastFire ? fire : smoke).push_back(particle);
   }
   for (std::size_t i = 0; i < fire_count; ++i) {
-    float opacity = std::min(1.0f, (now - fire_first_seen[i].second) / kWreckFireFadeIn);
-    // A wreck whose own blast still burns (a vehicle's or a fallen mech's
-    // flames, SheetBlast::burn) waits for those to die down, then takes over
-    // as they fade, so the fire is never drawn twice.
-    for (const ActiveBlast& blast : active) {
-      const float burn_end = wreck_burn_end(blast.type);
-      if (burn_end <= 0.0f) continue;
-      const float reach = std::max(kMinSameBlastDistance, kSameBlastPerRadius * blast.blast.radius);
-      float distance2 = 0.0f;
-      for (int c = 0; c < 3; ++c) {
-        const float d = blast.blast.position[c] - fires[i].position[c];
-        distance2 += d * d;
-      }
-      if (distance2 >= reach * reach) continue;
-      opacity = std::min(opacity, std::clamp((now - blast.start - (burn_end - 1.5f)) / 1.5f, 0.0f, 1.0f));
-    }
+    if (fire_of_blast[i]) continue;
+    const float opacity = std::min(1.0f, (now - fire_first_seen[i].second) / kWreckFireFadeIn);
     for (BlastParticle& particle : wreck_fire_particles(fires[i], view, now, opacity))
       (particle.kind == platform::EffectSpriteKind::BlastFire ? fire : smoke).push_back(particle);
   }
