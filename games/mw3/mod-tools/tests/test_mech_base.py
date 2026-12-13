@@ -168,7 +168,7 @@ class MechBaseTests(unittest.TestCase):
 
         # A chained table (the cockpit converter appends after this one) can hold Textured
         # and translucent entries; an opaque face never borrows either.
-        textured = {"Textured": {"texture_name": "walker_s0", "ptr": 0}}
+        textured = {"Textured": {"texture_name": "walker_s0", "ptr": 1}}
         translucent = {"Colored": {"color": {"r": 10, "g": 20, "b": 30}, "alpha": 96}}
         opaque = {"Colored": {"color": {"r": 40, "g": 50, "b": 60}, "alpha": 255}}
         materials = [textured, translucent, opaque]

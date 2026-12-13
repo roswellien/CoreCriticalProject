@@ -781,13 +781,14 @@ class CockpitBaseTests(unittest.TestCase):
 
     def test_inputs(self):
         translucent = {"Colored": {"color": {"r": 77, "g": 77, "b": 89}, "alpha": 10}}
-        textured = {"Textured": {"texture_name": "walker_paint", "ptr": 0}}
+        textured = {"Textured": {"texture_name": "walker_paint", "ptr": 1}}
         hd, base = self.build(materials=[textured, translucent])
         self.assertEqual(base.materials[:2], [textured, translucent])
         self.assertEqual(base.first_material, 2)
-        with self.assertRaises(CockpitError) as raised:
-            self.build(materials=[{"Shiny": {}}])
-        self.assertEqual(raised.exception.code, "cockpit-base-invalid")
+        for bad in ([{"Shiny": {}}], [{"Textured": {"texture_name": "walker_paint", "ptr": 0}}]):
+            with self.subTest(materials=bad), self.assertRaises(CockpitError) as raised:
+                self.build(materials=bad)
+            self.assertEqual(raised.exception.code, "cockpit-base-invalid")
         clash = {"version": 1, "images": [{"name": "WALKER_CK", "file": "x.zimg"}]}
         with self.assertRaises(CockpitError) as raised:
             self.build(overlays=clash)
@@ -833,7 +834,11 @@ class CockpitBaseTests(unittest.TestCase):
         def long_name(tree, materials):
             materials[-1]["Textured"]["texture_name"] = "walker_cpit_screen0"
 
-        for mutate in (drop_hcrack, hide_g1, share_screen, no_uvs, long_name):
+        def null_pointer(tree, materials):
+            # The mechlib reader reads a texture name only after a non-zero ptr.
+            materials[-1]["Textured"]["ptr"] = 0
+
+        for mutate in (drop_hcrack, hide_g1, share_screen, no_uvs, long_name, null_pointer):
             with self.subTest(mutate=mutate.__name__):
                 refused(mutate)
 
@@ -991,6 +996,31 @@ class CockpitCommandTests(unittest.TestCase):
         self.assertIn("mech-cockpit-converter: --materials-input: cockpit-base-invalid", bad.stderr)
         usage = subprocess.run(base, capture_output=True, text=True, check=False)
         self.assertEqual(usage.returncode, 2)
+
+
+class BastionFixtureTests(unittest.TestCase):
+    def test_bastion_fixture_is_current(self):
+        """tests/fixtures/complete-mech is generated; rerun tools/packs/make_bastion_fixture.py
+        after changing the generator or the cockpit converter."""
+        fixture_root = REPO / "tests/fixtures/complete-mech"
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "complete-mech"
+            command = [sys.executable, "-B", str(REPO / "tools/packs/make_bastion_fixture.py")]
+            result = subprocess.run(
+                command + ["--output", str(generated)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            names = sorted(p.relative_to(generated) for p in generated.rglob("*") if p.is_file())
+            self.assertIn(Path("payload/visuals/cockpit.bwmesh"), names)
+            for name in names:
+                with self.subTest(file=str(name)):
+                    checked_in = fixture_root / name
+                    self.assertTrue(checked_in.is_file(), f"{name} is missing; rerun the generator")
+                    self.assertEqual(
+                        (generated / name).read_bytes(),
+                        checked_in.read_bytes(),
+                        f"{name} drifted; rerun tools/packs/make_bastion_fixture.py",
+                    )
 
 
 if __name__ == "__main__":

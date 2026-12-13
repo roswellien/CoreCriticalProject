@@ -226,6 +226,13 @@ def _model(polygons):
     }
 
 
+def textured(name):
+    """A Textured material record. The mechlib reader reads the texture name only when
+    `ptr` is non-zero (cls_mechlib.cpp read_material); stock tables hold the original
+    pointer there, so any non-zero value marks "a name follows"."""
+    return {"Textured": {"texture_name": name, "ptr": 1}}
+
+
 def zimg(width, height, rgb565, alpha=None):
     """A named-overlay zimg: flags 0x01 opaque, or 0x0b with an alpha plane (kAlpha set so
     the 3D paths use it). Rows run top to bottom."""
@@ -491,14 +498,22 @@ def check_materials_input(materials):
                 "Colored needs color r, g, b and alpha 0-255",
             )
         else:
-            textured = entry.get("Textured")
+            record = entry.get("Textured")
             require_cockpit(
-                isinstance(textured, dict)
-                and isinstance(textured.get("texture_name"), str)
-                and type(textured.get("ptr")) is int,
+                isinstance(record, dict)
+                and isinstance(record.get("texture_name"), str)
+                and type(record.get("ptr")) is int,
                 where,
                 invalid,
                 "not Colored or Textured",
+            )
+            # The game reads a Textured name only after a non-zero ptr; with 0 the name is
+            # read as the next material and the whole table is dropped.
+            require_cockpit(
+                record["ptr"] != 0,
+                where,
+                invalid,
+                "Textured ptr must be non-zero, or the game cannot read the table",
             )
 
 
@@ -657,7 +672,7 @@ def native_base(
         name = picture_names[kind]
         width, height, colours, alpha = picture
         zimgs[name] = zimg(width, height, colours, alpha)
-        materials.append({"Textured": {"texture_name": name, "ptr": 0}})
+        materials.append(textured(name))
         picture_materials[kind] = len(materials) - 1
     for slot in range(3):
         add(
@@ -686,7 +701,7 @@ def native_base(
         name = f"{model}_s{slot}"
         width, height, colours = screen_picture(screen_images[label])
         zimgs[name] = zimg(width, height, colours)
-        materials.append({"Textured": {"texture_name": name, "ptr": 0}})
+        materials.append(textured(name))
         quad = screen_quad(hd.triangles[label], eye, label)
         add(SCREEN_NODES[slot], dbase, [(quad, len(materials) - 1, QUAD_UVS)])
 
@@ -816,6 +831,7 @@ def check_base(tree, materials, images, marks, model, cage, first_material=0):
             name.startswith(f"{model}_") and len(name) <= MAX_NATIVE_IMAGE_NAME,
             f"image name {name} must start with {model}_ and hold at most 19 bytes",
         )
+        _fail(material["Textured"]["ptr"] != 0, f"material for {name} has ptr 0")
         _fail(name in images, f"image {name} was not written")
         data = images[name]
         flags, width, height, _aux, palette, stretch = struct.unpack_from("<IHHIHH", data)
