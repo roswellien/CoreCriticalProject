@@ -163,7 +163,9 @@ shootable, the shot itself out of the test; after it, 0x5861c0 puts them back. T
 [0x9a0eac], [0x9a0ea8] of them) that has `FLYOUT_HEALTH` (flag 8 at +0x6c) and its shots in flight (+0x7c, the next at
 +0), and takes every other shot with the same shooter (+4) out of the test (its node, +0xc: bit 0x10 at +0x24 off),
 1,024 at most. Its second walks the lists again and puts back those of them still listed (the hit test between can
-end shots, and an ended shot's node is the game's to free), then calls the game's. Only with the line set are the calls changed.
+end shots, and an ended shot's node is the game's to free), then calls the game's. Each walk looks at 65,536 shots at
+most; should the second stop there, a shot it hadn't reached stays out of hit tests for the rest of its flight (no
+game holds that many shots in flight). Only with the line set are the calls changed.
 It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs,
 its log says so and shots hit as in the original. The patched copy doesn't read it.
 
