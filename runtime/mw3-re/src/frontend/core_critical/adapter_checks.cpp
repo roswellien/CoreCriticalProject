@@ -180,10 +180,12 @@ void check_device_fault_print() {
 }  // namespace
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"
+#include "renderer/world_rain.hpp"
 namespace {
 #include "local_light_checks.inc"
 #include "soft_edge_checks.inc"
 #include "missile_exhaust_checks.inc"
+#include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -4597,7 +4599,7 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1088 &&
+  require(sizeof(mw34::sun::Uniform) == 1104 &&
               offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
@@ -6144,6 +6146,8 @@ int main(int argc, char **argv) {
     check_soft_sprite_edges();
     check_missile_exhaust();
     check_missile_exhaust_policy();
+    check_world_rain();
+    check_world_rain_policy();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();

@@ -4414,6 +4414,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   // An older launcher passes no flag: the exhaust stays on, as its setting's default.
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   config.blast_sheets = assets.blast_sheets;
+  config.world_rain = assets.world_rain_explicit && assets.world_rain;
+  config.canopy_drops = config.world_rain && assets.canopy_drops;
   if (assets.environment) {
     MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",
