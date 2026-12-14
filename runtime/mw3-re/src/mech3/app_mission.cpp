@@ -67,6 +67,7 @@
 #include "gamez/zentity/zent_init.h"
 #include "mech3/replay_hooks.h"
 #include "mech3/missile_exhaust.h"
+#include "mech3/blast.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -1953,7 +1954,10 @@ struct WiredMissionHooks : MissionHooks {
   void mech_types_clear() override { mech3::mech_types_forget(); }  // 0x004318e0
   void mech_defs_clear() override { mech3::mech_types_close(); }    // 0x004844b0: mechlib and the definitions
   void sound_set_unload_608dd4() override {}  // the app's +0x14c is never written: no set by that name
-  void effects_free() override { zeff::effects_free(); }   // 0x0050d570
+  void effects_free() override {  // 0x0050d570
+    mech3::clear_blasts();  // ours (#939): before the blasts' nodes and scripts are freed
+    zeff::effects_free();
+  }
   void anims_free() override { zeff::anim_free_all(); }    // 0x0050b380
   void weapons_free() override { zwep::shutdown(mech3::free_weapon_type); }  // 0x00584a60(0x004b0090)
   void view_free(Handle view) override {  // its window (+0x08), then itself: the port's view
@@ -2087,6 +2091,7 @@ struct WiredMissionHooks : MissionHooks {
     h.puffers = [](void*) {
       zmod::puff_draw();
       mech3::draw_missile_exhausts();  // ours (#895)
+      mech3::draw_blasts();            // ours (#939)
     };
     h.world_sounds = [](void*, zcls::Node* world) { zcls::world_sounds(world); };  // 0x004f3170
     // 0x004eda10 at the camera: the ground below kept to one hit, its polygon's zone word.
@@ -2187,6 +2192,7 @@ struct WiredMissionHooks : MissionHooks {
         out->count = i + 1;
       }
     };
+    r.started = [](void*, zeff::AnimDef* def) { mech3::blast_script_started(def); };  // ours (#939)
     r.detonate = [](void*, uint8_t* name, const float p[3]) {  // 0x00581ed0, then 0x005822c0
       if (zwep::WeaponDef* d = zwep::find_def(reinterpret_cast<const char*>(name))) {
         const zwep::Vec3f3 at{p[0], p[1], p[2]};

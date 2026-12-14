@@ -59,6 +59,9 @@ struct AnimRunHooks {
   void (*screen_wave)(void* ctx, int32_t x, int32_t y, int32_t inner, int32_t outer, int32_t amplitude,
                       float wavelength, float phase) = nullptr;
   void (*message)(void* ctx, uint8_t* ev) = nullptr;                       // event 38, 0x00507970
+  // Ours (#939): a def (or instance) has just started. The modern blast reads
+  // which death or explosion script began; nothing in the original calls it.
+  void (*started)(void* ctx, AnimDef* def) = nullptr;
 };
 AnimRunHooks& anim_run_hooks();
 

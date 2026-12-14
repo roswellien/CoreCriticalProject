@@ -83,6 +83,9 @@ struct RendererBridgeConfig {
   // Missile exhaust (#895): on unless the launch turned it off.
   bool missile_exhaust{true};
 
+  // Explosion flipbook sheets (#939): the folder they are read from, or empty.
+  std::string blast_sheets;
+
   // Temporal
   bool temporal_inputs{false};
 

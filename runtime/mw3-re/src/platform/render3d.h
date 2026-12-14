@@ -42,11 +42,14 @@ struct FlareSpriteDiagnostic {
 };
 
 // Ours (#895): what an effect sprite is, for the Core Critical renderer's
-// missile exhaust. None for every other draw.
-enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail };
+// missile exhaust. None for every other draw. BlastFire and BlastSmoke (#939)
+// are the modern big blast's particles: fire adds light, smoke is blended.
+// BlastSheet (#939): a frame of an explosion flipbook sheet, blended over the scene.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet };
 struct EffectSprite {
   EffectSpriteKind kind = EffectSpriteKind::None;
   float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
+  uint8_t sheet = 0;        // BlastSheet: which sheet (platform/blast_sheets.h)
 };
 // The host-only labels a queued polygon keeps until its queue is flushed.
 struct SpriteLabels {
@@ -154,6 +157,15 @@ struct MissileExhaust {
   float axis[3] = {};
   float length = 0;  // the body's length along its axis
   float radius = 0;  // the body's largest distance from its axis
+};
+
+// Ours (#939): a big blast the renderer saw start, for the game side's modern
+// explosion. The position is in world units (+Y up), the radius is the
+// original blast sprite's half width there.
+struct Blast {
+  uint64_t id = 0;
+  float position[3] = {};
+  float radius = 0;
 };
 
 struct HeadlightBinding {
@@ -274,6 +286,32 @@ class Render3D {
   // The rocket bodies flying in the view being drawn, replacing the last
   // call's for that view (one call per world render, so the zoom view too).
   virtual void missile_exhausts(const MissileExhaust* /*bodies*/, std::size_t /*count*/) {}
+  // Ours (#939): whether the game should draw modern big blasts in place of the
+  // original blast sprite. Off by default: other renderers keep the sprite.
+  virtual bool wants_modern_blasts() const { return false; }
+  // The big blasts that started since the last call, up to `capacity`; the
+  // rest wait for the next call. Returns how many were written.
+  virtual std::size_t take_blasts(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The fires burning now (#939): each burning wreck's original fire sprite
+  // the renderer hid, as one place (its height the ground under it) and size, up to `capacity`. Asked every
+  // frame; a fire is listed for as long as the game keeps drawing it. The
+  // game side draws modern flames there. Only while blast_sheets_ready().
+  virtual std::size_t burning_fires(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The burning wrecks the game side draws flames for (#939), each as a place
+  // and, as its radius, how far across the ground its fire reaches; replaces
+  // the last call's. Only a fire sprite inside one is hidden and listed by
+  // burning_fires: elsewhere (a weapon's hit on a living mech) it is drawn.
+  virtual void wreck_fire_areas(const Blast* /*areas*/, std::size_t /*count*/) {}
+  // An effect script the game started (its name), counted for the exit log so
+  // the scripts behind each death can be matched to a blast type (#939).
+  virtual void note_effect_script(const char* /*name*/) {}
+  // One line about a modern blast starting or being merged into another, for
+  // the run log (#939): what reported it, its type, place and size.
+  virtual void note_blast(const char* /*line*/) {}
+  // Whether every explosion flipbook sheet (platform/blast_sheets.h) is loaded
+  // and ready to draw as BlastSheet sprites (#939). Without them the modern
+  // blast draws its own procedural puffs.
+  virtual bool blast_sheets_ready() { return false; }
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {
