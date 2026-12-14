@@ -218,8 +218,8 @@ exit /b 0
 "%FINDSTR%" /i /l /c:"%~1" "%GAME%\weapon-patch-settings.txt" >nul 2>&1
 if not errorlevel 1 exit /b 0
 if errorlevel 2 goto :add_setting_failed
-rem A line end first, should the file's last line have none.
-echo.>>"%GAME%\weapon-patch-settings.txt" 2>nul || goto :add_setting_failed
+rem A line end first, should the file's last line have none. The redirections go first: "echo. 2>nul" writes a space.
+>>"%GAME%\weapon-patch-settings.txt" 2>nul echo.|| goto :add_setting_failed
 type "%SECTIONS%\%~1.txt" >>"%GAME%\weapon-patch-settings.txt" 2>nul || goto :add_setting_failed
 set "ADDED=%ADDED% %~1"
 exit /b 0
