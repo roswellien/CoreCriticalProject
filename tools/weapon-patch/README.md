@@ -166,7 +166,7 @@ shootable, the shot itself out of the test; after it, 0x5861c0 puts them back. T
 end shots, and an ended shot's node is the game's to free), then calls the game's. Each walk looks at 65,536 shots at
 most; should the second stop there, a shot it hadn't reached stays out of hit tests for the rest of its flight. Only
 shots in flight are walked, and the game has a slot for each shot that can be in the air at once (per weapon, 1 plus
-its range over its speed over its time between shots, 0x583880), far fewer than that. Only with the line set are the calls changed.
+its range over its speed over its time between shots, 0x583880): 164 in the stock 1.2 game. Only with the line set are the calls changed.
 It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs,
 its log says so and shots hit as in the original. The patched copy doesn't read it.
 
