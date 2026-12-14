@@ -151,16 +151,16 @@ larger drops creep up and out with the airflow; turning drifts the drops
 that are already running sideways, steadily, because the glass turns with
 the camera. With no
 rain, or under cover, the glass dries. The field is stepped, drawn and
-uploaded at most 30 times a second (`Render3D::canopy_field`, RGBA8: height,
-film, coverage).
+uploaded at most 30 times a second. In the RGBA8 canopy texture, R and G
+locate the texel within the bead, B stores film and trails, and A encodes radius.
 
 The glass is one polygon over the screen, only for the player's own camera
 in the cockpit view (camera mode 1, and only while that camera's world render
 runs: `zcls::puffer_step_camera` keeps it out of the zoom window). Just
 before it, the renderer copies the scene's colour (`vk_scene.hpp`,
 `copy_scene_color`, an RGBA8 image at render size beside the soft-edge depth
-copy: 19.8 MB at 3440x1440). The shader turns the water's height into a
-slope and samples the copy at a refracted place, so each bead is a small
+copy: 19.8 MB at 3440x1440). The shader uses bead coordinates and radius
+to refract the copied scene, so each bead is a small
 lens showing the world bent and flipped through it; the mist and trails only
 soften what is behind them. Nothing is painted on: no rim, no drawn picture,
 only a faint sky sheen where the water is steep. It is hidden wherever the
