@@ -309,15 +309,30 @@ class ApiPrReviewTests(unittest.TestCase):
                 self.assertIn(code, str(ctx.exception))
 
     def test_path_patch_ci(self):
-        self.assertEqual(validate_safe_path("src/a.py"), "src/a.py")
-        launcher_project = "tools/mw3-remaster-launcher/MW3RemasterLauncher.csproj"
-        self.assertEqual(validate_safe_path(launcher_project), launcher_project)
-        with self.assertRaises(domain.AutomationError):
-            validate_safe_path("src/Other.csproj")
+        for path in [
+            "src/a.py",
+            "tools/mw3-remaster-launcher/MW3RemasterLauncher.csproj",
+            "tools/mw3-remaster-launcher/installer.iss",
+            "tools/mw3-remaster-launcher-tests/LauncherChecks.csproj",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(validate_safe_path(path), path)
+
+        for path in [
+            "src/Other.csproj",
+            "src/installer.iss",
+            "src/LauncherChecks.csproj",
+            "tools/mw3-remaster-launcher/Other.iss",
+            "tools/mw3-remaster-launcher-tests/Other.csproj",
+            "/etc/passwd",
+            "a\\b.py",
+            "../x.py",
+            ".env",
+            "secret.key",
+        ]:
+            with self.subTest(path=path):
+                self.assertRaises(domain.AutomationError, validate_safe_path, path)
         self.assertEqual(parse_patch_lines(PATCH), frozenset({1, 2}))
-        for path in ["/etc/passwd", "a\\b.py", "../x.py", ".env", "secret.key"]:
-            with self.subTest(path=path), self.assertRaises(domain.AutomationError):
-                validate_safe_path(path)
 
         runs = [
             {
