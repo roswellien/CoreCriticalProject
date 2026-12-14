@@ -488,4 +488,31 @@ bool submit_geometry(zcls::Node &node) {
         return unsupported();
     return true;
 }
+bool submit_detail_walls(zcls::Node &node, const Model &walls,
+                         const std::shared_ptr<const cc::geometry::Resource> &resource) {
+    auto *renderer = zvid::render3d();
+    if (!renderer || !resource) return false;
+    PreserveFloat preserve;
+    // Stock model packets do not carry sky state; the sky stays on the CPU path.
+    if (zvid::draw_state().native_sky) return false;
+    if (!zmth::matrix_stack().top) return false;
+    platform::ModelDrawContext context = current_model_context(node);
+    const cc::geometry::Fog fog_state = current_geometry_fog();
+    // The context describes node->model; the GPU draws the wall model instead.
+    context.ordinary = walls.count(0) == 0;
+    context.morphing = walls.count(0x20) != 0;
+    context.source_vertices = walls.count(0x14);
+    context.source_polygons = walls.count(0x10);
+    context.draw_only_detail = true;
+    if (context.morphing || context.overlay || context.second_pass || !context.ordinary)
+        return false;
+    // Textures load lazily; recheck the (few) materials every draw.
+    for (std::uint32_t index = 0; index < walls.count(0x10); ++index)
+        if (!raw_polygon_supported(walls.polygons[index])) return false;
+    if (!far_plane_safe(*resource, context, draw_state().clip.far_z, *renderer)) return false;
+    const auto materials = copy_rigid_materials(walls, *resource);
+    return zvid::submit_model_geometry_for_current_view(renderer, resource, context, materials,
+                                                        fog_state) ==
+           cc::geometry::Submission::submitted;
+}
 } // namespace zmod
