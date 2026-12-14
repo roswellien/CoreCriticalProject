@@ -432,7 +432,14 @@ uint32_t ConfigItem::save(std::FILE* f) const {
   const int32_t k = kind(), v = id();
   if (k == 0) rows_file::note_mech(v);  // ours: the sidecar's rows
   else if (k == 1 || k == 2) rows_file::note_weapon(v);
-  return wr(f, &k, 4) + wr(f, &count, 4) + wr(f, &v, 4) + wr(f, &part, 4) + wr(f, &group, 4);
+  // One statement per field: C++ leaves the order of the operands of + open, so
+  // a single sum let MSVC write the fields out of order (issue 657).
+  uint32_t n = wr(f, &k, 4);
+  n += wr(f, &count, 4);
+  n += wr(f, &v, 4);
+  n += wr(f, &part, 4);
+  n += wr(f, &group, 4);
+  return n;
 }
 
 // Mech3.exe 1.2 @ 0x00472bc0
@@ -573,12 +580,23 @@ uint32_t Config::save(std::FILE* f) {
   uint8_t move[12];  // +0x70..+0x7b, one write
   std::memcpy(move, &g70, 4), std::memcpy(move + 4, &turn_rate, 4), std::memcpy(move + 8, &g78, 4);
   n += wr(f, move, 12);
-  n += wr(f, &accel_rate, 4) + wr(f, &decel_rate, 4) + wr(f, &turn_accel, 4);
-  n += wr(f, &endo_steel, 1) + wr(f, &crc, 4) + wr(f, &b1d, 1) + wr(f, &modified, 1);
+  // One write per statement (or per comma, which is sequenced): the operands of
+  // + run in no set order, and the file's field order must not depend on the
+  // compiler (issue 657).
+  n += wr(f, &accel_rate, 4);
+  n += wr(f, &decel_rate, 4);
+  n += wr(f, &turn_accel, 4);
+  n += wr(f, &endo_steel, 1);
+  n += wr(f, &crc, 4);
+  n += wr(f, &b1d, 1);
+  n += wr(f, &modified, 1);
   wr(f, &armor_tons, 4), wr(f, &armor_tech, 4), wr(f, &ferro, 1);
   n += wr(f, armor, sizeof armor);
-  n += wr(f, &engine, 4) + wr(f, &xl, 1);
-  n += wr(f, &sink_tech, 4) + wr(f, &sinks, 4) + wr(f, &double_sinks, 1);
+  n += wr(f, &engine, 4);
+  n += wr(f, &xl, 1);
+  n += wr(f, &sink_tech, 4);
+  n += wr(f, &sinks, 4);
+  n += wr(f, &double_sinks, 1);
   return n;
 }
 

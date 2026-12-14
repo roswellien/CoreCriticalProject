@@ -121,6 +121,11 @@ to respect the native shadow renderer's 1,024-vertex workspace. It does not
 change controls or animation. `prepare_mech_normals.py` creates BWNRM2 from an
 explicit material-to-map recipe, with separate per-map slope strength and
 disabled-material bindings. Both require native admission and live validation.
+`convert_mech_cockpit.py` converts the project's cockpit section into the HD cockpit
+(BWMESH2, BWTEX1, marks) and the native `mech_<model>_hud.flt.json`, appends its
+materials and images after the bases, and reports the definition's eye line
+([cockpit reference](../../../docs/packs/mech-model-converter.md#cockpit)). It and
+`build_mech_base.py` need a source checkout with NumPy and are not in the release zip yet.
 
 The checker treats the pack as untrusted and the runtime you name as trusted: it is
 your own `mw3` executable. A runtime that misbehaves — keeps writing until the time

@@ -74,7 +74,7 @@ constructors (0x005ac2a0); vtables by `twod_vtables.py`.
 | Text | 0x005a15a0 | 0x005cf9d8 | 0x4cc | FontText | yes |
 | TextBox | 0x005a18f0 | 0x005cfe00 | 0x4c8 | FontText | yes |
 | Cursor | 0x005a7750 | 0x005d0da0 | 0xd0 | Image | yes |
-| Movie2D | 0x005a7a90 | 0x005d0e28 | 0x144 | Object2D | constructor and destructor; open, colour key, start hooked |
+| Movie2D | 0x005a7a90 | 0x005d0e28 | 0x144 | Object2D | yes (section 5, Movies in a dialog; 2026-11-14) |
 | Dialog | 0x0059ec40 | 0x005cfc78 (+0x58: 0x005cfc88) | 0x10fec | Window, Cursor at +0x58 | yes |
 | MessageBox | 0x005a6e60 | 0x005d08f0 | 0x12494 | Dialog | yes |
 | MbButton (8 vtables) | 0x0059bbe0 | 0x005d0d10..0x005d0920 | 0x14c | Control | yes |
@@ -197,6 +197,16 @@ calls the control's read_control (+0x84) and after_bind (+0x88);
 calls its read (+0x78), applies MOUSETRAP (l t r b) by writing it over the
 four dwords at +0x34 of whatever object it is (no shipped dialog has one),
 and gives it the static background with an empty rectangle.
+
+A name the dialog lacks leaves the control unbound, and the report goes
+nowhere in the release exe (0x0049bfd0 is empty); the rebuild logs it as
+`report 0x200 ... twod_dialog.cpp:1852 BindButton (NAME) failed`. Twelve are
+the original's own and harmless (the exe asks for them; no shipped dialog has
+them under BUTTONS): MB_YES, MB_NO, MB_ABORT, MB_RETRY, MB_IGNORE (the message
+box), ICON_WEAPONS, ICON_EQUIPMENT, ICON_MISSIONDATA, CONFIG_ADD (the mech
+lab), CALL_BUTTON, PLAYER_NAME (multiplayer; PLAYER_NAME exists, not as a
+button) and TRANSPORT_PROGRESS (asked for in every briefing, present in a few
+missions' only: c3m4, c4m1, c4m3).
 
 A BUTTONS entry (Control 0x0059cdc0): POSITION, BITMAP ("name" ["offset" (x
 y)]), LABEL, FLASH, and ROLLOVER, DISABLE, ACTIVATE, each with BITMAP, SOUND
@@ -412,6 +422,47 @@ since the program's mouse and keys arrive as window events where the
 exe's came from DirectInput; a quit ends the box with no answer and is
 posted again. Before, the program showed the platform's native alert.
 
+### Movies in a dialog (Movie2D, 0x005a7a90..0x005a7d10)
+
+BACKGROUND_VIDEOS (section 3) makes them; no shipped dialog has one. Open
+(0x005a7b50) keeps the name (+0x3e, 260 bytes) and, when the file is there,
+makes a zFMV stream (+0x34, fmv.md) without sound of its own, then starts
+it: the background rect from the object's place (negative as 0) to the
+movie's size, cut to the background image. The colour key (+0x3c) marks the
+stream's picture keyed (its flags byte |= 2). Each update while shown asks
+the stream for frame `fps x time shown` (truncated, at the x87's precision)
+modulo its length (0x0059aaf0), then Object2D's update (which draws when not
+managed), then adds the frame time to +0x38: a loop at the movie's own rate,
+with no sound. The draw erases (the background back at the place, negative
+as 0: 0x005a7cd0) and blits the picture with the key (0x0055b1f0). The port
+asks the frame through `Host::movie_frame`. FIX (A): the CD-ROM lookup of a
+file not found (0x00575d40) is gone, as for the movie scripts; a name of 260
+characters is cut and terminated (the exe's strncpy left it open); a stream
+of no frames shows none (the exe divides by its length).
+Test: `test_movie2d.py` (2000 random movies and operations against the exe:
+every frame asked and blit, and the fields) and
+`dialog_movie_opens_found_files_only` (the open, on a fake Video for Windows).
+
+### The line log (0x005a3cd0..0x005a3fd0, [0x00731ac0])
+
+A layer of 15 FontTexts (twod_lines.cpp, `LineLog`): Arial 10, colours
+0x996a00 over 0x95c7ff, a shadow at (-1, -1), centred at x 320 from y 30
+every 18 pixels, all hidden. `add` (0x005a3e80; 0x005a3fd0 is the call on
+the static one) sets the layer active and, unless the top line is hidden or
+already holds the text, scrolls: from line 13 up to line 0, each shown line
+is hidden and its timer, text and colours go to the line below it, shown for
+good. The text then goes to line 0 with the given time (0x005a0050, a
+negative time hides at once). `set_font_all` (0x005a3de0) and
+`set_colors_all` (0x005a3e30) set every line. The mission animations' event
+38 (anim-run.md) is its one caller, shown for 3 seconds. The lines join no
+list of the layer, so the exe never draws them; the port wires event 38 to
+it as the exe does and draws nothing either. FIX (A): the scroll handed each
+line's text to set_text as its format, so a '%' in a message read the stack;
+the port copies it as written.
+Test: `test_dev_text.py` (465 steps of adds, colours and one line's colours
+set straight, every line's flags, timer, colours and text after each, the
+exe's own show, hide and set_text on fake lines).
+
 ### The HUD's primitives
 
 zRender's 2D side draws them into the locked 16-bit target (the 3D lock's
@@ -442,6 +493,15 @@ layer in Direct3D), through `Host` and `zrndr_prim2d`:
   (0x005a3580: centre in the middle, radius half the width; an outside end
   moved to the first crossing in (0, 1)); else the plain lines.
 
+- Line2D and ClipLine2D from a dialog's .zrd (+0x78, 0x005a6a10; no shipped
+  dialog has one): COLOR (r g b) packed for the display (0x00579370);
+  ENDP_REL, the end that far from where the line stands; ENDP_ABS, the end
+  there; then Object2D's POSITION (0x0059feb0), which moves the start only.
+  So an ENDP_REL end is measured from the place before POSITION (the
+  constructor's), not from POSITION: kept. FIX (A): a list shorter than its
+  values gives 0 for the missing ones (the exe read past it); FIX (B):
+  ENDP_ABS in the dialog's frame, as POSITION.
+
 Tests: `test_prim2d.py` (the zRender routines on random targets, the same
 rand seed: 3000/3000) and `test_twod_prims.py` (each object's draw from its
 own constructor and random fields, zRender's calls logged: 3000/3000).
@@ -458,7 +518,7 @@ truncated pixel).
   0x00409af0..0x0040a8a0, 0x0059ff00..0x005a0090, 0x0059feb0), Layer
   (0x0059fba0..0x0059fd20, 0x0059fa60), Window (0x005a2b50..0x005a2bb0),
   Image (0x0059b830..0x0059bb70, 0x00409cb0, 0x00409cf0, 0x00409d30), Cursor
-  (0x005a7750..0x005a7a50), Movie2D (0x005a7a90, 0x005a7ae0), page flip
+  (0x005a7750..0x005a7a50), Movie2D (0x005a7a90..0x005a7d10), page flip
   0x0059fb80, Ripple (0x005a53e0, 0x005a5440).
 - `twod_control.cpp`: Control (0x0059bbe0..0x0059c960, read 0x0059cdc0),
   CheckButton (0x0059d870..0x0059dc40).
@@ -657,6 +717,19 @@ caret's place, colour and lines (0x00562940 recorded), set_text's cuts.
   missing `break`): drawn, then drawn again on phase 1 (the HUD's damage
   silhouette parts, hud.md section 11).
 
+## The bitmap fonts (ported for preservation, S14)
+
+zImage carries a bitmap font system nothing in the game uses (zimg_fonts.cpp, 0x519df0..0x51a0d0;
+`zimg_fonts.h`): a reader file's FONTS list names up to twenty images (fetched from ..\data\common\fonts),
+each 95 glyphs from '!' to '~' side by side on a key colour ([0x6384e0]). The loader (0x519e50) cuts each image
+into glyphs by columns (0x519fa0: a column is clear when every pixel is the key; a glyph runs from the first
+inked column to the next clear one, the next search starting halfway across the gap; a space is width / 95 - 1)
+and hands the WINDOWS_FONTS list on (0x5175e0). A text's size (0x51a0d0) is its widest line and a line's
+height a line. The 2D layer draws its text through GDI (`ztwod::Host`) instead. Quirks kept: the loader always
+answers false; a name whose image is not found keeps its slot while the next font is cut into the same block.
+Fixed (fixes.md): the scan never ends on a glyph at the right edge, and the slots have no bound past twenty.
+`test_zimg_fonts.py` checks every piece against the exe.
+
 ## 9. What is left
 
 Refreshed 2026-10-28 against the code: each item marked done (where its
@@ -675,17 +748,18 @@ Mapped, not ported:
   0x004ac150 (app_engine.cpp, playtest #2). Open: 0x004ac050.
 - Movie2D's stream: open 0x005a7b50 (0x00575d40, zFMV 0x0059a4a0), colour key
   0x005a7c30, update 0x005a7c50, draw / erase 0x005a7ca0 / 0x005a7cd0, start
-  0x005a7d10. Done: the open, colour key and start (twod_object.cpp; zFMV is
-  ported, fmv.md). Open: the update and the draw and erase (no shipped
-  dialog has a movie that plays in it).
+  0x005a7d10. Done 2026-11-14 (twod_object.cpp, section 5; until then open,
+  colour key and start were hooks that only logged).
 - The render overlay 0x005a4590.. (the Ripple's +0x04 0x005a5360 draws in
   it) and zRender's ripple 0x00558dd0 (Host::ripple), the text console
   0x005a3cd0.., the interp debug console 0x005a40b0..0x005a4690, the
   key-list screen's other pieces (0x00482570). Shape's hit test 0x005a3440
   and Frame's 0x005a3b30 (TARGET's 0x00440a30, hooked in the HUD). Done:
   the ripple's +0x04 0x005a5360 and zRender's 0x00558dd0, the key list
-  0x00482570, both hit tests. Open: the overlay 0x005a4590.., the text
-  console 0x005a3cd0.. and the interp debug console (developer only).
+  0x00482570, both hit tests, the overlay 0x005a4590.. (weather.md: its
+  tint and five ripples, 2026-11-14), the text console 0x005a3cd0..0x005a3fd0
+  (2026-11-14, The line log). Open: the interp debug console (developer
+  only).
 - Weather drawing 0x005a5470..0x005a6110 (world-params.md). Done
   (twod_weather.cpp).
 - Outside zTwoD, behind Host: zImage's image cache 0x005179d0 / 0x00517b10

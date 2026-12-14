@@ -46,11 +46,14 @@ struct FlareSpriteDiagnostic {
 };
 
 // Ours (#895): what an effect sprite is, for the Core Critical renderer's
-// missile exhaust. None for every other draw.
-enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail };
+// missile exhaust. None for every other draw. BlastFire and BlastSmoke (#939)
+// are the modern big blast's particles: fire adds light, smoke is blended.
+// BlastSheet (#939): a frame of an explosion flipbook sheet, blended over the scene.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet };
 struct EffectSprite {
   EffectSpriteKind kind = EffectSpriteKind::None;
   float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
+  uint8_t sheet = 0;        // BlastSheet: which sheet (platform/blast_sheets.h)
 };
 // The host-only labels a queued polygon keeps until its queue is flushed.
 struct SpriteLabels {
@@ -162,6 +165,15 @@ struct MissileExhaust {
   float axis[3] = {};
   float length = 0;  // the body's length along its axis
   float radius = 0;  // the body's largest distance from its axis
+};
+
+// Ours (#939): a big blast the renderer saw start, for the game side's modern
+// explosion. The position is in world units (+Y up), the radius is the
+// original blast sprite's half width there.
+struct Blast {
+  uint64_t id = 0;
+  float position[3] = {};
+  float radius = 0;
 };
 
 struct HeadlightBinding {
@@ -291,6 +303,32 @@ class Render3D {
   // The rocket bodies flying in the view being drawn, replacing the last
   // call's for that view (one call per world render, so the zoom view too).
   virtual void missile_exhausts(const MissileExhaust* /*bodies*/, std::size_t /*count*/) {}
+  // Ours (#939): whether the game should draw modern big blasts in place of the
+  // original blast sprite. Off by default: other renderers keep the sprite.
+  virtual bool wants_modern_blasts() const { return false; }
+  // The big blasts that started since the last call, up to `capacity`; the
+  // rest wait for the next call. Returns how many were written.
+  virtual std::size_t take_blasts(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The fires burning now (#939): each burning wreck's original fire sprite
+  // the renderer hid, as one place (its height the ground under it) and size, up to `capacity`. Asked every
+  // frame; a fire is listed for as long as the game keeps drawing it. The
+  // game side draws modern flames there. Only while blast_sheets_ready().
+  virtual std::size_t burning_fires(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The burning wrecks the game side draws flames for (#939), each as a place
+  // and, as its radius, how far across the ground its fire reaches; replaces
+  // the last call's. Only a fire sprite inside one is hidden and listed by
+  // burning_fires: elsewhere (a weapon's hit on a living mech) it is drawn.
+  virtual void wreck_fire_areas(const Blast* /*areas*/, std::size_t /*count*/) {}
+  // An effect script the game started (its name), counted for the exit log so
+  // the scripts behind each death can be matched to a blast type (#939).
+  virtual void note_effect_script(const char* /*name*/) {}
+  // One line about a modern blast starting or being merged into another, for
+  // the run log (#939): what reported it, its type, place and size.
+  virtual void note_blast(const char* /*line*/) {}
+  // Whether every explosion flipbook sheet (platform/blast_sheets.h) is loaded
+  // and ready to draw as BlastSheet sprites (#939). Without them the modern
+  // blast draws its own procedural puffs.
+  virtual bool blast_sheets_ready() { return false; }
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {
@@ -316,9 +354,21 @@ class Render3D {
   virtual int32_t create_named_texture(const char*, int width, int height, const uint8_t* rgba,
                                        uint8_t type) { return create_texture(width, height, rgba, type); }
   virtual void release_texture(int32_t handle) = 0;
+  // Ours: a screen image (the 2D layer's frame), a texel a pixel, so one level; else as create_texture, whose
+  // textures carry mip levels on a GPU (platform/mipmaps.h).
+  virtual int32_t create_screen_texture(int width, int height, const uint8_t* rgba) {
+    return create_texture(width, height, rgba, 1);
+  }
+  // Ours: the textures' level bias (Pirate's Moon's common.gw MipBias; 0 for MW3), negative the sharper.
+  virtual void set_mip_bias(float bias) { (void)bias; }
   // 0x0057baa0's reload: new pixels for a texture create_texture made, same size.
   virtual void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) = 0;
   virtual void set_viewport(int x, int y, int width, int height) = 0;  // Viewport3::SetViewport2
+  // Ours: the viewport set_viewport last set, so a caller that changes it can put it back. False when unknown.
+  virtual bool viewport(int* x, int* y, int* width, int* height) const {
+    (void)x, (void)y, (void)width, (void)height;
+    return false;
+  }
   // The frame clear (0x005777f0): colour when asked, depth always to 0 (reversed).
   virtual void clear(bool color, uint8_t r, uint8_t g, uint8_t b) = 0;
   // The depth inside a rect (left, top, right, bottom: pixels, exclusive)
@@ -361,6 +411,9 @@ class Render3D {
   // Complete queued host rendering and surface asynchronous failures before a
   // window mutation, readback, world teardown or final timing report.
   virtual void drain() {}
+  // Ours: the draws so far sent on (a 2D layer laid over them); for the front ends' Screen2D, which draws
+  // through any renderer.
+  virtual void flush() {}
   virtual void present() = 0;      // Flip, or the windowed Blt (0x0057a850 / 0x00577130)
   // FIX (A): the back buffer read back (DirectDraw's Lock read it in the exe;
   // a GPU frame has to be downloaded): 0xAARRGGBB, top row first, at the

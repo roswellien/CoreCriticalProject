@@ -32,8 +32,12 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    launcher project, Inno Setup 7 (`ISCC.exe`), and the Windows SDK SignTool.
    Stage the MW3-RE runtime directory with
    `tools/remaster-launcher/stage_mw3_re_runtime.py` (its --help lists inputs);
-   include its `runtime.json` receipt. The runtime is generated output and stays
-   local. The release builder validates it before packaging. The maintainer also
+   include its `runtime.json` receipt. The clone needs `git submodule update --init`
+   first (the setup kit in `runtime/mw3-re/extern/re-setup-kit`), and `--freetype`
+   names a FreeType 2.14.3 install prefix, such as the `deps\ttf` folder that
+   `runtime/mw3-re/tools/windows/build_deps_ttf.cmd` builds; `mw3.exe` links it
+   statically through RmlUi, and the script ships its notices. The runtime is
+   generated output and stays local. The release builder validates it before packaging. The maintainer also
    supplies, outside the clone, the update signing PEM and key ID, plus Azure
    Artifact Signing's SignTool Dlib and metadata file and its locally authenticated
    signing credentials. Never commit any private key, signing metadata with

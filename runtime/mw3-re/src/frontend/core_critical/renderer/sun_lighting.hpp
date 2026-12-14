@@ -314,8 +314,13 @@ struct alignas(16) Uniform {
   std::array<float, 4> hemisphere{};
   // Palette offset, word offset of corner indices, active, reserved.
   std::array<std::uint32_t, 4> skin{};
+  // Appended std140 vec4 (#997, world rain): wetness, porosity, the rain
+  // clock (seconds, wrapped), and w = 1 when the wet layer is on for this draw
+  // (2 on a mech, which moves). Zero leaves the draw as before.
+  std::array<float, 4> wet{};
 };
-static_assert(sizeof(Uniform) == 1088 && alignof(Uniform) == 16);
+static_assert(sizeof(Uniform) == 1104 && alignof(Uniform) == 16);
+static_assert(offsetof(Uniform, wet) == 1088);
 static_assert(offsetof(Uniform, pom_params) == 992);
 static_assert(offsetof(Uniform, pom_uv) == 1008);
 static_assert(offsetof(Uniform, pom_atlas) == 1024);
