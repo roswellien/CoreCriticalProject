@@ -326,8 +326,8 @@ class Render3D {
   // world rain is wanted; the renderer lets surfaces wet and dry from it.
   virtual void world_rain_frame(float /*intensity*/, float /*seconds*/) {}
   // The water on the cockpit glass this frame (mech3/world_rain's canopy
-  // field): `width` x `height` RGBA8, R the water's height, G the thin film
-  // and trails, A how much of the texel is wet. The glass polygon the game
+  // field) in RGBA8. R and G locate the texel relative to the bead centre,
+  // B holds mist and trails, and A encodes the radius. The glass polygon the game
   // queues afterwards (EffectSpriteKind::Rain, u kCanopyFieldU..+1) is drawn
   // with it, refracting the scene drawn before it.
   virtual void canopy_field(const uint8_t* /*rgba*/, int /*width*/, int /*height*/) {}

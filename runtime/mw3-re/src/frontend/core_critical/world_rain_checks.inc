@@ -13,6 +13,12 @@ void check_world_rain_policy() {
     require(!assets.empty(), "An explicit world rain choice must require the Vulkan backend");
     require(cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, assets).world_rain == value,
             "The launch's world rain choice was not kept");
+    require(!cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, assets).canopy_drops,
+            "World rain alone must never enable canopy drops");
+    assets.canopy_drops = true;
+    require(cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, assets).canopy_drops == value,
+            "Canopy drops require both the glass option and world rain");
+    assets.canopy_drops = false;
   }
 }
 

@@ -14867,7 +14867,10 @@ TEST(world_rain_streaks_stateless_and_fixed_in_the_world) {
   mech3::rain_streaks(test_rain(1.0f), eye, 5.0f, a);
   mech3::rain_streaks(test_rain(1.0f), eye, 5.0f, b);
   EXPECT(!a.empty() && a.size() <= static_cast<std::size_t>(mech3::kMaxDrops));
-  EXPECT(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+  EXPECT(std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const mech3::RainStreak& x, const mech3::RainStreak& y) {
+    return std::equal(x.head, x.head + 3, y.head) && std::equal(x.tail, x.tail + 3, y.tail) && x.alpha == y.alpha &&
+           x.cluster == y.cluster && x.seed == y.seed;
+  }));
   int clusters = 0;
   for (const mech3::RainStreak& s : a) {
     const float dx = s.head[0] - eye[0], dy = s.head[1] - eye[1], dz = s.head[2] - eye[2];

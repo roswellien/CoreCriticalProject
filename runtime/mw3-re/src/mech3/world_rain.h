@@ -140,10 +140,10 @@ class CanopyField {
   // render() draws the field this many times finer than it is simulated, so
   // the smallest beads still come out round.
   static constexpr int kRenderScale = 2;
-  // The mech's motion as the glass feels it: metres per second along the
-  // view and across it, and radians per second of turn (positive right).
+  // Forward speed in metres per second and turn rate in radians per second
+  // (positive right).
   struct Motion {
-    float forward = 0, sideways = 0, turn = 0;
+    float forward = 0, turn = 0;
   };
   // One drop on the glass, in field pixels (read-only outside the field).
   struct Drop {

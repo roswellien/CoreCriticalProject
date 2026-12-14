@@ -1848,9 +1848,10 @@ int render_world(Node* camera_node, int32_t after) {
     render_scene(world, camera_node, g_walk.camera);
   }
   if (g_hooks.puffers) {
-    g_puffer_step_camera = camera_node;  // ours (#997)
+    Node* const previous_camera = g_puffer_step_camera;  // ours (#997)
+    g_puffer_step_camera = camera_node;
     g_hooks.puffers(g_hooks.ctx);
-    g_puffer_step_camera = nullptr;
+    g_puffer_step_camera = previous_camera;
   }
   const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();

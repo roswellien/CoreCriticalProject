@@ -1110,7 +1110,6 @@ void draw_world_rain() {
   if (seconds > 0 && seconds < 0.5f) {
     const float move_x = (eye[0] - last_eye[0]) / seconds, move_z = (eye[2] - last_eye[2]) / seconds;
     motion.forward = move_x * camera[2] + move_z * camera[8];
-    motion.sideways = move_x * camera[0] + move_z * camera[6];
     float turn = heading - last_heading;
     turn = std::remainder(turn, 6.283185307179586f);
     motion.turn = turn / seconds;
