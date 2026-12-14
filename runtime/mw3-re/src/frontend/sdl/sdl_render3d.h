@@ -124,6 +124,14 @@ struct CoreCriticalAssets {
   // Ours (#939): a folder of explosion flipbook sheets (platform/blast_sheets.h)
   // for the modern blasts; empty draws their procedural puffs.
   std::string blast_sheets;
+  // Ours (#997): falling rain drops and splashes in the world in place of the
+  // original screen streaks. An optional layer: off unless a launcher passes
+  // --cc-world-rain 1 (when the effects pack is installed and switched on).
+  bool world_rain_explicit = false, world_rain = false;
+  // Ours (#997): water drops on the cockpit glass, with the world rain only.
+  // Shelved by the owner (2026-12-12): off unless --cc-canopy-drops 1, so a
+  // normal world-rain run pays nothing for them.
+  bool canopy_drops = false;
   bool effect_lights = false, fixture_lights = false, mech_headlights = false;
   std::string effect_light_catalog, stock_headlights, headlight_bindings;
   bool vsync_explicit = false, vsync = true;
@@ -137,7 +145,7 @@ struct CoreCriticalAssets {
            !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
-           !cloud_detail_explicit && !missile_exhaust_explicit && blast_sheets.empty() && !effect_lights && !fixture_lights &&
+           !cloud_detail_explicit && !missile_exhaust_explicit && !world_rain_explicit && blast_sheets.empty() && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
