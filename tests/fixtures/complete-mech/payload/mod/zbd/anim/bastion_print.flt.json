@@ -3,7 +3,7 @@
     {
       "name": "bastion_print.flt",
       "flags": {
-        "active": false,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },

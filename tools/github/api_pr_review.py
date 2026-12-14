@@ -102,6 +102,8 @@ ALLOWED_EXACT_NAMES = frozenset(
         "LICENSE",
         "Makefile",
         "tools/mw3-remaster-launcher/MW3RemasterLauncher.csproj",
+        "tools/mw3-remaster-launcher/installer.iss",
+        "tools/mw3-remaster-launcher-tests/LauncherChecks.csproj",
     ]
 )
 FORBIDDEN_PREFIXES = (

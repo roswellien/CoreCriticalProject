@@ -54,6 +54,7 @@
     "tools/packs/check_pack.py",
     "tools/packs/fill_file_table.py",
     "tools/packs/json_schema_subset.py",
+    "docs/packs/schemas/cockpit-marks-v1.schema.json",
     "docs/packs/schemas/content-report-v1.schema.json",
     "docs/packs/schemas/hud-artwork-v1.schema.json",
     "docs/packs/schemas/mech-source-v1.schema.json",

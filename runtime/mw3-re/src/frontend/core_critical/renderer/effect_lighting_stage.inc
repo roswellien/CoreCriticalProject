@@ -26,8 +26,9 @@ namespace effects {
 // Inline, named namespace (no anonymous namespace) so renderer and tests
 // share one definition without ODR mismatch.
 // Strength of the game's own local lights relative to what the game asks
-// for. See collect_native_lights.
-inline constexpr double kNativeLightGain = 0.2;
+// for. See collect_native_lights. 0.2 was chosen on 2026-12-06 (#882) and
+// raised 1.5 times with the fire lights on 2026-12-09.
+inline constexpr double kNativeLightGain = 0.3;
 
 namespace native_light_detail {
 

@@ -65,6 +65,10 @@ std::string find_in_mods(const std::string& host_path);
 // Mod `i`'s copy (Mounts::mods' order), "" if none; the same refusals.
 std::string find_in_mod(size_t i, const std::string& host_path);
 void set_write_dir(const std::string& dir);
+// FIX (A), ours: a file just found (any_case, find), called before it is opened; the
+// browser build fetches it from the player's folder then (docs/web-trial.md). Unset elsewhere.
+using FoundHook = void (*)(const std::string& host_path);
+FoundHook& on_found();
 // FIX (A): the original's names meet Windows, where case does not matter; an
 // install on a case-sensitive disk may be in any case (a tool's lower case, a
 // disc's upper). `rel` ('/' between its parts) under `root`, a file or folder,

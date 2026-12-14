@@ -7,8 +7,9 @@ namespace MW3RemasterLauncher.Core;
 // Install-time checks for a cockpit visual's marks file (contract 4, Cockpits).
 public static partial class PackCheck
 {
-    // A marks file names at most 64 glass materials and 16 screens, so a few KiB is
-    // plenty; the bound only stops the check from reading a huge file into memory.
+    // A marks file names at most 64 glass materials, 16 screens and 64 damage materials,
+    // so a few KiB is plenty; the bound only stops the check from reading a huge file
+    // into memory.
     private const long MaxCockpitMarksBytes = 65_536;
 
     internal static JsonDocument LoadCockpitMarksSchemaDocument()
@@ -77,6 +78,28 @@ public static partial class PackCheck
                 if (!seenSlots.Add(slot))
                     return new() { new("cockpit-marks-invalid",
                         $"{where}: screen slot {slot} appears more than once") };
+            }
+        }
+        // Damage materials: each once, and never also glass or a screen (a damage
+        // batch is hidden at rest, so it cannot also be drawn as one of those).
+        if (marks.TryGetProperty("damage", out var damage))
+        {
+            var glassOrScreen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var glass in marks.GetProperty("glass").EnumerateArray())
+                glassOrScreen.Add(glass.GetString()!);
+            if (marks.TryGetProperty("screens", out var screenList))
+                foreach (var screen in screenList.EnumerateArray())
+                    glassOrScreen.Add(screen.GetProperty("material").GetString()!);
+            var seenDamage = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in damage.EnumerateArray())
+            {
+                var material = entry.GetProperty("material").GetString()!;
+                if (!seenDamage.Add(material))
+                    return new() { new("cockpit-marks-invalid",
+                        $"{where}: damage material '{material}' appears more than once") };
+                if (glassOrScreen.Contains(material))
+                    return new() { new("cockpit-marks-invalid",
+                        $"{where}: damage material '{material}' is also marked as glass or a screen") };
             }
         }
         return new();
