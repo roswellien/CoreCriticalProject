@@ -654,7 +654,7 @@ void CanopyField::step(float seconds, float intensity, const Motion& motion) {
                  std::max(0.6f, d.r * 0.25f), 0.15f);
     d.r -= kLossPerPixel * moved;
     d.travel += moved;
-    while (d.travel > kBeadSpacing * (0.5f + random())) {
+    while (d.r > 0.0f && d.travel > kBeadSpacing * (0.5f + random())) {
       d.travel -= kBeadSpacing;
       Drop bead;
       bead.x = d.x - d.vx / std::max(moved / dt, 1e-3f) * d.r * 1.2f + (random() - 0.5f) * 0.6f * d.r;
