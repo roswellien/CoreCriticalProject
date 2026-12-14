@@ -68,6 +68,7 @@
 #include "mech3/replay_hooks.h"
 #include "mech3/missile_exhaust.h"
 #include "mech3/blast.h"
+#include "mech3/world_rain.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -2092,7 +2093,9 @@ struct WiredMissionHooks : MissionHooks {
       zmod::puff_draw();
       mech3::draw_missile_exhausts();  // ours (#895)
       mech3::draw_blasts();            // ours (#939)
+      mech3::draw_world_rain();        // ours (#997)
     };
+    ztwod::weather_hooks().rain_replaced = mech3::world_rain_replaces_original;  // ours (#997)
     h.world_sounds = [](void*, zcls::Node* world) { zcls::world_sounds(world); };  // 0x004f3170
     // 0x004eda10 at the camera: the ground below kept to one hit, its polygon's zone word.
     h.zone_probe = [](void*, zcls::Node* world, const float pos[3], uint32_t* zone) -> int32_t {

@@ -136,6 +136,11 @@ bool inside(int32_t n, const Rect* r) {
 // (16 texels of the first row, alpha i x 255 / 16), then each streak as a
 // quad its second edge a pixel along x (wider than tall) or y, white-textured, priority 1;
 // those reaching outside the rect are skipped.
+void Rain::draw_in_rect() {
+  if (g_hooks.rain_replaced && g_hooks.rain_replaced()) return;
+  Weather::draw_in_rect();
+}
+
 void Weather::draw_in_rect() {
   if (!hardware()) return;
   const bool locked = zvid::surfaces().back.locked != 0;  // 0x00576d70
