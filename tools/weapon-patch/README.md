@@ -597,7 +597,7 @@ As of 2026-11-05:
   over) is left alone, one started between is left as it is, one moved in its list is still put back, and a list that
   loops ends; the stack and saved registers as the exe leaves them.
   Without the line both calls reach the game's own and nothing is taken out. Every bad settings line and every
-  relied-on byte that differs leaves the frame as in the original. 25 deliberate breaks were all caught. In the
+  relied-on byte that differs leaves the frame as in the original. 28 deliberate breaks were all caught. In the
   rebuild, before the fix, a Mad Cat's LRM20s ran into their own salvo 0.7 to 8 m out of the launcher. Not yet run in a
   real game.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
