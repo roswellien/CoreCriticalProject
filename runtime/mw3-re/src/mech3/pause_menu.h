@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include "mech3/menu_widgets.h"
+#include "upgrades/sounds/menu_sounds.h"
 
 // The pause screen (docs/menus.md, The pause screen): dlgPause.zrd's
 // PAUSEDIALOG over a grab of the mission's last frame. Escape in a mission
@@ -18,6 +19,7 @@ class PauseScreen : public MenuScreen {
   PauseScreen(Engine& e, Handle state);  // 0x00492750
   ~PauseScreen() override;               // 0x00492ae0
   void on_button(int32_t id, int32_t a, int32_t b) override;  // +0x14  0x00492d70
+  void restore_sounds();  // RESUME's half (0x00492d70 case 0): the paused sounds and the groups given back
 
   SlideButton resume;                    // +0x111ec  RESUME
   SlideButton quit;                      // +0x113d8  QUIT
@@ -31,6 +33,7 @@ class PauseScreen : public MenuScreen {
   // mission the MODS screen launched only (editor_reachable).
   SlideButton editor;
   bool has_editor = false;
+  upgrades::MenuSounds menu_sounds;  // ours (issue #19)
 };
 
 }  // namespace mech3

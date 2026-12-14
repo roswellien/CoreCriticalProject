@@ -359,13 +359,22 @@ namespace MW3RemasterLauncherTests
                     """{"version":2,"glass":["a"]}""",
                     """{"version":1,"glass":["a"],"lights":[]}""",
                     """{"version":1,"glass":["a"],"screens":[{"slot":16,"material":"s"}]}""",
-                    """{"version":1,"glass":["a"],"screens":[{"slot":2,"material":"s"},{"slot":2,"material":"t"}]}"""
+                    """{"version":1,"glass":["a"],"screens":[{"slot":2,"material":"s"},{"slot":2,"material":"t"}]}""",
+                    """{"version":1,"glass":["a"],"damage":[{"material":"d","piece":"crack04"}]}""",
+                    """{"version":1,"glass":["a"],"damage":[{"material":"d"}]}""",
+                    """{"version":1,"glass":["a"],"damage":[{"material":"d","piece":"crack01"},{"material":"d","piece":"ding01"}]}""",
+                    """{"version":1,"glass":["a"],"damage":[{"material":"a","piece":"crack01"}]}""",
+                    """{"version":1,"glass":["a"],"screens":[{"slot":0,"material":"s"}],"damage":[{"material":"s","piece":"ding02"}]}"""
                 })
                 {
                     WriteMarks(badMarks);
                     try { CheckCockpit(new[] { Cockpit() }, "cockpit-marks-invalid"); }
                     catch (Exception error) { throw new Exception($"Marks {badMarks}: {error.Message}", error); }
                 }
+
+                // Damage marks are optional; several materials may follow one piece.
+                WriteMarks("""{"version":1,"glass":["a"],"damage":[{"material":"c1","piece":"crack01"},{"material":"c2","piece":"crack01"},{"material":"p","piece":"hcrack02"}]}""");
+                CheckCockpit(new[] { Cockpit() });
 
                 // The 64 KiB marks cap: valid marks padded with trailing spaces, so only
                 // the size can refuse them.

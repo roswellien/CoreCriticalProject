@@ -116,11 +116,15 @@ Grid& grid() {
 }
 
 void Grid::reset(World* w) {
+  if (on_promised_done)
+    for (uint64_t k : promised_)
+      on_promised_done(static_cast<int32_t>(static_cast<uint32_t>(k >> 32)), static_cast<int32_t>(static_cast<uint32_t>(k)), *tiles_.at(k));
   world_ = w;
   ++resets;
   tiles_.clear();
   fresh_.clear();
   refreshed_.clear();
+  promised_.clear();
   queue.clear();
   held_.clear();
   parked_t = -1e30f;
@@ -220,31 +224,112 @@ void Grid::build_edges(Tile& t, int tx, int tz, int i) {
   }
 }
 
-bool Grid::build(int tx, int tz, int* steps) {
-  auto again = fresh_.find(key(tx, tz));
-  Tile* t = again != fresh_.end() ? again->second.get() : tile(tx, tz, true);
-  if (t->done()) return true;
+// The tile's work for at most `*steps` places, taken off it: true when it is done.
+static bool work(Grid& g, Tile& t, int tx, int tz, int* steps,
+                 void (Grid::*ground)(Tile&, int, int, int), void (Grid::*edges)(Tile&, int, int, int)) {
   const int n = kTile * kTile;
-  while (!t->done()) {
+  while (!t.done()) {
     if (*steps <= 0) return false;
-    if (t->built < n) build_ground(*t, tx, tz, t->built);
-    else build_edges(*t, tx, tz, t->built - n);
-    ++t->built;
+    if (t.built < n) (g.*ground)(t, tx, tz, t.built);
+    else (g.*edges)(t, tx, tz, t.built - n);
+    ++t.built;
     --*steps;
   }
-  if (again != fresh_.end()) {  // in place of the old, its holds put back at the next release
-    tiles_[key(tx, tz)] = std::move(again->second);
+  return true;
+}
+
+bool Grid::build(int tx, int tz, int* steps) {
+  const uint64_t k = key(tx, tz);
+  auto again = fresh_.find(k);
+  Tile* t = again != fresh_.end() ? again->second.get() : tile(tx, tz, true);
+  if (t->done()) return true;
+  if (again == fresh_.end() && !t->place.empty()) return finish(k, steps);  // done as promised: no new version
+  if (!work(*this, *t, tx, tz, steps, &Grid::build_ground, &Grid::build_edges)) return false;
+  if (again != fresh_.end()) {  // in place of the old (a promised one too), its holds put back at the next release
+    tiles_[k] = std::move(again->second);
     fresh_.erase(again);
+    auto p = std::find(promised_.begin(), promised_.end(), k);
+    if (p != promised_.end()) promised_.erase(p);
   }
   ++version;
   return true;
 }
 
+void Grid::promise(int tx, int tz) {
+  Tile* t = tile(tx, tz, true);
+  if (t->done() || !t->place.empty()) return;
+  t->place.assign(kTile * kTile, 0);
+  promised_.push_back(key(tx, tz));
+  ++version;  // as its build would
+}
+
+// A place's ground, and its edges once its own ground and its east and south
+// neighbours' (in this tile) are in: the same cells as the build's order gives.
+void Grid::ensure_ground(Tile& t, int tx, int tz, int i) const {
+  if (t.place[i] & 1) return;
+  const_cast<Grid*>(this)->build_ground(t, tx, tz, i);
+  t.place[i] |= 1;
+  ++t.built;
+}
+
+void Grid::ensure(Tile& t, int tx, int tz, int i) const {
+  if (t.place[i] & 2) return;
+  ensure_ground(t, tx, tz, i);
+  if (i % kTile + 1 < kTile) ensure_ground(t, tx, tz, i + 1);
+  if (i / kTile + 1 < kTile) ensure_ground(t, tx, tz, i + kTile);
+  const_cast<Grid*>(this)->build_edges(t, tx, tz, i);
+  t.place[i] |= 2;
+  ++t.built;
+}
+
+void Grid::promised_done(uint64_t k, int tx, int tz, Tile& t) const {
+  t.place.clear();
+  t.place.shrink_to_fit();
+  promised_.erase(std::find(promised_.begin(), promised_.end(), k));
+  if (on_promised_done) on_promised_done(tx, tz, t);
+}
+
+bool Grid::finish(uint64_t k, int* steps) const {
+  auto it = tiles_.find(k);
+  if (it == tiles_.end() || it->second->place.empty()) return true;
+  Tile& t = *it->second;  // the tile read, not one being built again behind it (fresh_)
+  const int tx = static_cast<int32_t>(static_cast<uint32_t>(k >> 32)), tz = static_cast<int32_t>(static_cast<uint32_t>(k));
+  const int n = kTile * kTile;
+  // Grounds, then edges, as a build goes, past the places reads have built.
+  for (; t.next < 2 * n; ++t.next) {
+    const int i = t.next % n;
+    if (t.place[i] & (t.next < n ? 1 : 2)) continue;
+    if (*steps <= 0) return false;
+    if (t.next < n) ensure_ground(t, tx, tz, i);
+    else ensure(t, tx, tz, i);
+    --*steps;
+  }
+  promised_done(k, tx, tz, t);
+  return true;
+}
+
+bool Grid::build_promised(int* steps) {
+  while (!promised_.empty() && *steps > 0) finish(promised_.front(), steps);
+  return promised_.empty();
+}
+
+bool Grid::done_at(int tx, int tz) const {
+  auto it = tiles_.find(key(tx, tz));
+  return it != tiles_.end() && (it->second->done() || !it->second->place.empty());
+}
+
 const Cell* Grid::cell(int cx, int cz, int level) const {
   const int tx = tile_of(cx), tz = tile_of(cz);
   auto it = tiles_.find(key(tx, tz));
-  if (it == tiles_.end() || !it->second->done()) return nullptr;
-  return &it->second->cells[((cz - tz * kTile) * kTile + (cx - tx * kTile)) * kLevels + level];
+  if (it == tiles_.end()) return nullptr;
+  Tile& t = *it->second;
+  const int i = (cz - tz * kTile) * kTile + (cx - tx * kTile);
+  if (!t.done()) {
+    if (t.place.empty()) return nullptr;
+    ensure(t, tx, tz, i);
+    if (t.done()) promised_done(it->first, tx, tz, t);
+  }
+  return &t.cells[i * kLevels + level];
 }
 
 int Grid::level_at(int cx, int cz, float y) const {
@@ -490,10 +575,7 @@ bool nearest_walkable(const Grid& g, int cx, int cz, float y, int r, int* ox, in
 void ask_tiles(Grid& g, int x0, int z0, int x1, int z1) {
   for (int tz = tile_of(z0); tz <= tile_of(z1); ++tz)
     for (int tx = tile_of(x0); tx <= tile_of(x1); ++tx) {
-      const Tile* t = nullptr;
-      auto it = g.all().find(Grid::key(tx, tz));
-      if (it != g.all().end()) t = it->second.get();
-      if (t && t->done()) continue;
+      if (g.done_at(tx, tz)) continue;
       const std::pair<int, int> k{tx, tz};
       if (std::find(g.queue.begin(), g.queue.end(), k) == g.queue.end()) g.queue.push_back(k);
     }
@@ -542,8 +624,7 @@ Find PathSearch::run(Grid& g, int* budget, Way* out) {
       bool missing = false;
       for (int tz2 = tile_of(z0_); tz2 <= tile_of(z1_) && !missing; ++tz2)
         for (int tx2 = tile_of(x0_); tx2 <= tile_of(x1_) && !missing; ++tx2) {
-          auto it = g.all().find(Grid::key(tx2, tz2));
-          missing = it == g.all().end() || !it->second->done();
+          missing = !g.done_at(tx2, tz2);
         }
       if (missing) {
         ask_tiles(g, x0_, z0_, x1_, z1_);
@@ -722,10 +803,11 @@ void restart() {
   g_watch_t = -1e30f;
 }
 
-void service(float now, int steps, int search_steps) {
+void service(float now, int steps, int search_steps, int promised_steps) {
   Grid& g = grid();
   g.search_budget = search_steps;
   if (g.world() != &zcls_world()) restart();
+  g.build_promised(&promised_steps);  // the start's tiles, on their own budget: the queue's builds keep their frames
   if (now - g_watch_t >= 1.0f || now < g_watch_t) g_watch_t = now, watch_look(g, now);
   static int32_t shapes = 0;
   if (inout_changes() != shapes) shapes = inout_changes(), g.forget_avoid();
@@ -864,7 +946,7 @@ void dump(const char* file, const std::vector<const Follower*>& followers, int f
     const int tx = static_cast<int32_t>(kv.first >> 32), tz = static_cast<int32_t>(kv.first & 0xffffffffu);
     x0 = std::min(x0, tx * kTile), z0 = std::min(z0, tz * kTile);
     x1 = std::max(x1, tx * kTile + kTile - 1), z1 = std::max(z1, tz * kTile + kTile - 1);
-    if (!kv.second->done()) continue;
+    if (!g.done_at(tx, tz)) continue;
     for (int z = tz * kTile; z < (tz + 1) * kTile; ++z)
       for (int x = tx * kTile; x < (tx + 1) * kTile; ++x)
         if (const Cell* c = shown(x, z); c && !(c->flags & kNoGround)) ylo = std::min(ylo, c->y), yhi = std::max(yhi, c->y);

@@ -16,11 +16,15 @@
 #include "gamez/zclass/object3d.h"
 #include "mech3/mech.h"
 #include "gamez/zmodel/gmod_init.h"
+#include "gamez/zmodel/gmod_matl.h"
+#include "gamez/zmodel/gmod_cull.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_geometry.h"
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zimage/zimg_texture.h"
+#include "gamez/zinput/zinput.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_fog.h"
@@ -32,6 +36,9 @@
 #include "renderer/campaign_sun_settings.hpp"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
+#include "renderer/blast_tracker.hpp"
+#include "renderer/blast_sheet_images.hpp"
+#include "renderer/flame_brightness.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
 #include "renderer/native_surface_identity.hpp"
@@ -174,10 +181,12 @@ void check_device_fault_print() {
 }  // namespace
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"
+#include "renderer/world_rain.hpp"
 namespace {
 #include "local_light_checks.inc"
 #include "soft_edge_checks.inc"
 #include "missile_exhaust_checks.inc"
+#include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -4252,6 +4261,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "parallax_checks.inc"
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
+#include "prepared_cockpit_checks.inc"
 #include "ultrawide_checks.inc"
 #include "lens_flare_checks.inc"
 #include "fsr_probe_checks.inc"
@@ -4590,7 +4600,7 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1088 &&
+  require(sizeof(mw34::sun::Uniform) == 1104 &&
               offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
@@ -6137,6 +6147,8 @@ int main(int argc, char **argv) {
     check_soft_sprite_edges();
     check_missile_exhaust();
     check_missile_exhaust_policy();
+    check_world_rain();
+    check_world_rain_policy();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
@@ -6258,6 +6270,8 @@ int main(int argc, char **argv) {
                     "mismatch");
       }
       check_gpu_prepared(window, backend);
+      check_gpu_prepared_batch_extensions(window, backend);
+      check_gpu_prepared_cockpit(window, backend);
       check_gpu_prepared_skin_eviction(window, backend);
     } else if (prepared_check) {
       if (material_check && threaded_checks) {
@@ -6276,6 +6290,7 @@ int main(int argc, char **argv) {
       check_hemisphere_mid_scene_flush(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
+      check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);

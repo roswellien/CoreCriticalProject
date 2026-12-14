@@ -35,8 +35,9 @@ HUD_PROFILE = "modular-hud-v1"
 MAX_HUD_REGISTRY_BYTES = 1_048_576
 MAX_HUD_DECODED_BYTES = 536_870_912
 COCKPIT_MARKS_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/cockpit-marks-v1.schema.json"
-# A marks file names at most 64 glass materials and 16 screens, so a few KiB is
-# plenty; the bound only stops the check from reading a huge file into memory.
+# A marks file names at most 64 glass materials, 16 screens and 64 damage materials,
+# so a few KiB is plenty; the bound only stops the check from reading a huge file into
+# memory.
 MAX_COCKPIT_MARKS_BYTES = 65_536
 
 # Contract 1, "Data only": a pack never carries anything that can run.
@@ -558,7 +559,8 @@ def _hud_registry_problems(
 def _cockpit_marks_problems(
     pack_folder: Path, visual: dict[str, Any], index: int, file_table: dict[str, Any]
 ) -> list[Problem]:
-    """Check a cockpit's marks file: bounded, link-free, schema-valid, unique slots.
+    """Check a cockpit's marks file: bounded, link-free, schema-valid, unique slots and
+    damage materials marked once.
 
     The marked names are not matched against the mesh here: "mesh" and "materials" are
     binary prepared-model files. The runtime matches them when it loads the cockpit.
@@ -587,23 +589,48 @@ def _cockpit_marks_problems(
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("cockpit-marks-invalid", f"{where}: supply valid marks JSON ({error})")]
-    schema = json.loads(COCKPIT_MARKS_SCHEMA_PATH.read_text(encoding="utf-8"))
     try:
-        violations = json_schema_subset.find_violations(marks, schema)
+        violations = cockpit_marks_violations(marks)
     except RecursionError as error:
         # Marks that parse can still be nested too deeply for the schema walk.
         return [Problem("cockpit-marks-invalid", f"{where}: nest the marks less deeply ({error})")]
     if violations:
+        return [Problem("cockpit-marks-invalid", f"{where}: {violations[0]}")]
+    return []
+
+
+def cockpit_marks_violations(marks: Any) -> list[str]:
+    """The cockpit-marks-v1 rules for parsed marks: the schema, then each slot number
+    once and each damage material once and never also glass or a screen.
+
+    Returns problem texts without a file location; empty means valid. The mech cockpit
+    converter checks its own marks with this, so both tools apply the same rules. Raises
+    RecursionError for marks nested too deeply for the schema walk.
+    """
+    schema = json.loads(COCKPIT_MARKS_SCHEMA_PATH.read_text(encoding="utf-8"))
+    violations = json_schema_subset.find_violations(marks, schema)
+    if violations:
         detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
-        return [Problem("cockpit-marks-invalid", f"{where}: fix the marks ({detail})")]
+        return [f"fix the marks ({detail})"]
     # JSON Schema cannot say "each slot number once", so check it here.
     seen_slots = set()
     for screen in marks.get("screens", []):
         slot = screen["slot"]
         if slot in seen_slots:
-            message = f"{where}: screen slot {slot} appears more than once"
-            return [Problem("cockpit-marks-invalid", message)]
+            return [f"screen slot {slot} appears more than once"]
         seen_slots.add(slot)
+    # Damage materials: each once, and never also glass or a screen (a damage
+    # batch is hidden at rest, so it cannot also be drawn as one of those).
+    screen_materials = {screen["material"] for screen in marks.get("screens", [])}
+    glass_or_screen = set(marks["glass"]) | screen_materials
+    seen_damage = set()
+    for entry in marks.get("damage", []):
+        material = entry["material"]
+        if material in seen_damage:
+            return [f"damage material {material!r} appears more than once"]
+        if material in glass_or_screen:
+            return [f"damage material {material!r} is also marked as glass or a screen"]
+        seen_damage.add(material)
     return []
 
 
