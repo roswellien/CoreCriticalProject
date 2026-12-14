@@ -162,7 +162,8 @@ shootable, the shot itself out of the test; after it, 0x5861c0 puts them back. T
 (0x58584e, 0x585887) at its own pair. Its first calls the game's, then walks every weapon definition (500 bytes each at
 [0x9a0eac], [0x9a0ea8] of them) that has `FLYOUT_HEALTH` (flag 8 at +0x6c) and its shots in flight (+0x7c, the next at
 +0), and takes every other shot with the same shooter (+4) out of the test (its node, +0xc: bit 0x10 at +0x24 off),
-1,024 at most. Its second puts back exactly those, then calls the game's. Only with the line set are the calls changed.
+1,024 at most. Its second walks the lists again and puts back those of them still listed (the hit test between can
+end shots, and an ended shot's node is the game's to free), then calls the game's. Only with the line set are the calls changed.
 It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs,
 its log says so and shots hit as in the original. The patched copy doesn't read it.
 
@@ -592,7 +593,9 @@ As of 2026-11-05:
   hide) or after all is back (the show); taken out are the shooter's other shots of weapons with `FLYOUT_HEALTH`,
   across weapons, to the last definition, only bit 0x10 of each; never the shot itself, other shooters' or unowned
   shots, weapons without `FLYOUT_HEALTH`, empty definitions, a missing node, or a node already out (left out after);
-  past 1,024 the rest are left in and all of the 1,024 put back; the stack and saved registers as the exe leaves them.
+  past 1,024 the rest are left in and all of the 1,024 put back; a shot ended between the two (its node scribbled
+  over) is left alone, one started between is left as it is, one moved in its list is still put back, and a list that
+  loops ends; the stack and saved registers as the exe leaves them.
   Without the line both calls reach the game's own and nothing is taken out. Every bad settings line and every
   relied-on byte that differs leaves the frame as in the original. 25 deliberate breaks were all caught. In the
   rebuild, before the fix, a Mad Cat's LRM20s ran into their own salvo 0.7 to 8 m out of the launcher. Not yet run in a

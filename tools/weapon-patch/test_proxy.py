@@ -1330,7 +1330,7 @@ BREAKS = COUNT_BREAKS + [
      '  while (g_hidden_n) {\n    BYTE* q = g_hidden[--g_hidden_n];\n    if (q) *(DWORD*)(*(BYTE**)(q + 0xc) + 0x24) |= 0x10u;\n  }\n  ((ShotFn)SHOT_SHOW)(def, shot);'),
     ('OWN: no going round', 'if (j >= g_hidden_n) j -= g_hidden_n;', 'if (j >= g_hidden_n) break;'),
     ('OWN: no walk limit', 'if (++walked > MAX_WALK) return;', '++walked;'),
-    ('OWN: past its room', 'if (g_hidden_n == MAX_HIDDEN) return;', 'if (g_hidden_n == MAX_HIDDEN + 8) return;'),
+    ('OWN: past its room', 'if (g_hidden_n == MAX_HIDDEN) return 0;', 'if (g_hidden_n == MAX_HIDDEN + 8) return 0;'),
     ('OWN: no null node check', ' || !*(BYTE**)(q + 0xc)) continue;', ') continue;'),
     ('OWN: twice taken', 'if (*own) return "FLYOUT_IGNORE_OWN is there twice";', ''),
     ('OWN: a value taken', 'if (n != 1) return "wants FLYOUT_IGNORE_OWN alone";', ''),
