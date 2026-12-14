@@ -80,6 +80,7 @@
 #include "gamez/zweapon/zwep_init.h"
 #include "mech3/missile_exhaust.h"
 #include "mech3/blast.h"
+#include "mech3/world_rain.h"
 #include "frontend/core_critical/renderer/blast_tracker.hpp"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
@@ -14779,6 +14780,86 @@ TEST(modern_blast_sheets) {
   EXPECT(sheets_of(mech3::BlastType::MechBlast, 9.5f).empty());
   EXPECT(screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 6.0f), BlastSheet::ReactorMushroom) >
          screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 1.0f), BlastSheet::ReactorMushroom));
+}
+
+// Ours (#997): the world rain's drops are worked out from the time alone, fixed
+// in the world while the camera moves, and kept clear of the cockpit.
+namespace {
+mech3::WorldWeather test_rain(float intensity) {
+  mech3::WorldWeather w;
+  w.precipitation = mech3::Precipitation::Rain;
+  w.intensity = intensity;
+  return w;
+}
+}  // namespace
+
+TEST(world_rain_streaks_stateless_and_fixed_in_the_world) {
+  const float eye[3] = {100.0f, 10.0f, 200.0f};
+  std::vector<mech3::RainStreak> a, b, moved;
+  mech3::rain_streaks(test_rain(1.0f), eye, 5.0f, a);
+  mech3::rain_streaks(test_rain(1.0f), eye, 5.0f, b);
+  EXPECT(!a.empty() && a.size() <= static_cast<std::size_t>(mech3::kMaxDrops));
+  EXPECT(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+  int clusters = 0;
+  for (const mech3::RainStreak& s : a) {
+    const float dx = s.head[0] - eye[0], dy = s.head[1] - eye[1], dz = s.head[2] - eye[2];
+    EXPECT(std::fabs(dx) <= 45.0f && std::fabs(dz) <= 45.0f && dy >= -16.0f && dy <= 30.0f);
+    EXPECT(s.alpha > 0.0f && s.alpha <= 0.8f);
+    EXPECT(std::sqrt(dx * dx + dy * dy + dz * dz) > 2.0f);  // never inside the canopy
+    EXPECT(s.tail[1] > s.head[1]);                          // the tail is where it fell from
+    clusters += s.cluster;
+  }
+  EXPECT(clusters > 0 && clusters < static_cast<int>(a.size()));
+  // Half a metre of walking leaves nearly every drop where it was in the world.
+  const float step[3] = {eye[0] + 0.5f, eye[1], eye[2]};
+  mech3::rain_streaks(test_rain(1.0f), step, 5.0f, moved);
+  std::set<std::tuple<int, int, int>> places;
+  for (const mech3::RainStreak& s : a)
+    places.insert({int(std::lround(s.head[0] * 100)), int(std::lround(s.head[1] * 100)), int(std::lround(s.head[2] * 100))});
+  int kept = 0;
+  for (const mech3::RainStreak& s : moved)
+    kept += places.count({int(std::lround(s.head[0] * 100)), int(std::lround(s.head[1] * 100)), int(std::lround(s.head[2] * 100))});
+  std::printf("  rain: %zu drops, %d clusters, %d of %zu kept after a step\n", a.size(), clusters, kept, moved.size());
+  EXPECT(kept > static_cast<int>(moved.size() * 9 / 10));
+  // A tenth of a second later the drops have fallen about a metre. Without
+  // wind a drop keeps its x and z, which pair the two lists up.
+  std::vector<mech3::RainStreak> later;
+  mech3::rain_streaks(test_rain(1.0f), eye, 5.1f, later);
+  std::map<std::pair<int, int>, float> heights;
+  for (const mech3::RainStreak& s : later)
+    heights[{int(std::lround(s.head[0] * 1000)), int(std::lround(s.head[2] * 1000))}] = s.head[1];
+  std::vector<float> falls;
+  for (const mech3::RainStreak& s : a) {
+    const auto found = heights.find({int(std::lround(s.head[0] * 1000)), int(std::lround(s.head[2] * 1000))});
+    if (found == heights.end()) continue;
+    const float fall = s.head[1] - found->second;
+    if (fall > 0.0f && fall < 2.0f) falls.push_back(fall);
+  }
+  std::sort(falls.begin(), falls.end());
+  EXPECT(falls.size() > a.size() / 2);
+  EXPECT(!falls.empty() && falls[falls.size() / 2] > 0.85f && falls[falls.size() / 2] < 1.05f);
+}
+
+TEST(world_rain_strength_and_kind) {
+  const float eye[3] = {0.0f, 20.0f, 0.0f};
+  std::vector<mech3::RainStreak> full, half, none;
+  mech3::rain_streaks(test_rain(1.0f), eye, 3.0f, full);
+  mech3::rain_streaks(test_rain(0.5f), eye, 3.0f, half);
+  EXPECT(half.size() > full.size() * 4 / 10 && half.size() < full.size() * 6 / 10);
+  mech3::rain_streaks(test_rain(0.0f), eye, 3.0f, none);
+  EXPECT(none.empty());
+  mech3::WorldWeather dry = test_rain(1.0f);
+  dry.precipitation = mech3::Precipitation::None;
+  mech3::rain_streaks(dry, eye, 3.0f, none);
+  EXPECT(none.empty());
+  // The stock blocks: c4's 100 particles and training's 60.
+  EXPECT(std::fabs(mech3::rain_intensity_from_particles(100) - 0.85f) < 1e-6f);
+  EXPECT(std::fabs(mech3::rain_intensity_from_particles(60) - 0.51f) < 1e-6f);
+  EXPECT(mech3::rain_intensity_from_particles(0) == 0.0f);
+  EXPECT(mech3::rain_intensity_from_particles(1000) == 1.0f);
+  float wx = 0, wz = 0;
+  mech3::rain_wind_from_stock(0.0f, 0.2f, wx, wz);
+  EXPECT(std::fabs(wx) < 1e-6f && std::fabs(wz - 3.0f) < 1e-5f);
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

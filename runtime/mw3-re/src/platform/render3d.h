@@ -42,10 +42,12 @@ struct FlareSpriteDiagnostic {
 };
 
 // Ours (#895): what an effect sprite is, for the Core Critical renderer's
-// missile exhaust. None for every other draw. BlastFire and BlastSmoke (#939)
-// are the modern big blast's particles: fire adds light, smoke is blended.
-// BlastSheet (#939): a frame of an explosion flipbook sheet, blended over the scene.
-enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet };
+// missile exhaust and (#997) world rain. None for every other draw. BlastFire and
+// BlastSmoke (#939) are the modern big blast's particles: fire adds light, smoke is
+// blended. BlastSheet (#939): a frame of an explosion flipbook sheet.
+enum class EffectSpriteKind : uint8_t {
+  None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet, Rain
+};
 struct EffectSprite {
   EffectSpriteKind kind = EffectSpriteKind::None;
   float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
@@ -312,6 +314,37 @@ class Render3D {
   // and ready to draw as BlastSheet sprites (#939). Without them the modern
   // blast draws its own procedural puffs.
   virtual bool blast_sheets_ready() { return false; }
+  // Ours (#997): whether the game should draw the world rain (mech3/world_rain)
+  // in place of the original screen streaks. Off by default: other renderers
+  // see the original rain.
+  virtual bool wants_world_rain() const { return false; }
+  // The rain strength (0..1) the renderer's campaign table gives the mission
+  // now loaded; the game draws the stronger of it and the mission's own rain.
+  virtual float campaign_rain_intensity() const { return 0.0f; }
+  // The rain falling now (0..1, the stronger of the mission's and the table's)
+  // at the game's scaled clock in seconds, once per world render while the
+  // world rain is wanted; the renderer lets surfaces wet and dry from it.
+  virtual void world_rain_frame(float /*intensity*/, float /*seconds*/) {}
+  // The water on the cockpit glass this frame (mech3/world_rain's canopy
+  // field): `width` x `height` RGBA8, R the water's height, G the thin film
+  // and trails, A how much of the texel is wet. The glass polygon the game
+  // queues afterwards (EffectSpriteKind::Rain, u kCanopyFieldU..+1) is drawn
+  // with it, refracting the scene drawn before it.
+  virtual void canopy_field(const uint8_t* /*rgba*/, int /*width*/, int /*height*/) {}
+  // Whether the game should simulate and draw the cockpit glass water at all.
+  // Off by default and off unless the launch asks: when off, the canopy field
+  // is never stepped, rendered or uploaded and no glass polygon is queued.
+  virtual bool wants_canopy_drops() const { return false; }
+  // The camera of the view whose world rain is being queued: rows 0..2 of
+  // the world-to-view rotation (world axis k in view space is row k) then the
+  // eye in the world. The wet screen pass (mech3/world_rain kWetScreenU) uses
+  // it to find each pixel's place in the world.
+  virtual void world_rain_camera(const float /*rows_and_eye*/[12]) {}
+  // The lightning's light this frame (mech3/world_rain lightning_at): 0 none,
+  // up to about 1.5 at a near strike's peak, from `azimuth` and `elevation`
+  // in degrees (the sun's convention). The renderer lights the world, its
+  // shadows and the sky with it for that moment.
+  virtual void world_lightning(float /*flash*/, float /*azimuth*/, float /*elevation*/) {}
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {
