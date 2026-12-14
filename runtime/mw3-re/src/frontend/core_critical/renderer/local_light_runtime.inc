@@ -821,6 +821,8 @@ enum class BlastSheetsState : std::uint8_t { not_started, loading, ready, failed
 BlastSheetsState blast_sheets_state_ = BlastSheetsState::not_started;
 std::future<mw34::blasts::BlastSheetImages> blast_sheet_loading_;
 std::array<int32_t, ::platform::kBlastSheetCount> blast_sheet_textures_{};
+// Each fire animation frame's brightness, measured once per frame (#921).
+mw34::effects::FlameBrightness local_flame_brightness_;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
@@ -897,6 +899,7 @@ void local_lights_load() {
     }
   }
   local_catalog_ = std::move(composed);
+  local_flame_brightness_.clear();
   if (!bridge_config_.mech_headlights)
     return;
   if (bridge_config_.stock_headlights.empty()) {
@@ -1359,7 +1362,13 @@ bool local_lights_observe(const TLVertex *vertices, int count,
     }
     points.push_back(point);
   }
-  local_observed_.observe(it->second, points, local_time_);
+  // A fire's or explosion's light follows how bright the frame now showing
+  // is (#921). The slot holds that frame's pixels; its key names the frame.
+  double flame_share = 1.0;
+  if (it->second.kind == mw34::effects::kFlameCatalogKind)
+    flame_share = local_flame_brightness_.share(textures_[state.texture].surface_key, it->second,
+                                                textures_[state.texture].pixels);
+  local_observed_.observe(it->second, points, local_time_, flame_share);
   ++local_observations_;
   // A big blast's frame: note where it is, so a new blast is handed to the
   // game side's modern explosion (#939).
