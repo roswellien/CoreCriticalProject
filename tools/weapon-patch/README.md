@@ -41,9 +41,9 @@ start: restore it (below) or take it out of quarantine.
 4. If it isn't there, send `weapon-patch.log` from your game folder. `restore.cmd` undoes it all the same way.
 
 `install.cmd` needs nothing else installed. It renames the game's `IFORCE2.dll` to `IFORCE2o.dll`, and copies in the stand-in, from `install-files\`, `weapon-rows.txt` and `weapon-patch-settings.txt`. It stops if the folder has neither `Mech3.exe` nor `Mech3fixup.exe`, if `IFORCE2.dll` is missing, or if the
-`IFORCE2.dll` there is already ours (any version) with no `IFORCE2o.dll`, which means the original was overwritten: put that back first. It keeps a `weapon-rows.txt` or `weapon-patch-settings.txt` that's already there. `restore.cmd` deletes only our own file, and only with `IFORCE2o.dll` there to put back.
+`IFORCE2.dll` there is already ours (any version) with no `IFORCE2o.dll`, which means the original was overwritten: put that back first. It keeps a `weapon-rows.txt` or `weapon-patch-settings.txt` that's already there, adding at the end of the settings file, behind a `#`, the section of each setting the file doesn't name anywhere (one file per setting in `install-files\settings\`); nothing already in it is changed. `restore.cmd` deletes only our own file, and only with `IFORCE2o.dll` there to put back.
 
-**To update** from an older version, drop your game folder onto the new version's `install.cmd`, the same way. With `IFORCE2o.dll` there, it replaces `IFORCE2.dll` only when that is a stand-in an earlier release shipped (it knows each one's sha256), and keeps `IFORCE2o.dll`, `weapon-rows.txt` and `weapon-patch-settings.txt` (adding the settings file when it isn't there). If `IFORCE2.dll` is already this version, it says so and changes nothing. It stops, changing nothing, if `IFORCE2.dll` looks like the game's own (61,440 bytes) while `IFORCE2o.dll` is there too, or is something it doesn't recognize, such as another mod's.
+**To update** from an older version, drop your game folder onto the new version's `install.cmd`, the same way. With `IFORCE2o.dll` there, it replaces `IFORCE2.dll` only when that is a stand-in an earlier release shipped (it knows each one's sha256), and keeps `IFORCE2o.dll`, `weapon-rows.txt` and `weapon-patch-settings.txt` (adding the settings file when it isn't there, and the settings it lacks to one that is). If `IFORCE2.dll` is already this version, it only adds any settings the file lacks, and says so. It stops, changing nothing, if `IFORCE2.dll` looks like the game's own (61,440 bytes) while `IFORCE2o.dll` is there too, or is something it doesn't recognize, such as another mod's.
 
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
@@ -131,8 +131,8 @@ second while the beam stays on the shot (a Medium Pulse Laser 4 a second, about 
 Then `FLYOUT_HEALTH [0.1]` is a tenth of a point, and one frame of any laser or gun brings the shot down. Whole numbers
 read the same with the line or without. It also makes the game's own missile turrets' missiles (`LRM_BG`, written
 `[1.0]`) shootable, as their file meant. Without the line (the file as installed has it behind a `#`), or without the
-file, the game reads it as in the original. An earlier install keeps its own `weapon-patch-settings.txt` when updated,
-so add the line by hand there.
+file, the game reads it as in the original. An update adds the line, behind a `#`, to a settings file that lacks it
+(from the release after v1.4.0; with an earlier zip, add it by hand).
 
 How: the weapon reader (0x583880) loads the value with `fild` at 0x5842cf, whatever its type; the game's own number
 reader (0x556a60) checks the type first (+8: 1 a whole number, 2 a decimal). The stand-in puts a call to its own code
@@ -154,8 +154,8 @@ line in `weapon-patch-settings.txt` stops it:
 
 Then a mech's missiles and bullets never hit its own shootable shots, and a turret's never hit its own. Everyone else's
 fire still does, and so do the mech's own lasers. Without the line (the file as installed has it behind a `#`), or
-without the file, shots hit as in the original. An earlier install keeps its own `weapon-patch-settings.txt` when
-updated, so add the line by hand there.
+without the file, shots hit as in the original. An update adds the line, behind a `#`, to a settings file that lacks
+it (from the release after v1.4.0; with an earlier zip, add it by hand).
 
 How: before each shot's hit test, the shot frame (0x585710) calls 0x586160, which takes its shooter and, when it is
 shootable, the shot itself out of the test; after it, 0x5861c0 puts them back. The stand-in points those two calls
@@ -601,8 +601,8 @@ As of 2026-11-05:
   loops ends; the stack and saved registers as the exe leaves them.
   Without the line both calls reach the game's own and nothing is taken out. Every bad settings line and every
   relied-on byte that differs leaves the frame as in the original. 28 deliberate breaks were all caught. In the
-  rebuild, before the fix, a Mad Cat's LRM20s ran into their own salvo 0.7 to 8 m out of the launcher. Not yet run in a
-  real game.
+  rebuild, before the fix, a Mad Cat's LRM20s ran into their own salvo 0.7 to 8 m out of the launcher. Seen in a real
+  game on 2026-12-14 by the player who reported it: the fix confirmed.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
 - **On a real game, the stand-in with the plain PPC:** on the same two exes, 38 weapons, and the PPC fits, saves, reloads and fires. A bad row leaves the game running as usual with a clear
