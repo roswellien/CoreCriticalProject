@@ -14793,6 +14793,17 @@ mech3::WorldWeather test_rain(float intensity) {
 }
 }  // namespace
 
+TEST(world_rain_exhausted_drop_leaves_no_new_beads) {
+  mech3::CanopyField field;
+  field.set_aspect(1.0f);
+  field.add_drop(384.0f, 600.0f, 3.0f);
+  // A camera jump can exhaust the drop in a single update.
+  mech3::CanopyField::Motion jump;
+  jump.forward = 22000.0f;
+  field.step(0.1f, 0.0f, jump);
+  EXPECT(field.drop_count() == 0);
+}
+
 TEST(world_rain_streaks_stateless_and_fixed_in_the_world) {
   const float eye[3] = {100.0f, 10.0f, 200.0f};
   std::vector<mech3::RainStreak> a, b, moved;
