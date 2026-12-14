@@ -955,10 +955,12 @@ def run_frame_call(m, site, d, q):
     return out
 
 
-def own_case(m, what, build):
+def own_case(m, what, build, between=None):
     """build(shots) makes the world and returns (definition, shot, the nodes to be taken out). The hide, then the
     show: the game's call made once each, with the definition and the shot; the hide's before anything is taken out,
-    the show's after all are back; only the nodes named lose bit 0x10, every other bit and node untouched."""
+    the show's after all are back; only the nodes named lose bit 0x10, every other bit and node untouched.
+    between(shots), if given, changes the lists between the two (as the hit test can) and returns {node: its flags
+    after the show} for the nodes it ended, made or moved."""
     out = []
     shots = Shots(m)
     d, q, gone = build(shots)
@@ -969,14 +971,78 @@ def own_case(m, what, build):
     mid = [shots.flags(n) for n in shots.nodes]
     want_mid = [f & ~0x10 if n in gone else f for n, f in zip(shots.nodes, before)]
     out += t.fails(f'{what}: after the hide, the nodes taken out', [hex(x) for x in mid], [hex(x) for x in want_mid])
+    want = dict(zip(shots.nodes, before))
+    if between:
+        want.update(between(shots))
+        m.shot_nodes = shots.nodes
     out += [f'{what}, the show: {e}' for e in run_frame_call(m, SHOW_CALL, d, q)]
     after = [shots.flags(n) for n in shots.nodes]
-    out += t.fails(f'{what}: after the show, every node as it was', [hex(x) for x in after], [hex(x) for x in before])
+    out += t.fails(f'{what}: after the show, every node as it should be', [hex(x) for x in after],
+                   [hex(want[n]) for n in shots.nodes])
     out += t.fails(f'{what}: the game\'s calls', [c[:3] for c in m.shot_calls], [('hide', d, q), ('show', d, q)])
     if len(m.shot_calls) == 2:
         out += t.fails(f'{what}: the game\'s hide made first', m.shot_calls[0][3], before)
-        out += t.fails(f'{what}: the game\'s show made last', m.shot_calls[1][3], before)
+        out += t.fails(f'{what}: the game\'s show made last', m.shot_calls[1][3], [want[n] for n in shots.nodes])
     return out
+
+
+def unlink(m, d, q):
+    """Take shot q out of definition d's list, as the game does when it ends one."""
+    link = d + 0x7c
+    while m.r32(link) and m.r32(link) != q:
+        link = m.r32(link)
+    m.cpu.u32(link, m.r32(q))
+
+
+def own_between_cases():
+    """Each: what, build, between. The hit test can end a hidden shot (its node freed: here scribbled over, to be
+    left alone), start one, or (as no game code does) move one."""
+    me = 0xa0000001
+    made = {}
+
+    def three(s):
+        d = s.define(0)
+        _, a = s.shot(d, me)
+        q, _ = s.shot(d, me)
+        _, b = s.shot(d, me)
+        made.update(d=d, q=q, a=a, b=b, shot_a=s.m.r32(q))  # the list: b, q, a
+        return d, q, {a, b}
+
+    def ended(s):
+        unlink(s.m, made['d'], made['shot_a'])
+        s.m.cpu.u32(made['a'] + 0x24, 0x5a5a5a00)  # freed memory: nothing may write it
+        return {made['a']: 0x5a5a5a00}
+
+    def started(s):
+        _, n = s.shot(made['d'], me)  # a new one at the head, bit on as spawn leaves it
+        return {n: 0x8000013}
+
+    def moved(s):  # a (at the tail) to the head: the search goes round
+        d, a = made['d'], made['shot_a']
+        unlink(s.m, d, a)
+        s.m.cpu.u32(a, s.m.r32(d + 0x7c))
+        s.m.cpu.u32(d + 0x7c, a)
+        return {}
+
+    def ended_all(s):
+        for x in (made['shot_a'], s.m.r32(made['d'] + 0x7c)):
+            unlink(s.m, made['d'], x)
+        for n in (made['a'], made['b']):
+            s.m.cpu.u32(n + 0x24, 0)
+        return {made['a']: 0, made['b']: 0}
+
+    def looped(s):
+        d = s.define(0)
+        _, a = s.shot(d, me)
+        q, _ = s.shot(d, me)
+        _, b = s.shot(d, me)
+        last = s.m.r32(q)
+        s.m.cpu.u32(last, s.m.r32(d + 0x7c))  # a's next is b again: the list never ends
+        return d, q, {a, b}
+
+    return [('a hidden shot ended in between', three, ended), ('a shot started in between', three, started),
+            ('a hidden shot moved in its list', three, moved), ('every hidden shot ended', three, ended_all),
+            ('a list that loops', looped, None)]
 
 
 def own_cases():
@@ -1116,6 +1182,8 @@ def check_own(base_bytes, dll):
             x = on.r32(x)
         return d, q, set(order[:MAX_HIDDEN])
     out += own_case(on, 'more shots than it keeps', crowd)
+    for what, build, between in own_between_cases():
+        out += own_case(on, what, build, between)
     # Without the line, the frame's calls reach the game's own, and nothing is taken out.
     for what, build in own_cases()[:2]:
         shots = Shots(plain)
@@ -1248,16 +1316,20 @@ BREAKS = COUNT_BREAKS + [
     ("OWN: the game's hide not made", '((ShotFn)SHOT_HIDE)(def, shot);', ''),
     ("OWN: the game's show not made", '((ShotFn)SHOT_SHOW)(def, shot);', ''),
     ('OWN: hidden before the game\'s hide', '  ((ShotFn)SHOT_HIDE)(def, shot);\n  g_hidden_n = 0;', '  g_hidden_n = 0;'),
-    ('OWN: other shooters hidden', ' || *(void**)(q + 4) != owner', ''),
+    ('OWN: other shooters hidden', ' || *(void**)(q + 4) != g_owner', ''),
     ('OWN: the shot itself hidden', 'if (q == shot || ', 'if ('),
-    ('OWN: unowned shots grouped', 'if (!owner || !defs) return;', 'if (!defs) return;'),
+    ('OWN: unowned shots grouped', 'if (!g_owner || !defs) return;', 'if (!defs) return;'),
     ('OWN: weapons without FLYOUT_HEALTH walked', ' || !(*(const DWORD*)(d + 0x6c) & 8)', ''),
     ('OWN: empty definitions walked', '!*(const DWORD*)d || ', ''),
     ('OWN: the last definition missed', 'for (i = 0; i < count; i++) {\n    BYTE* d = defs + i * DEF_SIZE;', 'for (i = 0; i + 1 < count; i++) {\n    BYTE* d = defs + i * DEF_SIZE;'),
     ('OWN: the wrong size', '#define DEF_SIZE 0x1f4u', '#define DEF_SIZE 0x1f0u'),
-    ('OWN: nodes already out put back', 'if (!(*flags & 0x10)) continue;', ''),
+    ('OWN: nodes already out put back', 'if (!(*flags & 0x10)) return 1;', ''),
     ('OWN: other bits cleared', '*flags &= ~0x10u;', '*flags = 0;'),
-    ('OWN: not put back', 'while (g_hidden_n) *g_hidden[--g_hidden_n] |= 0x10u;', 'g_hidden_n = 0;'),
+    ('OWN: not put back', 'if (g_hidden_n) own_walk(shot, own_put_back);', ''),
+    ('OWN: ended shots put back', '  g_hidden_n = 0;\n  ((ShotFn)SHOT_SHOW)(def, shot);',
+     '  while (g_hidden_n) {\n    BYTE* q = g_hidden[--g_hidden_n];\n    if (q) *(DWORD*)(*(BYTE**)(q + 0xc) + 0x24) |= 0x10u;\n  }\n  ((ShotFn)SHOT_SHOW)(def, shot);'),
+    ('OWN: no going round', 'if (j >= g_hidden_n) j -= g_hidden_n;', 'if (j >= g_hidden_n) break;'),
+    ('OWN: no walk limit', 'if (++walked > MAX_WALK) return;', '++walked;'),
     ('OWN: past its room', 'if (g_hidden_n == MAX_HIDDEN) return;', 'if (g_hidden_n == MAX_HIDDEN + 8) return;'),
     ('OWN: no null node check', ' || !*(BYTE**)(q + 0xc)) continue;', ') continue;'),
     ('OWN: twice taken', 'if (*own) return "FLYOUT_IGNORE_OWN is there twice";', ''),

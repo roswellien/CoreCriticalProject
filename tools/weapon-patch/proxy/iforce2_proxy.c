@@ -766,7 +766,8 @@ static void apply_flyout(const Settings* st) {
 // 0x586160 takes out only its shooter and the shot itself. A salvo fires one shot a frame from one muzzle and a
 // missile starts at its shooter's speed, so each runs into the one before it. With the line, the frame's two calls
 // (0x586160 before the test, 0x5861c0 after) go to own_hide and own_show, which also take out, then put back, every
-// other shootable shot of the same shooter.
+// other shootable shot of the same shooter. The hit test between them can end shots (an explosion, a shooter killed
+// by its own splash), so own_show puts back only shots still in their lists, found by walking them again.
 #define SHOT_HIDE 0x586160u  // ECX the definition, EDX the shot
 #define SHOT_SHOW 0x5861c0u
 #define HIDE_CALL 0x58584eu
@@ -796,8 +797,9 @@ static const struct { DWORD at, n; BYTE bytes[24]; } OWN_SITES[] = {
 
 typedef void(__fastcall* ShotFn)(BYTE* def, BYTE* shot);
 
-static DWORD* g_hidden[MAX_HIDDEN];  // the flags of the nodes taken out
+static BYTE* g_hidden[MAX_HIDDEN];  // the shots whose nodes were taken out, in the lists' order
 static DWORD g_hidden_n;
+static void* g_owner;
 
 static int own_sites(void) {
   DWORD i, j;
@@ -810,37 +812,64 @@ static int own_sites(void) {
   return 1;
 }
 
-// The game's, then every other shootable shot of this one's shooter whose node takes hits is taken out.
-static void __fastcall own_hide(BYTE* def, BYTE* shot) {
-  BYTE* defs;
-  void* owner;
-  DWORD i, count, walked = 0;
-  ((ShotFn)SHOT_HIDE)(def, shot);
-  g_hidden_n = 0;
-  owner = *(void**)(shot + 4);
-  defs = *(BYTE**)(ULONG_PTR)DEFS;
-  count = *(const DWORD*)(ULONG_PTR)DEF_COUNT;
-  if (!owner || !defs) return;
+typedef int (*OwnVisit)(BYTE* q, DWORD* flags);
+
+// Every other shot of g_owner's in a list of a weapon with FLYOUT_HEALTH that has a node, MAX_WALK shots looked at
+// at most; visit's 0 stops the walk.
+static void own_walk(BYTE* shot, OwnVisit visit) {
+  BYTE* defs = *(BYTE**)(ULONG_PTR)DEFS;
+  DWORD i, count = *(const DWORD*)(ULONG_PTR)DEF_COUNT, walked = 0;
+  if (!g_owner || !defs) return;
   for (i = 0; i < count; i++) {
     BYTE* d = defs + i * DEF_SIZE;
     BYTE* q;
     if (!*(const DWORD*)d || !(*(const DWORD*)(d + 0x6c) & 8)) continue;
     for (q = *(BYTE**)(d + 0x7c); q; q = *(BYTE**)q) {
-      DWORD* flags;
       if (++walked > MAX_WALK) return;
-      if (q == shot || *(void**)(q + 4) != owner || !*(BYTE**)(q + 0xc)) continue;
-      flags = (DWORD*)(*(BYTE**)(q + 0xc) + 0x24);
-      if (!(*flags & 0x10)) continue;
-      if (g_hidden_n == MAX_HIDDEN) return;
-      *flags &= ~0x10u;
-      g_hidden[g_hidden_n++] = flags;
+      if (q == shot || *(void**)(q + 4) != g_owner || !*(BYTE**)(q + 0xc)) continue;
+      if (!visit(q, (DWORD*)(*(BYTE**)(q + 0xc) + 0x24))) return;
     }
   }
 }
 
-// Those put back, then the game's.
+static int own_take_out(BYTE* q, DWORD* flags) {
+  if (!(*flags & 0x10)) return 1;
+  if (g_hidden_n == MAX_HIDDEN) return 0;
+  *flags &= ~0x10u;
+  g_hidden[g_hidden_n++] = q;
+  return 1;
+}
+
+// A shot still listed that was taken out gets its node back. The lists keep their order, so the search starts after
+// the last one found, and goes round once for one that moved.
+static DWORD g_next;
+static int own_put_back(BYTE* q, DWORD* flags) {
+  DWORD j, k;
+  for (k = 0; k < g_hidden_n; k++) {
+    j = g_next + k;
+    if (j >= g_hidden_n) j -= g_hidden_n;
+    if (g_hidden[j] != q) continue;
+    *flags |= 0x10u;
+    g_hidden[j] = NULL;
+    g_next = j + 1;
+    break;
+  }
+  return 1;
+}
+
+// The game's, then every other shootable shot of this one's shooter whose node takes hits is taken out.
+static void __fastcall own_hide(BYTE* def, BYTE* shot) {
+  ((ShotFn)SHOT_HIDE)(def, shot);
+  g_hidden_n = 0;
+  g_owner = *(void**)(shot + 4);
+  own_walk(shot, own_take_out);
+}
+
+// Those still listed put back, then the game's.
 static void __fastcall own_show(BYTE* def, BYTE* shot) {
-  while (g_hidden_n) *g_hidden[--g_hidden_n] |= 0x10u;
+  g_next = 0;
+  if (g_hidden_n) own_walk(shot, own_put_back);
+  g_hidden_n = 0;
   ((ShotFn)SHOT_SHOW)(def, shot);
 }
 
