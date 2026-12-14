@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "profile": "modular-hud-v1",
+  "artwork": [
+    {
+      "name": "heat/meter",
+      "image": "ui/heat-meter.rgba"
+    }
+  ],
+  "pieces": [
+    {
+      "name": "heat",
+      "offset": [24, -8],
+      "anchor_x": "center",
+      "scale": 1.25
+    },
+    {
+      "name": "compass",
+      "tint": "#c0ffd0"
+    },
+    {
+      "name": "timer",
+      "hide": true
+    }
+  ]
+}

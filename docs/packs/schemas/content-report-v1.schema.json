@@ -430,6 +430,57 @@
               }
             }
           }
+        },
+        "pieces": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "key",
+              "name",
+              "state",
+              "candidates"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "enum": [
+                  "compass",
+                  "coolant",
+                  "equipment",
+                  "heat",
+                  "jump-fuel",
+                  "speed",
+                  "timer",
+                  "weapons"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "pattern": "^hud/piece/[a-z][a-z-]{0,30}(?![\\s\\S])"
+              },
+              "state": {
+                "enum": [
+                  "inventory",
+                  "original",
+                  "selected",
+                  "unsupported",
+                  "native"
+                ]
+              },
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/hud_candidate"
+                }
+              },
+              "winner": {
+                "$ref": "#/$defs/hud_source"
+              }
+            }
+          }
         }
       }
     },

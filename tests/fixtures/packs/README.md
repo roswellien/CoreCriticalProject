@@ -12,6 +12,13 @@ archive holds once extracted.
 - `broken/`: one pack per rule. Each folder is named for the problem code it must
   produce — with a suffix when one code has more than one example, as
   `manifest-invalid-nan` — and breaks that rule only.
+- `pending/`: examples for a contract that no checker reads yet. `hud-named-layout` is a
+  registry version 2 pack: it moves, scales and re-anchors `heat`, tints `compass`,
+  hides `timer` and replaces `heat/meter`. The pack check reads registry version 1 only,
+  so it would reject this pack with `hud-registry-unsupported`. The Python example tests
+  check it against the manifest, binding and registry version 2 schemas and its file
+  table instead. HUD plan task 3 moves it into `valid/` and adds a broken pack for each
+  version 2 rule. Neither `expected.json` nor the launcher's checks list `pending/`.
 - `expected.json`: which packs are valid, and for each broken pack its code and who finds
   it. `pack-check` means both `tools/packs/check_pack.py` and the launcher's install
   check find it from the pack alone. `runtime` means only the runtime can find it,
