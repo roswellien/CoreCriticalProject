@@ -4,7 +4,7 @@
 // The game draws a fire as a stream of short puffs. Each puff plays a one-shot
 // animation that starts bright and fades: in the stock banks fire_f01 has a
 // mean brightness of 0.44 and fire_f16 0.004, nuke01 0.68 and nuke10 0.13.
-// The effect-light catalog gives every frame the same strength, so a fire's
+// The stock catalog gives every frame the same strength, so a fire's
 // light stayed flat and sat at the middle of all its puffs, old and new alike.
 //
 // Each frame's brightness is measured once from its pixels and compared with
@@ -73,11 +73,11 @@ public:
   }
 
 private:
-  // Frames of one fire share a catalog emitter, so its values tell the fires
-  // apart: a burning wreck (fire_f*) from an explosion (nuke*).
+  // Installed radius-14 explosion frames can vary in strength. Group them
+  // by their stable properties and keep the authored power on each frame.
   using Look = std::tuple<unsigned, float, float, std::array<float, 3>>;
   static Look look_of(const Emitter &emitter) {
-    return {emitter.kind, emitter.radius, emitter.intensity, emitter.color};
+    return {emitter.kind, emitter.radius, emitter.lifetime, emitter.color};
   }
 
   std::map<materials::SurfaceKey, double> frames_;

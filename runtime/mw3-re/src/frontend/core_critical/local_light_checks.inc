@@ -699,6 +699,16 @@ void check_local_light_core() {
             "each fire look has its own brightest frame");
     require(flames.share(empty_frame, Emitter{7, 1.0f, 1.0f, 1.0f, {}}, clear) == 1.0,
             "a look with no bright frame keeps the catalog strength");
+    // The installed radius-14 frames vary in intensity within one animation.
+    FlameBrightness installed;
+    Emitter fire14 = fire;
+    fire14.radius = 14.0f;
+    fire14.intensity = 2.0f;
+    fire14.lifetime = 0.14f;
+    require(fabs(installed.share(opening, fire14, white) - 1.0) < 1e-9, "the brightest frame lights at full strength");
+    fire14.intensity = 0.44f;
+    require(fabs(installed.share(fading, fire14, half_alpha_white) - 128.0 / 255.0) < 1e-9, "a fading frame lights by its share of the brightest");
+
     // A dim first frame lights fully until a brighter one is seen.
     FlameBrightness late;
     require(fabs(late.share(fading, fire, half_alpha_white) - 1.0) < 1e-9 &&
