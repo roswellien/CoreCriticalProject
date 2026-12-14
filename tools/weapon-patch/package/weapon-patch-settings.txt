@@ -21,3 +21,12 @@
 # To turn it on, delete the # at the start of the line below.
 #
 # FLYOUT_HEALTH_DECIMALS
+#
+# FLYOUT_IGNORE_OWN: with FLYOUT_HEALTH on a weapon, its shots can be hit,
+# and a salvo fires its missiles one after another from the same launcher, so
+# each one runs into the one before it and the volley blows up as it leaves
+# the mech. With this line, a mech's missiles and bullets never hit its own
+# shootable shots. Everyone else's fire, and its own lasers, still do.
+# To turn it on, delete the # at the start of the line below.
+#
+# FLYOUT_IGNORE_OWN

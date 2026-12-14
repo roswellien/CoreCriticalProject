@@ -47,8 +47,8 @@ start: restore it (below) or take it out of quarantine.
 
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
-To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes four lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
-`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
+To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes five lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
+`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
 
 ### A turret's up and down limits (PITCH)
 
@@ -140,6 +140,31 @@ in place of the `mov eax, [ebx+0x100]` and the `fild` (0x5842c9, nine bytes: the
 decimal with `fld` and anything else with `fild` as before, then does the `mov`. Only with the line set is the code
 changed. It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on
 differs, its log says so and the reader is as in the original. The patched copy doesn't read it.
+
+### Missiles that don't run into their own salvo (FLYOUT_IGNORE_OWN)
+
+A weapon with `FLYOUT_HEALTH` gets shots that other shots can hit, its own included. A salvo leaves its launcher one
+missile a frame from the same muzzle, and a missile starts at its shooter's speed before it speeds up, so each one is
+fired into the one before it. The one that runs in explodes a metre or so out, splashing its own mech, and the one it
+hit goes too. Later the rest of the salvo, flying bunched on one path, can catch each other as they slow in their turns.
+Without `FLYOUT_HEALTH` a missile can't be hit, so missiles pass through each other. With the stand-in installed, one
+line in `weapon-patch-settings.txt` stops it:
+
+    FLYOUT_IGNORE_OWN
+
+Then a mech's missiles and bullets never hit its own shootable shots, and a turret's never hit its own. Everyone else's
+fire still does, and so do the mech's own lasers. Without the line (the file as installed has it behind a `#`), or
+without the file, shots hit as in the original. An earlier install keeps its own `weapon-patch-settings.txt` when
+updated, so add the line by hand there.
+
+How: before each shot's hit test, the shot frame (0x585710) calls 0x586160, which takes its shooter and, when it is
+shootable, the shot itself out of the test; after it, 0x5861c0 puts them back. The stand-in points those two calls
+(0x58584e, 0x585887) at its own pair. Its first calls the game's, then walks every weapon definition (500 bytes each at
+[0x9a0eac], [0x9a0ea8] of them) that has `FLYOUT_HEALTH` (flag 8 at +0x6c) and its shots in flight (+0x7c, the next at
++0), and takes every other shot with the same shooter (+4) out of the test (its node, +0xc: bit 0x10 at +0x24 off),
+1,024 at most. Its second puts back exactly those, then calls the game's. Only with the line set are the calls changed.
+It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs,
+its log says so and shots hit as in the original. The patched copy doesn't read it.
 
 ### Building it yourself
 
@@ -457,7 +482,8 @@ come down to gunfire (AMS downs missiles another way). `[1]` makes one hit from 
 with several missiles in it (the LRM15's `miss_lo_4`) comes down all at once. Seen in the original game on 2026-12-13:
 Medium Lasers and lancemates' machine guns brought shootable LRMs down, with AMS off. Pulse lasers barely scratch them
 with `[1]`: they do their damage per second while on the shot. A decimal such as `[0.1]` fixes that, with the stand-in's
-`FLYOUT_HEALTH_DECIMALS` (above).
+`FLYOUT_HEALTH_DECIMALS` (above). A shootable missile can also be hit by the other missiles of its own salvo, so whole
+volleys blow up as they leave the mech: the stand-in's `FLYOUT_IGNORE_OWN` (above) stops that.
 
 The weapons check page has a table for it (`web/index.html`, "Your reader.zbd"; nothing is uploaded):
 
@@ -551,15 +577,26 @@ As of 2026-11-05:
   gets no contact, and one inside it, at it, without ECM, an ally, a vehicle that is no mech, or a NaN distance reaches
   the game's 0x4a9530 with the arguments as pushed and the stack and saved registers as the exe leaves them. Every bad
   settings line and every relied-on byte that differs leaves ECM as in the original. 19 deliberate breaks were all
-  caught. Not yet run in a real game.
+  caught. Seen in a real game on 2026-12-12 by a player: a squad of ECM mechs stayed off the radar until close.
 - **FLYOUT_HEALTH_DECIMALS (2026-12-13), in the emulator with the built DLL:** the reader's nine bytes become the call
   and four `nop`s only with the line set, and nothing else in the exe changes. The reader's own code, run from 0x5842c6
   to its next jump on made-up values: decimals (0.1, 1.0, 2.5, 0) are stored as themselves and whole numbers (1, 50, -1)
   as before, the model's pointer is in EAX and the flags as its `test` leaves them, and the stack and saved registers
   as the exe leaves them. Without the line, every value is stored as the original stores it. Every bad settings line
-  and every relied-on byte that differs leaves the reader as in the original. 16 deliberate breaks were all caught. Not
-  yet run in a real game. (Shootable missiles themselves were, with whole numbers: Medium Lasers and machine guns
-  downed LRMs with `FLYOUT_HEALTH [1]` in the original game, 2026-12-13.)
+  and every relied-on byte that differs leaves the reader as in the original. 16 deliberate breaks were all caught.
+  Seen in a real game on 2026-12-13 by a player: pulse lasers downed missiles with a decimal health. (Shootable missiles
+  themselves were seen first with whole numbers: Medium Lasers and machine guns downed LRMs with `FLYOUT_HEALTH [1]`.)
+- **FLYOUT_IGNORE_OWN (2026-12-14), in the emulator with the built DLL:** the shot frame's two calls go to the stand-in
+  only with the line set, and nothing else in the exe changes. Each run as the frame makes it (ECX the definition, EDX
+  the shot) on made-up definitions and shots: the game's own call is made once, before anything is taken out (the
+  hide) or after all is back (the show); taken out are the shooter's other shots of weapons with `FLYOUT_HEALTH`,
+  across weapons, to the last definition, only bit 0x10 of each; never the shot itself, other shooters' or unowned
+  shots, weapons without `FLYOUT_HEALTH`, empty definitions, a missing node, or a node already out (left out after);
+  past 1,024 the rest are left in and all of the 1,024 put back; the stack and saved registers as the exe leaves them.
+  Without the line both calls reach the game's own and nothing is taken out. Every bad settings line and every
+  relied-on byte that differs leaves the frame as in the original. 25 deliberate breaks were all caught. In the
+  rebuild, before the fix, a Mad Cat's LRM20s ran into their own salvo 0.7 to 8 m out of the launcher. Not yet run in a
+  real game.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
 - **On a real game, the stand-in with the plain PPC:** on the same two exes, 38 weapons, and the PPC fits, saves, reloads and fires. A bad row leaves the game running as usual with a clear

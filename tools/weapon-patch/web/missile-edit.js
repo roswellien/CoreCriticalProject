@@ -303,6 +303,7 @@
         'Pulse lasers are the exception: they do their damage per second while the beam stays on the shot (a Medium Pulse Laser 4 a second, about a tenth of a point a frame), so swept across a missile with 1 they barely scratch it. The other lasers do their whole damage in one touch.',
         'Empty: its shots can\'t be shot down by gunfire (the game\'s default). AMS still downs missiles either way.',
         'Write a whole number. The original game reads this number as a whole number, so a decimal such as 1.0 comes out as over a billion and never works. With the weapons patch and its FLYOUT_HEALTH_DECIMALS line, a decimal works: 0.1 lets a pulse laser bring a missile down in one frame.',
+        'A shot that can be hit can also be hit by the rest of its own salvo: the missiles leave the launcher one after another, each into the one before, and the volley blows up as it leaves the mech. The weapons patch\'s FLYOUT_IGNORE_OWN line stops that: a mech\'s missiles and bullets then never hit its own.',
         'Every other mod in the file is kept: the download changes weapons.zrd only, and in it only the boxes you changed.'
       ].forEach(function (t) { legend.appendChild(el('li', '', t)); });
       work.appendChild(legend);

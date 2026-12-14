@@ -4,7 +4,8 @@ really protected, so a stray write faults. Then the turrets' PITCH: the construc
 definitions through the game's own reader and turn limits, against the limits 0x4a4b30 builds directly. Then ECM_HIDE:
 the settings file, and the sensors' five contact calls run through the stand-in with made-up mechs. Then its
 refusals, the installer, and breaks of the source, rebuilt each. Then FLYOUT_HEALTH_DECIMALS: the weapon reader's
-FLYOUT_HEALTH load run on made-up values, with the line and without.
+FLYOUT_HEALTH load run on made-up values, with the line and without. Then FLYOUT_IGNORE_OWN: the shot frame's two
+redirected calls run on made-up definitions and shots.
 
     python tools/weapon-patch/test_proxy.py [--base OTHER.exe] [--breaks WORD]
 
@@ -194,7 +195,8 @@ def unchanged(m, what, want_log, turrets=False):
         out.append(f'{what}: memory left allocated')
     out += protections(m, what)
     lines = m.log.split(b'\r\n')
-    if want_log.encode() not in lines[0] or lines[1:] != ([TURRET_LOG_LINE, ECM_NONE_LINE, FLYOUT_NONE_LINE, b''] if turrets else [b'']):
+    if want_log.encode() not in lines[0] or lines[1:] != ([TURRET_LOG_LINE, ECM_NONE_LINE, FLYOUT_NONE_LINE, OWN_NONE_LINE, b'']
+                                                          if turrets else [b'']):
         out.append(f'{what}: the log says {m.log!r}, wanted {want_log!r}' + (' and the turrets\', ECM\'s and FLYOUT_HEALTH\'s lines'
                                                                              if turrets else ' on one line'))
     return out
@@ -204,6 +206,8 @@ TURRET_LOG_LINE = pi.MARKER + b': ' + TURRET_LOG
 ECM_NONE_LINE = pi.MARKER + b': ECM: as in the original: no weapon-patch-settings.txt it can read'
 FLYOUT_NONE_LINE = pi.MARKER + b': FLYOUT_HEALTH: as in the original: no weapon-patch-settings.txt it can read'
 FLYOUT_NO_LINE = pi.MARKER + b': FLYOUT_HEALTH: as in the original: no FLYOUT_HEALTH_DECIMALS line'
+OWN_NONE_LINE = pi.MARKER + b': FLYOUT_IGNORE_OWN: as in the original: no weapon-patch-settings.txt it can read'
+OWN_NO_LINE = pi.MARKER + b': FLYOUT_IGNORE_OWN: as in the original: no FLYOUT_IGNORE_OWN line'
 
 
 def hooked(m):
@@ -233,7 +237,7 @@ def check_patched(base_bytes, dll, rows):
     base, patched = t.Machine(base_bytes), proxied()
     out = t.fails('DllMain', patched.main_result, 1)
     out += t.fails('the log', patched.log, pi.MARKER + f': weapons in the lab: {total}\r\n'.encode() + TURRET_LOG_LINE +
-                   b'\r\n' + ECM_NONE_LINE + b'\r\n' + FLYOUT_NONE_LINE + b'\r\n')
+                   b'\r\n' + ECM_NONE_LINE + b'\r\n' + FLYOUT_NONE_LINE + b'\r\n' + OWN_NONE_LINE + b'\r\n')
     out += t.fails('the turret call redirected', hooked(patched), True)
     table = patched.r32(0x48490f)
     out += t.fails('the table is alone in memory', list(patched.allocs), [table & ~0xfff])
@@ -526,7 +530,7 @@ def check_turrets(base_bytes, dll):
         out += t.fails(f'{what}: the weapons', lines[0], pi.MARKER + b': weapons in the lab: 38')
         out += t.fails(f'{what}: the turrets\' line', lines[1:],
                        [pi.MARKER + b': turrets: no changes: the turret setup differs from Mech3.exe 1.2\'s',
-                        ECM_NONE_LINE, FLYOUT_NONE_LINE, b''])
+                        ECM_NONE_LINE, FLYOUT_NONE_LINE, OWN_NONE_LINE, b''])
         if any(a in TURRET_REL for a in m.changed()):
             out.append(f'{what}: the turret call changed')
     return out
@@ -658,10 +662,12 @@ def check_ecm(base_bytes, dll):
         lines = m.log.split(b'\r\n')
         out += t.fails(f'{what}: the weapons', lines[0], pi.MARKER + b': weapons in the lab: 38')
         out += t.fails(f'{what}: the turrets', lines[1], TURRET_LOG_LINE)
-        if len(lines) != 5 or want.encode() not in lines[2] or not lines[2].startswith(ecm_line('')):
+        if len(lines) != 6 or want.encode() not in lines[2] or not lines[2].startswith(ecm_line('')):
             out.append(f'{what}: the log says {m.log!r}, wanted an ECM line with {want!r}')
         elif not lines[3].startswith(pi.MARKER + b': FLYOUT_HEALTH: ') or b'a decimal is read' in lines[3]:
             out.append(f'{what}: the FLYOUT_HEALTH line says {lines[3]!r}')
+        elif not lines[4].startswith(own_line('')) or b"don't hit" in lines[4]:
+            out.append(f'{what}: the FLYOUT_IGNORE_OWN line says {lines[4]!r}')
         out += t.fails(f'{what}: the calls', ecm_hooked(m), ['game'] * 5)
     shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes().replace(b'\n', b'\r\n')  # as the zip has it
     m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: shipped})
@@ -673,7 +679,8 @@ def check_ecm(base_bytes, dll):
                          (b'ECM_HIDE 50000', 50000), (turned_on, 400)):
         m = Proxied(base_bytes, dll, files={SETTINGS: text})
         want = ecm_line(f'a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres: {metres}')
-        out += t.fails(f'ECM_HIDE {metres}: the log', m.log.split(b'\r\n')[1:], [TURRET_LOG_LINE, want, FLYOUT_NO_LINE, b''])
+        out += t.fails(f'ECM_HIDE {metres}: the log', m.log.split(b'\r\n')[1:],
+                       [TURRET_LOG_LINE, want, FLYOUT_NO_LINE, OWN_NO_LINE, b''])
         out += t.fails(f'ECM_HIDE {metres}: the calls', ecm_hooked(m), ['stand-in'] * 5)
         stray = [a for a in m.changed() if a not in TURRET_REL and a not in CONTACT_REL]
         if stray:
@@ -704,7 +711,7 @@ def check_ecm(base_bytes, dll):
         what = f'ECM site {site:#x} different'
         out += t.fails(f'{what}: the log', m.log.split(b'\r\n'),
                        [pi.MARKER + b': weapons in the lab: 38', TURRET_LOG_LINE,
-                        ecm_line('no changes: the sensors differ from Mech3.exe 1.2\'s'), FLYOUT_NO_LINE, b''])
+                        ecm_line('no changes: the sensors differ from Mech3.exe 1.2\'s'), FLYOUT_NO_LINE, OWN_NO_LINE, b''])
         if any(a in CONTACT_REL for a in m.changed()):
             out.append(f'{what}: a contact call changed')
     return out
@@ -799,7 +806,7 @@ def check_flyout(base_bytes, dll):
     for what, (text, want) in refusals.items():
         m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
         lines = m.log.split(b'\r\n')
-        if len(lines) != 5 or want.encode() not in lines[3] or not lines[3].startswith(flyout_line('')):
+        if len(lines) != 6 or want.encode() not in lines[3] or not lines[3].startswith(flyout_line('')):
             out.append(f'{what}: the log says {m.log!r}, wanted a FLYOUT_HEALTH line with {want!r}')
         out += t.fails(f'{what}: the reader', flyout_hooked(m), 'game')
     shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes().replace(b'\n', b'\r\n')
@@ -814,7 +821,7 @@ def check_flyout(base_bytes, dll):
                             ('the shipped settings turned on', turned_on, False), ('both settings on', both, True)):
         m = Proxied(base_bytes, dll, files={SETTINGS: text})
         lines = m.log.split(b'\r\n')
-        out += t.fails(f'{what}: the FLYOUT_HEALTH line', lines[3:], [FLYOUT_ON_LINE, b''])
+        out += t.fails(f'{what}: the FLYOUT_HEALTH line', lines[3:], [FLYOUT_ON_LINE, OWN_NO_LINE, b''])
         out += t.fails(f'{what}: ECM', ecm_hooked(m), ['stand-in' if ecm else 'game'] * 5)
         out += t.fails(f'{what}: the reader', flyout_hooked(m), 'stand-in')
         stray = [a for a in m.changed() if a not in TURRET_REL and a not in FLYOUT_REL and a not in CONTACT_REL]
@@ -843,9 +850,294 @@ def check_flyout(base_bytes, dll):
         m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: b'FLYOUT_HEALTH_DECIMALS\n'}, edit=edit)
         what = f'FLYOUT_HEALTH site {site:#x} different'
         out += t.fails(f'{what}: the log', m.log.split(b'\r\n')[3:],
-                       [flyout_line('no changes: the weapon reader differs from Mech3.exe 1.2\'s'), b''])
+                       [flyout_line('no changes: the weapon reader differs from Mech3.exe 1.2\'s'), OWN_NO_LINE, b''])
         if any(a in FLYOUT_REL for a in m.changed()):
             out.append(f'{what}: the reader changed')
+    return out
+
+
+# ---- FLYOUT_IGNORE_OWN (iforce2_proxy.c, FLYOUT_IGNORE_OWN) ----
+
+SHOT_HIDE, SHOT_SHOW = 0x586160, 0x5861c0
+HIDE_CALL, SHOW_CALL = 0x58584e, 0x585887  # the shot frame's calls; each rel32 is a write
+OWN_REL = {a + 1 + i: 1 for a in (HIDE_CALL, SHOW_CALL) for i in range(4)}
+DEFS, DEF_COUNT, DEF_SIZE = 0x9a0eac, 0x9a0ea8, 0x1f4
+MAX_HIDDEN = 1024
+# Each byte the hook relies on (iforce2_proxy.c's OWN_SITES and the two calls): one differing leaves the frame alone.
+OWN_SITES = (*range(0x58584a, 0x585853), *range(0x585883, 0x58588c), *range(0x585853, 0x58585b),
+             *range(0x58588c, 0x585891), *range(0x585719, 0x585720), *range(0x585899, 0x58589b),
+             *range(0x586198, 0x58619b), *range(0x5861a2, 0x5861ab), *range(0x4eb6f6, 0x4eb6ff),
+             *range(0x5823c0, 0x5823cb), *range(0x58244e, 0x582451), *range(0x582468, 0x58246e))
+GAME_CALL_EAX = 0x51515151  # what the stubbed game functions answer
+
+
+def own_line(text):
+    return pi.MARKER + b': FLYOUT_IGNORE_OWN: ' + text.encode()
+
+
+OWN_ON_LINE = own_line("a shooter's shots don't hit its own shootable shots")
+
+
+def own_hooked(m):
+    """Where the frame's two calls go: 'game' (0x586160 and 0x5861c0), 'stand-in' (both into the DLL), or 'other'."""
+    to = [(a + 5 + m.r32(a + 1)) & 0xffffffff for a in (HIDE_CALL, SHOW_CALL)]
+    if to == [SHOT_HIDE, SHOT_SHOW]:
+        return 'game'
+    if all(m.dll_base <= x < m.dll_end for x in to):
+        return 'stand-in'
+    return 'other'
+
+
+class Shots:
+    """Made-up definitions (DEF_SIZE each, the array at [DEFS], the count at [DEF_COUNT]) and their shot lists; each
+    shot's node's flags at +0x24 start as `flags`."""
+
+    def __init__(self, m, n_defs=4):
+        self.m = m
+        self.defs = m.new(n_defs * DEF_SIZE)
+        m.cpu.u32(DEFS, self.defs)
+        m.cpu.u32(DEF_COUNT, n_defs)
+        self.nodes = []
+
+    def define(self, i, shootable=True, key=True):
+        d = self.defs + i * DEF_SIZE
+        self.m.cpu.u32(d, 0x5f1f20 if key else 0)
+        self.m.cpu.u32(d + 0x6c, 0x10002 | (8 if shootable else 0))
+        return d
+
+    def shot(self, d, owner, flags=0x8000013, node=True):
+        """A shot put at the head of definition d's list (as spawn does); returns (shot, node or 0)."""
+        q, n = self.m.new(0x20), self.m.new(0x30) if node else 0
+        self.m.cpu.u32(q, self.m.r32(d + 0x7c))
+        self.m.cpu.u32(q + 4, owner)
+        self.m.cpu.u32(q + 0xc, n)
+        if n:
+            self.m.cpu.u32(n + 0x24, flags)
+            self.nodes.append(n)
+        self.m.cpu.u32(d + 0x7c, q)
+        return q, n
+
+    def flags(self, n):
+        return self.m.r32(n + 0x24)
+
+
+def own_stubs(m):
+    """The game's 0x586160 and 0x5861c0 as stubs that record (which, ECX, EDX, every node's flags then)."""
+    if not hasattr(m, 'shot_calls'):  # one stub per machine
+        m.shot_calls = []
+
+        def rec(which):
+            return lambda c: m.shot_calls.append((which, c.ecx, c.edx, [m.r32(n + 0x24) for n in m.shot_nodes])) \
+                or GAME_CALL_EAX
+        m.cpu.stub_function(SHOT_HIDE, rec('hide'), pop_bytes=0)
+        m.cpu.stub_function(SHOT_SHOW, rec('show'), pop_bytes=0)
+    m.shot_calls.clear()
+
+
+def run_frame_call(m, site, d, q):
+    """One of the frame's calls as the exe makes it: ECX the definition, EDX the shot, nothing pushed. Returns its
+    problems."""
+    esp = STACK_TOP - 0x2000
+    regs = {UC_X86_REG_ESI: 0x1234567, UC_X86_REG_EDI: 0x7654321, UC_X86_REG_EBX: 0x2468ace, UC_X86_REG_EBP: 0x13579bd}
+    for r, v in regs.items():
+        m.cpu.uc.reg_write(r, v)
+    m.cpu.uc.reg_write(UC_X86_REG_ESP, esp)
+    m.cpu.uc.reg_write(UC_X86_REG_ECX, d)
+    m.cpu.uc.reg_write(UC_X86_REG_EDX, q)
+    m.cpu.uc.emu_start(site, site + 5, count=5_000_000)
+    out = []
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != site + 5:
+        out.append('the call did not come back')
+    if m.cpu.uc.reg_read(UC_X86_REG_ESP) != esp:
+        out.append('the stack moved')
+    if any(m.cpu.uc.reg_read(r) != v for r, v in regs.items()):
+        out.append('a saved register differs after the call')
+    return out
+
+
+def own_case(m, what, build):
+    """build(shots) makes the world and returns (definition, shot, the nodes to be taken out). The hide, then the
+    show: the game's call made once each, with the definition and the shot; the hide's before anything is taken out,
+    the show's after all are back; only the nodes named lose bit 0x10, every other bit and node untouched."""
+    out = []
+    shots = Shots(m)
+    d, q, gone = build(shots)
+    m.shot_nodes = shots.nodes
+    before = [shots.flags(n) for n in shots.nodes]
+    own_stubs(m)
+    out += [f'{what}, the hide: {e}' for e in run_frame_call(m, HIDE_CALL, d, q)]
+    mid = [shots.flags(n) for n in shots.nodes]
+    want_mid = [f & ~0x10 if n in gone else f for n, f in zip(shots.nodes, before)]
+    out += t.fails(f'{what}: after the hide, the nodes taken out', [hex(x) for x in mid], [hex(x) for x in want_mid])
+    out += [f'{what}, the show: {e}' for e in run_frame_call(m, SHOW_CALL, d, q)]
+    after = [shots.flags(n) for n in shots.nodes]
+    out += t.fails(f'{what}: after the show, every node as it was', [hex(x) for x in after], [hex(x) for x in before])
+    out += t.fails(f'{what}: the game\'s calls', [c[:3] for c in m.shot_calls], [('hide', d, q), ('show', d, q)])
+    if len(m.shot_calls) == 2:
+        out += t.fails(f'{what}: the game\'s hide made first', m.shot_calls[0][3], before)
+        out += t.fails(f'{what}: the game\'s show made last', m.shot_calls[1][3], before)
+    return out
+
+
+def own_cases():
+    """Each: what, build. The shooter is 0xa0000001; another is 0xb0000002."""
+    me, other = 0xa0000001, 0xb0000002
+
+    def mates(s):
+        d = s.define(0)
+        _, a = s.shot(d, me)
+        q, _ = s.shot(d, me)
+        _, b = s.shot(d, me)
+        return d, q, {a, b}
+
+    def other_weapon(s):
+        d, e = s.define(0), s.define(2)
+        q, _ = s.shot(d, me)
+        _, a = s.shot(e, me)
+        return d, q, {a}
+
+    def others(s):
+        d = s.define(0)
+        _, a = s.shot(d, other)
+        q, _ = s.shot(d, me)
+        _, b = s.shot(d, 0)
+        return d, q, set()
+
+    def not_shootable(s):
+        d, e = s.define(0), s.define(1, shootable=False)
+        q, _ = s.shot(d, me)
+        s.shot(e, me)  # its node's bit on, all the same
+        return d, q, set()
+
+    def empty_slot(s):
+        d, e = s.define(0), s.define(1, key=False)
+        q, _ = s.shot(d, me)
+        s.shot(e, me)
+        return d, q, set()
+
+    def already_out(s):
+        d = s.define(0)
+        q, _ = s.shot(d, me)
+        _, a = s.shot(d, me, flags=0x8000003)
+        _, b = s.shot(d, me, flags=0xffffffff)
+        return d, q, {b}
+
+    def no_owner(s):
+        d = s.define(0)
+        s.shot(d, 0)
+        q, _ = s.shot(d, 0)
+        return d, q, set()
+
+    def no_node(s):
+        d = s.define(0)
+        s.shot(d, me, node=False)
+        q, _ = s.shot(d, me)
+        _, a = s.shot(d, me)
+        return d, q, {a}
+
+    def the_last_slot(s):
+        d, e = s.define(0), s.define(3)
+        q, _ = s.shot(d, me)
+        _, a = s.shot(e, me)
+        return d, q, {a}
+
+    def own_unshootable_weapon(s):  # a shot of a weapon without FLYOUT_HEALTH (a bullet): its shooter's missiles out
+        d, e = s.define(0, shootable=False), s.define(1)
+        q, _ = s.shot(d, me, flags=0x8000003)
+        _, a = s.shot(e, me)
+        return d, q, {a}
+
+    return [('salvo mates', mates), ('a shot of another weapon of the shooter', other_weapon),
+            ("other shooters' and unowned shots", others), ('a weapon without FLYOUT_HEALTH', not_shootable),
+            ('a definition with no key', empty_slot), ('nodes already out, and every other bit', already_out),
+            ('a shot with no shooter', no_owner), ('a shot with no node', no_node),
+            ('the last definition', the_last_slot), ('a bullet among its shooter\'s missiles', own_unshootable_weapon)]
+
+
+def check_own(base_bytes, dll):
+    out = []
+    plain = Proxied(base_bytes, dll, [PPC])
+    out += t.fails('no settings: the frame\'s calls are the game\'s', own_hooked(plain), 'game')
+    out += t.fails('no settings: the log', plain.log.split(b'\r\n')[4], OWN_NONE_LINE)
+    refusals = {
+        'an empty file': (b'', 'as in the original: no FLYOUT_IGNORE_OWN line'),
+        'only comments': (b'# FLYOUT_IGNORE_OWN\n', 'as in the original: no FLYOUT_IGNORE_OWN line'),
+        'the other two alone': (b'ECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\n', 'as in the original: no FLYOUT_IGNORE_OWN line'),
+        'with a number': (b'FLYOUT_IGNORE_OWN 1\n', 'no changes: weapon-patch-settings.txt line 1'),
+        'with a word': (b'FLYOUT_IGNORE_OWN yes\n', 'wants FLYOUT_IGNORE_OWN alone'),
+        'twice': (b'FLYOUT_IGNORE_OWN\nFLYOUT_IGNORE_OWN\n', 'there twice'),
+        'lower case': (b'flyout_ignore_own\n', 'not a setting it knows'),
+        'a bad ECM_HIDE beside it': (b'FLYOUT_IGNORE_OWN\nECM_HIDE 0\n', 'line 2'),
+        'a word it doesn\'t know': (b'FLYOUT_IGNORE_OWN\nBAP_RANGE 10\n', 'FLYOUT_IGNORE_OWN)'),
+    }
+    for what, (text, want) in refusals.items():
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
+        lines = m.log.split(b'\r\n')
+        if len(lines) != 6 or want.encode() not in lines[4] or not lines[4].startswith(own_line('')):
+            out.append(f'{what}: the log says {m.log!r}, wanted a FLYOUT_IGNORE_OWN line with {want!r}')
+        out += t.fails(f'{what}: the frame', own_hooked(m), 'game')
+    shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes().replace(b'\n', b'\r\n')
+    m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: shipped})
+    out += t.fails('the shipped settings: the FLYOUT_IGNORE_OWN line', m.log.split(b'\r\n')[4:], [OWN_NO_LINE, b''])
+    out += t.fails('the shipped settings: the frame', own_hooked(m), 'game')
+    turned_on = shipped.replace(b'\r\n# FLYOUT_IGNORE_OWN\r\n', b'\r\nFLYOUT_IGNORE_OWN\r\n')
+    out += t.fails('the shipped settings have the line to turn on', turned_on != shipped, True)
+    every = turned_on.replace(b'# ECM_HIDE 400', b'ECM_HIDE 400').replace(b'\r\n# FLYOUT_HEALTH_DECIMALS\r\n',
+                                                                          b'\r\nFLYOUT_HEALTH_DECIMALS\r\n')
+    for what, text, rest in (('the line', b'FLYOUT_IGNORE_OWN\n', False),
+                             ('the line with spaces and a comment', b'\tFLYOUT_IGNORE_OWN  # salvos\r\n', False),
+                             ('the shipped settings turned on', turned_on, False), ('every setting on', every, True)):
+        m = Proxied(base_bytes, dll, files={SETTINGS: text})
+        lines = m.log.split(b'\r\n')
+        out += t.fails(f'{what}: the FLYOUT_IGNORE_OWN line', lines[4:], [OWN_ON_LINE, b''])
+        out += t.fails(f'{what}: the frame', own_hooked(m), 'stand-in')
+        out += t.fails(f'{what}: ECM', ecm_hooked(m), ['stand-in' if rest else 'game'] * 5)
+        out += t.fails(f'{what}: the reader', flyout_hooked(m), 'stand-in' if rest else 'game')
+        stray = [a for a in m.changed() if a not in TURRET_REL and a not in OWN_REL and a not in FLYOUT_REL
+                 and a not in CONTACT_REL]
+        if stray:
+            out.append(f'{what}: a change off the calls, at {stray[0]:#x}')
+        out += protections(m, what)
+    # The calls themselves, on made-up shots.
+    on = Proxied(base_bytes, dll, files={SETTINGS: b'FLYOUT_IGNORE_OWN\n'})
+    for what, build in own_cases():
+        out += own_case(on, what, build)
+
+    def crowd(s):  # more of the shooter's shots than it keeps: the first MAX_HIDDEN taken out, all put back
+        d = s.define(0)
+        q, _ = s.shot(d, 0xa0000001)
+        for _ in range(MAX_HIDDEN + 20):
+            s.shot(d, 0xa0000001)
+        order = []  # the list's order: the last made first
+        x = on.r32(d + 0x7c)
+        while x:
+            if x != q:
+                order.append(on.r32(x + 0xc))
+            x = on.r32(x)
+        return d, q, set(order[:MAX_HIDDEN])
+    out += own_case(on, 'more shots than it keeps', crowd)
+    # Without the line, the frame's calls reach the game's own, and nothing is taken out.
+    for what, build in own_cases()[:2]:
+        shots = Shots(plain)
+        d, q, _ = build(shots)
+        plain.shot_nodes = shots.nodes
+        before = [shots.flags(n) for n in shots.nodes]
+        own_stubs(plain)
+        out += [f'no line, {what}: {e}' for e in run_frame_call(plain, HIDE_CALL, d, q)]
+        out += t.fails(f'no line, {what}: nothing taken out', [shots.flags(n) for n in shots.nodes], before)
+        out += [f'no line, {what}: {e}' for e in run_frame_call(plain, SHOW_CALL, d, q)]
+        out += t.fails(f'no line, {what}: the game\'s calls', [c[:3] for c in plain.shot_calls],
+                       [('hide', d, q), ('show', d, q)])
+    # Any one byte the hook relies on different: the frame left alone, the rest as usual.
+    for site in OWN_SITES:
+        def edit(cpu, site=site):
+            cpu.write(site, bytes([cpu.read(site, 1)[0] ^ 1]))
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: b'FLYOUT_IGNORE_OWN\n'}, edit=edit)
+        what = f'FLYOUT_IGNORE_OWN site {site:#x} different'
+        out += t.fails(f'{what}: the log', m.log.split(b'\r\n')[4:],
+                       [own_line('no changes: the shot frame differs from Mech3.exe 1.2\'s'), b''])
+        if any(a in OWN_REL for a in m.changed()):
+            out.append(f'{what}: a call changed')
     return out
 
 
@@ -854,6 +1146,7 @@ def suite(base_bytes, dll):
     out += check_turrets(base_bytes, dll)
     out += check_ecm(base_bytes, dll)
     out += check_flyout(base_bytes, dll)
+    out += check_own(base_bytes, dll)
     for rows in ([PPC], TWO):
         out += check_patched(base_bytes, dll, rows)
     many = [dict(PPC, name=f'G{i}', tech=3, ammo=True) for i in range(pw.MAX_ROWS_PROXY - pw.OLD_ROWS)]
@@ -929,7 +1222,7 @@ BREAKS = COUNT_BREAKS + [
     ('ECM: an argument changed', '(record, seen, offset, d2, in_sight);', '(record, seen, offset, d2, in_sight & 0xff);'),
     ('ECM: twice taken', 'if (*metres) return "ECM_HIDE is there twice";', ''),
     ('ECM: the range unchecked', ' || *metres > MAX_ECM_HIDE', ''),
-    ('ECM: any word taken', 'if (!same(words[0], "ECM_HIDE")) return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS)";', ''),
+    ('ECM: any word taken', 'if (!same(words[0], "ECM_HIDE"))\n      return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN)";', ''),
     ('ECM: the line lost', 'log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);', ''),
     ('ECM left out', '  apply_ecm(&st);\n', '\n'),
     ('FLYOUT: the hook not put in', 'if (!write_sites(at, value, sizes, 3)) {', 'if (0) {'),
@@ -948,6 +1241,31 @@ BREAKS = COUNT_BREAKS + [
     ('FLYOUT: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_HEALTH: no changes', '  if (0) {\n    log_line("FLYOUT_HEALTH: no changes'),
     ('FLYOUT: the line lost', 'log_line("FLYOUT_HEALTH: a decimal is read as a decimal (FLYOUT_HEALTH_DECIMALS)", 0, NULL);', ''),
     ('FLYOUT left out', '  apply_flyout(&st);\n', '\n'),
+    ('OWN: the hook not put in', 'if (!write_sites(at, value, sizes, 2)) {', 'if (0) {'),
+    ('OWN: the sites unchecked', 'if (!own_sites()) {', 'if (0) {'),
+    ("OWN: the calls' targets unchecked", 'if (at8(HIDE_CALL) != 0xe8 || at32(HIDE_CALL + 1) != SHOT_HIDE - (HIDE_CALL + 5) || at8(SHOW_CALL) != 0xe8 ||\n      at32(SHOW_CALL + 1) != SHOT_SHOW - (SHOW_CALL + 5))\n    return 0;', ''),
+    ('OWN: the last site unchecked', '{0x582468, 6, {0x81, 0xc6, 0xf4, 0x01, 0x00, 0x00}},              // DEF_SIZE\n', ''),
+    ("OWN: the game's hide not made", '((ShotFn)SHOT_HIDE)(def, shot);', ''),
+    ("OWN: the game's show not made", '((ShotFn)SHOT_SHOW)(def, shot);', ''),
+    ('OWN: hidden before the game\'s hide', '  ((ShotFn)SHOT_HIDE)(def, shot);\n  g_hidden_n = 0;', '  g_hidden_n = 0;'),
+    ('OWN: other shooters hidden', ' || *(void**)(q + 4) != owner', ''),
+    ('OWN: the shot itself hidden', 'if (q == shot || ', 'if ('),
+    ('OWN: unowned shots grouped', 'if (!owner || !defs) return;', 'if (!defs) return;'),
+    ('OWN: weapons without FLYOUT_HEALTH walked', ' || !(*(const DWORD*)(d + 0x6c) & 8)', ''),
+    ('OWN: empty definitions walked', '!*(const DWORD*)d || ', ''),
+    ('OWN: the last definition missed', 'for (i = 0; i < count; i++) {\n    BYTE* d = defs + i * DEF_SIZE;', 'for (i = 0; i + 1 < count; i++) {\n    BYTE* d = defs + i * DEF_SIZE;'),
+    ('OWN: the wrong size', '#define DEF_SIZE 0x1f4u', '#define DEF_SIZE 0x1f0u'),
+    ('OWN: nodes already out put back', 'if (!(*flags & 0x10)) continue;', ''),
+    ('OWN: other bits cleared', '*flags &= ~0x10u;', '*flags = 0;'),
+    ('OWN: not put back', 'while (g_hidden_n) *g_hidden[--g_hidden_n] |= 0x10u;', 'g_hidden_n = 0;'),
+    ('OWN: past its room', 'if (g_hidden_n == MAX_HIDDEN) return;', 'if (g_hidden_n == MAX_HIDDEN + 8) return;'),
+    ('OWN: no null node check', ' || !*(BYTE**)(q + 0xc)) continue;', ') continue;'),
+    ('OWN: twice taken', 'if (*own) return "FLYOUT_IGNORE_OWN is there twice";', ''),
+    ('OWN: a value taken', 'if (n != 1) return "wants FLYOUT_IGNORE_OWN alone";', ''),
+    ('OWN: on without the line', 'if (!st->own) {', 'if (0) {'),
+    ('OWN: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_IGNORE_OWN: no changes', '  if (0) {\n    log_line("FLYOUT_IGNORE_OWN: no changes'),
+    ('OWN: the line lost', 'log_line("FLYOUT_IGNORE_OWN: a shooter\'s shots don\'t hit its own shootable shots", 0, NULL);', ''),
+    ('OWN left out', '  apply_own(&st);\n', '\n'),
 ]
 
 

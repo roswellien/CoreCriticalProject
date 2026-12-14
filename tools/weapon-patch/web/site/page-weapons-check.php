@@ -43,7 +43,7 @@ get_header();
   <section class="main-dl" id="weapon-patch">
     <h2 class="display">The weapon patch</h2>
     <p class="what">For the original <code>Mech3.exe</code> 1.2: more weapons in the mech lab, a turret's
-      <code>PITCH</code>, <code>ECM_HIDE</code> and <code>FLYOUT_HEALTH_DECIMALS</code>. Unzip it to its own folder and
+      <code>PITCH</code>, <code>ECM_HIDE</code>, <code>FLYOUT_HEALTH_DECIMALS</code> and <code>FLYOUT_IGNORE_OWN</code>. Unzip it to its own folder and
       drag your game folder onto <code>install.cmd</code>; updating from an earlier version is the same drag.</p>
     <div class="btns">
       <?php if ( $wpz ) : ?>
