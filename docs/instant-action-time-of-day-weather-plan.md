@@ -18,7 +18,8 @@ Recorded on 2026-12-03:
 - Lighting moves towards physical realism. The sun or moon is the main light;
   the sky and ground fill are atmospheric and balance it.
 - The sun and fill test controls (`--cc-sun-test`) must work on every map, so
-  each map's values can be tuned the same way. That change is in #782.
+  each map's values can be tuned the same way. Extending this to Instant
+  Action requires the map profiles proposed below.
 
 Earlier decisions in the weather plan still apply. Weather is visual only by
 default, so original MW3 gameplay is preserved. A separate user toggle may later
@@ -42,11 +43,11 @@ let weather affect gameplay, but only where the original code exposes the values
   and the sun test cannot reach it.
 - **Instant Action MODS screen.** Instant Action already has a screen of our own
   over its original dialog (`upgrades/mods/ia_mods_menu.h`), opened by a MODS
-  tab. It shows how an extra Instant Action screen can be added without changing
-  the original dialog's code.
-- **Realistic lighting work (#782).** The hemisphere sky and ground fill and the
-  uncapped ground bounce. The playtest launchers have realistic values for c1m1
-  and c1m2: on c1m1, sky light is about 10% of the sun at dusk.
+  tab. It uses an ACTIONDIALOG record and the MODS handler in
+  `runtime/mw3-re/src/mech3/action_menu.cpp`.
+- **Outdoor lighting (#782).** The [approved outdoor defaults](campaign-lighting-progression-plan.md)
+  cover 21 campaign and Training profiles. Sealed missions and interior skies
+  stay excluded. Instant Action maps still need their own profiles.
 
 ## Proposed design
 
@@ -68,7 +69,9 @@ the match. A full day/night cycle during a match is out of scope.
 
 ### 3. Time-of-day presets
 
-Start with presets, because each one has to be tuned and reviewed:
+Use the approved outdoor profiles as visual references. The ratios below
+are starting points for Instant Action testing. Tune each preset on its map
+before adopting it.
 
 | Preset | Sun or moon | Sky fill (share of the direct light) |
 | --- | --- | --- |
@@ -106,20 +109,23 @@ Start with presets, because each one has to be tuned and reviewed:
   MODS screen: Time of day (Map default, Dawn, Day, Dusk, Night) and Weather
   (Clear, Rain, later Fog and Sandstorm), plus Accept and Back.
 - If the HD menu port has landed by then, build the screen there instead.
-- Save the choice with the player's Instant Action settings, so it is kept for
-  the next match.
+- Accept saves the preferences with the player's Instant Action settings.
+  Back discards unsaved edits. On each load, resolve the saved preferences
+  against the selected map. Clear the active match state on exit or load
+  failure without changing saved preferences.
 - Multiplayer is a later step. The host would choose, and every client would
   get the same state, because shadows and visibility should match for all
   players even when the setting is visual only.
 
 ## Order of work
 
-1. Tune each campaign and Training mission's sun and fill with the all-maps test
-   controls (#782), and record the chosen values.
+1. Compare the outdoor defaults from #782 with the original look of each
+   Instant Action map. Record reference views for tuning.
 2. Give Instant Action maps a lighting identity through the native load path,
    with stock lighting as their default. Check that each map still looks as
    before.
-3. Author a map default profile for each Instant Action map.
+3. Author each Instant Action map's default profile, then tune it with
+   `--cc-sun-test` and compare the reference views.
 4. Add the time-of-day preset table, move the arena presets onto it, and tune
    each preset on two or three representative maps.
 5. Add the Environment screen with time of day only.
@@ -133,8 +139,9 @@ Start with presets, because each one has to be tuned and reviewed:
   day and weather while the setting is visual only.
 - Measure frame time for each weather on the Vulkan renderer before fixing its
   design.
-- Check start, restart and leaving a match: the next match must never inherit
-  the previous match's time of day or weather.
+- Check Accept, Back, restart, exit, a failed load and a change of map.
+  Accepted preferences must survive. Each load must use the current map's
+  own profile or stock fallback, with no state left from the previous map.
 
 ## Open questions
 
