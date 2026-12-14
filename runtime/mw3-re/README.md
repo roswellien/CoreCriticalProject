@@ -4,6 +4,11 @@ An unofficial fan rebuild of **MechWarrior 3** (Zipper Interactive and
 MicroProse, 1999) for today's computers: Windows 10 and 11, macOS and Linux,
 with no Wine, DirectX wrappers, DDrawCompat or dgVoodoo.
 
+| | |
+|---|---|
+| ![Outside view at dusk, firing on a 'Mech](docs/screenshots/mw3-outside.jpg) | ![The cockpit in a canyon mission](docs/screenshots/mw3-cockpit.jpg) |
+| ![The cockpit under a red evening sky](docs/screenshots/mw3-dusk.jpg) | ![The 'Mech lab](docs/screenshots/mw3-mech-lab.jpg) |
+
 It is not a remake. The original `Mech3.exe` (patch 1.2) was taken apart and
 its code rewritten function by function in C++, most of it checked against
 the original running in an emulator. The game plays the way it always did,
@@ -11,7 +16,27 @@ minus the bugs and the problems it has on modern machines. It is a personal
 learning project: free, not sold, and not affiliated with or endorsed by
 Microsoft or MicroProse.
 
-**No game files are included.** You need your own copy of MechWarrior 3.
+This repo is MechWarrior 3 and the launcher. The launcher, named
+**BattleTech**, downloads, installs and updates each game of the family:
+
+- **MechWarrior 3**, rebuilt as above;
+- **Pirate's Moon**, the expansion, rebuilt the same way from its own exe
+  ([mech3-pm-re](https://github.com/telltaleatheist/mech3-pm-re));
+- **MechWarrior 1: Reverse Engineered** (MW1 Rebuild for short), MechWarrior
+  (1989) reverse engineered and rebuilt in C++, built on
+  [Elthial's SDL port](https://github.com/Elthial/Mechwarrior-sdl-port)
+  ([mech1-re](https://github.com/telltaleatheist/mech1-re));
+- **MechWarrior 1 Remake** (formerly MW1: Critical Hit), a fan remake of
+  MechWarrior (1989)'s mercenary campaign on MechWarrior 3's combat, worlds
+  and 'Mechs ([mech1-remake-re](https://github.com/telltaleatheist/mech1-remake-re));
+- **The Crescent Hawk's Inception** (1988), rebuilt
+  ([inception-re](https://github.com/telltaleatheist/inception-re)). An
+  Inception Remake is coming.
+
+Each game also starts on its own, and each comes as a separate download
+too.
+
+**No game files are included.** You need your own copy of each game you play.
 
 > Found a bug? Please [report it](#reporting-a-bug).
 
@@ -21,9 +46,228 @@ Every release's full notes are on the [Releases](../../releases) page, and
 [CHANGES.md](CHANGES.md) lists everything the rebuild changes from the
 original.
 
-### Coming in the next release
+**1.9.0 (2026-12-01)** (the full notes are in
+[docs/release-notes-1.9.0.md](docs/release-notes-1.9.0.md)): a portable zip on
+Windows that keeps everything in its own folder, and the Medium and Small
+Lasers' firing sounds.
 
-Nothing yet.
+**1.8.5 (2026-12-01)** (the full notes are in
+[docs/release-notes-1.8.5.md](docs/release-notes-1.8.5.md)): a lancemate
+sent to the field bases twice powers up again, old copies left by earlier
+Setups are cleared, and the SETUP reminder shows at every start.
+
+**1.8.4 (2026-11-29)** (the full notes are in
+[docs/release-notes-1.8.4.md](docs/release-notes-1.8.4.md)): all-users
+installs: the first setup works for every account.
+
+**1.8.3 (2026-11-28)** (the full notes are in
+[docs/release-notes-1.8.3.md](docs/release-notes-1.8.3.md)): MechWarrior 3 on
+its own starts the game, not the launcher, and its Windows Setup has its own
+place (Program Files\MechWarrior 3), replacing a copy installed on its own
+before 1.8.3 in its folder; the SETUP reminder has no ×. Installed on its own before 1.8.3? Download 1.8.3 by hand
+once.
+
+**1.8.2 (2026-11-28)** (the full notes are in
+[docs/release-notes-1.8.2.md](docs/release-notes-1.8.2.md)): the setup menu
+inside the game has the same look as the launcher, with MechWarrior 3's emblem;
+the SETUP reminder's words no longer go missing after switching to fullscreen;
+the pointer shows while the menu is open, a mission included.
+
+**1.8.1 (2026-11-28)** (the full notes are in
+[docs/release-notes-1.8.1.md](docs/release-notes-1.8.1.md)): Windows zip
+players, download this one by hand once: 1.8.0's in-game UPDATE NOW could not
+replace the game's folder, and updates from inside the game work from 1.8.1
+on (the Setup, Mac and Linux copies weren't affected); a new version found at
+start is a small notice in the corner with the keys to press, instead of the
+update screen over the game; a copy at the very top of a drive says up front
+that it can't update itself.
+
+**1.8.0 (2026-11-28)** (the full notes are in
+[docs/release-notes-1.8.0.md](docs/release-notes-1.8.0.md)): a setup menu
+inside the game (Cmd + Shift + F1 on the Mac, Shift + Alt + F1 elsewhere)
+shows the game files in use, reports a problem, checks your files, resets the
+settings and opens the Upgrades page, pausing the game while it is open (in a
+multiplayer game it can't pause, and says so); its UPDATES page updates the
+game from inside it; RUMBLE on the Game Options screen turns a pad's rumble
+off; a gamepad's throttle keeps Assign Axis's zero point, stopping at rest;
+the salvage and debriefing lists' scroll arrows click.
+
+**1.7.0 (2026-11-27)** (the full notes are in
+[docs/release-notes-1.7.0.md](docs/release-notes-1.7.0.md)): started on its
+own without game files, the game looks for your copy and finds a MechWarrior 3
+disc in a drive; a dropped download picks up where it stopped; a crash at quit
+after the sound output changed is fixed (SDL 3.4.20). Nothing in play changes.
+
+**1.6.1 (2026-11-27)** (the full notes are in
+[docs/release-notes-1.6.1.md](docs/release-notes-1.6.1.md)): the Mac app is
+signed and notarized, so it opens like any other app; the release's checksums
+are signed, so the launcher can take it from the mirror. Nothing in play changes.
+
+**1.6.0 (2026-11-26)** (the full notes are in
+[docs/release-notes-1.6.0.md](docs/release-notes-1.6.0.md)): the mouse wheel
+scrolls the menus' lists (issue #20, under SMALL FIXES); each game sets
+itself up and the launcher only asks it, with its own menu sounds and a
+download about 40% smaller; new games can appear in the launcher without an update.
+After updating the launcher, press UPDATE ALL.
+
+**1.5.2 (2026-11-25)** (the full notes are in
+[docs/release-notes-1.5.2.md](docs/release-notes-1.5.2.md)): RAW MOUSE is on
+the Game Options screen under MOUSE SENSITIVITY, off on the Mac (switched off
+once with this update), and MOUSE SENSITIVITY goes down to 0.1; on a Mac the
+Dock no longer shows the updated launcher as a folder.
+
+**1.5.1 (2026-11-25)** (the full notes are in
+[docs/release-notes-1.5.1.md](docs/release-notes-1.5.1.md)): a launcher fix.
+
+- On a Mac the launcher could use tens of gigabytes of memory while a
+  full-screen game covered it.
+- It finds MechWarrior 1 Rebuild and Inception installed by their own Setups,
+  and sets them up on its own screens.
+
+**1.5.0 (2026-11-24)** (the full notes are in
+[docs/release-notes-1.5.0.md](docs/release-notes-1.5.0.md)): the launcher is
+drawn sharp at any window size; each game's files and copies are on its gear
+page; CHECK FOR UPDATES checks every game and the launcher.
+
+**1.4.1 (2026-11-24)** (the full notes are in
+[docs/release-notes-1.4.1.md](docs/release-notes-1.4.1.md)): a fix: Inception's
+game files can be changed at any time, and every find screen has PICK A FILE.
+
+**1.4.0 (2026-11-24)** (the full notes are in
+[docs/release-notes-1.4.0.md](docs/release-notes-1.4.0.md)): the launcher sets up
+Inception on its own screens, shows every file in its pickers, reads zips in ADD
+FROM MY DISC, and finds Pirate's Moon's data from Windows versions up to 1.3.1.
+
+**1.3.6 (2026-11-24)** (the full notes are in
+[docs/release-notes-1.3.6.md](docs/release-notes-1.3.6.md)): fixes: Linux with
+NVIDIA loading a mission, the silent menu buttons, MechWarrior 1 Remake's
+buttons.
+
+**1.3.5 (2026-11-24)** (the full notes are in
+[docs/release-notes-1.3.5.md](docs/release-notes-1.3.5.md)): the launcher
+finds MechWarrior 3 and Pirate's Moon installed without it and links them,
+and each game's gear opens its page: where it's installed, link another
+copy, unlink, uninstall.
+
+**1.3.4 (2026-11-24)** (the full notes are in
+[docs/release-notes-1.3.4.md](docs/release-notes-1.3.4.md)): GAME FILES lists
+every copy of a game on your computer and what each is missing, so you pick
+the one to use; every launcher screen says BATTLETECH.
+
+**1.3.3 (2026-11-24)** (the full notes are in
+[docs/release-notes-1.3.3.md](docs/release-notes-1.3.3.md)): the launcher
+lists the games as panels that scroll, like the download page.
+
+**1.3.2 (2026-11-23)** (the full notes are in
+[docs/release-notes-1.3.2.md](docs/release-notes-1.3.2.md)): the BattleTech
+launcher, and fixes.
+
+- **The BattleTech launcher:** one card for each game family, with its games
+  as tabs; it checks for its own updates.
+- **Your folders move from MicroProse to BattleTech** on the first start (a
+  rename, nothing copied).
+- **Fixes:** a crash starting a campaign mission on Linux, low frame rates on
+  Windows 10, the MFB command, game files from an older install on another
+  drive.
+
+**1.3.1 (2026-11-22)** (the full notes are in
+[docs/release-notes-1.3.1.md](docs/release-notes-1.3.1.md)): each game goes
+where you choose.
+
+- **Install each game where you want,** on any drive: the launcher's DOWNLOAD
+  asks the first time, and each game's setup puts its game files, music and
+  converted movies there too. Pilots, saves, settings and mods stay in your
+  user folder.
+- Each game's setup shows its own name instead of "MW3 Rebuild".
+
+**1.3.0 (2026-11-22)** (the full notes are in
+[docs/release-notes-1.3.0.md](docs/release-notes-1.3.0.md)): the launcher
+downloads the games.
+
+- **The launcher's download is the launcher alone.** Each game's card shows
+  DOWNLOAD, or UPDATE TO x.y.z when a newer version is out, and gets the game
+  from its own release. Nothing downloads until you press it, every download
+  is checked, and your game files, pilots, saves and mods are kept. Offline,
+  installed games just play, and ADD FROM FILE takes a game's download
+  you already have.
+- MechWarrior 1 Remake gets a download of its own (1.0.7).
+
+**1.2.4 (2026-11-22)** (the full notes are in
+[docs/release-notes-1.2.4.md](docs/release-notes-1.2.4.md)): a small fix.
+
+- Standing up from a crouch obeys the sound volume, in MechWarrior 3 and
+  Pirate's Moon (the original played it at full volume).
+
+**1.2.3 (2026-11-21)** (the full notes are in
+[docs/release-notes-1.2.3.md](docs/release-notes-1.2.3.md)): setting up your
+games is simpler, and always your choice.
+
+- **Your files are copied in**, so the copy, zip or disc image you set a game
+  up from can be deleted afterwards; a game folder put next to the program is
+  found whatever it is called.
+- **Always your choice**: what a game finds is only offered ("USE THESE GAME
+  FILES?"), and holding Shift at a game's start lets you choose again.
+- Pirate's Moon and MechWarrior (1989) are set up the same way.
+- MechWarrior 1 Remake 1.0.6: its new name on the window and save folder,
+  reach contracts that can be reached, the arctic defence contract back.
+
+**1.2.2 (2026-11-21)** (the full notes are in
+[docs/release-notes-1.2.2.md](docs/release-notes-1.2.2.md)): fixes from your
+bug reports, for all three games.
+
+- **Raw mouse**: the mouse moves exactly as far as you move it, without the
+  system's acceleration (RAW MOUSE on the Upgrades page); MOUSE SENSITIVITY
+  goes to 5.0.
+- New key bindings work at once, rumble pads keep their bindings, free look
+  on the middle mouse button, no Linux crash at a mission's start.
+- MechWarrior 1 Remake 1.0.5: varied 'Mech prices and out-of-bounds lines on
+  every map.
+
+**1.2.1 (2026-11-21)** (the full notes are in
+[docs/release-notes-1.2.1.md](docs/release-notes-1.2.1.md)): a fix release
+for MechWarrior 1 Remake, now 1.0.4.
+
+- **Every contract can be won**: Desolation Ridge's "destroy the pirate base"
+  put its target beside your start, so the mission never ended; every
+  contract map is now checked.
+- No freeze switching the damage display (D) at high resolution; the arctic
+  maps cool your 'Mech faster; smoother HUD shapes.
+
+**1.2.0 (2026-11-20)** (the full notes are in
+[docs/release-notes-1.2.0.md](docs/release-notes-1.2.0.md)):
+
+- **Ultrawide screens** (21:9, 32:9) filled without stretching, with
+  2560x1080, 3440x1440, 3840x1080 and 5120x1440 in the graphics options.
+- **Joysticks**: buttons 11 to 15 can be bound, and a stick plugged in while
+  the game runs works without a restart.
+- **A new launcher**: a card for each game, named BattleTech, in a window (on
+  a Mac its file pickers now open in a second, not 7 to 12); MW1: Critical
+  Hit 1.0.3.
+
+**1.1.3 (2026-11-20)** (the full notes are in
+[docs/release-notes-1.1.3.md](docs/release-notes-1.1.3.md)):
+
+- **Three games on one launcher**: MechWarrior 1 Remake 1.0.1, a fan remake of
+  MechWarrior (1989) on the rebuild's engine, joins the combined package. The
+  launcher finds your MechWarrior (1989), or takes its folder or the .zip it
+  came in.
+- **Music that should repeat now repeats**, and a disc plays on to the next
+  track.
+- Fixes: a machine gun's sound stuck on after firing (a small fix), memory
+  growing mission after mission, Pirate's Moon's lance orders going to the
+  first lancemate.
+
+**1.1.2 (2026-11-15)** (the full notes are in
+[docs/release-notes-1.1.2.md](docs/release-notes-1.1.2.md)):
+
+- **Both games are ported whole**, the developers' tools and unused code
+  included, kept as the original has them.
+- **Pirate's Moon behaves like its own** in its menus, briefings, Instant
+  Action line-ups, mission look, sensors, field bases and multiplayer; Ctrl+P
+  saves a screenshot.
+- **Distant ground and walls no longer shimmer** (mipmaps), in both games.
+- Fixes: the pause's Escape silencing the mission, a missile locked on a mech
+  that left the game, damaged model files, the mod check with a world loaded.
 
 **1.1.1 (2026-11-13)** (the full notes are in
 [docs/release-notes-1.1.1.md](docs/release-notes-1.1.1.md)):
@@ -50,6 +294,9 @@ Nothing yet.
   movement, MFB regroup, improved AI, Artemis tracking, small fixes).
 - Fixes from the playtests: the Windows cursor stuck at the centre, a slow
   mouse not moving the aim, the game's boxes in its own look, and more.
+
+<details>
+<summary>1.0.1 to 1.0.5 (2026-11-03 to 11-07)</summary>
 
 **1.0.5 (2026-11-07)**
 
@@ -138,7 +385,7 @@ Nothing yet.
 **1.0.3 (2026-11-05)**
 
 - **Your data folder can live on another drive:** GAME FILES, MY DATA FOLDER in the
-  launcher copies it, checks the copy, then switches over, and removes the old
+  launcher (now on each game's gear page) copies it, checks the copy, then switches over, and removes the old
   copy only if you say so. If the drive is missing at start the game says so
   instead of starting afresh.
 - **Linux:** the game no longer closes at the end of the intro movies.
@@ -178,6 +425,8 @@ Nothing yet.
 - **A crash late in a fight** is fixed, along with the end credits on wide
   screens and the mech lab's "Overwrite?" box.
 
+</details>
+
 ## Photo mode controls (Ours, #781)
 
 In a single-player Campaign, Instant Action or Training mission, F11 opens photo
@@ -213,13 +462,20 @@ capability gate and conflict behavior.
   - macOS 12 or later, Apple silicon or Intel;
   - Linux, x86-64, with your distribution's Vulkan driver.
 
-Pirate's Moon, the expansion, is in the same download as its own program, and
-needs your own Pirate's Moon the same way (an installed copy, its disc or a
-disc image). Each game works without the other.
+Pirate's Moon, the expansion, is a program of its own that the launcher
+downloads, and needs your own Pirate's Moon the same way (an installed copy,
+its disc or a disc image). Each game works without the other.
+
+MechWarrior 1 Remake needs your own MechWarrior (1989), MechWarrior 3 and
+Pirate's Moon: it is fought on their worlds with their 'Mechs. The launcher
+looks for MechWarrior (1989) in the usual places; if it isn't there, a click
+takes its `BTECH.EXE`, its folder or the `.zip` it came in.
 
 ## Download
 
-From the [Releases](../../releases) page:
+The launcher is on the [mw3-re Releases](https://github.com/telltaleatheist/mw3-re/releases)
+page (and [reverse-engineered.com](https://reverse-engineered.com)); it
+downloads each game when you press its DOWNLOAD:
 
 | | File | |
 |---|---|---|
@@ -227,12 +483,17 @@ From the [Releases](../../releases) page:
 | Mac | `MW3-Rebuild-<version>-mac.dmg` | Drag the app to Applications. |
 | Linux | `MW3-Rebuild-<version>-x86_64.AppImage` | Make it executable (`chmod +x`) and run it. |
 
-**On a Mac, the first time:** the app is not signed by Apple, so macOS stops
-it the first time you open it ("MechWarrior 3 Not Opened"; click **Done**,
-not Move to Trash).
+This repo's [Releases](../../releases) hold MechWarrior 3 alone
+(`Mech3-*`; from 1.8.3, with the same files also under the older
+`MW3-alone-*` names), without the launcher.
+
+**On a Mac:** from 1.6.1 the app is signed and notarized by Apple, so it
+opens like any other app. A copy of 1.6.0 or older is not signed, and macOS
+stops it the first time you open it ("Not Opened"; click **Done**, not Move
+to Trash).
 
 - **macOS 15 Sequoia and later:** open **System Settings > Privacy &
-  Security**, scroll down to the line about MechWarrior 3, click **Open
+  Security**, scroll down to the line about BattleTech, click **Open
   Anyway**, then **Open** (and your password if asked). Right-click > Open
   no longer gets past it on these versions.
 - **macOS 12 to 14:** right-click (or Control-click) the app, choose
@@ -246,8 +507,11 @@ macOS remembers your choice after that.
 
 ## The first start
 
-Start **MechWarrior 3** and it goes straight into the game when it finds
-your install: where the original installer put it, `Program Files`,
+Start **BattleTech** (the launcher; **MechWarrior 3** in the MechWarrior 3
+alone download). Each game is a panel in a list that scrolls: **DOWNLOAD**
+gets a game, **PLAY** starts it, and **UPDATE** appears beside PLAY when a
+newer version is out. Press **PLAY** on MechWarrior 3: it goes straight into the game
+when it finds your install: where the original installer put it, `Program Files`,
 `C:\Games`, a Wine, Proton or Lutris copy on Linux and the Mac, or a copy it
 installed itself earlier. It says which version it found in its log.
 
@@ -270,19 +534,22 @@ game:
   **Cancel**. An installed copy is used where it is. No Windows and no
   original installer needed. Versions 1.0 and 1.2 both work as they are:
   1.0 plays as 1.2. Pirate's Moon is found or installed the same way, from the
-  launcher's GAME FILES.
+  game's gear page in the launcher.
 
 If something is wrong (not enough space, a damaged download, a file that
 is not MechWarrior 3) it says so in plain words and changes nothing.
 
-- **The launcher**, installed as "MechWarrior 3" (the Start-menu and
-  desktop shortcut on Windows, the Mac's "MechWarrior 3.app", the Linux
-  desktop entry), is the rebuild's own front screen: the games. It starts
-  the game and closes as soon as the game's first frame is on screen (if
-  the game fails to start, it stays and says so). **Game files** there
-  opens the same find-your-game screen at any time: to use another copy,
-  install again from your disc, or add movies and music it lacks. `mw3`
-  (`mw3.exe`) also starts the game directly. The arrow keys and a gamepad
+- **The launcher**, installed as "BattleTech" (the Start-menu and desktop
+  shortcut on Windows, the Mac's app, the Linux desktop entry; a search for
+  "MechWarrior 3" finds it too), is the rebuild's own front screen, in a
+  window: a panel for each game. It starts the game and closes as soon as
+  the game's first frame is on screen (if the game fails to start, it stays
+  and says so). The **gear** beside a game's button opens its page: where
+  it's installed, **GAME FILES** (the same find-your-game screen, any time:
+  another copy, installing again from your disc, adding movies and music it
+  lacks, MY DATA FOLDER), the copies found on this computer, and link,
+  unlink or uninstall. **CHECK FOR UPDATES** checks every game and the
+  launcher. `mw3` (`mw3.exe`) also starts the game directly. The arrow keys and a gamepad
   work in the launcher as well as the mouse.
 - Before the first game it tells you anything worth knowing about your
   copy: no movies (a CD-type install leaves them on the disc), no music, or
@@ -298,8 +565,15 @@ Your MechWarrior 3 files are only ever read, never changed.
 The original played its music from the CD's audio tracks, which an
 installed copy does not have. Two ways to get it back:
 
-- With a disc image (a `.cue` and its `.bin`): **Add from my disc** on the
-  notes before your first game (installing from the `.cue` takes it at once).
+- From a disc image that kept the CD audio (a `.cue` with its `.bin`
+  files): in the launcher, the gear beside MechWarrior 3, **GAME FILES**,
+  then **ADD FROM MY DISC** (there while the music is missing), and pick the
+  `.cue`, or the `.zip` that holds it with its `.bin` files. Its audio
+  tracks become the music. Installing the game from the `.cue` (**PICK A
+  FILE** on the same screen) brings the music in at once. An `.iso` has no
+  music: it keeps only the data track. The Internet Archive has MechWarrior
+  3 disc images in `.cue`/`.bin` with the original music
+  ([archive.org](https://archive.org/search?query=mechwarrior+3)).
 - Your own rip: put the tracks in the rebuild's `music` folder (below) as
   `track02.ogg`, `track03.ogg` and so on (or `.flac`, `.wav`, `.mp3`),
   numbered as on the CD.
@@ -308,12 +582,19 @@ installed copy does not have. Two ways to get it back:
 
 - The game runs fullscreen at your desktop's resolution, widescreen
   included. **Alt+Enter** switches between fullscreen and a window.
+- Ultrawide screens (21:9, 32:9) play at their full width: the view widens
+  without stretching, and RESOLUTION offers 2560x1080, 3440x1440, 3840x1080
+  and 5120x1440 (contributed by roswellien).
 - In a window, press and release **Ctrl+Alt** to free the mouse; click in
   the window to take it back. Switching away frees it too, and coming back
   to a mission (Cmd+Tab, Alt+Tab or a click) takes it again at once; that
   click does not fire.
 - **Options > Mouse sensitivity** (ours, under Invert Mouse) sets how fast the mouse aims in a mission; it starts at the original's setting. Click the bar where you want it.
 - Gamepads work as they did on Windows 98, and force feedback becomes rumble.
+- A gamepad's d-pad and triggers bind like buttons in the controls screen's
+  joystick column (D-pad Up .. Right Trigger); a d-pad direction bound to a
+  command no longer moves the view, and a bound trigger no longer moves the
+  throttle.
 - Flight sticks' axes (twist, throttle lever) go where the game expects
   them. With several devices, `joystick=Part of its name` in `mw3.cfg`
   picks one; an odd stick's axes can be set with `joystick_axes=X,Y,Rz,S0`
@@ -479,15 +760,30 @@ adds weapons to the original `Mech3.exe`'s mech lab. It isn't part of the rebuil
 
 | | Folder |
 |---|---|
-| Windows | `%APPDATA%\MicroProse\MechWarrior 3\` |
-| Mac | `~/Library/Application Support/MicroProse/MechWarrior 3/` |
-| Linux | `~/.local/share/MicroProse/MechWarrior 3/` |
+| Windows | `%APPDATA%\BattleTech\MechWarrior 3\` |
+| Mac | `~/Library/Application Support/BattleTech/MechWarrior 3/` |
+| Linux | `~/.local/share/BattleTech/MechWarrior 3/` |
 
 It holds `mw3.cfg`, your pilots and saves, the settings, your mods, the
 converted movies and the music, and `mw3.log`. Pirate's Moon keeps its own
-beside it, in `MicroProse/Pirate's Moon`. Uninstalling the rebuild keeps
-them; deleting one starts that game over. The launcher's GAME FILES, MY DATA
-FOLDER moves a game's folder to another drive.
+beside it, in `BattleTech/Pirate's Moon`, and the other family games theirs.
+Versions up to 1.3.1 used `MicroProse` instead of `BattleTech`: the first
+start of a newer version moves your folder across by itself (nothing is
+copied or lost) and leaves a note in the old place so an older version still
+finds it. Uninstalling the rebuild keeps
+them; deleting one starts that game over. GAME FILES on a game's gear page in
+the launcher, then MY DATA FOLDER, moves a game's folder to another drive.
+
+## What the game sends
+
+Once when it is first set up and once after each update, the game sends one
+message to the rebuild's website (reverse-engineered.com) so I can count
+installs and updates: the game (`mw3`), the old and new version numbers, what
+did it (the game, the launcher, or you installing a newer version yourself)
+and where the download came from (GitHub, the mirror, or none). Nothing else:
+no name, account, computer id or folder. A message that can't get through is
+dropped and never holds the game. To turn it off, add the line
+`send_counts=0` to `mw3.cfg` in the folder above.
 
 ## Known issues
 
@@ -495,8 +791,8 @@ FOLDER moves a game's folder to another drive.
   Tools that filter mouse clicks to snap or move windows (Magnet and
   similar) can hold each mouse-button press back, so in a mission the mouse
   fires only when you let go. The keyboard is not affected. Quit the tool
-  while you play, or add MechWarrior 3 to its excluded apps if it has that
-  setting.
+  while you play, or add BattleTech (MechWarrior 3 in the MechWarrior 3
+  alone download) to its excluded apps if it has that setting.
 
 ## Reporting a bug
 
@@ -540,10 +836,11 @@ shared engine, MechWarrior 3, Pirate's Moon and the launcher):
 
 ## Credits and licence
 
-- **MechWarrior 3** was made by Zipper Interactive and published by
-  MicroProse in 1999. All the game's content is theirs and comes from your
-  own copy.
-- The rebuild is by Owen Morgan, under the [MIT licence](LICENSE). The
+- **MechWarrior 3** and **Pirate's Moon** were made by Zipper Interactive
+  and published by MicroProse in 1999. **MechWarrior** (1989) was made by
+  Dynamix and published by Activision. All the games' content is theirs and
+  comes from your own copies.
+- The rebuild is under the [MIT licence](LICENSE). The
   original's code was studied with Ghidra and
   [REA](https://github.com/morluto/rea), the data formats cross-checked with
   [mech3ax](https://github.com/TerranMechworks/mech3ax), and the port checked
@@ -553,9 +850,9 @@ shared engine, MechWarrior 3, Pirate's Moon and the launcher):
   SDL3_sound), and converts the movies with a minimal LGPL build of
   [FFmpeg](https://ffmpeg.org/). Each download lists them in
   `THIRD-PARTY.txt`, with their own licence files.
-- The launcher can also start **MechWarrior (1989)** through
-  [Elthial's SDL port](https://github.com/Elthial/Mechwarrior-sdl-port), if
-  you have that installed beside it.
+- The launcher is drawn with [RmlUi](https://github.com/mikke89/RmlUi), and
+  its lettering is Saira Condensed (SIL Open Font License).
 
-MechWarrior is a trademark of Microsoft. This project is not affiliated with
-or endorsed by Microsoft, MicroProse or Zipper Interactive.
+MechWarrior and BattleTech are trademarks of their owners. This project is not
+affiliated with or endorsed by Microsoft, MicroProse, Zipper Interactive,
+Dynamix or Activision.

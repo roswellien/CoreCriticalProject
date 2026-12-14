@@ -3,7 +3,8 @@
 Design for issue 686, 2026-11-28. This is a proposal for the owner to agree before a
 contract PR. It changes no contract, schema or runtime behavior. The ten decisions in
 [the pack README](README.md#decisions) stand. The owner's answers so far are in
-[Owner direction](#owner-direction-2026-11-28).
+[Owner direction](#owner-direction-2026-11-28) and
+[Owner direction, 2026-12-13](#owner-direction-2026-12-13).
 
 Recommend named artwork first, then visual layout, then a small set of data-only
 elements. Keep `ui` and `game:mw3`. Give `ui` a typed HUD profile. Keep old hash-named
@@ -143,6 +144,67 @@ otherwise left as first written:
 - **State lights.** Replacement artwork for the shared status lights must keep the
   state bands distinguishable. The recolor rule in section 3 covers palettes but
   not replaced pixels.
+
+## Owner direction, 2026-12-13
+
+The owner said the HUD must be modular and must have hooks that show more information,
+naming weapon ranges and enemy mech loadouts, "etc.". Where this section and an earlier
+section disagree, this section wins.
+
+**Modular means all of the HUD.** Artwork packs already work end to end (HUD packs
+1.1.0 to 1.3.0). Layout, drawn shapes and text style remain the work of the layout
+contract, with the drawn primitives included as the 2026-12-07 direction asked.
+
+**Hooks are data hooks.** The runtime publishes named, read-only values; a pack places
+elements and binds them to those values. Packs do not run scripts or other code. This
+is section 4's value-provider model. The value list is meant to grow, so the element
+contract must say how a new value is added and how a pack that names an unknown value
+behaves (section 4: the element stays unused, with a problem).
+
+**Enemy loadout: the targeted enemy, in every mode.** A pack may show the loadout of
+the enemy the player has targeted, in campaign, Instant Action and multiplayer. It may
+not list the loadout of other enemies. This widens the 2026-11-28 rule that kept enemy
+data out, for this value only.
+
+- **Single player.** No grant is needed, as for the player's own range and group.
+- **Multiplayer.** A pack that shows enemy loadout counts as a gameplay pack. This is
+  section 5's option 3: the value needs a gameplay grant that all players agree, and
+  that grant contributes to the match check. A visual-only pack that names the value
+  gets nothing in a match without the grant.
+
+The owner settled the details the same day:
+
+- **Contents.** Weapon names, and whether each weapon is destroyed. No ammunition or
+  other damage state.
+- **When it is published.** Only while the enemy is both targeted by the player and
+  inside the player mech's sensor range. At any other time the value is absent, and an element bound to it shows
+  nothing.
+- **Not drawn by the shipped HUD.** Neither the original HUD nor Core Critical's own
+  HUD displays enemy loadout. The runtime only publishes the value as a hook, for a
+  pack to pull and show if it chooses.
+
+"Sensor range" is the player mech's sensor range, not the radar's current range
+setting. The element contract must name the source value for it.
+
+**Layout decisions.** The owner took the recommendations for the layout contract in
+[section 10](#10-decisions-for-the-owner):
+
+- Decision 3: visual packs may move, scale, recolor and hide pieces, under section 3's
+  limits, without changing the match hash. Existing `hud.zrd` mods keep their current
+  classification.
+- Decision 5: the first pack wins a piece's whole layout record; artwork is resolved
+  separately. No field-by-field merging.
+- Decision 6: shared lights and damage art have one skin per shared key in v1.
+  Per-piece skins may come later as an optional extension.
+- Decision 7: packs do not move the reticle or zoom window and do not change native
+  piece order. They may size, tint and hide the indicators, and added elements get
+  two ordered layers.
+
+Decisions 4 and 8 are settled for enemy loadout above; the rest of the element value
+list stays for the element contract.
+
+**Order.** Unchanged from 2026-11-28. PR #959 removes the blocker that section names:
+damage static no longer forces the whole-frame fallback once it merges.
 
 ## Evidence used
 

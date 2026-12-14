@@ -33,6 +33,8 @@
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
+#include "renderer/blast_tracker.hpp"
+#include "renderer/blast_sheet_images.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -88,8 +90,10 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <stdexcept>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -612,6 +616,7 @@ public:
     observation_session_ = zcls::observe_zbd_sources(std::move(requests));
     // The callback looks up the bound receiver at the call site. A renderer
     // being constructed or retired cannot intercept another receiver's frame.
+    start_blast_sheet_decode();
     zrndr::flare_hooks().world = [](const ::platform::ProducerView &view,
                                    int32_t first, int32_t end) {
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
@@ -1236,6 +1241,79 @@ public:
     }
     missile_nozzles_frame_ = presented_frames_.load();
   }
+  // Ours (#939): modern big blasts. The blast frames are recognised through
+  // the effect-light catalog, which comes with dynamic lighting; without it
+  // the game keeps its original blast sprite.
+  bool wants_modern_blasts() const override {
+    return bridge_config_.effect_lights && !local_catalog_.empty();
+  }
+  std::size_t take_blasts(::platform::Blast *out, std::size_t capacity) override {
+    return blast_tracker_.take(out, capacity);
+  }
+  std::size_t burning_fires(::platform::Blast *out, std::size_t capacity) override {
+    if (!wants_modern_blasts() || !blast_sheets_ready())
+      return 0;
+    return fire_tracker_.live(out, capacity, local_time_);
+  }
+  void wreck_fire_areas(const ::platform::Blast *areas, std::size_t count) override {
+    fire_tracker_.set_wreck_areas(areas, count);
+  }
+  void note_blast(const char *line) override {
+    if (line && blast_lines_logged_ < 400) {
+      ++blast_lines_logged_;
+      MW3_LOG(I, "[BLAST] %s\n", line);
+    }
+  }
+  // Blasts draw from the sheets only once they are on the GPU. They get there
+  // during a mission load (prepare_blast_sheets and the mission preload), never
+  // mid-fight: creating and uploading seven large sheets at the first blast
+  // stalled the game for about 0.4 s.
+  bool blast_sheets_ready() override {
+    return blast_sheets_state_ == BlastSheetsState::ready;
+  }
+  // Reading the sheet files starts with the renderer, so they are usually in
+  // memory before the first mission finishes loading.
+  void start_blast_sheet_decode() {
+    if (blast_sheets_state_ != BlastSheetsState::not_started || bridge_config_.blast_sheets.empty())
+      return;
+    const auto folder = std::filesystem::u8path(bridge_config_.blast_sheets);
+    blast_sheet_loading_ = std::async(std::launch::async, [folder] {
+      return mw34::blasts::load_blast_sheet_images(folder);
+    });
+    blast_sheets_state_ = BlastSheetsState::loading;
+  }
+  // Runs during a mission load, where waiting is fine: finishes the read and
+  // makes the sheet textures, which the mission preload then uploads.
+  void prepare_blast_sheets() {
+    if (blast_sheets_state_ != BlastSheetsState::loading || !wants_modern_blasts())
+      return;
+    // The sheets are optional art: a bad folder is reported once and the
+    // blasts keep their procedural look.
+    // No handle yet: a failed load must not release texture 0.
+    blast_sheet_textures_.fill(-1);
+    try {
+      const auto images = blast_sheet_loading_.get();
+      for (std::size_t index = 0; index < images.size(); ++index) {
+        const auto &image = *images[index];
+        blast_sheet_textures_[index] =
+            create_texture(int(image.width), int(image.height),
+                           reinterpret_cast<const uint8_t *>(image.pixels.data()), 1);
+      }
+      blast_sheets_state_ = BlastSheetsState::ready;
+      MW3_LOG(I, "[BLAST_SHEETS] loaded %zu sheets from %s\n", images.size(),
+              bridge_config_.blast_sheets.c_str());
+    } catch (const std::exception &error) {
+      for (const auto handle : blast_sheet_textures_)
+        if (handle >= 0) release_texture(handle);
+      blast_sheet_textures_.fill(-1);
+      blast_sheets_state_ = BlastSheetsState::failed;
+      MW3_LOG(W, "[BLAST_SHEETS] not used: %s\n", error.what());
+    }
+  }
+  void note_effect_script(const char *name) override {
+    if (name && effect_scripts_.size() < 512)
+      ++effect_scripts_[name];
+  }
   bool replaces_model_geometry() const override {
     return suppress_model_draws_;
   }
@@ -1383,6 +1461,8 @@ public:
   // failed identities clear any prior state (no stale profile).
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
     mission_world_loaded_ = world_loaded;
+    if (world_loaded)
+      prepare_blast_sheets();  // before mission_changed, whose preload uploads them
     mission_changed(identity);
     scenery_drawn_.clear();
     if (!scenery_placeholder_enabled_ || !world_loaded)
@@ -1750,6 +1830,17 @@ public:
     MW3_LOG(I, "[SOFT_EDGES] depth_copies=%llu\n",
             static_cast<unsigned long long>(retired_soft_depth_copies_ +
                                             renderer_->soft_depth_copy_count));
+    // Modern big blasts (#939): how many the renderer found over the run.
+    MW3_LOG(I, "[BLASTS] found=%llu\n", static_cast<unsigned long long>(blast_tracker_.found()));
+    for (const auto &[look, stats] : blast_tracker_.looks())
+      MW3_LOG(I, "[BLAST_LOOKS] reach=%.1f strength=%.3f sprites=%llu largest_radius=%.2f\n",
+              look.first, look.second, static_cast<unsigned long long>(stats.sprites),
+              stats.largest_radius);
+    // Which effect scripts the game started, so each death can be matched to a
+    // blast type (mech3/blast.cpp, blast_type_for).
+    for (const auto &[name, count] : effect_scripts_)
+      MW3_LOG(I, "[EFFECT_SCRIPTS] %s started=%llu\n", name.c_str(),
+              static_cast<unsigned long long>(count));
     const auto assets = asset_statistics();
     if (lighting_.normals)
       MW3_LOG(
@@ -1822,11 +1913,13 @@ public:
         std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     photo_detail_time_.hold(held, wall_seconds);
   }
-  void viewport(int *x, int *y, int *width, int *height) const override {
+  // Always known here: set_viewport keeps it, so true (Render3D::viewport's false means unknown).
+  bool viewport(int *x, int *y, int *width, int *height) const override {
     *x = viewport_[0];
     *y = viewport_[1];
     *width = viewport_[2];
     *height = viewport_[3];
+    return true;
   }
   void set_viewport(int x, int y, int width, int height) override {
     if (width < 1 || height < 1) {
@@ -2117,6 +2210,105 @@ public:
         validated_deferred_binding(textures_[state.texture].surface_key,
                                    state.texture))
       ++deferred_material_admissions_;
+    // Ours (#939): a frame of an explosion flipbook sheet, blended over the
+    // scene in the sheet's own colours. The UVs say which frame; the shader
+    // blends it towards the next frame (d3d_scene.frag), and the vertex
+    // colour's alpha fades the whole sprite.
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastSheet) {
+      const std::size_t sheet = state.effect_sprite.sheet;
+      if (blast_sheets_state_ != BlastSheetsState::ready || sheet >= blast_sheet_textures_.size())
+        return;
+      DrawState frame = state;
+      frame.blend = true;
+      frame.additive = frame.multiply = frame.brighten = frame.subtract = false;
+      frame.unsupported_blend = false;
+      frame.depth_write = frame.depth_always = false;
+      frame.fog = frame.flat = false;
+      frame.texture = blast_sheet_textures_[sheet];
+      // Wrapping, so the shader's offset UVs (mech3/blast.cpp, kBlastSheetU)
+      // still land on the sheet.
+      frame.address_u = frame.address_v = 1;
+      // The sheets were lit in daylight when they were rendered. Smoke and
+      // dust take the scene's light, so they darken at night like the blast's
+      // other smoke; fire sheets keep most of their own colour, since fire
+      // makes its own light. The light's colour is mostly taken out: a dusk
+      // sun with little blue in it turned the grey smoke olive (c1m1).
+      TLVertex lit[5];
+      const TLVertex *submitted = vertices;
+      if (lighting_.enabled && count > 0 && count <= 5) {
+        VisualFloatScope float_scope;
+        const auto light = trail_light();
+        const bool fire = ::platform::kBlastSheets[sheet].fire;
+        constexpr float kFireKeepsOwnColour = 0.65f;
+        constexpr float kLightColourKept = 0.3f;
+        float level[3];
+        for (int c = 0; c < 3; ++c)
+          level[c] = std::clamp(light.ambient[c] + mw34::missile_exhaust::kSunWrap * light.sun_color[c],
+                                0.0f, 1.0f);
+        const float brightness = 0.3f * level[0] + 0.59f * level[1] + 0.11f * level[2];
+        for (int c = 0; c < 3; ++c) {
+          level[c] = brightness + (level[c] - brightness) * kLightColourKept;
+          if (fire) level[c] += (1.0f - level[c]) * kFireKeepsOwnColour;
+        }
+        for (int i = 0; i < count; ++i)
+          lit[i] = vertices[i], lit[i].diffuse = mw34::missile_exhaust::pack_corner(
+                                    {level[0], level[1], level[2]}, vertices[i].diffuse);
+        submitted = lit;
+      }
+      append_draw(primitive, submitted, count, frame, false);
+      return;
+    }
+    // Ours (#939): the modern blast's particles are drawn by the shader from
+    // their UVs and colours (mech3/blast.cpp). Fire and sparks add light;
+    // smoke and dust are blended. Neither writes depth.
+    const bool blast_fire = state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastFire;
+    const bool blast_smoke = state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastSmoke;
+    if (blast_fire || blast_smoke) {
+      DrawState particle = state;
+      particle.blend = true;
+      particle.additive = blast_fire;
+      particle.multiply = particle.brighten = particle.subtract = particle.unsupported_blend = false;
+      particle.depth_write = particle.depth_always = false;
+      particle.fog = particle.flat = false;
+      particle.texture = -1;
+      // Smoke takes the scene's light: one level for every puff, from the sun
+      // and fill, so it is grey by day and dark at night. The same colour on
+      // every puff of a blast matters: the game's transparent queue sorts
+      // polygons by depth, overlapping puffs swap order as they pass, and
+      // blending gives the same result either way only when their colours
+      // match (puffs of different colours flickered; owner, 2026-12-09).
+      TLVertex lit[5];
+      const TLVertex *submitted = vertices;
+      if (blast_smoke && lighting_.enabled && count > 0 && count <= 5) {
+        VisualFloatScope float_scope;
+        const auto light = trail_light();
+        float level[3];
+        for (int c = 0; c < 3; ++c)
+          level[c] = std::clamp(light.ambient[c] + mw34::missile_exhaust::kSunWrap * light.sun_color[c], 0.0f, 1.0f);
+        for (int i = 0; i < count; ++i)
+          lit[i] = vertices[i], lit[i].diffuse = mw34::missile_exhaust::pack_corner(
+                                    {level[0], level[1], level[2]}, vertices[i].diffuse);
+        submitted = lit;
+      }
+      append_draw(primitive, submitted, count, particle, false);
+      return;
+    }
+    // Ours (#939): with modern blasts the original blast sprite is not drawn.
+    // It is still observed, so the new blast is found and its light remains.
+    if (wants_modern_blasts() && is_blast_sprite(state)) {
+      local_lights_observe(vertices, count, state);
+      return;
+    }
+    // ... and so is a burning wreck's fire once the flipbook sheets are on the
+    // GPU: the game side draws looping flames there (burning_fires). Its light
+    // stays, from the same observation. The same fire sprite where a weapon
+    // hit a living mech is not a wreck's (FireTracker) and is drawn as it is.
+    bool observed = false;
+    if (wants_modern_blasts() && blast_sheets_ready() && is_burning_fire_sprite(state)) {
+      observed = true;
+      if (local_lights_observe(vertices, count, state))
+        return;
+    }
     // Ours (#895): missile exhaust flames are drawn by the shader from their
     // UVs, adding light over the scene without writing depth.
     if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust) {
@@ -2140,7 +2332,8 @@ public:
       shade_trail_puff(vertices, shaded, state.effect_sprite.life_fraction);
       submitted = shaded;
     }
-    local_lights_observe(submitted, count, state);
+    if (!observed)
+      local_lights_observe(submitted, count, state);
     append_draw(primitive, submitted, count, state,
                 state.sharp || (state.depth_always &&
                                 !authenticated_deferred_world_draw()));
@@ -2788,8 +2981,19 @@ private:
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
-    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust)
+    // The modern blast's particles (#939) share the exhaust's procedural
+    // branch (their u is 4 and above) and fade where they meet a surface.
+    const auto effect_kind = state.effect_sprite.kind;
+    const bool blast_particle = effect_kind == ::platform::EffectSpriteKind::BlastFire ||
+                                effect_kind == ::platform::EffectSpriteKind::BlastSmoke ||
+                                effect_kind == ::platform::EffectSpriteKind::BlastSheet;
+    if (effect_kind == ::platform::EffectSpriteKind::MissileExhaust || blast_particle)
       draw.push.mode[0] |= mw34::missile_exhaust::kExhaustFlag;
+    if (blast_particle) {
+      draw.push.mode[0] |= mw34::soft_edges::kSoftEdgeFlag;
+      if (effect_kind == ::platform::EffectSpriteKind::BlastFire)
+        draw.push.mode[0] |= mw34::soft_edges::kSoftEdgeAdditiveFlag;
+    }
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse
@@ -3576,7 +3780,7 @@ private:
     return handles;
   }
 
-  enum class PreloadTextureStage { prepared, world, native };
+  enum class PreloadTextureStage { prepared, world, native, effects };
   struct PendingTextureReceipt {
     std::uint64_t key{};
     std::array<std::uint64_t, 3> stamp{};
@@ -3877,6 +4081,14 @@ private:
           break;
         preload_texture_handle(handle, PreloadTextureStage::native, pending_receipts);
       }
+      // A renderer reset forgets every upload, so the sheets go up again with
+      // each mission's preload rather than at that mission's first blast.
+      if (blast_sheets_state_ == BlastSheetsState::ready)
+        for (const auto handle : blast_sheet_textures_) {
+          if (renderer_->preload_stopped())
+            break;
+          preload_texture_handle(handle, PreloadTextureStage::effects, pending_receipts);
+        }
     } catch (const std::bad_alloc &) {
       renderer_->stop_preload_host_allocation();
     }
@@ -3898,6 +4110,8 @@ private:
         case PreloadTextureStage::native:
           native_bytes += receipt.bytes;
           break;
+        case PreloadTextureStage::effects:
+          break;  // the blast sheets: a fixed size, not part of the mission's texture report
         }
       }
     } catch (const std::bad_alloc &) {
@@ -4248,6 +4462,9 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
   // An older launcher passes no flag: the exhaust stays on, as its setting's default.
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
+  config.blast_sheets = assets.blast_sheets;
+  config.world_rain = assets.world_rain_explicit && assets.world_rain;
+  config.canopy_drops = config.world_rain && assets.canopy_drops;
   if (assets.environment) {
     MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",

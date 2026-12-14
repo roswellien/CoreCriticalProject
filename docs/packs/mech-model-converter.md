@@ -5,6 +5,8 @@
 `report.json` records triangle counts, bounds, owner/visibility/material bindings,
 warnings and SHA-256 identities. Output is deterministic, without timestamps or
 absolute source paths. A failed conversion leaves no partial output directory.
+`convert_mech_cockpit.py` converts the project's optional cockpit; see
+[Cockpit](#cockpit).
 
 ```powershell
 python games/mw3/mod-tools/convert_mech_model.py project.json local/export --blender C:/Tools/Blender/blender.exe
@@ -41,6 +43,7 @@ also allowed. The project is build-only and must not enter a pack payload.
 | `lods[].parts` | Exact object-name map. Each part specifies either `bone` for a rigid object or `groups` mapping source vertex groups/skin joint names to canonical bones, plus `visibility` mapping owning control to drawable node. |
 | `materials` | Exact source material names, each with one of `image`, `color` (sRGB RGB 0–1) or `source_base_color: true` (GLB only). Optional `output_name` supplies a safe 1–31-byte BWTEX name for long DCC names. Explicit image/color replaces the scene shader. |
 | `triangle_owner` | Default `strict` refuses triangles crossing control owners. Explicit `majority` permits 2:1 seam triangles and reports their count; ties always refuse. Every corner remains singly bound. |
+| `cockpit` | Optional cockpit for `convert_mech_cockpit.py` ([Cockpit](#cockpit)). `convert_mech_model.py` validates it but never reads its sources. |
 
 Required canonical bones: `Pelvis`, `Torso_Twist`, `Upperarm_Left/Right`,
 `Forearm_Left/Right`, `Thigh_Left/Right`, `Calf_Left/Right`, `Foot0_Left/Right`.
@@ -103,6 +106,111 @@ reader. Unnamed GLB materials resolve to `material_<index>`; duplicate resolved
 names refuse even with explicit project colors.
 Images become vertically flipped RGB565 with the existing SHA-256-derived
 64-bit pixel identity. No normal, alpha, emission or PBR sidecar is generated.
+
+## Cockpit
+
+`convert_mech_cockpit.py` writes a mech's cockpit: the HD cockpit a `cockpit` visual
+binds ([contract 4, Cockpits](contracts.md#cockpits)) and, for a new mech, the native
+cockpit `mech_<model>_hud.flt.json`. It is a separate step because the native cockpit's
+materials chain after both native bases from `build_mech_base.py`. Like
+`build_mech_base.py` it needs a source checkout with NumPy; it is not in the mod-tools
+release zip yet.
+
+```powershell
+python games/mw3/mod-tools/convert_mech_cockpit.py project.json local/cockpit --blender C:/Tools/Blender/blender.exe --materials-input local/materials.json [--overlays-input named-overlays.json]
+```
+
+```json
+"cockpit": {
+  "source": "own-model.blend",
+  "collection": "Cockpit",
+  "cage": "hatamoto_cage",
+  "materials": {
+    "Frame paint": {"image": "maps/cockpit-frame.png", "output_name": "hatamoto_cpit_frame"},
+    "Canopy": {"color": [0.55, 0.62, 0.66], "output_name": "hatamoto_cpit_glass"},
+    "Screen L": {"image": "maps/screen-left.png", "output_name": "hatamoto_cpit_screen0"}
+  },
+  "glass": ["Canopy"],
+  "screens": [{"slot": 0, "material": "Screen L"}],
+  "base": {"mode": "generate", "target_triangles": 200}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `source`, `collection`, `objects` | The cockpit meshes: `.blend`, `.glb` or normalized `.json`, with the same selection rules as a LOD. |
+| `cage` | The native root node, which the definition's `hud` `cage` names. Default `<model>_cage`. Not with `stock` mode. |
+| `materials` | Exact source material names to `image`, `color` or `source_base_color`, as for LODs, 1-64 entries. Every output name (`output_name`, else the source name) is a BWTEX1 image name and a marks name: 1-31 safe bytes, starting with `<model>_`, without `@`, unique. |
+| `glass` | Source materials that form the glass, 1-64. |
+| `screens` | Up to 16 `{slot, material}`, slots 0-15 once each. Slots 0-2 show the stock screen animations `cpit_ania`/`b`/`c`. |
+| `damage` | Optional `{material, piece}` pieces drawn while the native piece shows: `crack01`-`03`, `ding01`-`03`, `hcrack01`-`03`. Leave it out and the game draws crack and ding decals on the glass. |
+| `base` | `{"mode": "generate", "target_triangles": 12-1000 (200)}` decimates the HD cockpit; `{"mode": "authored", "source"?, "collection"/"objects", "target_triangles" (400)}` takes your own low-poly base (it needs `collection` or `objects` when it shares the cockpit's file; screen and damage materials are refused in it); `{"mode": "stock", "stock_eye": [x, y, z], "scale": 0.1-10 (1)}` fits the cockpit to a stock eye and writes no native cockpit. |
+
+A source material has one role at most. **Frame.** Author the cockpit in the mech's world
+rest pose, aligned with the exterior, with an empty named exactly `cockpit_eye` at the eye
+(a GLB node of that name, or `markers.cockpit_eye` in normalized JSON; it may be parented
+under the torso bone, and is read in the rest pose). The command converts every point to
+the torso node's space, the space of the native cockpit and of the HD mesh: `A^-1 R^-1 N p`,
+with `N` the project normalization, `R` the donor-space rest of the `torso` reference and
+`A` the native-to-donor axis map `(-z, -x, y)`, the runtime's `axis()`. This assumes the
+torso part node the cockpit hangs on is the control named `torso`; only the in-game
+first-person check confirms the fit. Weights are ignored. In `stock` mode the cockpit is
+then moved so the marker lands on `stock_eye`, the eye of the stock definition you
+decoded yourself, and scaled about it only when `scale` is set.
+
+**Outputs**, all in one fresh folder or none: `<model>-cockpit.bwmesh` (BWMESH2, one batch
+per output material, owner `cockpit`), `<model>-cockpit.bwtex` (BWTEX1, opaque RGB565),
+`<model>-cockpit-marks.json` (cockpit-marks-v1), `cockpit-visual.json` (the `pack.json`
+entry, `needs_gameplay: true` except in `stock` mode) and `cockpit-report.json` (eye,
+definition line, cage line, box, batches, hashes). In `generate` and `authored` modes
+also `mech_<model>_hud.flt.json`, `materials.json` (the `--materials-input` table with the
+cockpit's materials appended; existing indices never move), `named-overlays.json` and
+`images/`. The native cockpit holds the cage, `grill` (the crack animation's root), `dbase`
+(face colours sampled from the HD textures), `g1` (the glass: a textured pane whose own
+picture, `<model>_g0`.., is one colour at alpha 56, since the native draw takes
+transparency only from a texture), textured `crack01`-`03` and `ding01`-`03` quads laid
+out where the HD decals go, empty `hcrack01`-`03`, and one textured quad per marked screen
+slot 0-2 with its own material. Its images are formula-drawn crack (`<model>_ck`) and ding
+(`<model>_dg`) pictures and the glass pictures, all with alpha (zimg flags 11), and screen
+frames (`<model>_s0`-`s2`, flags 1); native image names hold at most 19 bytes and Textured
+materials carry a non-zero `ptr` (the game reads the name only then). Every node uses the
+`Initial` transform and every model at most 1,024 vertices. Each node carries the bounding
+box flags the game needs to draw it: `bbox_model` with a model, `bbox_child` with a boxed
+child, `bbox_node` on either; without them a node and its children never draw.
+
+**Checks.** Before publishing, the command reads its own files back: the mesh with the
+native reader's rules, the textures, the marks with the pack checker's rules and the
+runtime's name match, and the native cockpit's nodes, materials, UVs and images. Every
+`damage` piece must have its native node, shown up to the root. The eye, rounded to six
+decimals, must not be the game default (0, 2, 0) and must lie inside the native cockpit's
+box grown by 0.25, as admission requires; `stock` mode only warns when the stock eye is
+outside the HD cockpit's box. The report also warns when most of the cockpit's static faces
+point away from the eye by their winding: the native renderer culls faces seen from
+behind, and a cockpit is seen from inside, so its faces should be wound counter-clockwise
+as seen from the eye.
+
+| Code | Meaning |
+| --- | --- |
+| `cockpit-section-missing` | The project has no `cockpit` section. |
+| `cockpit-section-invalid` | A field's shape, range or mode combination. |
+| `cockpit-name-invalid` | An output name or the cage breaks the naming rules. |
+| `cockpit-role-conflict` | A material has two roles, or a role names an unmapped material. |
+| `cockpit-source-invalid` | Missing or unsupported source, missing `--blender`, Blender failure, selection mismatch. |
+| `cockpit-material-unmapped` | A scene material is not in `cockpit.materials`. |
+| `cockpit-mark-unused` | A marked material has no triangles. |
+| `cockpit-geometry-invalid` | Bad corners or normals, a screen with no facing, glass seen edge-on or the eye on the glass centroid. |
+| `cockpit-limit` | Batches, budgets or sizes over the reader limits. |
+| `cockpit-eye-missing`, `cockpit-eye-ambiguous` | No `cockpit_eye`, or two (GLB), or one that is not an empty (Blender). |
+| `cockpit-eye-default`, `cockpit-eye-outside` | The eye pre-check failed. |
+| `cockpit-base-budget` | The authored base is over its budget, or the budget cannot cover every part. |
+| `cockpit-base-invalid` | `--materials-input`/`--overlays-input` missing, invalid, clashing or given in `stock` mode; a screen or damage material in an authored base. |
+| `cockpit-output-exists` | The output exists or would contain an input. |
+| `cockpit-self-check` | The command's own output failed its checks (a tool bug; please report it). |
+
+Errors read `<context>: <code>: <message>`. Optional environment-gated tests:
+`MW3_CONVERTER_READER` and `MW3_CONVERTER_BLENDER` as below, and `MW3_COCKPIT_STOCK`, a
+folder with your own decoded `mech_orion_hud.flt.json` and `mech_orion.flt.json`, for a
+round trip that pins the axis signs against a stock cockpit.
 
 ## Native admission and evidence
 

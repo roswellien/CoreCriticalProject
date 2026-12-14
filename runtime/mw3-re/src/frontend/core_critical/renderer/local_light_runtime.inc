@@ -806,6 +806,21 @@ std::shared_ptr<const mw34::native_fixtures::Observation> deferred_fixture_obser
 // Producer-owned local light state; packets receive only the fixed Uniform.
 mw34::effects::Catalog local_catalog_;
 mw34::effects::ObservedLights local_observed_;
+// Big blasts seen starting, waiting for the game side (#939).
+mw34::blasts::BlastTracker blast_tracker_;
+// The wrecks burning now, for the game side's modern flames (#939).
+mw34::blasts::FireTracker fire_tracker_;
+// Effect scripts the game started over the run, by name (#939's exit log).
+std::map<std::string, std::uint64_t> effect_scripts_;
+// [BLAST] lines written so far; the log stops at 400 so a long fight cannot flood it.
+unsigned blast_lines_logged_ = 0;
+// The explosion flipbook sheets (#939): read on a worker thread the first time
+// the game asks for them, then made into textures. Ready, failed (logged once
+// and never retried) or still loading.
+enum class BlastSheetsState : std::uint8_t { not_started, loading, ready, failed };
+BlastSheetsState blast_sheets_state_ = BlastSheetsState::not_started;
+std::future<mw34::blasts::BlastSheetImages> blast_sheet_loading_;
+std::array<int32_t, ::platform::kBlastSheetCount> blast_sheet_textures_{};
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
@@ -1248,6 +1263,8 @@ void local_lights_clear() {
   headlight_mouse_suppressed_latch_ = false;
   headlight_candidates_.clear();
   local_observed_.clear();
+  blast_tracker_.clear();
+  fire_tracker_.clear();
   local_native_.clear();
   local_active_ = false;
   local_camera_ = {};
@@ -1300,16 +1317,18 @@ void local_lights_begin() {
   local_active_ = true;
 }
 
-void local_lights_observe(const TLVertex *vertices, int count,
+// True when the sprite is a burning wreck's fire the game side draws flames
+// for (#939): the caller then leaves the sprite out.
+bool local_lights_observe(const TLVertex *vertices, int count,
                           const DrawState &state) {
   if (!bridge_config_.effect_lights || !local_active_ || state.sharp ||
       state.texture < 0 ||
       state.texture >= static_cast<int>(textures_.size()) || count <= 0) {
-    return;
+    return false;
   }
   auto it = local_catalog_.find(textures_[state.texture].surface_key);
   if (it == local_catalog_.end()) {
-    return;
+    return false;
   }
   if (!vertices || count > 1024) {
     throw std::runtime_error("local_lights_observe: invalid vertex buffer");
@@ -1336,12 +1355,37 @@ void local_lights_observe(const TLVertex *vertices, int count,
                                                    vertices[i].sx, vertices[i].sy,
                                                    vertices[i].sz, failure)
                             .c_str());
-      return;
+      return false;
     }
     points.push_back(point);
   }
   local_observed_.observe(it->second, points, local_time_);
   ++local_observations_;
+  // A big blast's frame: note where it is, so a new blast is handed to the
+  // game side's modern explosion (#939).
+  const auto sprite = mw34::blasts::sprite_size(points);
+  blast_tracker_.count_look(it->second, sprite);
+  if (mw34::blasts::is_blast(it->second))
+    blast_tracker_.observe(sprite, local_time_);
+  else if (mw34::blasts::is_burning_fire(it->second))
+    return fire_tracker_.observe(sprite, local_time_);
+  return false;
+}
+
+// Whether a draw is a frame of a wreck's burning fire (#939).
+bool is_burning_fire_sprite(const DrawState &state) const {
+  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
+    return false;
+  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
+  return it != local_catalog_.end() && mw34::blasts::is_burning_fire(it->second);
+}
+
+// Whether a draw is a frame of the game's big blast sprite (#939).
+bool is_blast_sprite(const DrawState &state) const {
+  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
+    return false;
+  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
+  return it != local_catalog_.end() && mw34::blasts::is_blast(it->second);
 }
 
 void local_lights_attach(vk::Scene &target) {

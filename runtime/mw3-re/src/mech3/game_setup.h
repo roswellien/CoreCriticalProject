@@ -46,7 +46,8 @@ Result install_from_disc(const std::string& source, const std::string& out_dir, 
                          bool pirates_moon = false);
 
 // Whatever map_source found (source_map.h), installed. An installed copy on
-// disk is used where it is (check_install); a disc or image on disk goes to
+// disk is copied into `out_dir` (rekit::copy_folder; `out_dir` itself is used
+// where it is); a disc or image on disk goes to
 // install_from_disc; anything in an archive is read out in one forward pass
 // (source_install.h): an installed copy's files into `out_dir`.new, a disc's
 // cabinet and movies staged in `write_dir`/setup-staging (removed after) and
@@ -99,6 +100,7 @@ struct DiscSource {
 };
 // The mounted drives holding an MW3 disc (DATA1.HDR at the root): Windows'
 // CD drives, macOS's /Volumes, Linux's /media/$USER and /run/media/$USER.
+// MW3_DISC_DRIVES (checks): a folder whose folders stand in for the drives.
 std::vector<DiscSource> find_discs();
 
 // Whether `dir` holds MechWarrior 3 (zbd/reader.zbd), and which data
@@ -106,6 +108,13 @@ std::vector<DiscSource> find_discs();
 // `pirates_moon`: start_check's, with its data's version ("1.0", "unknown",
 // "incomplete").
 Result check_install(const std::string& dir, const std::string& write_dir, bool pirates_moon = false);
+// Ours (the in-game menu's CHECK MY FILES, 2026-11-27): an install with no record of its files (rekit/manifest.h;
+// installed before records were kept) checked by what MechWarrior 3 knows of itself: start_check's problems, then
+// each of the 28 data files (data_version.h) against 1.0's and 1.2's size and CRC, `write_dir`/patch12's copy first
+// (a 1.0 install's patch). Each problem in plain words, none when the files are as one of the two versions has them.
+std::vector<std::string> own_check(const std::string& dir, const std::string& write_dir);
+// The game and its data's version in the summaries' words ("MechWarrior 3 1.2", "MechWarrior 3: Pirate's Moon").
+std::string game_version_words(const std::string& version, bool pirates_moon = false);
 
 // Before a start, either game (the launcher's PLAY): `ok` false only when the game cannot start (an empty or
 // missing zbd/reader.zbd, no Mech3Msg.dll), with `summary` saying so; `warnings` the missions that cannot load

@@ -381,6 +381,101 @@ For typed nodes +0xd0 holds the file offset of the node's data (mech3ax
 checks it). The exe never seeks by it: it reads the data in slot order and
 only ORs in bit 24. Likely the writer stores it for tools.
 
+### Adding nodes: the free chain (2026-11-15)
+
+The shipped chain has one shape in all six files: the header's head, the
+named free nodes (mech3ax's Empty nodes) in the authoring tool's order, then
+every slot past mech3ax's list in index order to the array's end. The last
+Empty's +0xd0 (mech3ax's `parent_indices`) is the list length:
+
+| World | List | Head | Empties before the list end | Last Empty | Slots after |
+|---|---|---|---|---|---|
+| c1 | 9560 | 2724 | 1393 | 8 `g15689` | 10440 |
+| c2 | 6065 | 569 | 4 | 731 `firepoint` | 13935 |
+| c3 | 8375 | 2088 | 657 | 48 `stonehs1` | 11625 |
+| c4 | 7963 | 1279 | 604 | 95 `seg2tkt` | 12037 |
+| c4b | 2898 | 2708 | 4 | 2711 `firepoint` | 17102 |
+| t1 | 1869 | 1869 (the list end) | 0 | none | 14131 |
+
+t1's array (16,000) is not whole blocks, so the reader frees 16000..17499 at
+load (step 3 above), each onto the head: its first 1,500 allocations take
+those, then 1869.
+
+Nothing checks or rebuilds the chain. 0x4ff520 puts the header's head in
+0x5ea834 and the reader only ORs bit 24 into live slots; 0x4f8c80 (grow) runs
+only when the head is -1. The only users of 0x5ea834 are the alloc, the two
+frees, grow, the reset 0x4f8fb0, the reader and the writer. **0x4eacd0
+(alloc) takes the head without looking at it**: the next head is the slot's
++0xd0 low 24 bits, sign-extended, then it zeroes the slot's first 0xd0 bytes
+(not +0xd0), adds it to list 6 and gives it the defaults. So a node appended
+to mech3ax's list (or an Empty reused for a live node) without relinking:
+
+1. the allocation that reaches it wipes it (name `Default_node_name`, class
+   0, lists cleared) while it is still on its class lists and its parent's
+   children;
+2. its data offset becomes the head. An offset with bit 23 set (c1's
+   chem_trail.flt: 0xae2260) is negative, and the next allocation reads the
+   block table at `0x60bf38 + (head / 2500) * 4`, before the table: a stray
+   pointer, then 0xd0 bytes zeroed wherever it points. A smaller offset is a
+   slot index beyond the array (no bound check).
+
+Checked in the emulator (scratch walk: 0x4ff520 on the file, then 0x4eacd0
+until the chain ends): Freako's c1 with three nodes appended at 9560..9562
+(chem_trail.flt, a copy of a trail tree) loses chem_trail.flt on the 1,394th
+allocation and the 1,395th reads unmapped memory at head -5,365,152. The port
+does the same: c1m1 on that file dies in its load (Loading Animations).
+
+How deep play goes: the port's mission loads (zbd read to the first frame)
+take 2,100 to 3,700 nodes (c1m1 2,722, c1m4 3,200, c2m1 3,235, c3m6 3,721,
+c4m3 3,567, c4bm6 2,328, t1 1,656), so **every mission's load reaches the
+slots past the list**; the four free slots of c2 and c4b go on the fifth
+allocation. A world stays loaded through its operation, and the allocations
+add up: over op 1 of the kills chain c1 used its whole chain and grew a
+block.
+
+Workaround for modders: set the last Empty's `parent_indices` to the new list
+length (t1, with no Empty: set `node_last_free` in metadata.json to it). On
+c1 so edited (lead's c1fix.zbd) the exe's chain is 11,830 long, ends at
+0xffffff and never visits 9560..9562 (emulator, every allocation to the
+end), and the port plays c1m1 for 3,000 frames 2,647 slots deep without
+touching them. Nothing else moves the chain: a node freed later goes on the
+head, as in the shipped game.
+
+## Writing a world back (0x4fe8e0; ported for preservation, 2026-11-14)
+
+`GameZWriteZBDFile` (the authoring build's, under `ifdef COMPILE`; the engine's entry stays null) saves the world in
+memory as the reader takes it (`zcls::write_zbd`): the header (the path remembered as the reader's), the texture
+directory (0x5180a0, each mip a row again by 0x518050), the materials (0x5360c0: the four numbers, every block of
+1,000 whole, a textured material's texture as its row, then each used material's cycle and its textures' rows in
+the used list's order), the models (0x5380e0: the pool's three numbers and slots, each slot's points, normals,
+morphs, lights and their points, polygons with their materials as indices (0x535ff0, which marks each one
+referenced), then each polygon's point and normal indices, uvs when textured, colours; a slot with any gets the
+offset they start at in +0x5c, in the pool too), the deferred deletes done, the nodes (0x4fe6c0: every slot, an
+empty list's pointer 0, the model as its slot, no action; then each slot's data by 0x4fe2d0, a camera's four nodes
+as indices, a world's light, sound and cell lists, a light's and a sound's node lists, the parents and children by
+0x4fe210; the slots given their data's offset in +0xd0's low 24 bits, in the file only), then the header again.
+
+The exe writes its own heap pointers wherever the pools hold one (image and surface, a cycled material's +0x24 and
+a cycle's +0x18, the models' and lights' arrays, the polygons' +0x08..+0x18, the nodes' and their data's lists);
+the reader replaces each. The port writes the file's values it read (0 for the polygons' and the textures'). A
+pool that is not whole blocks (t1's 16,000 node slots) comes back whole (17,500), the extra slots on the free list,
+in the exe and the port alike. Sound nodes report `Writing sound node data: Must complete software.`; a node with
+an action reports that too. Two debug helpers sit with the writers and are ported with them: mechlib's type name
+0x4fce40 and the walk's zone getter 0x4f6c70.
+
+**Check: `tests/differential/test_write_zbd.py`**: each of the six worlds read (0x4ff520) and written back by the
+exe and the port, the files equal byte for byte but for the words where the exe wrote one of its heap pointers
+(its heap put at 0x7a000000, where no float or count of the data falls), the results and reports equal; then each
+side reads its own file back to the same world (nodes, lists and fog). Breaks caught: an empty child list's pointer
+not 0, the camera's nodes one index on, the slots' offsets not given, the models' four bytes on, the normal indices
+left out, a textured material's texture as the file had it, a mip one row back. (Leaving out the conversions
+alone is not seen on the shipped worlds: their files already hold the indices, offsets and zeros the writer
+makes.)
+A cycle of no textures stops the materials as the exe's does: its `fwrite` of 0 bytes returns 0 (MSVC's), so it
+reports 0x2f5 and the materials' result is 0, the rest of the file written as before. No file has such a cycle (the
+reader refuses one); the test makes each world's first used cycled material so after the read, the exe and the port
+alike (the earlier port wrote nothing for it and went on: caught).
+
 ## Re-reading part of the file (0x4ff730, 0x4ff7a0, 0x538640)
 
 0x4ff730(node, recurse) re-opens the remembered file (0x60bf50) through
@@ -513,8 +608,7 @@ indices), plus the bytes consumed.
    bad version and a truncated file.
 7. **Ported**: the re-read path (0x4ff730, 0x4ff7a0, 0x538640) with the
    model swap (0x4eb420 / 0x4eb370); its caller 0x500760 (the
-   destructible-environment client) is not. The writers (0x4fe8e0, 0x5180a0, 0x5360c0, model and node
-   writers) are only for the authoring tool; port last or never.
+   destructible-environment client) is not. The writers: ported for preservation (Writing a world back).
 
 FIX (A) candidates: the pools hold 32-bit pointers in fields that are 32-bit
 in the file (texture +0x24, material +0x10/+0x24, node +0x38/+0x3c/+0x58/
