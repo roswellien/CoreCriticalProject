@@ -10,8 +10,18 @@
       "database_id": "91068621-6ab1-447f-9673-db939b1b0cf3"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "PLAYER_REPORT_MEDIA",
+      "bucket_name": "corecritical-player-reports"
+    }
+  ],
   "vars": {
     "CRASH_REPORT_REPOSITORY": "roswellien/corecritical-crash-reports",
-    "CRASH_REPORT_OVERFLOW_ISSUE_NUMBER": "1"
+    "CRASH_REPORT_OVERFLOW_ISSUE_NUMBER": "1",
+    "PLAYER_REPORT_REPOSITORY": "roswellien/CoreCriticalProject",
+    "PLAYER_REPORT_PROJECT_ID": "PVT_kwHODf7y6M4BpC8L",
+    "PLAYER_REPORT_STATUS_FIELD_ID": "PVTSSF_lAHODf7y6M4BpC8LzhngSSM",
+    "PLAYER_REPORT_BACKLOG_OPTION_ID": "f75ad846"
   }
 }
