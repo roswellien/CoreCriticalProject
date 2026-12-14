@@ -4930,7 +4930,7 @@ private:
       return true;
     source.tiles.clear();
     source.built = false;
-    constexpr double kTileSize = 40.0;
+    constexpr double kTileSize = cc::geometry::kTerrainShadowTileSize;
     constexpr std::size_t kMaxTileCorners = 65535;
     constexpr std::uint64_t kTerrainShadowKeys = 0xC1D0'0000'0000'0000ull;
     const auto pieces = cc::geometry::shadow_tiles(*mesh, kTileSize, kMaxTileCorners);

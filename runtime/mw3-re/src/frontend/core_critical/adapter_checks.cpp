@@ -34,10 +34,12 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "platform/terrain_tile.h"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/blast_tracker.hpp"
 #include "renderer/blast_sheet_images.hpp"
+#include "renderer/flame_brightness.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
 #include "renderer/native_surface_identity.hpp"
@@ -4254,6 +4256,28 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 } // namespace
 
 #include "world_promotion_checks.inc"
+void check_terrain_tile_indices() {
+    constexpr double low = -2147483648.0, high = 2147483647.0;
+
+    // Valid inputs
+    require(::platform::terrain_tile_index(low * 40, 40) == low, "Low bound input did not map to low bound");
+    require(::platform::terrain_tile_index((high + 0.5) * 40, 40) == high, "High bound input did not map to high bound");
+    require(::platform::terrain_tile_index(-0.1, 40) == -1, "Negative input did not map to -1");
+    require(::platform::terrain_tile_index(0, 40) == 0, "Zero input did not map to zero");
+    require(::platform::terrain_tile_index(40, 40) == 1, "Positive input did not map to 1");
+
+    // Invalid inputs
+    for (double value : {(low - 1.0) * 40.0, (high + 1.0) * 40.0, -1e300, 1e300, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        bool refused = false;
+        try {
+            (void)::platform::terrain_tile_index(value, 40.0);
+        } catch (const std::runtime_error &) {
+            refused = true;
+        }
+        require(refused, "Invalid terrain tile input was accepted");
+    }
+}
+
 #include "geometry_checks.inc"
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
@@ -6246,6 +6270,7 @@ int main(int argc, char **argv) {
     else if (ultrawide_check)
       check_ultrawide(window, backend);
     else if (geometry_check) {
+      check_terrain_tile_indices();
       check_radial_world_visibility();
       check_radial_model_views(window, backend);
       check_campaign_fog_color();

@@ -63,7 +63,11 @@ def mesa():
 def ridged_field():
     """Height that varies across the texture, so carving visibly moves points."""
     size = 16
-    values = [math.sin(column * 0.8) * math.cos(row * 0.6) for row in range(size) for column in range(size)]
+    values = [
+        math.sin(column * 0.8) * math.cos(row * 0.6)
+        for row in range(size)
+        for column in range(size)
+    ]
     return terrain_detail.HeightField(size, size, values)
 
 
@@ -196,6 +200,26 @@ class TerrainCarvingTests(unittest.TestCase):
         _, coarse, _, _ = build(target_edge=4.0)
         _, fine, _, _ = build(target_edge=1.0)
         self.assertGreater(fine.wall_triangles_out, coarse.wall_triangles_out)
+
+    def test_build_with_non_finite_values(self):
+        for param in ["out_depth", "in_depth", "target_edge"]:
+            with self.subTest(param=param):
+                kwargs = {"out_depth": 0.4, "in_depth": 0.8, "target_edge": 2.0, "fields": None}
+                kwargs[param] = float("nan")
+                with self.assertRaises(ValueError):
+                    build(**kwargs)
+
+            with self.subTest(param=param):
+                kwargs = {"out_depth": 0.4, "in_depth": 0.8, "target_edge": 2.0, "fields": None}
+                kwargs[param] = float("inf")
+                with self.assertRaises(ValueError):
+                    build(**kwargs)
+
+            with self.subTest(param=param):
+                kwargs = {"out_depth": 0.4, "in_depth": 0.8, "target_edge": 2.0, "fields": None}
+                kwargs[param] = float("-inf")
+                with self.assertRaises(ValueError):
+                    build(**kwargs)
 
     def test_rejects_bad_settings(self):
         with self.assertRaises(ValueError):

@@ -247,7 +247,9 @@ def polygon_triangles(model, polygon):
     if len(positions) < 3:
         return []
     is_strip = (polygon.get("flags") or {}).get("tri_strip", False)
-    return [[positions[k] for k in triangle] for triangle in drawn_triangles(len(positions), is_strip)]
+    return [
+        [positions[k] for k in triangle] for triangle in drawn_triangles(len(positions), is_strip)
+    ]
 
 
 def is_wall_triangle(positions, polygon):
@@ -706,7 +708,9 @@ def pack_model(name, model, polygons, normals_by_position):
                 elif normal is None:
                     # An original polygon without authored normals: its flat face.
                     normal = face_normal_fallback(triangle)
-                corners.append(detailed.corner(corner["position"], normal, corner["uv"], corner["color"]))
+                corners.append(
+                    detailed.corner(corner["position"], normal, corner["uv"], corner["color"])
+                )
             # The game reverses corners before drawing, so store each triangle
             # reversed: it is then drawn in the original winding.
             packed.append(list(reversed(corners)))
@@ -753,6 +757,8 @@ def build_sidecar(
     `height_fields` maps texture file names to HeightField; walls with any
     other texture stay as authored.
     """
+    if not (math.isfinite(out_depth) and math.isfinite(in_depth) and math.isfinite(target_edge)):
+        raise ValueError("out_depth, in_depth, and target_edge must be finite values.")
     if out_depth < 0 or in_depth < 0:
         raise ValueError("Carving depth must not be negative")
     if target_edge < 0.25:

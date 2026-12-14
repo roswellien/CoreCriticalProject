@@ -1,4 +1,5 @@
 #include "terrain_detail.hpp"
+#include "../../../../platform/terrain_tile.h"
 
 #include <algorithm>
 #include <chrono>
@@ -162,6 +163,12 @@ std::vector<ParsedModel> parse_sidecar(const std::string &path, bool keep_meshes
             auto mesh = std::make_shared<DetailMesh>();
             reader.floats(mesh->positions,
                           bounded_count(reader, kMaxRefinedCount, "position count for " + name));
+            // Reject unusable coordinates here so the game can fall back to stock
+            // terrain before the render thread tries to build shadow tiles.
+            for (std::size_t i = 0; i < mesh->positions.size(); i += 3) {
+                ::platform::terrain_tile_index(mesh->positions[i], kTerrainShadowTileSize);
+                ::platform::terrain_tile_index(mesh->positions[i + 2], kTerrainShadowTileSize);
+            }
             reader.floats(mesh->normals,
                           bounded_count(reader, kMaxRefinedCount, "normal count for " + name));
             mesh->polygons.resize(source_polygons);
@@ -345,8 +352,8 @@ std::vector<ShadowTile> shadow_tiles(const DetailMesh &mesh, double tile_size,
                 centre_x += corner[k][0] / 3.0;
                 centre_z += corner[k][2] / 3.0;
             }
-            auto &tile = tiles[{long(std::floor(centre_x / tile_size)),
-                                long(std::floor(centre_z / tile_size))}];
+            auto &tile = tiles[{::platform::terrain_tile_index(centre_x, tile_size),
+                                ::platform::terrain_tile_index(centre_z, tile_size)}];
             for (int k = 0; k < 3; ++k)
                 tile.insert(tile.end(), corner[k], corner[k] + 3);
         }
