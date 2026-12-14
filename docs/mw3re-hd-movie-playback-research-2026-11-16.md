@@ -1,8 +1,22 @@
 # MW3-RE: playing the owner's HD MP4 cutscenes in game (research, 2026-11-16)
 
+> **Implementation update, 2026-12-14.** This is the November proposal. For the
+> implemented player, see [HD movies](../runtime/mw3-re/docs/fmv.md) section 9
+> on develop at `3c77248c2`. Windows uses Media Foundation. The launcher passes
+> matching clips from enabled packs to a runtime advertising HD movie support
+> when Upscaled cutscenes is enabled. The runtime team checked all 19 movies
+> on Windows. Other builds play the originals. Section 9 below records the
+> cross-platform goal and a proposed decoder, which remains future work.
+>
+> The November notes cite several checkouts. Treat inherited line numbers as
+> historical leads. The updated renderer and importer references use `733f79788`.
+> Use the named functions to locate them on newer branches. On `3c77248c2`,
+> `GameEngine::video_flip` starts at `app_engine.cpp:901` and calls
+> `present_16` at line 944.
+
 > **Update 2026-11-16, after the owner's answers (section 9):** the owner requires cross-platform playback, so the
 > Windows-only Media Foundation recommendation in sections 1 and 3.4 is superseded. Section 9 records the decisions and the
-> revised decoder recommendation (FFmpeg shared libraries, already built and bundled by `tools/deps/build_deps.sh`).
+> revised decoder recommendation (extend the FFmpeg build used by the importer).
 
 Read-only research. Nothing was built or run, and no game was started. No long job was running (python and claude
 processes only, no ffmpeg or cmake). Paths are relative to `runtime/mw3-re/` unless they start with `tools/` or are
@@ -31,14 +45,14 @@ marked `develop:`. The launcher planner and runtime contract are not in this che
      the newest frame with pts ≤ the zSound play cursor (samples / 22,050), uploads it if it changed, and presents.
    - *Upload and draw:* reuse `SdlScreen2D` (`sdl_platform.cpp:209-247`). Upload goes through `FrameRenderer::create_texture` and `update_texture`;
      the draw is a sharp quad in a 4:3 viewport with black bars, like the HUD layer.
-   - *Interaction with the game's flip:* while an HD stream is open, `video_flip` (`app_engine.cpp:721`) must not call `present_16`, which would
+   - *Interaction with the game's flip:* while an HD stream is open, `video_flip` (`app_engine.cpp:794`) must not call `present_16`, which would
      overwrite the HD frame.
 4. **Fallback:** any failure (no decoder, a bad file, a duration mismatch over 1 s) gives the original path for that clip. Log one line,
    like the Indeo helper's `movies not through the Indeo helper (why)` (`docs/fmv.md:385-388`).
 5. **Pack and planner:** a new replacement format for MP4 and a `--hd-movie NAME PATH` option. An `hd-movies` capability is checked by the launcher. See §3.6.
 
 **Why not the 16-bit surface (Q2).** The claim is **confirmed [C]**. The game draws into `buffer_`, a `uint16_t` buffer of `width_ x height_`
-(`app_fmv.cpp:46-47,480-495`; `app_engine.cpp:738`), at 640x480, or 853x480 with wide menus. `fmv_stretch` samples it nearest-neighbour, in RGB565.
+(`app_fmv.cpp:46-47,480-495`; `app_engine.cpp:811`), at 640x480, or 853x480 with wide menus. `fmv_stretch` samples it nearest-neighbour, in RGB565.
 That is about 4x fewer pixels than 1280x960 (640x480 on the 853x480 canvas, the original on-screen size) and 5-6 bits per channel. Even a
 1920x1080 canvas (`docs/fmv.md:517-519`) is still nearest-neighbour 16-bit. The upgrade would be lost.
 
@@ -50,7 +64,7 @@ That is about 4x fewer pixels than 1280x960 (640x480 on the 853x480 canvas, the 
 | **(c) Separate SDL window or texture** | Rejected. It breaks borderless/fullscreen focus and alt-tab, and DXGI interop owns the main swapchain (`dxgi_present.hpp:19`). It gives a second Vulkan device or surface and a second present loop. |
 | **Own `movie_playing` in the player ("movie finished" from us)** | Rejected. It risks the skip, CD-pause and c1m1 two-AVI chain that already works. |
 | **FFmpeg shared DLLs** (recommended fallback, §3.4) | More portable, but ships 4+ DLLs, needs an LGPL-only build, notices, and pinning in `runtime.json`. |
-| **openh264** | Baseline-profile decode only; the clips are High profile **[C]** (ffprobe). Rejected. |
+| **openh264** | The clips use High profile **[C]** (ffprobe). Compatibility was not verified, so this option remains unevaluated. |
 | **Offline transcode to MPEG-1 for `pl_mpeg`** | Zero new runtime code, but it re-encodes lossy over lossy, needs about 8-10 Mbps (larger files), and gives MP2 audio. Keep only as a manual last resort **[L]**. |
 | **A/V clock = video master** | Rejected. The game derives frames from the sound cursor, as on Windows (`docs/fmv.md:248-262`). |
 
@@ -66,12 +80,11 @@ That is about 4x fewer pixels than 1280x960 (640x480 on the 853x480 canvas, the 
 - Signals that must still arrive: the stream-end answer, the key poll, and the sound cursor.
 
 **3.2 Q3, option (a) detail [L].**
-- *Sizing:* `Renderer::present` already takes arbitrary w/h RGBA (`vk_scene.hpp:293-295`; the first-frame path uses it, `frame_presentation.inc:39`). Draws are
-  viewport pixels scaled onto the resident target (`vk_scene.hpp:879`), so a 1280x960 quad is resampled once, at window scale. The
+- *Sizing:* `Renderer::present` already takes arbitrary w/h RGBA (`vk_scene.hpp:339-341`; the first-frame path uses it, `frame_presentation.inc:50`). Verify whether a 1280x960 quad is resampled only once at window scale. The
   `present_16` canvas-size problem (a small target) must be checked in the spike: set the viewport to the output rect, not 853x480.
 - *FXAA:* it is world-only (`quality_stage.inc:1`), so it does not touch the quad **[C]**.
 - *Presenter:* the same one, so Vulkan WSI vs DXGI interop makes no difference to us; there is no new interop **[L]**.
-- *Render worker:* the present is posted (`frame_presentation.inc:82-85`), and texture bytes ride the scene packet. At 24 uploads a second the cost is about 5 MB each **[L]**.
+- *Render worker:* the present is posted (`frame_presentation.inc:103-110`), and texture bytes ride the scene packet. At 24 uploads a second the cost is about 5 MB each **[L]**.
 - *HUD and menus:* during a movie, no 3D scene is drawn, so `GpuHud` is not active **[L]**.
 - *Pillarboxing:* at 3440x1440 the 4:3 picture is 1920x1440, using the same bar logic as `fmv_stretch` (`app_fmv.cpp:474-482`). It is a black clear plus a quad.
 
@@ -88,7 +101,7 @@ That is about 4x fewer pixels than 1280x960 (640x480 on the 853x480 canvas, the 
   - Windows N editions without the Media Feature Pack lack the decoder. Probe with `MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264)` and the AAC decoder at start-up. If either is missing, log
     "HD movies unavailable: install the Media Feature Pack", use the original movies, and report it via an exit-code or `--probe-hd-movies` line the launcher can show.
   - macOS and Linux keep `pl_mpeg`, behind an interface and a null backend that tests use.
-- *FFmpeg:* already an optional build-time dependency (`CMakeLists.txt:832-840`, `mw3import.cpp:41-43`) but never shipped. Choose it if MF's seeking or timing is poor, or if cross-platform HD is wanted.
+- *FFmpeg:* the upstream release bundles shared libraries for `mw3import` (see section 9). Its AVI and Indeo build would need MP4, H.264 and AAC support for playback. Choose it if MF's seeking or timing is poor, or if cross-platform HD is wanted.
 
 **3.5 Q5 Audio and sync [L].**
 - The game's zSound is already on SDL3 audio (F32 stereo, `sdl_sound.cpp:25,218-233`), so we add no audio device.
@@ -142,7 +155,7 @@ Acceptance:
 5. **24 fps on 60/144 Hz judder:** cosmetic.
 6. **Pack format change** touches two repos' files (launcher C# and planner) and `runtime.json` pinning.
 
-## 6. Open questions for the owner
+## 6. Original questions for the owner (answered in section 9)
 
 - Should one pack serve both the Cinematics window and in-game, or is a separate replacement pack acceptable?
 - Is Windows-only MF acceptable (macOS keeps the originals)?
@@ -171,7 +184,7 @@ Acceptance:
 
 **What question 2 changes.** Media Foundation is Windows-only, so it can no longer be the only backend. Checked against the repo:
 - `third_party/` holds only `enet imgui miniupnpc miniz nlohmann-json pl_mpeg`. `pl_mpeg` decodes MPEG-1 only.
-- `tools/deps/build_deps.sh mac|linux|win` already builds **FFmpeg 8.1.2 (LGPL 2.1, shared)** from source for all three platforms,
+- `runtime/mw3-re/tools/deps/build_deps.sh mac|linux|win` already builds **FFmpeg 8.1.2 (LGPL 2.1, shared)** from source for all three platforms,
   with a pinned tarball, and the releases bundle its libraries for `mw3import` (`docs/deps.md`, `docs/release.md`). Today it is
   configured with only what the importer uses (the AVI demuxer and what it needs), and `mw3` itself does not link it.
 - `docs/legal.md` says nothing about codecs or patents. H.264 is patent-encumbered, so shipping a software H.264 decoder in the
@@ -237,17 +250,17 @@ holds at every rate. Predicting the flip time when choosing the frame would shav
 30 Hz hitch at the price of softer motion; keep the pure function mode-aware so a blend mode can be added later, but ship
 repeat-only.
 
-## 8. Evidence list
+## 8. Evidence list from the November investigation
 
 - `docs/fmv.md:13-33` callers and blocks [C]; `:73-77` skip keys [C]; `:159-178` movie action, not-found [C]; `:248-262` the sound sets the frame [C]; `:321-334` importer files [C]; `:366-388` Indeo helper and fallback log [C]; `:442-453,517-519` wide screen and canvas sizes [C]
 - `src/mech3/app_fmv.cpp:36-60` host; `:112,119` file_stat/avi_open; `:412-445` movie_* and CD; `:462-498` fmv_stretch [C]
-- `src/mech3/app_engine.cpp:715-746` video_flip and present_16 [C]
+- `src/mech3/app_engine.cpp:794-811` video_flip and present_16 [C]
 - `src/mech3/app_states.cpp:45-56,79,94-115` start/end movie, attract, win [C]
 - `src/mech3/app_movie.h:11-60`, `app_movie.cpp:119-123,160-195` pl_mpeg and 16-bit convert [C]; `src/mech3/movie_shape_table.cpp` frame counts [C]
 - `src/frontend/sdl/sdl_platform.cpp:209-263,275-302` texture, present_16, overlay [C]; `gpu_hud.h:19-31` [C]
-- `src/frontend/core_critical/renderer/vk_scene.hpp:293-295,520-531,879` present/resident/viewport scale [C]; `frame_presentation.inc:39,82-85`; `frame_submission.inc:29`; `renderer/quality_stage.inc:1` [C]; `renderer/dxgi_present.hpp:19` [C]
-- `src/frontend/sdl/sdl_sound.cpp:25,218-233`, `sdl_music.cpp:126` SDL3 audio [C]; `mw3_main.cpp:449-450` helper options [C]
+- `src/frontend/core_critical/renderer/vk_scene.hpp:339-341,616-632` present and present_resident [C]; `frame_presentation.inc:50,103-110`; `frame_submission.inc:53-54,75,186-188`; `renderer/quality_stage.inc:1` [C]; `renderer/dxgi_present.hpp:19` [C]
+- `src/frontend/sdl/sdl_sound.cpp:25,218-233`, `sdl_music.cpp:126` SDL3 audio [C]; `mw3_main.cpp:584-585` helper options [C]
 - `tools/mw3-remaster-launcher/Core/CinematicPack.cs:71,104,110-121`; `PackManager.cs:246-249` [C]
 - develop: `tools/mw3-remaster-launcher/Core/Mw3ReRuntimeContract.cs:28-30`; `tools/remaster-launcher/mw3_re_launch.py:756-760` [C]
-- `CMakeLists.txt:832-840`; `tools/import/mw3import.cpp:41-43` [C]
+- `CMakeLists.txt:1007-1017,1036-1041`; `runtime/mw3-re/tools/import/mw3import.cpp:41-44` [C]
 - Pack: `%LOCALAPPDATA%\MW3Remaster\mods\com.mw3remaster.cinematics-960p24-library` (`cinematics.json`, `pack.json`, ffprobe of intro, c1m1, c4win, campaign, c3m5: H.264 High 1280x960 24 fps, AAC 22.05 kHz) [C]
