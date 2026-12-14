@@ -23,8 +23,9 @@ inline constexpr std::size_t tile_size = 16;
 // there is shaded with every light instead of losing its lights.
 inline constexpr std::size_t max_width = 16384;
 inline constexpr std::size_t max_height = 16384;
-inline constexpr std::size_t capacity = 64;
-inline constexpr std::size_t words_per_tile = 65;
+// Lights per tile list: the frame's effect light limit (#913).
+inline constexpr std::size_t capacity = mw34::effects::capacity;
+inline constexpr std::size_t words_per_tile = capacity + 1;  // the count, then the indices
 inline constexpr std::size_t max_views = 64;
 
 // Admission and upload must use the same aligned aggregate storage budget.

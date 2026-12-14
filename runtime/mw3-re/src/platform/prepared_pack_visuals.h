@@ -28,7 +28,7 @@ struct PackFileSet {
 };
 struct PackModelSource {
     std::string pack;
-    std::optional<std::string> normals, materials;
+    std::optional<std::string> normals, materials, emission;
     std::shared_ptr<const PackFileSet> files;
 };
 struct PackVisualBinding {
@@ -90,6 +90,8 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
     for (const auto &model : assets.models)
         owners.emplace(std::make_pair(model.chassis, model.lod), "explicit --cc-model");
     std::map<size_t, std::array<std::string, 2>> skin_owners;
+    // Ours (#971): one HD cockpit per roster model; the first pack listed wins, as for models.
+    std::map<std::string, std::string> cockpit_owners;
     PackVisualBudget budget;
     for (auto binding : select_pack_visuals(library, ids, mounted_mod_roots, log, selection_lines)) {
         auto &visual = binding.visual;
@@ -117,6 +119,8 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
             auto source = std::make_shared<PackModelSource>();
             source->pack = binding.pack;
             source->files = binding.files;
+            if (const auto emission = visual.files.find("emission"); emission != visual.files.end())
+                source->emission = emission->second;
             if (visual.files.count("normals")) {
                 source->normals = visual.files.at("normals");
                 assets.normals.push_back({model, lod, *source->normals});
@@ -128,6 +132,30 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
             assets.models.push_back({model, lod, visual.files.at("mesh"),
                                      visual.files.at("textures"), std::move(source)});
             owners.emplace(key, binding.pack);
+        } else if (visual.kind == "cockpit") {
+            const auto found = cockpit_owners.find(model);
+            if (found != cockpit_owners.end()) {
+                log.push_back("Pack visuals " + binding.pack + ": " + visual.target +
+                              " cockpit skipped; first selection from " + found->second + " wins");
+                continue;
+            }
+            if (!admit_pack_visual(binding, budget, log))
+                continue;
+            auto source = std::make_shared<PackModelSource>();
+            source->pack = binding.pack;
+            source->files = binding.files;
+            const auto optional_role = [&](const char *role) -> std::optional<std::string> {
+                const auto file = visual.files.find(role);
+                if (file == visual.files.end())
+                    return std::nullopt;
+                return file->second;
+            };
+            source->normals = optional_role("normals");
+            source->materials = optional_role("materials");
+            assets.cockpits.push_back({model, visual.files.at("mesh"), visual.files.at("textures"),
+                                       visual.files.at("marks"), source->normals,
+                                       source->materials, std::move(source)});
+            cockpit_owners.emplace(model, binding.pack);
         } else {
             auto found = std::find_if(catalog.begin(), catalog.end(), [&](const auto &skin) {
                 return skin.chassis == model && skin.name == visual.name;
@@ -146,7 +174,6 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
                               " skipped; 128-skin catalogue limit exceeded");
                 continue;
             }
-            const bool has_normals = visual.files.erase("normals") != 0;
             if (!admit_pack_visual(binding, budget, log))
                 continue;
             if (found == catalog.end()) {
@@ -159,12 +186,14 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
                 if (wins[slot]) {
                     found->textures[slot] = visual.files.at("textures");
                     found->pack_files[slot] = binding.files;
+                    // A won slot always starts empty, but clearing it keeps a skin without
+                    // normals on the model's normals even if that invariant changes.
+                    const auto normals = visual.files.find("normals");
+                    found->normals[slot] =
+                        normals == visual.files.end() ? std::string{} : normals->second;
                     skin_owners[index][slot] = binding.pack;
                 }
             }
-            if (has_normals)
-                log.push_back("Pack visuals " + binding.pack + ": skin " + visual.name +
-                              " normals ignored; catalogue has no per-skin normal slot");
         }
     }
     // Fallback must wait until later packs have offered their unclaimed LODs.
@@ -175,6 +204,7 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
                 const int source = 1 - slot;
                 skin.textures[slot] = skin.textures[source];
                 skin.pack_files[slot] = skin.pack_files[source];
+                skin.normals[slot] = skin.normals[source];
                 log.push_back("visual-skin-lod-fallback: " + mech3::skin_lod_fallback_message(
                     skin.chassis, slot, packs[source]));
                 break;

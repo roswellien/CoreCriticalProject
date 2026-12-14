@@ -7,6 +7,8 @@ and limb removal. They are deliberately separate project assignments.
 
 import hashlib
 import json
+import math
+import os
 import re
 import struct
 import subprocess
@@ -29,6 +31,8 @@ from .data import (
     point,
     read_json,
     require,
+    require_cockpit,
+    safe_name,
     vector,
 )
 from .glb import Glb
@@ -61,6 +65,13 @@ REQUIRED_REFERENCES = (
 )
 MAX_CORNERS = 60000  # Triangle-aligned, within the reader's 65,535-corner limit.
 MAX_BATCHES = 256
+SOURCE_SUFFIXES = (".blend", ".glb", ".json")
+# The native damage pieces cpit_effects_explosion toggles (runtime/mw3-re/docs/cockpit-damage.md).
+COCKPIT_PIECES = tuple(
+    f"{kind}{index:02}" for kind in ("crack", "ding", "hcrack") for index in (1, 2, 3)
+)
+# Node names the cockpit converter generates under the cage; the cage may not reuse one.
+COCKPIT_NODES = ("grill", "dbase", "g1", "cpit_ania", "cpit_anib", "cpit_anic") + COCKPIT_PIECES
 
 
 def _rig(project):
@@ -145,7 +156,7 @@ def _project(project):
             "lods",
             "materials",
         ],
-        ["triangle_owner"],
+        ["triangle_owner", "cockpit"],
         "project",
     )
     require(
@@ -207,27 +218,7 @@ def _project(project):
         if "armature_world" in config:
             require("armature" in config, context, "armature_world requires armature")
             matrix(config["armature_world"], context)
-        for selector in ("collection", "armature"):
-            if selector in config:
-                require(
-                    isinstance(config[selector], str) and bool(config[selector].strip()),
-                    f"{context}.{selector}",
-                    "expected non-empty string",
-                )
-        require(
-            Path(config["source"]).suffix.lower() == ".blend"
-            or not any(key in config for key in ("collection", "armature", "armature_world")),
-            context,
-            "collection/armature selectors require a Blender source",
-        )
-        if "objects" in config:
-            require(
-                isinstance(config["objects"], list)
-                and all(isinstance(n, str) and n for n in config["objects"])
-                and len(set(config["objects"])) == len(config["objects"]),
-                context,
-                "ambiguous object selection",
-            )
+        _selection(config, config["source"], context, require)
         require(
             isinstance(config["parts"], dict) and config["parts"], context, "part mapping required"
         )
@@ -250,38 +241,296 @@ def _project(project):
                     f"{context}, object {label}",
                     f"unknown owner/visibility {control}/{emitter}",
                 )
-    require(
-        isinstance(project["materials"], dict) and 0 < len(project["materials"]) <= 256,
-        "materials",
-        "expected 1–256 assignments",
+    _material_map(project["materials"], "materials", "material", 256, require)
+    names = [m.get("output_name", label) for label, m in project["materials"].items()]
+    require(len(set(names)) == len(names), "materials", "duplicate output material names")
+    if "cockpit" in project:
+        _cockpit_section(project)
+    return bones, references, lookup
+
+
+def _selection(config, source, context, check):
+    """The Blender collection/armature and exact object selectors shared by LODs and cockpits.
+
+    `check(condition, context, message)` raises the caller's error type.
+    """
+    for selector in ("collection", "armature"):
+        if selector in config:
+            check(
+                isinstance(config[selector], str) and bool(config[selector].strip()),
+                f"{context}.{selector}",
+                "expected non-empty string",
+            )
+    check(
+        Path(source).suffix.lower() == ".blend"
+        or not any(key in config for key in ("collection", "armature", "armature_world")),
+        context,
+        "collection/armature selectors require a Blender source",
     )
-    for label, material in project["materials"].items():
-        fields(
-            material,
-            [],
-            ["image", "color", "source_base_color", "output_name"],
-            f"material {label}",
+    if "objects" in config:
+        check(
+            isinstance(config["objects"], list)
+            and all(isinstance(n, str) and n for n in config["objects"])
+            and len(set(config["objects"])) == len(config["objects"]),
+            context,
+            "ambiguous object selection",
         )
-        name(material.get("output_name", label), f"material {label}")
-        require(
+
+
+def _material_map(materials, field, prefix, maximum, check):
+    """Material assignments: exact source name to one of image, color or source_base_color.
+
+    The LOD map and the cockpit map share these rules; output names are checked by the caller
+    (the cockpit holds them to stricter rules).
+    """
+    check(
+        isinstance(materials, dict) and 0 < len(materials) <= maximum,
+        field,
+        f"expected 1–{maximum} assignments",
+    )
+    for label, material in materials.items():
+        context = f"{prefix} {label}"
+        check(isinstance(material, dict), context, "expected an object")
+        check(
+            material.keys() <= {"image", "color", "source_base_color", "output_name"},
+            context,
+            "unknown field",
+        )
+        if field == "materials":
+            name(material.get("output_name", label), context)
+        # LOD errors keep their historical bare-label context; cockpit errors name the map.
+        where = label if field == "materials" else context
+        check(
             len(set(material) - {"output_name"}) == 1,
-            label,
+            where,
             "choose image, color or source_base_color",
         )
         if "image" in material:
-            require(
+            check(
                 isinstance(material["image"], str) and material["image"],
-                label,
+                where,
                 "image path required",
             )
-        if "color" in material:
+        if "color" in material and field == "materials":
             values = vector(material["color"], 3, label)
             require(all(0 <= v <= 1 for v in values), label, "color must be 0–1")
+        elif "color" in material:
+            values = material["color"]
+            check(
+                isinstance(values, list)
+                and len(values) == 3
+                and all(type(v) in (int, float) and math.isfinite(v) for v in values)
+                and all(0 <= v <= 1 for v in values),
+                where,
+                "color must be three numbers 0–1",
+            )
         if "source_base_color" in material:
-            require(material["source_base_color"] is True, label, "source_base_color must be true")
-    names = [m.get("output_name", label) for label, m in project["materials"].items()]
-    require(len(set(names)) == len(names), "materials", "duplicate output material names")
-    return bones, references, lookup
+            check(material["source_base_color"] is True, where, "source_base_color must be true")
+
+
+def cockpit_output_name(cockpit, label):
+    """The BWTEX1 image and marks name of cockpit source material `label`."""
+    return cockpit["materials"][label].get("output_name", label)
+
+
+def cockpit_cage(project):
+    return project["cockpit"].get("cage", f"{project['model']}_cage")
+
+
+def cockpit_roles(cockpit):
+    """Source material name to its role: "glass", ("screen", slot) or ("damage", piece)."""
+    roles = {}
+    for label in cockpit["glass"]:
+        roles[label] = "glass"
+    for screen in cockpit.get("screens", []):
+        roles[screen["material"]] = ("screen", screen["slot"])
+    for entry in cockpit.get("damage", []):
+        roles[entry["material"]] = ("damage", entry["piece"])
+    return roles
+
+
+def _cockpit_fields(value, required, optional, context):
+    invalid = "cockpit-section-invalid"
+    require_cockpit(isinstance(value, dict), context, invalid, "expected an object")
+    missing = [key for key in required if key not in value]
+    require_cockpit(not missing, context, invalid, f"required fields: {', '.join(missing)}")
+    unknown = sorted(set(value) - set(required) - set(optional))
+    require_cockpit(not unknown, context, invalid, f"unknown field: {', '.join(unknown)}")
+
+
+def _cockpit_source(source, context):
+    require_cockpit(
+        isinstance(source, str) and bool(source),
+        context,
+        "cockpit-section-invalid",
+        "source required",
+    )
+    require_cockpit(
+        Path(source).suffix.lower() in SOURCE_SUFFIXES,
+        context,
+        "cockpit-source-invalid",
+        f"unsupported input {Path(source).suffix}; use .blend, .glb or normalized .json",
+    )
+
+
+def _whole_number(value, low, high, context):
+    require_cockpit(
+        type(value) is int and low <= value <= high,
+        context,
+        "cockpit-section-invalid",
+        f"expected a whole number {low}–{high}",
+    )
+
+
+def _cockpit_section(project):
+    """Validate the optional cockpit section (docs/packs/mech-model-converter.md, Cockpit).
+
+    Nothing here reads a source file: convert() validates the section without converting it.
+    """
+    invalid, naming, conflict = (
+        "cockpit-section-invalid",
+        "cockpit-name-invalid",
+        "cockpit-role-conflict",
+    )
+    cockpit = project["cockpit"]
+    _cockpit_fields(
+        cockpit,
+        ["source", "materials", "glass", "base"],
+        ["collection", "objects", "cage", "screens", "damage"],
+        "cockpit",
+    )
+    _cockpit_source(cockpit["source"], "cockpit")
+
+    def check(condition, context, message):
+        require_cockpit(condition, context, invalid, message)
+
+    _selection(cockpit, cockpit["source"], "cockpit", check)
+    _material_map(cockpit["materials"], "cockpit.materials", "cockpit material", 64, check)
+    model = project["model"]
+    outputs = {}
+    for label in cockpit["materials"]:
+        output = cockpit_output_name(cockpit, label)
+        context = f"cockpit material {label}"
+        # A cockpit output name is both a marks material name and a BWTEX1 image name; the
+        # image name field holds 31 bytes (prepared_visuals.cpp Reader::name).
+        require_cockpit(safe_name(output), context, naming, "output name must be 1–31 safe bytes")
+        # The runtime looks a damage texture's name up in every texture library and draws a
+        # library picture it finds instead; a model prefix keeps stock art out, and "@" is
+        # the library-art syntax reserved for issue 973 (docs/packs/contracts.md, Cockpits).
+        require_cockpit(
+            output.startswith(f"{model}_") and "@" not in output,
+            context,
+            naming,
+            f"output name {output} must start with {model}_ and contain no @",
+        )
+        require_cockpit(output not in outputs, context, naming, f"duplicate output name {output}")
+        outputs[output] = label
+
+    glass = cockpit["glass"]
+    check(
+        isinstance(glass, list)
+        and 0 < len(glass) <= 64
+        and all(isinstance(label, str) for label in glass)
+        and len(set(glass)) == len(glass),
+        "cockpit.glass",
+        "expected 1–64 unique material names",
+    )
+    screens = cockpit.get("screens", [])
+    check(isinstance(screens, list) and len(screens) <= 16, "cockpit.screens", "at most 16")
+    for index, screen in enumerate(screens):
+        context = f"cockpit.screens[{index}]"
+        _cockpit_fields(screen, ["slot", "material"], [], context)
+        _whole_number(screen["slot"], 0, 15, f"{context}.slot")
+        check(isinstance(screen["material"], str), context, "material name required")
+    slots = [screen["slot"] for screen in screens]
+    check(len(set(slots)) == len(slots), "cockpit.screens", "each slot at most once")
+    damage = cockpit.get("damage", [])
+    check(isinstance(damage, list) and len(damage) <= 64, "cockpit.damage", "at most 64")
+    for index, entry in enumerate(damage):
+        context = f"cockpit.damage[{index}]"
+        _cockpit_fields(entry, ["material", "piece"], [], context)
+        check(isinstance(entry["material"], str), context, "material name required")
+        check(
+            entry["piece"] in COCKPIT_PIECES,
+            context,
+            f"piece must be one of {', '.join(COCKPIT_PIECES)}",
+        )
+    # One role per source material: the runtime's tie-breaks (screen over glass, the first
+    # of two slots) are not something an author should rely on.
+    marked = list(glass) + [s["material"] for s in screens] + [d["material"] for d in damage]
+    for label in marked:
+        context = f"cockpit material {label}"
+        require_cockpit(
+            label in cockpit["materials"], context, conflict, "not in cockpit.materials"
+        )
+        require_cockpit(
+            marked.count(label) == 1, context, conflict, "marked for more than one role"
+        )
+
+    base = cockpit["base"]
+    _cockpit_fields(
+        base,
+        ["mode"],
+        ["target_triangles", "source", "collection", "objects", "stock_eye", "scale"],
+        "cockpit.base",
+    )
+    mode = base["mode"]
+    check(
+        mode in ("generate", "authored", "stock"),
+        "cockpit.base",
+        "mode must be generate, authored or stock",
+    )
+    allowed = {
+        "generate": {"mode", "target_triangles"},
+        "authored": {"mode", "target_triangles", "source", "collection", "objects"},
+        "stock": {"mode", "stock_eye", "scale"},
+    }[mode]
+    extra = sorted(set(base) - allowed)
+    check(not extra, "cockpit.base", f"{mode} mode does not take {', '.join(extra)}")
+    if "target_triangles" in base:
+        _whole_number(base["target_triangles"], 12, 1000, "cockpit.base.target_triangles")
+    if mode == "authored":
+        source = base.get("source", cockpit["source"])
+        _cockpit_source(source, "cockpit.base")
+        _selection(base, source, "cockpit.base", check)
+        # A base that shares the cockpit's file must select its own meshes, or the whole
+        # file (cockpit, and perhaps the exterior LODs) would become the base.
+        same_file = os.path.normcase(os.path.normpath(source)) == os.path.normcase(
+            os.path.normpath(cockpit["source"])
+        )
+        check(
+            not same_file or "collection" in base or "objects" in base,
+            "cockpit.base",
+            "an authored base in the cockpit's own source needs collection or objects",
+        )
+    if mode == "stock":
+        check("stock_eye" in base, "cockpit.base", "stock mode requires stock_eye")
+        eye = base["stock_eye"]
+        check(
+            isinstance(eye, list)
+            and len(eye) == 3
+            and all(type(v) in (int, float) and math.isfinite(v) for v in eye),
+            "cockpit.base.stock_eye",
+            "expected three finite numbers",
+        )
+        scale = base.get("scale", 1)
+        check(
+            type(scale) in (int, float) and math.isfinite(scale) and 0.1 <= scale <= 10,
+            "cockpit.base.scale",
+            "expected a number 0.1–10",
+        )
+        check("cage" not in cockpit, "cockpit.cage", "stock mode writes no native base, so no cage")
+    else:
+        cage = cockpit_cage(project)
+        require_cockpit(safe_name(cage), "cockpit.cage", naming, "expected safe name of 1–31 bytes")
+        # The converter also names extra 1,023-corner chunks dbase_base001.., g1_base001..
+        require_cockpit(
+            cage.lower() not in COCKPIT_NODES
+            and not cage.lower().startswith(("dbase_base", "g1_base")),
+            "cockpit.cage",
+            naming,
+            f"{cage} is a node name the converter generates",
+        )
 
 
 def _field(value):
@@ -376,6 +625,32 @@ def _owner(index, bones):
             return bone["control"]
         index = bone["parent"]
     raise ConversionError(f"bone {label} has no owning control")
+
+
+def write_textures(materials, used, base, bindings, *, glb=None, budget=None, originals=None):
+    """Encode BWTEX1 with explicit batch order, sharing the converter's RGB565 writer.
+
+    Legacy cache tags are opaque. Preserve their entire original image record
+    only when name, dimensions and packed pixels are unchanged.
+    """
+    require(0 < len(bindings) <= 256, "textures", "invalid batch count")
+    require(
+        all(type(i) is int and 0 <= i < len(used) for i in bindings),
+        "textures",
+        "invalid material binding",
+    )
+    images = _textures(materials, used, Path(base), glb, budget)
+    if originals is not None:
+        require(len(originals) == len(images), "textures", "original material count mismatch")
+        for index, (image, original) in enumerate(zip(images, originals)):
+            if image[:40] == original[:40] and image[48:] == original[48:]:
+                images[index] = original
+    return (
+        b"BWTEX1\0\0"
+        + struct.pack("<II", len(bindings), len(images))
+        + struct.pack(f"<{len(bindings)}I", *bindings)
+        + b"".join(images)
+    )
 
 
 def _lod(project, lod, scene, base, glb, budget=None):
@@ -494,7 +769,14 @@ def _lod(project, lod, scene, base, glb, budget=None):
             visibility = part["visibility"][control]
             if determinant < 0:
                 corners[1], corners[2] = corners[2], corners[1]
-            grouped[control, visibility, material].extend(corners)
+            # A uniform triangle needs only one donor transform. Keep exact bone
+            # identity (not just its native owner) so articulated child parts
+            # retain their motion. Only genuine cross-bone seams need the CPU
+            # deformation stream; marking every batch mixed disables GPU geometry.
+            triangle_bone = corners[0][0]
+            if any(index != triangle_bone for index, _ in corners):
+                triangle_bone = 0xFFFFFFFF
+            grouped[control, visibility, material, triangle_bone].extend(corners)
             require(
                 sum((len(v) + MAX_CORNERS - 1) // MAX_CORNERS for v in grouped.values())
                 <= MAX_BATCHES,
@@ -544,19 +826,24 @@ def _lod(project, lod, scene, base, glb, budget=None):
         )
     for reference in references:
         mesh.extend(_field(reference["name"]) + struct.pack("<16d", *reference["rest"]))
-    for (owner, visibility, material), corners in batches:
+    for (owner, visibility, material, donor_bone), corners in batches:
         mesh.extend(
             _field(owner)
             + _field(visibility)
-            + struct.pack("<III", 0xFFFFFFFF, len(corners), 0xFFFFFFFF)
+            + struct.pack("<III", donor_bone, len(corners), 0xFFFFFFFF)
         )
         mesh.extend(b"".join(packed for _, packed in corners))
-        mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
+        if donor_bone == 0xFFFFFFFF:
+            mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
     used = sorted({key[2] for key, _ in batches})
-    images = _textures(project["materials"], used, base, glb, budget)
-    textures = bytearray(b"BWTEX1\0\0" + struct.pack("<II", len(batches), len(images)))
-    textures.extend(struct.pack(f"<{len(batches)}I", *(used.index(key[2]) for key, _ in batches)))
-    textures.extend(b"".join(images))
+    textures = write_textures(
+        project["materials"],
+        used,
+        base,
+        [used.index(key[2]) for key, _ in batches],
+        glb=glb,
+        budget=budget,
+    )
     require(
         len(mesh) <= 512 * 1024 * 1024 and len(textures) <= 512 * 1024 * 1024,
         context,
@@ -577,6 +864,71 @@ def _lod(project, lod, scene, base, glb, budget=None):
         ),
     }
     return bytes(mesh), bytes(textures), report
+
+
+def _check_blender(blender, context):
+    require(
+        blender is not None and Path(blender).is_file(),
+        context,
+        ".blend requires --blender PATH",
+    )
+    version = subprocess.run(
+        [str(Path(blender).resolve()), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    match = re.search(r"^Blender (\d+)\.(\d+)\.\d+\b", version.stdout, re.MULTILINE)
+    require(
+        version.returncode == 0
+        and match is not None
+        and (4, 2) <= tuple(map(int, match.groups())) < (6, 0),
+        f"{context} Blender",
+        "supported Blender versions are 4.2–5.x",
+    )
+
+
+def blender_scene(blender, source, project_path, selector, temporary, context):
+    """Extract one scene selection with the modder's Blender into the normalized form.
+
+    `selector` is a LOD index, "cockpit" or "cockpit-base" (blender_export.py). Blender runs
+    in background with auto-execution disabled and offline mode before the scene argument.
+    Its version is checked once per output directory.
+    """
+    temporary = Path(temporary)
+    checked = temporary / "blender-version-checked"
+    if not checked.exists():
+        _check_blender(blender, context)
+        checked.touch()
+    intermediate = temporary / f"{selector}.json"
+    log = temporary / f"blender-{selector}.log"
+    command = [
+        str(Path(blender).resolve()),
+        "--background",
+        "--factory-startup",
+        "--disable-autoexec",
+        "--offline-mode",
+        str(source.resolve()),
+        "--python-exit-code",
+        "1",
+        "--python",
+        str(Path(__file__).with_name("blender_export.py")),
+        "--",
+        str(project_path),
+        selector,
+        str(intermediate),
+    ]
+    with log.open("w", encoding="utf-8") as stream:
+        result = subprocess.run(
+            command,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            timeout=300,
+            check=False,
+        )
+    require(result.returncode == 0, f"{context} Blender", log.read_text(encoding="utf-8")[-6000:])
+    return read_json(intermediate, 512 * 1024 * 1024)
 
 
 def convert(project_path, output, *, blender=None):
@@ -618,7 +970,6 @@ def convert(project_path, output, *, blender=None):
         payload = temporary / "payload"
         payload.mkdir()
         reports = []
-        blender_checked = False
         for lod, config in enumerate(project["lods"]):
             source = project_path.parent / config["source"]
             suffix = source.suffix.lower()
@@ -626,62 +977,9 @@ def convert(project_path, output, *, blender=None):
                 budget = Budget()
                 glb = None
                 if suffix == ".blend":
-                    require(
-                        blender is not None and Path(blender).is_file(),
-                        f"LOD {lod}",
-                        ".blend requires --blender PATH",
+                    scene = blender_scene(
+                        blender, source, project_path, str(lod), temporary, f"LOD {lod}"
                     )
-                    if not blender_checked:
-                        version = subprocess.run(
-                            [str(Path(blender).resolve()), "--version"],
-                            capture_output=True,
-                            text=True,
-                            timeout=30,
-                            check=False,
-                        )
-                        match = re.search(
-                            r"^Blender (\d+)\.(\d+)\.\d+\b", version.stdout, re.MULTILINE
-                        )
-                        require(
-                            version.returncode == 0
-                            and match is not None
-                            and (4, 2) <= tuple(map(int, match.groups())) < (6, 0),
-                            f"LOD {lod} Blender",
-                            "supported Blender versions are 4.2–5.x",
-                        )
-                        blender_checked = True
-                    intermediate = temporary / f"lod{lod}.json"
-                    log = temporary / f"blender{lod}.log"
-                    command = [
-                        str(Path(blender).resolve()),
-                        "--background",
-                        "--factory-startup",
-                        "--disable-autoexec",
-                        "--offline-mode",
-                        str(source.resolve()),
-                        "--python-exit-code",
-                        "1",
-                        "--python",
-                        str(Path(__file__).with_name("blender_export.py")),
-                        "--",
-                        str(project_path),
-                        str(lod),
-                        str(intermediate),
-                    ]
-                    with log.open("w", encoding="utf-8") as stream:
-                        result = subprocess.run(
-                            command,
-                            stdout=stream,
-                            stderr=subprocess.STDOUT,
-                            timeout=300,
-                            check=False,
-                        )
-                    require(
-                        result.returncode == 0,
-                        f"LOD {lod} Blender",
-                        log.read_text(encoding="utf-8")[-6000:],
-                    )
-                    scene = read_json(intermediate, 512 * 1024 * 1024)
                 elif suffix == ".glb":
                     glb = Glb(source, budget)
                     scene = glb.scene(config.get("objects"))

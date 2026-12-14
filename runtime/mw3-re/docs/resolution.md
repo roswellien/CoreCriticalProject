@@ -5,10 +5,11 @@ below. These notes preserve earlier design and validation receipts. See
 [ultrawide support](ultrawide.md) for current custom bounds, resolution presets,
 menu defaults, camera/HUD/input mapping and validation.
 
-Mech3.exe 1.2, mapped 2026-10-21 (mac 2) for Owen's decision (fixes.md,
+Mech3.exe 1.2, mapped 2026-10-21 (mac 2) for a decision (fixes.md,
 Candidates and Decided): any size up to 4K, 16:9 included, 640x480 4:3
-identical to the original. A first start plays at the desktop's size
-(Owen, 2026-10-30; section 10). 16:9 widens the view instead of
+identical to the original; since 2026-11-20 any width up to 7680 at 2160 high,
+21:9 and 32:9 included (section 13). A first start plays at the desktop's size
+(2026-10-30; section 10). 16:9 widens the view instead of
 stretching it. The menus and HUD art are scaled, and the menus pillarboxed.
 If larger sizes are trouble, the cap is 1920x1080. A FIX (B), behind
 `zfix::options().any_resolution`.
@@ -119,7 +120,7 @@ the original's formula unchanged, so 640x480 stays bit for bit.
    any shape. Headless.
 2. The window's shape: `--window` and the SDL window follow the mode's
    aspect (or pillarbox the back buffer); the mouse scale from the display
-   size, not 640. Platform only; Owen checks it on screen. Done
+   size, not 640. Platform only; Checked on screen. Done
    (2026-10-28), section 6.
 3. The mode switch 0x004ab6b0 and Shift+V 0x004ab910 on the port's zVideo:
    the 2D buffer, `Render3D`'s viewport, the HUD's text area 0x0040f330, the
@@ -288,7 +289,7 @@ window), as mode 3 keeps a render rect apart from its display. The 16-bit
 buffer is the canvas, and its layer is stretched over the frame by the art
 scale, the frame's height over 480 (`art_scale`: 1.5 at 720p, 2.25 at
 1080p, 3 at 1440p, 4.5 at 4K), so the HUD covers the same share of the
-screen as the original's at 640x480 (Owen, 2026-10-30: "as big as it was").
+screen as the original's at 640x480 (2026-10-30: "as big as it was").
 Until then the scale was whole (the height over 480, rounded down): at
 1280x720 the art drew at 1x, smaller than at 640x480, and at 1080p at 2x.
 
@@ -430,7 +431,7 @@ Shots:
 
 ## 10. The first start (2026-10-30)
 
-Owen: 16:9 by default. FIX (B), with any_resolution. With no InGameVMode
+16:9 by default. FIX (B), with any_resolution. With no InGameVMode
 saved, `load_options` (0x0040c420) makes the mission's mode 16 at the
 desktop's size (`OptionsHooks::first_start_screen`, the program's
 `platform::Window::first_start_size`: SDL's desktop mode, in points as the
@@ -454,7 +455,7 @@ saved 13, or a saved 16 at 1280x720, wins; no desktop (a check) or the fix
 off gives 5. Break: the mode not set fails it twice.
 
 **Historical 16:9 cap, superseded by Core Critical's ultrawide support.**
-The previous policy (Owen, 2026-10-30, instead of extra cockpit geometry for
+The previous policy (2026-10-30, instead of extra cockpit geometry for
 wide screens) made mode 16's size (`vmode_size`) at most 16:9: a 21:9 or 32:9
 screen gets a 16:9 frame at its height, which the window's fit (section 6)
 pillarboxes, centred. 3440x1440 plays at 2560x1440 at x 440, 2560x1080 and
@@ -487,14 +488,14 @@ without a size reads 3440x1440 back; a size picked during the run is saved).
 
 ## 11. Playtest W13: a mode changed mid-mission (2026-10-30)
 
-Owen's shots from his PC (d02a386, D3D12): after choosing RESOLUTION
+the shots from the PC (d02a386, D3D12): after choosing RESOLUTION
 1920x1080 from a mission played at 640x480, two things were wrong.
 
 **The 3D picture stretched.** The exe sets the camera's angle across only
 at the mission's load (0x0040d590, called from 0x0048ffc6 and 0x00490503).
 Its modes were all 4:3, so a mode change never needed it. Ours are not:
 the mission kept 640x480's 80 degrees across, now drawn over a 16:9 frame,
-which is the 4:3 picture stretched 1.33 wide (Owen measured about 1.4 on
+which is the 4:3 picture stretched 1.33 wide (measured about 1.4 on
 his own mech). The mode switch 0x004ab6b0 (`Engine::set_screen_mode`) now
 sets the angle again for the new shape, with any_resolution: 96.4 degrees at
 16:9, 80 back at 640x480, the vertical 60 kept. My earlier checks all
@@ -532,7 +533,7 @@ Tests:
 ## 12. 16:9 menus (2026-10-30; on by default 2026-10-31)
 
 Ours, `zfix::options().wide_menus`, a display switch beside any_resolution
-(it changes no play, so `--original` keeps it). On by default (Owen,
+(it changes no play, so `--original` keeps it). On by default (
 2026-10-31); mw3.cfg's `widemenus=0/1` and `--no-wide-menus` /
 `--wide-menus` set it, the command line first. `Engine::menu_vmode` gives
 the menus the in-mission mode when its canvas is wider than 4:3 (853x480
@@ -544,8 +545,15 @@ places set it off (`mission_c1m1_options_from_the_pause_keep_the_menus_frame_hea
 are laid out when they are made (an OptionsState makes its screen in its
 constructor), so screens already made stay at their width.
 
+A game can ask for a wider canvas before its menus go wide
+(`Engine::wide_menus_min_width()`, 2026-11-26): 641 by default, so 16:10's
+768x480 is wide and MW3's groups spread over it. MechWarrior 1 Remake's own
+wide layouts are fixed at 854, and on 16:10 its hub ran past the right edge
+(mech1-remake-re issue #1); it sets 853, so its menus stay 4:3 on a shape
+narrower than 16:9 (`menus_wide_follow_the_selected_aspect`).
+
 A mode picked in the menus takes hold in them at once (2026-11-10, playtest
-1.1.0 item 3; until then it reached the menus at the next start, and Owen,
+1.1.0 item 3; until then it reached the menus at the next start, and
 going from a saved 4:3 mode to 1920x1080, saw 4:3 menus still). GRAPHICS'
 ACCEPT and UPGRADES' ACCEPT (WIDE MENUS) call `Engine::menu_mode_picked`: it
 forgets the kept mode, and if the menus' mode is now another and the stack's
@@ -603,7 +611,7 @@ made, except the pause screen (it keeps the dialog origin, section 9):
   display's size from 0, 0x0040a110) stays at 0, as does one with no image:
   held still in a mission (`borrow_background`), the controls' went by
   half the extra width, so the game options showed through at its left
-  (pm-tests.md front-end item 5, Owen's mw3pm shot 2026-11-07; MW3 the
+  (pm-tests.md front-end item 5, the mw3pm shot 2026-11-07; MW3 the
   same). The dark corner at the top left and the ring around MOUSE/KEYBD
   DEFAULT of that shot are gone with it (hidden 1920x1080 shots through
   Instant Action). `mission_c1m1_controls_from_the_pause_wide_headless`;
@@ -650,7 +658,7 @@ ENTRY and the pilots left, OPERATION, ACCEPT and CANCEL right, LINES2 (619
 wide) stretched at column 320, which only its top line crosses).
 The briefing (0x405230) is one centred block on its widened map. Its
 script's objects are made with it (read_script), so the widening sees them.
-The debriefing (0x47b430, made apart too) is one centred block (Owen, 2026-11-06:
+The debriefing (0x47b430, made apart too) is one centred block (2026-11-06:
 its columns together, the extra width open at the sides, its board reaching them).
 Its cards are filled in the constructor, so their armor display and line are laid out by their own numbers before the
 widening: it shifts them with the card (`LanceDisplay::shift`).
@@ -751,7 +759,7 @@ constructor, so with FastMenu on the picture held the art at its 4:3 places
 and was then widened as if it were a background, while the controls bound
 after the bake moved: the main menu showed CREDITS and QUIT twice, Instant
 Action's map box and its two cycles' bars stood in the middle with their
-texts at the right. (Owen's W6 picture of Pirate's Moon's Instant Action
+texts at the right. (The W6 picture of Pirate's Moon's Instant Action
 shows the same split; his option bit is off in both games' settings, and
 the state was not reproduced on the Mac without the bit, so what put his
 screen on that path is not known.)
@@ -771,7 +779,7 @@ wide); break: without the call LINES is 483 wide and four checks fail.
 
 ### A control's looks after a stretch (2026-11-12, playtest W6 found)
 
-What Owen's picture showed (Instant Action at 16:9 after its MODS screen:
+What the picture showed (Instant Action at 16:9 after its MODS screen:
 the map box and its two cycles' bars at their 640 places, the texts at the
 right) comes from a plainer path than FastMenu: MODS, then BACK. Dev 4
 reproduced it on Windows with exact steps and no mods; on the Mac it shows
@@ -789,3 +797,39 @@ alike, letting go of the old as the control's destructor would. Checked:
 screen's images' width the same through MODS > BACK, no mods and one; the
 break, the looks left, fails both). Multiplayer's MODS > BACK was right
 already: its lines are a plain image, with no looks to put back.
+
+## 13. Ultrawide (PR #3 by roswellien, 2026-11-20)
+
+The pull request was taken and lifted section 10's 16:9 cap. Still FIX (B)
+under any_resolution; off, the original's modes only.
+
+- **Mode 16** keeps the asked shape. `vmode_size` fits it inside
+  `kMaxScreen` (7680x2160, 32:9 at 4K height) whole, in integers: a size
+  over the cap is scaled down keeping its shape (5120x2880 plays 3840x2160,
+  10240x2880 plays 7680x2160), and 640x480 stays the least of each side.
+- **Modes 17..20**, appended so saved 3..16 keep their meaning: 2560x1080,
+  3440x1440, 3840x1080 and 5120x1440. RESOLUTION lists 8..20 (16 in its
+  place, then the four).
+- **The view.** Section 3's camera rule already holds the vertical 60
+  degrees: 112.74 across at 21:9, 131.84 at 32:9. The 2D canvas stays 480
+  high (1147 wide at 3440x1440, 1707 at 5120x1440); the HUD's anchors, the
+  wide menus' groups (section 12) and the mouse's mapping use it as at 16:9.
+- **The cockpits** are the 4:3 models, open frames that already end in the
+  air at the sides of a 16:9 view. Wider, more of the same shows: struts and
+  side consoles run off the screen or stop short, and a few roof plates
+  (the Annihilator's, the Sunder's) show their ends. Nothing is missing or
+  drawn wrong; checked on every chassis at 16:9, 21:9 and 32:9 in c1m1
+  (the Elemental has no cockpit).
+
+Tests: `resolution_new_modes_only_with_the_fix` (the four sizes, mode 16 at
+21:9, 32:9, 5:4 and 16:9 and the cap), `resolution_range_and_list` (16
+entries), `resolution_ultrawide_bounds_preserve_valid_aspects` (over-cap and
+extreme sizes), `resolution_ultrawide_hud_and_pointer_share_the_frame`,
+`settings_first_start_plays_at_the_desktop_size` (a 3440x1440 desktop plays
+3440x1440), `menus_wide_follow_the_selected_aspect`,
+`menus_ultrawide_keep_native_controls_and_lab_aligned_headless` (the
+menus, controls, pilots and lab at 3440 and 5120), and
+`mission_c1m1_mode_change_keeps_the_camera_shape_headless` (modes 5, 13,
+18, 20, 16, 5: the angle across and the reticle each time). The PR's break
+runs: the cap put back fails 28 checks; the presets taken out and the
+camera's and menus' aspect broken, 15.

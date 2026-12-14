@@ -24,6 +24,8 @@ namespace {
 WeatherLayer g_layer;
 WeatherHooks g_hooks;
 WeatherState g_state;
+// Ours (#950): whether the tint stays shown until the next fixed step.
+bool g_hold_tint_until_step = false;
 // [0x0072f348]: a Direct3D device (the draw functions' own test).
 bool hardware() { return zrndr::device_fog().active != 0; }
 int32_t rnd() { return g_hooks.rand ? g_hooks.rand() : crt::msvc_rand(); }
@@ -309,11 +311,16 @@ void Snow::update(float dt) {
   std::swap(cur, next);
 }
 
-// Mech3.exe 1.2 @ 0x005a4590: the tint added hidden (vt+0x64) and the
-// layer active. The five texts it adds after the tint are not ported.
+// Mech3.exe 1.2 @ 0x005a4590: the tint and the five waves added hidden
+// (vt+0x64) and the layer active.
 WeatherLayer::WeatherLayer() {
   add(&tint);
   tint.hide();
+  for (Ripple& w : waves) {
+    add(&w);
+    w.hide();
+  }
+  wave_count = 0;
   set_active(1);
 }
 
@@ -323,7 +330,34 @@ WeatherLayer::WeatherLayer() {
 void weather_tint(uint16_t colour, double alpha) {
   g_layer.tint.colour = colour;
   g_layer.tint.alpha = alpha;
-  g_layer.tint.show_for(0.0f);
+  if (!g_hold_tint_until_step) {
+    g_layer.tint.show_for(0.0f);
+    return;
+  }
+  // Held (#950): shown with no timer, so each drawn frame's update draws it
+  // without hiding it; the next step's start hides it. show_for(-1) leaves an
+  // earlier timer flag alone, so it is cleared here.
+  g_layer.tint.show_for(-1.0f);
+  g_layer.tint.flags &= ~kTimed;
+}
+
+void weather_hold_tint_until_step(bool hold) {
+  // Leaving held mode (a replay, --variable-step) must not leave an untimed
+  // tint on the screen for good.
+  if (g_hold_tint_until_step && !hold) g_layer.tint.hide();
+  g_hold_tint_until_step = hold;
+}
+
+void weather_tint_step_begin() {
+  if (g_hold_tint_until_step) g_layer.tint.hide();
+}
+
+// Mech3.exe 1.2 @ 0x005a6760 -> 0x005a6650
+void weather_wave(int32_t x, int32_t y, int32_t inner, int32_t outer, int32_t amplitude, float wavelength, float phase) {
+  Ripple& w = g_layer.waves[g_layer.wave_count];
+  if (g_layer.wave_count < 4) ++g_layer.wave_count;
+  w.place(x, y, inner, outer, amplitude, wavelength, phase);
+  w.show_for(0.0f);
 }
 
 // Mech3.exe 1.2 @ 0x005a6790 -> 0x005a66b0
@@ -331,9 +365,12 @@ void weather_rect(int32_t i, const Rect* r) {
   if (i < 2) g_layer.rects[i] = r;
 }
 
-// Mech3.exe 1.2 @ 0x005a67c0 -> 0x005a6600: the layer's update (0x0059fd20);
-// its +0x1ec (the timed texts' count) cleared, not ported here.
-void weather_tick(float dt) { g_layer.update(dt); }
+// Mech3.exe 1.2 @ 0x005a67c0 -> 0x005a6600: the layer's update (0x0059fd20),
+// then this frame's waves counted from 0 again.
+void weather_tick(float dt) {
+  g_layer.update(dt);
+  g_layer.wave_count = 0;
+}
 
 // Ours (#781): draw visible weather objects over their existing frozen streak
 // buffers without advancing WeatherClock, calling motion()/reset()/swap(), or
@@ -343,6 +380,10 @@ void weather_draw_photo() {
         return;
     for (Object2D *o = g_layer.head; o; o = o->next) {
         if (o->flags & kHidden)
+            continue;
+        // Ours (#950): a flash held until the next step is not frozen over
+        // the photo (the original hid it after one update, so no photo had it).
+        if (o == &g_layer.tint)
             continue;
         auto *manager_object = dynamic_cast<ManagerObject *>(o);
         const Rect *saved_rect = manager_object ? manager_object->rect : nullptr;

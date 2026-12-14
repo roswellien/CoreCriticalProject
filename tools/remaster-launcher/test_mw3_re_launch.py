@@ -1322,6 +1322,18 @@ class NativePreviewPlanTests(unittest.TestCase):
                 self.assertEqual(len(skipped), 1)
                 self.assertIn("requires normal lighting", skipped[0]["reason"])
 
+    def test_missile_exhaust_choice_reaches_the_runtime_only_when_sent(self):
+        # #895: True/False become --cc-missile-exhaust 1/0; no field (an older runtime) means no
+        # flag, so the runtime keeps its own default.
+        for chosen, expected in ((True, "1"), (False, "0")):
+            with self.subTest(chosen=chosen):
+                argv = self.plan(self.request(missile_exhaust=chosen))["argv"]
+                self.assertEqual(argv[argv.index("--cc-missile-exhaust") + 1], expected)
+        self.assertNotIn("--cc-missile-exhaust", self.plan(self.request())["argv"])
+        for bad in (1, "true"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "must be Boolean"):
+                self.plan(self.request(missile_exhaust=bad))
+
     def test_surface_detail_does_not_relax_the_pom_lighting_requirement(self):
         request = self.request(water_detail=True)
         request["lighting"] = "flat"

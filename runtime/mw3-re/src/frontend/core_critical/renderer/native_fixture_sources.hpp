@@ -149,7 +149,8 @@ class VisibleSources {
   void compact() {
     std::vector<effects::Candidate> candidates;
     for (const auto& entry : values_) candidates.push_back(entry.candidate);
-    const auto ranked = effects::rank_frame_lights(candidates, eye_, 64, 16);
+    const auto ranked =
+        effects::rank_frame_lights(candidates, eye_, effects::capacity, effects::kWeaponReserve);
     std::vector<Entry> selected;
     std::vector<bool> used(values_.size(), false);
     const auto count = std::size_t(ranked.params[0]);

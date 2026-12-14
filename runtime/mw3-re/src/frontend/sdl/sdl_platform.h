@@ -94,7 +94,8 @@ class SdlWindow : public platform::Window {
 class SdlScreen2D : public platform::Screen2D {
  public:
   explicit SdlScreen2D(FrameRenderer* render, const HudOptions& hud = {}, SDL_Window* window = nullptr,
-                       const FrameShape* shape = nullptr);
+                       const FrameShape* shape = nullptr,
+                       const HudArtworkSelection& hud_selection = {});
   ~SdlScreen2D() override;
   void begin_overlay_16(const uint16_t*, int width, int height, int pitch) override;
   void cancel_overlay_16() override;
@@ -256,6 +257,9 @@ class SdlPump : public platform::MessagePump {
   // Ours (#289): a layer ahead of the game's input (mw3 --replay3d's
   // controls), after the editor's; true when it took the event.
   std::function<bool(const SDL_Event&)> intercept;
+  // Ours: true while the in-game setup menu holds the game paused (rekit/sdl/game_menu.h): the focus coming back
+  // does not wake the game under it (the menu's closing does, as the focus then stands).
+  std::function<bool()> hold_inactive;
   // Ours (#781): optional photo camera wall-clock update before the next game frame.
   std::function<void()> photo_idle;
 

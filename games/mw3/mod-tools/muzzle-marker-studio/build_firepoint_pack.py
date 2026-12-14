@@ -128,7 +128,19 @@ def local_frame(node):
         return np.eye(4)
     if set(transform) == {"RotateTranslateScale"}:
         data = require_object(transform["RotateTranslateScale"], "RotateTranslateScale")
-        matrix = np.array(make_transform_matrix(data["translate"], data["rotate"], data["scale"]))
+        original = data.get("original")
+        if original is not None:
+            # Native mechlib JSON gives this preserved matrix precedence over
+            # reconstructed Euler fields (cls_mechlib_json.cpp, object3d).
+            require_object(original, "original matrix")
+            matrix = np.eye(4)
+            for row in range(3):
+                for col in range(4):
+                    matrix[row, col] = original[f"r{col}{row}"]
+        else:
+            matrix = np.array(
+                make_transform_matrix(data["translate"], data["rotate"], data["scale"])
+            )
     elif set(transform) == {"Matrix"}:
         data = require_object(transform["Matrix"], "Matrix")
         matrix = np.eye(4)
@@ -218,9 +230,12 @@ def update_positions(document, bindings, refs):
             }
             node["data"]["Object3d"]["transform"] = transform
         elif set(transform) == {"RotateTranslateScale"}:
-            require_object(transform["RotateTranslateScale"], "RotateTranslateScale")[
-                "translate"
-            ] = values
+            data = require_object(transform["RotateTranslateScale"], "RotateTranslateScale")
+            data["translate"] = values
+            if data.get("original") is not None:
+                require_object(data["original"], "original matrix").update(
+                    {f"r3{i}": value for i, value in enumerate(position)}
+                )
         elif set(transform) == {"Matrix"}:
             require_object(transform["Matrix"], "Matrix")
             # Translation is r30..r32 in mechlib's row-vector storage convention.

@@ -3,11 +3,37 @@
 #include <array>
 #include <cmath>
 
+#include "effect_lighting.hpp"
+
 namespace mw34::fixture_shadow {
 using Point = std::array<float, 3>;
 using Matrix = std::array<float, 12>;
 using Clip = std::array<float, 16>;
 inline constexpr unsigned columns = 16, rows = 24;
+// Each shadowed light takes six atlas tiles, one per cube face, so the atlas
+// holds kShadowSlots lights. A light's slot, not its place in the light list,
+// picks its tiles (#913): the list holds up to effects::capacity lights.
+inline constexpr unsigned kFacesPerLight = 6;
+inline constexpr unsigned kShadowSlots = columns * rows / kFacesPerLight;
+static_assert(columns * rows % kFacesPerLight == 0, "The atlas must hold whole lights");
+
+// Gives the first kShadowSlots lights after the weapon prefix (headlights,
+// then map lamps) a shadow slot: shadow[i].x = slot + 1, then the depth
+// range's near plane, far plane (the light's reach) and receiver bias.
+// Weapon lights and lights past the slots get none (x = 0).
+inline void assign_shadow_slots(effects::Uniform &lights) {
+    const unsigned count = std::min(unsigned(lights.params[0]), effects::capacity);
+    const unsigned weapons = std::min(unsigned(lights.params[1]), count);
+    for (auto &meta : lights.shadow)
+        meta = {};
+    for (unsigned i = weapons; i < count && i - weapons < kShadowSlots; ++i)
+        lights.shadow[i] = {float(i - weapons + 1), .10f, lights.lights[i].start[3], .025f};
+}
+
+// The atlas tile of a light's cube face; slot_plus_one is shadow[i].x.
+inline unsigned atlas_tile(float slot_plus_one, unsigned face) {
+    return (unsigned(slot_plus_one + .5f) - 1) * kFacesPerLight + face;
+}
 inline constexpr Matrix identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
 // Positive-forward cube faces. The receiver uses these same axis conventions.

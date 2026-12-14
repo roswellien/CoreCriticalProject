@@ -1,5 +1,6 @@
 #include "frame_renderer.hpp"
 #include "prepared_models.hpp"
+#include "scenery_placeholder.hpp"
 #include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
@@ -15,11 +16,15 @@
 #include "gamez/zclass/object3d.h"
 #include "mech3/mech.h"
 #include "gamez/zmodel/gmod_init.h"
+#include "gamez/zmodel/gmod_matl.h"
+#include "gamez/zmodel/gmod_cull.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_geometry.h"
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zimage/zimg_texture.h"
+#include "gamez/zinput/zinput.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_fog.h"
@@ -31,6 +36,8 @@
 #include "renderer/campaign_sun_settings.hpp"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
+#include "renderer/blast_tracker.hpp"
+#include "renderer/blast_sheet_images.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
 #include "renderer/native_surface_identity.hpp"
@@ -170,7 +177,13 @@ void check_device_fault_print() {
 #endif
 }
 
+}  // namespace
+#include "renderer/missile_exhaust.hpp"
+#include "renderer/soft_sprite_edges.hpp"
+namespace {
 #include "local_light_checks.inc"
+#include "soft_edge_checks.inc"
+#include "missile_exhaust_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -4238,14 +4251,17 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 }
 } // namespace
 
+#include "world_promotion_checks.inc"
 #include "geometry_checks.inc"
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
 #include "parallax_checks.inc"
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
+#include "prepared_cockpit_checks.inc"
 #include "ultrawide_checks.inc"
 #include "lens_flare_checks.inc"
+#include "fsr_probe_checks.inc"
 
 void check_hemisphere_colours() {
   using namespace mw34::campaign;
@@ -4581,7 +4597,8 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1072 &&
+  require(sizeof(mw34::sun::Uniform) == 1088 &&
+              offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
   std::fprintf(stderr, "check_hemisphere_uniform_layout: passed\n");
@@ -4973,6 +4990,9 @@ void check_campaign_lighting_and_policy() {
         display_assets.display_mode = mode;
         require(!display_assets.empty(), "Forced display lighting requires Core Critical");
       }
+      auto world_scale_assets = default_assets;
+      world_scale_assets.world_scale_percent = 75;
+      require(!world_scale_assets.empty(), "A reduced world scale requires Core Critical");
       auto explicit_defaults = default_assets;
       explicit_defaults.hemisphere_explicit = true;
       require(!explicit_defaults.empty(), "Explicit hemisphere on requires Core Critical");
@@ -5533,6 +5553,21 @@ void check_renderer_bridge_config() {
   c2.world_scale_percent = 90;
   require(c2.world_scale_percent == 90, "world_scale_percent 90 mismatch");
 
+#ifdef _WIN32
+  _putenv_s("MW34_WORLD_SCALE_PERCENT", "75");
+#else
+  setenv("MW34_WORLD_SCALE_PERCENT", "75", 1);
+#endif
+  const auto diagnostic_config =
+      cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+#ifdef _WIN32
+  _putenv_s("MW34_WORLD_SCALE_PERCENT", "");
+#else
+  unsetenv("MW34_WORLD_SCALE_PERCENT");
+#endif
+  require(diagnostic_config.world_scale_percent == 100,
+          "Environment changed the default world scale");
+
   // 2. Config propagation via configure_bridge without env mutation
   sdlfe::CoreCriticalQuality quality{};
   quality.antialiasing = "fxaa";
@@ -5586,6 +5621,12 @@ void check_renderer_bridge_config() {
           "sun_elevation propagation mismatch");
   require(cfg_dxgi.world_scale_percent == 100,
           "world_scale_percent propagation mismatch");
+  auto reduced_world_assets = assets;
+  reduced_world_assets.world_scale_percent = 75;
+  const auto reduced_world_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_dxgi, quality, reduced_world_assets);
+  require(reduced_world_config.world_scale_percent == 75,
+          "--cc-world-scale did not reach the renderer configuration");
   require(cfg_dxgi.temporal_inputs == false,
           "temporal_inputs propagation mismatch");
   require(cfg_dxgi.fixture_lights == false,
@@ -6027,6 +6068,8 @@ void check_mech_normal_levels() {
 }
 
 int main(int argc, char **argv) {
+  bool fsr_probe = false;
+  std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
@@ -6056,7 +6099,11 @@ int main(int argc, char **argv) {
       ultrawide_check = true;
     else if (option == "--materials")
       prepared_check = material_check = true;
-    else if (option == "--quality" && i + 1 < argc) {
+    else if (option == "--fsr-probe" && i + 2 < argc) {
+      fsr_probe = true;
+      fsr_sdk_folder = argv[++i];
+      fsr_pin_file = argv[++i];
+    } else if (option == "--quality" && i + 1 < argc) {
       quality.antialiasing = argv[++i];
       quality.anisotropy = "16";
       quality_check = true;
@@ -6064,7 +6111,7 @@ int main(int argc, char **argv) {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
                     "[--menu-ripple|--lens-flare|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
-                    "[--quality MODE]\n");
+                    "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
     }
   }
@@ -6072,12 +6119,31 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "%s\n", SDL_GetError());
     return 1;
   }
+  if (fsr_probe) {
+    int result = 1;
+#if defined(_WIN32) && defined(MW3_FIDELITYFX_SDK)
+    try {
+      result = run_fsr_probe(fsr_sdk_folder, fsr_pin_file);
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "FAIL: %s\n", error.what());
+      std::puts("FAIL FSR probe: context creation only; no dispatch");
+    }
+#else
+    std::fprintf(stderr, "mw3ccvulkan_checks was built without the FidelityFX SDK; "
+                         "configure with -DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>\n");
+#endif
+    SDL_Quit();
+    return result;
+  }
   auto *window = SDL_CreateWindow("Core Critical adapter checks", 32, 32,
                                   SDL_WINDOW_HIDDEN |
                                       (native_wsi ? SDL_WINDOW_VULKAN : 0));
   int result = 0;
   try {
     check_local_light_core();
+    check_soft_sprite_edges();
+    check_missile_exhaust();
+    check_missile_exhaust_policy();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
@@ -6199,6 +6265,8 @@ int main(int argc, char **argv) {
                     "mismatch");
       }
       check_gpu_prepared(window, backend);
+      check_gpu_prepared_batch_extensions(window, backend);
+      check_gpu_prepared_cockpit(window, backend);
       check_gpu_prepared_skin_eviction(window, backend);
     } else if (prepared_check) {
       if (material_check && threaded_checks) {
@@ -6217,6 +6285,7 @@ int main(int argc, char **argv) {
       check_hemisphere_mid_scene_flush(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
+      check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);

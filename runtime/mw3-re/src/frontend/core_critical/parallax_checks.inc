@@ -441,7 +441,7 @@ void per_draw_eye_affine_oracle(vk::Renderer &renderer, vk::Renderer &disabled) 
   std::printf("pom_per_draw_eye_affine_oracle pass\n");
 }
 
-void shader_layout(const std::uint32_t *words, std::size_t count) {
+void shader_layout(const std::uint32_t *words, std::size_t count, unsigned members = 36) {
   std::uint32_t block{};
   for (std::size_t at = 5; at < count;) {
     const auto length = words[at] >> 16, opcode = words[at] & 65535;
@@ -452,36 +452,38 @@ void shader_layout(const std::uint32_t *words, std::size_t count) {
     at += length;
   }
   require(block != 0, "POM production shader has no SunLighting block");
-  std::array<unsigned, 36> offsets;
+  std::array<unsigned, 37> offsets;
   offsets.fill(UINT32_MAX);
   for (std::size_t at = 5; at < count;) {
     const auto length = words[at] >> 16, opcode = words[at] & 65535;
     if (opcode == 72 && length == 5 && words[at + 1] == block && words[at + 3] == 35) {
-      require(words[at + 2] < offsets.size(), "POM shader has an unexpected uniform member");
+      require(words[at + 2] < members, "POM shader has an unexpected uniform member");
       offsets[words[at + 2]] = words[at + 4];
     }
     at += length;
   }
-  for (unsigned member = 0; member < offsets.size(); ++member) {
+  for (unsigned member = 0; member < members; ++member) {
     const unsigned expected = member <= 27 ? member * 16 : 944 + (member - 28) * 16;
     require(offsets[member] == expected, "POM CPU/SPIR-V std140 layout mismatch");
   }
 }
 void uniform_layout_and_rgba16_roundtrip() {
-  require(sizeof(mw34::sun::Uniform) == 1072 && alignof(mw34::sun::Uniform) == 16 &&
+  require(sizeof(mw34::sun::Uniform) == 1088 && alignof(mw34::sun::Uniform) == 16 &&
       offsetof(mw34::sun::Uniform, tiled_lights) == 976 &&
       offsetof(mw34::sun::Uniform, pom_params) == 992 &&
       offsetof(mw34::sun::Uniform, pom_uv) == 1008 &&
       offsetof(mw34::sun::Uniform, pom_atlas) == 1024 &&
       offsetof(mw34::sun::Uniform, pom_policy) == 1040 &&
-      offsetof(mw34::sun::Uniform, hemisphere) == 1056,
+      offsetof(mw34::sun::Uniform, hemisphere) == 1056 &&
+      offsetof(mw34::sun::Uniform, skin) == 1072,
       "POM host uniform layout changed");
   for (const auto module : {std::pair{effect_scene_frag_spv, std::size(effect_scene_frag_spv)},
       std::pair{sun_model_vert_spv, std::size(sun_model_vert_spv)},
       std::pair{sun_world_vert_spv, std::size(sun_world_vert_spv)},
-      std::pair{sun_tl_vert_spv, std::size(sun_tl_vert_spv)},
-      std::pair{native_geometry_vert_spv, std::size(native_geometry_vert_spv)}})
+      std::pair{sun_tl_vert_spv, std::size(sun_tl_vert_spv)}})
     shader_layout(module.first, module.second);
+  // Only native geometry appends skin; the other modules retain the shared prefix.
+  shader_layout(native_geometry_vert_spv, std::size(native_geometry_vert_spv), 37);
   for (unsigned value = 0; value <= 65535; ++value) {
     const double input = double(value) / 65535;
     const auto packed = unsigned(std::round(input * 65535));

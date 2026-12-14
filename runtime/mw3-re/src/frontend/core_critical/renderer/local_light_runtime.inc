@@ -309,7 +309,7 @@ void fixture_trace_prepared(const PreparedBatchDraw& source,int texture) {
   }
   FixtureTraceGeometry geometry;
   if(source.batch && source.texture) {
-    const auto& vertices=source.deformed.empty() ? source.batch->vertices:source.deformed;
+    const auto& vertices=source.cpu_vertices();
     if(vertices.size()>4096*3) geometry.status="prepared_vertex_limit";
     else {
       geometry.status="prepared_batch_original_polygon_unavailable";
@@ -709,9 +709,49 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
       (source.batch->color >> 24) != 255)
     return {};
   const auto key = fixture_visual_key(texture);
+  if (const auto *material = source.emission) {
+    if (material->strength <= 0.f) return {};
+    auto observation = std::make_shared<mw34::native_fixtures::Observation>();
+    observation->key = key;
+    observation->intensity = material->strength;
+    observation->regions = material->regions;
+
+    // Batch-local anchors use the same pose as the rendered triangles.
+    for (std::size_t index = 0; index < material->anchors.size(); ++index) {
+      const auto &anchor = material->anchors[index];
+      if (anchor.radius <= 0.f || anchor.intensity <= 0.f) continue;
+
+      const auto world_position = [&] {
+        std::array<double, 3> position{};
+        for (unsigned row = 0; row < position.size(); ++row) {
+          const auto column = row * 4;
+          position[row] = source.world[column] * anchor.position[0] +
+                          source.world[column + 1] * anchor.position[1] +
+                          source.world[column + 2] * anchor.position[2] +
+                          source.world[column + 3];
+        }
+        return position;
+      }();
+      if (!std::all_of(world_position.begin(), world_position.end(), [](double coordinate) {
+            return std::isfinite(coordinate) && std::abs(coordinate) <= 1e6;
+          }))
+        continue;
+      const auto x = float(world_position[0]);
+      const auto y = float(world_position[1]);
+      const auto z = float(world_position[2]);
+      mw34::effects::Light light;
+      light.start = {x, y, z, anchor.radius};
+      light.end = {x, y, z, 0.f};
+      light.color = {anchor.color[0], anchor.color[1], anchor.color[2], anchor.intensity};
+
+      observation->physical_lights.push_back({index, light});
+    }
+
+    return observation;
+  }
   if (!mw34::native_fixtures::match(key))
     return {};
-  const auto &vertices = source.deformed.empty() ? source.batch->vertices : source.deformed;
+  const auto &vertices = source.cpu_vertices();
   if (vertices.size() % 3 || vertices.size() > mw34::native_fixtures::maximum_triangles * 3) {
     fixture_reject("prepared fixture exceeds triangle-list contract");
     return {};
@@ -730,7 +770,8 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
   }
   // Prepared batches can carry donor-bone attachment transforms that the
   // native ancestry receipt does not describe. Observe per-view; do not retain.
-  auto receipt=source.deformed.empty() ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
+  auto receipt = source.batch->donor_indices.empty()
+      ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
   return fixture_observation(key, triangles, true, std::move(receipt));
 }
 
@@ -765,10 +806,49 @@ std::shared_ptr<const mw34::native_fixtures::Observation> deferred_fixture_obser
 // Producer-owned local light state; packets receive only the fixed Uniform.
 mw34::effects::Catalog local_catalog_;
 mw34::effects::ObservedLights local_observed_;
+// Big blasts seen starting, waiting for the game side (#939).
+mw34::blasts::BlastTracker blast_tracker_;
+// The wrecks burning now, for the game side's modern flames (#939).
+mw34::blasts::FireTracker fire_tracker_;
+// Effect scripts the game started over the run, by name (#939's exit log).
+std::map<std::string, std::uint64_t> effect_scripts_;
+// [BLAST] lines written so far; the log stops at 400 so a long fight cannot flood it.
+unsigned blast_lines_logged_ = 0;
+// The explosion flipbook sheets (#939): read on a worker thread the first time
+// the game asks for them, then made into textures. Ready, failed (logged once
+// and never retried) or still loading.
+enum class BlastSheetsState : std::uint8_t { not_started, loading, ready, failed };
+BlastSheetsState blast_sheets_state_ = BlastSheetsState::not_started;
+std::future<mw34::blasts::BlastSheetImages> blast_sheet_loading_;
+std::array<int32_t, ::platform::kBlastSheetCount> blast_sheet_textures_{};
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
+// Ours (#895): the main world view's rocket nozzles, the frame they were
+// seen, and the ids that keep each body's light steady while it flies.
+std::vector<mw34::missile_exhaust::Nozzle> missile_nozzles_;
+std::uint64_t missile_nozzles_frame_{};
+mw34::missile_exhaust::StableIds missile_light_ids_;
 mw34::headlights::PlayerState headlight_player_;
+struct LiveHeadlightLensReceipt {
+  std::uint64_t generation{};
+  std::uintptr_t root{};
+  std::string asset_name;
+  std::string asset_sha256;
+  double fade{};
+  std::vector<mw34::headlights::LiveLensMount> entries;
+  bool active() const noexcept {
+    return generation != 0 && root != 0 && fade > 0.0 && !entries.empty();
+  }
+  void clear() {
+    generation = 0;
+    root = 0;
+    asset_name.clear();
+    asset_sha256.clear();
+    fade = 0.0;
+    entries.clear();
+  }
+} headlight_lens_receipt_;
 unsigned headlight_key_{};
 unsigned headlight_mouse_{};
 bool headlight_key_suppressed_latch_{};
@@ -780,6 +860,9 @@ std::array<float, 12> local_camera_{};
 bool local_active_{};
 double local_time_{};
 std::uint64_t local_observations_{}, local_native_peak_{}, local_packet_peak_{};
+// Weapon-glow draws left out because a vertex couldn't be placed (#859). Producer thread
+// only, like the counters above; never reset, so each texture warns once per run.
+mw34::effects::SkipReport local_skips_;
 
 void local_lights_load() {
   if (!bridge_config_.effect_lights) {
@@ -845,9 +928,170 @@ bool wants_player_headlight_ticks() const override {
   return (headlight_key_ || headlight_mouse_) && !headlight_catalog_.empty() && !current_mission_id_.empty();
 }
 
+bool headlight_lens_producer_enabled() const {
+  return lighting_.enabled && bridge_config_.effect_lights &&
+         bridge_config_.mech_headlights && !headlight_catalog_.empty();
+}
+
+mw34::headlights::LensPayload
+capture_headlight_lenses(const ::platform::ModelDrawContext &context) {
+  VisualFloatScope guard;
+  if (!headlight_lens_producer_enabled() || !local_active_ || scene_.hud ||
+      scene_.frontend_canvas || geometry_debug_ || lab_preview_lighting_ ||
+      !headlight_lens_receipt_.active())
+    return {};
+  if (producer_view_.present &&
+      producer_view_.purpose != ::platform::ProducerPurpose::MainWorld)
+    return {};
+  if (headlight_lens_receipt_.generation != headlight_player_.owner.generation ||
+      headlight_lens_receipt_.root != headlight_player_.owner.root)
+    return {};
+  const double fade = headlight_player_.owner.envelope.current;
+  if (!(fade > 0.0 && fade <= 1.0))
+    return {};
+  if (!context.ordinary || context.morphing || context.overlay ||
+      context.opacity != 1.f || !context.model_to_world)
+    return {};
+  for (unsigned index = 0; index < 12; ++index)
+    if (!std::isfinite(context.model_to_world[index]))
+      return {};
+  const auto *node = static_cast<const zcls::Node *>(context.node);
+  if (!node || !node->source_asset ||
+      node->source_asset->name != headlight_lens_receipt_.asset_name ||
+      node->source_asset->member_sha256 != headlight_lens_receipt_.asset_sha256)
+    return {};
+
+  std::vector<std::uintptr_t> live_ancestry;
+  live_ancestry.reserve(8);
+  const zcls::Node *curr = node;
+  while (curr) {
+    const auto id = reinterpret_cast<std::uintptr_t>(curr);
+    if (std::find(live_ancestry.begin(), live_ancestry.end(), id) != live_ancestry.end())
+      return {};
+    live_ancestry.push_back(id);
+    if (id == headlight_lens_receipt_.root) {
+      if (!curr->source_asset_root)
+        return {};
+      break;
+    }
+    if (live_ancestry.size() >= 64 || curr->source_asset_root ||
+        curr->parent_count() != 1 || !curr->parents || !curr->parents[0])
+      return {};
+    const zcls::Node *parent = curr->parents[0];
+    if (parent->source_asset != node->source_asset)
+      return {};
+    curr = parent;
+  }
+  if (live_ancestry.empty() || live_ancestry.back() != headlight_lens_receipt_.root)
+    return {};
+
+  const auto matched = mw34::headlights::match_live_lens_mounts(
+      live_ancestry, headlight_lens_receipt_.root, headlight_lens_receipt_.entries,
+      headlight_player_.owner.retired_emitters);
+  if (matched.empty())
+    return {};
+
+  std::map<std::string, std::optional<::platform::prepared::Matrix>> attachment_poses;
+  std::vector<mw34::headlights::LensEmitter> lenses;
+  lenses.reserve(matched.size());
+  for (std::size_t index : matched) {
+    const auto &entry = headlight_lens_receipt_.entries[index];
+    auto pose_it = attachment_poses.find(entry.lamp.attachment);
+    if (pose_it == attachment_poses.end()) {
+      pose_it = attachment_poses
+                    .emplace(entry.lamp.attachment,
+                             original_headlight_socket(context, entry.lamp.attachment, nullptr))
+                    .first;
+    }
+    if (!pose_it->second)
+      continue;
+    if (auto emitter = mw34::headlights::lens_emitter(entry.lamp, *pose_it->second, fade,
+                                                      entry.stable_id))
+      lenses.push_back(*emitter);
+  }
+  const auto packed = mw34::headlights::pack_lens_payload(lenses);
+  return packed ? *packed : mw34::headlights::LensPayload{};
+}
+
+void capture_native_headlight_lenses(const ::platform::ModelDrawContext &context) {
+  native_context_.headlight_lenses = capture_headlight_lenses(context);
+  if (!native_context_.headlight_lenses.empty()) {
+    native_context_.headlight_lens_generation = headlight_lens_receipt_.generation;
+    native_context_.headlight_lens_root = headlight_lens_receipt_.root;
+    native_context_.headlight_lens_view = producer_view_;
+  }
+}
+
+mw34::headlights::LensPayload deferred_headlight_lens_payload(int texture) {
+  VisualFloatScope guard;
+  if (!headlight_lens_producer_enabled() || !local_active_ ||
+      !headlight_lens_receipt_.active() || texture < 0 ||
+      std::size_t(texture) >= textures_.size())
+    return {};
+  if (producer_view_.present &&
+      producer_view_.purpose != ::platform::ProducerPurpose::MainWorld)
+    return {};
+  if (!deferred_material_binding_) {
+    if (native_context_.headlight_lenses.empty())
+      return {};
+    if (native_context_.headlight_lens_generation != headlight_lens_receipt_.generation ||
+        native_context_.headlight_lens_root != headlight_lens_receipt_.root ||
+        !::platform::same_producer_view_bits(native_context_.headlight_lens_view,
+                                             producer_view_))
+      return {};
+    return native_context_.headlight_lenses;
+  }
+  // Deferred path validates only actual lens receipts and never falls back to
+  // an unrelated model scope on rejection or absence.
+  const auto *raw = dynamic_cast<const NativeDeferredBinding *>(
+      deferred_material_binding_.get());
+  if (!raw || raw->headlight_lenses.empty())
+    return {};
+  const auto *binding =
+      validated_deferred_binding(textures_[texture].surface_key, texture);
+  if (!binding || binding->headlight_lenses.empty())
+    return {};
+  if (binding->headlight_lens_generation != headlight_lens_receipt_.generation ||
+      binding->headlight_lens_root != headlight_lens_receipt_.root ||
+      !::platform::same_producer_view_bits(binding->headlight_lens_view,
+                                           producer_view_))
+    return {};
+  return binding->headlight_lenses;
+}
+
+void apply_headlight_lens_payload(vk::Draw &draw,
+                                  const mw34::headlights::LensPayload &payload) {
+  VisualFloatScope guard;
+  if (payload.empty() || !headlight_lens_producer_enabled() || !local_active_ ||
+      !draw.count || scene_.hud || scene_.frontend_canvas || draw.depth_only ||
+      draw.native_sky || draw.prepared_model || draw.geometry_debug_normals ||
+      geometry_debug_ || lab_preview_lighting_)
+    return;
+  if (draw.producer_view.present &&
+      draw.producer_view.purpose != ::platform::ProducerPurpose::MainWorld)
+    return;
+  // Existing UV fixture observation executes first and wins its slot.
+  if (draw.emission_index != mw34::submission::DrawEmissions::none ||
+      draw.push.fog[3] > 1.f)
+    return;
+  if (!draw.model && !draw.sun_tl)
+    return;
+  if (draw.model && (!draw.model->sun_eligible || draw.model->world))
+    return;
+  if (payload.count > mw34::headlights::max_lens_count ||
+      payload.params[0] != 0.f || payload.params[1] != 0.f ||
+      payload.params[2] <= 0.5f || payload.params[3] != 0.f)
+    return;
+  draw.emission_index = scene_.emissions.capture(
+      payload.params,
+      std::span<const mw34::submission::DrawEmissions::Float4>(
+          payload.rows.data(), payload.row_count()));
+}
+
 void player_headlight_tick(const ::platform::PlayerHeadlightTick &tick) override {
   VisualFloatScope guard;
   headlight_candidates_.clear();
+  headlight_lens_receipt_.clear();
   const auto *node = static_cast<const zcls::Node *>(tick.node);
   const auto *asset = node && node->source_asset_root ? node->source_asset.get() : nullptr;
   const auto *profile = asset ? mw34::headlights::match_original(
@@ -890,6 +1134,10 @@ void player_headlight_tick(const ::platform::PlayerHeadlightTick &tick) override
   context.node = node;
   context.model_to_world = world.m;
   context.ordinary = true;
+  const bool stock_lens_profile =
+      headlight_lens_producer_enabled() && !profile->replacement &&
+      profile->lamps.size() <= mw34::headlights::max_lens_count &&
+      headlight_player_.owner.generation != 0 && headlight_player_.owner.root != 0 && asset;
   for (std::size_t i = 0; i < profile->lamps.size(); ++i) {
     const auto &lamp = profile->lamps[i];
     if (headlight_player_.owner.retired_emitters.count(lamp.id))
@@ -903,12 +1151,31 @@ void player_headlight_tick(const ::platform::PlayerHeadlightTick &tick) override
     }
     if (!pose)
       continue;
+    std::uintptr_t mount_node = 0;
+    bool ancestry_rooted = false;
     if (context.ordinary && !ancestry.empty()) {
+      mount_node = ancestry.front();
+      ancestry_rooted = ancestry.back() == headlight_player_.owner.root;
       headlight_player_.owner.source_ancestry[lamp.id] = std::move(ancestry);
     }
+    const std::uint64_t stable_id = (1ULL << 63) + i;
     // Native fixture IDs occupy the low range, while weapons have a separate namespace.
-    if (auto candidate = mw34::headlights::spotlight(lamp, *pose, intensity, (1ULL << 63) + i))
+    if (auto candidate = mw34::headlights::spotlight(lamp, *pose, intensity, stable_id)) {
+      if (stock_lens_profile && lamp.space == "guest_node" && mount_node != 0 &&
+          ancestry_rooted &&
+          headlight_lens_receipt_.entries.size() < mw34::headlights::max_lens_count) {
+        candidate->cone[3] = 1.f;
+        headlight_lens_receipt_.entries.push_back({lamp, mount_node, stable_id});
+      }
       headlight_candidates_.push_back(*candidate);
+    }
+  }
+  if (!headlight_lens_receipt_.entries.empty()) {
+    headlight_lens_receipt_.generation = headlight_player_.owner.generation;
+    headlight_lens_receipt_.root = headlight_player_.owner.root;
+    headlight_lens_receipt_.asset_name = asset->name;
+    headlight_lens_receipt_.asset_sha256 = asset->member_sha256;
+    headlight_lens_receipt_.fade = intensity;
   }
   headlight_peak_ = std::max(headlight_peak_, headlight_candidates_.size());
 }
@@ -916,6 +1183,7 @@ void player_headlight_tick(const ::platform::PlayerHeadlightTick &tick) override
 void replay_headlights(const void *const *nodes, std::size_t count) override {
   VisualFloatScope guard;
   headlight_candidates_.clear();
+  headlight_lens_receipt_.clear();
   // Unlike the player's lamps this needs no campaign mission id: arena maps have none.
   if (headlight_catalog_.empty()) {
     if (count && !replay_headlights_warned_) {
@@ -966,6 +1234,23 @@ void replay_headlights(const void *const *nodes, std::size_t count) override {
 
 void retire_headlight_node(std::uintptr_t node) override {
   headlight_player_.owner.retire_node(node, headlight_player_.owner.generation);
+  if (!headlight_lens_receipt_.active())
+    return;
+  if (headlight_lens_receipt_.generation != headlight_player_.owner.generation ||
+      headlight_player_.owner.root == 0 || node == headlight_lens_receipt_.root) {
+    headlight_lens_receipt_.clear();
+    return;
+  }
+  auto &entries = headlight_lens_receipt_.entries;
+  entries.erase(
+      std::remove_if(entries.begin(), entries.end(),
+                     [&](const mw34::headlights::LiveLensMount &entry) {
+                       return entry.mount_node == node ||
+                              headlight_player_.owner.retired_emitters.count(entry.lamp.id) != 0;
+                     }),
+      entries.end());
+  if (entries.empty())
+    headlight_lens_receipt_.clear();
 }
 
 void local_lights_clear() {
@@ -973,10 +1258,13 @@ void local_lights_clear() {
   fixture_view_.clear();
   local_fixture_sources_.clear();
   headlight_player_ = {};
+  headlight_lens_receipt_.clear();
   headlight_key_suppressed_latch_ = false;
   headlight_mouse_suppressed_latch_ = false;
   headlight_candidates_.clear();
   local_observed_.clear();
+  blast_tracker_.clear();
+  fire_tracker_.clear();
   local_native_.clear();
   local_active_ = false;
   local_camera_ = {};
@@ -1029,16 +1317,18 @@ void local_lights_begin() {
   local_active_ = true;
 }
 
-void local_lights_observe(const TLVertex *vertices, int count,
+// True when the sprite is a burning wreck's fire the game side draws flames
+// for (#939): the caller then leaves the sprite out.
+bool local_lights_observe(const TLVertex *vertices, int count,
                           const DrawState &state) {
   if (!bridge_config_.effect_lights || !local_active_ || state.sharp ||
       state.texture < 0 ||
       state.texture >= static_cast<int>(textures_.size()) || count <= 0) {
-    return;
+    return false;
   }
   auto it = local_catalog_.find(textures_[state.texture].surface_key);
   if (it == local_catalog_.end()) {
-    return;
+    return false;
   }
   if (!vertices || count > 1024) {
     throw std::runtime_error("local_lights_observe: invalid vertex buffer");
@@ -1047,12 +1337,55 @@ void local_lights_observe(const TLVertex *vertices, int count,
   std::vector<mw34::effects::Point> points;
   points.reserve(static_cast<size_t>(count));
   for (int i = 0; i < count; ++i) {
-    points.push_back(mw34::effects::reconstruct(
+    mw34::effects::Point point{};
+    const auto failure = mw34::effects::try_reconstruct(
         vertices[i].sx, vertices[i].sy, vertices[i].sz, local_projection_,
-        local_camera_));
+        local_camera_, point);
+    if (failure != mw34::effects::PlaceFailure::none) {
+      // One unplaceable vertex leaves this draw's glow out instead of ending the
+      // game (#859); the warning names the texture so the cause can be found.
+      // Unnamed textures fall back to their handle, so each still warns once.
+      const std::string &name = textures_[state.texture].name;
+      const std::string texture_name =
+          name.empty() ? "handle " + std::to_string(state.texture) : name;
+      // SkipReport already deduplicates; a call-site throttle would lose first warnings.
+      if (local_skips_.first(texture_name))
+        sdlfe::log::line(sdlfe::log::Level::warn, "%s",
+                        mw34::effects::skip_message("weapon-glow", texture_name, i, count,
+                                                   vertices[i].sx, vertices[i].sy,
+                                                   vertices[i].sz, failure)
+                            .c_str());
+      return false;
+    }
+    points.push_back(point);
   }
   local_observed_.observe(it->second, points, local_time_);
   ++local_observations_;
+  // A big blast's frame: note where it is, so a new blast is handed to the
+  // game side's modern explosion (#939).
+  const auto sprite = mw34::blasts::sprite_size(points);
+  blast_tracker_.count_look(it->second, sprite);
+  if (mw34::blasts::is_blast(it->second))
+    blast_tracker_.observe(sprite, local_time_);
+  else if (mw34::blasts::is_burning_fire(it->second))
+    return fire_tracker_.observe(sprite, local_time_);
+  return false;
+}
+
+// Whether a draw is a frame of a wreck's burning fire (#939).
+bool is_burning_fire_sprite(const DrawState &state) const {
+  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
+    return false;
+  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
+  return it != local_catalog_.end() && mw34::blasts::is_burning_fire(it->second);
+}
+
+// Whether a draw is a frame of the game's big blast sprite (#939).
+bool is_blast_sprite(const DrawState &state) const {
+  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
+    return false;
+  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
+  return it != local_catalog_.end() && mw34::blasts::is_blast(it->second);
 }
 
 void local_lights_attach(vk::Scene &target) {
@@ -1065,6 +1398,14 @@ void local_lights_attach(vk::Scene &target) {
   std::vector<mw34::effects::Candidate> sources = local_native_;
   auto candidates = local_observed_.candidates(local_time_);
   sources.insert(sources.end(), headlight_candidates_.begin(), headlight_candidates_.end());
+  // Ours (#895): the nearest rocket nozzles, while the world view still
+  // reports them (this frame or the last; a menu or a mission change ends it).
+  if (bridge_config_.missile_exhaust && !missile_nozzles_.empty() &&
+      presented_frames_.load() - missile_nozzles_frame_ <= 1) {
+    const mw34::effects::Point nozzle_eye = {local_camera_[3], local_camera_[7], local_camera_[11]};
+    const auto rockets = mw34::missile_exhaust::nozzle_lights(missile_nozzles_, nozzle_eye);
+    sources.insert(sources.end(), rockets.begin(), rockets.end());
+  }
   // Keep within the ranker's 384-source cap without unsigned wraparound.
   const std::size_t room = sources.size() < 384 ? 384 - sources.size() : 0;
   const auto observed_count = std::min(candidates.size(), room);
@@ -1076,7 +1417,8 @@ void local_lights_attach(vk::Scene &target) {
   // enter the combined result. A full weapon frame leaves no fixture slots.
   if (candidates.size() < mw34::effects::capacity) {
     const auto fixtures = mw34::effects::rank_frame_lights(
-        local_fixture_sources_.candidates(), eye, 64, 16);
+        local_fixture_sources_.candidates(), eye, mw34::effects::capacity,
+        mw34::effects::kWeaponReserve);
     const auto fixture_room = sources.size() < 384 ? 384 - sources.size() : 0;
     const auto count = std::min(std::size_t(fixtures.params[0]), fixture_room);
     for (std::size_t index = 0; index < count; ++index) {
@@ -1087,7 +1429,8 @@ void local_lights_attach(vk::Scene &target) {
       sources.push_back(fixture);
     }
   }
-  target.effect_lights = mw34::effects::rank_frame_lights(sources, eye, 64, 16);
+  target.effect_lights = mw34::effects::rank_frame_lights(
+      sources, eye, mw34::effects::capacity, mw34::effects::kWeaponReserve);
   if (benchmark_run_ && benchmark_run_->armed()) {
     // Use the weapon prefix, so steady fixture lights cannot mask a missing effect.
     benchmark_effects_.lights = std::max(benchmark_effects_.lights,
@@ -1104,10 +1447,12 @@ void local_lights_report() {
   }
   MW3_LOG(
       I,
-      "[LOCAL_LIGHTS] observations=%llu native_peak=%llu packet_peak=%llu\n",
+      "[LOCAL_LIGHTS] observations=%llu native_peak=%llu packet_peak=%llu "
+      "skipped=%llu\n",
       static_cast<unsigned long long>(local_observations_),
       static_cast<unsigned long long>(local_native_peak_),
-      static_cast<unsigned long long>(local_packet_peak_));
+      static_cast<unsigned long long>(local_packet_peak_),
+      static_cast<unsigned long long>(local_skips_.count()));
   MW3_LOG(I, "[NATIVE_FIXTURES] observations=%llu rejected=%llu vehicle_pending=%llu\n",
       (unsigned long long)fixture_observations_, (unsigned long long)fixture_rejections_,
       (unsigned long long)fixture_vehicle_pending_);

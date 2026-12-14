@@ -25,6 +25,8 @@ struct SkinCatalogRecord {
     // Winners can come from different packs; each LOD retains its own admitted files.
     // Both are absent for BWSKIN1/explicit catalogues.
     std::array<std::shared_ptr<const PackFileSet>, 2> pack_files;
+    // Optional companion to each winning LOD texture, from the same pack.
+    std::array<std::string, 2> normals{};
 };
 using SkinCatalog = std::vector<SkinCatalogRecord>;
 

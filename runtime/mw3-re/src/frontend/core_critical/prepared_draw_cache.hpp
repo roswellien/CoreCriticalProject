@@ -45,7 +45,7 @@ public:
                        lighting, profile));
     };
     if (!enabled || !supports_control_state() || !source.deformed.empty() ||
-        !maximum_entries_) {
+        !source.donor_world.empty() || !maximum_entries_) {
       ++statistics_.bypasses;
       return build();
     }

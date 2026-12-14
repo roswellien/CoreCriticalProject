@@ -243,7 +243,7 @@ const std::vector<ScreenGroups>& screen_groups() {
       // The briefing: one block, the map in the middle, its sides from its
       // terrain, past the grid's labels and the north arrow at its edges.
       {0x405230, {}, {}, 40},
-      // The debriefing: one block (Owen, 2026-11-06: the columns kept together,
+      // The debriefing: one block (2026-11-06: the columns kept together,
       // the extra width open at the sides); its dark circuit board's sides
       // barely dimmed (dimmed as the others, black).
       {0x47b430, {}, {}, 0, 256, 160},
@@ -691,11 +691,12 @@ void GameEngine::delete_screens() {
   // An options page still on top at quit registered its backdrop as the menu background
   // (menu_screen_backdrop); its texture goes with the screens below, so drop the source first.
   zrndr::set_menu_background_source(nullptr);
-  // The app may be gone: the screens go below, not through the states' destructors.
+  // The app may be gone. PilotState releases its adopted screen through this engine;
+  // other states relinquish their screens here before the remaining screens go below.
   while (!menu_states_.empty()) {
     MenuState* st = menu_states_.begin()->second;
     menu_states_.erase(menu_states_.begin());
-    st->screen_ = 0;
+    if (!dynamic_cast<PilotState*>(st)) st->screen_ = 0;
     if (auto* g = dynamic_cast<GameMenuState*>(st))  // (its destructor deletes its own three: 0x0049ca00)
       for (Handle& s : g->screens) s = 0;
     delete st;
@@ -1587,6 +1588,11 @@ void GameEngine::multiplayer_resume(Handle screen) {
   } else {
     Engine::multiplayer_resume(screen);
   }
+}
+
+// Ours: the pause screen's sounds back (PauseState::escape's FIX (bug)).
+void GameEngine::pause_restore_sounds(Handle screen) {
+  if (auto* p = dynamic_cast<PauseScreen*>(screen_of(screen))) p->restore_sounds();
 }
 
 }  // namespace mech3

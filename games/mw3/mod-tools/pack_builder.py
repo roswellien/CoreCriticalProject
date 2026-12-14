@@ -3,8 +3,10 @@
 Usage, from the repository root:
     python games/mw3/mod-tools/pack_builder.py <source folder> [output folder] [--native-runtime MW3 --stock-root STOCK]
 
-The source folder holds a `pack.json` without `files` or `provides` — the builder
-writes both — plus the pack's payload files. The builder assembles a copy in a
+The source folder holds a `pack.json` plus the pack's payload files. Authors may
+omit `files` and `provides`, except that required per-file `format` declarations
+belong in `files`. The builder preserves those declarations while recomputing
+sizes, SHA-256 hashes and `provides`. It assembles a copy in a
 temporary folder, runs the contract 1 check from tools/packs/check_pack.py on it,
 including additive named sound/image registries under the gameplay root,
 including native stock-share resolution when --native-runtime and --stock-root are supplied,
@@ -372,6 +374,18 @@ def _rename_exclusive(source: Path, destination: Path) -> None:
     os.unlink(source)
 
 
+def check_output_location(source_folder: Path, output_dir: Path, *, allow_parent=True) -> None:
+    """Refuse writing inside a source; fresh tree publishers also refuse its parents."""
+    source_resolved = Path(source_folder).resolve()
+    output_resolved = Path(output_dir).resolve()
+    if output_resolved == source_resolved or source_resolved in output_resolved.parents:
+        raise OutputExistsError(
+            output_dir, f"output folder is the source folder or inside it: {output_dir}"
+        )
+    if not allow_parent and output_resolved in source_resolved.parents:
+        raise OutputExistsError(output_dir, f"output folder contains an input: {output_dir}")
+
+
 def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | None = None,
                stock_root: Path | None = None, temporary_dir: Path | None = None) -> Path:
     """Build the source folder's `<id>-<version>.mw3pack` inside `output_dir`.
@@ -392,12 +406,7 @@ def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | 
     # Resolve both before comparing, so a relative or ".." output cannot disguise
     # itself: writing into the source would modify it, which the builder never does.
     # Nothing has been created yet when this refuses the build.
-    source_resolved = source_folder.resolve()
-    output_resolved = output_dir.resolve()
-    if output_resolved == source_resolved or source_resolved in output_resolved.parents:
-        raise OutputExistsError(
-            output_dir, f"output folder is the source folder or inside it: {output_dir}"
-        )
+    check_output_location(source_folder, output_dir)
     _reject_unsafe_entries(source_folder)
     # The archive's entry names are the source's file paths, so two of them colliding
     # when case is ignored — whole paths or folder prefixes — would both be packed
@@ -419,6 +428,7 @@ def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | 
         # the copy, so the check sees exactly what the archive will hold.
         staging = Path(temporary) / "pack"
         shutil.copytree(source_folder, staging)
+        # Formats are author declarations; only sizes and hashes are generated.
         previous_files = manifest.get("files")
         assembled = dict(manifest)
         # Remove any written tables first, so the two keys added below always land

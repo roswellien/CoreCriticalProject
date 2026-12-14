@@ -4,6 +4,7 @@
 // flat or Gouraud colour, perspective or affine texture coordinates, specular add, vertex fog (specular
 // alpha) and alpha test. Unmodelled states are refused on the host before a draw reaches this shader.
 #include "radial_visibility.glsl"
+#include "soft_sprite_edges.glsl"
 layout(location=11) in vec4 radialEye;
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
@@ -37,9 +38,10 @@ layout(set=1,binding=0,std140) uniform SunLighting {
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
 layout(set=1,binding=2,std140) uniform EffectLighting {
  vec4 params;
- EffectLight lights[64];
- vec4 shadowMeta[64];
- vec4 cones[64];
+ // 192: mw34::effects::capacity (effect_lighting.hpp, #913).
+ EffectLight lights[192];
+ vec4 shadowMeta[192];
+ vec4 cones[192];
 } effects;
 layout(set = 1, binding = 4, std430) readonly buffer TileLists { uint words[]; }
 tiles;
@@ -61,7 +63,8 @@ float fixtureVisibility(int index,vec3 p,vec3 n){
  float nearPlane=meta.y,farPlane=meta.z;
  if(facePosition.z<=nearPlane||facePosition.z>=farPlane)return 1.0;
  float reference=farPlane/(farPlane-nearPlane)-farPlane*nearPlane/((farPlane-nearPlane)*facePosition.z)-0.00005;
- int tile=index*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
+ // shadowMeta.x is the light's atlas slot + 1 (fixture_shadow.hpp, #913).
+ int tile=(int(meta.x+0.5)-1)*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
  vec2 size=vec2(atlas)/vec2(16,24),origin=vec2(tile%16,tile/16)*size;
  vec2 local=(facePosition.xy/facePosition.z*.5+.5)*size;
  float visibility=0.0;
@@ -78,13 +81,13 @@ vec3 effectIllumination(vec3 p,vec3 n){
    return illumination;
  bool allLights = sun.tiledLights.w == 2u;
  uint base = 0u;
- uint count = uint(clamp(effects.params.x, 0.0, 64.0));
+ uint count = uint(clamp(effects.params.x, 0.0, 192.0));
  if (!allLights) {
    uvec2 tile = uvec2(gl_FragCoord.xy) / 16u;
    if (any(greaterThanEqual(tile, sun.tiledLights.xy)))
      return illumination;
-   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 65u;
-   count = min(tiles.words[base], 64u);
+   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 193u;  // capacity + 1
+   count = min(tiles.words[base], 192u);
  }
  for (uint at = 0u; at < count; ++at) {
    int i;
@@ -92,7 +95,7 @@ vec3 effectIllumination(vec3 p,vec3 n){
      i = int(at);
    else
      i = int(tiles.words[base + 1u + at]);
-   if (i < 0 || i >= min(int(effects.params.x), 64))
+   if (i < 0 || i >= min(int(effects.params.x), 192))
      continue;
    EffectLight l = effects.lights[i];
    vec3 delta;
@@ -123,10 +126,58 @@ vec3 effectIllumination(vec3 p,vec3 n){
  }
  return illumination;
 }
+
+// Integrate only the portion of each short haze cone in front of this surface.
+// The receiver bounds the view ray, so the contribution cannot pass through it.
+vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
+    vec3 ray = receiver - eye;
+    float rayLength = length(ray);
+    if (rayLength <= 1e-4)
+        return vec3(0.0);
+    vec3 rayAxis = ray / rayLength;
+    vec3 scatter = vec3(0.0);
+    const float beamLength = 28.0;
+    const float baseRadius = 0.16;
+    const float coneSlope = 0.30;
+    const float boundRadius = 16.45;
+    for (int i = int(effects.params.y); i < int(effects.params.w); ++i) {
+        if (effects.cones[i].w <= 0.5)
+            continue;
+        EffectLight lamp = effects.lights[i];
+        vec3 startToEye = eye - lamp.start.xyz;
+        vec3 centerToEye = startToEye - lamp.end.xyz * (0.5 * beamLength);
+        float projection = dot(centerToEye, rayAxis);
+        float discriminant = projection * projection - dot(centerToEye, centerToEye) + boundRadius * boundRadius;
+        if (discriminant <= 0.0)
+            continue;
+        float halfChord = sqrt(discriminant);
+        float first = max(0.0, -projection - halfChord);
+        float last = min(rayLength, -projection + halfChord);
+        if (last <= first)
+            continue;
+        const int sampleCount = 20;
+        float stride = (last - first) / float(sampleCount);
+        float density = 0.0;
+        for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
+            vec3 offset = startToEye + rayAxis * (first + (float(sampleIndex) + 0.5) * stride);
+            float along = dot(offset, lamp.end.xyz);
+            if (along < 0.0 || along >= beamLength)
+                continue;
+            float radius = baseRadius + along * coneSlope;
+            float radial = length(offset - lamp.end.xyz * along);
+            float edge = 1.0 - smoothstep(radius * 0.3, radius, radial);
+            density += edge * (1.0 - smoothstep(8.0, beamLength, along));
+        }
+        scatter += lamp.color.rgb * lamp.color.w * min(density * stride * 0.08, 0.22);
+    }
+    return min(scatter, vec3(0.24));
+}
 #endif
 
 layout(set=0,binding=0) uniform sampler2D image;
 layout(set=1,binding=1) uniform sampler2DShadow shadowMap;
+// The scene depth copied before effect sprites (#892), at the render size.
+layout(set=1,binding=5) uniform sampler2D softEdgeDepth;
 layout(set=2,binding=0) uniform sampler2D normalMap;
 layout(set=2,binding=1) uniform sampler2D heightMap;
 layout(location=0) out vec4 result;
@@ -135,7 +186,13 @@ layout(location=0) out vec4 result;
 // Normally mode.y/z hold colour/alpha operations. With tint, mode.y packs RGB8
 // and mode.z stores the float weight; bit 512 retains textured alpha selection.
 // mode.w alpha function | reference << 8.
-layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
+// TL draws push radialProjection and softEdge after mode (vk_scene TlPush);
+// model draws push other data there and never set the soft-edge flags.
+// softEdge: x the camera's near plane, y the fade distance, z the fireball
+// brightness (#892, soft_sprite_edges.hpp).
+layout(push_constant) uniform Push {
+    vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; vec4 softEdge;
+} draw;
 vec4 diffuse, specular, texel;
 #include "parallax_material.glsl"
 vec4 argument(uint a) {
@@ -516,6 +573,30 @@ void shadeScene() {
         }
         rgb += texel.rgb * (fixtureEmissive * bulb);
     }
+    if(sun.emissionParams.x <= 0.5 && sun.emissionParams.z > 0.5 && sun.extra.w <= 3.5){
+        int lensCount = min(int(sun.emissionParams.z + 0.5), 8);
+        for(int i = 0; i < lensCount; ++i){
+            vec4 posRad = sun.emissionRegions[i * 3];
+            vec4 dirTol = sun.emissionRegions[i * 3 + 1];
+            vec4 colFade = sun.emissionRegions[i * 3 + 2];
+            if(posRad.w <= 0.0 || dirTol.w <= 0.0 || colFade.w <= 0.0)
+                continue;
+            vec3 delta = shadowPosition - posRad.xyz;
+            float axial = dot(delta, dirTol.xyz);
+            float absAxial = abs(axial);
+            vec3 radialVec = delta - dirTol.xyz * axial;
+            float radialDist = length(radialVec);
+            float facing = dot(N, dirTol.xyz);
+            float facingWeight = smoothstep(0.2, 0.65, facing);
+            float radialFalloff = 1.0 - smoothstep(posRad.w * 0.45, posRad.w, radialDist);
+            float axialFalloff = 1.0 - smoothstep(dirTol.w * 0.5, dirTol.w, absAxial);
+            float lensWeight = radialFalloff * axialFalloff;
+            float spillWeight = 1.0 - smoothstep(0.35, 1.35, length(delta));
+            float armorSpill = 0.43 * max(0.0, spillWeight - lensWeight);
+            vec3 surfaceEmission = vec3(lensWeight) + texel.rgb * armorSpill;
+            rgb += colFade.rgb * (colFade.w * facingWeight) * surfaceEmission;
+        }
+    }
 #else
     vec3 rgb = operation(colorOperation).rgb*(sun.extra.w>3.5?vec3(1.0):illumination);
 #endif
@@ -597,6 +678,15 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+#ifdef MW34_EFFECT_LIGHTING
+    if (effects.params.w > effects.params.y && alpha >= 0.99 && sun.extra.w < 1.5 && sun.skyEye.w > 0.5 &&
+        sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
+        rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition);
+    }
+#endif
+    // Effect sprites routed here by campaign haze (#892): the same fade and
+    // fireball brightness as d3d_scene.frag's MW34_SOFT_EDGES variant.
+    applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
     result = vec4(rgb, alpha);
 }
 

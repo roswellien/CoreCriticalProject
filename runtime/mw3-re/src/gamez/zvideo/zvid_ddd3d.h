@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <vector>
 
 #include "platform/render3d.h"
 
@@ -29,6 +30,18 @@ class FlareDiagnosticScope {
   FlareDiagnosticScope& operator=(const FlareDiagnosticScope&) = delete;
  private:
   platform::FlareSpriteDiagnostic previous_;
+};
+
+// Ours (#895): labels the draws inside it (immediate, queued or overlay) as a
+// missile exhaust or trail sprite for the Core Critical renderer.
+class EffectSpriteScope {
+ public:
+  explicit EffectSpriteScope(const platform::EffectSprite& effect);
+  ~EffectSpriteScope();
+  EffectSpriteScope(const EffectSpriteScope&) = delete;
+  EffectSpriteScope& operator=(const EffectSpriteScope&) = delete;
+ private:
+  platform::EffectSprite previous_;
 };
 
 // A caller labels one world invocation. An untyped nested walk cannot inherit it.
@@ -62,6 +75,21 @@ class ProducerBindingScope {
 cc::geometry::Submission submit_prepared_geometry_for_current_view(
     platform::Render3D* receiver, const platform::ModelDrawContext& context,
     const cc::geometry::Fog& fog);
+// Ours (#971): a texture's RGBA at the precision its library holds it, read
+// again by name through the texture libraries (so an installed HD texture
+// bank that overrides the library is what is read). The game's own upload
+// narrows an alpha-plane texture to ARGB4444 as Direct3D did; the HD cockpit's
+// crack and ding decals need the full 8-bit alpha plane instead. RGB565
+// colour widened to 8 bits, alpha from the 8-bit plane (or 0/255 for one-bit
+// alpha); pixels packed little-endian with R in the low byte. False when no
+// library has a 16-bit image of that name; nothing is kept or changed.
+bool read_full_precision_texture(const char* name, int32_t* width, int32_t* height,
+                                 std::vector<uint32_t>* rgba);
+// Ours (#971): the HD cockpit draw, with the same producer binding.
+bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
+                                              const platform::ModelDrawContext& context,
+                                              const cc::geometry::Fog& fog,
+                                              const platform::CockpitLiveState& live);
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
     std::shared_ptr<const cc::geometry::Resource> source,
@@ -230,6 +258,7 @@ struct Display {
 };
 Display& display();
 int set_dither(int on);  // 0x00579240 ECX on (VideoSetDither): [0x00802700] only
+int set_wireframe(int mode);  // 0x00579230 ECX mode (VideoSetWireFrame): [0x008026fc] only
 // ECX which: bit 1 the multiply blend, bit 2 clamped addressing. 1 when the
 // display is not fullscreen.
 int32_t has_caps(int32_t which);  // 0x00579b70
@@ -239,6 +268,9 @@ int32_t has_caps(int32_t which);  // 0x00579b70
 // draw_buffers().tl, already projected.
 void draw_flat(uint32_t color, int32_t alpha, int32_t count, int32_t priority, int32_t overlay);  // 0x0057bf80
 void draw_point(const float screen[3], uint32_t color, int32_t alpha);  // 0x0057dba0
+// Unused ([0x0072f3b4]): ECX points (x, y, depth), EDX display-packed colours, one per vertex, both last to first.
+void draw_vertex_colors(const float* xyz, const uint32_t* colors, int32_t alpha, int32_t count, int32_t priority,
+                        int32_t overlay);  // 0x0057c2f0
 void draw_lit(uint32_t color, const float rgb[3], uint32_t flags, int32_t alpha, int32_t count,
               int32_t priority, int32_t overlay);                                       // 0x0057c700
 void draw_textured(int32_t count, const D3DTexture* texture, float opacity, int32_t overlay);  // 0x0057ce20

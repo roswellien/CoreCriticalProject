@@ -117,6 +117,27 @@
            source.screen[2], std::min(1.f, scale), 0, true});
     }
 
+    // Fires and explosions glow too (#885). They take the lamp slots the real
+    // lamps left free, brightest first, and use the same depth test and fade.
+    if (bridge_config_.effect_lights) {
+      auto fire_glows = local_observed_.fire_glows(local_time_);
+      std::sort(fire_glows.begin(), fire_glows.end(),
+                [](const auto &a, const auto &b) {
+                  return a.power != b.power ? a.power > b.power : a.source < b.source;
+                });
+      for (const auto &fire : fire_glows) {
+        if (lamps.size() >= kLampSlots)
+          break;
+        auto source = project_glow({fire.position, fire.color, fire.light_radius, fire.power}, view);
+        if (!source)
+          continue;
+        // Real lamps never have an all-ones model light life, so a fire's
+        // identity cannot be mistaken for a lamp's.
+        lamps.push_back(zrndr::LampIdentity{fire.source, ~std::uint64_t{0}, 0, 0});
+        frame.sources.push_back(*source);
+      }
+    }
+
     // Photo camera moves still change occlusion, but frozen draws neither
     // advance the clock nor seed the next live frame's history.
     auto photo_slots = LampSlots{};

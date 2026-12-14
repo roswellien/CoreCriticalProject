@@ -47,6 +47,9 @@ struct HudRegistry {
 struct HudReadOptions {
     size_t registry_limit = kHudRegistryLimit;
     content_io::Budget *budget = nullptr;
+    // When false (e.g. startup in original mode), validate the registry JSON
+    // and catalogue names without opening image payload files.
+    bool check_image_headers = true;
 };
 // Checks only the bounded registry, image metadata and 28-byte MW3H header.
 // Does not decode/hash pixels or change manifest usability for record/binding faults.

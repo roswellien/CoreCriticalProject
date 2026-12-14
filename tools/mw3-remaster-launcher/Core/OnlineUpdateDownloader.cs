@@ -57,11 +57,16 @@ public sealed class OnlineUpdateDownloader : IDisposable
         return output.ToArray();
     }
 
+    /// <param name="maximumBytes">
+    /// Largest signed size this caller accepts. Runtime and launcher payloads keep the 512 MB
+    /// release limit; asset pack archives pass their own, much larger, pack limit.
+    /// </param>
     public async Task<string> DownloadAsync(string product, long sequence, ReleaseArtifact artifact,
-        IProgress<UpdateTransferProgress>? progress = null, CancellationToken cancellation = default)
+        IProgress<UpdateTransferProgress>? progress = null, CancellationToken cancellation = default,
+        long maximumBytes = ReleaseCatalog.MaximumPayloadBytes)
     {
         PackStorage.ValidateId(product);
-        if (sequence < 1 || artifact.Bytes < 1 || artifact.Bytes > ReleaseCatalog.MaximumPayloadBytes ||
+        if (sequence < 1 || artifact.Bytes < 1 || artifact.Bytes > maximumBytes ||
             artifact.Sha256.Length != 64 || !artifact.Sha256.All(Uri.IsHexDigit) ||
             artifact.Filename != Path.GetFileName(artifact.Filename))
             throw new InvalidDataException("Invalid update download identity.");
@@ -109,8 +114,12 @@ public sealed class OnlineUpdateDownloader : IDisposable
                 {
                     if (offset == artifact.Bytes)
                     {
-                        ReleaseCatalog.VerifyArtifact(partial, artifact);
-                        File.Move(partial, ready); return ready;
+                        progress?.Report(new("Verifying", artifact.Bytes, artifact.Bytes));
+                        VerifyOrDiscard(partial, identityFile, artifact);
+                        File.Move(partial, ready);
+                        File.Delete(identityFile);
+                        progress?.Report(new("Ready", artifact.Bytes, artifact.Bytes));
+                        return ready;
                     }
                     File.Delete(identityFile);
                     using (File.Create(partial)) { }
@@ -144,8 +153,7 @@ public sealed class OnlineUpdateDownloader : IDisposable
                 if (new FileInfo(partial).Length != artifact.Bytes)
                     throw new IOException("Update download ended early. Retrying the transfer.");
                 progress?.Report(new("Verifying", artifact.Bytes, artifact.Bytes));
-                try { ReleaseCatalog.VerifyArtifact(partial, artifact); }
-                catch (InvalidDataException) { File.Delete(identityFile); throw; }
+                VerifyOrDiscard(partial, identityFile, artifact);
                 cancellation.ThrowIfCancellationRequested();
                 File.Move(partial, ready);
                 File.Delete(identityFile);
@@ -163,6 +171,25 @@ public sealed class OnlineUpdateDownloader : IDisposable
             }
         }
         throw new IOException("The server could not resume this download. Retry the update download.");
+    }
+
+    /// <summary>
+    /// Checks a complete download against its signed size and SHA-256. A mismatch deletes the
+    /// file and its resume record: the bytes can never become valid, and an asset pack archive
+    /// is several gigabytes that would otherwise block the free-space check on the retry.
+    /// </summary>
+    private static void VerifyOrDiscard(string partial, string identityFile, ReleaseArtifact artifact)
+    {
+        try
+        {
+            ReleaseCatalog.VerifyArtifact(partial, artifact);
+        }
+        catch (InvalidDataException)
+        {
+            File.Delete(identityFile);
+            File.Delete(partial);
+            throw;
+        }
     }
 
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)

@@ -73,6 +73,29 @@ class SceneFixture(unittest.TestCase):
 
 
 class FirepointTests(SceneFixture):
+    def test_preserved_native_matrix_controls_marker_position(self):
+        # The native JSON reader uses `original` instead of recomputed Euler
+        # fields. Both the owning part and marker can carry that exact matrix.
+        original = {
+            f"r{col}{row}": value
+            for row, values in enumerate([[1, 0, 0, 1], [0, 1, 0, 2], [0, 0, 1, 3]])
+            for col, value in enumerate(values)
+        }
+        self.model["nodes"][1]["data"]["Object3d"]["transform"]["RotateTranslateScale"][
+            "original"
+        ] = dict(original)
+        marker = self.model["nodes"][2]["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        marker["original"] = dict(original)
+        # Local (2,-1,.5) -> parent (3,1,3.5) -> axes (-3.5,-3,1)
+        # -> donor (.5,-3,0). Euler fields intentionally disagree with original.
+        updated, _ = builder.update_positions(self.model, {"firepoint01": [0.5, -3, 0]}, self.refs)
+        result = updated["nodes"][2]["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        np.testing.assert_allclose(list(result["translate"].values()), [2, -1, 0.5])
+        np.testing.assert_allclose([result["original"][f"r3{i}"] for i in range(3)], [2, -1, 0.5])
+        for key in original.keys() - {"r30", "r31", "r32"}:
+            self.assertEqual(result["original"][key], original[key])
+        self.assertEqual(marker["original"], original)
+
     def test_transform_and_preserve_unrelated_fields(self):
         original = copy.deepcopy(self.model)
         # Hand calculation: (2,-1,.5) -> scale (4,-3,2) -> Rx (4,-2,-3)

@@ -87,6 +87,49 @@ void check_lens_flare_policy() {
   require(!flare::mission_sun_glare(true, true, true, mw34::campaign::SkySource::ClearNight),
           "A night sky enabled sun glare even with a governed sun light");
 
+  // A fire 40 units ahead of the camera glows at the screen centre, sized by
+  // its light's reach and tested against depth a little nearer than itself (#885).
+  {
+    const flare::WorldGlow fire{{10040, 0, 0}, {1, .42f, .08f}, 28, .75f};
+    const auto glow = flare::project_glow(fire, view);
+    require(glow && std::abs(glow->uv.x - .55f) < 1e-5f && std::abs(glow->uv.y - .45f) < 1e-5f,
+            "A fire glow was not placed at the fire");
+    // 7 world units of glow at distance 40: 7 * 25 * 4 / 40 = 17.5 px of a 200 px side.
+    require(std::abs(glow->glow_radius - .0875f) < 1e-5f, "A fire glow has the wrong size");
+    require(std::abs(glow->gain - .75f * flare::kGlowGainPerPower) < 1e-5f,
+            "A fire glow has the wrong brightness");
+    // Depth is near/distance; the test point is 14 units nearer than the fire.
+    require(std::abs(glow->depth - 4.f / 26.f) < 1e-6f,
+            "A fire glow is not depth tested in front of its own sprites");
+    require(!flare::project_glow({{9960, 0, 0}, fire.color, 28, .75f}, view),
+            "A fire behind the camera glowed");
+    require(!flare::project_glow({{10040, 0, 400}, fire.color, 28, .75f}, view),
+            "A fire off screen glowed");
+    const auto close = flare::project_glow({{10005, 0, 0}, fire.color, 28, .75f}, view);
+    require(close && close->glow_radius == flare::kGlowMaxRadius,
+            "A fire at the camera covered the screen");
+    // A fire nearer than its depth lead is tested halfway between the near
+    // plane (4) and the fire, not at the near plane where nothing hides it.
+    require(std::abs(close->depth - 4.f / 4.5f) < 1e-6f,
+            "A close fire glow is depth tested at the near plane");
+    const auto fifteen = flare::project_glow({{10015, 0, 0}, fire.color, 28, .75f}, view);
+    require(fifteen && std::abs(fifteen->depth - 4.f / 9.5f) < 1e-6f,
+            "A fire within its depth lead is not tested halfway to the camera");
+    std::vector<flare::Sprite> sprites;
+    auto source = *glow;
+    source.slot = 1;
+    flare::append_sprites(sprites, source, {1, 1});
+    require(sprites.size() == 1 && sprites[0].quad[2] == glow->glow_radius &&
+                sprites[0].color[3] == glow->gain,
+            "A fire glow sprite lost its size or brightness");
+    flare::Source lamp{{.5f, .5f}, {1, 1, 1}, .1f, 1, 2, true};
+    sprites.clear();
+    flare::append_sprites(sprites, lamp, {1, 1});
+    require(sprites.size() == 1 && sprites[0].quad[2] == .027f &&
+                std::abs(sprites[0].color[3] - .23f) < 1e-6f,
+            "A lamp flare changed size or brightness");
+  }
+
   flare::LampSlots slots;
   const zrndr::LampIdentity first{1, 1, 0, 0}, shared{2, 1, 0, 0}, chasing{2, 1, 0, 1};
   const auto initial = slots.assign({first, shared, chasing});

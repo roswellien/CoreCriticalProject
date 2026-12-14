@@ -27,12 +27,17 @@ The renderer receives the same prepared options as the explicit arguments:
 | Model `normals` | `CoreCriticalAssets::normals`, as with `--cc-model-normals` |
 | Model `materials` | `CoreCriticalAssets::materials`, as with `--cc-model-materials` |
 | Skin `textures` | Model-keyed shared skin catalogue, as with `--cc-skin-catalog` |
-| Skin `normals` | Logged and ignored: the existing catalogue has no per-skin normal slot |
+| Skin `normals` | Optional per-LOD companion to skin textures, decoded by the existing normal reader |
 
 Skin bindings create catalogue records in memory. They require neither a new
-registry file nor a retail skin index. Contract 4 has one texture role, so its
-path fills both catalogue LOD paths. The existing skin cache checks compatibility
-with each mesh when selected and falls back to the primary texture on failure.
+registry file nor a retail skin index. A binding without `lod` fills both catalogue
+LODs; per-LOD winners keep their own textures and optional normals. A missing LOD
+inherits both from the other winner.
+A binding without normals retains the model normals. Skin normals must match their
+albedo dimensions as well as the normal reader's format, material and budget checks.
+The skin cache counts and owns albedo and normal pixels together, including GPU
+slot retirement after eviction. The existing skin cache checks compatibility
+with each mesh when selected and falls back to the primary model appearance on failure.
 Mechs sharing a base model consume the same catalogue through the existing Lab
 route; no chassis list or renderer binding route is added.
 

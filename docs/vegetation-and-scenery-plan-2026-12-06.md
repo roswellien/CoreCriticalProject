@@ -2,8 +2,14 @@
 
 ## Status
 
-This proposal records the owner decisions below. Its implementation phases
-are open. It covers two pieces of work:
+This plan records the December 6 decisions. The inventory and open questions
+below describe that investigation. For the later Operation 1 prototype, see
+[PR #911](https://github.com/roswellien/CoreCriticalProject/pull/911).
+Its branch reports campaign and Instant Action checks on a placeholder tree.
+Those results cover the tested placements only. The remaining scenery,
+scatter and editor work still needs separate validation.
+
+The plan covers two pieces of work:
 
 1. Upgrading the trees and shrubs the original game already places, the same
    way the mech models were upgraded.

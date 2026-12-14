@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "model": "hatamoto",
+  "motion_donor": "orion",
+  "target_height": 12.956793,
+  "donor_height": 12.458455,
+  "normalization": {"axes": ["+X", "+Y", "+Z"], "units": 1, "offset": [0, 0, 0]},
+  "rig": {
+    "bones": [],
+    "references": [],
+    "hip_drop": 0,
+    "walk_x": [0, 0],
+    "walk_z": [0, 0],
+    "ground_reference": true
+  },
+  "lods": [
+    {"source": "own-model.blend", "collection": "Close", "parts": {}, "controls": [], "emitters": []},
+    {"source": "own-model.blend", "collection": "Distance", "parts": {}, "controls": [], "emitters": []}
+  ],
+  "materials": {"Own paint": {"image": "maps/own-colour.png", "output_name": "Body"}}
+}
