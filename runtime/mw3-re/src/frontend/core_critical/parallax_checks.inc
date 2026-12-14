@@ -468,7 +468,7 @@ void shader_layout(const std::uint32_t *words, std::size_t count, unsigned membe
   }
 }
 void uniform_layout_and_rgba16_roundtrip() {
-  require(sizeof(mw34::sun::Uniform) == 1088 && alignof(mw34::sun::Uniform) == 16 &&
+  require(sizeof(mw34::sun::Uniform) == 1104 && alignof(mw34::sun::Uniform) == 16 &&
       offsetof(mw34::sun::Uniform, tiled_lights) == 976 &&
       offsetof(mw34::sun::Uniform, pom_params) == 992 &&
       offsetof(mw34::sun::Uniform, pom_uv) == 1008 &&

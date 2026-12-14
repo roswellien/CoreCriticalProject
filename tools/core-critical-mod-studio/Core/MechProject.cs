@@ -1,15 +1,15 @@
 using System.IO;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace CoreCriticalModStudio.Core;
 
-/// <summary>Owns editable JSON while retaining bytes of documents that were not edited.</summary>
+/// <summary>Owns editable JSON while preserving untouched bytes across saves.</summary>
 public sealed class MechProject
 {
-    private static readonly JsonSerializerOptions SaveOptions = new() { WriteIndented = true };
     private readonly List<ProjectDocument> documents;
+    private readonly ProjectDocument studioDocument;
 
     public string Folder { get; }
     public JsonObject Project { get; }
@@ -37,8 +37,14 @@ public sealed class MechProject
             ["camera"] = new JsonObject(),
             ["layout"] = new JsonObject()
         };
-        if (!documents.Any(document => document.Path == Path.Combine(Folder, "studio.json")))
-            documents.Add(new ProjectDocument(Path.Combine(Folder, "studio.json"), Studio, null));
+        var studioPath = Path.Combine(Folder, "studio.json");
+        var existingStudio = documents.FirstOrDefault(document => document.Path == studioPath);
+        if (existingStudio is null)
+        {
+            existingStudio = new ProjectDocument(studioPath, "studio.json", Studio, snapshot: null);
+            documents.Add(existingStudio);
+        }
+        studioDocument = existingStudio;
     }
 
     public static MechProject Open(string folder) => new(folder);
@@ -113,11 +119,188 @@ public sealed class MechProject
         lodConfig.Remove("armature_world");
     }
 
+    /// <summary>The four top-level converter fields Mod Studio edits.</summary>
+    public static readonly IReadOnlyList<string> EditableFields =
+        ["model", "motion_donor", "target_height", "donor_height"];
+
+    // Schema identifier (mech-model-project-v1.schema.json): a lowercase letter followed by
+    // up to 14 lowercase letters, digits or underscores.
+    private static readonly Regex IdentifierPattern =
+        new("^[a-z][a-z0-9_]{0,14}$", RegexOptions.Compiled);
+
+    public void SetModel(string model) => SetIdentifierField("model", model);
+
+    public void SetMotionDonor(string motionDonor) =>
+        SetIdentifierField("motion_donor", motionDonor);
+
+    public void SetTargetHeight(double height) => SetPositiveNumberField("target_height", height);
+
+    public void SetDonorHeight(double height) => SetPositiveNumberField("donor_height", height);
+
+    private void SetIdentifierField(string field, string value)
+    {
+        if (!IdentifierPattern.IsMatch(value))
+            throw new ArgumentException(
+                $"{field} must match ^[a-z][a-z0-9_]{{0,14}}$ (schema identifier).", nameof(value));
+        // Save commits every editor on each Save and Convert. Keep the parsed token when the
+        // value is unchanged, so an unedited field keeps its original spelling on disk.
+        bool unchanged = Project[field] is JsonValue existing
+            && existing.TryGetValue<string>(out var current) && current == value;
+        if (!unchanged) Project[field] = value;
+    }
+
+    private void SetPositiveNumberField(string field, double value)
+    {
+        if (!double.IsFinite(value) || value <= 0)
+            throw new ArgumentOutOfRangeException(nameof(value),
+                $"{field} must be a positive finite number (schema exclusiveMinimum 0).");
+        // An equal number may be spelled differently on disk (13.0, 1.25e1); writing the
+        // double back would respell it although the user changed nothing.
+        bool unchanged = Project[field] is JsonValue existing
+            && existing.GetValueKind() == JsonValueKind.Number
+            && existing.TryGetValue<double>(out var current) && current == value;
+        if (!unchanged) Project[field] = value;
+    }
+
+    /// <summary>
+    /// The bone names a picker may offer: exactly this project's own rig.bones[].name
+    /// entries, so an authored extra bone is a valid choice. The converter's
+    /// mandatory-bone list stays in the converter; C# must not duplicate it.
+    /// </summary>
+    public IReadOnlyList<string> BoneNames()
+    {
+        if (Project["rig"] is not JsonObject rig || rig["bones"] is not JsonArray bones)
+            throw new InvalidDataException(
+                "project.json has no rig.bones array; fit the rig before assigning bones.");
+        var names = new List<string>(bones.Count);
+        foreach (var bone in bones)
+        {
+            if (bone?["name"] is JsonValue value
+                && value.TryGetValue<string>(out var name)
+                && name is { Length: > 0 })
+                names.Add(name);
+        }
+        return names;
+    }
+
+    /// <summary>
+    /// Assigns a rigid bone to one object of one LOD. The bone must be one of this
+    /// project's rig.bones[].name entries. An existing part keeps its visibility and its
+    /// groups mapping; replacing groups needs <see cref="ReplaceGroupsWithBone"/>.
+    /// </summary>
+    public BoneAssignment AssignBone(int lod, string objectName, string boneName) =>
+        AssignBoneCore(lod, objectName, boneName, replaceGroups: false);
+
+    /// <summary>
+    /// Replaces an object's vertex-group mapping with a rigid bone: removes groups and
+    /// writes bone together in one edit, keeping any existing visibility.
+    /// </summary>
+    public BoneAssignment ReplaceGroupsWithBone(int lod, string objectName, string boneName) =>
+        AssignBoneCore(lod, objectName, boneName, replaceGroups: true);
+
+    private BoneAssignment AssignBoneCore(
+        int lod, string objectName, string boneName, bool replaceGroups)
+    {
+        if (string.IsNullOrWhiteSpace(objectName))
+            throw new ArgumentException("The object name must not be empty.", nameof(objectName));
+        var bones = BoneNames();
+        if (!bones.Contains(boneName))
+            throw new ArgumentException(
+                $"'{boneName}' is not one of this project's rig bones: {string.Join(", ", bones)}.",
+                nameof(boneName));
+        var lodConfig = Lod(lod);
+        if (lodConfig["parts"] is not JsonObject parts)
+            throw new InvalidDataException($"lods[{lod}] has no parts object to assign into.");
+        var part = parts[objectName] as JsonObject;
+        if (part is not null && part["groups"] is not null && !replaceGroups)
+            throw new InvalidOperationException(
+                $"{objectName} on LOD {lod} is mapped with groups; replace that mapping explicitly "
+                + "with ReplaceGroupsWithBone.");
+        bool created = part is null;
+        part ??= new JsonObject();
+        if (replaceGroups) part.Remove("groups");
+        // Visibility is preserved untouched when present. A new part stays bone-only on
+        // purpose: only the modder can author which controls/emitters own its visibility,
+        // so the app never infers visibility, controls, emitters or rig data.
+        part["bone"] = boneName;
+        if (created) parts[objectName] = part;
+        return new BoneAssignment(lod, objectName, boneName, created, part["visibility"] is null);
+    }
+
+    /// <summary>Outcome of a bone assignment, including the note for incomplete parts.</summary>
+    public sealed record BoneAssignment(
+        int Lod, string ObjectName, string BoneName, bool CreatedPart, bool NeedsVisibility)
+    {
+        /// <summary>
+        /// User-facing note; a part without visibility must visibly say it is still required.
+        /// </summary>
+        public string Note => NeedsVisibility
+            ? $"{ObjectName} on LOD {Lod} maps to {BoneName}; hand-author its \"visibility\" in "
+                + "project.json — the converter requires it."
+            : $"{ObjectName} on LOD {Lod} now maps to {BoneName}.";
+    }
+
+    /// <summary>Rewrites platform separators as '/', the separator the project uses.</summary>
+    public static string NormalizeSourceSeparators(string path) => path.Replace('\\', '/');
+
+    /// <summary>The project-relative, '/'-separated form of an imported source path.</summary>
+    public static string SourcePathForProject(string projectFolder, string absoluteSource) =>
+        NormalizeSourceSeparators(Path.GetRelativePath(
+            Path.GetFullPath(projectFolder), Path.GetFullPath(absoluteSource)));
+
+    /// <summary>
+    /// Persists a successful import: the LOD source becomes the project-relative
+    /// '/'-separated path, and Blender-only selectors drop for a non-.blend source.
+    /// </summary>
+    public void SetSource(int lod, string absoluteSource)
+    {
+        Lod(lod)["source"] = SourcePathForProject(Folder, absoluteSource);
+        RemoveBlenderSelectorsUnlessBlend(Lod(lod), absoluteSource);
+    }
+
+    /// <summary>
+    /// Builds the temporary project the bridge inspects: a copy whose LOD source is the
+    /// absolute selected path. The editable model is never modified here, so a failed
+    /// inspection leaves the project unchanged.
+    /// </summary>
+    public JsonObject CreateInspectionSnapshot(int lod, string absoluteSource, bool newImport)
+    {
+        var snapshot = (JsonObject)Project.DeepClone();
+        var snapshotLod = (JsonObject)snapshot["lods"]![lod]!;
+        snapshotLod["source"] = Path.GetFullPath(absoluteSource);
+        if (newImport) RemoveBlenderSelectorsUnlessBlend(snapshotLod, absoluteSource);
+        return snapshot;
+    }
+
     public void Save()
     {
-        // Check every document first; an external edit must not be silently overwritten.
+        // Check every document on disk and prepare every candidate before writing any file,
+        // so an external edit or unsupported structural change in a later document cannot
+        // leave an earlier document partially written.
         foreach (var document in documents) document.CheckUnchangedOnDisk();
-        foreach (var document in documents) document.Save();
+
+        var prepared = new List<(ProjectDocument Document, JsonFieldWriter Candidate)>();
+        foreach (var document in documents)
+        {
+            var candidate = document.PrepareSave();
+            if (candidate is not null)
+                prepared.Add((document, candidate));
+        }
+
+        foreach (var (document, candidate) in prepared)
+            document.WritePrepared(candidate);
+    }
+
+    /// <summary>
+    /// Saves only studio.json using the same external-edit check and atomic replace as
+    /// <see cref="Save"/>, refreshing its snapshot without checking or touching project.json.
+    /// </summary>
+    public void SaveStudio()
+    {
+        studioDocument.CheckUnchangedOnDisk();
+        var candidate = studioDocument.PrepareSave();
+        if (candidate is not null)
+            studioDocument.WritePrepared(candidate);
     }
 
     private JsonObject? Load(string relative, bool required = false)
@@ -130,40 +313,48 @@ public sealed class MechProject
             return null;
         }
         var bytes = File.ReadAllBytes(path);
-        var text = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
-        var model = JsonNode.Parse(text) as JsonObject
-            ?? throw new InvalidDataException($"{relative} must contain a JSON object.");
-        documents.Add(new ProjectDocument(path, model, bytes));
+        var snapshot = JsonFieldWriter.Parse(bytes, relative);
+        var model = snapshot.CreateEditableModel();
+        documents.Add(new ProjectDocument(path, relative, model, snapshot));
         return model;
     }
 
-    private sealed class ProjectDocument(string path, JsonObject model, byte[]? originalBytes)
+    private sealed class ProjectDocument(
+        string path,
+        string relativePath,
+        JsonObject model,
+        JsonFieldWriter? snapshot)
     {
         public string Path { get; } = path;
-        private JsonNode savedModel = model.DeepClone();
-        private byte[]? savedBytes = originalBytes;
+        // Holds the immutable on-disk bytes, spans and baseline model; null until a new
+        // studio.json is written for the first time.
+        private JsonFieldWriter? savedSnapshot = snapshot;
 
         public void CheckUnchangedOnDisk()
         {
-            bool unchanged = savedBytes is null
+            bool unchanged = savedSnapshot is null
                 ? !File.Exists(Path)
-                : File.Exists(Path) && File.ReadAllBytes(Path).AsSpan().SequenceEqual(savedBytes);
+                : File.Exists(Path) && savedSnapshot.Matches(File.ReadAllBytes(Path));
             if (!unchanged)
                 throw new IOException($"{Path} changed on disk. Reopen the project before saving.");
         }
 
-        public void Save()
+        public JsonFieldWriter? PrepareSave()
         {
-            if (savedBytes is not null && JsonNode.DeepEquals(model, savedModel)) return;
-            var bytes = Encoding.UTF8.GetBytes(model.ToJsonString(SaveOptions) + "\n");
+            if (savedSnapshot is null)
+                return JsonFieldWriter.CreateNew(model, relativePath);
+            return savedSnapshot.Prepare(model, relativePath);
+        }
+
+        public void WritePrepared(JsonFieldWriter candidate)
+        {
             var temporary = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllBytes(temporary, bytes);
+                candidate.WriteTo(temporary);
                 if (File.Exists(Path)) File.Replace(temporary, Path, null);
                 else File.Move(temporary, Path);
-                savedBytes = bytes;
-                savedModel = model.DeepClone();
+                savedSnapshot = candidate;
             }
             finally
             {

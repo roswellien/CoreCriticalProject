@@ -5,6 +5,32 @@ type has (`mech_<name>_hud.flt` in mechlib, made by 0x00430ad0's second half,
 mech-build.md) carries two things that change while you play: cracks and
 dings on the glass, and small animated screens.
 
+## With a pack's HD cockpit (ours, #971)
+
+When a mech pack's HD cockpit is drawn (docs/packs/contracts.md, Cockpits), these
+nodes stay loaded and keep running, but none of them is drawn. Their state feeds the
+HD cockpit instead: the pack's damage pieces, or decals (below), follow crack01..03,
+ding01..03 and hcrack01..03, and the current frame of cpit_ania, cpit_anib and cpit_anic
+shows on HD screen slots 0, 1 and 2. The screens still step once per drawn frame by
+the same material cycle, and stay frozen in photo draws.
+
+A pack's cockpit marks can place its own damage pieces (`damage` in
+cockpit-marks-v1): each such batch is drawn exactly while the native piece it names
+(crack01..03, ding01..03, hcrack01..03) would draw, so cpit_effects_explosion drives
+it as it drives the native pieces. Its picture is the texture libraries' picture of
+the batch's texture name when there is one, read again at full precision: the game's
+own upload narrows a picture with an alpha plane to ARGB4444 (as Direct3D 6 did),
+which turns an HD texture bank's 2048 x 2048 cpit_crack01 into 4-bit colour and 16
+alpha levels.
+
+A cockpit without `damage` marks gets decals instead, made once from the same
+full-precision picture. The native crack quads map cpit_crack01, a quarter crack, as
+it is, with its impact (u = 1, v = 1) at a corner of a window pane; the decal has no
+pane, so it keeps the quarter with its impact in a corner and fades it with the
+distance from that corner. cpit_ding01 is centred and fades toward its edges. Both
+are drawn unlit; a crack decal is 40% and a ding 25% of the glass's smaller extent
+across the eye's view.
+
 ## Cracks and dings
 
 The cockpit tree, Mad Cat and Owens alike:

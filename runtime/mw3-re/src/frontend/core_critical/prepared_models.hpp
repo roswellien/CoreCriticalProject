@@ -2,8 +2,9 @@
 
 #include "frontend/sdl/cpu_interval.h"
 #include "frontend/sdl/sdl_render3d.h"
-#include "platform/prepared_visuals.h"
+#include "platform/prepared_model_emission.h"
 #include "renderer/surface_materials.hpp"
+#include "prepared_cockpits.hpp"
 #include "prepared_skin_cache.hpp"
 
 #include "renderer/prepared_skinning.hpp"
@@ -17,6 +18,15 @@ original_headlight_socket(const ::platform::ModelDrawContext &context,
                           const std::string &attachment,
                           std::vector<std::uintptr_t> *ancestry = nullptr);
 
+// Ours (#971): which producer made a prepared draw and its stable identity, for
+// the later motion-vector work. The key never includes draw order.
+struct PreparedDrawIdentity {
+    bool cockpit{};
+    std::uintptr_t instance{};  // the mech instance root's address
+    std::uint64_t generation{}; // that node's fixture_life: new on spawn, reuse and load
+    std::uint32_t batch{};      // HD batch index; decals follow the mesh batches
+};
+
 struct PreparedBatchDraw {
     const ::platform::prepared::Batch *batch{};
     const ::platform::prepared::Image *texture{};
@@ -25,6 +35,7 @@ struct PreparedBatchDraw {
     // Skin albedo and normals share one decoded cache allocation.
     std::shared_ptr<const ::platform::prepared::Textures> normal_owner;
     const ::mw34::materials::SurfaceMaterialRecord *surface_material{};
+    const ::mw34::emission::Record *emission{};
     std::shared_ptr<const ::mw34::materials::HeightBinding> height_binding;
     ::platform::prepared::Matrix camera{}, world{};
     // Legacy rendering and consumers such as emission retain CPU vertices.
@@ -33,6 +44,27 @@ struct PreparedBatchDraw {
     std::vector<::platform::prepared::Matrix> donor_world;
     const std::vector<::platform::prepared::Vertex> &cpu_vertices() const;
     std::vector<mw34::skinning::Bone> donor_bones;
+    // Ours (#971): per-batch extensions for the HD cockpit. The defaults keep
+    // every model draw exactly as before.
+    float opacity = 1.f;                   // multiplied by the node's opacity
+    std::optional<std::uint32_t> tint_rgb; // 0xRRGGBB, multiplies the texture colour
+    // A renderer texture handle (the native textures' own table) drawn instead
+    // of `texture`, with its D3DTADDRESS addressing: 1 wrap, 3 clamp.
+    std::int32_t native_texture = -1;
+    std::uint8_t native_address_u = 1, native_address_v = 1;
+    bool texture_alpha = false; // alpha from the texture too, for transparent decals
+    // #971: a crack decal, whose picture is a quarter crack faded from its
+    // impact corner (make_decal_image); a ding decal's picture is centred.
+    bool quarter_crack_decal = false;
+    // #971: drawn without scene lighting, as the native crack and ding
+    // pictures show: lit, the grey-white HD pictures darken into smudges.
+    bool unlit = false;
+    // #971: a cockpit damage batch's texture name. The renderer draws the
+    // texture libraries' full-precision picture it names (damage_library_name)
+    // with its alpha when they hold one (an HD bank's cpit_crack01, say);
+    // otherwise the batch's own HD texture, opaque, since BWTEX1 has no alpha.
+    const std::string *library_texture{};
+    PreparedDrawIdentity identity{};
 };
 struct PreparedModelDraw {
     bool replace{};
@@ -47,6 +79,25 @@ struct PreparedTextureResources {
 
 using PreparedMaterialBinding = sdlfe::PreparedMaterialBinding;
 
+// Optional surface materials and their height bindings for one prepared mesh,
+// shared by models and cockpits. `expected_asset_id` is "<model>:close",
+// "<model>:distance" or "<model>:cockpit".
+struct LoadedSurfaceMaterials {
+    std::shared_ptr<::mw34::materials::SurfaceMaterialPack> pack;
+    std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
+};
+LoadedSurfaceMaterials load_surface_materials(
+    const ::platform::prepared::Mesh &mesh, const ::platform::prepared::Textures &textures,
+    const ::platform::prepared::Normals &normals, std::istream &input, std::uint64_t sidecar_bytes,
+    const std::string &expected_asset_id, const std::string &source_sha,
+    const std::string &sidecar_sha,
+    const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget);
+
+// The assets the prepared models are built from. With no pack models and no
+// pack cockpits, prepared lighting and model normals have nothing to light, so
+// both are turned off.
+sdlfe::CoreCriticalAssets sanitize_prepared_assets(sdlfe::CoreCriticalAssets assets);
+
 class PreparedModels {
   public:
     struct CpuStatistics {
@@ -55,9 +106,9 @@ class PreparedModels {
     const CpuStatistics &cpu_statistics() const { return cpu_statistics_; }
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
-    bool empty() const { return models_.empty(); }
+    bool empty() const { return models_.empty() && cockpits_.empty(); }
     struct LoadedAssets {
-        std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{};
+        std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{}, cockpits{};
     };
     LoadedAssets loaded_assets() const;
     std::uint64_t surface_decoded_bytes() const { return surface_budget_->used(); }
@@ -65,6 +116,7 @@ class PreparedModels {
         return surface_budget_;
     }
     bool has_binding(const ::platform::ModelDrawContext &context) const;
+    const PreparedCockpits &cockpits() const { return cockpits_; }
     const ::platform::prepared::Image *named_texture(const char *name) const;
     PreparedTextureResources
     resources_for_assets(const std::vector<std::string> &source_assets) const;
@@ -90,6 +142,10 @@ class PreparedModels {
                            std::vector<std::uintptr_t> *ancestry = nullptr) const;
 
   private:
+    struct SkinEmission {
+        std::weak_ptr<const PreparedSkinVisual> skin;
+        std::set<size_t> batches;
+    };
     struct Model {
         std::string source_asset, pack;
         bool distance_lod{};
@@ -105,6 +161,8 @@ class PreparedModels {
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;
         ::platform::prepared::Normals normals;
+        std::map<size_t, ::mw34::emission::Record> emissions;
+        mutable std::map<int32_t, SkinEmission> skin_emissions;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
@@ -116,6 +174,7 @@ class PreparedModels {
     const Model *model_for_asset(const std::string &source_asset) const;
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;
+    PreparedCockpits cockpits_;
     mutable PreparedSkinCache skin_cache_;
     mutable bool warned_skin_eviction_{};
     const bool cpu_profile_ = sdlfe::cpu_profile_requested();

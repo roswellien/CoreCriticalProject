@@ -362,6 +362,7 @@ struct LaunchedMech {
   bool powered_down = false;   // +0xde
   float pos[3] = {};       // the node's translation
   float yaw_sin = 0;       // the orientation's y (sin of half the yaw)
+  float torso_yaw = 0, torso_max_yaw = 0, torso_twist_in = 0;  // the torso's twist, its limit, its input (issue #10)
   bool in_world = false;   // the node's parent is the world node
   bool feet_down = false;  // both skis on the ground
   float armor = 0;         // armor and structure left, summed over the parts (fractions)
@@ -442,6 +443,7 @@ void* node_entity(void* node);                                    // 0x0040e920 
 struct MechControls;
 MechControls* mech_controls(void* mech);  // its +0x37c (vt+0x140's IControls)
 bool entity_is_mech(const void* o);  // a program mech (zEntity's entry answering vt+0x50 with itself); others and freed ones not
+void program_mech_debug_bit(void* m);  // 0x0041ca90 (debug command 0x6d)
 void mech_entities_forget();         // the mechs' registry emptied with zEntity's list
 // 0x004814e0 on the program's entities: each one's projected shadow kept, drawn
 // along the mission's sun (app_states' update_shadows is the handle version).
@@ -595,6 +597,7 @@ struct MechTextures {
   std::vector<std::string> lod;    // the low-detail copy's
   std::string skin;                // the mech's skin's name
   int loaded = 0;                  // polygons whose texture has an image
+  int stand_in = 0;                // of them, the missing-texture checks (zimg::default_image, 0x005ecbc0)
 };
 bool mech_textures(void* mech, MechTextures* out);
 // For the tests: the mech's ceiling response (0x00423600) to `node` as the

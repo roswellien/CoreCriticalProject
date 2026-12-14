@@ -3,13 +3,16 @@
 #include "gamez/zclass/window.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zimage/zimg_library.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 #include "mech3/app_engine.h"
+#include "gamez/ztwod/twod_lines.h"
+#include "mech3/dev_text.h"
 #include "upgrades/game_boxes.h"
 #include "mech3/game_editor.h"
 #include "mech3/mods.h"
 #include "mech3/force_feedback.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <execinfo.h>
 #endif
 #include "gamez/zfmv/fmv_script.h"
@@ -292,8 +295,14 @@ GameEngine::~GameEngine() {
   game_box() = nullptr;  // ours (upgrades/game_boxes.h): the game's box is gone with the engine
   if (force_) program_force_feedback(nullptr), force_.reset();  // an engine gone without the app's stop: its calls off
   delete_screens();
+  // Core Critical: a mission's load hands zVideo this engine's renderer (zvid::set_render3d), and nothing took it
+  // back, so the next engine's mission start (zvid::producer_mission_changed) called into a renderer already gone
+  // (heap damage when tests start one engine after another). The renderer goes with the engine that gave it.
+  if (p_.render && zvid::render3d() == p_.render) zvid::set_render3d(nullptr);
   if (g_engine == this) {
     g_engine = nullptr;
+    ztimer::set_clock(nullptr);  // the platform's clock and music go with the engine that installed them
+    zsnd_cd::set_backend(nullptr, nullptr, "music");
     set_options_hooks(nullptr);
     wire_mission_hooks(nullptr);
     wire_pilot_hooks(nullptr);
@@ -378,7 +387,7 @@ uint32_t GameEngine::unported(const char* key, std::initializer_list<Arg> args) 
   }
   // Ours, for finding a hook's caller: MW3_TRACE_UNPORTED=<key> prints where
   // each of its first eight reaches comes from.
-#if !defined(_WIN32)  // execinfo is POSIX
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)  // execinfo is POSIX; the browser has none
   static const char* trace = std::getenv("MW3_TRACE_UNPORTED");
   if (trace && std::strcmp(trace, key) == 0 && n <= 8) {
     void* frames[16];
@@ -691,6 +700,7 @@ void GameEngine::input_poll(uint8_t callbacks) {
   for (int32_t key = 0; key < 0x100; ++key)
     // A press this poll: 1, or 5 when let go again before it (a quick tap).
     if ((zin::key_state(key) & zin::kPressed) != 0) fresh_keys_[key] = true;
+  if (zin::joy_take_arrival()) stick_arrived(*this);  // FIX (B): a stick plugged in later
 }
 // Only the plain keys (DIK codes below 0x100) are kept; a key with Alt, Ctrl
 // or Shift (0x100 and up) is never fresh here.
@@ -884,9 +894,12 @@ void GameEngine::video_clear(Handle) {
   if (p_.screen)
     p_.screen->begin_menu_observation(buffer_.data(), width_, height_, width_ * 2);
 }
-// 0x00576ea0: the back buffer to the screen.
+// 0x00576ea0: the back buffer to the screen, and zClass's frame counted
+// ([0x0072f338], PM's [0x008c4b60]; `inc` after the flip, every flip, menus
+// too; the exe skips both while the app is suspended, which the port never is).
 // A frame whose 3D scene was drawn (the Core state's) shows that instead.
 void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
+  ++zcls::frames().frame;
   // Ours (#559): an HD movie playing shows its own frame instead of the
   // 16-bit buffer (the stand-in's black picture), before any menu
   // observation is armed: no menu draws during a movie.
@@ -1105,16 +1118,18 @@ void GameEngine::camera_update() {
   if (MessagePanel* p = message_panel()) p->slide(frame_dt());
   program_hud_data(frame_dt());
 }
-// Mech3.exe 1.2 @ 0x0040fac0. Between the view target's frame and the
-// pocket commander the exe also runs the developer lines (0x0040fb50(2) and
-// their layer 0x005fc338), the frame-rate text (0x0040f1f0 on 0x005fc378)
-// and the debug text's layer 0x005fc838, and after it the interp console's
-// layer 0x00731ac0: none reachable in the release (hud.md section 20).
+// Mech3.exe 1.2 @ 0x0040fac0. The developers' pieces run as in the exe but show nothing in the release: the
+// readout's mode 2 acts only once 0x83 armed it, the layers only while active, the frame rate hidden (hud.md 20).
 void GameEngine::hud_update() {
   const float dt = frame_dt();
   program_hud_update(dt);                                // [[0x005f4c8c]+0x64] vt+0xe0
+  dev_readout(2);                                        // 0x0040fb50
+  dev_layer().ztwod::Layer::update(dt);                  // 0x0059fd20 on 0x005fc338
+  fps_text().FpsText::update(dt);                        // 0x0040f1f0 on 0x005fc378
+  dev_lines().ztwod::Layer::update(dt);                  // 0x0059fd20 on 0x005fc838
   if (MessagePanel* p = message_panel()) p->update(dt);  // [0x00603d7c] vt+0x24: its text
   pocket_draw(dt);                                       // 0x0046a410
+  ztwod::line_log().ztwod::Layer::update(dt);            // 0x0059fd20 on 0x00731ac0
 }
 void GameEngine::hud_in_steps(bool in_steps) { set_hud_in_steps(in_steps); }
 void GameEngine::hud_step() { program_hud_step(frame_dt()); }

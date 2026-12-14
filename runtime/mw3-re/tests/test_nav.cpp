@@ -312,6 +312,129 @@ TEST(nav_tiles_build_within_their_budget_and_paths_wait_for_them) {
   EXPECT(w.grounds >= nav::kTile * nav::kTile);
 }
 
+// BT-10: the start's tiles promised (GameEngine::nav_prebuild) read as the
+// same tiles built at once: each read builds the place it reads (its ground,
+// its east and south neighbours' and its edges), nothing else, and every
+// answer, the queue of tiles asked for, the version and the holds come out
+// the same in the same order of reads.
+namespace {
+FakeWorld start_world() {
+  FakeWorld w;
+  w.boxes.push_back({120, 60, 124, 180, 20});      // a wall in the middle tile
+  w.boxes.push_back({-140, -40, -100, -36, 20});  // one in a corner tile
+  w.cliff_x = 30, w.cliff_z0 = -200, w.cliff_z1 = -120;
+  w.pool[0] = 200, w.pool[1] = 240, w.pool[2] = 200, w.pool[3] = 230;
+  w.keep_out[0] = -60, w.keep_out[1] = -20, w.keep_out[2] = 150, w.keep_out[3] = 190;
+  w.parked_now.push_back({60, 200, 70, 212, 0});
+  return w;
+}
+bool same_cells(const nav::Grid& a, const nav::Grid& b, int x0, int z0, int x1, int z1) {
+  for (int z = z0; z <= z1; ++z)
+    for (int x = x0; x <= x1; ++x)
+      for (int l = 0; l < nav::kLevels; ++l) {
+        const nav::Cell *p = a.cell(x, z, l), *q = b.cell(x, z, l);
+        if (!p != !q) return false;
+        if (p && (p->y != q->y || p->depth != q->depth || p->flags != q->flags || p->east != q->east || p->south != q->south))
+          return false;
+      }
+  return true;
+}
+}  // namespace
+
+TEST(nav_promised_tiles_read_as_tiles_built_at_once) {
+  FakeWorld wa = start_world(), wb = start_world();
+  nav::Grid a, b;
+  a.reset(&wa), b.reset(&wb);
+  for (int dz = -1; dz <= 1; ++dz)  // nav_prebuild's order, before and now
+    for (int dx = -1; dx <= 1; ++dx) {
+      int budget = 1 << 30;
+      a.build(dx, dz, &budget);
+      b.promise(dx, dz);
+    }
+  EXPECT(b.promised() == 9 && wb.grounds == 0 && wb.walls == 0);  // no work at the promise
+  EXPECT(a.version == b.version && a.tiles() == b.tiles());
+  // The first read builds the one place it reads: three grounds, its edges.
+  EXPECT(b.built(nav::cell_of(100), nav::cell_of(100)) && b.promised() == 9 && b.tiles_done() == 0);
+  EXPECT(wb.grounds == 3 && wb.walls == 4);
+  EXPECT(b.done_at(0, 0) && b.done_at(1, 1) && !b.done_at(2, 0));  // promised: built as far as anyone asks
+  // A way in the middle tile: the same answers, and a line builds only its places.
+  const float p0[3] = {80, 0, 120}, p1[3] = {170, 0, 120};
+  EXPECT(nav::line_clear(a, p0, p1) == nav::line_clear(b, p0, p1));
+  EXPECT(b.promised() == 9 && wb.grounds < 200);
+  nav::Way wa1, wb1;
+  const nav::Find fa = nav::find_path(a, p0, p1, &wa1), fb = nav::find_path(b, p0, p1, &wb1);
+  EXPECT(fa == nav::Find::kOk && fb == fa && wa1 == wb1);  // its window is the 3 x 3, read where the search goes
+  EXPECT(a.queue.empty() && b.queue.empty());
+  // A far way asks for the same tiles, none of the promised ones.
+  const float far_to[3] = {700, 0, 120};
+  nav::Way wa2, wb2;
+  EXPECT(nav::find_path(a, p0, far_to, &wa2) == nav::find_path(b, p0, far_to, &wb2));
+  EXPECT(!a.queue.empty() && a.queue == b.queue);
+  // Holds round a parked vehicle, a keep-out shape, a tight place: the same cells.
+  std::vector<std::array<float, 5>> rects;
+  wa.parked(&rects);
+  for (const auto& r : rects) a.hold_parked(r, 1.0f), b.hold_parked(r, 1.0f);
+  for (int x = -16; x < 16; ++x) EXPECT(a.avoided(x, 40, 0) == b.avoided(x, 40, 0) && a.tight(x, 40, 0) == b.tight(x, 40, 0));
+  EXPECT(same_cells(a, b, -64, -64, 127, 127) && a.version == b.version);
+}
+
+TEST(nav_promised_tiles_build_over_frames_in_order_and_a_refresh_replaces_one) {
+  FakeWorld wa = start_world(), wb = start_world();
+  nav::Grid a, b;
+  a.reset(&wa), b.reset(&wb);
+  for (int dz = -1; dz <= 1; ++dz)
+    for (int dx = -1; dx <= 1; ++dx) {
+      int budget = 1 << 30;
+      a.build(dx, dz, &budget);
+      b.promise(dx, dz);
+    }
+  const int version = b.version;
+  std::vector<std::pair<int, int>> done;
+  b.on_promised_done = [&](int tx, int tz, const nav::Tile&) { done.push_back({tx, tz}); };
+  int budget = 768;  // a frame's
+  EXPECT(!b.build_promised(&budget) && budget == 0 && b.promised() == 9);
+  int frames = 1;
+  for (; frames < 1000; ++frames) {
+    budget = 768;
+    if (b.build_promised(&budget)) break;
+  }
+  const int places = 9 * 2 * nav::kTile * nav::kTile;
+  EXPECT(frames + 1 == (places + 767) / 768);  // by work, not time: every frame's budget spent, the first above
+  EXPECT(done.size() == 9 && done.front() == std::make_pair(-1, -1) && done.back() == std::make_pair(1, 1));
+  EXPECT(b.version == version && same_cells(a, b, -64, -64, 127, 127));  // done, as promised: no new version
+  // Built through build() (the queue's way) the same: done as promised, told, no new version.
+  nav::Grid d;
+  FakeWorld wd = start_world();
+  d.reset(&wd);
+  d.promise(0, 0);
+  int told = 0;
+  d.on_promised_done = [&](int, int, const nav::Tile&) { ++told; };
+  const int v = d.version;
+  int whole = 1 << 30;
+  EXPECT(d.build(0, 0, &whole) && d.promised() == 0 && told == 1 && d.version == v);
+  // A promised tile changed under it (a door) before its work: the old one read until the new one is done.
+  nav::Grid c;
+  FakeWorld wc = start_world();
+  c.reset(&wc);
+  c.promise(0, 0);
+  c.refresh(100, 100, 110, 110, 1.0f);
+  EXPECT(c.queue.size() == 1 && c.promised() == 1);
+  EXPECT(c.built(nav::cell_of(100), nav::cell_of(100)) && c.promised() == 1);  // the read builds the old one's place
+  const int before = c.version;
+  int all = 1 << 30;
+  EXPECT(c.build(0, 0, &all) && c.version == before + 1 && c.promised() == 0);  // the new one in its place, as for a built tile
+  // Read in any order, place by place, a promised tile is the tile built at once.
+  nav::Grid e;
+  FakeWorld we = start_world();
+  e.reset(&we);
+  e.promise(0, 0);
+  for (int z = nav::kTile - 1; z >= 0; z -= 3)
+    for (int x = nav::kTile - 1; x >= 0; x -= 2) e.cell(x, z, 0);
+  int rest = 1 << 30;
+  EXPECT(!e.build_promised(&rest) || e.promised() == 0);
+  EXPECT(e.promised() == 0 && same_cells(a, e, 0, 0, nav::kTile - 1, nav::kTile - 1));
+}
+
 TEST(nav_follower_takes_waypoints_round_the_wall_and_gives_up_when_stuck) {
   FakeWorld w;
   w.boxes.push_back({120, 60, 124, 180, 20});
