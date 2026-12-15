@@ -31,6 +31,7 @@ try
     Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
+    await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
     Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
     await CheckAsync("conversion errors route from bridge failures to fields and LOD rows", ConversionErrorRouting);
     Check("WPF pending edits, contextual feedback and conversion guards", WindowEditorFeedback);
@@ -402,6 +403,54 @@ void ProjectRoundTrip()
         "A conflict must be detected before writing any document.");
 }
 
+void BlenderSelectors()
+{
+    // The HTM-26T template sets "collection" on both LODs; the bridge and converter refuse
+    // that selector on a GLB, so replacing the .blend with a GLB must drop it.
+    JsonObject TemplateLod() => new()
+    {
+        ["source"] = "own-model.blend",
+        ["collection"] = "Close",
+        ["armature"] = "Rig",
+        ["armature_world"] = new JsonArray(),
+        ["parts"] = new JsonObject()
+    };
+    var glb = TemplateLod();
+    MechProject.RemoveBlenderSelectorsUnlessBlend(glb, @"C:\models\mech.GLB");
+    Require(glb["collection"] is null && glb["armature"] is null
+        && glb["armature_world"] is null && glb["parts"] is JsonObject,
+        "A GLB source kept Blender-only selectors or lost other LOD fields.");
+    var blend = TemplateLod();
+    MechProject.RemoveBlenderSelectorsUnlessBlend(blend, @"C:\models\other.Blend");
+    Require(JsonNode.DeepEquals(blend, TemplateLod()), "A .blend source lost its selectors.");
+}
+
+void NewProject()
+{
+    var template = Folder("template");
+    Directory.CreateDirectory(Path.Combine(template, "source", "payload"));
+    File.WriteAllText(Path.Combine(template, "project.example.json"),
+        """{"version":1,"lods":[{},{}],"model":"authored"}""");
+    File.WriteAllText(Path.Combine(template, "README.md"), "Instructions, not project data.");
+    File.WriteAllText(Path.Combine(template, "normal-maps.example.json"), "{}");
+    File.WriteAllText(Path.Combine(template, "source", "mech-source.json"), "{}");
+    File.WriteAllText(Path.Combine(template, "source", "payload", "pack.json"), "{}");
+    var target = Path.Combine(root, "created");
+    var project = MechProject.Create(target, template);
+    Require(project.Project["model"]!.GetValue<string>() == "authored",
+        "Template project not loaded.");
+    Require(File.Exists(Path.Combine(target, "source", "payload", "pack.json")),
+        "Nested template files were not copied.");
+    Require(!File.Exists(Path.Combine(target, "project.example.json"))
+        && !File.Exists(Path.Combine(target, "normal-maps.example.json"))
+        && !File.Exists(Path.Combine(target, "README.md")), "Template examples were copied.");
+    Expect<IOException>(() => MechProject.Create(target, template));
+    var occupied = Folder("occupied");
+    File.WriteAllText(Path.Combine(occupied, "owner.txt"), "keep");
+    Expect<IOException>(() => MechProject.Create(occupied, template));
+    Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
+}
+
 void ProjectInstallLocation()
 {
     var install = Folder("project-install-root");
@@ -454,52 +503,204 @@ void ProjectInstallLocation()
     Require(!Directory.Exists(absent), "Default source-layout guard wrote inside its install root.");
 }
 
-void BlenderSelectors()
+async Task WindowExportLifecycle()
 {
-    // The HTM-26T template sets "collection" on both LODs; the bridge and converter refuse
-    // that selector on a GLB, so replacing the .blend with a GLB must drop it.
-    JsonObject TemplateLod() => new()
+    var fixture = await ExportFixture("window-export");
+    fixture.Project.SetDonorHeight(12.4);
+    fixture.Project.Save();
+    await fixture.Runs.ConvertAsync();
+    var reopened = MechProject.Open(fixture.Project.Folder);
+    var layout = new ModStudioLayout(Folder("window-app"), "tools", "python", false);
+    var calls = new List<string>();
+    bool holdBuild = false;
+    var buildEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var bridge = new BridgeClient("fixture-bridge", async (arguments, _, cancellation) =>
     {
-        ["source"] = "own-model.blend",
-        ["collection"] = "Close",
-        ["armature"] = "Rig",
-        ["armature_world"] = new JsonArray(),
-        ["parts"] = new JsonObject()
-    };
-    var glb = TemplateLod();
-    MechProject.RemoveBlenderSelectorsUnlessBlend(glb, @"C:\models\mech.GLB");
-    Require(glb["collection"] is null && glb["armature"] is null
-        && glb["armature_world"] is null && glb["parts"] is JsonObject,
-        "A GLB source kept Blender-only selectors or lost other LOD fields.");
-    var blend = TemplateLod();
-    MechProject.RemoveBlenderSelectorsUnlessBlend(blend, @"C:\models\other.Blend");
-    Require(JsonNode.DeepEquals(blend, TemplateLod()), "A .blend source lost its selectors.");
-}
-
-void NewProject()
-{
-    var template = Folder("template");
-    Directory.CreateDirectory(Path.Combine(template, "source", "payload"));
-    File.WriteAllText(Path.Combine(template, "project.example.json"),
-        """{"version":1,"lods":[{},{}],"model":"authored"}""");
-    File.WriteAllText(Path.Combine(template, "README.md"), "Instructions, not project data.");
-    File.WriteAllText(Path.Combine(template, "normal-maps.example.json"), "{}");
-    File.WriteAllText(Path.Combine(template, "source", "mech-source.json"), "{}");
-    File.WriteAllText(Path.Combine(template, "source", "payload", "pack.json"), "{}");
-    var target = Path.Combine(root, "created");
-    var project = MechProject.Create(target, template);
-    Require(project.Project["model"]!.GetValue<string>() == "authored",
-        "Template project not loaded.");
-    Require(File.Exists(Path.Combine(target, "source", "payload", "pack.json")),
-        "Nested template files were not copied.");
-    Require(!File.Exists(Path.Combine(target, "project.example.json"))
-        && !File.Exists(Path.Combine(target, "normal-maps.example.json"))
-        && !File.Exists(Path.Combine(target, "README.md")), "Template examples were copied.");
-    Expect<IOException>(() => MechProject.Create(target, template));
-    var occupied = Folder("occupied");
-    File.WriteAllText(Path.Combine(occupied, "owner.txt"), "keep");
-    Expect<IOException>(() => MechProject.Create(occupied, template));
-    Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
+        cancellation.ThrowIfCancellationRequested();
+        string command = arguments[3];
+        calls.Add(command);
+        if (command == "build-pack")
+        {
+            if (holdBuild)
+            {
+                buildEntered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+            }
+            var output = ArgValue(arguments, "--output")!;
+            Directory.CreateDirectory(output);
+            var archive = Path.Combine(output, "window.mw3pack");
+            File.WriteAllText(archive, "checked window fixture");
+            return new JsonObject { ["ok"] = true, ["archive"] = archive };
+        }
+        return new JsonObject { ["ok"] = true,
+            ["pack"] = ArgValue(arguments, "--pack"), ["message"] = "fixture checked" };
+    });
+    var inputs = new LauncherInputs(new LauncherSettings(), fixture.Stock, Path.Combine(root, "runtime.exe"));
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+        SynchronizationContext.SetSynchronizationContext(
+            new System.Windows.Threading.DispatcherSynchronizationContext(dispatcher));
+        var window = new CoreCriticalModStudio.MainWindow();
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = window.GetType();
+        object? Invoke(string name, params object[] arguments) => type.GetMethod(name, flags)!.Invoke(window, arguments);
+        void Set(string name, object? value) => type.GetField(name, flags)!.SetValue(window, value);
+        object? Get(string name) => type.GetField(name, flags)!.GetValue(window);
+        T Control<T>(string name) where T : System.Windows.UIElement => (T)window.FindName(name);
+        var status = Control<System.Windows.Controls.TextBlock>("Status");
+        var details = Control<System.Windows.Controls.TextBox>("Details");
+        var exportButton = Control<System.Windows.Controls.Button>("ExportButton");
+        var installButton = Control<System.Windows.Controls.Button>("InstallButton");
+        var cancelButton = Control<System.Windows.Controls.Button>("CancelButton");
+        dispatcher.BeginInvoke(new Action(async () =>
+        {
+            try
+            {
+                Set("layout", layout);
+                Set("createBridge", (Func<ModStudioLayout, BridgeClient>)(_ => bridge));
+                Set("resolveLauncherInputs", (Func<LauncherInputs>)(() => inputs));
+                await (Task)Invoke("UseProject", reopened)!;
+                Require(exportButton.IsEnabled && !installButton.IsEnabled,
+                    "Reopening did not resolve a verified conversion, or restored an install-ready export.");
+                var projectPath = Path.Combine(reopened.Folder, "project.json");
+                var studioPath = Path.Combine(reopened.Folder, "studio.json");
+                var savedProject = File.ReadAllBytes(projectPath);
+                var savedStudio = File.ReadAllBytes(studioPath);
+                var inMemory = reopened.Project.ToJsonString();
+                var model = Control<System.Windows.Controls.TextBox>("ModelEditor");
+                foreach (var mode in new[] { "edited", "pending", "memory", "disk" })
+                {
+                    Set("checkedExport", new ExportRun("old", "old.mw3pack", "old"));
+                    if (mode is "edited" or "pending") model.Text = "hatamoto_x";
+                    if (mode == "pending") Set("edited", false);
+                    if (mode == "memory") reopened.Project["model"] = "hatamoto_x";
+                    if (mode == "disk") File.WriteAllText(projectPath,
+                        Encoding.UTF8.GetString(savedProject).Replace("hatamoto", "hatamoto_x"));
+                    await (Task)Invoke("ExportCurrentAsync")!;
+                    Require(Get("checkedExport") is null && !installButton.IsEnabled && calls.Count == 0
+                        && status.Text.Contains("Save and convert again."), "Unsaved export escaped refusal: " + mode);
+                    Require(File.ReadAllBytes(studioPath).SequenceEqual(savedStudio), "Refused export saved studio.json.");
+                    reopened.Project["model"] = "hatamoto";
+                    File.WriteAllBytes(projectPath, savedProject);
+                    Set("edited", false);
+                    Invoke("LoadEditors");
+                }
+                Require(reopened.Project.ToJsonString() == inMemory, "Export applied detached editor values.");
+                var manifest = Path.Combine(reopened.Folder, "source", "payload", "pack.json");
+                File.AppendAllText(manifest, "\n ");
+                var external = File.ReadAllBytes(manifest);
+                await (Task)Invoke("ExportCurrentAsync")!;
+                Require(calls.SequenceEqual(new[] { "build-pack", "check-pack" })
+                    && Get("checkedExport") is ExportRun && installButton.IsEnabled,
+                    "Window did not stage/build/check the reopened conversion.");
+                Require(File.ReadAllBytes(projectPath).SequenceEqual(savedProject)
+                    && File.ReadAllBytes(studioPath).SequenceEqual(savedStudio)
+                    && File.ReadAllBytes(manifest).SequenceEqual(external), "Export wrote an authored document.");
+                var checkedRun = (ExportRun)Get("checkedExport")!;
+                holdBuild = true;
+                var cancelledExport = (Task)Invoke("ExportCurrentAsync")!;
+                await buildEntered.Task;
+                Require((bool)Get("busy")! && cancelButton.IsEnabled, "Building did not expose cancellation.");
+                Invoke("CancelOperation", window, new System.Windows.RoutedEventArgs());
+                await cancelledExport;
+                Require(Get("checkedExport") is null && !installButton.IsEnabled
+                    && status.Text.Contains("Export cancelled"), "Cancelled build retained an install-ready artifact.");
+                holdBuild = false;
+                Set("checkedExport", checkedRun); Invoke("SetBusy", false);
+                model.Text = "hatamoto_x";
+                Require(Get("checkedExport") is null && !installButton.IsEnabled, "Field edit retained install success.");
+                Set("edited", false); Invoke("LoadEditors");
+                Set("checkedExport", checkedRun);
+                await (Task)Invoke("InspectSource", Path.Combine(root, "missing.blend"), 0, true)!;
+                Require(Get("checkedExport") is null, "Failed import preflight retained install success.");
+                Set("checkedExport", checkedRun);
+                model.Text = "INVALID";
+                Invoke("ConvertProject", window, new System.Windows.RoutedEventArgs());
+                Require(Get("checkedExport") is null, "Failed conversion validation retained install success.");
+                Set("edited", false); Invoke("LoadEditors");
+                Invoke("ShowError", new BridgeException("model", "pack check diagnostic: all details"));
+                Require(Control<System.Windows.Controls.TextBlock>("ModelError").Text == ""
+                    && details.Text.Contains("pack check diagnostic: all details"),
+                    "Pack error targeted a converter field or discarded full diagnostics.");
+                var installed = new PackManifest { Id = "fixture", DirectoryPath = Path.Combine(root, "installed") };
+                foreach (var mode in new[] { "cancel", "launch-failure", "launched" })
+                {
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    CancellationToken observed = default;
+                    Set("installPack", (Func<ExportRun, IProgress<PackInstallProgress>, Action<string>, CancellationToken,
+                        Task<InstallAndTestResult>>)(async (_, progress, log, token) =>
+                    {
+                        observed = token;
+                        InvokeOnDispatcher(() => Invoke("ShowPhase", "Installing"));
+                        progress.Report(new PackInstallProgress("copying", 25, 100));
+                        entered.SetResult();
+                        await finish.Task;
+                        if (mode == "cancel") return new(installed, false, true,
+                            "Pack installed at fixture. Installation completed; launch cancelled.", null, null);
+                        InvokeOnDispatcher(() =>
+                        {
+                            Invoke("ShowPhase", "Starting");
+                            Require(!cancelButton.IsEnabled, "Cancellation stayed enabled after launch started.");
+                            var startingClose = new System.ComponentModel.CancelEventArgs();
+                            Invoke("WindowClosing", window, startingClose);
+                            Require(startingClose.Cancel, "Window closed while launch was starting.");
+                        });
+                        if (mode == "launch-failure") return new(installed, false, false,
+                            "Pack installed; launch failed. full diagnostic", "full diagnostic", null);
+                        return new(installed, true, false, "Pack installed at fixture.", null, Task.Delay(100));
+                    }));
+                    Set("checkedExport", checkedRun); Invoke("SetBusy", false);
+                    var operation = (Task)Invoke("InstallCurrentAsync")!;
+                    await entered.Task;
+                    Require((bool)Get("busy")! && cancelButton.IsEnabled && !exportButton.IsEnabled
+                        && !installButton.IsEnabled && !Control<System.Windows.Controls.Menu>("ProjectMenu").IsEnabled,
+                        "Install busy state left conflicting controls enabled.");
+                    var progressBar = Control<System.Windows.Controls.ProgressBar>("OperationProgress");
+                    Require(!progressBar.IsIndeterminate && progressBar.Value == 25, "Install bytes did not drive actual progress.");
+                    var closing = new System.ComponentModel.CancelEventArgs();
+                    Invoke("WindowClosing", window, closing);
+                    Require(closing.Cancel, "Window closed during the install transaction.");
+                    if (mode == "cancel")
+                    {
+                        Invoke("CancelOperation", window, new System.Windows.RoutedEventArgs());
+                        Require(observed.IsCancellationRequested && !operation.IsCompleted
+                            && Control<System.Windows.Controls.TextBlock>("CancellationNote").Text.Contains("Waiting for installation"),
+                            "Cancellation abandoned the transaction or omitted deferred-cancel advice.");
+                    }
+                    finish.SetResult();
+                    await operation;
+                    Require(!(bool)Get("busy")! && !cancelButton.IsEnabled && Get("checkedExport") is null,
+                        "Install did not clear busy at launch return or retained stale success.");
+                    Require(status.Text.Contains(mode == "cancel" ? "launch cancelled" : mode == "launch-failure"
+                        ? "Pack installed; launch failed." : "arrival is not yet confirmed"), "Partial completion status was lost: " + mode);
+                }
+                Set("checkedExport", checkedRun);
+                await (Task)Invoke("UseProject", reopened)!;
+                Require(Get("checkedExport") is null && !installButton.IsEnabled, "Project reopen retained install success.");
+                Invoke("WindowClosing", window, new System.ComponentModel.CancelEventArgs());
+                bool calledAfterClose = false;
+                Invoke("OnUi", (Action)(() => calledAfterClose = true));
+                Require(!calledAfterClose, "Session callback touched a closed window.");
+            }
+            catch (Exception error) { failure = error; }
+            finally
+            {
+                Set("edited", false);
+                Set("busy", false);
+                if (!(bool)Get("closed")!) window.Close();
+                dispatcher.InvokeShutdown();
+            }
+        }));
+        void InvokeOnDispatcher(Action action) => dispatcher.Invoke(action);
+        System.Windows.Threading.Dispatcher.Run();
+    }) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    Require(thread.Join(TimeSpan.FromSeconds(30)), "WPF export/install fixture did not finish.");
+    if (failure is not null) throw new Exception("WPF export/install fixture failed.", failure);
 }
 
 async Task ConversionErrorRouting()
@@ -604,7 +805,7 @@ void WindowEditorFeedback()
             lods.SelectedIndex = 0;
             Require(!IsEdited(), "Switching LODs marked the project dirty.");
 
-            Invoke("ShowError", new BridgeException("model", "stale field failure"));
+            Invoke("ShowConversionError", new BridgeException("model", "stale field failure"));
             var inline = Control<System.Windows.Controls.TextBlock>("ModelError");
             Require(inline.Text == "stale field failure"
                 && status.Text.Contains("stale field failure"),
@@ -629,12 +830,12 @@ void WindowEditorFeedback()
             ((System.Collections.IList)rows.GetValue(0)!).Add(row0);
             ((System.Collections.IList)rows.GetValue(1)!).Add(row1);
             Invoke("RefreshLod");
-            Invoke("ShowError", new BridgeException("LOD 1, object Torso", "bad geometry"));
+            Invoke("ShowConversionError", new BridgeException("LOD 1, object Torso", "bad geometry"));
             var list = Control<System.Windows.Controls.ListBox>("ObjectList");
             Require(lods.SelectedIndex == 1 && ReferenceEquals(list.SelectedItem, row1)
                 && details.Text.Contains("LOD 1, object Torso: bad geometry"),
                 "An inactive LOD error did not switch/select while preserving its full context.");
-            Invoke("ShowError", new BridgeException("Torso", "ambiguous geometry"));
+            Invoke("ShowConversionError", new BridgeException("Torso", "ambiguous geometry"));
             var rowError = rowType.GetProperty("Error")!;
             Require((string)rowError.GetValue(row0)! == "ambiguous geometry"
                 && (string)rowError.GetValue(row1)! == "ambiguous geometry"
