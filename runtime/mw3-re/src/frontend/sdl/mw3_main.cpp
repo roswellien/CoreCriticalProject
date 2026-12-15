@@ -423,7 +423,7 @@ void usage() {
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1]\n"
-      "    [--cc-blast-sheets DIR]\n"
+      "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
       "    [--cc-hud original|core-critical] [--cc-hud-artwork PACK-ROOT]... [--cc-hud-text 0|1]\n"
@@ -864,6 +864,16 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.missile_exhaust_explicit = true;
       a.cc_assets.missile_exhaust = value == "1";
+    } else if (s == "--cc-enhanced-explosions") {
+      if (!a.cc_assets.enhanced_explosions_catalog.empty()) {
+        std::fprintf(stderr, "--cc-enhanced-explosions may only be specified once\n");
+        return false;
+      }
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "--cc-enhanced-explosions requires a catalog path\n");
+        return false;
+      }
+      a.cc_assets.enhanced_explosions_catalog = argv[++i];
     } else if (s == "--cc-blast-sheets" && next(1)) {
       a.cc_assets.blast_sheets = argv[++i];
     } else if (s == "--cc-cloud-detail" && next(1)) {

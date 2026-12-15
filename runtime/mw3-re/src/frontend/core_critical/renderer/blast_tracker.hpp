@@ -75,12 +75,23 @@ inline SpriteSize sprite_size(const std::vector<effects::Point> &corners) {
   return size;
 }
 
+inline bool valid_sprite(const SpriteSize &sprite) {
+  if (!(sprite.radius > 0.0f) || !std::isfinite(sprite.radius))
+    return false;
+  for (float c : sprite.centre)
+    if (!std::isfinite(c))
+      return false;
+  return true;
+}
+
 class BlastTracker {
 public:
   // A blast sprite drawn at `time` (seconds on the renderer's clock).
-  void observe(const SpriteSize &sprite, double time) {
-    if (!(sprite.radius > 0) || !std::isfinite(sprite.radius))
-      return;
+  // Returns true when accepted (new or matching an active blast); false on
+  // invalid geometry or pending overflow without evicting pending work.
+  bool observe(const SpriteSize &sprite, double time) {
+    if (!valid_sprite(sprite) || !std::isfinite(time))
+      return false;
     if (time < last_time_)
       clear(); // the clock restarted with a new mission
     last_time_ = time;
@@ -97,9 +108,11 @@ public:
       }
       if (distance2 < same * same) {
         t.last_seen = time;
-        return;
+        return true;
       }
     }
+    if (pending_.size() >= kMaxPending)
+      return false;
     tracked_.push_back(Tracked{sprite.centre, sprite.radius, time});
     platform::Blast blast;
     blast.id = next_id_++;
@@ -108,8 +121,7 @@ public:
     blast.radius = sprite.radius;
     pending_.push_back(blast);
     ++found_;
-    if (pending_.size() > kMaxPending)
-      pending_.erase(pending_.begin());
+    return true;
   }
 
   // Hands over up to `capacity` new blasts, oldest first.
@@ -189,10 +201,11 @@ public:
     areas_.assign(areas, areas + count);
   }
 
-  // Whether a sprite is a wreck's fire: it is then tracked, and the renderer
-  // hides it for the game side's flames. False leaves the sprite to be drawn.
+  // Whether a sprite is an accepted wreck fire: it is then tracked, and the
+  // renderer hides it for the game side's flames. False leaves the sprite to
+  // be drawn (invalid geometry, outside wreck areas, or cap reached).
   bool observe(const SpriteSize &sprite, double time) {
-    if (!(sprite.radius > 0) || !std::isfinite(sprite.radius))
+    if (!valid_sprite(sprite) || !std::isfinite(time))
       return false;
     if (!in_wreck_area(sprite))
       return false;
@@ -213,10 +226,9 @@ public:
         return true;
       }
     }
-    // Past the cap a wreck's sprite is still hidden: it is in a wreck whose
-    // blast draws flames anyway.
-    if (fires_.size() < kMaxFires)
-      fires_.push_back(Fire{next_id_++, sprite.centre, sprite.radius, sprite.centre[1] - sprite.radius, time});
+    if (fires_.size() >= kMaxFires)
+      return false;
+    fires_.push_back(Fire{next_id_++, sprite.centre, sprite.radius, sprite.centre[1] - sprite.radius, time});
     return true;
   }
 
@@ -249,6 +261,9 @@ public:
 private:
   bool in_wreck_area(const SpriteSize &sprite) const {
     for (const platform::Blast &area : areas_) {
+      if (!(area.radius > 0.0f) || !std::isfinite(area.radius) ||
+          !std::isfinite(area.position[0]) || !std::isfinite(area.position[2]))
+        continue;
       const float dx = area.position[0] - sprite.centre[0];
       const float dz = area.position[2] - sprite.centre[2];
       if (dx * dx + dz * dz < area.radius * area.radius)
