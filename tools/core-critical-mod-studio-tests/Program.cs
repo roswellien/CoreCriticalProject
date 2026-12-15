@@ -403,54 +403,6 @@ void ProjectRoundTrip()
         "A conflict must be detected before writing any document.");
 }
 
-void BlenderSelectors()
-{
-    // The HTM-26T template sets "collection" on both LODs; the bridge and converter refuse
-    // that selector on a GLB, so replacing the .blend with a GLB must drop it.
-    JsonObject TemplateLod() => new()
-    {
-        ["source"] = "own-model.blend",
-        ["collection"] = "Close",
-        ["armature"] = "Rig",
-        ["armature_world"] = new JsonArray(),
-        ["parts"] = new JsonObject()
-    };
-    var glb = TemplateLod();
-    MechProject.RemoveBlenderSelectorsUnlessBlend(glb, @"C:\models\mech.GLB");
-    Require(glb["collection"] is null && glb["armature"] is null
-        && glb["armature_world"] is null && glb["parts"] is JsonObject,
-        "A GLB source kept Blender-only selectors or lost other LOD fields.");
-    var blend = TemplateLod();
-    MechProject.RemoveBlenderSelectorsUnlessBlend(blend, @"C:\models\other.Blend");
-    Require(JsonNode.DeepEquals(blend, TemplateLod()), "A .blend source lost its selectors.");
-}
-
-void NewProject()
-{
-    var template = Folder("template");
-    Directory.CreateDirectory(Path.Combine(template, "source", "payload"));
-    File.WriteAllText(Path.Combine(template, "project.example.json"),
-        """{"version":1,"lods":[{},{}],"model":"authored"}""");
-    File.WriteAllText(Path.Combine(template, "README.md"), "Instructions, not project data.");
-    File.WriteAllText(Path.Combine(template, "normal-maps.example.json"), "{}");
-    File.WriteAllText(Path.Combine(template, "source", "mech-source.json"), "{}");
-    File.WriteAllText(Path.Combine(template, "source", "payload", "pack.json"), "{}");
-    var target = Path.Combine(root, "created");
-    var project = MechProject.Create(target, template);
-    Require(project.Project["model"]!.GetValue<string>() == "authored",
-        "Template project not loaded.");
-    Require(File.Exists(Path.Combine(target, "source", "payload", "pack.json")),
-        "Nested template files were not copied.");
-    Require(!File.Exists(Path.Combine(target, "project.example.json"))
-        && !File.Exists(Path.Combine(target, "normal-maps.example.json"))
-        && !File.Exists(Path.Combine(target, "README.md")), "Template examples were copied.");
-    Expect<IOException>(() => MechProject.Create(target, template));
-    var occupied = Folder("occupied");
-    File.WriteAllText(Path.Combine(occupied, "owner.txt"), "keep");
-    Expect<IOException>(() => MechProject.Create(occupied, template));
-    Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
-}
-
 void ProjectInstallLocation()
 {
     var install = Folder("project-install-root");
@@ -501,6 +453,54 @@ void ProjectInstallLocation()
     Expect<IOException>(() => MechProject.Open(absent));
     Expect<IOException>(() => MechProject.Create(absent, template));
     Require(!Directory.Exists(absent), "Default source-layout guard wrote inside its install root.");
+}
+
+void BlenderSelectors()
+{
+    // The HTM-26T template sets "collection" on both LODs; the bridge and converter refuse
+    // that selector on a GLB, so replacing the .blend with a GLB must drop it.
+    JsonObject TemplateLod() => new()
+    {
+        ["source"] = "own-model.blend",
+        ["collection"] = "Close",
+        ["armature"] = "Rig",
+        ["armature_world"] = new JsonArray(),
+        ["parts"] = new JsonObject()
+    };
+    var glb = TemplateLod();
+    MechProject.RemoveBlenderSelectorsUnlessBlend(glb, @"C:\models\mech.GLB");
+    Require(glb["collection"] is null && glb["armature"] is null
+        && glb["armature_world"] is null && glb["parts"] is JsonObject,
+        "A GLB source kept Blender-only selectors or lost other LOD fields.");
+    var blend = TemplateLod();
+    MechProject.RemoveBlenderSelectorsUnlessBlend(blend, @"C:\models\other.Blend");
+    Require(JsonNode.DeepEquals(blend, TemplateLod()), "A .blend source lost its selectors.");
+}
+
+void NewProject()
+{
+    var template = Folder("template");
+    Directory.CreateDirectory(Path.Combine(template, "source", "payload"));
+    File.WriteAllText(Path.Combine(template, "project.example.json"),
+        """{"version":1,"lods":[{},{}],"model":"authored"}""");
+    File.WriteAllText(Path.Combine(template, "README.md"), "Instructions, not project data.");
+    File.WriteAllText(Path.Combine(template, "normal-maps.example.json"), "{}");
+    File.WriteAllText(Path.Combine(template, "source", "mech-source.json"), "{}");
+    File.WriteAllText(Path.Combine(template, "source", "payload", "pack.json"), "{}");
+    var target = Path.Combine(root, "created");
+    var project = MechProject.Create(target, template);
+    Require(project.Project["model"]!.GetValue<string>() == "authored",
+        "Template project not loaded.");
+    Require(File.Exists(Path.Combine(target, "source", "payload", "pack.json")),
+        "Nested template files were not copied.");
+    Require(!File.Exists(Path.Combine(target, "project.example.json"))
+        && !File.Exists(Path.Combine(target, "normal-maps.example.json"))
+        && !File.Exists(Path.Combine(target, "README.md")), "Template examples were copied.");
+    Expect<IOException>(() => MechProject.Create(target, template));
+    var occupied = Folder("occupied");
+    File.WriteAllText(Path.Combine(occupied, "owner.txt"), "keep");
+    Expect<IOException>(() => MechProject.Create(occupied, template));
+    Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
 }
 
 async Task WindowExportLifecycle()
@@ -3242,6 +3242,10 @@ async Task InstallTransactionContract()
             RefreshAction = ids =>
             {
                 events.Add("refresh");
+                Expect<IOException>(() =>
+                {
+                    using var writer = File.Open(export.Archive, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                });
                 Require(ids.SequenceEqual(new[] { "first", "new", "last" }), "Refresh lost first-occurrence pack order.");
                 ids.Add("installer-local-edit");
             },

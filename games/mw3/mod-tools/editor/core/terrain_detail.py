@@ -45,25 +45,33 @@ import math
 import re
 import struct
 import sys
+import zlib
 from fractions import Fraction
 from pathlib import Path
 
 # Sidecar layout, little-endian. Read by the renderer's terrain detail loader
 # (runtime/mw3-re/src/frontend/core_critical/renderer/geometry/terrain_detail.cpp):
-#   magic "CCTDTL03", u32 model count, then per model:
+#   magic "CCTDTL04", u32 model count, then per model:
 #     char[32] name (NUL padded), u32 source vertex count, u32 source polygon count,
 #     source positions (3 floats each, used to check the game's model matches),
-#     u32 position count, positions (3 floats each),
-#     u32 normal count, normals (3 floats each),
-#     then per source polygon: u32 triangle count, u32 flags (bit 0: carved),
-#     and per triangle three corners of u32 position index, u32 normal index,
-#     then u, v, r, g, b floats.
+#     u32 compressed mesh size, u32 mesh size, then the mesh as a zlib stream:
+#       u32 position count, positions (3 floats each),
+#       u32 normal count, normals (3 floats each),
+#       then per source polygon: u32 triangle count, u32 flags (bit 0: carved),
+#       and per triangle three corners of u32 position index, u32 normal index,
+#       then u, v, r, g, b floats.
 # Triangle corners are in source polygon order (the game reverses them to draw).
 # The runtime draws carved polygons' triangles on its GPU path and every other
 # polygon from the game's own model; uncarved triangles are still written for
 # the sun shadow casters. A carved polygon may keep its triangle count (small
 # walls already under the target edge are only moved), so the flag is explicit.
-SIDECAR_MAGIC = b"CCTDTL03"
+# The meshes are compressed (#1011) because reading them was most of a
+# world's load: C3's sidecar is 457 MB raw and about 90 MB compressed, and the
+# runtime inflates it on a loading thread. Names, counts and source positions
+# stay uncompressed so startup can check every file by reading only those.
+SIDECAR_MAGIC = b"CCTDTL04"
+# zlib level 6: within 2% of level 9 on C3 at a fifth of the time.
+MESH_COMPRESSION_LEVEL = 6
 POLYGON_CARVED = 1
 NAME_BYTES = 32
 
@@ -112,6 +120,26 @@ MAX_RELIEF_PIXELS = 512
 # triangles at most 1.75 m on a side so the ledge steps stay steep.
 DEFAULT_LEDGE_SHARPNESS = 4.0
 DEFAULT_TARGET_EDGE = 1.75
+
+# The natural cliff and rock textures carved in each operation world (the
+# zbd/<world> folder name), chosen from a survey of steep terrain area by
+# texture (issue 1011). Terrain models also carry buildings, bunkers, dams,
+# mine pits and other built walls that must stay flat, so only rock is
+# listed. Operation 4 has two worlds, c4 and c4b. Patterns are matched against
+# the texture name without extension, ignoring case.
+OPERATION_TEXTURES = {
+    # Mesa cliffs (txwall*) and the red rock trims under them.
+    "c1": ("txwall*", "txtrim01", "txtrim02"),
+    # Cave and gorge rock, moss-covered rock walls.
+    "c2": ("cave01", "cave02", "cave03", "gwall01", "gwall02", "gmoss01", "rocktop03"),
+    # Layered jungle cliff faces.
+    "c3": ("wallface01", "wallface03"),
+    # Canyon cliffs and rock.
+    "c4": ("rockcliff01", "clifwall01", "clifwall02", "rocktop03"),
+    # Volcanic rock and the ice cliffs.
+    "c4b": ("volcano02b", "volcano03", "volcano04", "c4_underground14", "wallice01"),
+}
+DEFAULT_OPERATION = "c1"
 
 
 def validate_relief_pixels(relief_pixels):
@@ -329,11 +357,20 @@ class HeightField:
         return top + (bottom - top) * fy
 
 
+def carved_texture_patterns(operation=DEFAULT_OPERATION, textures=None):
+    """The texture patterns to carve: explicit ones, or the operation's rock list."""
+    if textures:
+        return tuple(textures)
+    if operation not in OPERATION_TEXTURES:
+        raise ValueError(f"Unknown operation {operation!r}; known: {sorted(OPERATION_TEXTURES)}")
+    return OPERATION_TEXTURES[operation]
+
+
 def load_height_fields(
     height_directory,
     texture_names,
     relief_pixels=DEFAULT_RELIEF_PIXELS,
-    patterns=("txwall*",),
+    patterns=OPERATION_TEXTURES[DEFAULT_OPERATION],
     sharpness=0.0,
 ):
     """Height fields by texture name, for the rock textures that have a master.
@@ -709,17 +746,20 @@ def pack_model(name, model, polygons, normals_by_position):
     output += struct.pack("<II", len(source_positions), len(model.get("polygons", [])))
     for position in source_positions:
         output += struct.pack("<3f", *position)
-    output += struct.pack("<I", len(detailed.positions))
+    mesh = bytearray(struct.pack("<I", len(detailed.positions)))
     for position in detailed.positions:
-        output += struct.pack("<3f", *position)
-    output += struct.pack("<I", len(detailed.normals))
+        mesh += struct.pack("<3f", *position)
+    mesh += struct.pack("<I", len(detailed.normals))
     for normal in detailed.normals:
-        output += struct.pack("<3f", *normal)
+        mesh += struct.pack("<3f", *normal)
     for triangles, flags in zip(detailed.polygons, carved_flags):
-        output += struct.pack("<II", len(triangles), flags)
+        mesh += struct.pack("<II", len(triangles), flags)
         for triangle in triangles:
             for corner in triangle:
-                output += struct.pack("<II5f", *corner)
+                mesh += struct.pack("<II5f", *corner)
+    packed = zlib.compress(bytes(mesh), MESH_COMPRESSION_LEVEL)
+    output += struct.pack("<II", len(packed), len(mesh))
+    output += packed
     return bytes(output), detailed
 
 
@@ -859,10 +899,17 @@ def main(argv=None):
         help=f"Longest edge of a carved triangle, metres (default {DEFAULT_TARGET_EDGE})",
     )
     parser.add_argument(
+        "--operation",
+        choices=sorted(OPERATION_TEXTURES),
+        default=DEFAULT_OPERATION,
+        help="Operation world whose natural rock textures are carved "
+        f"(default {DEFAULT_OPERATION}); see OPERATION_TEXTURES",
+    )
+    parser.add_argument(
         "--texture",
         action="append",
         dest="textures",
-        help="Texture name pattern to carve, repeatable (default txwall*: the cliff rock)",
+        help="Texture name pattern to carve, repeatable; replaces the --operation list",
     )
     parser.add_argument(
         "--ledge-sharpness",
@@ -883,7 +930,7 @@ def main(argv=None):
         arguments.height_dir,
         [texture.get("name", "") for texture in textures],
         arguments.relief_pixels,
-        tuple(arguments.textures or ["txwall*"]),
+        carved_texture_patterns(arguments.operation, arguments.textures),
         arguments.ledge_sharpness,
     )
     data, statistics, written, left_original = build_sidecar(

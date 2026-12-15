@@ -89,6 +89,8 @@ struct RendererBridgeConfig {
   // the launch asks (--cc-canopy-drops 1).
   bool canopy_drops{false};
 
+  // Enhanced explosions (#1049): nonempty catalog path is the sole opt-in.
+  std::string enhanced_explosions_catalog;
   // Explosion flipbook sheets (#939): the folder they are read from, or empty.
   std::string blast_sheets;
 

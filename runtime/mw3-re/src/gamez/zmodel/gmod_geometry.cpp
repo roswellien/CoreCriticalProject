@@ -387,6 +387,10 @@ std::vector<cc::geometry::Material> copy_rigid_materials(
 }
 
 platform::ModelDrawContext current_model_context(zcls::Node &node) {
+    return current_model_context(node, node.model);
+}
+
+platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *model) {
     auto &stack = zmth::matrix_stack();
     const auto &projection = zmth::projection();
     platform::ModelDrawContext context;
@@ -409,7 +413,6 @@ platform::ModelDrawContext current_model_context(zcls::Node &node) {
     }
     // Ours (#971): a cockpit root usually has no model of its own; it then
     // counts as an ordinary, empty model.
-    const Model *model = node.model;
     context.ordinary = !model || model->count(0) == 0;
     context.morphing = model && model->count(0x20) != 0;
     context.overlay = draw_state().overlay != 0;
@@ -487,5 +490,28 @@ bool submit_geometry(zcls::Node &node) {
         cc::geometry::Submission::submitted)
         return unsupported();
     return true;
+}
+bool submit_detail_walls(zcls::Node &node, const Model &walls,
+                         const std::shared_ptr<const cc::geometry::Resource> &resource) {
+    auto *renderer = zvid::render3d();
+    if (!renderer || !resource) return false;
+    PreserveFloat preserve;
+    // Stock model packets do not carry sky state; the sky stays on the CPU path.
+    if (zvid::draw_state().native_sky) return false;
+    if (!zmth::matrix_stack().top) return false;
+    // The context describes the carved walls model, not the node's own one.
+    platform::ModelDrawContext context = current_model_context(node, &walls);
+    const cc::geometry::Fog fog_state = current_geometry_fog();
+    context.draw_only_detail = true;
+    if (context.morphing || context.overlay || context.second_pass || !context.ordinary)
+        return false;
+    // Textures load lazily; recheck the (few) materials every draw.
+    for (std::uint32_t index = 0; index < walls.count(0x10); ++index)
+        if (!raw_polygon_supported(walls.polygons[index])) return false;
+    if (!far_plane_safe(*resource, context, draw_state().clip.far_z, *renderer)) return false;
+    const auto materials = copy_rigid_materials(walls, *resource);
+    return zvid::submit_model_geometry_for_current_view(renderer, resource, context, materials,
+                                                        fog_state) ==
+           cc::geometry::Submission::submitted;
 }
 } // namespace zmod

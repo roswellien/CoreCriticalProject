@@ -39,6 +39,7 @@
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
+#include "renderer/geometry/terrain_detail.hpp"
 #include "renderer/headlight_original_binding.hpp"
 #include "renderer/headlight_spotlight.hpp"
 #include "renderer/material_normals.hpp"
@@ -82,6 +83,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <charconv>
 #include <cstdarg>
 #include <cmath>
+#include <map>
 #include <chrono>
 #include <unordered_set>
 #include <set>
@@ -454,6 +456,42 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
   return pixels;
 }
 
+// Ours (#1003, #1011): the draw-only terrain meshes as sun shadow sources. The
+// loading thread cuts each mesh into 40 m tiles (cc::geometry::shadow_tiles);
+// the renderer makes casters from them only once the mesh matches the game's
+// model in the current world, which is known once the model has been drawn
+// (looked up) at least once, so the casters and their video memory exist only
+// for the operation being played even when every operation's sidecar is
+// given.
+std::vector<vk::Renderer::TerrainShadowSource> terrain_shadow_sources(
+    const cc::geometry::TerrainDetail &detail) {
+  std::vector<vk::Renderer::TerrainShadowSource> sources;
+  for (const auto &slot : detail.slots()) {
+    vk::Renderer::TerrainShadowSource source;
+    source.slot = slot;
+    sources.push_back(std::move(source));
+  }
+  return sources;
+}
+
+cc::geometry::TerrainDetail load_terrain_detail(const std::vector<std::string> &paths) {
+  if (paths.empty())
+    return {};
+  auto detail = cc::geometry::TerrainDetail::load(
+      paths, [](bool error, const std::string &message) {
+        if (error)
+          MW3_LOG(E, "[TERRAIN-DETAIL] %s\n", message.c_str());
+        else
+          MW3_LOG(I, "[TERRAIN-DETAIL] %s\n", message.c_str());
+      });
+  for (const auto &path : paths)
+    MW3_LOG(I, "[TERRAIN-DETAIL] checked sidecar %s\n", path.c_str());
+  MW3_LOG(I, "[TERRAIN-DETAIL] %zu refined terrain models in %zu sidecars; meshes load "
+             "on their own thread when their operation's world loads\n",
+          detail.model_count(), detail.file_count());
+  return detail;
+}
+
 cc::geometry::Mode parse_geometry(const std::string &mode) {
   if (mode == "legacy")
     return cc::geometry::Mode::legacy;
@@ -518,6 +556,7 @@ public:
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
+        terrain_detail_(load_terrain_detail(assets.terrain_detail)),
         prepared_cache_enabled_(bridge_config_.prepared_cache),
         local_staging_budget_(local_staging_budget) {
     if (!local_staging_budget_ || local_staging_budget_ > staging::native_budget_bytes)
@@ -579,7 +618,9 @@ public:
     observation_session_ = zcls::observe_zbd_sources(std::move(requests));
     // The callback looks up the bound receiver at the call site. A renderer
     // being constructed or retired cannot intercept another receiver's frame.
+    blast_sheet_textures_.fill(-1);
     start_blast_sheet_decode();
+    log_blast_state_if_changed();
     zrndr::flare_hooks().world = [](const ::platform::ProducerView &view,
                                    int32_t first, int32_t end) {
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
@@ -1200,21 +1241,134 @@ public:
     }
     missile_nozzles_frame_ = presented_frames_.load();
   }
-  // Ours (#939): modern big blasts. The blast frames are recognised through
-  // the effect-light catalog, which comes with dynamic lighting; without it
-  // the game keeps its original blast sprite.
+  // Ours (#939, #1049): enhanced explosions. Loading eligibility is separate
+  // from active replacement: active replacement requires a valid request,
+  // loaded visual catalog, all seven valid sheet handles, and completed GPU
+  // upload receipts.
+  bool enhanced_explosions_requested() const {
+    return !bridge_config_.enhanced_explosions_catalog.empty();
+  }
+  bool blast_sheets_loading_eligible() const {
+    return enhanced_explosions_requested() &&
+           active_blast_catalog() != nullptr &&
+           !bridge_config_.blast_sheets.empty();
+  }
+  bool is_blast_sheet_texture_key(std::uint64_t key) const {
+    for (const auto handle : blast_sheet_textures_) {
+      if (handle >= 0 && std::uint64_t(handle) * 2 + 1 == key)
+        return true;
+    }
+    return false;
+  }
+  bool blast_sheets_have_all_receipts() const {
+    if (!blast_sheets_loading_eligible())
+      return false;
+    if (blast_sheets_state_ != BlastSheetsState::prepared &&
+        blast_sheets_state_ != BlastSheetsState::ready)
+      return false;
+    for (const auto handle : blast_sheet_textures_) {
+      if (handle < 0 || std::size_t(handle) >= textures_.size())
+        return false;
+      const auto &entry = textures_[std::size_t(handle)];
+      if (entry.pixels.empty() || entry.width == 0 || entry.height == 0)
+        return false;
+      const std::uint64_t key = std::uint64_t(handle) * 2 + 1;
+      const auto found = submitted_textures_.find(key);
+      if (found == submitted_textures_.end() ||
+          found->second != std::array<std::uint64_t, 3>{entry.version, entry.width, entry.height})
+        return false;
+    }
+    return true;
+  }
+  bool blast_sheets_preload_eligible() const {
+    return mission_world_loaded_ && blast_sheets_loading_eligible() &&
+           (blast_sheets_state_ == BlastSheetsState::prepared ||
+            blast_sheets_state_ == BlastSheetsState::ready) &&
+           !blast_sheets_have_all_receipts();
+  }
+  void log_blast_state_if_changed() {
+    const bool requested = enhanced_explosions_requested();
+    const bool effective = wants_modern_blasts();
+    const char *reason = (!requested || effective) ? "none" : blast_fallback_reason_;
+    if (blast_logged_state_valid_ &&
+        blast_logged_requested_ == requested &&
+        blast_logged_effective_ == effective &&
+        std::strcmp(blast_logged_reason_, reason) == 0)
+      return;
+    blast_logged_state_valid_ = true;
+    blast_logged_requested_ = requested;
+    blast_logged_effective_ = effective;
+    blast_logged_reason_ = reason;
+    MW3_LOG(I, "[ENHANCED_EXPLOSIONS] requested=%d effective=%d reason=%s\n",
+            requested ? 1 : 0, effective ? 1 : 0, reason);
+  }
+  void invalidate_blast_sheets_readiness(const char *reason) {
+    const bool was_ready = blast_sheets_state_ == BlastSheetsState::ready;
+    if (was_ready)
+      blast_sheets_state_ = BlastSheetsState::prepared;
+    blast_tracker_.clear();
+    fire_tracker_.clear();
+    if (was_ready) {
+      blast_fallback_reason_ = reason;
+      log_blast_state_if_changed();
+    }
+  }
+  void refresh_blast_sheets_readiness() {
+    if (blast_sheets_state_ != BlastSheetsState::prepared &&
+        blast_sheets_state_ != BlastSheetsState::ready)
+      return;
+    if (blast_sheets_have_all_receipts()) {
+      blast_sheets_state_ = BlastSheetsState::ready;
+      blast_fallback_reason_ = "none";
+    } else {
+      blast_sheets_state_ = BlastSheetsState::prepared;
+      blast_tracker_.clear();
+      fire_tracker_.clear();
+      blast_fallback_reason_ = "preload-incomplete";
+    }
+    log_blast_state_if_changed();
+  }
+  void sync_freed_texture_receipts() {
+    if (!renderer_)
+      return;
+    bool blast_receipt_lost = false;
+    for (const auto freed_key : renderer_->take_freed_texture_keys()) {
+      if (submitted_textures_.erase(freed_key)) {
+        if (is_blast_sheet_texture_key(freed_key))
+          blast_receipt_lost = true;
+        else
+          receipts_to_restore_.insert(freed_key);
+      }
+    }
+    if (blast_receipt_lost)
+      invalidate_blast_sheets_readiness("receipt-lost");
+  }
   bool wants_modern_blasts() const override {
-    return bridge_config_.effect_lights && !local_catalog_.empty();
+    return !reset_pending_ &&
+           blast_sheets_state_ == BlastSheetsState::ready &&
+           blast_sheets_have_all_receipts();
   }
   std::size_t take_blasts(::platform::Blast *out, std::size_t capacity) override {
+    sync_freed_texture_receipts();
+    if (!wants_modern_blasts()) {
+      blast_tracker_.clear();
+      return 0;
+    }
     return blast_tracker_.take(out, capacity);
   }
   std::size_t burning_fires(::platform::Blast *out, std::size_t capacity) override {
-    if (!wants_modern_blasts() || !blast_sheets_ready())
+    sync_freed_texture_receipts();
+    if (!wants_modern_blasts()) {
+      fire_tracker_.clear();
       return 0;
+    }
     return fire_tracker_.live(out, capacity, local_time_);
   }
   void wreck_fire_areas(const ::platform::Blast *areas, std::size_t count) override {
+    if (!wants_modern_blasts()) {
+      fire_tracker_.clear();
+      return;
+    }
     fire_tracker_.set_wreck_areas(areas, count);
   }
   void note_blast(const char *line) override {
@@ -1223,50 +1377,67 @@ public:
       MW3_LOG(I, "[BLAST] %s\n", line);
     }
   }
-  // Blasts draw from the sheets only once they are on the GPU. They get there
-  // during a mission load (prepare_blast_sheets and the mission preload), never
-  // mid-fight: creating and uploading seven large sheets at the first blast
-  // stalled the game for about 0.4 s.
+  // Blasts draw from the sheets only once all seven handles are valid and have
+  // completed GPU upload receipts from mission preload, never mid-fight.
   bool blast_sheets_ready() override {
-    return blast_sheets_state_ == BlastSheetsState::ready;
+    sync_freed_texture_receipts();
+    return wants_modern_blasts();
   }
-  // Reading the sheet files starts with the renderer, so they are usually in
-  // memory before the first mission finishes loading.
+  // Reading the sheet files starts with the renderer only on a valid request
+  // with both a loaded visual catalog and a sheet directory.
   void start_blast_sheet_decode() {
-    if (blast_sheets_state_ != BlastSheetsState::not_started || bridge_config_.blast_sheets.empty())
+    if (blast_sheets_state_ != BlastSheetsState::not_started)
       return;
+    if (!enhanced_explosions_requested() || !active_blast_catalog())
+      return;
+    if (bridge_config_.blast_sheets.empty()) {
+      blast_fallback_reason_ = "sheets-dir-missing";
+      blast_sheets_state_ = BlastSheetsState::failed;
+      return;
+    }
     const auto folder = std::filesystem::u8path(bridge_config_.blast_sheets);
     blast_sheet_loading_ = std::async(std::launch::async, [folder] {
       return mw34::blasts::load_blast_sheet_images(folder);
     });
     blast_sheets_state_ = BlastSheetsState::loading;
+    blast_fallback_reason_ = "sheets-loading";
   }
   // Runs during a mission load, where waiting is fine: finishes the read and
   // makes the sheet textures, which the mission preload then uploads.
   void prepare_blast_sheets() {
-    if (blast_sheets_state_ != BlastSheetsState::loading || !wants_modern_blasts())
+    if (blast_sheets_state_ != BlastSheetsState::loading || !blast_sheets_loading_eligible())
       return;
-    // The sheets are optional art: a bad folder is reported once and the
-    // blasts keep their procedural look.
+    // The sheets are optional art: a bad folder falls back cleanly to stock.
     // No handle yet: a failed load must not release texture 0.
     blast_sheet_textures_.fill(-1);
     try {
       const auto images = blast_sheet_loading_.get();
+      if (images.size() != blast_sheet_textures_.size())
+        throw std::runtime_error("incomplete blast sheet set");
       for (std::size_t index = 0; index < images.size(); ++index) {
+        if (!images[index])
+          throw std::runtime_error("missing decoded blast sheet");
         const auto &image = *images[index];
-        blast_sheet_textures_[index] =
+        const int32_t handle =
             create_texture(int(image.width), int(image.height),
                            reinterpret_cast<const uint8_t *>(image.pixels.data()), 1);
+        if (handle < 0 || std::size_t(handle) >= textures_.size() ||
+            textures_[std::size_t(handle)].pixels.empty())
+          throw std::runtime_error("invalid blast sheet texture handle");
+        blast_sheet_textures_[index] = handle;
       }
-      blast_sheets_state_ = BlastSheetsState::ready;
-      MW3_LOG(I, "[BLAST_SHEETS] loaded %zu sheets from %s\n", images.size(),
-              bridge_config_.blast_sheets.c_str());
-    } catch (const std::exception &error) {
+      blast_sheets_state_ = BlastSheetsState::prepared;
+      blast_fallback_reason_ = "sheets-pending-upload";
+      MW3_LOG(I, "[BLAST_SHEETS] prepared %zu sheets\n", images.size());
+      log_blast_state_if_changed();
+    } catch (const std::exception &) {
       for (const auto handle : blast_sheet_textures_)
         if (handle >= 0) release_texture(handle);
       blast_sheet_textures_.fill(-1);
       blast_sheets_state_ = BlastSheetsState::failed;
-      MW3_LOG(W, "[BLAST_SHEETS] not used: %s\n", error.what());
+      blast_fallback_reason_ = "sheets-load-failed";
+      MW3_LOG(W, "[BLAST_SHEETS] unavailable reason=%s\n", blast_fallback_reason_);
+      log_blast_state_if_changed();
     }
   }
   void note_effect_script(const char *name) override {
@@ -1422,6 +1593,10 @@ public:
     mission_world_loaded_ = world_loaded;
     if (world_loaded)
       prepare_blast_sheets();  // before mission_changed, whose preload uploads them
+    // Before mission_changed too, whose texture preparation takes most of the
+    // mission load: the sidecar loads on its own thread meanwhile.
+    if (world_loaded)
+      prefetch_terrain_detail();
     mission_changed(identity);
     scenery_drawn_.clear();
     if (!scenery_placeholder_enabled_ || !world_loaded)
@@ -1444,6 +1619,23 @@ public:
             int(identity.world_index), int(identity.number), verified, scenery_placeholder::replacement_count);
     if (verified != scenery_placeholder::replacement_count)
       MW3_LOG(W, "[SCENERY_PLACEHOLDER] c1 archive or slot proof unavailable; using stock scenery\n");
+  }
+  // Ours (#1011): starts loading the carved terrain of the world that has
+  // just loaded, matched by its models' contents, so the sidecar is read
+  // during the rest of the mission preparation rather than at the first
+  // terrain draw. Never waits; a load still running when the mission starts
+  // only makes the carved walls appear a little later.
+  void prefetch_terrain_detail() const {
+    if (terrain_detail_.empty())
+      return;
+    std::vector<cc::geometry::ModelIdentity> world;
+    for (const auto &model : zmod::models().slots)
+      if (model.vertices && model.polygons)
+        world.push_back({model.vertices, model.count(0x14), model.count(0x10)});
+    terrain_detail_.prefetch(world);
+  }
+  bool enhanced_campaign_lighting() const noexcept override {
+    return campaign_enabled_ && base_lighting_.enabled;
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
@@ -1655,6 +1847,7 @@ public:
     first_world_preload_pending_ = false;
     prepared_preload_pending_ = true;
     reset_pending_ = true;
+    invalidate_blast_sheets_readiness("renderer-reset");
     prepared_.clear_skin_cache();
     retire_skin_textures();
     release_cockpit_picture_textures();
@@ -1767,6 +1960,10 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+    if (!terrain_detail_.empty())
+      MW3_LOG(I, "[TERRAIN-DETAIL] %llu successful terrain detail lookups; %zu available refined models; %llu GPU model draws (all models)\n",
+              (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
+              (unsigned long long)geometry_statistics_.submitted_models);
     const auto quality = quality_statistics();
     MW3_LOG(
         I,
@@ -2171,7 +2368,7 @@ public:
     // colour's alpha fades the whole sprite.
     if (state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastSheet) {
       const std::size_t sheet = state.effect_sprite.sheet;
-      if (blast_sheets_state_ != BlastSheetsState::ready || sheet >= blast_sheet_textures_.size())
+      if (!wants_modern_blasts() || sheet >= blast_sheet_textures_.size())
         return;
       DrawState frame = state;
       frame.blend = true;
@@ -2219,6 +2416,8 @@ public:
     const bool blast_fire = state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastFire;
     const bool blast_smoke = state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastSmoke;
     if (blast_fire || blast_smoke) {
+      if (!wants_modern_blasts())
+        return;
       DrawState particle = state;
       particle.blend = true;
       particle.additive = blast_fire;
@@ -2248,22 +2447,6 @@ public:
       append_draw(primitive, submitted, count, particle, false);
       return;
     }
-    // Ours (#939): with modern blasts the original blast sprite is not drawn.
-    // It is still observed, so the new blast is found and its light remains.
-    if (wants_modern_blasts() && is_blast_sprite(state)) {
-      local_lights_observe(vertices, count, state);
-      return;
-    }
-    // ... and so is a burning wreck's fire once the flipbook sheets are on the
-    // GPU: the game side draws looping flames there (burning_fires). Its light
-    // stays, from the same observation. The same fire sprite where a weapon
-    // hit a living mech is not a wreck's (FireTracker) and is drawn as it is.
-    bool observed = false;
-    if (wants_modern_blasts() && blast_sheets_ready() && is_burning_fire_sprite(state)) {
-      observed = true;
-      if (local_lights_observe(vertices, count, state))
-        return;
-    }
     // Ours (#895): missile exhaust flames are drawn by the shader from their
     // UVs, adding light over the scene without writing depth.
     if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust) {
@@ -2287,8 +2470,10 @@ public:
       shade_trail_puff(vertices, shaded, state.effect_sprite.life_fraction);
       submitted = shaded;
     }
-    if (!observed)
-      local_lights_observe(submitted, count, state);
+    // Ours (#939, #1049): observe each sprite once for lighting and/or enhanced
+    // explosions, hiding only accepted blast or wreck-fire replacements.
+    if (local_lights_observe(submitted, count, state))
+      return;
     append_draw(primitive, submitted, count, state,
                 state.sharp || (state.depth_always &&
                                 !authenticated_deferred_world_draw()));
@@ -3425,10 +3610,14 @@ private:
         vk::Renderer::ColorTarget::rgba8, std::move(source), quality_,
         !prepared_.empty() || geometry_mode_ != cc::geometry::Mode::legacy ||
             lighting_.enabled,
-        display_lighting(), geometry_mode_ != cc::geometry::Mode::legacy,
+        display_lighting(),
+        // #1003: draw-only terrain walls use the native geometry shaders
+        // even when the original models stay on the CPU path.
+        geometry_mode_ != cc::geometry::Mode::legacy || !terrain_detail_.empty(),
         bridge_config_);
     renderer_->set_health_session(health_session_);
     renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
+    renderer_->set_terrain_shadow_sources(terrain_shadow_sources(terrain_detail_));
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -3462,6 +3651,7 @@ private:
       if (benchmark_run_) renderer_->memory_pressure = pressure;
       submitted_textures_.clear();
       receipts_to_restore_.clear();
+      invalidate_blast_sheets_readiness("renderer-reset");
       window_bound_ = false;
       resident_width_ = resident_height_ = 0;
       scene_ = {};
@@ -3807,7 +3997,9 @@ private:
     const bool world_normals = surface_normals_.preload_pending &&
                                lighting_.enabled && lighting_.normals;
     const bool prepared_assets = prepared_preload_pending_ && !prepared_.empty();
-    if (!surface_normals_.preload_pending && !prepared_preload_pending_)
+    const bool blast_sheets_pending = blast_sheets_preload_eligible();
+    if (!surface_normals_.preload_pending && !prepared_preload_pending_ &&
+        !blast_sheets_pending)
       return;
     surface_normals_.preload_pending = false;
     prepared_preload_pending_ = false;
@@ -4030,9 +4222,14 @@ private:
       }
       // A renderer reset forgets every upload, so the sheets go up again with
       // each mission's preload rather than at that mission's first blast.
-      if (blast_sheets_state_ == BlastSheetsState::ready)
+      if (blast_sheets_loading_eligible() &&
+          (blast_sheets_state_ == BlastSheetsState::prepared ||
+           blast_sheets_state_ == BlastSheetsState::ready))
         for (const auto handle : blast_sheet_textures_) {
           if (renderer_->preload_stopped())
+            break;
+          if (handle < 0 || std::size_t(handle) >= textures_.size() ||
+              textures_[std::size_t(handle)].pixels.empty())
             break;
           preload_texture_handle(handle, PreloadTextureStage::effects, pending_receipts);
         }
@@ -4064,6 +4261,7 @@ private:
     } catch (const std::bad_alloc &) {
       renderer_->stop_preload_host_allocation();
     }
+    refresh_blast_sheets_readiness();
     preload_test_state_.prepared_staged_bytes += prepared_bytes;
     preload_test_state_.world_normal_staged_bytes += world_bytes;
     preload_test_state_.native_staged_bytes += native_bytes;
@@ -4099,9 +4297,7 @@ private:
     // pixels again, which this frontend keeps for every live texture. The
     // receipt comes back once they are sent, so later frames don't copy them
     // again; if that upload fails too, the renderer reports the key again.
-    for (const auto freed_key : renderer_->take_freed_texture_keys())
-      if (submitted_textures_.erase(freed_key))
-        receipts_to_restore_.insert(freed_key);
+    sync_freed_texture_receipts();
     auto &entry = textures_.at(handle);
     if (entry.pixels.empty()) {
       throw std::runtime_error("mw3-re draw references a released texture");
@@ -4231,6 +4427,9 @@ private:
   PreparedModels prepared_;
   const cc::geometry::Mode geometry_mode_;
   const bool geometry_debug_;
+  const cc::geometry::TerrainDetail terrain_detail_;
+  // How many stock terrain models drew the refined mesh, for the shutdown log.
+  mutable uint64_t terrain_detail_models_{};
   cc::geometry::Statistics geometry_statistics_;
   struct NativeGeometry {
     std::weak_ptr<const cc::geometry::Resource> source;
@@ -4406,6 +4605,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
   // An older launcher passes no flag: the exhaust stays on, as its setting's default.
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
+  config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;
   config.blast_sheets = assets.blast_sheets;
   config.world_rain = assets.world_rain_explicit && assets.world_rain;
   config.canopy_drops = config.world_rain && assets.canopy_drops;

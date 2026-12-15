@@ -78,6 +78,8 @@ public sealed class InstallAndTest
         RequireGameClosed();
         RequireCheckedBytes(export);
         await bridge.CheckPackAsync(export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation);
+        // Keep the bytes stable from the final hash check through the installer read.
+        using var archiveGuard = new FileStream(export.Archive, FileMode.Open, FileAccess.Read, FileShare.Read);
         RequireCheckedBytes(export);
         cancellation.ThrowIfCancellationRequested();
 

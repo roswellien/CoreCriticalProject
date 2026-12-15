@@ -805,6 +805,15 @@ std::shared_ptr<const mw34::native_fixtures::Observation> deferred_fixture_obser
 
 // Producer-owned local light state; packets receive only the fixed Uniform.
 mw34::effects::Catalog local_catalog_;
+// Visual-only enhanced explosions catalog (#1049); empty when sharing
+// local_catalog_ or when enhanced explosions are inactive.
+mw34::effects::Catalog blast_own_catalog_;
+bool blast_shares_local_catalog_{};
+const char *blast_fallback_reason_{"none"};
+bool blast_logged_state_valid_{};
+bool blast_logged_requested_{};
+bool blast_logged_effective_{};
+const char *blast_logged_reason_{"none"};
 mw34::effects::ObservedLights local_observed_;
 // Big blasts seen starting, waiting for the game side (#939).
 mw34::blasts::BlastTracker blast_tracker_;
@@ -814,10 +823,10 @@ mw34::blasts::FireTracker fire_tracker_;
 std::map<std::string, std::uint64_t> effect_scripts_;
 // [BLAST] lines written so far; the log stops at 400 so a long fight cannot flood it.
 unsigned blast_lines_logged_ = 0;
-// The explosion flipbook sheets (#939): read on a worker thread the first time
-// the game asks for them, then made into textures. Ready, failed (logged once
-// and never retried) or still loading.
-enum class BlastSheetsState : std::uint8_t { not_started, loading, ready, failed };
+// The explosion flipbook sheets (#939, #1049): decoded asynchronously on valid
+// request, prepared into texture handles on mission load, and ready only once
+// all seven handles have completed GPU upload receipts.
+enum class BlastSheetsState : std::uint8_t { not_started, loading, prepared, ready, failed };
 BlastSheetsState blast_sheets_state_ = BlastSheetsState::not_started;
 std::future<mw34::blasts::BlastSheetImages> blast_sheet_loading_;
 std::array<int32_t, ::platform::kBlastSheetCount> blast_sheet_textures_{};
@@ -866,23 +875,13 @@ std::uint64_t local_observations_{}, local_native_peak_{}, local_packet_peak_{};
 // only, like the counters above; never reset, so each texture warns once per run.
 mw34::effects::SkipReport local_skips_;
 
-void local_lights_load() {
-  if (!bridge_config_.effect_lights) {
-    if (bridge_config_.mech_headlights)
-      MW3_LOG(I, "[HEADLIGHTS] inactive: local lights disabled\n");
-    return;
-  }
-  VisualFloatScope guard;
-  if (!lighting_.enabled || bridge_config_.effect_light_catalog.empty())
-    throw std::runtime_error("Local lights require lighting and a catalog");
-  std::ifstream stream(
-      std::filesystem::u8path(bridge_config_.effect_light_catalog),
-      std::ios::binary);
+mw34::effects::Catalog compose_effect_catalog(const std::string &catalog_path) const {
+  std::ifstream stream(std::filesystem::u8path(catalog_path), std::ios::binary);
   if (!stream)
     throw std::runtime_error("effect light catalog missing");
   auto composed = mw34::effects::read_catalog(stream);
   std::set<std::filesystem::path> catalog_paths{
-      std::filesystem::u8path(bridge_config_.effect_light_catalog).lexically_normal()};
+      std::filesystem::u8path(catalog_path).lexically_normal()};
   if (environment_) {
     for (const auto &[region, resources] : environment_->resources) {
       const auto effects = resources.find(::platform::prepared::EnvironmentRole::effects);
@@ -898,29 +897,84 @@ void local_lights_load() {
           composed, mw34::effects::read_catalog(pack));
     }
   }
-  local_catalog_ = std::move(composed);
-  local_flame_brightness_.clear();
-  if (!bridge_config_.mech_headlights)
-    return;
-  if (bridge_config_.stock_headlights.empty()) {
-    MW3_LOG(I, "[HEADLIGHTS] inactive: no stock catalog selected\n");
-    return;
+  return composed;
+}
+
+const mw34::effects::Catalog *active_blast_catalog() const {
+  if (blast_shares_local_catalog_)
+    return local_catalog_.empty() ? nullptr : &local_catalog_;
+  return blast_own_catalog_.empty() ? nullptr : &blast_own_catalog_;
+}
+
+void local_lights_load() {
+  if (bridge_config_.effect_lights) {
+    VisualFloatScope guard;
+    if (!lighting_.enabled || bridge_config_.effect_light_catalog.empty())
+      throw std::runtime_error("Local lights require lighting and a catalog");
+    local_catalog_ = compose_effect_catalog(bridge_config_.effect_light_catalog);
+    local_flame_brightness_.clear();
+    if (bridge_config_.mech_headlights) {
+      if (bridge_config_.stock_headlights.empty()) {
+        MW3_LOG(I, "[HEADLIGHTS] inactive: no stock catalog selected\n");
+      } else {
+        std::ifstream catalog(std::filesystem::u8path(bridge_config_.stock_headlights),
+                              std::ios::binary);
+        if (!catalog)
+          throw std::runtime_error("Headlights: cannot open stock catalog");
+        headlight_catalog_ = mw34::headlights::read_stock_catalog(catalog);
+        if (bridge_config_.headlight_bindings.empty()) {
+          MW3_LOG(I, "[HEADLIGHTS] inactive: no input binding selected\n");
+        } else {
+          std::ifstream bindings(std::filesystem::u8path(bridge_config_.headlight_bindings));
+          const auto binding = ::platform::HeadlightBinding::read(bindings, zin::kKeys);
+          headlight_key_ = binding.key;
+          headlight_mouse_ = binding.mouse;
+          if ((!headlight_key_ && !headlight_mouse_) || headlight_catalog_.empty())
+            MW3_LOG(I, "[HEADLIGHTS] inactive: no keyboard or mouse binding, or no stock profile\n");
+        }
+      }
+    }
+  } else if (bridge_config_.mech_headlights) {
+    MW3_LOG(I, "[HEADLIGHTS] inactive: local lights disabled\n");
   }
-  std::ifstream catalog(std::filesystem::u8path(bridge_config_.stock_headlights),
-                        std::ios::binary);
-  if (!catalog)
-    throw std::runtime_error("Headlights: cannot open stock catalog");
-  headlight_catalog_ = mw34::headlights::read_stock_catalog(catalog);
-  if (bridge_config_.headlight_bindings.empty()) {
-    MW3_LOG(I, "[HEADLIGHTS] inactive: no input binding selected\n");
+
+  // Enhanced explosions (#1049): optional visual consumer, independent of
+  // dynamic lighting. Share the composed lighting catalog when the normalized
+  // paths agree; otherwise compose separately and retain stock on failure
+  // without disabling working effect lights.
+  blast_own_catalog_.clear();
+  blast_shares_local_catalog_ = false;
+  blast_fallback_reason_ = "none";
+  if (bridge_config_.enhanced_explosions_catalog.empty())
     return;
+  VisualFloatScope guard;
+  try {
+    const auto visual_path =
+        std::filesystem::u8path(bridge_config_.enhanced_explosions_catalog).lexically_normal();
+    blast_shares_local_catalog_ =
+        bridge_config_.effect_lights && !local_catalog_.empty() &&
+        std::filesystem::u8path(bridge_config_.effect_light_catalog).lexically_normal() == visual_path;
+    if (!blast_shares_local_catalog_) {
+      std::ifstream probe(visual_path, std::ios::binary);
+      if (!probe) {
+        blast_fallback_reason_ = "catalog-missing";
+        return;
+      }
+      probe.close();
+      blast_own_catalog_ = compose_effect_catalog(bridge_config_.enhanced_explosions_catalog);
+    }
+    const auto &catalog = blast_shares_local_catalog_ ? local_catalog_ : blast_own_catalog_;
+    if (std::none_of(catalog.begin(), catalog.end(), [](const auto &entry) {
+          return mw34::blasts::is_blast(entry.second);
+        })) {
+      blast_shares_local_catalog_ = false;
+      blast_own_catalog_.clear();
+      blast_fallback_reason_ = "catalog-no-blasts";
+    }
+  } catch (const std::exception &) {
+    blast_own_catalog_.clear();
+    blast_fallback_reason_ = "catalog-invalid";
   }
-  std::ifstream bindings(std::filesystem::u8path(bridge_config_.headlight_bindings));
-  const auto binding = ::platform::HeadlightBinding::read(bindings, zin::kKeys);
-  headlight_key_ = binding.key;
-  headlight_mouse_ = binding.mouse;
-  if ((!headlight_key_ && !headlight_mouse_) || headlight_catalog_.empty())
-    MW3_LOG(I, "[HEADLIGHTS] inactive: no keyboard or mouse binding, or no stock profile\n");
 }
 
 uint32_t headlight_wheel_mask() const override {
@@ -1280,13 +1334,16 @@ void local_lights_begin() {
   local_fixture_sources_.clear();
   local_active_ = false;
   local_native_.clear();
+  sync_freed_texture_receipts();
   // The strict warm-up views populate render resources only. Their camera
   // and wall-clock time must not seed the tick-zero lighting selection.
   if (benchmark_run_ && benchmark_run_->strict() && !benchmark_run_->armed())
     return;
   // A multiplayer or IA map has no campaign profile. Admit its camera's
   // world pass, since the preceding fade and tint passes have no projection.
-  if (!bridge_config_.effect_lights ||
+  const bool need_lights = bridge_config_.effect_lights;
+  const bool need_blasts = wants_modern_blasts();
+  if ((!need_lights && !need_blasts) ||
       (current_mission_id_.empty() &&
        !(mission_world_loaded_ && zvid::capture_producer_view().present)))
     return;
@@ -1312,7 +1369,7 @@ void local_lights_begin() {
   local_time_ = benchmark_time_.value_or(ztimer::state().total_scaled);
   if (!std::isfinite(local_time_) || local_time_ < 0.0)
     throw std::runtime_error("Local lights: invalid time");
-  if (bridge_config_.fixture_lights) {
+  if (need_lights && bridge_config_.fixture_lights) {
     local_native_ = mw34::effects::collect_native_lights(zmod::light_list());
     local_native_peak_ = std::max(local_native_peak_,
                                   static_cast<uint64_t>(local_native_.size()));
@@ -1320,17 +1377,36 @@ void local_lights_begin() {
   local_active_ = true;
 }
 
-// True when the sprite is a burning wreck's fire the game side draws flames
-// for (#939): the caller then leaves the sprite out.
+// Observes one world sprite draw for lighting and/or enhanced explosions (#939, #1049).
+// Returns true only when the sprite is an accepted blast or wreck-fire replacement
+// that the caller should suppress from the stock draw list.
 bool local_lights_observe(const TLVertex *vertices, int count,
                           const DrawState &state) {
-  if (!bridge_config_.effect_lights || !local_active_ || state.sharp ||
+  const bool lights_on = bridge_config_.effect_lights && !local_catalog_.empty();
+  const bool blasts_on = wants_modern_blasts();
+  if ((!lights_on && !blasts_on) || !local_active_ || state.sharp ||
       state.texture < 0 ||
       state.texture >= static_cast<int>(textures_.size()) || count <= 0) {
     return false;
   }
-  auto it = local_catalog_.find(textures_[state.texture].surface_key);
-  if (it == local_catalog_.end()) {
+  const auto &slot = textures_[state.texture];
+  const mw34::effects::Emitter *light_emitter = nullptr;
+  if (lights_on) {
+    const auto it = local_catalog_.find(slot.surface_key);
+    if (it != local_catalog_.end())
+      light_emitter = &it->second;
+  }
+  const mw34::effects::Emitter *blast_emitter = nullptr;
+  if (blasts_on) {
+    if (const auto *catalog = active_blast_catalog()) {
+      const auto it = catalog->find(slot.surface_key);
+      if (it != catalog->end() &&
+          (mw34::blasts::is_blast(it->second) ||
+           mw34::blasts::is_burning_fire(it->second)))
+        blast_emitter = &it->second;
+    }
+  }
+  if (!light_emitter && !blast_emitter) {
     return false;
   }
   if (!vertices || count > 1024) {
@@ -1348,53 +1424,42 @@ bool local_lights_observe(const TLVertex *vertices, int count,
       // One unplaceable vertex leaves this draw's glow out instead of ending the
       // game (#859); the warning names the texture so the cause can be found.
       // Unnamed textures fall back to their handle, so each still warns once.
-      const std::string &name = textures_[state.texture].name;
-      const std::string texture_name =
-          name.empty() ? "handle " + std::to_string(state.texture) : name;
-      // SkipReport already deduplicates; a call-site throttle would lose first warnings.
-      if (local_skips_.first(texture_name))
-        sdlfe::log::line(sdlfe::log::Level::warn, "%s",
-                        mw34::effects::skip_message("weapon-glow", texture_name, i, count,
-                                                   vertices[i].sx, vertices[i].sy,
-                                                   vertices[i].sz, failure)
-                            .c_str());
+      if (light_emitter) {
+        const std::string &name = slot.name;
+        const std::string texture_name =
+            name.empty() ? "handle " + std::to_string(state.texture) : name;
+        // SkipReport already deduplicates; a call-site throttle would lose first warnings.
+        if (local_skips_.first(texture_name))
+          sdlfe::log::line(sdlfe::log::Level::warn, "%s",
+                          mw34::effects::skip_message("weapon-glow", texture_name, i, count,
+                                                     vertices[i].sx, vertices[i].sy,
+                                                     vertices[i].sz, failure)
+                              .c_str());
+      }
       return false;
     }
     points.push_back(point);
   }
-  // A fire's or explosion's light follows how bright the frame now showing
-  // is (#921). The slot holds that frame's pixels; its key names the frame.
-  double flame_share = 1.0;
-  if (it->second.kind == mw34::effects::kFlameCatalogKind)
-    flame_share = local_flame_brightness_.share(textures_[state.texture].surface_key, it->second,
-                                                textures_[state.texture].pixels);
-  local_observed_.observe(it->second, points, local_time_, flame_share);
-  ++local_observations_;
-  // A big blast's frame: note where it is, so a new blast is handed to the
-  // game side's modern explosion (#939).
-  const auto sprite = mw34::blasts::sprite_size(points);
-  blast_tracker_.count_look(it->second, sprite);
-  if (mw34::blasts::is_blast(it->second))
-    blast_tracker_.observe(sprite, local_time_);
-  else if (mw34::blasts::is_burning_fire(it->second))
-    return fire_tracker_.observe(sprite, local_time_);
+  if (light_emitter) {
+    // A fire's or explosion's light follows how bright the frame now showing
+    // is (#921). The slot holds that frame's pixels; its key names the frame.
+    double flame_share = 1.0;
+    if (light_emitter->kind == mw34::effects::kFlameCatalogKind)
+      flame_share = local_flame_brightness_.share(slot.surface_key, *light_emitter,
+                                                  slot.pixels);
+    local_observed_.observe(*light_emitter, points, local_time_, flame_share);
+    ++local_observations_;
+  }
+  if (blast_emitter) {
+    // A big blast or wreck-fire frame: track and suppress only when accepted (#939, #1049).
+    const auto sprite = mw34::blasts::sprite_size(points);
+    blast_tracker_.count_look(*blast_emitter, sprite);
+    if (mw34::blasts::is_blast(*blast_emitter))
+      return blast_tracker_.observe(sprite, local_time_);
+    if (mw34::blasts::is_burning_fire(*blast_emitter))
+      return fire_tracker_.observe(sprite, local_time_);
+  }
   return false;
-}
-
-// Whether a draw is a frame of a wreck's burning fire (#939).
-bool is_burning_fire_sprite(const DrawState &state) const {
-  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
-    return false;
-  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
-  return it != local_catalog_.end() && mw34::blasts::is_burning_fire(it->second);
-}
-
-// Whether a draw is a frame of the game's big blast sprite (#939).
-bool is_blast_sprite(const DrawState &state) const {
-  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
-    return false;
-  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
-  return it != local_catalog_.end() && mw34::blasts::is_blast(it->second);
 }
 
 void local_lights_attach(vk::Scene &target) {
