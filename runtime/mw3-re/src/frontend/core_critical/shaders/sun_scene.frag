@@ -33,6 +33,10 @@ layout(set=1,binding=0,std140) uniform SunLighting {
  vec4 pomParams; vec4 pomUV; vec4 pomAtlas;
  uvec4 pomPolicy;
  vec4 hemisphere;
+ // Declared for the layout only (the vertex stages' skinning).
+ uvec4 skin;
+ // World rain (#997): wetness, porosity, unused, w = 1 when on for this draw.
+ vec4 wet;
 } sun;
 #ifdef MW34_EFFECT_LIGHTING
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
@@ -385,6 +389,12 @@ vec3 waterNormal(vec3 N,float mask) {
     float fade=1.0-smoothstep(2.0,10.0,footprint);
     return normalize(N+vec3(slope.x,0,slope.y)*(sun.detail.y*mask*fade));
 }
+// World rain (#997): smooth value noise for the wet layer's patches and streams.
+float wetHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float wetNoise(vec2 p){
+    vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);
+    return mix(mix(wetHash(i),wetHash(i+vec2(1,0)),f.x),mix(wetHash(i+vec2(0,1)),wetHash(i+vec2(1,1)),f.x),f.y);
+}
 vec3 surfaceBrdf(vec3 albedo, vec3 N, vec3 V, vec3 L, vec3 parameters) {
     float roughness = clamp(parameters.x, 0.045, 1.0);
     float reflectivity = parameters.y;
@@ -654,6 +664,84 @@ void shadeScene() {
         vec3 V=normalize(eye-worldPosition),H=normalize(V+sun.direction.xyz);
         float wetGlint=pow(max(dot(n,H),0.0),28.0)*max(dot(n,sun.direction.xyz),0.0);
         rgb+=sun.sunColor.rgb*sun.direction.w*(wetGlint*0.32*wetness);
+    }
+    // World rain (#997, renderer/world_rain.hpp): an added layer, on only while
+    // the optional world rain is on and the world is wet. Water darkens a
+    // surface by filling its pores (porous ground much, painted metal little)
+    // and lays a film on top that is smoother than the surface under it: it
+    // fills the fine relief first (the low texels of a POM height map), is
+    // thicker where the surface faces up (water runs off walls), and on steep
+    // faces gathers into thin streams running down. The film reflects the sky
+    // with a Fresnel slant and the sun sharply. wet.z is the rain clock
+    // (seconds, wrapped) for the streams.
+    if(sun.wet.w>0.5&&sun.wet.x>0.001&&!waterDetail&&sun.extra.w<=3.5){
+        vec3 eye=vec3(sun.normal0.w,sun.normal1.w,sun.normal2.w);
+        vec3 toEye=eye-worldPosition;
+        float eyeDistance=length(toEye);
+        // The cockpit's own inside (within a few metres of the eye) is under
+        // the canopy and stays dry.
+        float exposed=smoothstep(3.0,5.0,eyeDistance);
+        float wet=clamp(sun.wet.x,0.0,1.0)*exposed,porosity=clamp(sun.wet.y,0.0,1.0);
+        // While the world soaks, some patches are a little behind others.
+        float patchy=wetNoise(worldPosition.xz*0.11)*0.6+wetNoise(worldPosition.xz*0.37)*0.4;
+        wet*=clamp(1.15-0.5*patchy*(1.0-wet),0.0,1.0);
+        float up=smoothstep(0.0,0.85,N.y);
+        // Relief: the low texels of a POM height map hold water first.
+        float relief=1.0;
+        if(sun.pomParams.x>0.5){
+            float height=textureGrad(heightMap,uv,duv1,duv2).r;
+            relief=mix(1.25,0.7,smoothstep(0.25,0.75,height));
+        }
+        float soak=wet*mix(0.25,1.0,porosity);
+        // Wet porous colour is darker and a little more saturated.
+        vec3 dry=rgb;
+        float lum=dot(dry,vec3(0.2126,0.7152,0.0722));
+        float minCh=min(dry.r,min(dry.g,dry.b));
+        float delta=lum-minCh;
+        float extra=delta>1e-6?min(0.25*soak,max(minCh,0.0)/delta):0.0;
+        rgb=mix(vec3(lum),dry,1.0+extra)*mix(1.0,0.42,soak);
+        rgb=max(rgb,vec3(0.0));
+        float film=clamp(wet*mix(0.3,1.0,up)*mix(1.0,0.55,porosity)*relief,0.0,1.0);
+        // Streams on steep faces: thin vertical lines that crawl down.
+        float steep=1.0-up;
+        float streams=0.0;
+        // Not on mechs (wet.w 2): they move, and world-fixed streams would
+        // slide over them.
+        if(steep>0.05&&wet>0.2&&sun.wet.w<1.5){
+            vec2 across=vec2(dot(worldPosition.xz,vec2(0.8,0.6)),dot(worldPosition.xz,vec2(-0.6,0.8)));
+            float column=across.x*3.1+across.y*1.7;
+            float lane=wetNoise(vec2(column,0.5));
+            float flow=fract(worldPosition.y*0.35+sun.wet.z*(0.4+0.5*lane)+lane*7.0);
+            float line=smoothstep(0.55,0.95,lane)*smoothstep(0.0,0.15,flow)*(1.0-smoothstep(0.35,1.0,flow));
+            float footprint=max(length(dp1),length(dp2));
+            streams=line*steep*wet*(1.0-smoothstep(0.08,0.4,footprint));
+            rgb*=1.0-0.25*streams;
+            film=max(film,streams);
+        }
+        if(film>0.0&&eyeDistance>1e-6){
+            vec3 V=toEye/eyeDistance;
+            // Water fills the fine relief, so the film follows the smoother shape.
+            vec3 NfRaw=mix(n,N,clamp(0.85*film,0.0,1.0));
+            float NfLen2=dot(NfRaw,NfRaw);
+            vec3 Nf=NfLen2>1e-12?NfRaw*inversesqrt(NfLen2):N;
+            float NoV=clamp(dot(Nf,V),0.0,1.0);
+            float fresnel=0.02+0.98*pow(1.0-NoV,5.0);
+            // A thin film never turns the land into a mirror: capped, and a
+            // porous surface holds less on top.
+            fresnel=min(fresnel,mix(0.35,0.75,film));
+            vec3 R=reflect(-V,Nf);
+            vec3 skyReflection=hazeColor(normalize(vec3(R.x,abs(R.y)+0.05,R.z)));
+            // The reflection replaces part of what is under it (energy kept).
+            float reflectAmount=fresnel*film*(1.0-0.45*porosity);
+            rgb=mix(rgb,skyReflection,reflectAmount);
+            vec3 Hsum=V+sun.direction.xyz;
+            float Hlen2=dot(Hsum,Hsum);
+            if(Hlen2>1e-12){
+                vec3 H=Hsum*inversesqrt(Hlen2);
+                float glint=pow(max(dot(Nf,H),0.0),mix(80.0,400.0,film))*max(dot(Nf,sun.direction.xyz),0.0);
+                rgb+=sun.sunColor.rgb*sun.direction.w*glint*film*1.2;
+            }
+        }
     }
     float shimmer=max(sun.weather.y,0.0);
     if(shimmer>0.01&&sun.extra.w<=3.5){
