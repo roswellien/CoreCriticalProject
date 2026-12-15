@@ -7634,6 +7634,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     l->take_pilot(1, &game);
     l->enter();
     l->update(0.1f);
+    EXPECT(l->mods_checked == 0);
     EXPECT(l->players_list.item_count() == 2 && l->teams_list.item_count() == 0);
     if (l->players_list.item_count() == 2) {
       EXPECT(std::string(l->players_list.items[0]->text) == "Alpha");

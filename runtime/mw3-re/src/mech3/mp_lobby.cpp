@@ -387,7 +387,7 @@ void LobbyScreen::enter() {
     game->clear_lobby();
     scores(false);
     keep_order = 0;
-    mods_checked = 1;
+    mods_checked = 0;
     locked = 0, all_ready = 0, start_pending = 0;
     teams_list.empty();
     players_list.empty();
