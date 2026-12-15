@@ -1634,6 +1634,9 @@ public:
         world.push_back({model.vertices, model.count(0x14), model.count(0x10)});
     terrain_detail_.prefetch(world);
   }
+  bool enhanced_campaign_lighting() const noexcept override {
+    return campaign_enabled_ && base_lighting_.enabled;
+  }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
     missile_nozzles_.clear();  // ours (#895): no rocket outlives its mission
@@ -1958,7 +1961,7 @@ public:
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
     if (!terrain_detail_.empty())
-      MW3_LOG(I, "[TERRAIN-DETAIL] %llu of %zu refined terrain models matched the world; %llu GPU model draws (all models)\n",
+      MW3_LOG(I, "[TERRAIN-DETAIL] %llu successful terrain detail lookups; %zu available refined models; %llu GPU model draws (all models)\n",
               (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
               (unsigned long long)geometry_statistics_.submitted_models);
     const auto quality = quality_statistics();
