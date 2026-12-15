@@ -169,6 +169,19 @@ class ExamplePacks(unittest.TestCase):
         keywords = [v.keyword for v in json_schema_subset.find_violations(report, schema)]
         self.assertEqual(keywords, ["enum"])
 
+    def test_piece_winner_states(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        item = dict(schema["$defs"]["hud"]["properties"]["pieces"]["items"])
+        item["$defs"] = schema["$defs"]
+        winner = {"pack_id": "abc", "binding": "game:mw3/ui/1"}
+        for state in ("inventory", "original", "native", "selected", "unsupported"):
+            with self.subTest(state=state):
+                row = {"key": "heat", "name": "hud/piece/heat", "state": state, "candidates": []}
+                self.assertEqual(json_schema_subset.find_violations(row, item), [])
+                violations = json_schema_subset.find_violations(dict(row, winner=winner), item)
+                expected = [] if state in ("selected", "unsupported") else ["enum"]
+                self.assertEqual([v.keyword for v in violations], expected)
+
     def test_example_skin_lod_report_matches_its_schema_and_bindings(self) -> None:
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")
         report = read_json(EXAMPLES / "example-content-report-skin-lod.json")

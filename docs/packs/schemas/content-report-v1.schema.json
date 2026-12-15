@@ -443,6 +443,18 @@
               "state",
               "candidates"
             ],
+            "dependentSchemas": {
+              "winner": {
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "selected",
+                      "unsupported"
+                    ]
+                  }
+                }
+              }
+            },
             "properties": {
               "key": {
                 "type": "string",
