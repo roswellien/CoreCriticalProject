@@ -105,13 +105,31 @@ and configure the Pages bindings and variables:
   - `PLAYER_REPORT_PROJECT_ID=PVT_kwHODf7y6M4BpC8L`
   - `PLAYER_REPORT_STATUS_FIELD_ID=PVTSSF_lAHODf7y6M4BpC8LzhngSSM`
   - `PLAYER_REPORT_BACKLOG_OPTION_ID=f75ad846`
+  - `PLAYER_REPORT_PER_IP_LIMIT` (default `5` per UTC day, returns HTTP 429 before reading the body).
+  - `PLAYER_REPORT_MIN_INTERVAL_SECONDS` (default `60` seconds between accepted reports per IP and
+    per installation, returns HTTP 429 with a `Retry-After` header).
   - Optional `PLAYER_REPORT_OVERFLOW_ISSUE_NUMBER`: leave unset until an overflow issue exists in
     `PLAYER_REPORT_REPOSITORY`. When unset and the global daily limit is hit, the endpoint returns
-    HTTP 503 (`{"error":"daily report limit reached"}`); when set, overflow reports are posted as
-    comments on that issue and skipped from the project board.
+    HTTP 503 (`{"error":"daily report limit reached"}`) without burning per-IP or per-install
+    counts; when set, overflow reports are posted as comments on that issue, skipped from the
+    project board, and still subject to all per-IP and per-install limits.
   - Optional `PLAYER_REPORT_PER_INSTALL_LIMIT` (default `3` per UTC day, returns HTTP 429).
   - Optional `PLAYER_REPORT_DAILY_ISSUE_LIMIT` (default `25` per UTC day).
   - Optional `PLAYER_REPORT_MEDIA_BASE_URL` (default `https://corecritical.dev/api/player-reports/media`).
+
+- **`PLAYER_REPORT_IP_SALT` secret**: required secret (generate 32+ random bytes and keep it outside
+  Git). The Function hashes `CF-Connecting-IP` with `HMAC-SHA256(PLAYER_REPORT_IP_SALT, "<utc-day>|<ip>")`
+  so raw IP addresses are never stored and daily rate-limit keys cannot be linked across days. If
+  this secret is missing, the endpoint fails closed with HTTP 503. Set it in Pages before deploying:
+
+  ```powershell
+  npx wrangler pages secret put PLAYER_REPORT_IP_SALT --project-name core-critical
+  ```
+
+- **Recommended Cloudflare WAF rate-limiting rule**: as an edge defense layer that stops floods
+  before the Pages Function runs or queries D1, add a Cloudflare WAF rate-limiting rule matching
+  `URI Path equals /api/player-reports` (for example, 10 requests per 10 minutes per IP, block for
+  1 hour).
 
 - **`GITHUB_TOKEN` secret permissions**: the shared Pages secret `GITHUB_TOKEN` must grant:
   - **Issues: Read and write** on both `roswellien/corecritical-crash-reports` and

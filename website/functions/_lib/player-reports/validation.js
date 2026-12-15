@@ -6,6 +6,9 @@ const MAX_SCREENSHOTS = 3;
 const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_LOG_BYTES = 64 * 1024;
 const DEFAULT_PER_INSTALL_LIMIT = 3;
+const DEFAULT_PER_IP_LIMIT = 5;
+const DEFAULT_MIN_INTERVAL_SECONDS = 60;
+const MAX_MIN_INTERVAL_SECONDS = 86_400;
 const DEFAULT_DAILY_ISSUE_LIMIT = 25;
 const DEFAULT_MEDIA_BASE_URL = "https://corecritical.dev/api/player-reports/media";
 
@@ -115,14 +118,37 @@ async function readBoundedBody(request, maxBytes) {
     return combined;
 }
 
-export async function parseMultipartRequest(request) {
-    const contentLengthHeader = request.headers.get("content-length");
-    if (contentLengthHeader !== null) {
-        const declaredLength = Number(contentLengthHeader);
-        if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
-            throw new RequestError(413, "Player report exceeds the 8 MiB size limit.");
-        }
+// All real traffic through Cloudflare carries CF-Connecting-IP; rejecting requests
+// without it prevents callers from bypassing per-IP limits.
+export function extractClientIp(request) {
+    const rawIp = request.headers.get("cf-connecting-ip");
+    const clientIp = typeof rawIp === "string" ? rawIp.trim() : "";
+    if (!clientIp) {
+        throw new RequestError(400, "Missing CF-Connecting-IP header.");
     }
+    return clientIp;
+}
+
+// Reject missing or oversized Content-Length before touching D1 or reading the body;
+// readBoundedBody still enforces the 8 MiB cap if a client lies about Content-Length.
+export function validateContentLength(request) {
+    const contentLengthHeader = request.headers.get("content-length");
+    if (contentLengthHeader === null || contentLengthHeader.trim() === "") {
+        throw new RequestError(411, "Content-Length header is required.");
+    }
+    const trimmedLength = contentLengthHeader.trim();
+    if (!/^\d+$/.test(trimmedLength)) {
+        throw new RequestError(400, "Content-Length header must be a non-negative integer.");
+    }
+    const declaredLength = Number(trimmedLength);
+    if (!Number.isSafeInteger(declaredLength) || declaredLength > MAX_REQUEST_BYTES) {
+        throw new RequestError(413, "Player report exceeds the 8 MiB size limit.");
+    }
+    return declaredLength;
+}
+
+export async function parseMultipartRequest(request) {
+    validateContentLength(request);
 
     const contentType = request.headers.get("content-type") || "";
     if (!contentType.toLowerCase().includes("multipart/form-data")) {
@@ -500,9 +526,19 @@ export function validateEnvironment(env) {
     const projectId = env?.PLAYER_REPORT_PROJECT_ID?.trim();
     const statusFieldId = env?.PLAYER_REPORT_STATUS_FIELD_ID?.trim();
     const backlogOptionId = env?.PLAYER_REPORT_BACKLOG_OPTION_ID?.trim();
+    // Require the secret IP HMAC salt so the endpoint fails closed rather than storing
+    // raw IP addresses or falling back to an unsalted hash.
+    const rawIpSalt = env?.PLAYER_REPORT_IP_SALT;
+    const ipSalt = typeof rawIpSalt === "string" && rawIpSalt.trim().length > 0 ? rawIpSalt : null;
     const perInstallLimit = parsePositiveLimit(
         env?.PLAYER_REPORT_PER_INSTALL_LIMIT,
         DEFAULT_PER_INSTALL_LIMIT,
+    );
+    const perIpLimit = parsePositiveLimit(env?.PLAYER_REPORT_PER_IP_LIMIT, DEFAULT_PER_IP_LIMIT);
+    const minIntervalSeconds = parsePositiveLimit(
+        env?.PLAYER_REPORT_MIN_INTERVAL_SECONDS,
+        DEFAULT_MIN_INTERVAL_SECONDS,
+        MAX_MIN_INTERVAL_SECONDS,
     );
     const dailyIssueLimit = parsePositiveLimit(
         env?.PLAYER_REPORT_DAILY_ISSUE_LIMIT,
@@ -527,7 +563,10 @@ export function validateEnvironment(env) {
         !projectId ||
         !statusFieldId ||
         !backlogOptionId ||
+        ipSalt === null ||
         perInstallLimit === null ||
+        perIpLimit === null ||
+        minIntervalSeconds === null ||
         dailyIssueLimit === null ||
         mediaBaseUrl === null ||
         typeof env?.PLAYER_REPORT_MEDIA?.put !== "function" ||
@@ -544,7 +583,10 @@ export function validateEnvironment(env) {
         projectId,
         statusFieldId,
         backlogOptionId,
+        ipSalt,
         perInstallLimit,
+        perIpLimit,
+        minIntervalSeconds,
         dailyIssueLimit,
         overflowIssueNumber,
         mediaBaseUrl,

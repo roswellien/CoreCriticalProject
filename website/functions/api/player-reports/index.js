@@ -1,8 +1,13 @@
+import { utcDayString } from "../../_lib/daily-limits.js";
 import { json } from "../../_lib/http.js";
 import {
+    checkIpRateLimits,
+    deriveBurstIpKey,
+    deriveDailyIpKey,
     insertPendingPlayerReport,
     markPlayerReportFailed,
     markPlayerReportFiled,
+    normalizeClientNetwork,
     reservePlayerReportQuota,
 } from "../../_lib/player-reports/archive.js";
 import {
@@ -17,8 +22,10 @@ import {
     sanitizeReportForIssue,
 } from "../../_lib/player-reports/issue-body.js";
 import {
+    extractClientIp,
     parseMultipartRequest,
     RequestError,
+    validateContentLength,
     validateEnvironment,
     validateReport,
 } from "../../_lib/player-reports/validation.js";
@@ -65,7 +72,70 @@ async function cleanupFailedSubmission(config, reportId, uploadedKeys) {
     await markFailedBestEffort(config.database, reportId);
 }
 
-export async function onRequestPost({ request, env }) {
+function rateLimitResponse(result) {
+    const headers = result.retryAfterSeconds
+        ? { "retry-after": String(result.retryAfterSeconds) }
+        : {};
+    return json({ error: result.error }, result.status, headers);
+}
+
+export async function onRequestPost({ request, env, now = Date.now }) {
+    // Validate server configuration before inspecting headers or reading the body so
+    // missing config (including PLAYER_REPORT_IP_SALT) always fails closed with 503.
+    let config;
+    try {
+        config = validateEnvironment(env);
+    } catch (error) {
+        return json({ error: error.message }, 503);
+    }
+
+    let clientIp;
+    try {
+        clientIp = extractClientIp(request);
+        if (normalizeClientNetwork(clientIp) === null) {
+            throw new RequestError(400, "Invalid CF-Connecting-IP header.");
+        }
+        validateContentLength(request);
+    } catch (error) {
+        if (error instanceof RequestError) {
+            return json({ error: error.message }, error.status);
+        }
+        return json({ error: "Player report request could not be processed." }, 400);
+    }
+
+    const readNowMs = () => (typeof now === "function" ? now() : Number(now));
+    const preCheckNowMs = readNowMs();
+    const preCheckUtcDay = utcDayString(new Date(preCheckNowMs));
+
+    let preCheckDailyIpKey;
+    let burstIpKey;
+    try {
+        preCheckDailyIpKey = await deriveDailyIpKey(config.ipSalt, preCheckUtcDay, clientIp);
+        burstIpKey = await deriveBurstIpKey(config.ipSalt, clientIp);
+    } catch (error) {
+        console.error("Player report IP key derivation failed:", error.message);
+        return json({ error: "Player reporting is temporarily unavailable." }, 503);
+    }
+
+    // Reject already-limited or bursting IPs before reading the multipart body.
+    let preCheck;
+    try {
+        preCheck = await checkIpRateLimits(config.database, {
+            dailyIpKey: preCheckDailyIpKey,
+            burstIpKey,
+            perIpLimit: config.perIpLimit,
+            minIntervalSeconds: config.minIntervalSeconds,
+            nowMs: preCheckNowMs,
+            utcDay: preCheckUtcDay,
+        });
+    } catch (error) {
+        console.error("Player report pre-body rate-limit check failed:", error.message);
+        return json({ error: "The report service database is unavailable." }, 503);
+    }
+    if (!preCheck.allowed) {
+        return rateLimitResponse(preCheck);
+    }
+
     let rawReport;
     let screenshots;
     try {
@@ -87,32 +157,45 @@ export async function onRequestPost({ request, env }) {
         return json({ error: "Player report format is invalid." }, 400);
     }
 
-    let config;
+    // Sample the clock again after the body finishes uploading so slow uploads are
+    // judged at completion time and cannot record a stale burst timestamp or carry a
+    // pre-midnight day key across UTC midnight.
+    const reserveNowMs = readNowMs();
+    const reserveUtcDay = utcDayString(new Date(reserveNowMs));
+
+    let reserveDailyIpKey;
     try {
-        config = validateEnvironment(env);
+        reserveDailyIpKey = await deriveDailyIpKey(config.ipSalt, reserveUtcDay, clientIp);
     } catch (error) {
-        return json({ error: error.message }, 503);
+        console.error("Player report IP key derivation failed:", error.message);
+        return json({ error: "Player reporting is temporarily unavailable." }, 503);
     }
 
     let quota;
     try {
         quota = await reservePlayerReportQuota(config.database, {
+            dailyIpKey: reserveDailyIpKey,
+            burstIpKey,
             installHash: report.install_hash,
+            perIpLimit: config.perIpLimit,
             perInstallLimit: config.perInstallLimit,
+            minIntervalSeconds: config.minIntervalSeconds,
             dailyIssueLimit: config.dailyIssueLimit,
             overflowIssueNumber: config.overflowIssueNumber,
+            nowMs: reserveNowMs,
+            utcDay: reserveUtcDay,
         });
     } catch (error) {
         console.error("Player report rate-limit check failed:", error.message);
         return json({ error: "The report service database is unavailable." }, 503);
     }
     if (!quota.allowed) {
-        return json({ error: quota.error }, quota.status);
+        return rateLimitResponse(quota);
     }
 
     const sanitizedReport = sanitizeReportForIssue(report);
     const reportId = crypto.randomUUID();
-    const createdUtc = new Date().toISOString();
+    const createdUtc = new Date(reserveNowMs).toISOString();
 
     try {
         await insertPendingPlayerReport(config.database, {

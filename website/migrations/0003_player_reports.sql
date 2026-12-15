@@ -22,3 +22,8 @@ CREATE TABLE IF NOT EXISTS player_report_daily_limits (
   report_count INTEGER NOT NULL CHECK (report_count >= 0),
   PRIMARY KEY (utc_day, scope)
 );
+
+CREATE TABLE IF NOT EXISTS player_report_last_submission (
+  scope TEXT PRIMARY KEY NOT NULL,
+  last_utc_ms INTEGER NOT NULL CHECK (last_utc_ms >= 0)
+);
