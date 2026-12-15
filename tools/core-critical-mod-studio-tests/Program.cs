@@ -97,6 +97,13 @@ void ViewFrameChecks()
     Require(scaled.Normal(Vector3.Zero) == Vector3.Zero, "Zero normals must stay finite.");
     Require(Vector3.Distance(identity.Normal(new Vector3(float.MaxValue, 0, 0)),
         Vector3.UnitX) < 0.00001f, "Large finite normals must normalize without overflow.");
+    var extreme = ViewFrame.FromNormalization(JsonNode.Parse("""
+        {"axes":["+X","+Y","+Z"],"units":10000,"offset":[1e300,0,-1e300]}
+        """));
+    var clamped = extreme.Position(new Vector3(float.MaxValue, -float.MaxValue, 0));
+    Require(float.IsFinite(clamped.X) && float.IsFinite(clamped.Y) && float.IsFinite(clamped.Z)
+        && clamped == new Vector3(float.MaxValue, float.MinValue, float.MaxValue),
+        "Large finite positions must clamp to float range instead of becoming Infinity.");
     Require(Vector3.Cross(identity.Normal(Vector3.UnitX), identity.Normal(Vector3.UnitY))
         == identity.Normal(Vector3.UnitZ), "The display rotation must preserve handedness.");
 

@@ -24,6 +24,9 @@ public sealed class ViewFrame
     public static ViewFrame FromNormalization(JsonNode? node)
     {
         var identity = new ViewFrame([0, 1, 2], [1, 1, 1], 1, [0, 0, 0]);
+        // Exactly three keys on purpose: the converter's normalization() refuses any
+        // unknown field (mech_model_converter/data.py), so a config with extras never
+        // converts and must not be shown as if it would.
         if (node is not JsonObject config || config.Count != 3
             || config["axes"] is not JsonArray { Count: 3 } axisValues
             || config["offset"] is not JsonArray { Count: 3 } offsetValues
@@ -64,7 +67,15 @@ public sealed class ViewFrame
         double z = (double)source[axes[2]] * signs[2] * units + offset[2];
         // MW3 and its converter use Z-up; the viewport uses Y-up. This rotation
         // preserves handedness, unlike swapping Y and Z alone.
-        return new Vector3((float)x, (float)z, (float)-y);
+        return new Vector3(ToViewport(x), ToViewport(z), ToViewport(-y));
+    }
+
+    // A finite source float times units up to 10000, plus a large finite offset, can
+    // exceed float range. Clamping keeps every viewport coordinate finite, as Normal does,
+    // so one extreme vertex cannot turn the mesh bounds into Infinity.
+    private static float ToViewport(double coordinate)
+    {
+        return (float)Math.Clamp(coordinate, float.MinValue, float.MaxValue);
     }
 
     public Vector3 Normal(Vector3 source)
