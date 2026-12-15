@@ -9,6 +9,7 @@ from openai_automation_github import NoRedirect
 
 _ENDPOINTS = {
     "openai": "https://api.openai.com/v1/responses",
+    "openai_input_tokens": "https://api.openai.com/v1/responses/input_tokens",
     "mistral": "https://api.mistral.ai/v1/chat/completions",
 }
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,512}$")

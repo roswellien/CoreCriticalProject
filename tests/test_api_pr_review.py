@@ -78,6 +78,7 @@ class ApiPrReviewTests(unittest.TestCase):
     def test_http_loopback(self):
         cases = [
             ("openai", "https://api.openai.com/v1/responses"),
+            ("openai_input_tokens", "https://api.openai.com/v1/responses/input_tokens"),
             ("mistral", "https://api.mistral.ai/v1/chat/completions"),
         ]
         for provider, url in cases:
@@ -812,6 +813,104 @@ class ReviewLifecycleTests(unittest.TestCase):
         self._assert_err("pull_line_count_mismatch", self.run_review)
         self.assertEqual(self.calls, [])
         self.pull["additions"] = 1
+
+    def test_batch_admission_budgets_payloads_and_rejections(self):
+        small = [self._file("src/a.py", "ok")]
+        uncapped = {n: self._cfg(n, 1_000_000, 4_000_000, None) for n in review.PROVIDERS}
+        with fixture_http(lambda *_a: self.fail("unexpected network call")) as no_net:
+            s_adm = review.prepare_and_admit_review(
+                self._pull_for(small), small, 10, uncapped, provider_opener=lambda r, **kw: no_net(r)
+            )
+        self.assertEqual((s_adm.plan.mode, s_adm.providers["openai"].input_tokens), ("single", None))
+
+        ordered = [self._file(f"src/f{i}.py", "a" * 55_000) for i in range(3)]
+        jhdr = {"Content-Type": "application/json"}
+        count_calls: list[dict] = []
+        reply: dict = {"status": 200, "headers": jhdr, "seq": [1, 1, 1]}
+
+        def count_server(method, path, payload, headers):
+            self.assertEqual((method, path), ("POST", "/v1/responses/input_tokens"))
+            self.assertEqual(headers["Authorization"], "Bearer provider_synthetic")
+            count_calls.append(payload)
+            if "body" in reply:
+                return reply["status"], reply["headers"], reply["body"]
+            tok = reply["seq"][len(count_calls) - 1]
+            return reply["status"], reply["headers"], {"object": "response.input_tokens", "input_tokens": tok}
+
+        with fixture_http(count_server) as opener:
+            def admit(fl, cfgs):
+                return review.prepare_and_admit_review(
+                    self._pull_for(fl), fl, 10, cfgs, provider_opener=lambda r, **kw: opener(r)
+                )
+
+            low = {n: self._cfg(n, 1, 1, 3) for n in review.PROVIDERS}
+            adm = admit(ordered, low)
+            self.assertEqual(adm.plan.mode, "batched")
+            self.assertEqual(adm.providers["openai"].output_tokens, (2731, 2731, 2730))
+            self.assertEqual(adm.providers["mistral"].output_tokens, (10923, 10923, 10922))
+            self.assertEqual([p["max_output_tokens"] for p in adm.providers["openai"].payloads], [2731, 2731, 2730])
+            self.assertEqual([p["max_tokens"] for p in adm.providers["mistral"].payloads], [10923, 10923, 10922])
+            for name in review.PROVIDERS:
+                p_adm = adm.providers[name]
+                self.assertEqual((p_adm.per_request_micro_usd, p_adm.total_micro_usd), ((1, 1, 1), 3))
+            self.assertEqual(len(count_calls), 3)
+            for sent, gen in zip(count_calls, adm.providers["openai"].payloads):
+                self.assertEqual(sent, {k: gen[k] for k in ("model", "instructions", "input", "text")})
+
+            u = 1_000_000
+            m_exact = sum(
+                review.estimate_cost_micro_usd(self._cfg("mistral", u, u, 375_000), len(p.encoded), tok)
+                for p, tok in zip(adm.plan.packets, (10923, 10923, 10922))
+            )
+            exact = {"openai": self._cfg("openai", u, u, 375_000), "mistral": self._cfg("mistral", u, u, m_exact)}
+            count_calls.clear()
+            reply["seq"] = [122_270, 122_269, 122_269]
+            e_adm = admit(ordered, exact)
+            self.assertEqual((e_adm.providers["openai"].total_micro_usd, e_adm.providers["mistral"].total_micro_usd), (375_000, m_exact))
+
+            count_calls.clear()
+            m_low = {**exact, "mistral": self._cfg("mistral", u, u, m_exact - 1)}
+            self._assert_err("mistral_estimated_cost_exceeds_cap", lambda: admit(ordered, m_low), domain.Blocked)
+            self.assertEqual(count_calls, [])
+
+            count_calls.clear()
+            reply["seq"] = [122_271, 122_269, 122_269]
+            self._assert_err("openai_estimated_cost_exceeds_cap", lambda: admit(ordered, exact), domain.Blocked)
+
+            b_exc, e_exc, inv = domain.Blocked, domain.AutomationError, "invalid_integer"
+            for who, kw, exc, code in (
+                ("openai", {"cap": None}, b_exc, "missing_openai_batch_cap"),
+                ("mistral", {"cap": None}, b_exc, "missing_mistral_batch_cap"),
+                ("openai", {"cap": 375_001}, b_exc, "exceeds_ceiling"),
+                ("openai", {"in_rate": 0}, e_exc, inv),
+                ("mistral", {"in_rate": True}, e_exc, inv),
+            ):
+                count_calls.clear()
+                with self.subTest(code=code):
+                    changed = {**exact, who: self._cfg(who, **kw)}
+                    self._assert_err(code, lambda cfg=changed: admit(ordered, cfg), exc)
+                self.assertEqual(count_calls, [])
+
+            ok = "response.input_tokens"
+            for status, body, code in (
+                (200, {"object": "x", "input_tokens": 5}, "input_tokens_response"),
+                (200, {"object": ok}, inv),
+                (200, {"object": ok, "input_tokens": 0}, inv),
+                (200, {"object": ok, "input_tokens": True}, inv),
+                (200, {"object": ok, "input_tokens": review.MAX_OPENAI_INPUT_TOKENS + 1}, inv),
+                (302, {}, "api_review_http_302"),
+                (500, {}, "api_review_http_500"),
+            ):
+                count_calls.clear()
+                hdrs = {**jhdr, "Location": "https://attacker.invalid"} if status == 302 else jhdr
+                reply.update(status=status, headers=hdrs, body=body)
+                with self.subTest(code=code):
+                    self._assert_err(code, lambda: admit(ordered, low))
+
+            count_calls.clear()
+            self._assert_err("provider_request_too_large", lambda: admit([self._file("src/q.py", '"' * 65_200)], low))
+            self.assertEqual(count_calls, [])
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":

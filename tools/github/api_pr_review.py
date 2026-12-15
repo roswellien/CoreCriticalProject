@@ -46,6 +46,8 @@ BATCH_INPUT_VERSION = 2
 _HASH_PLACEHOLDER = "0" * 64
 MAX_OUTPUT_TOKENS = 8192
 MISTRAL_MAX_OUTPUT_TOKENS = 32768
+MAX_BATCH_REVIEW_MICRO_USD = 375_000
+MAX_OPENAI_INPUT_TOKENS = 1_000_000
 CHECK_WORKFLOW_NAME = "Bootstrap checks"
 CHECK_WORKFLOW_PATH = ".github/workflows/build.yml"
 
@@ -326,6 +328,21 @@ class ReviewPacketPlan:
     input_sha256: str
 
 
+@dataclass(frozen=True)
+class ProviderAdmission:
+    output_tokens: tuple[int, ...]
+    input_tokens: tuple[int, ...] | None
+    per_request_micro_usd: tuple[int, ...]
+    total_micro_usd: int
+    payloads: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class AdmittedReviewPlan:
+    plan: ReviewPacketPlan
+    providers: dict[str, ProviderAdmission]
+
+
 def validate_safe_path(path: Any) -> str:
     check(type(path) is str and 1 <= len(path) <= 400, "invalid_file_path")
     check(
@@ -424,9 +441,27 @@ def parse_patch_lines(patch: str) -> frozenset[int]:
     return _number_patch(patch)[1]
 
 
+def _validate_provider_config(
+    config: ProviderConfig, expected_provider: str | None = None
+) -> None:
+    check(
+        isinstance(config, ProviderConfig) and config.provider in PROVIDERS,
+        "invalid_provider_config",
+    )
+    if expected_provider is not None:
+        check(config.provider == expected_provider, "invalid_provider_config")
+    domain.identifier(config.api_key, r"[A-Za-z0-9_-]{1,512}")
+    domain.identifier(config.model, r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+    domain.integer(config.input_micro_usd_per_million, 1, 10**12)
+    domain.integer(config.output_micro_usd_per_million, 1, 10**12)
+    if config.max_review_micro_usd is not None:
+        domain.integer(config.max_review_micro_usd, 1, 10**12)
+
+
 def estimate_cost_micro_usd(
     config: ProviderConfig, packet_utf8_bytes: int, max_output_tokens: int | None = None
 ) -> int:
+    _validate_provider_config(config)
     domain.integer(packet_utf8_bytes, 1, MAX_PACKET_BYTES)
     provider_limit = (
         MISTRAL_MAX_OUTPUT_TOKENS if config.provider == "mistral" else MAX_OUTPUT_TOKENS
@@ -437,15 +472,11 @@ def estimate_cost_micro_usd(
     fixed_bytes = len(SYSTEM_INSTRUCTIONS.encode("utf-8")) + len(
         json.dumps(REVIEW_SCHEMA, separators=(",", ":"), allow_nan=False).encode("utf-8")
     )
-    conservative_input_tokens = packet_utf8_bytes + fixed_bytes
-    numerator = (
-        conservative_input_tokens * config.input_micro_usd_per_million
-        + max_output_tokens * config.output_micro_usd_per_million
-    )
-    return (numerator + 999_999) // 1_000_000
+    return actual_cost_micro_usd(config, packet_utf8_bytes + fixed_bytes, max_output_tokens)
 
 
 def actual_cost_micro_usd(config: ProviderConfig, input_tokens: int, output_tokens: int) -> int:
+    _validate_provider_config(config)
     domain.integer(input_tokens, 0, 10**9)
     domain.integer(output_tokens, 0, 10**9)
     numerator = (
@@ -855,13 +886,16 @@ def build_review_packet(
     return single.packet, single.input_sha256, single.encoded, single.line_map
 
 
-def build_openai_payload(model: str, packet_json: str) -> dict:
+def build_openai_payload(
+    model: str, packet_json: str, *, max_output_tokens: int = MAX_OUTPUT_TOKENS
+) -> dict:
+    domain.integer(max_output_tokens, 1, MAX_OUTPUT_TOKENS)
     return {
         "model": model,
         "instructions": SYSTEM_INSTRUCTIONS,
         "service_tier": "default",
         "input": packet_json,
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": max_output_tokens,
         "store": False,
         "text": {
             "format": {
@@ -874,7 +908,10 @@ def build_openai_payload(model: str, packet_json: str) -> dict:
     }
 
 
-def build_mistral_payload(model: str, packet_json: str) -> dict:
+def build_mistral_payload(
+    model: str, packet_json: str, *, max_tokens: int = MISTRAL_MAX_OUTPUT_TOKENS
+) -> dict:
+    domain.integer(max_tokens, 1, MISTRAL_MAX_OUTPUT_TOKENS)
     return {
         "model": model,
         "messages": [
@@ -884,12 +921,146 @@ def build_mistral_payload(model: str, packet_json: str) -> dict:
         "temperature": 0,
         "top_p": 1,
         "service_tier": "standard_only",
-        "max_tokens": MISTRAL_MAX_OUTPUT_TOKENS,
+        "max_tokens": max_tokens,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "pr_review", "strict": True, "schema": REVIEW_SCHEMA},
         },
     }
+
+
+def _encoded_request_bytes(payload: Mapping[str, Any]) -> int:
+    encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    check(len(encoded) <= api_review_http._MAX, "provider_request_too_large")
+    return len(encoded)
+
+
+def build_openai_input_tokens_payload(openai_payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: openai_payload[key] for key in ("model", "instructions", "input", "text")}
+
+
+def count_openai_input_tokens(
+    config: ProviderConfig,
+    openai_payload: Mapping[str, Any],
+    *,
+    opener: Callable | None = None,
+) -> int:
+    _validate_provider_config(config, "openai")
+    count_payload = build_openai_input_tokens_payload(openai_payload)
+    _encoded_request_bytes(count_payload)
+    response, _ = api_review_http.request(
+        "openai_input_tokens", config.api_key, count_payload, opener=opener
+    )
+    check(
+        type(response) is dict and response.get("object") == "response.input_tokens",
+        "invalid_openai_input_tokens_response",
+    )
+    return domain.integer(response.get("input_tokens"), 1, MAX_OPENAI_INPUT_TOKENS)
+
+
+def admit_review_plan(
+    plan: ReviewPacketPlan,
+    configs: Mapping[str, ProviderConfig],
+    *,
+    provider_opener: Callable | None = None,
+    before_count: Callable[[], None] | None = None,
+) -> AdmittedReviewPlan:
+    check(plan.mode in ("single", "batched"), "invalid_review_plan_mode")
+    count = len(plan.packets)
+    check(
+        count == 1 if plan.mode == "single" else 1 <= count <= MAX_REVIEW_BATCHES,
+        "invalid_review_packet_count",
+    )
+    for provider in PROVIDERS:
+        check(provider in configs, "invalid_provider_config")
+        cfg = configs[provider]
+        _validate_provider_config(cfg, provider)
+        if plan.mode == "batched":
+            block(cfg.max_review_micro_usd is not None, f"missing_{provider}_batch_cap")
+            block(
+                cfg.max_review_micro_usd <= MAX_BATCH_REVIEW_MICRO_USD,
+                f"{provider}_batch_cap_exceeds_ceiling",
+            )
+
+    allocs = {
+        "openai": allocate_output_tokens(MAX_OUTPUT_TOKENS, count),
+        "mistral": allocate_output_tokens(MISTRAL_MAX_OUTPUT_TOKENS, count),
+    }
+    texts = tuple(pkt.encoded.decode("utf-8") for pkt in plan.packets)
+    payloads = {
+        "openai": tuple(
+            build_openai_payload(configs["openai"].model, text, max_output_tokens=tok)
+            for text, tok in zip(texts, allocs["openai"], strict=True)
+        ),
+        "mistral": tuple(
+            build_mistral_payload(configs["mistral"].model, text, max_tokens=tok)
+            for text, tok in zip(texts, allocs["mistral"], strict=True)
+        ),
+    }
+    for provider in PROVIDERS:
+        for payload in payloads[provider]:
+            _encoded_request_bytes(payload)
+
+    admissions: dict[str, ProviderAdmission] = {}
+    order = ("mistral", "openai") if plan.mode == "batched" else PROVIDERS
+    for provider in order:
+        cfg = configs[provider]
+        if plan.mode == "batched" and provider == "openai":
+            counted: list[int] = []
+            for payload in payloads["openai"]:
+                if before_count is not None:
+                    before_count()
+                counted.append(count_openai_input_tokens(cfg, payload, opener=provider_opener))
+            in_tokens: tuple[int, ...] | None = tuple(counted)
+            costs = tuple(
+                actual_cost_micro_usd(cfg, in_tok, out_tok)
+                for in_tok, out_tok in zip(in_tokens, allocs["openai"], strict=True)
+            )
+        else:
+            in_tokens = None
+            costs = tuple(
+                estimate_cost_micro_usd(cfg, len(pkt.encoded), max_output_tokens=out_tok)
+                for pkt, out_tok in zip(plan.packets, allocs[provider], strict=True)
+            )
+        total = sum(costs)
+        if cfg.max_review_micro_usd is not None:
+            block(total <= cfg.max_review_micro_usd, f"{provider}_estimated_cost_exceeds_cap")
+        admissions[provider] = ProviderAdmission(
+            allocs[provider], in_tokens, costs, total, payloads[provider]
+        )
+    return AdmittedReviewPlan(plan, {provider: admissions[provider] for provider in PROVIDERS})
+
+
+def prepare_and_admit_review(
+    pull: dict,
+    files: list[dict],
+    check_run_id: int,
+    configs: Mapping[str, ProviderConfig],
+    *,
+    provider_opener: Callable | None = None,
+    require_counts: bool = True,
+    before_count: Callable[[], None] | None = None,
+) -> AdmittedReviewPlan:
+    try:
+        single = prepare_review_packets(
+            pull, files, check_run_id, batch=False, require_counts=require_counts
+        )
+    except domain.AutomationError as err:
+        if str(err) != "review_packet_too_large":
+            raise
+        single = None
+    if single is not None:
+        try:
+            return admit_review_plan(single, configs, provider_opener=provider_opener)
+        except domain.Blocked as err:
+            if not str(err).endswith("_estimated_cost_exceeds_cap"):
+                raise
+    batch_plan = prepare_review_packets(
+        pull, files, check_run_id, batch=True, require_counts=require_counts
+    )
+    return admit_review_plan(
+        batch_plan, configs, provider_opener=provider_opener, before_count=before_count
+    )
 
 
 def parse_provider_metadata(
