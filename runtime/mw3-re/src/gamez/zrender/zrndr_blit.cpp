@@ -126,6 +126,10 @@ void observe_resolved_region(const uint16_t* destination, uint32_t width, uint32
                              uint32_t pitch_bytes, const char* operation) {
   if (g_observer) g_observer->resolved_region(destination, width, height, pitch_bytes, operation);
 }
+bool observe_static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                            uint32_t pitch_bytes, const uint8_t* painted) {
+  return g_observer && g_observer->static_overlay(origin, width, height, pitch_bytes, painted);
+}
 ScopedMuteDrawObserver::ScopedMuteDrawObserver() : saved_(g_observer) { g_observer = nullptr; }
 ScopedMuteDrawObserver::~ScopedMuteDrawObserver() {
   // Restore only if the scope is still muted: an observer installed inside the scope (nested

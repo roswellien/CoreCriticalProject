@@ -12,6 +12,10 @@
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
 
+namespace cc::geometry {
+class DetailSlot;  // ours (#1003): renderer/geometry/terrain_detail.hpp
+}
+
 // What the rebuilt Direct3D layer (zvid_ddd3d.c, docs/render.md section 4)
 // needs from the machine: stands in for IDirect3DDevice3 and the DirectDraw
 // surfaces behind it. The game keeps its own transform, cull, clip and
@@ -105,6 +109,10 @@ struct ModelDrawContext {
   bool ordinary = false, morphing = false, overlay = false;
   uint32_t source_vertices = 0, source_polygons = 0;
   bool second_pass = false;
+  // Ours (#1003, prototype): the carved walls of a draw-only refined terrain
+  // model. Only drawn, never read by the simulation, so the GPU path may take
+  // them even when the original models stay on the CPU path (legacy mode).
+  bool draw_only_detail = false;
 };
 
 // Ours (#971): one native texture of the live cockpit, copied by value from
@@ -248,6 +256,16 @@ class Render3D {
     return cc::geometry::Submission::unsupported;
   }
   virtual void note_cpu_model_geometry() {}
+  // Ours (#1003, prototype): the refined, draw-only terrain model matching a
+  // game model (cc::geometry::TerrainDetail), or nullptr to draw the model as
+  // it is. The slot's mesh may still be loading (#1011): the model draws as
+  // authored until it is there. `positions` is the model's own vertex array
+  // (x, y, z each), read only to recognise the model; it is not kept.
+  virtual std::shared_ptr<const cc::geometry::DetailSlot> detailed_model_slot(
+      const char* /*node_name*/, const float* /*positions*/, uint32_t /*position_count*/,
+      uint32_t /*polygon_count*/, std::uintptr_t /*node_id*/) const {
+    return {};
+  }
   virtual bool wants_model_context() const { return false; }
   // Neutral consumers may ignore transport. Core supplies its owned value and
   // CPU-packet cleanup in the consumer step; these defaults claim no such work.
@@ -259,6 +277,7 @@ class Render3D {
   virtual void begin_gameplay_world() {}
   virtual void end_gameplay_world() {}
   virtual void capture_zoom_flare_depth(bool /*before_zoom*/, const ProducerRect&) {}
+  virtual bool enhanced_campaign_lighting() const noexcept { return false; }
   // Typed mission-change callback from the native missions object. The
   // default is a no-op so renderers that do not care are unaffected.
   virtual void mission_changed(const MissionIdentity &) {}

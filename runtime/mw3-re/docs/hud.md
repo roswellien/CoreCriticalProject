@@ -1267,6 +1267,33 @@ motion state's name 0x0043cc00). Test: `test_dev_text.py` against the exe
 (the names, 26 zone lists, 60 readouts on the exe's own set_text, show and
 hide, 1,101 frames of the frame rate in both of its formats).
 
+### HD text shadows one output pixel from the text (issue #962)
+
+A shadowed font (fonts.zrd `shadow`, the gauge labels' `gauge_shadow`) draws
+its text twice through `FontText::render`: first the shadow, one native pixel
+off (normally down and right), then the text itself. The HD text renderer
+(`SdlTwodHost::hud_text_image`) used to scale that offset along with the text,
+so at 1280x960 the shadow sat two output pixels away and more at higher
+resolutions. Against the thinner HD strokes it read as a dark ghost copy
+rather than an outline.
+
+`hud_text_image` now pairs each shadow line with its text line and draws the
+shadow with the text line's geometry (position, opaque background cells and
+clip) moved one output pixel in the original direction. A shadow line is an
+earlier recorded line with the same string, font and background mode, another
+colour, an offset of at most one native pixel each way, and a clip that moved
+by the same offset (`render` shifts the whole rect). Its partner is the nearest
+later such line, because multi-line text draws all its shadow lines first. A
+line takes part in at most one pair, so a label repainted without clearing
+(shadow, text, shadow, text) never treats a text line as a shadow. A row tint
+is looked up on the native row the shadow was really drawn on. The 640x480
+canvas, the Original HUD and unpaired text are unchanged.
+
+`mw3hud_checks --fonts DIR` checks, at density 3: down-right and up-left
+shadows exactly one output pixel from the text, the text where it would be
+drawn alone, a clip tight against the glyphs, two-line text, and a repaint
+without clearing.
+
 ## 21. The static (0x0043cd20, hud-plan item 6b)
 
 When the player's mech is badly hurt the HUD's panels break up with green
@@ -1736,3 +1763,43 @@ line fidelity, off-clip/empty-core rejection, joined polylines and per-segment
 fallback, stroke/pixel mixing, frame budget decline/reset, FP state
 preservation, and CPU canvas/coverage identity; live rendering and
 output-resolution captures need separate validation.
+
+## 29. Panel static as a GPU overlay (issue #957)
+
+Damage and heat raise the HUD's panel static: heat from 0.8 through
+`heat_haze` -> `Hud::raise_static` (between the 0.7 warning beep and the 0.95
+voiced shutdown warning), and low torso or head internal structure through
+`Hud::static_tick`. `zrndr::static_fill` paints the noise into the target,
+MFD, weapons and equipment panel rectangles. It used to report each painted
+pixel as an unknown CPU write, so the GPU HUD dropped the frame's drawing and
+showed the whole 640x480 canvas: all HD text, strokes, artwork and the reticle
+went blocky while the static showed.
+
+`static_fill` now records which pixels it painted, in a mask for a rectangle
+wholly inside the target, and offers it once through
+`DrawObserver::static_overlay`. Its loops, random calls, table reads and writes
+are unchanged, and nothing is recorded when no observer is set (Original HUD,
+headless runs). `GpuHud` draws the painted pixels as one nearest-sampled
+overlay at the rectangle, transparent elsewhere, so the HD panel shows through
+untouched pixels. Each painted pixel follows the coverage plane's rule
+(`cover_blend`):
+
+- It still holds the colour an earlier blend recorded there. The canvas would
+  show that one blend, which the frame's GPU list has already drawn, so the
+  overlay leaves the pixel transparent instead of blending it a second time.
+- It is the layer key (`0xf81f` without a plane). The canvas would erase it to
+  the world, which an overlay drawn on top cannot do, so the whole static
+  declines.
+- Any other colour is opaque.
+
+Every overlay texel is therefore fully opaque or fully transparent. Each
+static texture is used for one frame and released when the next frame begins,
+so it never fills the long-lived artwork cache.
+
+The overlay declines, and the old single `damage static` write and fallback
+apply, for another target, an RGB555 target, bad geometry, a key-colour pixel,
+an exhausted resolved-region budget, a frame already on the CPU canvas, menu
+frames or the menu-coverage observation. A rectangle not wholly inside the
+target keeps the per-pixel notification. The radar's noisy rings and lines
+(`circle16_noisy`, `line16_noisy`) keep their pixel path, because the scatter
+is the effect.

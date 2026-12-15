@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -68,6 +69,49 @@ class BaseBranchTests(unittest.TestCase):
 
     def test_stacked_pr_is_not_checked(self):
         self.assertEqual(checker.check("anything.", "whatever", "carson-nr/feature/y", "carson-nr"), [])
+
+
+class MechLabTests(unittest.TestCase):
+    def addition(self, path=b"docs/mechlab/2026-11-29.md", mode=b"100644", status=b"A"):
+        return b":000000 " + mode + b" " + b"0" * 40 + b" " + b"1" * 40 + b" " + status + b"\0" + path + b"\0"
+
+    def test_only_one_dated_regular_addition(self):
+        self.assertTrue(checker.is_mechlab_addition(self.addition()))
+        self.assertTrue(checker.is_mechlab_addition(self.addition(b"docs/mechlab/2024-02-29.md")))
+        for diff in (
+            b"",
+            self.addition() + self.addition(b"runtime/file.cpp"),
+            self.addition() + self.addition(b"docs/mechlab/2026-11-30.md"),
+            self.addition(b"docs/mechlab/2026-02-29.md"),
+            self.addition(b"docs/mechlab/folder/2026-11-29.md"),
+            self.addition(b"other/2026-11-29.md"),
+            self.addition(b"docs/mechlab/2026-11-29.md\n"),
+            self.addition(mode=b"120000"),
+            self.addition(mode=b"100755"),
+            self.addition(status=b"M"),
+            self.addition(status=b"D"),
+        ):
+            self.assertFalse(checker.is_mechlab_addition(diff), diff)
+
+    def test_gate_only_accepts_verified_merge_metadata(self):
+        env = {"GITHUB_REPOSITORY": "owner/repo", "PR_HEAD_REPO": "owner/repo",
+               "PR_BASE_SHA": "base", "PR_HEAD_SHA": "head"}
+        with mock.patch.object(checker.subprocess, "check_output", side_effect=[b"merge base head\n", b"head base\n", self.addition()]):
+            self.assertTrue(checker.verified_mechlab_merge(env))
+        with mock.patch.object(checker.subprocess, "check_output", return_value=b"merge other head\n") as run:
+            self.assertFalse(checker.verified_mechlab_merge(env))
+            self.assertEqual(run.call_count, 1)
+        with mock.patch.object(checker.subprocess, "check_output", side_effect=[b"merge base head\n", b"head old\n"]):
+            self.assertFalse(checker.verified_mechlab_merge(env))
+        with mock.patch.object(checker.subprocess, "check_output") as run:
+            self.assertFalse(checker.verified_mechlab_merge({**env, "PR_HEAD_REPO": "fork/repo"}))
+            self.assertFalse(checker.verified_mechlab_merge({}))
+            run.assert_not_called()
+
+    def test_docs_title_allowed_only_for_verified_content(self):
+        args = ("Add docs: publish MechLab", "roswellien/docs/724-mechlab", "main", "roswellien")
+        self.assertEqual(checker.check(*args, mechlab_only=True), [])
+        self.assertIn("error", levels(checker.check(*args)))
 
 
 class BranchNameTests(unittest.TestCase):

@@ -185,9 +185,9 @@ vec2 wetRipples(vec2 p, float time, float rain) {
 bool wetEffects = false;
 const float kEffectsThreshold = 0.25;
 vec3 wetSample(vec2 at) {
-    vec3 now = texture(sceneColor, at).rgb;
+    vec3 now = textureLod(sceneColor, at, 0.0).rgb;
     if (!wetEffects) return now;
-    vec3 added = max(now - texture(effectsColor, at).rgb, vec3(0.0));
+    vec3 added = max(now - textureLod(effectsColor, at, 0.0).rgb, vec3(0.0));
     return max(added - kEffectsThreshold, vec3(0.0)) / (1.0 - kEffectsThreshold);
 }
 // The sky's colour as the screen shows it: the average of a few points in
@@ -206,11 +206,11 @@ vec3 wetSkyColour(vec2 screen, vec3 fallback) {
         }
     return found > 0.0 ? total / found : fallback;
 }
-vec4 wetScreen(vec2 uv, vec4 rainColour) {
+vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     vec2 here = gl_FragCoord.xy;
     // The straight-line map from pixels to view rays, from this draw's UVs
     // (taken before any pixel leaves the draw).
-    wetRayScale = vec2(dFdx(uv.x), dFdy(uv.y));
+    wetRayScale = rayScale;
     wetEffects = uv.x >= 150.0;
     vec2 rayHere = vec2(uv.x - (wetEffects ? 200.0 : 100.0), uv.y);
     wetRayOrigin = rayHere - here * wetRayScale;
@@ -496,13 +496,6 @@ void shadeScene() {
     }
     if ((flags & 8u) != 0u) rgb = min(rgb + specular.rgb, 1.0);
     if ((flags & 16u) != 0u) rgb = mix(draw.fogColor.rgb, rgb, specular.a);
-    if ((flags & 32u) != 0u) {
-        uint f = draw.mode.w & 255u;
-        float r = float((draw.mode.w >> 8) & 255u) / 255.0;
-        bool pass = f == 8u || (f == 2u && alpha < r) || (f == 3u && alpha == r) || (f == 4u && alpha <= r) ||
-                    (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
-        if (!pass) discard;
-    }
     // World rain (#997, renderer/world_rain.hpp kRainFlag): untextured, the
     // shape drawn from the UVs (mech3/world_rain.h). u 0..1 across a falling
     // streak (v 0 at the head, 1 at the tail); u 2..3 across a splash, v 0 at
@@ -520,6 +513,23 @@ void shadeScene() {
 #else
     const bool rain = false;
 #endif
+    // Screen steps and footprints of rain UVs, taken once under uniform rain
+    // control flow before any per-pixel uv.x branch or discard.
+    vec2 rainStep = vec2(0.0);
+    vec2 rainUvFwidth = vec2(0.0);
+    if (rain) {
+        vec2 duvX = dFdx(uv);
+        vec2 duvY = dFdy(uv);
+        rainStep = vec2(duvX.x, duvY.y);
+        rainUvFwidth = abs(duvX) + abs(duvY);
+    }
+    if ((flags & 32u) != 0u) {
+        uint f = draw.mode.w & 255u;
+        float r = float((draw.mode.w >> 8) & 255u) / 255.0;
+        bool pass = f == 8u || (f == 2u && alpha < r) || (f == 3u && alpha == r) || (f == 4u && alpha <= r) ||
+                    (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
+        if (!pass) discard;
+    }
     bool rainSplash = rain && uv.x >= 2.0 && uv.x < 4.0;
     bool rainCluster = rain && uv.x >= 4.0 && uv.x < 6.0;
     bool rainPatch = rain && uv.x >= 6.0 && uv.x < 8.0;
@@ -529,17 +539,13 @@ void shadeScene() {
     if (rain && uv.x >= 50.0) {
 #ifdef MW34_SOFT_EDGES
         if ((flags & 1024u) != 0u) {
-            result = wetScreen(uv, diffuse);
+            result = wetScreen(uv, diffuse, rainStep);
             return;
         }
 #endif
         discard;
     }
     bool onGlass = glass;
-    // Screen steps of the splash's UVs, taken where every pixel of the draw
-    // still runs (a splash is a square facing the camera, so u changes only
-    // along x and v only along y).
-    vec2 rainStep = vec2(dFdx(uv.x), dFdy(uv.y));
     // Drops on the glass sit in front of everything; they are hidden where
     // the cockpit's own frame or panels (nearer than 2.5 m) are seen, so they
     // only cover the view out through the canopy.
@@ -619,9 +625,9 @@ void shadeScene() {
             const vec2 taps[6] = vec2[](vec2(0.8, 0.2), vec2(-0.7, 0.4), vec2(0.1, -0.9),
                                         vec2(-0.4, -0.6), vec2(0.5, 0.7), vec2(-0.9, -0.2));
             // The film: what is behind, a little blurred.
-            vec3 behind = texture(sceneColor, here / screen).rgb;
+            vec3 behind = textureLod(sceneColor, here / screen, 0.0).rgb;
             float filmBlur = film * 3.0 * screen.y / 1440.0;
-            for (int k = 0; k < 6; ++k) behind += texture(sceneColor, (here + taps[k] * filmBlur) / screen).rgb;
+            for (int k = 0; k < 6; ++k) behind += textureLod(sceneColor, (here + taps[k] * filmBlur) / screen, 0.0).rgb;
             behind /= 7.0;
             // A bead is a low dome: through its middle the view is barely
             // moved (a little magnified); only toward the edge, where the
@@ -630,8 +636,8 @@ void shadeScene() {
             float bend = 0.25 + 2.6 * r * r * r;
             vec2 through = clamp(here - place * radiusOnScreen * bend, vec2(0.5), screen - 0.5);
             float lensBlur = defocus + radiusOnScreen * 0.04;
-            vec3 lens = texture(sceneColor, through / screen).rgb;
-            for (int k = 0; k < 6; ++k) lens += texture(sceneColor, (through + taps[k] * lensBlur) / screen).rgb;
+            vec3 lens = textureLod(sceneColor, through / screen, 0.0).rgb;
+            for (int k = 0; k < 6; ++k) lens += textureLod(sceneColor, (through + taps[k] * lensBlur) / screen, 0.0).rgb;
             lens /= 7.0;
             // Barely any change in brightness inside; a faint, thin, soft rim.
             lens = mix(behind, lens, 0.85);
@@ -695,7 +701,7 @@ void shadeScene() {
         float phase = clamp(specular.r, 0.0, 1.0);
         float cycle = floor(uv.y + 1e-4);
         p.y = clamp(uv.y - cycle, 0.0, 1.0);
-        vec2 pixel = max(fwidth(p), vec2(1e-5));
+        vec2 pixel = max(rainUvFwidth, vec2(1e-5));
         float footprint = max(pixel.x, pixel.y);
         float spray = 0.0, spot = 0.0;
         for (int k = 0; k < 10; ++k) {
@@ -727,7 +733,7 @@ void shadeScene() {
         vec2 p = vec2(uv.x - 4.0, clamp(uv.y, 0.0, 1.0));
         float seed = floor(specular.g * 255.0 + 0.5) + 1.0;
         float streakLength = max(specular.b, 0.05);
-        float pixel = max(fwidth(p.x), 1e-5);
+        float pixel = max(rainUvFwidth.x, 1e-5);
         float sum = 0.0;
         for (int k = 0; k < 5; ++k) {
             float across = fract(sin(seed * 12.9898 + float(k) * 78.233) * 43758.5453);
