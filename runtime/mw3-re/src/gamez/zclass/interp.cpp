@@ -55,6 +55,7 @@ struct Record {
   Transforms previous;
   Transforms current;
   bool has_previous = false;
+  bool was_under_hidden_parent = false;
   // Set by apply when this node was drawn blended, until restore.
   bool blended = false;
   unsigned pass = 0;  // the record() pass that last found this node on list 6
@@ -274,6 +275,18 @@ Object3d* object_data(Node* node) { return static_cast<Object3d*>(node->data); }
 // dropped when a slot is freed, so a recorded node is live; this checks the class.
 bool is_live_object3d(const Node* node) { return node && node->cls() == 5 && node->data; }
 
+bool hidden_by_ancestor(const Node* node) {
+  const Node* current = node;
+  for (int i = 0; i < 64 && current != nullptr; ++i) {
+    if (current->parent_count() != 1) break;
+    current = current->parents[0];
+    if (is_live_object3d(current) && !(current->flags() & kActive)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Transforms read_transforms(Node* node) {
   Object3d* data = object_data(node);
   Transforms t;
@@ -414,7 +427,12 @@ void record() {
     // between shots and only hides them (zwep_beam's beam_stop), so the next
     // shot would be drawn sweeping in from where the last one ended (#954).
     const bool shown_again = r.has_previous && !r.current.shown && now.shown;
-    if (r.blended || !r.has_previous || shown_again) {
+    // A child can leave the hidden subtree before it reappears.
+    const bool hidden = hidden_by_ancestor(node);
+    const bool left_hidden_parent =
+        r.has_previous && r.was_under_hidden_parent && !hidden && now.shown;
+    r.was_under_hidden_parent = hidden;
+    if (r.blended || !r.has_previous || shown_again || left_hidden_parent) {
       // A first record (or one left over from an unfinished draw, or a node
       // shown again since the last step): both ends are now.
       r.previous = now;

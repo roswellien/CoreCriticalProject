@@ -180,6 +180,51 @@ TEST(interp_the_child_of_a_node_shown_again_is_drawn_where_it_is) {
   zcls::node_delete(segment);
 }
 
+TEST(interp_child_leaving_hidden_parent_starts_at_current) {
+  constexpr uint32_t kActive = 4;
+  zcls::interp::clear();
+  zcls::Node* segment = zcls::object3d_create();
+  zcls::Node* model = zcls::object3d_create();
+  EXPECT(segment != nullptr && model != nullptr);
+  if (!segment || !model) return;
+  zcls::node_link(segment, model);
+  zcls::node_set_tree_valid(segment, 1);
+  zcls::object3d_set_translation(model, 0.0f, 0.0f, 1.0f);
+  auto* model_data = static_cast<zcls::Object3d*>(model->data);
+  segment->set_flags(segment->flags() & ~kActive);
+  zcls::object3d_set_translation(segment, 0.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  zcls::Node* other = zcls::object3d_create();
+  EXPECT(other != nullptr);
+  if (!other) return;
+  EXPECT(zcls::node_unlink(segment, model) == 0);
+  EXPECT(zcls::node_link(other, model) == 0);
+  zcls::node_set_tree_valid(other, 1);
+  zcls::object3d_set_translation(other, 10.0f, 0.0f, 0.0f);
+  zcls::object3d_set_translation(segment, 10.0f, 0.0f, 0.0f);
+  segment->set_flags(segment->flags() | kActive);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  EXPECT((model_data->get<uint32_t>(0) & 0x20) == 0);
+  EXPECT(model_data->floats(0x60)[9] == 10.0f);
+  zcls::interp::apply(0.25f);
+  EXPECT(model_data->floats(0x60)[9] == 10.0f);
+  zcls::interp::restore();
+  EXPECT(model_data->floats(0x60)[9] == 10.0f);
+  zcls::object3d_set_translation(other, 12.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  zcls::interp::apply(0.25f);
+  EXPECT(near(model_data->floats(0x60)[9], 10.5f));
+  zcls::interp::restore();
+  zcls::interp::clear();
+  zcls::node_unlink(other, model);
+  zcls::node_delete(other);
+  zcls::node_delete(model);
+  zcls::node_delete(segment);
+}
+
 // A node update during the draw builds the local matrix from the angles and
 // clears that flag (1); the stale flag (0x20) may change too. Restore gives
 // back the whole data flags word as the draw found it, with the local.
