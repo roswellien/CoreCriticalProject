@@ -50,6 +50,9 @@ add_library(cc_geometry_resources STATIC
   src/frontend/core_critical/renderer/geometry/resource.cpp
   src/frontend/core_critical/renderer/geometry/terrain_detail.cpp)
 target_compile_features(cc_geometry_resources PUBLIC cxx_std_17)
+# The setup kit's tinfl (miniz's inflate, extern/re-setup-kit) inflates the
+# terrain sidecars' meshes (#1011).
+target_link_libraries(cc_geometry_resources PRIVATE rekit)
 if(MSVC)
   target_compile_options(cc_geometry_resources PRIVATE /EHsc)
 endif()

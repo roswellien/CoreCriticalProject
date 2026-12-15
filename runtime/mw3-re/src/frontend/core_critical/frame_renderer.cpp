@@ -457,11 +457,12 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
 }
 
 // Ours (#1003, #1011): the draw-only terrain meshes as sun shadow sources. The
-// renderer cuts a mesh into 40 m tiles (cc::geometry::shadow_tiles) only once
-// that mesh matches the game's model in the current world, which is known
-// once the model has been drawn (looked up) at least once, so the tiles and
-// their video memory exist only for the operation being played even when
-// every operation's sidecar is loaded.
+// loading thread cuts each mesh into 40 m tiles (cc::geometry::shadow_tiles);
+// the renderer makes casters from them only once the mesh matches the game's
+// model in the current world, which is known once the model has been drawn
+// (looked up) at least once, so the casters and their video memory exist only
+// for the operation being played even when every operation's sidecar is
+// given.
 std::vector<vk::Renderer::TerrainShadowSource> terrain_shadow_sources(
     const cc::geometry::TerrainDetail &detail) {
   std::vector<vk::Renderer::TerrainShadowSource> sources;
@@ -486,7 +487,7 @@ cc::geometry::TerrainDetail load_terrain_detail(const std::vector<std::string> &
   for (const auto &path : paths)
     MW3_LOG(I, "[TERRAIN-DETAIL] checked sidecar %s\n", path.c_str());
   MW3_LOG(I, "[TERRAIN-DETAIL] %zu refined terrain models in %zu sidecars; meshes load "
-             "when their operation's terrain is first drawn\n",
+             "on their own thread when their operation's world loads\n",
           detail.model_count(), detail.file_count());
   return detail;
 }
@@ -1592,6 +1593,10 @@ public:
     mission_world_loaded_ = world_loaded;
     if (world_loaded)
       prepare_blast_sheets();  // before mission_changed, whose preload uploads them
+    // Before mission_changed too, whose texture preparation takes most of the
+    // mission load: the sidecar loads on its own thread meanwhile.
+    if (world_loaded)
+      prefetch_terrain_detail();
     mission_changed(identity);
     scenery_drawn_.clear();
     if (!scenery_placeholder_enabled_ || !world_loaded)
@@ -1614,6 +1619,20 @@ public:
             int(identity.world_index), int(identity.number), verified, scenery_placeholder::replacement_count);
     if (verified != scenery_placeholder::replacement_count)
       MW3_LOG(W, "[SCENERY_PLACEHOLDER] c1 archive or slot proof unavailable; using stock scenery\n");
+  }
+  // Ours (#1011): starts loading the carved terrain of the world that has
+  // just loaded, matched by its models' contents, so the sidecar is read
+  // during the rest of the mission preparation rather than at the first
+  // terrain draw. Never waits; a load still running when the mission starts
+  // only makes the carved walls appear a little later.
+  void prefetch_terrain_detail() const {
+    if (terrain_detail_.empty())
+      return;
+    std::vector<cc::geometry::ModelIdentity> world;
+    for (const auto &model : zmod::models().slots)
+      if (model.vertices && model.polygons)
+        world.push_back({model.vertices, model.count(0x14), model.count(0x10)});
+    terrain_detail_.prefetch(world);
   }
   bool enhanced_campaign_lighting() const noexcept override {
     return campaign_enabled_ && base_lighting_.enabled;

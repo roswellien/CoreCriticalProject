@@ -2,15 +2,12 @@
 
 ## Authoring and runtime versions
 
-The authoring change writes uncompressed CCTDTL03 files. The C1 runtime
-accepts one file. The multi-operation runtime in #1055 accepts several and
-loads each world's meshes on first use, which can pause the game for seconds.
-Use the writer and runtime from the same revision.
-
-## Prototype report for #1026 at 36e150272
-
-The rest of this report describes the experimental build measured on the
-#1026 branch, including its CCTDTL04 writer and background loader.
+The writer and the runtime change format together. Earlier revisions wrote
+and read uncompressed CCTDTL03, and the multi-operation runtime loaded each
+world's meshes at its first terrain draw, which could pause the game for
+seconds. From #1026 on, both use CCTDTL04 (compressed meshes) and the runtime
+loads them on a thread of its own (see "Loading without a stall"). Use the
+writer and runtime from the same revision.
 
 Operation 1's mesa cliffs are flat walls in the original terrain. This
 prototype gives them real geometric depth, drawn only: the game keeps reading
@@ -31,7 +28,7 @@ the original terrain for ground height, shots, collision and craters
 - Carving fades to zero at edges shared with anything not carved (rims, valley
   floors, water, map borders), and shared corners and edge points are computed
   once, so carved walls meet their neighbours without cracks.
-- In #1026 the runtime option `--cc-terrain-detail FILE` loads the sidecar (format
+- The runtime option `--cc-terrain-detail FILE` loads the sidecar (format
   `CCTDTL04`: carved polygons flagged explicitly, each model's mesh
   zlib-compressed). For each matching
   terrain model, the model draw (`zmod::draw_model`, `gmod_detail.cpp`) hands
@@ -136,7 +133,7 @@ have no HD normal map (`cave03`, `rocktop03` in c2 and c4, `c4_underground14`,
 `volcano04`); their heights come from the albedo's brightness, which is rougher
 and should be replaced by reviewed masters. All of these images are local.
 
-### Loading one operation at a time in #1026
+### Loading one operation at a time
 
 Node names such as `g0012` repeat in every world, so a single sidecar can only
 cover one. `--cc-terrain-detail FILE` may now be repeated, once per world. At

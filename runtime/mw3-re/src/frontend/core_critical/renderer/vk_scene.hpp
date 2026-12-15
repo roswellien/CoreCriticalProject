@@ -1458,7 +1458,7 @@ public:
     // Distance from the centre (world's translation) to the farthest vertex.
     float radius{};
   };
-  // Ours (#1011): one draw-only terrain mesh. The loader cuts its
+  // Ours (#1011): one draw-only terrain mesh. The loading thread cuts its
   // tiles; its casters are made the first time its mesh matches the game's
   // model in the current world (cc::geometry::TerrainDetail::find) and
   // dropped when it stops matching (another operation's world, a crater), so
