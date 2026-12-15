@@ -423,12 +423,14 @@ void usage() {
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1]\n"
+      "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
       "    [--cc-hud original|core-critical] [--cc-hud-artwork PACK-ROOT]... [--cc-hud-text 0|1]\n"
       "    [--cc-menu-background FILE] [--cc-menu-background-renderer cpu|gpu (default gpu)]\n"
       "    [--cc-menu-observe]\n"
       "    [--cc-geometry legacy|partial|gpu|cpu-reference] [--cc-geometry-debug normals]\n"
+      "    [--cc-terrain-detail FILE (prototype; refined draw-only terrain; repeat once per operation world)]\n"
       "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
       "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
@@ -742,6 +744,8 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.render_thread = value == "1";
     } else if (s == "--cc-geometry" && next(1))
       a.cc_assets.geometry = argv[++i];
+    else if (s == "--cc-terrain-detail" && next(1))
+      a.cc_assets.terrain_detail.push_back(argv[++i]);
     else if (s == "--cc-geometry-debug" && next(1)) {
       if (std::string(argv[++i]) != "normals") {
         std::fprintf(stderr,"--cc-geometry-debug supports normals\n");
@@ -863,6 +867,18 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.missile_exhaust_explicit = true;
       a.cc_assets.missile_exhaust = value == "1";
+    } else if (s == "--cc-enhanced-explosions") {
+      if (!a.cc_assets.enhanced_explosions_catalog.empty()) {
+        std::fprintf(stderr, "--cc-enhanced-explosions may only be specified once\n");
+        return false;
+      }
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "--cc-enhanced-explosions requires a catalog path\n");
+        return false;
+      }
+      a.cc_assets.enhanced_explosions_catalog = argv[++i];
+    } else if (s == "--cc-blast-sheets" && next(1)) {
+      a.cc_assets.blast_sheets = argv[++i];
     } else if (s == "--cc-cloud-detail" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

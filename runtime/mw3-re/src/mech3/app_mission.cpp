@@ -67,6 +67,7 @@
 #include "gamez/zentity/zent_init.h"
 #include "mech3/replay_hooks.h"
 #include "mech3/missile_exhaust.h"
+#include "mech3/blast.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -202,7 +203,8 @@ ProgramWeather* program_weather(std::unique_ptr<ztwod::Weather> obj) {
 // world.zrd's block through the ported reader 0x00491de0, with the hooks it
 // needs: the wind and the clouds to zModel, the sun to the world's light, the
 // rain and snow to the weather manager [0x00736328].
-void read_world_params(const char* file, const char* block, zcls::Node* camera, int32_t type, int32_t number) {
+void read_world_params(const char* file, const char* block, zcls::Node* camera, int32_t type, int32_t number,
+                       bool request_rain = false) {
   static int32_t s_type, s_number;
   s_type = type, s_number = number;
   WorldHooks& h = world_hooks();
@@ -228,6 +230,9 @@ void read_world_params(const char* file, const char* block, zcls::Node* camera, 
   };
   h.create_rain = [](int32_t particles) -> Weather* {  // new(0x98) + 0x005a60a0
     return program_weather(std::make_unique<ztwod::Rain>(particles));
+  };
+  h.create_campaign_rain = [](int32_t particles) -> Weather* {
+    return program_weather(std::make_unique<ztwod::Rain>(particles, 947u));
   };
   h.weather_add = [](Weather* w) {  // 0x0059fbe0 on [0x00736328]
     auto* p = static_cast<ProgramWeather*>(w);
@@ -264,7 +269,7 @@ void read_world_params(const char* file, const char* block, zcls::Node* camera, 
   MissionWorld& m = missions().world;  // the missions object's first 0x4c bytes
   m = MissionWorld{};
   world_init(m);
-  if (!world_read_params(m, file, block)) std::fprintf(stderr, "mw3: no block %s in %s\n", block, file);
+  if (!world_read_params(m, file, block, request_rain)) std::fprintf(stderr, "mw3: no block %s in %s\n", block, file);
 }
 
 // The AI mechs made this mission (app_mech.h), with their records' names.
@@ -1953,7 +1958,10 @@ struct WiredMissionHooks : MissionHooks {
   void mech_types_clear() override { mech3::mech_types_forget(); }  // 0x004318e0
   void mech_defs_clear() override { mech3::mech_types_close(); }    // 0x004844b0: mechlib and the definitions
   void sound_set_unload_608dd4() override {}  // the app's +0x14c is never written: no set by that name
-  void effects_free() override { zeff::effects_free(); }   // 0x0050d570
+  void effects_free() override {  // 0x0050d570
+    mech3::clear_blasts();  // ours (#939): before the blasts' nodes and scripts are freed
+    zeff::effects_free();
+  }
   void anims_free() override { zeff::anim_free_all(); }    // 0x0050b380
   void weapons_free() override { zwep::shutdown(mech3::free_weapon_type); }  // 0x00584a60(0x004b0090)
   void view_free(Handle view) override {  // its window (+0x08), then itself: the port's view
@@ -2087,6 +2095,7 @@ struct WiredMissionHooks : MissionHooks {
     h.puffers = [](void*) {
       zmod::puff_draw();
       mech3::draw_missile_exhausts();  // ours (#895)
+      mech3::draw_blasts();            // ours (#939)
     };
     h.world_sounds = [](void*, zcls::Node* world) { zcls::world_sounds(world); };  // 0x004f3170
     // 0x004eda10 at the camera: the ground below kept to one hit, its polygon's zone word.
@@ -2187,6 +2196,7 @@ struct WiredMissionHooks : MissionHooks {
         out->count = i + 1;
       }
     };
+    r.started = [](void*, zeff::AnimDef* def) { mech3::blast_script_started(def); };  // ours (#939)
     r.detonate = [](void*, uint8_t* name, const float p[3]) {  // 0x00581ed0, then 0x005822c0
       if (zwep::WeaponDef* d = zwep::find_def(reinterpret_cast<const char*>(name))) {
         const zwep::Vec3f3 at{p[0], p[1], p[2]};
@@ -2249,7 +2259,13 @@ struct WiredMissionHooks : MissionHooks {
     zeff::effects_init(file, zeff::EffectHooks::p(world), zeff::EffectHooks::p(camera));
   }
   void world_params(const char* file, const char* block) override {
-    read_world_params(file, block, mission_node(*e, e->mission_camera()), e->launch().type, e->launch().number);
+    const auto& l = e->launch();
+    const char* dir = mission_dir(l.index);
+    const auto* render = e->platform_parts().render;
+    const bool request_rain =
+        render && render->enhanced_campaign_lighting() &&
+        l.type == 1 && l.index == 2 && l.number == 6 && dir && std::strcmp(dir, "c3") == 0;
+    read_world_params(file, block, mission_node(*e, e->mission_camera()), l.type, l.number, request_rain);
   }
   void reader_open(const char* path, int32_t current) override { zrdr::open_archive(path, current != 0); }
   // 0x00583880: weapons.zrd into zWeapon's definitions (each def's game half

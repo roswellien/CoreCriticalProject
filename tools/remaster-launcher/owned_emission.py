@@ -16,10 +16,12 @@ MAX_BYTES = 1024 * 1024
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,31}\Z")
 
 
-def mesh_bindings(mesh, textures):
+def mesh_bindings(mesh, textures, *, cache_hashes=True):
     """Return the exact batch owners, bounds and interned color identities."""
     from owned_chassis_visuals import Reader, mesh_metadata
-    from normal_materials import pixel_hash
+    from normal_materials import pixel_hash, uncached_pixel_hash
+
+    hash_pixels = pixel_hash if cache_hashes else uncached_pixel_hash
 
     metadata = mesh_metadata(mesh)
     reader = Reader(mesh)
@@ -53,7 +55,7 @@ def mesh_bindings(mesh, textures):
         if not 1 <= width <= 4096 or not 1 <= height <= 4096:
             raise ValueError("Invalid emission color dimensions")
         pixels = reader.take(width * height * 2)
-        colors.append((name, width, height, pixel_hash(pixels)))
+        colors.append((name, width, height, hash_pixels(pixels)))
     reader.end()
     for batch, index in zip(batches, indices):
         if index >= len(colors):
