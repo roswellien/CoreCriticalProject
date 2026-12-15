@@ -207,9 +207,15 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
     // models each belong to one node; a model shared by several nodes would
     // take the first one's name.
     const auto *renderer = zvid::render3d();
-    if (!source.detail_looked_up && renderer) {
-        source.detail_looked_up = true;
-        source.detail_slot = look_up(*renderer, node, source);
+    if (!source.detail_looked_up) {
+        // Without a renderer nothing is looked up yet (it is tried again on
+        // the next draw), and no slot from an earlier model may stay.
+        if (renderer) {
+            source.detail_looked_up = true;
+            source.detail_slot = look_up(*renderer, node, source);
+        } else {
+            source.detail_slot.reset();
+        }
     }
     if (source.detail_draw && !source.detail_draw->source_unchanged(source)) {
         source.detail_draw.reset();
@@ -220,7 +226,9 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
         source.detail_slot = renderer ? look_up(*renderer, node, source) : nullptr;
     }
     // The sidecar loads on its own thread (#1011): until the mesh is there,
-    // and while builds wait their turn, the whole original model draws.
+    // and while builds wait their turn, the whole original model draws. The
+    // slot's mesh is checked on every draw, so the walls are built on the
+    // first draw with build time to spare after the load finishes.
     if (!source.detail_draw && source.detail_slot) {
         const auto now = BuildClock::now();
         if (build_time_available(now) && source.detail_slot->mesh() && renderer) {
