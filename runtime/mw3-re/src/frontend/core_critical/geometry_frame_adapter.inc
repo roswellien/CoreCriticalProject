@@ -8,6 +8,16 @@ cc::geometry::Statistics geometry_statistics() const override {
 void note_cpu_model_geometry() override {
   ++geometry_statistics_.unsupported_models;
 }
+std::shared_ptr<const cc::geometry::DetailMesh>
+detailed_model_mesh(const char *node_name, const float *positions, uint32_t position_count,
+                    uint32_t polygon_count) const override {
+  if (terrain_detail_.empty())
+    return {};
+  auto mesh = terrain_detail_.find(node_name, positions, position_count, polygon_count);
+  if (mesh)
+    ++terrain_detail_models_;
+  return mesh;
+}
 
 void measure_native_terrain(const cc::geometry::Resource &source,
                             float near_plane, float far_plane,
@@ -91,7 +101,9 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                       const cc::geometry::Fog &fog) override {
   VisualFloatScope preserve;
   validate_damage_tint(context);
-  if (geometry_mode_ == cc::geometry::Mode::legacy)
+  const bool detail_on_gpu_models =
+      context.draw_only_detail && renderer_ && renderer_->gpu_models();
+  if (geometry_mode_ == cc::geometry::Mode::legacy && !detail_on_gpu_models)
     return cc::geometry::Submission::unsupported;
   // Prepared replacements must retain their selected visual until their
   // deformation path joins this same early boundary in the next slice.
