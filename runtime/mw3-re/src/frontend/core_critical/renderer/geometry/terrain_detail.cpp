@@ -51,7 +51,9 @@ class FileReader {
         if (size < 0)
             throw std::runtime_error("Terrain detail: cannot read " + path);
         size_ = std::size_t(size);
-        file_.seekg(0);
+        if (!file_.seekg(0)) {
+            throw std::runtime_error("Terrain detail: cannot seek in the file");
+        }
     }
     void bytes(void *out, std::size_t size) {
         if (size > size_ - at_)
@@ -63,8 +65,10 @@ class FileReader {
     void skip(std::size_t size) {
         if (size > size_ - at_)
             throw std::runtime_error("Terrain detail: file ends early");
+        if (!file_.seekg(std::streamoff(at_ + size))) {
+            throw std::runtime_error("Terrain detail: cannot seek in the file");
+        }
         at_ += size;
-        file_.seekg(std::streamoff(at_));
     }
     std::uint32_t u32() {
         std::uint32_t value{};
