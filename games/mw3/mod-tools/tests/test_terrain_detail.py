@@ -123,6 +123,28 @@ def build(out_depth=0.4, in_depth=0.8, target_edge=2.0, fields=None):
 
 
 class TerrainCarvingTests(unittest.TestCase):
+    def test_nonfinite_coordinates(self):
+        for axis in "xyz":
+            nodes, models = mesa()
+            models[0]["vertices"][0][axis] = float("nan")
+            with self.assertRaisesRegex(ValueError, "coordinate"):
+                terrain_detail.build_sidecar(nodes, models, MATERIALS, TEXTURES, {}, 0.5, 0.5, 1.75)
+            models[0]["vertices"][0][axis] = float("inf")
+            with self.assertRaisesRegex(ValueError, "coordinate"):
+                terrain_detail.build_sidecar(nodes, models, MATERIALS, TEXTURES, {}, 0.5, 0.5, 1.75)
+            models[0]["vertices"][0][axis] = float("-inf")
+            with self.assertRaisesRegex(ValueError, "coordinate"):
+                terrain_detail.build_sidecar(nodes, models, MATERIALS, TEXTURES, {}, 0.5, 0.5, 1.75)
+
+    def test_invalid_relief_values(self):
+        for value in [0, -1, 1, 513]:
+            with self.assertRaises(ValueError):
+                terrain_detail.HeightField.from_image("missing.png", value)
+            with self.assertRaises(ValueError):
+                terrain_detail.load_height_fields(None, [], value)
+        for value in [2, 24, 512]:
+            self.assertEqual(terrain_detail.load_height_fields(None, [], value), {})
+
     def test_only_walls_with_a_height_master_are_written(self):
         written_models, statistics, written, too_large = build()
         self.assertEqual(set(written_models), {"g1", "g2"})

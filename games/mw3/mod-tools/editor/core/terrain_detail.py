@@ -102,6 +102,7 @@ FADE_GRID_CELL = 4.0
 # keeps shapes of roughly 3-5 m and up: what 2-3 m triangles can draw without
 # breaking into a faceted pattern. Finer grain is the normal map's job.
 DEFAULT_RELIEF_PIXELS = 24
+MAX_RELIEF_PIXELS = 512
 
 # The defaults below are the look the owner chose on 2026-12-11 from a
 # sunrise comparison of five variants ("Ledges, 3 m in"), with the depth
@@ -111,6 +112,13 @@ DEFAULT_RELIEF_PIXELS = 24
 # triangles at most 1.75 m on a side so the ledge steps stay steep.
 DEFAULT_LEDGE_SHARPNESS = 4.0
 DEFAULT_TARGET_EDGE = 1.75
+
+
+def validate_relief_pixels(relief_pixels):
+    if not isinstance(relief_pixels, int):
+        raise ValueError("Relief pixels must be an integer.")
+    if relief_pixels < 2 or relief_pixels > MAX_RELIEF_PIXELS:
+        raise ValueError(f"Relief pixels must be between 2 and {MAX_RELIEF_PIXELS} inclusive.")
 
 
 def is_terrain_node(node, models):
@@ -289,6 +297,7 @@ class HeightField:
         steps between them: ledges whose sides throw shadows. 0 keeps the
         height master's own profile.
         """
+        validate_relief_pixels(relief_pixels)
         from PIL import Image, ImageFilter
 
         image = Image.open(path).convert("L")
@@ -332,6 +341,7 @@ def load_height_fields(
     Only textures matching `patterns` are carved: terrain models also carry
     buildings, stairs and trim whose flat faces must stay flat.
     """
+    validate_relief_pixels(relief_pixels)
     fields = {}
     if height_directory is None:
         return fields
@@ -735,6 +745,14 @@ def build_sidecar(
     if target_edge < 0.25:
         raise ValueError("Target edge length must be at least 0.25 m")
     terrain_nodes = [node for node in nodes if is_terrain_node(node, models)]
+    for node in terrain_nodes:
+        for vertex in models[node["model_index"]].get("vertices", []):
+            if not (
+                math.isfinite(vertex["x"])
+                and math.isfinite(vertex["y"])
+                and math.isfinite(vertex["z"])
+            ):
+                raise ValueError("Nonfinite coordinate detected.")
     carvable_names = {
         node["name"] for node in terrain_nodes if is_refinable_terrain_node(node, models)
     }
@@ -857,7 +875,7 @@ def main(argv=None):
         "--relief-pixels",
         type=int,
         default=DEFAULT_RELIEF_PIXELS,
-        help="Long side the height masters are shrunk to; larger keeps finer shapes (default 24)",
+        help="Long side the height masters are shrunk to; 2 to 512 pixels (default 24)",
     )
     arguments = parser.parse_args(argv)
     nodes, models, materials, textures = load_extraction(arguments.gamez_directory)
