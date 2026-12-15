@@ -90,7 +90,7 @@ std::vector<char> zlib_stored(const std::vector<char> &data) {
 }
 
 std::string write_sidecar(const std::string &file_name, const std::vector<SidecarModel> &models,
-                          bool truncate = false) {
+                          bool truncate = false, std::uint32_t declared_bytes = 0) {
     Writer writer;
     writer.bytes("CCTDTL04", 8);
     writer.u32(std::uint32_t(models.size()));
@@ -123,7 +123,7 @@ std::string write_sidecar(const std::string &file_name, const std::vector<Sideca
             }
         const auto packed = zlib_stored(mesh.data());
         writer.u32(std::uint32_t(packed.size()));
-        writer.u32(std::uint32_t(mesh.data().size()));
+        writer.u32(declared_bytes ? declared_bytes : std::uint32_t(mesh.data().size()));
         writer.bytes(packed.data(), packed.size());
     }
     const auto path = (std::filesystem::temp_directory_path() / file_name).string();
@@ -403,6 +403,10 @@ void reports_finish_before_idle() {
 }
 
 void bad_files_are_refused_at_startup() {
+    std::vector<SidecarModel> models = {{"g1", 0}, {"g2", 0}, {"g3", 0}, {"g4", 0}};
+    check(!throws({write_sidecar("cc-limit.bin", models, false, 256u << 20)}), "exact mesh budget allowed");
+    models.push_back({"g5", 0});
+    check(throws({write_sidecar("cc-over.bin", models, false, 256u << 20)}), "aggregate mesh budget enforced");
     const auto duplicate = write_sidecar("cc-terrain-detail-dup.bin", {{"g0001", 0}, {"g0001", 1}});
     check(throws({duplicate}), "a name twice in one file is refused");
     const auto good = write_sidecar("cc-terrain-detail-good.bin", {{"g0001", 0}});

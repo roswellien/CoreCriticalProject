@@ -62,6 +62,12 @@ class FileReader {
             throw std::runtime_error("Terrain detail: cannot read the file");
         at_ += size;
     }
+    void claim_mesh(std::uint32_t bytes) {
+        if (bytes > mesh_bytes_left_) {
+            throw std::runtime_error("Terrain detail: total mesh size exceeds 1 GiB");
+        }
+        mesh_bytes_left_ -= bytes;
+    }
     void skip(std::size_t size) {
         if (size > size_ - at_)
             throw std::runtime_error("Terrain detail: file ends early");
@@ -79,6 +85,7 @@ class FileReader {
 
   private:
     std::ifstream file_;
+    std::size_t mesh_bytes_left_ = 1u << 30; // C3 is about 457 MB inflated.
     std::size_t size_ = 0, at_ = 0;
 };
 
@@ -171,6 +178,7 @@ ModelHeader read_model_header(FileReader &reader) {
     read_floats(reader, header.source_positions, source_vertices);
     header.packed_bytes = bounded_count(reader, kMaxMeshBytes, "mesh size for " + header.name);
     header.mesh_bytes = bounded_count(reader, kMaxMeshBytes, "mesh size for " + header.name);
+    reader.claim_mesh(header.mesh_bytes);
     return header;
 }
 
@@ -495,7 +503,7 @@ TerrainDetail TerrainDetail::load(const std::vector<std::string> &paths, Report 
 
 void TerrainDetail::request(std::size_t file_index) const {
     Shared &shared = *shared_;
-    std::lock_guard<std::mutex> lock(shared.mutex);
+    std::unique_lock<std::mutex> lock(shared.mutex);
     if (shared.requested == file_index)
         return;
     shared.requested = file_index;
@@ -513,6 +521,8 @@ void TerrainDetail::request(std::size_t file_index) const {
             // waits for a job no thread will run.
             shared.jobs.pop_back();
             file.state = File::State::failed;
+            lock.unlock();
+            shared.idle.notify_all();
             shared.send_report(
                 true, file.path + ": cannot start the loading thread (" + error.what() +
                           "); drawing that operation's original terrain");
