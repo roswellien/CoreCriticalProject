@@ -43,6 +43,7 @@
 #include "lens_flare_vert.h"
 #include "lens_flare_visibility_comp.h"
 #include "geometry/resource.hpp"
+#include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
 #include "test_gpu_hang_comp.h"
@@ -1456,13 +1457,27 @@ public:
     std::array<float, 12> world{};
     // Distance from the centre (world's translation) to the farthest vertex.
     float radius{};
-    // True while the mesh this tile came from matches the game's model in the
-    // current world (cc::geometry::TerrainDetail::find): another operation's
-    // or a crater-changed model casts nothing.
-    std::shared_ptr<const std::atomic<bool>> matched;
   };
-  void set_terrain_shadow_casters(std::vector<TerrainShadowCaster> casters) {
-    terrain_shadow_casters_ = std::move(casters);
+  // Ours (#1011): one draw-only terrain mesh. The loader cuts its
+  // tiles; its casters are made the first time its mesh matches the game's
+  // model in the current world (cc::geometry::TerrainDetail::find) and
+  // dropped when it stops matching (another operation's world, a crater), so
+  // only the operation being played holds caster memory.
+  struct TerrainShadowSource {
+    std::shared_ptr<const cc::geometry::DetailSlot> slot;
+    bool built{};
+    // The mesh the casters were made from. A mesh may be released and
+    // loaded again (another world, then this one) between two frames; the
+    // casters are made again then rather than kept from the old object.
+    std::weak_ptr<const cc::geometry::DetailMesh> built_from;
+    // Counts the times the casters were made. It is part of every tile's
+    // buffer key, so casters from a reloaded mesh never reuse a resident
+    // buffer filled from the earlier one, whatever the file now holds.
+    std::uint32_t generation{};
+    std::vector<TerrainShadowCaster> tiles;
+  };
+  void set_terrain_shadow_sources(std::vector<TerrainShadowSource> sources) {
+    terrain_shadow_sources_ = std::move(sources);
   }
   void set_lens_flare_sky(bool enabled) {
     flare_sky_requested_ = enabled && bridge_config.lens_flare;
@@ -2170,13 +2185,24 @@ private:
             std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
           model_pending.push_back(b);
       }
-    // Terrain shadow casters upload once, on the first frame with sun shadows.
+    // Terrain shadow casters upload once their mesh matches the world, on a
+    // frame with sun shadows.
+    // The loading thread has cut the tiles (#1011); turning them into
+    // caster vertices and staging them is spread over frames, at most
+    // kTerrainShadowCornersPerFrame corners a frame (and at least one mesh),
+    // so a whole world arriving at once does not stall a frame.
+    std::size_t terrain_shadow_corner_budget = kTerrainShadowCornersPerFrame;
     if (lighting_settings.shadows)
-      for (const auto &caster : terrain_shadow_casters_) {
-        ModelBuffer *b = model_buffer_or_skip(caster.geometry);
-        if (b && !b->uploaded &&
-            std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
-          model_pending.push_back(b);
+      for (std::size_t index = 0; index < terrain_shadow_sources_.size(); ++index) {
+        auto &source = terrain_shadow_sources_[index];
+        if (!refresh_terrain_shadow_source(source, index, terrain_shadow_corner_budget))
+          continue;
+        for (const auto &caster : source.tiles) {
+          ModelBuffer *b = model_buffer_or_skip(caster.geometry);
+          if (b && !b->uploaded &&
+              std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
+            model_pending.push_back(b);
+        }
       }
     // Warmup shares the original immutable upload and completion path.
     // It adds no draw and retains exact geometry identity checks.
@@ -4070,24 +4096,26 @@ private:
         ++ahead;
     }
     unsigned terrain_triangles = 0;
-    for (const auto &caster : terrain_shadow_casters_) {
-      if (!caster.matched || !caster.matched->load(std::memory_order_relaxed))
+    for (const auto &source : terrain_shadow_sources_) {
+      if (!source.built || !source.slot->matched.load(std::memory_order_acquire))
         continue;
-      const auto found = model_buffers.find(caster.geometry.key);
-      if (found == model_buffers.end() || !found->second.local.buffer)
-        continue;
-      const auto rows = mw34::sun::shadow_caster(frame.view, caster.world);
-      // rows[3] and rows[7] are the tile centre across the map, -1..1 over
-      // +-shadow_range. A tile further out than its own radius cannot touch
-      // the map: the sun's orthographic projection clips it sideways.
-      const double terrain_margin = margin + caster.radius / sun.shadow_range;
-      if (std::abs(rows[3]) > terrain_margin || std::abs(rows[7]) > terrain_margin) {
-        ++outside;
-        continue;
+      for (const auto &caster : source.tiles) {
+        const auto found = model_buffers.find(caster.geometry.key);
+        if (found == model_buffers.end() || !found->second.local.buffer)
+          continue;
+        const auto rows = mw34::sun::shadow_caster(frame.view, caster.world);
+        // rows[3] and rows[7] are the tile centre across the map, -1..1 over
+        // +-shadow_range. A tile further out than its own radius cannot touch
+        // the map: the sun's orthographic projection clips it sideways.
+        const double terrain_margin = margin + caster.radius / sun.shadow_range;
+        if (std::abs(rows[3]) > terrain_margin || std::abs(rows[7]) > terrain_margin) {
+          ++outside;
+          continue;
+        }
+        found->second.last_used_frame = render_frame_;
+        terrain_triangles += found->second.count / 3;
+        frame.casters.push_back({found->second.local.buffer, found->second.count, rows});
       }
-      found->second.last_used_frame = render_frame_;
-      terrain_triangles += found->second.count / 3;
-      frame.casters.push_back({found->second.local.buffer, found->second.count, rows});
     }
     frame.active = !frame.casters.empty();
     if (!frame.active)
@@ -4371,7 +4399,7 @@ private:
     std::uint64_t last_used_frame{};
   };
   std::map<std::uint64_t, ModelBuffer> model_buffers;
-  std::vector<TerrainShadowCaster> terrain_shadow_casters_;
+  std::vector<TerrainShadowSource> terrain_shadow_sources_;
   // Counts render() calls; the clock for ModelBuffer::last_used_frame.
   std::uint64_t render_frame_{};
   // Frames a model or texture must go undrawn before it may be freed to make
@@ -4886,6 +4914,78 @@ private:
   // play. Now old model buffers are freed and the allocation retried once; if it
   // still fails, the model is left out of this frame (draw and sun shadow) and
   // tried again on the next one.
+  // Ours (#1011): cuts a terrain shadow source into tiles once its mesh
+  // matches the world, frees them once it stops matching, and says whether it
+  // casts now. Tiles are 40 m on the ground and stay under the 65535 vertices
+  // the unindexed shadow draw allows. Their buffers are keyed apart from the
+  // geometry cache's hashes, by cut generation, source and tile.
+  // About 30 MB of caster vertices: a millisecond or two of copying.
+  static constexpr std::size_t kTerrainShadowCornersPerFrame = 1'000'000;
+  // Makes a terrain source's casters when its mesh matches the world and
+  // `corner_budget` allows (always for the first mesh of a frame), and frees
+  // them when it no longer matches. True while the source has casters.
+  bool refresh_terrain_shadow_source(TerrainShadowSource &source, std::size_t source_index,
+                                     std::size_t &corner_budget) {
+    const bool matched = source.slot && source.slot->matched.load(std::memory_order_acquire);
+    // The game thread may release the mesh (another operation loaded) just
+    // after this test; the shared pointer keeps it alive while it is used.
+    const auto mesh = matched ? source.slot->mesh() : nullptr;
+    if (!mesh) {
+      if (source.built) {
+        source.tiles = {};
+        source.built = false;
+      }
+      return false;
+    }
+    if (source.built && source.built_from.lock() == mesh)
+      return true;
+    std::size_t corners = 0;
+    for (const auto &piece : mesh->shadow_tiles)
+      corners += piece.corners.size();
+    if (corners > corner_budget && corner_budget < kTerrainShadowCornersPerFrame)
+      return false; // next frame
+    corner_budget -= std::min(corner_budget, corners);
+    source.tiles.clear();
+    source.built = false;
+    constexpr std::uint64_t kTerrainShadowKeys = 0xC1D0'0000'0000'0000ull;
+    const auto &pieces = mesh->shadow_tiles;
+    // Keys hold the generation in bits 40-47 (it wraps after 256 reloads of
+    // one world, long after the earlier buffers have been freed), the source
+    // in bits 16-39 and the piece in bits 0-15. One terrain model spans a few
+    // hundred tiles at most; a mesh beyond the key range casts no terrain
+    // shadow rather than share another's buffers (it counts as made, with no
+    // casters, so it is not tried again every frame).
+    constexpr std::size_t kMaxPieces = 1u << 16;
+    constexpr std::uint64_t kMaxSources = std::uint64_t(1) << 24;
+    const bool in_key_range = pieces.size() <= kMaxPieces && source_index < kMaxSources;
+    source.built = true;
+    source.built_from = mesh;
+    const std::uint64_t generation = source.generation++ & 0xff;
+    if (!in_key_range)
+      return true;
+    source.tiles.reserve(pieces.size());
+    for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
+      const auto &piece = pieces[piece_index];
+      TerrainShadowCaster caster;
+      caster.geometry.key = kTerrainShadowKeys | (generation << 40) |
+                            (std::uint64_t(source_index) << 16) | piece_index;
+      caster.geometry.hash = caster.geometry.key;
+      caster.world = {1, 0, 0, piece.centre[0], 0, 1, 0, piece.centre[1],
+                      0, 0, 1, piece.centre[2]};
+      caster.radius = piece.radius;
+      caster.geometry.vertices.reserve(piece.corners.size());
+      for (const std::uint32_t position : piece.corners) {
+        const float *corner = &mesh->positions[3 * std::size_t(position)];
+        // Offsets in double, then rounded once, as the tiles were cut before.
+        const auto offset = [&](int axis) {
+          return float(double(corner[axis]) - double(piece.centre[axis]));
+        };
+        caster.geometry.vertices.push_back({offset(0), offset(1), offset(2), 0, 1, 0, 0, 0});
+      }
+      source.tiles.push_back(std::move(caster));
+    }
+    return true;
+  }
   ModelBuffer *model_buffer_or_skip(const ModelGeometry &g) {
     const auto retry = model_retry_at_.find(g.key);
     if (retry != model_retry_at_.end()) {

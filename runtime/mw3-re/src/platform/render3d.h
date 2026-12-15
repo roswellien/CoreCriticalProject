@@ -262,7 +262,7 @@ class Render3D {
   // recognise the model; it is not kept.
   virtual std::shared_ptr<const cc::geometry::DetailMesh> detailed_model_mesh(
       const char* /*node_name*/, const float* /*positions*/, uint32_t /*position_count*/,
-      uint32_t /*polygon_count*/) const {
+      uint32_t /*polygon_count*/, std::uintptr_t /*node_id*/) const {
     return {};
   }
   virtual bool wants_model_context() const { return false; }

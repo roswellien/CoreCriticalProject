@@ -387,6 +387,10 @@ std::vector<cc::geometry::Material> copy_rigid_materials(
 }
 
 platform::ModelDrawContext current_model_context(zcls::Node &node) {
+    return current_model_context(node, node.model);
+}
+
+platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *model) {
     auto &stack = zmth::matrix_stack();
     const auto &projection = zmth::projection();
     platform::ModelDrawContext context;
@@ -409,7 +413,6 @@ platform::ModelDrawContext current_model_context(zcls::Node &node) {
     }
     // Ours (#971): a cockpit root usually has no model of its own; it then
     // counts as an ordinary, empty model.
-    const Model *model = node.model;
     context.ordinary = !model || model->count(0) == 0;
     context.morphing = model && model->count(0x20) != 0;
     context.overlay = draw_state().overlay != 0;
@@ -496,13 +499,9 @@ bool submit_detail_walls(zcls::Node &node, const Model &walls,
     // Stock model packets do not carry sky state; the sky stays on the CPU path.
     if (zvid::draw_state().native_sky) return false;
     if (!zmth::matrix_stack().top) return false;
-    platform::ModelDrawContext context = current_model_context(node);
+    // The context describes the carved walls model, not the node's own one.
+    platform::ModelDrawContext context = current_model_context(node, &walls);
     const cc::geometry::Fog fog_state = current_geometry_fog();
-    // The context describes node->model; the GPU draws the wall model instead.
-    context.ordinary = walls.count(0) == 0;
-    context.morphing = walls.count(0x20) != 0;
-    context.source_vertices = walls.count(0x14);
-    context.source_polygons = walls.count(0x10);
     context.draw_only_detail = true;
     if (context.morphing || context.overlay || context.second_pass || !context.ordinary)
         return false;
