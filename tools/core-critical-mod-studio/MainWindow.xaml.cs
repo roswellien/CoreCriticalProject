@@ -731,8 +731,7 @@ public partial class MainWindow : Window
             var service = new InstallAndTest(layout, LauncherPaths.DataRoot, createBridge(layout),
                 loadInputs: resolveLauncherInputs,
                 createInstaller: (data, library) => new WindowPackInstaller(
-                    new PackManager(data, packLibraryRoot: library), () => ShowPhase("Installing"),
-                    () => OnUi(ClearCheckedExport)),
+                    new PackManager(data, packLibraryRoot: library), () => ShowPhase("Installing")),
                 launch: (settings, directories, log, arguments) =>
                 {
                     // This callback is synchronous, before Launch, so Cancel cannot race a
@@ -772,7 +771,7 @@ public partial class MainWindow : Window
         public void Report(PackInstallProgress value) => report(value);
     }
 
-    private sealed class WindowPackInstaller(PackManager manager, Action starting, Action started)
+    private sealed class WindowPackInstaller(PackManager manager, Action starting)
         : IStudioPackInstaller
     {
         public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
@@ -780,9 +779,7 @@ public partial class MainWindow : Window
         public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress)
         {
             starting();
-            var installation = manager.InstallPackAsync(archive, progress);
-            started();
-            return installation;
+            return manager.InstallPackAsync(archive, progress);
         }
     }
 

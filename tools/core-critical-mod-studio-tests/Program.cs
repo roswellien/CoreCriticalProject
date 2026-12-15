@@ -625,6 +625,13 @@ async Task WindowExportLifecycle()
                     && details.Text.Contains("pack check diagnostic: all details"),
                     "Pack error targeted a converter field or discarded full diagnostics.");
                 var installed = new PackManifest { Id = "fixture", DirectoryPath = Path.Combine(root, "installed") };
+                Set("checkedExport", checkedRun);
+                Set("installPack", (Func<ExportRun, IProgress<PackInstallProgress>, Action<string>, CancellationToken,
+                    Task<InstallAndTestResult>>)((_, _, _, _) =>
+                        Task.FromException<InstallAndTestResult>(new IOException("Simulated install failure"))));
+                await (Task)Invoke("InstallCurrentAsync")!;
+                Require(ReferenceEquals(Get("checkedExport"), checkedRun) && installButton.IsEnabled,
+                    "Failed installation prevented retry.");
                 foreach (var mode in new[] { "cancel", "launch-failure", "launched" })
                 {
                     var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
