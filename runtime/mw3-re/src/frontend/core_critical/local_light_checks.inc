@@ -965,4 +965,6 @@ void check_local_light_core() {
       throw std::runtime_error("64-level root skipped");
     rejects([&] { mw34::effects::light_world_transform(chain[64]); });
   }
+
+#include "blast_checks.inc"
 }
