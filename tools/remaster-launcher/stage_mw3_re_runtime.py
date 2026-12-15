@@ -578,8 +578,9 @@ def _file_contains_bytes(path, needle):
 
 
 def _runtime_version(value):
-    if (not isinstance(value, str) or not value.isascii() or len(value) > 64
-            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value)):
+    if (not isinstance(value, str) or not value.isascii() or len(value) > 32
+            or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value)
+            or any(int(part) > 0x7FFFFFFF for part in value.split("."))):
         raise ValueError("Recipe requires an ASCII numeric runtime version, for example 1.2.3")
     return value
 

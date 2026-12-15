@@ -30,6 +30,7 @@ RUNTIME_VERSION_PATH = 'metadata/runtime-version.txt'
 
 _ID = re.compile(r'[a-z0-9][a-z0-9._-]{0,127}')
 _NUMERIC_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+_STRICT_VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
 _LEGACY_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?')
 _SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 _COMMIT = re.compile(r'[0-9a-f]{40}')
@@ -166,17 +167,33 @@ def _parse_version_tuple(value, label):
     return tuple(int(part) for part in value.split('.'))
 
 
+def _parse_strict_version(value, message):
+    if (
+        not isinstance(value, str)
+        or not value.isascii()
+        or len(value) > 32
+        or not _STRICT_VERSION.fullmatch(value)
+    ):
+        raise ValueError(message)
+    parts = tuple(int(part) for part in value.split('.'))
+    if any(part > 0x7FFFFFFF for part in parts):
+        raise ValueError(message)
+    return parts
+
+
 def _validate_schema2_manifest(manifest, runtime, version, minimum_launcher_version):
     expected_top = {'schema_version', 'engine', 'roles', 'dependencies', 'files', 'provenance', 'capabilities'}
     if set(manifest) != expected_top:
         raise ValueError('Schema 2 runtime manifest has missing or unknown fields')
     if manifest['engine'] != 'mw3-re':
         raise ValueError('Schema 2 updates require engine mw3-re')
-    if not isinstance(version, str) or not version.isascii() or not _NUMERIC_VERSION.fullmatch(version):
-        raise ValueError('Schema 2 MW3-RE updates require a numeric game version, for example 1.2.3')
+    _parse_strict_version(
+        version,
+        'Schema 2 MW3-RE updates require a numeric game version, for example 1.2.3',
+    )
     if minimum_launcher_version is None:
         raise ValueError('Schema 2 MW3-RE updates require an explicit compatible minimum launcher version')
-    min_tuple = _parse_version_tuple(minimum_launcher_version, 'minimum launcher version')
+    min_tuple = _parse_strict_version(minimum_launcher_version, 'Invalid minimum launcher version')
     if min_tuple < MIN_MW3_RE_LAUNCHER_VERSION:
         raise ValueError('Minimum launcher version is too old for schema 2 MW3-RE updates')
 

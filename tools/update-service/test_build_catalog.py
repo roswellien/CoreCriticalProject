@@ -229,6 +229,26 @@ class BuildCatalogTests(unittest.TestCase):
                 new_launcher, bad_contract, BASE_URL, 16, case_dir / 'out-contract',
                 self.priv_key, self.key_id, self.trust_file,
             )
+        for index, bad_ver in enumerate(('1.0.073', '2147483648.0.1')):
+            with self.subTest(strict_version=bad_ver):
+                bad_rt_ver = _make_runtime(case_dir / f'r-badver-{index}', bad_ver, 20 + index, self.priv_key, self.key_id)
+                with self.assertRaisesRegex(ValueError, 'MW3-RE runtime version'):
+                    build_catalog.build_catalog(
+                        new_launcher, bad_rt_ver, BASE_URL, 20 + index, case_dir / f'out-badver-{index}',
+                        self.priv_key, self.key_id, self.trust_file,
+                    )
+                bad_min_rt = _make_runtime(case_dir / f'r-badmin-{index}', f'2.1.{index}', 30 + index, self.priv_key, self.key_id, min_launcher=bad_ver)
+                with self.assertRaisesRegex(ValueError, 'minimum launcher version'):
+                    build_catalog.build_catalog(
+                        new_launcher, bad_min_rt, BASE_URL, 30 + index, case_dir / f'out-badmin-{index}',
+                        self.priv_key, self.key_id, self.trust_file,
+                    )
+                bad_launcher = _make_launcher(case_dir / f'l-badver-{index}', bad_ver, 60 + index, self.priv_key, self.key_id)
+                with self.assertRaisesRegex(ValueError, 'paired launcher version'):
+                    build_catalog.build_catalog(
+                        bad_launcher, re_runtime, BASE_URL, 40 + index, case_dir / f'out-badlauncher-{index}',
+                        self.priv_key, self.key_id, self.trust_file,
+                    )
 
     def test_rejects_input_drift_before_signing(self):
         case_dir = self.root / 'drift'

@@ -137,7 +137,9 @@ class PrecompiledUpdateTests(unittest.TestCase):
         runtime, _ = self._make_schema2_runtime('re-min-launcher')
         for min_ver, reason in ((None, 'explicit compatible minimum launcher'),
                                 ('1.0.24', 'too old'),
-                                ('1.0.72', 'too old')):
+                                ('1.0.72', 'too old'),
+                                ('1.0.073', 'Invalid minimum launcher version'),
+                                ('2147483648.0.1', 'Invalid minimum launcher version')):
             with self.subTest(min_ver=min_ver), self.assertRaisesRegex(ValueError, reason):
                 package(runtime, self.preparer, self.game, self.root / 'out-min', '1.2.3', 1,
                         self.root / 'private.pem', 'fixture',
@@ -159,10 +161,11 @@ class PrecompiledUpdateTests(unittest.TestCase):
 
     def test_schema2_rejects_bad_version_engine_json_roles_and_resources(self):
         bad_ver_rt, _ = self._make_schema2_runtime('re-bad-ver', version='1.2.3')
-        with self.assertRaisesRegex(ValueError, 'numeric game version'):
-            package(bad_ver_rt, self.preparer, self.game, self.root / 'out-ver', '1.2.3-preview', 1,
-                    self.root / 'private.pem', 'fixture',
-                    minimum_launcher_version='1.0.73', stage_plan_tool=self.verifier)
+        for bad_ver in ('1.2.3-preview', '1.0.073', '2147483648.0.1'):
+            with self.subTest(bad_ver=bad_ver), self.assertRaisesRegex(ValueError, 'numeric game version'):
+                package(bad_ver_rt, self.preparer, self.game, self.root / 'out-ver', bad_ver, 1,
+                        self.root / 'private.pem', 'fixture',
+                        minimum_launcher_version='1.0.73', stage_plan_tool=self.verifier)
 
         newline_rt, _ = self._make_schema2_runtime('re-newline', version='1.2.3', version_bytes=b'1.2.3\n')
         with self.assertRaisesRegex(ValueError, 'does not match'):

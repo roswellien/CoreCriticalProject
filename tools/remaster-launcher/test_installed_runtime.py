@@ -186,7 +186,8 @@ class InstalledPreparationTests(unittest.TestCase):
         import stage_mw3_re_runtime as producer
 
         self.assertEqual(producer._runtime_version("1.2.3"), "1.2.3")
-        for bad in ("", "1.2", "1.2.3\n", "1.2.3-preview", "v1.2.3", "1.2.3 ", "\u0661.\u0662.\u0663"):
+        for bad in ("", "1.2", "1.2.3\n", "1.2.3-preview", "v1.2.3", "1.2.3 ", "\u0661.\u0662.\u0663",
+                    "1.0.073", "2147483648.0.1"):
             with self.subTest(bad_version=bad), self.assertRaisesRegex(ValueError, "numeric runtime version"):
                 producer._runtime_version(bad)
 

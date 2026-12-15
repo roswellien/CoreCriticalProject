@@ -137,16 +137,29 @@ public sealed class UpdatesWindow : Window
         _operation = new CancellationTokenSource();
         _check.IsEnabled = _import.IsEnabled = _install.IsEnabled = _rollback.IsEnabled = false;
         _cancel.IsEnabled = true;
+        var failed = false;
         try { await action(); }
         catch (OperationCanceledException) { _status.Text = "Update cancelled. Your current version was kept."; }
-        catch (Exception error) { _status.Text = "Update could not complete: " + error.Message; }
+        catch (Exception error) { failed = true; _status.Text = "Update could not complete: " + error.Message; }
         finally
         {
             _operation.Dispose(); _operation = null; _busy = false;
             _check.IsEnabled = _import.IsEnabled = _eligible;
-            _rollback.IsEnabled = _eligible && ReadState().Active != null;
             _install.IsEnabled = _eligible && _candidate != null;
             _cancel.IsEnabled = false;
+            if (_eligible)
+            {
+                try { _rollback.IsEnabled = ReadState().Active != null; }
+                catch (Exception error)
+                {
+                    _rollback.IsEnabled = false;
+                    if (!failed) _status.Text = error.Message;
+                }
+            }
+            else
+            {
+                _rollback.IsEnabled = false;
+            }
         }
     }
 }

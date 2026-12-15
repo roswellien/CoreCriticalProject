@@ -18,7 +18,7 @@ import zipfile
 LEGACY_RUNTIME_CONTRACT = 'mw3-local-runtime-v1'
 MW3_RE_RUNTIME_CONTRACT = 'mw3-re-runtime-v1'
 MIN_MW3_RE_LAUNCHER_VERSION = (1, 0, 73)
-_STRICT_VERSION = re.compile(r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)')
+_STRICT_VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
 
 
 def pin(path):
@@ -31,9 +31,17 @@ def _pin_bytes(data):
 
 
 def _parse_strict_version(value, label):
-    if not isinstance(value, str) or not value.isascii() or not _STRICT_VERSION.fullmatch(value):
+    if (
+        not isinstance(value, str)
+        or not value.isascii()
+        or len(value) > 32
+        or not _STRICT_VERSION.fullmatch(value)
+    ):
         raise ValueError(f'Invalid {label}: expected strict numeric X.Y.Z')
-    return tuple(int(part) for part in value.split('.'))
+    parts = tuple(int(part) for part in value.split('.'))
+    if any(part > 0x7FFFFFFF for part in parts):
+        raise ValueError(f'Invalid {label}: expected strict numeric X.Y.Z')
+    return parts
 
 
 def _verify_mw3_re_runtime(manifest, package, version):
@@ -99,7 +107,7 @@ def build_catalog(
         raise ValueError('Use a fresh output, positive catalog sequence and an external signing key')
 
     objects, releases, verified_inputs = [], [], []
-    launcher_version_tuple = None
+    launcher_version = None
     runtime_contract = None
     mw3_re_min_launcher = None
     for source, target in ((launcher, 'launcher'), (runtime, 'mw3')):
@@ -119,7 +127,7 @@ def build_catalog(
         if target == 'launcher':
             if manifest['product_id'] != 'corecritical' or manifest['update_type'] != 'launcher-inno-v1':
                 raise ValueError('Unsupported launcher update')
-            launcher_version_tuple = tuple(int(part) for part in version.split('.'))
+            launcher_version = version
         else:
             runtime_contract = manifest.get('preparation_contract')
             if runtime_contract == LEGACY_RUNTIME_CONTRACT:
@@ -152,8 +160,10 @@ def build_catalog(
             notes_url=None, dependencies=[]))
 
     is_mw3_re = runtime_contract == MW3_RE_RUNTIME_CONTRACT
-    if is_mw3_re and (launcher_version_tuple < MIN_MW3_RE_LAUNCHER_VERSION or launcher_version_tuple < mw3_re_min_launcher):
-        raise ValueError('MW3-RE catalog requires a paired launcher version 1.0.73+ meeting the runtime minimum')
+    if is_mw3_re:
+        launcher_version_tuple = _parse_strict_version(launcher_version, 'paired launcher version')
+        if launcher_version_tuple < MIN_MW3_RE_LAUNCHER_VERSION or launcher_version_tuple < mw3_re_min_launcher:
+            raise ValueError('MW3-RE catalog requires a paired launcher version 1.0.73+ meeting the runtime minimum')
 
     output.mkdir(parents=True)
     # Verify exact snapshot bytes using installed trusted public keys before signing discovery.
