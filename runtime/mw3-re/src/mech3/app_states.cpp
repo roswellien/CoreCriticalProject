@@ -30,6 +30,7 @@
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
 #include "gamez/zinput/zinput.h"
+#include "gamez/ztwod/twod_weather.h"
 
 namespace mech3 {
 
@@ -494,6 +495,9 @@ void CoreState::run_fixed_steps() {
     timer.total_scaled = step_total_scaled_;
     timer.total_raw = step_total_raw_;
     sync_frame_step(timer.dt, timer.total_scaled);
+    // Ours (#950): the last step's screen tint off before this step's
+    // animations, which show it again while their flash lasts.
+    ztwod::weather_tint_step_begin();
     poll_and_run_lists(false);
     world_tick(en);
     en.arena_tick();                      // an arena match's log and end, on the step's time (#287)
@@ -518,6 +522,7 @@ void CoreState::run_fixed_steps() {
 void CoreState::restart_fixed_step(bool resuming) {
   mission_fixed_step().reset();
   zcls::interp::clear(resuming);
+  ztwod::weather_tint_step_begin();  // ours (#950): no held tint carries over
   step_total_scaled_ = ztimer::state().total_scaled;
   step_total_raw_ = ztimer::state().total_raw;
 }
@@ -546,6 +551,9 @@ bool CoreState::frame() {
   std::optional<zin::DrawnFrameInput> drawn_frame_input;
   world_tick_in_draw_ = !fixed;
   en.hud_in_steps(fixed);
+  // Ours (#950): with the steps, the animations' screen tint stays on every
+  // frame drawn until the next step, not only the first (twod_weather.h).
+  ztwod::weather_hold_tint_until_step(fixed);
   if (fixed) {
     run_fixed_steps();
     drawn_frame_random.emplace();
@@ -960,6 +968,7 @@ void CoreState::leave() {
   en.cd_stop();
   en.reader_close_archives(0);
   en.anim_stop(1);
+  ztwod::weather_hold_tint_until_step(false);  // ours (#950): no held flash outlives the mission
   const Handle s = en.sound_listener();
   en.sound_stop_all(s);
   en.sound_release_all(s);
@@ -972,6 +981,17 @@ void CoreState::leave() {
     if (a().multiplayer()) a().lock_system_keys() = 0;
   }
   active_ = 0;
+}
+
+// Mech3.exe 1.2 @ 0x004810d0 (0x00480b20's, on the app; debug command 0xa3): the GameZ Interpreter console made
+// on the script object, or the one up deleted; while up it is drawn instead of the cockpit (hud below).
+void interp_console_toggle(Engine& en) {
+  if (Handle dv = globals().debug_view) {
+    en.vcall(dv, 0x00, {1});
+    globals().debug_view = 0;
+    return;
+  }
+  globals().debug_view = en.interp_console_new(globals().script);
 }
 
 // Mech3.exe 1.2 @ 0x00481250
@@ -1368,8 +1388,13 @@ void PauseState::leave() {
   en.poke32(0x609870, 0);
 }
 
-// Mech3.exe 1.2 @ 0x00493250: Escape returns to the mission (resume arg 6).
-void PauseState::escape() { a().pop(6); }
+// Mech3.exe 1.2 @ 0x00493250: Escape returns to the mission (resume arg 6). FIX (bug): the exe leaves the
+// sounds the pause stopped and zSound's groups it took held for good (only RESUME gives them back); here Escape
+// gives them back as RESUME does (Pirate's Moon's Escape is its RESUME, 0x00496650). docs/fixes.md.
+void PauseState::escape() {
+  if (zfix::options().fixed) e().pause_restore_sounds(screen_);
+  a().pop(6);
+}
 
 // FIX (B), playtest W36: back from the options (which switch to the menus'
 // mode 5, 0x00438c90), the pause shows over the mission again in its mode,

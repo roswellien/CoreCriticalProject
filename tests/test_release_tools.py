@@ -5,6 +5,7 @@ import http.client
 import http.server
 import importlib.util
 import json
+import re
 import os
 from pathlib import Path
 import re
@@ -359,6 +360,16 @@ class ReleaseToolsTests(unittest.TestCase):
                     self.assertEqual(hashlib.sha256(package.read(entry["path"])).hexdigest(), entry["sha256"])
             with self.assertRaisesRegex(ValueError, "already exist"):
                 builder.build(output / "first")
+
+    def test_bundled_pack_checker_has_every_schema_it_reads(self):
+        # check_pack.py ships in the bundle and reads these schemas at check time; a missing
+        # one would make the bundled checker refuse valid packs.
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "tools/packs/check_pack.py").read_text(encoding="utf-8")
+        schemas = set(re.findall(r'"(docs/packs/schemas/[a-z0-9-]+\.schema\.json)"', source))
+        self.assertTrue(schemas)
+        bundled = set(json.loads(builder.MANIFEST.read_text())["files"])
+        self.assertEqual(schemas - bundled, set())
 
     def test_package_rejects_path_escape_and_duplicates(self):
         with tempfile.TemporaryDirectory() as temporary:

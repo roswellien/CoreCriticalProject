@@ -118,9 +118,9 @@ std::string reader_path(const std::string& world, const std::string& mission);
 
 // Reads the setup's JSON text. False with *error naming the field (for
 // example "sides[1][0].mech: unknown mech \"notmech\"") on any bad value.
-bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* error);
+bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* error, bool defer_mech_resolution = false);
 // The same from a file; a file that cannot be read is an error naming it.
-bool read_arena_setup(const std::string& path, Setup* out, std::string* error);
+bool read_arena_setup(const std::string& path, Setup* out, std::string* error, bool defer_mech_resolution = false);
 
 // Which command-line options came with --arena. The arena owns the session,
 // the map, the clock and the run's length, and must repeat, so these refuse.

@@ -6,7 +6,7 @@ The example, `rows-plain-ppc.txt`, adds the plain PPC, which the game defines an
 This folder holds no game files and no built files. It stands apart from the rebuild in this repository; no game
 build uses it.
 
-Made with AI assistance, by Claude, on Owen's project.
+Made with AI assistance, by Claude.
 
 **Both routes have run on a real game with the plain PPC; large row lists are unproven.** See What was tested.
 
@@ -105,6 +105,176 @@ original `zbd/reader.zbd`:
 Copy a similar weapon's list and change what you want: `DAMAGE`, `MASS` (tons and slots, for `clan` and `sphere`), and so on. It reuses that weapon's model and sounds. Keep whole numbers and decimals as the
 original has them, as the game tells them apart. Leave out `DESC` and the HUD shows your weapon's name as you spelled it; or give a `DESC` your DLL knows. Then add its row, and try it with `proxy_install.py check`.
 
+### Checking weapons.json
+
+`check_weapons.py` reads the `weapons.json` you edited, before `rezbd`, and lists every problem with its line and what it means in the
+game. Add your rows and the `Mech3Msg.dll` you play with to check those too, and `sounds.zrd.json` (from the same `reader.zbd`)
+to check the sound names. `--soils soils.zrd.json` is for a mod that changes the ground types:
+
+    python tools/weapon-patch/check_weapons.py weapons.json --rows weapon-rows.txt --msg-dll Mech3Msg.dll --sounds sounds.zrd.json
+
+Valid JSON isn't enough. A pasted line with one `]` too many closes the weapons list (`BALLISTICS`) early: every weapon after it
+lands outside the list, the game never reads them, and their rows show 0 tons in the lab. The check says where the list closes and
+which weapons fell out. It also checks that each entry is a name and its list of fields, that no weapon or field is there twice, the
+rows' own rules (above), and every `DESC` and `MILITARY_NAME` against the DLL.
+
+It also reads each field as the game does. Some numbers the game takes as the four bytes they are, without asking which kind was
+typed: `VELOCITY [900]` reads as almost 0 (write `900.0`), `FLYOUT_HEALTH [1.0]` as over a billion. Others it ignores unless they are
+the right kind (`MASS` `ammo [2.5]` is skipped). It flags fields the game never reads, a field it finds first inside an earlier
+block (a weapon's `HEAT` after its `IMPACT` takes `IMPACT`'s), ground types under `IMPACT` the game doesn't know, `BURST` and
+`U_DESIGNATE_AIRSTRIKE` names missing from the list, a weapon named earlier inside another (the game finds that one first), a
+missing or zero `FIRE_RATE`, lists longer than the game has room for, and sound names `sounds.zrd` lacks. The field table it works
+from sits in `web/weapon-check.js` and is the modding reference's (`docs/modding-reference.md`); the test holds it to that and to
+the ported readers. Animation, model and effect names aren't checked yet: they live in each mission's own files.
+
+`web/` is the same check as a page that runs in the browser and sends nothing anywhere: open `web/index.html`. `proxy_install.py check
+<game folder> rows.txt --weapons weapons.json` runs it in place of reading `zbd/reader.zbd`, then checks the names against your exe.
+
+### Checking a world (gamez and anim)
+
+`check_gamez.py` reads the zips `unzbd` writes for a world's `gamez.zbd` and `anim.zbd` (or their folders, or one folder
+holding them), and `weapons.json` if given, before `rezbd`, and checks what `rezbd` doesn't:
+
+    python tools/weapon-patch/check_gamez.py gamez.zip anim.zip weapons.json
+
+- every index points at something that exists: a material's texture, a polygon's material and points, a node's model, every
+  node a node names (parents, children, the world's lights and partitions, the camera's world and window);
+- each link between nodes is written in both of them, and every child of the world is in its child list or a partition (the
+  game draws the world by going down those, so a node neither reaches isn't drawn);
+- the chain of free node slots, from `node_last_free` in `metadata.json` through each free (`Empty`) node's `parent_indices`,
+  never reaches a node in use. Nodes added past the end of the list need it: the game hands free slots out without looking,
+  so one it reaches is wiped in play and the world crashes. Point the last free node's `parent_indices` at the new length of
+  the list (`docs/gamez.md`, Adding nodes);
+- decimals where the game needs whole numbers, names longer than the file keeps (`rezbd` cuts them without a word), more
+  materials, models or nodes than `metadata.json`'s arrays hold, and as many vertex colors as points;
+- every node an animation names is in the world beside it: its node, its root, its objects and nodes (or a light or sound
+  node an animation before it made). As the mission loads, the game stops reading the animations at the first name it
+  can't find, and the mission crashes as it starts, so an `anim.zbd` only works beside the `gamez.zbd` it was made for
+  (`docs/anim.md`, the fixup pass). Activation prerequisites naming a missing node are a warning: the game drops all of
+  that animation's prerequisites;
+- `anim_def_names` (and `script_names`) in step with the files, the animations connectors draw, and names past the 31
+  characters the file keeps;
+- every animation and model a weapon names in `weapons.json` is in this world: `weapons.zrd` is shared by every world, so
+  each world's files need them all. The game's own files miss four (`docs/fixes.md`, Candidates: effects no world has).
+
+Calls from one animation to another by name aren't checked: the game's own files name dozens per world that don't
+exist, which does nothing.
+
+The page has it too (`web/gamez-check.js`, below the weapons check). It takes zips, `.json` files and whole folders, and runs in a
+Web Worker: a whole world with its animations takes about two seconds there.
+
+### Checking a mech (dfn_<mech>.zrd)
+
+`check_mech.py` reads the `dfn_<mech>.zrd.json` files `unzbd` writes from `reader.zbd` (a mod's new mech too), and
+`weapon-rows.txt` if your mod adds weapons:
+
+    python tools/weapon-patch/check_mech.py dfn_madcat.zrd.json --rows weapon-rows.txt
+
+It reads each field as the game does (the same kinds of mistakes as the weapons check: the wrong kind of number, a short
+list, a field the game never reads or finds first inside an earlier block) and checks what the mech reader acts on:
+
+- `version` must be 2 and `configurations` must be there: the game refuses the mech otherwise, and the original crashes
+  later when it frees it;
+- each loadout's armor adds up to what its tonnage gives (16 points a ton, ferro-fibrous 19.2 for Clan mechs and 17.92 for
+  Inner Sphere ones; the game only logs a mismatch, as with the Elemental's own file);
+- weapons the game knows (its 37 and your rows', capitals don't count), at most 16, each on a firepoint the `firepoints`
+  block has, in groups 1 to 5, with `extra` inside `ammo` (the Sunder's own file has one beside it, which only this rebuild
+  loads);
+- part names (`firepoints`, `ammo`, `equipment`), equipment names (exact, capitals too), `endosteel`, and the camera
+  views, canned effects and gaits the game looks up.
+
+The page has it too (`web/mech-check.js`). The game's own files give three notes: the Elemental's armor, the Strider's
+`recoil_slide` written as text, and the Sunder's `extra`. Skins aren't checked yet.
+
+### Checking a mech's model (mechlib)
+
+Give `check_mech.py` the mech's models from `unzbd mw mechlib mechlib.zbd mechlib.zip` too, `mech_<mech>.flt.json` and
+the low-detail `mech_<mech>_1.flt.json`, beside its `dfn_<mech>.zrd.json` (the cockpit's `_hud` model and other models
+are skipped):
+
+    python tools/weapon-patch/check_mech.py dfn_madcat.zrd.json mech_madcat.flt.json mech_madcat_1.flt.json
+
+It checks what the mech's build looks up in the tree: the feet (the original crashes without them), the other parts
+(`hip`, `torso`, `head`, the arms, thighs and calves; hands are optional, four stock mechs have none), the same parts in
+the low-detail model, toes numbered from `01` (`ltoe01`, `ltoe02`...), the `butt` node the jump jets' flame comes from,
+and each of the definition's firepoints: in the tree and under one of the parts (the original crashes otherwise).
+
+A firepoint's `part` in the definition and the part the model puts it under do different jobs. The definition's part
+is the mech lab's location and decides which part's loss destroys the weapon, and which arm fires in the side views.
+The model's part is where the weapon fires from and where weapon critical hits look for it. Most stock arm weapons sit
+under the hand while the definition says the arm, which is fine, as the hand goes with its arm. A note marks a firepoint
+the two put on different limbs (an arm, a leg, or the body). Such a weapon outlives the model's arm and fires from
+where that arm was; under a hand, it stays on the mech but never fires again. The stock models give two such notes,
+both the Champion's (`firepoint05` and `firepoint06`, side torso in the lab, on the arms in the model). The rules are
+in `docs/damage.md`, Which part a weapon belongs to.
+
+### Checking the sounds (sounds.zrd)
+
+Give `check_mech.py` the `sounds.zrd.json` file too (any file whose name starts with `sounds` is checked as one):
+
+    python tools/weapon-patch/check_mech.py sounds.zrd.json
+
+It checks what the sound reader acts on: `SYNTAX` 2 (anything else makes the game read the file the older way), the
+`SETS` pairs, each sound starting with its name and its file, the words a sound takes and the values after them (`RANGE`
+and `QUEUE` take decimals, `VOLUME` goes from 0 to 1, a word by itself such as `3D` takes no list), a `SUB_SET` naming
+only sets written above it, a sound name twice in one set, and in `SOUND_GROUPS` each group's one name (a second word
+that isn't a keyword renames the group), its keywords' numbers, a group name twice, and entries naming a sound or group
+that doesn't exist. The game's own file gives notes only: three `VOICE_QUEUE`s, the AMS's `3D` list, the six ammo groups'
+`PLAY_COUNT`, and six names that point nowhere (`docs/discoveries.md`, Sound).
+
+### Checking a mission's files (targets, aiv, detail.zrd, the scripts)
+
+The same tool checks the files modders reach less often. Each mission's reader archive (`unzbd mw reader
+"zbd/c1/reader1.zbd" c1-reader1.zip`, one per mission) holds `targets.zrd.json`, `aiv.zrd.json` and the regions
+`reg_*.zrd.json`; the world's `anim.zbd` (`unzbd mw anim`) gives `metadata.json` with its animations' names; the main
+`reader.zbd` holds `detail.zrd.json`; and `unzbd mw interp "zbd/interp.zbd" interp.json` writes the scripts:
+
+    python tools/weapon-patch/check_mech.py c1-reader1/targets.zrd.json c1-reader1/aiv.zrd.json c1-reader1/reg_*.zrd.json anim-c1/metadata.json
+    python tools/weapon-patch/check_mech.py detail.zrd.json interp.json
+
+- `targets.zrd`: each target's side first, its keys and their lists, `health_below` in threes, and a `destroy_anim`
+  the world's animations have (an animation of that node whose name starts that way): without one the game makes no
+  target, and a target with no `destroy_anim` at all keeps none of its health, name or switches.
+- `aiv.zrd`: each vehicle's kind, place, facing and side, its tags and their numbers (the game copies each number's
+  bytes as they are, so a whole number where a decimal goes reads as almost 0, and the other way round as a huge
+  wrong number), `p12`'s mech, orders inside `vlist` (one left loose outside it is skipped by the original), each
+  order's 17 items and its region (one with no `reg_<name>.zrd` beside the file acts as if it had none), and the three
+  lancemates' names, which get their radio voices only spelled exactly.
+- `detail.zrd`: the settings the game reads, each a list of ( condition value ) pairs, the conditions' names and
+  operators, the value names (exact, capitals too), and pairs after a `DEFAULT`, which the game never reaches. It sets
+  the options only on a first start.
+- The scripts: every command as the interpreter matches it (by its first letter, then by name or by its first few
+  letters), so it names words the game skips and words it runs as another command, missing or wrong arguments,
+  `source` naming no script, more than 16 words on a line, and an `ifdef` with no `endif`.
+
+A record's value spelled like one of its keys is reported too: the game looks a key up anywhere in the record, so it
+takes the first match.
+
+The shipped files give notes only: the scripts' commands the exe lacks (`LoadGameGen`, `GameGenSetWorld`,
+`SetModelDirectory`) and c1's `Object3DSetScrllAlways`, four `auxname` keys in c4b mission 5, two Instant Action records
+with orders outside `vlist`, three regions c4b mission 6 lacks, two misspelled `Alan_Mattila` records, `SoundAPI` in
+`detail.zrd`, and a note that `detail.zrd` counts only on a first start (`docs/discoveries.md`).
+
+Each report the game's own files raise too (the 19 above and these 33) is marked "also in the stock game" and shown as a
+note, so a mod's checks show which faults came with the game; the list is `stock_notes` in `web/mech-check.js`'s table.
+
+### Checking the message names (Mech3Msg.dll)
+
+The game's files name their text by message name (`MSG_CONFIG_PRIMARY`, `MSG_TGT_CLAN_FORTRESS`), and the game finds each
+name's text in `Mech3Msg.dll`. A name the DLL lacks shows on screen as the name itself. Give the check the DLL you play
+with, and every reader file is checked, the ones above and any other (`weapons.zrd`, a dialog's, a mission's
+`sainfo.zrd` or waynet), with one warning per missing name and file:
+
+    python tools/weapon-patch/check_mech.py reader/*.zrd.json --msg-dll Mech3Msg.dll
+
+The game matches a name's capitals exactly, so `MSG_Config_Primary` is missing too; the warning names the DLL's spelling.
+The page takes the DLL among the other files (from a zip or folder it picks `Mech3Msg.dll`).
+
+MW3 1.2's files and DLL match. MW3 1.0's c3 mission 6 names two targets its DLL lacks, and Pirate's Moon has twenty names
+its own DLL lacks: three weapon names in `weapons.zrd`, four loadout names in a dozen mechs, the eleven standalone
+missions' descriptions, a line of the win dialog (`dlgWin.zrd`) and a waypoint in c3's fourth Instant Action map. These are marked
+"also in the stock game".
+
 ### Picking a message id
 
 The name is yours to add: put a message in your own edited `Mech3Msg.dll`, at an id its message
@@ -187,6 +357,28 @@ As of 2026-11-05:
     python tools/weapon-patch/test_weapon_patch.py
     python tools/weapon-patch/test_proxy.py
     python tools/weapon-patch/test_new_weapon.py
+    python tools/weapon-patch/test_weapon_check.py
+    python tools/weapon-patch/test_gamez_check.py
+    python tools/weapon-patch/test_mech_check.py
+
+`test_weapon_check.py` needs Node and no game files: it runs `check_weapons.py` and the page's `web/weapon-check.js` on the same
+made-up files, wants the same output from both, and switches off each of their checks in turn to show the cases catch it. It
+also holds the field table to the modding reference and to the readers in `src/` (zwep_init.cpp, weapon.cpp).
+`test_gamez_check.py` does the same for `check_gamez.py` and `web/gamez-check.js` on made-up worlds with their animations and
+weapons, checks the page's zip reading and sorting against Python's, and holds the whole-number keys to the game's JSON readers
+(gamez_json.cpp, cls_mechlib_json.cpp) and the weapon keys read as animations and models to zwep_init.cpp.
+`test_mech_check.py` does the same for `check_mech.py` and `web/mech-check.js` on made-up mechs, holds their field table to the
+modding reference's dfn registry and the mech readers (mech_reader.cpp, player_view.cpp, mech_data.cpp) and their names to
+mech_names.cpp, its sound words to the sound readers (zsnd_init.cpp, zsnd_grp.cpp, sound_extra.cpp) and its part names
+and build order to mech_names.cpp and mech_build.cpp, and with `--stock DIR` (a folder of `unzbd`'s reader files) checks
+the 19 shipped mechs and `sounds.zrd` give only the notes above; `--mechlib DIR` adds the shipped mech models.
+`--missions DIR` checks every shipped mission's reader files (`DIR/missions/<world>-reader*/`), each world's
+`DIR/anim-<world>/metadata.json`, `DIR/reader/detail.zrd.json` and `DIR/interp.json` the same way, and the targets keys,
+vehicle tags, detail.zrd's names and the script commands are held to zrdraiv.cpp, options.cpp, zinterp_parse.cpp and the
+modding reference.
+`--messages DIR` checks each game's reader files with its own DLL (`DIR/mw3-1.2/`, `DIR/mw3-1.0/`, `DIR/pm/`, each
+holding `unzbd`'s exports of every `reader*.zbd` and the game's `Mech3Msg.dll`): only the game's own missing names above,
+all marked.
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

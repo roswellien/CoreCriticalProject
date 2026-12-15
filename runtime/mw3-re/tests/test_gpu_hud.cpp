@@ -150,11 +150,12 @@ class Recorder : public sdlfe::FrameRenderer {
   void prepare_canvas_textures(const std::vector<int32_t>&) override {
     if (preflight_throws) throw std::runtime_error("Synthetic HUD preflight failure");
   }
-  void viewport(int* a, int* b, int* c, int* d) const override {
+  bool viewport(int* a, int* b, int* c, int* d) const override {
     *a = x;
     *b = y;
     *c = w;
     *d = h;
+    return true;
   }
   void set_viewport(int a, int b, int c, int d) override {
     require(flushed, "HUD changed viewport before flushing world draws");

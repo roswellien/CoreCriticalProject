@@ -208,8 +208,11 @@ class NotRunTests(unittest.TestCase):
 
 class ConfigureTests(unittest.TestCase):
     def test_configure_options_per_os(self):
+        # A path with a space checks the interpreter is passed as one argument.
+        interpreter = "C:/Program Files/Python311/python.exe"
+        python_option = f"-DPython3_EXECUTABLE={interpreter}"
         cases = [
-            (True, None, ["cmake", "--preset", "default", "-A", "x64"]),
+            (True, None, ["cmake", "--preset", "default", "-A", "x64", python_option]),
             (
                 False,
                 "/venv/clang-format",
@@ -219,6 +222,7 @@ class ConfigureTests(unittest.TestCase):
                     "default",
                     "-DCMAKE_CXX_COMPILER=clang++",
                     "-DMW34_CLANG_FORMAT=/venv/clang-format",
+                    python_option,
                 ],
             ),
         ]
@@ -226,6 +230,7 @@ class ConfigureTests(unittest.TestCase):
             with (
                 self.subTest(windows=windows),
                 patch.object(check, "is_windows", return_value=windows),
+                patch.object(check.sys, "executable", interpreter),
             ):
                 self.assertEqual(check.configure_command(clang_format), expected)
 

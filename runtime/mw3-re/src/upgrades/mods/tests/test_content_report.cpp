@@ -90,6 +90,14 @@ Json skin(const std::string &target = "mech-model:thor") {
             {"files", {{"textures", "stripe.txt"}}}};
 }
 
+// The report never opens visual files, so one placeholder serves every role.
+Json cockpit(const std::string &target = "mech-model:thor") {
+    return {{"kind", "cockpit"},
+            {"target", target},
+            {"files", {{"mesh", "stripe.txt"}, {"textures", "stripe.txt"},
+                       {"marks", "stripe.txt"}}}};
+}
+
 const Json &source(const Json &report, const std::string &id, const std::string &origin = "pack") {
     for (const auto &value : report["sources"])
         if (value["id"] == id && value["origin"] == origin)
@@ -313,6 +321,15 @@ TEST(content_report_all_contract_examples_remain_reportable) {
                         size_mismatch = size_mismatch || fs::file_size(fixture.path() / it.key()) !=
                                                              it.value()["bytes"].get<uint64_t>();
                     EXPECT(has_code(report["sources"][0], code) == size_mismatch);
+                } else if (code == "cockpit-marks-invalid" ||
+                           code == "cockpit-min-engine-missing") {
+                    // Only the pack checks open the marks file and require
+                    // min_engine_version; the runtime reads neither.
+                    EXPECT(!has_code(report["sources"][0], code));
+                } else if (code == "visual-field-forbidden") {
+                    // A broken cockpit binding is dropped on its own; the pack is used.
+                    EXPECT(has_code(report["sources"][0], code));
+                    EXPECT(report["sources"][0]["used"] == true);
                 } else if (code == "hud-artwork-duplicate" || code == "hud-name-unknown" ||
                            code == "hud-registry-invalid" || code == "hud-registry-unsupported" ||
                            code == "hud-resource-invalid") {
@@ -1066,6 +1083,7 @@ TEST(content_report_visuals_file_binding_keys) {
         {"model", "mech-model:thor", 1, false, true},
         {"model", "mech-model:thor", 0, false, false},
         {"ui", "game:mw3", 0, false, true},
+        {"cockpit", "mech-model:thor", 0, false, false},
     };
     for (const auto &row : rows) {
         Library test;
@@ -1075,6 +1093,9 @@ TEST(content_report_visuals_file_binding_keys) {
             visual["lod"] = 0;
             visual["files"] = {{"mesh", "registry.json"}, {"textures", "registry.json"}};
         }
+        if (std::string(row.kind) == "cockpit")
+            visual["files"] = {{"mesh", "registry.json"}, {"textures", "registry.json"},
+                               {"marks", "registry.json"}};
         auto first = Json::array({visual});
         if (row.duplicate_in_first)
             first.push_back(visual);
@@ -1093,6 +1114,71 @@ TEST(content_report_visuals_file_binding_keys) {
                    (std::string(id) == "first" || row.second_used));
         }
     }
+}
+
+TEST(content_report_cockpit_binding_is_listed_or_dropped_alone) {
+    Library test;
+    test.pack("good", {{"visuals", Json::array({cockpit()})}}, {{"stripe.txt", "placeholder"}});
+    auto report = Json::parse(test.report());
+    const auto &good = source(report, "good");
+    EXPECT(good["used"] == true);
+    EXPECT(good["problems"].empty());
+    EXPECT(good["adds"]["visuals"].size() == 1);
+    EXPECT(good["adds"]["visuals"][0]["name"] == "mech-model:thor/cockpit");
+    EXPECT(good["adds"]["visuals"][0]["kind"] == "cockpit");
+    EXPECT(good["adds"]["visuals"][0]["used"] == true);
+
+    // Each broken cockpit binding is dropped with its own code; the pack and
+    // its skin stay used (contract 4, Cockpits).
+    auto with_lod = cockpit();
+    with_lod["lod"] = 0;
+    auto with_name = cockpit();
+    with_name["name"] = "Cockpit";
+    auto without_marks = cockpit();
+    without_marks["files"].erase("marks");
+    auto with_unknown_role = cockpit();
+    with_unknown_role["files"]["emission"] = "stripe.txt";
+    const struct Case {
+        const char *code;
+        Json broken;
+    } cases[] = {
+        {"visual-field-forbidden", with_lod},
+        {"visual-field-forbidden", with_name},
+        {"visual-role-missing", without_marks},
+        {"visual-role-unknown", with_unknown_role},
+        {"visual-kind-target-mismatch", cockpit("world:c1")},
+    };
+    for (const auto &item : cases) {
+        fs::remove_all(test.library / "broken");
+        test.pack("broken", {{"visuals", Json::array({skin(), item.broken})}},
+                  {{"stripe.txt", "placeholder"}});
+        report = Json::parse(test.report());
+        const auto &broken = source(report, "broken");
+        EXPECT(broken["used"] == true);
+        EXPECT(has_code(broken, item.code));
+        EXPECT(broken["adds"]["skins"][0]["used"] == true);
+        EXPECT(broken["adds"]["visuals"].size() == 1);
+        EXPECT(broken["adds"]["visuals"][0]["kind"] == "cockpit");
+        EXPECT(broken["adds"]["visuals"][0]["used"] == false);
+    }
+
+    // A second cockpit on the same target is dropped; the first one stays used.
+    fs::remove_all(test.library / "broken");
+    test.pack("broken", {{"visuals", Json::array({cockpit(), cockpit()})}},
+              {{"stripe.txt", "placeholder"}});
+    report = Json::parse(test.report());
+    EXPECT(source(report, "broken")["used"] == true);
+    EXPECT(has_code(source(report, "broken"), "visual-duplicate-binding"));
+    EXPECT(source(report, "broken")["adds"]["visuals"][0]["used"] == true);
+
+    // An unsafe path stays a pack problem for a cockpit too: the pack is not used.
+    auto unsafe = cockpit();
+    unsafe["files"]["mesh"] = "../outside.txt";
+    fs::remove_all(test.library / "broken");
+    test.pack("broken", {{"visuals", Json::array({unsafe})}}, {{"stripe.txt", "placeholder"}});
+    report = Json::parse(test.report());
+    EXPECT(source(report, "broken")["used"] == false);
+    EXPECT(has_code(source(report, "broken"), "path-unsafe"));
 }
 
 TEST(content_report_visuals_file_source_eligibility) {

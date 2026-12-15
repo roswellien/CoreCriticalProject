@@ -29,6 +29,24 @@ or via Python directly:
 & ".venv-mod-tools/Scripts/python.exe" games/mw3/mod-tools/run_editor.py --operation c1 --mission c1m1
 ```
 
+## Author mech emission
+
+Open **Mech emission** from Mod Studio. For each LOD, load its prepared
+`.bwmesh` and matching `.bwtex`. Choose a rigid batch, drag rectangles on its
+texture, and set the brightness. Use **Place light** to pick a point on that
+batch in the 3D view, then adjust its local position, color, radius, and
+intensity. The **Glow** and **Light spill** switches let you inspect each
+effect separately. The browser approximates the game's lighting and shows
+spill for the selected batch.
+
+To revise an existing effect, use **Import emission** with the matching
+`.emission` file. **Export both LODs** saves a ZIP containing
+`visuals/close.emission`, `visuals/distance.emission`, and the corresponding
+entries for your `pack.json`. Copy the sidecars into the pack source and merge
+the `emission` file reference into each existing LOD's `files` object.
+The pack builder can regenerate file sizes and hashes. The game needs an
+emission-capable launcher and runtime.
+
 ## Running the Automated Test Suite
 
 The browser-based 3D Map Studio is an additional prototype, launched with
@@ -57,8 +75,13 @@ Run the full verification suite covering format round-trips, mission discovery, 
 python games/mw3/mod-tools/pack_builder.py <source folder> [output folder]
 ```
 
-The source folder holds a `pack.json` without `files` or `provides` plus the payload
-files. The builder writes the `files` table (every file's size and SHA-256), writes
+The source folder holds a `pack.json` plus the payload files. Omit generated
+`provides`, sizes and hashes. `files` may also be omitted unless a payload needs a
+format declaration: keep entries such as
+`"files": {"ui/compass-frame.rgba": {"format": "MW3H-v1"}}` for HUD images.
+The builder preserves declared formats; it does not infer them from image bytes,
+filenames or HUD registries. Named HUD images without `format: MW3H-v1` are refused.
+The builder writes the `files` table (every file's size and SHA-256), writes
 `provides` from what the pack contains (mech and weapon names from `mod.txt` rows,
 campaign, map and mission names from their lines, skin names from `visuals`), runs the
 contract 1 check (`tools/packs/check_pack.py`), and only then writes
@@ -116,6 +139,11 @@ to respect the native shadow renderer's 1,024-vertex workspace. It does not
 change controls or animation. `prepare_mech_normals.py` creates BWNRM2 from an
 explicit material-to-map recipe, with separate per-map slope strength and
 disabled-material bindings. Both require native admission and live validation.
+`convert_mech_cockpit.py` converts the project's cockpit section into the HD cockpit
+(BWMESH2, BWTEX1, marks) and the native `mech_<model>_hud.flt.json`, appends its
+materials and images after the bases, and reports the definition's eye line
+([cockpit reference](../../../docs/packs/mech-model-converter.md#cockpit)). It and
+`build_mech_base.py` need a source checkout with NumPy and are not in the release zip yet.
 
 The checker treats the pack as untrusted and the runtime you name as trusted: it is
 your own `mw3` executable. A runtime that misbehaves — keeps writing until the time
