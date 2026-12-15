@@ -20,6 +20,8 @@
 // never changed.
 namespace cc::geometry {
 
+inline constexpr double kTerrainShadowTileSize = 40.0;
+
 struct DetailCorner {
     std::uint32_t position{}, normal{};
     float u{}, v{};

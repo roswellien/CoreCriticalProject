@@ -469,7 +469,7 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
 // model has been drawn (looked up) at least once.
 std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
     const cc::geometry::TerrainDetail &detail) {
-  constexpr double kTileSize = 40.0;
+  constexpr double kTileSize = cc::geometry::kTerrainShadowTileSize;
   constexpr std::size_t kMaxPieceVertices = 65535 / 3 * 3;
   std::vector<vk::Renderer::TerrainShadowCaster> casters;
   std::uint64_t piece_index = 0;
