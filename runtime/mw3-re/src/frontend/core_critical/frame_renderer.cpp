@@ -29,6 +29,7 @@
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
+#include "platform/terrain_tile.h"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flame_brightness.hpp"
@@ -468,8 +469,6 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
 // model has been drawn (looked up) at least once.
 std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
     const cc::geometry::TerrainDetail &detail) {
-  // The loader checks every position against this same tile size, so the
-  // tile indices below always fit.
   constexpr double kTileSize = cc::geometry::kTerrainShadowTileSize;
   constexpr std::size_t kMaxPieceVertices = 65535 / 3 * 3;
   std::vector<vk::Renderer::TerrainShadowCaster> casters;
@@ -488,8 +487,8 @@ std::vector<vk::Renderer::TerrainShadowCaster> terrain_shadow_casters(
           centre_x += p[0] / 3.0;
           centre_z += p[2] / 3.0;
         }
-        auto &tile = tiles[{long(std::floor(centre_x / kTileSize)),
-                            long(std::floor(centre_z / kTileSize))}];
+        auto &tile = tiles[{::platform::terrain_tile_index(centre_x, kTileSize),
+                            ::platform::terrain_tile_index(centre_z, kTileSize)}];
         tile.insert(tile.end(), corners.begin(), corners.end());
       }
     for (const auto &[cell, corners] : tiles) {
@@ -1661,6 +1660,9 @@ public:
     if (verified != scenery_placeholder::replacement_count)
       MW3_LOG(W, "[SCENERY_PLACEHOLDER] c1 archive or slot proof unavailable; using stock scenery\n");
   }
+  bool enhanced_campaign_lighting() const noexcept override {
+    return campaign_enabled_ && base_lighting_.enabled;
+  }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
     missile_nozzles_.clear();  // ours (#895): no rocket outlives its mission
@@ -1985,7 +1987,7 @@ public:
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
     if (!terrain_detail_.empty())
-      MW3_LOG(I, "[TERRAIN-DETAIL] %llu of %zu refined terrain models matched the world; %llu GPU model draws (all models)\n",
+      MW3_LOG(I, "[TERRAIN-DETAIL] %llu successful terrain detail lookups; %zu available refined models; %llu GPU model draws (all models)\n",
               (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
               (unsigned long long)geometry_statistics_.submitted_models);
     const auto quality = quality_statistics();
