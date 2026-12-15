@@ -97,6 +97,34 @@ bool throws(const std::vector<std::string> &paths) {
     return false;
 }
 
+void same_name_in_one_world() {
+    const auto first = write_sidecar("cc-terrain-detail-c1.bin", {{"g0001", 0, 2}});
+    std::vector<std::string> errors;
+    const auto detail = TerrainDetail::load({first}, [&](bool error, const std::string &message) {
+        if (error)
+            errors.push_back(message);
+    });
+    check(detail.file_count() == 1 && detail.model_count() == 1, "sidecar is read");
+
+    // Match node_id 17 at height 0
+    const auto first_world = triangle_positions(0);
+    const auto mesh1 = detail.find("g0001", first_world.data(), 3, 1, 17);
+    check(mesh1 && mesh1->polygons[0].size() == 2 * 3, "the matching operation's mesh is chosen");
+    check(detail.slots()[0]->matched, "the drawn operation's model is matched");
+
+    // Lookup unrelated node_id 23 at height 99
+    const auto other_world = triangle_positions(99);
+    const auto mesh2 = detail.find("g0001", other_world.data(), 3, 1, 23);
+    check(!mesh2, "an unknown model draws original");
+    check(detail.slots()[0]->matched, "an unrelated node cannot clear the matched shadow");
+
+    // Lookup changed 17
+    const auto mesh3 = detail.find("g0001", other_world.data(), 3, 1, 17);
+    check(!mesh3, "a changed owner draws original terrain");
+    check(!detail.slots()[0]->matched, "the changed owner retires its shadow");
+    check(errors.empty(), "no errors while switching worlds");
+}
+
 void same_name_in_two_operations() {
     // g0001 is in both worlds, at different heights; g0002 only in the first.
     const auto first =
@@ -237,6 +265,7 @@ void shadow_tiles_split_large_tiles() {
 } // namespace
 
 int main() {
+    same_name_in_one_world();
     same_name_in_two_operations();
     a_file_broken_after_startup_draws_original();
     a_file_rewritten_after_startup_draws_original();

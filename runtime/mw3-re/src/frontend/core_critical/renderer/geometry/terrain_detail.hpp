@@ -107,12 +107,14 @@ class TerrainDetail {
     // every other file. Game thread only.
     std::shared_ptr<const DetailMesh> find(const char *name, const float *positions,
                                            std::uint32_t position_count,
-                                           std::uint32_t polygon_count) const;
+                                           std::uint32_t polygon_count,
+                                           std::uintptr_t node_id = 0) const;
 
   private:
     struct Model {
         std::vector<float> source_positions;
         std::uint32_t polygon_count{};
+        std::uintptr_t matched_node{};  // Game thread only. Never dereferenced.
         std::shared_ptr<DetailSlot> slot = std::make_shared<DetailSlot>();
     };
     // A file's size and last write time, to notice it changed after startup.

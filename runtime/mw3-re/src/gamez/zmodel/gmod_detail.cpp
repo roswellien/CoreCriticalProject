@@ -177,7 +177,8 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
     if (!source.detail_looked_up && renderer) {
         source.detail_looked_up = true;
         if (const auto mesh = renderer->detailed_model_mesh(
-                node.name(), source.vertices, source.count(0x14), source.count(0x10)))
+                node.name(), source.vertices, source.count(0x14), source.count(0x10),
+                reinterpret_cast<std::uintptr_t>(&node)))
             source.detail_draw = build_detail_draw(source, *mesh);
     }
     if (source.detail_draw && !source.detail_draw->source_unchanged(source)) {
@@ -188,7 +189,8 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
         // built again.
         if (renderer)
             if (const auto mesh = renderer->detailed_model_mesh(
-                    node.name(), source.vertices, source.count(0x14), source.count(0x10)))
+                    node.name(), source.vertices, source.count(0x14), source.count(0x10),
+                    reinterpret_cast<std::uintptr_t>(&node)))
                 source.detail_draw = build_detail_draw(source, *mesh);
     }
     DetailDraw *draw = source.detail_draw.get();

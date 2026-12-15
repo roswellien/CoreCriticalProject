@@ -10,10 +10,10 @@ void note_cpu_model_geometry() override {
 }
 std::shared_ptr<const cc::geometry::DetailMesh>
 detailed_model_mesh(const char *node_name, const float *positions, uint32_t position_count,
-                    uint32_t polygon_count) const override {
+                    uint32_t polygon_count, std::uintptr_t node_id) const override {
   if (terrain_detail_.empty())
     return {};
-  auto mesh = terrain_detail_.find(node_name, positions, position_count, polygon_count);
+  auto mesh = terrain_detail_.find(node_name, positions, position_count, polygon_count, node_id);
   if (mesh)
     ++terrain_detail_models_;
   return mesh;

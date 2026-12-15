@@ -309,18 +309,19 @@ void TerrainDetail::load_meshes(File &file) const {
 
 std::shared_ptr<const DetailMesh> TerrainDetail::find(const char *name, const float *positions,
                                                       std::uint32_t position_count,
-                                                      std::uint32_t polygon_count) const {
+                                                      std::uint32_t polygon_count,
+                                                      std::uintptr_t node_id) const {
     if (!name)
         return {};
-    // Every file's model of this name is checked, so the ones from other
-    // operation worlds are marked unmatched and stop casting shadows.
+    // Different nodes can share a name within one world. Only the node that
+    // matched the mesh can retire its shadow when its geometry changes.
     std::shared_ptr<const DetailMesh> chosen;
     bool found_match = false;
     for (auto &file : files_) {
         const auto found = file.models.find(name);
         if (found == file.models.end())
             continue;
-        const Model &model = found->second;
+        Model &model = found->second;
         const bool matches =
             !found_match && !file.failed && model.polygon_count == polygon_count &&
             same_source_positions(model.source_positions, positions, position_count);
@@ -329,8 +330,11 @@ std::shared_ptr<const DetailMesh> TerrainDetail::find(const char *name, const fl
             if (!file.loaded)
                 load_meshes(file);
             chosen = model.slot->mesh();
+            if (chosen) model.matched_node = node_id;
+            model.slot->matched.store(bool(chosen), std::memory_order_release);
+        } else if (model.matched_node == node_id) {
+            model.slot->matched.store(false, std::memory_order_release);
         }
-        model.slot->matched.store(matches && chosen, std::memory_order_release);
     }
     return chosen;
 }
