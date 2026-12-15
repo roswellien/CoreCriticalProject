@@ -34,7 +34,7 @@ _TOOL_NAMES = {"git": "git.exe", "cmake": "cmake.exe", "ninja": "ninja.exe",
                "dxc": "dxc.exe", "dumpbin": "dumpbin.exe"}
 # freetype: a static FreeType 2.14.3 install prefix, linked into mw3.exe through RmlUi (see _notice_inputs).
 _DIRECTORIES = ("source", "vs", "sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "crt_root",
-                "vulkan_headers", "ttf_notices", "freetype")
+                "vulkan_headers", "ttf_notices", "freetype", "explosion_resources")
 _WINDOWS_KEYS = ("SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "ProgramFiles",
                  "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "OS",
                  "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
@@ -577,7 +577,19 @@ def _file_contains_bytes(path, needle):
     return False
 
 
-def _source_capabilities(source):
+def _runtime_version(value):
+    if (not isinstance(value, str) or not value.isascii() or len(value) > 64
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value)):
+        raise ValueError("Recipe requires an ASCII numeric runtime version, for example 1.2.3")
+    return value
+
+
+def _executable_supports_enhanced_explosions(executable):
+    return (_file_contains_bytes(executable, b"--cc-enhanced-explosions")
+            and _file_contains_bytes(executable, b"--cc-blast-sheets"))
+
+
+def _source_capabilities(source, *, executable=None, generated_files=()):
     caps = [("controller-profile", (1,))]
     main_source = source / "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp"
     # The header, --cc-input and the V2 headlight magic alone do not install the
@@ -664,6 +676,25 @@ def _source_capabilities(source):
             and _file_contains_bytes(platform_source,
                                      b"platform::load_menu_background(options.menu_background)")):
         caps.append(("ui-artwork", (1,)))
+    # Declare enhanced-explosions v1 only when the complete explosion bundle is
+    # staged and both the selected source and built executable carry the opt-in
+    # --cc-enhanced-explosions and --cc-blast-sheets support.
+    import explosion_resources
+    blast_images = source / "runtime/mw3-re/src/frontend/core_critical/renderer/blast_sheet_images.hpp"
+    blast_sheets = source / "runtime/mw3-re/src/platform/blast_sheets.h"
+    if (executable is not None
+            and explosion_resources.has_complete_bundle(generated_files)
+            and _file_contains_bytes(main_source, b'"--cc-enhanced-explosions"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.enhanced_explosions_catalog =")
+            and _file_contains_bytes(main_source, b'"--cc-blast-sheets"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.blast_sheets =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;")
+            and _file_contains_bytes(renderer_source, b"config.blast_sheets = assets.blast_sheets;")
+            and _file_contains_bytes(blast_images, b"load_blast_sheet_images(")
+            and _file_contains_bytes(blast_sheets, b"kBlastSheets[")
+            and _executable_supports_enhanced_explosions(executable)):
+        caps.append(("enhanced-explosions", (1,)))
     return tuple(caps)
 
 
@@ -678,7 +709,7 @@ def _descriptor(pins, source_commit, builder, build_id, *, capabilities=None):
 
 def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, components,
                    source_commit, builder, environment, observation=None, generated_files=(),
-                   additional_images=(), capabilities=None):
+                   additional_images=(), capabilities=None, extra_input_roots=()):
     """Plan a bounded closure from explicit selected inputs; do not create or copy payloads."""
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit) or not _ID.fullmatch(builder) or builder.endswith("."):
         raise ValueError("Invalid observational source or builder identity")
@@ -716,9 +747,13 @@ def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, com
     checked_generated = []
     for relative, data in generated_files:
         _relative(relative)
-        if (relative.casefold() in reserved or not isinstance(data, bytes) or not data):
+        folded = relative.casefold()
+        if (folded in reserved or not isinstance(data, bytes) or not data):
             raise ValueError("Invalid or duplicate generated staging file")
-        reserved.add(relative.casefold())
+        for existing in reserved:
+            if folded.startswith(existing + "/") or existing.startswith(folded + "/"):
+                raise ValueError("Staging member file/directory alias")
+        reserved.add(folded)
         checked_generated.append((relative, data))
     members = []
     def add(source, relative):
@@ -791,6 +826,10 @@ def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, com
     provisional_generated = (*generated, *checked_generated)
     _budget(members, provisional_generated)
     normalized_capabilities = _normalize_capabilities(capabilities)
+    if any(name == "enhanced-explosions" for name, _ in normalized_capabilities):
+        import explosion_resources
+        if not explosion_resources.has_complete_bundle(checked_generated):
+            raise ValueError("enhanced-explosions capability requires the complete explosion resource bundle")
     _descriptor(_pins(placeholder, provisional_generated), source_commit, builder, provisional_id,
                 capabilities=normalized_capabilities)
     pinned = []
@@ -803,8 +842,9 @@ def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, com
                                     observation, checked_generated)
     generated = (*generated, *checked_generated)
     _budget(pinned, generated)
-    return Inventory(tuple(pinned), generated, (*roots, crt_root), source_commit, builder, build_id,
-                     capabilities=normalized_capabilities)
+    checked_extra_roots = tuple(_directory(root) for root in extra_input_roots)
+    return Inventory(tuple(pinned), generated, (*roots, crt_root, *checked_extra_roots), source_commit,
+                     builder, build_id, capabilities=normalized_capabilities)
 
 
 def _copy_member(member, destination):
@@ -1278,6 +1318,7 @@ def _cli(argv=None):
         parser.add_argument("--" + name.replace("_", "-"), required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--jobs", required=True, type=int)
+    parser.add_argument("--runtime-version", required=True)
     return parser.parse_args(argv)
 
 
@@ -1511,13 +1552,17 @@ def _observe_inputs(inputs):
 
 
 def _recipe_paths(args):
-    paths = {key: _path_argument(value) for key, value in vars(args).items() if key not in ("commit", "jobs")}
+    paths = {key: _path_argument(value) for key, value in vars(args).items()
+             if key not in ("commit", "jobs", "runtime_version")}
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise ValueError("Recipe requires a full lowercase observed integration commit")
     if not 1 <= args.jobs <= min(8, os.cpu_count() or 1):
         raise ValueError("Recipe jobs exceed the permitted CPU budget")
+    _runtime_version(args.runtime_version)
     for name in _DIRECTORIES:
         _directory(paths[name])
+    if _paths_overlap(paths["explosion_resources"], paths["source"]):
+        raise ValueError("Explosion resources must stay outside the source repository")
     for name in (*_TOOL_NAMES, "archive_lib", "zlib_lib", "lzma_lib"):
         _regular(paths[name])
     for name in _TOOL_NAMES:
@@ -1830,6 +1875,7 @@ def produce(args):
     if os.name != "nt":
         raise ValueError("Owned native recipe requires Windows")
     paths = _recipe_paths(args)
+    runtime_version = _runtime_version(args.runtime_version)
     tools = {name: paths[name] for name in _TOOL_NAMES}
     bootstrap_profile, bootstrap_inputs = _native_bootstrap_inputs(paths["vs"])
     profile = next(item for item in _NATIVE_BOOTSTRAP_PROFILES if item["name"] == bootstrap_profile)
@@ -1840,10 +1886,13 @@ def produce(args):
     source_before = _source_identity(paths["source"], paths["git"], environment, args.commit)
     notices, components, inputs, distributions = _notice_inputs(paths, args.commit)
     from build_stock_headlights import build_catalog
+    import explosion_resources
     placement_json = paths["source"] / "games/mw3/headlights/original-mounts.json"
     binding_header = (paths["source"] /
         "runtime/mw3-re/src/frontend/core_critical/renderer/headlight_original_binding.hpp")
     stock_headlight_catalog = build_catalog(placement_json, binding_header)
+    explosion_inputs, explosion_generated = explosion_resources.collect_explosion_resources(
+        paths["explosion_resources"])
     if not 1 <= len(source_before["describe"]) <= 256:
         raise ValueError("Observed native version exceeds the bounded component index")
     components[0]["version"] = source_before["describe"]
@@ -1851,6 +1900,7 @@ def produce(args):
     inputs.update({"selected-bootstrap/" + name: path for name, path in bootstrap_inputs.items()})
     inputs["source/games/mw3/headlights/original-mounts.json"] = placement_json
     inputs["source/runtime/mw3-re/src/frontend/core_critical/renderer/headlight_original_binding.hpp"] = binding_header
+    inputs.update(explosion_inputs)
     inputs_before = _observe_inputs(inputs)
     with _producer_ownership():
         build = paths["build"]
@@ -1877,10 +1927,15 @@ def produce(args):
         source_after = _source_identity(paths["source"], paths["git"], environment, args.commit)
         tools_after = _tool_observations(tools, environment, build)
         inputs_after = _observe_inputs(inputs)
+        explosion_resources.verify_directory_layout(paths["explosion_resources"])
         if _native_bootstrap_inputs(paths["vs"])[0] != bootstrap_profile:
             raise ValueError("Native bootstrap profile changed across native build")
         if source_after != source_before or tools_after != tools_before or inputs_after != inputs_before:
             raise ValueError("Selected source/tool/dependency observations changed across native build")
+        for staged_relative, data in explosion_generated:
+            input_key = "explosion-resources/" + staged_relative.removeprefix(explosion_resources.STAGED_PREFIX)
+            if inputs_after[input_key] != dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()):
+                raise ValueError("Staged explosion resource bytes drifted from observed input")
         observation = dict(source=source_before, environment_policy=ENVIRONMENT_POLICY,
                            bootstrap_profile=bootstrap_profile,
                            toolchain_versions={name: environment[name] for name in
@@ -1893,6 +1948,11 @@ def produce(args):
                            inputs_pre=inputs_before, inputs_post=inputs_after, git_lookup=lookup,
                            indeo_helper=indeo_observation,
                            configured_dependencies=edges)
+        generated_files = (
+            ("resources/stock-headlights.bin", stock_headlight_catalog),
+            *explosion_generated,
+            ("metadata/runtime-version.txt", runtime_version.encode("ascii")),
+        )
         inventory = make_inventory(executable=executable,
             release_roots=[distributions["sdl3"][1], distributions["sdl3_ttf"][1],
                            distributions["sdl3_sound"][1]],
@@ -1900,8 +1960,10 @@ def produce(args):
             components=components, source_commit=args.commit, builder="mw3-re-recipe-v1",
             environment=environment, observation=observation,
             additional_images=((indeo_helper, "bin/mw3indeo.exe", "x86"),),
-            generated_files=(("resources/stock-headlights.bin", stock_headlight_catalog),),
-            capabilities=_source_capabilities(paths["source"]))
+            generated_files=generated_files,
+            capabilities=_source_capabilities(paths["source"], executable=executable,
+                                              generated_files=generated_files),
+            extra_input_roots=(paths["explosion_resources"],))
         for member in inventory.members:
             basename = Path(member.relative).name.lower()
             if member.relative.startswith("bin/") and basename not in (
