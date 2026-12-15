@@ -357,6 +357,7 @@ def validate_safe_path(path: Any) -> str:
     check(type(path) is str and 1 <= len(path) <= 400, "invalid_file_path")
     check(
         not path.startswith("/")
+        and "<!--" not in path and "-->" not in path
         and "\\" not in path
         and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path),
         "invalid_file_path",
@@ -640,23 +641,26 @@ class GitHubPort:
             f"{ROOT}/pulls/{pr_number}/reviews",
             {"commit_id": commit_id, "event": "COMMENT", "body": body},
         ).body
-        check(
-            type(res) is dict and res.get("state") in (None, "COMMENTED"),
-            "invalid_review_post_response",
-        )
-        return domain.integer(res.get("id"), 1, 2**63 - 1)
+        return _confirm_review(res, commit_id, body)
 
-    def update_review_body(self, pr_number: int, review_id: int, body: str) -> None:
+    def update_review_body(self, pr_number: int, review_id: int, head: str, body: str) -> None:
         domain.integer(pr_number, 1, 2**31 - 1)
         domain.integer(review_id, 1, 2**63 - 1)
         _validate_review_body(body)
         res = self._request(
             "PUT", f"{ROOT}/pulls/{pr_number}/reviews/{review_id}", {"body": body}
         ).body
-        check(
-            type(res) is dict and domain.integer(res.get("id"), 1, 2**63 - 1) == review_id,
-            "invalid_review_put_response",
-        )
+        check(_confirm_review(res, head, body) == review_id, "invalid_review_put_response")
+
+
+def _confirm_review(row: dict, head: str, body: str) -> int:
+    err = "invalid_review_response"
+    check(isinstance(row, dict) and isinstance(row.get("user"), dict), err)
+    check(row["user"].get("login") in BOT_LOGINS and row.get("commit_id") == head, err)
+    text = row.get("body")
+    check(row.get("state") == "COMMENTED" and isinstance(text, str), err)
+    check(text.replace("\r\n", "\n").rstrip("\n") == body.rstrip("\n"), err)
+    return domain.integer(row.get("id"), 1, 2**63 - 1)
 
 
 def _validate_review_body(body: str) -> None:
@@ -1528,7 +1532,8 @@ def inspect_existing_reservations(
         if receipt["provider"] != provider or receipt["head_sha"] != head_sha:
             continue
         block(
-            receipt["pull_request"] == pr_number
+            row.get("commit_id") == head_sha and row.get("state") == "COMMENTED"
+            and receipt["pull_request"] == pr_number
             and receipt["requested_model"] == config.model
             and receipt["input_sha256"] == input_sha256
             and ("batch" in receipt) == (batch is not None)
@@ -1612,16 +1617,6 @@ def resolve_event_target(
     return cli_pr, cli_head
 
 
-def _pull_snapshot(pull: Mapping[str, Any]) -> tuple[Any, ...]:
-    return (
-        pull.get("title") or "",
-        pull.get("body") or "",
-        pull.get("changed_files"),
-        pull.get("additions"),
-        pull.get("deletions"),
-    )
-
-
 def _extract_completion_status(provider: str, resp_data: Mapping[str, Any]) -> str | None:
     if provider == "openai":
         raw = resp_data.get("status")
@@ -1654,7 +1649,8 @@ class _ReviewSession:
         pull = self.github.get_pull(self.pr_number)
         verify_pr_metadata(pull, self.pr_number, self.head_sha, allow_draft=self.allow_draft)
         block(pull["base"]["sha"] == self.base_sha, "pr_base_mismatch")
-        block(_pull_snapshot(pull) == _pull_snapshot(self.pull), "pr_metadata_changed")
+        for key in ("title", "body", "changed_files", "additions", "deletions"):
+            block(pull.get(key) == self.pull.get(key), "pr_metadata_changed")
         run_id = verify_bootstrap_checks(
             self.github.list_workflow_runs(self.head_sha), self.head_sha
         )
@@ -1675,38 +1671,6 @@ class _ReviewSession:
             status=status,
             **extra,
         )
-
-    def check_reservations(
-        self, existing_reviews: list[dict]
-    ) -> tuple[dict[str, str], domain.AutomationError | None]:
-        decisions: dict[str, str] = {}
-        first_error: domain.AutomationError | None = None
-        plan = self.admitted.plan
-        for provider in PROVIDERS:
-            adm = self.admitted.providers[provider]
-            try:
-                state, rcpt, rev_id = inspect_existing_reservations(
-                    existing_reviews,
-                    provider,
-                    self.pr_number,
-                    self.head_sha,
-                    plan.input_sha256,
-                    self.configs[provider],
-                    adm.total_micro_usd,
-                    batch=_batch_receipt_spec(plan, adm),
-                )
-                decisions[provider] = state
-                if state == "reused":
-                    block(rcpt["base_sha"] == self.base_sha, "receipt_base_mismatch")
-                    self.summary["providers"][provider] = {
-                        "outcome": "reused", "review_id": rev_id, "receipt": rcpt,
-                    }
-            except domain.AutomationError as err:
-                decisions[provider] = "blocked"
-                self.summary["providers"][provider] = {"outcome": "blocked", "blocker": str(err)}
-                first_error = first_error or err
-        self.save()
-        return decisions, first_error
 
     def reserve(self, provider: str) -> int:
         self.revalidate()
@@ -1847,7 +1811,7 @@ class _ReviewSession:
     ) -> None:
         body = format_review_body(comp_receipt, review_out)
         self.revalidate()
-        self.github.update_review_body(self.pr_number, review_id, body)
+        self.github.update_review_body(self.pr_number, review_id, self.head_sha, body)
         self.summary["providers"][provider]["outcome"] = "completed"
         self.save()
 
@@ -1879,30 +1843,48 @@ def run_reviews(
     existing_reviews = github.list_pull_reviews(pr_number)
     session.revalidate()
     plan = session.admitted.plan
-    session.summary = {
+    input_sha256 = plan.input_sha256
+    summary_out: dict[str, Any] = {
         "version": 1,
         "repository": REPOSITORY,
         "pull_request": pr_number,
         "head_sha": head_sha,
         "base_sha": base_sha,
-        "input_sha256": plan.input_sha256,
+        "input_sha256": input_sha256,
         "check_run_id": check_run_id,
-        "mode": plan.mode,
         "providers": {},
     }
-    if plan.mode == "batched":
-        session.summary.update(
-            batch_count=len(plan.packets),
-            packet_digests=[pkt.input_sha256 for pkt in plan.packets],
-            coverage=[list(pkt.paths) for pkt in plan.packets],
-        )
+    session.summary = summary_out
+    summary_out["mode"] = plan.mode
+    session.save()
 
-    decisions, first_error = session.check_reservations(existing_reviews)
+    # Resolve both histories before allowing either provider to spend.
+    first_error: domain.AutomationError | None = None
+    for provider in PROVIDERS:
+        cfg = configs[provider]
+        adm = session.admitted.providers[provider]
+        try:
+            state, existing_receipt, existing_id = inspect_existing_reservations(
+                existing_reviews, provider, pr_number, head_sha, input_sha256, cfg,
+                adm.total_micro_usd, batch=_batch_receipt_spec(plan, adm),
+            )
+            if state == "reused":
+                block(existing_receipt["base_sha"] == base_sha, "receipt_base_mismatch")
+                summary_out["providers"][provider] = {
+                    "outcome": "reused",
+                    "review_id": existing_id,
+                    "receipt": existing_receipt,
+                }
+                write_receipts_file(receipts_path, summary_out)
+        except domain.AutomationError as err:
+            summary_out["providers"][provider] = {"outcome": "blocked", "blocker": str(err)}
+            session.save()
+            first_error = first_error or err
     if first_error is not None:
         raise first_error
 
     for provider in PROVIDERS:
-        if decisions[provider] == "reused":
+        if provider in summary_out["providers"]:
             continue
         try:
             review_id = session.reserve(provider)
@@ -1918,7 +1900,7 @@ def run_reviews(
                 break
     if first_error is not None:
         raise first_error
-    return session.summary
+    return summary_out
 
 
 def write_step_summary(env: Mapping[str, str], result: dict) -> None:
