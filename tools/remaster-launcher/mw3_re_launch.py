@@ -890,6 +890,8 @@ def _replacement_headlight_catalog(stock_catalog, profiles, write_directory):
         data = stream.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024:
         raise ValueError("Stock headlight catalog exceeds its size limit")
+    if len(data) >= 12 and data[:8] == b"MWHDLT1\0" and 0 < int.from_bytes(data[8:12], "little") < 18:
+        return None
     blob = append_replacement_profiles(data, profiles)
     directory = Path(write_directory) / "prepared-headlights"
     directory.mkdir(parents=True, exist_ok=True)
@@ -1345,6 +1347,13 @@ def plan_launch(request):
                 else:
                     catalog = (_replacement_headlight_catalog(stock_headlights, replacement_profiles, write)
                                if replacement_profiles else stock_headlights)
+                    if catalog is None:
+                        catalog = stock_headlights
+                        skipped.append({
+                            "root": str(stock_headlights),
+                            "feature": "replacement_headlights",
+                            "reason": "replacement headlights require all 18 stock profiles"
+                        })
                     argv.extend(("--cc-mech-headlights", str(catalog), binding_path))
     for asset in request["assets"]:
         argv.extend(("--assets", asset))

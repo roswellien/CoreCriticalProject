@@ -1349,6 +1349,14 @@ class NativePreviewPlanTests(unittest.TestCase):
         self.assertEqual(catalog[12:len(stock_bytes)], stock_bytes[12:])
         self.assertEqual(stock.read_bytes(), stock_bytes)
 
+        second = stock_bytes.index(b"".join(n.to_bytes(4, "little") for n in (1, 0, 64)), 12)
+        stock.write_bytes(stock_bytes[:8] + (1).to_bytes(4, "little") + stock_bytes[12:second])
+        partial = self.plan(request)
+        args = partial["argv"]
+        self.assertEqual(args[args.index("--cc-mech-headlights") + 1], str(stock))
+        self.assertIn("replacement_headlights", {item["feature"] for item in partial["skipped_packs"]})
+        stock.write_bytes(stock_bytes)
+
         for supports_replacement, packs in ((False, [str(lamp_pack)]),
                                              (True, [stock_pack, str(lamp_pack)])):
             request["preview"].update(replacement_headlights=supports_replacement, model_packs=packs)
