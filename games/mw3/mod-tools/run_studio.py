@@ -119,7 +119,8 @@ class StudioRequestHandler(http.server.SimpleHTTPRequestHandler):
             result = read_emission_request(
                 self.rfile, int(self.headers.get("Content-Length", "0")), importing
             )
-        except (ValueError, TypeError, KeyError, OverflowError, OSError, ImportError, struct.error) as error:
+        except (ValueError, TypeError, KeyError, OverflowError, OSError, ImportError, struct.error, RecursionError) as error:
+            self.close_connection = True
             self.send_json_response(400, {"message": str(error)})
             return
         finally:

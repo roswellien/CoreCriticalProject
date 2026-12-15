@@ -31,6 +31,27 @@ def framed(*parts):
 
 
 class EmissionStudioTests(unittest.TestCase):
+    def test_handle_emission_recursion_and_value_errors(self):
+        from unittest.mock import Mock, patch
+        from run_studio import StudioRequestHandler
+
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": "1",
+        }
+        handler = Mock(headers=headers, path="/api/emission/export", close_connection=False)
+        handler.connection.gettimeout.return_value = 7
+
+        with patch("run_studio.read_emission_request") as mock_read:
+            for error in [RecursionError("invalid recipe"), ValueError("invalid recipe")]:
+                mock_read.side_effect = error
+                StudioRequestHandler.handle_emission(handler)
+                handler.send_json_response.assert_called_once_with(400, {"message": "invalid recipe"})
+                self.assertTrue(handler.close_connection)
+                handler.send_json_response.reset_mock()
+                handler.close_connection = False
+                handler.connection.settimeout.assert_called_with(7)
+
     def setUp(self):
         self.color = b"BWTEX1\0\0" + struct.pack("<3I", 1, 1, 0)
         self.color += name("glass") + struct.pack("<4IH", 1, 1, 0, 0, 0xF800)
