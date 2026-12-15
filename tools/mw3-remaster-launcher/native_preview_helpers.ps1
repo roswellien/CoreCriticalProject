@@ -38,7 +38,7 @@ function Get-UnlinkedFiles {
     Assert-UnlinkedPath -Path $fullRoot -IncludeParents
     $prefix = $fullRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 
-    $byRelative = @{}
+    $byRelative = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $pending = New-Object 'System.Collections.Generic.Stack[string]'
     $pending.Push($fullRoot)
 
@@ -130,26 +130,193 @@ function Test-ValidTimestampedSignature {
 
 function Assert-AllBinariesSigned {
     param(
-        [Parameter(Mandatory = $true)][string]$Root
+        [Parameter(Mandatory = $true)][string]$Root,
+        [System.Collections.Generic.Dictionary[string,string]]$VerifiedPeHashes
     )
 
     $fullRoot = [IO.Path]::GetFullPath($Root)
-    Assert-UnlinkedPath -Path $fullRoot -IncludeParents
     $prefix = $fullRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-
-    $failures = New-Object 'System.Collections.Generic.List[string]'
     foreach ($pePath in @(Get-PeFiles -Root $fullRoot)) {
-        $sig = Get-AuthenticodeSignature -LiteralPath $pePath
-        if ($sig.Status -ne 'Valid' -or -not [bool]$sig.TimeStamperCertificate) {
-            $relative = $pePath.Substring($prefix.Length).Replace('\', '/')
-            $hasTs = [bool]$sig.TimeStamperCertificate
-            $failures.Add("$relative (Status=$($sig.Status), Timestamped=$hasTs)")
+        $relative = $pePath.Substring($prefix.Length).Replace('\', '/')
+        if ($null -ne $VerifiedPeHashes -and $VerifiedPeHashes.ContainsKey($relative)) {
+            $actualHash = (Get-FileHash -LiteralPath $pePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -cne $VerifiedPeHashes[$relative]) {
+                throw "Verified wheel PE changed: $relative"
+            }
+            continue
+        }
+        if (-not (Test-ValidTimestampedSignature -Path $pePath)) {
+            throw "Publish directory contains unsigned or untimestamped PE binaries: $relative"
         }
     }
+}
 
-    if ($failures.Count -gt 0) {
-        $joined = $failures -join '; '
-        throw "Publish directory contains unsigned or untimestamped PE binaries: $joined"
+function Get-WheelInventory {
+    param(
+        [Parameter(Mandatory = $true)][string]$WheelPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256
+    )
+
+    Assert-UnlinkedPath -Path $WheelPath -IncludeParents
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # Inspect and later extract this same verified byte snapshot, not a reopened path.
+    $archiveBytes = [IO.File]::ReadAllBytes($WheelPath)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actualHash = [BitConverter]::ToString($sha.ComputeHash($archiveBytes)).Replace('-', '').ToLowerInvariant()
+        if ($ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -cne $ExpectedSha256.ToLowerInvariant()) {
+            throw 'Wheel archive differs from its verified SHA-256'
+        }
+        $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $peFiles = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $paths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $explicitEntries = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $memory = [IO.MemoryStream]::new($archiveBytes, $false)
+        $archive = [IO.Compression.ZipArchive]::new($memory, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            foreach ($entry in $archive.Entries) {
+                $name = $entry.FullName
+                $isDirectory = $name.EndsWith('/')
+                $relative = $(if ($isDirectory) { $name.Substring(0, $name.Length - 1) } else { $name })
+                if (-not $relative -or $relative.Contains('\') -or $relative.StartsWith('/')) {
+                    throw "Unsafe wheel path: $name"
+                }
+                $segments = $relative.Split('/')
+                foreach ($segment in $segments) {
+                    if (-not $segment -or $segment -eq '.' -or $segment -eq '..' -or
+                        $segment -match '[<>:"|?*\x00-\x1f{}]' -or $segment -match '[. ]$' -or
+                        $segment -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {
+                        throw "Unsafe wheel path segment: $name"
+                    }
+                }
+                $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000
+                if ($unixMode -eq 0xA000 -or ($entry.ExternalAttributes -band 0x400) -ne 0) {
+                    throw "Wheel entry is a link or reparse point: $name"
+                }
+                if (-not $explicitEntries.Add($relative)) {
+                    throw "Duplicate or case-colliding wheel entry: $name"
+                }
+                for ($index = 0; $index -lt $segments.Length; $index++) {
+                    $part = ($segments[0..$index] -join '/')
+                    $kind = $(if ($index -lt $segments.Length - 1 -or $isDirectory) { 'directory' } else { 'file' })
+                    $identity = $kind + ':' + $part
+                    if ($paths.ContainsKey($part) -and $paths[$part] -cne $identity) {
+                        throw "Colliding wheel file/directory path: $name"
+                    }
+                    $paths[$part] = $identity
+                }
+                if ($isDirectory) { continue }
+                $stream = $entry.Open()
+                try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+                finally { $stream.Dispose() }
+                $files.Add($relative, $hash)
+                if ([IO.Path]::GetExtension($relative).ToLowerInvariant() -in @('.exe', '.dll', '.pyd')) {
+                    $peFiles.Add($relative, $hash)
+                }
+            }
+        } finally { $archive.Dispose(); $memory.Dispose() }
+        if ($files.Count -eq 0) { throw 'Wheel archive contains no files' }
+        return [pscustomobject]@{ Files=$files; PeFiles=$peFiles; ArchiveBytes=$archiveBytes }
+    } finally { $sha.Dispose() }
+}
+
+function Assert-WheelInventory {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)]$Inventory
+    )
+    $actual = @(Get-UnlinkedFiles -Root $Root)
+    if ($actual.Count -ne $Inventory.Files.Count) { throw 'Extracted wheel inventory count differs' }
+    foreach ($entry in $actual) {
+        if (-not $Inventory.Files.ContainsKey($entry.RelativePath)) {
+            throw "Unexpected extracted wheel file: $($entry.RelativePath)"
+        }
+        $hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -cne $Inventory.Files[$entry.RelativePath]) {
+            throw "Extracted wheel file changed: $($entry.RelativePath)"
+        }
+    }
+}
+
+function Assert-ModToolsPeFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$PublishDirectory,
+        [System.Collections.Generic.Dictionary[string,string]]$VerifiedPeHashes
+    )
+    $fullRoot = [IO.Path]::GetFullPath($PublishDirectory)
+    $toolsRoot = Join-Path $fullRoot 'Tools/ModTools'
+    if (-not (Test-Path -LiteralPath $toolsRoot)) { return }
+    $prefix = $fullRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    foreach ($path in @(Get-PeFiles -Root $toolsRoot)) {
+        $relative = $path.Substring($prefix.Length).Replace('\', '/')
+        if ($null -eq $VerifiedPeHashes -or -not $VerifiedPeHashes.ContainsKey($relative)) {
+            throw "Unverified PE in Mod Tools: $relative"
+        }
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -cne $VerifiedPeHashes[$relative]) { throw "Verified Mod Tools PE changed: $relative" }
+    }
+}
+
+function Write-WheelInnoInclude {
+    param(
+        [Parameter(Mandatory = $true)][string]$PublishDirectory,
+        [Parameter(Mandatory = $true)]$Inventory,
+        [Parameter(Mandatory = $true)][string]$IncludePath
+    )
+    $lines = [Collections.Generic.List[string]]::new()
+    $names = [string[]]$Inventory.Files.Keys
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    foreach ($name in $names) {
+        $relative = 'Tools\ModTools\site-packages\' + $name.Replace('/', '\')
+        $source = (Join-Path $PublishDirectory $relative).Replace('"', '""').Replace('{', '{{')
+        $destination = '{app}\' + [IO.Path]::GetDirectoryName($relative)
+        $lines.Add('Source: "' + $source + '"; DestDir: "' + $destination + '"; Flags: ignoreversion')
+    }
+    [IO.File]::WriteAllText($IncludePath, ($lines -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
+}
+
+function Invoke-ApplicationSigning {
+    param(
+        [Parameter(Mandatory = $true)][string]$PublishDirectory,
+        [System.Collections.Generic.Dictionary[string,string]]$VerifiedPeHashes,
+        $WheelInventory,
+        [string]$SitePackagesRoot,
+        [Parameter(Mandatory = $true)][string]$SignScript,
+        [Parameter(Mandatory = $true)][string]$WindowsSignTool,
+        [Parameter(Mandatory = $true)][string]$SigningDlib,
+        [Parameter(Mandatory = $true)][string]$SigningMetadata,
+        [Parameter(Mandatory = $true)][string]$ReceiptPath
+    )
+    if ($null -ne $WheelInventory) { Assert-WheelInventory -Root $SitePackagesRoot -Inventory $WheelInventory }
+    Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $VerifiedPeHashes
+    $excludedPrefixes = @('NativePreview', 'Tools/PlannerPython', 'Tools/ModTools') | ForEach-Object {
+        [IO.Path]::GetFullPath((Join-Path $PublishDirectory $_)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    }
+    $peFiles = @(Get-PeFiles -Root $PublishDirectory | Where-Object {
+        $path = $_
+        $excluded = $false
+        foreach ($prefix in $excludedPrefixes) {
+            if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $excluded = $true }
+        }
+        -not $excluded
+    })
+    & $SignScript -File $peFiles -SignTool $WindowsSignTool -Dlib $SigningDlib -Metadata $SigningMetadata -ReceiptPath $ReceiptPath
+    if ($LASTEXITCODE) { throw 'Application signing failed' }
+    if ($null -ne $WheelInventory) { Assert-WheelInventory -Root $SitePackagesRoot -Inventory $WheelInventory }
+    Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $VerifiedPeHashes
+}
+
+function Assert-InstallerStudioReceipt {
+    param(
+        [Parameter(Mandatory = $true)]$Receipt,
+        [Parameter(Mandatory = $true)][bool]$IncludeModStudio
+    )
+    foreach ($field in @('mod_studio_included', 'mod_tools_included')) {
+        $property = $Receipt.PSObject.Properties[$field]
+        if ($null -eq $property -or $property.Value -isnot [bool] -or $property.Value -ne $IncludeModStudio) {
+            throw "Installer receipt does not match requested Studio state: $field"
+        }
     }
 }
 

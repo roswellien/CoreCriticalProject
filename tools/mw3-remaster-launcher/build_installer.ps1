@@ -214,58 +214,32 @@ function Resolve-PillowWheel {
 function Expand-WheelArchive {
     param(
         [Parameter(Mandatory = $true)][string]$WheelPath,
-        [Parameter(Mandatory = $true)][string]$Destination
+        [Parameter(Mandatory = $true)][string]$Destination,
+        $Inventory
     )
-
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ($null -eq $Inventory) {
+        $hash = (Get-FileHash -LiteralPath $WheelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $Inventory = Get-WheelInventory -WheelPath $WheelPath -ExpectedSha256 $hash
+    }
     $destFull = [IO.Path]::GetFullPath($Destination)
     Assert-UnlinkedPath -Path $destFull -IncludeParents
-    if (Test-Path -LiteralPath $destFull) {
-        throw "Wheel extraction target already exists: $destFull"
-    }
-    New-Item -ItemType Directory -Path $destFull | Out-Null
-    $destPrefix = $destFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    $seenEntries = [System.Collections.Generic.HashSet[string]]::new(
-        [System.StringComparer]::OrdinalIgnoreCase
-    )
-
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($WheelPath)
+    if (Test-Path -LiteralPath $destFull) { throw "Wheel extraction target already exists: $destFull" }
+    [IO.Directory]::CreateDirectory($destFull) | Out-Null
+    $memory = [IO.MemoryStream]::new($Inventory.ArchiveBytes, $false)
+    $archive = [IO.Compression.ZipArchive]::new($memory, [IO.Compression.ZipArchiveMode]::Read)
     try {
         foreach ($entry in $archive.Entries) {
-            $entryName = $entry.FullName.Replace('\', '/')
-            if (-not $entryName -or $entryName.EndsWith('/')) {
-                continue
-            }
-            if ($entryName.StartsWith('/') -or $entryName.Contains(':')) {
-                throw "Wheel entry uses an absolute path: $entryName"
-            }
-            foreach ($segment in $entryName.Split('/')) {
-                if (-not $segment -or $segment -eq '.' -or $segment -eq '..') {
-                    throw "Wheel entry contains an invalid path segment: $entryName"
-                }
-            }
-            if (-not $seenEntries.Add($entryName)) {
-                throw "Wheel contains duplicate or case-colliding entries: $entryName"
-            }
-            $targetPath = [IO.Path]::GetFullPath(
-                (Join-Path $destFull ($entryName.Replace('/', '\')))
-            )
-            $escapesRoot = -not $targetPath.StartsWith(
-                $destPrefix,
-                [System.StringComparison]::OrdinalIgnoreCase
-            )
-            if ($escapesRoot) {
-                throw "Wheel entry escapes extraction root: $entryName"
-            }
-            $targetDir = [IO.Path]::GetDirectoryName($targetPath)
-            if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
-                [IO.Directory]::CreateDirectory($targetDir) | Out-Null
-            }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $false)
+            if ($entry.FullName.EndsWith('/')) { continue }
+            # Inventory validation rejected every unsafe/colliding archive path before any writes.
+            if (-not $Inventory.Files.ContainsKey($entry.FullName)) { throw 'Wheel snapshot does not match inventory' }
+            $target = Join-Path $destFull $entry.FullName.Replace('/', '\')
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
         }
-    } finally {
-        $archive.Dispose()
-    }
+    } finally { $archive.Dispose(); $memory.Dispose() }
+    Assert-WheelInventory -Root $destFull -Inventory $Inventory
 }
 
 function Copy-ModToolsFiles {
@@ -524,7 +498,8 @@ if ($MyInvocation.InvocationName -ne '.') {
                 -DownloadDirectory $OutputDirectory `
                 -WheelPath $PillowWheel
             $sitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $modToolsRoot 'site-packages'))
-            Expand-WheelArchive -WheelPath $pillowWheelInfo.Path -Destination $sitePackagesRoot
+            $wheelInventory = Get-WheelInventory -WheelPath $pillowWheelInfo.Path -ExpectedSha256 $pillowWheelInfo.Sha256
+            Expand-WheelArchive -WheelPath $pillowWheelInfo.Path -Destination $sitePackagesRoot -Inventory $wheelInventory
 
             Write-ModToolsVersionManifest `
                 -ModToolsRoot $modToolsRoot `

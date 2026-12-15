@@ -1,6 +1,7 @@
 #nullable enable
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -9,6 +10,8 @@ using MW3RemasterLauncher.Core;
 
 static class NativePreviewSigningChecks
 {
+    private static int passed;
+
     public static void Run()
     {
         var repoRoot = RepositoryRoot.Find();
@@ -25,6 +28,23 @@ static class NativePreviewSigningChecks
         Directory.CreateDirectory(work);
         try
         {
+            // Run the already-built verifier: nested dotnet restore/build would make this
+            // signing-only suite depend on package feeds and unrelated build state.
+            var scripts = Path.Combine(work, "scripts");
+            Directory.CreateDirectory(scripts);
+            foreach (var name in new[] { "sign_native_preview.ps1", "sign_windows.ps1", "native_preview_helpers.ps1" })
+                File.Copy(Path.Combine(launcherDir, name), Path.Combine(scripts, name));
+            var helpers = Path.Combine(scripts, "native_preview_helpers.ps1");
+            File.AppendAllText(helpers, $$"""
+
+function Invoke-NativePreviewVerifier {
+    param($ProjectPath, $BaseOutputPathNormalized, $RuntimeDirectory)
+    & '{{EscapeSingleQuoted(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"))}}' --verify-native-preview $RuntimeDirectory
+    if ($LASTEXITCODE -ne 0) { throw 'Built verifier rejected the runtime fixture' }
+}
+""", new UTF8Encoding(false));
+            signPreviewScript = Path.Combine(scripts, "sign_native_preview.ps1");
+
             var stubFailTool = Path.Combine(work, "failing-signtool.cmd");
             File.WriteAllText(stubFailTool, "@echo off\r\nexit /b 1\r\n", Encoding.ASCII);
             var stubNoopTool = Path.Combine(work, "noop-signtool.cmd");
@@ -53,11 +73,133 @@ static class NativePreviewSigningChecks
                 signedPreviewOutput, signedPeSource, unsignedPeSource,
                 stubFailTool, stubDlib, stubMetadata, work);
 
-            Console.WriteLine("Native preview signing, re-pinning and installer PE gate checks passed.");
+            CheckModToolsWheelGate(powerShell, buildInstallerScript, signedPeSource, unsignedPeSource, work);
+
+            Console.WriteLine($"Native preview signing checks: {passed} passed, 0 failed, 0 skipped.");
         }
         finally
         {
             DeleteTreeWithJunctions(work);
+        }
+    }
+
+    private static void CheckModToolsWheelGate(string powerShell, string installer, string signedPe, string unsignedPe, string work)
+    {
+        var directory = Path.Combine(work, "wheel-checks");
+        Directory.CreateDirectory(directory);
+        var wheel = Path.Combine(directory, "authored.whl");
+        var members = new Dictionary<string, byte[]>
+        {
+            ["PIL/__init__.py"] = Encoding.UTF8.GetBytes("__version__ = '12.3.0'\n"),
+            ["PIL/_imaging.pyd"] = File.ReadAllBytes(unsignedPe),
+            ["pillow.libs/helper.dll"] = File.ReadAllBytes(unsignedPe),
+            ["pillow-12.3.0.dist-info/METADATA"] = Encoding.UTF8.GetBytes("Name: Pillow\nVersion: 12.3.0\n"),
+            ["PIL/data/nested.txt"] = Encoding.UTF8.GetBytes("authored wheel data")
+        };
+        using (var archive = ZipFile.Open(wheel, ZipArchiveMode.Create))
+            foreach (var member in members)
+            {
+                using var stream = archive.CreateEntry(member.Key).Open();
+                stream.Write(member.Value);
+            }
+
+        var harness = Path.Combine(directory, "wheel.ps1");
+        var captureSigner = Path.Combine(directory, "capture-signer.ps1");
+        File.WriteAllText(captureSigner, """
+param([string[]]$File, $SignTool, $Dlib, $Metadata, $ReceiptPath)
+[IO.File]::WriteAllLines($ReceiptPath, [string[]]$File)
+if ($SignTool -eq 'tamper') {
+    Add-Content -LiteralPath (Join-Path ([IO.Path]::GetDirectoryName($File[0])) 'Tools/ModTools/site-packages/PIL/__init__.py') -Value 'tampered while signing'
+}
+""", new UTF8Encoding(false));
+        File.WriteAllText(harness, $$"""
+param([string]$Case, [string]$Root)
+$ErrorActionPreference = 'Stop'
+. '{{EscapeSingleQuoted(installer)}}'
+$wheel = '{{EscapeSingleQuoted(wheel)}}'
+$inventory = Get-WheelInventory -WheelPath $wheel -ExpectedSha256 '{{ComputeLowerSha256(wheel)}}'
+if ($inventory.Files.Count -ne 5 -or $inventory.PeFiles.Count -ne 2) { throw 'Incomplete wheel inventory' }
+if ($Case -eq 'wrong-pin') {
+    Get-WheelInventory -WheelPath $wheel -ExpectedSha256 ('0' * 64)
+    exit 0
+}
+$site = Join-Path $Root 'Tools/ModTools/site-packages'
+Expand-WheelArchive -WheelPath $wheel -Destination $site
+Copy-Item -LiteralPath '{{EscapeSingleQuoted(signedPe)}}' -Destination (Join-Path $Root 'launcher.exe')
+$pins = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+foreach ($key in $inventory.PeFiles.Keys) { $pins.Add('Tools/ModTools/site-packages/' + $key, $inventory.PeFiles[$key]) }
+switch ($Case) {
+    'tampered-pe' { Add-Content -LiteralPath (Join-Path $site 'PIL/_imaging.pyd') -Value 'tampered' }
+    'tampered-module' { Add-Content -LiteralPath (Join-Path $site 'PIL/__init__.py') -Value 'tampered' }
+    'missing-module' { Remove-Item -LiteralPath (Join-Path $site 'PIL/__init__.py') }
+    'extra-module' { Set-Content -LiteralPath (Join-Path $site 'PIL/extra.py') -Value 'extra' }
+    'renamed-pe' { Move-Item -LiteralPath (Join-Path $site 'PIL/_imaging.pyd') -Destination (Join-Path $site 'PIL/renamed.pyd') }
+    'case-renamed-module' { Move-Item -LiteralPath (Join-Path $site 'PIL/__init__.py') -Destination (Join-Path $site 'PIL/rename.tmp'); Move-Item -LiteralPath (Join-Path $site 'PIL/rename.tmp') -Destination (Join-Path $site 'PIL/__INIT__.py') }
+    'extra-tool-pe' { Copy-Item -LiteralPath (Join-Path $site 'PIL/_imaging.pyd') -Destination (Join-Path $Root 'Tools/ModTools/rogue.dll') }
+    'unsigned-unrelated' { Copy-Item -LiteralPath (Join-Path $site 'PIL/_imaging.pyd') -Destination (Join-Path $Root 'unrelated.exe') }
+    'linked-tools' { New-Item -ItemType Junction -Path (Join-Path $site 'linked') -Target (Join-Path $site 'PIL') | Out-Null }
+}
+$signTool = if ($Case -eq 'signer-tamper') { 'tamper' } else { 'unused' }
+Invoke-ApplicationSigning -PublishDirectory $Root -VerifiedPeHashes $pins -WheelInventory $inventory -SitePackagesRoot $site -SignScript '{{EscapeSingleQuoted(captureSigner)}}' -WindowsSignTool $signTool -SigningDlib 'unused' -SigningMetadata 'unused' -ReceiptPath ($Root + '.signer-inputs')
+if ($Case -eq 'strict') { Assert-AllBinariesSigned -Root $Root }
+else { Assert-AllBinariesSigned -Root $Root -VerifiedPeHashes $pins }
+$include = Join-Path $Root 'wheel.iss'
+Write-WheelInnoInclude -PublishDirectory $Root -Inventory $inventory -IncludePath $include
+$lines = @(Get-Content -LiteralPath $include | Where-Object { $_ -like 'Source:*' })
+if ($lines.Count -ne 5 -or ($lines -match '\bsign(once|check)?\b')) { throw 'Unsafe or incomplete Inno wheel entries' }
+foreach ($key in $inventory.Files.Keys) {
+    $relative = 'Tools\ModTools\site-packages\' + $key.Replace('/', '\')
+    $source = (Join-Path $Root $relative).Replace('"', '""').Replace('{', ('{' * 2))
+    $destination = '{app}\' + [IO.Path]::GetDirectoryName($relative)
+    $expected = 'Source: "' + $source + '"; DestDir: "' + $destination + '"; Flags: ignoreversion'
+    if ($lines -cnotcontains $expected) { throw "Missing or misplaced Inno member: $key" }
+}
+""", new UTF8Encoding(false));
+
+        var cases = new[] { "valid", "wrong-pin", "strict", "tampered-pe", "tampered-module",
+            "missing-module", "extra-module", "renamed-pe", "case-renamed-module", "extra-tool-pe",
+            "unsigned-unrelated", "linked-tools", "signer-tamper" };
+        foreach (var name in cases)
+        {
+            var root = Path.Combine(directory, name);
+            var run = RunPowerShellFile(powerShell, harness, "-Case", name, "-Root", root);
+            Check((run.ExitCode == 0) == (name == "valid"),
+                $"Wheel gate case '{name}' had the wrong result: " + run.FormatOutput());
+            var inputs = root + ".signer-inputs";
+            if (name == "valid")
+                Check(File.ReadAllLines(inputs).SequenceEqual(new[] { Path.Combine(root, "launcher.exe") }),
+                    "Application signer received wheel files or omitted the launcher.");
+            else if (name is not "strict" and not "unsigned-unrelated" and not "signer-tamper")
+                Check(!File.Exists(inputs), $"Invalid tools '{name}' reached the signer.");
+        }
+
+        // Archive names must fail before extraction, including Windows aliases and links.
+        foreach (var (name, entries) in new[]
+        {
+            ("traversal", new[] { "../escape.py" }),
+            ("absolute", new[] { "/escape.py" }),
+            ("case-collision", new[] { "PIL/a.py", "PIL/A.py" }),
+            ("file-parent", new[] { "PIL", "PIL/a.py" }),
+            ("reserved", new[] { "PIL/con.py" }),
+            ("trailing-dot", new[] { "PIL./a.py" }),
+            ("symlink", new[] { "PIL/link.py" })
+        })
+        {
+            var invalid = Path.Combine(directory, name + ".whl");
+            using (var zip = ZipFile.Open(invalid, ZipArchiveMode.Create))
+                foreach (var entry in entries)
+                {
+                    var member = zip.CreateEntry(entry);
+                    if (name == "symlink") member.ExternalAttributes = unchecked((int)0xA1FF0000);
+                }
+            var script = Path.Combine(directory, name + ".ps1");
+            File.WriteAllText(script, $$"""
+$ErrorActionPreference = 'Stop'
+. '{{EscapeSingleQuoted(installer)}}'
+Get-WheelInventory -WheelPath '{{EscapeSingleQuoted(invalid)}}' -ExpectedSha256 '{{ComputeLowerSha256(invalid)}}'
+""", new UTF8Encoding(false));
+            var run = RunPowerShellFile(powerShell, script);
+            Check(run.ExitCode != 0, $"Wheel inventory accepted unsafe case '{name}'.");
         }
     }
 
@@ -410,6 +552,39 @@ if (-not $junctionThrew) {
         Check(signedStateRun.ExitCode == 0,
             "build_installer.ps1 helper state checks failed: " + signedStateRun.FormatOutput());
 
+        var hashRoot = Path.Combine(helperDir, "launcher-hashes");
+        Directory.CreateDirectory(hashRoot);
+        var hashHarness = Path.Combine(helperDir, "launcher-hashes.ps1");
+        File.WriteAllText(hashHarness, $$"""
+$ErrorActionPreference = 'Stop'
+. '{{EscapeSingleQuoted(buildInstallerScript)}}'
+$root = '{{EscapeSingleQuoted(hashRoot)}}'
+$launcher = Join-Path $root 'launcher.txt'
+Set-Content -LiteralPath $launcher -Value 'original'
+$before = Get-DirectoryFileHashes -Root $root
+Assert-LauncherPublishUnchanged -BeforeHashes $before -PublishDirectory $root -AllowedNewPrefix 'ModStudio/'
+New-Item -ItemType Directory -Path (Join-Path $root 'ModStudio') | Out-Null
+Set-Content -LiteralPath (Join-Path $root 'ModStudio/app.txt') -Value 'new app'
+Assert-LauncherPublishUnchanged -BeforeHashes $before -PublishDirectory $root -AllowedNewPrefix 'ModStudio/'
+foreach ($mutation in @('outside-prefix', 'modified', 'removed', 'case-renamed')) {
+    switch ($mutation) {
+        'outside-prefix' { Set-Content -LiteralPath (Join-Path $root 'outside.txt') -Value 'unexpected' }
+        'modified' { Set-Content -LiteralPath $launcher -Value 'modified' }
+        'removed' { Remove-Item -LiteralPath $launcher }
+        'case-renamed' { Move-Item -LiteralPath $launcher -Destination (Join-Path $root 'rename.tmp'); Move-Item -LiteralPath (Join-Path $root 'rename.tmp') -Destination (Join-Path $root 'LAUNCHER.txt') }
+    }
+    $rejected = $false
+    try { Assert-LauncherPublishUnchanged -BeforeHashes $before -PublishDirectory $root -AllowedNewPrefix 'ModStudio/' }
+    catch { $rejected = $true }
+    if (-not $rejected) { throw "Launcher hash guard accepted $mutation" }
+    if (Test-Path -LiteralPath (Join-Path $root 'outside.txt')) { Remove-Item -LiteralPath (Join-Path $root 'outside.txt') }
+    if ($mutation -eq 'case-renamed') { Move-Item -LiteralPath (Join-Path $root 'LAUNCHER.txt') -Destination $launcher }
+    Set-Content -LiteralPath $launcher -Value 'original'
+}
+""", new UTF8Encoding(false));
+        var hashRun = RunPowerShellFile(powerShell, hashHarness);
+        Check(hashRun.ExitCode == 0, "Launcher publication hash preservation failed: " + hashRun.FormatOutput());
+
         // Table-driven Assert-AllBinariesSigned gate across root, NativePreview\, and Tools\PlannerPython\.
         var gateCases = new (string Name, bool ExpectPass, Action<string> Populate)[]
         {
@@ -694,6 +869,7 @@ Assert-AllBinariesSigned -Root '{{EscapeSingleQuoted(publishRoot)}}'
     private static void Check(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
+        passed++;
     }
 
     private readonly record struct ProcessOutput(int ExitCode, string StdOut, string StdErr)
