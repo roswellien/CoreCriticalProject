@@ -902,7 +902,14 @@ def _replacement_headlight_catalog(stock_catalog, profiles, write_directory):
         try:
             stream.write(blob)
             stream.close()
-            temporary.replace(output)
+            try:
+                temporary.replace(output)
+            except PermissionError:
+                if output.is_symlink() or not output.is_file():
+                    raise
+                with output.open("rb") as existing:
+                    if existing.read(len(blob) + 1) != blob:
+                        raise
         finally:
             temporary.unlink(missing_ok=True)
     return output
