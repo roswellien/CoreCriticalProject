@@ -45,8 +45,7 @@ inline constexpr float kSameBlastPerRadius = 1.5f;
 inline constexpr float kMinSameBlastDistance = 6.0f;
 // A blast not drawn for this long is over; a sprite there later is a new one.
 inline constexpr double kForgetSeconds = 1.0;
-// New blasts wait here until the game side takes them; past this many (the
-// game side not drawing, say) the oldest are dropped.
+// New blasts beyond this limit keep their stock sprites. Pending blasts stay queued.
 inline constexpr std::size_t kMaxPending = 64;
 
 // The middle of a sprite's corners and its half width: corners sit

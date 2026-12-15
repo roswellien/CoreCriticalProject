@@ -948,26 +948,29 @@ void local_lights_load() {
   if (bridge_config_.enhanced_explosions_catalog.empty())
     return;
   VisualFloatScope guard;
-  const auto visual_path =
-      std::filesystem::u8path(bridge_config_.enhanced_explosions_catalog).lexically_normal();
-  const bool shares_lighting =
-      bridge_config_.effect_lights && !local_catalog_.empty() &&
-      !bridge_config_.effect_light_catalog.empty() &&
-      std::filesystem::u8path(bridge_config_.effect_light_catalog).lexically_normal() ==
-          visual_path;
-  if (shares_lighting) {
-    blast_shares_local_catalog_ = true;
-    return;
-  }
   try {
-    std::ifstream probe(std::filesystem::u8path(bridge_config_.enhanced_explosions_catalog),
-                        std::ios::binary);
-    if (!probe) {
-      blast_fallback_reason_ = "catalog-missing";
-      return;
+    const auto visual_path =
+        std::filesystem::u8path(bridge_config_.enhanced_explosions_catalog).lexically_normal();
+    blast_shares_local_catalog_ =
+        bridge_config_.effect_lights && !local_catalog_.empty() &&
+        std::filesystem::u8path(bridge_config_.effect_light_catalog).lexically_normal() == visual_path;
+    if (!blast_shares_local_catalog_) {
+      std::ifstream probe(visual_path, std::ios::binary);
+      if (!probe) {
+        blast_fallback_reason_ = "catalog-missing";
+        return;
+      }
+      probe.close();
+      blast_own_catalog_ = compose_effect_catalog(bridge_config_.enhanced_explosions_catalog);
     }
-    probe.close();
-    blast_own_catalog_ = compose_effect_catalog(bridge_config_.enhanced_explosions_catalog);
+    const auto &catalog = blast_shares_local_catalog_ ? local_catalog_ : blast_own_catalog_;
+    if (std::none_of(catalog.begin(), catalog.end(), [](const auto &entry) {
+          return mw34::blasts::is_blast(entry.second);
+        })) {
+      blast_shares_local_catalog_ = false;
+      blast_own_catalog_.clear();
+      blast_fallback_reason_ = "catalog-no-blasts";
+    }
   } catch (const std::exception &) {
     blast_own_catalog_.clear();
     blast_fallback_reason_ = "catalog-invalid";

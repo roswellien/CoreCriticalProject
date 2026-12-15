@@ -439,6 +439,21 @@
       r->end_scene();
     }
 
+    const std::string fire_only = write_bytes(dir / "fire_only.bin", make_catalog({{key_fire, fire_emitter}}));
+    for (const auto &lights : {fire_only, shared_cat}) {
+      sdlfe::CoreCriticalAssets a;
+      a.lighting = "flat";
+      a.dynamic_lighting_explicit = true;
+      a.dynamic_lighting = true;
+      a.effect_lights = true;
+      a.effect_light_catalog = lights;
+      a.enhanced_explosions_catalog = fire_only;
+      a.blast_sheets = sheets_ok;
+      auto r = make_check_renderer(window, backend, {}, a);
+      r->mission_scene_changed(c1m1, true);
+      require(!r->wants_modern_blasts() && !r->blast_sheets_ready(), "Fire-only catalog activated enhanced explosions");
+    }
+
     // 5f. Wrong or empty visual catalog: retains stock, never breaks working lights.
     // Fatal validation for required lighting catalog is preserved.
     for (const std::string &bad_visual : {empty_cat, bad_cat, (dir / "nonexistent.bin").string()}) {
