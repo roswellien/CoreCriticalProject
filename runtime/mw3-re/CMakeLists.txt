@@ -103,6 +103,7 @@ add_library(mw3core STATIC
   src/mech3/replay_hooks.cpp  # ours (#289): what a 3D replay changes in the game's frame
   src/gamez/zmodel/gmod_cockpit.cpp
   src/gamez/zmodel/gmod_geometry.cpp
+  src/gamez/zmodel/gmod_detail.cpp
   src/platform/prepared_visuals.cpp
   src/platform/prepared_hud.cpp
   src/platform/prepared_menu_background.cpp
