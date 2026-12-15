@@ -432,7 +432,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     # The launcher runs this planner; it is the only producer of MW3-RE arguments.
     New-Item -ItemType Directory -Path (Join-Path $PublishDirectory 'Planner') | Out-Null
-    foreach ($plannerFile in @('mw3_re_launch.py', 'prepared_skin_packs.py', 'prepared_mech_packs.py',
+    foreach ($plannerFile in @('mw3_re_launch.py', 'build_stock_headlights.py', 'prepared_skin_packs.py', 'prepared_mech_packs.py',
             'content_capabilities.py', 'native_assets.py', 'legacy_content_capabilities.json')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../remaster-launcher/$plannerFile") -Destination (Join-Path $PublishDirectory "Planner/$plannerFile")
     }

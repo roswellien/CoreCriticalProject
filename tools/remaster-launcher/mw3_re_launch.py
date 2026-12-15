@@ -11,6 +11,7 @@ import json
 import math
 import re
 import struct
+import tempfile
 
 
 _FIELDS = frozenset({
@@ -32,7 +33,7 @@ _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text",
                              "environment_packs", "ui_packs", "skin_packs", "dynamic_lighting", "shadows",
                              "headlights", "water_detail", "cloud_detail", "mech_normal_maps",
                              "missile_exhaust", "headlight_bindings", "stock_effect_catalog",
-                             "stock_headlight_catalog"})
+                             "stock_headlight_catalog", "replacement_headlights"})
 # The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
 _PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
@@ -449,14 +450,22 @@ def _check_depth(text, limit=_MAX_JSON_DEPTH):
             depth -= 1
 
 
-def _read_pack_json(path):
+def _read_pack_json(path, pin=None):
     """Read one small pack manifest/registry, rejecting duplicates and non-finite numbers."""
     path = Path(path)
     if not path.is_file():
         raise ValueError(f"Pack file is missing: {path}")
     if path.stat().st_size > _MAX_MANIFEST_BYTES:
         raise ValueError(f"Pack file is too large: {path}")
-    text = path.read_text(encoding="utf-8-sig")
+    with path.open("rb") as stream:
+        data = stream.read(_MAX_MANIFEST_BYTES + 1)
+    if len(data) > _MAX_MANIFEST_BYTES:
+        raise ValueError(f"Pack file is too large: {path}")
+    if pin is not None and (type(pin) is not dict or type(pin.get("bytes")) is not int
+                            or pin["bytes"] != len(data)
+                            or pin.get("sha256") != hashlib.sha256(data).hexdigest()):
+        raise ValueError(f"Pack registry fails integrity check: {path}")
+    text = data.decode("utf-8-sig")
     _check_depth(text)
 
     def unique_object(pairs):
@@ -501,7 +510,34 @@ def _pack_payload(root, profile):
     return manifest, payload
 
 
-def _model_pack_arguments(root, taken=None):
+def _pack_replacement_profile(manifest, payload, model, mesh_member, mesh_path):
+    if "replacement_headlights" not in model:
+        return None
+    mounts = model["replacement_headlights"]
+    if type(mounts) is not dict or set(mounts) != {"mesh_sha256", "lamps"}:
+        raise ValueError("Invalid replacement headlight fields")
+    digest, lamps = mounts["mesh_sha256"], mounts["lamps"]
+    if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid replacement headlight mesh hash")
+    if type(lamps) is not list or not 1 <= len(lamps) <= 8:
+        raise ValueError("Invalid replacement headlight count")
+    capabilities = payload.get("required_capabilities")
+    version = capabilities.get("mech-headlights") if type(capabilities) is dict else None
+    if type(version) is not int or version != 2:
+        raise ValueError("Replacement headlights require mech-headlights version 2")
+    files = manifest.get("files")
+    pin = files.get(mesh_member) if type(files) is dict else None
+    size = pin.get("bytes") if type(pin) is dict else None
+    if (type(size) is not int or not 0 < size <= _NATIVE_FILE_LIMIT
+            or pin.get("sha256") != digest or Path(mesh_path).stat().st_size != size):
+        raise ValueError("Replacement headlight mesh does not match the pack declaration")
+    with Path(mesh_path).open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("Replacement headlight mesh fails integrity check")
+    return {"chassis": model["id"], "mesh_sha256": digest, "lamps": lamps}
+
+
+def _model_pack_arguments(root, taken=None, replacement_profiles=None):
     """Turn a prepared-native-v1 mech pack into prepared-model CLI arguments.
 
     `taken` maps each chassis already supplied by an earlier enabled pack to that pack's root. Such a
@@ -515,10 +551,20 @@ def _model_pack_arguments(root, taken=None):
     Optional BWSFM1 sidecars use MW34_<ID>[_LOD1]_SURFACE_MATERIALS keys.
     Alternative liveries preserve the retail B-H indices at both levels of detail.
     """
-    _, payload = _pack_payload(root, "prepared-native-v1")
+    manifest, payload = _pack_payload(root, "prepared-native-v1")
     if payload.get("path_base") != "pack-root":
         raise ValueError(f"Mech pack paths must be relative to the pack root: {root}")
-    registry = _read_pack_json(_pack_member(root, payload.get("registry")))
+    registry_name = payload.get("registry")
+    registry_path = _pack_member(root, registry_name)
+    registry = _read_pack_json(registry_path)
+    if replacement_profiles is not None and isinstance(registry, dict):
+        declarations = registry.get("models")
+        if isinstance(declarations, list) and any(
+            isinstance(row, dict) and "replacement_headlights" in row for row in declarations
+        ):
+            pins = manifest.get("files")
+            pin = pins.get(registry_name, {}) if isinstance(pins, dict) else {}
+            registry = _read_pack_json(registry_path, pin)
     models = registry.get("models") if type(registry) is dict else None
     if type(models) is not list or len(models) > _MAX_REGISTRY_MODELS:
         raise ValueError(f"Invalid mech pack registry: {root}")
@@ -555,8 +601,12 @@ def _model_pack_arguments(root, taken=None):
                         "reason": "surface-material sidecar requires its matching mesh and textures",
                     })
                 continue
-            arguments += ["--cc-model", chassis, str(level), _pack_member(root, mesh),
-                          _pack_member(root, textures)]
+            mesh_path = _pack_member(root, mesh)
+            arguments += ["--cc-model", chassis, str(level), mesh_path, _pack_member(root, textures)]
+            if level == 0 and replacement_profiles is not None:
+                profile = _pack_replacement_profile(manifest, payload, model, mesh, mesh_path)
+                if profile is not None:
+                    replacement_profiles.append(profile)
             for index, letter in enumerate("BCDEFGH", 1):
                 skin_member = files.get(prefix + f"SKIN_{letter}_TEXTURES")
                 if skin_member is None:
@@ -775,6 +825,29 @@ def _stock_headlight_catalog_available(path):
     return header[:8] == b"MWHDLT1\0" and 0 < count <= 18
 
 
+def _replacement_headlight_catalog(stock_catalog, profiles, write_directory):
+    from build_stock_headlights import append_replacement_profiles
+
+    with stock_catalog.open("rb") as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("Stock headlight catalog exceeds its size limit")
+    blob = append_replacement_profiles(data, profiles)
+    directory = Path(write_directory) / "prepared-headlights"
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / (hashlib.sha256(blob).hexdigest() + ".bin")
+    # Launches can share a write directory, so give each writer its own temporary file.
+    with tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(blob)
+            stream.close()
+            temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return output
+
+
 def _preview_choices(preview):
     """Validate the schema-4 preview object and return its choices with defaults."""
     if type(preview) is not dict or not set(preview).issubset(_PREVIEW_FIELDS):
@@ -801,6 +874,7 @@ def _preview_choices(preview):
         "headlight_bindings": None,
         "stock_effect_catalog": None,
         "stock_headlight_catalog": None,
+        "replacement_headlights": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
@@ -822,7 +896,8 @@ def _preview_choices(preview):
         packs = choices[field]
         if type(packs) is not list or len(packs) > _MAX_PREVIEW_PACKS:
             raise ValueError(f"Invalid native preview {field}")
-    for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail"):
+    for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail",
+                  "replacement_headlights"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
@@ -1125,9 +1200,10 @@ def plan_launch(request):
         if preview["geometry"] is not None:
             argv.extend(("--cc-geometry", preview["geometry"]))
         supplied_chassis = {}
+        replacement_profiles = [] if preview["headlights"] and preview["replacement_headlights"] else None
         for pack in preview["model_packs"]:
             arguments, overridden, skipped_materials = _model_pack_arguments(
-                pack, supplied_chassis)
+                pack, supplied_chassis, replacement_profiles)
             argv.extend(arguments)
             overridden_models.extend({"root": pack, **item} for item in overridden)
             skipped.extend({"root": pack, "feature": "skin_textures" if "skin" in item else "surface_materials", **item}
@@ -1197,7 +1273,9 @@ def plan_launch(request):
                         "reason": "headlight toggle binding is missing",
                     })
                 else:
-                    argv.extend(("--cc-mech-headlights", str(stock_headlights), binding_path))
+                    catalog = (_replacement_headlight_catalog(stock_headlights, replacement_profiles, write)
+                               if replacement_profiles else stock_headlights)
+                    argv.extend(("--cc-mech-headlights", str(catalog), binding_path))
     for asset in request["assets"]:
         argv.extend(("--assets", asset))
     result = {"ok": True, "argv": argv, "working_directory": str(executable.parent),

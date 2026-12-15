@@ -333,11 +333,29 @@ void check_catalog() {
         std::ifstream disk_file(cat_path, std::ios::binary);
         if (disk_file) {
             auto disk_profiles = read_stock_catalog(disk_file);
-            require(disk_profiles.size() == 18, "real catalog should have 18 profiles");
-            unsigned total = 0;
-            for (const auto &p : disk_profiles)
-                total += static_cast<unsigned>(p.lamps.size());
-            require(total == 93, "real catalog should have exactly 93 lamps");
+            unsigned stock_profiles = 0, stock_lamps = 0;
+            for (const auto &profile : disk_profiles) {
+                if (!profile.replacement) {
+                    ++stock_profiles;
+                    stock_lamps += static_cast<unsigned>(profile.lamps.size());
+                }
+            }
+            require(stock_profiles == 18 && stock_lamps == 93,
+                    "real catalog should have 18 stock profiles and 93 stock lamps");
+            const auto find_bushwacker = [&](const std::string &mesh_hash) {
+                return match_headlight_profile(disk_profiles, "mech_bushwacker.flt",
+                    "439dcd024df0f945fab04eb4accf243f8ac90de53b8948e7354aa468961b8f21", mesh_hash);
+            };
+            if (disk_profiles.size() > stock_profiles) {
+                const auto *replacement = find_bushwacker(
+                    "3103701d65e32a6ea1f19fa688275fd3da2fc5b5c2f49d9305588543bc3cf316");
+                require(replacement && replacement->replacement && replacement->lamps.size() == 6,
+                        "installed Bushwacker replacement profile did not round trip");
+                require(replacement->lamps.front().space == "mesh_batch",
+                        "compiled Bushwacker lost its prepared batch attachment");
+                require(find_bushwacker(std::string(64, 'b')) == nullptr,
+                        "wrong replacement mesh hash fell back to stock headlamps");
+            }
             require(match_original(
                         disk_profiles, "mech_madcat.flt",
                         "2a045eb890655ad5144a759e27a26880805d1d3ce96069613b688db5db6c3565") !=
@@ -432,6 +450,10 @@ void check_headlight_lenses() {
                 packed->rows[2][0] == lens->color[0] &&
                 packed->rows[2][3] == lens->fade,
             "packed lens row layout mismatch");
+    const auto surface_point = pack_lens_payload(eight, true);
+    require(surface_point.has_value() && surface_point->params[3] == 1.f &&
+                surface_point->count == packed->count && surface_point->rows == packed->rows,
+            "replacement surface-point mode changed the packed mount data");
     require(packed->rows[21][0] == eight.back().position[0],
             "eighth lens position was not packed");
 

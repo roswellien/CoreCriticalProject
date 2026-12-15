@@ -127,6 +127,87 @@ vec3 effectIllumination(vec3 p,vec3 n){
  return illumination;
 }
 
+bool clipHeadlightQuadratic(float a, float b, float c, inout float lower, inout float upper) {
+    if (abs(a) < 1e-6) {
+        if (abs(b) < 1e-6) {
+            return c <= 0.0;
+        }
+        if (b > 0.0) {
+            upper = min(upper, -c / (2.0 * b));
+        } else {
+            lower = max(lower, -c / (2.0 * b));
+        }
+        return upper > lower;
+    }
+
+    float d = b * b - a * c;
+    if (d <= 0.0) {
+        return a < 0.0;
+    }
+
+    float root = sqrt(d);
+    float q = -b - (b >= 0.0 ? root : -root);
+    float r0 = q / a;
+    float r1 = c / q;
+    float left = min(r0, r1);
+    float right = max(r0, r1);
+
+    if (a > 0.0) {
+        lower = max(lower, left);
+        upper = min(upper, right);
+    } else {
+        // Inside the axial slab the cone is convex, so only one side can remain.
+        if (min(upper, left) > lower) {
+            upper = min(upper, left);
+        } else {
+            lower = max(lower, right);
+        }
+    }
+
+    return upper > lower;
+}
+
+bool clipHeadlightBeam(vec3 eyeOffset, vec3 rayAxis, vec3 beamAxis, float lengthLimit,
+                       float baseRadius, float slope, inout float first, inout float last) {
+    float z0 = dot(eyeOffset, beamAxis);
+    float dz = dot(rayAxis, beamAxis);
+
+    if (abs(dz) < 1e-6) {
+        if (z0 < 0.0 || z0 > lengthLimit)
+            return false;
+    } else {
+        float t0 = -z0 / dz;
+        float t1 = (lengthLimit - z0) / dz;
+        first = max(first, min(t0, t1));
+        last = min(last, max(t0, t1));
+    }
+
+    if (last <= first) {
+        return false;
+    }
+
+    float lower = 0.0;
+    float upper = last - first;
+    vec3 baseOffset = eyeOffset + rayAxis * first;
+    float along = dot(baseOffset, beamAxis);
+    float radius = baseRadius + slope * along;
+    vec3 perp = baseOffset - along * beamAxis;
+    vec3 velocity = rayAxis - dz * beamAxis;
+    float growth = slope * dz;
+    float a = dot(velocity, velocity) - growth * growth;
+    float b = dot(perp, velocity) - radius * growth;
+    float c = dot(perp, perp) - radius * radius;
+
+    if (!clipHeadlightQuadratic(a, b, c, lower, upper)) {
+        return false;
+    }
+
+    last = first + upper;
+    first += lower;
+
+    return last > first;
+}
+
 // Integrate only the portion of each short haze cone in front of this surface.
 // The receiver bounds the view ray, so the contribution cannot pass through it.
 vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
@@ -137,13 +218,14 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
     vec3 rayAxis = ray / rayLength;
     vec3 scatter = vec3(0.0);
     const float beamLength = 28.0;
-    const float baseRadius = 0.16;
     const float coneSlope = 0.30;
-    const float boundRadius = 16.45;
     for (int i = int(effects.params.y); i < int(effects.params.w); ++i) {
         if (effects.cones[i].w <= 0.5)
             continue;
         EffectLight lamp = effects.lights[i];
+        bool surfacePoint = effects.cones[i].w > 1.5;
+        float baseRadius = surfacePoint ? 0.24 : 0.16;
+        float boundRadius = surfacePoint ? 16.5 : 16.45;
         vec3 startToEye = eye - lamp.start.xyz;
         vec3 centerToEye = startToEye - lamp.end.xyz * (0.5 * beamLength);
         float projection = dot(centerToEye, rayAxis);
@@ -155,7 +237,11 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
         float last = min(rayLength, -projection + halfChord);
         if (last <= first)
             continue;
-        const int sampleCount = 20;
+        // A large bounding chord can skip the narrow cone at the lamp face.
+        if (surfacePoint && !clipHeadlightBeam(startToEye, rayAxis, lamp.end.xyz,
+                                              beamLength, baseRadius, coneSlope, first, last))
+            continue;
+        int sampleCount = surfacePoint ? 8 : 20;
         float stride = (last - first) / float(sampleCount);
         float density = 0.0;
         for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
@@ -166,7 +252,8 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
             float radius = baseRadius + along * coneSlope;
             float radial = length(offset - lamp.end.xyz * along);
             float edge = 1.0 - smoothstep(radius * 0.3, radius, radial);
-            density += edge * (1.0 - smoothstep(8.0, beamLength, along));
+            float nearMount = surfacePoint ? 1.0 + 0.7 * (1.0 - smoothstep(0.0, 4.0, along)) : 1.0;
+            density += nearMount * edge * (1.0 - smoothstep(8.0, beamLength, along));
         }
         scatter += lamp.color.rgb * lamp.color.w * min(density * stride * 0.08, 0.22);
     }
@@ -618,11 +705,18 @@ void shadeScene() {
             float facingWeight = smoothstep(0.2, 0.65, facing);
             float radialFalloff = 1.0 - smoothstep(posRad.w * 0.45, posRad.w, radialDist);
             float axialFalloff = 1.0 - smoothstep(dirTol.w * 0.5, dirTol.w, absAxial);
-            float lensWeight = radialFalloff * axialFalloff;
-            float spillWeight = 1.0 - smoothstep(0.35, 1.35, length(delta));
+            float distanceToMount = length(delta);
+            bool surfacePoint = sun.emissionParams.w > 0.5;
+            // A picked point can glow on an angled panel even if the beam aims past it.
+            float lensWeight = surfacePoint
+                ? 1.0 - smoothstep(posRad.w * 0.45, posRad.w, distanceToMount)
+                : radialFalloff * axialFalloff;
+            float spillWeight = 1.0 - smoothstep(0.35, 1.35, distanceToMount);
             float armorSpill = 0.43 * max(0.0, spillWeight - lensWeight);
-            vec3 surfaceEmission = vec3(lensWeight) + texel.rgb * armorSpill;
-            rgb += colFade.rgb * (colFade.w * facingWeight) * surfaceEmission;
+            float lensFacing = surfacePoint ? 1.0 : facingWeight;
+            float spillFacing = surfacePoint ? mix(0.55, 1.0, facingWeight) : facingWeight;
+            vec3 surfaceEmission = vec3(lensWeight * lensFacing) + texel.rgb * (armorSpill * spillFacing);
+            rgb += colFade.rgb * colFade.w * surfaceEmission;
         }
     }
 #else
