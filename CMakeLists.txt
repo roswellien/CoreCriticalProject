@@ -136,6 +136,9 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/muzzle-marker-studio/tests -p test_firepoint_pack.py -v)
     set_tests_properties(firepoint_studio PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME mech_emission_studio
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/games/mw3/mod-tools/tests/test_mech_emission.py")
     add_test(NAME installed_runtime_preparation
         COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tools/remaster-launcher/test_installed_runtime.py")
