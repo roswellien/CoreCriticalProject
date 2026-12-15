@@ -63,6 +63,15 @@ class DrawObserver {
     framebuffer_write(destination, operation);
   }
   virtual void framebuffer_write(const void* target, const char* operation) = 0;
+  // HUD panel static (#957): `origin` is a rectangle's top-left pixel in the target and
+  // `painted` a width x height mask, 1 where static_fill has just written a noise colour.
+  // True when the observer draws those pixels itself (the rest of the rectangle untouched);
+  // false keeps the old meaning, an unknown CPU write.
+  virtual bool static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                              uint32_t pitch_bytes, const uint8_t* painted) {
+    (void)origin, (void)width, (void)height, (void)pitch_bytes, (void)painted;
+    return false;
+  }
   // HD menu stage D: true when the observer draws alpha-plane images itself
   // from their source pixels (with blit16's thresholds), so blit16 hands it the
   // image instead of reporting each blended run as a resolved region.
@@ -96,6 +105,8 @@ void set_draw_observer(DrawObserver*);
 void observe_framebuffer_write(const void* target, const char* operation);
 void observe_resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                              uint32_t pitch_bytes, const char* operation);
+bool observe_static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                            uint32_t pitch_bytes, const uint8_t* painted);
 
 // HD menu presentation policy (owner decisions, 2026-11-19). The original
 // menus were authored for a 4:3 screen, so their controls, text and cursor
