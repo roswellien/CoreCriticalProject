@@ -29,6 +29,16 @@ struct DetailCorner {
     float color[3]{}; // the model's 0..255 vertex colour, as in Polygon::colors
 };
 
+// One sun shadow tile of a detail mesh: the mesh positions of its triangles'
+// corners (three per triangle), the tile's centre and the distance from the
+// centre to the farthest corner. Positions are indices into the mesh, not
+// copies, so a world's tiles cost a quarter of the memory.
+struct ShadowTile {
+    float centre[3]{};
+    float radius{};
+    std::vector<std::uint32_t> corners;
+};
+
 struct DetailMesh {
     std::vector<float> positions; // x, y, z each, in the model's own space
     std::vector<float> normals;   // x, y, z each, unit length
@@ -39,17 +49,11 @@ struct DetailMesh {
     // polygons' triangles on the GPU path and skips them in the game's own
     // model; every other polygon draws from the game's model unchanged.
     std::vector<std::uint8_t> carved;
+    // The sun shadow tiles of every triangle (carved or not), cut when the
+    // sidecar loads.
+    std::vector<ShadowTile> shadow_tiles;
     std::uint32_t position_count() const { return std::uint32_t(positions.size() / 3); }
     std::uint32_t normal_count() const { return std::uint32_t(normals.size() / 3); }
-};
-
-// One sun shadow tile of a detail mesh: its triangles' corners relative to
-// the tile centre (x, y, z each, three corners per triangle) and the distance
-// from the centre to the farthest corner.
-struct ShadowTile {
-    float centre[3]{};
-    float radius{};
-    std::vector<float> corners;
 };
 
 // Cuts a mesh's triangles into square tiles of `tile_size` metres on the
@@ -57,6 +61,9 @@ struct ShadowTile {
 // `max_corners` corners. Used for terrain sun shadow casters.
 std::vector<ShadowTile> shadow_tiles(const DetailMesh &mesh, double tile_size,
                                      std::size_t max_corners);
+// The piece limit the loader cuts with (kTerrainShadowTileSize tiles): at most
+// 65535 corners a piece (one shadow caster's vertex buffer).
+constexpr std::size_t kShadowTileCorners = 65535;
 
 // One sidecar model's state, shared by the game thread (which matches models
 // and loads meshes) and the render thread (which builds sun shadow casters).

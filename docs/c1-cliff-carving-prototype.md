@@ -1,18 +1,23 @@
 # Carved cliff walls (prototype, issues 1003 and 1011)
 
-> **Version guide for #1011.** This document describes the measured prototype on
-> the #1026 branch at 36e150272. The first integration supports multiple worlds
-> with uncompressed CCTDTL03 files. It loads a world's meshes synchronously on
-> first use, which can pause the game for several seconds. Build the files with
-> the tool from the same revision as the runtime. The CCTDTL04 compression,
-> background loading and frame budget described below arrive together in #1026.
+## Authoring and runtime versions
+
+The authoring change writes uncompressed CCTDTL03 files. The C1 runtime
+accepts one file. The multi-operation runtime in #1055 accepts several and
+loads each world's meshes on first use, which can pause the game for seconds.
+Use the writer and runtime from the same revision.
+
+## Prototype report for #1026 at 36e150272
+
+The rest of this report describes the experimental build measured on the
+#1026 branch, including its CCTDTL04 writer and background loader.
 
 Operation 1's mesa cliffs are flat walls in the original terrain. This
 prototype gives them real geometric depth, drawn only: the game keeps reading
 the original terrain for ground height, shots, collision and craters
 ([terrain-ground-query-findings-2026-12-11.md](terrain-ground-query-findings-2026-12-11.md)).
 
-## What it does
+## How the #1026 prototype works
 
 - `games/mw3/mod-tools/editor/core/terrain_detail.py` writes a sidecar of
   draw-only terrain models. Steep polygons (cliff walls) whose texture matches
@@ -26,7 +31,7 @@ the original terrain for ground height, shots, collision and craters
 - Carving fades to zero at edges shared with anything not carved (rims, valley
   floors, water, map borders), and shared corners and edge points are computed
   once, so carved walls meet their neighbours without cracks.
-- The runtime option `--cc-terrain-detail FILE` loads the sidecar (format
+- In #1026 the runtime option `--cc-terrain-detail FILE` loads the sidecar (format
   `CCTDTL04`: carved polygons flagged explicitly, each model's mesh
   zlib-compressed). For each matching
   terrain model, the model draw (`zmod::draw_model`, `gmod_detail.cpp`) hands
@@ -41,7 +46,7 @@ the original terrain for ground height, shots, collision and craters
   the game's model in the current world, which is known once that model has
   been drawn. Before this, terrain only received sun shadows.
 
-## Building and running
+## Building and running the #1026 prototype
 
 ```
 python games/mw3/mod-tools/editor/core/terrain_detail.py <c1 gamez extraction> c1-cliffs.bin \
@@ -67,7 +72,7 @@ The first draw of each cliff texture's normal map costs a one-time decode of
 about 0.25 s. Missions c1m2 and c1m3 ran with the launcher's full pack set and
 exited cleanly.
 
-## Limits
+## Limits of the #1026 prototype
 
 - Draw-only: shots and mechs meet the original flat wall, up to 0.5 m from
   the drawn rock.
@@ -131,7 +136,7 @@ have no HD normal map (`cave03`, `rocktop03` in c2 and c4, `c4_underground14`,
 `volcano04`); their heights come from the albedo's brightness, which is rougher
 and should be replaced by reviewed masters. All of these images are local.
 
-### Loading one operation at a time
+### Loading one operation at a time in #1026
 
 Node names such as `g0012` repeat in every world, so a single sidecar can only
 cover one. `--cc-terrain-detail FILE` may now be repeated, once per world. At

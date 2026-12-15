@@ -257,7 +257,7 @@ void shadow_tiles_split_large_tiles() {
     check(tiles.size() == 3, "a full tile is split into pieces");
     std::size_t corners = 0;
     for (const auto &tile : tiles)
-        corners += tile.corners.size() / 3;
+        corners += tile.corners.size();
     check(corners == 15, "every corner is in a piece");
     check(tiles[0].radius > 7.0f && tiles[0].radius < 7.1f, "radius reaches the farthest corner");
 }

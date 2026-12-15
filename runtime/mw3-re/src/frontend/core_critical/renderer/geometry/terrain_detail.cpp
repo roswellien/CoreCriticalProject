@@ -23,6 +23,7 @@ constexpr std::size_t kNameBytes = 32;
 constexpr std::uint32_t kMaxModels = 100'000;
 constexpr std::uint32_t kMaxSourceCount = 65'535;
 constexpr std::uint32_t kMaxRefinedCount = 1'000'000;
+constexpr std::size_t kMaxShadowCornersPerMesh = 2'000'000;
 
 // Reads a sidecar from a stream. Arrays are read in blocks (whole polygons'
 // corners at a time), and skimming seeks past the refined meshes, so startup
@@ -36,7 +37,9 @@ class Reader {
         if (size < 0)
             throw std::runtime_error("Terrain detail: cannot read " + path);
         size_ = std::size_t(size);
-        file_.seekg(0);
+        if (!file_.seekg(0)) {
+            throw std::runtime_error("Terrain detail: cannot seek in the file");
+        }
     }
     void bytes(void *out, std::size_t size) {
         if (size > size_ - at_)
@@ -48,8 +51,10 @@ class Reader {
     void skip(std::size_t size) {
         if (size > size_ - at_)
             throw std::runtime_error("Terrain detail: file ends early");
+        if (!file_.seekg(std::streamoff(at_ + size))) {
+            throw std::runtime_error("Terrain detail: cannot seek in the file");
+        }
         at_ += size;
-        file_.seekg(std::streamoff(at_));
     }
     std::uint32_t u32() {
         std::uint32_t value{};
@@ -196,6 +201,15 @@ std::vector<ParsedModel> parse_sidecar(const std::string &path, bool keep_meshes
                         throw std::runtime_error("Terrain detail: non-finite value");
                 }
             }
+            mesh->shadow_tiles = shadow_tiles(*mesh, kTerrainShadowTileSize, kShadowTileCorners);
+            // The render thread makes one mesh's casters in a single frame,
+            // so a mesh far beyond any authored one (C3's largest has about
+            // 240,000 corners) casts no terrain shadow rather than stall it.
+            std::size_t shadow_corners = 0;
+            for (const auto &piece : mesh->shadow_tiles)
+                shadow_corners += piece.corners.size();
+            if (shadow_corners > kMaxShadowCornersPerMesh)
+                mesh->shadow_tiles.clear();
             model.mesh = std::move(mesh);
         }
         model.polygon_count = source_polygons;
@@ -345,48 +359,48 @@ std::vector<ShadowTile> shadow_tiles(const DetailMesh &mesh, double tile_size,
     max_corners -= max_corners % 3;
     if (tile_size <= 0 || max_corners < 3)
         throw std::invalid_argument("Terrain detail: invalid shadow tile size");
-    // Triangle corner positions per tile, in world space.
-    std::map<std::pair<long, long>, std::vector<float>> tiles;
+    // Triangle corners' position indices per tile.
+    std::map<std::pair<std::int32_t, std::int32_t>, std::vector<std::uint32_t>> tiles;
     for (const auto &triangles : mesh.polygons)
         for (std::size_t first = 0; first + 2 < triangles.size(); first += 3) {
             double centre_x = 0, centre_z = 0;
-            const float *corner[3];
             for (int k = 0; k < 3; ++k) {
-                corner[k] = &mesh.positions[3 * std::size_t(triangles[first + k].position)];
-                centre_x += corner[k][0] / 3.0;
-                centre_z += corner[k][2] / 3.0;
+                const float *corner = &mesh.positions[3 * std::size_t(triangles[first + k].position)];
+                centre_x += corner[0] / 3.0;
+                centre_z += corner[2] / 3.0;
             }
             auto &tile = tiles[{::platform::terrain_tile_index(centre_x, tile_size),
                                 ::platform::terrain_tile_index(centre_z, tile_size)}];
             for (int k = 0; k < 3; ++k)
-                tile.insert(tile.end(), corner[k], corner[k] + 3);
+                tile.push_back(triangles[first + k].position);
         }
     std::vector<ShadowTile> pieces;
-    for (const auto &[cell, positions] : tiles) {
-        const std::size_t corner_total = positions.size() / 3;
-        for (std::size_t start = 0; start < corner_total; start += max_corners) {
-            const std::size_t end = std::min(corner_total, start + max_corners);
+    for (const auto &[cell, corners] : tiles) {
+        for (std::size_t start = 0; start < corners.size(); start += max_corners) {
+            const std::size_t end = std::min(corners.size(), start + max_corners);
             double low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
             for (std::size_t i = start; i < end; ++i)
                 for (int axis = 0; axis < 3; ++axis) {
-                    low[axis] = std::min(low[axis], double(positions[3 * i + axis]));
-                    high[axis] = std::max(high[axis], double(positions[3 * i + axis]));
+                    const double value = mesh.positions[3 * std::size_t(corners[i]) + axis];
+                    low[axis] = std::min(low[axis], value);
+                    high[axis] = std::max(high[axis], value);
                 }
             ShadowTile piece;
-            double radius_squared = 0;
             for (int axis = 0; axis < 3; ++axis)
                 piece.centre[axis] = float((low[axis] + high[axis]) / 2);
-            piece.corners.reserve((end - start) * 3);
+            double radius_squared = 0;
             for (std::size_t i = start; i < end; ++i) {
                 double distance_squared = 0;
                 for (int axis = 0; axis < 3; ++axis) {
-                    const double offset = positions[3 * i + axis] - double(piece.centre[axis]);
+                    const double offset = mesh.positions[3 * std::size_t(corners[i]) + axis] -
+                                          double(piece.centre[axis]);
                     distance_squared += offset * offset;
-                    piece.corners.push_back(float(offset));
                 }
                 radius_squared = std::max(radius_squared, distance_squared);
             }
             piece.radius = float(std::sqrt(radius_squared));
+            piece.corners.assign(corners.begin() + std::ptrdiff_t(start),
+                                 corners.begin() + std::ptrdiff_t(end));
             pieces.push_back(std::move(piece));
         }
     }
