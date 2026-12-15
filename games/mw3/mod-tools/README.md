@@ -273,7 +273,7 @@ controls/emitters/visibility, decoded controllers and native bases must already 
 project's complete source. These remain external steps; see the
 [complete-source guide](../../../docs/packs/complete-mech-source.md) and
 [converter reference](../../../docs/packs/mech-model-converter.md). `.blend` import requires your
-own Blender 4.2?5.x, selected with **Set Blender?**. Export also requires valid saved launcher game
+own Blender 4.2 to 5.x, selected with **Set Blender…**. Export also requires valid saved launcher game
 settings, the original MW3 installation, and a bundled MW3-RE runtime that supports the source.
 Keep projects outside the application installation and original game folders.
 In source mode, the application installation is the checkout, so projects must also stay outside it.
@@ -281,6 +281,7 @@ In source mode, the application installation is the checkout, so projects must a
 Ordinary launcher installers include the separately published `ModStudio/` application, shared
 Planner Python and `Tools/ModTools/` with hash-checked Pillow 12.3.0. Source-mode dependencies
 are described below.
+
 A mech project is a plain folder that also works with the command-line tools:
 
 - `project.json` — version 1 converter project with two LOD entries
@@ -413,8 +414,8 @@ completion continues to be observed independently of UI cancellation, without ki
 
 Automated fixtures verify this orchestration and preservation boundary. They do not prove that
 the Hatamoto model renders correctly or that the native game reaches Instant Action with the
-pack active. That requires an owner-attended import ? map ? convert ? export ? install ?
-Instant Action test using a fitted complete candidate and recorded native evidence.
+pack active. For the attended check, import a fitted candidate, map both LODs, convert,
+export and install. Record the result in Instant Action.
 
 ### Upgrade, rollback and removal
 
@@ -430,6 +431,8 @@ Signed full/launcher-only packaging, unchanged upstream Pillow bytes, installed 
 and upgrade/rollback/uninstall behavior still need owner-attended qualification in a disposable
 Windows VM. These checks must preserve a project beside the installation and user packs/settings;
 fixture success alone does not qualify an installed release.
+
+### Run from source
 
 Run from a repository checkout on Windows (source mode, requiring the .NET 8 SDK and Python 3.11+
 on `PATH`):
