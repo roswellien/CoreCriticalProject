@@ -8,7 +8,6 @@ import json
 import re
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -88,11 +87,18 @@ class InstallerBundleTests(unittest.TestCase):
                         WindowsSigning=True, ModToolsWheelInclude=True)
                     for section in ("[InstallDelete]", "[UninstallDelete]"):
                         cleanup = sections.get(section, "")
-                        for folder in (r"{app}\ModStudio", r"{app}\Tools\ModTools"):
-                            entry = f'Type: filesandordirs; Name: "{folder}"'
-                            self.assertEqual(entry in cleanup, not runtime_only)
+                        self.assertNotIn("ModStudio", cleanup)
+                        self.assertNotIn("ModTools", cleanup)
+                        self.assertNotIn("Studio-backup-", cleanup)
                         entries = "\n".join(line for line in cleanup.splitlines() if line.startswith("Type:"))
                         self.assertNotRegex(entries, r"(?i)(packs|projects|settings|PlannerPython)")
+                    code = sections["[Code]"]
+                    self.assertEqual("Studio-backup-" in code, not runtime_only)
+                    if not runtime_only:
+                        self.assertIn("MoveFileExW(ModStudioDir, BackupModStudioDir, 0)", code)
+                        self.assertIn("MoveFileExW(ModToolsDir, BackupModToolsDir, 0)", code)
+                        self.assertIn("MoveFileExW(BackupModStudioDir, ModStudioDir, 0)", code)
+                        self.assertNotIn("DelTree(", code)
                     link = r'Type: files; Name: "{group}\Core Critical Mod Studio.lnk"'
                     self.assertEqual(link in sections.get("[InstallDelete]", ""),
                                      not studio and not runtime_only)

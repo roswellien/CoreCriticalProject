@@ -278,10 +278,6 @@ settings, the original MW3 installation, and a bundled MW3-RE runtime that suppo
 Keep projects outside the application installation and original game folders.
 In source mode, the application installation is the checkout, so projects must also stay outside it.
 
-Ordinary launcher installers include the separately published `ModStudio/` application, shared
-Planner Python and `Tools/ModTools/` with hash-checked Pillow 12.3.0. Source-mode dependencies
-are described below.
-
 A mech project is a plain folder that also works with the command-line tools:
 
 - `project.json` — version 1 converter project with two LOD entries
@@ -417,20 +413,23 @@ the Hatamoto model renders correctly or that the native game reaches Instant Act
 pack active. For the attended check, import a fitted candidate, map both LODs, convert,
 export and install. Record the result in Instant Action.
 
-### Upgrade, rollback and removal
+### Installer upgrades and recovery
 
-A normal Studio upgrade replaces only the installer-owned `ModStudio` and `Tools/ModTools`
-folders, cleaning obsolete files such as `__pycache__`. An explicit release built with
-`-IncludeModStudio:$false` removes those folders and the Studio Start-menu shortcut. Uninstall
-also removes leftovers in the two owned folders. Keep projects outside the application folder:
-Studio refuses projects inside it. User projects beside the installation, installed packs,
-launcher settings and shared Planner Python are not targets of this Studio cleanup. Runtime-only
-updates perform none of the Studio cleanup.
+Normal launcher builds include Mod Studio, shared Planner Python and the Mod Tools
+with hash-checked Pillow. Before a full or launcher-only install, setup moves the
+existing `ModStudio` and `Tools/ModTools` folders into a new
+`Studio-backup-YYYYMMDD-HHMMSS-N` folder under the launcher installation.
+This also happens when rolling back to a build made with `-IncludeModStudio:$false`.
+Runtime-only updates leave these folders alone.
 
-Signed full/launcher-only packaging, unchanged upstream Pillow bytes, installed bridge reporting,
-and upgrade/rollback/uninstall behavior still need owner-attended qualification in a disposable
-Windows VM. These checks must preserve a project beside the installation and user packs/settings;
-fixture success alone does not qualify an installed release.
+Close Studio first. Setup stops if it cannot move a folder. If the second move
+fails, setup tries to put the first folder back. Check the reported backup path
+before retrying. If installation stops later, the old files remain in the backup.
+Setup logs the location. Upgrades and uninstall leave backups in place.
+
+Keep projects outside the launcher folder. To recover an older project, copy its
+entire project folder from the backup to a location outside the launcher and game
+folders. Verify the copy before removing any backup.
 
 ### Run from source
 

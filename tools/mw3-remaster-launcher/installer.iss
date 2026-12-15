@@ -145,9 +145,6 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [InstallDelete]
-; These folders are installer-owned; user projects must live outside the installation.
-Type: filesandordirs; Name: "{app}\ModStudio"
-Type: filesandordirs; Name: "{app}\Tools\ModTools"
 #ifndef IncludeModStudio
 Type: files; Name: "{group}\Core Critical Mod Studio.lnk"
 #endif
@@ -168,10 +165,6 @@ Type: filesandordirs; Name: "{app}\Planner"
 Type: files; Name: "{app}\Preparation\initial.mw3update"
 Type: files; Name: "{app}\Preparation\initial.zip"
 #endif
-
-[UninstallDelete]
-Type: filesandordirs; Name: "{app}\ModStudio"
-Type: filesandordirs; Name: "{app}\Tools\ModTools"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--setup-game"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
@@ -194,6 +187,243 @@ begin
     Result := 'Apply this upgrade from an existing Core Critical installation.';
 end;
 #else
+const
+  STUDIO_INVALID_FILE_ATTRIBUTES = -1;
+  STUDIO_FILE_ATTRIBUTE_DIRECTORY = $10;
+  STUDIO_FILE_ATTRIBUTE_REPARSE_POINT = $400;
+  STUDIO_ERROR_FILE_NOT_FOUND = 2;
+  STUDIO_ERROR_PATH_NOT_FOUND = 3;
+  STUDIO_ERROR_ALREADY_EXISTS = 183;
+  STUDIO_BACKUP_MAX_ATTEMPTS = 100;
+
+function GetFileAttributesW(lpFileName: String): Integer;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function CreateDirectoryW(lpPathName: String; lpSecurityAttributes: Integer): Integer;
+  external 'CreateDirectoryW@kernel32.dll stdcall';
+
+function MoveFileExW(lpExistingFileName: String; lpNewFileName: String; dwFlags: Integer): Integer;
+  external 'MoveFileExW@kernel32.dll stdcall';
+
+function InspectStudioDirectoryPath(const Path, LabelName: String; var Exists: Boolean; var ErrorMsg: String): Boolean;
+var
+  Attrs: Integer;
+  LastErr: Integer;
+begin
+  Result := False;
+  Exists := False;
+  ErrorMsg := '';
+
+  Attrs := GetFileAttributesW(Path);
+  if Attrs = STUDIO_INVALID_FILE_ATTRIBUTES then
+  begin
+    LastErr := DLLGetLastError;
+    if (LastErr = STUDIO_ERROR_FILE_NOT_FOUND) or (LastErr = STUDIO_ERROR_PATH_NOT_FOUND) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    ErrorMsg :=
+      'Unable to inspect ' + LabelName + ' at "' + Path +
+      '" (Win32 error ' + IntToStr(LastErr) + '). Installation was aborted to protect existing files.';
+    Exit;
+  end;
+
+  if (Attrs and STUDIO_FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+  begin
+    ErrorMsg :=
+      'Refusing to proceed because ' + LabelName + ' at "' + Path +
+      '" is a symbolic link, junction, or other reparse point. Remove or replace the link and try again.';
+    Exit;
+  end;
+
+  if (Attrs and STUDIO_FILE_ATTRIBUTE_DIRECTORY) = 0 then
+  begin
+    ErrorMsg :=
+      'Refusing to proceed because ' + LabelName + ' at "' + Path +
+      '" is an existing file instead of a directory. Move or rename the file and try again.';
+    Exit;
+  end;
+
+  Exists := True;
+  Result := True;
+end;
+
+function CreateExclusiveStudioBackupDir(const AppDir: String; var BackupDir: String; var ErrorMsg: String): Boolean;
+var
+  Timestamp: String;
+  Suffix: Integer;
+  CandidateDir: String;
+  LastErr: Integer;
+begin
+  Result := False;
+  BackupDir := '';
+  ErrorMsg := '';
+
+  Timestamp := GetDateTimeString('yyyymmdd-hhnnss', #0, #0);
+  for Suffix := 1 to STUDIO_BACKUP_MAX_ATTEMPTS do
+  begin
+    CandidateDir := AddBackslash(AppDir) + 'Studio-backup-' + Timestamp + '-' + IntToStr(Suffix);
+    if CreateDirectoryW(CandidateDir, 0) <> 0 then
+    begin
+      BackupDir := CandidateDir;
+      Result := True;
+      Exit;
+    end;
+
+    LastErr := DLLGetLastError;
+    if LastErr <> STUDIO_ERROR_ALREADY_EXISTS then
+    begin
+      ErrorMsg :=
+        'Unable to create Studio backup directory "' + CandidateDir +
+        '" (Win32 error ' + IntToStr(LastErr) + '). Installation was aborted without modifying existing files.';
+      Exit;
+    end;
+  end;
+
+  ErrorMsg :=
+    'Unable to create a unique Studio backup directory inside "' + AppDir +
+    '" after ' + IntToStr(STUDIO_BACKUP_MAX_ATTEMPTS) +
+    ' attempts (all Studio-backup-' + Timestamp + '-1..100 names already exist). Installation was aborted.';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AppDir: String;
+  ModStudioDir: String;
+  ToolsDir: String;
+  ModToolsDir: String;
+  BackupDir: String;
+  BackupModStudioDir: String;
+  BackupModToolsDir: String;
+  ErrorMsg: String;
+  AppExists: Boolean;
+  HasModStudio: Boolean;
+  ToolsExists: Boolean;
+  HasModTools: Boolean;
+  MovedModStudio: Boolean;
+  LastErr: Integer;
+  RestoreErr: Integer;
+begin
+  Result := '';
+
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  if AppDir = '' then
+  begin
+    Result := 'Installation directory is empty. Installation was aborted.';
+    Exit;
+  end;
+
+  if not InspectStudioDirectoryPath(AppDir, 'installation directory', AppExists, ErrorMsg) then
+  begin
+    Result := ErrorMsg;
+    Exit;
+  end;
+
+  if not AppExists then
+    Exit;
+
+  ModStudioDir := AddBackslash(AppDir) + 'ModStudio';
+  if not InspectStudioDirectoryPath(ModStudioDir, 'legacy ModStudio directory', HasModStudio, ErrorMsg) then
+  begin
+    Result := ErrorMsg;
+    Exit;
+  end;
+
+  ToolsDir := AddBackslash(AppDir) + 'Tools';
+  if not InspectStudioDirectoryPath(ToolsDir, 'Tools directory', ToolsExists, ErrorMsg) then
+  begin
+    Result := ErrorMsg;
+    Exit;
+  end;
+
+  HasModTools := False;
+  ModToolsDir := AddBackslash(ToolsDir) + 'ModTools';
+  if ToolsExists then
+  begin
+    if not InspectStudioDirectoryPath(ModToolsDir, 'legacy ModTools directory', HasModTools, ErrorMsg) then
+    begin
+      Result := ErrorMsg;
+      Exit;
+    end;
+  end;
+
+  if (not HasModStudio) and (not HasModTools) then
+    Exit;
+
+  if not CreateExclusiveStudioBackupDir(AppDir, BackupDir, ErrorMsg) then
+  begin
+    Result := ErrorMsg;
+    Exit;
+  end;
+
+  Log('Created exclusive Studio backup directory: ' + BackupDir);
+
+  MovedModStudio := False;
+  if HasModStudio then
+  begin
+    BackupModStudioDir := AddBackslash(BackupDir) + 'ModStudio';
+    if MoveFileExW(ModStudioDir, BackupModStudioDir, 0) = 0 then
+    begin
+      LastErr := DLLGetLastError;
+      Log('Failed to move "' + ModStudioDir + '" to "' + BackupModStudioDir + '" (Win32 error ' + IntToStr(LastErr) + ')');
+      Result :=
+        'Failed to move "' + ModStudioDir + '" to "' + BackupModStudioDir +
+        '" (Win32 error ' + IntToStr(LastErr) +
+        '). No existing directories were moved, and the empty backup directory remains at "' + BackupDir + '".';
+      Exit;
+    end;
+    MovedModStudio := True;
+    Log('Moved legacy ModStudio directory to: ' + BackupModStudioDir);
+  end;
+
+  if HasModTools then
+  begin
+    BackupModToolsDir := AddBackslash(BackupDir) + 'ModTools';
+    if MoveFileExW(ModToolsDir, BackupModToolsDir, 0) = 0 then
+    begin
+      LastErr := DLLGetLastError;
+      Log('Failed to move "' + ModToolsDir + '" to "' + BackupModToolsDir + '" (Win32 error ' + IntToStr(LastErr) + ')');
+      if MovedModStudio then
+      begin
+        if MoveFileExW(BackupModStudioDir, ModStudioDir, 0) <> 0 then
+        begin
+          Log('Restored ModStudio directory from "' + BackupModStudioDir + '" to "' + ModStudioDir + '"');
+          Result :=
+            'Failed to move "' + ModToolsDir + '" to "' + BackupModToolsDir +
+            '" (Win32 error ' + IntToStr(LastErr) +
+            '). ModStudio was restored to "' + ModStudioDir +
+            '", and the unused backup directory remains at "' + BackupDir + '".';
+        end
+        else
+        begin
+          RestoreErr := DLLGetLastError;
+          Log('Failed to restore ModStudio directory from "' + BackupModStudioDir + '" to "' + ModStudioDir + '" (Win32 error ' + IntToStr(RestoreErr) + ')');
+          Result :=
+            'Failed to move "' + ModToolsDir + '" to "' + BackupModToolsDir +
+            '" (Win32 error ' + IntToStr(LastErr) +
+            '), and restoring ModStudio to "' + ModStudioDir +
+            '" also failed (Win32 error ' + IntToStr(RestoreErr) +
+            '). Recover your ModStudio directory from "' + BackupModStudioDir +
+            '" (backup directory: "' + BackupDir + '").';
+        end;
+      end
+      else
+      begin
+        Result :=
+          'Failed to move "' + ModToolsDir + '" to "' + BackupModToolsDir +
+          '" (Win32 error ' + IntToStr(LastErr) +
+          '). The original ModTools directory remains at "' + ModToolsDir +
+          '", and the empty backup directory remains at "' + BackupDir + '".';
+      end;
+      Exit;
+    end;
+    Log('Moved legacy ModTools directory to: ' + BackupModToolsDir);
+  end;
+
+  Log('Backed up legacy Studio directories to: ' + BackupDir);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
