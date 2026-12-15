@@ -1429,7 +1429,8 @@ void drawing_checks() {
     {
       // A rectangle not wholly inside the target keeps the per-pixel notification, so the frame
       // falls back exactly as before and the native pixels match an unobserved run.
-      const int32_t outside[4] = {-1, 0, 4, 3};
+      // Start on row one so x = -1 lands in the preceding row within the backing array.
+      const int32_t outside[4] = {-1, 1, 4, 4};
       auto unobserved = shadow;
       target(unobserved);
       zrndr::set_finish_target(unobserved.data(), 8, 6, 16);
@@ -1442,6 +1443,29 @@ void drawing_checks() {
                   hud.frame_stats().shadow_reasons.count("damage static") == 1 &&
                   shadow == unobserved,
               "Static outside the target did not keep the per-pixel fallback");
+    }
+    {
+      // A failed static overlay texture allocation falls back without counting the overlay as
+      // drawn or resolved.
+      Recorder failing;
+      failing.allocation_fails = true;
+      sdlfe::GpuHud failed_hud(failing, options);
+      target(shadow);
+      failed_hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(!failed_hud.finish(),
+              "Static overlay frame did not fall back after texture allocation failure");
+      require(failed_hud.frame_stats().fallback,
+              "Static overlay allocation failure did not mark frame as fallback");
+      require(failed_hud.frame_stats().shadow_reasons.count(
+                  "static overlay texture allocation failed") == 1,
+              "Static overlay allocation failure did not record the expected shadow reason");
+      require(failed_hud.frame_stats().static_overlays == 0,
+              "Failed static overlay still incremented frame static_overlays");
+      require(failed_hud.frame_stats().resolved_regions == 0,
+              "Failed static overlay still incremented frame resolved_regions");
+      require(failing.draws.empty(), "Failed static overlay still emitted draws");
     }
     {
       // Each static texture is used for one frame: it is released when the next frame begins,

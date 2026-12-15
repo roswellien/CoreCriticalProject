@@ -883,11 +883,6 @@ bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t hei
       if (mask_row[col] && !classify(&src_row[col])) return false;
   }
 
-  ++frame_resolved_regions_;
-  frame_resolved_bytes_ += bytes;
-  ++observed_draws_;
-  ++frame_stats_.resolved_regions;
-  ++frame_stats_.static_overlays;
   try {
     // Pixels the static did not paint are fully transparent, so the HD panel shows through.
     auto image = std::make_shared<platform::HudImage>();
@@ -909,6 +904,11 @@ bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t hei
     transient_resources_.push_back(image.get());
     rectangle(float(x), float(y), float(x + int(width)), float(y + int(height)), 0xffffffffu,
               handle, 0.f, 0.f, 1.f, 1.f, platform::TextureFilter::kNearest);
+    ++frame_resolved_regions_;
+    frame_resolved_bytes_ += bytes;
+    ++observed_draws_;
+    ++frame_stats_.resolved_regions;
+    ++frame_stats_.static_overlays;
     ++resolved_regions_;
     ++static_overlays_;
   } catch (...) {
