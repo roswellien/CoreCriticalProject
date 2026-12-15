@@ -30,6 +30,9 @@ public sealed class NativeGameRunner
     public const string RuntimeFolder = "NativePreview";
     public const string PlannerFolder = "Planner";
 
+    public const string ModularExtraArgumentsRefusal =
+        "Turn off the MW3-RE modular content profile before running an AI Arena match or replay.";
+
     public static bool UsesBundledMw3Re(string applicationDirectory)
     {
         var marker = Path.Combine(applicationDirectory, "launcher-installation.json");
@@ -554,8 +557,7 @@ public sealed class NativeGameRunner
             // fixed argument list and cannot accept arena or replay flags.
             if (extraArguments is { Count: > 0 })
             {
-                throw new InvalidOperationException(
-                    "Turn off the MW3-RE modular content profile before running an AI Arena match or replay.");
+                throw new InvalidOperationException(ModularExtraArgumentsRefusal);
             }
             LastRuntimeVersion = DescribeExternalRuntimeVersion(settings.ModularRuntimeExecutable);
             var profileProcess = ModProfiles.Launch(settings, validation.GameDirectory, _dataRoot, log,
