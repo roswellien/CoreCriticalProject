@@ -20,6 +20,9 @@ class ObservedLights {
     Point a, b;
     double observed;
     std::uint64_t source;
+    // A fire sprite's share of its brightest animation frame (#921), from
+    // FlameBrightness; 1 for every other light.
+    double flame_share;
   };
   static constexpr size_t max_entries = 256;
   static constexpr double dedup2 = 0.75 * 0.75;
@@ -184,7 +187,7 @@ private:
         kind_gain = e.emitter.radius <= burning_fire_max_radius ? burning_fire_gain : fire_gain;
       else if (e.emitter.kind == impact_kind)
         kind_gain = impact_gain;
-      const double power = e.emitter.intensity * kind_gain * fade * fade;
+      const double power = e.emitter.intensity * kind_gain * fade * fade * e.flame_share;
       if (!std::isfinite(power))
         throw std::runtime_error("ObservedLights: non-finite power");
       if (power <= 0.0001)
@@ -376,8 +379,10 @@ private:
   }
 
 public:
-  void observe(const Emitter &e, const std::vector<Point> &points,
-               double time) {
+  // `flame_share` scales a fire sprite's light by how bright its current
+  // animation frame is (FlameBrightness, #921); other lights pass 1.
+  void observe(const Emitter &e, const std::vector<Point> &points, double time,
+               double flame_share = 1.0) {
     const float radius = e.radius, intensity = e.intensity,
                 lifetime = e.lifetime;
     if (e.kind < 1 || e.kind > 6 || !(lifetime > 0) ||
@@ -389,6 +394,8 @@ public:
         throw std::runtime_error("ObservedLights: invalid color");
     if (points.empty() || points.size() > 1024)
       throw std::runtime_error("ObservedLights: invalid point count");
+    if (!(flame_share >= 0.0 && flame_share <= 1.0))
+      throw std::runtime_error("ObservedLights: invalid flame share");
     for (const Point &p : points)
       for (const float v : p)
         if (!std::isfinite(v) || std::fabs(v) > 1e6)
@@ -435,7 +442,7 @@ public:
           old.emitter.radius == radius && old.emitter.intensity == intensity &&
           old.emitter.lifetime == lifetime && squared(old.a, a) < dedup2 &&
           squared(old.b, b) < dedup2) {
-        old = Entry{e, a, b, time, old.source};
+        old = Entry{e, a, b, time, old.source, flame_share};
         return;
       }
     }
@@ -449,9 +456,9 @@ public:
         if (it->observed < victim->observed ||
             (it->observed == victim->observed && it->source < victim->source))
           victim = it;
-      *victim = Entry{e, a, b, time, next_id_};
+      *victim = Entry{e, a, b, time, next_id_, flame_share};
     } else {
-      entries_.push_back(Entry{e, a, b, time, next_id_});
+      entries_.push_back(Entry{e, a, b, time, next_id_, flame_share});
     }
     ++next_id_;
   }

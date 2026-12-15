@@ -34,8 +34,16 @@ std::vector<cc::geometry::Material> copy_rigid_materials(
 // The renderer context and fog for the node on top of the matrix stack, as
 // submit_geometry builds them. The node may have no model (#971).
 platform::ModelDrawContext current_model_context(zcls::Node &node);
+// The same for `model` drawn at that node, which may be another model than
+// the node's own (ours, #1003: the carved walls of a terrain model).
+platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *model);
 cc::geometry::Fog current_geometry_fog();
 
 // Synchronous rendering handoff. True only after an owned submission succeeds.
 bool submit_geometry(zcls::Node &node);
+// Ours (#1003, prototype): the carved wall part of a draw-only refined
+// terrain model (gmod_detail.cpp) through the GPU path, also in legacy mode.
+// `walls` holds those triangles and `resource` their registered geometry.
+bool submit_detail_walls(zcls::Node &node, const Model &walls,
+                         const std::shared_ptr<const cc::geometry::Resource> &resource);
 } // namespace zmod

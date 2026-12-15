@@ -82,7 +82,15 @@ struct RendererBridgeConfig {
 
   // Missile exhaust (#895): on unless the launch turned it off.
   bool missile_exhaust{true};
+  // World rain (#997): an optional layer, off unless the launch turns it on
+  // (the effects pack); off, the original rain is drawn exactly as before.
+  bool world_rain{false};
+  // Drops on the cockpit glass (#997): only with the world rain and only when
+  // the launch asks (--cc-canopy-drops 1).
+  bool canopy_drops{false};
 
+  // Enhanced explosions (#1049): nonempty catalog path is the sole opt-in.
+  std::string enhanced_explosions_catalog;
   // Explosion flipbook sheets (#939): the folder they are read from, or empty.
   std::string blast_sheets;
 

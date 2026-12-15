@@ -12,6 +12,7 @@ PROFILES = {
     'prepared-cinematic-v1': 'cinematic-replacements',
     'prepared-native-v1': 'prepared-mechs',
     'prepared-environment-v1': 'environment-resources',
+    'prepared-scenery-v1': 'scenery-replacements',
     'prepared-music-v1': 'soundtrack',
     'prepared-skins-v1': 'additional-mech-skins',
     'additional-chassis-v1': 'additional-mech-chassis',
