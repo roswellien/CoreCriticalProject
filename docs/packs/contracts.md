@@ -778,14 +778,18 @@ with no version 2 record omits `pieces`. Each row has:
   selected and valid; the piece draws natively.
 - `candidates`: as for artwork rows, with the same fields, order and `reason`
   precedence. `shadowed` means an earlier valid selected record wins this piece.
-- Optional `winner`: `pack_id` and `binding` of the winning record. A piece record has
-  no images, so the winner is known before any draw. Rows in `inventory`, `original` and
-  `native` state omit it.
+- `winner`: `pack_id` and `binding` of the winning record, one of the row's candidates.
+  A piece record has no images, so the winner is known before any draw. Rows in
+  `selected` and `unsupported` state must have it; rows in `inventory`, `original` and
+  `native` state must omit it.
 
 The report producer must group candidates from all packs into one row per key and emit
-rows in strictly increasing key order. The schema subset checks the row shape. Typed
-report validators must also reject duplicate keys even when candidates differ,
-out-of-order rows and any name other than `hud/piece/<key>` for that row. For example,
+rows in strictly increasing key order. The schema subset checks the row shape, that only
+`selected` and `unsupported` rows carry a `winner`, and that a row with a `winner` has
+at least one candidate. Typed report validators must also reject duplicate keys even
+when candidates differ, out-of-order rows, any name other than `hud/piece/<key>` for
+that row, a `selected` or `unsupported` row without a `winner`, and a `winner` that is
+not one of the row's candidates. For example,
 a row with key `heat` and name `hud/piece/compass` is invalid.
 
 Emit `hud-piece-shadowed` for each shadowed record and `hud-piece-unsupported` for an

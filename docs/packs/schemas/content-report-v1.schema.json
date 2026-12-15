@@ -451,6 +451,9 @@
                       "selected",
                       "unsupported"
                     ]
+                  },
+                  "candidates": {
+                    "minItems": 1
                   }
                 }
               }
