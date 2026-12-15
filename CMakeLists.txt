@@ -136,6 +136,9 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/muzzle-marker-studio/tests -p test_firepoint_pack.py -v)
     set_tests_properties(firepoint_studio PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME mech_emission_studio
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/games/mw3/mod-tools/tests/test_mech_emission.py")
     add_test(NAME installed_runtime_preparation
         COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tools/remaster-launcher/test_installed_runtime.py")
@@ -184,6 +187,18 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p test_skin_builder.py -v)
     set_tests_properties(skin_builder PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME studio_bridge
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p test_studio_bridge.py -v)
+    set_tests_properties(studio_bridge PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME welded_terrain_export
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p test_welded_terrain.py -v)
+    set_tests_properties(welded_terrain_export PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME terrain_detail_carving
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p test_terrain_detail.py -v)
+    set_tests_properties(terrain_detail_carving PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME pirates_moon_target_isolation
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_pirates_moon.py -v)
     set_tests_properties(pirates_moon_target_isolation PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")

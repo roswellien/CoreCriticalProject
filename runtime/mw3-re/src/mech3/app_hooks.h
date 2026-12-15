@@ -61,6 +61,8 @@ class Engine : public zgame::AppHooks {
   // picked in the menus applies to them at the next start.
   int32_t menu_vmode();
   int32_t menu_vmode_ = -1;
+  // Ours: the narrowest canvas the wide menus take; a game sets it at start (MW1: 853).
+  static int32_t& wide_menus_min_width();
   // Ours: an ACCEPT that may change the menus' mode (GRAPHICS' resolution,
   // UPGRADES' wide menus). From the main menu the menus are made again in the
   // new shape at once: the screens above the main menu's are popped and its
@@ -454,6 +456,11 @@ class Engine : public zgame::AppHooks {
   // has its cockpit refitted (0x0041cdc0). The program keeps its own list.
   virtual void screen_mode_cockpits();
   virtual void cockpit_refit(Handle mech);   // 0x0041cdc0, ported
+  // Mech3.exe 1.2 @ 0x0041cee0: a mech's vt+0xf8, the view's pick (the crosshair's ground point, the pilot HUD's
+  // +0x1d48) when it is the viewed mech: copied into `out` (returned) when given, else the HUD's own; 0 for any
+  // other mech or no HUD. Asked only by the AI net editor's commands 0x00402d60 / 0x00403160 through the viewed
+  // vehicle; the port's editor answers for the stealth object only (app_vehicle.cpp). Preserved, unwired.
+  virtual Handle view_pick(Handle mech, Handle out);
   virtual void hud_setup(Handle hud, Handle mech) { unported("0x0043bb80", {hud, mech}); }
   // What the controls screen calls (docs/menus.md, The controls screen): zInput's
   // key and button capture and its command map (the current map's 0x0051d2xx
@@ -608,6 +615,8 @@ class Engine : public zgame::AppHooks {
   virtual void lab_start(Handle cfg, int32_t a) { unported("0x005a2ba0", {cfg, a}); }
   virtual void mech_apply_config(Handle mech, uint32_t cfg) { unported("0x00414430", {mech, cfg}); }
   virtual void mech_set_mode_a(Handle mech, int32_t a) { unported("0x0041ca30", {mech, a}); }
+  // Ours (the pause's Escape FIX): the pause screen's RESUME sounds given back (PauseScreen::restore_sounds).
+  virtual void pause_restore_sounds(Handle screen) { (void)screen; }
   virtual void mech_set_mode_b(Handle mech, int32_t a) { unported("0x0041cc30", {mech, a}); }
   virtual void mech_draw_cockpit(Handle mech) { unported("0x0041ab90", {mech}); }
   // The draw paths' HUD calls after the HUD frame: the pilot's HUD (MechData
@@ -690,6 +699,8 @@ class Engine : public zgame::AppHooks {
   // (hud_step) instead of in hud_update. `in_steps` false puts it back there.
   virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
   virtual void hud_step() {}
+  // The GameZ Interpreter console on the script object (operator new 0x71c, 0x005960a0; debug command 0xa3).
+  virtual Handle interp_console_new(Handle script) { return unported("0x005960a0", {script}); }
   // Ours (#715): around a frame drawn between fixed steps, the zoom window at
   // the blend of its last two step sizes (alpha 0..1), then back as the step left it.
   virtual void hud_draw_begin(float alpha) { (void)alpha; }

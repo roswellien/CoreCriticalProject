@@ -1,5 +1,9 @@
 #include "frontend/sdl/sdl_install.h"
+#include "frontend/sdl/system_pickers.h"
 #include "gamez/zutil/zutl_path.h"
+#include "rekit/family_root.h"
+#include "rekit/hash.h"
+#include "rekit/search.h"
 
 #include <sstream>
 #include <SDL3/SDL.h>
@@ -10,12 +14,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#pragma comment(lib, "advapi32.lib")
-#endif
 
 namespace sdlfe {
 
@@ -68,115 +68,134 @@ std::string pick_source(const std::string& file, const std::vector<std::string>&
   return install_of_pick(file);
 }
 
-std::string install_of_program_value(std::string value) {
-  if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
-  value = trimmed(value);
-  const std::string l = lower(value);
-  if (l.size() > 4 && l.compare(l.size() - 4, 4, ".exe") == 0) value = parent(value);
-  return value;
+// MechWarrior 3's and Pirate's Moon's installers (disc SETUP.INS, value.shl):
+// SOFTWARE\PUBLISHER_NAME\PRODUCT_NAME\PRODUCT_VERSION gets "Program", and
+// InstallationInfo's App Paths entry for PRODUCT_KEY (mech3.exe, both games',
+// so the caller checks which). Pirate's Moon's key is "MechWarrior 3 EP1"
+// (its install's mw3pm.reg) and it must be installed apart from MechWarrior 3
+// (its readme).
+std::vector<std::string> install_candidates(bool pirates_moon) {
+  rekit::SearchHints h;
+  h.registry = {{pirates_moon ? "MicroProse\\MechWarrior 3 EP1\\1.0" : "MicroProse\\MechWarrior 3\\1.0", "Program"}};
+  h.app_paths = {"mech3.exe"};
+  if (pirates_moon) {
+    h.installer_folders = {"MicroProse/MechWarrior 3 Pirate's Moon", "MicroProse/Pirate's Moon"};
+    h.other_folders = {"Games/MechWarrior 3 Pirate's Moon", "Games/Pirate's Moon", "Games/PiratesMoon",
+                       "MechWarrior 3 Pirate's Moon", "Pirate's Moon", "PiratesMoon"};
+  } else {
+    h.installer_folders = {"MicroProse/MechWarrior 3", "MicroProse/MechWarrior3"};
+    h.other_folders = {"Games/MechWarrior 3", "Games/MechWarrior3", "Games/MW3", "MechWarrior 3", "MechWarrior3", "MW3"};
+  }
+  // MW3_SEARCH_PROGRAM_DIR (checks): the program's places taken from there, for a drop-in laid out by a test.
+  const char* base = SDL_getenv("MW3_SEARCH_PROGRAM_DIR");
+  if (!base) base = SDL_GetBasePath();
+  return rekit::install_candidates(h, base ? base : "");
 }
 
-#if defined(_WIN32)
+std::string media_dir(const std::string& install, const std::string& write_dir) {
+  if (install.empty()) return write_dir;
+  std::error_code ec;
+  const std::filesystem::path up = std::filesystem::path(install).parent_path();
+  return std::filesystem::is_regular_file(up / kGameFolderMark, ec) ? up.string() : write_dir;
+}
+
+bool read_in_place(const std::string& install) {
+  std::error_code ec;
+  return !install.empty() && fs::is_directory(install, ec) && !fs::exists(fs::path(install) / "mw3-install.txt", ec);
+}
+
 namespace {
-// A string value, empty when the key or value is not there. `flags` picks the
-// registry view (RRF_SUBKEY_WOW6432KEY: the 32-bit installer's).
-std::string reg_string(HKEY root, const char* key, const char* name, DWORD flags) {
-  char buf[1024];
-  DWORD size = sizeof(buf);
-  if (RegGetValueA(root, key, name, RRF_RT_REG_SZ | flags, nullptr, buf, &size) != ERROR_SUCCESS) return {};
-  return buf;
+// UTF-8 names as paths and back, never through the ANSI code page (2026-11-28): the codec's path is built from the
+// user folder (C:\\Users\\Jörg\\...) and handed to the helper, so it holds whatever the manifest does.
+#if __cplusplus >= 202002L
+fs::path u8_path(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+#else
+fs::path u8_path(const std::string& s) { return fs::u8path(s); }
+#endif
+std::string u8_string(const fs::path& p) {
+  const auto s = p.u8string();  // std::string before C++20, std::u8string from it
+  return std::string(s.begin(), s.end());
+}
+// A file's SHA-256 opened by its path (wide on Windows), "" when it cannot be read.
+std::string sha256_of(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return {};
+  rekit::Sha256 h;
+  std::vector<char> buf(1 << 20);
+  while (f.read(buf.data(), static_cast<std::streamsize>(buf.size())) || f.gcount() > 0)
+    h.add(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(f.gcount()));
+  return f.bad() ? std::string() : h.hex();
 }
 }  // namespace
-#endif
 
-std::vector<std::string> install_candidates(bool pirates_moon) {
-  std::vector<std::string> out;
-  auto add = [&](const std::string& d) {
-    if (!d.empty() && std::find(out.begin(), out.end(), d) == out.end()) out.push_back(d);
-  };
-  // The folder names the installers' defaults and players use, by game.
-  // Pirate's Moon must be installed apart from MechWarrior 3 (its readme).
-  const std::vector<std::string> names =
-      pirates_moon ? std::vector<std::string>{"MicroProse/MechWarrior 3 Pirate's Moon", "MicroProse/Pirate's Moon",
-                                              "Games/MechWarrior 3 Pirate's Moon", "Games/Pirate's Moon", "Games/PiratesMoon",
-                                              "MechWarrior 3 Pirate's Moon", "Pirate's Moon", "PiratesMoon"}
-                   : std::vector<std::string>{"MicroProse/MechWarrior 3", "MicroProse/MechWarrior3", "Games/MechWarrior 3",
-                                              "Games/MechWarrior3", "Games/MW3", "MechWarrior 3", "MechWarrior3", "MW3"};
-#if defined(_WIN32)
-  // The original's InstallShield script (disc SETUP.INS, value.shl): SOFTWARE\
-  // PUBLISHER_NAME\PRODUCT_NAME\PRODUCT_VERSION gets "Program" and "Version",
-  // and InstallationInfo's App Paths entry for PRODUCT_KEY (mech3.exe). A
-  // 32-bit installer on 64-bit Windows wrote the WOW6432Node view, or, without
-  // admin rights, the user's VirtualStore copy. Pirate's Moon's key is
-  // "MechWarrior 3 EP1" (its install's mw3pm.reg); both games' App Paths
-  // entry is mech3.exe, so it is asked for either (the caller checks which).
-  const std::string product = pirates_moon ? "MechWarrior 3 EP1" : "MechWarrior 3";
-  const std::string mp = "SOFTWARE\\MicroProse\\" + product + "\\1.0";
-  const char* const app = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\mech3.exe";
-  for (DWORD view : {static_cast<DWORD>(RRF_SUBKEY_WOW6432KEY), static_cast<DWORD>(RRF_SUBKEY_WOW6464KEY)}) {
-    add(install_of_program_value(reg_string(HKEY_LOCAL_MACHINE, mp.c_str(), "Program", view)));
-    add(install_of_program_value(reg_string(HKEY_LOCAL_MACHINE, app, "Path", view)));
-    add(install_of_program_value(reg_string(HKEY_LOCAL_MACHINE, app, nullptr, view)));
-  }
-  for (const char* store : {"Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\WOW6432Node\\MicroProse\\",
-                            "Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\MicroProse\\"})
-    add(install_of_program_value(reg_string(HKEY_CURRENT_USER, (store + product + "\\1.0").c_str(), "Program", 0)));
-  // The installer's default, PROGRAMFILES\MicroProse\..., and the usual
-  // hand-picked places on the system drive.
-  auto win = [](std::string n) {
-    for (char& c : n) c = c == '/' ? '\\' : c;
-    return n;
-  };
-  for (const char* env : {"ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"})
-    if (const char* pf = std::getenv(env))
-      for (const std::string& n : names)
-        if (n.rfind("MicroProse/", 0) == 0) add(std::string(pf) + "\\" + win(n));
-  const char* sd = std::getenv("SystemDrive");
-  const std::string drive = sd ? sd : "C:";
-  for (const std::string& n : names) add(drive + "\\" + win(n));
-#else
-  // Ours (docs/linux.md): a Windows install under Wine, Proton or Lutris, and
-  // on the Mac CrossOver's and Whisky's bottles. Each prefix's drive_c with
-  // the installer's default and the usual hand-picked folders; neither game is
-  // sold on Steam, so a Proton prefix is a non-Steam game's (compatdata/<id>/pfx).
-  const char* home_env = std::getenv("HOME");
-  const std::string home = home_env ? home_env : "";
-  std::vector<std::string> prefixes;
-  if (const char* wp = std::getenv("WINEPREFIX")) prefixes.push_back(wp);
-  if (!home.empty()) {
-    prefixes.push_back(home + "/.wine");
-    std::error_code ec;
-    for (const char* many : {"/.steam/steam/steamapps/compatdata", "/.local/share/Steam/steamapps/compatdata",
-                             "/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/compatdata"})
-      for (const fs::directory_entry& e : fs::directory_iterator(home + many, ec)) prefixes.push_back(e.path().string() + "/pfx");
-    for (const char* many : {"/Games", "/Library/Application Support/CrossOver/Bottles",
-                             "/Library/Containers/com.isaacmarovitz.Whisky/Bottles"})
-      for (const fs::directory_entry& e : fs::directory_iterator(home + many, ec)) prefixes.push_back(e.path().string());
-  }
+std::string safe_codec(const std::string& install, const std::string& write_dir, const std::vector<std::string>& shared_roots,
+                       std::string* why) {
+  std::string ignored;
+  std::string& w = why ? *why : ignored;
+  w.clear();
   std::error_code ec;
-  for (const std::string& pfx : prefixes)
-    for (const std::string& n : names)
-      for (const char* pf : {"/drive_c/Program Files (x86)/", "/drive_c/Program Files/", "/drive_c/"})
-        if ((n.rfind("MicroProse/", 0) == 0 || std::string(pf) == "/drive_c/") && fs::is_directory(pfx + pf + n, ec))
-          add(pfx + pf + n);
-  if (!home.empty())
-    for (const std::string& n : names)
-      if (n.rfind("MicroProse/", 0) != 0) add(home + "/" + n);
-#endif
-  // This program's folder and the one above (mw3 beside or inside the
-  // install); on the Mac, beside the .app.
-  if (const char* base = SDL_GetBasePath()) {
-    const std::string b = trimmed(base);
-    add(b);
-    add(parent(b));
-    if (lower(b).size() > 19 && lower(b).find(".app/contents/resources") != std::string::npos)
-      add(parent(parent(parent(b))));
+  fs::path src;
+  for (const auto& e : fs::directory_iterator(u8_path(install), ec)) {  // any case, as the disc has it
+    std::string n = u8_string(e.path().filename());
+    for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (n == "ir50_32.dll") src = e.path();
   }
-  return out;
+  if (src.empty() || write_dir.empty()) return {};
+  const fs::path dir = u8_path(write_dir) / "codec", copy = dir / "Ir50_32.dll";
+  fs::create_directories(dir, ec);
+  if (!fs::copy_file(src, copy, fs::copy_options::overwrite_existing, ec) || ec)
+    return w = "the Indeo codec could not be copied into " + u8_string(fs::path(dir).make_preferred()) + " (" + ec.message() + ")", std::string();
+  if (sha256_of(copy) == kIndeoSha256) return u8_string(copy);
+  const fs::path in = fs::weakly_canonical(u8_path(install), ec);
+  for (const std::string& root : shared_roots) {
+    if (root.empty()) continue;
+    const fs::path r = fs::weakly_canonical(u8_path(root), ec);
+    const fs::path rel = in.lexically_relative(r);
+    if (!rel.empty() && *rel.begin() != "..") {
+      fs::remove(copy, ec);
+      return w = "the Indeo codec in " + u8_string(u8_path(install).make_preferred()) +
+                 " is not the one MechWarrior 3 shipped, and that folder is shared by every user of this computer: it is not "
+                 "loaded, so the movies play from their converted copies or not at all",
+             std::string();
+    }
+  }
+  return u8_string(copy);  // another build in a player's own copy (a disc of another country, perhaps), as before
+}
+
+std::vector<std::string> shared_family_roots() {
+  std::vector<std::string> roots = {rekit::default_family_root(true)};
+  rekit::FamilyRoot r;
+  if (rekit::read_family_root(&r) && r.scope == "all") roots.push_back(r.root);
+  return roots;
+}
+
+std::string own_game_files(const std::string& key, const std::string& from) {
+  std::string start = from;
+  if (start.empty())
+    if (const char* base = SDL_GetBasePath()) start = base;
+  if (start.empty()) return {};
+  std::error_code ec;
+  fs::path p = fs::path(start);
+  for (int up = 0; up < 6 && !p.empty(); ++up, p = p.parent_path()) {  // a Mac app's Contents/Resources, then <key>
+    const fs::path mark = p / kGameFolderMark;
+    if (fs::is_regular_file(mark, ec)) {
+      std::ifstream in(mark);
+      const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (text.find("game=" + key + "\n") == std::string::npos) return {};  // another game's folder
+      fs::path files = p / "install";
+      return fs::is_directory(files, ec) ? files.make_preferred().string() : std::string();
+    }
+    if (p == p.parent_path()) break;
+  }
+  return {};
 }
 
 bool save_install(const std::string& write_dir, const std::string& install) {
-  return save_config_value(write_dir, "install", install);
+  // Absolute: a relative folder (mw3 --install-to game/x from the repo) means
+  // nothing to the app, which starts in another directory (PR #1, dj0nes).
+  std::error_code ec;
+  const fs::path abs = install.empty() ? fs::path() : fs::absolute(install, ec);
+  return save_config_value(write_dir, "install", ec || abs.empty() ? install : abs.lexically_normal().string());
 }
 
 namespace {
@@ -276,7 +295,7 @@ std::string pick_file(const std::string& start) {
     if (list && list[0]) w->file = list[0];
     w->done = true;
   };
-  SDL_ShowOpenFileDialog(done, &w, nullptr, filters, 2, start.empty() ? nullptr : start.c_str(), false);
+  sdlfe::open_picker({sdlfe::PickerKind::kOpenFile, done, &w, nullptr, filters, 2, start.empty() ? nullptr : start.c_str()});
   while (!w.done) {
     SDL_Event e;
     SDL_WaitEventTimeout(&e, 50);

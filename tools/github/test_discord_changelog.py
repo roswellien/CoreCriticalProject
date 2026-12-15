@@ -155,11 +155,26 @@ class ChangelogTests(unittest.TestCase):
             self.assertEqual(request.call_count, 3)
 
     def test_missing_or_duplicate_reservation_blocks_post(self):
-        for data in (listing(), listing(41), listing(41, 42)):
-            request = Mock(return_value=data)
-            with self.assertRaises(dc.ChangelogError):
-                dc.send_once(NAME, DAY, "42", "token", WEBHOOK, {}, request, lambda: DAY)
-            self.assertEqual(request.call_count, 1)
+        cases = [
+            ([listing(41)], [], False, 0),
+            ([listing(41, 42)], [], False, 0),
+            ([listing(), listing(41)], [1], False, 0),
+            ([listing()] * 4, [1, 2, 4], False, 0),
+            ([listing(), listing(), listing(), listing(42), TARGET, RECEIPT], [1, 2, 4], True, 1),
+            ([listing(42), TARGET, dc.DiscordRateLimit(1.5), listing()], [1.75], False, 1),
+        ]
+        for responses, delays, ok, expected_posts in cases:
+            request = Mock(side_effect=responses)
+            waits = []
+            if ok:
+                dc.send_once(NAME, DAY, "42", "token", WEBHOOK, {}, request, lambda: DAY, waits.append)
+            else:
+                with self.assertRaises(dc.ChangelogError):
+                    dc.send_once(NAME, DAY, "42", "token", WEBHOOK, {}, request, lambda: DAY, waits.append)
+            self.assertEqual(waits, delays)
+            self.assertEqual(request.call_count, len(responses))
+            posts = [call.args[0] for call in request.call_args_list if "payload" in call.kwargs]
+            self.assertEqual(posts, [WEBHOOK + "?wait=true"] * expected_posts)
 
     def test_date_changes_before_post(self):
         request = Mock(side_effect=[listing(42), TARGET])

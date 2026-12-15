@@ -126,6 +126,52 @@ vec3 effectIllumination(vec3 p,vec3 n){
  }
  return illumination;
 }
+
+// Integrate only the portion of each short haze cone in front of this surface.
+// The receiver bounds the view ray, so the contribution cannot pass through it.
+vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
+    vec3 ray = receiver - eye;
+    float rayLength = length(ray);
+    if (rayLength <= 1e-4)
+        return vec3(0.0);
+    vec3 rayAxis = ray / rayLength;
+    vec3 scatter = vec3(0.0);
+    const float beamLength = 28.0;
+    const float baseRadius = 0.16;
+    const float coneSlope = 0.30;
+    const float boundRadius = 16.45;
+    for (int i = int(effects.params.y); i < int(effects.params.w); ++i) {
+        if (effects.cones[i].w <= 0.5)
+            continue;
+        EffectLight lamp = effects.lights[i];
+        vec3 startToEye = eye - lamp.start.xyz;
+        vec3 centerToEye = startToEye - lamp.end.xyz * (0.5 * beamLength);
+        float projection = dot(centerToEye, rayAxis);
+        float discriminant = projection * projection - dot(centerToEye, centerToEye) + boundRadius * boundRadius;
+        if (discriminant <= 0.0)
+            continue;
+        float halfChord = sqrt(discriminant);
+        float first = max(0.0, -projection - halfChord);
+        float last = min(rayLength, -projection + halfChord);
+        if (last <= first)
+            continue;
+        const int sampleCount = 20;
+        float stride = (last - first) / float(sampleCount);
+        float density = 0.0;
+        for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
+            vec3 offset = startToEye + rayAxis * (first + (float(sampleIndex) + 0.5) * stride);
+            float along = dot(offset, lamp.end.xyz);
+            if (along < 0.0 || along >= beamLength)
+                continue;
+            float radius = baseRadius + along * coneSlope;
+            float radial = length(offset - lamp.end.xyz * along);
+            float edge = 1.0 - smoothstep(radius * 0.3, radius, radial);
+            density += edge * (1.0 - smoothstep(8.0, beamLength, along));
+        }
+        scatter += lamp.color.rgb * lamp.color.w * min(density * stride * 0.08, 0.22);
+    }
+    return min(scatter, vec3(0.24));
+}
 #endif
 
 layout(set=0,binding=0) uniform sampler2D image;
@@ -272,6 +318,21 @@ float skyDiscVisibility(vec3 ray,bool texturedDome) {
     float sampledTransmission=mix(1.0,overcastTransmission,cover);
     return mix(overcastTransmission,sampledTransmission,textureWeight);
 }
+float cloudHash(vec2 p) {
+    return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);
+}
+float cloudNoise(vec2 p) {
+    vec2 i=floor(p),f=fract(p);
+    vec2 u=f*f*(3.0-2.0*f);
+    return mix(mix(cloudHash(i),cloudHash(i+vec2(1.0,0.0)),u.x),
+               mix(cloudHash(i+vec2(0.0,1.0)),cloudHash(i+vec2(1.0,1.0)),u.x),u.y);
+}
+float cloudyNightCover(vec3 ray) {
+    vec2 p=ray.xz/(max(ray.y,0.0)+0.35);
+    float n=cloudNoise(p*2.6)*0.55+cloudNoise(p*5.4+vec2(7.3,2.9))*0.30+
+            cloudNoise(p*11.0+vec2(13.1,19.7))*0.15;
+    return smoothstep(0.28,0.78,n);
+}
 // The scene target may be RGB565: dither smooth sky/haze gradients by about
 // one 5-bit step so they do not band into visible contours.
 vec3 skyDither(vec3 c) {
@@ -393,14 +454,23 @@ void shadeScene() {
         // The original sky is a textured cloud ring plus untextured far polygons, and one
         // of those covers the zenith (seen with MW34_SKY_DEBUG=1 on c1m1). The host routes
         // every untextured far polygon here as the "horizon band". Procedural sources
-        // (skyTint.w 2..6) depend only on the view ray, not on cloud artwork, so the band
+        // (skyTint.w 2..7) depend only on the view ray, not on cloud artwork, so the band
         // takes the dome's formula too. Otherwise the zenith polygon stays flat haze and
         // meets the dome's gradient at a hard polygon edge. Below horizon_low both equal
         // the haze, so the low horizon band is unchanged.
         bool proceduralSky=sun.skyTint.w>1.5;
         if(sun.extra.w<2.5||proceduralSky){
+            bool cloudyNight=sun.skyTint.w>6.5;
+            float cloudCover=0.0;
             vec3 base;
-            if(sun.skyTint.w>5.5){
+            if(cloudyNight){
+                float height=pow(clamp(v.y,0.0,1.0),0.45);
+                base=mix(vec3(0.12,0.16,0.26),vec3(0.015,0.025,0.055),height);
+                base*=sun.skyTint.rgb*sun.skyGrade.x*mix(sun.skyGrade.y,1.0,pow(side,1.5));
+                cloudCover=cloudyNightCover(v);
+                vec3 cloudTint=mix(vec3(0.045,0.058,0.085),vec3(0.022,0.030,0.048),height);
+                base=mix(base,cloudTint,cloudCover*0.78);
+            }else if(sun.skyTint.w>5.5){
                 // An opaque particulate canopy, not water-bearing storm clouds.
                 float height=pow(clamp(v.y,0.0,1.0),0.45);
                 base=mix(haze, sun.skyTint.rgb*sun.skyGrade.x*0.55, height);
@@ -419,9 +489,13 @@ void shadeScene() {
                 base=legacy;
             }
             float l=dot(base,vec3(0.2126,0.7152,0.0722));
-            base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*skyGlowAmount(v,side);
-            if(sun.sunColor.w>0.0)
-                base+=skyDiscColor(v,skyDiscVisibility(v,true));
+            float glowAtten=cloudyNight?mix(1.0,0.6,cloudCover):1.0;
+            base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*(skyGlowAmount(v,side)*glowAtten);
+            if(sun.sunColor.w>0.0){
+                float discVisibility=skyDiscVisibility(v,true);
+                if(cloudyNight)discVisibility*=mix(0.85,0.35,cloudCover);
+                base+=skyDiscColor(v,discVisibility);
+            }
             // Elevation-only blend into the haze. Below horizon_low the dome equals the haze exactly,
             // matching the horizon band it overlaps at the same far depth.
             float f=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);
@@ -527,6 +601,30 @@ void shadeScene() {
         }
         rgb += texel.rgb * (fixtureEmissive * bulb);
     }
+    if(sun.emissionParams.x <= 0.5 && sun.emissionParams.z > 0.5 && sun.extra.w <= 3.5){
+        int lensCount = min(int(sun.emissionParams.z + 0.5), 8);
+        for(int i = 0; i < lensCount; ++i){
+            vec4 posRad = sun.emissionRegions[i * 3];
+            vec4 dirTol = sun.emissionRegions[i * 3 + 1];
+            vec4 colFade = sun.emissionRegions[i * 3 + 2];
+            if(posRad.w <= 0.0 || dirTol.w <= 0.0 || colFade.w <= 0.0)
+                continue;
+            vec3 delta = shadowPosition - posRad.xyz;
+            float axial = dot(delta, dirTol.xyz);
+            float absAxial = abs(axial);
+            vec3 radialVec = delta - dirTol.xyz * axial;
+            float radialDist = length(radialVec);
+            float facing = dot(N, dirTol.xyz);
+            float facingWeight = smoothstep(0.2, 0.65, facing);
+            float radialFalloff = 1.0 - smoothstep(posRad.w * 0.45, posRad.w, radialDist);
+            float axialFalloff = 1.0 - smoothstep(dirTol.w * 0.5, dirTol.w, absAxial);
+            float lensWeight = radialFalloff * axialFalloff;
+            float spillWeight = 1.0 - smoothstep(0.35, 1.35, length(delta));
+            float armorSpill = 0.43 * max(0.0, spillWeight - lensWeight);
+            vec3 surfaceEmission = vec3(lensWeight) + texel.rgb * armorSpill;
+            rgb += colFade.rgb * (colFade.w * facingWeight) * surfaceEmission;
+        }
+    }
 #else
     vec3 rgb = operation(colorOperation).rgb*(sun.extra.w>3.5?vec3(1.0):illumination);
 #endif
@@ -608,6 +706,12 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+#ifdef MW34_EFFECT_LIGHTING
+    if (effects.params.w > effects.params.y && alpha >= 0.99 && sun.extra.w < 1.5 && sun.skyEye.w > 0.5 &&
+        sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
+        rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition);
+    }
+#endif
     // Effect sprites routed here by campaign haze (#892): the same fade and
     // fireball brightness as d3d_scene.frag's MW34_SOFT_EDGES variant.
     applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);

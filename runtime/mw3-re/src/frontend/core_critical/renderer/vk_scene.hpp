@@ -43,9 +43,11 @@
 #include "lens_flare_vert.h"
 #include "lens_flare_visibility_comp.h"
 #include "geometry/resource.hpp"
+#include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
 #include "test_gpu_hang_comp.h"
+#include "prepared_skinning_check_comp.h"
 #include "menu_ripple_frag.h"
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
@@ -55,12 +57,14 @@
 #include "platform/wsi_surface.hpp"
 #include "platform/wsi_win32_dxgi.hpp"
 #include "preload_budget.hpp"
+#include "prepared_skinning.hpp"
 #include "soft_sprite_edges.hpp"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
 #include "shadow_anchor.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
+#include "world_rain.hpp"
 #include "sun_model_vert.h"
 #include "sun_shadow_vert.h"
 #include "sun_tl_vert.h"
@@ -171,18 +175,23 @@ struct TlPush {
   // fade distance, zero unless the draw keeps kSoftEdgeFlag; z the fireball
   // brightness, read only with kFireballFlag.
   std::array<float, 4> soft_edge;
+  // The wet screen pass only (#997): rows 1 and 2 of the camera with the eye's
+  // y and z in w. Row 0 and the eye's x go in Push::factor.
+  std::array<float, 4> wet_camera1, wet_camera2;
 };
-static_assert(sizeof(TlPush) == 96 && offsetof(TlPush, radial_projection) == 64 &&
-              offsetof(TlPush, soft_edge) == 80);
+static_assert(sizeof(TlPush) == 128 && offsetof(TlPush, radial_projection) == 64 &&
+              offsetof(TlPush, soft_edge) == 80 && offsetof(TlPush, wet_camera1) == 96);
 using ModelVertex = cc::geometry::Vertex;
 static_assert(sizeof(ModelVertex) == 32);
 struct ModelGeometry {
   std::uint64_t key{}, hash{};
   std::vector<ModelVertex> vertices;
+  std::vector<std::uint32_t> bone_indices;
   std::vector<std::uint32_t> indices;
   std::weak_ptr<const cc::geometry::Resource> source;
 };
 struct ModelInstance {
+  std::shared_ptr<const mw34::skinning::Palette> skin;
   std::shared_ptr<const ModelGeometry> geometry;
   std::array<float, 12> camera{};
   std::array<float, 12> world_to_camera{};
@@ -239,6 +248,16 @@ struct ModelPush {
 };
 static_assert(sizeof(ModelPush) == 128 && offsetof(ModelPush, camera) == 64 &&
               offsetof(ModelPush, projection) == 112);
+// Ours (#971): the producer of a draw that needs its own transform history
+// later (motion vectors), and its stable identity. Data only today.
+enum class DrawProducer : std::uint8_t { unspecified, cockpit };
+struct DrawStableKey {
+  std::uintptr_t instance{};
+  std::uint64_t generation{};
+  std::uint32_t batch{};
+  bool valid{};
+  bool operator==(const DrawStableKey &) const = default;
+};
 struct Draw {
   unsigned first, count;
   int texture;
@@ -276,6 +295,21 @@ struct Draw {
   // emit these as TL draws with no model, so this flag is what tells them apart
   // from world draws when choosing the mech or the ground normal strength.
   bool prepared_model{};
+  DrawProducer producer{};
+  DrawStableKey stable_key{};
+  // Ours (#997): the world rain's cockpit glass. The scene's colour is copied
+  // just before this draw, so its shader can show the world bent through the
+  // water on the glass.
+  bool scene_color{};
+  // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
+  // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
+  // wetness, puddles and rain clock it draws with.
+  bool wet_pass{};
+  // The effects reflection pass: the scene colour is copied again just
+  // before it (after every effect), into the second copy.
+  bool effects_color{};
+  std::array<float, 12> wet_camera{};
+  std::array<float, 4> wet_state{};
 };
 // True when a draw's normal map uses the mech normal strength rather than the
 // ground strength: prepared mech draws on any geometry path, and non-world
@@ -301,6 +335,13 @@ struct Scene {
   std::uint64_t world_frame{}, world_generation{}, world_context{};
   std::array<float, 3> world_eye{};
   bool world_eye_valid{};
+  // Ours (#997): how wet the world is this scene (0 dry, or world rain off).
+  float world_wetness{};
+  // The rain clock in seconds, wrapped to keep float precision (the wet
+  // layer's moving streams and the puddles' ripples).
+  float world_rain_clock{};
+  // The lightning's light: flash (0 none), azimuth and elevation in degrees.
+  std::array<float, 3> lightning{};
   // Private authored-fixture capture. Mode 1 packs the actual fragment UV in
   // four raw bytes; production guest color remains the ordinary RGB565 copy.
   unsigned pom_diagnostic_mode{};
@@ -860,10 +901,13 @@ public:
       f.vkCmdPipelineBarrier(presentCmd, ss, ds, 0, 0, nullptr, 0, nullptr, 1,
                              &b);
     };
-    if (in_attachment_layout)
-      bar(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined)
+      bar(colorImage.image,
+          output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                  : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+          output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT,
           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT);
     if (dxgi.active())
@@ -944,10 +988,12 @@ public:
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    if (!in_attachment_layout)
-      bar(depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    if (!in_attachment_layout || output_images_undefined)
+      bar(depthImage.image,
+          output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-          VK_ACCESS_TRANSFER_READ_BIT,
+          output_images_undefined ? 0 : VK_ACCESS_TRANSFER_READ_BIT,
           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -976,6 +1022,7 @@ public:
 #endif
     check(f.vkQueueSubmit(queue, 1, &si, presentFence),
           "submit resident present");
+    output_images_undefined = false;
     if (dxgi.active()) {
       presentInFlight = true;
       if (dxgi.present(bridge_config.vsync)) {
@@ -1078,16 +1125,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin dump");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1112,6 +1163,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit dump");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait dump");
     in_attachment_layout = false;
@@ -1164,16 +1216,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1198,6 +1254,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait capture");
     in_attachment_layout = false;
@@ -1242,16 +1299,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1276,6 +1337,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait capture");
     in_attachment_layout = false;
@@ -1307,7 +1369,10 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
+  enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world() {
+    if (world_scale_percent() < 100)
+      reduced_world_phase_ = ReducedWorldPhase::world;
     if (!bridge_config.lens_flare)
       return;
     gameplay_phase_ = GameplayPhase::world;
@@ -1315,19 +1380,51 @@ public:
     reset_zoom_flare_depth();
   }
   void end_gameplay_world() {
+    if (reduced_world_phase_ == ReducedWorldPhase::world) {
+      // An early promotion can leave FXAA pending on the output pair.
+      // Flare-on FXAA stays with the gameplay phase transition below.
+      if (!legacy_world_reconstruction_for_test_)
+        finish_world(WorldPromotionReason::world_phase);
+      reduced_world_phase_ = ReducedWorldPhase::after;
+    }
     if (gameplay_phase_ != GameplayPhase::world)
       return;
     gameplay_phase_ = GameplayPhase::hud;
     finish_world();
   }
   void reset_gameplay_world() noexcept {
+    // A discarded 100% frame leaves its partly drawn output in place. Use the
+    // ordinary promotion to do the same at reduced scale, with no separate
+    // layout handling to get wrong when end_gameplay_world was never reached.
+    if (worldColor.image &&
+        (reduced_world_active || reduced_world_phase_ == ReducedWorldPhase::world)) {
+      try {
+        select_world_target(false, false, WorldPromotionReason::other);
+      } catch (const std::exception &error) {
+        MW3_LOG(E, "Could not reset discarded gameplay world: %s\n", error.what());
+      } catch (...) {
+        MW3_LOG(E, "Could not reset discarded gameplay world\n");
+      }
+      // At 100%, reset leaves quality_world_dirty unchanged without applying
+      // FXAA. Preserve that pending state at reduced scale as well.
+      // This frame was not presented: do not let a later presentation count its
+      // reduced work. Completed frames retain the marker until presentation.
+      frame_has_reduced_world = false;
+      discarded_reduced_world = true;
+    }
+    reduced_world_phase_ = ReducedWorldPhase::outside;
     gameplay_phase_ = GameplayPhase::implicit;
     reset_zoom_flare_depth();
   }
+  bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
+  bool zoom_backdrop_resident_for_test() const noexcept {
+    const auto &zoom = range_backdrops()[1];
+    return zoom.view.present && zoom.resident;
+  }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
-  void finish_world() {
-    select_world_target(false, false);
+  void finish_world(WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
+    select_world_target(false, false, promotion_reason);
     if (gameplay_phase_ == GameplayPhase::world ||
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
@@ -1349,6 +1446,39 @@ public:
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
   std::uint64_t soft_depth_copy_count{}; // depth copies for soft sprite edges (#892)
+  std::uint64_t scene_color_copy_count{}; // colour copies for the world rain's glass (#997)
+  // Ours (#1003, prototype): terrain that casts sun shadows. The game draws
+  // terrain on its CPU path, which only receives the sun shadow map; these
+  // world-space copies of the draw-only terrain meshes are drawn into the map
+  // as well, so cliffs (and carved rock) shade themselves and the ground.
+  // `world` places each copy's centred vertices back in the world.
+  struct TerrainShadowCaster {
+    ModelGeometry geometry;
+    std::array<float, 12> world{};
+    // Distance from the centre (world's translation) to the farthest vertex.
+    float radius{};
+  };
+  // Ours (#1011): one draw-only terrain mesh. The loading thread cuts its
+  // tiles; its casters are made the first time its mesh matches the game's
+  // model in the current world (cc::geometry::TerrainDetail::find) and
+  // dropped when it stops matching (another operation's world, a crater), so
+  // only the operation being played holds caster memory.
+  struct TerrainShadowSource {
+    std::shared_ptr<const cc::geometry::DetailSlot> slot;
+    bool built{};
+    // The mesh the casters were made from. A mesh may be released and
+    // loaded again (another world, then this one) between two frames; the
+    // casters are made again then rather than kept from the old object.
+    std::weak_ptr<const cc::geometry::DetailMesh> built_from;
+    // Counts the times the casters were made. It is part of every tile's
+    // buffer key, so casters from a reloaded mesh never reuse a resident
+    // buffer filled from the earlier one, whatever the file now holds.
+    std::uint32_t generation{};
+    std::vector<TerrainShadowCaster> tiles;
+  };
+  void set_terrain_shadow_sources(std::vector<TerrainShadowSource> sources) {
+    terrain_shadow_sources_ = std::move(sources);
+  }
   void set_lens_flare_sky(bool enabled) {
     flare_sky_requested_ = enabled && bridge_config.lens_flare;
     flare_sky_generation_ = 0;
@@ -1365,11 +1495,13 @@ public:
     if (!depthImage.image || target_frontend)
       return;
     if (before_zoom) {
-      copy_zoom_flare_depth(zoom_main_depth_);
+      if (!copy_zoom_flare_depth(zoom_main_depth_))
+        return;
       flare_zoom_bounds_ = bounds;
       flare_zoom_started_ = true;
     } else if (flare_zoom_started_) {
-      copy_zoom_flare_depth(zoom_pass_depth_);
+      if (!copy_zoom_flare_depth(zoom_pass_depth_))
+        return;
       flare_zoom_ready_ = true;
       flare_zoom_started_ = false;
     }
@@ -1490,8 +1622,11 @@ public:
   // Successful DXGI/WSI presents (including WSI suboptimal) with pending reduced world work.
   // Failed DXGI/WSI presents and world-target destruction discard that pending work.
   std::uint64_t reduced_world_frames{};
-  std::uint64_t reduced_world_scenes{}, world_promotions{}, coverage_scenes{},
-      coverage_draws{};
+  std::uint64_t reduced_world_scenes{}, world_promotions{}, world_phase_promotions{},
+      other_promotions{}, coverage_scenes{}, coverage_draws{};
+  // Times a set of range backdrop images was destroyed, by a target resize or teardown.
+  // It must not grow from frame to frame while the target sizes stay the same.
+  std::uint64_t range_backdrop_releases{};
   unsigned raster_width() const { return rw; }
   unsigned raster_height() const { return rh; }
   // A scene without copy-back is not waited for; the next scene or copy-back
@@ -1556,7 +1691,8 @@ public:
             return true;
         }
         const VkDeviceSize bytes = geometry.vertices.size() * sizeof(ModelVertex) +
-                                   geometry.indices.size() * sizeof(std::uint32_t);
+                                   (geometry.indices.size() + geometry.bone_indices.size()) *
+                                       sizeof(std::uint32_t);
         if (!admit_preload_bytes(bytes))
             return false;
         try {
@@ -1566,7 +1702,11 @@ public:
             auto &buffer = model_buffer(geometry, true);
             ensure(texUpload, preload_batch_cap_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
             auto *destination = static_cast<unsigned char *>(texUpload.mapped) + preload_texture_bytes_;
-            std::memcpy(destination, geometry.vertices.data(), size_t(buffer.local.size));
+            const auto vertex_bytes = geometry.vertices.size() * sizeof(ModelVertex);
+            std::memcpy(destination, geometry.vertices.data(), vertex_bytes);
+            if (!geometry.bone_indices.empty())
+                std::memcpy(destination + vertex_bytes, geometry.bone_indices.data(),
+                            geometry.bone_indices.size() * sizeof(std::uint32_t));
             if (buffer.indices.buffer)
                 std::memcpy(destination + buffer.local.size, geometry.indices.data(),
                             size_t(buffer.indices.size));
@@ -1585,9 +1725,11 @@ public:
             memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             memory_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             memory_barrier.dstAccessMask =
-                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                VK_ACCESS_SHADER_READ_BIT;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1,
+                                  VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1,
                                   &memory_barrier, 0, nullptr, 0, nullptr);
             preload_texture_bytes_ += bytes;
             account_preload_bytes(bytes);
@@ -1799,6 +1941,8 @@ public:
     settle();
     retire_height_images();
     ++render_frame_;
+    // Reset first so a frame that returns before the palette upload reports none.
+    frame_skin_bones_ = 0;
     // Stamp before any part of this frame can free (range backdrop captures
     // render first); its captures and batches reuse this scene's resources.
     mark_used_this_frame(s);
@@ -1891,7 +2035,7 @@ public:
       }
     }
     apply_atmosphere(s, lighting_settings);
-    capture_range_backdrops(s, upload_in);
+    capture_range_backdrops(s, upload_in, readback_out);
     if (can_reconstruct_world(s, upload_in, readback_out))
       render_reconstructed_world(s);
     else
@@ -1905,6 +2049,7 @@ public:
 
 private:
   bool frame_has_reduced_world{};
+  bool legacy_world_reconstruction_for_test_ = false;
   void count_reduced_world_frame() {
     if (frame_has_reduced_world) {
       ++reduced_world_frames;
@@ -1918,8 +2063,9 @@ private:
     if (s.width != width || s.height != height || scale_req != scale ||
         s.frontend_canvas != target_frontend)
       target(s.width, s.height, s.frontend_canvas);
-    if (!recording_backdrop && worldColor.image &&
-        reconstruction_stage == ReconstructionStage::normal) {
+    const bool select_scene_target = !recording_backdrop && worldColor.image &&
+        reconstruction_stage == ReconstructionStage::normal;
+    if (select_scene_target && legacy_world_reconstruction_for_test_) {
       // A depth-only frame may retain full-resolution HUD color. Reduce
       // only when a full color clear replaces every retained pixel.
       const auto cleared = leading_full_clear(s);
@@ -1941,9 +2087,21 @@ private:
       // submission proves a complete color replacement with a clear.
       if (s.hud || s.guest_surface_write || readback_out || s.frontend_canvas ||
           (upload_in && !restart))
-        select_world_target(false, false);
+        select_world_target(false, false, WorldPromotionReason::other);
       else if (restart)
-        select_world_target(true, upload_in);
+        select_world_target(true, upload_in, WorldPromotionReason::other);
+      settle();
+    } else if (select_scene_target) {
+      const bool inside_gameplay_world = reduced_world_phase_ == ReducedWorldPhase::world;
+      const bool must_use_output_target =
+          !inside_gameplay_world || s.guest_surface_write || readback_out || s.frontend_canvas;
+      const bool starts_reduced_world = !must_use_output_target && (leading_full_clear(s) & 1);
+      if (must_use_output_target) {
+        select_world_target(false, false, WorldPromotionReason::other);
+      } else if (starts_reduced_world) {
+        quality_world_dirty = false;
+        select_world_target(true, upload_in, WorldPromotionReason::other);
+      }
       settle();
     }
     if (upload_in)
@@ -1974,7 +2132,11 @@ private:
       std::memcpy(up, s.color.data(), colorBytes);
     if (upload_in)
       mw34::depth::upload(up + depthOffset, s.depth.data(), size_t(pixels));
-    const auto &environment = lighting_settings;
+    // Ours (#997): a lightning flash briefly lights the world in place of the
+    // sun, from the strike's direction, so its shadows fall away from it; the
+    // whole sky and the fill light brighten with it.
+    const mw34::sun::Settings environment =
+        mw34::world_rain::with_lightning(lighting_settings, s.lightning);
 
     if (!s.vertices.empty())
       std::memcpy(vertexBuffer.mapped, s.vertices.data(), s.vertices.size());
@@ -2022,6 +2184,25 @@ private:
         if (b && !b->uploaded &&
             std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
           model_pending.push_back(b);
+      }
+    // Terrain shadow casters upload once their mesh matches the world, on a
+    // frame with sun shadows.
+    // The loading thread has cut the tiles (#1011); turning them into
+    // caster vertices and staging them is spread over frames, at most
+    // kTerrainShadowCornersPerFrame corners a frame (and at least one mesh),
+    // so a whole world arriving at once does not stall a frame.
+    std::size_t terrain_shadow_corner_budget = kTerrainShadowCornersPerFrame;
+    if (lighting_settings.shadows)
+      for (std::size_t index = 0; index < terrain_shadow_sources_.size(); ++index) {
+        auto &source = terrain_shadow_sources_[index];
+        if (!refresh_terrain_shadow_source(source, index, terrain_shadow_corner_budget))
+          continue;
+        for (const auto &caster : source.tiles) {
+          ModelBuffer *b = model_buffer_or_skip(caster.geometry);
+          if (b && !b->uploaded &&
+              std::find(model_pending.begin(), model_pending.end(), b) == model_pending.end())
+            model_pending.push_back(b);
+        }
       }
     // Warmup shares the original immutable upload and completion path.
     // It adds no draw and retains exact geometry identity checks.
@@ -2165,6 +2346,34 @@ private:
     std::vector<mw34::tiled::View> tiledFrameViews;
     constexpr unsigned allEffectLights = ~0u - 1;
     std::vector<unsigned> tiledDrawViews(s.draws.size(), ~0u);
+    // Palettes are fenced with this scene's other host-coherent uniforms.
+    // Per-corner indices live after the immutable geometry vertices.
+    std::vector<mw34::skinning::Bone> skin_bones(1);
+    std::vector<std::uint32_t> skin_offsets(s.draws.size());
+    for (std::size_t at = 0; at < s.draws.size(); ++at) {
+      const auto &draw = s.draws[at];
+      // A model left out under video memory pressure is not drawn this frame,
+      // so its palette would be uploaded and never read.
+      if (!draw.model || !draw.model->skin || model_skipped_this_frame(draw))
+        continue;
+      const auto &bones = draw.model->skin->current;
+      if (bones.empty() || bones.size() > 256 || skin_bones.size() > UINT32_MAX - bones.size())
+        throw std::runtime_error("Prepared palette size mismatch");
+      if (draw.model->geometry->bone_indices.size() != draw.model->geometry->vertices.size())
+        throw std::runtime_error("Prepared palette index count mismatch");
+      for (const auto index : draw.model->geometry->bone_indices)
+        if (index >= bones.size())
+          throw std::runtime_error("Prepared palette index out of range");
+      skin_offsets[at] = std::uint32_t(skin_bones.size());
+      skin_bones.insert(skin_bones.end(), bones.begin(), bones.end());
+    }
+    const auto skin_bytes = skin_bones.size() * sizeof(mw34::skinning::Bone);
+    if (skinRange && skin_bytes > skinRange)
+      throw std::runtime_error("Prepared palettes exceed the GPU storage range");
+    ensure(skinBuffer, skin_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    std::memcpy(skinBuffer.mapped, skin_bones.data(),
+                skin_bones.size() * sizeof(mw34::skinning::Bone));
+    frame_skin_bones_ = skin_bones.size();
     bool sunScene = false;
     if (lighting_settings.enabled) {
       if (s.draws.size() > 0xffffffffULL / sunStride)
@@ -2324,6 +2533,17 @@ private:
             u.surface_parameters = draw.surface_parameters;
             u.surface_eye = draw.surface_eye;
           }
+          // World rain (#997): the wet layer, with how much this surface soaks up.
+          if (s.world_wetness > 0.f && !draw.sky && !draw.key.blend) {
+            float porosity = uses_mech_normals(draw) ? mw34::world_rain::kMechPorosity
+                                                     : mw34::world_rain::kGroundPorosity;
+            if (draw.surface_parameters[3] > .5f)
+              porosity = mw34::world_rain::material_porosity(draw.surface_parameters[0],
+                                                             draw.surface_parameters[2]);
+            // w 2 marks a mech, whose surface moves through the world.
+            u.wet = {s.world_wetness, porosity, s.world_rain_clock,
+                     uses_mech_normals(draw) ? 2.f : 1.f};
+          }
           height_uniform(s, draw, draw_heights[at], u);
           if (skyEyeValid) {
             const auto &e =
@@ -2372,6 +2592,9 @@ private:
             u.tiled_lights = {tiledFrameViews[id].extent[2], tiledFrameViews[id].extent[3],
                               tiledOffsets[id], 1};
           }
+          if (draw.model && draw.model->skin && !model_skipped_this_frame(draw))
+            u.skin = {skin_offsets[at],
+                      std::uint32_t(draw.model->geometry->vertices.size() * 8), 1, 0};
           sunUniformIds[at] = uniformRuns.identify(u);
           std::memcpy(static_cast<unsigned char *>(sunBuffer.mapped) +
                           at * sunStride,
@@ -2399,7 +2622,7 @@ private:
             " textures=" + std::to_string(bound.size()));
       Tex *t = d.texture >= 0 ? bound[size_t(d.texture)] : &white;
       const unsigned backdrop = range_backdrop(s, d);
-      if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops[backdrop-1].resident ? (1U << 14) : 0U);
+      if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops()[backdrop-1].resident ? (1U << 14) : 0U);
       auto &sets = material_sets[backdrop];
       auto it = sets.find({t, d.sampler});
       if (it == sets.end()) {
@@ -2420,7 +2643,7 @@ private:
         w.pImageInfo = &info;
         f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
         VkDescriptorImageInfo sky{sampler(3U | (3U << 4) | (3U << 8)),
-            backdrop ? range_backdrops[backdrop - 1].color.view : white.view,
+            backdrop ? range_backdrops()[backdrop - 1].color.view : white.view,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         w.dstBinding = 2;
         w.pImageInfo = &sky;
@@ -2515,6 +2738,7 @@ private:
       }
     }
     VkDescriptorSet sunSet{};
+    std::vector<VkDescriptorSet> skin_sets(s.draws.size());
     if (sunScene) {
       VkDescriptorSetAllocateInfo ai{};
       ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -2529,7 +2753,7 @@ private:
           shadowSampler, shadowView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       VkDescriptorBufferInfo effectInfo{effectBuffer.buffer, 0,
                                         sizeof(mw34::effects::Uniform)};
-      std::array<VkWriteDescriptorSet, 6> w{};
+      std::array<VkWriteDescriptorSet, 8> w{};
       for (auto &x : w) {
         x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         x.dstSet = sunSet;
@@ -2560,7 +2784,27 @@ private:
       w[5].dstBinding = 5;
       w[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
       w[5].pImageInfo = &softDepthInfo;
-      f.vkUpdateDescriptorSets(device, 6, w.data(), 0, nullptr);
+      VkDescriptorBufferInfo skinInfo{skinBuffer.buffer, 0, skinBuffer.size};
+      // Non-skinned draws also need a fully bound default set.
+      w[6].dstBinding = 6;
+      w[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[6].pBufferInfo = &skinInfo;
+      w[7].dstBinding = 7;
+      w[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[7].pBufferInfo = &skinInfo;
+      f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
+      for (std::size_t at = 0; at < s.draws.size(); ++at) {
+        const auto &draw = s.draws[at];
+        if (!draw.model || !draw.model->skin || model_skipped_this_frame(draw))
+          continue;
+        check(f.vkAllocateDescriptorSets(device, &ai, &skin_sets[at]), "skin descriptor set");
+        for (auto &write : w)
+          write.dstSet = skin_sets[at];
+        const auto &buffer = model_buffers.at(draw.model->geometry->key).local;
+        VkDescriptorBufferInfo geometryInfo{buffer.buffer, 0, buffer.size};
+        w[6].pBufferInfo = &geometryInfo;
+        f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
+      }
     }
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
@@ -2593,10 +2837,12 @@ private:
       mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
       mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       mb.dstAccessMask =
-          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+          VK_ACCESS_SHADER_READ_BIT;
       f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
+                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
     }
     {
       mw34::timing::ScopedDuration texture_record_timer(
@@ -2631,7 +2877,7 @@ private:
               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
-      barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
+      barrier(range_backdrop_sets[range_backdrop_set].depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -2642,12 +2888,25 @@ private:
       // Keep the resident content: from the layout the previous scene left
       // (attachment, or transfer source after a copy-out).
       const bool att = in_attachment_layout;
+      auto color_layout = att ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      auto depth_layout = att ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      VkAccessFlags color_access = att ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                      : VK_ACCESS_TRANSFER_READ_BIT;
+      VkAccessFlags depth_access = att ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                      : VK_ACCESS_TRANSFER_READ_BIT;
+      // Discard only fully replaced contents or the fresh output pair, which
+      // has no previous contents even without a leading full clear.
+      if ((leading_full_clear(s) & 3) == 3 ||
+          (output_images_undefined && !reduced_world_active)) {
+        color_layout = depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        color_access = depth_access = 0;
+      }
       barrier(colorImage.image,
-              att ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              color_layout,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-              att ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                  : VK_ACCESS_TRANSFER_READ_BIT,
+              color_access,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               att ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
@@ -2655,11 +2914,9 @@ private:
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              att ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              depth_layout,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-              att ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-                  : VK_ACCESS_TRANSFER_READ_BIT,
+              depth_access,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               att ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
@@ -2697,8 +2954,15 @@ private:
     }
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
-    if (gameplay_phase_ == GameplayPhase::implicit &&
-        (s.hud || (s.guest_surface_write && worldColor.image)) &&
+    const bool defer_reduced_world_fxaa =
+        !legacy_world_reconstruction_for_test_ && worldColor.image &&
+        reduced_world_phase_ == ReducedWorldPhase::world;
+    // Guest writes need AA before adding full-resolution UI to a promoted
+    // reduced world (a5cdd3428). After a discard, leave AA pending just as at
+    // 100%: a guest write must not filter the abandoned picture. Selecting a
+    // new reduced world restores the guest-write boundary for live work.
+    if (gameplay_phase_ == GameplayPhase::implicit && !defer_reduced_world_fxaa &&
+        (s.hud || (s.guest_surface_write && worldColor.image && !discarded_reduced_world)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
@@ -2716,6 +2980,21 @@ private:
               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
       softDepthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    // The same for the scene colour copy (#997), bound beside it.
+    if (sceneColorImage.image && sceneColorLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      barrier(sceneColorImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      sceneColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    if (effectsColorImage.image && effectsColorLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      barrier(effectsColorImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      effectsColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
     VkRenderPassBeginInfo rb{};
     rb.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -2782,6 +3061,53 @@ private:
       soft_depth_current = true;
       ++soft_depth_copies;
       ++soft_depth_copy_count;
+    };
+    // Ours (#997): the scene's colour so far, for the world rain's cockpit
+    // glass to refract. Once per scene, just before the glass draw.
+    bool scene_color_copied = false;
+    bool effects_color_copied = false;
+    const auto copy_color_into = [&](Image &target, VkImageLayout &layout) {
+      f.vkCmdEndRenderPass(cmd);
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      VkImageCopy region{};
+      region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.extent = {rw, rh, 1};
+      f.vkCmdCopyImage(cmd, colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+      f.vkCmdSetViewport(cmd, 0, 1, &vp);
+    };
+    const auto copy_scene_color = [&] {
+      copy_color_into(sceneColorImage, sceneColorLayout);
+      scene_color_copied = true;
+      ++scene_color_copy_count;
+    };
+    // The wet screen pass's effects reflection (#997) reflects the light the
+    // effects added: the scene just after the wet pass is kept in the second
+    // copy, and the first copy is taken again once every effect is drawn.
+    bool wet_pass_drawn = false;
+    const auto copy_after_wet_pass = [&] { copy_color_into(effectsColorImage, effectsColorLayout); };
+    const auto copy_after_effects = [&] {
+      copy_color_into(sceneColorImage, sceneColorLayout);
+      effects_color_copied = true;
     };
     const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
         reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
@@ -2884,6 +3210,17 @@ private:
         else
           soft_edge = false;
       }
+      // Ours (#997): the glass refracts what was drawn before it. Without the
+      // copy (no soft edges possible) its shader shows only a faint film.
+      // The wet pass sampled the scene before the rain. Refresh it for the glass.
+      if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass))
+        copy_scene_color();
+      // Without the wet pass's copy there is nothing to compare with: no
+      // effects reflection this scene.
+      if (d.effects_color && !(soft_edge && effectsColorImage.image && wet_pass_drawn))
+        continue;
+      if (d.effects_color && !effects_color_copied)
+        copy_after_effects();
       // Any depth this draw writes is missing from the copy until the next one.
       if (d.key.zenable && d.key.zwrite)
         soft_depth_current = false;
@@ -2905,9 +3242,10 @@ private:
       if (lit) {
         if (d.normal_texture >= 0)
           ++normal_draws;
+        const auto drawSunSet = skin_sets[o.index] ? skin_sets[o.index] : sunSet;
         const std::uint32_t offset = std::uint32_t(o.index * sunStride);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
-                                  1, 1, &sunSet, 1, &offset);
+                                  1, 1, &drawSunSet, 1, &offset);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                                   2, 1, &drawNormalSets[o.index], 0, nullptr);
         if (!d.model)
@@ -2982,7 +3320,7 @@ private:
           f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
           boundVertices = vertexBuffer.buffer;
         }
-        TlPush tl{d.push, {}, {}};
+        TlPush tl{d.push, {}, {}, {}, {}};
         tl.soft_edge[2] = mw34::soft_edges::kFireballBrightness;
         if (soft_edge && view.projection.near_z > 0 && std::isfinite(view.projection.near_z)) {
           tl.soft_edge[0] = view.projection.near_z;
@@ -3007,6 +3345,27 @@ private:
             tl.base.target[3] = p.near_z / radial_far;
           }
         }
+        if (d.wet_pass) {
+          const auto &c = d.wet_camera;
+          // Row 0 goes in the texture factor, which an untextured rain draw
+          // never reads (the range fog's radial_projection must stay as set:
+          // the radial test reads it on every draw).
+          tl.base.factor[0] = c[0], tl.base.factor[1] = c[1], tl.base.factor[2] = c[2];
+          tl.base.factor[3] = c[9];
+          // No range test: the pass lies far beyond the draw distance on
+          // purpose (to sort first) and covers the near world too.
+          tl.radial_projection = {};
+          tl.base.target[3] = 0;
+          // Where the sky dome begins (an untextured rain draw has no fog,
+          // so its fog colour slot is free).
+          tl.base.fog[0] = float(std::max(bridge_config.draw_distance, 400u)) * 1.1f;
+          tl.base.mode[0] &= ~((1U << 14) | (1U << 15));
+          tl.wet_camera1 = {c[3], c[4], c[5], c[10]};
+          tl.wet_camera2 = {c[6], c[7], c[8], c[11]};
+          tl.soft_edge[1] = d.wet_state[0];
+          tl.soft_edge[2] = d.wet_state[1];
+          tl.soft_edge[3] = d.wet_state[2];
+        }
         f.vkCmdPushConstants(cmd, layout,
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -3025,6 +3384,10 @@ private:
       else
         f.vkCmdDraw(cmd, vertexCount, 1,
                     d.model && d.model->world ? 0 : d.first, 0);
+      if (d.wet_pass && !d.effects_color && soft_edge && effectsColorImage.image && !wet_pass_drawn) {
+        copy_after_wet_pass();
+        wet_pass_drawn = true;
+      }
       if (reconstruction_stage == ReconstructionStage::coverage)
         coverage_draws += logicalDraws;
       else if (!recording_backdrop) {
@@ -3090,6 +3453,8 @@ private:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit");
+    if (!recording_backdrop && !reduced_world_active)
+      output_images_undefined = false;
     // Keep retirement/reuse blocked even when a later readback wait fails.
     scene_pending = true;
     for (const auto &upload : pending_heights) {
@@ -3125,6 +3490,7 @@ public:
     return {properties.limits.maxStorageBufferRange,
             properties.limits.minStorageBufferOffsetAlignment};
   }
+#include "prepared_skinning_probe.inc"
   [[nodiscard]] bool tiled_lists_device_local() const { return tiledLists.device_local; }
   // The frontend drains its render worker before updating this CPU snapshot.
   // Diagnostic readback uses the same producer and synchronization as rendering.
@@ -3206,16 +3572,20 @@ public:
            mw34::depth::offset(size_t(colorBytes)) +
                VkDeviceSize(rw) * rh * sizeof(float),
            VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -3235,6 +3605,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit readback");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait readback");
     in_attachment_layout = false;
@@ -3435,9 +3806,9 @@ private:
   std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
   bool rgba{};
-  Buffer upload, readback, vertexBuffer, normalBuffer, fogBuffer, texUpload, sunBuffer,
+  Buffer upload, readback, vertexBuffer, normalBuffer, fogBuffer, texUpload, sunBuffer, skinBuffer,
       effectBuffer;
-  VkDeviceSize sunStride{};
+  VkDeviceSize sunStride{}, skinRange{};
   VkDescriptorSetLayout sunSetLayout{}, normalSetLayout{};
   VkShaderModule sunWorldVert{}, sunModelVert{}, sunTlVert{}, sunFrag{},
       nativeGeometryVert{};
@@ -3704,8 +4075,10 @@ private:
     std::set<std::pair<VkBuffer, std::array<float, 12>>> seen;
     const double margin = 1 + 64.0 / sun.shadow_range;
     unsigned ahead = 0, outside = 0;
+    // Mixed seams previously used TL draws and did not cast sun shadows.
+    // Keep that policy until the shadow pipeline consumes bone palettes too.
     for (const auto &d : s.draws) {
-      if (!d.model || d.model->world || !d.count || !sun_lit(d))
+      if (!d.model || d.model->world || d.model->skin || !d.count || !sun_lit(d))
         continue;
       if (model_skipped_this_frame(d))
         continue;
@@ -3722,6 +4095,28 @@ private:
       if ((i.sun_world[3] - m[3]) * fx + (i.sun_world[11] - m[11]) * fz > 0)
         ++ahead;
     }
+    unsigned terrain_triangles = 0;
+    for (const auto &source : terrain_shadow_sources_) {
+      if (!source.built || !source.slot->matched.load(std::memory_order_acquire))
+        continue;
+      for (const auto &caster : source.tiles) {
+        const auto found = model_buffers.find(caster.geometry.key);
+        if (found == model_buffers.end() || !found->second.local.buffer)
+          continue;
+        const auto rows = mw34::sun::shadow_caster(frame.view, caster.world);
+        // rows[3] and rows[7] are the tile centre across the map, -1..1 over
+        // +-shadow_range. A tile further out than its own radius cannot touch
+        // the map: the sun's orthographic projection clips it sideways.
+        const double terrain_margin = margin + caster.radius / sun.shadow_range;
+        if (std::abs(rows[3]) > terrain_margin || std::abs(rows[7]) > terrain_margin) {
+          ++outside;
+          continue;
+        }
+        found->second.last_used_frame = render_frame_;
+        terrain_triangles += found->second.count / 3;
+        frame.casters.push_back({found->second.local.buffer, found->second.count, rows});
+      }
+    }
     frame.active = !frame.casters.empty();
     if (!frame.active)
       return reuse();
@@ -3733,7 +4128,7 @@ private:
                    "Sun shadow audit scene %llu camera %.2f %.2f %.2f\n",
                    (unsigned long long)sun_shadow_scenes, m[3], m[7], m[11]);
       for (const auto &d : s.draws) {
-        if (!d.model || d.model->world || !d.count || !sun_lit(d))
+        if (!d.model || d.model->world || d.model->skin || !d.count || !sun_lit(d))
           continue;
         const auto &w = d.model->sun_world;
         std::array<double, 3> lo{1e30, 1e30, 1e30}, hi{-1e30, -1e30, -1e30};
@@ -3762,9 +4157,10 @@ private:
       MW3_LOG(
           I,
           "Sun shadow scene %llu: camera %.2f %.2f %.2f forward %.3f %.3f, "
-          "casters %zu (%u ahead, %u outside region), texel %.4f\n",
+          "casters %zu (%u ahead, %u outside region), texel %.4f, "
+          "terrain triangles %u\n",
           (unsigned long long)sun_shadow_scenes, m[3], m[7], m[11], fx, fz,
-          frame.casters.size(), ahead, outside, frame.view.texel);
+          frame.casters.size(), ahead, outside, frame.view.texel, terrain_triangles);
       // Projection contract: screen = centre + scale * camera.xy / camera.z for
       // both receiver kinds.
       const auto &tp = camera->projection;
@@ -4003,6 +4399,7 @@ private:
     std::uint64_t last_used_frame{};
   };
   std::map<std::uint64_t, ModelBuffer> model_buffers;
+  std::vector<TerrainShadowSource> terrain_shadow_sources_;
   // Counts render() calls; the clock for ModelBuffer::last_used_frame.
   std::uint64_t render_frame_{};
   // Frames a model or texture must go undrawn before it may be freed to make
@@ -4034,6 +4431,9 @@ private:
   // Play-time video memory figures (#496), logged once and then at most once a minute.
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
+  // Palette bones uploaded by the last scene render, including the identity bone at index 0.
+  // A reconstructed world renders in batches; this holds the last batch's count.
+  std::size_t frame_skin_bones_{};
 #include "fixture_shadow_stage.inc"
   Image colorImage, depthImage;
   // A copy of the scene depth that effect sprites read to fade where they
@@ -4042,21 +4442,30 @@ private:
   // lighting path, which is the only one that softens sprites.
   Image softDepthImage;
   VkImageLayout softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Ours (#997): the scene colour copy for the world rain's cockpit glass,
+  // binding 1 of the same set (render size, the colour image's format).
+  Image sceneColorImage;
+  VkImageLayout sceneColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Ours (#997): the scene's colour after the effects, bound beside the first copy.
+  Image effectsColorImage;
+  VkImageLayout effectsColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   // Set 1 of the unlit pipeline layout: the depth copy, in its own small pool
   // so material pools are unchanged. One set, rewritten when the image is.
   VkDescriptorSetLayout softDepthSetLayout{};
   VkDescriptorPool softDepthPool{};
   VkDescriptorSet softDepthSet{};
   void create_soft_edge_set() {
-    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-                                               VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutBinding bindings[3] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo li{};
     li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    li.bindingCount = 1;
-    li.pBindings = &binding;
+    li.bindingCount = 3;
+    li.pBindings = bindings;
     check(f.vkCreateDescriptorSetLayout(device, &li, nullptr, &softDepthSetLayout),
           "soft edge descriptor layout");
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pi.maxSets = 1;
@@ -4073,18 +4482,27 @@ private:
     update_soft_edge_set();
   }
   void update_soft_edge_set() {
-    if (!softDepthSet || !softDepthImage.view)
+    if (!softDepthSet || !softDepthImage.view || !sceneColorImage.view || !effectsColorImage.view)
       return;
     const VkDescriptorImageInfo info{sampler((3U << 4) | (3U << 8)), softDepthImage.view,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet w{};
-    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w.dstSet = softDepthSet;
-    w.dstBinding = 0; // the set's only binding; spelled out though w{} already zeroes it
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &info;
-    f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+    // Linear, clamped: the glass samples it at fractional, refracted places.
+    const VkDescriptorImageInfo color{sampler(3U | (3U << 4) | (3U << 8)), sceneColorImage.view,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo effects{sampler(3U | (3U << 4) | (3U << 8)), effectsColorImage.view,
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w[3]{};
+    for (int i = 0; i < 3; ++i) {
+      w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w[i].dstSet = softDepthSet;
+      w[i].dstBinding = unsigned(i);
+      w[i].descriptorCount = 1;
+      w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    w[0].pImageInfo = &info;
+    w[1].pImageInfo = &color;
+    w[2].pImageInfo = &effects;
+    f.vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
   }
   // The unlit shader reads set 1, so every unlit draw needs it bound.
   void bind_soft_edge_set() {
@@ -4109,6 +4527,10 @@ private:
   bool quality_world_dirty{};
   enum class GameplayPhase { implicit, world, hud };
   GameplayPhase gameplay_phase_{GameplayPhase::implicit};
+  // Keep reduced targets separate: gameplay_phase_ is gated on the lens flare
+  // and also controls FXAA at 100% world scale.
+  enum class ReducedWorldPhase { outside, world, after };
+  ReducedWorldPhase reduced_world_phase_{ReducedWorldPhase::outside};
   // Render scale (lazy residency on the presenter device): the target images
   // are rw x rh = round(width/height * scale); guest-resolution staging images
   // (colorLo/depthLo) carry uploads and copy-backs through blits. scale_req is
@@ -4492,6 +4914,78 @@ private:
   // play. Now old model buffers are freed and the allocation retried once; if it
   // still fails, the model is left out of this frame (draw and sun shadow) and
   // tried again on the next one.
+  // Ours (#1011): cuts a terrain shadow source into tiles once its mesh
+  // matches the world, frees them once it stops matching, and says whether it
+  // casts now. Tiles are 40 m on the ground and stay under the 65535 vertices
+  // the unindexed shadow draw allows. Their buffers are keyed apart from the
+  // geometry cache's hashes, by cut generation, source and tile.
+  // About 30 MB of caster vertices: a millisecond or two of copying.
+  static constexpr std::size_t kTerrainShadowCornersPerFrame = 1'000'000;
+  // Makes a terrain source's casters when its mesh matches the world and
+  // `corner_budget` allows (always for the first mesh of a frame), and frees
+  // them when it no longer matches. True while the source has casters.
+  bool refresh_terrain_shadow_source(TerrainShadowSource &source, std::size_t source_index,
+                                     std::size_t &corner_budget) {
+    const bool matched = source.slot && source.slot->matched.load(std::memory_order_acquire);
+    // The game thread may release the mesh (another operation loaded) just
+    // after this test; the shared pointer keeps it alive while it is used.
+    const auto mesh = matched ? source.slot->mesh() : nullptr;
+    if (!mesh) {
+      if (source.built) {
+        source.tiles = {};
+        source.built = false;
+      }
+      return false;
+    }
+    if (source.built && source.built_from.lock() == mesh)
+      return true;
+    std::size_t corners = 0;
+    for (const auto &piece : mesh->shadow_tiles)
+      corners += piece.corners.size();
+    if (corners > corner_budget && corner_budget < kTerrainShadowCornersPerFrame)
+      return false; // next frame
+    corner_budget -= std::min(corner_budget, corners);
+    source.tiles.clear();
+    source.built = false;
+    constexpr std::uint64_t kTerrainShadowKeys = 0xC1D0'0000'0000'0000ull;
+    const auto &pieces = mesh->shadow_tiles;
+    // Keys hold the generation in bits 40-47 (it wraps after 256 reloads of
+    // one world, long after the earlier buffers have been freed), the source
+    // in bits 16-39 and the piece in bits 0-15. One terrain model spans a few
+    // hundred tiles at most; a mesh beyond the key range casts no terrain
+    // shadow rather than share another's buffers (it counts as made, with no
+    // casters, so it is not tried again every frame).
+    constexpr std::size_t kMaxPieces = 1u << 16;
+    constexpr std::uint64_t kMaxSources = std::uint64_t(1) << 24;
+    const bool in_key_range = pieces.size() <= kMaxPieces && source_index < kMaxSources;
+    source.built = true;
+    source.built_from = mesh;
+    const std::uint64_t generation = source.generation++ & 0xff;
+    if (!in_key_range)
+      return true;
+    source.tiles.reserve(pieces.size());
+    for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
+      const auto &piece = pieces[piece_index];
+      TerrainShadowCaster caster;
+      caster.geometry.key = kTerrainShadowKeys | (generation << 40) |
+                            (std::uint64_t(source_index) << 16) | piece_index;
+      caster.geometry.hash = caster.geometry.key;
+      caster.world = {1, 0, 0, piece.centre[0], 0, 1, 0, piece.centre[1],
+                      0, 0, 1, piece.centre[2]};
+      caster.radius = piece.radius;
+      caster.geometry.vertices.reserve(piece.corners.size());
+      for (const std::uint32_t position : piece.corners) {
+        const float *corner = &mesh->positions[3 * std::size_t(position)];
+        // Offsets in double, then rounded once, as the tiles were cut before.
+        const auto offset = [&](int axis) {
+          return float(double(corner[axis]) - double(piece.centre[axis]));
+        };
+        caster.geometry.vertices.push_back({offset(0), offset(1), offset(2), 0, 1, 0, 0, 0});
+      }
+      source.tiles.push_back(std::move(caster));
+    }
+    return true;
+  }
   ModelBuffer *model_buffer_or_skip(const ModelGeometry &g) {
     const auto retry = model_retry_at_.find(g.key);
     if (retry != model_retry_at_.end()) {
@@ -4509,8 +5003,10 @@ private:
     } catch (const PreloadAllocationFailure &) {
       // Only render() gets here, and it refuses to run during a preload.
     }
-    const VkDeviceSize model_bytes = VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex) +
-                                     VkDeviceSize(g.indices.size()) * sizeof(std::uint32_t);
+    const VkDeviceSize model_bytes =
+        VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex) +
+        VkDeviceSize(g.indices.size()) * sizeof(std::uint32_t) +
+        VkDeviceSize(g.bone_indices.size()) * sizeof(std::uint32_t);
     note_allocation_failure("model", model_bytes);
     free_unused_resources();
     try {
@@ -4976,6 +5472,12 @@ public:
     preload_batch_submissions_ = preload_peak_pending_ = 0;
     preload_peak_bytes_ = 0;
   }
+  // The reduced world target follows the gameplay boundary and the game cannot reach
+  // coverage replay (issue #925). Checks covering the old reconstruction path set this
+  // until that path is removed in a follow-up.
+  void set_legacy_world_reconstruction_for_test(bool enabled) {
+    legacy_world_reconstruction_for_test_ = enabled;
+  }
   void set_preload_batch_cap_for_test(VkDeviceSize bytes) {
     if (preload_active_ || preload_pending_count() || bytes < 4 || bytes > kPreloadBatchCap)
       throw std::runtime_error("Invalid test preload batch cap");
@@ -5122,6 +5624,7 @@ public:
     return found != textures.end() && !found->second.valid;
   }
   std::size_t video_memory_full_log_count() const { return video_memory_full_log_count_; }
+  std::size_t frame_skin_bones() const { return frame_skin_bones_; }
   // #521: the session this Renderer reports into; set before init().
   void set_health_session(sdlfe::HealthSession &session) { health_session_ = &session; }
   // For checks: the device fault report's registration.
@@ -5747,6 +6250,10 @@ private:
     if (gpu_models()) {
       VkPhysicalDeviceProperties p{};
       f.vkGetPhysicalDeviceProperties(gpu, &p);
+      skinRange = p.limits.maxStorageBufferRange;
+      if (p.limits.maxPerStageDescriptorStorageBuffers < 2 ||
+          p.limits.maxDescriptorSetStorageBuffers < 3)
+        throw std::runtime_error("GPU cannot provide the prepared skinning storage contract");
       if (p.limits.maxPushConstantsSize < sizeof(ModelPush) ||
           p.limits.maxVertexInputAttributes < 3 ||
           p.limits.maxVertexInputBindingStride < sizeof(ModelVertex))
@@ -5767,7 +6274,7 @@ private:
             std::max(sizeof(mw34::sun::Uniform),
                      sizeof(mw34::effects::Uniform)))
           throw std::runtime_error("Sun uniform range unavailable");
-        const std::array<VkDescriptorSetLayoutBinding, 6> sb{
+        const std::array<VkDescriptorSetLayoutBinding, 8> sb{
             {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1,
               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
              {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -5779,10 +6286,12 @@ private:
              // Soft sprite edges (#892): campaign haze sends blended sprites
              // down the lit path, so the lit shader reads the depth copy too.
              {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
-              nullptr}}};
+              nullptr},
+             {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+             {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}}};
         VkDescriptorSetLayoutCreateInfo si{};
         si.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        si.bindingCount = 6;
+        si.bindingCount = unsigned(sb.size());
         si.pBindings = sb.data();
         check(
             f.vkCreateDescriptorSetLayout(device, &si, nullptr, &sunSetLayout),
@@ -6140,17 +6649,23 @@ private:
       return b;
     }
     try {
-      const VkDeviceSize bytes =
-          VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex);
+      if (!g.bone_indices.empty() && g.bone_indices.size() != g.vertices.size())
+        throw std::runtime_error("Prepared geometry bone count mismatch");
+      const VkDeviceSize vertex_bytes = VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex);
+      const VkDeviceSize bytes = vertex_bytes + g.bone_indices.size() * sizeof(std::uint32_t);
       if (!shared_staging) {
         ensure(b.staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(b.staging.mapped, g.vertices.data(), size_t(bytes));
+        std::memcpy(b.staging.mapped, g.vertices.data(), size_t(vertex_bytes));
+        if (!g.bone_indices.empty())
+          std::memcpy(static_cast<unsigned char *>(b.staging.mapped) + vertex_bytes,
+                      g.bone_indices.data(), g.bone_indices.size() * sizeof(std::uint32_t));
       }
       VkBufferCreateInfo ci{};
       ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
       ci.size = bytes;
       ci.usage =
-          VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+          VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+          (g.bone_indices.empty() ? 0U : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
       check_allocation(f.vkCreateBuffer(device, &ci, nullptr, &b.local.buffer),
             "model vertex buffer");
       VkMemoryRequirements r{};
@@ -6298,7 +6813,7 @@ private:
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
     for (Image *i :
-         {&colorImage, &depthImage, &softDepthImage, &colorLo, &depthLo, &qualitySource,
+         {&colorImage, &depthImage, &softDepthImage, &sceneColorImage, &effectsColorImage, &colorLo, &depthLo, &qualitySource,
           &menuRippleSource}) {
         if (i->view)
             f.vkDestroyImageView(device, i->view, nullptr);
@@ -6379,10 +6894,19 @@ private:
               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
               lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
+    output_images_undefined = true;
     softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     image(softDepthImage.image, softDepthImage.memory, softDepthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
           VK_IMAGE_ASPECT_DEPTH_BIT);
+    sceneColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image(sceneColorImage.image, sceneColorImage.memory, sceneColorImage.view, rw, rh,
+          rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    effectsColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image(effectsColorImage.image, effectsColorImage.memory, effectsColorImage.view, rw, rh,
+          rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     update_soft_edge_set();
     const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
     VkFramebufferCreateInfo fi{};
@@ -6417,18 +6941,20 @@ private:
     create_world_target();
   }
   void pool(unsigned n) {
+    if (n > (UINT32_MAX - 3U) / 9U)
+      throw std::runtime_error("Skinned descriptor pool arithmetic overflow");
     const auto counts = material_descriptor_counts(n);
     if (descriptorPool)
       f.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
     const std::array<VkDescriptorPoolSize, 4> ps{
         // One more sampler for the sun set's soft-edge depth copy (#892).
-        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, counts[0] + 1},
-         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
-         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
+        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, counts[0] + 4 * n + 1},
+         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, n + 1},
+         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n + 1},
+         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * (n + 1)}}};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pi.maxSets = counts[1];
+    pi.maxSets = counts[1] + n;
     pi.poolSizeCount = lighting_settings.enabled ? 4 : 1;
     pi.pPoolSizes = ps.data();
     check(f.vkCreateDescriptorPool(device, &pi, nullptr, &descriptorPool),
@@ -7121,7 +7647,8 @@ private:
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
     for (Buffer *b : {&upload, &readback, &vertexBuffer, &normalBuffer, &fogBuffer,
-                      &texUpload, &presentUpload, &sunBuffer, &effectBuffer, &height_upload})
+                      &texUpload, &presentUpload, &sunBuffer, &skinBuffer,
+                      &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);
         release_memory(device, b->memory, nullptr);
@@ -7130,17 +7657,20 @@ private:
         world_promotions || coverage_scenes) {
       MW3_LOG(I,
                    "World resolution: reduced frames %llu, reduced scenes %llu, "
-                   "promotions %llu, coverage replays %llu\n",
+                   "promotions %llu, world-phase promotions %llu, other promotions %llu, "
+                   "coverage replays %llu\n",
                    (unsigned long long)reduced_world_frames,
                    (unsigned long long)reduced_world_scenes,
                    (unsigned long long)world_promotions,
+                   (unsigned long long)world_phase_promotions,
+                   (unsigned long long)other_promotions,
                    (unsigned long long)coverage_scenes);
     }
     destroy_world_target();
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
     for (Image *i :
-         {&colorImage, &depthImage, &softDepthImage, &colorLo, &depthLo, &qualitySource,
+         {&colorImage, &depthImage, &softDepthImage, &sceneColorImage, &effectsColorImage, &colorLo, &depthLo, &qualitySource,
           &menuRippleSource}) {
         if (i->view)
             f.vkDestroyImageView(device, i->view, nullptr);

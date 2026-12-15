@@ -7,7 +7,7 @@ using MW3RemasterLauncher.Core;
 
 static class PackStorageChecks
 {
-    private sealed class CaptureProgress(Action<PackInstallProgress> callback) : IProgress<PackInstallProgress>
+    internal sealed class CaptureProgress(Action<PackInstallProgress> callback) : IProgress<PackInstallProgress>
     {
         public void Report(PackInstallProgress value) => callback(value);
     }
@@ -146,5 +146,6 @@ static class PackStorageChecks
             Console.WriteLine("Pack install, online upgrade, rejection, preservation, disable, uninstall and recovery checks passed.");
         }
         finally { PackStorage.DeleteOwnedTree(root); }
+        PackStoreChecks.Run();
     }
 }

@@ -1,4 +1,5 @@
 void present() override {
+  prepared_bone_history_.next_frame();
   if (bridge_config_.lens_flare && !std::exchange(flare_world_drawn_, false))
     reset_lens_flare_history();
   auto* benchmark = benchmark_run_ && benchmark_run_->armed() ? benchmark_run_ : nullptr;

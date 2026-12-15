@@ -53,10 +53,10 @@ build/mw3 [install-dir] [options] [-nofmv] [-seasick] [-cdN]
   The install is mounted (assets-layer.md); `--assets DIR` (or `assets=DIR`
   lines) mounts folders of replacement files in front of it.
 - **The write dir**: saves and settings, never the install. Default
-  `SDL_GetPrefPath("MicroProse", "MechWarrior 3")` (on macOS
-  `~/Library/Application Support/MicroProse/MechWarrior 3/`), or
+  `SDL_GetPrefPath("BattleTech", "MechWarrior 3")` (on macOS
+  `~/Library/Application Support/BattleTech/MechWarrior 3/`), or
   `--write-dir DIR`. It is searched before the mounts, so what the game wrote
-  wins.
+  wins. See The family folder below for the move from MicroProse.
 - **The log** (ours, `run_log.cpp`): from the moment the write dir is
   known, everything on stdout and stderr also goes to `<write dir>/mw3.log`
   (first line: the build's version and the log's path), made new at each
@@ -65,7 +65,7 @@ build/mw3 [install-dir] [options] [-nofmv] [-seasick] [-cdN]
   goes through a pipe and a thread that writes the console's own handle and
   the file; at exit the handles are put back and the threads drained.
 - **The data folder** (ours, `mech3/data_folder.cpp`, `data_folder_start.h`;
-  Owen, 2026-11-04): the write dir on another drive, chosen in the launcher (GAME
+  2026-11-04): the write dir on another drive, chosen in the launcher (GAME
   FILES, MY DATA FOLDER). `data-folder.txt` in the usual folder names it, and
   `mw3-data-folder.txt` in the folder says it is ours; with no pointer nothing
   changes. mw3, mw3launcher and mw3import all read it, and `--write-dir` wins (and
@@ -88,6 +88,18 @@ build/mw3 [install-dir] [options] [-nofmv] [-seasick] [-cdN]
   neither copied nor removed. Before Windows 10 1903 a destination's name must be
   plain ASCII (below, Names on Windows).
   `MW3_USUAL_FOLDER`, `MW3_LAUNCHER_MOVE_TO`, `MW3_LAUNCHER_MOVE_OLD`: for checks.
+- **Portable** (ours, 2026-11-30, for the tranche after 1.8.5; the kit's `rekit/portable.h` and
+  `docs/plan-portable.md`): on Windows a copy with `portable.txt` beside its program keeps its files in
+  `<program folder>\user-data` (`usual_folder`; `portable_at_start` is the first call in `program()` and
+  in mw3import, so the family record, old installs and `family_move` follow it), with no data-folder
+  pointer. Its first start copies in, never moves, the player's `pilots`, `configs` (saved
+  controls), `keys` and `settings.reg` from the usual folder, or from the folder MY DATA FOLDER's
+  pointer there names (read only). `mw3.cfg` stays out: it holds paths. It's done once (the kit's
+  `portable-copied.txt`) and said once in the menu corner and the log. A copy whose folder can't
+  be written uses the usual folder, and says why in the corner once for that copy
+  (`portable-unwritable-said.txt` in the usual folder names it) and in the log each start. Mac and
+  Linux ignore the file. Test: `mw3_portable_start_copies_the_saves_in_once` (the kit's test build
+  reads the mark on the Mac). Breaks: the portable usual folder, the pointer, the once-mark: caught.
 - **Names on Windows** (2026-11-06, a player's request to install anywhere):
   the code keeps names in UTF-8, as SDL gives them, and `fs::path`, `fopen` and
   the C runtime's `argv` read narrow strings in the ANSI code page. So every
@@ -588,6 +600,52 @@ is unread or set before use (module-starts.md). The gaps found while
 checking were mission-plan.md items 12 to 15 and 17; the 30 s c1m1 census
 now lists none. A key
 joins the table only with its equivalent or reason verified.
+
+## The family folder (ours; 2026-11-22)
+
+The games' user folders sit under one organisation folder, "BattleTech",
+since the family's games come from different studios: `BattleTech/MechWarrior
+3`, `BattleTech/Pirate's Moon`, the launcher's `BattleTech/games`, and the
+other family games' own (MW1 Remake, MW1 Rebuild, Inception). Up to 1.3.1 it
+was "MicroProse" (`MicroProse/BattleTech/games` for the launcher's).
+
+The first start of a package build moves a player's old folder across once
+(`mech3::data_folder::family_move`, over the setup kit's
+`rekit::move_once`, which the other family games call too):
+
+- A rename on the same drive: nothing copied, nothing merged. Only when the
+  old folder has something in it and the new one is missing or empty (as
+  SDL_GetPrefPath makes it). A new folder already in use is never touched;
+  the old one then stays as it is.
+- A pointer (`data-folder.txt`) is left in the old place naming the folder
+  in use, and the moved folder gets the data-folder marker, so an earlier
+  version of any of the games (a launcher not yet updated starting mw3pm,
+  say) still finds the same data. A folder whose pointer already led to
+  another drive keeps it, and the pointer left behind names that drive.
+- Saved paths in every family folder's `mw3.cfg` that named a moved folder
+  (`install=` of a disc install, the launcher's `pm_install=`) are made to
+  name it where it is now.
+- A rename that fails (a file in use on Windows) leaves the old folder in
+  use for that start and tries again at the next.
+- The launcher's games folder moves the same way (`games::root_moved`); its
+  `games_<key>=` paths follow, and the empty `MicroProse/BattleTech` and
+  `MicroProse` folders are removed (only when empty).
+- Pirate's Moon's folder inside MechWarrior 3's (2026-11-24). Up to 1.3.1 on
+  Windows the launcher started mw3pm with `<MechWarrior 3's
+  folder>/Pirate's Moon` (its path ended in a backslash, which `parent_path`
+  took off instead of the folder), so pilots, mods, music and saves of those
+  versions were not found by 1.3.2 and later. A package's start moves what the
+  right folder lacks out of it, once (`mech3::data_folder::adopt_nested`),
+  never over a file; with files in both, the right folder's stay, unless only
+  the nested one has pilots, whose files then change places with them.
+  `install`, `mod-merged` and each mod move whole, saved paths follow, logs
+  stay, and a folder moved by the player (a pointer) is left alone. Check:
+  `data_folder_adopts_pirates_moons_nested_folder`.
+
+A development build moves nothing (the developer's own folders): it uses the
+old folder while the new one is empty. `MW3_USUAL_FOLDER`, `--write-dir` and
+`MW3_GAMES_DIR` skip all of it. Tests: `data_folder_family_move_*`
+(mw3tests), the kit's `family_folder_*`.
 
 ## The engine's reports (our addition)
 
