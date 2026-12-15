@@ -518,6 +518,12 @@ add_library(enet STATIC
   third_party/enet/callbacks.c third_party/enet/compress.c third_party/enet/host.c third_party/enet/list.c
   third_party/enet/packet.c third_party/enet/peer.c third_party/enet/protocol.c third_party/enet/unix.c
   third_party/enet/win32.c)
+
+if(NOT EMSCRIPTEN)
+  add_library(mw3net STATIC src/frontend/sdl/net_enet.cpp)
+  target_include_directories(mw3net PUBLIC src)
+  target_link_libraries(mw3net PUBLIC enet)
+endif()
 target_include_directories(enet PUBLIC third_party/enet/include)
 target_compile_options(enet PRIVATE "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
 if(WIN32)
@@ -956,6 +962,11 @@ target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
+if(NOT EMSCRIPTEN)
+  target_sources(mw3tests PRIVATE tests/test_net_enet.cpp)
+  target_link_libraries(mw3tests PRIVATE mw3net)
+endif()
+
 add_executable(mw3geometry_checks tests/test_geometry_handoff.cpp)
 target_link_libraries(mw3geometry_checks PRIVATE mw3core)
 if(MSVC)
@@ -1074,14 +1085,13 @@ if(SDL3_FOUND)
     src/frontend/sdl/screenshot.cpp  # Ours (#781): owned PNG publication
     src/frontend/sdl/sdl_sound.cpp
     src/frontend/sdl/sdl_vfw.cpp
-    src/frontend/sdl/net_enet.cpp
     src/frontend/sdl/net_upnp.cpp
     src/frontend/sdl/sdl_child.cpp
     src/frontend/sdl/sdl_focus.cpp
     src/frontend/sdl/log_start.cpp
     src/frontend/sdl/editor_imgui.cpp
   )
-  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 enet miniupnpc rekit_sdl)  # rekit_sdl: the setup kit's pickers and helpers
+  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 mw3net miniupnpc rekit_sdl)  # rekit_sdl: the setup kit's pickers and helpers
   if(MSVC)
     target_compile_options(mw3sdl PRIVATE /EHsc)
   endif()
