@@ -34,10 +34,12 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "platform/terrain_tile.h"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/blast_tracker.hpp"
 #include "renderer/blast_sheet_images.hpp"
+#include "renderer/flame_brightness.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
 #include "renderer/native_surface_identity.hpp"
@@ -180,10 +182,12 @@ void check_device_fault_print() {
 }  // namespace
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"
+#include "renderer/world_rain.hpp"
 namespace {
 #include "local_light_checks.inc"
 #include "soft_edge_checks.inc"
 #include "missile_exhaust_checks.inc"
+#include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -2070,7 +2074,7 @@ void check_sealed_environment(SDL_Window *window,
     auto px_at = [&](const std::vector<uint32_t> &px, int x, int y) {
       return px[y * 32 + x];
     };
-    const platform::MissionIdentity sealed_ids[] = {{1, 2}, {1, 4}, {2, 5}};
+    const platform::MissionIdentity sealed_ids[] = {{1, 2}, {1, 4}};
     for (auto id : sealed_ids) {
       renderer->mission_changed(id);
       renderer->clear(true, 37, 89, 143);
@@ -4252,6 +4256,28 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 } // namespace
 
 #include "world_promotion_checks.inc"
+void check_terrain_tile_indices() {
+    constexpr double low = -2147483648.0, high = 2147483647.0;
+
+    // Valid inputs
+    require(::platform::terrain_tile_index(low * 40, 40) == low, "Low bound input did not map to low bound");
+    require(::platform::terrain_tile_index((high + 0.5) * 40, 40) == high, "High bound input did not map to high bound");
+    require(::platform::terrain_tile_index(-0.1, 40) == -1, "Negative input did not map to -1");
+    require(::platform::terrain_tile_index(0, 40) == 0, "Zero input did not map to zero");
+    require(::platform::terrain_tile_index(40, 40) == 1, "Positive input did not map to 1");
+
+    // Invalid inputs
+    for (double value : {(low - 1.0) * 40.0, (high + 1.0) * 40.0, -1e300, 1e300, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        bool refused = false;
+        try {
+            (void)::platform::terrain_tile_index(value, 40.0);
+        } catch (const std::runtime_error &) {
+            refused = true;
+        }
+        require(refused, "Invalid terrain tile input was accepted");
+    }
+}
+
 #include "geometry_checks.inc"
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
@@ -4398,7 +4424,7 @@ void check_hemisphere_interior() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
-  for (const char *mission_id : {"c1m1", "c2m2", "c2m4", "c3m5"}) {
+  for (const char *mission_id : {"c1m1", "c2m2", "c2m4"}) {
     auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
                                          true, false, nullptr, mission_id);
     // An outdoor profile with an Interior source isolates the source gate
@@ -4431,7 +4457,7 @@ void check_hemisphere_sealed_missions() {
               !mw34::sun::hemisphere_mission_requested(false, true, "c1m1") &&
               !mw34::sun::hemisphere_mission_requested(true, false, "c1m1"),
           "Hemisphere mission admission must require the flag and a campaign profile");
-  for (const char *mission_id : {"c2m2", "c2m4", "c3m5"}) {
+  for (const char *mission_id : {"c2m2", "c2m4"}) {
     require(sealed_mission(mission_id), "Sealed hemisphere fixture must use a sealed id");
     auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
                                          true, false, nullptr, mission_id);
@@ -4449,7 +4475,7 @@ void check_hemisphere_sealed_missions() {
         settings.ambient * settings.ambient_color[2], 0.f};
     require(!settings.hemisphere && uniform.hemisphere == std::array<float, 4>{} &&
                 uniform.ambient == flat_ambient,
-            "All three sealed ids must retain flat ambient with the flag on");
+            "All sealed ids must retain flat ambient with the flag on");
   }
   std::fprintf(stderr, "check_hemisphere_sealed_missions: passed\n");
 }
@@ -4597,7 +4623,7 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1088 &&
+  require(sizeof(mw34::sun::Uniform) == 1104 &&
               offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
@@ -4616,7 +4642,8 @@ void check_campaign_lighting_and_policy() {
       {"c1m1", 3.20f, .40f}, {"c1m2", .90f, .16f}, {"c1m3", .50f, .45f},
       {"c1m4", 2.15f, .42f}, {"c2m1", 2.50f, .39f}, {"c2m3", 1.26f, .65f},
       {"c3m1", 1.80f, .32f}, {"c3m2", 1.78f, .42f}, {"c3m3", 2.41f, .43f},
-      {"c3m4", .99f, .27f}, {"c3m6", .90f, .25f}, {"c4m1", .30f, .31f},
+      {"c3m4", .99f, .27f}, {"c3m5", .90f, .25f}, {"c3m6", .90f, .25f},
+      {"c4m1", .30f, .31f},
       {"c4m2", .60f, .38f}, {"c4m3", .75f, .35f}, {"c4m4", 2.40f, .34f},
       {"c4m5", 2.89f, .35f}, {"c4m6", 2.64f, .39f}, {"t1m1", 2.40f, .40f},
       {"t1m2", 2.30f, .42f}, {"t1m3", .65f, .60f}, {"t1m4", 2.65f, .40f}};
@@ -4805,7 +4832,7 @@ void check_campaign_lighting_and_policy() {
                   same_all_settings(lighting_off, lighting_off_before),
               "Disabled lighting must not accept test override");
       for (const std::string_view rejected_id :
-           {"", "unknown", "c2m2", "c2m4", "c3m5"}) {
+           {"", "unknown", "c2m2", "c2m4"}) {
         const auto resolved = resolve_mission_lighting(rejected_id);
         const auto before =
             mission_sun_settings(base, resolved, true, false, nullptr,
@@ -5095,7 +5122,7 @@ void check_campaign_lighting_and_policy() {
     float shadow_lift;
   } sdr_missions[] = {
       {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}, {"c2m2", 1.4f, .78f},
-      {"c2m4", 1.4f, .78f}, {"c3m5", .4636f, .78f}, {"c3m6", .8333333f, 0.f},
+      {"c2m4", 1.4f, .78f}, {"c3m5", .8333333f, 0.f}, {"c3m6", .8333333f, 0.f},
       {"c4m1", .2717f, .78f}, {"c4m2", .1237f, .78f}};
   for (const auto &[id, multiplier, shadow_lift] : sdr_missions) {
       const auto mission = resolve_mission_lighting(id);
@@ -5115,13 +5142,13 @@ void check_campaign_lighting_and_policy() {
           "Extra SDR ambient reached a daytime mission");
   platform::prepared::EnvironmentSelection low_light_pack{};
   low_light_pack.mission_ambient.emplace(
-      "c3m5", platform::prepared::MissionAmbientOverride{{.2f, .3f, .4f}, .25f});
-  const auto packed_interior = mission_sun_settings(base, resolve_mission_lighting("c3m5"), true,
-                                                    false, &low_light_pack, "c3m5");
+      "c2m4", platform::prepared::MissionAmbientOverride{{.2f, .3f, .4f}, .25f});
+  const auto packed_interior = mission_sun_settings(base, resolve_mission_lighting("c2m4"), true,
+                                                    false, &low_light_pack, "c2m4");
   require(std::abs(mw34::sun::display_ambient(packed_interior, true, false).ambient -
-                   (.25f * 1.2f * .4636f)) < 1e-6f &&
+                   (.25f * 1.2f * 1.4f)) < 1e-6f &&
               packed_interior.strength == 0.f,
-          "Hangar SDR ambient did not scale the pack override or gained directional light");
+          "Sealed interior SDR ambient did not scale the pack override or gained directional light");
   const auto bridgehead = mission_sun_settings(base, resolve_mission_lighting("c1m3"), true, false);
   require(bridgehead.strength == .50f, "Bridgehead moonlight intensity changed");
   const auto training = resolve_mission_lighting("t1m1");
@@ -5348,8 +5375,8 @@ void check_campaign_lighting_and_policy() {
   }
 
   // 3. Sealed policy independent of potentially contradictory profile input
-  // Sealed missions: c2m2, c2m4, c3m5
-  for (const char *sealed_id : {"c2m2", "c2m4", "c3m5"}) {
+  // Sealed missions: c2m2, c2m4
+  for (const char *sealed_id : {"c2m2", "c2m4"}) {
     require(sealed_mission(sealed_id) == true,
             "Expected sealed mission identity");
     const auto sealed_res = resolve_mission_lighting(sealed_id);
@@ -5406,14 +5433,17 @@ void check_campaign_lighting_and_policy() {
     require(mission_sky_source(id) == SkySource::Twilight,
             "Expected Twilight sky source");
   }
-  // ClearNight: c3m6
-  require(mission_sky_source("c3m6") == SkySource::ClearNight,
-          "c3m6 must be ClearNight");
+  // ClearNight: c3m5
+  require(mission_sky_source("c3m5") == SkySource::ClearNight,
+          "c3m5 must be ClearNight");
+  // CloudyNight: c3m6
+  require(mission_sky_source("c3m6") == SkySource::CloudyNight,
+          "c3m6 must be CloudyNight");
   // DustHaze: c2m3
   require(mission_sky_source("c2m3") == SkySource::DustHaze,
           "c2m3 must be DustHaze");
-  // Interior: c2m2, c2m4, c3m5
-  for (const char *id : {"c2m2", "c2m4", "c3m5"}) {
+  // Interior: c2m2, c2m4
+  for (const char *id : {"c2m2", "c2m4"}) {
     require(mission_sky_source(id) == SkySource::Interior,
             "Expected Interior sky source");
   }
@@ -5459,8 +5489,37 @@ void check_campaign_lighting_and_policy() {
           "c2m2 interior metrics mismatch");
 
   const auto *c3m5 = find_builtin_environment("c3m5");
-  require(c3m5 && c3m5->env_lights.size() == 4 && c3m5->is_interior,
-          "c3m5 interior light emitters mismatch");
+  const auto c3m5_res = resolve_mission_lighting("c3m5");
+  const auto c3m5_settings =
+      mission_sun_settings(base, c3m5_res, true, false, nullptr, "c3m5");
+  require(c3m5 && !sealed_mission("c3m5") && !c3m5->is_interior &&
+              c3m5->env_lights.size() == 4 && c3m5->azimuth == 140.0f &&
+              c3m5->elevation == 38.0f && c3m5->disc_width == 4.0f &&
+              c3m5->rain_intensity == 0.0f && c3m5->wet_reflection == 0.0f &&
+              !c3m5_res.policy.inside && !c3m5_res.policy.suppress_sun &&
+              !c3m5_res.policy.suppress_sky &&
+              c3m5_res.policy.sky_source == SkySource::ClearNight &&
+              c3m5_settings.azimuth == 140.0f &&
+              c3m5_settings.elevation == 38.0f &&
+              c3m5_settings.disc_width == 4.0f &&
+              c3m5_settings.sky_source ==
+                  static_cast<float>(SkySource::ClearNight),
+          "c3m5 clear-night outdoor profile or light emitters mismatch");
+
+  const auto *c3m6 = find_builtin_environment("c3m6");
+  const auto c3m6_res = resolve_mission_lighting("c3m6");
+  const auto c3m6_settings =
+      mission_sun_settings(base, c3m6_res, true, false, nullptr, "c3m6");
+  require(c3m6 && !c3m6->is_interior && c3m6->azimuth == 140.0f &&
+              c3m6->elevation == 77.0f && c3m6->disc_width == 4.0f &&
+              c3m6->rain_intensity == 0.55f && c3m6->wet_reflection == 0.0f &&
+              c3m6_res.policy.sky_source == SkySource::CloudyNight &&
+              c3m6_settings.azimuth == 140.0f &&
+              c3m6_settings.elevation == 77.0f &&
+              c3m6_settings.disc_width == 4.0f &&
+              c3m6_settings.sky_source ==
+                  static_cast<float>(SkySource::CloudyNight),
+          "c3m6 cloudy-night rain profile mismatch");
 
   const auto *c4m1 = find_builtin_environment("c4m1");
   require(c4m1 && c4m1->env_lights.size() == 3 && c4m1->volcanic_ash == 0.75f &&
@@ -6144,6 +6203,8 @@ int main(int argc, char **argv) {
     check_soft_sprite_edges();
     check_missile_exhaust();
     check_missile_exhaust_policy();
+    check_world_rain();
+    check_world_rain_policy();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
@@ -6242,6 +6303,7 @@ int main(int argc, char **argv) {
     else if (ultrawide_check)
       check_ultrawide(window, backend);
     else if (geometry_check) {
+      check_terrain_tile_indices();
       check_radial_world_visibility();
       check_radial_model_views(window, backend);
       check_campaign_fog_color();

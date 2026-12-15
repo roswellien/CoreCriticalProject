@@ -478,6 +478,35 @@ class ReviewLifecycleTests(unittest.TestCase):
             for name in review.PROVIDERS
         }
 
+    def test_numbered_patch_lines(self):
+        patch = (
+            "@@ -1,2 +4,2 @@\n-deleted\n context\n+\n"
+            "@@ -9 +12 @@\n-old\n+42: text\n\\ No newline at end of file"
+        )
+        files = [{"filename": "src/a.py", "status": "modified", "patch": patch}]
+        packet, _, encoded, lines = review.build_review_packet(self.pull, files, 10)
+        self.assertEqual(
+            packet["changed_files"][0]["patch"],
+            "@@ -1,2 +4,2 @@\n-deleted\n4: context\n5:+\n"
+            "@@ -9 +12 @@\n-old\n12:+42: text\n\\ No newline at end of file",
+        )
+        self.assertEqual(lines["src/a.py"], frozenset({4, 5, 12}))
+        # A number embedded in source text must not authorize a citation.
+        finding = {**REVIEW["findings"][0], "line": 42}
+        with self.assertRaisesRegex(domain.AutomationError, "finding_line_not_in_patch"):
+            review.validate_review_output({**REVIEW, "findings": [finding]}, lines)
+        payload = encoded.decode()
+        self.assertEqual(review.build_openai_payload(MODEL, payload)["input"], payload)
+        mistral = review.build_mistral_payload(MODEL, payload)
+        self.assertEqual(mistral["messages"][1]["content"], payload)
+
+    def test_numbered_packet_overflow(self):
+        patch = "@@ -0,0 +1,20000 @@\n" + "\n".join(["+x"] * 20000)
+        files = [{"filename": "src/a.py", "status": "modified", "patch": patch}]
+        with self.assertRaisesRegex(domain.AutomationError, "review_packet_too_large"):
+            review.build_review_packet(self.pull, files, 10)
+        self.assertEqual(self.calls, [])
+
     def test_no_default_dollar_cap_and_bounded_large_packet(self):
         env = {}
         for name in review.PROVIDERS:

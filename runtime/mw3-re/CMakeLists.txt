@@ -47,8 +47,12 @@ endif()
 # The rebuilt game and engine. No platform or engine types in here: the front end
 # (SDL3, with Godot as the fallback) talks to it through src/platform.
 add_library(cc_geometry_resources STATIC
-  src/frontend/core_critical/renderer/geometry/resource.cpp)
+  src/frontend/core_critical/renderer/geometry/resource.cpp
+  src/frontend/core_critical/renderer/geometry/terrain_detail.cpp)
 target_compile_features(cc_geometry_resources PUBLIC cxx_std_17)
+# The setup kit's tinfl (miniz's inflate, extern/re-setup-kit) inflates the
+# terrain sidecars' meshes (#1011).
+target_link_libraries(cc_geometry_resources PRIVATE rekit)
 if(MSVC)
   target_compile_options(cc_geometry_resources PRIVATE /EHsc)
 endif()
@@ -102,6 +106,7 @@ add_library(mw3core STATIC
   src/mech3/replay_hooks.cpp  # ours (#289): what a 3D replay changes in the game's frame
   src/gamez/zmodel/gmod_cockpit.cpp
   src/gamez/zmodel/gmod_geometry.cpp
+  src/gamez/zmodel/gmod_detail.cpp
   src/platform/prepared_visuals.cpp
   src/platform/prepared_hud.cpp
   src/platform/prepared_menu_background.cpp
@@ -957,6 +962,14 @@ if(MSVC)
   target_compile_options(mw3geometry_checks PRIVATE /EHsc)
 endif()
 add_test(NAME mw3geometry_checks COMMAND mw3geometry_checks)
+# Draw-only terrain sidecars, one per operation world (#1011).
+add_executable(mw3terrain_detail_checks tests/test_terrain_detail.cpp)
+target_link_libraries(mw3terrain_detail_checks PRIVATE cc_geometry_resources)
+target_include_directories(mw3terrain_detail_checks PRIVATE src)
+if(MSVC)
+  target_compile_options(mw3terrain_detail_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3terrain_detail_checks COMMAND mw3terrain_detail_checks)
 # The HD movie decoder on a clip it makes itself (#559); 77, CTest's skip,
 # when this Windows can't encode H.264/AAC.
 if(WIN32)
