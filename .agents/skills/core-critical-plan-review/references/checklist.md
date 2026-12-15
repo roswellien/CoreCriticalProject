@@ -55,7 +55,9 @@ earlier read misses what the fixes changed.
    that the spec didn't ask for? Do any steps depend on each other in a
    circle? Does the overview contradict a step? Is each code step one commit
    that leaves the build and tests passing on its own, so nothing only works
-   once a later step lands?
+   once a later step lands? Does a step guard, copy or buffer state to protect
+   it, when that state is a local the function already discards on an early
+   exit? Check where it's declared; a local needs no guard.
 6. **Security and distribution:** does any step risk committing original game
    media, generated game code, private build outputs, credentials or signing
    material, or staging files by folder instead of by name? Does each step with

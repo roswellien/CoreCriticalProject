@@ -1,4 +1,5 @@
 #include "terrain_detail.hpp"
+#include "../../../../platform/terrain_tile.h"
 
 #include <algorithm>
 #include <chrono>
@@ -211,6 +212,12 @@ std::shared_ptr<DetailMesh> parse_mesh(const std::vector<unsigned char> &block,
     auto mesh = std::make_shared<DetailMesh>();
     read_floats(reader, mesh->positions,
                 bounded_count(reader, kMaxRefinedCount, "position count for " + name));
+    // Reject unusable coordinates here so the game falls back to stock
+    // terrain before anything cuts shadow tiles from them.
+    for (std::size_t i = 0; i < mesh->positions.size(); i += 3) {
+        ::platform::terrain_tile_index(mesh->positions[i], kTerrainShadowTileSize);
+        ::platform::terrain_tile_index(mesh->positions[i + 2], kTerrainShadowTileSize);
+    }
     read_floats(reader, mesh->normals,
                 bounded_count(reader, kMaxRefinedCount, "normal count for " + name));
     mesh->polygons.resize(header.polygon_count);
@@ -399,7 +406,7 @@ struct TerrainDetail::Shared {
             checking += Clock::now() - at;
 
             at = Clock::now();
-            mesh->shadow_tiles = shadow_tiles(*mesh, kShadowTileSize, kShadowTileCorners);
+            mesh->shadow_tiles = shadow_tiles(*mesh, kTerrainShadowTileSize, kShadowTileCorners);
             cutting += Clock::now() - at;
             meshes.emplace_back(found->second.slot, std::move(mesh));
         }
@@ -498,18 +505,21 @@ void TerrainDetail::prefetch(const std::vector<ModelIdentity> &world) const {
 
 std::shared_ptr<const DetailSlot> TerrainDetail::find(const char *name, const float *positions,
                                                       std::uint32_t position_count,
-                                                      std::uint32_t polygon_count) const {
+                                                      std::uint32_t polygon_count,
+                                                      std::uintptr_t node_id) const {
     if (!name || !shared_)
         return {};
     // Every file's model of this name is checked, so the ones from other
     // operation worlds are marked unmatched and stop casting shadows.
+    // Different nodes can share a name within one world: only the node that
+    // matched a model can retire its shadow when its geometry changes.
     std::shared_ptr<const DetailSlot> chosen;
     for (std::size_t index = 0; index < shared_->files.size(); ++index) {
         File &file = shared_->files[index];
         const auto found = file.models.find(name);
         if (found == file.models.end())
             continue;
-        const Model &model = found->second;
+        Model &model = found->second;
         bool failed;
         {
             std::lock_guard<std::mutex> lock(shared_->mutex);
@@ -521,8 +531,11 @@ std::shared_ptr<const DetailSlot> TerrainDetail::find(const char *name, const fl
         if (matches) {
             request(index);
             chosen = model.slot;
+            model.matched_node = node_id;
+            model.slot->matched.store(true, std::memory_order_release);
+        } else if (model.matched_node == node_id) {
+            model.slot->matched.store(false, std::memory_order_release);
         }
-        model.slot->matched.store(matches, std::memory_order_release);
     }
     return chosen;
 }
@@ -541,7 +554,7 @@ std::vector<ShadowTile> shadow_tiles(const DetailMesh &mesh, double tile_size,
     if (tile_size <= 0 || max_corners < 3)
         throw std::invalid_argument("Terrain detail: invalid shadow tile size");
     // Triangle corners' position indices per tile.
-    std::map<std::pair<long, long>, std::vector<std::uint32_t>> tiles;
+    std::map<std::pair<std::int32_t, std::int32_t>, std::vector<std::uint32_t>> tiles;
     for (const auto &triangles : mesh.polygons)
         for (std::size_t first = 0; first + 2 < triangles.size(); first += 3) {
             double centre_x = 0, centre_z = 0;
@@ -550,8 +563,8 @@ std::vector<ShadowTile> shadow_tiles(const DetailMesh &mesh, double tile_size,
                 centre_x += corner[0] / 3.0;
                 centre_z += corner[2] / 3.0;
             }
-            auto &tile = tiles[{long(std::floor(centre_x / tile_size)),
-                                long(std::floor(centre_z / tile_size))}];
+            auto &tile = tiles[{::platform::terrain_tile_index(centre_x, tile_size),
+                                ::platform::terrain_tile_index(centre_z, tile_size)}];
             for (int k = 0; k < 3; ++k)
                 tile.push_back(triangles[first + k].position);
         }

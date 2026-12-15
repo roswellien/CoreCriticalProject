@@ -21,6 +21,8 @@
 // never changed.
 namespace cc::geometry {
 
+inline constexpr double kTerrainShadowTileSize = 40.0;
+
 struct DetailCorner {
     std::uint32_t position{}, normal{};
     float u{}, v{};
@@ -59,9 +61,8 @@ struct DetailMesh {
 // `max_corners` corners. Used for terrain sun shadow casters.
 std::vector<ShadowTile> shadow_tiles(const DetailMesh &mesh, double tile_size,
                                      std::size_t max_corners);
-// The tile size and piece limit the loader cuts with: 40 m tiles, and at most
+// The piece limit the loader cuts with (kTerrainShadowTileSize tiles): at most
 // 65535 corners a piece (one shadow caster's vertex buffer).
-constexpr double kShadowTileSize = 40.0;
 constexpr std::size_t kShadowTileCorners = 65535;
 
 // One sidecar model's state, shared by the game thread (which matches
@@ -138,7 +139,8 @@ class TerrainDetail {
     // then. Game thread only.
     std::shared_ptr<const DetailSlot> find(const char *name, const float *positions,
                                            std::uint32_t position_count,
-                                           std::uint32_t polygon_count) const;
+                                           std::uint32_t polygon_count,
+                                           std::uintptr_t node_id = 0) const;
 
     // Waits until the loading thread has nothing left to do. For checks.
     void wait_until_idle() const;
@@ -147,6 +149,7 @@ class TerrainDetail {
     struct Model {
         std::vector<float> source_positions;
         std::uint32_t polygon_count{};
+        std::uintptr_t matched_node{};  // Game thread only. Never dereferenced.
         std::shared_ptr<DetailSlot> slot = std::make_shared<DetailSlot>();
     };
     // A file's size and last write time, to notice it changed after startup.

@@ -279,6 +279,14 @@ load_cockpit(const sdlfe::PreparedCockpitBinding &binding,
                       " bytes");
     auto marks_payload = ::platform::prepared::read_pack_payload(files, binding.marks);
     resolve_marks(cockpit, read_cockpit_marks(read_all(*marks_payload.input)));
+    for (const auto &[slot, index] : cockpit.screens) {
+        if (slot >= 3) // Only slots 0-2 can show a stock animation's frame.
+            continue;
+        auto flipped = cockpit.mesh.batches[index];
+        for (auto &vertex : flipped.vertices)
+            vertex[7] = 1.f - vertex[7];
+        cockpit.native_screen_batches.emplace(index, std::move(flipped));
+    }
 
     if (binding.normals) {
         auto normals_payload = ::platform::prepared::read_pack_payload(files, *binding.normals);
@@ -734,6 +742,7 @@ PreparedCockpits::draw(const Cockpit &cockpit, const ::platform::ModelDrawContex
                                   live.screen_textures[slot].handle >= 0;
             auto draw = batch_draw(index, animated);
             if (animated) {
+                draw.batch = &cockpit.native_screen_batches.at(index);
                 draw.native_texture = live.screen_textures[slot].handle;
                 draw.native_address_u = live.screen_textures[slot].address_u;
                 draw.native_address_v = live.screen_textures[slot].address_v;

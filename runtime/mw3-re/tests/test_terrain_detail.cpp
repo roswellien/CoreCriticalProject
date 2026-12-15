@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -37,6 +38,10 @@ struct SidecarModel {
     std::string name;
     float y = 0;
     std::uint32_t triangles = 1;
+    // When set, the bits written in place of the first refined position's
+    // coordinate on `bad_axis` (0 x, 2 z), checksummed like any other value.
+    std::uint32_t bad_bits = 0;
+    int bad_axis = 0;
 };
 
 class Writer {
@@ -97,7 +102,10 @@ std::string write_sidecar(const std::string &file_name, const std::vector<Sideca
             writer.f32(value);
         Writer mesh;
         mesh.u32(3); // refined positions
-        for (float value : triangle_positions(model.y))
+        auto refined = triangle_positions(model.y);
+        if (model.bad_bits)
+            std::memcpy(&refined[std::size_t(model.bad_axis)], &model.bad_bits, sizeof(float));
+        for (float value : refined)
             mesh.f32(value);
         mesh.u32(1); // normals
         for (float value : {0.f, 1.f, 0.f})
@@ -142,6 +150,35 @@ bool throws(const std::vector<std::string> &paths) {
         return true;
     }
     return false;
+}
+
+void same_name_in_one_world() {
+    const auto first = write_sidecar("cc-terrain-detail-one.bin", {{"g0001", 0, 2}});
+    std::vector<std::string> errors;
+    const auto detail = TerrainDetail::load({first}, [&](bool error, const std::string &message) {
+        if (error)
+            errors.push_back(message);
+    });
+    check(detail.file_count() == 1 && detail.model_count() == 1, "sidecar is read");
+
+    // Node 17 at height 0 matches.
+    const auto first_world = triangle_positions(0);
+    const auto slot = detail.find("g0001", first_world.data(), 3, 1, 17);
+    detail.wait_until_idle();
+    check(slot && slot->mesh() && slot->mesh()->polygons[0].size() == 2 * 3,
+          "the matching operation's mesh is chosen");
+    check(detail.slots()[0]->matched, "the drawn operation's model is matched");
+
+    // An unrelated node of the same name, 23, at height 99.
+    const auto other_world = triangle_positions(99);
+    check(!detail.find("g0001", other_world.data(), 3, 1, 23), "an unknown model draws original");
+    check(detail.slots()[0]->matched, "an unrelated node cannot clear the matched shadow");
+
+    // Node 17 again, changed (a crater).
+    check(!detail.find("g0001", other_world.data(), 3, 1, 17),
+          "a changed owner draws original terrain");
+    check(!detail.slots()[0]->matched, "the changed owner retires its shadow");
+    check(errors.empty(), "no errors in one world");
 }
 
 void same_name_in_two_operations() {
@@ -250,6 +287,27 @@ void a_mesh_corrupted_in_place_draws_original() {
     check(errors.size() == 1, "a corrupted mesh is reported as an error");
 }
 
+void a_coordinate_out_of_tile_range_draws_original() {
+    // A refined coordinate that is NaN or too large for a shadow tile index,
+    // in an otherwise valid file: the full check refuses the file.
+    for (std::uint32_t bits : {0x7fc00000u, 0x7f7fffffu, 0xff7fffffu}) {
+        for (int axis : {0, 2}) {
+            const auto path = write_sidecar("cc-terrain-detail-range.bin", {{"g0001", 0, 1, bits, axis}});
+            std::vector<std::string> errors;
+            const auto detail = TerrainDetail::load({path}, [&](bool error, const std::string &message) {
+                if (error)
+                    errors.push_back(message);
+            });
+            const auto world = triangle_positions(0);
+            check(!find_loaded(detail, "g0001", world),
+                  "a coordinate out of range draws the original terrain");
+            check(errors.size() == 1, "a coordinate out of range is reported as an error");
+            for (const auto &slot : detail.slots())
+                check(!slot->mesh(), "no mesh with a coordinate out of range is published");
+        }
+    }
+}
+
 void prefetch_loads_the_world_before_any_draw() {
     // The world's models, as a loaded mission has them: only their contents
     // pick the sidecar, and nothing is drawn yet.
@@ -306,10 +364,12 @@ void shadow_tiles_split_large_tiles() {
 } // namespace
 
 int main() {
+    same_name_in_one_world();
     same_name_in_two_operations();
     a_file_broken_after_startup_draws_original();
     a_file_rewritten_after_startup_draws_original();
     a_mesh_corrupted_in_place_draws_original();
+    a_coordinate_out_of_tile_range_draws_original();
     prefetch_loads_the_world_before_any_draw();
     bad_files_are_refused_at_startup();
     shadow_tiles_split_large_tiles();

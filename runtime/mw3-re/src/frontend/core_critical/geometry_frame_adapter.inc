@@ -10,10 +10,10 @@ void note_cpu_model_geometry() override {
 }
 std::shared_ptr<const cc::geometry::DetailSlot>
 detailed_model_slot(const char *node_name, const float *positions, uint32_t position_count,
-                    uint32_t polygon_count) const override {
+                    uint32_t polygon_count, std::uintptr_t node_id) const override {
   if (terrain_detail_.empty())
     return {};
-  auto slot = terrain_detail_.find(node_name, positions, position_count, polygon_count);
+  auto slot = terrain_detail_.find(node_name, positions, position_count, polygon_count, node_id);
   if (slot)
     ++terrain_detail_models_;
   return slot;

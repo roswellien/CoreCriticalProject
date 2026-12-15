@@ -64,6 +64,7 @@
 #include "shadow_anchor.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
+#include "world_rain.hpp"
 #include "sun_model_vert.h"
 #include "sun_shadow_vert.h"
 #include "sun_tl_vert.h"
@@ -174,9 +175,12 @@ struct TlPush {
   // fade distance, zero unless the draw keeps kSoftEdgeFlag; z the fireball
   // brightness, read only with kFireballFlag.
   std::array<float, 4> soft_edge;
+  // The wet screen pass only (#997): rows 1 and 2 of the camera with the eye's
+  // y and z in w. Row 0 and the eye's x go in Push::factor.
+  std::array<float, 4> wet_camera1, wet_camera2;
 };
-static_assert(sizeof(TlPush) == 96 && offsetof(TlPush, radial_projection) == 64 &&
-              offsetof(TlPush, soft_edge) == 80);
+static_assert(sizeof(TlPush) == 128 && offsetof(TlPush, radial_projection) == 64 &&
+              offsetof(TlPush, soft_edge) == 80 && offsetof(TlPush, wet_camera1) == 96);
 using ModelVertex = cc::geometry::Vertex;
 static_assert(sizeof(ModelVertex) == 32);
 struct ModelGeometry {
@@ -293,6 +297,19 @@ struct Draw {
   bool prepared_model{};
   DrawProducer producer{};
   DrawStableKey stable_key{};
+  // Ours (#997): the world rain's cockpit glass. The scene's colour is copied
+  // just before this draw, so its shader can show the world bent through the
+  // water on the glass.
+  bool scene_color{};
+  // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
+  // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
+  // wetness, puddles and rain clock it draws with.
+  bool wet_pass{};
+  // The effects reflection pass: the scene colour is copied again just
+  // before it (after every effect), into the second copy.
+  bool effects_color{};
+  std::array<float, 12> wet_camera{};
+  std::array<float, 4> wet_state{};
 };
 // True when a draw's normal map uses the mech normal strength rather than the
 // ground strength: prepared mech draws on any geometry path, and non-world
@@ -318,6 +335,13 @@ struct Scene {
   std::uint64_t world_frame{}, world_generation{}, world_context{};
   std::array<float, 3> world_eye{};
   bool world_eye_valid{};
+  // Ours (#997): how wet the world is this scene (0 dry, or world rain off).
+  float world_wetness{};
+  // The rain clock in seconds, wrapped to keep float precision (the wet
+  // layer's moving streams and the puddles' ripples).
+  float world_rain_clock{};
+  // The lightning's light: flash (0 none), azimuth and elevation in degrees.
+  std::array<float, 3> lightning{};
   // Private authored-fixture capture. Mode 1 packs the actual fragment UV in
   // four raw bytes; production guest color remains the ordinary RGB565 copy.
   unsigned pom_diagnostic_mode{};
@@ -1422,6 +1446,7 @@ public:
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
   std::uint64_t soft_depth_copy_count{}; // depth copies for soft sprite edges (#892)
+  std::uint64_t scene_color_copy_count{}; // colour copies for the world rain's glass (#997)
   // Ours (#1003, prototype): terrain that casts sun shadows. The game draws
   // terrain on its CPU path, which only receives the sun shadow map; these
   // world-space copies of the draw-only terrain meshes are drawn into the map
@@ -2107,7 +2132,11 @@ private:
       std::memcpy(up, s.color.data(), colorBytes);
     if (upload_in)
       mw34::depth::upload(up + depthOffset, s.depth.data(), size_t(pixels));
-    const auto &environment = lighting_settings;
+    // Ours (#997): a lightning flash briefly lights the world in place of the
+    // sun, from the strike's direction, so its shadows fall away from it; the
+    // whole sky and the fill light brighten with it.
+    const mw34::sun::Settings environment =
+        mw34::world_rain::with_lightning(lighting_settings, s.lightning);
 
     if (!s.vertices.empty())
       std::memcpy(vertexBuffer.mapped, s.vertices.data(), s.vertices.size());
@@ -2503,6 +2532,17 @@ private:
               !draw.condition_schematic && !draw.geometry_debug_normals) {
             u.surface_parameters = draw.surface_parameters;
             u.surface_eye = draw.surface_eye;
+          }
+          // World rain (#997): the wet layer, with how much this surface soaks up.
+          if (s.world_wetness > 0.f && !draw.sky && !draw.key.blend) {
+            float porosity = uses_mech_normals(draw) ? mw34::world_rain::kMechPorosity
+                                                     : mw34::world_rain::kGroundPorosity;
+            if (draw.surface_parameters[3] > .5f)
+              porosity = mw34::world_rain::material_porosity(draw.surface_parameters[0],
+                                                             draw.surface_parameters[2]);
+            // w 2 marks a mech, whose surface moves through the world.
+            u.wet = {s.world_wetness, porosity, s.world_rain_clock,
+                     uses_mech_normals(draw) ? 2.f : 1.f};
           }
           height_uniform(s, draw, draw_heights[at], u);
           if (skyEyeValid) {
@@ -2941,6 +2981,21 @@ private:
               VK_IMAGE_ASPECT_DEPTH_BIT);
       softDepthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+    // The same for the scene colour copy (#997), bound beside it.
+    if (sceneColorImage.image && sceneColorLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      barrier(sceneColorImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      sceneColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    if (effectsColorImage.image && effectsColorLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      barrier(effectsColorImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      effectsColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     VkRenderPassBeginInfo rb{};
     rb.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rb.renderPass = renderPass;
@@ -3006,6 +3061,53 @@ private:
       soft_depth_current = true;
       ++soft_depth_copies;
       ++soft_depth_copy_count;
+    };
+    // Ours (#997): the scene's colour so far, for the world rain's cockpit
+    // glass to refract. Once per scene, just before the glass draw.
+    bool scene_color_copied = false;
+    bool effects_color_copied = false;
+    const auto copy_color_into = [&](Image &target, VkImageLayout &layout) {
+      f.vkCmdEndRenderPass(cmd);
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      VkImageCopy region{};
+      region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.extent = {rw, rh, 1};
+      f.vkCmdCopyImage(cmd, colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+      f.vkCmdSetViewport(cmd, 0, 1, &vp);
+    };
+    const auto copy_scene_color = [&] {
+      copy_color_into(sceneColorImage, sceneColorLayout);
+      scene_color_copied = true;
+      ++scene_color_copy_count;
+    };
+    // The wet screen pass's effects reflection (#997) reflects the light the
+    // effects added: the scene just after the wet pass is kept in the second
+    // copy, and the first copy is taken again once every effect is drawn.
+    bool wet_pass_drawn = false;
+    const auto copy_after_wet_pass = [&] { copy_color_into(effectsColorImage, effectsColorLayout); };
+    const auto copy_after_effects = [&] {
+      copy_color_into(sceneColorImage, sceneColorLayout);
+      effects_color_copied = true;
     };
     const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
         reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
@@ -3108,6 +3210,17 @@ private:
         else
           soft_edge = false;
       }
+      // Ours (#997): the glass refracts what was drawn before it. Without the
+      // copy (no soft edges possible) its shader shows only a faint film.
+      // The wet pass sampled the scene before the rain. Refresh it for the glass.
+      if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass))
+        copy_scene_color();
+      // Without the wet pass's copy there is nothing to compare with: no
+      // effects reflection this scene.
+      if (d.effects_color && !(soft_edge && effectsColorImage.image && wet_pass_drawn))
+        continue;
+      if (d.effects_color && !effects_color_copied)
+        copy_after_effects();
       // Any depth this draw writes is missing from the copy until the next one.
       if (d.key.zenable && d.key.zwrite)
         soft_depth_current = false;
@@ -3207,7 +3320,7 @@ private:
           f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
           boundVertices = vertexBuffer.buffer;
         }
-        TlPush tl{d.push, {}, {}};
+        TlPush tl{d.push, {}, {}, {}, {}};
         tl.soft_edge[2] = mw34::soft_edges::kFireballBrightness;
         if (soft_edge && view.projection.near_z > 0 && std::isfinite(view.projection.near_z)) {
           tl.soft_edge[0] = view.projection.near_z;
@@ -3232,6 +3345,27 @@ private:
             tl.base.target[3] = p.near_z / radial_far;
           }
         }
+        if (d.wet_pass) {
+          const auto &c = d.wet_camera;
+          // Row 0 goes in the texture factor, which an untextured rain draw
+          // never reads (the range fog's radial_projection must stay as set:
+          // the radial test reads it on every draw).
+          tl.base.factor[0] = c[0], tl.base.factor[1] = c[1], tl.base.factor[2] = c[2];
+          tl.base.factor[3] = c[9];
+          // No range test: the pass lies far beyond the draw distance on
+          // purpose (to sort first) and covers the near world too.
+          tl.radial_projection = {};
+          tl.base.target[3] = 0;
+          // Where the sky dome begins (an untextured rain draw has no fog,
+          // so its fog colour slot is free).
+          tl.base.fog[0] = float(std::max(bridge_config.draw_distance, 400u)) * 1.1f;
+          tl.base.mode[0] &= ~((1U << 14) | (1U << 15));
+          tl.wet_camera1 = {c[3], c[4], c[5], c[10]};
+          tl.wet_camera2 = {c[6], c[7], c[8], c[11]};
+          tl.soft_edge[1] = d.wet_state[0];
+          tl.soft_edge[2] = d.wet_state[1];
+          tl.soft_edge[3] = d.wet_state[2];
+        }
         f.vkCmdPushConstants(cmd, layout,
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -3250,6 +3384,10 @@ private:
       else
         f.vkCmdDraw(cmd, vertexCount, 1,
                     d.model && d.model->world ? 0 : d.first, 0);
+      if (d.wet_pass && !d.effects_color && soft_edge && effectsColorImage.image && !wet_pass_drawn) {
+        copy_after_wet_pass();
+        wet_pass_drawn = true;
+      }
       if (reconstruction_stage == ReconstructionStage::coverage)
         coverage_draws += logicalDraws;
       else if (!recording_backdrop) {
@@ -4304,21 +4442,30 @@ private:
   // lighting path, which is the only one that softens sprites.
   Image softDepthImage;
   VkImageLayout softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Ours (#997): the scene colour copy for the world rain's cockpit glass,
+  // binding 1 of the same set (render size, the colour image's format).
+  Image sceneColorImage;
+  VkImageLayout sceneColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Ours (#997): the scene's colour after the effects, bound beside the first copy.
+  Image effectsColorImage;
+  VkImageLayout effectsColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   // Set 1 of the unlit pipeline layout: the depth copy, in its own small pool
   // so material pools are unchanged. One set, rewritten when the image is.
   VkDescriptorSetLayout softDepthSetLayout{};
   VkDescriptorPool softDepthPool{};
   VkDescriptorSet softDepthSet{};
   void create_soft_edge_set() {
-    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-                                               VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutBinding bindings[3] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo li{};
     li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    li.bindingCount = 1;
-    li.pBindings = &binding;
+    li.bindingCount = 3;
+    li.pBindings = bindings;
     check(f.vkCreateDescriptorSetLayout(device, &li, nullptr, &softDepthSetLayout),
           "soft edge descriptor layout");
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pi.maxSets = 1;
@@ -4335,18 +4482,27 @@ private:
     update_soft_edge_set();
   }
   void update_soft_edge_set() {
-    if (!softDepthSet || !softDepthImage.view)
+    if (!softDepthSet || !softDepthImage.view || !sceneColorImage.view || !effectsColorImage.view)
       return;
     const VkDescriptorImageInfo info{sampler((3U << 4) | (3U << 8)), softDepthImage.view,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet w{};
-    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w.dstSet = softDepthSet;
-    w.dstBinding = 0; // the set's only binding; spelled out though w{} already zeroes it
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &info;
-    f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+    // Linear, clamped: the glass samples it at fractional, refracted places.
+    const VkDescriptorImageInfo color{sampler(3U | (3U << 4) | (3U << 8)), sceneColorImage.view,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo effects{sampler(3U | (3U << 4) | (3U << 8)), effectsColorImage.view,
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w[3]{};
+    for (int i = 0; i < 3; ++i) {
+      w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w[i].dstSet = softDepthSet;
+      w[i].dstBinding = unsigned(i);
+      w[i].descriptorCount = 1;
+      w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    w[0].pImageInfo = &info;
+    w[1].pImageInfo = &color;
+    w[2].pImageInfo = &effects;
+    f.vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
   }
   // The unlit shader reads set 1, so every unlit draw needs it bound.
   void bind_soft_edge_set() {
@@ -6657,7 +6813,7 @@ private:
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
     for (Image *i :
-         {&colorImage, &depthImage, &softDepthImage, &colorLo, &depthLo, &qualitySource,
+         {&colorImage, &depthImage, &softDepthImage, &sceneColorImage, &effectsColorImage, &colorLo, &depthLo, &qualitySource,
           &menuRippleSource}) {
         if (i->view)
             f.vkDestroyImageView(device, i->view, nullptr);
@@ -6743,6 +6899,14 @@ private:
     image(softDepthImage.image, softDepthImage.memory, softDepthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
           VK_IMAGE_ASPECT_DEPTH_BIT);
+    sceneColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image(sceneColorImage.image, sceneColorImage.memory, sceneColorImage.view, rw, rh,
+          rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    effectsColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image(effectsColorImage.image, effectsColorImage.memory, effectsColorImage.view, rw, rh,
+          rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     update_soft_edge_set();
     const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
     VkFramebufferCreateInfo fi{};
@@ -7506,7 +7670,7 @@ private:
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
     for (Image *i :
-         {&colorImage, &depthImage, &softDepthImage, &colorLo, &depthLo, &qualitySource,
+         {&colorImage, &depthImage, &softDepthImage, &sceneColorImage, &effectsColorImage, &colorLo, &depthLo, &qualitySource,
           &menuRippleSource}) {
         if (i->view)
             f.vkDestroyImageView(device, i->view, nullptr);

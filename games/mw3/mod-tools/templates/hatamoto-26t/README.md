@@ -32,6 +32,11 @@ An own cockpit also needs an explicit eye: add `"camera" ("attach" ("desired_pos
 (0, 2, 0); the complete checker refuses the build otherwise
 ([cockpit and eye](../../../../../docs/packs/complete-mech-source.md#cockpit-and-eye)).
 The template deliberately contains no eye value; it is chosen with the cockpit art.
+Convert the cockpit with `convert_mech_cockpit.py` after both native bases: add a
+`cockpit` section to your copy of `project.example.json`
+([converter reference](../../../../../docs/packs/mech-model-converter.md#cockpit)) and
+paste the report's eye and cage lines into the definition. The command needs a source
+checkout with NumPy, like `build_mech_base.py`; it is not in the mod-tools release zip yet.
 
 `source/payload/pack.json` is builder input: it omits generated file/provides
 tables. Add an accurate LICENSE.txt describing the supplied art before building.

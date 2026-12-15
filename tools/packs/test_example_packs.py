@@ -517,6 +517,19 @@ class VisualKindRules(unittest.TestCase):
         codes = self.codes_for(base_manifest([self.cockpit()]), payloads)
         self.assertEqual(codes, ["cockpit-min-engine-missing"])
 
+    def test_cockpit_marks_rules_without_a_file(self) -> None:
+        # The mech cockpit converter checks its own marks through this helper.
+        self.assertEqual(check_pack.cockpit_marks_violations(self.VALID_MARKS), [])
+        repeated = {
+            "version": 1,
+            "glass": ["canopy_glass"],
+            "screens": [{"slot": 1, "material": "a"}, {"slot": 1, "material": "b"}],
+        }
+        self.assertEqual(
+            check_pack.cockpit_marks_violations(repeated),
+            ["screen slot 1 appears more than once"],
+        )
+
     def test_bad_cockpit_marks(self) -> None:
         bad_marks = {
             "not JSON": b"{not json",

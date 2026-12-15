@@ -193,7 +193,7 @@ bool build_time_available(BuildClock::time_point now) {
 std::shared_ptr<const cc::geometry::DetailSlot> look_up(const platform::Render3D &renderer,
                                                         zcls::Node &node, const Model &source) {
     return renderer.detailed_model_slot(node.name(), source.vertices, source.count(0x14),
-                                        source.count(0x10));
+                                        source.count(0x10), reinterpret_cast<std::uintptr_t>(&node));
 }
 
 } // namespace
