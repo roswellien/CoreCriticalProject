@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import PureWindowsPath
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class Mw3ReLaunchPlanTests(unittest.TestCase):
@@ -1353,6 +1353,30 @@ class NativePreviewPlanTests(unittest.TestCase):
             returned_argv = self.plan(request)["argv"]
             self.assertEqual(returned_argv, argv)
             self.assertEqual(reader.read(), catalog)
+
+        with self.subTest("truncated stock catalog"):
+            stock.write_bytes(stock_bytes[:12])
+            broken = self.plan(request)
+            self.assertNotIn("--cc-mech-headlights", broken["argv"])
+            self.assertIn("mech_headlights", {item["feature"] for item in broken["skipped_packs"]})
+
+        stock.write_bytes(stock_bytes)
+        with self.subTest("catalog write failure"):
+            original = tempfile.NamedTemporaryFile
+            paths = []
+
+            def fail_write(*args, **kwargs):
+                stream = original(*args, **kwargs)
+                paths.append(Path(stream.name))
+                stream.write = Mock(side_effect=OSError(28, "disk full"))
+                return stream
+
+            with patch("tempfile.NamedTemporaryFile", side_effect=fail_write):
+                with self.assertRaises(OSError) as failure:
+                    self.plan(request)
+                self.assertEqual(failure.exception.errno, 28)
+                self.assertEqual(len(paths), 1)
+                self.assertFalse(paths[0].exists())
 
         second = stock_bytes.index(b"".join(n.to_bytes(4, "little") for n in (1, 0, 64)), 12)
         stock.write_bytes(stock_bytes[:8] + (1).to_bytes(4, "little") + stock_bytes[12:second])

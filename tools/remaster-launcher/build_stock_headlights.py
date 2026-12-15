@@ -230,12 +230,16 @@ def compile_catalog(placements: object, binding_source: str,
     return magic + struct.pack("<I", len(profiles)) + b"".join(profiles)
 
 
+class InvalidStockCatalog(ValueError):
+    """The stock bytes cannot supply the base for a replacement catalog."""
+
+
 def append_replacement_profiles(stock_catalog: bytes, replacements: list) -> bytes:
     if len(stock_catalog) < 12 or stock_catalog[:8] != MAGIC:
-        raise ValueError("malformed stock headlight header")
+        raise InvalidStockCatalog("malformed stock headlight header")
     (declared,) = struct.unpack_from("<I", stock_catalog, 8)
     if declared != PROFILE_LIMIT:
-        raise ValueError("stock headlight profile count must be 18")
+        raise InvalidStockCatalog("stock headlight profile count must be 18")
 
     names = "annihilator avatar blackhawk bushwacker cauldron champion daishi elemental firefly madcat orion owens puma shadowcat strider sunder supernova thor vulture".split()
     wire_ids = {name: wire_id for wire_id, name in enumerate(names) if wire_id != 7}
@@ -248,7 +252,7 @@ def append_replacement_profiles(stock_catalog: bytes, replacements: list) -> byt
         nonlocal pos
         end = pos + size
         if end > len(stock_catalog):
-            raise ValueError("truncated stock headlight catalog")
+            raise InvalidStockCatalog("truncated stock headlight catalog")
         chunk = stock_catalog[pos:end]
         pos = end
         return chunk
@@ -259,7 +263,7 @@ def append_replacement_profiles(stock_catalog: bytes, replacements: list) -> byt
     def read_text(limit=None):
         length = read_u32()
         if limit is not None and length > limit:
-            raise ValueError("stock headlight text field too long")
+            raise InvalidStockCatalog("stock headlight text field too long")
         return take(length)
 
     stock_ids = {}
@@ -268,22 +272,22 @@ def append_replacement_profiles(stock_catalog: bytes, replacements: list) -> byt
     for index in range(declared):
         chassis_id = read_u32()
         if chassis_id != expected_ids[index] or chassis_id in seen:
-            raise ValueError("stock headlight rows out of order or duplicated")
+            raise InvalidStockCatalog("stock headlight rows out of order or duplicated")
         seen.add(chassis_id)
         chassis = id_to_chassis[chassis_id]
         if read_u32() != 0:
-            raise ValueError("unsupported stock headlight row kind")
+            raise InvalidStockCatalog("unsupported stock headlight row kind")
         original = read_text()
         if len(original) != 64 or re.fullmatch(rb"[0-9a-f]{64}", original) is None:
-            raise ValueError("invalid stock original model hash")
+            raise InvalidStockCatalog("invalid stock original model hash")
         mesh_a = read_text()
         mesh_b = read_text()
         if mesh_a or mesh_b:
-            raise ValueError("stock mesh strings must be empty")
+            raise InvalidStockCatalog("stock mesh strings must be empty")
         take(32)
         lamp_count = read_u32()
         if lamp_count > LAMP_LIMIT:
-            raise ValueError("stock headlight lamp count out of range")
+            raise InvalidStockCatalog("stock headlight lamp count out of range")
         for _ in range(lamp_count):
             read_text(31)
             read_text(10)
@@ -293,7 +297,7 @@ def append_replacement_profiles(stock_catalog: bytes, replacements: list) -> byt
         placements[chassis] = {"original": {"model_sha256": original.decode("ascii")}}
 
     if pos != len(stock_catalog):
-        raise ValueError("trailing stock headlight data")
+        raise InvalidStockCatalog("trailing stock headlight data")
     if not replacements:
         return stock_catalog
     rows = _compile_replacements(replacements, stock_ids, placements)

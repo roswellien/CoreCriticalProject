@@ -897,21 +897,22 @@ def _replacement_headlight_catalog(stock_catalog, profiles, write_directory):
     directory.mkdir(parents=True, exist_ok=True)
     output = directory / (hashlib.sha256(blob).hexdigest() + ".bin")
     # Launches can share a write directory, so give each writer its own temporary file.
-    with tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
+    stream = tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
             stream.write(blob)
-            stream.close()
-            try:
-                temporary.replace(output)
-            except PermissionError:
-                if output.is_symlink() or not output.is_file():
+        try:
+            # On Windows, rename leaves an existing catalog in place for its readers.
+            temporary.rename(output)
+        except (FileExistsError, PermissionError):
+            if output.is_symlink() or not output.is_file():
+                raise
+            with output.open("rb") as existing:
+                if existing.read(len(blob) + 1) != blob:
                     raise
-                with output.open("rb") as existing:
-                    if existing.read(len(blob) + 1) != blob:
-                        raise
-        finally:
-            temporary.unlink(missing_ok=True)
+    finally:
+        temporary.unlink(missing_ok=True)
     return output
 
 
@@ -1352,16 +1353,26 @@ def plan_launch(request):
                         "reason": "headlight toggle binding is missing",
                     })
                 else:
-                    catalog = (_replacement_headlight_catalog(stock_headlights, replacement_profiles, write)
-                               if replacement_profiles else stock_headlights)
-                    if catalog is None:
-                        catalog = stock_headlights
+                    from build_stock_headlights import InvalidStockCatalog
+
+                    try:
+                        catalog = (_replacement_headlight_catalog(stock_headlights, replacement_profiles, write)
+                                   if replacement_profiles else stock_headlights)
+                    except InvalidStockCatalog as error:
                         skipped.append({
                             "root": str(stock_headlights),
-                            "feature": "replacement_headlights",
-                            "reason": "replacement headlights require all 18 stock profiles"
+                            "feature": "mech_headlights",
+                            "reason": str(error)
                         })
-                    argv.extend(("--cc-mech-headlights", str(catalog), binding_path))
+                    else:
+                        if catalog is None:
+                            catalog = stock_headlights
+                            skipped.append({
+                                "root": str(stock_headlights),
+                                "feature": "replacement_headlights",
+                                "reason": "replacement headlights require all 18 stock profiles"
+                            })
+                        argv.extend(("--cc-mech-headlights", str(catalog), binding_path))
     for asset in request["assets"]:
         argv.extend(("--assets", asset))
     result = {"ok": True, "argv": argv, "working_directory": str(executable.parent),
