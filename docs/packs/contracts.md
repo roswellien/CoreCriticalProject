@@ -782,6 +782,12 @@ with no version 2 record omits `pieces`. Each row has:
   no images, so the winner is known before any draw. Rows in `inventory`, `original` and
   `native` state omit it.
 
+The report producer must group candidates from all packs into one row per key and emit
+rows in strictly increasing key order. The schema subset checks the row shape. Typed
+report validators must also reject duplicate keys even when candidates differ,
+out-of-order rows and any name other than `hud/piece/<key>` for that row. For example,
+a row with key `heat` and name `hud/piece/compass` is invalid.
+
 Emit `hud-piece-shadowed` for each shadowed record and `hud-piece-unsupported` for an
 unsupported winner.
 
