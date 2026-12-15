@@ -119,11 +119,12 @@ class Recorder : public sdlfe::FrameRenderer {
   void capture_next(const char*) override {}
   void set_shape(const sdlfe::FrameShape*) override {}
   void flush() override {}
-  void viewport(int* a, int* b, int* c, int* d) const override {
+  bool viewport(int* a, int* b, int* c, int* d) const override {
     *a = x;
     *b = y;
     *c = w;
     *d = h;
+    return true;
   }
   void set_viewport(int a, int b, int c, int d) override {
     x = a;

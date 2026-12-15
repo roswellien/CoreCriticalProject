@@ -15,7 +15,8 @@ public sealed class ContentToolClient
         if (!File.Exists(Executable)) throw new FileNotFoundException("Select the installed mw3content executable.", Executable);
     }
 
-    public async Task<JsonObject> RunAsync(IEnumerable<string> arguments, CancellationToken cancellation = default)
+    public async Task<JsonObject> RunAsync(IEnumerable<string> arguments,
+        CancellationToken cancellation = default, TimeSpan? timeout = null)
     {
         var start = new ProcessStartInfo(Executable)
         {
@@ -26,7 +27,7 @@ public sealed class ContentToolClient
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new IOException("Content tool did not start.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        deadline.CancelAfter(timeout ?? TimeSpan.FromMinutes(2));
         try
         {
             var output = ReadBoundedAsync(process.StandardOutput, 4 * 1024 * 1024, deadline.Token);

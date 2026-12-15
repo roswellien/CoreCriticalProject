@@ -206,28 +206,17 @@ void check_radial_world_visibility() {
         config.world_scale_percent = scale;
         vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,false},
                               false, {}, false, config);
+        // These configurations cover coverage replay, which the game itself will no longer use.
+        if (scale < 100)
+            renderer.set_legacy_world_reconstruction_for_test(true);
         auto sample = [&](float radius, float angle, Sample sample = Sample::world) {
-            vk::Scene scene{};
-            scene.width = width;
-            scene.height = height;
-            scene.has_depth = true;
-            scene.color.assign(width * height, 0x001f);
-            scene.depth.resize(width * height);
+            auto [scene, draw] = make_world_visibility_fixture();
             if (sample == Sample::zoom)
                 for (std::size_t i = 0; i < scene.color.size(); ++i)
                     scene.color[i] = i % width < width/2 ? 0x07e0 : 0x001f;
             // Start with a resident backdrop. A subsequent opaque batch
             // exercises the actual high-resolution coverage replay at 75%.
             renderer.render(scene, true, false);
-            vk::Draw draw{};
-            draw.count = 6;
-            draw.texture = -1;
-            draw.key = {0, 5, 6, 1, 7, 1, 1, 0};
-            draw.push.target[0] = width;
-            draw.push.target[1] = height;
-            draw.push.target[2] = .5f;
-            draw.push.mode[0] = 2;
-            draw.push.mode[1] = draw.push.mode[2] = 2;
             if (sample == Sample::tinted || sample == Sample::tinted_textured_diffuse_alpha ||
                 sample == Sample::tinted_textured) {
                 draw.push.mode[0] |= 128U | 32U;
@@ -248,14 +237,9 @@ void check_radial_world_visibility() {
                 scene.textures.push_back(vk::TextureRef{1, 1, 2, 2, vk::TexFormat::rgba8888, {},
                     {0xffffffffU, 0x00ffffffU, 0xffffffffU, 0x00ffffffU}});
             }
-            draw.scissor = {{0,0}, {width,height}};
             draw.native_sky = sample == Sample::sky;
             draw.sky = sample == Sample::haze ? 3 : 0;
             auto& view = draw.producer_view;
-            view.present = true;
-            view.purpose = ::platform::ProducerPurpose::MainWorld;
-            view.canvas_available = true;
-            view.canvas = {0, 0, width, height};
             if (sample == Sample::zoom) {
                 view.purpose = ::platform::ProducerPurpose::WorldZoom;
                 view.camera_rect_available = true;
@@ -411,6 +395,7 @@ void check_radial_world_visibility() {
         renderer.render(resized);
         sample(1000, 0, Sample::layered);  // Recreate both the guest and private targets.
     }
+    check_gameplay_world_promotion();
 }
 
 // Exercise the actual model submission boundary, including the reference TL

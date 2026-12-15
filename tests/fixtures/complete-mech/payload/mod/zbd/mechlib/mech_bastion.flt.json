@@ -4,6 +4,7 @@
       "name": "mech_bastion.flt",
       "flags": {
         "active": true,
+        "bbox_child": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -93,6 +94,7 @@
       "name": "bastion_body",
       "flags": {
         "active": true,
+        "bbox_child": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -184,6 +186,8 @@
       "name": "hip",
       "flags": {
         "active": true,
+        "bbox_child": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -279,6 +283,8 @@
       "name": "torso",
       "flags": {
         "active": true,
+        "bbox_child": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -372,6 +378,7 @@
       "name": "head",
       "flags": {
         "active": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -461,6 +468,8 @@
       "name": "larm",
       "flags": {
         "active": true,
+        "bbox_child": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -552,6 +561,8 @@
       "name": "rarm",
       "flags": {
         "active": true,
+        "bbox_child": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -643,6 +654,7 @@
       "name": "lhand",
       "flags": {
         "active": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -734,6 +746,7 @@
       "name": "rhand",
       "flags": {
         "active": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -825,6 +838,8 @@
       "name": "lthigh",
       "flags": {
         "active": true,
+        "bbox_child": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -916,6 +931,8 @@
       "name": "rthigh",
       "flags": {
         "active": true,
+        "bbox_child": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -1007,6 +1024,7 @@
       "name": "lcalf",
       "flags": {
         "active": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -1096,6 +1114,7 @@
       "name": "rcalf",
       "flags": {
         "active": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -1185,6 +1204,7 @@
       "name": "lfoot",
       "flags": {
         "active": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -1279,6 +1299,7 @@
       "name": "rfoot",
       "flags": {
         "active": true,
+        "bbox_model": true,
         "bbox_node": true,
         "tree_valid": true
       },
@@ -1373,7 +1394,6 @@
       "name": "ltoe01",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -1462,7 +1482,6 @@
       "name": "ltoe02",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -1551,7 +1570,6 @@
       "name": "ltoe03",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -1640,7 +1658,6 @@
       "name": "ltoe04",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -1729,7 +1746,6 @@
       "name": "rtoe01",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -1818,7 +1834,6 @@
       "name": "rtoe02",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -1907,7 +1922,6 @@
       "name": "rtoe03",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -1996,7 +2010,6 @@
       "name": "rtoe04",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -2085,7 +2098,6 @@
       "name": "firepoint01",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,
@@ -2174,7 +2186,6 @@
       "name": "firepoint02",
       "flags": {
         "active": true,
-        "bbox_node": true,
         "tree_valid": true
       },
       "update_flags": 1,

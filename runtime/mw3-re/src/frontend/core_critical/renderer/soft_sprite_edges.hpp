@@ -26,8 +26,9 @@ inline constexpr std::uint32_t kFireballFlag = 1U << 12;
 
 // The fire and explosion artwork drew a white-hot blob over the scene. The
 // owner chose half brightness from in-game captures on 2026-12-06, together
-// with the dimmed fire and game lights of #882.
-inline constexpr float kFireballBrightness = 0.5f;
+// with the dimmed fire and game lights of #882, and raised to 0.65 with them
+// on 2026-12-09 when they turned out a little too dim.
+inline constexpr float kFireballBrightness = 0.65f;
 
 // How far in front of a surface, in world units (metres), a sprite starts to
 // fade. A fire sprite is a few metres across, so 3 hides the cut line without

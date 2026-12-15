@@ -10,6 +10,7 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 | [Pack builder](pack_builder.py) | **Working**, 2026-11-27 | Turns a folder of authored content into a schema 3 `.mw3pack`; see [Build a pack](#build-a-pack) |
 | [Pack checker](pack_checker.py) | **Working**, 2026-11-28 | Runs the contract 1 check, then shows the runtime's content report on the pack; see [Check a pack](#check-a-pack) |
 | [Skin builder](skin_builder.py) | **CLI core** | Paint templates, validated PNG import, schema 3 skin builds and versioned updates; see [Paint a mech skin](#paint-a-mech-skin) |
+| [Core Critical Mod Studio](../../../tools/core-critical-mod-studio/CoreCriticalModStudio.csproj) | **Working setup and convert (PR 2)** | WPF desktop app to create/open/save a mech project folder, import LOD 0/1 `.glb` or `.blend` models via [`studio_bridge.py`](studio_bridge.py), inspect objects in 3D, edit the four project fields, assign rigid bones per LOD and convert; see [Core Critical Mod Studio](#core-critical-mod-studio) |
 
 ## Quick Start: Launching the Editor
 
@@ -27,6 +28,24 @@ or via Python directly:
 ```powershell
 & ".venv-mod-tools/Scripts/python.exe" games/mw3/mod-tools/run_editor.py --operation c1 --mission c1m1
 ```
+
+## Author mech emission
+
+Open **Mech emission** from Mod Studio. For each LOD, load its prepared
+`.bwmesh` and matching `.bwtex`. Choose a rigid batch, drag rectangles on its
+texture, and set the brightness. Use **Place light** to pick a point on that
+batch in the 3D view, then adjust its local position, color, radius, and
+intensity. The **Glow** and **Light spill** switches let you inspect each
+effect separately. The browser approximates the game's lighting and shows
+spill for the selected batch.
+
+To revise an existing effect, use **Import emission** with the matching
+`.emission` file. **Export both LODs** saves a ZIP containing
+`visuals/close.emission`, `visuals/distance.emission`, and the corresponding
+entries for your `pack.json`. Copy the sidecars into the pack source and merge
+the `emission` file reference into each existing LOD's `files` object.
+The pack builder can regenerate file sizes and hashes. The game needs an
+emission-capable launcher and runtime.
 
 ## Running the Automated Test Suite
 
@@ -56,8 +75,13 @@ Run the full verification suite covering format round-trips, mission discovery, 
 python games/mw3/mod-tools/pack_builder.py <source folder> [output folder]
 ```
 
-The source folder holds a `pack.json` without `files` or `provides` plus the payload
-files. The builder writes the `files` table (every file's size and SHA-256), writes
+The source folder holds a `pack.json` plus the payload files. Omit generated
+`provides`, sizes and hashes. `files` may also be omitted unless a payload needs a
+format declaration: keep entries such as
+`"files": {"ui/compass-frame.rgba": {"format": "MW3H-v1"}}` for HUD images.
+The builder preserves declared formats; it does not infer them from image bytes,
+filenames or HUD registries. Named HUD images without `format: MW3H-v1` are refused.
+The builder writes the `files` table (every file's size and SHA-256), writes
 `provides` from what the pack contains (mech and weapon names from `mod.txt` rows,
 campaign, map and mission names from their lines, skin names from `visuals`), runs the
 contract 1 check (`tools/packs/check_pack.py`), and only then writes
@@ -115,6 +139,11 @@ to respect the native shadow renderer's 1,024-vertex workspace. It does not
 change controls or animation. `prepare_mech_normals.py` creates BWNRM2 from an
 explicit material-to-map recipe, with separate per-map slope strength and
 disabled-material bindings. Both require native admission and live validation.
+`convert_mech_cockpit.py` converts the project's cockpit section into the HD cockpit
+(BWMESH2, BWTEX1, marks) and the native `mech_<model>_hud.flt.json`, appends its
+materials and images after the bases, and reports the definition's eye line
+([cockpit reference](../../../docs/packs/mech-model-converter.md#cockpit)). It and
+`build_mech_base.py` need a source checkout with NumPy and are not in the release zip yet.
 
 The checker treats the pack as untrusted and the runtime you name as trusted: it is
 your own `mw3` executable. A runtime that misbehaves — keeps writing until the time
@@ -228,6 +257,108 @@ python -m unittest discover -s games/mw3/mod-tools/tests -p test_skin_builder.py
 The native stock-share integration test is skipped unless `MW3_STOCK_SHARE_RUNTIME`
 names a built native executable. It uses authored stock fixtures, not an original
 game installation. The CLI threading and missing-option checks run without it.
+
+## Core Critical Mod Studio
+
+Core Critical Mod Studio (`tools/core-critical-mod-studio/CoreCriticalModStudio.csproj`, WPF on
+`net8.0-windows`) is the desktop front end for the mech mod tools. It opens, creates and saves a
+mech project folder; imports LOD 0 and LOD 1 `.glb` or `.blend` sources through
+[`studio_bridge.py`](studio_bridge.py); shows each LOD's meshes in a HelixToolkit.Wpf.SharpDX 3D
+view with two-way selection between the viewport and object list; edits the four top-level project
+fields and the per-LOD rigid bone mapping; and runs conversion through the bridge. Pack export,
+pack installation and game launch are the next PR of #824. Rig fitting, vertex groups, controller
+decoding and native base building remain external steps.
+
+A mech project is a plain folder that also works with the command-line tools:
+
+- `project.json` — version 1 converter project with two LOD entries
+  ([`mech-model-project-v1.schema.json`](../../../docs/packs/schemas/mech-model-project-v1.schema.json)).
+  Creating a new project copies the bundled [`templates/hatamoto-26t/`](templates/hatamoto-26t/)
+  files into an empty folder (`project.example.json` becomes `project.json`).
+- `source/mech-source.json` and `source/payload/` — complete mech source layout
+  ([`complete-mech-source.md`](../../../docs/packs/complete-mech-source.md)).
+- `studio.json` — app-only settings: the view (`camera`, `layout`) and the verified conversion
+  `runs` described below, written on save; it never holds the Blender path.
+- `build/` — app-written conversion outputs (`convert-<UTC timestamp>/`); pack build outputs come
+  with the next PR.
+
+### Saving keeps untouched bytes
+
+Saving without edits leaves `project.json`, `source/mech-source.json` and
+`source/payload/pack.json` byte-identical. Saving after edits replaces only the edited values:
+untouched whitespace, property order, number spelling, string escaping, BOM and trailing bytes
+stay as they were. Every save first refuses to overwrite a file that changed on disk since the
+project was opened, then replaces each changed file atomically. A project in a read-only folder
+opens and views normally; saving and converting report the write failure.
+
+Import inspection writes its scratch to one owned directory below the system temp folder
+(`%TEMP%\mod-studio-inspect-<id>` on Windows), never inside the project, and deletes it whether the
+import succeeds or fails. Viewing therefore never creates a project `build/` folder.
+
+### Project fields
+
+The window edits the four top-level converter fields: `model`, `motion_donor`, `target_height`
+and `donor_height`. `model` and `motion_donor` must match the schema identifier
+`^[a-z][a-z0-9_]{0,14}$`; both heights must be positive finite numbers; `target_height` must be
+0.5–2 times `donor_height`, the converter's own rule. Changing `motion_donor` changes only the
+controller identity recorded in the conversion report: it does not refit the rig and does not
+copy controller resources (see the [converter reference](../../../docs/packs/mech-model-converter.md)).
+
+### Rigid bone mapping per LOD
+
+For the selected object in the active LOD, the bone picker offers exactly this project's own
+`rig.bones[].name` entries, so an authored extra bone is a valid choice; the converter's required
+bone list stays in the converter. Assigning a bone writes `lods[n].parts[<object>].bone` for that
+LOD only. An existing part keeps its `visibility`, and keeps its `groups` mapping too: groups are
+replaced only when you confirm the replacement, which removes `groups` and writes `bone` in one
+edit. Assigning a bone to an object with no part yet creates a bone-only part and says so, because
+the converter requires `visibility`, which must still be hand-authored in `project.json`. The app
+never infers visibility, controls, emitters or rig data.
+
+### Convert
+
+**Convert** saves the project first and stops if the save fails. It then runs the bridge command
+below into a fresh `build/convert-<UTC timestamp>/` folder; an existing folder with that name is
+refused. After a successful run the app verifies `report.json` — both LOD entries and the four
+files `<model>-lod0.bwmesh`, `<model>-lod0.bwtex`, `<model>-lod1.bwmesh`, `<model>-lod1.bwtex`
+against their reported SHA-256 hashes — and records the run in `studio.json` under `runs`, an
+object keyed by the run's UTC timestamp with its directory, model and project hash. The newest
+verified run is the selected one and is resolved again when the project is reopened. The app keeps
+the newest three verified runs: pruning deletes only its own `build/convert-<timestamp>` folders
+beyond those three, after re-verifying their reports, and never deletes other folders. A failed or
+cancelled conversion keeps the previous runs. Conversion runs under a 12-minute deadline because
+each of the two Blender exports can take up to 300 seconds.
+
+```powershell
+python -I games/mw3/mod-tools/studio_bridge.py convert --project <project.json> --output <fresh directory> [--blender <blender.exe>]
+```
+
+The bridge prints exactly one JSON object on stdout and exits 0 only on success:
+`{"ok": true, "output": ..., "report": ...}` on success, `{"ok": false, "context": ..., "message": ...}`
+on failure. It calls the converter's `convert()` directly and unwraps its wrapper errors, so
+`context` names the field or object the failure is about, split from the message at the first `": "`.
+
+### Converter errors select the named field or object
+
+A failed conversion is routed by its context. One of the four field names shows the message inline
+at that field's editor. `LOD <n>, object <name>` — also `LOD <n>, <name>`, with `, material …`,
+`, corner <i>` or `, primitive <i>` suffixes — switches to that LOD and selects, scrolls to and
+highlights the object. A bare object name marks every matching row and, when the name exists in
+both LODs, says it is ambiguous. An unrecognized context stays visible in the status and details without
+selecting a target.
+
+Run from a repository checkout on Windows (source mode, requiring the .NET 8 SDK and Python 3.11+
+on `PATH`):
+
+```powershell
+dotnet run --project tools/core-critical-mod-studio/CoreCriticalModStudio.csproj -c Release
+```
+
+In source mode, Mod Studio walks up from its executable directory to locate
+`games/mw3/mod-tools/studio_bridge.py` and runs Python with `-I`. For `.blend` import, choose a
+local Blender 4.2–5.x executable with **Set Blender…**: the path is stored per computer in
+`%LOCALAPPDATA%\MW3Remaster\ModStudio\settings.json`, never in the project's `studio.json`
+(a shared project could otherwise name any executable for import to run).
 
 ## Ground rules for every mod tool
 

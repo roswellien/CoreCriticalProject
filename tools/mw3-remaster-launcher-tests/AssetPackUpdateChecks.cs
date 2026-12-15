@@ -138,6 +138,58 @@ static class AssetPackUpdateChecks
                 Packs = new[] { bundledRelease with { BundledRuntimeCapabilities = new() { ["mesh-payload"] = 0 } } }
             }), trust, config, now));
 
+            if (AssetPackUpdateCatalog.StoreContainerCapability != "pack-store-container" ||
+                AssetPackUpdateCatalog.StoreContainerCapabilityVersion != 1)
+                throw new Exception("The store-container capability no longer matches the published catalog contract.");
+            const string storeCapability = AssetPackUpdateCatalog.StoreContainerCapability;
+            var storeRelease = release with
+            {
+                MinimumRuntimeVersion = "99.0.0",
+                BundledRuntimeCapabilities = new()
+                {
+                    ["prepared-mechs"] = 1,
+                    ["pack-store-container"] = 1
+                }
+            };
+            var storeCatalog = AssetPackUpdateCatalog.Verify(
+                Sign(document with { Packs = new[] { storeRelease } }), trust, config, now);
+            var storeInstalled = new[] { installed };
+            int StorePlanCount(IReadOnlyDictionary<string, IReadOnlyList<int>> capabilities) =>
+                AssetPackUpdateCatalog.Plan(storeCatalog, storeInstalled, GameCatalog.Mw3, null,
+                    capabilities).Count;
+            var storeRuntimeCapabilities = new Dictionary<string, IReadOnlyList<int>>
+            {
+                ["prepared-mechs"] = new[] { 1 }
+            };
+            // An older launcher passes only the runtime's capabilities, so it must not be
+            // offered a pack that requires the launcher's store-container capability.
+            if (StorePlanCount(storeRuntimeCapabilities) != 0)
+                throw new Exception("An older launcher was offered a store-container pack.");
+            var storeOfferCapabilities =
+                AssetPackUpdateCatalog.WithLauncherCapabilities(storeRuntimeCapabilities);
+            if (StorePlanCount(storeOfferCapabilities) != 1)
+                throw new Exception("A store-capable launcher was not offered the store pack.");
+            if (storeRuntimeCapabilities.Count != 1)
+                throw new Exception("WithLauncherCapabilities changed the runtime capabilities.");
+            var claimingRuntimeCapabilities = new Dictionary<string, IReadOnlyList<int>>
+            {
+                [storeCapability] = new[] { AssetPackUpdateCatalog.StoreContainerCapabilityVersion + 1 }
+            };
+            var mergedClaimingCapabilities =
+                AssetPackUpdateCatalog.WithLauncherCapabilities(claimingRuntimeCapabilities);
+            if (!mergedClaimingCapabilities.TryGetValue(storeCapability, out var storeVersions) ||
+                storeVersions.Count != 1 ||
+                storeVersions[0] != AssetPackUpdateCatalog.StoreContainerCapabilityVersion)
+                throw new Exception("The launcher's store claim did not replace the runtime's.");
+            if (!claimingRuntimeCapabilities.TryGetValue("pack-store-container", out var claimedVersions) ||
+                claimedVersions.Count != 1 ||
+                claimedVersions[0] != AssetPackUpdateCatalog.StoreContainerCapabilityVersion + 1)
+                throw new Exception("WithLauncherCapabilities changed the runtime's own claim.");
+            // The capability cannot gate the legacy path, so the minimum runtime version must.
+            if (AssetPackUpdateCatalog.Plan(storeCatalog, storeInstalled, GameCatalog.Mw3,
+                    new Version(1, 2, 0)).Count != 0)
+                throw new Exception("A legacy runtime below the minimum was offered a store-container pack.");
+
             var big = release with { Archive = release.Archive with { Bytes = 2403550232 } };
             AssetPackUpdateCatalog.Verify(Sign(document with { Packs = new[] { big } }), trust, config, now);
             Reject(() => AssetPackUpdateCatalog.Verify(Sign(document with { Packs = new[] { release, release } }), trust, config, now));

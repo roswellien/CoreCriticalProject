@@ -58,6 +58,10 @@ struct NativeBindingContext {
   // retain only the completed values, never these native pointers.
   ::platform::prepared::Matrix fixture_world{};
   bool fixture_eligible{};
+  mw34::headlights::LensPayload headlight_lenses{};
+  std::uint64_t headlight_lens_generation{};
+  std::uintptr_t headlight_lens_root{};
+  ::platform::ProducerView headlight_lens_view{};
 } native_context_;
 std::uint64_t binding_rejected_mismatch_{};
 std::uint64_t native_fingerprint_evaluations_{};
@@ -69,6 +73,10 @@ struct NativeDeferredBinding final : ::platform::DeferredMaterialBinding {
   std::array<float, 4> surface_parameters{};
   std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
   std::shared_ptr<const mw34::native_fixtures::Observation> fixture;
+  mw34::headlights::LensPayload headlight_lenses{};
+  std::uint64_t headlight_lens_generation{};
+  std::uintptr_t headlight_lens_root{};
+  ::platform::ProducerView headlight_lens_view{};
 };
 const std::shared_ptr<const int> material_binding_owner_ =
     std::make_shared<const int>(0);
@@ -752,10 +760,6 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
         admission.normal_index = surface_normal_index(slot.surface_key, true, material.texture);
         admission.surface_parameters = native_surface_parameters(slot.surface_key, material.texture);
         admission.height_binding = native_height_binding(slot.surface_key, material.texture);
-        if (admission.height_binding) {
-          const auto &record = admission.height_binding->material;
-          admission.surface_parameters = {record.roughness, record.reflectivity, record.metallic, 1.f};
-        }
         return admission;
       });
 }
@@ -913,11 +917,6 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
       out_range.normal_index = surface_normal_index(slot.surface_key, true, material.texture);
       out_range.surface_parameters = native_surface_parameters(slot.surface_key, material.texture);
       out_range.height_binding = native_height_binding(slot.surface_key, material.texture);
-      if (out_range.height_binding) {
-        const auto &record = out_range.height_binding->material;
-        out_range.surface_parameters =
-            {record.roughness, record.reflectivity, record.metallic, 1.f};
-      }
 
       auto albedo_it = local_albedo_images.find(material.texture);
       if (albedo_it == local_albedo_images.end()) {
