@@ -520,7 +520,7 @@ add_library(enet STATIC
   third_party/enet/win32.c)
 
 if(NOT EMSCRIPTEN)
-  add_library(mw3net STATIC src/frontend/sdl/net_enet.cpp)
+  add_library(mw3net STATIC src/frontend/sdl/net_enet.cpp src/frontend/sdl/dedicated_session.cpp)
   target_include_directories(mw3net PUBLIC src)
   target_link_libraries(mw3net PUBLIC enet)
 endif()

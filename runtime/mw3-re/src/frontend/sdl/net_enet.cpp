@@ -1,5 +1,7 @@
 #include "frontend/sdl/net_enet.h"
 
+#include "frontend/sdl/dedicated_session.h"
+
 // FIX (A): enet.h brings in <windows.h> on Windows; without NOMINMAX its
 // min/max macros break std::min and std::max below.
 #if defined(_WIN32) && !defined(NOMINMAX)
@@ -30,8 +32,10 @@ enum Kind : uint8_t {
   kGroupMade = 8, kGroupGone = 9, kGroupAdd = 10, kGroupDel = 11,
   kData = 12,     // a player's or a team's data
   kKick = 13,     // the host -> a player: leave
-  kRefused = 14,  // host -> joiner: another protocol, or full
-  kDesc = 15,     // host -> the others: the session's description changed (SetSessionDesc)
+  kRefused = 14,           // host -> joiner: another protocol, or full
+  kDesc = 15,              // host -> the others: the session's description changed (SetSessionDesc)
+  kDedicatedWelcome = 16,  // dedicated host -> opted-in joiner: validated session + roster
+  kDedicatedRoster = 17,   // dedicated host -> admitted clients: full ordered roster snapshot
 };
 constexpr uint32_t kProtocol = 2;  // 2: the search's answer carries the user words
 
@@ -52,8 +56,9 @@ struct Reader {
   size_t n, at = 0;
   bool bad = false;
   Reader(const uint8_t* d, size_t size) : p(d), n(size) {}
+  size_t remaining() const { return bad ? 0 : n - at; }
   bool need(size_t k) {
-    if (at + k > n) bad = true;
+    if (bad || k > n - at) bad = true;
     return !bad;
   }
   uint8_t u8() { return need(1) ? p[at++] : 0; }
@@ -193,13 +198,16 @@ struct EnetTransport::Impl {
   NetOptions o;
   ENetHost* host = nullptr;
   bool opened = false, hosting = false;
+  znet::SessionMode session_mode = znet::SessionMode::kLegacyPeerHost;
+  znet::RefusalReason last_refusal = znet::RefusalReason::kNone;
+  DedicatedSession dedicated;
   uint32_t local_id = 0, host_id = 0, next_id = 1, next_msg = 1, groups_made = 0;
   znet::SessionDesc desc;
   std::map<uint32_t, Player> players;
   std::vector<Group> groups;
   std::deque<Held> inbox;
   ENetPeer* to_host = nullptr;
-  bool welcomed = false, refused = false;
+  bool welcomed = false, refused = false, server_closing = false;
   uint32_t given_id = 0;
   std::mt19937 rng{1999};
   // The LAN's answer while hosting, and the game list's search.
@@ -210,13 +218,31 @@ struct EnetTransport::Impl {
   std::vector<znet::FoundGame> found;
   AnswerLimit limit;
 
+  bool is_dedicated_host() const {
+    return hosting && session_mode == znet::SessionMode::kDedicatedServer;
+  }
+  bool is_dedicated_client() const {
+    return !hosting && session_mode == znet::SessionMode::kDedicatedServer;
+  }
+
   std::vector<uint8_t> answer() const {
     uint32_t n = 0;
-    for (const auto& [id, pl] : players) n += pl.announced ? 1 : 0;
+    if (is_dedicated_host()) {
+      n = dedicated.admitted_count();
+    } else {
+      for (const auto& [id, pl] : players) n += pl.announced ? 1 : 0;
+    }
     ENetAddress a{};
     if (host) enet_socket_get_address(host->socket, &a);
     return answer_frame(desc, n, a.port);
   }
+  void open_lan_socket();
+  void reset_client_session(bool keep_refusal);
+  void send_refusal(ENetPeer* peer, znet::RefusalReason reason, bool disconnect);
+  void broadcast_dedicated_roster();
+  void apply_dedicated_roster(const std::vector<znet::Transport::Member>& next_roster);
+  void on_dedicated_host_frame(ENetPeer* from, uint8_t channel, const uint8_t* d, size_t n);
+  void on_dedicated_client_frame(ENetPeer* from, uint8_t channel, const uint8_t* d, size_t n);
   // The answers waiting on a socket: probes answered (hosting), answers kept.
   void drain(ENetSocket s, bool answer_probes, bool keep_answers);
 
@@ -282,7 +308,7 @@ EnetTransport::EnetTransport(NetOptions o) : impl_(std::make_unique<Impl>()) {
   ENetAddress a{};
   if (enet_address_set_host(&a, o.bind.c_str()) != 0) return;
   a.port = o.port;
-  impl_->host = enet_host_create(&a, 16, 2, 0, 0);  // 8 players, and joins in progress
+  impl_->host = enet_host_create(&a, 64, 2, 0, 0);  // players and joins in progress
   host_ = impl_->host;
   if (!impl_->host) return;
   // A search's probe to our game port: answered here, before ENet reads it.
@@ -320,43 +346,170 @@ uint16_t EnetTransport::port() const {
   return a.port;
 }
 
+void EnetTransport::Impl::open_lan_socket() {
+  // The LAN's search answered on the discovery port (a second host on the
+  // same machine may not get it: then only probes to its game port reach it).
+  if (o.discovery_port < 0) return;
+  const ENetSocket s = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
+  if (s == ENET_SOCKET_NULL) return;
+  enet_socket_set_option(s, ENET_SOCKOPT_NONBLOCK, 1);
+  enet_socket_set_option(s, ENET_SOCKOPT_REUSEADDR, 1);
+  ENetAddress a{};
+  enet_address_set_host(&a, o.bind.c_str());
+  a.port = static_cast<uint16_t>(o.discovery_port);
+  if (enet_socket_bind(s, &a) == 0) lan = s;
+  else enet_socket_destroy(s);
+}
+
+void EnetTransport::Impl::reset_client_session(bool keep_refusal) {
+  const znet::RefusalReason saved_refusal =
+      keep_refusal ? last_refusal : znet::RefusalReason::kNone;
+  const bool wait_for_server_close = server_closing;
+  opened = hosting = false;
+  if (ENetPeer* peer = to_host) {
+    // Finish the ENet disconnect handshake rather than calling enet_peer_reset:
+    // resetting immediately lets the next enet_host_connect reuse this peer ID
+    // while the server's in-flight DISCONNECT can still arrive in CONNECTING state.
+    auto drain_disconnect = [&](uint32_t limit_ms) {
+      const uint32_t until = now_ms() + limit_ms;
+      while (to_host == peer && peer->state != ENET_PEER_STATE_DISCONNECTED &&
+             static_cast<int32_t>(until - now_ms()) > 0) {
+        wait();
+      }
+    };
+    constexpr uint32_t kDisconnectDrainMs = 250;
+    if (wait_for_server_close && peer->state != ENET_PEER_STATE_DISCONNECTED) {
+      drain_disconnect(kDisconnectDrainMs);
+    }
+    if (peer->state != ENET_PEER_STATE_DISCONNECTED) {
+      enet_peer_disconnect(peer, 0);
+      if (host) enet_host_flush(host);
+      if (!wait_for_server_close && peer->state != ENET_PEER_STATE_DISCONNECTED) {
+        drain_disconnect(kDisconnectDrainMs);
+      }
+    }
+  }
+  to_host = nullptr;
+  players.clear();
+  groups.clear();
+  inbox.clear();
+  desc = znet::SessionDesc{};
+  opened = hosting = false;
+  welcomed = refused = server_closing = false;
+  local_id = host_id = given_id = 0;
+  session_mode = znet::SessionMode::kLegacyPeerHost;
+  last_refusal = saved_refusal;
+}
+
+void EnetTransport::Impl::send_refusal(ENetPeer* peer, znet::RefusalReason reason, bool disconnect) {
+  if (!peer) return;
+  Writer w;
+  w.u8(kRefused);
+  w.u8(static_cast<uint8_t>(reason));
+  put(peer, 0, w.b);
+  if (disconnect) enet_peer_disconnect_later(peer, 0);
+}
+
+void EnetTransport::Impl::broadcast_dedicated_roster() {
+  const std::vector<znet::Transport::Member> roster = dedicated.roster();
+  Writer w;
+  w.u8(kDedicatedRoster);
+  w.u32(static_cast<uint32_t>(roster.size()));
+  for (const znet::Transport::Member& member : roster) {
+    w.u32(member.id);
+    w.str(member.short_name);
+    w.str(member.long_name);
+  }
+  for (void* raw_peer : dedicated.admitted_peers()) {
+    put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
+  }
+}
+
+void EnetTransport::Impl::apply_dedicated_roster(
+    const std::vector<znet::Transport::Member>& next_roster) {
+  const uint32_t self_id = local_id ? local_id : given_id;
+  std::map<uint32_t, Player> updated;
+  for (const znet::Transport::Member& member : next_roster) {
+    Player pl;
+    pl.id = member.id;
+    pl.short_name = member.short_name;
+    pl.long_name = member.long_name;
+    updated[member.id] = std::move(pl);
+  }
+
+  for (const auto& [old_id, old_pl] : players) {
+    (void)old_pl;
+    if (!updated.count(old_id)) {
+      znet::SystemEvent e;
+      e.kind = znet::kSysDestroyPlayerOrGroup;
+      e.player_type = 1;
+      e.id = old_id;
+      event(e);
+    }
+  }
+  for (const znet::Transport::Member& member : next_roster) {
+    if (!players.count(member.id) && member.id != self_id) {
+      znet::SystemEvent e;
+      e.kind = znet::kSysCreatePlayerOrGroup;
+      e.player_type = 1;
+      e.id = member.id;
+      e.short_name = member.short_name;
+      e.long_name = member.long_name;
+      event(e);
+    }
+  }
+  players = std::move(updated);
+}
+
 bool EnetTransport::host(const znet::SessionDesc& d) {
   Impl& m = *impl_;
   if (!m.host || m.opened) return false;
+  m.players.clear(), m.groups.clear(), m.inbox.clear();
+  m.dedicated.close();
+  m.session_mode = znet::SessionMode::kLegacyPeerHost;
+  m.last_refusal = znet::RefusalReason::kNone;
+  m.welcomed = m.refused = m.server_closing = false;
+  m.local_id = m.host_id = m.given_id = 0;
+  m.to_host = nullptr;
   m.opened = m.hosting = true;
   m.desc = d;
   m.next_id = 1;
-  // The LAN's search answered on the discovery port (a second host on the
-  // same machine may not get it: then only probes to its game port reach it).
-  if (m.o.discovery_port >= 0) {
-    const ENetSocket s = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
-    if (s != ENET_SOCKET_NULL) {
-      enet_socket_set_option(s, ENET_SOCKOPT_NONBLOCK, 1);
-      enet_socket_set_option(s, ENET_SOCKOPT_REUSEADDR, 1);
-      ENetAddress a{};
-      enet_address_set_host(&a, m.o.bind.c_str());
-      a.port = static_cast<uint16_t>(m.o.discovery_port);
-      if (enet_socket_bind(s, &a) == 0) m.lan = s;
-      else enet_socket_destroy(s);
-    }
-  }
+  m.open_lan_socket();
+  return true;
+}
+
+bool EnetTransport::host_dedicated(const znet::SessionDesc& d) {
+  Impl& m = *impl_;
+  if (!m.host || m.opened) return false;
+  m.players.clear(), m.groups.clear(), m.inbox.clear();
+  m.dedicated.close();
+  m.last_refusal = znet::RefusalReason::kNone;
+  m.welcomed = m.refused = m.server_closing = false;
+  m.local_id = m.host_id = m.given_id = 0;
+  m.to_host = nullptr;
+  if (!m.dedicated.open(d, m.o.dedicated_pending_timeout_ms)) return false;
+  m.opened = m.hosting = true;
+  m.session_mode = znet::SessionMode::kDedicatedServer;
+  m.desc = m.dedicated.desc();
+  m.open_lan_socket();
   return true;
 }
 
 bool EnetTransport::join(const std::string& address) {
   Impl& m = *impl_;
   if (!m.host || m.opened) return false;
+  m.reset_client_session(false);
   ENetAddress a{};
   if (!parse_address(address, kDefaultPort, &a)) return false;
   m.to_host = enet_host_connect(m.host, &a, 2, 0);
   if (!m.to_host) return false;
-  m.welcomed = m.refused = false;
   const uint32_t until = now_ms() + 5000;
   while (!m.welcomed && !m.refused && m.to_host && static_cast<int32_t>(until - now_ms()) > 0) m.wait();
   if (!m.welcomed) {
-    if (m.to_host) enet_peer_reset(m.to_host);
-    m.to_host = nullptr;
-    m.players.clear(), m.groups.clear();
+    if (m.last_refusal == znet::RefusalReason::kNone) {
+      m.last_refusal = m.to_host ? znet::RefusalReason::kTimeout : znet::RefusalReason::kDisconnected;
+    }
+    m.reset_client_session(true);
     return false;
   }
   m.opened = true;
@@ -366,30 +519,62 @@ bool EnetTransport::join(const std::string& address) {
 uint32_t EnetTransport::create_player(const std::string& s, const std::string& l) {
   Impl& m = *impl_;
   if (!m.opened || m.local_id) return 0;
+  if (m.is_dedicated_host()) return 0;  // dedicated hosting forbids creating a local player
   if (m.hosting) {
     m.local_id = m.next_id++;
     if (!m.host_id) m.host_id = m.local_id;
   } else {
+    if (!m.to_host || m.refused) {
+      if (m.last_refusal == znet::RefusalReason::kNone) {
+        m.last_refusal = znet::RefusalReason::kDisconnected;
+      }
+      if (m.is_dedicated_client() || m.refused || !m.to_host) {
+        m.reset_client_session(true);
+      }
+      return 0;
+    }
     Writer w;
     w.u8(kCreate), w.str(s), w.str(l);
-    m.put(m.to_host, 0, w.b);
     m.given_id = 0;
+    m.refused = false;
+    m.server_closing = false;
+    m.last_refusal = znet::RefusalReason::kNone;
+    m.put(m.to_host, 0, w.b);
     const uint32_t until = now_ms() + 5000;
-    while (!m.given_id && m.to_host && static_cast<int32_t>(until - now_ms()) > 0) m.wait();
-    if (!m.given_id) return 0;
+    while (!m.given_id && !m.refused && m.to_host && static_cast<int32_t>(until - now_ms()) > 0) m.wait();
+    if (!m.given_id) {
+      if (m.last_refusal == znet::RefusalReason::kNone) {
+        m.last_refusal = m.to_host ? znet::RefusalReason::kTimeout : znet::RefusalReason::kDisconnected;
+      }
+      if (m.is_dedicated_client() || m.refused || !m.to_host) {
+        m.reset_client_session(true);
+      }
+      return 0;
+    }
     m.local_id = m.given_id;
-    // Linked to each other player, who learn which player we are.
-    for (auto& [id, pl] : m.players)
-      if (id != m.local_id && !pl.link) pl.link = enet_host_connect(m.host, &pl.address, 2, 0);
+    // Linked to each other player in legacy mesh mode; dedicated clients never form a mesh.
+    if (!m.is_dedicated_client()) {
+      for (auto& [id, pl] : m.players)
+        if (id != m.local_id && !pl.link) pl.link = enet_host_connect(m.host, &pl.address, 2, 0);
+    }
   }
-  Impl::Player& me = m.players[m.local_id];
-  me.id = m.local_id, me.short_name = s, me.long_name = l;
+  if (!m.is_dedicated_client() || !m.players.count(m.local_id)) {
+    Impl::Player& me = m.players[m.local_id];
+    me.id = m.local_id, me.short_name = s, me.long_name = l;
+  }
   return m.local_id;
 }
 
 znet::SessionDesc EnetTransport::session_desc() const { return impl_->desc; }
 
-bool EnetTransport::is_host(uint32_t id) const { return id && id == impl_->host_id; }
+bool EnetTransport::is_host(uint32_t id) const {
+  if (impl_->session_mode == znet::SessionMode::kDedicatedServer) return false;
+  return id && id == impl_->host_id;
+}
+
+znet::SessionMode EnetTransport::session_mode() const { return impl_->session_mode; }
+
+znet::RefusalReason EnetTransport::last_refusal() const { return impl_->last_refusal; }
 
 void EnetTransport::close() {
   Impl& m = *impl_;
@@ -400,9 +585,14 @@ void EnetTransport::close() {
   for (ENetPeer* p = m.host->peers; p < &m.host->peers[m.host->peerCount]; ++p)
     if (p->state != ENET_PEER_STATE_DISCONNECTED) enet_peer_disconnect(p, 0);
   enet_host_flush(m.host);
+  m.dedicated.close();
   m.players.clear(), m.groups.clear(), m.inbox.clear();
+  m.desc = znet::SessionDesc{};
   m.opened = m.hosting = false;
-  m.local_id = m.host_id = 0;
+  m.welcomed = m.refused = m.server_closing = false;
+  m.session_mode = znet::SessionMode::kLegacyPeerHost;
+  m.last_refusal = znet::RefusalReason::kNone;
+  m.local_id = m.host_id = m.given_id = 0;
   m.to_host = nullptr;
   if (m.lan != ENET_SOCKET_NULL) enet_socket_destroy(m.lan);
   m.lan = ENET_SOCKET_NULL;
@@ -415,7 +605,7 @@ uint16_t EnetTransport::discovery_port() const {
 }
 
 void EnetTransport::Impl::drain(ENetSocket s, bool answer_probes, bool keep_answers) {
-  for (;;) {
+  for (size_t count = 0; count < kDedicatedMaxEventsPerService; ++count) {
     uint8_t buf[512];
     ENetBuffer b{};
     b.data = buf, b.dataLength = sizeof buf;
@@ -483,6 +673,7 @@ void EnetTransport::stop_search() {
 bool EnetTransport::send(uint32_t to, const void* data, size_t size, bool guaranteed, uint32_t* id) {
   Impl& m = *impl_;
   if (!m.opened || !m.local_id) return false;
+  if (m.session_mode == znet::SessionMode::kDedicatedServer) return false;  // membership-only step: no gameplay traffic
   Writer w;
   w.u8(kGame), w.u32(m.local_id), w.u32(to);
   w.b.insert(w.b.end(), static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
@@ -522,20 +713,33 @@ void EnetTransport::Impl::service(uint32_t ms) {
   if (lan != ENET_SOCKET_NULL) drain(lan, hosting, false);
   ENetEvent ev;
   bool first = true;
-  while (enet_host_service(host, &ev, first ? ms : 0) > 0) {
+  size_t processed = 0;
+  while (processed < kDedicatedMaxEventsPerService &&
+         enet_host_service(host, &ev, first ? ms : 0) > 0) {
     first = false;
+    ++processed;
     switch (ev.type) {
       case ENET_EVENT_TYPE_CONNECT: {
-        if (ev.peer == to_host) {  // our join's link to the host
+        if (is_dedicated_host()) {
+          if (!dedicated.on_connect(ev.peer, now_ms())) {
+            enet_peer_disconnect_now(ev.peer, 0);
+          }
+        } else if (ev.peer == to_host) {  // our join's link to the host
           Writer w;
           w.u8(kHello), w.u32(kProtocol);
+          if (o.dedicated_client) {
+            w.u32(kDedicatedCapabilityMagic);
+            w.u32(kDedicatedProtocolVersion);
+          }
           put(ev.peer, 0, w.b);
-        } else if (Player* pl = by_link(ev.peer)) {  // our link to another player, as a new one
-          Writer w;
-          w.u8(kMesh), w.u32(local_id);
-          put(ev.peer, 0, w.b);
-          for (auto& [ch, f] : pl->pending) put(ev.peer, ch, f);
-          pl->pending.clear();
+        } else if (!is_dedicated_client()) {
+          if (Player* pl = by_link(ev.peer)) {  // our link to another player, as a new one
+            Writer w;
+            w.u8(kMesh), w.u32(local_id);
+            put(ev.peer, 0, w.b);
+            for (auto& [ch, f] : pl->pending) put(ev.peer, ch, f);
+            pl->pending.clear();
+          }
         }
         break;
       }
@@ -550,11 +754,160 @@ void EnetTransport::Impl::service(uint32_t ms) {
         break;
     }
   }
+  if (is_dedicated_host()) {
+    for (void* raw_peer : dedicated.collect_expired_pending(now_ms())) {
+      send_refusal(static_cast<ENetPeer*>(raw_peer), znet::RefusalReason::kTimeout, true);
+    }
+  }
   enet_host_flush(host);
+}
+
+void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channel,
+                                                  const uint8_t* d, size_t n) {
+  if (!from || channel != 0 || n < 1 || n > kDedicatedMaxPacketBytes) return;
+  Reader r(d, n);
+  const uint8_t kind = r.u8();
+  if (kind == kHello) {
+    const uint32_t base_protocol = r.u32();
+    bool has_dedicated_cap = false;
+    uint32_t dedicated_version = 0;
+    if (r.remaining() == 8) {
+      const uint32_t magic = r.u32();
+      dedicated_version = r.u32();
+      has_dedicated_cap = magic == kDedicatedCapabilityMagic;
+    } else if (r.remaining() != 0) {
+      r.bad = true;
+    }
+    if (r.bad) {
+      if (!dedicated.is_admitted_peer(from)) {
+        dedicated.on_disconnect(from);
+        send_refusal(from, znet::RefusalReason::kIncompatibleProtocol, true);
+      }
+      return;
+    }
+    const znet::RefusalReason refusal =
+        dedicated.on_hello(from, base_protocol, has_dedicated_cap, dedicated_version);
+    if (refusal != znet::RefusalReason::kNone) {
+      if (!dedicated.is_admitted_peer(from)) {
+        dedicated.on_disconnect(from);
+        send_refusal(from, refusal, true);
+      } else {
+        send_refusal(from, refusal, false);
+      }
+      return;
+    }
+    const std::vector<znet::Transport::Member> roster = dedicated.roster();
+    Writer w;
+    w.u8(kDedicatedWelcome);
+    w.u32(kDedicatedProtocolVersion);
+    w.str(desc.name);
+    w.u32(desc.max_players);
+    for (uint32_t u : desc.user) w.u32(u);
+    w.u32(static_cast<uint32_t>(roster.size()));
+    for (const znet::Transport::Member& member : roster) {
+      w.u32(member.id);
+      w.str(member.short_name);
+      w.str(member.long_name);
+    }
+    put(from, 0, w.b);
+    return;
+  }
+  if (kind == kCreate) {
+    const std::string short_name = r.str();
+    const std::string long_name = r.str();
+    if (r.bad || r.remaining() != 0) {
+      if (!dedicated.is_admitted_peer(from)) {
+        dedicated.on_disconnect(from);
+        send_refusal(from, znet::RefusalReason::kInvalidState, true);
+      } else {
+        send_refusal(from, znet::RefusalReason::kInvalidState, false);
+      }
+      return;
+    }
+    const DedicatedSession::RegisterResult res = dedicated.on_register(from, short_name, long_name);
+    if (res.refusal != znet::RefusalReason::kNone) {
+      if (res.refusal == znet::RefusalReason::kAlreadyRegistered) {
+        send_refusal(from, res.refusal, false);
+      } else {
+        dedicated.on_disconnect(from);
+        send_refusal(from, res.refusal, true);
+      }
+      return;
+    }
+    Writer id_frame;
+    id_frame.u8(kId);
+    id_frame.u32(res.member.id);
+    id_frame.u32(0);  // no mesh peers in dedicated mode
+    put(from, 0, id_frame.b);
+    broadcast_dedicated_roster();
+    znet::SystemEvent e;
+    e.kind = znet::kSysCreatePlayerOrGroup;
+    e.player_type = 1;
+    e.id = res.member.id;
+    e.short_name = res.member.short_name;
+    e.long_name = res.member.long_name;
+    event(e);
+    return;
+  }
+}
+
+void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t channel,
+                                                    const uint8_t* d, size_t n) {
+  if (from != to_host) {
+    if (from) enet_peer_disconnect_later(from, 0);
+    return;
+  }
+  if (channel != 0 || n < 1 || n > kDedicatedMaxPacketBytes) return;
+  Reader r(d, n);
+  const uint8_t kind = r.u8();
+  switch (kind) {
+    case kRefused: {
+      const bool has_reason = r.remaining() >= 1;
+      last_refusal = has_reason ? parse_refusal_reason(r.u8()) : znet::RefusalReason::kRejected;
+      refused = true;
+      server_closing = has_reason;
+      return;
+    }
+    case kId: {
+      if (local_id != 0 || given_id != 0) return;
+      const uint32_t id = r.u32();
+      const uint32_t extra = r.u32();
+      if (r.bad || id == 0 || extra != 0 || r.remaining() != 0) return;
+      given_id = id;
+      return;
+    }
+    case kDedicatedRoster: {
+      const uint32_t count = r.u32();
+      if (r.bad || count > desc.max_players || count > kDedicatedMaxPlayers) return;
+      std::vector<znet::Transport::Member> next_roster;
+      next_roster.reserve(count);
+      for (uint32_t i = 0; i < count && !r.bad; ++i) {
+        znet::Transport::Member member;
+        member.id = r.u32();
+        member.short_name = r.str();
+        member.long_name = r.str();
+        next_roster.push_back(std::move(member));
+      }
+      if (r.bad || r.remaining() != 0) return;
+      if (!validate_dedicated_roster(next_roster, desc.max_players)) return;
+      apply_dedicated_roster(next_roster);
+      return;
+    }
+    default:
+      return;
+  }
 }
 
 void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_t* d, size_t n) {
   if (n < 1) return;
+  if (is_dedicated_host()) {
+    on_dedicated_host_frame(from, channel, d, n);
+    return;
+  }
+  if (is_dedicated_client()) {
+    on_dedicated_client_frame(from, channel, d, n);
+    return;
+  }
   // The shim: unreliable messages lost.
   if (channel == 1 && o.loss > 0 && std::uniform_real_distribution<double>(0, 1)(rng) < o.loss) return;
   Reader r(d, n);
@@ -621,8 +974,61 @@ void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_
       welcomed = !r.bad;
       return;
     }
+    case kDedicatedWelcome: {  // a dedicated host's answer, at an opted-in joiner
+      if (hosting || !o.dedicated_client || from != to_host || channel != 0 || welcomed) return;
+      if (n > kDedicatedMaxPacketBytes) {
+        last_refusal = znet::RefusalReason::kInvalidState;
+        refused = true;
+        return;
+      }
+      const uint32_t dedicated_version = r.u32();
+      znet::SessionDesc d;
+      d.name = r.str();
+      d.max_players = r.u32();
+      for (uint32_t& u : d.user) u = r.u32();
+      const uint32_t count = r.u32();
+      if (r.bad || dedicated_version != kDedicatedProtocolVersion || d.max_players == 0 ||
+          d.max_players > kDedicatedMaxPlayers || count > d.max_players) {
+        last_refusal = znet::RefusalReason::kInvalidState;
+        refused = true;
+        return;
+      }
+      std::vector<znet::Transport::Member> roster;
+      roster.reserve(count);
+      for (uint32_t i = 0; i < count && !r.bad; ++i) {
+        znet::Transport::Member member;
+        member.id = r.u32();
+        member.short_name = r.str();
+        member.long_name = r.str();
+        roster.push_back(std::move(member));
+      }
+      if (r.bad || r.remaining() != 0 || !validate_dedicated_roster(roster, d.max_players)) {
+        last_refusal = znet::RefusalReason::kInvalidState;
+        refused = true;
+        return;
+      }
+      session_mode = znet::SessionMode::kDedicatedServer;
+      desc = d;
+      host_id = 0;
+      players.clear();
+      groups.clear();
+      for (const znet::Transport::Member& member : roster) {
+        Player pl;
+        pl.id = member.id;
+        pl.short_name = member.short_name;
+        pl.long_name = member.long_name;
+        players[member.id] = std::move(pl);
+      }
+      welcomed = true;
+      return;
+    }
     case kRefused:
-      if (from == to_host) refused = true;
+      if (from == to_host && channel == 0) {
+        const bool has_reason = r.remaining() >= 1;
+        last_refusal = has_reason ? parse_refusal_reason(r.u8()) : znet::RefusalReason::kRejected;
+        refused = true;
+        server_closing = has_reason;
+      }
       return;
     case kCreate: {  // at the host: a joiner's player
       if (!hosting) return;
@@ -781,8 +1187,40 @@ void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_
 // A player's link gone: it left (or was kicked, or lost). Its end for all;
 // the host gone, the lowest id left takes over (DPSYS_HOST to it).
 void EnetTransport::Impl::on_disconnect(ENetPeer* p) {
+  if (is_dedicated_host()) {
+    const uint32_t gone = dedicated.on_disconnect(p);
+    if (gone != 0) {
+      broadcast_dedicated_roster();
+      znet::SystemEvent e;
+      e.kind = znet::kSysDestroyPlayerOrGroup;
+      e.player_type = 1;
+      e.id = gone;
+      event(e);
+    }
+    return;
+  }
+  if (is_dedicated_client()) {
+    if (p != to_host) return;
+    to_host = nullptr;
+    if (last_refusal == znet::RefusalReason::kNone) {
+      last_refusal = znet::RefusalReason::kDisconnected;
+    }
+    if (!opened || !local_id) return;
+    players.clear();
+    groups.clear();
+    opened = hosting = welcomed = false;
+    local_id = host_id = given_id = 0;
+    session_mode = znet::SessionMode::kLegacyPeerHost;
+    znet::SystemEvent e;
+    e.kind = znet::kSysSessionLost;
+    event(e);
+    return;
+  }
   if (p == to_host && !welcomed) {
     to_host = nullptr;
+    if (last_refusal == znet::RefusalReason::kNone) {
+      last_refusal = znet::RefusalReason::kDisconnected;
+    }
     return;
   }
   Player* pl = by_link(p);
@@ -811,7 +1249,7 @@ void EnetTransport::Impl::on_disconnect(ENetPeer* p) {
 
 uint32_t EnetTransport::create_group(const std::string& name) {
   Impl& m = *impl_;
-  if (!m.local_id) return 0;
+  if (!m.local_id || m.session_mode == znet::SessionMode::kDedicatedServer) return 0;
   Impl::Group g;
   g.id = 0x10000u * m.local_id + ++m.groups_made;  // unique without asking the host
   g.name = name;
@@ -824,7 +1262,7 @@ uint32_t EnetTransport::create_group(const std::string& name) {
 
 bool EnetTransport::destroy_group(uint32_t gid) {
   Impl& m = *impl_;
-  if (!m.local_id || !m.group(gid)) return false;
+  if (!m.local_id || m.session_mode == znet::SessionMode::kDedicatedServer || !m.group(gid)) return false;
   Writer w;
   w.u8(kGroupGone), w.u32(gid);
   m.to_everyone(0, w.b);
@@ -834,7 +1272,8 @@ bool EnetTransport::destroy_group(uint32_t gid) {
 
 bool EnetTransport::add_to_group(uint32_t gid, uint32_t pid) {
   Impl& m = *impl_;
-  if (!m.local_id || !m.group(gid) || !m.players.count(pid)) return false;
+  if (!m.local_id || m.session_mode == znet::SessionMode::kDedicatedServer || !m.group(gid) || !m.players.count(pid))
+    return false;
   Writer w;
   w.u8(kGroupAdd), w.u32(gid), w.u32(pid);
   m.to_everyone(0, w.b);
@@ -845,7 +1284,9 @@ bool EnetTransport::add_to_group(uint32_t gid, uint32_t pid) {
 bool EnetTransport::delete_from_group(uint32_t gid, uint32_t pid) {
   Impl& m = *impl_;
   Impl::Group* g = m.group(gid);
-  if (!m.local_id || !g || std::find(g->members.begin(), g->members.end(), pid) == g->members.end()) return false;
+  if (!m.local_id || m.session_mode == znet::SessionMode::kDedicatedServer || !g ||
+      std::find(g->members.begin(), g->members.end(), pid) == g->members.end())
+    return false;
   Writer w;
   w.u8(kGroupDel), w.u32(gid), w.u32(pid);
   m.to_everyone(0, w.b);
@@ -860,6 +1301,7 @@ bool EnetTransport::destroy_player(uint32_t pid) {
     close();
     return true;
   }
+  if (m.session_mode == znet::SessionMode::kDedicatedServer) return false;
   if (!m.players.count(pid) || !m.players[pid].link) return false;
   Writer w;
   w.u8(kKick);
@@ -868,6 +1310,10 @@ bool EnetTransport::destroy_player(uint32_t pid) {
 }
 
 bool EnetTransport::players(std::vector<Member>* out) {
+  if (impl_->is_dedicated_host()) {
+    *out = impl_->dedicated.roster();
+    return impl_->opened;
+  }
   out->clear();
   for (auto& [id, pl] : impl_->players) out->push_back(Member{id, pl.short_name, pl.long_name});
   return impl_->opened;
@@ -895,7 +1341,7 @@ bool EnetTransport::set_data(bool is_group, uint32_t id, const void* data, uint3
   } else if (m.players.count(id)) {
     into = &m.players[id].data;
   }
-  if (!m.local_id || !into) return false;
+  if (!m.local_id || !into || m.session_mode == znet::SessionMode::kDedicatedServer) return false;
   Writer w;
   w.u8(kData), w.u8(is_group ? 1 : 0), w.u32(id), w.bytes(data, size);
   m.to_everyone(0, w.b);
@@ -909,7 +1355,7 @@ bool EnetTransport::set_data(bool is_group, uint32_t id, const void* data, uint3
 // search's answers carry it from now on.
 bool EnetTransport::set_session_desc(const znet::SessionDesc& d) {
   Impl& m = *impl_;
-  if (!m.hosting || !m.local_id) return false;
+  if (!m.hosting || !m.local_id || m.session_mode == znet::SessionMode::kDedicatedServer) return false;
   m.desc.name = d.name.substr(0, kNameMax), m.desc.max_players = d.max_players;
   for (int i = 0; i < 4; ++i) m.desc.user[i] = d.user[i];
   Writer w;
