@@ -1,11 +1,20 @@
 # Carved cliff walls (prototype, issues 1003 and 1011)
 
+## Authoring and runtime versions
+
+The writer and the runtime change format together. Earlier revisions wrote
+and read uncompressed CCTDTL03, and the multi-operation runtime loaded each
+world's meshes at its first terrain draw, which could pause the game for
+seconds. From #1026 on, both use CCTDTL04 (compressed meshes) and the runtime
+loads them on a thread of its own (see "Loading without a stall"). Use the
+writer and runtime from the same revision.
+
 Operation 1's mesa cliffs are flat walls in the original terrain. This
 prototype gives them real geometric depth, drawn only: the game keeps reading
 the original terrain for ground height, shots, collision and craters
 ([terrain-ground-query-findings-2026-12-11.md](terrain-ground-query-findings-2026-12-11.md)).
 
-## What it does
+## How the #1026 prototype works
 
 - `games/mw3/mod-tools/editor/core/terrain_detail.py` writes a sidecar of
   draw-only terrain models. Steep polygons (cliff walls) whose texture matches
@@ -34,7 +43,7 @@ the original terrain for ground height, shots, collision and craters
   the game's model in the current world, which is known once that model has
   been drawn. Before this, terrain only received sun shadows.
 
-## Building and running
+## Building and running the #1026 prototype
 
 ```
 python games/mw3/mod-tools/editor/core/terrain_detail.py <c1 gamez extraction> c1-cliffs.bin \
@@ -60,7 +69,7 @@ The first draw of each cliff texture's normal map costs a one-time decode of
 about 0.25 s. Missions c1m2 and c1m3 ran with the launcher's full pack set and
 exited cleanly.
 
-## Limits
+## Limits of the #1026 prototype
 
 - Draw-only: shots and mechs meet the original flat wall, up to 0.5 m from
   the drawn rock.
