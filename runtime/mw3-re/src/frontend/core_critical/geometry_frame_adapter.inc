@@ -8,15 +8,15 @@ cc::geometry::Statistics geometry_statistics() const override {
 void note_cpu_model_geometry() override {
   ++geometry_statistics_.unsupported_models;
 }
-std::shared_ptr<const cc::geometry::DetailMesh>
-detailed_model_mesh(const char *node_name, const float *positions, uint32_t position_count,
+std::shared_ptr<const cc::geometry::DetailSlot>
+detailed_model_slot(const char *node_name, const float *positions, uint32_t position_count,
                     uint32_t polygon_count) const override {
   if (terrain_detail_.empty())
     return {};
-  auto mesh = terrain_detail_.find(node_name, positions, position_count, polygon_count);
-  if (mesh)
+  auto slot = terrain_detail_.find(node_name, positions, position_count, polygon_count);
+  if (slot)
     ++terrain_detail_models_;
-  return mesh;
+  return slot;
 }
 
 void measure_native_terrain(const cc::geometry::Resource &source,

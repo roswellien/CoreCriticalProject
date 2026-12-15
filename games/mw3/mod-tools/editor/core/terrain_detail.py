@@ -45,25 +45,33 @@ import math
 import re
 import struct
 import sys
+import zlib
 from fractions import Fraction
 from pathlib import Path
 
 # Sidecar layout, little-endian. Read by the renderer's terrain detail loader
 # (runtime/mw3-re/src/frontend/core_critical/renderer/geometry/terrain_detail.cpp):
-#   magic "CCTDTL03", u32 model count, then per model:
+#   magic "CCTDTL04", u32 model count, then per model:
 #     char[32] name (NUL padded), u32 source vertex count, u32 source polygon count,
 #     source positions (3 floats each, used to check the game's model matches),
-#     u32 position count, positions (3 floats each),
-#     u32 normal count, normals (3 floats each),
-#     then per source polygon: u32 triangle count, u32 flags (bit 0: carved),
-#     and per triangle three corners of u32 position index, u32 normal index,
-#     then u, v, r, g, b floats.
+#     u32 compressed mesh size, u32 mesh size, then the mesh as a zlib stream:
+#       u32 position count, positions (3 floats each),
+#       u32 normal count, normals (3 floats each),
+#       then per source polygon: u32 triangle count, u32 flags (bit 0: carved),
+#       and per triangle three corners of u32 position index, u32 normal index,
+#       then u, v, r, g, b floats.
 # Triangle corners are in source polygon order (the game reverses them to draw).
 # The runtime draws carved polygons' triangles on its GPU path and every other
 # polygon from the game's own model; uncarved triangles are still written for
 # the sun shadow casters. A carved polygon may keep its triangle count (small
 # walls already under the target edge are only moved), so the flag is explicit.
-SIDECAR_MAGIC = b"CCTDTL03"
+# The meshes are compressed (#1011) because reading them was most of a
+# world's load: C3's sidecar is 457 MB raw and about 90 MB compressed, and the
+# runtime inflates it on a loading thread. Names, counts and source positions
+# stay uncompressed so startup can check every file by reading only those.
+SIDECAR_MAGIC = b"CCTDTL04"
+# zlib level 6: within 2% of level 9 on C3 at a fifth of the time.
+MESH_COMPRESSION_LEVEL = 6
 POLYGON_CARVED = 1
 NAME_BYTES = 32
 
@@ -724,17 +732,20 @@ def pack_model(name, model, polygons, normals_by_position):
     output += struct.pack("<II", len(source_positions), len(model.get("polygons", [])))
     for position in source_positions:
         output += struct.pack("<3f", *position)
-    output += struct.pack("<I", len(detailed.positions))
+    mesh = bytearray(struct.pack("<I", len(detailed.positions)))
     for position in detailed.positions:
-        output += struct.pack("<3f", *position)
-    output += struct.pack("<I", len(detailed.normals))
+        mesh += struct.pack("<3f", *position)
+    mesh += struct.pack("<I", len(detailed.normals))
     for normal in detailed.normals:
-        output += struct.pack("<3f", *normal)
+        mesh += struct.pack("<3f", *normal)
     for triangles, flags in zip(detailed.polygons, carved_flags):
-        output += struct.pack("<II", len(triangles), flags)
+        mesh += struct.pack("<II", len(triangles), flags)
         for triangle in triangles:
             for corner in triangle:
-                output += struct.pack("<II5f", *corner)
+                mesh += struct.pack("<II5f", *corner)
+    packed = zlib.compress(bytes(mesh), MESH_COMPRESSION_LEVEL)
+    output += struct.pack("<II", len(packed), len(mesh))
+    output += packed
     return bytes(output), detailed
 
 

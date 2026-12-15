@@ -1441,13 +1441,13 @@ public:
   struct TerrainShadowSource {
     std::shared_ptr<const cc::geometry::DetailSlot> slot;
     bool built{};
-    // The mesh the tiles were cut from. The game thread may release a mesh
-    // and load it again (another world, then this one) between two frames;
-    // the tiles are cut again then rather than kept from the old object.
+    // The mesh the casters were made from. A mesh may be released and
+    // loaded again (another world, then this one) between two frames; the
+    // casters are made again then rather than kept from the old object.
     std::weak_ptr<const cc::geometry::DetailMesh> built_from;
-    // Counts the times the tiles were cut. It is part of every tile's buffer
-    // key, so tiles cut from a reloaded mesh never reuse a resident buffer
-    // filled from the earlier one, whatever the file now holds.
+    // Counts the times the casters were made. It is part of every tile's
+    // buffer key, so casters from a reloaded mesh never reuse a resident
+    // buffer filled from the earlier one, whatever the file now holds.
     std::uint32_t generation{};
     std::vector<TerrainShadowCaster> tiles;
   };
@@ -2158,10 +2158,15 @@ private:
       }
     // Terrain shadow casters upload once their mesh matches the world, on a
     // frame with sun shadows.
+    // The loading thread has cut the tiles (#1011); turning them into
+    // caster vertices and staging them is spread over frames, at most
+    // kTerrainShadowCornersPerFrame corners a frame (and at least one mesh),
+    // so a whole world arriving at once does not stall a frame.
+    std::size_t terrain_shadow_corner_budget = kTerrainShadowCornersPerFrame;
     if (lighting_settings.shadows)
       for (std::size_t index = 0; index < terrain_shadow_sources_.size(); ++index) {
         auto &source = terrain_shadow_sources_[index];
-        if (!refresh_terrain_shadow_source(source, index))
+        if (!refresh_terrain_shadow_source(source, index, terrain_shadow_corner_budget))
           continue;
         for (const auto &caster : source.tiles) {
           ModelBuffer *b = model_buffer_or_skip(caster.geometry);
@@ -4758,10 +4763,16 @@ private:
   // casts now. Tiles are 40 m on the ground and stay under the 65535 vertices
   // the unindexed shadow draw allows. Their buffers are keyed apart from the
   // geometry cache's hashes, by cut generation, source and tile.
-  bool refresh_terrain_shadow_source(TerrainShadowSource &source, std::size_t source_index) {
+  // About 30 MB of caster vertices: a millisecond or two of copying.
+  static constexpr std::size_t kTerrainShadowCornersPerFrame = 1'000'000;
+  // Makes a terrain source's casters when its mesh matches the world and
+  // `corner_budget` allows (always for the first mesh of a frame), and frees
+  // them when it no longer matches. True while the source has casters.
+  bool refresh_terrain_shadow_source(TerrainShadowSource &source, std::size_t source_index,
+                                     std::size_t &corner_budget) {
     const bool matched = source.slot && source.slot->matched.load(std::memory_order_acquire);
     // The game thread may release the mesh (another operation loaded) just
-    // after this test; the shared pointer keeps it alive while it is cut.
+    // after this test; the shared pointer keeps it alive while it is used.
     const auto mesh = matched ? source.slot->mesh() : nullptr;
     if (!mesh) {
       if (source.built) {
@@ -4772,18 +4783,22 @@ private:
     }
     if (source.built && source.built_from.lock() == mesh)
       return true;
+    std::size_t corners = 0;
+    for (const auto &piece : mesh->shadow_tiles)
+      corners += piece.corners.size();
+    if (corners > corner_budget && corner_budget < kTerrainShadowCornersPerFrame)
+      return false; // next frame
+    corner_budget -= std::min(corner_budget, corners);
     source.tiles.clear();
     source.built = false;
-    constexpr double kTileSize = 40.0;
-    constexpr std::size_t kMaxTileCorners = 65535;
     constexpr std::uint64_t kTerrainShadowKeys = 0xC1D0'0000'0000'0000ull;
-    const auto pieces = cc::geometry::shadow_tiles(*mesh, kTileSize, kMaxTileCorners);
-    // Keys hold the cut generation in bits 40-47 (it wraps after 256 reloads
-    // of one world, long after the earlier buffers have been freed), the
-    // source in bits 16-39 and the piece in bits 0-15. One terrain model
-    // spans a few hundred tiles at most; a mesh beyond the key range casts no
-    // terrain shadow rather than share another's buffers (it counts as cut,
-    // with no tiles, so it is not cut again every frame).
+    const auto &pieces = mesh->shadow_tiles;
+    // Keys hold the generation in bits 40-47 (it wraps after 256 reloads of
+    // one world, long after the earlier buffers have been freed), the source
+    // in bits 16-39 and the piece in bits 0-15. One terrain model spans a few
+    // hundred tiles at most; a mesh beyond the key range casts no terrain
+    // shadow rather than share another's buffers (it counts as made, with no
+    // casters, so it is not tried again every frame).
     constexpr std::size_t kMaxPieces = 1u << 16;
     constexpr std::uint64_t kMaxSources = std::uint64_t(1) << 24;
     const bool in_key_range = pieces.size() <= kMaxPieces && source_index < kMaxSources;
@@ -4802,10 +4817,15 @@ private:
       caster.world = {1, 0, 0, piece.centre[0], 0, 1, 0, piece.centre[1],
                       0, 0, 1, piece.centre[2]};
       caster.radius = piece.radius;
-      caster.geometry.vertices.reserve(piece.corners.size() / 3);
-      for (std::size_t i = 0; i + 2 < piece.corners.size(); i += 3)
-        caster.geometry.vertices.push_back(
-            {piece.corners[i], piece.corners[i + 1], piece.corners[i + 2], 0, 1, 0, 0, 0});
+      caster.geometry.vertices.reserve(piece.corners.size());
+      for (const std::uint32_t position : piece.corners) {
+        const float *corner = &mesh->positions[3 * std::size_t(position)];
+        // Offsets in double, then rounded once, as the tiles were cut before.
+        const auto offset = [&](int axis) {
+          return float(double(corner[axis]) - double(piece.centre[axis]));
+        };
+        caster.geometry.vertices.push_back({offset(0), offset(1), offset(2), 0, 1, 0, 0, 0});
+      }
       source.tiles.push_back(std::move(caster));
     }
     return true;

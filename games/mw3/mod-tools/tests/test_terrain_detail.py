@@ -8,6 +8,7 @@ import math
 import struct
 import sys
 import unittest
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -84,28 +85,37 @@ def read_sidecar(data):
         offset += 32
         source_vertices, source_polygons = struct.unpack_from("<II", data, offset)
         offset += 8 + 12 * source_vertices
-        (position_count,) = struct.unpack_from("<I", data, offset)
-        offset += 4
-        positions = [
-            struct.unpack_from("<3f", data, offset + 12 * index) for index in range(position_count)
-        ]
-        offset += 12 * position_count
-        (normal_count,) = struct.unpack_from("<I", data, offset)
-        offset += 4 + 12 * normal_count
-        triangles = []
-        flags = []
-        for _ in range(source_polygons):
-            triangle_count, polygon_flags = struct.unpack_from("<II", data, offset)
-            flags.append(polygon_flags)
-            offset += 8
-            for _ in range(triangle_count):
-                corners = [struct.unpack_from("<II5f", data, offset + 28 * k) for k in range(3)]
-                triangles.append([corner[0] for corner in corners])
-                offset += 84
-        models[name] = (positions, triangles)
-        carved_flags[name] = flags
+        packed_size, mesh_size = struct.unpack_from("<II", data, offset)
+        offset += 8
+        mesh = zlib.decompress(data[offset : offset + packed_size])
+        offset += packed_size
+        assert len(mesh) == mesh_size
+        models[name], carved_flags[name] = read_mesh(mesh, source_polygons)
     assert offset == len(data)
     return models
+
+
+def read_mesh(mesh, source_polygons):
+    """(positions, triangles) and the polygon flags of one inflated mesh."""
+    at = 0
+    (position_count,) = struct.unpack_from("<I", mesh, at)
+    at += 4
+    positions = [struct.unpack_from("<3f", mesh, at + 12 * index) for index in range(position_count)]
+    at += 12 * position_count
+    (normal_count,) = struct.unpack_from("<I", mesh, at)
+    at += 4 + 12 * normal_count
+    triangles = []
+    flags = []
+    for _ in range(source_polygons):
+        triangle_count, polygon_flags = struct.unpack_from("<II", mesh, at)
+        flags.append(polygon_flags)
+        at += 8
+        for _ in range(triangle_count):
+            corners = [struct.unpack_from("<II5f", mesh, at + 28 * k) for k in range(3)]
+            triangles.append([corner[0] for corner in corners])
+            at += 84
+    assert at == len(mesh)
+    return (positions, triangles), flags
 
 
 def build(out_depth=0.4, in_depth=0.8, target_edge=2.0, fields=None):

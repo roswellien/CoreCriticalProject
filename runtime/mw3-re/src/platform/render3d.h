@@ -13,7 +13,7 @@
 #include "platform/producer_view.h"
 
 namespace cc::geometry {
-struct DetailMesh;  // ours (#1003): renderer/geometry/terrain_detail.hpp
+class DetailSlot;  // ours (#1003): renderer/geometry/terrain_detail.hpp
 }
 
 // What the rebuilt Direct3D layer (zvid_ddd3d.c, docs/render.md section 4)
@@ -244,11 +244,12 @@ class Render3D {
     return cc::geometry::Submission::unsupported;
   }
   virtual void note_cpu_model_geometry() {}
-  // Ours (#1003, prototype): a refined, draw-only mesh for a terrain model
-  // (cc::geometry::TerrainDetail), or nullptr to draw the model as it is.
-  // `positions` is the model's own vertex array (x, y, z each), read only to
-  // recognise the model; it is not kept.
-  virtual std::shared_ptr<const cc::geometry::DetailMesh> detailed_model_mesh(
+  // Ours (#1003, prototype): the refined, draw-only terrain model matching a
+  // game model (cc::geometry::TerrainDetail), or nullptr to draw the model as
+  // it is. The slot's mesh may still be loading (#1011): the model draws as
+  // authored until it is there. `positions` is the model's own vertex array
+  // (x, y, z each), read only to recognise the model; it is not kept.
+  virtual std::shared_ptr<const cc::geometry::DetailSlot> detailed_model_slot(
       const char* /*node_name*/, const float* /*positions*/, uint32_t /*position_count*/,
       uint32_t /*polygon_count*/) const {
     return {};

@@ -2,15 +2,18 @@
 //
 // Node names such as g0012 repeat in every operation world, so the runtime
 // loads several sidecars and lets the model's original positions pick which
-// one draws. These checks write small sidecars in the CCTDTL03 layout
+// one draws. Meshes load on a loading thread, never at the draw. These checks
+// write small sidecars in the CCTDTL04 layout
 // (games/mw3/mod-tools/editor/core/terrain_detail.py) and need no game data.
 
 #include "frontend/core_critical/renderer/geometry/terrain_detail.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,10 +55,37 @@ class Writer {
 
 std::vector<float> triangle_positions(float y) { return {0, y, 0, 10, y, 0, 0, y, 10}; }
 
+// A zlib stream of stored (uncompressed) deflate blocks: valid for any
+// inflater, and simple to write without a compressor.
+std::vector<char> zlib_stored(const std::vector<char> &data) {
+    std::vector<char> out = {char(0x78), char(0x01)};
+    std::size_t at = 0;
+    do {
+        const std::size_t size = std::min<std::size_t>(data.size() - at, 65535);
+        const bool last = at + size == data.size();
+        out.push_back(char(last ? 1 : 0));
+        const std::uint16_t length = std::uint16_t(size), inverse = std::uint16_t(~length);
+        out.insert(out.end(), {char(length & 0xff), char(length >> 8), char(inverse & 0xff),
+                               char(inverse >> 8)});
+        out.insert(out.end(), data.begin() + std::ptrdiff_t(at),
+                   data.begin() + std::ptrdiff_t(at + size));
+        at += size;
+    } while (at < data.size());
+    std::uint32_t a = 1, b = 0;
+    for (char byte : data) {
+        a = (a + std::uint8_t(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    const std::uint32_t adler = (b << 16) | a;
+    for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(char((adler >> shift) & 0xff));
+    return out;
+}
+
 std::string write_sidecar(const std::string &file_name, const std::vector<SidecarModel> &models,
                           bool truncate = false) {
     Writer writer;
-    writer.bytes("CCTDTL03", 8);
+    writer.bytes("CCTDTL04", 8);
     writer.u32(std::uint32_t(models.size()));
     for (const auto &model : models) {
         char name[32] = {};
@@ -65,27 +95,44 @@ std::string write_sidecar(const std::string &file_name, const std::vector<Sideca
         writer.u32(1); // source polygons
         for (float value : triangle_positions(model.y))
             writer.f32(value);
-        writer.u32(3); // refined positions
+        Writer mesh;
+        mesh.u32(3); // refined positions
         for (float value : triangle_positions(model.y))
-            writer.f32(value);
-        writer.u32(1); // normals
+            mesh.f32(value);
+        mesh.u32(1); // normals
         for (float value : {0.f, 1.f, 0.f})
-            writer.f32(value);
-        writer.u32(model.triangles);
-        writer.u32(1); // carved
+            mesh.f32(value);
+        mesh.u32(model.triangles);
+        mesh.u32(1); // carved
         for (std::uint32_t triangle = 0; triangle < model.triangles; ++triangle)
             for (std::uint32_t corner = 0; corner < 3; ++corner) {
-                writer.u32(corner);
-                writer.u32(0);
+                mesh.u32(corner);
+                mesh.u32(0);
                 for (float value : {0.f, 0.f, 255.f, 255.f, 255.f})
-                    writer.f32(value);
+                    mesh.f32(value);
             }
+        const auto packed = zlib_stored(mesh.data());
+        writer.u32(std::uint32_t(packed.size()));
+        writer.u32(std::uint32_t(mesh.data().size()));
+        writer.bytes(packed.data(), packed.size());
     }
     const auto path = (std::filesystem::temp_directory_path() / file_name).string();
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     const auto &data = writer.data();
     file.write(data.data(), std::streamsize(truncate ? data.size() - 4 : data.size()));
     return path;
+}
+
+// Looks a model up, then waits for its sidecar to load, as the game would
+// over a few frames. The mesh, or nullptr.
+std::shared_ptr<const cc::geometry::DetailMesh> find_loaded(const TerrainDetail &detail,
+                                                            const char *name,
+                                                            const std::vector<float> &positions,
+                                                            std::uint32_t polygons = 1) {
+    const auto slot =
+        detail.find(name, positions.data(), std::uint32_t(positions.size() / 3), polygons);
+    detail.wait_until_idle();
+    return slot ? slot->mesh() : nullptr;
 }
 
 bool throws(const std::vector<std::string> &paths) {
@@ -114,7 +161,10 @@ void same_name_in_two_operations() {
 
     // The second operation's g0001 is drawn: its positions pick the second file.
     const auto second_world = triangle_positions(50);
-    const auto mesh = detail.find("g0001", second_world.data(), 3, 1);
+    const auto pending = detail.find("g0001", second_world.data(), 3, 1);
+    check(pending != nullptr, "the drawn model is matched at once");
+    detail.wait_until_idle();
+    const auto mesh = pending->mesh();
     check(mesh && mesh->polygons[0].size() == 4 * 3, "the matching operation's mesh is chosen");
     check(!detail.slots()[0]->matched && detail.slots()[2]->matched,
           "only the drawn operation's model is matched");
@@ -123,7 +173,7 @@ void same_name_in_two_operations() {
 
     // Back to the first world: its file loads and the second one's is released.
     const auto first_world = triangle_positions(0);
-    const auto first_mesh = detail.find("g0001", first_world.data(), 3, 1);
+    const auto first_mesh = find_loaded(detail, "g0001", first_world);
     check(first_mesh && first_mesh->polygons[0].size() == 2 * 3, "the first operation is chosen");
     check(detail.slots()[0]->matched && !detail.slots()[2]->matched,
           "switching worlds moves the match");
@@ -132,12 +182,12 @@ void same_name_in_two_operations() {
 
     // A model that matches no sidecar (a crater cut it, or a third world).
     const auto other_world = triangle_positions(99);
-    check(!detail.find("g0001", other_world.data(), 3, 1), "an unknown model draws original");
+    check(!find_loaded(detail, "g0001", other_world), "an unknown model draws original");
     check(!detail.slots()[0]->matched && !detail.slots()[2]->matched,
           "an unmatched model casts no shadow");
-    check(!detail.find("g0001", first_world.data(), 3, 2),
+    check(!find_loaded(detail, "g0001", first_world, 2),
           "a different polygon count draws original");
-    check(!detail.find("g9999", first_world.data(), 3, 1), "an unknown name draws original");
+    check(!find_loaded(detail, "g9999", first_world), "an unknown name draws original");
     check(errors.empty(), "no errors while switching worlds");
 }
 
@@ -150,9 +200,9 @@ void a_file_broken_after_startup_draws_original() {
     });
     write_sidecar("cc-terrain-detail-broken.bin", {{"g0001", 0, 1}}, true);
     const auto world = triangle_positions(0);
-    check(!detail.find("g0001", world.data(), 3, 1), "a broken file draws the original terrain");
+    check(!find_loaded(detail, "g0001", world), "a broken file draws the original terrain");
     check(errors.size() == 1, "a broken file is reported as an error");
-    check(!detail.find("g0001", world.data(), 3, 1) && errors.size() == 1,
+    check(!find_loaded(detail, "g0001", world) && errors.size() == 1,
           "a broken file is not read again");
 }
 
@@ -168,15 +218,16 @@ void a_file_rewritten_after_startup_draws_original() {
     });
     write_sidecar("cc-terrain-detail-rewritten.bin", {{"g0001", 0, 3}});
     const auto world = triangle_positions(0);
-    check(!detail.find("g0001", world.data(), 3, 1), "a rewritten file draws the original terrain");
+    check(!find_loaded(detail, "g0001", world), "a rewritten file draws the original terrain");
     check(errors.size() == 1, "a rewritten file is reported as an error");
     for (const auto &slot : detail.slots())
         check(!slot->mesh(), "no mesh of a rewritten file is published");
 }
 
 void a_mesh_corrupted_in_place_draws_original() {
-    // Same size and write time, so only the full read can tell: a refined
-    // position becomes NaN, which the startup skim does not read.
+    // Same size and write time, so only the full read can tell: a byte of the
+    // compressed mesh changes, which the startup header check does not read
+    // and the mesh's zlib checksum catches.
     const auto path = write_sidecar("cc-terrain-detail-corrupt.bin", {{"g0001", 0, 1}});
     std::vector<std::string> errors;
     const auto detail = TerrainDetail::load({path}, [&](bool error, const std::string &message) {
@@ -186,16 +237,39 @@ void a_mesh_corrupted_in_place_draws_original() {
     const auto written = std::filesystem::last_write_time(path);
     {
         // Header 8 + count 4 + name 32 + counts 8 + source positions 36 +
-        // position count 4: the first refined position.
+        // mesh sizes 8 + zlib header 2 + stored block header 5 + position
+        // count 4: the first refined position.
         std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-        file.seekp(8 + 4 + 32 + 8 + 36 + 4);
+        file.seekp(8 + 4 + 32 + 8 + 36 + 8 + 2 + 5 + 4);
         const std::uint32_t not_a_number = 0x7fc00000;
         file.write(reinterpret_cast<const char *>(&not_a_number), sizeof not_a_number);
     }
     std::filesystem::last_write_time(path, written);
     const auto world = triangle_positions(0);
-    check(!detail.find("g0001", world.data(), 3, 1), "a corrupted mesh draws the original terrain");
+    check(!find_loaded(detail, "g0001", world), "a corrupted mesh draws the original terrain");
     check(errors.size() == 1, "a corrupted mesh is reported as an error");
+}
+
+void prefetch_loads_the_world_before_any_draw() {
+    // The world's models, as a loaded mission has them: only their contents
+    // pick the sidecar, and nothing is drawn yet.
+    const auto first =
+        write_sidecar("cc-terrain-detail-p1.bin", {{"g0001", 0, 2}, {"g0002", 5, 1}});
+    const auto second = write_sidecar("cc-terrain-detail-p2.bin", {{"g0001", 50, 4}});
+    const auto detail = TerrainDetail::load({first, second});
+    const auto unrelated = triangle_positions(77);
+    const auto second_world = triangle_positions(50);
+    detail.prefetch({{unrelated.data(), 3, 1}, {second_world.data(), 3, 1}});
+    detail.wait_until_idle();
+    check(!detail.slots()[0]->mesh() && !detail.slots()[1]->mesh(),
+          "prefetch leaves other worlds unloaded");
+    const auto mesh = detail.slots()[2]->mesh();
+    check(mesh && mesh->polygons[0].size() == 4 * 3, "prefetch loads the world's sidecar");
+    check(mesh && !mesh->shadow_tiles.empty(), "shadow tiles are cut on the loading thread");
+    check(!detail.slots()[2]->matched, "a prefetched model casts no shadow until it is drawn");
+    detail.prefetch({{unrelated.data(), 3, 1}});
+    detail.wait_until_idle();
+    check(detail.slots()[2]->mesh() == mesh, "a world with no carved models changes nothing");
 }
 
 void bad_files_are_refused_at_startup() {
@@ -224,7 +298,7 @@ void shadow_tiles_split_large_tiles() {
     check(tiles.size() == 3, "a full tile is split into pieces");
     std::size_t corners = 0;
     for (const auto &tile : tiles)
-        corners += tile.corners.size() / 3;
+        corners += tile.corners.size();
     check(corners == 15, "every corner is in a piece");
     check(tiles[0].radius > 7.0f && tiles[0].radius < 7.1f, "radius reaches the farthest corner");
 }
@@ -236,6 +310,7 @@ int main() {
     a_file_broken_after_startup_draws_original();
     a_file_rewritten_after_startup_draws_original();
     a_mesh_corrupted_in_place_draws_original();
+    prefetch_loads_the_world_before_any_draw();
     bad_files_are_refused_at_startup();
     shadow_tiles_split_large_tiles();
     if (failures) {

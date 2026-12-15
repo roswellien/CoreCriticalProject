@@ -8,6 +8,7 @@
 #include "platform/render3d.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -168,6 +169,35 @@ std::shared_ptr<DetailDraw> build_detail_draw(const Model &source,
 
 } // namespace
 
+namespace {
+
+// A wall build takes a few milliseconds per model (C3's largest, about 80,000
+// triangles, the most). When a world's sidecar finishes loading every terrain
+// model in view becomes ready at once, so builds are spread out: at most
+// kBuildBudget of build time in each kBuildWindow of wall time, the rest drawn
+// as authored until a later frame. Game thread only, like the model draw.
+using BuildClock = std::chrono::steady_clock;
+constexpr auto kBuildWindow = std::chrono::milliseconds(16);
+constexpr auto kBuildBudget = std::chrono::milliseconds(4);
+BuildClock::time_point build_window_start;
+BuildClock::duration build_time_used{};
+
+bool build_time_available(BuildClock::time_point now) {
+    if (now - build_window_start >= kBuildWindow) {
+        build_window_start = now;
+        build_time_used = {};
+    }
+    return build_time_used < kBuildBudget;
+}
+
+std::shared_ptr<const cc::geometry::DetailSlot> look_up(const platform::Render3D &renderer,
+                                                        zcls::Node &node, const Model &source) {
+    return renderer.detailed_model_slot(node.name(), source.vertices, source.count(0x14),
+                                        source.count(0x10));
+}
+
+} // namespace
+
 const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
     Model &source = *node.model;
     // Looked up once per model, by the first node drawing it. C1 terrain
@@ -176,9 +206,7 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
     const auto *renderer = zvid::render3d();
     if (!source.detail_looked_up && renderer) {
         source.detail_looked_up = true;
-        if (const auto mesh = renderer->detailed_model_mesh(
-                node.name(), source.vertices, source.count(0x14), source.count(0x10)))
-            source.detail_draw = build_detail_draw(source, *mesh);
+        source.detail_slot = look_up(*renderer, node, source);
     }
     if (source.detail_draw && !source.detail_draw->source_unchanged(source)) {
         source.detail_draw.reset();
@@ -186,10 +214,21 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
         // mesh unmatched, so the carved shape stops casting sun shadows over
         // the crater. A model whose arrays only moved still matches and is
         // built again.
-        if (renderer)
-            if (const auto mesh = renderer->detailed_model_mesh(
-                    node.name(), source.vertices, source.count(0x14), source.count(0x10)))
+        source.detail_slot = renderer ? look_up(*renderer, node, source) : nullptr;
+    }
+    // The sidecar loads on its own thread (#1011): until the mesh is there,
+    // and while builds wait their turn, the whole original model draws.
+    if (!source.detail_draw && source.detail_slot) {
+        const auto now = BuildClock::now();
+        if (build_time_available(now)) {
+            if (const auto mesh = source.detail_slot->mesh()) {
                 source.detail_draw = build_detail_draw(source, *mesh);
+                // A mesh the GPU path cannot take is not tried every frame.
+                if (!source.detail_draw)
+                    source.detail_slot.reset();
+                build_time_used += BuildClock::now() - now;
+            }
+        }
     }
     DetailDraw *draw = source.detail_draw.get();
     if (!draw || !submit_detail_walls(node, draw->walls, draw->resource)) return nullptr;

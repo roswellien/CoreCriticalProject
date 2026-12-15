@@ -20,7 +20,8 @@ the original terrain for ground height, shots, collision and craters
   floors, water, map borders), and shared corners and edge points are computed
   once, so carved walls meet their neighbours without cracks.
 - The runtime option `--cc-terrain-detail FILE` loads the sidecar (format
-  `CCTDTL03`, which flags carved polygons explicitly). For each matching
+  `CCTDTL04`: carved polygons flagged explicitly, each model's mesh
+  zlib-compressed). For each matching
   terrain model, the model draw (`zmod::draw_model`, `gmod_detail.cpp`) hands
   the carved polygons' triangles to the GPU geometry path, even in legacy
   geometry mode, and draws every other polygon from the game's own model,
@@ -28,8 +29,8 @@ the original terrain for ground height, shots, collision and craters
   polygons, materials and baked light. Without the GPU path, or once a crater
   changes the model, the whole original model draws.
 - The carved terrain also casts sun shadows (`--cc-sun-shadows 1`): the
-  renderer cuts the sidecar meshes into 40 m tiles and draws only the tiles
-  that can reach the shadow map. A tile casts only while its model matches
+  sidecar meshes are cut into 40 m tiles when they load, and the renderer
+  draws only the tiles that can reach the shadow map. A tile casts only while its model matches
   the game's model in the current world, which is known once that model has
   been drawn. Before this, terrain only received sun shadows.
 
@@ -71,9 +72,13 @@ exited cleanly.
   0.5 m) at the screen edge can be culled a moment early.
 - A cliff casts no terrain shadow until its model has been drawn once in the
   mission.
-- Loading a world's sidecar stalls the game thread at that world's first
-  terrain draw (seconds on a slow drive, see above); it is not read in the
-  background yet. The sidecars are large and uncompressed.
+- A world's sidecar loads in the background from the moment its mission's
+  world has loaded. If it is not ready by the first frame (a slow drive, or a
+  free-camera start, which has no mission load to hide it behind), the
+  cliffs draw flat and the carving appears once it has loaded.
+- Startup checks each file's headers only; damage inside a compressed mesh
+  is found when the world loads (zlib checksum and the full check), reported
+  as an error, and that world draws as authored.
 - A model a crater replaced keeps casting the carved shadow until the new
   model is drawn and looked up; around a world switch the render thread may
   draw one frame of shadows from the previous state.
@@ -123,18 +128,60 @@ and should be replaced by reviewed masters. All of these images are local.
 
 Node names such as `g0012` repeat in every world, so a single sidecar can only
 cover one. `--cc-terrain-detail FILE` may now be repeated, once per world. At
-startup every file's layout is checked and only each model's name and original
-positions are kept; the meshes stay on disk. The first time the game draws a
-terrain model whose original positions match a file, that file's meshes load
-and every other file's are released. The original positions, not the name or
-a mission number, decide which world's mesh draws, so the runtime needs no
+startup every file's headers are checked (names, counts, original positions
+and compressed mesh sizes) and only each model's name and original positions
+are kept; the meshes stay on disk. The original positions, not the name or a
+mission number, decide which world's mesh draws, so the runtime needs no
 operation table and a crater-cut or unknown model still draws as authored.
-Terrain shadow tiles are cut on the render thread only for meshes matched in
-the current world and freed when they stop matching.
+
+A world's file loads on a loading thread of its own, never on the game or
+render thread:
+
+- When a mission's world has loaded, the renderer matches the world's models
+  against the sidecars by polygon count and original positions and requests
+  the first file that has one of them. The rest of the mission preparation
+  (17–28 s in the walks below) hides the load.
+- The first draw of a matching terrain model requests its file too (a free
+  camera start has no mission load). Until the mesh is there the model draws
+  as authored, so a late load makes the carving appear rather than freeze
+  the game.
+- Requesting a file releases every other file's meshes. A file that loads
+  after another world was requested is thrown away.
+- The loading thread also cuts each mesh's 40 m shadow tiles. The render
+  thread makes casters only for meshes matched in the current world, at most
+  a million corners a frame, and frees them when they stop matching.
+- The game thread builds a model's carved walls once its mesh is there, at
+  most 4 ms of building in every 16 ms, so a whole world arriving at once
+  spreads over a few frames.
 
 A file that is missing or malformed at startup stops the game, as before. One
-that changes or breaks after startup is reported as an error and that world's
-terrain draws as authored.
+that changes or breaks after startup (including damage inside a compressed
+mesh, which startup does not inflate) is reported as an error and that
+world's terrain draws as authored.
+
+### Loading without a stall
+
+Measured before (#1011's first version: uncompressed CCTDTL03, read at the
+world's first terrain draw on the game thread) and after, mission walks on
+the RX 9070 with the full packs, uncapped, every sidecar given. "First frame"
+is the time from the end of the mission load to the mission's first rendered
+frame; the old loader read the sidecar inside that frame.
+
+| Mission | Sidecar before → after | Load before (game thread) | Load after (loading thread) | First frame before | First frame after | First frame, no carving |
+| --- | --- | --- | --- | --- | --- | --- |
+| c1m2 | 155 → 30 MB | 3.8 s | 0.77 s | 8.3 s | 3.7 s | 3.2 s |
+| c2m1 | 281 → 55 MB | 7.0 s | 1.5 s | 10.2 s | 3.5 s | 3.9 s |
+| c3m1 | 457 → 90 MB | 11.3 s | 2.7 s | 14.2 s | 2.8 s | 3.0 s |
+
+The c3 load breaks down as 2.0 s reading, 0.5 s inflating, 0.13 s checking
+and 0.11 s cutting shadow tiles. On the drive used here (about 40 MB/s
+uncached) reading was the whole cost of the old loader: 11.0 of its 11.1 s
+on c3. In every walk the file had loaded before the mission's first frame,
+so the walls were there from the start. The remaining first-frame time is the
+game's own first frame (the no-carving column). After the
+first frame, the worst frame in the carved c3 walk (282 ms) has a match in
+the walk without carving (317 ms), and the c1m2 and c2m1 walks stayed under
+62 ms.
 
 ### Shipping in the environment packs (not done here)
 
@@ -143,8 +190,8 @@ could carry its sidecar, for example `environment/terrain-detail/<world>.bin`
 (two files for operation 4), listed in the pack manifest with its hash. The
 launcher's planner would add one `--cc-terrain-detail` per active pack's file,
 behind a graphics setting, the same way it adds `--cc-environment-pack`. The
-sidecars are 21–460 MB uncompressed (see below), so they would want
-compression in the pack. Packs are not built or published by this change.
+sidecars are 4–90 MB with their meshes compressed (21–457 MB raw). Packs are
+not built or published by this change.
 
 ### Sizes, frame time and memory
 
@@ -152,7 +199,7 @@ All measured on the RX 9070 with the installed HD packs, `--cc-lighting
 normal`, parallax high, sun shadows on, uncapped (`--cc-vsync 0`), free camera
 at a carved cliff under a low sun, mean over frames 300–1500.
 
-| World | Sidecar | Carved triangles | Original ms | Carved ms |
+| World | Sidecar (raw) | Carved triangles | Original ms | Carved ms |
 | --- | --- | --- | --- | --- |
 | c1 (cliff view) | 155 MB | 1,604,000 | 0.68 | 0.56 |
 | c1 (trim view) | | | 0.68 | 1.04 |
@@ -169,11 +216,6 @@ view.
 Playing c3 (the largest sidecar) peaked at 9.9 GB of working set against
 9.3 GB without carving: about 0.6 GB for the meshes, their GPU draw copies and
 the shadow tiles.
-
-The first terrain draw of a world waits while that world's sidecar loads:
-8.4 s for c2 and 14.7 s for c3 on the drive used here, which reads these
-files at about 40 MB/s when they are not cached. Reading is the whole cost;
-parsing is a block copy and a check per corner.
 
 Missions c1m2, c2m1, c3m1, c4m1 and c4bm4 ran with the launcher's full pack
 set and every sidecar given, each loading only its own world's file, with no
