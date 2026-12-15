@@ -48,12 +48,11 @@ endif()
 # (SDL3, with Godot as the fallback) talks to it through src/platform.
 add_library(cc_geometry_resources STATIC
   src/frontend/core_critical/renderer/geometry/resource.cpp
-  src/frontend/core_critical/renderer/geometry/terrain_detail.cpp
-  # tinfl inflates terrain sidecar meshes (#1011) as well as the 1.2 patch's
-  # archives; mw3core links this library, so it gets tinfl from here.
-  third_party/miniz/miniz_tinfl.c)
+  src/frontend/core_critical/renderer/geometry/terrain_detail.cpp)
 target_compile_features(cc_geometry_resources PUBLIC cxx_std_17)
-target_include_directories(cc_geometry_resources PRIVATE third_party)
+# The setup kit's tinfl (miniz's inflate, extern/re-setup-kit) inflates the
+# terrain sidecars' meshes (#1011).
+target_link_libraries(cc_geometry_resources PRIVATE rekit)
 if(MSVC)
   target_compile_options(cc_geometry_resources PRIVATE /EHsc)
 endif()
