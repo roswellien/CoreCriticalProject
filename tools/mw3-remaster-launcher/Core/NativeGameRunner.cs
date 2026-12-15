@@ -144,12 +144,8 @@ public sealed class NativeGameRunner
         _ => throw new InvalidOperationException("Choose a supported window mode.")
     };
 
-    /// <summary>The installed MW3-RE runtime folder, or null when this install has none.</summary>
-    public string? FindRuntimeRoot()
-    {
-        var root = Path.Combine(_basePath, RuntimeFolder);
-        return File.Exists(Path.Combine(root, "runtime.json")) ? root : null;
-    }
+    /// <summary>The active verified MW3-RE runtime folder, or the bundled one when no update is active.</summary>
+    public string? FindRuntimeRoot() => Mw3ReUpdateLayout.ResolveRuntimeRoot(_basePath, _dataRoot, gateHeld: false);
 
     public string FindPlannerPython()
     {
@@ -564,14 +560,17 @@ public sealed class NativeGameRunner
         }
 
         log("Startup: Verifying native runtime...");
-        var root = RequireBundledMw3Re();
-        var contract = Mw3ReRuntimeContract.ReadStructure(root);
+        // Launch already holds GameUpdateGate; take one guarded selection snapshot without re-acquiring it.
+        var resolved = Mw3ReUpdateLayout.ResolveForLaunch(_basePath, _dataRoot);
+        var planner = Path.Combine(_basePath, PlannerFolder, "mw3_re_launch.py");
+        if (!File.Exists(planner))
+            throw new FileNotFoundException("The MW3-RE planner is missing. Repair the Core Critical installation.", planner);
+        var contract = resolved.Contract;
         LastRuntimeVersion = PlaytestDiagnostics.FormatRuntimeVersion(contract);
         var controllerProfile = new ControllerProfiles(_dataRoot).Load();
         if (controllerProfile.Enabled && !contract.SupportsControllerProfiles)
             throw new InvalidOperationException("The installed MW3-RE runtime does not support controller profiles.");
         var launchControls = ReadLaunchControls(contract, _dataRoot, settings);
-        var planner = Path.Combine(_basePath, PlannerFolder, "mw3_re_launch.py");
         var python = FindPlannerPython();
 
         var drawDistance = PreviewDrawDistance(settings.DrawDistance, out _);
