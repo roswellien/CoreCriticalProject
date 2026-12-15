@@ -113,6 +113,26 @@ MAX_RELIEF_PIXELS = 512
 DEFAULT_LEDGE_SHARPNESS = 4.0
 DEFAULT_TARGET_EDGE = 1.75
 
+# The natural cliff and rock textures carved in each operation world (the
+# zbd/<world> folder name), chosen from a survey of steep terrain area by
+# texture (issue 1011). Terrain models also carry buildings, bunkers, dams,
+# mine pits and other built walls that must stay flat, so only rock is
+# listed. Operation 4 has two worlds, c4 and c4b. Patterns are matched against
+# the texture name without extension, ignoring case.
+OPERATION_TEXTURES = {
+    # Mesa cliffs (txwall*) and the red rock trims under them.
+    "c1": ("txwall*", "txtrim01", "txtrim02"),
+    # Cave and gorge rock, moss-covered rock walls.
+    "c2": ("cave01", "cave02", "cave03", "gwall01", "gwall02", "gmoss01", "rocktop03"),
+    # Layered jungle cliff faces.
+    "c3": ("wallface01", "wallface03"),
+    # Canyon cliffs and rock.
+    "c4": ("rockcliff01", "clifwall01", "clifwall02", "rocktop03"),
+    # Volcanic rock and the ice cliffs.
+    "c4b": ("volcano02b", "volcano03", "volcano04", "c4_underground14", "wallice01"),
+}
+DEFAULT_OPERATION = "c1"
+
 
 def validate_relief_pixels(relief_pixels):
     if not isinstance(relief_pixels, int):
@@ -329,11 +349,20 @@ class HeightField:
         return top + (bottom - top) * fy
 
 
+def carved_texture_patterns(operation=DEFAULT_OPERATION, textures=None):
+    """The texture patterns to carve: explicit ones, or the operation's rock list."""
+    if textures:
+        return tuple(textures)
+    if operation not in OPERATION_TEXTURES:
+        raise ValueError(f"Unknown operation {operation!r}; known: {sorted(OPERATION_TEXTURES)}")
+    return OPERATION_TEXTURES[operation]
+
+
 def load_height_fields(
     height_directory,
     texture_names,
     relief_pixels=DEFAULT_RELIEF_PIXELS,
-    patterns=("txwall*",),
+    patterns=OPERATION_TEXTURES[DEFAULT_OPERATION],
     sharpness=0.0,
 ):
     """Height fields by texture name, for the rock textures that have a master.
@@ -859,10 +888,17 @@ def main(argv=None):
         help=f"Longest edge of a carved triangle, metres (default {DEFAULT_TARGET_EDGE})",
     )
     parser.add_argument(
+        "--operation",
+        choices=sorted(OPERATION_TEXTURES),
+        default=DEFAULT_OPERATION,
+        help="Operation world whose natural rock textures are carved "
+        f"(default {DEFAULT_OPERATION}); see OPERATION_TEXTURES",
+    )
+    parser.add_argument(
         "--texture",
         action="append",
         dest="textures",
-        help="Texture name pattern to carve, repeatable (default txwall*: the cliff rock)",
+        help="Texture name pattern to carve, repeatable; replaces the --operation list",
     )
     parser.add_argument(
         "--ledge-sharpness",
@@ -883,7 +919,7 @@ def main(argv=None):
         arguments.height_dir,
         [texture.get("name", "") for texture in textures],
         arguments.relief_pixels,
-        tuple(arguments.textures or ["txwall*"]),
+        carved_texture_patterns(arguments.operation, arguments.textures),
         arguments.ledge_sharpness,
     )
     data, statistics, written, left_original = build_sidecar(

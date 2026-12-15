@@ -254,5 +254,56 @@ class TerrainCarvingTests(unittest.TestCase):
         self.assertAlmostEqual(field.sample(0.3, 0.7), field.sample(1.3, -0.3), places=9)
 
 
+
+class OperationTextureTests(unittest.TestCase):
+    """Each operation world carves its own natural rock and nothing built."""
+
+    def write_masters(self, directory, stems):
+        from PIL import Image
+
+        for stem in stems:
+            Image.new("L", (8, 8), 128).save(Path(directory) / f"{stem}-height-master.png")
+
+    def test_each_operation_world_has_a_rock_list(self):
+        self.assertEqual(
+            sorted(terrain_detail.OPERATION_TEXTURES), ["c1", "c2", "c3", "c4", "c4b"]
+        )
+        self.assertIn("txtrim01", terrain_detail.carved_texture_patterns("c1"))
+        self.assertIn("txwall*", terrain_detail.carved_texture_patterns("c1"))
+        self.assertIn("wallface01", terrain_detail.carved_texture_patterns("c3"))
+
+    def test_explicit_textures_replace_the_operation_list(self):
+        self.assertEqual(terrain_detail.carved_texture_patterns("c2", ["gwall*"]), ("gwall*",))
+
+    def test_unknown_operation_is_refused(self):
+        with self.assertRaises(ValueError):
+            terrain_detail.carved_texture_patterns("c9")
+
+    def test_only_the_operation_rock_gets_a_height_field(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            # c1's trims and cliffs carve; a concrete wall with a master stays flat.
+            self.write_masters(directory, ["txtrim02", "txwall03", "c1conc01"])
+            fields = terrain_detail.load_height_fields(
+                directory,
+                ["txtrim02.tif", "txwall03.tif", "c1conc01.tif", "cave01.tif"],
+                patterns=terrain_detail.carved_texture_patterns("c1"),
+            )
+            self.assertEqual(sorted(fields), ["txtrim02.tif", "txwall03.tif"])
+
+    def test_operation_option_selects_the_list(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_masters(directory, ["cave01", "txwall01"])
+            fields = terrain_detail.load_height_fields(
+                directory,
+                ["cave01.tif", "txwall01.tif"],
+                patterns=terrain_detail.carved_texture_patterns("c2"),
+            )
+            self.assertEqual(sorted(fields), ["cave01.tif"])
+
+
 if __name__ == "__main__":
     unittest.main()

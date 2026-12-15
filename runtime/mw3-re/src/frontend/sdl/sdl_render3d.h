@@ -95,9 +95,10 @@ struct CoreCriticalAssets {
   unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
   bool geometry_debug_normals = false;
-  // Ours (#1003, prototype): a refined terrain sidecar (terrain_detail.py), drawn
-  // in place of the matching stock terrain models; the simulation keeps theirs.
-  std::string terrain_detail;
+  // Ours (#1003, #1011, prototype): refined terrain sidecars (terrain_detail.py),
+  // one per operation world, drawn in place of the matching stock terrain
+  // models; the simulation keeps theirs.
+  std::vector<std::string> terrain_detail;
   std::string textures;
   std::vector<PreparedModelBinding> models;
   std::vector<PreparedNormalBinding> normals;

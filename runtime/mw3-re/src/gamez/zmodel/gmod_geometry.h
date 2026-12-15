@@ -34,6 +34,9 @@ std::vector<cc::geometry::Material> copy_rigid_materials(
 // The renderer context and fog for the node on top of the matrix stack, as
 // submit_geometry builds them. The node may have no model (#971).
 platform::ModelDrawContext current_model_context(zcls::Node &node);
+// The same for `model` drawn at that node, which may be another model than
+// the node's own (ours, #1003: the carved walls of a terrain model).
+platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *model);
 cc::geometry::Fog current_geometry_fog();
 
 // Synchronous rendering handoff. True only after an owned submission succeeds.
