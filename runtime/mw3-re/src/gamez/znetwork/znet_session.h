@@ -203,6 +203,9 @@ struct Session {
   uint32_t lobby = 0;         // [0x0073072c]  a lobby's connection (never: the lobby launch is not ported)
   bool async = false;         // [0x00730765]  sends asynchronous
   uint32_t host_id = 0;       // [0x00730760]  the host's player id
+  SessionMode mode = SessionMode::kLegacyPeerHost;  // negotiated hosting mode kept for the open session
+  RefusalReason last_refusal = RefusalReason::kNone;  // preserved across session cleanup for UI reporting
+  bool session_lost = false;  // set on kSysSessionLost, handled once by the active screen outside dispatch
   std::unique_ptr<Player> local;  // [0x0073075c]
   SessionDesc desc;               // [0x00730730]'s description (DPSYS_SETSESSIONDESC, 0x00587740)
   Transport* transport = nullptr;  // [0x00730724]'s place
@@ -261,6 +264,9 @@ void close_session();
 bool active();          // 0x00586ce0: up, with a session or a lobby's
 uint32_t local_id();    // 0x00586d10: the local player's id, 0 without one
 bool is_host();         // 0x00586d20: the local player is the host
+SessionMode session_mode();
+bool is_dedicated_session();
+RefusalReason last_refusal();
 // 0x005888a0: a message from the local player to `to` (0 all); the async
 // send's id, else 0 (also on a failure, which is reported).
 uint32_t send(const void* msg, uint32_t size, bool guaranteed, uint32_t to);
