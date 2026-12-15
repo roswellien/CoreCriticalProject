@@ -173,9 +173,12 @@ namespace {
 
 // A wall build takes a few milliseconds per model (C3's largest, about 80,000
 // triangles, the most). When a world's sidecar finishes loading every terrain
-// model in view becomes ready at once, so builds are spread out: at most
-// kBuildBudget of build time in each kBuildWindow of wall time, the rest drawn
-// as authored until a later frame. Game thread only, like the model draw.
+// model in view becomes ready at once, so builds are spread out: a build
+// starts only while the builds of the current kBuildWindow of wall time have
+// taken less than kBuildBudget, the rest drawn as authored until a later
+// frame. One build always runs to its end, so a window can overrun by one
+// build; the tool keeps models small enough (at most 65,535 positions) for
+// that to stay a few milliseconds. Game thread only, like the model draw.
 using BuildClock = std::chrono::steady_clock;
 constexpr auto kBuildWindow = std::chrono::milliseconds(16);
 constexpr auto kBuildBudget = std::chrono::milliseconds(4);
@@ -220,14 +223,19 @@ const std::vector<uint8_t> *draw_detail_walls_on_gpu(zcls::Node &node) {
     // and while builds wait their turn, the whole original model draws.
     if (!source.detail_draw && source.detail_slot) {
         const auto now = BuildClock::now();
-        if (build_time_available(now)) {
-            if (const auto mesh = source.detail_slot->mesh()) {
+        if (build_time_available(now) && source.detail_slot->mesh() && renderer) {
+            // Matched against the model as it was when first drawn; a crater
+            // may have cut it while the mesh loaded or waited its turn, so it
+            // is matched again before the walls are built from it.
+            source.detail_slot = look_up(*renderer, node, source);
+            const auto mesh = source.detail_slot ? source.detail_slot->mesh() : nullptr;
+            if (mesh) {
                 source.detail_draw = build_detail_draw(source, *mesh);
                 // A mesh the GPU path cannot take is not tried every frame.
                 if (!source.detail_draw)
                     source.detail_slot.reset();
-                build_time_used += BuildClock::now() - now;
             }
+            build_time_used += BuildClock::now() - now;
         }
     }
     DetailDraw *draw = source.detail_draw.get();

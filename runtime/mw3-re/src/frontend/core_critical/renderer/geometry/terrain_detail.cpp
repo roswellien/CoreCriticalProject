@@ -32,6 +32,7 @@ constexpr std::uint32_t kMaxModels = 100'000;
 constexpr std::uint32_t kMaxSourceCount = 65'535;
 constexpr std::uint32_t kMaxRefinedCount = 1'000'000;
 constexpr std::uint32_t kMaxMeshBytes = 256u << 20;
+constexpr std::size_t kMaxShadowCornersPerMesh = 2'000'000;
 
 using Clock = std::chrono::steady_clock;
 
@@ -287,9 +288,16 @@ struct TerrainDetail::Shared {
             thread.join();
     }
 
-    void say(bool error, const std::string &message) const {
-        if (report)
+    // Calls `report`, mostly from the loading thread. A throwing report must
+    // not end that thread (nothing above run() would catch it), so it is
+    // dropped.
+    void send_report(bool error, const std::string &message) const {
+        if (!report)
+            return;
+        try {
             report(error, message);
+        } catch (...) {
+        }
     }
 
     // Releases every file but `keep`: their meshes are no longer drawn and
@@ -333,7 +341,6 @@ struct TerrainDetail::Shared {
                 failure = error.what();
             }
             lock.lock();
-            busy = false;
             if (stop)
                 return;
             if (!failure.empty()) {
@@ -347,13 +354,18 @@ struct TerrainDetail::Shared {
                     slot->set_mesh(std::move(mesh));
                 file.state = File::State::loaded;
             }
-            idle.notify_all();
+            // Still busy while reporting (outside the mutex, so a report may
+            // take its time): wait_until_idle returns only once the report
+            // has been made.
             lock.unlock();
             if (!failure.empty())
-                say(true, file.path + ": " + failure + "; drawing that operation's original terrain");
+                send_report(true, file.path + ": " + failure +
+                                      "; drawing that operation's original terrain");
             else if (!loaded.empty())
-                say(false, loaded);
+                send_report(false, loaded);
             lock.lock();
+            busy = false;
+            idle.notify_all();
         }
     }
 
@@ -407,6 +419,14 @@ struct TerrainDetail::Shared {
 
             at = Clock::now();
             mesh->shadow_tiles = shadow_tiles(*mesh, kTerrainShadowTileSize, kShadowTileCorners);
+            // The render thread makes one mesh's casters in a single frame,
+            // so a mesh far beyond any authored one (C3's largest has about
+            // 240,000 corners) casts no terrain shadow rather than stall it.
+            std::size_t shadow_corners = 0;
+            for (const auto &piece : mesh->shadow_tiles)
+                shadow_corners += piece.corners.size();
+            if (shadow_corners > kMaxShadowCornersPerMesh)
+                mesh->shadow_tiles.clear();
             cutting += Clock::now() - at;
             meshes.emplace_back(found->second.slot, std::move(mesh));
         }
@@ -481,14 +501,38 @@ void TerrainDetail::request(std::size_t file_index) const {
         return; // already loading, loaded, or broken
     file.state = File::State::loading;
     shared.jobs.push_back(file_index);
-    if (!shared.thread.joinable())
-        shared.thread = std::thread([&shared] { shared.run(); });
+    if (!shared.thread.joinable()) {
+        try {
+            shared.thread = std::thread([&shared] { shared.run(); });
+        } catch (const std::exception &error) {
+            // No loading thread: this world draws as authored, and nothing
+            // waits for a job no thread will run.
+            shared.jobs.pop_back();
+            file.state = File::State::failed;
+            shared.send_report(
+                true, file.path + ": cannot start the loading thread (" + error.what() +
+                          "); drawing that operation's original terrain");
+            return;
+        }
+    }
     shared.wake.notify_all();
 }
 
 void TerrainDetail::prefetch(const std::vector<ModelIdentity> &world) const {
     if (!shared_)
         return;
+    Shared &shared = *shared_;
+    // A new world: no model is drawn in it yet, so nothing casts terrain
+    // shadows until it is matched again (node addresses from the previous
+    // world may even repeat). Meshes stay if the same world comes back.
+    {
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        for (auto &file : shared.files)
+            for (auto &[name, model] : file.models) {
+                model.matched_node = 0;
+                model.slot->matched.store(false, std::memory_order_release);
+            }
+    }
     std::size_t first = std::numeric_limits<std::size_t>::max();
     for (const auto &model : world) {
         const auto range =
@@ -499,8 +543,15 @@ void TerrainDetail::prefetch(const std::vector<ModelIdentity> &world) const {
                                       model.position_count))
                 first = it->second.first;
     }
-    if (first < shared_->files.size())
+    if (first < shared.files.size()) {
         request(first);
+        return;
+    }
+    // A world with no sidecar: release every file, and a load still running
+    // for the previous world is thrown away when it finishes.
+    std::lock_guard<std::mutex> lock(shared.mutex);
+    shared.requested = std::numeric_limits<std::size_t>::max();
+    shared.release_others(shared.requested);
 }
 
 std::shared_ptr<const DetailSlot> TerrainDetail::find(const char *name, const float *positions,

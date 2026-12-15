@@ -9,6 +9,7 @@
 #include "frontend/core_critical/renderer/geometry/terrain_detail.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -325,9 +327,79 @@ void prefetch_loads_the_world_before_any_draw() {
     check(mesh && mesh->polygons[0].size() == 4 * 3, "prefetch loads the world's sidecar");
     check(mesh && !mesh->shadow_tiles.empty(), "shadow tiles are cut on the loading thread");
     check(!detail.slots()[2]->matched, "a prefetched model casts no shadow until it is drawn");
+    // The same world loaded again (a restart): its drawn model stops
+    // matching until drawn again, and its meshes stay.
+    check(detail.find("g0001", second_world.data(), 3, 1, 41) != nullptr, "the model is drawn");
+    detail.prefetch({{second_world.data(), 3, 1}});
+    detail.wait_until_idle();
+    check(!detail.slots()[2]->matched, "a reloaded world casts nothing until drawn again");
+    check(detail.slots()[2]->mesh() == mesh, "a reloaded world keeps its meshes");
+
+    // A world no sidecar covers: nothing of the previous world may cast
+    // shadows there, whatever node addresses the new world has.
+    check(detail.find("g0001", second_world.data(), 3, 1, 41) != nullptr, "drawn again");
     detail.prefetch({{unrelated.data(), 3, 1}});
     detail.wait_until_idle();
-    check(detail.slots()[2]->mesh() == mesh, "a world with no carved models changes nothing");
+    for (const auto &slot : detail.slots())
+        check(!slot->matched && !slot->mesh(), "an uncovered world releases every sidecar");
+}
+
+void a_world_switch_during_a_load_publishes_only_the_new_world() {
+    // Several models per file so the first load is still running (or still
+    // queued) when the second world is drawn.
+    std::vector<SidecarModel> first_models, second_models;
+    for (int index = 0; index < 200; ++index) {
+        first_models.push_back({"g" + std::to_string(1000 + index), float(index), 200});
+        second_models.push_back({"g" + std::to_string(1000 + index), float(500 + index), 200});
+    }
+    const auto first = write_sidecar("cc-terrain-detail-s1.bin", first_models);
+    const auto second = write_sidecar("cc-terrain-detail-s2.bin", second_models);
+    for (int round = 0; round < 5; ++round) {
+        const auto detail = TerrainDetail::load({first, second});
+        const auto first_world = triangle_positions(0);
+        const auto second_world = triangle_positions(500);
+        detail.find("g1000", first_world.data(), 3, 1);
+        detail.find("g1000", second_world.data(), 3, 1);
+        detail.wait_until_idle();
+        bool first_published = false, second_complete = true;
+        for (std::size_t index = 0; index < detail.slots().size(); ++index) {
+            const bool loaded = detail.slots()[index]->mesh() != nullptr;
+            if (index < first_models.size())
+                first_published = first_published || loaded;
+            else
+                second_complete = second_complete && loaded;
+        }
+        check(!first_published, "a world left during its load publishes nothing");
+        check(second_complete, "the world switched to loads whole");
+    }
+}
+
+void destruction_during_a_load_stops_the_thread() {
+    std::vector<SidecarModel> models;
+    for (int index = 0; index < 200; ++index)
+        models.push_back({"g" + std::to_string(2000 + index), float(index), 200});
+    const auto path = write_sidecar("cc-terrain-detail-stop.bin", models);
+    const auto world = triangle_positions(0);
+    for (int round = 0; round < 10; ++round) {
+        const auto detail = TerrainDetail::load({path});
+        detail.find("g2000", world.data(), 3, 1);
+        // Destroyed at once, mid-load: the destructor stops and joins.
+    }
+    check(true, "destroying a loading TerrainDetail returns");
+}
+
+void reports_finish_before_idle() {
+    // wait_until_idle returns only once the loading thread's report is made,
+    // even a slow one.
+    const auto path = write_sidecar("cc-terrain-detail-slow.bin", {{"g0001", 0, 1}});
+    std::vector<std::string> messages;
+    const auto detail = TerrainDetail::load({path}, [&](bool, const std::string &message) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        messages.push_back(message);
+    });
+    const auto world = triangle_positions(0);
+    check(find_loaded(detail, "g0001", world) != nullptr, "the slow-reporting file loads");
+    check(messages.size() == 1, "the report is made before the thread is idle");
 }
 
 void bad_files_are_refused_at_startup() {
@@ -371,6 +443,9 @@ int main() {
     a_mesh_corrupted_in_place_draws_original();
     a_coordinate_out_of_tile_range_draws_original();
     prefetch_loads_the_world_before_any_draw();
+    reports_finish_before_idle();
+    a_world_switch_during_a_load_publishes_only_the_new_world();
+    destruction_during_a_load_stops_the_thread();
     bad_files_are_refused_at_startup();
     shadow_tiles_split_large_tiles();
     if (failures) {

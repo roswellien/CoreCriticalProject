@@ -104,7 +104,8 @@ class TerrainDetail {
     // megabytes compressed per operation, are read, inflated and checked on a
     // loading thread when the operation's world is prefetched or first drawn.
     // `report` receives what happens there, on that thread (error true for a
-    // file that broke after startup); it may be empty.
+    // file that broke after startup); it may be empty, and must not destroy
+    // this TerrainDetail (its thread cannot join itself).
     using Report = std::function<void(bool error, const std::string &message)>;
     static TerrainDetail load(const std::vector<std::string> &paths, Report report = {});
 
@@ -120,10 +121,12 @@ class TerrainDetail {
     const std::vector<std::shared_ptr<const DetailSlot>> &slots() const { return slots_; }
 
     // Starts loading the sidecar whose models the world contains, before
-    // anything is drawn: called when a mission's world has loaded, with its
-    // models. The first file with a model of the same polygon count and
-    // original positions (names are not needed) is requested, as find()
-    // would request it. Never waits. Game thread only.
+    // anything is drawn: called whenever a mission's world has loaded, with
+    // its models. Every model stops matching (nothing of the new world has
+    // been drawn yet). The first file with a model of the same polygon count
+    // and original positions (names are not needed) is requested, as find()
+    // would request it; a world no file covers releases every file. Never
+    // waits. Game thread only.
     void prefetch(const std::vector<ModelIdentity> &world) const;
 
     // The sidecar model for a game model, or nullptr when no sidecar has a
@@ -164,8 +167,8 @@ class TerrainDetail {
     struct File;
     struct Shared;
     void request(std::size_t file_index) const;
-    // Shared with the loading thread, which outlives no TerrainDetail: the
-    // destructor stops and joins it.
+    // The files and the loading thread. The thread never outlives them:
+    // ~Shared stops and joins it.
     std::shared_ptr<Shared> shared_;
     std::vector<std::shared_ptr<const DetailSlot>> slots_;
 };
