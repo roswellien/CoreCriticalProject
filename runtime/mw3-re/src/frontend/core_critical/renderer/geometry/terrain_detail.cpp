@@ -1,4 +1,5 @@
 #include "terrain_detail.hpp"
+#include "../../../../platform/terrain_tile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -100,6 +101,11 @@ TerrainDetail TerrainDetail::load(const std::string &path) {
         reader.floats(model.source_positions, source_vertices);
         reader.floats(mesh->positions,
                       bounded_count(reader, kMaxRefinedCount, "position count for " + name));
+        // Reject invalid shadow coordinates before handing the mesh to the renderer.
+        for (std::size_t i = 0; i < mesh->positions.size(); i += 3) {
+            ::platform::terrain_tile_index(mesh->positions[i], kTerrainShadowTileSize);
+            ::platform::terrain_tile_index(mesh->positions[i + 2], kTerrainShadowTileSize);
+        }
         reader.floats(mesh->normals,
                       bounded_count(reader, kMaxRefinedCount, "normal count for " + name));
         mesh->polygons.resize(source_polygons);

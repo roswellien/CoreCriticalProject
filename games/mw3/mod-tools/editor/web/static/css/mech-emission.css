@@ -1,0 +1,129 @@
+:root {
+    color-scheme: dark;
+    font:
+        14px/1.5 system-ui,
+        sans-serif;
+    color: #e8e9ed;
+    background: #17191f;
+}
+
+body {
+    margin: 0;
+}
+
+header,
+.controls {
+    display: flex;
+    gap: 0.6rem;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+header {
+    padding: 0.8rem 1rem;
+    justify-content: space-between;
+    border-bottom: 1px solid #414550;
+}
+
+h1 {
+    margin: 0;
+    font-size: 1.25rem;
+}
+
+a {
+    color: #9accff;
+}
+
+main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem);
+}
+
+.preview {
+    padding: 1rem;
+}
+
+#viewport {
+    height: 72vh;
+    min-height: 18rem;
+    background: #101117;
+}
+
+#viewport canvas {
+    display: block;
+    touch-action: none;
+}
+
+#viewport.placing {
+    cursor: crosshair;
+}
+
+.preview-controls {
+    margin-top: 0.8rem;
+}
+
+#status {
+    margin: 0.5rem 0 0;
+}
+
+aside {
+    padding: 0.9rem;
+    border-left: 1px solid #414550;
+}
+
+fieldset {
+    margin: 1rem 0;
+    min-width: 0;
+    border: 1px solid #414550;
+}
+
+label {
+    display: block;
+}
+
+fieldset > label {
+    margin-bottom: 0.5rem;
+}
+
+button,
+input,
+select {
+    font: inherit;
+}
+
+button {
+    padding: 0.3rem 0.65rem;
+}
+
+input,
+select {
+    max-width: 100%;
+}
+
+.coordinates {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.4rem;
+    margin: 0.5rem 0;
+}
+
+.coordinates input {
+    box-sizing: border-box;
+    width: 100%;
+}
+
+#texture {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin: 0.5rem 0;
+    cursor: crosshair;
+    touch-action: none;
+    background: #101117;
+}
+
+@media (max-width: 760px) {
+    main {
+        display: block;
+    }
+}
