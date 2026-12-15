@@ -219,7 +219,14 @@ def send_once(
     if not re.fullmatch(r"[1-9][0-9]{0,21}", artifact_id):
         raise ChangelogError("A verified reservation ID is required")
     for attempt in range(2):
-        if reservations(name, token, request) != [int(artifact_id)]:
+        validated = reservations(name, token, request)
+        if attempt == 0:
+            for delay in (1, 2, 4):
+                if validated:
+                    break
+                sleep(delay)
+                validated = reservations(name, token, request)
+        if validated != [int(artifact_id)]:
             raise ChangelogError("The unique send reservation is not visible")
         if today() != day:
             raise ChangelogError("The report date is no longer current")
