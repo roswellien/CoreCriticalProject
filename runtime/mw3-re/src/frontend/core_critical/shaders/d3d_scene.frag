@@ -225,13 +225,21 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     vec3 P = wetViewPoint(here, z);
     // The surface's normal from the depth around it, taking the nearer side
     // in each direction so edges do not smear.
-    vec3 Px1 = wetViewPoint(here + vec2(1, 0), wetSceneZ(here + vec2(1, 0)));
-    vec3 Px0 = wetViewPoint(here - vec2(1, 0), wetSceneZ(here - vec2(1, 0)));
-    vec3 Py1 = wetViewPoint(here + vec2(0, 1), wetSceneZ(here + vec2(0, 1)));
-    vec3 Py0 = wetViewPoint(here - vec2(0, 1), wetSceneZ(here - vec2(0, 1)));
-    vec3 dx = abs(Px1.z - z) < abs(Px0.z - z) ? Px1 - P : P - Px0;
-    vec3 dy = abs(Py1.z - z) < abs(Py0.z - z) ? Py1 - P : P - Py0;
-    vec3 nView = normalize(cross(dy, dx));
+    float zx1 = wetSceneZ(here + vec2(1, 0));
+    float zx0 = wetSceneZ(here - vec2(1, 0));
+    float zy1 = wetSceneZ(here + vec2(0, 1));
+    float zy0 = wetSceneZ(here - vec2(0, 1));
+    if ((zx1 <= 0.0 && zx0 <= 0.0) || (zy1 <= 0.0 && zy0 <= 0.0)) discard;
+    vec3 Px1 = wetViewPoint(here + vec2(1, 0), zx1);
+    vec3 Px0 = wetViewPoint(here - vec2(1, 0), zx0);
+    vec3 Py1 = wetViewPoint(here + vec2(0, 1), zy1);
+    vec3 Py0 = wetViewPoint(here - vec2(0, 1), zy0);
+    vec3 dx = zx1 > 0.0 && (zx0 <= 0.0 || abs(zx1 - z) < abs(zx0 - z)) ? Px1 - P : P - Px0;
+    vec3 dy = zy1 > 0.0 && (zy0 <= 0.0 || abs(zy1 - z) < abs(zy0 - z)) ? Py1 - P : P - Py0;
+    vec3 nRaw = cross(dy, dx);
+    float nLen2 = dot(nRaw, nRaw);
+    if (!(nLen2 > max(1e-20, 1e-12 * dot(dx, dx) * dot(dy, dy)))) discard;
+    vec3 nView = nRaw * inversesqrt(nLen2);
     if (dot(nView, P) > 0.0) nView = -nView;
     vec3 nWorld = wetToWorld(nView);
     vec3 world = wetToWorld(P) + wetEye();
@@ -258,7 +266,8 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     float lowness = 0.0;
     if (level_ground > 0.0 && puddles > 0.0) {
         vec3 upV = wetUpView();
-        vec3 sideV = normalize(cross(upV, vec3(0, 0, 1)));
+        vec3 refAxis = abs(upV.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        vec3 sideV = normalize(cross(upV, refAxis));
         vec3 frontV = normalize(cross(sideV, upV));
         float around = 0.0, counted = 0.0;
         for (int k = 0; k < 4; ++k) {
@@ -297,11 +306,11 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     if (water > 0.0) {
         vec2 slope = wetRipples(world.xz, time, rain) * (1.0 - smoothstep(0.02, 0.08, footprint));
         slope += vec2(wetNoise(world.xz * 3.0 + time * 0.3), wetNoise(world.xz * 3.0 - time * 0.3 + 9.0)) * 0.02 - 0.01;
-        vec3 sideV = normalize(cross(upV, vec3(0, 0, 1)));
-        vec3 frontV = normalize(cross(sideV, upV));
         // World x and z in view space are rows 0 and 2 of the rotation.
         vec3 nWater = normalize(upV - draw.factor.xyz * slope.x - draw.wetCamera2.xyz * slope.y);
-        nReflect = normalize(mix(nView, nWater, water));
+        vec3 nMix = mix(nView, nWater, water);
+        float nMixLen2 = dot(nMix, nMix);
+        nReflect = nMixLen2 > 1e-12 ? nMix * inversesqrt(nMixLen2) : (water >= 0.5 ? nWater : nView);
     }
     vec3 V = normalize(P);
     vec3 R = reflect(V, nReflect);

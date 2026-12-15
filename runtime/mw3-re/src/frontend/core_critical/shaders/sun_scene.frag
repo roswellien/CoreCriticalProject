@@ -696,7 +696,10 @@ void shadeScene() {
         // Wet porous colour is darker and a little more saturated.
         vec3 dry=rgb;
         float lum=dot(dry,vec3(0.2126,0.7152,0.0722));
-        rgb=mix(vec3(lum),dry,1.0+0.25*soak)*mix(1.0,0.42,soak);
+        float minCh=min(dry.r,min(dry.g,dry.b));
+        float delta=lum-minCh;
+        float extra=delta>1e-6?min(0.25*soak,max(minCh,0.0)/delta):0.0;
+        rgb=mix(vec3(lum),dry,1.0+extra)*mix(1.0,0.42,soak);
         rgb=max(rgb,vec3(0.0));
         float film=clamp(wet*mix(0.3,1.0,up)*mix(1.0,0.55,porosity)*relief,0.0,1.0);
         // Streams on steep faces: thin vertical lines that crawl down.
@@ -718,7 +721,9 @@ void shadeScene() {
         if(film>0.0&&eyeDistance>1e-6){
             vec3 V=toEye/eyeDistance;
             // Water fills the fine relief, so the film follows the smoother shape.
-            vec3 Nf=normalize(mix(n,N,clamp(0.85*film,0.0,1.0)));
+            vec3 NfRaw=mix(n,N,clamp(0.85*film,0.0,1.0));
+            float NfLen2=dot(NfRaw,NfRaw);
+            vec3 Nf=NfLen2>1e-12?NfRaw*inversesqrt(NfLen2):N;
             float NoV=clamp(dot(Nf,V),0.0,1.0);
             float fresnel=0.02+0.98*pow(1.0-NoV,5.0);
             // A thin film never turns the land into a mirror: capped, and a
