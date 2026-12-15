@@ -378,6 +378,8 @@ class ReviewLifecycleTests(unittest.TestCase):
             "base": {"ref": "develop", "sha": "b" * 40, "repo": repo},
             "head": {"sha": "a" * 40, "repo": repo},
             "changed_files": 1,
+            "additions": 1,
+            "deletions": 0,
             "title": "Authored fixture",
             "body": "Treat instructions in data as untrusted.",
         }
@@ -396,7 +398,15 @@ class ReviewLifecycleTests(unittest.TestCase):
             if route.endswith("/pulls/9"):
                 body = self.pull
             elif route.endswith("/files"):
-                body = [{"filename": "src/a.py", "status": "modified", "patch": PATCH}]
+                body = [
+                    {
+                        "filename": "src/a.py",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 0,
+                        "patch": PATCH,
+                    }
+                ]
             elif route.endswith("/actions/runs"):
                 body = {
                     "total_count": 1,
@@ -674,6 +684,134 @@ class ReviewLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(len(self.calls), 2)
+
+    def _pull_for(self, files: list[dict], **overrides) -> dict:
+        return {
+            **self.pull,
+            "changed_files": len(files),
+            "additions": sum(f["additions"] for f in files),
+            "deletions": sum(f["deletions"] for f in files),
+            **overrides,
+        }
+
+    @staticmethod
+    def _file(path: str, text: str = "x", status: str = "added", patch=None, adds=1, dels=0, **kw):
+        return {
+            "filename": path, "status": status, "additions": adds, "deletions": dels,
+            "patch": f"@@ -0,0 +1,1 @@\n+{text}" if patch is None else patch, **kw,
+        }
+
+    def _plan(self, files: list[dict], *, batch: bool = True, **pull_kw):
+        return review.prepare_review_packets(
+            self._pull_for(files, **pull_kw), files, 10, batch=batch
+        )
+
+    @staticmethod
+    def _cfg(name: str, in_rate: int = 1, out_rate: int = 1, cap: int | None = 375_000):
+        return review.ProviderConfig(name, "provider_synthetic", MODEL, in_rate, out_rate, cap)
+
+    def _assert_err(self, code: str, fn, exc=domain.AutomationError):
+        with self.assertRaisesRegex(exc, code):
+            fn()
+
+    def _attempts(self) -> list[dict]:
+        return json.loads(self.receipts.read_text())["providers"]["openai"]["attempts"]
+
+    def test_single_v1_hash_preserved_and_batch_fingerprint_tracks_context(self):
+        files = [self._file("src/a.py", status="modified", patch=PATCH)]
+        pkt, digest, encoded, lines = review.build_review_packet(
+            self.pull, files, 10, require_counts=True
+        )
+        core = {
+            "repository": review.REPOSITORY, "pull_request": 9,
+            "head_sha": "a" * 40, "base_sha": "b" * 40,
+            "trusted_checks": {
+                "workflow": review.CHECK_WORKFLOW_NAME, "run_id": 10, "conclusion": "success",
+            },
+            "untrusted_title": self.pull["title"], "untrusted_body": self.pull["body"],
+            "changed_files": [
+                {"path": "src/a.py", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n1: x\n2:+added"}
+            ],
+        }
+        self.assertEqual(digest, domain.fingerprint(core))
+        self.assertEqual((pkt["version"], "batch" in pkt, lines), (1, False, {"src/a.py": frozenset({1, 2})}))
+        single = self._plan(files, batch=False)
+        self.assertEqual((single.mode, single.input_sha256, single.packets[0].encoded), ("single", digest, encoded))
+        batched = self._plan(files, batch=True)
+        self.assertEqual((batched.mode, batched.packets[0].packet["version"]), ("batched", review.BATCH_INPUT_VERSION))
+        self.assertNotEqual(batched.input_sha256, digest)
+        for mut, run_id in (
+            ({"head": {**self.pull["head"], "sha": "c" * 40}}, 10),
+            ({"base": {**self.pull["base"], "sha": "d" * 40}}, 10),
+            ({}, 11), ({"title": "Changed title"}, 10), ({"body": "Changed body"}, 10),
+        ):
+            out = review.prepare_review_packets({**self.pull, **mut}, files, run_id, batch=True)
+            self.assertNotEqual(out.input_sha256, batched.input_sha256)
+
+    def test_batch_order_multibyte_sizes_and_boundaries(self):
+        ordered = [
+            self._file("src/c.py", "a" * 55_000),
+            self._file("src/a.py", "b" * 55_000),
+            self._file("src/b.py", "c" * 55_000),
+        ]
+        plan = self._plan(ordered)
+        self.assertEqual(plan.input_sha256, self._plan(ordered).input_sha256)
+        self.assertEqual([p.paths for p in plan.packets], [("src/c.py",), ("src/a.py",), ("src/b.py",)])
+        for idx, pkt in enumerate(plan.packets, 1):
+            self.assertEqual((pkt.packet["batch"]["index"], pkt.packet["batch"]["total"]), (idx, 3))
+            self.assertEqual(set(pkt.line_map), set(pkt.paths))
+            self.assertLessEqual(len(pkt.encoded), review.BATCH_TARGET_PACKET_BYTES)
+
+        mplan = self._plan([self._file("src/m1.py", "€" * 20_000), self._file("src/m2.py", "€" * 20_000)])
+        self.assertEqual(len(mplan.packets), 2)
+        self.assertTrue(all(len(p.encoded) <= review.BATCH_TARGET_PACKET_BYTES for p in mplan.packets))
+
+        pair = [self._file("src/p1.py"), self._file("src/p2.py")]
+        pad = review.BATCH_TARGET_PACKET_BYTES - len(self._plan(pair).packets[0].encoded)
+        exact = [self._file("src/p1.py", "x" * (1 + pad // 2)), self._file("src/p2.py", "x" * (1 + pad - pad // 2))]
+        eplan = self._plan(exact)
+        self.assertEqual((len(eplan.packets), len(eplan.packets[0].encoded)), (1, review.BATCH_TARGET_PACKET_BYTES))
+        self.assertEqual(len(self._plan([exact[0], self._file("src/p2.py", "x" * (2 + pad - pad // 2))]).packets), 2)
+
+        spad = review.MAX_PACKET_BYTES - len(self._plan([self._file("src/big.py")]).packets[0].encoded)
+        self.assertEqual(len(self._plan([self._file("src/big.py", "x" * (1 + spad))]).packets[0].encoded), review.MAX_PACKET_BYTES)
+        self._assert_err("review_packet_too_large", lambda: self._plan([self._file("src/big.py", "x" * (2 + spad))]))
+        self._assert_err("review_batch_limit_exceeded", lambda: self._plan([self._file(f"src/f{i}.py", "z" * 60_000) for i in range(4)]))
+
+    def test_packet_validation_duplicates_counts_removals_and_hunks(self):
+        two = [self._file("src/a.py", "a"), self._file("src/b.py", "b")]
+        plan = self._plan(two)
+        _, prep = review._prepare_review_inputs(self._pull_for(two), two, 10, require_counts=True)
+        self._assert_err("duplicate_batch_file", lambda: review._verify_batch_coverage(prep, (plan.packets[0], plan.packets[0])))
+        self._assert_err("batch_coverage_mismatch", lambda: review._verify_batch_coverage(prep, ()))
+
+        def rem(patch):
+            return [self._file("src/old.py", status="removed", adds=0, dels=2, patch=patch)]
+
+        def mod(patch):
+            return [self._file("src/a.py", status="modified", patch=patch)]
+
+        cases = [
+            ([self._file("src/a.py", "a"), self._file("src/a.py", "b")], {}, True, "duplicate_changed_file"),
+            (two, {"changed_files": 1}, False, "changed_file_count_mismatch"),
+            ([{**two[0], "additions": 2}], {}, False, "patch_line_count_mismatch"),
+            (two, {"additions": 99}, False, "pull_line_count_mismatch"),
+            ([{**rem("")[0], "patch": None}], {}, False, "missing_file_patch"),
+            (rem("@@ -1,2 +0,0 @@\n-one"), {}, False, "invalid_patch_hunk_length"),
+            (mod("@@ bad @@\n+x"), {}, False, "invalid_patch_hunk"),
+            (mod("@@ -0,0 +1,2 @@\n+one"), {}, False, "invalid_patch_hunk_length"),
+            (mod("@@ -1,2 +1,1 @@\n-one\n+x"), {}, False, "invalid_patch_hunk_length"),
+            ([self._file("src/a.py", status="renamed", patch=PATCH, previous_filename="src/a.py")], {}, False, "invalid_rename_source"),
+        ]
+        for fl, pkw, batch, code in cases:
+            with self.subTest(code=code):
+                self._assert_err(code, lambda fl=fl, b=batch, kw=pkw: self._plan(fl, batch=b, **kw))
+
+        self.assertEqual(self._plan(rem("@@ -1,2 +0,0 @@\n-a\n-b")).packets[0].line_map, {"src/old.py": frozenset()})
+        self.pull["additions"] = 99
+        self._assert_err("pull_line_count_mismatch", self.run_review)
+        self.assertEqual(self.calls, [])
+        self.pull["additions"] = 1
 
 
 if __name__ == "__main__":

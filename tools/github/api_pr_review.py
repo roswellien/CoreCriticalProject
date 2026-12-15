@@ -40,6 +40,10 @@ MAX_PAGES = 5
 PER_PAGE = 100
 MAX_FILES = 100
 MAX_PACKET_BYTES = 128 * 1024
+BATCH_TARGET_PACKET_BYTES = 100_000
+MAX_REVIEW_BATCHES = 3
+BATCH_INPUT_VERSION = 2
+_HASH_PLACEHOLDER = "0" * 64
 MAX_OUTPUT_TOKENS = 8192
 MISTRAL_MAX_OUTPUT_TOKENS = 32768
 CHECK_WORKFLOW_NAME = "Bootstrap checks"
@@ -232,6 +236,11 @@ SYSTEM_INSTRUCTIONS = (
     "(42:+text) or context line (43: text). "
     "Never count lines or cite unnumbered lines."
 )
+BATCH_COVERAGE_INSTRUCTIONS = (
+    "This packet is one bounded batch of a larger pull request. "
+    "Review only the files included in changed_files here; do not assume or cite "
+    "files from other batches."
+)
 
 RECEIPT_FIELDS = {
     "version",
@@ -288,6 +297,35 @@ class ReviewOutput:
     findings: tuple[Finding, ...]
 
 
+@dataclass(frozen=True)
+class PreparedFile:
+    path: str
+    status: str
+    patch: str
+    lines: frozenset[int]
+
+    def as_patch(self) -> dict:
+        return {"path": self.path, "status": self.status, "patch": self.patch}
+
+
+@dataclass(frozen=True)
+class PreparedPacket:
+    index: int
+    total: int
+    packet: dict[str, Any]
+    input_sha256: str
+    encoded: bytes
+    paths: tuple[str, ...]
+    line_map: dict[str, frozenset[int]]
+
+
+@dataclass(frozen=True)
+class ReviewPacketPlan:
+    mode: str
+    packets: tuple[PreparedPacket, ...]
+    input_sha256: str
+
+
 def validate_safe_path(path: Any) -> str:
     check(type(path) is str and 1 <= len(path) <= 400, "invalid_file_path")
     check(
@@ -322,33 +360,63 @@ def validate_safe_path(path: Any) -> str:
     return path
 
 
-def _number_patch(patch: str) -> tuple[str, frozenset[int]]:
-    """Label the lines a reviewer may cite and return the same numbers for validation."""
+def _parse_and_number_patch(
+    patch: str, *, allow_deletions_only: bool = False
+) -> tuple[str, frozenset[int], int, int]:
+    """Label citable lines, verify unified hunk lengths, and count additions/deletions."""
     check(type(patch) is str and bool(patch.strip()), "missing_file_patch")
     normalized = domain.github_text(patch, MAX_PACKET_BYTES)
     visible: set[int] = set()
     current_new: int | None = None
-    saw_hunk = False
+    old_exp = new_exp = old_seen = new_seen = additions = deletions = 0
+    saw_hunk = saw_hunk_line = False
     lines = normalized.split("\n")
     for index, raw_line in enumerate(lines):
         if raw_line.startswith("@@"):
-            match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw_line)
+            if saw_hunk:
+                check(old_seen == old_exp and new_seen == new_exp, "invalid_patch_hunk_length")
+            match = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw_line)
             check(match is not None, "invalid_patch_hunk")
-            current_new = int(match.group(1))
-            saw_hunk = True
+            old_start, old_exp, new_start, new_exp = map(int, match.groups("1"))
+            check(
+                old_exp + new_exp > 0
+                and (old_exp == 0 or old_start >= 1)
+                and (new_exp == 0 or new_start >= 1),
+                "invalid_patch_hunk",
+            )
+            current_new, old_seen, new_seen = new_start, 0, 0
+            saw_hunk, saw_hunk_line = True, False
             continue
         check(saw_hunk and current_new is not None, "invalid_patch_line")
         if raw_line.startswith("\\"):
+            check(saw_hunk_line, "invalid_patch_line")
             continue
         prefix = raw_line[:1]
         check(prefix in ("+", "-", " "), "invalid_patch_line")
-        if prefix in ("+", " "):
+        saw_hunk_line = True
+        if prefix == "-":
+            old_seen += 1
+            deletions += 1
+        else:
             check(current_new >= 1, "invalid_patch_line")
             visible.add(current_new)
             lines[index] = f"{current_new}:{raw_line}"
             current_new += 1
-    check(saw_hunk and bool(visible), "empty_patch_hunks")
-    return "\n".join(lines), frozenset(visible)
+            new_seen += 1
+            if prefix == "+":
+                additions += 1
+            else:
+                old_seen += 1
+    check(saw_hunk, "empty_patch_hunks")
+    check(old_seen == old_exp and new_seen == new_exp, "invalid_patch_hunk_length")
+    check(bool(visible) or (allow_deletions_only and deletions > 0), "empty_patch_hunks")
+    return "\n".join(lines), frozenset(visible), additions, deletions
+
+
+def _number_patch(patch: str) -> tuple[str, frozenset[int]]:
+    """Label the lines a reviewer may cite and return the same numbers for validation."""
+    numbered, visible, _, _ = _parse_and_number_patch(patch)
+    return numbered, visible
 
 
 def parse_patch_lines(patch: str) -> frozenset[int]:
@@ -579,6 +647,8 @@ def verify_pr_metadata(
     if expected_head is not None:
         block(head_sha == expected_head, "pr_head_mismatch")
     domain.integer(pull.get("changed_files"), 1, MAX_FILES)
+    domain.integer(pull.get("additions"), 0, 10**9)
+    domain.integer(pull.get("deletions"), 0, 10**9)
     return head_sha
 
 
@@ -612,32 +682,81 @@ def verify_bootstrap_checks(runs: list[dict], head_sha: str) -> int:
     return domain.integer(latest.get("id"), 1, 2**63 - 1)
 
 
-def build_review_packet(
-    pull: dict, files: list[dict], check_run_id: int
-) -> tuple[dict, str, bytes, dict[str, frozenset[int]]]:
+def _encode_packet(packet: dict[str, Any]) -> bytes:
+    return json.dumps(
+        packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def allocate_output_tokens(total_tokens: int, packet_count: int) -> tuple[int, ...]:
+    domain.integer(total_tokens, 1, 10**6)
+    domain.integer(packet_count, 1, MAX_REVIEW_BATCHES)
+    base, extra = divmod(total_tokens, packet_count)
+    return tuple(base + (1 if idx < extra else 0) for idx in range(packet_count))
+
+
+def batch_input_fingerprint(
+    packet_digests: tuple[str, ...],
+) -> str:
+    count = len(packet_digests)
+    return domain.fingerprint({
+        "version": BATCH_INPUT_VERSION,
+        "packet_digests": list(packet_digests),
+        "output_allocations": {
+            "openai": list(allocate_output_tokens(MAX_OUTPUT_TOKENS, count)),
+            "mistral": list(allocate_output_tokens(MISTRAL_MAX_OUTPUT_TOKENS, count)),
+        },
+    })
+
+
+def _prepare_review_inputs(
+    pull: dict, files: list[dict], check_run_id: int, *, require_counts: bool = False
+) -> tuple[dict, tuple[PreparedFile, ...]]:
+    domain.integer(check_run_id, 1, 2**63 - 1)
     pr_number = domain.integer(pull["number"], 1)
     head_sha = domain.identifier(pull["head"]["sha"], r"[0-9a-f]{40}")
     base_sha = domain.identifier(pull["base"]["sha"], r"[0-9a-f]{40}")
     title = domain.github_text(pull.get("title") or "", 512)
     body = domain.github_text(pull.get("body") or "", 16_000, empty=True)
     check(1 <= len(files) <= MAX_FILES, "invalid_changed_file_count")
-    packet_files: list[dict] = []
-    line_map: dict[str, frozenset[int]] = {}
+    if require_counts or "changed_files" in pull:
+        check(
+            len(files) == domain.integer(pull.get("changed_files"), 1, MAX_FILES),
+            "changed_file_count_mismatch",
+        )
+    if require_counts:
+        exp_adds = domain.integer(pull.get("additions"), 0, 10**9)
+        exp_dels = domain.integer(pull.get("deletions"), 0, 10**9)
+    prepared: list[PreparedFile] = []
     seen_paths: set[str] = set()
+    total_adds = total_dels = 0
     for row in files:
+        check(type(row) is dict, "invalid_changed_file")
         path = validate_safe_path(row.get("filename"))
         check(path not in seen_paths, "duplicate_changed_file")
         seen_paths.add(path)
         status = domain.text_value(row.get("status"), 32)
         check(status in ("added", "modified", "renamed", "removed"), "unsupported_file_status")
         if status == "renamed":
-            validate_safe_path(row.get("previous_filename"))
-        patch = row.get("patch")
-        if status == "removed" and patch is None:
-            continue
-        numbered_patch, line_map[path] = _number_patch(patch)
-        packet_files.append({"path": path, "status": status, "patch": numbered_patch})
-    check(bool(packet_files), "no_reviewable_patches")
+            check(validate_safe_path(row.get("previous_filename")) != path, "invalid_rename_source")
+        numbered, visible, p_adds, p_dels = _parse_and_number_patch(
+            row.get("patch"), allow_deletions_only=(status == "removed")
+        )
+        if require_counts or "additions" in row or "deletions" in row:
+            r_adds = domain.integer(row.get("additions"), 0, 10**9)
+            r_dels = domain.integer(row.get("deletions"), 0, 10**9)
+            check(p_adds == r_adds and p_dels == r_dels, "patch_line_count_mismatch")
+            if row.get("changes") is not None:
+                check(
+                    domain.integer(row.get("changes"), 0, 2 * 10**9) == r_adds + r_dels,
+                    "patch_line_count_mismatch",
+                )
+        total_adds += p_adds
+        total_dels += p_dels
+        prepared.append(PreparedFile(path, status, numbered, visible))
+    check(bool(prepared), "no_reviewable_patches")
+    if require_counts:
+        check(total_adds == exp_adds and total_dels == exp_dels, "pull_line_count_mismatch")
     core = {
         "repository": REPOSITORY,
         "pull_request": pr_number,
@@ -650,15 +769,90 @@ def build_review_packet(
         },
         "untrusted_title": title,
         "untrusted_body": body,
-        "changed_files": packet_files,
     }
-    input_sha256 = domain.fingerprint(core)
-    packet = {"version": 1, "input_sha256": input_sha256, **core}
-    encoded = json.dumps(
-        packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    check(len(encoded) <= MAX_PACKET_BYTES, "review_packet_too_large")
-    return packet, input_sha256, encoded, line_map
+    return core, tuple(prepared)
+
+
+def _packet_core(context: dict, group, index=1, total=1, *, batch=True) -> dict:
+    core = {**context, "changed_files": [f.as_patch() for f in group]}
+    if batch:
+        core["batch"] = {"index": index, "total": total, "instructions": BATCH_COVERAGE_INSTRUCTIONS}
+    return core
+
+
+def _partition_prepared_files(context: dict, files: tuple[PreparedFile, ...]):
+    # Encoded array members cost their UTF-8 length plus one comma after the first.
+    # Indices and totals always occupy one digit.
+    empty = _packet_core(context, [])
+    overhead = len(_encode_packet(dict(empty, version=BATCH_INPUT_VERSION, input_sha256=_HASH_PLACEHOLDER)))
+    groups = [[]]
+    size = overhead
+    for item in files:
+        length = len(_encode_packet(item.as_patch()))
+        check(overhead + length <= MAX_PACKET_BYTES, "review_packet_too_large")
+        if groups[-1] and size + length + 1 > BATCH_TARGET_PACKET_BYTES:
+            check(len(groups) < MAX_REVIEW_BATCHES, "review_batch_limit_exceeded")
+            groups.append([])
+            size = overhead
+        size += length + bool(groups[-1])
+        groups[-1].append(item)
+    return groups
+
+
+def _verify_batch_coverage(
+    expected_files: tuple[PreparedFile, ...], packets: tuple[PreparedPacket, ...]
+) -> None:
+    paths = [path for pkt in packets for path in pkt.paths]
+    check(len(set(paths)) == len(paths), "duplicate_batch_file")
+    check(paths == [f.path for f in expected_files], "batch_coverage_mismatch")
+    for pkt in packets:
+        check(pkt.paths and tuple(pkt.line_map) == pkt.paths, "batch_line_map_mismatch")
+
+
+def _build_packet(context: dict, group, index: int, total: int, batched: bool) -> PreparedPacket:
+    core = _packet_core(context, group, index, total, batch=batched)
+    digest = domain.fingerprint(core)
+    packet = {"version": BATCH_INPUT_VERSION if batched else 1, "input_sha256": digest, **core}
+    encoded = _encode_packet(packet)
+    limit = BATCH_TARGET_PACKET_BYTES if batched and len(group) > 1 else MAX_PACKET_BYTES
+    check(len(encoded) <= limit, "review_packet_too_large")
+    paths = tuple(item.path for item in group)
+    return PreparedPacket(
+        index, total, packet, digest, encoded, paths, {item.path: item.lines for item in group}
+    )
+
+
+def prepare_review_packets(
+    pull: dict,
+    files: list[dict],
+    check_run_id: int,
+    *,
+    batch: bool = False,
+    require_counts: bool = True,
+) -> ReviewPacketPlan:
+    context, prepared = _prepare_review_inputs(
+        pull, files, check_run_id, require_counts=require_counts
+    )
+    if not batch:
+        single = _build_packet(context, prepared, 1, 1, False)
+        return ReviewPacketPlan("single", (single,), single.input_sha256)
+    groups = _partition_prepared_files(context, prepared)
+    packets = tuple(
+        _build_packet(context, group, idx, len(groups), True)
+        for idx, group in enumerate(groups, start=1)
+    )
+    _verify_batch_coverage(prepared, packets)
+    plan_sha = batch_input_fingerprint(tuple(pkt.input_sha256 for pkt in packets))
+    return ReviewPacketPlan("batched", packets, plan_sha)
+
+
+def build_review_packet(
+    pull: dict, files: list[dict], check_run_id: int, *, require_counts: bool = False
+) -> tuple[dict, str, bytes, dict[str, frozenset[int]]]:
+    single = prepare_review_packets(
+        pull, files, check_run_id, batch=False, require_counts=require_counts
+    ).packets[0]
+    return single.packet, single.input_sha256, single.encoded, single.line_map
 
 
 def build_openai_payload(model: str, packet_json: str) -> dict:
@@ -1115,7 +1309,9 @@ def run_reviews(
     base_sha = pull["base"]["sha"]
     check_run_id = verify_bootstrap_checks(github.list_workflow_runs(head_sha), head_sha)
     files = github.list_pull_files(pr_number, pull["changed_files"])
-    _, input_sha256, packet_bytes, line_map = build_review_packet(pull, files, check_run_id)
+    _, input_sha256, packet_bytes, line_map = build_review_packet(
+        pull, files, check_run_id, require_counts=True
+    )
     packet_json = packet_bytes.decode("utf-8")
 
     estimates: dict[str, int] = {}
