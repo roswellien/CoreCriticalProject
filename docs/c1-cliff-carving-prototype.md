@@ -167,21 +167,23 @@ the RX 9070 with the full packs, uncapped, every sidecar given. "First frame"
 is the time from the end of the mission load to the mission's first rendered
 frame; the old loader read the sidecar inside that frame.
 
-| Mission | Sidecar before → after | Load before (game thread) | Load after (loading thread) | First frame before | First frame after | First frame, no carving |
-| --- | --- | --- | --- | --- | --- | --- |
-| c1m2 | 155 → 30 MB | 3.8 s | 0.77 s | 8.3 s | 3.7 s | 3.2 s |
-| c2m1 | 281 → 55 MB | 7.0 s | 1.5 s | 10.2 s | 3.5 s | 3.9 s |
-| c3m1 | 457 → 90 MB | 11.3 s | 2.7 s | 14.2 s | 2.8 s | 3.0 s |
+| Mission | Sidecar before → after | Load before (game thread) | Load after (loading thread) | Loaded before the first frame | First frame before | First frame after | First frame, no carving |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| c1m2 | 155 → 30 MB | 3.8 s | 0.79 s | 21 s | 8.3 s | 3.7–5.0 s | 3.2 s |
+| c2m1 | 281 → 55 MB | 7.0 s | 1.5 s | 30 s | 10.2 s | 3.3–3.5 s | 3.9 s |
+| c3m1 | 457 → 90 MB | 11.3 s | 2.3–2.7 s | 30 s | 14.2 s | 2.7–2.8 s | 3.0 s |
 
-The c3 load breaks down as 2.0 s reading, 0.5 s inflating, 0.13 s checking
-and 0.11 s cutting shadow tiles. On the drive used here (about 40 MB/s
-uncached) reading was the whole cost of the old loader: 11.0 of its 11.1 s
-on c3. In every walk the file had loaded before the mission's first frame,
-so the walls were there from the start. The remaining first-frame time is the
-game's own first frame (the no-carving column). After the
-first frame, the worst frame in the carved c3 walk (282 ms) has a match in
-the walk without carving (317 ms), and the c1m2 and c2m1 walks stayed under
-62 ms.
+The c3 load breaks down as 1.6–2.0 s reading, 0.5 s inflating, 0.15 s
+checking and 0.11 s cutting shadow tiles. On the drive used here (about
+40 MB/s uncached) reading was the whole cost of the old loader: 11.0 of its
+11.1 s on c3. The load now starts when the mission's world has loaded, before
+the renderer's texture preparation, and finished 21–30 s before the first
+frame in every walk, so the walls were there from the start. The first frame
+takes what the game's own first frame takes (the no-carving column; ranges
+are two runs). After it, the worst frames were 282 ms carved against 317 ms
+without carving on c3, and under 210 ms on c1m2 and c2m1. One later c3 walk
+had a 746 ms frame when the driver's video memory budget dropped to 6.8 GB
+(another program on the GPU) and a texture allocation had to be retried.
 
 ### Shipping in the environment packs (not done here)
 
