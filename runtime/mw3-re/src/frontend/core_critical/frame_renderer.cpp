@@ -1984,7 +1984,7 @@ public:
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
     if (!terrain_detail_.empty())
-      MW3_LOG(I, "[TERRAIN-DETAIL] %llu of %zu refined terrain models matched the world; %llu GPU model draws (all models)\n",
+      MW3_LOG(I, "[TERRAIN-DETAIL] %llu successful terrain detail lookups; %zu available refined models; %llu GPU model draws (all models)\n",
               (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
               (unsigned long long)geometry_statistics_.submitted_models);
     const auto quality = quality_statistics();
