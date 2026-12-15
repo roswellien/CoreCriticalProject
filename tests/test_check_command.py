@@ -78,9 +78,9 @@ class SelectionTests(unittest.TestCase):
     def test_only_keeps_table_order(self):
         self.assertEqual(self.names(only=["style", "build"]), ["build", "style"])
 
-    def test_launcher_area_adds_both_launcher_checks(self):
+    def test_launcher_area_adds_the_launcher_checks(self):
         expected = ["build", "ctest", "format-check", "style", "pack-contracts"]
-        expected += ["launcher-wpf", "launcher-dispatch"]
+        expected += ["launcher-wpf", "launcher-dispatch", "mod-studio"]
         self.assertEqual(self.names(areas=["launcher"]), expected)
 
     def test_windows_only_check_elsewhere_is_not_run_and_exits_2(self):

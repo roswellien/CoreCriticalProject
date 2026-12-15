@@ -184,12 +184,13 @@ ACCEPT:
 | MW2JJETS | ON / OFF | 0x0040d1e0 / 0x0040d1c0 |
 | CMD_INVERT_MOUSE_Y | ON / OFF | MouseAccelY < 0; written -1.3 or 1.3 straight into the entry |
 
-MOUSE SENSITIVITY is ours (Owen, 2026-11-02; moved here from GRAPHICS &
+MOUSE SENSITIVITY is ours (2026-11-02; moved here from GRAPHICS &
 AUDIO on 11-07, pm-tests.md front-end item 3): the volumes' slider record
 under INVERT MOUSE Y, just below the panel's frame (the nine rows fill it),
 its label spaced as the original's ("M O U S E   S E N S I T I V I T Y",
 three spaces between words as "I N V E R T   M O U S E") at the column's x.
-It sets MouseAccelX and Y's magnitude, 0.5 to 3.0 in tenths, and INVERT
+It sets MouseAccelX and Y's magnitude, 0.1 to 5.0 in tenths (0.5 to 3.0 before
+RAW MOUSE; `kSensitivityLow`, `kSensitivityHigh`), and INVERT
 MOUSE Y only Y's sign, whatever the bug-fix switch (the original's reset to
 1.3 stays for a screen without the slider: the probes). It starts from
 MouseAccelX, the original's 1.3 untouched, so a player who never moves it
@@ -198,14 +199,27 @@ mission takes them at its start, the menus keep 1.3 (CoreState::leave).
 Bound only where the program turns it on (`options_sensitivity_slider`).
 Not behind the bug-fix switch: an option whose default is the original's.
 
-**UPGRADES** (ours, Owen 2026-11-07, item 4): a button under CONTROLS
+RAW MOUSE (ours, issue #15; input.md section 14) is the row under it since
+2026-11-25: on the Mac with a Magic Mouse it was about 6.5 times the system
+pointer, past what the slider's lowest could make up for, and on the UPGRADES
+page (2026-11-21 to 11-25) nobody looked for it. INVERT MOUSE Y's record
+at (245, 389), the column's pitch below the slider's label, on the shell's
+`textbox70` (RAW_MOUSE_BOX at (242, 389): 94 wide, the column's boxes are in
+`option1_lines` and 103), on a wide canvas in the left group with the rest.
+ACCEPT takes it at once (a held mouse too) and saves mw3.cfg's `rawmouse=` (the Mac's `rawmouse_mac=`, input.md section 14)
+through `options_upgrades_saver`; BACK leaves it. Bound with the slider.
+`sdl_program_mouse_settings_stay_across_starts` sets the three mouse rows on
+the real screens, from the menus and the pause, and reads them back in new
+programs (another pilot, the controls' defaults, the launcher's start).
+
+**UPGRADES** (ours, 2026-11-07, item 4): a button under CONTROLS
 inside the screens' bracket (GRAPHICS & AUDIO's record at y 160), from the
 main menu and from a mission's pause alike, pushing the upgrades page
 (`UpgradesScreen`, UPGRADES_DIALOG, our record): the game options'
 background, ACCEPT and BACK, the credits' frame (`credit_lines`; the game
 options' `option1_lines` would leave seven of its nine boxes empty) and a
 `textbox70` under each switch's ON/OFF row, the arrows at the box's ends.
-Since 1.1.0 (Owen, 2026-11-10; docs/upgrades-sort.md) it holds the five
+Since 1.1.0 (2026-11-10; docs/upgrades-sort.md) it holds the five
 upgrades, WATER MOVEMENT, MFB REGROUP, IMPROVED AI, ARTEMIS TRACKING and SMALL
 FIXES (zfix's five, at once), and WIDE MENUS (from the next screen made), one
 column in the frame at y 64 to 214; ACCEPT saves them to mw3.cfg
@@ -840,7 +854,7 @@ In the port (playtest W44/W46, 2026-11-01): the frame's update (vt+0) of
 the hardware path runs inside its 2D pass with the HUD, else nothing drew it
 (FIX (A)): an Escape in a match left it up unseen, its mouse button 1
 unbound, the mouse's fire gone for the rest of the match. With bug fixes on
-(Owen's W46) it does not block: the mouse stays bound, each fresh Escape
+(W46) it does not block: the mouse stays bound, each fresh Escape
 toggles it, Y answers OK (the match left), N Cancel, Y's and N's own
 commands lifted while it shows; with them off, the exe's (visible now). Its
 OK fades to 0x00609848, a second Multi-Exit State (0x00470650 builds it):
@@ -1004,7 +1018,28 @@ mission from the row, the pilot not saved. Missed, and unobservable: the
 loadout lists shown at the making (the first enemy step hides or shows each
 again).
 
-## 14. Left
+## 14. The menus' missing sounds (issue #19, ours)
+
+The pause's buttons name `menu_rollover` and `menu_select` and the salvage's
+`box_rollover`, all in the set MENU, loaded only with the main menu (0x00486580,
+unloaded at 0x004857b5); the salvage's `icon_select` is in MECHLAB, the lab's
+(0x00448984); `lab_select` (the salvage's and debriefing's list arrows) and the
+route-edit dialog's `brief_rollover` / `brief_select` are defined nowhere. A
+sound that is not loaded is not found (0x0056fea0), so all were silent. The
+briefing's and debriefing's buttons, and taking or returning salvage, name no
+sound at all. The salvage lists name `box_rollover` under ITEMROLLOVER, whose
+SOUND the list does not read (it reads ROLLOVER_SOUND, 0x0048ccf0).
+
+Under SMALL FIXES (`src/upgrades/sounds/menu_sounds`): the pause and briefing
+hold MENU while they are up, the salvage and debriefing MENU and MECHLAB (a set
+already loaded is left to its owner); the undefined names play `box_rollover`
+(the list arrows' `lab_select`: the salvage rows' click; until 2026-11-27 the
+lab's `icon_select`, a buzz), `menu_rollover` and `menu_select`; the briefing's, debriefing's and ACCEPT's
+buttons without a sound take the menu's, and a moved item plays `icon_select`
+and a salvage row under the mouse `box_rollover`.
+Pirate's Moon's exe holds MENU for its pause itself (0x0049600b).
+
+## 15. Left
 
 - The mech lab's bar (0x0044bae4, vtable 0x005c14f0) and its lists
   (0x0044b215..0x0044bc5c), on the same widgets; the file list's layout with

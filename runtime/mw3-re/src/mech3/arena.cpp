@@ -503,7 +503,7 @@ bool ArenaRun::read_setup(const std::string& path, const Flags& flags, std::stri
     return false;
   }
   std::string error;
-  if (!read_arena_setup(path_, &setup_, &error)) {
+  if (!read_arena_setup(path_, &setup_, &error, true)) {
     *message = "--arena " + path_ + ": " + error;
     return false;
   }

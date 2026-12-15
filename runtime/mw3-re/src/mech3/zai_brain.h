@@ -47,9 +47,9 @@ class BrainHooks : public zgame::Unported {
   virtual uint32_t ref(const void* p) { return low(p); }
   // A net by number: znet's object (0x0058b160), then the AI's casts.
   virtual znet::Object* net_find(int32_t id);
-  // The built-in net at 0x00604008 (made at start-up by 0x004c0310, not
-  // ported): the pilot's net when its own is missing.
-  virtual AiNet* builtin_net() { return nullptr; }
+  // The built-in net at 0x00604008 (made at start-up by 0x004c0310): the pilot's net when its own is missing.
+  // The port's BuiltinNet, made on first ask, as formation_net.
+  virtual AiNet* builtin_net();
   // The default behaviour at 0x00604068 (zai_steps): an order's without one.
   virtual Behaviour* default_behaviour();
   // The handle the hooks know a vehicle by (the program's object table).
@@ -63,6 +63,9 @@ class BrainHooks : public zgame::Unported {
     unported("attacker.ictl.vt+0x98", {attacker, victim});
   }
   virtual void allies_turn() { unported("0x004d5dc0", {}); }
+  // 0x004e95b0's: an entity's mech (vt+0x40), its controls (vt+0x140) and
+  // whether they keep to a path (IControls vt+0x70: only the AI's).
+  virtual bool entity_on_path(zgame::Handle e) { return unported("entity.vt+0x40.vt+0x140.ictl.vt+0x70", {e}) & 0xff; }
   // 0x004ea260 (the refit order, zai_repair.cpp): the repair behaviour
   // pushed when a field base is up and the dock takes the pilot.
   virtual bool refit(Brain& b);
@@ -78,6 +81,13 @@ class BrainHooks : public zgame::Unported {
   virtual bool dock_point(float out[3]);
   virtual bool dock_drive() { return unported("[0x0060b4d0]", {}) & 0xff; }
   virtual bool dock_contact() { return unported("[0x0060b4cc]", {}) & 0xff; }
+  virtual void hud_line(const char* text) { (void)text; }  // ours (upgrades/lance/repair_wait): the HUD's message line
+  // Ours (upgrades/lance/order_log): each lance order the dispatcher gives, answered or heard by no one, into the
+  // game's log (nothing here: the probes stay quiet); why the dock would refuse the vehicle (0x0047a780's tests, read
+  // only), nullptr when it would not.
+  virtual void lance_order_answered(Brain& b, int32_t order, Contact* c, int32_t answer) { (void)b, (void)order, (void)c, (void)answer; }
+  virtual void lance_order_unheard(int32_t order, const char* why) { (void)order, (void)why; }
+  virtual const char* mfb_refused(zgame::Handle v) { return (void)v, nullptr; }
   virtual void mech_power(zgame::Handle mech, int32_t down) { unported("0x0041cc30", {mech, down}); }
   // The game time [0x0060991c].
   virtual float now();
@@ -431,12 +441,13 @@ Behaviour* hold_behaviour();
 // The shared behaviour at 0x0060b460, made at start-up.
 Behaviour* shared_behaviour();
 
-// The built-in net at 0x00604008 (0x004c0310 over the seven-behaviour net,
-// not ported): what an order without a net goes on. Its part is the
-// built-in kind (0x004c0520).
+// The built-in net at 0x00604008 (0x004c0310, run at start-up by 0x00410400): what an order without a net goes on.
+// A compiled net with an id from znet's kept range and one step, the default behaviour; its part is the built-in
+// kind (0x004c0520). Its destructor (0x004106d0) is the compiled net's, which leaves the default behaviour.
 class BuiltinNet : public CompiledNet {
  public:
   using CompiledNet::CompiledNet;
+  BuiltinNet();  // 0x004c0310
   NetPart* make_part(Order& o) override;
 };
 
@@ -526,12 +537,11 @@ struct Radio {
 };
 
 // 0x004c9d00 then 0x004cd770 (0x10 bytes at the brain's +0x240, vtable
-// 0x005cc290): a step of the brain's own, pointing at the null step.
-struct BrainStep {
-  uint8_t flags = 0;    // +0x04  bit 0 cleared (the rest is the heap's)
-  int32_t x08 = 0;      // +0x08
-  const void* next;     // +0x0c  0x00603fa0, the null step
-  BrainStep();
+// 0x005cc290): a step of the brain's own, pointing at the null step. Nothing
+// orders it; its state (0x004cd790) turns the vehicle in place toward the
+// next step's place, then goes on (ported for preservation; docs/ai.md 17.2).
+struct BrainStep : Step {
+  BrainStep() : Step(StepKind::BrainOwn) {}
 };
 
 // IControls +0x04 (0x004aec00 zeroes it): the last hit's game time, when the
@@ -635,6 +645,11 @@ class Brain {
     firing.obstacle = victim;
     firing.stand_down();
   }
+  // 0x004e95b0, the AI controls' IControls vt+0x84 (no caller reaches it;
+  // ported for preservation, docs/ai.md 12): the vehicle's target dropped and
+  // the firing stood down when the target is on `entity` (or neither has
+  // one); 0 when `entity` keeps to a path (an AI's) and is not the target.
+  bool drop_target(zgame::Handle entity);
   bool may_fire();                                 // 0x004e9070
   // The vlist triggers (docs/ai.md 17.5): 0x004e9550 -> 0x004d9290 over the
   // settings' list, the nearest enemy picked once between them and the frame.

@@ -339,10 +339,11 @@ Two more things to watch for once the pack is built:
 
 ## What does not work yet
 
-- **An HD model of your own for a new mech:** A mech that borrows a stock model (such as
-  `model=thor`) is drawn with that stock mech's HD model today. The runtime lists a
-  pack's `visuals` in its content report but does not yet use them in game, so a pack
-  cannot yet bring its own HD model.
+- **An HD model or cockpit of your own needs a complete mech:** A mech that borrows a
+  stock model (such as `model=thor`) is drawn with that stock mech's HD model and
+  cockpit. To bring your own HD model and cockpit, build a complete mech instead; see
+  the [new-mech guide](../guide-new-mech-hatamoto.md) and
+  [contract 4, Cockpits](../contracts.md#cockpits).
 - **Third-party feeds:** The launcher does not yet support adding third-party feed
   addresses (contract 5 is still a draft). Distribute your `.mw3pack` file directly;
   players install it from the file by hand, and the launcher labels it `no update source`

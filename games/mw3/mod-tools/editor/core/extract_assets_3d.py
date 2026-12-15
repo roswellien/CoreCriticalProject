@@ -150,43 +150,6 @@ def extract_gamez_node(nodes, models, root_idx, ignore=None):
     return {"vertices": all_verts, "faces": all_faces}
 
 
-def extract_welded_terrain(nodes, models):
-    """Extract and weld authentic in-game terrain mesh from GameZ nodes."""
-    all_verts = []
-    all_faces = []
-    vert_map = {}
-    terrain_nodes = [n for n in nodes if n.get("flags", {}).get("terrain") and n.get("model_index", -1) >= 0]
-
-    for n in terrain_nodes:
-        mi = n["model_index"]
-        m = models[mi]
-        tr = n.get("data", {}).get("Object3d", {}).get("transform", {})
-        t = {"x": 0, "y": 0, "z": 0}
-        if isinstance(tr, dict) and "RotateTranslateScale" in tr:
-            t = tr["RotateTranslateScale"]["translate"]
-
-        local_to_global = []
-        for v in m.get("vertices", []):
-            gx = round(v["x"] + t["x"], 1)
-            gy = round(v["y"] + t["y"], 1)
-            gz = round(v["z"] + t["z"], 1)
-            key = (gx, gy, gz)
-            if key not in vert_map:
-                vert_map[key] = len(all_verts)
-                all_verts.append([gx, gy, gz])
-            local_to_global.append(vert_map[key])
-
-        for p in m.get("polygons", []):
-            idx_list = p.get("vertex_indices", [])
-            if len(idx_list) == 3:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-            elif len(idx_list) == 4:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[2]], local_to_global[idx_list[3]]])
-
-    return {"vertices": all_verts, "faces": all_faces}
-
-
 def extract_mech_data(data):
     """Flatten a static MechLib scene and lift its lowest point to preview ground.
 
@@ -243,6 +206,33 @@ def extract_mech_data(data):
     return {"vertices": all_verts, "faces": all_faces}
 
 
+def polygon_triangles(corners, is_strip):
+    """Split one GameZ polygon into triangles, as lists of its vertex indices.
+
+    MW3 polygons can have any number of corners (C1 terrain has up to seven), so every
+    polygon is split, not only triangles and quads. An ordinary polygon becomes a fan from
+    its first corner, which assumes it is convex, as the game's own inside test does.
+
+    A polygon flagged as a strip is split the way the game's ground query splits it: each
+    triangle takes the next three corners, and every odd-numbered triangle swaps its last
+    two so that all of them keep the same winding. Fewer than three corners give none.
+
+    sub_0054C5F0: tests probe points against a model's polygons, splitting strips this way
+    (likely; evidence: games/mw3/docs/functions/terrain.md#sub_0054c5f0).
+    """
+    triangles = []
+    for k in range(2, len(corners)):
+        if not is_strip:
+            triangles.append([corners[0], corners[k - 1], corners[k]])
+            continue
+        triangle_is_odd = k % 2 == 1
+        if triangle_is_odd:
+            triangles.append([corners[k - 2], corners[k], corners[k - 1]])
+        else:
+            triangles.append([corners[k - 2], corners[k - 1], corners[k]])
+    return triangles
+
+
 def extract_welded_terrain(nodes, models):
     """Extract and weld authentic in-game terrain mesh from GameZ nodes."""
     all_verts = []
@@ -270,12 +260,11 @@ def extract_welded_terrain(nodes, models):
             local_to_global.append(vert_map[key])
 
         for p in m.get("polygons", []):
-            idx_list = p.get("vertex_indices", [])
-            if len(idx_list) == 3:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-            elif len(idx_list) == 4:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[2]], local_to_global[idx_list[3]]])
+            corners = p.get("vertex_indices", [])
+            flags = p.get("flags") or {}
+            is_strip = flags.get("tri_strip", False)
+            for triangle in polygon_triangles(corners, is_strip):
+                all_faces.append([local_to_global[corner] for corner in triangle])
 
     return {"vertices": all_verts, "faces": all_faces}
 

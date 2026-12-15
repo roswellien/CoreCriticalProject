@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weapons.json Check</title>
+<!-- The page by itself, for use offline: open this file in a browser. The site shows the same tool through
+     site/page-weapons-check.php. Nothing is uploaded or kept. -->
+<style>
+  :root { --bg: #0b0c0f; --panel: #15171c; --panel2: #1b1e24; --line: #2b2f38; --text: #dde1e8;
+          --muted: #8d95a3; --accent: #e8a531; --accent2: #f5c25e; --link: #8cc1ff; --code: #0f1115; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--link); }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 16px; }
+  .display { font-family: "Saira Condensed", "Arial Narrow", system-ui, sans-serif; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+  h1 { margin: 32px 0 4px; font-size: 34px; }
+  h2 { margin: 40px 0 4px; font-size: 26px; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+</style>
+<link rel="stylesheet" href="weapon-check.css">
+</head>
+<body>
+<main class="wrap">
+  <h1 class="display">Weapons.json check</h1>
+  <p>For MechWarrior 3 1.2 modders. Give it the <code>weapons.json</code> you made with mech3ax's <code>unzbd</code>, and it
+    says what's wrong, on which line, and what it does in the game. Add your <code>weapon-rows.txt</code> and the
+    <code>Mech3Msg.dll</code> you play with to check your mech-lab rows too, and <code>sounds.zrd.json</code> from the
+    same <code>reader.zbd</code> to check the sound names.</p>
+  <div id="weapon-check"><p>This check needs JavaScript.</p></div>
+  <h2 class="display" id="world">World files (gamez and anim)</h2>
+  <p>Give it the zips <code>unzbd</code> writes for a world's <code>gamez.zbd</code> and <code>anim.zbd</code> (or their folders, or one folder holding
+    them), and <code>weapons.json</code> if you changed the weapons. It checks what rezbd doesn't: every index points at
+    something that exists, each parent and child list agrees, the chain of free node slots never reaches a node in use,
+    every node an animation names is in that world (an anim.zbd beside a world without its nodes crashes the mission as
+    it starts), and every animation and model a weapon names is there.</p>
+  <div id="gamez-check"><p>This check needs JavaScript.</p></div>
+  <h2 class="display" id="mechs">Mechs, sounds and missions (dfn, sounds.zrd, mechlib, targets, aiv, detail, interp)</h2>
+  <p>Give it a mech's <code>dfn_&lt;mech&gt;.zrd.json</code> from <code>reader.zbd</code> and its models from
+    <code>mechlib.zbd</code> (<code>mech_&lt;mech&gt;.flt.json</code> and <code>mech_&lt;mech&gt;_1.flt.json</code>),
+    <code>sounds.zrd.json</code>, or the whole zips <code>unzbd</code> writes. It reads each field as the game does and
+    checks what the game acts on: the loadouts' armor, weapons, firepoints, parts and equipment, the model's parts, feet
+    and firepoints (a missing one crashes the original), and the sounds' sets, words and groups. A mission's
+    <code>targets.zrd.json</code> and <code>aiv.zrd.json</code> (with its <code>reg_*.zrd.json</code> regions and the
+    world's <code>metadata.json</code> from <code>anim.zbd</code>), <code>detail.zrd.json</code> and the scripts'
+    <code>interp.json</code> are checked too: the targets' animations, the vehicles' settings, orders and radio voices,
+    detail.zrd's conditions and values, and every script command the game would skip. Add the
+    <code>Mech3Msg.dll</code> you play with and every message name (<code>MSG_...</code>) in the reader files is checked
+    against it: a name the DLL lacks shows in the game as the name itself.</p>
+  <div id="mech-check"><p>This check needs JavaScript.</p></div>
+</main>
+<script src="weapon-check.js"></script>
+<script src="gamez-check.js"></script>
+<script src="mech-check.js"></script>
+</body>
+</html>

@@ -350,6 +350,7 @@ public static class PackStorage
         IProgress<PackInstallProgress>? progress = null, PackUpdateExpectation? expectation = null,
         Action<PackManifest, bool>? activated = null)
     {
+        var installClock = System.Diagnostics.Stopwatch.StartNew();
         root = Path.GetFullPath(root);
         EnsureNoLinks(root);
         Directory.CreateDirectory(root);
@@ -371,7 +372,10 @@ public static class PackStorage
                 source.Position = 0;
             }
             using var archive = new ZipArchive(source, ZipArchiveMode.Read);
-            if (archive.Entries.Count > 10000) throw new InvalidDataException("manifest-invalid: Too many pack members.");
+            var indexEntry = archive.GetEntry(PackStoreContainer.IndexName);
+            var memberLimit = indexEntry != null ? PackStoreContainer.MaxMembers : 10000;
+            if (archive.Entries.Count > memberLimit)
+                throw new InvalidDataException("manifest-invalid: Too many pack members.");
             var manifestEntry = archive.GetEntry("pack.json") ?? throw new InvalidDataException("manifest-invalid: pack.json must be at the archive root.");
             if (manifestEntry.Length > MaxJsonBytes) throw new InvalidDataException("manifest-invalid: Pack manifest is too large.");
             try { ExtractBounded(manifestEntry, Path.Combine(stage, "pack.json")); }
@@ -385,17 +389,35 @@ public static class PackStorage
             {
                 RequireOnlineUpgrade(root, gameId, manifest, expectation);
             }
-            long expandedBytes = 0;
-            foreach (var member in archive.Entries.Where(e => !e.FullName.EndsWith('/')))
+            Dictionary<string, List<PackStoreContainer.Part>>? storeIndex = null;
+            long progressTotal;
+            if (indexEntry != null)
             {
-                if (member.Length > MaxExpandedBytes - expandedBytes)
-                    throw new InvalidDataException("manifest-invalid: Pack expanded size exceeds limit.");
-                expandedBytes += member.Length;
-            }
-            long progressTotal = expandedBytes;
-            if (manifest.SchemaVersion == 2)
+                storeIndex = PackStoreContainer.ReadIndex(archive, indexEntry, manifest);
+                long declaredBytes = 0;
                 foreach (var declaredFile in manifest.Files!.Values)
-                    progressTotal = checked(progressTotal + declaredFile.Bytes);
+                {
+                    if (declaredFile.Bytes > MaxExpandedBytes - declaredBytes)
+                        throw new InvalidDataException(
+                            "manifest-invalid: Pack expanded size exceeds limit.");
+                    declaredBytes += declaredFile.Bytes;
+                }
+                progressTotal = checked(manifestEntry.Length + 2 * declaredBytes);
+            }
+            else
+            {
+                long expandedBytes = 0;
+                foreach (var member in archive.Entries.Where(e => !e.FullName.EndsWith('/')))
+                {
+                    if (member.Length > MaxExpandedBytes - expandedBytes)
+                        throw new InvalidDataException("manifest-invalid: Pack expanded size exceeds limit.");
+                    expandedBytes += member.Length;
+                }
+                progressTotal = expandedBytes;
+                if (manifest.SchemaVersion == 2)
+                    foreach (var declaredFile in manifest.Files!.Values)
+                        progressTotal = checked(progressTotal + declaredFile.Bytes);
+            }
             long completedBytes = manifestEntry.Length;
             var progressClock = System.Diagnostics.Stopwatch.StartNew();
             long lastReport = -100;
@@ -407,66 +429,69 @@ public static class PackStorage
                 progress.Report(new(phase, completedBytes, progressTotal));
             }
             ReportProgress("Extracting assets", force: true);
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var archiveFiles = archive.Entries.Where(entry => !entry.FullName.EndsWith('/'))
-                .Select(entry => entry.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            long total = 0;
-            foreach (var entry in archive.Entries)
+            if (storeIndex != null)
             {
-                var directory = entry.FullName.EndsWith('/');
-                var path = directory ? entry.FullName[..^1] : entry.FullName;
-                if (manifest.SchemaVersion == 3 && !PackCheck.PathIsSafe(path))
-                    throw new InvalidDataException("path-unsafe: " + path);
-                try { ValidatePath(path); }
-                catch (InvalidDataException error) when (manifest.SchemaVersion == 3)
+                PackStoreContainer.Extract(storeIndex, stage,
+                    progress == null ? null : bytes => ReportProgress("Extracting assets", bytes));
+                ReportProgress("Verifying assets", force: true);
+                foreach (var (path, declared) in manifest.Files!)
                 {
-                    throw new InvalidDataException("path-unsafe: " + error.Message, error);
+                    VerifyDeclaredHash(path, Resolve(stage, path), declared,
+                        bytes => ReportProgress("Verifying assets", bytes));
                 }
-                if (!seen.Add(path) || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000 ||
-                    (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException((manifest.SchemaVersion == 3 ? "path-unsafe: " : "") +
-                        "Duplicate or linked archive member.");
-                // A file cannot also be an ancestor directory, regardless of ZIP order or case.
-                if (manifest.SchemaVersion == 3)
+            }
+            else
+            {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var archiveFiles = archive.Entries.Where(entry => !entry.FullName.EndsWith('/'))
+                    .Select(entry => entry.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                long total = 0;
+                foreach (var entry in archive.Entries)
                 {
-                    for (var slash = path.IndexOf('/'); slash >= 0; slash = path.IndexOf('/', slash + 1))
-                        if (archiveFiles.Contains(path[..slash]))
-                            throw new InvalidDataException("path-unsafe: An archive file is also a parent folder.");
-                }
-                if (entry.Length > MaxExpandedBytes - total)
-                    throw new InvalidDataException("manifest-invalid: Pack expanded size exceeds limit.");
-                total += entry.Length;
-                var dest = Resolve(stage, path);
-                if (directory)
-                {
-                    if (manifest.SchemaVersion == 2 && !manifest.Files!.Keys.Any(p => p.StartsWith(path + "/", StringComparison.Ordinal)))
-                        throw new InvalidDataException("Undeclared pack directory.");
-                    Directory.CreateDirectory(dest);
-                    continue;
-                }
-                if (path == "pack.json") continue;
-                PackFile? declared = null;
-                if (manifest.SchemaVersion == 2 && (!manifest.Files!.TryGetValue(path, out declared) || declared.Bytes != entry.Length))
-                    throw new InvalidDataException("Undeclared member or incorrect size: " + path);
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                try { ExtractBounded(entry, dest, progress == null ? null : bytes => ReportProgress("Extracting assets", bytes)); }
-                catch (InvalidDataException error) when (manifest.SchemaVersion == 3)
-                {
-                    throw new InvalidDataException("file-hash-mismatch: " + error.Message, error);
-                }
-                if (declared != null)
-                {
-                    using var stream = File.OpenRead(dest);
-                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                    var buffer = new byte[65536];
-                    int count;
-                    while ((count = stream.Read(buffer)) != 0)
+                    var directory = entry.FullName.EndsWith('/');
+                    var path = directory ? entry.FullName[..^1] : entry.FullName;
+                    if (manifest.SchemaVersion == 3 && !PackCheck.PathIsSafe(path))
+                        throw new InvalidDataException("path-unsafe: " + path);
+                    try { ValidatePath(path); }
+                    catch (InvalidDataException error) when (manifest.SchemaVersion == 3)
                     {
-                        hash.AppendData(buffer, 0, count);
-                        ReportProgress("Verifying assets", count);
+                        throw new InvalidDataException("path-unsafe: " + error.Message, error);
                     }
-                    if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(declared.Sha256, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException("Pack hash mismatch: " + path);
+                    if (!seen.Add(path) || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000 ||
+                        (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0)
+                        throw new InvalidDataException((manifest.SchemaVersion == 3 ? "path-unsafe: " : "") +
+                            "Duplicate or linked archive member.");
+                    // A file cannot also be an ancestor directory, regardless of ZIP order or case.
+                    if (manifest.SchemaVersion == 3)
+                    {
+                        for (var slash = path.IndexOf('/'); slash >= 0; slash = path.IndexOf('/', slash + 1))
+                            if (archiveFiles.Contains(path[..slash]))
+                                throw new InvalidDataException("path-unsafe: An archive file is also a parent folder.");
+                    }
+                    if (entry.Length > MaxExpandedBytes - total)
+                        throw new InvalidDataException("manifest-invalid: Pack expanded size exceeds limit.");
+                    total += entry.Length;
+                    var dest = Resolve(stage, path);
+                    if (directory)
+                    {
+                        if (manifest.SchemaVersion == 2 && !manifest.Files!.Keys.Any(p => p.StartsWith(path + "/", StringComparison.Ordinal)))
+                            throw new InvalidDataException("Undeclared pack directory.");
+                        Directory.CreateDirectory(dest);
+                        continue;
+                    }
+                    if (path == "pack.json") continue;
+                    PackFile? declared = null;
+                    if (manifest.SchemaVersion == 2 && (!manifest.Files!.TryGetValue(path, out declared) || declared.Bytes != entry.Length))
+                        throw new InvalidDataException("Undeclared member or incorrect size: " + path);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    try { ExtractBounded(entry, dest, progress == null ? null : bytes => ReportProgress("Extracting assets", bytes)); }
+                    catch (InvalidDataException error) when (manifest.SchemaVersion == 3)
+                    {
+                        throw new InvalidDataException("file-hash-mismatch: " + error.Message, error);
+                    }
+                    if (declared != null)
+                        VerifyDeclaredHash(path, dest, declared,
+                            bytes => ReportProgress("Verifying assets", bytes));
                 }
             }
             if (manifest.SchemaVersion == 2)
@@ -550,10 +575,32 @@ public static class PackStorage
                 throw;
             }
             manifest.DirectoryPath = target;
+            var container = indexEntry == null ? "zip" : "store";
+            var elapsedSeconds = installClock.Elapsed.TotalSeconds.ToString("F3",
+                System.Globalization.CultureInfo.InvariantCulture);
+            System.Diagnostics.Trace.TraceInformation(
+                $"Pack installed: {manifest.Id}, container={container}, seconds={elapsedSeconds}");
             progress?.Report(new("Complete", progressTotal, progressTotal, true));
             return manifest;
         }
         finally { if (Directory.Exists(stage)) DeleteOwnedTree(stage); }
+    }
+
+    private static void VerifyDeclaredHash(string path, string destination, PackFile declared,
+        Action<int>? onBytes)
+    {
+        using var stream = File.OpenRead(destination);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[65536];
+        int count;
+        while ((count = stream.Read(buffer)) != 0)
+        {
+            hash.AppendData(buffer, 0, count);
+            onBytes?.Invoke(count);
+        }
+        if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(declared.Sha256,
+            StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Pack hash mismatch: " + path);
     }
 
     private static void ExtractBounded(ZipArchiveEntry entry, string destination, Action<int>? onBytes = null)

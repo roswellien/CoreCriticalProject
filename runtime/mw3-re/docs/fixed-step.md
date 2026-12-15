@@ -75,6 +75,24 @@ the drawn frame (`replay_hooks.h`).
 draw, weather, sound, the HUD and the message box, model effects drawn with the
 scene (smoke puffs), and the frame's timing in `mw3_main.cpp`.
 
+The animations' screen tint (event 36, anim-run.md: the white flash of a
+missile rack firing near the player, a missile or PPC hit) crosses the two.
+The animation sets it in a step, and the original shows it for one update of
+the weather layer, which runs in the drawn frame. At 144 fps only the first of
+the five frames drawn per step had it, so the screen strobed at 30 Hz for the
+flash's length (#950). With the fixed step the tint is held
+(`ztwod::weather_hold_tint_until_step`): each frame drawn shows the last step's
+tint, and each step's start hides it (`weather_tint_step_begin`) before the
+animations run, so a flash lasts as many steps as at the original's 30 fps.
+The tint's alpha moves once a step, as it did at 30 fps; it is not blended.
+Every full-screen flash in a mission goes through this one tint: the missile
+racks' and missile hits', the PPC hit's white to blue and NARC's orange pulses.
+Event 37, the screen wave, is the 2D layer's too but is not ported yet; when it
+is, it needs the same hold. Beams, muzzle and impact flashes are nodes switched
+on in a step and drawn until a step switches them off, and HUD static and
+blinking HUD parts are timed by each frame's dt, so none of them depend on how
+many frames fall between two steps.
+
 Not in the mission frame and unchanged: menus, briefing, mech lab, editors,
 debug views and the stand-alone replay viewer.
 
@@ -86,7 +104,14 @@ transform (data +0x30) and, while valid, its cached world transform (+0x60)
 after every step. Before a frame is drawn it writes each moved node's blend at
 `alpha`, how far the frame is towards the next step: position and per-row scale
 in a straight line, rotation by quaternion slerp. A node that moved more than
-50 m in one step (spawned, placed, a camera cut) is drawn where it is.
+50 m in one step (spawned, placed, a camera cut) is drawn where it is. So is
+a node shown again since the last step, with every node under it (#954): a
+hidden node keeps the transform it was hidden with, and a weapon's beam keeps
+its segment nodes between shots and only hides them, so each new shot was
+drawn sweeping in from where that weapon's last shot ended, plainest in an
+outside view. The nodes under it count too: the beam's FLYOUT model, what is
+actually drawn, is a child of the segment node and is drawn from its own
+cached world matrix.
 
 Cameras are no object3d: the player's view places its camera in the world
 each step (`PlayerView::place`, a position and three angles), so `interp`

@@ -1,5 +1,7 @@
 #include "frontend/sdl/debug_states.h"
 
+#include <SDL3/SDL_timer.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -100,7 +102,19 @@ bool DebugMissionState::update() {
     std::printf("mw3: wrote %s (frame %d)\n", o_.shot.c_str(), frame_);
     return true;
   }
-  return o_.frames > 0 && frame_ >= o_.frames;
+  // Ours: with --frames, the average wall time per frame from frame 300 on,
+  // so free-camera views can be timed without loading or shutdown.
+  constexpr int kTimingStartFrame = 300;
+  const bool last_frame = o_.frames > 0 && frame_ >= o_.frames;
+  if (frame_ == kTimingStartFrame) timing_start_ = SDL_GetPerformanceCounter();
+  if (last_frame && frame_ > kTimingStartFrame && timing_start_) {
+    const double seconds = double(SDL_GetPerformanceCounter() - timing_start_) /
+                           double(SDL_GetPerformanceFrequency());
+    const int timed_frames = frame_ - kTimingStartFrame;
+    std::printf("mw3: fly frame time over %d frames: mean %.4f ms\n", timed_frames,
+                seconds * 1000.0 / timed_frames);
+  }
+  return last_frame;
 }
 
 // As the Core state leaves (0x00481fc0): the CD stopped, the sounds stopped.

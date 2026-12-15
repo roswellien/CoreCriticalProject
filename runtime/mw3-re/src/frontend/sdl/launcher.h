@@ -4,9 +4,9 @@
 // movie. It finds the MechWarrior 3 install quietly and offers the games; a
 // game without its files opens the find screen (find it, install from the
 // disc, an image or a download), and the notes offer what an install lacks
-// (the movies, the music) from the disc, over mech3::setup. Its art
-// is ours (assets/launcher); the ripple under the mouse is the main menu's
-// (zrndr::ripple, 0x00558dd0).
+// (the movies, the music) from the disc, through the game's own --setup
+// (the games' find screen until d1: docs/launcher-split.md, b6). Its art and
+// sounds are ours (assets/launcher).
 #include <string>
 #include <vector>
 
@@ -23,11 +23,11 @@ struct LauncherOptions {
   std::string pm_write_dir;               // Pirate's Moon's settings folder (MW3_PM_WRITE_DIR; else found at its start)
   std::string cfg_mw1_game;               // mw3.cfg's mw1_game= (MechWarrior 1989's folder)
   std::vector<std::string> more_installs;  // a development build's copy
-  bool fullscreen = true;
+  bool fullscreen = false;  // windowed (launcher_main.cpp: macOS Game Mode)
   bool sound = true;  // the main menu's rollover and select sounds from the install (off with --nosound)
   int win_w = 1280, win_h = 720;  // 16:9, as the canvas
   // The window's size from the program's --window, when one was given: else
-  // the 16:9 above (Owen, 2026-11-10: 16:9 everywhere by default), not the
+  // the 16:9 above (2026-11-10: 16:9 everywhere by default), not the
   // game's own 4:3 default, which letterboxed the canvas.
   void window_from(bool given, int w, int h) {
     if (given && w > 0 && h > 0) win_w = w, win_h = h;
@@ -38,6 +38,23 @@ struct LauncherOptions {
   // A plain mw3 start that found no install (docs/games-layout.md): the find
   // screen alone, straight on into the game once there is one.
   bool setup_only = false;
+  // With setup_only, a player's own start that found no game files (ours, 2026-11-27, docs/launcher.md, The
+  // original game files): the find screen searches at once and, when nothing is found, asks whether to download the
+  // original game files from the launcher's signed catalog. Never with --setup: a launcher downloads them itself.
+  bool offer_download = false;
+  // With offer_download: why mw3.cfg's copy is no answer any more (mw3_install_gone, 2026-11-28), said first on the
+  // find screen.
+  std::string gone;
+  // MechWarrior 3's folder L (mw3_game_location): a disc, image or download is copied into L/install; "" the user
+  // folder's install/ (2026-11-28).
+  std::string game_folder;
+  // With setup_only: an install the plain start's search found elsewhere, looked at first and offered to be
+  // copied in (INSTALL), so the original may be deleted afterwards (2026-11-21).
+  std::string look_first;
+  bool choose_again = false;
+  // mw3pm's own start (setup_only): the find screen is Pirate's Moon's, its folder chosen into write_dir/install;
+  // cfg_install is its own mw3.cfg's install= (2026-11-21: the player chooses in PM too).
+  bool pm = false;  // Shift held at a plain start: the files in use offered again, PLAY goes on with them
   bool write_dir_fixed = false;  // --write-dir given: no moving the data folder
   // mw3launcher (docs/launcher.md, The two programs): MECHWARRIOR 3 starts
   // this program as a child, `game_bin <install> game_args... --ready-file F`,
@@ -48,6 +65,9 @@ struct LauncherOptions {
   // then stays "Coming later"). Its arguments have nothing of MW3's: it keeps
   // its own install, settings and saves (docs/launcher.md).
   std::string pm_bin;
+  std::string mw1_bin;  // MechWarrior 1 Remake's program beside ours (MW3_MW1_BIN for checks)
+  std::string mw1r_bin;  // MechWarrior 1 Rebuild's (mech1-re, MW1's ORIGINAL tab), beside ours or installed (MW3_MW1R_BIN)
+  std::string chi_bin, chirm_bin;  // Inception Rebuild's and Inception Remake's (MW3_CHI_BIN, MW3_CHIRM_BIN)
   std::vector<std::string> pm_args;
   std::vector<std::string> game_args;
   bool hidden = false;  // --hidden: the window never shown (checks), passed on to the game
