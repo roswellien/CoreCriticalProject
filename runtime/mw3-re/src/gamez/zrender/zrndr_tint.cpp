@@ -254,7 +254,7 @@ void static_fill(const int32_t* rect, double level, uint16_t lo, uint16_t mid, u
   // The loops themselves (rand calls, table reads, writes and their order) are unchanged.
   const bool observed = draw_observer() != nullptr;
   const bool inside_target = left >= 0 && top >= 0 && w > 0 && bottom > top &&
-                             left + w <= f.width && bottom <= f.height;
+                             w <= f.width - left && bottom <= f.height;  // no left + w overflow
   const bool use_mask = observed && inside_target;
   std::vector<uint8_t> painted;
   if (use_mask) painted.assign(static_cast<size_t>(w) * static_cast<size_t>(bottom - top), 0);
