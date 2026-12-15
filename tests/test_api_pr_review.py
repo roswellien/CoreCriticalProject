@@ -912,6 +912,188 @@ class ReviewLifecycleTests(unittest.TestCase):
             self.assertEqual(count_calls, [])
         self.assertEqual(self.calls, [])
 
+    def _batch_harness(self, *, configs=None, on_inf=None, timeout_at=None, put_status=200, seed=None):
+        files = [
+            self._file("src/f0.py", "é" * 30_000),
+            self._file("src/f1.py", status="modified", patch="@@ -1,1 +1,2 @@\n ctx\n+secret_source_marker" + "b" * 55_000),
+            self._file("src/f2.py", "c" * 55_000),
+        ]
+        pull = self._pull_for(files)
+        st = {"pull": pull, "run_id": 10, "reviews": list(seed or []), "counts": 0, "inf": [], "put_status": put_status, "posts": 0, "puts": 0}
+        cfgs = configs or {n: self._cfg(n, 1_000_000, 1_000_000, 375_000) for n in review.PROVIDERS}
+        jhdr = {"Content-Type": "application/json"}
+
+        def gh(method, path, payload, _headers):
+            route, status = urlsplit(path).path, 200
+            if route.endswith("/pulls/9"):
+                body = st["pull"]
+            elif route.endswith("/files"):
+                body = files
+            elif route.endswith("/actions/runs"):
+                body = {"total_count": 1, "workflow_runs": [{
+                    "name": "Bootstrap checks", "path": ".github/workflows/build.yml",
+                    "id": st["run_id"], "run_number": 1, "head_sha": "a" * 40, "event": "pull_request",
+                    "status": "completed", "conclusion": "success", "head_repository": pull["head"]["repo"],
+                }]}
+            elif route.endswith("/reviews") and method == "GET":
+                body = st["reviews"]
+            elif route.endswith("/reviews") and method == "POST":
+                st["posts"] += 1
+                body = {"id": len(st["reviews"]) + 1, "body": payload["body"], "commit_id": payload["commit_id"], "state": "COMMENTED", "user": {"login": "github-actions[bot]"}}
+                st["reviews"].append(body)
+                status = 201
+            elif "/reviews/" in route and method == "PUT":
+                st["puts"] += 1
+                body = st["reviews"][int(route.rsplit("/", 1)[1]) - 1]
+                body["body"] = payload["body"]
+                status = st["put_status"]
+            else:
+                self.fail(f"unexpected {method} {route}")
+            return status, jhdr, body
+
+        def prov(_method, path, payload, _headers):
+            hdr = {**jhdr, "X-Request-Id": "xrid-hdr"}
+            if path == "/v1/responses/input_tokens":
+                st["counts"] += 1
+                return 200, hdr, {"object": "response.input_tokens", "input_tokens": 10_000}
+            is_o = path == "/v1/responses"
+            name = "openai" if is_o else "mistral"
+            idx = sum(1 for item in st["inf"] if item == name) + 1
+            st["inf"].append(name)
+            fpath = json.loads(payload["input"] if is_o else payload["messages"][1]["content"])["changed_files"][0]["path"]
+            out_txt = json.dumps({"summary": f"batch-{idx}-summary", "findings": [{
+                "path": fpath, "line": 2 if fpath == "src/f1.py" else 1,
+                "severity": "warning", "title": f"issue-{idx}", "body": "finding_body_marker",
+            }]})
+            resp = _openai_response() if is_o else _mistral_response()
+            resp["id"] = f"{'resp' if is_o else 'chatcmpl'}-{idx}"
+            if is_o:
+                resp["output"][0]["content"][0]["text"] = out_txt
+            else:
+                resp["choices"][0]["message"]["content"] = out_txt
+            if on_inf is not None:
+                override = on_inf(name, idx, resp, st)
+                if override is not None:
+                    return override
+            return 200, hdr, resp
+
+        gh_open = self.stack.enter_context(fixture_http(gh))
+        prov_open = self.stack.enter_context(fixture_http(prov))
+        port = review.GitHubPort("github_synthetic", opener=lambda r, **kw: gh_open(r))
+
+        def wrapped(req, **kw):
+            if timeout_at and req.selector == "/v1/responses" and sum(1 for x in st["inf"] if x == "openai") + 1 == timeout_at:
+                st["inf"].append("openai")
+                raise TimeoutError("simulated")
+            return prov_open(req)
+
+        def run():
+            return review.run_reviews(
+                pr_number=9, expected_head="a" * 40, github=port, configs=cfgs,
+                receipts_path=self.receipts, provider_opener=wrapped,
+            )
+
+        return run, st, port, cfgs
+
+    def test_batch_three_by_two_success_replay_non_ascii_and_redaction(self):
+        run, st, port, _ = self._batch_harness()
+        res = run()
+        self.assertEqual((res["mode"], st["counts"], st["posts"], st["puts"]), ("batched", 3, 2, 2))
+        self.assertEqual(st["inf"], ["openai"] * 3 + ["mistral"] * 3)
+        for idx, name in enumerate(review.PROVIDERS):
+            info = res["providers"][name]
+            rcpt = info["receipt"]
+            self.assertEqual(info["outcome"], "completed")
+            self.assertEqual(rcpt["request_id"], "resp-3" if name == "openai" else "chatcmpl-3")
+            self.assertEqual(rcpt["usage"], {"input_tokens": 300, "output_tokens": 120, "total_tokens": 420})
+            self.assertEqual((rcpt["actual_micro_usd"], rcpt["batch"]["per_request_actual_micro_usd"]), (420, [140, 140, 140]))
+            self.assertEqual(rcpt["batch"]["coverage"], [["src/f0.py"], ["src/f1.py"], ["src/f2.py"]])
+            body = st["reviews"][idx]["body"]
+            self.assertIn("- Last request ID:", body)
+            for a, b in (("**Batch 1/3:**", "**Batch 2/3:**"), ("**Batch 2/3:**", "**Batch 3/3:**"), ("`src/f0.py:1`", "`src/f1.py:2`"), ("`src/f1.py:2`", "`src/f2.py:1`")):
+                self.assertLess(body.index(a), body.index(b))
+
+        saved = self.receipts.read_text(encoding="utf-8")
+        for secret in ("provider_synthetic", "secret_source_marker", "finding_body_marker"):
+            self.assertNotIn(secret, saved)
+
+        reused = run()
+        self.assertEqual(len(st["inf"]), 6)
+        self.assertTrue(all(row["outcome"] == "reused" for row in reused["providers"].values()))
+
+        port.update_review_body(9, 1, "€" * 30_000)
+        self._assert_err("review_body_too_large", lambda: port.update_review_body(9, 1, "x" * 60_001))
+
+    def test_batch_failure_modes_drift_incomplete_timeout_and_partial_spend(self):
+        bad_cite = json.dumps(
+            {"summary": "s", "findings": [{**REVIEW["findings"][0], "path": "src/f1.py", "line": 2}]}
+        )
+        tight = {"openai": self._cfg("openai", 1_000_000, 1_000_000, 50_000), "mistral": self._cfg("mistral", 1, 1, 50_000)}
+        big_u = {"input_tokens": 25_000, "output_tokens": 100, "total_tokens": 25_100}
+        b_exc, e_exc = domain.Blocked, domain.AutomationError
+
+        def on_o(target, fn):
+            return lambda n, i, r, s: fn(r, s) if (n, i) == ("openai", target) else None
+
+        cases = [
+            ("out_of_group", {"on_inf": on_o(1, lambda r, _s: r["output"][0]["content"][0].__setitem__("text", bad_cite))}, e_exc, "finding_path_not_in_diff", 1, True),
+            ("dup_id", {"on_inf": on_o(2, lambda r, _s: r.__setitem__("id", "resp-1"))}, e_exc, "openai_duplicate_request_id", 2, False),
+            ("model_drift", {"on_inf": on_o(2, lambda r, _s: r.__setitem__("model", f"{MODEL}-2"))}, e_exc, "openai_inconsistent_model", 2, False),
+            ("mid_drift", {"on_inf": on_o(1, lambda _r, s: s.__setitem__("run_id", 11))}, b_exc, "bootstrap_check_run_changed", 1, False),
+            ("incomplete", {"on_inf": on_o(2, lambda r, _s: r.__setitem__("status", "incomplete"))}, e_exc, "openai_response_not_completed", 2, True),
+            ("timeout", {"timeout_at": 2}, e_exc, "api_review_outcome_unknown", 2, False),
+            ("share", {"on_inf": on_o(1, lambda r, _s: r.update(usage=big_u))}, b_exc, "openai_batch_overrun", 1, True),
+            ("overrun", {"configs": tight, "on_inf": on_o(1, lambda r, _s: r.__setitem__("usage", big_u))}, b_exc, "openai_batch_overrun", 1, False),
+        ]
+        for label, hkw, exc, code, calls, check_replay in cases:
+            with self.subTest(case=label):
+                run, st, _, _ = self._batch_harness(**hkw)
+                self._assert_err(code, run, exc)
+                self.assertEqual(st["inf"], ["openai"] * calls)
+                if label == "out_of_group":
+                    self.assertEqual(self._attempts()[0]["actual_micro_usd"], 140)
+                elif label == "incomplete":
+                    att = self._attempts()[1]
+                    self.assertEqual((att["completion_status"], att["actual_micro_usd"]), ("incomplete", 140))
+                elif label == "timeout":
+                    self.assertEqual(self._attempts()[1]["status"], "unknown_spend")
+                if check_replay:
+                    self._assert_err("pending_openai_reservation", run, b_exc)
+                    self.assertEqual(st["inf"], ["openai"] * calls)
+
+    def test_batch_lost_publication_legacy_cross_mode_and_ambiguous_markers(self):
+        run, st, _, cfgs = self._batch_harness(put_status=503)
+        self._assert_err("github_http_503", run)
+        self.assertEqual(st["inf"], ["openai"] * 3)
+        st["put_status"] = 200
+        res = run()
+        self.assertEqual((res["providers"]["openai"]["outcome"], res["providers"]["mistral"]["outcome"]), ("reused", "completed"))
+        self.assertEqual(st["inf"], ["openai"] * 3 + ["mistral"] * 3)
+
+        legacy = review.build_receipt_record(
+            provider="openai", pr_number=9, head_sha="a" * 40, base_sha="b" * 40,
+            input_sha256="1" * 64, config=cfgs["openai"], reserved_micro_usd=100,
+            status="completed", actual_model=MODEL, request_id="resp-legacy",
+            usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20}, actual_micro_usd=20,
+        )
+        legacy_body = review.format_review_body(legacy, review.ReviewOutput("ok", ()))
+        tampered = st["reviews"][0]["body"].replace(
+            '"per_request_actual_micro_usd":[140,140,140]',
+            '"per_request_actual_micro_usd":[139,140,141]',
+        )
+        for body, code in (
+            (legacy_body, "conflicting_openai_reservation"),
+            (legacy_body + "\n" + legacy_body, "ambiguous_openai_reservation_marker"),
+            (tampered, "corrupt_openai_reservation_marker"),
+            (st["reviews"][0]["body"].replace("src/f1.py", "src/other.py"), "corrupt_openai_reservation_marker"),
+        ):
+            run_c, st_c, _, _ = self._batch_harness(
+                seed=[{"id": 1, "body": body, "user": {"login": "github-actions[bot]"}}]
+            )
+            with self.subTest(code=code):
+                self._assert_err(code, run_c, domain.Blocked)
+            self.assertEqual(st_c["inf"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
