@@ -314,9 +314,15 @@ begin
     Exit;
   end;
 
-  if not InspectStudioDirectoryPath(AppDir, 'installation directory', AppExists, ErrorMsg) then
+  // The installation directory itself may be a junction or symbolic link the user
+  // chose; backups and moves stay inside it, so follow the link here. Only the Studio
+  // directories that get moved below must not be links.
+  AppExists := DirExists(AppDir);
+  if (not AppExists) and FileExists(AppDir) then
   begin
-    Result := ErrorMsg;
+    Result :=
+      'Refusing to proceed because the installation directory at "' + AppDir +
+      '" is an existing file instead of a directory. Move or rename the file and try again.';
     Exit;
   end;
 
