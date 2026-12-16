@@ -314,12 +314,19 @@ class ApiPrReviewTests(unittest.TestCase):
             "tools/mw3-remaster-launcher/MW3RemasterLauncher.csproj",
             "tools/mw3-remaster-launcher/installer.iss",
             "tools/mw3-remaster-launcher-tests/LauncherChecks.csproj",
+            "website/wrangler.jsonc",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(validate_safe_path(path), path)
 
         for path in [
             "src/Other.csproj",
+            "wrangler.jsonc",
+            "other/wrangler.jsonc",
+            "sub/website/wrangler.jsonc",
+            "website/Wrangler.jsonc",
+            "website/other.jsonc",
+            "website/../website/wrangler.jsonc",
             "src/installer.iss",
             "src/LauncherChecks.csproj",
             "tools/mw3-remaster-launcher/Other.iss",

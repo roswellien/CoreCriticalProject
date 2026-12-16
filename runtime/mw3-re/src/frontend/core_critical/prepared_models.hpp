@@ -10,6 +10,7 @@
 #include "renderer/prepared_skinning.hpp"
 
 #include <optional>
+#include <string_view>
 
 namespace cc_mw3_re {
 
@@ -43,6 +44,7 @@ struct PreparedBatchDraw {
     mutable std::vector<::platform::prepared::Vertex> deformed;
     std::vector<::platform::prepared::Matrix> donor_world;
     const std::vector<::platform::prepared::Vertex> &cpu_vertices() const;
+    std::string_view source_mesh_sha256;
     std::vector<mw34::skinning::Bone> donor_bones;
     // Ours (#971): per-batch extensions for the HD cockpit. The defaults keep
     // every model draw exactly as before.
@@ -141,13 +143,18 @@ class PreparedModels {
                            const std::string &bone_name,
                            std::vector<std::uintptr_t> *ancestry = nullptr) const;
 
+    std::string_view headlight_mesh_identity(const std::string &source_asset) const;
+    std::optional<::platform::prepared::Matrix>
+    batch_headlight_socket(const ::platform::ModelDrawContext &context, std::size_t batch_index,
+                           std::vector<std::uintptr_t> *ancestry = nullptr) const;
+
   private:
     struct SkinEmission {
         std::weak_ptr<const PreparedSkinVisual> skin;
         std::set<size_t> batches;
     };
     struct Model {
-        std::string source_asset, pack;
+        std::string source_asset, pack, mesh_sha256;
         bool distance_lod{};
         mutable bool disabled{};
         mutable bool warned_cross_lod_fallback{};
