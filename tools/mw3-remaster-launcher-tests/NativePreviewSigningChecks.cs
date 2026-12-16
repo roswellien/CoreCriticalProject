@@ -1,6 +1,7 @@
 #nullable enable
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -9,6 +10,8 @@ using MW3RemasterLauncher.Core;
 
 static class NativePreviewSigningChecks
 {
+    private static int passed;
+
     public static void Run()
     {
         var repoRoot = RepositoryRoot.Find();
@@ -25,6 +28,23 @@ static class NativePreviewSigningChecks
         Directory.CreateDirectory(work);
         try
         {
+            // Run the already-built verifier: nested dotnet restore/build would make this
+            // signing-only suite depend on package feeds and unrelated build state.
+            var scripts = Path.Combine(work, "scripts");
+            Directory.CreateDirectory(scripts);
+            foreach (var name in new[] { "sign_native_preview.ps1", "sign_windows.ps1", "native_preview_helpers.ps1" })
+                File.Copy(Path.Combine(launcherDir, name), Path.Combine(scripts, name));
+            var helpers = Path.Combine(scripts, "native_preview_helpers.ps1");
+            File.AppendAllText(helpers, $$"""
+
+function Invoke-NativePreviewVerifier {
+    param($ProjectPath, $BaseOutputPathNormalized, $RuntimeDirectory)
+    & '{{EscapeSingleQuoted(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"))}}' --verify-native-preview $RuntimeDirectory
+    if ($LASTEXITCODE -ne 0) { throw 'Built verifier rejected the runtime fixture' }
+}
+""", new UTF8Encoding(false));
+            signPreviewScript = Path.Combine(scripts, "sign_native_preview.ps1");
+
             var stubFailTool = Path.Combine(work, "failing-signtool.cmd");
             File.WriteAllText(stubFailTool, "@echo off\r\nexit /b 1\r\n", Encoding.ASCII);
             var stubNoopTool = Path.Combine(work, "noop-signtool.cmd");
@@ -53,11 +73,47 @@ static class NativePreviewSigningChecks
                 signedPreviewOutput, signedPeSource, unsignedPeSource,
                 stubFailTool, stubDlib, stubMetadata, work);
 
-            Console.WriteLine("Native preview signing, re-pinning and installer PE gate checks passed.");
+            CheckModToolsWheelGate(powerShell, buildInstallerScript, work);
+
+            Console.WriteLine($"Native preview signing checks: {passed} passed, 0 failed, 0 skipped.");
         }
         finally
         {
             DeleteTreeWithJunctions(work);
+        }
+    }
+
+    private static void CheckModToolsWheelGate(string powerShell, string installer, string work)
+    {
+        var directory = Path.Combine(work, "wheel-checks");
+        Directory.CreateDirectory(directory);
+        // Archive names must fail before extraction, including Windows aliases and links.
+        foreach (var (name, entries) in new[]
+        {
+            ("traversal", new[] { "../escape.py" }),
+            ("absolute", new[] { "/escape.py" }),
+            ("case-collision", new[] { "PIL/a.py", "PIL/A.py" }),
+            ("file-parent", new[] { "PIL", "PIL/a.py" }),
+            ("reserved", new[] { "PIL/con.py" }),
+            ("trailing-dot", new[] { "PIL./a.py" }),
+            ("symlink", new[] { "PIL/link.py" })
+        })
+        {
+            var invalid = Path.Combine(directory, name + ".whl");
+            using (var zip = ZipFile.Open(invalid, ZipArchiveMode.Create))
+                foreach (var entry in entries)
+                {
+                    var member = zip.CreateEntry(entry);
+                    if (name == "symlink") member.ExternalAttributes = unchecked((int)0xA1FF0000);
+                }
+            var script = Path.Combine(directory, name + ".ps1");
+            File.WriteAllText(script, $$"""
+$ErrorActionPreference = 'Stop'
+. '{{EscapeSingleQuoted(installer)}}'
+Get-WheelInventory -WheelPath '{{EscapeSingleQuoted(invalid)}}' -ExpectedSha256 '{{ComputeLowerSha256(invalid)}}'
+""", new UTF8Encoding(false));
+            var run = RunPowerShellFile(powerShell, script);
+            Check(run.ExitCode != 0, $"Wheel inventory accepted unsafe case '{name}'.");
         }
     }
 
@@ -694,6 +750,7 @@ Assert-AllBinariesSigned -Root '{{EscapeSingleQuoted(publishRoot)}}'
     private static void Check(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
+        passed++;
     }
 
     private readonly record struct ProcessOutput(int ExitCode, string StdOut, string StdErr)
