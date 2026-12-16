@@ -1623,6 +1623,20 @@ public:
                        : "Core Critical Vulkan/DXGI";
   }
   void set_shape(const sdlfe::FrameShape *shape) override { shape_ = shape; }
+  bool set_frontend_canvas(bool active) override {
+    const bool previous = frontend_canvas_scope_;
+    if (previous == active)
+      return previous;
+    if (!producer_failed_ && !scene_.order.empty())
+      flush();
+    frontend_canvas_scope_ = active;
+    scene_.frontend_canvas = active;
+    if (scene_.order.empty()) {
+      scene_.width = 0;
+      scene_.height = 0;
+    }
+    return previous;
+  }
   // Typed mission-change callback from the native missions object: owns the
   // canonical mission ID and the resolved campaign lighting/policy. Unknown or
   // failed identities clear any prior state (no stale profile).
@@ -3976,6 +3990,7 @@ private:
       resident_frontend_ = false;
       failed_resize_extent_ = {};
       scene_ = {};
+      scene_.frontend_canvas = frontend_canvas_scope_;
       invalidate_scene_bindings();
       present_window_width_ = present_window_height_ = 0;
       reset_pending_ = false;
@@ -4031,12 +4046,21 @@ private:
                                      shape_ ? *shape_ : sdlfe::FrameShape{});
     const unsigned next_width = unsigned(std::max(1.0f, fit.w));
     const unsigned next_height = unsigned(std::max(1.0f, fit.h));
+    scene_.frontend_canvas = frontend_canvas_scope_;
     const bool require_mission =
         mission_world_loaded_ && !mission_targets_refused_ &&
         !mission_targets_unusable_ && !benchmark_run_ && !scene_.frontend_canvas;
     const bool has_resident = resident_width_ != 0 && resident_height_ != 0;
     const bool size_changed =
         !has_resident || next_width != resident_width_ || next_height != resident_height_;
+    // Reuse an already-usable equal-size target for menu frames when doing so
+    // cannot disturb a parked mission reservation, avoiding a second full
+    // menu-sized target allocation under low memory.
+    const bool reuse_resident_for_menu =
+        scene_.frontend_canvas && has_resident && !size_changed &&
+        (resident_frontend_ || resident_mission_targets_ || !mission_world_loaded_);
+    if (reuse_resident_for_menu)
+      scene_.frontend_canvas = resident_frontend_;
     const bool frontend_changed = has_resident && (scene_.frontend_canvas != resident_frontend_);
     const bool needs_mission_transition =
         require_mission && (!resident_mission_targets_ || resident_frontend_);
@@ -4053,6 +4077,7 @@ private:
           (!require_mission || resident_mission_targets_)) {
         scene_.width = resident_width_;
         scene_.height = resident_height_;
+        scene_.frontend_canvas = resident_frontend_;
         scene_.has_depth = true;
         return;
       }
@@ -4074,6 +4099,7 @@ private:
                 next_width, next_height, resident_width_, resident_height_);
         scene_.width = resident_width_;
         scene_.height = resident_height_;
+        scene_.frontend_canvas = resident_frontend_;
         scene_.has_depth = true;
         return;
       }
@@ -4082,6 +4108,7 @@ private:
       resident_height_ = next_height;
       scene_.width = next_width;
       scene_.height = next_height;
+      scene_.frontend_canvas = resident_frontend_;
       scene_.has_depth = true;
       append_clear(true, 0, 0, 0);
       return;
@@ -4913,6 +4940,7 @@ private:
   std::uint64_t retired_lit_draws_{}, retired_normal_draws_{};
   unsigned texture_limit_{}, resident_width_{}, resident_height_{};
   bool resident_frontend_{false}, resident_mission_targets_{false};
+  bool frontend_canvas_scope_{false};
   struct FailedResizeExtent {
     unsigned width{0};
     unsigned height{0};
@@ -5339,6 +5367,17 @@ std::uint64_t shared_texture_staging_size(VulkanFrameRenderer &renderer) {
 }
 bool shared_texture_staging_mapped(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().texture_staging_mapped();
+}
+MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  return {backend.frontend_canvas(),
+          backend.has_usable_targets(),
+          backend.has_usable_mission_targets(),
+          backend.has_prepared_mission_targets(),
+          backend.raster_width(),
+          backend.raster_height(),
+          backend.target_generation(),
+          backend.zoom_vram_stats().target_allocations};
 }
 
 struct RigidCaptureTestAccess {

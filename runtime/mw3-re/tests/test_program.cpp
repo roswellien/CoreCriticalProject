@@ -34929,6 +34929,334 @@ TEST(zoom_vram_prospective_autosize_shift_v_picker_and_actual_drawable_rollback)
   EXPECT(fixed_window_kept_original);
 }
 
+TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  const bool saved_any_res = zfix::options().any_resolution;
+  zfix::options().any_resolution = true;
+
+  struct DivergentLaunchWindow : FakeWindow {
+    bool auto_size = true;
+    int usable_w = 2560;
+    int usable_h = 1440;
+    int cur_w = 1280;
+    int cur_h = 960;
+    int override_actual_w = 0;
+    int override_actual_h = 0;
+    sdlfe::FrameShape shape{};
+
+    void frame_size(int width, int height, int canvas_w = 0, int canvas_h = 0) override {
+      shape.frame_w = width;
+      shape.frame_h = height;
+      shape.canvas_w = canvas_w;
+      shape.canvas_h = canvas_h;
+      shape.fit = zfix::options().any_resolution;
+      int w = 0, h = 0;
+      if (sdlfe::prospective_auto_window_size(shape, auto_size, false, false, usable_w, usable_h,
+                                              &w, &h)) {
+        cur_w = w;
+        cur_h = h;
+      }
+    }
+    bool drawable_size(int* width, int* height) const override {
+      if (override_actual_w > 0 && override_actual_h > 0) {
+        if (width) *width = override_actual_w;
+        if (height) *height = override_actual_h;
+        return true;
+      }
+      if (width) *width = cur_w;
+      if (height) *height = cur_h;
+      return true;
+    }
+    bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                   int* drawable_w, int* drawable_h) const override {
+      sdlfe::FrameShape prospective = shape;
+      prospective.frame_w = frame_w;
+      prospective.frame_h = frame_h;
+      prospective.canvas_w = canvas_w;
+      prospective.canvas_h = canvas_h;
+      prospective.fit = zfix::options().any_resolution;
+      prospective.menu = false;
+      int pw = 0, ph = 0;
+      if (sdlfe::prospective_auto_window_size(prospective, auto_size, false, false, usable_w,
+                                              usable_h, &pw, &ph)) {
+        if (drawable_w) *drawable_w = pw;
+        if (drawable_h) *drawable_h = ph;
+        return true;
+      }
+      if (drawable_w) *drawable_w = cur_w;
+      if (drawable_h) *drawable_h = cur_h;
+      return true;
+    }
+    FrameState save_frame_state() const override {
+      FrameState state{};
+      state.frame_w = shape.frame_w;
+      state.frame_h = shape.frame_h;
+      state.canvas_w = shape.canvas_w;
+      state.canvas_h = shape.canvas_h;
+      state.fit = shape.fit;
+      state.window_w = cur_w;
+      state.window_h = cur_h;
+      state.valid = true;
+      return state;
+    }
+    void restore_frame_state(const FrameState& state) override {
+      if (!state.valid) return;
+      shape.frame_w = state.frame_w;
+      shape.frame_h = state.frame_h;
+      shape.canvas_w = state.canvas_w;
+      shape.canvas_h = state.canvas_h;
+      shape.fit = state.fit;
+      cur_w = state.window_w;
+      cur_h = state.window_h;
+    }
+  };
+
+  struct DrawableLimitGpu : ZoomVramFakeGpu {
+    uint32_t max_drawable_w = 1600;
+    platform::MissionAdmission prepare_mission_scene_for_drawable(
+        const platform::MissionIdentity& identity, bool world_loaded, uint32_t gameplay_width,
+        uint32_t gameplay_height, uint32_t drawable_width, uint32_t drawable_height) override {
+      if (world_loaded && drawable_width > max_drawable_w) {
+        ++prepare_calls;
+        ++loaded_calls;
+        return platform::MissionAdmission::kOutOfVideoMemory;
+      }
+      return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+    }
+  };
+
+  // 1. Interactive launch where actual drawable diverges at launch and exceeds
+  // VRAM: CoreState::enter recovers to briefing without starting in wrong size
+  // or corrupting campaign state.
+  bool interactive_recovered = false;
+  bool interactive_campaign_intact = false;
+  bool interactive_menu_restored = false;
+  bool interactive_never_ran_core = true;
+  bool interactive_not_exited = false;
+  {
+    zutl::mounts() = zutl::Mounts{};
+    zutl::mount(MW3_GAME_DIR);
+    zutl::set_write_dir(temp_dir("zoom_vram_core_enter_interactive_write"));
+    mech3::reset_states();
+    reset_process_state();
+    mech3::missions() = mech3::Missions{};
+    mech3::mech_types_forget();
+    mech3::player_controls_instance() = nullptr;
+    mech3::options() = mech3::Options{};
+    DrawableLimitGpu gpu;
+    DivergentLaunchWindow window;
+    FakeAlert alert;
+    FakeClock clock;
+    FakeScreen screen;
+    platform::SilentSoundOutput sound;
+    mech3::MountFiles files;
+    mech3::Platform p;
+    p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+    p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t { return 1; };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    int stage = 0;
+    int idle_load_frames = 0;
+    int32_t op_before = -1, mission_before = -1, score_before = -1, slot_mech_before = -1;
+    size_t store_before = 0;
+    engine.on_present = [&](int) {
+      if (app.current() == &mech3::states().core) interactive_never_ran_core = false;
+      if (stage == 0 && app.current() == &mech3::states().main && mech3::main_menu()) {
+        stage = 1;
+        const_cast<mech3::MainMenu*>(mech3::main_menu())->buttons[1].on_left_up();
+      } else if (stage == 1) {
+        auto* ps = dynamic_cast<mech3::PilotState*>(app.current());
+        if (!ps || !ps->screen) return;
+        stage = 2;
+        ps->screen->new_bar.set_text("LaunchOomPilot");
+        ps->screen->new_bar.on_return();
+        ps->screen->on_button(0x18, 0, 0);
+      } else if (stage == 2) {
+        mech3::BriefingScreen* b = mech3::briefing_screen();
+        if (!b || app.current() != &mech3::states().load || !b->loaded) return;
+        if (auto* c = mech3::current_pilot() ? mech3::current_pilot()->campaign() : nullptr) {
+          op_before = c->operation();
+          mission_before = c->mission_number();
+          score_before = c->c4;
+          slot_mech_before = c->slot.mech;
+          store_before = c->store.items.size();
+        }
+        window.override_actual_w = 2400;
+        window.override_actual_h = 1800;
+        stage = 3;
+        b->on_button(mech3::BriefingScreen::kBtnLaunch, 0, 0);
+      } else if (stage == 3) {
+        mech3::BriefingScreen* b = mech3::briefing_screen();
+        if (!b || app.current() != &mech3::states().load || !b->loaded) return;
+        if (++idle_load_frames < 3) return;
+        stage = 4;
+        interactive_recovered =
+            (b->launch_btn.enabled != 0 && mech3::mech_mission_player() == nullptr);
+        interactive_menu_restored = (engine.vmode() == engine.menu_vmode());
+        interactive_not_exited = !engine.mission_launch_refused_exit();
+        if (auto* c = mech3::current_pilot() ? mech3::current_pilot()->campaign() : nullptr) {
+          interactive_campaign_intact =
+              (c->operation() == op_before && c->mission_number() == mission_before &&
+               c->c4 == score_before && c->slot.mech == slot_mech_before &&
+               c->store.items.size() == store_before);
+        }
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return stage >= 4; };
+    pump.limit = 4000;
+    app.run(pump);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(interactive_recovered);
+  EXPECT(interactive_campaign_intact);
+  EXPECT(interactive_menu_restored);
+  EXPECT(interactive_never_ran_core);
+  EXPECT(interactive_not_exited);
+
+  // 2. Noninteractive auto-launch where actual drawable diverges at launch:
+  // exits cleanly with mission_launch_refused_exit() and no message box.
+  bool noninteractive_exited = false;
+  bool noninteractive_no_core = true;
+  bool noninteractive_no_mech = false;
+  int noninteractive_boxes = 0;
+  {
+    zutl::mounts() = zutl::Mounts{};
+    zutl::mount(MW3_GAME_DIR);
+    zutl::set_write_dir(temp_dir("zoom_vram_core_enter_noninteractive_write"));
+    mech3::reset_states();
+    reset_process_state();
+    mech3::missions() = mech3::Missions{};
+    mech3::mech_types_forget();
+    mech3::player_controls_instance() = nullptr;
+    mech3::options() = mech3::Options{};
+    DrawableLimitGpu gpu;
+    DivergentLaunchWindow window;
+    window.override_actual_w = 2400;
+    window.override_actual_h = 1800;
+    FakeAlert alert;
+    FakeClock clock;
+    FakeScreen screen;
+    platform::SilentSoundOutput sound;
+    mech3::MountFiles files;
+    mech3::Platform p;
+    p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+    p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.may_ask = false;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++noninteractive_boxes;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 auto_launch = true
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    engine.on_present = [&](int) {
+      if (app.current() == &mech3::states().core) noninteractive_no_core = false;
+    };
+    CountingPump pump;
+    pump.stop = [&] { return engine.mission_launch_refused_exit(); };
+    pump.limit = 1000;
+    app.run(pump);
+    noninteractive_exited = engine.mission_launch_refused_exit();
+    noninteractive_no_mech = (mech3::mech_mission_player() == nullptr);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(noninteractive_exited);
+  EXPECT(noninteractive_no_core);
+  EXPECT(noninteractive_no_mech);
+  EXPECT(noninteractive_boxes == 0);
+
+  // 3. Non-OOM set_gameplay_screen_mode failure must not be conflated with
+  // VRAM OOM (no VRAM dialog, no mission_launch_refused_exit, no gameplay start).
+  bool non_oom_no_core = true;
+  bool non_oom_not_vram_exit = false;
+  bool non_oom_menu_restored = false;
+  bool non_oom_no_mech = false;
+  int non_oom_boxes = 0;
+  {
+    zutl::mounts() = zutl::Mounts{};
+    zutl::mount(MW3_GAME_DIR);
+    zutl::set_write_dir(temp_dir("zoom_vram_core_enter_non_oom_write"));
+    mech3::reset_states();
+    reset_process_state();
+    mech3::missions() = mech3::Missions{};
+    mech3::mech_types_forget();
+    mech3::player_controls_instance() = nullptr;
+    mech3::options() = mech3::Options{};
+    ZoomVramFakeGpu gpu;
+    FakeWindow window;
+    FakeAlert alert;
+    FakeClock clock;
+    FakeScreen screen;
+    platform::SilentSoundOutput sound;
+    mech3::MountFiles files;
+    mech3::Platform p;
+    p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+    p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+    struct NonOomFailEngine : mech3::GameEngine {
+      using GameEngine::GameEngine;
+      bool fail_once = true;
+      int32_t video_set_mode(int32_t mode) override {
+        if (fail_once && screen_mode_gameplay_intent()) {
+          fail_once = false;
+          return -1;
+        }
+        return GameEngine::video_set_mode(mode);
+      }
+    };
+    NonOomFailEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++non_oom_boxes;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 auto_launch = true
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    bool reached_main = false;
+    engine.on_present = [&](int) {
+      if (app.current() == &mech3::states().core) non_oom_no_core = false;
+      if (app.current() == &mech3::states().main) reached_main = true;
+    };
+    CountingPump pump;
+    pump.stop = [&] { return reached_main; };
+    pump.limit = 1000;
+    app.run(pump);
+    non_oom_not_vram_exit = !engine.mission_launch_refused_exit();
+    non_oom_menu_restored = (engine.vmode() == engine.menu_vmode());
+    non_oom_no_mech = (mech3::mech_mission_player() == nullptr);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zfix::options().any_resolution = saved_any_res;
+  EXPECT(non_oom_no_core);
+  EXPECT(non_oom_not_vram_exit);
+  EXPECT(non_oom_menu_restored);
+  EXPECT(non_oom_no_mech);
+  EXPECT(non_oom_boxes == 0);
+}
+
 TEST(zoom_vram_pause_accept_buttons_deferred_persistence_and_launcher_override) {
   if (!have_game()) return;
   SavedMounts keep;

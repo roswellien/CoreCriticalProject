@@ -63,6 +63,12 @@ public:
   virtual cc::geometry::Statistics geometry_statistics() const = 0;
   virtual SceneBindingStatistics scene_binding_statistics() { return {}; }
   virtual bool observe_producer_views(testing::ProducerViewObserver*) { return false; }
+  // Signals whether subsequent producer clear/canvas work belongs to a frontend
+  // menu/movie canvas rather than mission gameplay, returning the prior state.
+  virtual bool set_frontend_canvas(bool active) {
+    (void)active;
+    return false;
+  }
 };
 
 RendererBridgeConfig configure_bridge(
@@ -201,6 +207,16 @@ void free_unused_textures(VulkanFrameRenderer &renderer, std::uint64_t min_age_f
 bool texture_awaiting_pixels(VulkanFrameRenderer &renderer, int32_t handle, bool sharp = false);
 std::uint64_t shared_texture_staging_size(VulkanFrameRenderer &renderer);
 bool shared_texture_staging_mapped(VulkanFrameRenderer &renderer);
+struct MissionTargetTestState {
+  bool frontend_canvas{};
+  bool has_usable_targets{};
+  bool has_usable_mission_targets{};
+  bool has_prepared_mission_targets{};
+  unsigned raster_width{}, raster_height{};
+  std::uint64_t target_generation{};
+  std::uint64_t target_allocations{};
+};
+MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer);
 } // namespace testing
 
 } // namespace cc_mw3_re

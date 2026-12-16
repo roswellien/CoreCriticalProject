@@ -2702,6 +2702,7 @@ void GameEngine::clear_mission_admission(bool notify_renderer) {
   mission_launch_refused_exit_ = false;
   restoring_mission_loadout_ = false;
   mission_targets_unusable_ = false;
+  last_vmode_admission_oom_ = false;
   if (notify_renderer) {
     const platform::MissionIdentity empty{};
     zvid::producer_mission_changed(empty);
@@ -2721,6 +2722,7 @@ void GameEngine::mission_notify_renderer_refusal() {
 }
 
 bool GameEngine::admit_in_game_vmode(int32_t mode) {
+  last_vmode_admission_oom_ = false;
   if (!mission_world_loaded_ || missions().failed) return true;
   uint32_t target_w = 0, target_h = 0;
   uint32_t drawable_w = 0, drawable_h = 0;
@@ -2742,8 +2744,10 @@ bool GameEngine::admit_in_game_vmode(int32_t mode) {
   if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
     return false;
   if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    last_vmode_admission_oom_ = true;
     std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
-    if (may_ask || on_message_box)
+    const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+    if (!suppress_box && (may_ask || on_message_box))
       message_box_plain(0, 0x1e0, kResizeVramWarning);
     return false;
   }
@@ -2757,6 +2761,7 @@ bool GameEngine::admit_in_game_vmode(int32_t mode) {
 
 bool GameEngine::admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w,
                                                uint32_t drawable_h) {
+  last_vmode_admission_oom_ = false;
   if (!mission_world_loaded_ || missions().failed) return true;
   uint32_t target_w = 0, target_h = 0;
   resolve_vmode_target_size(mode, &target_w, &target_h);
@@ -2771,8 +2776,10 @@ bool GameEngine::admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w
   if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
     return false;
   if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    last_vmode_admission_oom_ = true;
     std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
-    if (may_ask || on_message_box)
+    const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+    if (!suppress_box && (may_ask || on_message_box))
       message_box_plain(0, 0x1e0, kResizeVramWarning);
     return false;
   }
@@ -2860,6 +2867,7 @@ bool GameEngine::mission_targets_unusable() {
 void GameEngine::recover_unusable_mission_targets() {
   if (!mission_targets_unusable()) return;
   mission_targets_unusable_ = false;
+  last_vmode_admission_oom_ = false;
   launch_.auto_launch = false;
   suppress_next_load_autolaunch_ = true;
   // Release mission GPU state and mission objects cleanly, bypassing defeat,
@@ -2869,6 +2877,29 @@ void GameEngine::recover_unusable_mission_targets() {
   std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
   if (may_ask || on_message_box)
     message_box_plain(0, 0x1e0, kMissionVramWarning);
+}
+
+bool GameEngine::recover_failed_gameplay_mode_entry() {
+  const bool unusable = mission_targets_unusable();
+  const bool oom = std::exchange(last_vmode_admission_oom_, false);
+  if (!unusable && !oom) return false;
+  const bool noninteractive = !may_ask && (launch_.auto_launch || !on_message_box);
+  mission_targets_unusable_ = false;
+  launch_.auto_launch = false;
+  suppress_next_load_autolaunch_ = true;
+  // Release mission GPU state and mission objects cleanly, bypassing defeat,
+  // salvage, scoring and campaign progression.
+  mission_cleanup(1);
+  set_screen_mode(menu_vmode());
+  if (noninteractive) {
+    mission_launch_refused_exit_ = true;
+  }
+  if (unusable && !oom) {
+    std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+    if (!noninteractive && (may_ask || on_message_box))
+      message_box_plain(0, 0x1e0, kMissionVramWarning);
+  }
+  return noninteractive;
 }
 
 bool GameEngine::mission_retry_renderer_admission() {

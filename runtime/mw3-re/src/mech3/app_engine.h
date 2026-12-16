@@ -333,6 +333,9 @@ class GameEngine : public Engine {
   bool mission_targets_unusable() override;
   bool restoring_mission_loadout() override { return restoring_mission_loadout_; }
   void recover_unusable_mission_targets() override;
+  void clear_gameplay_mode_oom() override { last_vmode_admission_oom_ = false; }
+  bool last_gameplay_mode_oom() const override { return last_vmode_admission_oom_; }
+  bool recover_failed_gameplay_mode_entry() override;
   void note_mission_targets_unusable();
   bool mission_launch_refused_exit() const { return mission_launch_refused_exit_; }
   uint64_t mission_generation() const { return mission_generation_; }
@@ -804,6 +807,7 @@ class GameEngine : public Engine {
   bool mission_renderer_warning_pending_ = false;
   bool mission_launch_refused_exit_ = false;
   bool mission_targets_unusable_ = false;
+  bool last_vmode_admission_oom_ = false;
   bool suppress_next_load_autolaunch_ = false;
   bool restoring_mission_loadout_ = false;
   bool network_on_ = false;  // the app's +0x1bd (0x0047fc40)

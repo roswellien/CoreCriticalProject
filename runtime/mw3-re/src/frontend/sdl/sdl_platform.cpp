@@ -431,16 +431,36 @@ void draw_menu_quad(FrameRenderer& renderer, const platform::MenuBackgroundLayer
 // repeating background extends beyond it to cover the window.
 class MenuCanvasScope {
  public:
-  MenuCanvasScope(FrameRenderer& renderer, const FrameShape* previous, bool cover)
+  MenuCanvasScope(FrameRenderer& renderer, const FrameShape* previous, bool cover,
+                  bool frontend_canvas = true)
       : renderer_(renderer), previous_(previous), cover_(cover) {
+#ifdef CC_MW3_RE_ADAPTER
+    if (frontend_canvas) {
+      if (auto* vulkan = dynamic_cast<cc_mw3_re::VulkanFrameRenderer*>(&renderer_)) {
+        vulkan_ = vulkan;
+        previous_frontend_canvas_ = vulkan_->set_frontend_canvas(true);
+      }
+    }
+#else
+    (void)frontend_canvas;
+#endif
     if (cover_) renderer_.set_shape(&shape_);
   }
-  ~MenuCanvasScope() { if (cover_) renderer_.set_shape(previous_); }
+  ~MenuCanvasScope() {
+    if (cover_) renderer_.set_shape(previous_);
+#ifdef CC_MW3_RE_ADAPTER
+    if (vulkan_) vulkan_->set_frontend_canvas(previous_frontend_canvas_);
+#endif
+  }
  private:
   FrameRenderer& renderer_;
   const FrameShape* previous_;
   bool cover_;
   FrameShape shape_;
+#ifdef CC_MW3_RE_ADAPTER
+  cc_mw3_re::VulkanFrameRenderer* vulkan_{};
+  bool previous_frontend_canvas_{};
+#endif
 };
 
 // Runtime escape hatch for live GPU menu presentation. The HD menu is the default (owner
@@ -940,7 +960,8 @@ void SdlScreen2D::present_16(const uint16_t* pixels, int width, int height, int 
   set_menu_layout_active(use_menu_layout);
   const bool use_explicit_menu_canvas =
       menu_background_shown || live_replay_shown || use_menu_layout;
-  MenuCanvasScope canvas(*render_, hud_shape_, use_explicit_menu_canvas);
+  const bool frontend_menu_canvas = !(in_mission && in_mission());
+  MenuCanvasScope canvas(*render_, hud_shape_, use_explicit_menu_canvas, frontend_menu_canvas);
   render_->set_viewport(0, 0, width, height);
   render_->clear(true, 0, 0, 0);
   auto cover = platform::menu_background_cover_rect(width, height, window_width, window_height);

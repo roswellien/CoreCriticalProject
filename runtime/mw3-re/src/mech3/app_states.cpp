@@ -304,7 +304,19 @@ bool CoreState::enter() {
     if (en.mission_renderer_refused()) return true;
   }
   paused_ = 0;
-  en.set_gameplay_screen_mode(en.in_game_vmode());
+  en.clear_gameplay_mode_oom();
+  if (!en.set_gameplay_screen_mode(en.in_game_vmode())) {
+    photo_mode.teardown();
+    if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
+      const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+      a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+      return true;
+    }
+    en.mission_cleanup(1);
+    en.set_screen_mode(en.menu_vmode());
+    a().replace(a().state(2), 0);
+    return true;
+  }
   pick_renderer();
   message_box_ = en.message_box_new("dlgMessage.zrd", "MESSAGEBOX");
   en.vcall(message_box_, 0x04, {0});
