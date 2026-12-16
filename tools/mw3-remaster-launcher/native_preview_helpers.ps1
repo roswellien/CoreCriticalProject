@@ -130,26 +130,24 @@ function Test-ValidTimestampedSignature {
 
 function Assert-AllBinariesSigned {
     param(
-        [Parameter(Mandatory = $true)][string]$Root
+        [Parameter(Mandatory = $true)][string]$Root,
+        [System.Collections.Generic.Dictionary[string,string]]$VerifiedPeHashes
     )
 
     $fullRoot = [IO.Path]::GetFullPath($Root)
-    Assert-UnlinkedPath -Path $fullRoot -IncludeParents
     $prefix = $fullRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-
-    $failures = New-Object 'System.Collections.Generic.List[string]'
     foreach ($pePath in @(Get-PeFiles -Root $fullRoot)) {
-        $sig = Get-AuthenticodeSignature -LiteralPath $pePath
-        if ($sig.Status -ne 'Valid' -or -not [bool]$sig.TimeStamperCertificate) {
-            $relative = $pePath.Substring($prefix.Length).Replace('\', '/')
-            $hasTs = [bool]$sig.TimeStamperCertificate
-            $failures.Add("$relative (Status=$($sig.Status), Timestamped=$hasTs)")
+        $relative = $pePath.Substring($prefix.Length).Replace('\', '/')
+        if ($null -ne $VerifiedPeHashes -and $VerifiedPeHashes.ContainsKey($relative)) {
+            $actualHash = (Get-FileHash -LiteralPath $pePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -cne $VerifiedPeHashes[$relative]) {
+                throw "Verified wheel PE changed: $relative"
+            }
+            continue
         }
-    }
-
-    if ($failures.Count -gt 0) {
-        $joined = $failures -join '; '
-        throw "Publish directory contains unsigned or untimestamped PE binaries: $joined"
+        if (-not (Test-ValidTimestampedSignature -Path $pePath)) {
+            throw "Publish directory contains unsigned or untimestamped PE binaries: $relative"
+        }
     }
 }
 
@@ -237,6 +235,112 @@ function Assert-WheelInventory {
         $hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($hash -cne $Inventory.Files[$entry.RelativePath]) {
             throw "Extracted wheel file changed: $($entry.RelativePath)"
+        }
+    }
+}
+
+function Assert-ModToolsPeFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$PublishDirectory,
+        [System.Collections.Generic.Dictionary[string,string]]$VerifiedPeHashes
+    )
+    $fullRoot = [IO.Path]::GetFullPath($PublishDirectory)
+    $toolsRoot = Join-Path $fullRoot 'Tools/ModTools'
+    if (-not (Test-Path -LiteralPath $toolsRoot)) { return }
+    $prefix = $fullRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    foreach ($path in @(Get-PeFiles -Root $toolsRoot)) {
+        $relative = $path.Substring($prefix.Length).Replace('\', '/')
+        if ($null -eq $VerifiedPeHashes -or -not $VerifiedPeHashes.ContainsKey($relative)) {
+            throw "Unverified PE in Mod Tools: $relative"
+        }
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -cne $VerifiedPeHashes[$relative]) { throw "Verified Mod Tools PE changed: $relative" }
+    }
+}
+
+function Write-WheelInnoInclude {
+    param(
+        [Parameter(Mandatory = $true)][string]$PublishDirectory,
+        [Parameter(Mandatory = $true)]$Inventory,
+        [Parameter(Mandatory = $true)][string]$IncludePath
+    )
+    $lines = [Collections.Generic.List[string]]::new()
+    $names = [string[]]$Inventory.Files.Keys
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    foreach ($name in $names) {
+        $relative = 'Tools\ModTools\site-packages\' + $name.Replace('/', '\')
+        $source = (Join-Path $PublishDirectory $relative).Replace('"', '""').Replace('{', '{{')
+        $destination = '{app}\' + [IO.Path]::GetDirectoryName($relative)
+        $lines.Add('Source: "' + $source + '"; DestDir: "' + $destination + '"; Flags: ignoreversion')
+    }
+    [IO.File]::WriteAllText($IncludePath, ($lines -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
+}
+
+function Invoke-ApplicationSigning {
+    param(
+        [Parameter(Mandatory = $true)][string]$PublishDirectory,
+        [System.Collections.Generic.Dictionary[string,string]]$VerifiedPeHashes,
+        $WheelInventory,
+        [string]$SitePackagesRoot,
+        [Parameter(Mandatory = $true)][string]$SignScript,
+        [Parameter(Mandatory = $true)][string]$WindowsSignTool,
+        [Parameter(Mandatory = $true)][string]$SigningDlib,
+        [Parameter(Mandatory = $true)][string]$SigningMetadata,
+        [Parameter(Mandatory = $true)][string]$ReceiptPath
+    )
+    $expectedSitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools/site-packages')).TrimEnd('\', '/')
+    $hasWheelInventory = ($null -ne $WheelInventory)
+    $hasSitePackagesRoot = -not [string]::IsNullOrEmpty($SitePackagesRoot)
+    if ($hasWheelInventory) {
+        if ([string]::IsNullOrWhiteSpace($SitePackagesRoot)) {
+            throw 'WheelInventory requires a non-empty SitePackagesRoot'
+        }
+        $resolvedSitePackagesRoot = [IO.Path]::GetFullPath($SitePackagesRoot).TrimEnd('\', '/')
+        if (-not $resolvedSitePackagesRoot.Equals($expectedSitePackagesRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "SitePackagesRoot must match staged site-packages path: $expectedSitePackagesRoot"
+        }
+    } elseif ($hasSitePackagesRoot) {
+        throw 'SitePackagesRoot requires a matching WheelInventory'
+    }
+    $assertStagedSitePackages = {
+        if ($hasWheelInventory) {
+            Assert-WheelInventory -Root $expectedSitePackagesRoot -Inventory $WheelInventory
+        } else {
+            Assert-UnlinkedPath -Path $expectedSitePackagesRoot -IncludeParents
+            if ([IO.Directory]::Exists($expectedSitePackagesRoot) -or [IO.File]::Exists($expectedSitePackagesRoot)) {
+                throw "Staged site-packages directory requires WheelInventory and SitePackagesRoot: $expectedSitePackagesRoot"
+            }
+        }
+    }
+    & $assertStagedSitePackages
+    Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $VerifiedPeHashes
+    $excludedPrefixes = @('NativePreview', 'Tools/PlannerPython', 'Tools/ModTools') | ForEach-Object {
+        [IO.Path]::GetFullPath((Join-Path $PublishDirectory $_)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    }
+    $peFiles = @(Get-PeFiles -Root $PublishDirectory | Where-Object {
+        $path = $_
+        $excluded = $false
+        foreach ($prefix in $excludedPrefixes) {
+            if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $excluded = $true }
+        }
+        -not $excluded
+    })
+    $global:LASTEXITCODE = 0
+    & $SignScript -File $peFiles -SignTool $WindowsSignTool -Dlib $SigningDlib -Metadata $SigningMetadata -ReceiptPath $ReceiptPath
+    if ($global:LASTEXITCODE -ne 0) { throw 'Application signing failed' }
+    & $assertStagedSitePackages
+    Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $VerifiedPeHashes
+}
+
+function Assert-InstallerStudioReceipt {
+    param(
+        [Parameter(Mandatory = $true)]$Receipt,
+        [Parameter(Mandatory = $true)][bool]$IncludeModStudio
+    )
+    foreach ($field in @('mod_studio_included', 'mod_tools_included')) {
+        $property = $Receipt.PSObject.Properties[$field]
+        if ($null -eq $property -or $property.Value -isnot [bool] -or $property.Value -ne $IncludeModStudio) {
+            throw "Installer receipt does not match requested Studio state: $field"
         }
     }
 }
