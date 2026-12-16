@@ -91,7 +91,7 @@ class InstalledPreparationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected vendored static component version"):
                 producer._vendored_components(copy)
 
-    def test_source_capabilities_omit_input_bindings_for_older_sources(self):
+    def test_source_capabilities_for_current_repository(self):
         import stage_mw3_re_runtime as producer
 
         repo_caps = producer._source_capabilities(Path(__file__).resolve().parents[2])
@@ -102,9 +102,41 @@ class InstalledPreparationTests(unittest.TestCase):
         self.assertEqual(repo_caps, repo_defaults + (
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
-            ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
+            ("mech-headlights", (2,)), ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
             ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)), ("ui-artwork", (1,)),
         ))
+
+    def test_headlight_capability_requires_all_three_markers(self):
+        import stage_mw3_re_runtime as producer
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            core = source / "runtime/mw3-re/src/frontend/core_critical"
+            renderer = core / "renderer"
+            renderer.mkdir(parents=True)
+
+            markers = {
+                renderer / "headlight_catalog.hpp": br"MWHDLT2\0",
+                renderer / "local_light_runtime.inc": b"prepared_.batch_headlight_socket(context, batch, ancestry)",
+                core / "prepared_models.cpp": b"PreparedModels::batch_headlight_socket(",
+            }
+
+            for path, data in markers.items():
+                path.write_bytes(data)
+
+            self.assertIn(("mech-headlights", (2,)), producer._source_capabilities(source))
+
+            for path, data in markers.items():
+                with self.subTest(missing=path.name):
+                    path.write_bytes(b"")
+                    self.assertNotIn(("mech-headlights", (2,)), producer._source_capabilities(source))
+                    path.write_bytes(data)
+
+    def test_source_capabilities_omit_input_bindings_for_older_sources(self):
+        import stage_mw3_re_runtime as producer
+
         with tempfile.TemporaryDirectory() as temporary:
             old_source = Path(temporary)
             (old_source / "runtime/mw3-re/src/frontend/sdl").mkdir(parents=True)

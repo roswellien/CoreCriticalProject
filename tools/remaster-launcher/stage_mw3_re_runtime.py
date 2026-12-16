@@ -626,6 +626,12 @@ def _source_capabilities(source):
             and _file_contains_bytes(planner, br'BWMESH7\0')):
         caps.extend((("prepared-mechs", (1,)), ("mesh-payload", tuple(range(1, 8))),
                      ("normal-map", (1, 2, 3)), ("surface-materials", (1,))))
+    headlight_renderer = source / "runtime/mw3-re/src/frontend/core_critical/renderer"
+    if (_file_contains_bytes(headlight_renderer / "headlight_catalog.hpp", br'MWHDLT2\0')
+            and _file_contains_bytes(headlight_renderer / "local_light_runtime.inc",
+                                     b"prepared_.batch_headlight_socket(context, batch, ancestry)")
+            and _file_contains_bytes(binding, b"PreparedModels::batch_headlight_socket(")):
+        caps.append(("mech-headlights", (2,)))
     environment_reader = source / "runtime/mw3-re/src/platform/prepared_environment.inc"
     if (_file_contains_bytes(environment_reader, b"MW34-c1-height-stream-v1")
             and _file_contains_bytes(renderer_source, b"void select_terrain_cell(")):
