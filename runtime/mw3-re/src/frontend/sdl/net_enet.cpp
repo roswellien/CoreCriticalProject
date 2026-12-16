@@ -1206,12 +1206,18 @@ void EnetTransport::Impl::on_disconnect(ENetPeer* p) {
     if (last_refusal == znet::RefusalReason::kNone) {
       last_refusal = znet::RefusalReason::kDisconnected;
     }
-    if (!opened || !local_id) return;
-    players.clear();
-    groups.clear();
-    opened = hosting = welcomed = false;
-    local_id = host_id = given_id = 0;
-    session_mode = znet::SessionMode::kLegacyPeerHost;
+    if (!local_id) {
+      // The server can disappear between welcome and registration.
+      const bool notify = opened;
+      reset_client_session(true);
+      if (!notify) return;
+    } else {
+      players.clear();
+      groups.clear();
+      opened = hosting = welcomed = false;
+      local_id = host_id = given_id = 0;
+      session_mode = znet::SessionMode::kLegacyPeerHost;
+    }
     znet::SystemEvent e;
     e.kind = znet::kSysSessionLost;
     event(e);
