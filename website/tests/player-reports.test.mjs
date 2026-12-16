@@ -1291,6 +1291,784 @@ test("returns 503 when required server configuration is missing", async () => {
     assert.equal(unsetSalt.status, 503);
 });
 
+test("enforces per-IP daily limit even when install_hash rotates on every request", async () => {
+    const requests = installGitHubMock();
+    const env = createEnvironment();
+    const attackerIp = "198.51.100.99";
+    let nowMs = BASE_NOW_MS;
+
+    for (let index = 1; index <= 5; index++) {
+        const response = await onRequestPost({
+            request: makeReportRequest({ install_hash: installHashFor(index) }, [], {
+                ip: attackerIp,
+            }),
+            env,
+            now: () => nowMs,
+        });
+        assert.equal(response.status, 200, `report ${index} should succeed`);
+        nowMs += 61_000;
+    }
+
+    const callsBeforeSixth = requests.length;
+    const sixth = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(6) }, [], { ip: attackerIp }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(sixth.status, 429);
+    assert.equal(requests.length, callsBeforeSixth);
+});
+
+test("enforces 60s burst interval with retry-after and allows submission after interval elapses", async () => {
+    const requests = installGitHubMock();
+    const env = createEnvironment();
+    let nowMs = BASE_NOW_MS;
+
+    const first = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(1) }, [], {
+            ip: "198.51.100.30",
+        }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(first.status, 200);
+
+    // Same IP within 60s (even with a rotated install_hash) gets 429 with retry-after.
+    nowMs += 15_000;
+    const callsBeforeBurst = requests.length;
+    const burstByIp = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(2) }, [], {
+            ip: "198.51.100.30",
+        }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(burstByIp.status, 429);
+    assert.equal(burstByIp.headers.get("retry-after"), "45");
+    assert.equal(requests.length, callsBeforeBurst);
+
+    // After the full 60s interval, the same IP succeeds.
+    nowMs = BASE_NOW_MS + 60_000;
+    const afterInterval = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(2) }, [], {
+            ip: "198.51.100.30",
+        }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(afterInterval.status, 200);
+
+    // Same install_hash from a different IP within 60s also gets 429 with retry-after.
+    nowMs += 20_000;
+    const callsBeforeInstallBurst = requests.length;
+    const burstByInstall = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(2) }, [], {
+            ip: "198.51.100.31",
+        }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(burstByInstall.status, 429);
+    assert.equal(burstByInstall.headers.get("retry-after"), "40");
+    assert.equal(requests.length, callsBeforeInstallBurst);
+});
+
+test("rejects over-limit IP and missing Content-Length without reading the request body", async () => {
+    installGitHubMock();
+    const env = createEnvironment({ PLAYER_REPORT_PER_IP_LIMIT: "1" });
+    const clientIp = "198.51.100.55";
+    let nowMs = BASE_NOW_MS;
+
+    // Missing Content-Length is rejected before reading the body.
+    const missingLengthAttempt = makeThrowingBodyRequest({ ip: clientIp, contentLength: null });
+    const missingLengthResponse = await onRequestPost({
+        request: missingLengthAttempt.request,
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(missingLengthResponse.status, 411);
+    assert.equal(missingLengthAttempt.wasBodyRead(), false);
+
+    // Consume the IP's single daily report.
+    const first = await onRequestPost({
+        request: makeReportRequest({}, [], { ip: clientIp }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(first.status, 200);
+
+    // Daily over-limit IP gets 429 without reading the body (even after the burst interval).
+    nowMs += 61_000;
+    const dailyOverLimitAttempt = makeThrowingBodyRequest({ ip: clientIp });
+    const dailyOverLimitResponse = await onRequestPost({
+        request: dailyOverLimitAttempt.request,
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(dailyOverLimitResponse.status, 429);
+    assert.equal(dailyOverLimitAttempt.wasBodyRead(), false);
+
+    // Burst-limited IP also gets 429 without reading the body.
+    const burstEnv = createEnvironment({ PLAYER_REPORT_PER_IP_LIMIT: "5" });
+    const burstFirst = await onRequestPost({
+        request: makeReportRequest({}, [], { ip: clientIp }),
+        env: burstEnv,
+        now: () => BASE_NOW_MS,
+    });
+    assert.equal(burstFirst.status, 200);
+
+    const burstAttempt = makeThrowingBodyRequest({ ip: clientIp });
+    const burstResponse = await onRequestPost({
+        request: burstAttempt.request,
+        env: burstEnv,
+        now: () => BASE_NOW_MS + 10_000,
+    });
+    assert.equal(burstResponse.status, 429);
+    assert.equal(burstResponse.headers.get("retry-after"), "50");
+    assert.equal(burstAttempt.wasBodyRead(), false);
+});
+
+test("rejects missing or blank CF-Connecting-IP with 400 without reading the body", async () => {
+    globalThis.fetch = async () => {
+        throw new Error("GitHub should not be contacted.");
+    };
+    const env = createEnvironment();
+
+    const missingIpAttempt = makeThrowingBodyRequest({ ip: null });
+    const missingIpResponse = await onRequestPost({
+        request: missingIpAttempt.request,
+        env,
+        now: () => BASE_NOW_MS,
+    });
+    assert.equal(missingIpResponse.status, 400);
+    assert.equal(missingIpAttempt.wasBodyRead(), false);
+
+    const blankIpAttempt = makeThrowingBodyRequest({ ip: "   " });
+    const blankIpResponse = await onRequestPost({
+        request: blankIpAttempt.request,
+        env,
+        now: () => BASE_NOW_MS,
+    });
+    assert.equal(blankIpResponse.status, 400);
+    assert.equal(blankIpAttempt.wasBodyRead(), false);
+});
+
+test("never stores or forwards raw IP addresses in D1 binds, GitHub requests, or R2 keys", async () => {
+    const requests = installGitHubMock();
+    const db = createFakeDatabase();
+    const bucket = createFakeR2();
+    const env = createEnvironment({
+        CRASH_REPORT_DB: db,
+        PLAYER_REPORT_MEDIA: bucket,
+    });
+    const rawIp = "203.0.113.77";
+
+    const response = await onRequestPost({
+        request: makeReportRequest(
+            {},
+            [{ bytes: PNG_BYTES, type: "image/png", fileName: "shot0.png" }],
+            { ip: rawIp },
+        ),
+        env,
+        now: () => BASE_NOW_MS,
+    });
+    assert.equal(response.status, 200);
+
+    // Confirm hashed IP scopes were actually recorded in D1.
+    const ipCountKeys = [...db.counts.keys()].filter((key) => /:ip:[0-9a-f]{64}$/.test(key));
+    const ipBurstKeys = [...db.lastSubmissions.keys()].filter((key) =>
+        /^ip:[0-9a-f]{64}$/.test(key),
+    );
+    assert.equal(ipCountKeys.length, 1);
+    assert.equal(ipBurstKeys.length, 1);
+
+    assert.ok(db.boundValues.length > 0);
+    for (const value of db.boundValues) {
+        assert.ok(!String(value).includes(rawIp), `raw IP leaked in D1 bind: ${value}`);
+    }
+    for (const row of db.archivedRows) {
+        assert.ok(!JSON.stringify(row).includes(rawIp));
+    }
+    for (const req of requests) {
+        assert.ok(!req.rawBody.includes(rawIp));
+    }
+    assert.equal(bucket.putKeys.length, 1);
+    for (const key of bucket.putKeys) {
+        assert.ok(!key.includes(rawIp));
+    }
+
+    // Keys derived on different UTC days cannot be correlated.
+    const dayOneKey = await deriveDailyIpKey(DEFAULT_IP_SALT, "2026-12-14", rawIp);
+    const dayTwoKey = await deriveDailyIpKey(DEFAULT_IP_SALT, "2026-12-15", rawIp);
+    assert.notEqual(dayOneKey, dayTwoKey);
+});
+
+test("overflow path still enforces per-IP daily and burst limits", async () => {
+    const requests = installGitHubMock();
+    const env = createEnvironment({
+        PLAYER_REPORT_OVERFLOW_ISSUE_NUMBER: "999",
+        PLAYER_REPORT_PER_IP_LIMIT: "2",
+        CRASH_REPORT_DB: createFakeDatabase({ globalLimitHit: true }),
+    });
+    const clientIp = "198.51.100.88";
+    let nowMs = BASE_NOW_MS;
+
+    const first = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(1) }, [], { ip: clientIp }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).overflow, true);
+
+    // Burst limit still applies during overflow.
+    const callsBeforeBurst = requests.length;
+    const burstOverflow = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(2) }, [], { ip: clientIp }),
+        env,
+        now: () => nowMs + 10_000,
+    });
+    assert.equal(burstOverflow.status, 429);
+    assert.equal(burstOverflow.headers.get("retry-after"), "50");
+    assert.equal(requests.length, callsBeforeBurst);
+
+    nowMs += 61_000;
+    const second = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(2) }, [], { ip: clientIp }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(second.status, 200);
+    assert.equal((await second.json()).overflow, true);
+
+    // Per-IP daily limit still blocks the 3rd overflow report even with a new install_hash.
+    nowMs += 61_000;
+    const callsBeforeThird = requests.length;
+    const third = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(3) }, [], { ip: clientIp }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(third.status, 429);
+    assert.equal(requests.length, callsBeforeThird);
+});
+
+test("normalizeClientNetwork canonicalizes IPv4, IPv4-mapped IPv6, and IPv6 /64 prefixes and rejects invalid inputs", async () => {
+    assert.equal(normalizeClientNetwork("198.51.100.10"), "198.51.100.10");
+    assert.equal(normalizeClientNetwork("  0.0.0.0  "), "0.0.0.0");
+    assert.equal(normalizeClientNetwork("255.255.255.255"), "255.255.255.255");
+
+    // IPv4-mapped IPv6 in compressed, mixed-case, expanded, and hex forms
+    assert.equal(normalizeClientNetwork("::ffff:198.51.100.10"), "198.51.100.10");
+    assert.equal(normalizeClientNetwork("::FFFF:198.51.100.10"), "198.51.100.10");
+    assert.equal(normalizeClientNetwork("0:0:0:0:0:ffff:198.51.100.10"), "198.51.100.10");
+    assert.equal(
+        normalizeClientNetwork("0000:0000:0000:0000:0000:FFFF:198.51.100.10"),
+        "198.51.100.10",
+    );
+    assert.equal(normalizeClientNetwork("::ffff:c633:640a"), "198.51.100.10");
+
+    // IPv6 compressed forms, mixed case, and leading zeros truncated to /64
+    assert.equal(
+        normalizeClientNetwork("2001:0DB8:0001:0002:ABCD:EF01:2345:6789"),
+        "2001:db8:1:2::/64",
+    );
+    assert.equal(normalizeClientNetwork("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+    assert.equal(normalizeClientNetwork("2001:DB8:1:2::"), "2001:db8:1:2::/64");
+    assert.equal(normalizeClientNetwork("2001:db8::1"), "2001:db8:0:0::/64");
+    assert.equal(normalizeClientNetwork("2001:0db8:0000:0000:ffff::42"), "2001:db8:0:0::/64");
+    assert.equal(normalizeClientNetwork("::1"), "0:0:0:0::/64");
+    assert.equal(normalizeClientNetwork("::"), "0:0:0:0::/64");
+    assert.equal(normalizeClientNetwork("FE80::1:2:3:4:5"), "fe80:0:0:1::/64");
+
+    for (const invalidIp of [
+        "",
+        "   ",
+        null,
+        undefined,
+        "not-an-ip",
+        "198.51.100.256",
+        "198.51.100.01",
+        "198.51.100",
+        "198.51.100.10:443",
+        "2001:db8::1::2",
+        "2001:db8:::1",
+        ":2001:db8::1",
+        "2001:db8::1:",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7::8",
+        "2001:db8:1:2::/64",
+        "[2001:db8:1:2::1]",
+        "fe80::1%eth0",
+        "::ffff:198.51.100.999",
+    ]) {
+        assert.equal(
+            normalizeClientNetwork(invalidIp),
+            null,
+            `expected null for ${String(invalidIp)}`,
+        );
+    }
+
+    // Invalid CF-Connecting-IP header is rejected with 400 without reading the body.
+    globalThis.fetch = async () => {
+        throw new Error("GitHub should not be contacted.");
+    };
+    const env = createEnvironment();
+    for (const badHeader of [
+        "not-an-ip",
+        "2001:db8::1::2",
+        "198.51.100.999",
+        "2001:db8:1:2::/64",
+    ]) {
+        const attempt = makeThrowingBodyRequest({ ip: badHeader });
+        const response = await onRequestPost({
+            request: attempt.request,
+            env,
+            now: () => BASE_NOW_MS,
+        });
+        assert.equal(response.status, 400, badHeader);
+        assert.equal(attempt.wasBodyRead(), false, badHeader);
+    }
+});
+
+test("six addresses in one IPv6 /64 share one per-IP daily limit and one burst scope", async () => {
+    const requests = installGitHubMock();
+    const env = createEnvironment();
+    let nowMs = BASE_NOW_MS;
+
+    const ipv6Addresses = [
+        "2001:db8:1:2::1",
+        "2001:0DB8:0001:0002::2",
+        "2001:db8:1:2:0:0:0:3",
+        "2001:db8:1:2:abcd:ef01:2345:6789",
+        "2001:db8:1:2:ffff:ffff:ffff:fffe",
+        "2001:db8:1:2::9999",
+    ];
+
+    const first = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(1) }, [], {
+            ip: ipv6Addresses[0],
+        }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(first.status, 200);
+
+    // A different address in the same /64 within 60s hits the shared IP burst scope.
+    const callsBeforeBurst = requests.length;
+    const burst = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(99) }, [], {
+            ip: ipv6Addresses[1],
+        }),
+        env,
+        now: () => nowMs + 10_000,
+    });
+    assert.equal(burst.status, 429);
+    assert.equal(burst.headers.get("retry-after"), "50");
+    assert.equal(requests.length, callsBeforeBurst);
+
+    // Reports 2 through 5 from distinct addresses in the same /64 succeed after the burst interval.
+    for (let index = 1; index < 5; index++) {
+        nowMs += 61_000;
+        const response = await onRequestPost({
+            request: makeReportRequest({ install_hash: installHashFor(index + 1) }, [], {
+                ip: ipv6Addresses[index],
+            }),
+            env,
+            now: () => nowMs,
+        });
+        assert.equal(response.status, 200, `report ${index + 1} should succeed`);
+    }
+
+    // 6th address in the same /64 hits the shared per-IP daily limit (default 5).
+    nowMs += 61_000;
+    const callsBeforeSixth = requests.length;
+    const sixth = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(6) }, [], {
+            ip: ipv6Addresses[5],
+        }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(sixth.status, 429);
+    assert.equal(sixth.headers.get("retry-after"), null);
+    assert.equal(requests.length, callsBeforeSixth);
+
+    // A different /64 is unaffected and still succeeds.
+    const otherSubnet = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(7) }, [], {
+            ip: "2001:db8:1:3::1",
+        }),
+        env,
+        now: () => nowMs,
+    });
+    assert.equal(otherSubnet.status, 200);
+});
+
+test("refunds sender daily counts and burst rows when a concurrent request loses the last global slot", async () => {
+    installGitHubMock();
+
+    const utcDay = new Date(BASE_NOW_MS).toISOString().slice(0, 10);
+    const firstIp = "198.51.100.61";
+    const secondIp = "198.51.100.62";
+    const firstInstall = installHashFor(10);
+    const secondInstall = installHashFor(20);
+
+    let arrivedAtGlobal = 0;
+    let releaseBarrier;
+    const bothAtGlobal = new Promise((resolve) => {
+        releaseBarrier = resolve;
+    });
+    let raceActive = false;
+
+    const db = createFakeDatabase({
+        beforeGlobalReserve: async () => {
+            if (!raceActive) return;
+            arrivedAtGlobal += 1;
+            if (arrivedAtGlobal === 2) {
+                releaseBarrier();
+            }
+            await bothAtGlobal;
+        },
+    });
+    const env = createEnvironment({
+        CRASH_REPORT_DB: db,
+        PLAYER_REPORT_DAILY_ISSUE_LIMIT: "2",
+    });
+
+    // Seed global count = 1 with secondIp/secondInstall so only 1 global slot remains,
+    // verifying refunds restore an existing count (1) as well as a zero count (0).
+    const prior = await onRequestPost({
+        request: makeReportRequest({ install_hash: secondInstall }, [], { ip: secondIp }),
+        env,
+        now: () => BASE_NOW_MS,
+    });
+    assert.equal(prior.status, 200);
+
+    const raceNowMs = BASE_NOW_MS + 61_000;
+    const firstDailyKey = await deriveDailyIpKey(DEFAULT_IP_SALT, utcDay, firstIp);
+    const firstBurstKey = await deriveBurstIpKey(DEFAULT_IP_SALT, firstIp);
+    const secondDailyKey = await deriveDailyIpKey(DEFAULT_IP_SALT, utcDay, secondIp);
+    const secondBurstKey = await deriveBurstIpKey(DEFAULT_IP_SALT, secondIp);
+
+    raceActive = true;
+    const [firstResponse, secondResponse] = await Promise.all([
+        onRequestPost({
+            request: makeReportRequest({ install_hash: firstInstall }, [], { ip: firstIp }),
+            env,
+            now: () => raceNowMs,
+        }),
+        onRequestPost({
+            request: makeReportRequest({ install_hash: secondInstall }, [], { ip: secondIp }),
+            env,
+            now: () => raceNowMs,
+        }),
+    ]);
+    raceActive = false;
+
+    assert.equal(arrivedAtGlobal, 2);
+    const results = [
+        {
+            response: firstResponse,
+            dailyKey: firstDailyKey,
+            burstKey: firstBurstKey,
+            install: firstInstall,
+            priorCount: 0,
+        },
+        {
+            response: secondResponse,
+            dailyKey: secondDailyKey,
+            burstKey: secondBurstKey,
+            install: secondInstall,
+            priorCount: 1,
+        },
+    ];
+    const winner = results.find((entry) => entry.response.status === 200);
+    const loser = results.find((entry) => entry.response.status === 503);
+    assert.ok(winner, "one racing request should win the last global slot");
+    assert.ok(loser, "the other racing request should get 503");
+    assert.deepEqual(await loser.response.json(), { error: "daily report limit reached" });
+
+    assert.equal(db.counts.get(`${utcDay}:ip:${winner.dailyKey}`), winner.priorCount + 1);
+    assert.equal(db.counts.get(`${utcDay}:install:${winner.install}`), winner.priorCount + 1);
+    assert.equal(db.lastSubmissions.get(`ip:${winner.burstKey}`), raceNowMs);
+    assert.equal(db.lastSubmissions.get(`install:${winner.install}`), raceNowMs);
+
+    assert.equal(db.counts.get(`${utcDay}:ip:${loser.dailyKey}`) ?? 0, loser.priorCount);
+    assert.equal(db.counts.get(`${utcDay}:install:${loser.install}`) ?? 0, loser.priorCount);
+    assert.equal(db.lastSubmissions.has(`ip:${loser.burstKey}`), false);
+    assert.equal(db.lastSubmissions.has(`install:${loser.install}`), false);
+
+    // Refund failures are logged and never mask the 503 response.
+    let failingArrived = 0;
+    let releaseFailingBarrier;
+    const bothAtFailingGlobal = new Promise((resolve) => {
+        releaseFailingBarrier = resolve;
+    });
+    const failingRefundDb = createFakeDatabase({
+        failRefund: true,
+        beforeGlobalReserve: async () => {
+            failingArrived += 1;
+            if (failingArrived === 2) {
+                releaseFailingBarrier();
+            }
+            await bothAtFailingGlobal;
+        },
+    });
+    const failingRefundEnv = createEnvironment({
+        CRASH_REPORT_DB: failingRefundDb,
+        PLAYER_REPORT_DAILY_ISSUE_LIMIT: "1",
+    });
+
+    const loggedErrors = [];
+    const originalError = console.error;
+    console.error = (...args) => loggedErrors.push(args.join(" "));
+    let failingPair;
+    try {
+        failingPair = await Promise.all([
+            onRequestPost({
+                request: makeReportRequest({ install_hash: installHashFor(31) }, [], {
+                    ip: "198.51.100.63",
+                }),
+                env: failingRefundEnv,
+                now: () => BASE_NOW_MS,
+            }),
+            onRequestPost({
+                request: makeReportRequest({ install_hash: installHashFor(32) }, [], {
+                    ip: "198.51.100.64",
+                }),
+                env: failingRefundEnv,
+                now: () => BASE_NOW_MS,
+            }),
+        ]);
+    } finally {
+        console.error = originalError;
+    }
+
+    assert.deepEqual(
+        failingPair.map((res) => res.status).sort((a, b) => a - b),
+        [200, 503],
+    );
+    assert.equal(loggedErrors.length, 4);
+    assert.ok(loggedErrors.every((line) => line.includes("Player report quota refund")));
+
+    // Refunding a burst row matches last_utc_ms so a newer row is never deleted.
+    const newerTimestamp = raceNowMs + 61_000;
+    let guardedArrived = 0;
+    let releaseGuardedBarrier;
+    const bothAtGuardedGlobal = new Promise((resolve) => {
+        releaseGuardedBarrier = resolve;
+    });
+    const guardedDb = createFakeDatabase({
+        beforeGlobalReserve: async () => {
+            guardedArrived += 1;
+            if (guardedArrived === 2) {
+                releaseGuardedBarrier();
+            }
+            await bothAtGuardedGlobal;
+        },
+        beforeBurstDelete: async (scope) => {
+            guardedDb.lastSubmissions.set(scope, newerTimestamp);
+        },
+    });
+    const guardedEnv = createEnvironment({
+        CRASH_REPORT_DB: guardedDb,
+        PLAYER_REPORT_DAILY_ISSUE_LIMIT: "1",
+    });
+    const [guardedFirst, guardedSecond] = await Promise.all([
+        onRequestPost({
+            request: makeReportRequest({ install_hash: installHashFor(41) }, [], {
+                ip: "198.51.100.65",
+            }),
+            env: guardedEnv,
+            now: () => raceNowMs,
+        }),
+        onRequestPost({
+            request: makeReportRequest({ install_hash: installHashFor(42) }, [], {
+                ip: "198.51.100.66",
+            }),
+            env: guardedEnv,
+            now: () => raceNowMs,
+        }),
+    ]);
+    assert.deepEqual(
+        [guardedFirst.status, guardedSecond.status].sort((a, b) => a - b),
+        [200, 503],
+    );
+    const guardedLoserIp = guardedFirst.status === 503 ? "198.51.100.65" : "198.51.100.66";
+    const guardedLoserInstall =
+        guardedFirst.status === 503 ? installHashFor(41) : installHashFor(42);
+    const guardedLoserBurstKey = await deriveBurstIpKey(DEFAULT_IP_SALT, guardedLoserIp);
+    assert.equal(guardedDb.lastSubmissions.get(`ip:${guardedLoserBurstKey}`), newerTimestamp);
+    assert.equal(guardedDb.lastSubmissions.get(`install:${guardedLoserInstall}`), newerTimestamp);
+});
+
+test("judges slow uploads at body completion time and rejects two uploads finishing together from the same IP", async () => {
+    const requests = installGitHubMock();
+    const env = createEnvironment();
+    const clientIp = "198.51.100.75";
+
+    // Start a slow upload before a fast report completes, then finish its body 61s later.
+    const slowUpload = await makeGatedReportRequest(
+        { install_hash: installHashFor(1) },
+        { ip: clientIp },
+    );
+    const slowTimestamps = [BASE_NOW_MS, BASE_NOW_MS + 61_000];
+    let slowCallIndex = 0;
+    const slowPromise = onRequestPost({
+        request: slowUpload.request,
+        env,
+        now: () => {
+            const value = slowTimestamps[Math.min(slowCallIndex, slowTimestamps.length - 1)];
+            slowCallIndex += 1;
+            return value;
+        },
+    });
+
+    await slowUpload.bodyReadStarted;
+
+    const previousReport = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(2) }, [], { ip: clientIp }),
+        env,
+        now: () => BASE_NOW_MS,
+    });
+    assert.equal(previousReport.status, 200);
+
+    slowUpload.releaseBody();
+    const slowResponse = await slowPromise;
+    assert.equal(slowResponse.status, 200);
+    assert.equal(slowCallIndex, 2);
+
+    const burstIpKey = await deriveBurstIpKey(DEFAULT_IP_SALT, clientIp);
+    assert.equal(env.CRASH_REPORT_DB.lastSubmissions.get(`ip:${burstIpKey}`), BASE_NOW_MS + 61_000);
+
+    // A follow-up report 1s after the slow upload completes is burst-limited against the
+    // completion timestamp rather than the upload start timestamp.
+    const callsBeforeFollowUp = requests.length;
+    const immediateFollowUp = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(3) }, [], { ip: clientIp }),
+        env,
+        now: () => BASE_NOW_MS + 62_000,
+    });
+    assert.equal(immediateFollowUp.status, 429);
+    assert.equal(immediateFollowUp.headers.get("retry-after"), "59");
+    assert.equal(requests.length, callsBeforeFollowUp);
+
+    // Two uploads from the same IP that both pass the pre-body check and finish together:
+    // the second hits the atomic burst reservation and gets 429.
+    const concurrentEnv = createEnvironment();
+    const sharedIp = "198.51.100.76";
+    const uploadA = await makeGatedReportRequest(
+        { install_hash: installHashFor(11) },
+        { ip: sharedIp },
+    );
+    const uploadB = await makeGatedReportRequest(
+        { install_hash: installHashFor(12) },
+        { ip: sharedIp },
+    );
+    let callCountA = 0;
+    let callCountB = 0;
+    const finishNowMs = BASE_NOW_MS + 65_000;
+    const promiseA = onRequestPost({
+        request: uploadA.request,
+        env: concurrentEnv,
+        now: () => (callCountA++ === 0 ? BASE_NOW_MS : finishNowMs),
+    });
+    const promiseB = onRequestPost({
+        request: uploadB.request,
+        env: concurrentEnv,
+        now: () => (callCountB++ === 0 ? BASE_NOW_MS : finishNowMs),
+    });
+
+    await Promise.all([uploadA.bodyReadStarted, uploadB.bodyReadStarted]);
+    uploadA.releaseBody();
+    uploadB.releaseBody();
+
+    const [responseA, responseB] = await Promise.all([promiseA, promiseB]);
+    assert.deepEqual(
+        [responseA.status, responseB.status].sort((a, b) => a - b),
+        [200, 429],
+    );
+    const rejected = responseA.status === 429 ? responseA : responseB;
+    assert.equal(rejected.headers.get("retry-after"), "60");
+});
+
+test("preserves IP burst limit across UTC midnight and prunes expired burst rows", async () => {
+    const requests = installGitHubMock();
+    const db = createFakeDatabase();
+    const env = createEnvironment({ CRASH_REPORT_DB: db });
+    const clientIp = "198.51.100.80";
+    const beforeMidnightMs = Date.UTC(2026, 11, 14, 23, 59, 59);
+    const afterMidnightMs = Date.UTC(2026, 11, 15, 0, 0, 1);
+
+    const first = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(1) }, [], { ip: clientIp }),
+        env,
+        now: () => beforeMidnightMs,
+    });
+    assert.equal(first.status, 200);
+
+    // 2 seconds later on the next UTC day with a different install_hash: still burst-limited.
+    const callsBeforeSecond = requests.length;
+    const second = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(2) }, [], { ip: clientIp }),
+        env,
+        now: () => afterMidnightMs,
+    });
+    assert.equal(second.status, 429);
+    assert.equal(second.headers.get("retry-after"), "58");
+    assert.equal(requests.length, callsBeforeSecond);
+
+    const burstIpKey = await deriveBurstIpKey(DEFAULT_IP_SALT, clientIp);
+    const dayOneDailyKey = await deriveDailyIpKey(DEFAULT_IP_SALT, "2026-12-14", clientIp);
+    const dayTwoDailyKey = await deriveDailyIpKey(DEFAULT_IP_SALT, "2026-12-15", clientIp);
+    assert.notEqual(burstIpKey, dayOneDailyKey);
+    assert.notEqual(burstIpKey, dayTwoDailyKey);
+    assert.equal(db.lastSubmissions.get(`ip:${burstIpKey}`), beforeMidnightMs);
+    assert.equal(db.lastSubmissions.get(`install:${installHashFor(1)}`), beforeMidnightMs);
+
+    // Once more than 2 * interval (120s) has elapsed, a later reservation prunes the
+    // expired burst rows.
+    const laterMs = beforeMidnightMs + 121_000;
+    const otherIp = "198.51.100.81";
+    const laterReport = await onRequestPost({
+        request: makeReportRequest({ install_hash: installHashFor(3) }, [], { ip: otherIp }),
+        env,
+        now: () => laterMs,
+    });
+    assert.equal(laterReport.status, 200);
+
+    const otherBurstIpKey = await deriveBurstIpKey(DEFAULT_IP_SALT, otherIp);
+    assert.equal(db.lastSubmissions.has(`ip:${burstIpKey}`), false);
+    assert.equal(db.lastSubmissions.has(`install:${installHashFor(1)}`), false);
+    assert.equal(db.lastSubmissions.get(`ip:${otherBurstIpKey}`), laterMs);
+    assert.equal(db.lastSubmissions.get(`install:${installHashFor(3)}`), laterMs);
+
+    // Prune failures are best-effort and do not block report submission.
+    const pruneFailEnv = createEnvironment({
+        CRASH_REPORT_DB: createFakeDatabase({ failPrune: true }),
+    });
+    const originalError = console.error;
+    const pruneErrors = [];
+    console.error = (...args) => pruneErrors.push(args.join(" "));
+    let pruneFailResponse;
+    try {
+        pruneFailResponse = await onRequestPost({
+            request: makeReportRequest({ install_hash: installHashFor(4) }, [], {
+                ip: "198.51.100.82",
+            }),
+            env: pruneFailEnv,
+            now: () => laterMs,
+        });
+    } finally {
+        console.error = originalError;
+    }
+    assert.equal(pruneFailResponse.status, 200);
+    assert.equal(pruneErrors.length, 1);
+    assert.ok(pruneErrors[0].includes("Player report burst-row prune failed"));
+});
+
 let adminKeyPair;
 let adminJwk;
 const adminIssuer = "https://corecritical.cloudflareaccess.com";
