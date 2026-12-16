@@ -2130,6 +2130,7 @@ test("protects admin player-reports view with Access auth and renders escaped li
         issue_url: "https://github.com/roswellien/CoreCriticalProject/issues/1028",
         overflow: 0,
         discord: "pilot_42",
+        status: "filed",
         screenshot_count: 1,
         board_error: "Board sync failed",
     });
@@ -2173,4 +2174,22 @@ test("protects admin player-reports view with Access auth and renders escaped li
     assert.ok(detailHtml.includes(`/api/player-reports/media/${reportId}/0`));
     assert.ok(detailHtml.includes("pilot_42"));
     assert.ok(!detailHtml.includes("<script>"));
+
+    for (const status of ["failed", "pending"]) {
+        db.archivedRows[0].status = status;
+        const detailResponse = await getAdminPlayerReports({
+            request: new Request(`https://corecritical.dev/admin/player-reports?id=${reportId}`, {
+                headers: { "cf-access-jwt-assertion": token },
+            }),
+            env,
+        });
+        assert.equal(detailResponse.status, 200);
+        const detailHtml = await detailResponse.text();
+        if (status === "failed") {
+            assert.ok(detailHtml.includes("Not filed"));
+        } else if (status === "pending") {
+            assert.ok(detailHtml.includes("Pending"));
+        }
+        assert.ok(!detailHtml.includes("/api/player-reports/media/"));
+    }
 });

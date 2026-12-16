@@ -116,7 +116,7 @@ function detailPage(row) {
       <div><strong>Install hash</strong><span class="code">${escapeHtml(row.install_hash)}</span></div>
       <div><strong>Screenshots</strong>${escapeHtml(row.screenshot_count ?? 0)}</div>
     </section>
-    ${renderScreenshotsSection(row.report_id, row.screenshot_count)}`);
+    ${row.status === "filed" ? renderScreenshotsSection(row.report_id, row.screenshot_count) : ""}`);
 }
 
 export async function onRequestGet({ request, env }) {
