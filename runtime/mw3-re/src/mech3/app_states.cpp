@@ -304,7 +304,7 @@ bool CoreState::enter() {
     if (en.mission_renderer_refused()) return true;
   }
   paused_ = 0;
-  en.set_screen_mode(en.in_game_vmode());
+  en.set_gameplay_screen_mode(en.in_game_vmode());
   pick_renderer();
   message_box_ = en.message_box_new("dlgMessage.zrd", "MESSAGEBOX");
   en.vcall(message_box_, 0x04, {0});
@@ -987,6 +987,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
 void CoreState::leave() {
   photo_mode.teardown();  // Ours (#781): release borrowed sound before mission resources retire.
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   en.mouse_set_accel(1.3f, 1.3f);
   en.set_screen_mode(en.menu_vmode());  // 5 (ours: the wide canvas with wide_menus)
   en.cd_stop();
@@ -1021,6 +1022,7 @@ void interp_console_toggle(Engine& en) {
 // Mech3.exe 1.2 @ 0x00481250
 void CoreState::suspend(uint32_t) {
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   en.mouse_set_accel(1.3f, 1.3f);
   if (Handle dv = globals().debug_view) {
     en.vcall(dv, 0x00, {1});
@@ -1034,7 +1036,7 @@ void CoreState::resume(uint32_t arg) {
   Engine& en = e();
   restart_fixed_step(true);  // ours (#485): the pause's time is not caught up
   en.mouse_set_accel(en.mouse_accel_x(), en.mouse_accel_y());
-  en.set_screen_mode(en.in_game_vmode());
+  en.set_gameplay_screen_mode(en.in_game_vmode());
   pick_renderer();
   if (arg == 4) {
     const Handle cfg = en.vcall(en.field32(en.pilot(), 0x6c), 0x34, {0});
@@ -1400,6 +1402,7 @@ bool PauseState::enter() {
 // Mech3.exe 1.2 @ 0x004931e0: also the three option menus the main menu made.
 void PauseState::leave() {
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   ShellState::leave();
   if (screen_) en.vcall(screen_, 0x08, {1});
   delete_object(en, 0x609868);
@@ -1425,7 +1428,7 @@ void PauseState::escape() {
 // not the menus' 640x480 until the mission resumes (the exe's modes were all
 // 4:3, the jump unseen).
 void PauseState::resume(uint32_t arg) {
-  if (zfix::options().any_resolution) e().set_screen_mode(e().in_game_vmode());
+  if (zfix::options().any_resolution) e().resume_pause_screen_mode();
   ShellState::resume(arg);
 }
 

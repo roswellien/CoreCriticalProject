@@ -2687,6 +2687,8 @@ void GameEngine::resolve_mission_target_size(uint32_t* width, uint32_t* height) 
 
 void GameEngine::clear_mission_admission(bool notify_renderer) {
   ++mission_generation_;
+  clear_pending_in_game_vmode();
+  vmode_is_gameplay_ = false;
   mission_identity_type_ = 0;
   mission_identity_index_ = 0;
   mission_identity_number_ = 0;
@@ -2780,6 +2782,62 @@ bool GameEngine::admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w
   mission_renderer_refused_ = false;
   mission_renderer_warning_pending_ = false;
   return true;
+}
+
+bool GameEngine::defer_in_game_vmode_changes() {
+  return zfix::options().any_resolution && mission_world_loaded_ && !missions().failed;
+}
+
+int32_t GameEngine::displayed_in_game_vmode() {
+  if (pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_) {
+    return *pending_in_game_vmode_;
+  }
+  return in_game_vmode();
+}
+
+void GameEngine::stage_pending_in_game_vmode(int32_t mode) {
+  if (!defer_in_game_vmode_changes()) {
+    clear_pending_in_game_vmode();
+    return;
+  }
+  pending_in_game_vmode_ = mode;
+  pending_in_game_vmode_generation_ = mission_generation_;
+  pending_in_game_vmode_persist_ = false;
+}
+
+void GameEngine::note_pending_in_game_vmode_persist() {
+  if (pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_) {
+    pending_in_game_vmode_persist_ = true;
+  }
+}
+
+void GameEngine::clear_pending_in_game_vmode() {
+  pending_in_game_vmode_.reset();
+  pending_in_game_vmode_generation_ = 0;
+  pending_in_game_vmode_persist_ = false;
+}
+
+void GameEngine::resume_pause_screen_mode() {
+  const bool has_pending =
+      pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_;
+  const std::optional<int32_t> pending = has_pending ? pending_in_game_vmode_ : std::nullopt;
+  const bool persist = has_pending && pending_in_game_vmode_persist_;
+  clear_pending_in_game_vmode();
+  if (!pending.has_value()) {
+    set_gameplay_screen_mode(in_game_vmode());
+    return;
+  }
+  const int32_t candidate = *pending;
+  const int32_t prior = in_game_vmode();
+  if (set_gameplay_screen_mode(candidate)) {
+    set_in_game_vmode(candidate);
+    if (persist) settings_write();
+    return;
+  }
+  set_gameplay_screen_mode(prior);
 }
 
 void GameEngine::note_mission_targets_unusable() {

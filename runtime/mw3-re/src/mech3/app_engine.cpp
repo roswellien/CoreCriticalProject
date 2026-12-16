@@ -833,7 +833,7 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
 // size. A mode zVideo does not know keeps the size it had.
 int32_t GameEngine::video_set_mode(int32_t mode) {
   const bool gameplay_mode =
-      mission_world_loaded_ && !missions().failed && mode != menu_vmode();
+      mission_world_loaded_ && !missions().failed && screen_mode_gameplay_intent();
   if (gameplay_mode) {
     uint32_t prospective_w = 0, prospective_h = 0;
     resolve_vmode_prospective_drawable(mode, &prospective_w, &prospective_h);
@@ -863,7 +863,7 @@ int32_t GameEngine::video_set_mode(int32_t mode) {
           p_.window->restore_frame_state(saved_frame);
           const int32_t cur_vmode = vmode();
           const int32_t fallback_vmode =
-              (cur_vmode != menu_vmode() && cur_vmode != mode) ? cur_vmode : mission_last_live_vmode_;
+              (vmode_is_gameplay() && cur_vmode != mode) ? cur_vmode : mission_last_live_vmode_;
           mission_admitted_vmode_ = fallback_vmode;
           int restored_dw = 0, restored_dh = 0;
           if (p_.window->drawable_size(&restored_dw, &restored_dh) &&
@@ -872,9 +872,6 @@ int32_t GameEngine::video_set_mode(int32_t mode) {
             mission_admitted_drawable_h_ = static_cast<uint32_t>(restored_dh);
           } else {
             mission_admitted_drawable_w_ = mission_admitted_drawable_h_ = 0;
-          }
-          if (mode == in_game_vmode() && fallback_vmode >= 0 && fallback_vmode != mode) {
-            set_in_game_vmode(fallback_vmode);
           }
           return -1;
         }
@@ -1344,7 +1341,10 @@ void GameEngine::sound_free_playing(Handle l) {
     zsnd::free_playing(o);
   }
 }
-void GameEngine::mission_abort() { missions().abort_now(); }
+void GameEngine::mission_abort() {
+  clear_pending_in_game_vmode();
+  missions().abort_now();
+}
 void GameEngine::maps_init(const char* name) { maps_read(name); }
 void GameEngine::mech_data_shutdown() { maps_free(); }
 void GameEngine::set_reopen_training(uint8_t v) { app().set_reopen_training(v); }

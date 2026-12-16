@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -323,6 +324,12 @@ class GameEngine : public Engine {
   bool mission_retry_renderer_admission() override;
   void mission_notify_renderer_refusal() override;
   bool admit_in_game_vmode(int32_t mode) override;
+  bool defer_in_game_vmode_changes() override;
+  int32_t displayed_in_game_vmode() override;
+  void stage_pending_in_game_vmode(int32_t mode) override;
+  void note_pending_in_game_vmode_persist() override;
+  void clear_pending_in_game_vmode() override;
+  void resume_pause_screen_mode() override;
   bool mission_targets_unusable() override;
   bool restoring_mission_loadout() override { return restoring_mission_loadout_; }
   void recover_unusable_mission_targets() override;
@@ -787,6 +794,9 @@ class GameEngine : public Engine {
   int32_t mission_identity_number_ = 0;
   int32_t mission_admitted_vmode_ = -1;
   int32_t mission_last_live_vmode_ = -1;
+  std::optional<int32_t> pending_in_game_vmode_;
+  uint64_t pending_in_game_vmode_generation_ = 0;
+  bool pending_in_game_vmode_persist_ = false;
   uint32_t mission_admitted_drawable_w_ = 0;
   uint32_t mission_admitted_drawable_h_ = 0;
   bool mission_world_loaded_ = false;

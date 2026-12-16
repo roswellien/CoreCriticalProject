@@ -443,6 +443,11 @@ class Engine : public zgame::AppHooks {
   // the mode it is in after, the old one when zVideo refuses), ported on the
   // hooks below; Shift+V 0x004ab910, the next in the device's range.
   virtual int32_t set_screen_mode(int32_t mode);
+  // Distinguish gameplay screen-mode transitions from menu transitions even when
+  // the numeric mode equals menu_vmode() (e.g. mode 5).
+  bool set_gameplay_screen_mode(int32_t mode);
+  bool screen_mode_gameplay_intent() const { return screen_mode_gameplay_intent_; }
+  bool vmode_is_gameplay() const { return vmode_is_gameplay_; }
   virtual void vmode_toggle();
   // Unified gameplay resolution admission check (#1077): returns false when
   // the renderer refuses the mode, before set_screen_mode / set_in_game_vmode
@@ -451,6 +456,20 @@ class Engine : public zgame::AppHooks {
     (void)mode;
     return true;
   }
+  // Deferred pause resolution choice (#1077): during a live mission with
+  // any_resolution enabled, GfxAudioScreen::apply stages the prospectively
+  // approved mode without mutating in_game_vmode or calling
+  // note_player_screen_choice(); PauseState::resume verifies actual drawable
+  // admission before committing and persisting it once.
+  virtual bool defer_in_game_vmode_changes() { return false; }
+  virtual int32_t displayed_in_game_vmode() { return in_game_vmode(); }
+  virtual void stage_pending_in_game_vmode(int32_t mode) { (void)mode; }
+  virtual void note_pending_in_game_vmode_persist() {}
+  virtual void clear_pending_in_game_vmode() {}
+  virtual void resume_pause_screen_mode() { set_gameplay_screen_mode(in_game_vmode()); }
+  bool screen_mode_gameplay_intent_ = false;
+  bool vmode_is_gameplay_ = false;
+  bool last_screen_mode_failed_ = false;
   // zVideo's mode (0x00576c80, ECX the mode: its sizes, the surfaces and the
   // device made again; non-zero when that fails).
   virtual int32_t video_set_mode(int32_t mode) { return static_cast<int32_t>(unported("0x00576c80", {mode})); }

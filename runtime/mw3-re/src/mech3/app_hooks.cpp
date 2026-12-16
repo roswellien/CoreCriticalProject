@@ -302,9 +302,19 @@ void Engine::video_mode_range(int32_t device, int32_t* lo, int32_t* hi) {
 // options' rects, the render targets, the software spans (or the hardware
 // clears), the cursor, the message panel, and every mech's cockpit: the view's
 // own mech's HUD laid out for the mode (resolution.md step 3).
+bool Engine::set_gameplay_screen_mode(int32_t mode) {
+  const bool prev_intent = screen_mode_gameplay_intent_;
+  screen_mode_gameplay_intent_ = true;
+  const int32_t applied = set_screen_mode(mode);
+  screen_mode_gameplay_intent_ = prev_intent;
+  return !last_screen_mode_failed_ && applied == mode;
+}
+
 int32_t Engine::set_screen_mode(int32_t mode) {
+  last_screen_mode_failed_ = false;
   const int32_t old = vmode();
-  if (mode == old) {
+  if (mode == old && (!screen_mode_gameplay_intent_ || vmode_is_gameplay_)) {
+    if (!screen_mode_gameplay_intent_) vmode_is_gameplay_ = false;
     video_restore();  // 0x00577cb0
     return mode;
   }
@@ -312,8 +322,12 @@ int32_t Engine::set_screen_mode(int32_t mode) {
   video_lock();
   if (!peek32(0x72f348)) still = video_grab(1);  // software: the screen kept to draw back
   video_unlock();
-  if (video_set_mode(mode) != 0) return old;
+  if (video_set_mode(mode) != 0) {
+    last_screen_mode_failed_ = true;
+    return old;
+  }
   set_vmode(mode);
+  vmode_is_gameplay_ = screen_mode_gameplay_intent_;
   // FIX (B), playtest W13: the camera's angle across for the new shape. The
   // exe sets it only at the mission's load (0x0040d590), its modes all 4:3.
   if (zfix::options().any_resolution && mech3::camera()) mech3::set_camera(mech3::camera());
@@ -338,6 +352,7 @@ int32_t Engine::set_screen_mode(int32_t mode) {
     if (span_init(window_h()) != 0) {  // 0x00564370
       print("Error opening HSE... ABORTING RUN\n", nullptr);
       flush_stdout();
+      last_screen_mode_failed_ = true;
       return old;
     }
   } else {
@@ -391,9 +406,8 @@ void Engine::vmode_toggle() {
   if (zfix::options().any_resolution && cur >= 7 && cur < hi) next = cur + 1;
   if (next > hi) next = lo;
   if (!admit_in_game_vmode(next)) return;
-  const int32_t applied = set_screen_mode(next);
-  if (applied != next) return;
-  set_in_game_vmode(applied);
+  if (!set_gameplay_screen_mode(next)) return;
+  set_in_game_vmode(next);
 }
 void Engine::pop_state(uint32_t arg) { app().pop(arg); }
 std::string Engine::peek_string(Handle p) {

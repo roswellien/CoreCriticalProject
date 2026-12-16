@@ -34480,15 +34480,17 @@ TEST(zoom_vram_options_menu_rejection_and_pause_resume_keep_accepted_mode) {
         mech3::states().pause.resume(1);
         pause_resumed_old = (engine.vmode() == accepted_mode &&
                              engine.in_game_vmode() == accepted_mode);
-        // Success after rejection: selecting candidate_mode now succeeds.
+        // Success after rejection: selecting candidate_mode stages it until PauseState::resume.
         gfx->resolution.select_each_value(candidate_mode);
         gfx->apply(1);
-        menu_accepted_after_retry = (engine.in_game_vmode() == candidate_mode &&
-                                     engine.set_in_game_vmode_calls == calls_before + 1);
+        menu_accepted_after_retry = (engine.in_game_vmode() == accepted_mode &&
+                                     engine.displayed_in_game_vmode() == candidate_mode &&
+                                     engine.set_in_game_vmode_calls == calls_before);
         engine.set_screen_mode(engine.menu_vmode());
         mech3::states().pause.resume(1);
         pause_resumed_new = (engine.vmode() == candidate_mode &&
-                             engine.in_game_vmode() == candidate_mode);
+                             engine.in_game_vmode() == candidate_mode &&
+                             engine.set_in_game_vmode_calls == calls_before + 1);
         stage = 3;
       }
     };
@@ -34925,4 +34927,679 @@ TEST(zoom_vram_prospective_autosize_shift_v_picker_and_actual_drawable_rollback)
   EXPECT(actual_divergence_rolled_back);
   EXPECT(shift_v_sized_once);
   EXPECT(fixed_window_kept_original);
+}
+
+TEST(zoom_vram_pause_accept_buttons_deferred_persistence_and_launcher_override) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  const std::string write_dir = temp_dir("zoom_vram_pause_accept_write");
+  zutl::set_write_dir(write_dir);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+
+  struct DiskSettings : platform::Settings {
+    std::filesystem::path file;
+    struct Entry {
+      uint32_t type = 0;
+      std::vector<uint8_t> data;
+    };
+    std::map<std::string, Entry> user;
+    std::map<std::string, Entry> machine;
+    bool user_writing = false;
+    int user_write_closes = 0;
+
+    void flush_to_disk() const {
+      std::ofstream out(file, std::ios::binary | std::ios::trunc);
+      const uint32_t count = static_cast<uint32_t>(user.size());
+      out.write(reinterpret_cast<const char*>(&count), sizeof count);
+      for (const auto& kv : user) {
+        const uint32_t nlen = static_cast<uint32_t>(kv.first.size());
+        const uint32_t dlen = static_cast<uint32_t>(kv.second.data.size());
+        out.write(reinterpret_cast<const char*>(&nlen), sizeof nlen);
+        out.write(kv.first.data(), static_cast<std::streamsize>(nlen));
+        out.write(reinterpret_cast<const char*>(&kv.second.type), sizeof kv.second.type);
+        out.write(reinterpret_cast<const char*>(&dlen), sizeof dlen);
+        if (dlen) out.write(reinterpret_cast<const char*>(kv.second.data.data()), static_cast<std::streamsize>(dlen));
+      }
+    }
+    bool read_disk_dword(const std::string& target, int32_t* out_val) const {
+      std::ifstream in(file, std::ios::binary);
+      if (!in) return false;
+      uint32_t count = 0;
+      if (!in.read(reinterpret_cast<char*>(&count), sizeof count)) return false;
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t nlen = 0, type = 0, dlen = 0;
+        if (!in.read(reinterpret_cast<char*>(&nlen), sizeof nlen)) return false;
+        std::string name(nlen, '\0');
+        if (nlen && !in.read(name.data(), static_cast<std::streamsize>(nlen))) return false;
+        if (!in.read(reinterpret_cast<char*>(&type), sizeof type)) return false;
+        if (!in.read(reinterpret_cast<char*>(&dlen), sizeof dlen)) return false;
+        std::vector<uint8_t> data(dlen);
+        if (dlen && !in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(dlen))) return false;
+        if (name == target && dlen == sizeof(int32_t)) {
+          std::memcpy(out_val, data.data(), sizeof(int32_t));
+          return true;
+        }
+      }
+      return false;
+    }
+    void seed_user_dword(const std::string& name, int32_t value) {
+      Entry e;
+      e.type = 4;
+      e.data.resize(sizeof(int32_t));
+      std::memcpy(e.data.data(), &value, sizeof(int32_t));
+      user[name] = std::move(e);
+      flush_to_disk();
+    }
+    bool open(const std::string&, bool per_user, bool write_mode) override {
+      if (per_user) user_writing = write_mode;
+      return true;
+    }
+    bool query(bool per_user, const std::string& name, uint32_t* size) override {
+      const auto& map = per_user ? user : machine;
+      const auto it = map.find(name);
+      if (it == map.end()) return false;
+      if (size) *size = static_cast<uint32_t>(it->second.data.size());
+      return true;
+    }
+    bool read(bool per_user, const std::string& name, void* data, uint32_t* size) override {
+      const auto& map = per_user ? user : machine;
+      const auto it = map.find(name);
+      if (it == map.end() || !size || *size < it->second.data.size()) return false;
+      *size = static_cast<uint32_t>(it->second.data.size());
+      if (data && *size) std::memcpy(data, it->second.data.data(), *size);
+      return true;
+    }
+    bool write(bool per_user, const std::string& name, uint32_t type, const void* data, uint32_t size) override {
+      auto& map = per_user ? user : machine;
+      Entry e;
+      e.type = type;
+      e.data.resize(size);
+      if (size && data) std::memcpy(e.data.data(), data, size);
+      map[name] = std::move(e);
+      return true;
+    }
+    void close(bool per_user) override {
+      if (per_user && user_writing) {
+        user_writing = false;
+        ++user_write_closes;
+        flush_to_disk();
+      }
+    }
+  };
+
+  struct PauseWindow : FakeWindow {
+    bool auto_size = true;
+    int usable_w = 2560;
+    int usable_h = 1440;
+    float pixel_density = 1.0f;
+    int cur_w = 1920;
+    int cur_h = 1080;
+    int launch_w = 1920;
+    int launch_h = 1080;
+    int override_actual_w = 0;
+    int override_actual_h = 0;
+    sdlfe::FrameShape shape{};
+
+    bool launch_size(int* width, int* height) override {
+      if (width) *width = launch_w;
+      if (height) *height = launch_h;
+      return true;
+    }
+    void frame_size(int width, int height, int canvas_w = 0, int canvas_h = 0) override {
+      shape.frame_w = width;
+      shape.frame_h = height;
+      shape.canvas_w = canvas_w;
+      shape.canvas_h = canvas_h;
+      shape.fit = zfix::options().any_resolution;
+      int w = 0, h = 0;
+      if (sdlfe::prospective_auto_window_size(shape, auto_size, false, false, usable_w, usable_h, &w, &h)) {
+        cur_w = w;
+        cur_h = h;
+      }
+    }
+    bool drawable_size(int* width, int* height) const override {
+      if (override_actual_w > 0 && override_actual_h > 0) {
+        if (width) *width = override_actual_w;
+        if (height) *height = override_actual_h;
+        return true;
+      }
+      sdlfe::scale_window_points_to_pixels(cur_w, cur_h, pixel_density, width, height);
+      return true;
+    }
+    bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                   int* drawable_w, int* drawable_h) const override {
+      sdlfe::FrameShape prospective = shape;
+      prospective.frame_w = frame_w;
+      prospective.frame_h = frame_h;
+      prospective.canvas_w = canvas_w;
+      prospective.canvas_h = canvas_h;
+      prospective.fit = zfix::options().any_resolution;
+      prospective.menu = false;
+      int pw = 0, ph = 0;
+      if (sdlfe::prospective_auto_window_size(prospective, auto_size, false, false, usable_w, usable_h, &pw, &ph)) {
+        sdlfe::scale_window_points_to_pixels(pw, ph, pixel_density, drawable_w, drawable_h);
+        return true;
+      }
+      sdlfe::scale_window_points_to_pixels(cur_w, cur_h, pixel_density, drawable_w, drawable_h);
+      return true;
+    }
+    FrameState save_frame_state() const override {
+      FrameState state{};
+      state.frame_w = shape.frame_w;
+      state.frame_h = shape.frame_h;
+      state.canvas_w = shape.canvas_w;
+      state.canvas_h = shape.canvas_h;
+      state.fit = shape.fit;
+      state.window_w = cur_w;
+      state.window_h = cur_h;
+      state.valid = true;
+      return state;
+    }
+    void restore_frame_state(const FrameState& state) override {
+      if (!state.valid) return;
+      shape.frame_w = state.frame_w;
+      shape.frame_h = state.frame_h;
+      shape.canvas_w = state.canvas_w;
+      shape.canvas_h = state.canvas_h;
+      shape.fit = state.fit;
+      cur_w = state.window_w;
+      cur_h = state.window_h;
+      override_actual_w = 0;
+      override_actual_h = 0;
+    }
+  };
+
+  struct PauseBudgetGpu : ZoomVramFakeGpu {
+    uint32_t max_drawable_w = 2200;
+    uint32_t refuse_target_w = 0;
+    platform::MissionAdmission prepare_mission_scene_for_drawable(
+        const platform::MissionIdentity& identity, bool world_loaded,
+        uint32_t gameplay_width, uint32_t gameplay_height,
+        uint32_t drawable_width, uint32_t drawable_height) override {
+      if (world_loaded &&
+          (drawable_width > max_drawable_w || (refuse_target_w != 0 && gameplay_width == refuse_target_w))) {
+        ++prepare_calls;
+        ++loaded_calls;
+        return platform::MissionAdmission::kOutOfVideoMemory;
+      }
+      return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+    }
+  };
+
+  DiskSettings settings;
+  settings.file = std::filesystem::path(write_dir) / "settings.bin";
+  settings.seed_user_dword("InGameVMode", 6);
+  settings.seed_user_dword("ScreenWidth", 1280);
+  settings.seed_user_dword("ScreenHeight", 720);
+  settings.seed_user_dword("GameIntensity", 1);
+
+  PauseBudgetGpu gpu;
+  PauseWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu, p.settings = &settings;
+
+  const bool saved_any_res = zfix::options().any_resolution;
+  zfix::options().any_resolution = true;
+  bool gfx_accept_deferred = false;
+  bool parent_accept_saved_unrelated_only = false;
+  bool divergent_resume_preserved_all = false;
+  bool prospective_resume_preserved_all = false;
+  bool accepted_persisted_once = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t { return 1; };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 auto_launch
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int stage = 0;
+    int writes_before_final_accept = 0;
+    bool in_present = false;
+    engine.on_present = [&](int) {
+      // Resume can present synchronously while this callback is driving the menu.
+      if (in_present) return;
+      in_present = true;
+      struct ResetPresent {
+        bool& flag;
+        ~ResetPresent() { flag = false; }
+      } reset{in_present};
+      const mech3::Handle opts_state = engine.peek32(0x609868);
+      const mech3::Handle gfx_state = engine.peek32(0x60986c);
+      if (stage == 0 && app.current() == &mech3::states().core) {
+        EXPECT(engine.in_game_vmode() == mech3::kCustomVMode);
+        EXPECT(engine.vmode() == mech3::kCustomVMode);
+        stage = 1;
+        app.push(app.state(3), 0);
+      } else if (stage == 1 && app.current() == &mech3::states().pause) {
+        if (!engine.peek32(0x609868)) engine.poke32(0x609868, engine.construct(0x438be0, {}));
+        if (!engine.peek32(0x60986c)) engine.poke32(0x60986c, engine.construct(0x43a640, {}));
+        stage = 2;
+        engine.push_state(engine.peek32(0x609868), 0);
+      } else if (stage == 2 && opts_state && app.current() == engine.menu_state_of(opts_state)) {
+        auto* opts = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(engine.state_screen(opts_state)));
+        if (!opts) return;
+        stage = 3;
+        opts->gfx_audio.on_left_up();
+      } else if (stage == 3 && gfx_state && app.current() == engine.menu_state_of(gfx_state)) {
+        auto* gfx = dynamic_cast<mech3::GfxAudioScreen*>(engine.screen_of(engine.state_screen(gfx_state)));
+        if (!gfx) return;
+        gfx->resolution.select_each_value(7);
+        gfx->accept.on_left_up();
+        gfx_accept_deferred = (engine.in_game_vmode() == mech3::kCustomVMode &&
+                               engine.displayed_in_game_vmode() == 7);
+        stage = 4;
+      } else if (stage == 4 && opts_state && app.current() == engine.menu_state_of(opts_state)) {
+        auto* opts = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(engine.state_screen(opts_state)));
+        if (!opts) return;
+        opts->difficulty.select_each_value(2);
+        window.override_actual_w = 2400;
+        window.override_actual_h = 1800;
+        opts->accept.on_left_up();
+        int32_t disk_mode = -1, disk_intensity = -1;
+        parent_accept_saved_unrelated_only =
+            (settings.read_disk_dword("InGameVMode", &disk_mode) && disk_mode == 6 &&
+             settings.read_disk_dword("GameIntensity", &disk_intensity) && disk_intensity == 2 &&
+             engine.in_game_vmode() == mech3::kCustomVMode);
+        stage = 5;
+      } else if (stage == 5 && app.current() == &mech3::states().pause) {
+        int32_t disk_mode_before = -1, disk_mode_after = -1, disk_intensity = -1;
+        const bool before_ok = settings.read_disk_dword("InGameVMode", &disk_mode_before);
+        engine.settings_write();  // verifies launcher override player_chose is still false
+        const bool after_ok = settings.read_disk_dword("InGameVMode", &disk_mode_after);
+        const bool intensity_ok = settings.read_disk_dword("GameIntensity", &disk_intensity);
+        divergent_resume_preserved_all =
+            (before_ok && after_ok && intensity_ok &&
+             disk_mode_before == 6 && disk_mode_after == 6 && disk_intensity == 2 &&
+             engine.vmode() == mech3::kCustomVMode &&
+             engine.in_game_vmode() == mech3::kCustomVMode &&
+             engine.displayed_in_game_vmode() == mech3::kCustomVMode &&
+             engine.vmode_is_gameplay());
+        stage = 6;
+        engine.push_state(engine.peek32(0x609868), 0);
+      } else if (stage == 6 && opts_state && app.current() == engine.menu_state_of(opts_state)) {
+        auto* opts = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(engine.state_screen(opts_state)));
+        if (!opts) return;
+        stage = 7;
+        opts->gfx_audio.on_left_up();
+      } else if (stage == 7 && gfx_state && app.current() == engine.menu_state_of(gfx_state)) {
+        auto* gfx = dynamic_cast<mech3::GfxAudioScreen*>(engine.screen_of(engine.state_screen(gfx_state)));
+        if (!gfx) return;
+        gfx->resolution.select_each_value(7);
+        gfx->accept.on_left_up();
+        stage = 8;
+      } else if (stage == 8 && opts_state && app.current() == engine.menu_state_of(opts_state)) {
+        auto* opts = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(engine.state_screen(opts_state)));
+        if (!opts) return;
+        opts->accept.on_left_up();
+        // Change prospective drawable and refuse mode 7 prospectively on PauseState::resume.
+        window.usable_w = 3200;
+        window.usable_h = 2400;
+        gpu.refuse_target_w = 1024;
+        stage = 9;
+      } else if (stage == 9 && app.current() == &mech3::states().pause) {
+        int32_t disk_mode = -1;
+        engine.settings_write();
+        prospective_resume_preserved_all =
+            (settings.read_disk_dword("InGameVMode", &disk_mode) && disk_mode == 6 &&
+             engine.vmode() == mech3::kCustomVMode &&
+             engine.in_game_vmode() == mech3::kCustomVMode &&
+             engine.displayed_in_game_vmode() == mech3::kCustomVMode &&
+             engine.vmode_is_gameplay());
+        gpu.refuse_target_w = 0;
+        window.usable_w = 2560;
+        window.usable_h = 1440;
+        stage = 10;
+        engine.push_state(engine.peek32(0x609868), 0);
+      } else if (stage == 10 && opts_state && app.current() == engine.menu_state_of(opts_state)) {
+        auto* opts = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(engine.state_screen(opts_state)));
+        if (!opts) return;
+        stage = 11;
+        opts->gfx_audio.on_left_up();
+      } else if (stage == 11 && gfx_state && app.current() == engine.menu_state_of(gfx_state)) {
+        auto* gfx = dynamic_cast<mech3::GfxAudioScreen*>(engine.screen_of(engine.state_screen(gfx_state)));
+        if (!gfx) return;
+        gfx->resolution.select_each_value(7);
+        gfx->accept.on_left_up();
+        stage = 12;
+      } else if (stage == 12 && opts_state && app.current() == engine.menu_state_of(opts_state)) {
+        auto* opts = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(engine.state_screen(opts_state)));
+        if (!opts) return;
+        writes_before_final_accept = settings.user_write_closes;
+        opts->accept.on_left_up();
+        stage = 13;
+      } else if (stage == 13 && app.current() == &mech3::states().pause) {
+        const int writes_after_resume = settings.user_write_closes;
+        mech3::states().pause.resume(1);  // must not persist a second time
+        int32_t disk_mode = -1;
+        accepted_persisted_once =
+            (settings.read_disk_dword("InGameVMode", &disk_mode) && disk_mode == 7 &&
+             engine.vmode() == 7 && engine.in_game_vmode() == 7 &&
+             engine.vmode_is_gameplay() &&
+             writes_after_resume == writes_before_final_accept + 2 &&
+             settings.user_write_closes == writes_after_resume);
+        stage = 14;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return stage >= 14; };
+    pump.limit = 4000;
+    app.run(pump);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zfix::options().any_resolution = saved_any_res;
+  EXPECT(gfx_accept_deferred);
+  EXPECT(parent_accept_saved_unrelated_only);
+  EXPECT(divergent_resume_preserved_all);
+  EXPECT(prospective_resume_preserved_all);
+  EXPECT(accepted_persisted_once);
+}
+
+TEST(zoom_vram_shift_v_mode_5_wrap_actual_validation_and_launcher_override) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  const std::string write_dir = temp_dir("zoom_vram_shift_v_mode5_write");
+  zutl::set_write_dir(write_dir);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+
+  struct DiskSettings : platform::Settings {
+    std::filesystem::path file;
+    struct Entry {
+      uint32_t type = 0;
+      std::vector<uint8_t> data;
+    };
+    std::map<std::string, Entry> user;
+    std::map<std::string, Entry> machine;
+    bool user_writing = false;
+
+    void flush_to_disk() const {
+      std::ofstream out(file, std::ios::binary | std::ios::trunc);
+      const uint32_t count = static_cast<uint32_t>(user.size());
+      out.write(reinterpret_cast<const char*>(&count), sizeof count);
+      for (const auto& kv : user) {
+        const uint32_t nlen = static_cast<uint32_t>(kv.first.size());
+        const uint32_t dlen = static_cast<uint32_t>(kv.second.data.size());
+        out.write(reinterpret_cast<const char*>(&nlen), sizeof nlen);
+        out.write(kv.first.data(), static_cast<std::streamsize>(nlen));
+        out.write(reinterpret_cast<const char*>(&kv.second.type), sizeof kv.second.type);
+        out.write(reinterpret_cast<const char*>(&dlen), sizeof dlen);
+        if (dlen) out.write(reinterpret_cast<const char*>(kv.second.data.data()), static_cast<std::streamsize>(dlen));
+      }
+    }
+    bool read_disk_dword(const std::string& target, int32_t* out_val) const {
+      std::ifstream in(file, std::ios::binary);
+      if (!in) return false;
+      uint32_t count = 0;
+      if (!in.read(reinterpret_cast<char*>(&count), sizeof count)) return false;
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t nlen = 0, type = 0, dlen = 0;
+        if (!in.read(reinterpret_cast<char*>(&nlen), sizeof nlen)) return false;
+        std::string name(nlen, '\0');
+        if (nlen && !in.read(name.data(), static_cast<std::streamsize>(nlen))) return false;
+        if (!in.read(reinterpret_cast<char*>(&type), sizeof type)) return false;
+        if (!in.read(reinterpret_cast<char*>(&dlen), sizeof dlen)) return false;
+        std::vector<uint8_t> data(dlen);
+        if (dlen && !in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(dlen))) return false;
+        if (name == target && dlen == sizeof(int32_t)) {
+          std::memcpy(out_val, data.data(), sizeof(int32_t));
+          return true;
+        }
+      }
+      return false;
+    }
+    void seed_user_dword(const std::string& name, int32_t value) {
+      Entry e;
+      e.type = 4;
+      e.data.resize(sizeof(int32_t));
+      std::memcpy(e.data.data(), &value, sizeof(int32_t));
+      user[name] = std::move(e);
+      flush_to_disk();
+    }
+    bool open(const std::string&, bool per_user, bool write_mode) override {
+      if (per_user) user_writing = write_mode;
+      return true;
+    }
+    bool query(bool per_user, const std::string& name, uint32_t* size) override {
+      const auto& map = per_user ? user : machine;
+      const auto it = map.find(name);
+      if (it == map.end()) return false;
+      if (size) *size = static_cast<uint32_t>(it->second.data.size());
+      return true;
+    }
+    bool read(bool per_user, const std::string& name, void* data, uint32_t* size) override {
+      const auto& map = per_user ? user : machine;
+      const auto it = map.find(name);
+      if (it == map.end() || !size || *size < it->second.data.size()) return false;
+      *size = static_cast<uint32_t>(it->second.data.size());
+      if (data && *size) std::memcpy(data, it->second.data.data(), *size);
+      return true;
+    }
+    bool write(bool per_user, const std::string& name, uint32_t type, const void* data, uint32_t size) override {
+      auto& map = per_user ? user : machine;
+      Entry e;
+      e.type = type;
+      e.data.resize(size);
+      if (size && data) std::memcpy(e.data.data(), data, size);
+      map[name] = std::move(e);
+      return true;
+    }
+    void close(bool per_user) override {
+      if (per_user && user_writing) {
+        user_writing = false;
+        flush_to_disk();
+      }
+    }
+  };
+
+  struct WrapWindow : FakeWindow {
+    int usable_w = 2560;
+    int usable_h = 1440;
+    int cur_w = 1920;
+    int cur_h = 1080;
+    int override_actual_w = 0;
+    int override_actual_h = 0;
+    int restore_calls = 0;
+    sdlfe::FrameShape shape{};
+
+    bool launch_size(int* width, int* height) override {
+      if (width) *width = 1920;
+      if (height) *height = 1080;
+      return true;
+    }
+    void frame_size(int width, int height, int canvas_w = 0, int canvas_h = 0) override {
+      shape.frame_w = width;
+      shape.frame_h = height;
+      shape.canvas_w = canvas_w;
+      shape.canvas_h = canvas_h;
+      shape.fit = zfix::options().any_resolution;
+      int w = 0, h = 0;
+      if (sdlfe::prospective_auto_window_size(shape, true, false, false, usable_w, usable_h, &w, &h)) {
+        cur_w = w;
+        cur_h = h;
+      }
+    }
+    bool drawable_size(int* width, int* height) const override {
+      if (override_actual_w > 0 && override_actual_h > 0) {
+        if (width) *width = override_actual_w;
+        if (height) *height = override_actual_h;
+        return true;
+      }
+      if (width) *width = cur_w;
+      if (height) *height = cur_h;
+      return true;
+    }
+    bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                   int* drawable_w, int* drawable_h) const override {
+      sdlfe::FrameShape prospective = shape;
+      prospective.frame_w = frame_w;
+      prospective.frame_h = frame_h;
+      prospective.canvas_w = canvas_w;
+      prospective.canvas_h = canvas_h;
+      prospective.fit = zfix::options().any_resolution;
+      prospective.menu = false;
+      int pw = 0, ph = 0;
+      if (sdlfe::prospective_auto_window_size(prospective, true, false, false, usable_w, usable_h, &pw, &ph)) {
+        if (drawable_w) *drawable_w = pw;
+        if (drawable_h) *drawable_h = ph;
+        return true;
+      }
+      if (drawable_w) *drawable_w = cur_w;
+      if (drawable_h) *drawable_h = cur_h;
+      return true;
+    }
+    FrameState save_frame_state() const override {
+      FrameState state{};
+      state.frame_w = shape.frame_w;
+      state.frame_h = shape.frame_h;
+      state.canvas_w = shape.canvas_w;
+      state.canvas_h = shape.canvas_h;
+      state.fit = shape.fit;
+      state.window_w = cur_w;
+      state.window_h = cur_h;
+      state.valid = true;
+      return state;
+    }
+    void restore_frame_state(const FrameState& state) override {
+      if (!state.valid) return;
+      ++restore_calls;
+      shape.frame_w = state.frame_w;
+      shape.frame_h = state.frame_h;
+      shape.canvas_w = state.canvas_w;
+      shape.canvas_h = state.canvas_h;
+      shape.fit = state.fit;
+      cur_w = state.window_w;
+      cur_h = state.window_h;
+      override_actual_w = 0;
+      override_actual_h = 0;
+    }
+  };
+
+  struct WrapBudgetGpu : ZoomVramFakeGpu {
+    uint32_t max_drawable_w = 2000;
+    uint32_t last_drawable_w = 0;
+    uint32_t last_drawable_h = 0;
+    platform::MissionAdmission prepare_mission_scene_for_drawable(
+        const platform::MissionIdentity& identity, bool world_loaded,
+        uint32_t gameplay_width, uint32_t gameplay_height,
+        uint32_t drawable_width, uint32_t drawable_height) override {
+      last_drawable_w = drawable_width;
+      last_drawable_h = drawable_height;
+      if (world_loaded && drawable_width > max_drawable_w) {
+        ++prepare_calls;
+        ++loaded_calls;
+        return platform::MissionAdmission::kOutOfVideoMemory;
+      }
+      return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+    }
+  };
+
+  struct WrapEngine : mech3::GameEngine {
+    using GameEngine::GameEngine;
+    void video_mode_range(int32_t, int32_t* lo, int32_t* hi) override {
+      *lo = 5;
+      *hi = mech3::kCustomVMode;
+    }
+  };
+
+  DiskSettings settings;
+  settings.file = std::filesystem::path(write_dir) / "settings.bin";
+  settings.seed_user_dword("InGameVMode", 6);
+  settings.seed_user_dword("ScreenWidth", 1280);
+  settings.seed_user_dword("ScreenHeight", 720);
+
+  WrapBudgetGpu gpu;
+  WrapWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu, p.settings = &settings;
+
+  const bool saved_any_res = zfix::options().any_resolution;
+  zfix::options().any_resolution = true;
+  bool wrap_mode5_refused_and_override_untouched = false;
+  bool wrap_mode5_succeeded = false;
+  {
+    WrapEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t { return 1; };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 auto_launch
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int stage = 0;
+    engine.on_present = [&](int) {
+      if (stage == 0 && app.current() == &mech3::states().core) {
+        EXPECT(engine.vmode() == mech3::kCustomVMode);
+        EXPECT(engine.in_game_vmode() == mech3::kCustomVMode);
+        // 1. Shift+V wraps kCustomVMode -> 5 (same numeric value as menu_vmode()),
+        // but actual drawable diverges to 2400x1800 and must be validated and refused.
+        window.override_actual_w = 2400;
+        window.override_actual_h = 1800;
+        const int restores_before = window.restore_calls;
+        engine.vmode_toggle();
+        engine.settings_write();
+        int32_t disk_mode = -1;
+        wrap_mode5_refused_and_override_untouched =
+            (gpu.last_drawable_w == 2400 && gpu.last_drawable_h == 1800 &&
+             window.restore_calls == restores_before + 1 &&
+             engine.vmode() == mech3::kCustomVMode &&
+             engine.in_game_vmode() == mech3::kCustomVMode &&
+             settings.read_disk_dword("InGameVMode", &disk_mode) && disk_mode == 6);
+
+        // 2. Clean Shift+V wrap to mode 5 succeeds and persists mode 5.
+        window.override_actual_w = 0;
+        window.override_actual_h = 0;
+        engine.vmode_toggle();
+        engine.settings_write();
+        int32_t disk_mode_after = -1;
+        wrap_mode5_succeeded =
+            (engine.vmode() == 5 && engine.in_game_vmode() == 5 &&
+             engine.vmode_is_gameplay() &&
+             settings.read_disk_dword("InGameVMode", &disk_mode_after) && disk_mode_after == 5);
+        stage = 1;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return stage >= 1; };
+    pump.limit = 2000;
+    app.run(pump);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zfix::options().any_resolution = saved_any_res;
+  EXPECT(wrap_mode5_refused_and_override_untouched);
+  EXPECT(wrap_mode5_succeeded);
 }

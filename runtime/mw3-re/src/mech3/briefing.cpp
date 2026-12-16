@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_map>
 
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zreader/zreader.h"
@@ -19,13 +18,6 @@ namespace mech3 {
 namespace {
 // DIK codes the frame reads (0x00406440).
 constexpr int32_t kKeyL = 0x26, kKeyM = 0x32, kKeySpace = 0x39, kKeyS = 0x1f;
-struct BriefingAdmissionUiState {
-  bool suppress_launch_key = false;
-};
-std::unordered_map<const BriefingScreen*, BriefingAdmissionUiState>& admission_ui_states() {
-  static std::unordered_map<const BriefingScreen*, BriefingAdmissionUiState> states;
-  return states;
-}
 }  // namespace
 
 int32_t& briefing_reached() {
@@ -369,7 +361,6 @@ BriefingScreen::~BriefingScreen() {
     o = nullptr;
   }
   objects.clear();
-  admission_ui_states().erase(this);
   if (briefing_screen() == this) briefing_screen() = nullptr;
 }
 
@@ -388,13 +379,12 @@ void BriefingScreen::update(float dt) {
   Window::update(dt);
   if (loaded) {
     const uint32_t l_state = e.key_state(kKeyL);
-    auto& ui_state = admission_ui_states()[this];
-    if (ui_state.suppress_launch_key) {
-      if ((l_state & 3) == 0) ui_state.suppress_launch_key = false;
+    if (suppress_launch_key_) {
+      if ((l_state & 3) == 0) suppress_launch_key_ = false;
     } else if (l_state & 3) {
       if (e.mission_renderer_refused()) {
         if (l_state == 1) {
-          ui_state.suppress_launch_key = true;
+          suppress_launch_key_ = true;
           launch_btn.on_left_up();
         }
       } else {
@@ -506,7 +496,7 @@ void BriefingScreen::set_loaded(bool on) {
   // take a second set of mechs from the store or clear the selected slots.
   if (loaded && !e.restoring_mission_loadout()) lance_loadouts();
   if (refused) {
-    admission_ui_states()[this].suppress_launch_key = true;
+    suppress_launch_key_ = true;
     e.input_clear();
     e.mission_notify_renderer_refusal();
   }
@@ -532,7 +522,7 @@ void BriefingScreen::launch() {
   Engine& e = engine();
   if (e.mission_renderer_refused()) {
     if (!e.mission_retry_renderer_admission()) {
-      admission_ui_states()[this].suppress_launch_key = true;
+      suppress_launch_key_ = true;
       e.input_clear();
       e.mission_notify_renderer_refusal();
       return;
