@@ -1546,6 +1546,10 @@ public:
     VisualFloatScope float_scope;
     suppress_model_draws_ = false;
     native_context_ = {};
+    if (mission_targets_unusable_) {
+      suppress_model_draws_ = true;
+      return;
+    }
     if (wants_material_context()) {
       native_context_.node = static_cast<const zcls::Node *>(context.node);
       native_context_.model =
@@ -1556,6 +1560,10 @@ public:
     fixture_model_scope(context);
     if(fixture_trace_run().open()) fixture_trace_model(context);
     ensure_extent();
+    if (mission_targets_unusable_) {
+      suppress_model_draws_ = true;
+      return;
+    }
     if (const auto binding = scenery_binding(context)) {
       ensure_geometry_scene();
       emit_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context);
@@ -1589,9 +1597,17 @@ public:
   // Typed mission-change callback from the native missions object: owns the
   // canonical mission ID and the resolved campaign lighting/policy. Unknown or
   // failed identities clear any prior state (no stale profile).
+  bool mission_targets_unusable() const noexcept override {
+    return mission_targets_unusable_;
+  }
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
     mission_targets_refused_ = false;
+    mission_targets_unusable_ = false;
     mission_world_loaded_ = world_loaded;
+    mission_targets_admitted_ = false;
+    mission_targets_device_generation_ = 0;
+    if (!world_loaded)
+      mission_target_width_ = mission_target_height_ = 0;
     if (world_loaded)
       prepare_blast_sheets();  // before mission_changed, whose preload uploads them
     // Before mission_changed too, whose texture preparation takes most of the
@@ -1601,12 +1617,109 @@ public:
     mission_changed(identity);
     verify_scenery_placeholder(identity, world_loaded);
   }
+  std::pair<uint32_t, uint32_t> resolve_mission_target_extent(
+      uint32_t logical_width, uint32_t logical_height) const {
+    int w = 0, h = 0;
+    if (native_wsi_ && window_state_tracker_) {
+      const auto state = window_state_tracker_->sample_and_get();
+      w = state.drawable_width;
+      h = state.drawable_height;
+    } else if (window_) {
+      SDL_GetWindowSizeInPixels(window_, &w, &h);
+    }
+    if (w <= 0 || h <= 0) {
+      w = logical_width > 0 ? int(logical_width)
+                            : (resident_width_ ? int(resident_width_) : 640);
+      h = logical_height > 0 ? int(logical_height)
+                             : (resident_height_ ? int(resident_height_) : 480);
+    }
+    sdlfe::FrameShape shape = shape_ ? *shape_ : sdlfe::FrameShape{};
+    shape.menu = false;
+    shape.canvas_w = 0;
+    shape.canvas_h = 0;
+    if (logical_width > 0 && logical_height > 0) {
+      shape.frame_w = int(logical_width);
+      shape.frame_h = int(logical_height);
+    }
+    const auto fit = sdlfe::fit_rect(float(w), float(h), shape);
+    return {std::max(1U, unsigned(std::max(1.0f, fit.w))),
+            std::max(1U, unsigned(std::max(1.0f, fit.h)))};
+  }
+  vk::Renderer::MissionTargetPrepResult prepare_mission_targets_sync(
+      uint32_t target_width, uint32_t target_height) {
+    struct MissionTargetPrepOutcome {
+      vk::Renderer::MissionTargetPrepResult result{
+          vk::Renderer::MissionTargetPrepResult::ready};
+      std::exception_ptr failure{};
+    };
+    const auto prepare = [this, target_width, target_height]() -> MissionTargetPrepOutcome {
+      try {
+        const auto config = renderer_->mission_target_config(true);
+        return {renderer_->prepare_mission_targets(target_width, target_height, config), {}};
+      } catch (...) {
+        return {vk::Renderer::MissionTargetPrepResult::ready, std::current_exception()};
+      }
+    };
+    const auto outcome = worker_ ? worker_->call(prepare) : prepare();
+    if (outcome.failure)
+      std::rethrow_exception(outcome.failure);
+    return outcome.result;
+  }
+  void mark_mission_targets_unusable() {
+    mission_targets_unusable_ = true;
+    mission_targets_refused_ = true;
+    mission_targets_admitted_ = false;
+    mission_targets_device_generation_ = 0;
+    surface_normals_.preload_pending = false;
+    prepared_preload_pending_ = false;
+    first_world_preload_pending_ = false;
+    clear_producer_work(false);
+    drain();
+    scene_ = {};
+    invalidate_scene_bindings();
+    release_recycled_scenes();
+    scenery_drawn_.clear();
+    MW3_LOG(W,
+            "Core renderer: mandatory mission targets unusable after "
+            "device/target invalidation (out of video memory)\n");
+  }
   ::platform::MissionAdmission prepare_mission_scene(
       const ::platform::MissionIdentity& identity, bool world_loaded,
       uint32_t gameplay_width, uint32_t gameplay_height) override {
     VisualFloatScope fp_guard;
+    const bool same_mission =
+        identity.world_index == current_mission_identity_.world_index &&
+        identity.number == current_mission_identity_.number;
+    const bool had_admitted_live_mission =
+        mission_world_loaded_ && same_mission && !mission_targets_refused_ &&
+        !mission_targets_unusable_;
+    const bool generation_valid =
+        renderer_ && mission_targets_device_generation_ == device_generation_;
+    const bool in_place_resize =
+        world_loaded && had_admitted_live_mission && mission_targets_admitted_ &&
+        !reset_pending_ && generation_valid;
+    if (in_place_resize) {
+      if (gameplay_width > 0 && gameplay_height > 0) {
+        const auto [target_w, target_h] =
+            resolve_mission_target_extent(gameplay_width, gameplay_height);
+        const auto result = prepare_mission_targets_sync(target_w, target_h);
+        if (result == vk::Renderer::MissionTargetPrepResult::out_of_device_memory)
+          return ::platform::MissionAdmission::kOutOfVideoMemory;
+        mission_target_width_ = gameplay_width;
+        mission_target_height_ = gameplay_height;
+      }
+      return ::platform::MissionAdmission::kReady;
+    }
+    const bool mandatory_invalidated_mission =
+        world_loaded && had_admitted_live_mission && !benchmark_run_ &&
+        (reset_pending_ || !generation_valid || !mission_targets_admitted_);
     mission_targets_refused_ = false;
+    mission_targets_unusable_ = false;
     mission_world_loaded_ = world_loaded;
+    mission_targets_admitted_ = false;
+    mission_targets_device_generation_ = 0;
+    if (!world_loaded)
+      mission_target_width_ = mission_target_height_ = 0;
     apply_mission_changed_state(identity);
     if (!world_loaded) {
       release_prepared_mission_targets_sync();
@@ -1615,37 +1728,35 @@ public:
       return ::platform::MissionAdmission::kReady;
     }
     if (renderer_ && gameplay_width > 0 && gameplay_height > 0) {
-      if (reset_pending_)
+      if (reset_pending_) {
+        const bool saved_world_loaded = std::exchange(mission_world_loaded_, false);
         ensure_extent();
-      struct MissionTargetPrepOutcome {
-        vk::Renderer::MissionTargetPrepResult result{
-            vk::Renderer::MissionTargetPrepResult::ready};
-        std::exception_ptr failure{};
-      };
-      const auto prepare = [this, gameplay_width, gameplay_height]() -> MissionTargetPrepOutcome {
-        try {
-          const auto config = renderer_->mission_target_config(true);
-          return {renderer_->prepare_mission_targets(gameplay_width, gameplay_height, config), {}};
-        } catch (...) {
-          return {vk::Renderer::MissionTargetPrepResult::ready, std::current_exception()};
+        mission_world_loaded_ = saved_world_loaded;
+      }
+      const auto [target_w, target_h] =
+          resolve_mission_target_extent(gameplay_width, gameplay_height);
+      const auto result = prepare_mission_targets_sync(target_w, target_h);
+      if (result == vk::Renderer::MissionTargetPrepResult::out_of_device_memory) {
+        if (mandatory_invalidated_mission) {
+          mark_mission_targets_unusable();
+        } else {
+          mission_targets_refused_ = true;
+          surface_normals_.preload_pending = false;
+          prepared_preload_pending_ = false;
+          first_world_preload_pending_ = false;
+          clear_producer_work(false);
+          drain();
+          scene_ = {};
+          invalidate_scene_bindings();
+          release_recycled_scenes();
+          scenery_drawn_.clear();
         }
-      };
-      const auto outcome = worker_ ? worker_->call(prepare) : prepare();
-      if (outcome.failure)
-        std::rethrow_exception(outcome.failure);
-      if (outcome.result == vk::Renderer::MissionTargetPrepResult::out_of_device_memory) {
-        mission_targets_refused_ = true;
-        surface_normals_.preload_pending = false;
-        prepared_preload_pending_ = false;
-        first_world_preload_pending_ = false;
-        clear_producer_work(false);
-        drain();
-        scene_ = {};
-        invalidate_scene_bindings();
-        release_recycled_scenes();
-        scenery_drawn_.clear();
         return ::platform::MissionAdmission::kOutOfVideoMemory;
       }
+      mission_targets_admitted_ = true;
+      mission_targets_device_generation_ = device_generation_;
+      mission_target_width_ = gameplay_width;
+      mission_target_height_ = gameplay_height;
     }
     prepare_blast_sheets();
     prefetch_terrain_detail();
@@ -1706,6 +1817,9 @@ public:
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
     mission_targets_refused_ = false;
+    mission_targets_unusable_ = false;
+    mission_targets_admitted_ = false;
+    mission_targets_device_generation_ = 0;
     apply_mission_changed_state(identity);
     preload_mission_normal_textures();
     first_world_preload_pending_ = true;
@@ -1915,6 +2029,10 @@ public:
     // longer gates local lights on (non-campaign maps rely on this flag).
     mission_world_loaded_ = false;
     mission_targets_refused_ = false;
+    mission_targets_unusable_ = false;
+    mission_targets_admitted_ = false;
+    mission_targets_device_generation_ = 0;
+    mission_target_width_ = mission_target_height_ = 0;
     mission_changed(::platform::MissionIdentity{});
     release_prepared_mission_targets_sync();
     first_world_preload_pending_ = false;
@@ -2325,6 +2443,8 @@ public:
 
   void clear(bool color, uint8_t red, uint8_t green, uint8_t blue) override {
     ensure_extent();
+    if (mission_targets_unusable_)
+      return;
     if (color && lighting_.enabled && lighting_.suppress_sky)
       append_clear(true, 0, 0, 0);
     else
@@ -2335,7 +2455,11 @@ public:
     fog_ = {red / 255.0f, green / 255.0f, blue / 255.0f};
   }
   void begin_scene() override {
+    if (mission_targets_unusable_)
+      return;
     begin_scene_housekeeping();
+    if (mission_targets_unusable_)
+      return;
     // HUD source textures update during play. Bulk warmup belongs to loading
     // and this first world scene, after late player and IA assets arrive.
     if (first_world_preload_pending_ && !mission_targets_refused_) {
@@ -2349,13 +2473,22 @@ public:
     local_lights_begin();
   }
   void begin_canvas_scene() override {
+    if (mission_targets_unusable_)
+      return;
     begin_scene_housekeeping();
+    if (mission_targets_unusable_)
+      return;
     // Finish the preceding world's packets before dropping its snapshot. A
     // canvas has no world projection, but observed effects must survive it.
     local_active_ = false;
     local_native_.clear();
   }
   void end_scene() override {
+    if (mission_targets_unusable_) {
+      scene_ = {};
+      local_active_ = false;
+      return;
+    }
     // If any draws have already reached the renderer, keep the same fill
     // for the rest of this scene and publish its sample for the next one.
     const bool publish_after_submission = hemisphere_scene_submitted_;
@@ -2369,6 +2502,8 @@ public:
   }
 
   void begin_gameplay_world() override {
+    if (mission_targets_unusable_)
+      return;
     // Reduced world rendering needs the boundary in every lighting mode.
     // At 100% only flare composition defers implicit FXAA past the tint.
     if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100)
@@ -2377,12 +2512,18 @@ public:
     // A scene reset retires the backend at the next extent check.
     if (reset_pending_)
       ensure_extent();
+    if (mission_targets_unusable_)
+      return;
     pending_flare_view_.reset();
     submit_renderer_step([this] { renderer_->begin_gameplay_world(); });
     gameplay_frame_ = true;
   }
 
   void end_gameplay_world() override {
+    if (mission_targets_unusable_) {
+      gameplay_frame_ = false;
+      return;
+    }
     if (!gameplay_frame_ || producer_failed_)
       return;
     // Spectator frames may skip camera_draw_flares entirely.
@@ -2394,7 +2535,8 @@ public:
   }
 
   void capture_zoom_flare_depth(bool before_zoom, const ::platform::ProducerRect &rect) override {
-    if (!bridge_config_.lens_flare || !gameplay_frame_ || !pending_flare_view_ || producer_failed_ ||
+    if (mission_targets_unusable_ || !bridge_config_.lens_flare || !gameplay_frame_ ||
+        !pending_flare_view_ || producer_failed_ ||
         rect.width <= 0 || rect.height <= 0)
       return;
     const auto &canvas = pending_flare_view_->view.canvas;
@@ -2412,6 +2554,8 @@ public:
   void draw(Primitive primitive, const TLVertex *vertices, int count,
             const DrawState &state) override {
     require_producer_live();
+    if (mission_targets_unusable_)
+      return;
     if (state.blend && state.unsupported_blend)
       throw std::runtime_error(
           "Unsupported MW3 alpha blend factor pair: SRCBLEND=" +
@@ -2553,7 +2697,7 @@ public:
   }
 
   void clear_depth_rect(int left, int top, int right, int bottom) override {
-    if (right <= left || bottom <= top)
+    if (mission_targets_unusable_ || right <= left || bottom <= top)
       return;
     const float l = float(left), t = float(top), r = float(right),
                 b = float(bottom);
@@ -3342,7 +3486,11 @@ private:
     return read_back(&held_, &held_width_, &held_height_);
   }
   bool restore_frame() override {
+    if (mission_targets_unusable_)
+      return false;
     ensure_extent();
+    if (mission_targets_unusable_)
+      return false;
     if (held_.empty() || unsigned(held_width_) != scene_.width ||
         unsigned(held_height_) != scene_.height) {
       return false;
@@ -3679,6 +3827,11 @@ private:
       MW3_LOG(I, "Core lighting: capture display override hdr=%d\n", display_hdr_ ? 1 : 0);
     auto source = native_wsi_ ? sdl_surface(window_, window_state_tracker_)
                               : vk::Renderer::WindowSurface{};
+    // Never migrate GPU handles across a recreated device: invalidate the old
+    // device generation so mission targets must be reserved again before resuming.
+    ++device_generation_;
+    mission_targets_admitted_ = false;
+    mission_targets_device_generation_ = 0;
     renderer_ = std::make_unique<vk::Renderer>(
         vk::Renderer::ColorTarget::rgba8, std::move(source), quality_,
         !prepared_.empty() || geometry_mode_ != cc::geometry::Mode::legacy ||
@@ -3700,6 +3853,8 @@ private:
 
   void ensure_extent() {
     require_producer_live();
+    if (mission_targets_unusable_)
+      return;
     if (reset_pending_) {
       if (benchmark_run_ && benchmark_run_->armed()) {
         benchmark_run_->invalidate(benchmark_run_->next_frame(benchmark_time_.value_or(0)),
@@ -3732,6 +3887,20 @@ private:
       present_window_width_ = present_window_height_ = 0;
       reset_pending_ = false;
       apply_pending_test_switches();
+    }
+    if (mission_world_loaded_ && !mission_targets_refused_ &&
+        !mission_targets_unusable_ && renderer_ && !benchmark_run_ &&
+        (!mission_targets_admitted_ ||
+         mission_targets_device_generation_ != device_generation_)) {
+      const auto [target_w, target_h] =
+          resolve_mission_target_extent(mission_target_width_, mission_target_height_);
+      const auto result = prepare_mission_targets_sync(target_w, target_h);
+      if (result == vk::Renderer::MissionTargetPrepResult::out_of_device_memory) {
+        mark_mission_targets_unusable();
+        return;
+      }
+      mission_targets_admitted_ = true;
+      mission_targets_device_generation_ = device_generation_;
     }
     scene_.detail_settings = surface_detail_settings();
     {
@@ -3767,8 +3936,83 @@ private:
     }
     const auto fit = sdlfe::fit_rect(float(width), float(height),
                                      shape_ ? *shape_ : sdlfe::FrameShape{});
-    scene_.width = unsigned(std::max(1.0f, fit.w));
-    scene_.height = unsigned(std::max(1.0f, fit.h));
+    const unsigned next_width = unsigned(std::max(1.0f, fit.w));
+    const unsigned next_height = unsigned(std::max(1.0f, fit.h));
+    if (renderer_ && resident_width_ && resident_height_ &&
+        (next_width != resident_width_ || next_height != resident_height_)) {
+      if (worker_)
+        worker_->drain();
+      const bool frontend = scene_.frontend_canvas;
+      struct ResizeOutcome {
+        vk::Renderer::MissionTargetPrepResult result{
+            vk::Renderer::MissionTargetPrepResult::ready};
+        bool usable{true};
+        std::exception_ptr failure{};
+      };
+      const auto resize = [this, next_width, next_height, frontend]() -> ResizeOutcome {
+        try {
+          const auto result = renderer_->try_resize_target(next_width, next_height, frontend);
+          return {result, renderer_->has_usable_targets(), {}};
+        } catch (...) {
+          return {vk::Renderer::MissionTargetPrepResult::ready, true, std::current_exception()};
+        }
+      };
+      const auto outcome = worker_ ? worker_->call(resize) : resize();
+      if (outcome.failure)
+        std::rethrow_exception(outcome.failure);
+      if (outcome.result == vk::Renderer::MissionTargetPrepResult::out_of_device_memory) {
+        if (!outcome.usable && mission_world_loaded_ && !benchmark_run_) {
+          mark_mission_targets_unusable();
+          return;
+        }
+        MW3_LOG(W,
+                "Core renderer: resize to %ux%u refused (out of video memory); "
+                "keeping %ux%u\n",
+                next_width, next_height, resident_width_, resident_height_);
+        scene_.width = resident_width_;
+        scene_.height = resident_height_;
+        scene_.has_depth = true;
+        return;
+      }
+      scene_.width = next_width;
+      scene_.height = next_height;
+      scene_.has_depth = true;
+      append_clear(true, 0, 0, 0);
+      return;
+    }
+    if (renderer_ && (!resident_width_ || !resident_height_) &&
+        mission_world_loaded_ && !mission_targets_refused_ &&
+        !mission_targets_unusable_ && !benchmark_run_) {
+      if (worker_)
+        worker_->drain();
+      const bool frontend = scene_.frontend_canvas;
+      struct ResizeOutcome {
+        vk::Renderer::MissionTargetPrepResult result{
+            vk::Renderer::MissionTargetPrepResult::ready};
+        std::exception_ptr failure{};
+      };
+      const auto resize = [this, next_width, next_height, frontend]() -> ResizeOutcome {
+        try {
+          return {renderer_->try_resize_target(next_width, next_height, frontend), {}};
+        } catch (...) {
+          return {vk::Renderer::MissionTargetPrepResult::ready, std::current_exception()};
+        }
+      };
+      const auto outcome = worker_ ? worker_->call(resize) : resize();
+      if (outcome.failure)
+        std::rethrow_exception(outcome.failure);
+      if (outcome.result == vk::Renderer::MissionTargetPrepResult::out_of_device_memory) {
+        mark_mission_targets_unusable();
+        return;
+      }
+      scene_.width = next_width;
+      scene_.height = next_height;
+      scene_.has_depth = true;
+      append_clear(true, 0, 0, 0);
+      return;
+    }
+    scene_.width = next_width;
+    scene_.height = next_height;
     scene_.has_depth = true;
     if (scene_.width != resident_width_ || scene_.height != resident_height_) {
       if (worker_)
@@ -4571,6 +4815,11 @@ private:
   bool prepared_preload_pending_{true};
   bool first_world_preload_pending_{false};
   bool mission_targets_refused_{false};
+  bool mission_targets_unusable_{false};
+  bool mission_targets_admitted_{false};
+  std::uint64_t device_generation_{0};
+  std::uint64_t mission_targets_device_generation_{0};
+  uint32_t mission_target_width_{0}, mission_target_height_{0};
   // Texture memory lines printed after mission preloads; never reset (#518 checks).
   std::size_t texture_memory_log_count_{};
   bool logged_first_normal_trace_{false};

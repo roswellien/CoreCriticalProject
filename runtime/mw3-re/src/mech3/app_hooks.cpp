@@ -390,7 +390,10 @@ void Engine::vmode_toggle() {
   int32_t next = cur == 3 ? 5 : cur == 5 ? 6 : cur == 6 ? 7 : lo;
   if (zfix::options().any_resolution && cur >= 7 && cur < hi) next = cur + 1;
   if (next > hi) next = lo;
-  set_in_game_vmode(set_screen_mode(next));
+  if (!admit_in_game_vmode(next)) return;
+  const int32_t applied = set_screen_mode(next);
+  if (applied != next) return;
+  set_in_game_vmode(applied);
 }
 void Engine::pop_state(uint32_t arg) { app().pop(arg); }
 std::string Engine::peek_string(Handle p) {

@@ -444,6 +444,13 @@ class Engine : public zgame::AppHooks {
   // hooks below; Shift+V 0x004ab910, the next in the device's range.
   virtual int32_t set_screen_mode(int32_t mode);
   virtual void vmode_toggle();
+  // Unified gameplay resolution admission check (#1077): returns false when
+  // the renderer refuses the mode, before set_screen_mode / set_in_game_vmode
+  // / note_player_screen_choice can persist it.
+  virtual bool admit_in_game_vmode(int32_t mode) {
+    (void)mode;
+    return true;
+  }
   // zVideo's mode (0x00576c80, ECX the mode: its sizes, the surfaces and the
   // device made again; non-zero when that fails).
   virtual int32_t video_set_mode(int32_t mode) { return static_cast<int32_t>(unported("0x00576c80", {mode})); }
@@ -1055,6 +1062,9 @@ class Engine : public zgame::AppHooks {
   virtual bool mission_renderer_refused() { return false; }
   virtual bool mission_retry_renderer_admission() { return true; }
   virtual void mission_notify_renderer_refusal() {}
+  virtual bool mission_targets_unusable() { return false; }
+  virtual bool restoring_mission_loadout() { return false; }
+  virtual void recover_unusable_mission_targets() {}
   virtual bool mission_launch() { return unported("0x00491150", {}) != 0; }
   virtual void mission_cleanup(int32_t unload) { unported("0x00491780", {unload}); }
   // The mission ended now as a failure (0x0048fa80; not in multiplayer).

@@ -830,6 +830,10 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
 // surfaces and the device made again (0x00577cd0), here the screen at that
 // size. A mode zVideo does not know keeps the size it had.
 int32_t GameEngine::video_set_mode(int32_t mode) {
+  if (mission_world_loaded_ && !missions().failed && mode != menu_vmode() &&
+      mode != mission_admitted_vmode_) {
+    if (!admit_in_game_vmode(mode)) return -1;
+  }
   int32_t fw = 0, fh = 0, w = width_, h = height_;
   if (!mech3::vmode_size(mode, &fw, &fh) || !mech3::vmode_canvas(mode, &w, &h)) fw = w = width_, fh = h = height_;
   screen_size(w, h, fw, fh);
@@ -926,6 +930,11 @@ void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
   // first) draws only the key colour; it does not count as a frame drawn,
   // or the lab's held frame was dropped and the box shown over the key's
   // magenta.
+  if (mission_targets_unusable()) {
+    scene_drawn_ = layer_drawn_ = false;
+    layer_blank_ = true;
+    return;
+  }
   if (held_ && !scene_drawn_ && (!layer_drawn_ || layer_blank_) && p_.render && p_.screen && p_.render->restore_frame()) {
     p_.screen->cancel_menu_observation();
     p_.screen->overlay_16(buffer_.data(), width_, height_, width_ * 2, true, kLayerKey, nullptr, nullptr);
@@ -1018,7 +1027,7 @@ void GameEngine::video_clear_a(Handle rect) {
 // 0x00576cf0: the frame before the Core state draws. The exe's colour clear is off here (0x005777f0), depth
 // only. FIX (bug): with bug fixes on, the fog's colour fills what no draw covers (zmod::fog_frame_fill).
 void GameEngine::video_clear_b(Handle) {
-  if (!p_.render) return;
+  if (!p_.render || mission_targets_unusable()) return;
   uint8_t r, g, b;
   zmod::fog_frame_fill(&r, &g, &b);
   p_.render->clear(zfix::options().fixed, r, g, b);

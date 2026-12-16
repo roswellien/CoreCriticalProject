@@ -302,6 +302,10 @@ class Render3D {
     mission_scene_changed(identity, world_loaded);
     return MissionAdmission::kReady;
   }
+  // True when mandatory mission targets could not be reserved or rebuilt after
+  // a device/target-generation invalidation, leaving no valid mission targets
+  // until the engine unwinds cleanly at a safe frame boundary.
+  virtual bool mission_targets_unusable() const noexcept { return false; }
   // The Mech Lab preview: a briefing loads its mission before the Lab opens, but the
   // chassis on the turntable is not part of that mission's scene. While this is on, a
   // renderer lights it with its configured stock lighting instead of the mission's

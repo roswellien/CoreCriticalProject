@@ -293,6 +293,12 @@ bool CoreState::enter() {
   // Ours (#287): a spectator's launch has no vehicle by design (the arena's
   // seat), so only the pilot's absence sends it back to the menu.
   const bool no_vehicle = pilot != 0 && en.field32(pilot, 0x14) == 0;
+  if (en.mission_targets_unusable()) {
+    photo_mode.teardown();
+    en.recover_unusable_mission_targets();
+    a().replace(a().state(6), 0);
+    return true;
+  }
   if (en.mission_renderer_refused() || pilot == 0 || (no_vehicle && !launch_spectator())) {
     a().replace(a().state(2), 0);
     if (en.mission_renderer_refused()) return true;
@@ -531,6 +537,7 @@ void CoreState::restart_fixed_step(bool resuming) {
 }
 
 bool CoreState::frame() {
+    if (e().mission_targets_unusable()) return false;
     // Ours (#781): frozen and resume-transition frames bypass all simulation,
     // input, action lists, sound updates and HUD/message-box updates.
     if (photo_mode.state() != PhotoMode::State::kInactive) {
@@ -614,6 +621,7 @@ bool CoreState::frame() {
     en.message_box_quit_prompt(message_box_);
   }
   // The hardware path's, past its stop, is in its 2D with the HUD (W46).
+  if (en.mission_targets_unusable()) return false;
   if (renderer_ != kHardware || stop) en.vcall(message_box_, 0x00, {zgame::bits(en.frame_dt())});
   en.video_flip(0, 0, 0, 0);
   return false;
@@ -623,7 +631,20 @@ bool CoreState::frame() {
 // picks the drawing path again.
 bool CoreState::update() {
   Engine& en = e();
-  if (frame()) a().push(a().state(3), 0);
+  if (en.mission_targets_unusable()) {
+    photo_mode.teardown();
+    en.recover_unusable_mission_targets();
+    a().replace(a().state(6), 0);
+    return false;
+  }
+  const bool pause_requested = frame();
+  if (en.mission_targets_unusable()) {
+    photo_mode.teardown();
+    en.recover_unusable_mission_targets();
+    a().replace(a().state(6), 0);
+    return false;
+  }
+  if (pause_requested) a().push(a().state(3), 0);
   // Ours (#287): an arena match's log and end, after the frame's play; with the
   // fixed step it runs in each step instead (#485: its log records every
   // simulation update, and the match ends on the steps' time).

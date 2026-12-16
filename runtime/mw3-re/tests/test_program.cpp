@@ -33837,7 +33837,11 @@ struct ZoomVramFakeGpu : platform::Render3D {
   uint32_t last_target_h = 0;
   platform::MissionIdentity last_identity{};
   bool last_world_loaded = false;
+  bool targets_unusable = false;
+  int draw_calls_while_unusable = 0;
+  int present_calls_while_unusable = 0;
 
+  bool mission_targets_unusable() const noexcept override { return targets_unusable; }
   platform::MissionAdmission prepare_mission_scene(const platform::MissionIdentity& identity,
                                                    bool world_loaded,
                                                    uint32_t gameplay_width,
@@ -33849,6 +33853,7 @@ struct ZoomVramFakeGpu : platform::Render3D {
     last_target_h = gameplay_height;
     if (!world_loaded) {
       ++unload_calls;
+      targets_unusable = false;
       return platform::MissionAdmission::kReady;
     }
     ++loaded_calls;
@@ -33865,9 +33870,13 @@ struct ZoomVramFakeGpu : platform::Render3D {
   void clear(bool, uint8_t, uint8_t, uint8_t) override {}
   void begin_scene() override {}
   void end_scene() override {}
-  void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+  void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {
+    if (targets_unusable) ++draw_calls_while_unusable;
+  }
   void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
-  void present() override {}
+  void present() override {
+    if (targets_unusable) ++present_calls_while_unusable;
+  }
 };
 }  // namespace
 
@@ -34283,4 +34292,417 @@ TEST(zoom_vram_same_id_reload_drops_stale_refusal) {
     app.exit_instance();
     mech3::set_app(nullptr);
   }
+}
+
+TEST(zoom_vram_shift_v_rejection_preserves_mode_and_succeeds_after_retry) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_shift_v_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  struct SpyEngine : mech3::GameEngine {
+    using GameEngine::GameEngine;
+    int set_screen_mode_calls = 0;
+    int set_in_game_vmode_calls = 0;
+    int32_t set_screen_mode(int32_t mode) override {
+      ++set_screen_mode_calls;
+      return GameEngine::set_screen_mode(mode);
+    }
+    void set_in_game_vmode(int32_t v) override {
+      ++set_in_game_vmode_calls;
+      GameEngine::set_in_game_vmode(v);
+    }
+  };
+  int box_count = 0;
+  std::string last_box;
+  bool rejected_cleanly = false;
+  bool succeeded_after_rejection = false;
+  bool repeated_resize_ok = false;
+  {
+    SpyEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      last_box = engine.last_box_text;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 auto_launch
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int stage = 0;
+    int32_t mode_before = -1;
+    int w_before = 0, h_before = 0;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      if (stage == 0) {
+        mode_before = engine.vmode();
+        w_before = engine.buffer_width();
+        h_before = engine.buffer_height();
+        const int screen_calls_before = engine.set_screen_mode_calls;
+        const int in_game_calls_before = engine.set_in_game_vmode_calls;
+        gpu.refuse_remaining = 1;
+        engine.vmode_toggle();  // Shift+V rejected before nested setters run
+        rejected_cleanly = (engine.vmode() == mode_before &&
+                            engine.in_game_vmode() == mode_before &&
+                            engine.buffer_width() == w_before &&
+                            engine.buffer_height() == h_before &&
+                            engine.set_screen_mode_calls == screen_calls_before &&
+                            engine.set_in_game_vmode_calls == in_game_calls_before &&
+                            !engine.mission_renderer_refused() &&
+                            mech3::mech_mission_player() != nullptr);
+        stage = 1;
+      } else if (stage == 1) {
+        // Success after rejection: Shift+V now advances mode cleanly.
+        engine.vmode_toggle();
+        const int32_t mode_after_1 = engine.vmode();
+        succeeded_after_rejection = (mode_after_1 != mode_before &&
+                                     engine.in_game_vmode() == mode_after_1 &&
+                                     !engine.mission_renderer_refused());
+        // Repeated Shift+V resize advances again.
+        engine.vmode_toggle();
+        const int32_t mode_after_2 = engine.vmode();
+        repeated_resize_ok = (mode_after_2 != mode_after_1 &&
+                              engine.in_game_vmode() == mode_after_2 &&
+                              app.current() == &mech3::states().core);
+        stage = 2;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return stage >= 2; };
+    pump.limit = 2000;
+    app.run(pump);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(rejected_cleanly);
+  EXPECT(succeeded_after_rejection);
+  EXPECT(repeated_resize_ok);
+  EXPECT(box_count == 1);
+  EXPECT(last_box == mech3::GameEngine::kResizeVramWarning);
+}
+
+TEST(zoom_vram_options_menu_rejection_and_pause_resume_keep_accepted_mode) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_options_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  struct SpyEngine : mech3::GameEngine {
+    using GameEngine::GameEngine;
+    int set_in_game_vmode_calls = 0;
+    void set_in_game_vmode(int32_t v) override {
+      ++set_in_game_vmode_calls;
+      GameEngine::set_in_game_vmode(v);
+    }
+  };
+  int box_count = 0;
+  bool menu_rejected = false;
+  bool pause_resumed_old = false;
+  bool menu_accepted_after_retry = false;
+  bool pause_resumed_new = false;
+  const bool saved_any_res = zfix::options().any_resolution;
+  zfix::options().any_resolution = true;
+  {
+    SpyEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    engine.set_in_game_vmode(6);
+    mech3::GameEngine::Launch l;  // c1m1 auto_launch
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int stage = 0;
+    int32_t accepted_mode = 6;
+    int32_t candidate_mode = 7;
+    engine.on_present = [&](int) {
+      if (stage == 0 && app.current() == &mech3::states().core) {
+        accepted_mode = engine.in_game_vmode();
+        candidate_mode = (accepted_mode == 6) ? 7 : 6;
+        // Open PauseState, then test GfxAudioScreen::apply rejection & PauseState::resume.
+        stage = 1;
+        app.push(app.state(3), 0);
+      } else if (stage == 1 && app.current() == &mech3::states().pause) {
+        stage = 2;
+        auto gfx = std::make_unique<mech3::GfxAudioScreen>(engine, 0);
+        gfx->apply(0);
+        gfx->resolution.select_each_value(candidate_mode);
+        const int calls_before = engine.set_in_game_vmode_calls;
+        gpu.refuse_remaining = 1;
+        gfx->apply(1);
+        menu_rejected = (engine.in_game_vmode() == accepted_mode &&
+                         engine.set_in_game_vmode_calls == calls_before &&
+                         gfx->resolution.selected_value() == accepted_mode &&
+                         !engine.mission_renderer_refused());
+        // Simulate returning from options to PauseState::resume: must use accepted_mode.
+        engine.set_screen_mode(engine.menu_vmode());
+        mech3::states().pause.resume(1);
+        pause_resumed_old = (engine.vmode() == accepted_mode &&
+                             engine.in_game_vmode() == accepted_mode);
+        // Success after rejection: selecting candidate_mode now succeeds.
+        gfx->resolution.select_each_value(candidate_mode);
+        gfx->apply(1);
+        menu_accepted_after_retry = (engine.in_game_vmode() == candidate_mode &&
+                                     engine.set_in_game_vmode_calls == calls_before + 1);
+        engine.set_screen_mode(engine.menu_vmode());
+        mech3::states().pause.resume(1);
+        pause_resumed_new = (engine.vmode() == candidate_mode &&
+                             engine.in_game_vmode() == candidate_mode);
+        stage = 3;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return stage >= 3; };
+    pump.limit = 2000;
+    app.run(pump);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zfix::options().any_resolution = saved_any_res;
+  EXPECT(menu_rejected);
+  EXPECT(pause_resumed_old);
+  EXPECT(menu_accepted_after_retry);
+  EXPECT(pause_resumed_new);
+  EXPECT(box_count == 1);
+}
+
+TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_autolaunch) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_unusable_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  bool reentered_load_cleanly = false;
+  bool campaign_before_present = false;
+  bool campaign_after_present = false;
+  bool op_unchanged = false;
+  bool mission_unchanged = false;
+  bool score_unchanged = false;
+  bool slot_mech_unchanged = false;
+  bool store_unchanged = false;
+  bool menu_canvas_restored = false;
+  bool photo_inactive = false;
+  bool targets_cleared_after_recovery = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    int stage = 0;
+    int idle_load_frames = 0;
+    int32_t op_before = -1, mission_before = -1, score_before = -1, slot_mech_before = -1;
+    size_t store_before = 0;
+    engine.on_present = [&](int) {
+      if (stage == 0 && app.current() == &mech3::states().main && mech3::main_menu()) {
+        stage = 1;
+        const_cast<mech3::MainMenu*>(mech3::main_menu())->buttons[1].on_left_up();  // NEW CAMPAIGN
+      } else if (stage == 1) {
+        auto* ps = dynamic_cast<mech3::PilotState*>(app.current());
+        if (!ps || !ps->screen) return;
+        stage = 2;
+        ps->screen->new_bar.set_text("UnusablePilot");
+        ps->screen->new_bar.on_return();
+        ps->screen->on_button(0x18, 0, 0);  // ACCEPT
+      } else if (stage == 2) {
+        mech3::BriefingScreen* b = mech3::briefing_screen();
+        if (!b || app.current() != &mech3::states().load || !b->loaded) return;
+        stage = 3;
+        b->on_button(mech3::BriefingScreen::kBtnLaunch, 0, 0);
+      } else if (stage == 3 && app.current() == &mech3::states().core) {
+        // Snapshot campaign state immediately before simulated failure in Core
+        // (Launch itself mutates campaign state on entry).
+        auto* c = mech3::current_pilot() ? mech3::current_pilot()->campaign() : nullptr;
+        if (c) {
+          campaign_before_present = true;
+          op_before = c->operation();
+          mission_before = c->mission_number();
+          score_before = c->c4;
+          slot_mech_before = c->slot.mech;
+          store_before = c->store.items.size();
+        }
+        stage = 4;
+        // Signal unusable prior targets through platform::Render3D so the test
+        // exercises the real renderer-to-engine refusal and recovery path.
+        gpu.targets_unusable = true;
+      } else if (stage == 4) {
+        mech3::BriefingScreen* b = mech3::briefing_screen();
+        if (!b || app.current() != &mech3::states().load || !b->loaded) return;
+        if (++idle_load_frames < 3) return;  // verify automatic launch stays suppressed
+        stage = 5;
+        reentered_load_cleanly = (app.current() == &mech3::states().load &&
+                                  b->launch_btn.enabled != 0 &&
+                                  mech3::mech_mission_player() == nullptr);
+        menu_canvas_restored = (engine.vmode() == engine.menu_vmode());
+        photo_inactive = (mech3::states().core.photo_mode.state() ==
+                          mech3::PhotoMode::State::kInactive);
+        targets_cleared_after_recovery =
+            (!gpu.targets_unusable && !engine.mission_targets_unusable());
+        auto* c = mech3::current_pilot() ? mech3::current_pilot()->campaign() : nullptr;
+        campaign_after_present = (c != nullptr);
+        if (c) {
+          op_unchanged = (c->operation() == op_before);
+          mission_unchanged = (c->mission_number() == mission_before);
+          score_unchanged = (c->c4 == score_before);
+          slot_mech_unchanged = (c->slot.mech == slot_mech_before);
+          store_unchanged = (c->store.items.size() == store_before);
+        }
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return stage >= 5; };
+    pump.limit = 4000;
+    app.run(pump);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(reentered_load_cleanly);
+  EXPECT(campaign_before_present);
+  EXPECT(campaign_after_present);
+  EXPECT(op_unchanged);
+  EXPECT(mission_unchanged);
+  EXPECT(score_unchanged);
+  EXPECT(slot_mech_unchanged);
+  EXPECT(store_unchanged);
+  EXPECT(menu_canvas_restored);
+  EXPECT(photo_inactive);
+  EXPECT(targets_cleared_after_recovery);
+  EXPECT(gpu.draw_calls_while_unusable == 0);
+  EXPECT(gpu.present_calls_while_unusable == 0);
+  EXPECT(gpu.unload_calls >= 1);
+  EXPECT(box_count >= 1);
+}
+
+TEST(zoom_vram_three_mission_reloads_with_resize_rejection_and_recovery) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_three_reloads_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  uint64_t prev_gen = 0;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.index = 0;
+    l.number = 1;
+    l.auto_launch = false;
+    engine.set_launch(l);
+    engine.geometry_init("zbd;zbd\\c1");
+    for (int reload = 0; reload < 3; ++reload) {
+      engine.missions_reset(0x6098d0);
+      engine.missions_start(0x6098d0);
+      EXPECT(!engine.mission_renderer_refused());
+      EXPECT(engine.mission_generation() > prev_gen);
+      prev_gen = engine.mission_generation();
+      if (reload == 0) {
+        const int32_t before = engine.in_game_vmode();
+        gpu.refuse_remaining = 1;
+        EXPECT(!engine.admit_in_game_vmode(before == 6 ? 7 : 6));
+        EXPECT(engine.in_game_vmode() == before);
+        EXPECT(!engine.mission_renderer_refused());
+      } else if (reload == 1) {
+        const int32_t next = engine.in_game_vmode() == 6 ? 7 : 6;
+        EXPECT(engine.admit_in_game_vmode(next));
+      }
+      engine.mission_cleanup(1);
+      EXPECT(!engine.mission_renderer_refused());
+    }
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(gpu.unload_calls >= 3);
+  EXPECT(gpu.loaded_calls == 5);  // 3 loads + 1 rejected resize + 1 accepted resize
+  EXPECT(box_count == 1);
 }

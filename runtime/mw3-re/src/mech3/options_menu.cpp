@@ -499,7 +499,12 @@ void GfxAudioScreen::apply(int32_t to_options) {
   e.set_sound_lod(sound.selected_value());
   e.set_object_lod(level_of(detail.selected_value()));
   e.set_effects_level(level_of(effects.value_at(effects.index)));
-  e.set_in_game_vmode(resolution.selected_value());
+  const int32_t picked_vmode = resolution.selected_value();
+  if (e.admit_in_game_vmode(picked_vmode)) {
+    e.set_in_game_vmode(picked_vmode);
+  } else {
+    resolution.select_each_value(e.in_game_vmode());
+  }
   if (e.hw_card_flag() && e.install_options(0xff)) {
     flags = lighting.selected_value() ? flags | 1 : flags & ~1;
     e.set_gfx_flags(flags);

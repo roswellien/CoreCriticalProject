@@ -322,10 +322,17 @@ class GameEngine : public Engine {
   bool mission_renderer_refused() override;
   bool mission_retry_renderer_admission() override;
   void mission_notify_renderer_refusal() override;
+  bool admit_in_game_vmode(int32_t mode) override;
+  bool mission_targets_unusable() override;
+  bool restoring_mission_loadout() override { return restoring_mission_loadout_; }
+  void recover_unusable_mission_targets() override;
+  void note_mission_targets_unusable();
   bool mission_launch_refused_exit() const { return mission_launch_refused_exit_; }
   uint64_t mission_generation() const { return mission_generation_; }
   static constexpr const char* kMissionVramWarning =
       "Not enough video memory to load this mission. Close other applications or disable optional texture packs, then try again.";
+  static constexpr const char* kResizeVramWarning =
+      "Not enough video memory for the requested resolution. Keeping the current resolution.";
   bool mission_launch() override;
   void mission_cleanup(int32_t unload) override;
   void replace_state(int32_t n) override;
@@ -767,6 +774,7 @@ class GameEngine : public Engine {
   PhotoMode* photo_mode_ = nullptr;
   // The 2D buffer at the canvas (w x h), the viewport, the window at the 3D frame (video_open, video_set_mode).
   void screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h);
+  void resolve_vmode_target_size(int32_t mode, uint32_t* width, uint32_t* height);
   void resolve_mission_target_size(uint32_t* width, uint32_t* height);
   void clear_mission_admission(bool notify_renderer);
   Platform p_;
@@ -774,10 +782,14 @@ class GameEngine : public Engine {
   int32_t mission_identity_type_ = 0;
   int32_t mission_identity_index_ = 0;
   int32_t mission_identity_number_ = 0;
+  int32_t mission_admitted_vmode_ = -1;
   bool mission_world_loaded_ = false;
   bool mission_renderer_refused_ = false;
   bool mission_renderer_warning_pending_ = false;
   bool mission_launch_refused_exit_ = false;
+  bool mission_targets_unusable_ = false;
+  bool suppress_next_load_autolaunch_ = false;
+  bool restoring_mission_loadout_ = false;
   bool network_on_ = false;  // the app's +0x1bd (0x0047fc40)
   int lobby_entries_ = 0;    // ours: the lobby's entries (multiplayer_switch), for the tests
   std::string command_line_;

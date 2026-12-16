@@ -502,7 +502,9 @@ void BriefingScreen::set_loaded(bool on) {
   replay_btn.enable(replay);
   loaded = on ? 1 : 0;
   if (loaded) loading.hide();
-  if (loaded) lance_loadouts();
+  // On renderer recovery the lance is already equipped. Fitting again would
+  // take a second set of mechs from the store or clear the selected slots.
+  if (loaded && !e.restoring_mission_loadout()) lance_loadouts();
   if (refused) {
     admission_ui_states()[this].suppress_launch_key = true;
     e.input_clear();
