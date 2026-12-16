@@ -129,6 +129,7 @@ Source: "launcher-mw3re-installation.json"; DestDir: "{app}"; DestName: "launche
 
 ; The launcher update also repairs the existing installation's planner.
 Source: "{#PublishDirectory}\Planner\mw3_re_launch.py"; DestDir: "{app}\Planner"; Flags: ignoreversion
+Source: "{#PublishDirectory}\Planner\build_stock_headlights.py"; DestDir: "{app}\Planner"; Flags: ignoreversion
 Source: "{#PublishDirectory}\Planner\prepared_skin_packs.py"; DestDir: "{app}\Planner"; Flags: ignoreversion
 Source: "{#PublishDirectory}\Planner\prepared_mech_packs.py"; DestDir: "{app}\Planner"; Flags: ignoreversion
 Source: "{#PublishDirectory}\Planner\content_capabilities.py"; DestDir: "{app}\Planner"; Flags: ignoreversion
