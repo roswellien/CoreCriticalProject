@@ -33,6 +33,75 @@ builder = load_release_module("build_mod_tools")
 setup = load_release_module("setup_mod_tools")
 
 
+class InstallerBundleTests(unittest.TestCase):
+    launcher = ROOT / "tools/mw3-remaster-launcher"
+
+    def read(self, name):
+        return (self.launcher / name).read_text(encoding="utf-8")
+
+    def inno_sections(self, **options):
+        """Select compile-time branches; leave source/flag checks to the caller."""
+        selected = []
+        stack = []
+        active = True
+        for line in self.read("installer.iss").splitlines():
+            directive = re.match(r"#(ifdef|ifndef) (\w+)", line)
+            if directive:
+                kind, name = directive.groups()
+                condition = bool(options.get(name, False))
+                if kind == "ifndef":
+                    condition = not condition
+                stack.append((active, condition))
+                active = active and condition
+            elif line.startswith("#elif defined("):
+                parent, previous = stack[-1]
+                condition = not previous and bool(options.get(line[14:-1], False))
+                stack[-1] = (parent, previous or condition)
+                active = parent and condition
+            elif line == "#else":
+                parent, previous = stack[-1]
+                active = parent and not previous
+                stack[-1] = (parent, True)
+            elif line == "#endif":
+                active = stack.pop()[0]
+            elif active:
+                selected.append(line)
+        self.assertEqual(stack, [])
+        sections = {}
+        section = ""
+        for line in selected:
+            if re.fullmatch(r"\[\w+\]", line):
+                section = line
+            else:
+                sections.setdefault(section, []).append(line)
+        return {name: "\n".join(lines) for name, lines in sections.items()}
+
+    def test_inno_owned_cleanup_and_required_payloads(self):
+        for studio in (False, True):
+            for runtime_only in (False, True):
+                with self.subTest(studio=studio, runtime_only=runtime_only):
+                    sections = self.inno_sections(IncludeModStudio=studio,
+                        NativePreviewUpgradeOnly=runtime_only, NativePreviewIncluded=runtime_only,
+                        WindowsSigning=True, ModToolsWheelInclude=True)
+                    for section in ("[InstallDelete]", "[UninstallDelete]"):
+                        cleanup = sections.get(section, "")
+                        self.assertNotIn("ModStudio", cleanup)
+                        self.assertNotIn("ModTools", cleanup)
+                        self.assertNotIn("Studio-backup-", cleanup)
+                        entries = "\n".join(line for line in cleanup.splitlines() if line.startswith("Type:"))
+                        self.assertNotRegex(entries, r"(?i)(packs|projects|settings|PlannerPython)")
+                    code = sections["[Code]"]
+                    self.assertEqual("Studio-backup-" in code, not runtime_only)
+                    if not runtime_only:
+                        self.assertIn("MoveFileExW(ModStudioDir, BackupModStudioDir, 0)", code)
+                        self.assertIn("MoveFileExW(ModToolsDir, BackupModToolsDir, 0)", code)
+                        self.assertIn("MoveFileExW(BackupModStudioDir, ModStudioDir, 0)", code)
+                        self.assertNotIn("DelTree(", code)
+                    link = r'Type: files; Name: "{group}\Core Critical Mod Studio.lnk"'
+                    self.assertEqual(link in sections.get("[InstallDelete]", ""),
+                                     not studio and not runtime_only)
+
+
 class ReleaseToolsTests(unittest.TestCase):
     def test_package_exact_inventory_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as temporary:
