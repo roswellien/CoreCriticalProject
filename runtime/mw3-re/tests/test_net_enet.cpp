@@ -542,6 +542,25 @@ TEST(net_enet_dedicated_zero_occupancy_and_discovery) {
   browser.t->stop_search();
 }
 
+TEST(net_enet_dedicated_full_at_transport_limit) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Capacity";
+  desc.max_players = sdlfe::kDedicatedMaxPlayers;
+  EXPECT(server.t->host_dedicated(desc));
+  std::vector<std::unique_ptr<Machine>> clients;
+  for (uint32_t i = 0; i < desc.max_players; ++i) {
+    clients.push_back(std::make_unique<Machine>(dedicated_client_options(&server)));
+    EXPECT(clients.back()->t->join(at(*server.t)));
+    const std::string name = "Pilot" + std::to_string(i);
+    EXPECT(clients.back()->t->create_player(name, name) != 0);
+    for (const auto& client : clients) client->t->service(0);
+  }
+  Machine extra(dedicated_client_options(&server));
+  EXPECT(!extra.t->join(at(*server.t)));
+  EXPECT(extra.t->last_refusal() == znet::RefusalReason::kFull);
+}
+
 TEST(net_enet_dedicated_two_clients_roster_full_retry_and_reuse) {
   Machine server;
   znet::SessionDesc desc;

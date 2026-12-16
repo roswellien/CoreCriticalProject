@@ -308,7 +308,7 @@ EnetTransport::EnetTransport(NetOptions o) : impl_(std::make_unique<Impl>()) {
   ENetAddress a{};
   if (enet_address_set_host(&a, o.bind.c_str()) != 0) return;
   a.port = o.port;
-  impl_->host = enet_host_create(&a, 64, 2, 0, 0);  // players and joins in progress
+  impl_->host = enet_host_create(&a, kDedicatedMaxPlayers + kDedicatedMaxPendingPeers, 2, 0, 0);  // players and joins in progress
   host_ = impl_->host;
   if (!impl_->host) return;
   // A search's probe to our game port: answered here, before ENet reads it.

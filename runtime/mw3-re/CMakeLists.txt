@@ -1063,7 +1063,7 @@ if(NOT EMSCRIPTEN)
     endif()
   endif()
 endif()
-if(SDL3_FOUND)
+if(NOT EMSCRIPTEN AND SDL3_FOUND)
   # Platform implementations on SDL (docs/program.md): window and message
   # pump, input, render3d, sound, music; the debug world loader.
   add_library(mw3sdl STATIC
