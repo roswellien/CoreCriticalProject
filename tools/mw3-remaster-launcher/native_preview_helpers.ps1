@@ -325,8 +325,9 @@ function Invoke-ApplicationSigning {
         }
         -not $excluded
     })
+    $global:LASTEXITCODE = 0
     & $SignScript -File $peFiles -SignTool $WindowsSignTool -Dlib $SigningDlib -Metadata $SigningMetadata -ReceiptPath $ReceiptPath
-    if ($LASTEXITCODE) { throw 'Application signing failed' }
+    if ($global:LASTEXITCODE -ne 0) { throw 'Application signing failed' }
     & $assertStagedSitePackages
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $VerifiedPeHashes
 }

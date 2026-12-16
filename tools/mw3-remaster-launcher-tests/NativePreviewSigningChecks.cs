@@ -110,6 +110,8 @@ param([string[]]$File, $SignTool, $Dlib, $Metadata, $ReceiptPath)
 [IO.File]::WriteAllLines($ReceiptPath, [string[]]$File)
 if ($SignTool -eq 'tamper') {
     Add-Content -LiteralPath (Join-Path ([IO.Path]::GetDirectoryName($File[0])) 'Tools/ModTools/site-packages/PIL/__init__.py') -Value 'tampered while signing'
+} elseif ($SignTool -eq 'exit-nonzero') {
+    exit 7
 }
 """, new UTF8Encoding(false));
         File.WriteAllText(harness, $$"""
@@ -163,8 +165,12 @@ switch ($Case) {
         $signingInventory = $null
         $signingSite = ''
     }
+    'stale-lastexitcode' {
+        & cmd.exe /c exit 9
+        if ($global:LASTEXITCODE -ne 9) { throw 'Expected stale native exit code 9 before signing' }
+    }
 }
-$signTool = if ($Case -eq 'signer-tamper') { 'tamper' } else { 'unused' }
+$signTool = if ($Case -eq 'signer-tamper') { 'tamper' } elseif ($Case -eq 'signer-exit-nonzero') { 'exit-nonzero' } else { 'unused' }
 Invoke-ApplicationSigning -PublishDirectory $Root -VerifiedPeHashes $pins -WheelInventory $signingInventory -SitePackagesRoot $signingSite -SignScript '{{EscapeSingleQuoted(captureSigner)}}' -WindowsSignTool $signTool -SigningDlib 'unused' -SigningMetadata 'unused' -ReceiptPath ($Root + '.signer-inputs')
 if ($Case -eq 'strict') { Assert-AllBinariesSigned -Root $Root }
 else { Assert-AllBinariesSigned -Root $Root -VerifiedPeHashes $pins }
@@ -181,22 +187,25 @@ foreach ($key in $inventory.Files.Keys) {
 }
 """, new UTF8Encoding(false));
 
-        var cases = new[] { "valid", "no-wheel-valid", "no-wheel-omitted", "wrong-pin", "strict",
+        var cases = new[] { "valid", "stale-lastexitcode", "no-wheel-valid", "no-wheel-omitted", "wrong-pin", "strict",
             "tampered-pe", "tampered-module", "missing-module", "extra-module", "renamed-pe",
             "case-renamed-module", "extra-tool-pe", "unsigned-unrelated", "linked-tools", "signer-tamper",
-            "root-without-inventory", "inventory-without-root", "inventory-with-blank-root",
+            "signer-exit-nonzero", "root-without-inventory", "inventory-without-root", "inventory-with-blank-root",
             "wrong-root-matching-files", "omitted-with-staged-site-packages" };
         foreach (var name in cases)
         {
             var root = Path.Combine(directory, name);
             var run = RunPowerShellFile(powerShell, harness, "-Case", name, "-Root", root);
-            var expectPass = name is "valid" or "no-wheel-valid" or "no-wheel-omitted";
+            var expectPass = name is "valid" or "stale-lastexitcode" or "no-wheel-valid" or "no-wheel-omitted";
             Check((run.ExitCode == 0) == expectPass,
                 $"Wheel gate case '{name}' had the wrong result: " + run.FormatOutput());
             var inputs = root + ".signer-inputs";
             if (expectPass)
                 Check(File.ReadAllLines(inputs).SequenceEqual(new[] { Path.Combine(root, "launcher.exe") }),
                     $"Application signer received unexpected files for '{name}'.");
+            else if (name is "signer-exit-nonzero")
+                Check(File.Exists(inputs) && File.ReadAllLines(inputs).SequenceEqual(new[] { Path.Combine(root, "launcher.exe") }),
+                    $"Nonzero-exit signer case '{name}' did not reach the mock signer with expected files.");
             else if (name is not "strict" and not "unsigned-unrelated" and not "signer-tamper")
                 Check(!File.Exists(inputs), $"Invalid tools '{name}' reached the signer.");
         }
