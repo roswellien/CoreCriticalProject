@@ -17,7 +17,9 @@
 #include <enet/enet.h>
 
 #include "check.h"
+#include "frontend/sdl/dedicated_session.h"
 #include "frontend/sdl/net_enet.h"
+#include "mech3/mp_version.h"
 
 namespace {
 using sdlfe::EnetTransport;
@@ -404,4 +406,640 @@ TEST(net_enet_probes_are_padded_and_limited) {
   probe(game, 128);
   EXPECT(answers(150, nullptr) == 1);  // the next second: answered again
   enet_socket_destroy(s);
+}
+
+namespace {
+
+NetOptions dedicated_client_options(Machine* server) {
+  NetOptions o = loopback();
+  o.dedicated_client = true;
+  o.while_waiting = [server] { server->t->service(1), server->drain(); };
+  return o;
+}
+
+bool same_roster(const std::vector<znet::Transport::Member>& a,
+                 const std::vector<znet::Transport::Member>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].id != b[i].id || a[i].short_name != b[i].short_name ||
+        a[i].long_name != b[i].long_name) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct WireBuilder {
+  std::vector<uint8_t> bytes;
+  void u8(uint8_t v) { bytes.push_back(v); }
+  void u32(uint32_t v) {
+    for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<uint8_t>(v >> (8 * i)));
+  }
+  void str(const std::string& s) {
+    u32(static_cast<uint32_t>(s.size()));
+    bytes.insert(bytes.end(), s.begin(), s.end());
+  }
+};
+
+// Lightweight raw ENet client for adversarial/protocol tests on loopback.
+struct RawPeer {
+  ENetHost* host = nullptr;
+  ENetPeer* peer = nullptr;
+  bool connected = false;
+  bool disconnected = false;
+  std::vector<std::vector<uint8_t>> received;
+
+  RawPeer() {
+    if (enet_initialize() != 0) return;
+    ENetAddress bind{};
+    enet_address_set_host(&bind, "127.0.0.1");
+    bind.port = 0;
+    host = enet_host_create(&bind, 4, 2, 0, 0);
+  }
+  ~RawPeer() {
+    if (host) {
+      if (peer) enet_peer_reset(peer);
+      enet_host_destroy(host);
+    }
+  }
+  bool connect(uint16_t port) {
+    if (!host) return false;
+    ENetAddress target{};
+    enet_address_set_host(&target, "127.0.0.1");
+    target.port = port;
+    peer = enet_host_connect(host, &target, 2, 0);
+    connected = false;
+    disconnected = false;
+    return peer != nullptr;
+  }
+  void send_reliable(const std::vector<uint8_t>& frame) {
+    if (!peer) return;
+    ENetPacket* pkt = enet_packet_create(frame.data(), frame.size(), ENET_PACKET_FLAG_RELIABLE);
+    enet_peer_send(peer, 0, pkt);
+    enet_host_flush(host);
+  }
+  void service_once() {
+    if (!host) return;
+    ENetEvent ev;
+    while (enet_host_service(host, &ev, 1) > 0) {
+      if (ev.type == ENET_EVENT_TYPE_CONNECT) {
+        connected = true;
+      } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+        received.emplace_back(ev.packet->data, ev.packet->data + ev.packet->dataLength);
+        enet_packet_destroy(ev.packet);
+      } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+        disconnected = true;
+        peer = nullptr;
+      }
+    }
+    enet_host_flush(host);
+  }
+};
+
+}  // namespace
+
+TEST(net_enet_dedicated_zero_occupancy_and_discovery) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Dedicated Zero";
+  desc.max_players = 2;
+  desc.user[0] = 1;
+  EXPECT(server.t->host_dedicated(desc));
+  EXPECT(server.t->session_mode() == znet::SessionMode::kDedicatedServer);
+  EXPECT(server.t->session_desc().user[1] == mech3::kGameVersion);
+  EXPECT(server.t->create_player("HostPilot", "HostPilot") == 0);
+  EXPECT(!server.t->is_host(1));
+
+  std::vector<znet::Transport::Member> roster;
+  EXPECT(server.t->players(&roster) && roster.empty());
+
+  Machine browser;
+  browser.t->search_port = server.t->discovery_port();
+  browser.t->lan_address = "127.0.0.1";
+  std::vector<znet::FoundGame> lan;
+  for (int i = 0; i < 200 && lan.empty(); ++i) {
+    EXPECT(browser.t->find_sessions("", &lan) == znet::kOk);
+    server.t->service(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT(lan.size() == 1 && lan[0].desc.name == "Dedicated Zero" && lan[0].players == 0 &&
+         lan[0].desc.max_players == 2 && lan[0].desc.user[1] == mech3::kGameVersion &&
+         lan[0].address == at(*server.t));
+
+  // A welcomed-but-unregistered peer must not be counted by discovery.
+  Machine pending(dedicated_client_options(&server));
+  EXPECT(pending.t->join(at(*server.t)));
+  EXPECT(pending.t->session_mode() == znet::SessionMode::kDedicatedServer);
+  browser.t->stop_search();
+  std::vector<znet::FoundGame> direct;
+  for (int i = 0; i < 200 && direct.empty(); ++i) {
+    EXPECT(browser.t->find_sessions(at(*server.t), &direct) == znet::kOk);
+    server.t->service(1);
+    pending.t->service(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT(direct.size() == 1 && direct[0].players == 0 && direct[0].desc.max_players == 2);
+  browser.t->stop_search();
+}
+
+TEST(net_enet_dedicated_welcome_name) {
+  const std::vector<std::string> names = {"", "   ", "X\nY", std::string("A\0B", 3),
+                                          std::string(64, 'x'), std::string(63, 'y')};
+  for (const std::string& name : names) {
+    RawPeer server;
+    EXPECT(server.host != nullptr);
+    if (!server.host) return;
+    NetOptions opts = loopback();
+    opts.dedicated_client = true;
+    bool sent = false;
+    opts.while_waiting = [&] {
+      server.service_once();
+      if (sent || server.received.empty()) return;
+      sent = true;
+      server.peer = &server.host->peers[0];
+      WireBuilder w;
+      w.u8(16);  // kDedicatedWelcome
+      w.u32(sdlfe::kDedicatedProtocolVersion);
+      w.str(name);
+      w.u32(2);
+      for (int i = 0; i < 5; ++i) w.u32(0);  // four user words and empty roster
+      server.send_reliable(w.bytes);
+    };
+    Machine client(opts);
+    const bool joined = client.t->join("127.0.0.1:" + std::to_string(server.host->address.port));
+    EXPECT(sent && joined == (name.size() == 63));
+    if (!joined) EXPECT(client.t->last_refusal() == znet::RefusalReason::kInvalidState);
+  }
+  Machine host;
+  znet::SessionDesc desc;
+  desc.name = "   ";
+  desc.max_players = 2;
+  EXPECT(host.t->host_dedicated(desc) && host.t->session_desc().name == "MW3 Dedicated Lobby");
+}
+
+TEST(net_enet_dedicated_full_at_transport_limit) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Capacity";
+  desc.max_players = sdlfe::kDedicatedMaxPlayers;
+  EXPECT(server.t->host_dedicated(desc));
+  std::vector<std::unique_ptr<Machine>> clients;
+  for (uint32_t i = 0; i < desc.max_players; ++i) {
+    clients.push_back(std::make_unique<Machine>(dedicated_client_options(&server)));
+    EXPECT(clients.back()->t->join(at(*server.t)));
+    const std::string name = "Pilot" + std::to_string(i);
+    EXPECT(clients.back()->t->create_player(name, name) != 0);
+    for (const auto& client : clients) client->t->service(0);
+  }
+  Machine extra(dedicated_client_options(&server));
+  EXPECT(!extra.t->join(at(*server.t)));
+  EXPECT(extra.t->last_refusal() == znet::RefusalReason::kFull);
+}
+
+TEST(net_enet_dedicated_two_clients_roster_full_retry_and_reuse) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Dedicated Arena";
+  desc.max_players = 2;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+  Machine c(dedicated_client_options(&server));
+
+  // A dedicated client only needs its server, even if a silent peer arrived before welcome.
+  RawPeer early;
+  EXPECT(early.connect(a.t->port()));
+  EXPECT(pump({&a}, [&] {
+    early.service_once();
+    return early.connected;
+  }));
+  EXPECT(a.t->join(at(*server.t)));
+  const uint32_t a_id = a.t->create_player("Alpha", "Alpha");
+  EXPECT(a_id != 0 && a.t->session_mode() == znet::SessionMode::kDedicatedServer);
+  EXPECT(pump({&server, &a}, [&] {
+    early.service_once();
+    return early.disconnected;
+  }));
+
+  RawPeer silent;
+  EXPECT(silent.connect(a.t->port()));
+  EXPECT(pump({&server, &a}, [&] {
+    silent.service_once();
+    return silent.disconnected;
+  }));
+  EXPECT(silent.connected && !a.has_event(znet::kSysSessionLost, 0));
+
+  EXPECT(b.t->join(at(*server.t)));
+  const uint32_t b_id = b.t->create_player("Beta", "Beta");
+  EXPECT(b_id != 0 && b_id != a_id && b.t->session_mode() == znet::SessionMode::kDedicatedServer);
+
+  std::vector<znet::Transport::Member> ra, rb, rs;
+  EXPECT(pump({&server, &a, &b}, [&] {
+    a.t->players(&ra);
+    b.t->players(&rb);
+    server.t->players(&rs);
+    return ra.size() == 2 && rb.size() == 2 && rs.size() == 2 &&
+           a.has_event(znet::kSysCreatePlayerOrGroup, b_id);
+  }));
+  EXPECT(same_roster(ra, rb) && same_roster(ra, rs));
+  EXPECT(!a.t->is_host(a_id) && !a.t->is_host(b_id));
+  EXPECT(!b.t->is_host(a_id) && !b.t->is_host(b_id));
+
+  // Client host/game/roster commands are forbidden in dedicated membership mode.
+  const uint8_t payload[4] = {0x1f, 0, 4, 0};
+  EXPECT(!a.t->send(0, payload, sizeof(payload), true, nullptr));
+  EXPECT(a.t->create_group("Red") == 0);
+  EXPECT(!a.t->set_session_desc(desc));
+  EXPECT(!a.t->destroy_player(b_id));
+
+  // Third client is refused promptly as full.
+  EXPECT(!c.t->join(at(*server.t)));
+  EXPECT(c.t->last_refusal() == znet::RefusalReason::kFull);
+
+  // Alpha departs; Beta sees the departure; Charlie retries and is admitted.
+  a.t->close();
+  EXPECT(pump({&server, &a, &b}, [&] {
+    b.t->players(&rb);
+    server.t->players(&rs);
+    return b.has_event(znet::kSysDestroyPlayerOrGroup, a_id) && rb.size() == 1 && rs.size() == 1;
+  }));
+
+  EXPECT(c.t->join(at(*server.t)));
+  const uint32_t c_id = c.t->create_player("Charlie", "Charlie");
+  EXPECT(c_id != 0 && c_id != b_id);
+  std::vector<znet::Transport::Member> rc;
+  EXPECT(pump({&server, &b, &c}, [&] {
+    b.t->players(&rb);
+    c.t->players(&rc);
+    return rb.size() == 2 && rc.size() == 2 && b.has_event(znet::kSysCreatePlayerOrGroup, c_id);
+  }));
+  EXPECT(same_roster(rb, rc));
+
+  // Empty reuse: both remaining pilots leave, occupancy returns to 0, then Alpha rejoins.
+  b.t->close();
+  c.t->close();
+  EXPECT(pump({&server, &b, &c}, [&] {
+    server.t->players(&rs);
+    return rs.empty();
+  }));
+
+  EXPECT(a.t->join(at(*server.t)));
+  const uint32_t a_rejoin_id = a.t->create_player("Alpha", "Alpha");
+  EXPECT(a_rejoin_id != 0);
+  EXPECT(pump({&server, &a}, [&] {
+    server.t->players(&rs);
+    a.t->players(&ra);
+    return rs.size() == 1 && ra.size() == 1 && ra[0].short_name == "Alpha";
+  }));
+}
+
+TEST(net_enet_dedicated_non_opted_client_refused) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "OptIn Only";
+  desc.max_players = 4;
+  EXPECT(server.t->host_dedicated(desc));
+
+  NetOptions legacy_opts = loopback();
+  legacy_opts.while_waiting = [&] { server.t->service(1), server.drain(); };
+  EXPECT(!legacy_opts.dedicated_client);  // default is false
+  Machine legacy(legacy_opts);
+
+  EXPECT(!legacy.t->join(at(*server.t)));
+  EXPECT(legacy.t->last_refusal() == znet::RefusalReason::kIncompatibleProtocol);
+
+  std::vector<znet::Transport::Member> rs;
+  EXPECT(server.t->players(&rs) && rs.empty());
+}
+
+TEST(net_enet_dedicated_simultaneous_welcomes_last_slot_both_orders) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Last Slot";
+  desc.max_players = 2;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+  Machine c(dedicated_client_options(&server));
+
+  EXPECT(a.t->join(at(*server.t)) && a.t->create_player("Alpha", "Alpha") != 0);
+
+  // Order 1: both b and c are welcomed for the last slot; b registers first, c is refused.
+  EXPECT(b.t->join(at(*server.t)));
+  EXPECT(c.t->join(at(*server.t)));
+  const uint32_t b_id = b.t->create_player("Beta", "Beta");
+  EXPECT(b_id != 0);
+  EXPECT(c.t->create_player("Charlie", "Charlie") == 0);
+  EXPECT(c.t->last_refusal() == znet::RefusalReason::kFull);
+
+  std::vector<znet::Transport::Member> rs;
+  EXPECT(pump({&server, &a, &b, &c}, [&] {
+    server.t->players(&rs);
+    return rs.size() == 2;
+  }));
+
+  // Free the slot, then verify Order 2: c registers first, b is refused.
+  b.t->close();
+  EXPECT(pump({&server, &a, &b}, [&] {
+    server.t->players(&rs);
+    return rs.size() == 1;
+  }));
+
+  EXPECT(b.t->join(at(*server.t)));
+  EXPECT(c.t->join(at(*server.t)));
+  const uint32_t c_id = c.t->create_player("Charlie", "Charlie");
+  EXPECT(c_id != 0);
+  EXPECT(b.t->create_player("Beta", "Beta") == 0);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kFull);
+
+  EXPECT(pump({&server, &a, &b, &c}, [&] {
+    server.t->players(&rs);
+    return rs.size() == 2 && rs[1].id == c_id && rs[1].short_name == "Charlie";
+  }));
+}
+
+TEST(net_enet_dedicated_duplicate_registration_and_invalid_negotiation) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Strict Room";
+  desc.max_players = 4;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)) && a.t->create_player("Alpha", "Alpha") != 0);
+
+  // Invalid and duplicate pilot names are refused and leave the client reusable.
+  EXPECT(b.t->join(at(*server.t)));
+  EXPECT(b.t->create_player("   ", "   ") == 0);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kInvalidName);
+
+  EXPECT(b.t->join(at(*server.t)));
+  EXPECT(b.t->create_player("alpha", "alpha") == 0);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kDuplicateName);
+
+  // Out-of-order kCreate before kHello is refused.
+  {
+    RawPeer bad_order;
+    EXPECT(bad_order.connect(server.t->port()));
+    for (int i = 0; i < 200 && !bad_order.connected; ++i) {
+      server.t->service(1);
+      bad_order.service_once();
+    }
+    EXPECT(bad_order.connected);
+    WireBuilder create;
+    create.u8(4);  // kCreate
+    create.str("Early");
+    create.str("Early");
+    bad_order.send_reliable(create.bytes);
+    for (int i = 0; i < 200 && !bad_order.disconnected; ++i) {
+      server.t->service(1);
+      bad_order.service_once();
+    }
+    EXPECT(!bad_order.received.empty() && bad_order.received[0].size() == 2 &&
+           bad_order.received[0][0] == 14 &&
+           bad_order.received[0][1] == static_cast<uint8_t>(znet::RefusalReason::kInvalidState));
+  }
+
+  // Wrong dedicated protocol version in kHello is refused.
+  {
+    RawPeer bad_ver;
+    EXPECT(bad_ver.connect(server.t->port()));
+    for (int i = 0; i < 200 && !bad_ver.connected; ++i) {
+      server.t->service(1);
+      bad_ver.service_once();
+    }
+    EXPECT(bad_ver.connected);
+    WireBuilder hello;
+    hello.u8(2);  // kHello
+    hello.u32(sdlfe::kDedicatedBaseProtocol);
+    hello.u32(sdlfe::kDedicatedCapabilityMagic);
+    hello.u32(sdlfe::kDedicatedProtocolVersion + 99);
+    bad_ver.send_reliable(hello.bytes);
+    for (int i = 0; i < 200 && !bad_ver.disconnected; ++i) {
+      server.t->service(1);
+      bad_ver.service_once();
+    }
+    EXPECT(!bad_ver.received.empty() && bad_ver.received[0].size() == 2 &&
+           bad_ver.received[0][0] == 14 &&
+           bad_ver.received[0][1] ==
+               static_cast<uint8_t>(znet::RefusalReason::kIncompatibleProtocol));
+  }
+
+  // Second kCreate on the same connection is rejected with kAlreadyRegistered.
+  {
+    RawPeer dup_reg;
+    EXPECT(dup_reg.connect(server.t->port()));
+    for (int i = 0; i < 200 && !dup_reg.connected; ++i) {
+      server.t->service(1);
+      dup_reg.service_once();
+    }
+    EXPECT(dup_reg.connected);
+    WireBuilder hello;
+    hello.u8(2);  // kHello
+    hello.u32(sdlfe::kDedicatedBaseProtocol);
+    hello.u32(sdlfe::kDedicatedCapabilityMagic);
+    hello.u32(sdlfe::kDedicatedProtocolVersion);
+    dup_reg.send_reliable(hello.bytes);
+    for (int i = 0; i < 200 && dup_reg.received.empty(); ++i) {
+      server.t->service(1);
+      dup_reg.service_once();
+    }
+    EXPECT(!dup_reg.received.empty() && dup_reg.received[0][0] == 16);  // kDedicatedWelcome
+
+    WireBuilder first_create;
+    first_create.u8(4);
+    first_create.str("RawOne");
+    first_create.str("RawOne");
+    dup_reg.send_reliable(first_create.bytes);
+    for (int i = 0; i < 200 && dup_reg.received.size() < 3; ++i) {
+      server.t->service(1);
+      dup_reg.service_once();
+    }
+    std::vector<znet::Transport::Member> rs;
+    EXPECT(server.t->players(&rs) && rs.size() == 2);
+
+    const size_t before_dup = dup_reg.received.size();
+    WireBuilder second_create;
+    second_create.u8(4);
+    second_create.str("RawTwo");
+    second_create.str("RawTwo");
+    dup_reg.send_reliable(second_create.bytes);
+    for (int i = 0; i < 200 && dup_reg.received.size() == before_dup; ++i) {
+      server.t->service(1);
+      dup_reg.service_once();
+    }
+    EXPECT(dup_reg.received.size() > before_dup && dup_reg.received.back().size() == 2 &&
+           dup_reg.received.back()[0] == 14 &&
+           dup_reg.received.back()[1] ==
+               static_cast<uint8_t>(znet::RefusalReason::kAlreadyRegistered));
+    EXPECT(server.t->players(&rs) && rs.size() == 2);
+
+    // Cleanly disconnect RawOne so occupancy returns to Alpha alone before the spoof check.
+    if (dup_reg.peer) {
+      enet_peer_disconnect(dup_reg.peer, 0);
+      enet_host_flush(dup_reg.host);
+    }
+    for (int i = 0; i < 200 && !dup_reg.disconnected; ++i) {
+      server.t->service(1), server.drain();
+      dup_reg.service_once();
+    }
+  }
+
+  // Client refuses a spoofed kDedicatedRoster from any peer other than the server.
+  {
+    std::vector<znet::Transport::Member> before_spoof;
+    EXPECT(pump({&server, &a}, [&] {
+      a.t->players(&before_spoof);
+      return before_spoof.size() == 1;
+    }));
+    const size_t events_before = a.got.size();
+
+    RawPeer spoofer;
+    EXPECT(spoofer.connect(a.t->port()));
+    for (int i = 0; i < 200 && !spoofer.connected; ++i) {
+      a.t->service(1), a.drain();
+      spoofer.service_once();
+    }
+    if (spoofer.connected) {
+      WireBuilder spoof;
+      spoof.u8(17);  // kDedicatedRoster
+      spoof.u32(1);
+      spoof.u32(99);
+      spoof.str("Spoofed");
+      spoof.str("Spoofed");
+      spoofer.send_reliable(spoof.bytes);
+      for (int i = 0; i < 50; ++i) {
+        a.t->service(1), a.drain();
+        spoofer.service_once();
+      }
+    }
+    std::vector<znet::Transport::Member> after_spoof;
+    EXPECT(a.t->players(&after_spoof) && same_roster(before_spoof, after_spoof));
+    EXPECT(a.got.size() == events_before);
+  }
+}
+
+TEST(net_enet_dedicated_pending_timeout) {
+  EXPECT(NetOptions{}.dedicated_pending_timeout_ms == sdlfe::kDedicatedPendingTimeoutMs);
+  sdlfe::DedicatedSession session;
+  znet::SessionDesc limits;
+  limits.max_players = 2;
+  int peer = 0;
+  constexpr uint32_t start = 0xfffffff0u;
+  constexpr uint32_t timeout = 0x80000000u;
+  EXPECT(session.open(limits, timeout) && session.on_connect(&peer, start));
+  EXPECT(session.collect_expired_pending(start + 1u).empty());
+  EXPECT(session.collect_expired_pending(start + timeout - 1u).empty());
+  EXPECT(session.collect_expired_pending(start + timeout).size() == 1);
+
+  NetOptions server_opts = loopback();
+  server_opts.dedicated_pending_timeout_ms = 150;
+  Machine server(server_opts);
+  znet::SessionDesc desc;
+  desc.name = "Timeout Room";
+  desc.max_players = 4;
+  EXPECT(server.t->host_dedicated(desc));
+
+  // Welcomed client that never registers expires and is disconnected.
+  Machine staller(dedicated_client_options(&server));
+  EXPECT(staller.t->join(at(*server.t)));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  while (std::chrono::steady_clock::now() < deadline) {
+    server.t->service(5), server.drain();
+    staller.t->service(5), staller.drain();
+  }
+  EXPECT(staller.t->create_player("Late", "Late") == 0);
+  EXPECT(staller.t->last_refusal() == znet::RefusalReason::kTimeout ||
+         staller.t->last_refusal() == znet::RefusalReason::kDisconnected);
+
+  // After cleanup, the client can rejoin and register normally.
+  EXPECT(staller.t->join(at(*server.t)));
+  EXPECT(staller.t->create_player("OnTime", "OnTime") != 0);
+
+  // Silent raw peer that never even sends kHello also expires from connect time.
+  RawPeer silent;
+  EXPECT(silent.connect(server.t->port()));
+  for (int i = 0; i < 200 && !silent.connected; ++i) {
+    server.t->service(1);
+    silent.service_once();
+  }
+  EXPECT(silent.connected);
+  const auto silent_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+  while (!silent.disconnected && std::chrono::steady_clock::now() < silent_deadline) {
+    server.t->service(5);
+    silent.service_once();
+  }
+  EXPECT(silent.disconnected);
+}
+
+TEST(net_enet_dedicated_server_loss_no_migration) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Drop Room";
+  desc.max_players = 4;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+  const uint32_t a_id = a.t->join(at(*server.t)) ? a.t->create_player("Alpha", "Alpha") : 0;
+  const uint32_t b_id = b.t->join(at(*server.t)) ? b.t->create_player("Beta", "Beta") : 0;
+  EXPECT(a_id != 0 && b_id != 0);
+
+  server.t->close();
+  EXPECT(pump({&server, &a, &b}, [&] {
+    return a.has_event(znet::kSysSessionLost, 0) && b.has_event(znet::kSysSessionLost, 0);
+  }));
+
+  auto has_host_event = [](const Machine& m) {
+    for (const znet::Packet& p : m.got) {
+      if (p.from == 0 && p.sys.kind == znet::kSysHost) return true;
+    }
+    return false;
+  };
+  EXPECT(!has_host_event(a) && !has_host_event(b));
+  EXPECT(!a.t->is_host(a_id) && !b.t->is_host(b_id));
+  EXPECT(a.t->session_desc().name.empty());
+  EXPECT(b.t->session_desc().name.empty());
+  EXPECT(a.t->last_refusal() == znet::RefusalReason::kDisconnected);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kDisconnected);
+  std::vector<znet::Transport::Member> ra, rb;
+  EXPECT(!a.t->players(&ra) && ra.empty());
+  EXPECT(!b.t->players(&rb) && rb.empty());
+  EXPECT(server.t->host_dedicated(desc));
+  EXPECT(a.t->join(at(*server.t)) && a.t->create_player("Alpha", "Alpha") != 0);
+  EXPECT(b.t->join(at(*server.t)));
+  EXPECT(b.t->players(&rb) && rb.size() == 1);
+  b.got.clear();
+  server.t->close();
+  EXPECT(pump({&server, &a, &b}, [&] { return b.has_event(znet::kSysSessionLost, 0); }));
+  EXPECT(!b.t->players(&rb) && rb.empty());
+  EXPECT(b.t->session_mode() == znet::SessionMode::kLegacyPeerHost);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kDisconnected);
+  EXPECT(server.t->host_dedicated(desc));
+  EXPECT(b.t->join(at(*server.t)) && b.t->create_player("Beta", "Beta") != 0);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kNone);
+}
+
+TEST(net_enet_dedicated_opt_in_client_joins_legacy_host) {
+  Machine legacy_host;
+  znet::SessionDesc desc;
+  desc.name = "Legacy Room";
+  desc.max_players = 4;
+  EXPECT(legacy_host.t->host(desc) && legacy_host.t->create_player("Ann", "Ann") == 1);
+
+  Machine client(dedicated_client_options(&legacy_host));
+  EXPECT(client.t->join(at(*legacy_host.t)));
+  EXPECT(client.t->session_mode() == znet::SessionMode::kLegacyPeerHost);
+  EXPECT(client.t->create_player("Bob", "Bob") == 2);
+  EXPECT(client.t->is_host(1) && !client.t->is_host(2));
+
+  const uint8_t msg[4] = {0x1f, 0, 4, 0};
+  EXPECT(client.t->send(1, msg, sizeof(msg), true, nullptr));
+  EXPECT(pump({&legacy_host, &client}, [&] {
+    return legacy_host.has_event(znet::kSysCreatePlayerOrGroup, 2) &&
+           legacy_host.messages_from(2, 0x1f) == 1;
+  }));
 }
