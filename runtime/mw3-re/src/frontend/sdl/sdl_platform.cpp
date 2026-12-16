@@ -171,20 +171,102 @@ void SdlWindow::frame_size(int width, int height, int canvas_w, int canvas_h) {
   shape_.frame_w = width, shape_.frame_h = height;
   shape_.canvas_w = canvas_w, shape_.canvas_h = canvas_h;
   shape_.fit = zfix::options().any_resolution;
-  if (!window_ || !shape_.fit || !auto_size_ || fullscreen_) return;
   int w = 0, h = 0;
-  default_window(shape_, &w, &h);
-  if (!hidden_) inside_usable(&w, &h);  // a desktop-sized frame (a first start) in a window
+  if (!compute_auto_window_size(shape_, &w, &h)) return;
+  int cur_w = 0, cur_h = 0;
+  if (SDL_GetWindowSize(window_, &cur_w, &cur_h) && cur_w == w && cur_h == h) return;
   SDL_SetWindowSize(window_, w, h);
   SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
   SDL_SyncWindow(window_);
 }
+bool SdlWindow::compute_auto_window_size(const FrameShape& shape, int* w, int* h) const {
+  if (!window_) return false;
+  int usable_w = 0, usable_h = 0;
+  if (!hidden_) {
+    SDL_Rect usable{};
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+    if (SDL_GetDisplayUsableBounds(display ? display : SDL_GetPrimaryDisplay(), &usable) &&
+        usable.w > 0 && usable.h > 0) {
+      usable_w = usable.w;
+      usable_h = usable.h;
+    }
+  }
+  return prospective_auto_window_size(shape, auto_size_, fullscreen_, hidden_, usable_w, usable_h, w, h);
+}
 void SdlWindow::inside_usable(int* w, int* h) const {
   SDL_Rect usable{};
-  if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &usable) && usable.w > 0 && usable.h > 0) {
-    const float k = std::fmin(1.0f, std::fmin(usable.w * 0.9f / *w, usable.h * 0.9f / *h));  // room for the title bar
-    *w = static_cast<int>(*w * k), *h = static_cast<int>(*h * k);
+  const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+  if (SDL_GetDisplayUsableBounds(display ? display : SDL_GetPrimaryDisplay(), &usable) &&
+      usable.w > 0 && usable.h > 0) {
+    clamp_to_usable_bounds(usable.w, usable.h, w, h);
   }
+}
+bool SdlWindow::drawable_size(int* width, int* height) const {
+  if (!window_) return false;
+  int w = 0, h = 0;
+  if (!SDL_GetWindowSizeInPixels(window_, &w, &h) || w <= 0 || h <= 0) return false;
+  if (width) *width = w;
+  if (height) *height = h;
+  return true;
+}
+bool SdlWindow::prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                          int* drawable_w, int* drawable_h) const {
+  if (!window_) return false;
+  FrameShape prospective = shape_;
+  prospective.frame_w = frame_w;
+  prospective.frame_h = frame_h;
+  prospective.canvas_w = canvas_w;
+  prospective.canvas_h = canvas_h;
+  prospective.fit = zfix::options().any_resolution;
+  prospective.menu = false;
+  int point_w = 0, point_h = 0;
+  if (compute_auto_window_size(prospective, &point_w, &point_h)) {
+    float density = SDL_GetWindowPixelDensity(window_);
+    if (!(density > 0.0f) || !std::isfinite(density)) {
+      int cur_w = 0, cur_h = 0, cur_pw = 0, cur_ph = 0;
+      if (SDL_GetWindowSize(window_, &cur_w, &cur_h) &&
+          SDL_GetWindowSizeInPixels(window_, &cur_pw, &cur_ph) &&
+          cur_w > 0 && cur_pw > 0) {
+        density = static_cast<float>(cur_pw) / static_cast<float>(cur_w);
+      } else {
+        density = 1.0f;
+      }
+    }
+    scale_window_points_to_pixels(point_w, point_h, density, drawable_w, drawable_h);
+    return (!drawable_w || *drawable_w > 0) && (!drawable_h || *drawable_h > 0);
+  }
+  return drawable_size(drawable_w, drawable_h);
+}
+platform::Window::FrameState SdlWindow::save_frame_state() const {
+  FrameState state{};
+  state.frame_w = shape_.frame_w;
+  state.frame_h = shape_.frame_h;
+  state.canvas_w = shape_.canvas_w;
+  state.canvas_h = shape_.canvas_h;
+  state.fit = shape_.fit;
+  if (window_) {
+    SDL_GetWindowSize(window_, &state.window_w, &state.window_h);
+    SDL_GetWindowPosition(window_, &state.window_x, &state.window_y);
+  }
+  state.valid = true;
+  return state;
+}
+void SdlWindow::restore_frame_state(const FrameState& state) {
+  if (!state.valid) return;
+  if (render_) render_->drain();
+  shape_.frame_w = state.frame_w;
+  shape_.frame_h = state.frame_h;
+  shape_.canvas_w = state.canvas_w;
+  shape_.canvas_h = state.canvas_h;
+  shape_.fit = state.fit;
+  if (!window_ || fullscreen_ || state.window_w <= 0 || state.window_h <= 0) return;
+  int cur_w = 0, cur_h = 0;
+  if (SDL_GetWindowSize(window_, &cur_w, &cur_h) &&
+      cur_w == state.window_w && cur_h == state.window_h)
+    return;
+  SDL_SetWindowSize(window_, state.window_w, state.window_h);
+  SDL_SetWindowPosition(window_, state.window_x, state.window_y);
+  SDL_SyncWindow(window_);
 }
 // FIX (B): a first start (no InGameVMode saved) plays at the desktop's size,
 // in points as the frame is (resolution.md, the first start).

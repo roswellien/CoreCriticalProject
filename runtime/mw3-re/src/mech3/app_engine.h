@@ -773,9 +773,12 @@ class GameEngine : public Engine {
   friend class PhotoMode;  // Ours (#781): only the mission lifecycle may register a clock hold.
   PhotoMode* photo_mode_ = nullptr;
   // The 2D buffer at the canvas (w x h), the viewport, the window at the 3D frame (video_open, video_set_mode).
-  void screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h);
+  void screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h,
+                   bool apply_window_frame_size = true);
   void resolve_vmode_target_size(int32_t mode, uint32_t* width, uint32_t* height);
+  void resolve_vmode_prospective_drawable(int32_t mode, uint32_t* drawable_w, uint32_t* drawable_h);
   void resolve_mission_target_size(uint32_t* width, uint32_t* height);
+  bool admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w, uint32_t drawable_h);
   void clear_mission_admission(bool notify_renderer);
   Platform p_;
   uint64_t mission_generation_ = 0;
@@ -783,6 +786,9 @@ class GameEngine : public Engine {
   int32_t mission_identity_index_ = 0;
   int32_t mission_identity_number_ = 0;
   int32_t mission_admitted_vmode_ = -1;
+  int32_t mission_last_live_vmode_ = -1;
+  uint32_t mission_admitted_drawable_w_ = 0;
+  uint32_t mission_admitted_drawable_h_ = 0;
   bool mission_world_loaded_ = false;
   bool mission_renderer_refused_ = false;
   bool mission_renderer_warning_pending_ = false;

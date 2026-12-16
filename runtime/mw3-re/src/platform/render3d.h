@@ -302,6 +302,17 @@ class Render3D {
     mission_scene_changed(identity, world_loaded);
     return MissionAdmission::kReady;
   }
+  // Prepares renderer state and required gameplay targets for a prospective or
+  // actual drawable pixel size. Zero drawable dimensions fall back to the
+  // renderer's current drawable. Default delegates to prepare_mission_scene().
+  virtual MissionAdmission prepare_mission_scene_for_drawable(
+      const MissionIdentity& identity, bool world_loaded,
+      uint32_t gameplay_width, uint32_t gameplay_height,
+      uint32_t drawable_width, uint32_t drawable_height) {
+    (void)drawable_width;
+    (void)drawable_height;
+    return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+  }
   // True when mandatory mission targets could not be reserved or rebuilt after
   // a device/target-generation invalidation, leaving no valid mission targets
   // until the engine unwinds cleanly at a safe frame boundary.

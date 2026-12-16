@@ -1572,18 +1572,25 @@ public:
   // Optional target replacement transactions: reuse the same candidate
   // staging/swap path for extent, frontend transitions, supersampling scale
   // and world scale, keeping prior targets and mode intact on OOM.
-  MissionTargetPrepResult try_resize_target(unsigned w, unsigned h, bool frontend) {
+  MissionTargetPrepResult try_resize_target(unsigned w, unsigned h, bool frontend,
+                                            bool require_mission = false) {
     if (!w || !h)
       throw std::runtime_error("Vulkan scene renderer: target requires nonzero dimensions");
     if (preload_active_ || preload_batch_recording_)
       throw std::runtime_error("Vulkan scene renderer: resizing targets during preload");
     if (!device)
       init();
-    if (!needs_target_update(w, h, frontend))
+    if (!needs_target_update(w, h, frontend, require_mission))
       return MissionTargetPrepResult::ready;
-    const bool preserve_mission = !frontend && active_mission_targets_;
-    const auto config = mission_target_config(
-        preserve_mission ? active_mission_config_.flare_sky : false);
+    const bool preserve_mission =
+        !frontend && (active_mission_targets_ || retained_mission_targets_.has_value() ||
+                      require_mission);
+    const bool want_flare_sky =
+        preserve_mission &&
+        ((active_mission_targets_ && active_mission_config_.flare_sky) ||
+         (retained_mission_targets_ && retained_mission_targets_->mission_config.flare_sky) ||
+         require_mission || flare_sky_requested_);
+    const auto config = mission_target_config(want_flare_sky);
     return target_transaction(w, h, frontend, config, preserve_mission, true);
   }
   MissionTargetPrepResult try_set_scale(float s) {
@@ -1626,6 +1633,13 @@ public:
     return device != VK_NULL_HANDLE && colorImage.image != VK_NULL_HANDLE &&
            depthImage.image != VK_NULL_HANDLE && framebuffer != VK_NULL_HANDLE &&
            width > 0 && height > 0 && rw > 0 && rh > 0;
+  }
+  bool has_usable_mission_targets() const noexcept {
+    return has_usable_targets() && !target_frontend && active_mission_targets_;
+  }
+  bool active_mission_targets_for_test() const noexcept { return active_mission_targets_; }
+  bool active_mission_flare_sky_for_test() const noexcept {
+    return active_mission_targets_ && active_mission_config_.flare_sky;
   }
   std::uint64_t target_generation() const noexcept { return target_generation_; }
   bool flare_zoom_ready_for_test() const noexcept { return flare_zoom_ready_; }
@@ -7436,8 +7450,20 @@ private:
     if (!device)
       init();
     settle();
+    const bool require_mission =
+        !frontend && (prepare_mission || active_mission_targets_ ||
+                      retained_mission_targets_.has_value());
+    MissionTargetConfig effective_config = config;
+    if (require_mission) {
+      const bool want_flare_sky =
+          config.flare_sky ||
+          (active_mission_targets_ && active_mission_config_.flare_sky) ||
+          (retained_mission_targets_ && retained_mission_targets_->mission_config.flare_sky) ||
+          flare_sky_requested_;
+      effective_config.flare_sky = effective_config.lens_flare && want_flare_sky;
+    }
     if (!frontend && retained_mission_targets_ &&
-        mission_config_matches_for_swap(*retained_mission_targets_, w, h, config)) {
+        mission_config_matches_for_swap(*retained_mission_targets_, w, h, effective_config)) {
       if (!warm_target_descriptors_with_retry("mission target swap", w, h, return_on_oom))
         return MissionTargetPrepResult::out_of_device_memory;
       f.vkDeviceWaitIdle(device);
@@ -7459,7 +7485,7 @@ private:
       return MissionTargetPrepResult::ready;
     }
     ScopedTargetSet candidate{*this};
-    if (!stage_target_set_with_retry(candidate, w, h, frontend, prepare_mission, config,
+    if (!stage_target_set_with_retry(candidate, w, h, frontend, require_mission, effective_config,
                                      return_on_oom))
       return MissionTargetPrepResult::out_of_device_memory;
     f.vkDeviceWaitIdle(device);
@@ -7479,8 +7505,12 @@ private:
       mission_heap_budget_active_ = true;
     } else {
       destroy_target_set(candidate.set);
-      if (!active_mission_targets_ && !retained_mission_targets_)
-        mission_heap_budget_active_ = false;
+      if (!frontend && active_mission_targets_ && retained_mission_targets_) {
+        destroy_target_set(*retained_mission_targets_);
+        retained_mission_targets_.reset();
+      }
+      mission_heap_budget_active_ =
+          active_mission_targets_ || retained_mission_targets_.has_value();
     }
     ++target_generation_;
     return MissionTargetPrepResult::ready;
@@ -8529,9 +8559,13 @@ private:
            active_mission_config_.fxaa != expected.fxaa ||
            active_mission_config_.lens_flare != expected.lens_flare;
   }
-  bool needs_target_update(unsigned w, unsigned h, bool frontend) const {
+  bool needs_target_update(unsigned w, unsigned h, bool frontend,
+                           bool require_mission = false) const {
     if (!colorImage.image || w != width || h != height || scale_req != scale ||
         frontend != target_frontend)
+      return true;
+    if (!frontend && (require_mission || retained_mission_targets_.has_value()) &&
+        !active_mission_targets_)
       return true;
     if (!frontend && retained_mission_targets_ &&
         mission_target_matches(*retained_mission_targets_, w, h))

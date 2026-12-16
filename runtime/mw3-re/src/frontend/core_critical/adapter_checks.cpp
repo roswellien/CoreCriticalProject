@@ -7141,6 +7141,134 @@ void check_mission_target_transaction() {
             "Repeated zoom under constrained VRAM grew allocations or broke stats");
   }
 
+  // 7. Resize during briefing / initial launch mismatch and prospective
+  // auto-sizing geometry (#1077 review rework).
+  {
+    // 7a. Briefing (frontend) active + retained 128x96 mission set (flare sky
+    // enabled), then gameplay starts at mismatched 160x120. OOM must refuse
+    // without admitting generic gameplay; retry must stage full mission set
+    // including flare sky and drop the stale mismatched retained set.
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() && renderer.frontend_canvas(),
+            "Briefing resize fixture failed to stage initial 128x96 mission set");
+    const auto briefing_allocs = renderer.live_allocation_count();
+    const auto briefing_bytes = renderer.tracked_device_local_bytes();
+
+    PreloadFaultInjection oom{};
+    oom.fail_target_kind = TargetFaultKind::zoom_main_depth;
+    oom.fail_next_target_allocations = 2;
+    oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(oom);
+    const auto refused = renderer.try_resize_target(160, 120, false);
+    renderer.set_preload_fault({});
+    require(refused == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                renderer.frontend_canvas() && !renderer.has_usable_mission_targets() &&
+                !renderer.active_mission_targets_for_test() &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.live_allocation_count() == briefing_allocs &&
+                renderer.tracked_device_local_bytes() == briefing_bytes,
+            "Mismatched briefing->gameplay OOM admitted generic gameplay or leaked targets");
+
+    require(renderer.try_resize_target(160, 120, false) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                !renderer.frontend_canvas() && renderer.has_usable_mission_targets() &&
+                renderer.active_mission_targets_for_test() &&
+                renderer.active_mission_flare_sky_for_test() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120,
+            "Mismatched briefing->gameplay did not stage full mission set with flare sky");
+    const auto mission_160_allocs = renderer.live_allocation_count();
+    const auto mission_160_bytes = renderer.tracked_device_local_bytes();
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    auto mission_160 = make_clear_scene(160, 120, false);
+    renderer.begin_gameplay_world();
+    renderer.render(mission_160, false, false);
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(renderer.flare_zoom_ready_for_test() &&
+                renderer.live_allocation_count() == mission_160_allocs &&
+                renderer.tracked_device_local_bytes() == mission_160_bytes,
+            "Staged 160x120 mission set after briefing resize allocated during zoom");
+
+    // Menu transition from active 160x120 mission target remains preserved.
+    require(renderer.try_resize_target(64, 64, true) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.frontend_canvas() && renderer.has_prepared_mission_targets() &&
+                !renderer.has_usable_mission_targets(),
+            "Menu transition did not park active 160x120 mission targets");
+
+    // 7b. Generic non-frontend target already at 160x120 + retained 128x96
+    // mission set (dimension mismatch): try_resize_target(160, 120, false)
+    // must never short-circuit and admit generic gameplay.
+    Renderer generic(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                     make_config());
+    generic.render(mission_160, false, false);
+    generic.settle();
+    require(!generic.frontend_canvas() && !generic.active_mission_targets_for_test() &&
+                !generic.has_usable_mission_targets(),
+            "Generic mismatch fixture did not start on a generic non-frontend target");
+    const auto generic_cfg = generic.mission_target_config(true);
+    require(generic.prepare_mission_targets(128, 96, generic_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                generic.has_prepared_mission_targets(),
+            "Generic mismatch fixture failed to stage 128x96 retained set");
+    const auto generic_allocs = generic.live_allocation_count();
+    const auto generic_bytes = generic.tracked_device_local_bytes();
+
+    oom.fail_next_target_allocations = 2;
+    generic.set_preload_fault(oom);
+    const auto generic_refused = generic.try_resize_target(160, 120, false);
+    generic.set_preload_fault({});
+    require(generic_refused == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                !generic.has_usable_mission_targets() &&
+                !generic.active_mission_targets_for_test() &&
+                generic.has_prepared_mission_targets() &&
+                generic.live_allocation_count() == generic_allocs &&
+                generic.tracked_device_local_bytes() == generic_bytes,
+            "Same-extent generic target with mismatched retained set was admitted on OOM");
+
+    require(generic.try_resize_target(160, 120, false) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                generic.has_usable_mission_targets() &&
+                generic.active_mission_targets_for_test() &&
+                generic.active_mission_flare_sky_for_test() &&
+                !generic.has_prepared_mission_targets(),
+            "Same-extent generic target with mismatched retained set did not upgrade to full mission set");
+
+    // 7c. Prospective SDL auto-size geometry (usable bounds, hidden, DPI,
+    // fixed --window, fullscreen).
+    sdlfe::FrameShape mode6{};
+    mode6.frame_w = 800;
+    mode6.frame_h = 600;
+    mode6.fit = true;
+    int pw = 0, ph = 0;
+    require(sdlfe::prospective_auto_window_size(mode6, true, false, false, 2560, 1440, &pw, &ph) &&
+                pw == 1600 && ph == 1200,
+            "Large desktop auto-size did not double 800x600 to 1600x1200");
+    require(sdlfe::prospective_auto_window_size(mode6, true, false, false, 1920, 1080, &pw, &ph) &&
+                pw == 1296 && ph == 972,
+            "Visible usable bounds clamp did not shrink 1600x1200 to 90% height");
+    require(sdlfe::prospective_auto_window_size(mode6, true, false, true, 1920, 1080, &pw, &ph) &&
+                pw == 1600 && ph == 1200,
+            "Hidden window auto-size unexpectedly clamped to usable bounds");
+    int px_w = 0, px_h = 0;
+    sdlfe::scale_window_points_to_pixels(1600, 1200, 1.5f, &px_w, &px_h);
+    require(px_w == 2400 && px_h == 1800,
+            "DPI scaling did not convert prospective points to drawable pixels");
+    require(!sdlfe::prospective_auto_window_size(mode6, false, false, false, 2560, 1440, &pw, &ph) &&
+                !sdlfe::prospective_auto_window_size(mode6, true, true, false, 2560, 1440, &pw, &ph),
+            "Fixed --window or fullscreen must not report auto-size");
+  }
+
   std::fprintf(stderr, "check_mission_target_transaction: passed\n");
 }
 

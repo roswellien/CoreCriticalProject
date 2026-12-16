@@ -785,7 +785,8 @@ int32_t GameEngine::video_open(uint32_t, int32_t hw, int32_t, int32_t) {
 
 // The screen at a size (FIX (A): DirectDraw's surfaces and the device made
 // for a mode): the 16-bit buffer, Render3D's viewport, the window's shape.
-void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h) {
+void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h,
+                             bool apply_window_frame_size) {
   if (p_.screen) p_.screen->cancel_overlay_16();
   if (!quiet) std::printf("mw3: screen: frame %d x %d, canvas %d x %d\n", frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);  // ours (tests)
   width_ = w, height_ = h;
@@ -808,7 +809,8 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
   zvid::set_producer_canvas_rect(0, 0, frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h);
   if (p_.render) p_.render->set_viewport(0, 0, frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h);
   // The window's shape (ours, resolution.md step 2): the 3D frame, the 2D canvas over it (step 4).
-  if (p_.window) p_.window->frame_size(frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);
+  if (apply_window_frame_size && p_.window)
+    p_.window->frame_size(frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);
   // The tint quad as 0x00579c60 and the device's setup (0x0057a900, not
   // ported) leave it: unfogged, at depth 0.99 (without them the fades' quad
   // took the mission's fog colour); and fog enabled, as the setup leaves it
@@ -830,13 +832,57 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
 // surfaces and the device made again (0x00577cd0), here the screen at that
 // size. A mode zVideo does not know keeps the size it had.
 int32_t GameEngine::video_set_mode(int32_t mode) {
-  if (mission_world_loaded_ && !missions().failed && mode != menu_vmode() &&
-      mode != mission_admitted_vmode_) {
-    if (!admit_in_game_vmode(mode)) return -1;
+  const bool gameplay_mode =
+      mission_world_loaded_ && !missions().failed && mode != menu_vmode();
+  if (gameplay_mode) {
+    uint32_t prospective_w = 0, prospective_h = 0;
+    resolve_vmode_prospective_drawable(mode, &prospective_w, &prospective_h);
+    if (mode != mission_admitted_vmode_ ||
+        prospective_w != mission_admitted_drawable_w_ ||
+        prospective_h != mission_admitted_drawable_h_) {
+      if (!admit_in_game_vmode(mode)) return -1;
+    }
   }
   int32_t fw = 0, fh = 0, w = width_, h = height_;
-  if (!mech3::vmode_size(mode, &fw, &fh) || !mech3::vmode_canvas(mode, &w, &h)) fw = w = width_, fh = h = height_;
-  screen_size(w, h, fw, fh);
+  if (!mech3::vmode_size(mode, &fw, &fh) || !mech3::vmode_canvas(mode, &w, &h))
+    fw = w = width_, fh = h = height_;
+  const int32_t eff_fw = fw > 0 ? fw : w;
+  const int32_t eff_fh = fh > 0 ? fh : h;
+  bool window_sized = false;
+  if (gameplay_mode && p_.window) {
+    const platform::Window::FrameState saved_frame = p_.window->save_frame_state();
+    p_.window->frame_size(eff_fw, eff_fh, w, h);
+    window_sized = true;
+    int actual_dw = 0, actual_dh = 0;
+    if (p_.window->drawable_size(&actual_dw, &actual_dh) && actual_dw > 0 && actual_dh > 0) {
+      const uint32_t actual_w = static_cast<uint32_t>(actual_dw);
+      const uint32_t actual_h = static_cast<uint32_t>(actual_dh);
+      if (actual_w != mission_admitted_drawable_w_ ||
+          actual_h != mission_admitted_drawable_h_) {
+        if (!admit_actual_in_game_drawable(mode, actual_w, actual_h)) {
+          p_.window->restore_frame_state(saved_frame);
+          const int32_t cur_vmode = vmode();
+          const int32_t fallback_vmode =
+              (cur_vmode != menu_vmode() && cur_vmode != mode) ? cur_vmode : mission_last_live_vmode_;
+          mission_admitted_vmode_ = fallback_vmode;
+          int restored_dw = 0, restored_dh = 0;
+          if (p_.window->drawable_size(&restored_dw, &restored_dh) &&
+              restored_dw > 0 && restored_dh > 0) {
+            mission_admitted_drawable_w_ = static_cast<uint32_t>(restored_dw);
+            mission_admitted_drawable_h_ = static_cast<uint32_t>(restored_dh);
+          } else {
+            mission_admitted_drawable_w_ = mission_admitted_drawable_h_ = 0;
+          }
+          if (mode == in_game_vmode() && fallback_vmode >= 0 && fallback_vmode != mode) {
+            set_in_game_vmode(fallback_vmode);
+          }
+          return -1;
+        }
+      }
+    }
+  }
+  if (gameplay_mode) mission_last_live_vmode_ = mode;
+  screen_size(w, h, fw, fh, !window_sized);
   return 0;
 }
 

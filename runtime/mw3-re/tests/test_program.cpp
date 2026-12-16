@@ -34706,3 +34706,223 @@ TEST(zoom_vram_three_mission_reloads_with_resize_rejection_and_recovery) {
   EXPECT(gpu.loaded_calls == 5);  // 3 loads + 1 rejected resize + 1 accepted resize
   EXPECT(box_count == 1);
 }
+
+TEST(zoom_vram_prospective_autosize_shift_v_picker_and_actual_drawable_rollback) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_prospective_autosize_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+
+  struct ProspectiveWindow : FakeWindow {
+    bool auto_size = true;
+    bool fullscreen = false;
+    bool hidden = false;
+    int usable_w = 2560;
+    int usable_h = 1440;
+    float pixel_density = 1.0f;
+    int cur_w = 1280;
+    int cur_h = 960;
+    int override_actual_w = 0;
+    int override_actual_h = 0;
+    int frame_size_calls = 0;
+    int restore_calls = 0;
+    sdlfe::FrameShape shape{};
+
+    void frame_size(int width, int height, int canvas_w = 0, int canvas_h = 0) override {
+      ++frame_size_calls;
+      shape.frame_w = width;
+      shape.frame_h = height;
+      shape.canvas_w = canvas_w;
+      shape.canvas_h = canvas_h;
+      shape.fit = zfix::options().any_resolution;
+      int w = 0, h = 0;
+      if (sdlfe::prospective_auto_window_size(shape, auto_size, fullscreen, hidden,
+                                              usable_w, usable_h, &w, &h)) {
+        cur_w = w;
+        cur_h = h;
+      }
+    }
+    bool drawable_size(int* width, int* height) const override {
+      if (override_actual_w > 0 && override_actual_h > 0) {
+        if (width) *width = override_actual_w;
+        if (height) *height = override_actual_h;
+        return true;
+      }
+      sdlfe::scale_window_points_to_pixels(cur_w, cur_h, pixel_density, width, height);
+      return true;
+    }
+    bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                   int* drawable_w, int* drawable_h) const override {
+      sdlfe::FrameShape prospective = shape;
+      prospective.frame_w = frame_w;
+      prospective.frame_h = frame_h;
+      prospective.canvas_w = canvas_w;
+      prospective.canvas_h = canvas_h;
+      prospective.fit = zfix::options().any_resolution;
+      prospective.menu = false;
+      int pw = 0, ph = 0;
+      if (sdlfe::prospective_auto_window_size(prospective, auto_size, fullscreen, hidden,
+                                              usable_w, usable_h, &pw, &ph)) {
+        sdlfe::scale_window_points_to_pixels(pw, ph, pixel_density, drawable_w, drawable_h);
+        return true;
+      }
+      sdlfe::scale_window_points_to_pixels(cur_w, cur_h, pixel_density, drawable_w, drawable_h);
+      return true;
+    }
+    FrameState save_frame_state() const override {
+      FrameState state{};
+      state.frame_w = shape.frame_w;
+      state.frame_h = shape.frame_h;
+      state.canvas_w = shape.canvas_w;
+      state.canvas_h = shape.canvas_h;
+      state.fit = shape.fit;
+      state.window_w = cur_w;
+      state.window_h = cur_h;
+      state.valid = true;
+      return state;
+    }
+    void restore_frame_state(const FrameState& state) override {
+      if (!state.valid) return;
+      ++restore_calls;
+      shape.frame_w = state.frame_w;
+      shape.frame_h = state.frame_h;
+      shape.canvas_w = state.canvas_w;
+      shape.canvas_h = state.canvas_h;
+      shape.fit = state.fit;
+      cur_w = state.window_w;
+      cur_h = state.window_h;
+      override_actual_w = 0;
+      override_actual_h = 0;
+    }
+  };
+
+  struct DrawableBudgetGpu : ZoomVramFakeGpu {
+    uint32_t max_drawable_w = 1280;
+    uint32_t last_drawable_w = 0;
+    uint32_t last_drawable_h = 0;
+    platform::MissionAdmission prepare_mission_scene_for_drawable(
+        const platform::MissionIdentity& identity, bool world_loaded,
+        uint32_t gameplay_width, uint32_t gameplay_height,
+        uint32_t drawable_width, uint32_t drawable_height) override {
+      last_drawable_w = drawable_width;
+      last_drawable_h = drawable_height;
+      if (world_loaded && drawable_width > max_drawable_w) {
+        ++prepare_calls;
+        ++loaded_calls;
+        return platform::MissionAdmission::kOutOfVideoMemory;
+      }
+      return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+    }
+  };
+
+  DrawableBudgetGpu gpu;
+  ProspectiveWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+
+  const bool saved_any_res = zfix::options().any_resolution;
+  zfix::options().any_resolution = true;
+  bool shift_v_rejected_prospective = false;
+  bool picker_rejected_prospective = false;
+  bool actual_divergence_rolled_back = false;
+  bool shift_v_sized_once = false;
+  bool fixed_window_kept_original = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t { return 1; };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    engine.set_in_game_vmode(5);  // 640x480 -> auto-size 1280x960
+    mech3::GameEngine::Launch l;  // c1m1 auto_launch
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int stage = 0;
+    engine.on_present = [&](int) {
+      if (stage == 0 && app.current() == &mech3::states().core) {
+        // 1. Shift+V 5 -> 6 on large desktop: prospective auto-size is 1600x1200,
+        // refused BEFORE resizing window or persisting mode 6.
+        const int calls_before = window.frame_size_calls;
+        gpu.max_drawable_w = 1280;
+        engine.vmode_toggle();
+        shift_v_rejected_prospective =
+            (gpu.last_drawable_w == 1600 && gpu.last_drawable_h == 1200 &&
+             engine.vmode() == 5 && engine.in_game_vmode() == 5 &&
+             window.cur_w == 1280 && window.cur_h == 960 &&
+             window.frame_size_calls == calls_before);
+
+        // 2. Options picker 5 -> 6: prospective 1600x1200 refused before persisting.
+        auto gfx = std::make_unique<mech3::GfxAudioScreen>(engine, 0);
+        gfx->apply(0);
+        gfx->resolution.select_each_value(6);
+        gfx->apply(1);
+        picker_rejected_prospective =
+            (gpu.last_drawable_w == 1600 && gpu.last_drawable_h == 1200 &&
+             engine.in_game_vmode() == 5 && gfx->resolution.selected_value() == 5);
+
+        // 3. Actual drawable divergence (WM gives 2400x1800) fails validation
+        // and rolls back window and mode without persisting 6.
+        gpu.max_drawable_w = 2000;
+        window.override_actual_w = 2400;
+        window.override_actual_h = 1800;
+        const int restores_before = window.restore_calls;
+        engine.vmode_toggle();
+        actual_divergence_rolled_back =
+            (gpu.last_drawable_w == 2400 && gpu.last_drawable_h == 1800 &&
+             window.restore_calls == restores_before + 1 &&
+             window.cur_w == 1280 && window.cur_h == 960 &&
+             engine.vmode() == 5 && engine.in_game_vmode() == 5);
+
+        // 4. Clean Shift+V 5 -> 6 applies window sizing exactly once.
+        window.override_actual_w = 0;
+        window.override_actual_h = 0;
+        const int calls_before_ok = window.frame_size_calls;
+        engine.vmode_toggle();
+        shift_v_sized_once =
+            (engine.vmode() == 6 && engine.in_game_vmode() == 6 &&
+             window.cur_w == 1600 && window.cur_h == 1200 &&
+             window.frame_size_calls == calls_before_ok + 1);
+
+        // 5. Fixed --window (auto_size = false) keeps original drawable.
+        window.auto_size = false;
+        window.cur_w = 1280;
+        window.cur_h = 720;
+        gpu.max_drawable_w = 1280;
+        engine.vmode_toggle();  // 6 -> 7 (1024x768), fits fixed 1280x720
+        fixed_window_kept_original =
+            (gpu.last_drawable_w == 1280 && gpu.last_drawable_h == 720 &&
+             window.cur_w == 1280 && window.cur_h == 720 &&
+             engine.vmode() == 7 && engine.in_game_vmode() == 7);
+        stage = 1;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return stage >= 1; };
+    pump.limit = 2000;
+    app.run(pump);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zfix::options().any_resolution = saved_any_res;
+  EXPECT(shift_v_rejected_prospective);
+  EXPECT(picker_rejected_prospective);
+  EXPECT(actual_divergence_rolled_back);
+  EXPECT(shift_v_sized_once);
+  EXPECT(fixed_window_kept_original);
+}
