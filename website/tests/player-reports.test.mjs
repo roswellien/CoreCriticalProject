@@ -1290,3 +1290,128 @@ test("returns 503 when required server configuration is missing", async () => {
     });
     assert.equal(unsetSalt.status, 503);
 });
+
+let adminKeyPair;
+let adminJwk;
+const adminIssuer = "https://corecritical.cloudflareaccess.com";
+const adminAud = "crash-report-admin-audience";
+const adminEmail = "admin@example.com";
+
+function base64Url(bytes) {
+    return Buffer.from(bytes).toString("base64url");
+}
+
+async function createAdminToken(email = adminEmail) {
+    if (!adminKeyPair) {
+        adminKeyPair = await crypto.subtle.generateKey(
+            {
+                name: "RSASSA-PKCS1-v1_5",
+                modulusLength: 2048,
+                publicExponent: new Uint8Array([1, 0, 1]),
+                hash: "SHA-256",
+            },
+            true,
+            ["sign", "verify"],
+        );
+        adminJwk = await crypto.subtle.exportKey("jwk", adminKeyPair.publicKey);
+        Object.assign(adminJwk, { kid: "test-key", alg: "RS256", use: "sig" });
+    }
+    globalThis.fetch = async () => Response.json({ keys: [adminJwk] });
+
+    const header = base64Url(JSON.stringify({ alg: "RS256", kid: "test-key" }));
+    const payload = base64Url(
+        JSON.stringify({
+            iss: adminIssuer,
+            aud: [adminAud],
+            email,
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 300,
+        }),
+    );
+    const input = `${header}.${payload}`;
+    const signature = new Uint8Array(
+        await crypto.subtle.sign(
+            "RSASSA-PKCS1-v1_5",
+            adminKeyPair.privateKey,
+            new TextEncoder().encode(input),
+        ),
+    );
+    return `${input}.${base64Url(signature)}`;
+}
+
+test("protects admin player-reports view with Access auth and renders escaped list and detail views", async () => {
+    const db = createFakeDatabase();
+    const reportId = "22222222-3333-4444-8555-666666666666";
+    db.archivedRows.push({
+        report_id: reportId,
+        created_utc: "2026-12-13T12:00:00.000Z",
+        install_hash: VALID_INSTALL_HASH,
+        category: "graphics",
+        title: "Flicker <script>alert(1)</script>",
+        issue_number: 1028,
+        issue_url: "https://github.com/roswellien/CoreCriticalProject/issues/1028",
+        overflow: 0,
+        discord: "pilot_42",
+        status: "filed",
+        screenshot_count: 1,
+        board_error: "Board sync failed",
+    });
+    const env = createEnvironment({
+        CRASH_REPORT_DB: db,
+        CRASH_REPORT_ACCESS_ISSUER: adminIssuer,
+        CRASH_REPORT_ACCESS_AUD: adminAud,
+        CRASH_REPORT_ADMIN_EMAIL: adminEmail,
+    });
+
+    const unauthenticated = await getAdminPlayerReports({
+        request: new Request("https://corecritical.dev/admin/player-reports"),
+        env,
+    });
+    assert.equal(unauthenticated.status, 401);
+    assert.ok(!(await unauthenticated.text()).includes("pilot_42"));
+
+    const token = await createAdminToken();
+    const listResponse = await getAdminPlayerReports({
+        request: new Request("https://corecritical.dev/admin/player-reports", {
+            headers: { "cf-access-jwt-assertion": token },
+        }),
+        env,
+    });
+    assert.equal(listResponse.status, 200);
+    const listHtml = await listResponse.text();
+    assert.ok(listHtml.includes(reportId));
+    assert.ok(listHtml.includes("pilot_42"));
+    assert.ok(listHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert.ok(!listHtml.includes("<script>"));
+
+    const detailResponse = await getAdminPlayerReports({
+        request: new Request(`https://corecritical.dev/admin/player-reports?id=${reportId}`, {
+            headers: { "cf-access-jwt-assertion": token },
+        }),
+        env,
+    });
+    assert.equal(detailResponse.status, 200);
+    const detailHtml = await detailResponse.text();
+    assert.ok(detailHtml.includes("Board sync failed"));
+    assert.ok(detailHtml.includes(`/api/player-reports/media/${reportId}/0`));
+    assert.ok(detailHtml.includes("pilot_42"));
+    assert.ok(!detailHtml.includes("<script>"));
+
+    for (const status of ["failed", "pending"]) {
+        db.archivedRows[0].status = status;
+        const detailResponse = await getAdminPlayerReports({
+            request: new Request(`https://corecritical.dev/admin/player-reports?id=${reportId}`, {
+                headers: { "cf-access-jwt-assertion": token },
+            }),
+            env,
+        });
+        assert.equal(detailResponse.status, 200);
+        const detailHtml = await detailResponse.text();
+        if (status === "failed") {
+            assert.ok(detailHtml.includes("Not filed"));
+        } else if (status === "pending") {
+            assert.ok(detailHtml.includes("Pending"));
+        }
+        assert.ok(!detailHtml.includes("/api/player-reports/media/"));
+    }
+});
