@@ -38,7 +38,7 @@ function Get-UnlinkedFiles {
     Assert-UnlinkedPath -Path $fullRoot -IncludeParents
     $prefix = $fullRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 
-    $byRelative = @{}
+    $byRelative = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $pending = New-Object 'System.Collections.Generic.Stack[string]'
     $pending.Push($fullRoot)
 
@@ -150,6 +150,94 @@ function Assert-AllBinariesSigned {
     if ($failures.Count -gt 0) {
         $joined = $failures -join '; '
         throw "Publish directory contains unsigned or untimestamped PE binaries: $joined"
+    }
+}
+
+function Get-WheelInventory {
+    param(
+        [Parameter(Mandatory = $true)][string]$WheelPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256
+    )
+
+    Assert-UnlinkedPath -Path $WheelPath -IncludeParents
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # Inspect and later extract this same verified byte snapshot, not a reopened path.
+    $archiveBytes = [IO.File]::ReadAllBytes($WheelPath)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actualHash = [BitConverter]::ToString($sha.ComputeHash($archiveBytes)).Replace('-', '').ToLowerInvariant()
+        if ($ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -cne $ExpectedSha256.ToLowerInvariant()) {
+            throw 'Wheel archive differs from its verified SHA-256'
+        }
+        $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $peFiles = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $paths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $explicitEntries = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $memory = [IO.MemoryStream]::new($archiveBytes, $false)
+        $archive = [IO.Compression.ZipArchive]::new($memory, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            foreach ($entry in $archive.Entries) {
+                $name = $entry.FullName
+                $isDirectory = $name.EndsWith('/')
+                $relative = $(if ($isDirectory) { $name.Substring(0, $name.Length - 1) } else { $name })
+                if (-not $relative -or $relative.Contains('\') -or $relative.StartsWith('/')) {
+                    throw "Unsafe wheel path: $name"
+                }
+                $segments = $relative.Split('/')
+                foreach ($segment in $segments) {
+                    if (-not $segment -or $segment -eq '.' -or $segment -eq '..' -or
+                        $segment -match '[<>:"|?*\x00-\x1f{}]' -or $segment -match '[. ]$' -or
+                        $segment -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {
+                        throw "Unsafe wheel path segment: $name"
+                    }
+                }
+                $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000
+                if ($unixMode -eq 0xA000 -or ($entry.ExternalAttributes -band 0x400) -ne 0) {
+                    throw "Wheel entry is a link or reparse point: $name"
+                }
+                if (-not $explicitEntries.Add($relative)) {
+                    throw "Duplicate or case-colliding wheel entry: $name"
+                }
+                for ($index = 0; $index -lt $segments.Length; $index++) {
+                    $part = ($segments[0..$index] -join '/')
+                    $kind = $(if ($index -lt $segments.Length - 1 -or $isDirectory) { 'directory' } else { 'file' })
+                    $identity = $kind + ':' + $part
+                    if ($paths.ContainsKey($part) -and $paths[$part] -cne $identity) {
+                        throw "Colliding wheel file/directory path: $name"
+                    }
+                    $paths[$part] = $identity
+                }
+                if ($isDirectory) { continue }
+                $stream = $entry.Open()
+                try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+                finally { $stream.Dispose() }
+                $files.Add($relative, $hash)
+                if ([IO.Path]::GetExtension($relative).ToLowerInvariant() -in @('.exe', '.dll', '.pyd')) {
+                    $peFiles.Add($relative, $hash)
+                }
+            }
+        } finally { $archive.Dispose(); $memory.Dispose() }
+        if ($files.Count -eq 0) { throw 'Wheel archive contains no files' }
+        return [pscustomobject]@{ Files=$files; PeFiles=$peFiles; ArchiveBytes=$archiveBytes }
+    } finally { $sha.Dispose() }
+}
+
+function Assert-WheelInventory {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)]$Inventory
+    )
+    $actual = @(Get-UnlinkedFiles -Root $Root)
+    if ($actual.Count -ne $Inventory.Files.Count) { throw 'Extracted wheel inventory count differs' }
+    foreach ($entry in $actual) {
+        if (-not $Inventory.Files.ContainsKey($entry.RelativePath)) {
+            throw "Unexpected extracted wheel file: $($entry.RelativePath)"
+        }
+        $hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -cne $Inventory.Files[$entry.RelativePath]) {
+            throw "Extracted wheel file changed: $($entry.RelativePath)"
+        }
     }
 }
 
