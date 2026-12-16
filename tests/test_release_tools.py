@@ -8,6 +8,8 @@ import json
 import re
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -100,6 +102,96 @@ class InstallerBundleTests(unittest.TestCase):
                     link = r'Type: files; Name: "{group}\Core Critical Mod Studio.lnk"'
                     self.assertEqual(link in sections.get("[InstallDelete]", ""),
                                      not studio and not runtime_only)
+                    files = sections["[Files]"]
+                    wildcard = next(line for line in files.splitlines()
+                                    if line.startswith('Source: "{#PublishDirectory}\\*"'))
+                    exclusions = re.search(r'#define ModStudioExcludes "([^"]+)"', files).group(1)
+                    self.assertIn("{#ModStudioExcludes}", wildcard)
+                    if studio:
+                        for payload in (r"Tools\PlannerPython\python.exe",
+                                        r"Tools\ModTools\games\mw3\mod-tools\studio_bridge.py",
+                                        r"Tools\ModTools\tools-version.json"):
+                            self.assertIn(f'Source: "{{#PublishDirectory}}\\{payload}"', files)
+                            self.assertIn("," + payload, exclusions)
+                        for payload in (r"ModStudio\hostfxr.dll", r"ModStudio\Core Critical Mod Studio.exe",
+                                        r"Tools\ModTools\site-packages\*"):
+                            self.assertIn("," + payload, exclusions)
+                        self.assertIn("#include ModToolsWheelInclude", files)
+                    else:
+                        self.assertEqual(exclusions, r",ModStudio\*,Tools\ModTools\*")
+                        self.assertNotIn('Source: "{#PublishDirectory}\\ModStudio\\', files)
+                        self.assertNotIn('Source: "{#PublishDirectory}\\Tools\\ModTools\\', files)
+                    self.assertNotRegex(wildcard, r"(?i)Flags:[^\n]*\bsign(once|check)?\b")
+                    self.assertIn("SignedUninstaller=yes", sections["[Setup]"])
+        self.assertRegex(self.read("installer.iss"),
+                         r"(?s)#ifndef ModToolsWheelInclude\s+#error")
+
+    def test_studio_receipts_require_actual_matching_booleans(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if not shell:
+            self.skipTest("PowerShell is unavailable")
+        helpers = str(self.launcher / "native_preview_helpers.ps1").replace("'", "''")
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "receipts.ps1"
+            script.write_text(f". '{helpers}'\n" + r"""
+$ErrorActionPreference = 'Stop'
+foreach ($expected in @($true, $false)) {
+    foreach ($studio in @($true, $false, 'true', 'false', 0, 1, $null)) {
+        foreach ($tools in @($true, $false, 'true', 'false', 0, 1, $null)) {
+            $receipt = [pscustomobject]@{ mod_studio_included=$studio; mod_tools_included=$tools }
+            $accepted = $true
+            try { Assert-InstallerStudioReceipt -Receipt $receipt -IncludeModStudio $expected }
+            catch { $accepted = $false }
+            $valid = $studio -is [bool] -and $tools -is [bool] -and $studio -eq $expected -and $tools -eq $expected
+            if ($accepted -ne $valid) { throw "Wrong receipt admission for $expected / $studio / $tools" }
+        }
+    }
+    foreach ($receipt in @([pscustomobject]@{}, [pscustomobject]@{mod_studio_included=$expected}, $null)) {
+        $accepted = $true
+        try { Assert-InstallerStudioReceipt -Receipt $receipt -IncludeModStudio $expected }
+        catch { $accepted = $false }
+        if ($accepted) { throw 'Missing receipt fields accepted' }
+    }
+}
+""", encoding="utf-8")
+            result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_installer_option_combinations_refuse_before_output(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if not shell:
+            self.skipTest("PowerShell is unavailable")
+        installer = str(self.launcher / "build_installer.ps1").replace("'", "''")
+        cases = [
+            ("ordinary", "", "Select an installed Inno Setup"),
+            ("omitted", "IncludeModStudio=$false;", "Select an installed Inno Setup"),
+            ("runtime-default", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;",
+             "Select an installed Inno Setup"),
+            ("runtime-omitted", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$false;",
+             "Select an installed Inno Setup"),
+            ("runtime-explicit", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$true;",
+             "Cannot combine"),
+            ("wheel-without-studio", "IncludeModStudio=$false;PillowWheel='unused';",
+             "Supply -IncludeModStudio"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, options, expected in cases:
+                with self.subTest(name=name):
+                    output = Path(temporary) / name
+                    script = Path(temporary) / "options.ps1"
+                    escaped_output = str(output).replace("'", "''")
+                    script.write_text(f"""
+$ErrorActionPreference = 'Stop'
+$arguments = @{{Compiler='missing-compiler.exe';OutputDirectory='{escaped_output}';{options}}}
+try {{ & '{installer}' @arguments; throw 'Unexpected installer success' }}
+catch {{ Write-Output $_.Exception.Message }}
+""", encoding="utf-8")
+                    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                            capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(expected, result.stdout)
+                    self.assertFalse(output.exists())
 
 
 class ReleaseToolsTests(unittest.TestCase):
