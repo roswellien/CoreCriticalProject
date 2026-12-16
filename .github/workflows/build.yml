@@ -108,6 +108,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Launcher fixture build failed.' }
           dotnet run --no-build --no-restore --project tools/mw3-remaster-launcher-tests -c Release --artifacts-path $artifacts -- --mw3-re-contract-only
           if ($LASTEXITCODE -ne 0) { throw 'Pinned planning contract checks failed.' }
+          dotnet run --no-build --no-restore --project tools/mw3-remaster-launcher-tests -c Release --artifacts-path $artifacts -- --native-preview-signing-only
+          if ($LASTEXITCODE -ne 0) { throw 'Signing and installer checks failed.' }
           function Assert-Unlinked([string] $Path) {
             $item = Get-Item -LiteralPath $Path -Force
             while ($null -ne $item) {
