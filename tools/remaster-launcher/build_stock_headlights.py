@@ -14,6 +14,27 @@ DEFAULT_PLACEMENTS = ROOT / "games/mw3/headlights/original-mounts.json"
 DEFAULT_BINDING = (
     ROOT / "runtime/mw3-re/src/frontend/core_critical/renderer" / "headlight_original_binding.hpp"
 )
+STOCK_ORDER = (
+    "annihilator",
+    "avatar",
+    "blackhawk",
+    "bushwacker",
+    "cauldron",
+    "champion",
+    "daishi",
+    "elemental",
+    "firefly",
+    "madcat",
+    "orion",
+    "owens",
+    "puma",
+    "shadowcat",
+    "strider",
+    "sunder",
+    "supernova",
+    "thor",
+    "vulture"
+)
 MAGIC = b"MWHDLT1\0"
 PROFILE_LIMIT = 18
 REPLACEMENT_PROFILE_LIMIT = 64
@@ -37,6 +58,8 @@ def _reject_constant(value):
 def read_bindings(source: str) -> dict[str, int]:
     """Read the launcher stock order from the runtime's authoritative binding table."""
     matches = re.findall(r'"(mech_[a-z0-9_]+\.flt)"', source)
+    if matches != [f"mech_{name}.flt" for name in STOCK_ORDER]:
+        raise ValueError("Mismatch in mech file order")
     expected_count = 19
     if len(matches) != expected_count or len(set(matches)) != expected_count:
         raise ValueError("Could not identify the 19 unique stock members")
@@ -241,8 +264,7 @@ def append_replacement_profiles(stock_catalog: bytes, replacements: list) -> byt
     if declared != PROFILE_LIMIT:
         raise InvalidStockCatalog("stock headlight profile count must be 18")
 
-    names = "annihilator avatar blackhawk bushwacker cauldron champion daishi elemental firefly madcat orion owens puma shadowcat strider sunder supernova thor vulture".split()
-    wire_ids = {name: wire_id for wire_id, name in enumerate(names) if wire_id != 7}
+    wire_ids = {name: wire_id for wire_id, name in enumerate(STOCK_ORDER) if wire_id != ELEMENTAL_STOCK_ID}
     id_to_chassis = {wire_id: name for name, wire_id in wire_ids.items()}
     expected_ids = list(wire_ids.values())
 
