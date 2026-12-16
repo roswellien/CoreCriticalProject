@@ -987,7 +987,8 @@ void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_
       d.max_players = r.u32();
       for (uint32_t& u : d.user) u = r.u32();
       const uint32_t count = r.u32();
-      if (r.bad || dedicated_version != kDedicatedProtocolVersion || d.max_players == 0 ||
+      if (r.bad || !validate_dedicated_name(d.name, nullptr) ||
+          dedicated_version != kDedicatedProtocolVersion || d.max_players == 0 ||
           d.max_players > kDedicatedMaxPlayers || count > d.max_players) {
         last_refusal = znet::RefusalReason::kInvalidState;
         refused = true;

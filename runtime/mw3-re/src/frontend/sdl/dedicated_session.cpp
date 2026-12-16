@@ -97,6 +97,7 @@ bool DedicatedSession::open(const znet::SessionDesc& desc, uint32_t pending_time
 
   desc_ = desc;
   desc_.name = sanitize_session_name(desc.name);
+  if (desc_.name.find_first_not_of(' ') == std::string::npos) desc_.name = "MW3 Dedicated Lobby";
   if (desc_.user[1] == 0) {
     desc_.user[1] = mech3::kGameVersion;
   }

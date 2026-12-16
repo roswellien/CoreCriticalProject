@@ -542,6 +542,41 @@ TEST(net_enet_dedicated_zero_occupancy_and_discovery) {
   browser.t->stop_search();
 }
 
+TEST(net_enet_dedicated_welcome_name) {
+  const std::vector<std::string> names = {"", "   ", "X\nY", std::string("A\0B", 3),
+                                          std::string(64, 'x'), std::string(63, 'y')};
+  for (const std::string& name : names) {
+    RawPeer server;
+    EXPECT(server.host != nullptr);
+    if (!server.host) return;
+    NetOptions opts = loopback();
+    opts.dedicated_client = true;
+    bool sent = false;
+    opts.while_waiting = [&] {
+      server.service_once();
+      if (sent || server.received.empty()) return;
+      sent = true;
+      server.peer = &server.host->peers[0];
+      WireBuilder w;
+      w.u8(16);  // kDedicatedWelcome
+      w.u32(sdlfe::kDedicatedProtocolVersion);
+      w.str(name);
+      w.u32(2);
+      for (int i = 0; i < 5; ++i) w.u32(0);  // four user words and empty roster
+      server.send_reliable(w.bytes);
+    };
+    Machine client(opts);
+    const bool joined = client.t->join("127.0.0.1:" + std::to_string(server.host->address.port));
+    EXPECT(sent && joined == (name.size() == 63));
+    if (!joined) EXPECT(client.t->last_refusal() == znet::RefusalReason::kInvalidState);
+  }
+  Machine host;
+  znet::SessionDesc desc;
+  desc.name = "   ";
+  desc.max_players = 2;
+  EXPECT(host.t->host_dedicated(desc) && host.t->session_desc().name == "MW3 Dedicated Lobby");
+}
+
 TEST(net_enet_dedicated_full_at_transport_limit) {
   Machine server;
   znet::SessionDesc desc;
