@@ -607,9 +607,28 @@ TEST(net_enet_dedicated_two_clients_roster_full_retry_and_reuse) {
   Machine b(dedicated_client_options(&server));
   Machine c(dedicated_client_options(&server));
 
+  // A dedicated client only needs its server, even if a silent peer arrived before welcome.
+  RawPeer early;
+  EXPECT(early.connect(a.t->port()));
+  EXPECT(pump({&a}, [&] {
+    early.service_once();
+    return early.connected;
+  }));
   EXPECT(a.t->join(at(*server.t)));
   const uint32_t a_id = a.t->create_player("Alpha", "Alpha");
   EXPECT(a_id != 0 && a.t->session_mode() == znet::SessionMode::kDedicatedServer);
+  EXPECT(pump({&server, &a}, [&] {
+    early.service_once();
+    return early.disconnected;
+  }));
+
+  RawPeer silent;
+  EXPECT(silent.connect(a.t->port()));
+  EXPECT(pump({&server, &a}, [&] {
+    silent.service_once();
+    return silent.disconnected;
+  }));
+  EXPECT(silent.connected && !a.has_event(znet::kSysSessionLost, 0));
 
   EXPECT(b.t->join(at(*server.t)));
   const uint32_t b_id = b.t->create_player("Beta", "Beta");

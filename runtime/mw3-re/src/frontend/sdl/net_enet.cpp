@@ -732,7 +732,9 @@ void EnetTransport::Impl::service(uint32_t ms) {
             w.u32(kDedicatedProtocolVersion);
           }
           put(ev.peer, 0, w.b);
-        } else if (!is_dedicated_client()) {
+        } else if (is_dedicated_client()) {
+          enet_peer_disconnect_now(ev.peer, 0);
+        } else {
           if (Player* pl = by_link(ev.peer)) {  // our link to another player, as a new one
             Writer w;
             w.u8(kMesh), w.u32(local_id);
@@ -1009,6 +1011,10 @@ void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_
         return;
       }
       session_mode = znet::SessionMode::kDedicatedServer;
+      // A peer may have connected before the welcome settled the session mode.
+      for (ENetPeer* p = host->peers; p < host->peers + host->peerCount; ++p) {
+        if (p != to_host && p->state == ENET_PEER_STATE_CONNECTED) enet_peer_disconnect_now(p, 0);
+      }
       desc = d;
       host_id = 0;
       players.clear();
