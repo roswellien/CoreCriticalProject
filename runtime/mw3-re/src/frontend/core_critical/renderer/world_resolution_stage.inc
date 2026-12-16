@@ -365,8 +365,7 @@ void create_world_target_into(Image &out_world_color, Image &out_world_depth,
   info.width = out_alternate_width;
   info.height = out_alternate_height;
   info.layers = 1;
-  check(f.vkCreateFramebuffer(device, &info, nullptr, &out_world_framebuffer),
-        "world framebuffer");
+  create_target_framebuffer(info, out_world_framebuffer, "world framebuffer");
   image(out_reconstructed_color.image, out_reconstructed_color.memory,
         out_reconstructed_color.view, output_rw, output_rh, color_format,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -377,9 +376,8 @@ void create_world_target_into(Image &out_world_color, Image &out_world_depth,
   info.pAttachments = reconstruction_views;
   info.width = output_rw;
   info.height = output_rh;
-  check(f.vkCreateFramebuffer(device, &info, nullptr,
-                              &out_reconstruction_framebuffer),
-        "reconstruction framebuffer");
+  create_target_framebuffer(info, out_reconstruction_framebuffer,
+                            "reconstruction framebuffer");
   MW3_LOG(I,
           "World resolution: internal %ux%u, output %ux%u, guest %ux%u\n",
           out_alternate_width, out_alternate_height, output_rw, output_rh,

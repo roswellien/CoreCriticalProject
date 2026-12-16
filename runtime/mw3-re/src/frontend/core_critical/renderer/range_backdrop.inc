@@ -99,8 +99,7 @@ void ensure_backdrop_at(RangeBackdrop &sky, Image *depth, unsigned w, unsigned h
     info.width = w;
     info.height = h;
     info.layers = 1;
-    check(f.vkCreateFramebuffer(device, &info, nullptr, &sky.framebuffer),
-          "range backdrop framebuffer");
+    create_target_framebuffer(info, sky.framebuffer, "range backdrop framebuffer");
 }
 
 void ensure_backdrop(RangeBackdrop &sky, Image *depth, VkImageUsageFlags depth_usage) {

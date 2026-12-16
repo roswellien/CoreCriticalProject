@@ -242,6 +242,7 @@ enum class TargetFaultKind {
   backdrop,
   zoom_main_depth,
   zoom_pass_depth,
+  framebuffer,
 };
 
 constexpr const char *target_fault_kind_name(TargetFaultKind kind) noexcept {
@@ -256,6 +257,8 @@ constexpr const char *target_fault_kind_name(TargetFaultKind kind) noexcept {
     return "zoom main depth";
   case TargetFaultKind::zoom_pass_depth:
     return "zoom pass depth";
+  case TargetFaultKind::framebuffer:
+    return "target framebuffer";
   }
   return "unknown";
 }

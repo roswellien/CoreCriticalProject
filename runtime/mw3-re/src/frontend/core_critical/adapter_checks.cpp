@@ -6281,11 +6281,21 @@ void check_mission_target_transaction() {
               "Both failed target allocations must hold a live reservation");
       require(renderer.first_target_failure_recorded_for_test() &&
                   renderer.first_target_failure_kind_for_test() == TargetFaultKind::resize &&
-                  renderer.zoom_vram_stats().target_failures >= 2,
-              "Target transaction failures did not retain first failure and totals");
+                  renderer.zoom_vram_stats().target_failures >= 2 &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                              "out_of_device_memory") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 2 &&
+                  renderer.target_transaction_log_count_for_test() == 1 &&
+                  renderer.last_target_failure_size_known_for_test() &&
+                  renderer.last_target_failure_heap_known_for_test() &&
+                  renderer.target_alloc_log_count_for_test() > 0,
+              "Target transaction failures did not retain first failure, terminal outcome, and totals");
+      const auto alloc_logs_before_briefing = renderer.target_alloc_log_count_for_test();
       renderer.set_preload_fault({});
       renderer.render(briefing, false, false);
       renderer.settle();
+      require(renderer.target_alloc_log_count_for_test() == alloc_logs_before_briefing,
+              "Repeated identical briefing extent grew distinct target allocation logs");
     }
 
     // Non-OOM error must propagate without retry and still roll back cleanly.
@@ -6306,7 +6316,9 @@ void check_mission_target_transaction() {
                   !renderer.mission_heap_budget_active() &&
                   renderer.pending_device_local_bytes() == 0 &&
                   renderer.live_allocation_count() == base_allocs &&
-                  renderer.tracked_device_local_bytes() == base_bytes,
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(), "error") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 1,
               "Non-OOM mission target error was swallowed or leaked partial resources");
     }
 
@@ -6330,11 +6342,133 @@ void check_mission_target_transaction() {
                   renderer.raster_height() == base_rh &&
                   renderer.pending_device_local_bytes() == 0 &&
                   renderer.live_allocation_count() == base_allocs &&
-                  renderer.tracked_device_local_bytes() == base_bytes,
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(), "failed") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 2,
               "Failed target resize did not preserve the active raster or leaked allocations");
       renderer.render(briefing, false, false);
       renderer.settle();
     }
+  }
+
+  // 1b. Candidate framebuffer OOM: twice-failing typed rollback, rate-limited
+  // repeat terminal logging, unknown size/heap flags, non-OOM propagation, and
+  // single-OOM retry-once success with diagnostic outcome reporting.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto base_allocs = renderer.live_allocation_count();
+    const auto base_bytes = renderer.tracked_device_local_bytes();
+    const auto base_rw = renderer.raster_width();
+    const auto base_rh = renderer.raster_height();
+    const auto mission_cfg = renderer.mission_target_config(true);
+
+    PreloadFaultInjection fb_oom{};
+    fb_oom.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_oom.fail_next_target_allocations = 2;
+    fb_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fb_oom);
+    const auto prep1 = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep1 == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                !renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                renderer.raster_height() == base_rh &&
+                renderer.first_target_failure_recorded_for_test() &&
+                renderer.first_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                renderer.last_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                !renderer.last_target_failure_size_known_for_test() &&
+                !renderer.last_target_failure_heap_known_for_test() &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "out_of_device_memory") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 2,
+            "Twice-failing candidate framebuffer OOM did not roll back or report terminal diagnostics");
+
+    // Repeated failure within the rate-limit window increments totals without spamming logs.
+    fb_oom.fail_next_target_allocations = 2;
+    renderer.set_preload_fault(fb_oom);
+    const auto prep2 = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep2 == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 4,
+            "Repeated candidate framebuffer OOM was not rate-limited after terminal result");
+
+    // Non-OOM candidate framebuffer error propagates without retry and preserves active targets.
+    PreloadFaultInjection fb_host{};
+    fb_host.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_host.fail_next_target_allocations = 1;
+    fb_host.injected_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    renderer.set_preload_fault(fb_host);
+    bool threw = false;
+    try {
+      (void)renderer.prepare_mission_targets(128, 96, mission_cfg);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    renderer.set_preload_fault({});
+    require(threw && !renderer.has_prepared_mission_targets() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                renderer.raster_height() == base_rh &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(), "error") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 1,
+            "Non-OOM candidate framebuffer error was swallowed or retried");
+    renderer.render(briefing, false, false);
+    renderer.settle();
+  }
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    renderer.set_preload_memory_block_cap_for_test(1);
+    renderer.begin_preload();
+    require(renderer.preload_texture(make_texture(0x10770002ULL)),
+            "Could not preload aged texture for candidate framebuffer retry check");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    renderer.advance_render_frames_for_test(301);
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    PreloadFaultInjection fb_retry{};
+    fb_retry.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_retry.fail_next_target_allocations = 1;
+    fb_retry.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fb_retry);
+    const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep == Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                !renderer.texture_resident(0x10770002ULL) &&
+                renderer.frontend_canvas() && renderer.raster_width() == 64 &&
+                renderer.raster_height() == 64 &&
+                renderer.first_target_failure_recorded_for_test() &&
+                renderer.first_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                !renderer.last_target_failure_size_known_for_test() &&
+                !renderer.last_target_failure_heap_known_for_test() &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "succeeded_after_retry") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 1,
+            "Single-OOM candidate framebuffer retry did not reclaim, succeed, and log terminal outcome");
   }
 
   // 2. Single OOM triggers one reclaim via free_unused_resources() and retries
@@ -6367,7 +6501,11 @@ void check_mission_target_transaction() {
                 renderer.pending_device_local_bytes() == 0 &&
                 !renderer.texture_resident(0x10770001ULL) &&
                 renderer.frontend_canvas() && renderer.raster_width() == 64 &&
-                renderer.raster_height() == 64,
+                renderer.raster_height() == 64 &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "succeeded_after_retry") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1,
             "Single-OOM mission target retry did not reclaim and succeed cleanly");
   }
 

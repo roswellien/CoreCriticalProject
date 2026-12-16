@@ -4661,15 +4661,19 @@ private:
     check(f.vkAllocateDescriptorSets(device, &ai, &softDepthSet), "soft edge descriptor set");
     update_soft_edge_set();
   }
-  void update_soft_edge_set() {
+  void update_soft_edge_set() noexcept {
     if (!softDepthSet || !softDepthImage.view || !sceneColorImage.view || !effectsColorImage.view)
       return;
-    const VkDescriptorImageInfo info{sampler((3U << 4) | (3U << 8)), softDepthImage.view,
+    const auto nearest_it = samplers.find((3U << 4) | (3U << 8));
+    const auto linear_it = samplers.find(3U | (3U << 4) | (3U << 8));
+    if (nearest_it == samplers.end() || linear_it == samplers.end())
+      return;
+    const VkDescriptorImageInfo info{nearest_it->second, softDepthImage.view,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     // Linear, clamped: the glass samples it at fractional, refracted places.
-    const VkDescriptorImageInfo color{sampler(3U | (3U << 4) | (3U << 8)), sceneColorImage.view,
+    const VkDescriptorImageInfo color{linear_it->second, sceneColorImage.view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo effects{sampler(3U | (3U << 4) | (3U << 8)), effectsColorImage.view,
+    const VkDescriptorImageInfo effects{linear_it->second, effectsColorImage.view,
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w[3]{};
     for (int i = 0; i < 3; ++i) {
@@ -4839,21 +4843,103 @@ private:
   struct TargetFailureRecord {
     bool valid{};
     TargetFaultKind kind{TargetFaultKind::none};
+    const char *operation{"none"};
     unsigned width{}, height{};
     unsigned heap{};
+    bool heap_known{};
+    bool size_known{};
     std::size_t heap_allocs_before{};
     std::uint64_t target_allocs_before{};
     VkDeviceSize required_bytes{};
+    VkDeviceSize effective_budget_bytes{};
     VkDeviceSize pending_bytes_before{};
     VkDeviceSize resident_bytes_before{};
     VkResult vk_result{VK_SUCCESS};
   };
+  enum class TargetTransactionOutcome {
+    none,
+    succeeded_after_retry,
+    out_of_device_memory,
+    failed,
+    error,
+  };
+  static constexpr const char *
+  target_transaction_outcome_name(TargetTransactionOutcome outcome) noexcept {
+    switch (outcome) {
+    case TargetTransactionOutcome::none:
+      return "none";
+    case TargetTransactionOutcome::succeeded_after_retry:
+      return "succeeded_after_retry";
+    case TargetTransactionOutcome::out_of_device_memory:
+      return "out_of_device_memory";
+    case TargetTransactionOutcome::failed:
+      return "failed";
+    case TargetTransactionOutcome::error:
+      return "error";
+    }
+    return "unknown";
+  }
+  template <class L = sdlfe::log::Level>
+  static constexpr L target_log_warn_level() noexcept {
+    if constexpr (requires { L::warn; })
+      return L::warn;
+    else if constexpr (requires { L::warning; })
+      return L::warning;
+    else
+      return L::error;
+  }
+  struct TargetAllocLogKey {
+    TargetFaultKind kind{TargetFaultKind::none};
+    unsigned width{};
+    unsigned height{};
+    bool operator==(const TargetAllocLogKey &) const = default;
+  };
+  static constexpr std::size_t kMaxDistinctTargetAllocLogs = 32;
+  std::array<TargetAllocLogKey, kMaxDistinctTargetAllocLogs> logged_target_allocs_{};
   TargetFailureRecord last_target_failure_{};
   TargetFailureRecord first_target_failure_{};
+  TargetFailureRecord last_target_transaction_record_{};
+  TargetTransactionOutcome last_target_transaction_outcome_{TargetTransactionOutcome::none};
+  unsigned last_target_transaction_attempts_{};
   std::uint64_t target_failure_count_{};
   std::size_t target_failure_log_count_{};
   std::chrono::steady_clock::time_point target_failure_logged_at_{};
   std::size_t target_alloc_log_count_{};
+  TargetFailureRecord make_target_failure_snapshot(TargetFaultKind kind,
+                                                   const char *operation,
+                                                   unsigned w, unsigned h,
+                                                   bool heap_known, unsigned heap,
+                                                   bool size_known,
+                                                   VkDeviceSize required_bytes) const noexcept {
+    TargetFailureRecord rec{};
+    rec.valid = kind != TargetFaultKind::none;
+    rec.kind = kind;
+    rec.operation = operation ? operation : "unknown";
+    rec.width = w;
+    rec.height = h;
+    rec.target_allocs_before = target_allocation_count_;
+    rec.size_known = size_known;
+    rec.required_bytes = size_known ? required_bytes : 0;
+    if (heap_known && heap < memory.memoryHeapCount) {
+      rec.heap_known = true;
+      rec.heap = heap;
+      rec.heap_allocs_before = tracked_heap_allocation_count(heap);
+      rec.pending_bytes_before = pending_heap_reservations_.pending_bytes(heap);
+      rec.resident_bytes_before = tracked_heap_bytes(heap);
+      VkDeviceSize driver_usage = 0, driver_budget = 0;
+      const bool has_driver = heap_budget(heap, driver_usage, driver_budget);
+      rec.effective_budget_bytes = effective_heap_budget_bytes(
+          memory.memoryHeaps[heap].size, driver_budget, has_driver);
+    } else {
+      rec.heap_known = false;
+      rec.heap = 0;
+      rec.heap_allocs_before = memory_allocations_.size();
+      rec.pending_bytes_before = pending_device_local_bytes();
+      rec.resident_bytes_before = current_tracked_device_local_bytes_;
+      rec.effective_budget_bytes = 0;
+    }
+    return rec;
+  }
   std::size_t tracked_heap_allocation_count(unsigned heap) const noexcept {
     std::size_t count = 0;
     for (const auto &entry : memory_allocations_)
@@ -4898,48 +4984,98 @@ private:
             (unsigned long long)denied_optional_uploads_,
             (unsigned long long)target_failure_count_);
   }
-  void log_target_allocation(const char *kind, unsigned w, unsigned h,
-                             VkDeviceSize bytes, unsigned heap) {
-    constexpr std::size_t kMaxTargetAllocLogs = 16;
-    if (target_alloc_log_count_ >= kMaxTargetAllocLogs)
+  void log_target_allocation(TargetFaultKind fault_kind, unsigned w, unsigned h,
+                             VkDeviceSize required_bytes, unsigned heap,
+                             VkDeviceSize effective_budget) noexcept {
+    if (fault_kind == TargetFaultKind::none)
       return;
-    ++target_alloc_log_count_;
-    MW3_LOG(I,
-            "Target allocation: kind=%s extent=%ux%u bytes=%llu heap=%u "
-            "heap_allocs=%zu target_allocs=%llu tracked=%llu pending=%llu "
-            "skipped_optional=%llu\n",
-            kind, w, h, (unsigned long long)bytes, heap,
-            tracked_heap_allocation_count(heap),
-            (unsigned long long)target_allocation_count_,
-            (unsigned long long)tracked_heap_bytes(heap),
-            (unsigned long long)pending_heap_reservations_.pending_bytes(heap),
-            (unsigned long long)denied_optional_uploads_);
+    const TargetAllocLogKey key{fault_kind, w, h};
+    for (std::size_t i = 0; i < target_alloc_log_count_; ++i) {
+      if (logged_target_allocs_[i] == key)
+        return;
+    }
+    if (target_alloc_log_count_ >= kMaxDistinctTargetAllocLogs)
+      return;
+    logged_target_allocs_[target_alloc_log_count_++] = key;
+    sdlfe::log::line(sdlfe::log::Level::info,
+                     "Target allocation: kind=%s extent=%ux%u required=%llu heap=%u "
+                     "budget=%llu resident=%llu pending=%llu heap_allocs=%zu "
+                     "target_allocs=%llu skipped_optional=%llu\n",
+                     target_fault_kind_name(fault_kind), w, h,
+                     (unsigned long long)required_bytes, heap,
+                     (unsigned long long)effective_budget,
+                     (unsigned long long)tracked_heap_bytes(heap),
+                     (unsigned long long)pending_heap_reservations_.pending_bytes(heap),
+                     tracked_heap_allocation_count(heap),
+                     (unsigned long long)target_allocation_count_,
+                     (unsigned long long)denied_optional_uploads_);
   }
-  void log_target_transaction_failure(const char *type, unsigned req_w, unsigned req_h,
-                                      unsigned attempts, const char *outcome) {
-    ++target_failure_count_;
-    if (!first_target_failure_.valid && last_target_failure_.valid)
-      first_target_failure_ = last_target_failure_;
+  void log_target_transaction_outcome(const char *type, unsigned req_w, unsigned req_h,
+                                      unsigned attempts, TargetTransactionOutcome outcome,
+                                      const TargetFailureRecord &rec) noexcept {
+    last_target_transaction_outcome_ = outcome;
+    last_target_transaction_attempts_ = attempts;
+    last_target_transaction_record_ = rec;
     const auto now = std::chrono::steady_clock::now();
     const bool logged_before = target_failure_log_count_ > 0;
     if (logged_before && now - target_failure_logged_at_ < std::chrono::minutes(1))
       return;
     target_failure_logged_at_ = now;
     ++target_failure_log_count_;
-    const auto &rec = last_target_failure_;
-    MW3_LOG(W,
-            "Target transaction failure: type=%s extent=%ux%u failed_resource=%s "
-            "failed_extent=%ux%u heap=%u heap_allocs=%zu target_allocs=%llu "
-            "required=%llu pending=%llu resident=%llu attempts=%u "
-            "skipped_optional=%llu outcome=%s total_failures=%llu first_resource=%s\n",
-            type, req_w, req_h, target_fault_kind_name(rec.kind), rec.width, rec.height,
-            rec.heap, rec.heap_allocs_before, (unsigned long long)rec.target_allocs_before,
-            (unsigned long long)rec.required_bytes,
-            (unsigned long long)rec.pending_bytes_before,
-            (unsigned long long)rec.resident_bytes_before, attempts,
-            (unsigned long long)denied_optional_uploads_, outcome,
-            (unsigned long long)target_failure_count_,
-            target_fault_kind_name(first_target_failure_.kind));
+    char heap_buf[24]{};
+    char budget_buf[32]{};
+    char required_buf[32]{};
+    if (rec.heap_known) {
+      std::snprintf(heap_buf, sizeof(heap_buf), "%u", rec.heap);
+      std::snprintf(budget_buf, sizeof(budget_buf), "%llu",
+                    (unsigned long long)rec.effective_budget_bytes);
+    } else {
+      std::snprintf(heap_buf, sizeof(heap_buf), "unknown");
+      std::snprintf(budget_buf, sizeof(budget_buf), "unknown");
+    }
+    if (rec.size_known) {
+      std::snprintf(required_buf, sizeof(required_buf), "%llu",
+                    (unsigned long long)rec.required_bytes);
+    } else {
+      std::snprintf(required_buf, sizeof(required_buf), "unknown");
+    }
+    const auto level = outcome == TargetTransactionOutcome::succeeded_after_retry
+                           ? sdlfe::log::Level::info
+                           : target_log_warn_level();
+    sdlfe::log::line(
+        level,
+        "Target transaction: type=%s extent=%ux%u outcome=%s attempts=%u "
+        "failed_resource=%s failed_op=%s failed_extent=%ux%u vk_result=%d "
+        "heap=%s budget=%s required=%s resident=%llu pending=%llu "
+        "heap_allocs=%zu target_allocs=%llu skipped_optional=%llu "
+        "total_failures=%llu first_resource=%s first_op=%s first_extent=%ux%u\n",
+        type, req_w, req_h, target_transaction_outcome_name(outcome), attempts,
+        target_fault_kind_name(rec.kind), rec.operation ? rec.operation : "unknown",
+        rec.width, rec.height, int(rec.vk_result), heap_buf, budget_buf, required_buf,
+        (unsigned long long)rec.resident_bytes_before,
+        (unsigned long long)rec.pending_bytes_before, rec.heap_allocs_before,
+        (unsigned long long)rec.target_allocs_before,
+        (unsigned long long)denied_optional_uploads_,
+        (unsigned long long)target_failure_count_,
+        target_fault_kind_name(first_target_failure_.kind),
+        first_target_failure_.operation ? first_target_failure_.operation : "unknown",
+        first_target_failure_.width, first_target_failure_.height);
+  }
+  void create_target_framebuffer(const VkFramebufferCreateInfo &info,
+                                 VkFramebuffer &out, const char *what) {
+    try {
+      if (preload_fault_.fail_target_kind == TargetFaultKind::framebuffer &&
+          take_play_fault(preload_fault_.fail_next_target_allocations)) {
+        check_allocation(static_cast<VkResult>(preload_fault_.injected_result), what);
+      }
+      check_allocation(f.vkCreateFramebuffer(device, &info, nullptr, &out), what);
+    } catch (const PreloadAllocationFailure &failure) {
+      last_target_failure_ = make_target_failure_snapshot(
+          TargetFaultKind::framebuffer, what, info.width, info.height,
+          false, 0, false, 0);
+      last_target_failure_.vk_result = failure.result;
+      throw;
+    }
   }
   std::size_t preload_allocation_attempts_{}, preload_allocation_successes_{};
   struct PendingPreloadTexture {
@@ -5997,6 +6133,27 @@ public:
   }
   TargetFaultKind first_target_failure_kind_for_test() const noexcept {
     return first_target_failure_.kind;
+  }
+  const char *last_target_transaction_outcome_for_test() const noexcept {
+    return target_transaction_outcome_name(last_target_transaction_outcome_);
+  }
+  unsigned last_target_transaction_attempts_for_test() const noexcept {
+    return last_target_transaction_attempts_;
+  }
+  std::size_t target_transaction_log_count_for_test() const noexcept {
+    return target_failure_log_count_;
+  }
+  std::size_t target_alloc_log_count_for_test() const noexcept {
+    return target_alloc_log_count_;
+  }
+  bool last_target_failure_size_known_for_test() const noexcept {
+    return last_target_transaction_record_.size_known;
+  }
+  bool last_target_failure_heap_known_for_test() const noexcept {
+    return last_target_transaction_record_.heap_known;
+  }
+  TargetFaultKind last_target_failure_kind_for_test() const noexcept {
+    return last_target_transaction_record_.kind;
   }
   void set_preload_fault(const PreloadFaultInjection &fault) {
     preload_fault_ = fault;
@@ -7123,6 +7280,20 @@ private:
              VkImageAspectFlags aspect, unsigned levels = 1, Tex *preload_texture = nullptr,
              TargetFaultKind fault_kind = TargetFaultKind::none,
              bool optional_upload = true) {
+    TargetFailureRecord snapshot{};
+    if (fault_kind != TargetFaultKind::none)
+      snapshot = make_target_failure_snapshot(fault_kind, "image", w, h, false, 0, false, 0);
+    auto cleanup = [&]() noexcept {
+      if (view)
+        f.vkDestroyImageView(device, view, nullptr);
+      if (img)
+        f.vkDestroyImage(device, img, nullptr);
+      if (mem)
+        release_memory(device, mem, nullptr);
+      img = {};
+      mem = {};
+      view = {};
+    };
     try {
       VkImageCreateInfo ii{};
       ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -7152,20 +7323,11 @@ private:
         const unsigned heap = memory.memoryTypes[ai.memoryTypeIndex].heapIndex;
         const bool device_local =
             (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
-        const TargetFailureRecord snapshot{
-            fault_kind != TargetFaultKind::none,
-            fault_kind,
-            w,
-            h,
-            heap,
-            tracked_heap_allocation_count(heap),
-            target_allocation_count_,
-            r.size,
-            pending_heap_reservations_.pending_bytes(heap),
-            tracked_heap_bytes(heap),
-            VK_SUCCESS};
-        if (fault_kind != TargetFaultKind::none)
-          log_target_allocation(target_fault_kind_name(fault_kind), w, h, r.size, heap);
+        if (fault_kind != TargetFaultKind::none) {
+          snapshot = make_target_failure_snapshot(fault_kind, "image memory", w, h, true, heap,
+                                                  true, r.size);
+          log_target_allocation(fault_kind, w, h, r.size, heap, snapshot.effective_budget_bytes);
+        }
         struct PendingReservation {
           HeapReservationLedger &ledger;
           unsigned heap;
@@ -7186,33 +7348,27 @@ private:
               ledger.cancel(heap, bytes);
           }
         } pending(pending_heap_reservations_, heap, r.size);
-        try {
-          if (device_local && fault_kind != TargetFaultKind::none) {
-            if (!pending_heap_reservations_.reserve(heap, r.size))
-              check_allocation(VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                               target_fault_kind_name(fault_kind));
-            pending.active = true;
-          }
-          if (fault_kind != TargetFaultKind::none &&
-              preload_fault_.fail_target_kind == fault_kind &&
-              take_play_fault(preload_fault_.fail_next_target_allocations)) {
-            if (device_local && r.size && pending_heap_reservations_.pending_bytes(heap) >= r.size)
-              ++reserved_target_faults_;
-            check_allocation(static_cast<VkResult>(preload_fault_.injected_result),
+        if (device_local && fault_kind != TargetFaultKind::none) {
+          if (!pending_heap_reservations_.reserve(heap, r.size))
+            check_allocation(VK_ERROR_OUT_OF_DEVICE_MEMORY,
                              target_fault_kind_name(fault_kind));
-          }
-          check_allocation(allocate_memory(device, &ai, nullptr, &mem), "image memory");
-          pending.consume();
-          if (fault_kind != TargetFaultKind::none)
-            ++target_allocation_count_;
-        } catch (const PreloadAllocationFailure &failure) {
-          if (snapshot.valid) {
-            last_target_failure_ = snapshot;
-            last_target_failure_.vk_result = failure.result;
-          }
-          throw;
+          pending.active = true;
         }
+        if (fault_kind != TargetFaultKind::none &&
+            preload_fault_.fail_target_kind == fault_kind &&
+            take_play_fault(preload_fault_.fail_next_target_allocations)) {
+          if (device_local && r.size && pending_heap_reservations_.pending_bytes(heap) >= r.size)
+            ++reserved_target_faults_;
+          check_allocation(static_cast<VkResult>(preload_fault_.injected_result),
+                           target_fault_kind_name(fault_kind));
+        }
+        check_allocation(allocate_memory(device, &ai, nullptr, &mem), "image memory");
+        pending.consume();
+        if (fault_kind != TargetFaultKind::none)
+          ++target_allocation_count_;
       }
+      if (snapshot.valid)
+        snapshot.operation = "bind image";
       check_allocation(f.vkBindImageMemory(device, img, mem, memory_offset), "bind image");
       if (!(usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -7225,15 +7381,18 @@ private:
       vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
       vi.format = format;
       vi.subresourceRange = {aspect, 0, levels, 0, 1};
+      if (snapshot.valid)
+        snapshot.operation = "image view";
       check_allocation(f.vkCreateImageView(device, &vi, nullptr, &view), "image view");
+    } catch (const PreloadAllocationFailure &failure) {
+      if (snapshot.valid) {
+        last_target_failure_ = snapshot;
+        last_target_failure_.vk_result = failure.result;
+      }
+      cleanup();
+      throw;
     } catch (...) {
-      if (view)
-        f.vkDestroyImageView(device, view, nullptr);
-      if (img)
-        f.vkDestroyImage(device, img, nullptr);
-      if (mem)
-        release_memory(device, mem, nullptr);
-      img = {}; mem = {}; view = {};
+      cleanup();
       throw;
     }
   }
@@ -7279,7 +7438,8 @@ private:
     settle();
     if (!frontend && retained_mission_targets_ &&
         mission_config_matches_for_swap(*retained_mission_targets_, w, h, config)) {
-      warm_target_descriptors();
+      if (!warm_target_descriptors_with_retry("mission target swap", w, h, return_on_oom))
+        return MissionTargetPrepResult::out_of_device_memory;
       f.vkDeviceWaitIdle(device);
       invalidate_camera_history(mw34::temporal::Reset::transition);
       TargetSet next = std::move(*retained_mission_targets_);
@@ -7302,7 +7462,6 @@ private:
     if (!stage_target_set_with_retry(candidate, w, h, frontend, prepare_mission, config,
                                      return_on_oom))
       return MissionTargetPrepResult::out_of_device_memory;
-    warm_target_descriptors();
     f.vkDeviceWaitIdle(device);
     invalidate_camera_history(mw34::temporal::Reset::transition);
     const bool keep_active_mission =
@@ -7381,8 +7540,14 @@ private:
       ++af_samplers;
     }
     VkSampler s{};
-    check(f.vkCreateSampler(device, &si, nullptr, &s), "sampler");
-    return samplers[key] = s;
+    check_allocation(f.vkCreateSampler(device, &si, nullptr, &s), "sampler");
+    try {
+      samplers.emplace(key, s);
+    } catch (...) {
+      f.vkDestroySampler(device, s, nullptr);
+      throw;
+    }
+    return s;
   }
   VkPipeline pipeline(const PipelineKey &k, bool model = false,
                       bool world = false, bool lit = false,
@@ -8339,7 +8504,10 @@ private:
   void commit_target_descriptors() noexcept {
     update_soft_edge_set();
     if (fxaa_enabled() && qualitySet && qualitySource.view) {
-      VkDescriptorImageInfo info{samplers.at(3U | (3U << 4) | (3U << 8)),
+      const auto linear_it = samplers.find(3U | (3U << 4) | (3U << 8));
+      if (linear_it == samplers.end())
+        return;
+      VkDescriptorImageInfo info{linear_it->second,
                                  qualitySource.view,
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       VkWriteDescriptorSet wr{};
@@ -8519,8 +8687,7 @@ private:
     fi.width = next_rw;
     fi.height = next_rh;
     fi.layers = 1;
-    check(f.vkCreateFramebuffer(device, &fi, nullptr, &dst.framebuffer),
-          "framebuffer");
+    create_target_framebuffer(fi, dst.framebuffer, "framebuffer");
     if (config.fxaa) {
       image(dst.qualitySource.image, dst.qualitySource.memory,
             dst.qualitySource.view, next_rw, next_rh, VK_FORMAT_R8G8B8A8_UNORM,
@@ -8532,8 +8699,18 @@ private:
       mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
       mi.codeSize = sizeof(world_coverage_frag_spv);
       mi.pCode = world_coverage_frag_spv;
-      check(f.vkCreateShaderModule(device, &mi, nullptr, &coverageFrag),
-            "shader module");
+      VkShaderModule module{};
+      try {
+        check_allocation(f.vkCreateShaderModule(device, &mi, nullptr, &module),
+                         "shader module");
+      } catch (const PreloadAllocationFailure &failure) {
+        last_target_failure_ = make_target_failure_snapshot(
+            TargetFaultKind::resize, "shader module", next_rw, next_rh,
+            false, 0, false, 0);
+        last_target_failure_.vk_result = failure.result;
+        throw;
+      }
+      coverageFrag = module;
     }
     create_world_target_into(dst.worldColor, dst.worldDepth, dst.worldFramebuffer,
                              dst.reconstructedColor, dst.reconstructionFramebuffer,
@@ -8541,6 +8718,15 @@ private:
                              dst.depthImage.view, next_rw, next_rh, w, h, frontend,
                              config.world_scale_percent, config.samples_x,
                              config.samples_y, extra_depth_usage);
+    try {
+      warm_target_descriptors();
+    } catch (const PreloadAllocationFailure &failure) {
+      last_target_failure_ = make_target_failure_snapshot(
+          TargetFaultKind::resize, "sampler", next_rw, next_rh,
+          false, 0, false, 0);
+      last_target_failure_.vk_result = failure.result;
+      throw;
+    }
     if (!prepare_mission)
       return;
     const auto allocate_extent_views = [&](unsigned index, unsigned ext_w, unsigned ext_h) {
@@ -8574,30 +8760,99 @@ private:
     if (dst.worldColor.image)
       allocate_extent_views(1, dst.alternate_width, dst.alternate_height);
   }
+  bool warm_target_descriptors_with_retry(const char *type, unsigned w, unsigned h,
+                                          bool return_on_oom) {
+    TargetFailureRecord retry_failure{};
+    bool retried = false;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      last_target_failure_ = {};
+      try {
+        warm_target_descriptors();
+        if (retried) {
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::succeeded_after_retry,
+                                         retry_failure);
+        }
+        return true;
+      } catch (const PreloadAllocationFailure &failure) {
+        ++target_failure_count_;
+        if (!last_target_failure_.valid) {
+          last_target_failure_ = make_target_failure_snapshot(
+              TargetFaultKind::resize, "sampler", w, h, false, 0, false, 0);
+          last_target_failure_.vk_result = failure.result;
+        }
+        if (!first_target_failure_.valid && last_target_failure_.valid)
+          first_target_failure_ = last_target_failure_;
+        if (failure.result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::error,
+                                         last_target_failure_);
+          throw;
+        }
+        if (attempt == 0) {
+          retried = true;
+          retry_failure = last_target_failure_;
+          note_allocation_failure(type, 0);
+          free_unused_resources();
+          continue;
+        }
+        const auto outcome = return_on_oom ? TargetTransactionOutcome::out_of_device_memory
+                                           : TargetTransactionOutcome::failed;
+        log_target_transaction_outcome(type, w, h, attempt + 1, outcome,
+                                       last_target_failure_);
+        if (return_on_oom)
+          return false;
+        throw;
+      }
+    }
+    return false;
+  }
   bool stage_target_set_with_retry(ScopedTargetSet &out, unsigned w, unsigned h,
                                    bool frontend, bool prepare_mission,
                                    const MissionTargetConfig &config,
                                    bool return_on_oom) {
     const char *type = prepare_mission ? "mission targets" : "display target";
+    TargetFailureRecord retry_failure{};
+    bool retried = false;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
       last_target_failure_ = {};
       try {
         stage_target_set(out.set, w, h, frontend, prepare_mission, config);
+        if (retried) {
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::succeeded_after_retry,
+                                         retry_failure);
+        }
         return true;
       } catch (const PreloadAllocationFailure &failure) {
         destroy_target_set(out.set);
+        ++target_failure_count_;
+        if (!last_target_failure_.valid) {
+          last_target_failure_ = make_target_failure_snapshot(
+              TargetFaultKind::resize, "target staging", w, h, false, 0, false, 0);
+          last_target_failure_.vk_result = failure.result;
+        }
+        if (!first_target_failure_.valid && last_target_failure_.valid)
+          first_target_failure_ = last_target_failure_;
         if (failure.result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-          log_target_transaction_failure(type, w, h, attempt + 1, "error");
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::error,
+                                         last_target_failure_);
           throw;
         }
         if (attempt == 0) {
-          log_target_transaction_failure(type, w, h, attempt + 1, "retrying");
-          note_allocation_failure(type, last_target_failure_.required_bytes);
+          retried = true;
+          retry_failure = last_target_failure_;
+          note_allocation_failure(type, last_target_failure_.size_known
+                                            ? last_target_failure_.required_bytes
+                                            : 0);
           free_unused_resources();
           continue;
         }
-        log_target_transaction_failure(type, w, h, attempt + 1,
-                                       return_on_oom ? "out_of_device_memory" : "failed");
+        const auto outcome = return_on_oom ? TargetTransactionOutcome::out_of_device_memory
+                                           : TargetTransactionOutcome::failed;
+        log_target_transaction_outcome(type, w, h, attempt + 1, outcome,
+                                       last_target_failure_);
         if (return_on_oom)
           return false;
         throw;
