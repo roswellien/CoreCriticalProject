@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -54,6 +55,148 @@ evaluate_preload_budget(std::uint64_t heap_budget_bytes,
           headroom_bytes,  usable_bytes,      requested_bytes};
 }
 
+// Vulkan defines VK_MAX_MEMORY_HEAPS as 16; keep a local constant so
+// platform users of frame_renderer.hpp do not acquire a Vulkan SDK dependency.
+inline constexpr std::size_t kMaxDeviceLocalHeaps = 16;
+
+constexpr std::uint64_t saturating_add_bytes(std::uint64_t lhs,
+                                             std::uint64_t rhs) noexcept {
+  return lhs > ~std::uint64_t{} - rhs ? ~std::uint64_t{} : lhs + rhs;
+}
+
+constexpr std::uint64_t
+effective_heap_budget_bytes(std::uint64_t heap_size_bytes,
+                            std::uint64_t driver_budget_bytes,
+                            bool has_driver_figures) noexcept {
+  return has_driver_figures ? std::min(heap_size_bytes, driver_budget_bytes)
+                            : heap_size_bytes;
+}
+
+constexpr std::uint64_t
+conservative_heap_usage_bytes(std::uint64_t tracked_bytes,
+                              std::uint64_t driver_usage_bytes,
+                              bool has_driver_figures) noexcept {
+  return has_driver_figures ? std::max(tracked_bytes, driver_usage_bytes)
+                            : tracked_bytes;
+}
+
+// Safe subtraction fit predicate: returns true iff base_usage + pending +
+// requested <= budget without integer overflow.
+constexpr bool
+heap_allocation_fits_budget(std::uint64_t budget_bytes,
+                            std::uint64_t base_usage_bytes,
+                            std::uint64_t pending_bytes,
+                            std::uint64_t requested_bytes) noexcept {
+  if (base_usage_bytes > budget_bytes)
+    return false;
+  const std::uint64_t after_base = budget_bytes - base_usage_bytes;
+  if (pending_bytes > after_base)
+    return false;
+  return requested_bytes <= (after_base - pending_bytes);
+}
+
+// Development-only bounded optional-upload cap (#1077). Never persisted to
+// settings and never active in package builds.
+inline constexpr std::uint64_t kMinZoomCapMiB = 1ULL;
+inline constexpr std::uint64_t kMaxZoomCapMiB = 1048576ULL; // 1 TiB
+
+struct ZoomCapParseResult {
+  bool present{};
+  bool valid{};
+  std::uint64_t mib{};
+  std::uint64_t bytes{};
+};
+
+constexpr ZoomCapParseResult parse_zoom_cap_mib(const char *text) noexcept {
+  if (!text)
+    return {false, true, 0ULL, 0ULL};
+  if (*text == '\0')
+    return {true, false, 0ULL, 0ULL};
+  std::uint64_t mib = 0ULL;
+  for (const char *p = text; *p != '\0'; ++p) {
+    if (*p < '0' || *p > '9')
+      return {true, false, 0ULL, 0ULL};
+    const std::uint64_t digit = static_cast<std::uint64_t>(*p - '0');
+    if (mib > (kMaxZoomCapMiB - digit) / 10ULL)
+      return {true, false, 0ULL, 0ULL};
+    mib = mib * 10ULL + digit;
+  }
+  if (mib < kMinZoomCapMiB || mib > kMaxZoomCapMiB)
+    return {true, false, 0ULL, 0ULL};
+  return {true, true, mib, mib * 1024ULL * 1024ULL};
+}
+
+// Preflights an optional device-local upload separately against a development
+// cap using incremental tracked + pending + requested heap bytes without
+// integer overflow. A zero cap is inactive.
+constexpr bool
+optional_upload_fits_cap(std::uint64_t cap_bytes, std::uint64_t tracked_bytes,
+                         std::uint64_t pending_bytes,
+                         std::uint64_t requested_bytes) noexcept {
+  return cap_bytes == 0ULL ||
+         heap_allocation_fits_budget(cap_bytes, tracked_bytes, pending_bytes,
+                                     requested_bytes);
+}
+
+// Per-heap accounting of pending device-local view bytes reserved ahead of
+// allocation. Tracks actual aligned VkMemoryRequirements::size bytes; later
+// stages convert pending bytes to tracked allocations via consume() on
+// allocation success or release them via cancel(). Optional uploads only read
+// pending bytes without mutating this ledger.
+class HeapReservationLedger {
+public:
+  static constexpr std::size_t kMaxHeaps = kMaxDeviceLocalHeaps;
+
+  constexpr std::uint64_t pending_bytes(unsigned heap_index) const noexcept {
+    return heap_index < kMaxHeaps ? pending_[heap_index] : 0ULL;
+  }
+
+  constexpr bool reserve(unsigned heap_index,
+                         std::uint64_t bytes) noexcept {
+    if (heap_index >= kMaxHeaps || bytes > ~std::uint64_t{} - pending_[heap_index])
+      return false;
+    pending_[heap_index] += bytes;
+    return true;
+  }
+
+  constexpr bool consume(unsigned heap_index,
+                         std::uint64_t bytes) noexcept {
+    if (heap_index >= kMaxHeaps || bytes > pending_[heap_index])
+      return false;
+    pending_[heap_index] -= bytes;
+    return true;
+  }
+
+  constexpr bool cancel(unsigned heap_index,
+                        std::uint64_t bytes) noexcept {
+    if (heap_index >= kMaxHeaps || bytes > pending_[heap_index])
+      return false;
+    pending_[heap_index] -= bytes;
+    return true;
+  }
+
+  constexpr bool fits_budget(unsigned heap_index,
+                             std::uint64_t heap_size_bytes,
+                             std::uint64_t tracked_bytes,
+                             std::uint64_t driver_usage_bytes,
+                             std::uint64_t driver_budget_bytes,
+                             bool has_driver_figures,
+                             std::uint64_t requested_bytes) const noexcept {
+    const std::uint64_t budget = effective_heap_budget_bytes(
+        heap_size_bytes, driver_budget_bytes, has_driver_figures);
+    const std::uint64_t base_usage = conservative_heap_usage_bytes(
+        tracked_bytes, driver_usage_bytes, has_driver_figures);
+    return heap_allocation_fits_budget(budget, base_usage,
+                                       pending_bytes(heap_index),
+                                       requested_bytes);
+  }
+
+  constexpr void clear() noexcept { pending_.fill(0ULL); }
+
+private:
+  std::array<std::uint64_t, kMaxHeaps> pending_{};
+};
+
 enum class PreloadStopReason {
   none,
   budget_denied,
@@ -93,6 +236,33 @@ struct PreloadStopInfo {
   std::uint64_t tracked_heap_bytes{};
 };
 
+enum class TargetFaultKind {
+  none,
+  resize,
+  backdrop,
+  zoom_main_depth,
+  zoom_pass_depth,
+  framebuffer,
+};
+
+constexpr const char *target_fault_kind_name(TargetFaultKind kind) noexcept {
+  switch (kind) {
+  case TargetFaultKind::none:
+    return "none";
+  case TargetFaultKind::resize:
+    return "target resize";
+  case TargetFaultKind::backdrop:
+    return "range backdrop";
+  case TargetFaultKind::zoom_main_depth:
+    return "zoom main depth";
+  case TargetFaultKind::zoom_pass_depth:
+    return "zoom pass depth";
+  case TargetFaultKind::framebuffer:
+    return "target framebuffer";
+  }
+  return "unknown";
+}
+
 // Test-only C++ fault and budget-cap injection configuration. Default-inactive
 // in production builds and never driven by owner settings. One test environment
 // variable may arm it: MW3_TEST_FAIL_ALLOC sets fail_next_play_texture_allocations
@@ -111,6 +281,10 @@ struct PreloadFaultInjection {
   std::size_t fail_next_play_model_allocations{};
   std::size_t fail_next_play_texture_allocations{};
   std::size_t fail_next_height_staging_allocations{};
+  // Target/view transaction faults (#1077): fail the next N device-local
+  // allocations of the selected resource kind with injected_result.
+  TargetFaultKind fail_target_kind{TargetFaultKind::none};
+  std::size_t fail_next_target_allocations{};
 };
 
 } // namespace mw34::vkscene

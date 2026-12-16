@@ -150,6 +150,7 @@ void flush() override {
         scene_ = std::move(recycled_scenes_.back());
         recycled_scenes_.pop_back();
       }
+      scene_.frontend_canvas = frontend_canvas_scope_;
       invalidate_scene_bindings();
       return;
     }
@@ -183,6 +184,7 @@ void flush() override {
         renderer_->render(scene_, initialize, false);
         recycle_scene(scene_);
     }
+    scene_.frontend_canvas = frontend_canvas_scope_;
     invalidate_scene_bindings();
 }
 

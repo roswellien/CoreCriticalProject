@@ -50,6 +50,7 @@ void GameOptionsScreen::AcceptButton::on_left_up() {
   auto* s = dynamic_cast<MenuScreen*>(owner);
   if (!s) return;
   s->apply(1);
+  e_.note_pending_in_game_vmode_persist();
   e_.settings_write();
   s->state_escape();
 }
@@ -468,7 +469,7 @@ void GfxAudioScreen::apply(int32_t to_options) {
   if (!to_options) {
     music.set_raw(e.cd_volume());
     sfx.set_raw(e.sound_frequency());
-    resolution.select_each_value(e.in_game_vmode());
+    resolution.select_each_value(e.displayed_in_game_vmode());
     device.select_each_value(e.hw_card_dev());
     textures.select_each_value(e.texture_memory());
     lighting.select((e.gfx_flags() & 1) != 0);
@@ -499,7 +500,19 @@ void GfxAudioScreen::apply(int32_t to_options) {
   e.set_sound_lod(sound.selected_value());
   e.set_object_lod(level_of(detail.selected_value()));
   e.set_effects_level(level_of(effects.value_at(effects.index)));
-  e.set_in_game_vmode(resolution.selected_value());
+  const int32_t picked_vmode = resolution.selected_value();
+  if (e.defer_in_game_vmode_changes()) {
+    if (e.admit_in_game_vmode(picked_vmode)) {
+      e.stage_pending_in_game_vmode(picked_vmode);
+    } else {
+      e.clear_pending_in_game_vmode();
+      resolution.select_each_value(e.in_game_vmode());
+    }
+  } else if (e.admit_in_game_vmode(picked_vmode)) {
+    e.set_in_game_vmode(picked_vmode);
+  } else {
+    resolution.select_each_value(e.in_game_vmode());
+  }
   if (e.hw_card_flag() && e.install_options(0xff)) {
     flags = lighting.selected_value() ? flags | 1 : flags & ~1;
     e.set_gfx_flags(flags);

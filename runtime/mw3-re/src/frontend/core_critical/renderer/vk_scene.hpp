@@ -1371,6 +1371,8 @@ public:
   }
   enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world() {
+    world_start_target_allocs_ = target_allocation_count_;
+    zoom_captured_this_frame_ = false;
     if (world_scale_percent() < 100)
       reduced_world_phase_ = ReducedWorldPhase::world;
     if (!bridge_config.lens_flare)
@@ -1380,6 +1382,11 @@ public:
     reset_zoom_flare_depth();
   }
   void end_gameplay_world() {
+    if (zoom_was_active_ && !zoom_captured_this_frame_) {
+      zoom_was_active_ = false;
+      ++zoom_close_transitions_;
+      log_zoom_vram_stats("zoom_close");
+    }
     if (reduced_world_phase_ == ReducedWorldPhase::world) {
       // An early promotion can leave FXAA pending on the output pair.
       // Flare-on FXAA stays with the gameplay phase transition below.
@@ -1414,12 +1421,23 @@ public:
     }
     reduced_world_phase_ = ReducedWorldPhase::outside;
     gameplay_phase_ = GameplayPhase::implicit;
+    zoom_captured_this_frame_ = false;
     reset_zoom_flare_depth();
   }
   bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
   bool zoom_backdrop_resident_for_test() const noexcept {
     const auto &zoom = range_backdrops()[1];
     return zoom.view.present && zoom.resident;
+  }
+  bool distance_fade_backdrops_valid_for_test() const noexcept {
+    const unsigned idx = reduced_world_active ? 1u : 0u;
+    const auto &set = range_backdrop_sets[idx];
+    return set.depth.image != VK_NULL_HANDLE &&
+           set.depth.view != VK_NULL_HANDLE &&
+           set.backdrops[0].color.image != VK_NULL_HANDLE &&
+           set.backdrops[0].color.view != VK_NULL_HANDLE &&
+           set.backdrops[1].color.image != VK_NULL_HANDLE &&
+           set.backdrops[1].color.view != VK_NULL_HANDLE;
   }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
@@ -1487,6 +1505,215 @@ public:
   void draw_lens_flares(const mw34::flare::Frame &frame) {
     render_lens_flare(frame);
   }
+  enum class MissionTargetPrepResult {
+    ready,
+    out_of_device_memory,
+  };
+  struct MissionTargetConfig {
+    unsigned world_scale_percent{100};
+    unsigned remaster_width{};
+    unsigned remaster_height{};
+    unsigned samples_x{1};
+    unsigned samples_y{1};
+    float scale{1.f};
+    bool fxaa{};
+    bool lens_flare{};
+    bool flare_sky{};
+    bool operator==(const MissionTargetConfig &) const = default;
+  };
+  MissionTargetConfig mission_target_config(bool flare_sky = false) const {
+    const auto output = remaster_resolution();
+    const auto samples = sample_grid();
+    return {world_scale_percent(), output.width, output.height, samples.x, samples.y,
+            scale_req, fxaa_enabled(), bridge_config.lens_flare,
+            bridge_config.lens_flare && (flare_sky || flare_sky_requested_)};
+  }
+  MissionTargetPrepResult prepare_mission_targets(unsigned w, unsigned h,
+                                                  const MissionTargetConfig &config) {
+    if (!w || !h)
+      throw std::runtime_error("Vulkan scene renderer: mission target requires nonzero dimensions");
+    if (preload_active_ || preload_batch_recording_)
+      throw std::runtime_error("Vulkan scene renderer: preparing mission targets during preload");
+    if (!device)
+      init();
+    settle();
+    if (active_mission_targets_ && !target_frontend && width == w && height == h &&
+        active_mission_config_ == config) {
+      if (speculative_mission_targets_ || retained_mission_targets_) {
+        f.vkDeviceWaitIdle(device);
+        if (speculative_mission_targets_) {
+          destroy_target_set(*speculative_mission_targets_);
+          speculative_mission_targets_.reset();
+        }
+        if (retained_mission_targets_) {
+          destroy_target_set(*retained_mission_targets_);
+          retained_mission_targets_.reset();
+        }
+      }
+      mission_heap_budget_active_ = true;
+      return MissionTargetPrepResult::ready;
+    }
+    if (retained_mission_targets_ &&
+        mission_config_matches_exact(*retained_mission_targets_, w, h, config)) {
+      if (speculative_mission_targets_) {
+        f.vkDeviceWaitIdle(device);
+        destroy_target_set(*speculative_mission_targets_);
+        speculative_mission_targets_.reset();
+      }
+      mission_heap_budget_active_ = true;
+      return MissionTargetPrepResult::ready;
+    }
+    if (speculative_mission_targets_ &&
+        mission_config_matches_exact(*speculative_mission_targets_, w, h, config)) {
+      mission_heap_budget_active_ = true;
+      return MissionTargetPrepResult::ready;
+    }
+    // Discard any superseded tentative target set before staging a new
+    // candidate, while preserving any active or parked last-working mission set
+    // until a successful handoff replaces it.
+    if (speculative_mission_targets_) {
+      f.vkDeviceWaitIdle(device);
+      destroy_target_set(*speculative_mission_targets_);
+      speculative_mission_targets_.reset();
+    }
+    ScopedTargetSet candidate{*this};
+    if (!stage_target_set_with_retry(candidate, w, h, false, true, config, true))
+      return MissionTargetPrepResult::out_of_device_memory;
+    if (active_mission_targets_ || retained_mission_targets_.has_value())
+      speculative_mission_targets_.emplace(std::move(candidate.set));
+    else
+      retained_mission_targets_.emplace(std::move(candidate.set));
+    mission_heap_budget_active_ = true;
+    return MissionTargetPrepResult::ready;
+  }
+  MissionTargetPrepResult prepare_mission_targets(unsigned w, unsigned h) {
+    return prepare_mission_targets(w, h, mission_target_config(flare_sky_requested_));
+  }
+  // Optional target replacement transactions: reuse the same candidate
+  // staging/swap path for extent, frontend transitions, supersampling scale
+  // and world scale, keeping prior targets and mode intact on OOM.
+  MissionTargetPrepResult try_resize_target(unsigned w, unsigned h, bool frontend,
+                                            bool require_mission = false) {
+    if (!w || !h)
+      throw std::runtime_error("Vulkan scene renderer: target requires nonzero dimensions");
+    if (preload_active_ || preload_batch_recording_)
+      throw std::runtime_error("Vulkan scene renderer: resizing targets during preload");
+    if (!device)
+      init();
+    if (!needs_target_update(w, h, frontend, require_mission))
+      return MissionTargetPrepResult::ready;
+    const bool preserve_mission =
+        !frontend && (active_mission_targets_ || retained_mission_targets_.has_value() ||
+                      speculative_mission_targets_.has_value() || require_mission);
+    const bool want_flare_sky =
+        preserve_mission &&
+        ((active_mission_targets_ && active_mission_config_.flare_sky) ||
+         (retained_mission_targets_ && retained_mission_targets_->mission_config.flare_sky) ||
+         (speculative_mission_targets_ &&
+          speculative_mission_targets_->mission_config.flare_sky) ||
+         require_mission || flare_sky_requested_);
+    const auto config = mission_target_config(want_flare_sky);
+    return target_transaction(w, h, frontend, config, preserve_mission, true);
+  }
+  MissionTargetPrepResult try_set_scale(float s) {
+    if (!(s > 0.f) || !std::isfinite(s))
+      throw std::runtime_error("Vulkan scene renderer: invalid target scale");
+    if (preload_active_ || preload_batch_recording_)
+      throw std::runtime_error("Vulkan scene renderer: changing target scale during preload");
+    if (!colorImage.image) {
+      scale_req = s;
+      return MissionTargetPrepResult::ready;
+    }
+    auto config = active_mission_targets_ ? active_mission_config_ : mission_target_config(false);
+    config.scale = s;
+    const auto result =
+        target_transaction(width, height, target_frontend, config, active_mission_targets_, true);
+    if (result == MissionTargetPrepResult::ready)
+      scale_req = scale;
+    return result;
+  }
+  MissionTargetPrepResult try_set_world_scale(unsigned percent) {
+    if (percent < 50 || percent > 100)
+      throw std::runtime_error("--cc-world-scale requires an integer from 50 to 100");
+    if (percent < 100 && (quality_settings.samples_x != 1 || quality_settings.samples_y != 1))
+      throw std::runtime_error("--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
+    if (preload_active_ || preload_batch_recording_)
+      throw std::runtime_error("Vulkan scene renderer: changing world scale during preload");
+    if (!colorImage.image) {
+      bridge_config.world_scale_percent = percent;
+      return MissionTargetPrepResult::ready;
+    }
+    auto config = active_mission_targets_ ? active_mission_config_ : mission_target_config(false);
+    config.world_scale_percent = percent;
+    const auto result =
+        target_transaction(width, height, target_frontend, config, active_mission_targets_, true);
+    if (result == MissionTargetPrepResult::ready)
+      bridge_config.world_scale_percent = percent;
+    return result;
+  }
+  bool has_usable_targets() const noexcept {
+    return device != VK_NULL_HANDLE && colorImage.image != VK_NULL_HANDLE &&
+           depthImage.image != VK_NULL_HANDLE && framebuffer != VK_NULL_HANDLE &&
+           width > 0 && height > 0 && rw > 0 && rh > 0;
+  }
+  bool has_usable_mission_targets() const noexcept {
+    return has_usable_targets() && !target_frontend && active_mission_targets_;
+  }
+  bool active_mission_targets_for_test() const noexcept { return active_mission_targets_; }
+  bool active_mission_flare_sky_for_test() const noexcept {
+    return active_mission_targets_ && active_mission_config_.flare_sky;
+  }
+  std::uint64_t target_generation() const noexcept { return target_generation_; }
+  bool flare_zoom_ready_for_test() const noexcept { return flare_zoom_ready_; }
+  bool flare_history_ready_for_test() const noexcept { return flare_history_ready_; }
+  unsigned world_scale_percent_for_test() const noexcept {
+    return bridge_config.world_scale_percent;
+  }
+  void discard_speculative_mission_targets() noexcept {
+    if (speculative_mission_targets_) {
+      if (device)
+        f.vkDeviceWaitIdle(device);
+      destroy_target_set(*speculative_mission_targets_);
+      speculative_mission_targets_.reset();
+    }
+    if (!active_mission_targets_ && !retained_mission_targets_)
+      mission_heap_budget_active_ = false;
+  }
+  void release_prepared_mission_targets() noexcept {
+    if (speculative_mission_targets_ || retained_mission_targets_) {
+      if (device)
+        f.vkDeviceWaitIdle(device);
+      if (speculative_mission_targets_) {
+        destroy_target_set(*speculative_mission_targets_);
+        speculative_mission_targets_.reset();
+      }
+      if (retained_mission_targets_) {
+        destroy_target_set(*retained_mission_targets_);
+        retained_mission_targets_.reset();
+      }
+    }
+    if (!active_mission_targets_)
+      mission_heap_budget_active_ = false;
+  }
+  bool has_prepared_mission_targets() const noexcept {
+    return retained_mission_targets_.has_value() || speculative_mission_targets_.has_value();
+  }
+  bool has_retained_mission_targets() const noexcept {
+    return retained_mission_targets_.has_value();
+  }
+  bool has_speculative_mission_targets() const noexcept {
+    return speculative_mission_targets_.has_value();
+  }
+  bool mission_heap_budget_active() const noexcept {
+    return mission_heap_budget_active_;
+  }
+  std::uint64_t pending_device_local_bytes() const noexcept {
+    std::uint64_t total = 0;
+    for (unsigned heap = 0; heap < memory.memoryHeapCount; ++heap)
+      if (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        total += pending_heap_reservations_.pending_bytes(heap);
+    return total;
+  }
   void capture_zoom_flare_depth(bool before_zoom, const std::array<float, 4> &bounds) {
     if (gameplay_phase_ != GameplayPhase::world || !bridge_config.lens_flare)
       return;
@@ -1494,16 +1721,28 @@ public:
       reset_zoom_flare_depth();
     if (!depthImage.image || target_frontend)
       return;
+    const auto allocs_before = target_allocation_count_;
     if (before_zoom) {
-      if (!copy_zoom_flare_depth(zoom_main_depth_))
+      if (!copy_zoom_flare_depth(zoom_main_depths_, TargetFaultKind::zoom_main_depth))
         return;
+      if (target_allocation_count_ > allocs_before)
+        zoom_target_alloc_growth_ += target_allocation_count_ - allocs_before;
       flare_zoom_bounds_ = bounds;
       flare_zoom_started_ = true;
     } else if (flare_zoom_started_) {
-      if (!copy_zoom_flare_depth(zoom_pass_depth_))
+      if (!copy_zoom_flare_depth(zoom_pass_depths_, TargetFaultKind::zoom_pass_depth))
         return;
+      if (target_allocation_count_ > allocs_before)
+        zoom_target_alloc_growth_ += target_allocation_count_ - allocs_before;
       flare_zoom_ready_ = true;
       flare_zoom_started_ = false;
+      zoom_captured_this_frame_ = true;
+      if (!zoom_was_active_) {
+        zoom_was_active_ = true;
+        ++zoom_open_transitions_;
+        zoom_session_start_target_allocs_ = world_start_target_allocs_;
+        log_zoom_vram_stats("zoom_open");
+      }
     }
   }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
@@ -1540,7 +1779,8 @@ public:
               destroy(texture);
               // Track before create(): a failed allocation can own partial resources.
               allocated_keys.push_back(reference.key);
-              create(texture, reference.width, reference.height, TextureSource::canvas);
+              create(texture, reference.width, reference.height, TextureSource::canvas,
+                     mw34::texture_staging::Pack16::none, false);
           }
       } catch (...) {
           for (const auto key : allocated_keys)
@@ -1627,6 +1867,9 @@ public:
   // Times a set of range backdrop images was destroyed, by a target resize or teardown.
   // It must not grow from frame to frame while the target sizes stay the same.
   std::uint64_t range_backdrop_releases{};
+  // Scene dimensions stay in output pixels when SSAA or world scaling changes the raster.
+  unsigned scene_width() const { return width; }
+  unsigned scene_height() const { return height; }
   unsigned raster_width() const { return rw; }
   unsigned raster_height() const { return rh; }
   // A scene without copy-back is not waited for; the next scene or copy-back
@@ -1970,8 +2213,7 @@ public:
     // #521: at most once a second; every frame renders here, shown or not. After
     // init(), so the first snapshot sees the heaps and the test hang has a device.
     refresh_health_snapshot();
-    if (s.width != width || s.height != height || scale_req != scale ||
-        s.frontend_canvas != target_frontend)
+    if (needs_target_update(s.width, s.height, s.frontend_canvas))
       target(s.width, s.height, s.frontend_canvas);
     s.pom_rgba8.clear();
     s.pom_depth32.clear();
@@ -2060,8 +2302,7 @@ private:
     settle();
     if (!device)
       init();
-    if (s.width != width || s.height != height || scale_req != scale ||
-        s.frontend_canvas != target_frontend)
+    if (needs_target_update(s.width, s.height, s.frontend_canvas))
       target(s.width, s.height, s.frontend_canvas);
     const bool select_scene_target = !recording_backdrop && worldColor.image &&
         reconstruction_stage == ReconstructionStage::normal;
@@ -4481,15 +4722,19 @@ private:
     check(f.vkAllocateDescriptorSets(device, &ai, &softDepthSet), "soft edge descriptor set");
     update_soft_edge_set();
   }
-  void update_soft_edge_set() {
+  void update_soft_edge_set() noexcept {
     if (!softDepthSet || !softDepthImage.view || !sceneColorImage.view || !effectsColorImage.view)
       return;
-    const VkDescriptorImageInfo info{sampler((3U << 4) | (3U << 8)), softDepthImage.view,
+    const auto nearest_it = samplers.find((3U << 4) | (3U << 8));
+    const auto linear_it = samplers.find(3U | (3U << 4) | (3U << 8));
+    if (nearest_it == samplers.end() || linear_it == samplers.end())
+      return;
+    const VkDescriptorImageInfo info{nearest_it->second, softDepthImage.view,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     // Linear, clamped: the glass samples it at fractional, refracted places.
-    const VkDescriptorImageInfo color{sampler(3U | (3U << 4) | (3U << 8)), sceneColorImage.view,
+    const VkDescriptorImageInfo color{linear_it->second, sceneColorImage.view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo effects{sampler(3U | (3U << 4) | (3U << 8)), effectsColorImage.view,
+    const VkDescriptorImageInfo effects{linear_it->second, effectsColorImage.view,
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w[3]{};
     for (int i = 0; i < 3; ++i) {
@@ -4640,6 +4885,259 @@ private:
   bool preload_stopped_{};
   PreloadStopInfo preload_stop_{};
   PreloadFaultInjection preload_fault_{};
+  unsigned reserved_target_faults_{};
+  HeapReservationLedger pending_heap_reservations_{};
+  bool mission_heap_budget_active_{};
+  std::uint64_t optional_upload_cap_bytes_{};
+  bool zoom_stats_enabled_{};
+  std::uint64_t target_allocation_count_{};
+  std::uint64_t current_tracked_device_local_bytes_{};
+  std::uint64_t peak_tracked_device_local_bytes_{};
+  std::uint64_t denied_optional_uploads_{};
+  std::uint64_t zoom_open_transitions_{};
+  std::uint64_t zoom_close_transitions_{};
+  std::uint64_t zoom_target_alloc_growth_{};
+  std::uint64_t world_start_target_allocs_{};
+  std::uint64_t zoom_session_start_target_allocs_{};
+  bool zoom_was_active_{};
+  bool zoom_captured_this_frame_{};
+  struct TargetFailureRecord {
+    bool valid{};
+    TargetFaultKind kind{TargetFaultKind::none};
+    const char *operation{"none"};
+    unsigned width{}, height{};
+    unsigned heap{};
+    bool heap_known{};
+    bool size_known{};
+    std::size_t heap_allocs_before{};
+    std::uint64_t target_allocs_before{};
+    VkDeviceSize required_bytes{};
+    VkDeviceSize effective_budget_bytes{};
+    VkDeviceSize pending_bytes_before{};
+    VkDeviceSize resident_bytes_before{};
+    VkResult vk_result{VK_SUCCESS};
+  };
+  enum class TargetTransactionOutcome {
+    none,
+    succeeded_after_retry,
+    out_of_device_memory,
+    failed,
+    error,
+  };
+  static constexpr const char *
+  target_transaction_outcome_name(TargetTransactionOutcome outcome) noexcept {
+    switch (outcome) {
+    case TargetTransactionOutcome::none:
+      return "none";
+    case TargetTransactionOutcome::succeeded_after_retry:
+      return "succeeded_after_retry";
+    case TargetTransactionOutcome::out_of_device_memory:
+      return "out_of_device_memory";
+    case TargetTransactionOutcome::failed:
+      return "failed";
+    case TargetTransactionOutcome::error:
+      return "error";
+    }
+    return "unknown";
+  }
+  template <class L = sdlfe::log::Level>
+  static constexpr L target_log_warn_level() noexcept {
+    if constexpr (requires { L::warn; })
+      return L::warn;
+    else if constexpr (requires { L::warning; })
+      return L::warning;
+    else
+      return L::error;
+  }
+  struct TargetAllocLogKey {
+    TargetFaultKind kind{TargetFaultKind::none};
+    unsigned width{};
+    unsigned height{};
+    bool operator==(const TargetAllocLogKey &) const = default;
+  };
+  static constexpr std::size_t kMaxDistinctTargetAllocLogs = 32;
+  std::array<TargetAllocLogKey, kMaxDistinctTargetAllocLogs> logged_target_allocs_{};
+  TargetFailureRecord last_target_failure_{};
+  TargetFailureRecord first_target_failure_{};
+  TargetFailureRecord last_target_transaction_record_{};
+  TargetTransactionOutcome last_target_transaction_outcome_{TargetTransactionOutcome::none};
+  unsigned last_target_transaction_attempts_{};
+  std::uint64_t target_failure_count_{};
+  std::size_t target_failure_log_count_{};
+  std::chrono::steady_clock::time_point target_failure_logged_at_{};
+  std::size_t target_alloc_log_count_{};
+  TargetFailureRecord make_target_failure_snapshot(TargetFaultKind kind,
+                                                   const char *operation,
+                                                   unsigned w, unsigned h,
+                                                   bool heap_known, unsigned heap,
+                                                   bool size_known,
+                                                   VkDeviceSize required_bytes) const noexcept {
+    TargetFailureRecord rec{};
+    rec.valid = kind != TargetFaultKind::none;
+    rec.kind = kind;
+    rec.operation = operation ? operation : "unknown";
+    rec.width = w;
+    rec.height = h;
+    rec.target_allocs_before = target_allocation_count_;
+    rec.size_known = size_known;
+    rec.required_bytes = size_known ? required_bytes : 0;
+    if (heap_known && heap < memory.memoryHeapCount) {
+      rec.heap_known = true;
+      rec.heap = heap;
+      rec.heap_allocs_before = tracked_heap_allocation_count(heap);
+      rec.pending_bytes_before = pending_heap_reservations_.pending_bytes(heap);
+      rec.resident_bytes_before = tracked_heap_bytes(heap);
+      VkDeviceSize driver_usage = 0, driver_budget = 0;
+      const bool has_driver = heap_budget(heap, driver_usage, driver_budget);
+      rec.effective_budget_bytes = effective_heap_budget_bytes(
+          memory.memoryHeaps[heap].size, driver_budget, has_driver);
+    } else {
+      rec.heap_known = false;
+      rec.heap = 0;
+      rec.heap_allocs_before = memory_allocations_.size();
+      rec.pending_bytes_before = pending_device_local_bytes();
+      rec.resident_bytes_before = current_tracked_device_local_bytes_;
+      rec.effective_budget_bytes = 0;
+    }
+    return rec;
+  }
+  std::size_t tracked_heap_allocation_count(unsigned heap) const noexcept {
+    std::size_t count = 0;
+    for (const auto &entry : memory_allocations_)
+      if (entry.second.heap == heap)
+        ++count;
+    return count;
+  }
+  bool zoom_depth_snapshots_valid() const noexcept {
+    const unsigned idx = flare_zoom_ready_ ? zoom_flare_depth_target_
+                                           : (reduced_world_active ? 1u : 0u);
+    const auto &main_snap = zoom_main_depths_[idx];
+    const auto &pass_snap = zoom_pass_depths_[idx];
+    return main_snap.depth.image != VK_NULL_HANDLE &&
+           main_snap.depth.view != VK_NULL_HANDLE &&
+           main_snap.extent.width > 0 && main_snap.extent.height > 0 &&
+           pass_snap.depth.image != VK_NULL_HANDLE &&
+           pass_snap.depth.view != VK_NULL_HANDLE &&
+           pass_snap.extent.width > 0 && pass_snap.extent.height > 0;
+  }
+  void log_zoom_vram_stats(const char *event, bool summary = false) const {
+    // The one-off total must survive rate limiting of open/close events.
+    static sdlfe::log::Site transitions{__FILE__, __LINE__};
+    if (!zoom_stats_enabled_ || (!summary && !sdlfe::log::count(transitions)))
+      return;
+    sdlfe::log::line(sdlfe::log::Level::info,
+            "[ZOOM_VRAM_STATS] event=%s cap_mib=%llu target_allocs=%llu "
+            "live_allocs=%zu zoom_opens=%llu zoom_closes=%llu "
+            "zoom_alloc_growth=%llu zoom_unchanged=%u depth_valid=%u "
+            "tracked_bytes=%llu peak_tracked_bytes=%llu "
+            "denied_optional=%llu target_failures=%llu\n",
+            event,
+            (unsigned long long)(optional_upload_cap_bytes_ / (1024ULL * 1024ULL)),
+            (unsigned long long)target_allocation_count_,
+            memory_allocations_.size(),
+            (unsigned long long)zoom_open_transitions_,
+            (unsigned long long)zoom_close_transitions_,
+            (unsigned long long)zoom_target_alloc_growth_,
+            zoom_target_alloc_growth_ == 0ULL ? 1u : 0u,
+            zoom_depth_snapshots_valid() ? 1u : 0u,
+            (unsigned long long)current_tracked_device_local_bytes_,
+            (unsigned long long)peak_tracked_device_local_bytes_,
+            (unsigned long long)denied_optional_uploads_,
+            (unsigned long long)target_failure_count_);
+  }
+  void log_target_allocation(TargetFaultKind fault_kind, unsigned w, unsigned h,
+                             VkDeviceSize required_bytes, unsigned heap,
+                             VkDeviceSize effective_budget) noexcept {
+    if (fault_kind == TargetFaultKind::none)
+      return;
+    const TargetAllocLogKey key{fault_kind, w, h};
+    for (std::size_t i = 0; i < target_alloc_log_count_; ++i) {
+      if (logged_target_allocs_[i] == key)
+        return;
+    }
+    if (target_alloc_log_count_ >= kMaxDistinctTargetAllocLogs)
+      return;
+    logged_target_allocs_[target_alloc_log_count_++] = key;
+    sdlfe::log::line(sdlfe::log::Level::info,
+                     "Target allocation: kind=%s extent=%ux%u required=%llu heap=%u "
+                     "budget=%llu resident=%llu pending=%llu heap_allocs=%zu "
+                     "target_allocs=%llu skipped_optional=%llu\n",
+                     target_fault_kind_name(fault_kind), w, h,
+                     (unsigned long long)required_bytes, heap,
+                     (unsigned long long)effective_budget,
+                     (unsigned long long)tracked_heap_bytes(heap),
+                     (unsigned long long)pending_heap_reservations_.pending_bytes(heap),
+                     tracked_heap_allocation_count(heap),
+                     (unsigned long long)target_allocation_count_,
+                     (unsigned long long)denied_optional_uploads_);
+  }
+  void log_target_transaction_outcome(const char *type, unsigned req_w, unsigned req_h,
+                                      unsigned attempts, TargetTransactionOutcome outcome,
+                                      const TargetFailureRecord &rec) noexcept {
+    last_target_transaction_outcome_ = outcome;
+    last_target_transaction_attempts_ = attempts;
+    last_target_transaction_record_ = rec;
+    const auto now = std::chrono::steady_clock::now();
+    const bool logged_before = target_failure_log_count_ > 0;
+    if (logged_before && now - target_failure_logged_at_ < std::chrono::minutes(1))
+      return;
+    target_failure_logged_at_ = now;
+    ++target_failure_log_count_;
+    char heap_buf[24]{};
+    char budget_buf[32]{};
+    char required_buf[32]{};
+    if (rec.heap_known) {
+      std::snprintf(heap_buf, sizeof(heap_buf), "%u", rec.heap);
+      std::snprintf(budget_buf, sizeof(budget_buf), "%llu",
+                    (unsigned long long)rec.effective_budget_bytes);
+    } else {
+      std::snprintf(heap_buf, sizeof(heap_buf), "unknown");
+      std::snprintf(budget_buf, sizeof(budget_buf), "unknown");
+    }
+    if (rec.size_known) {
+      std::snprintf(required_buf, sizeof(required_buf), "%llu",
+                    (unsigned long long)rec.required_bytes);
+    } else {
+      std::snprintf(required_buf, sizeof(required_buf), "unknown");
+    }
+    const auto level = outcome == TargetTransactionOutcome::succeeded_after_retry
+                           ? sdlfe::log::Level::info
+                           : target_log_warn_level();
+    sdlfe::log::line(
+        level,
+        "Target transaction: type=%s extent=%ux%u outcome=%s attempts=%u "
+        "failed_resource=%s failed_op=%s failed_extent=%ux%u vk_result=%d "
+        "heap=%s budget=%s required=%s resident=%llu pending=%llu "
+        "heap_allocs=%zu target_allocs=%llu skipped_optional=%llu "
+        "total_failures=%llu first_resource=%s first_op=%s first_extent=%ux%u\n",
+        type, req_w, req_h, target_transaction_outcome_name(outcome), attempts,
+        target_fault_kind_name(rec.kind), rec.operation ? rec.operation : "unknown",
+        rec.width, rec.height, int(rec.vk_result), heap_buf, budget_buf, required_buf,
+        (unsigned long long)rec.resident_bytes_before,
+        (unsigned long long)rec.pending_bytes_before, rec.heap_allocs_before,
+        (unsigned long long)rec.target_allocs_before,
+        (unsigned long long)denied_optional_uploads_,
+        (unsigned long long)target_failure_count_,
+        target_fault_kind_name(first_target_failure_.kind),
+        first_target_failure_.operation ? first_target_failure_.operation : "unknown",
+        first_target_failure_.width, first_target_failure_.height);
+  }
+  void create_target_framebuffer(const VkFramebufferCreateInfo &info,
+                                 VkFramebuffer &out, const char *what) {
+    try {
+      if (preload_fault_.fail_target_kind == TargetFaultKind::framebuffer &&
+          take_play_fault(preload_fault_.fail_next_target_allocations)) {
+        check_allocation(static_cast<VkResult>(preload_fault_.injected_result), what);
+      }
+      check_allocation(f.vkCreateFramebuffer(device, &info, nullptr, &out), what);
+    } catch (const PreloadAllocationFailure &failure) {
+      last_target_failure_ = make_target_failure_snapshot(
+          TargetFaultKind::framebuffer, what, info.width, info.height,
+          false, 0, false, 0);
+      last_target_failure_.vk_result = failure.result;
+      throw;
+    }
+  }
   std::size_t preload_allocation_attempts_{}, preload_allocation_successes_{};
   struct PendingPreloadTexture {
     std::uint64_t key{}, hash{}, source_rgb565_hash{}, source_rgba8_hash{};
@@ -4757,16 +5255,28 @@ private:
       VkDeviceSize driver_usage = 0, driver_budget = 0;
       if (heap_budget(heap, driver_usage, driver_budget))
         MW3_LOG(W,
-                     "mw3: video memory full: %s %llu bytes; game %.0f MiB in %zu allocations; "
+                     "mw3: video memory full: %s %llu bytes; game %.0f MiB in %zu allocations "
+                     "(heap_allocs=%zu target_allocs=%llu pending=%llu skipped_optional=%llu cap_mib=%llu); "
                      "driver usage %.0f of budget %.0f MiB (heap %u)\n",
                      kind, (unsigned long long)bytes, tracked_heap_bytes(heap) / mib,
-                     memory_allocations_.size(), driver_usage / mib, driver_budget / mib, heap);
+                     memory_allocations_.size(), tracked_heap_allocation_count(heap),
+                     (unsigned long long)target_allocation_count_,
+                     (unsigned long long)pending_heap_reservations_.pending_bytes(heap),
+                     (unsigned long long)denied_optional_uploads_,
+                     (unsigned long long)(optional_upload_cap_bytes_ / (1024ULL * 1024ULL)),
+                     driver_usage / mib, driver_budget / mib, heap);
       else
         MW3_LOG(W,
-                     "mw3: video memory full: %s %llu bytes; game %.0f MiB in %zu allocations; "
+                     "mw3: video memory full: %s %llu bytes; game %.0f MiB in %zu allocations "
+                     "(heap_allocs=%zu target_allocs=%llu pending=%llu skipped_optional=%llu cap_mib=%llu); "
                      "driver figures unavailable (heap %u)\n",
                      kind, (unsigned long long)bytes, tracked_heap_bytes(heap) / mib,
-                     memory_allocations_.size(), heap);
+                     memory_allocations_.size(), tracked_heap_allocation_count(heap),
+                     (unsigned long long)target_allocation_count_,
+                     (unsigned long long)pending_heap_reservations_.pending_bytes(heap),
+                     (unsigned long long)denied_optional_uploads_,
+                     (unsigned long long)(optional_upload_cap_bytes_ / (1024ULL * 1024ULL)),
+                     heap);
     }
   }
   // A play-time allocation that didn't fit (#496, #521): the existing log line,
@@ -5176,13 +5686,14 @@ private:
   }
   VkResult allocate_memory(VkDevice selected_device, const VkMemoryAllocateInfo *info,
                            const VkAllocationCallbacks *callbacks, VkDeviceMemory *output,
-                           PFN_vkAllocateMemory allocator = nullptr) {
+                           PFN_vkAllocateMemory allocator = nullptr,
+                           bool optional_upload = false) {
     const unsigned heap = memory.memoryTypes[info->memoryTypeIndex].heapIndex;
+    const bool device_local =
+        (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
     const VkDeviceSize tracked = tracked_heap_bytes(heap);
     if (preload_active_) {
       ++preload_allocation_attempts_;
-      VkDeviceSize budget = memory.memoryHeaps[heap].size;
-      VkDeviceSize usage = tracked;
       VkDeviceSize driver_usage = 0, driver_budget = 0;
       bool driver_figures = false;
       {
@@ -5190,27 +5701,56 @@ private:
             gpu_resource_timing_.enabled ? &preload_budget_nanoseconds_ : nullptr);
         driver_figures = heap_budget(heap, driver_usage, driver_budget);
       }
-      if (driver_figures) {
-        budget = std::min(budget, driver_budget);
-        // The driver estimate can lag a burst of allocations. Our exact ledger
-        // provides a conservative lower bound until the next driver update.
-        usage = std::max(tracked, driver_usage);
-      }
+      // The driver estimate can lag a burst of allocations. Our exact ledger
+      // provides a conservative lower bound until the next driver update.
+      VkDeviceSize budget = effective_heap_budget_bytes(
+          memory.memoryHeaps[heap].size, driver_budget, driver_figures);
+      VkDeviceSize usage = conservative_heap_usage_bytes(
+          tracked, driver_usage, driver_figures);
       if (preload_fault_.override_budget) {
         budget = preload_fault_.synthetic_heap_budget_bytes;
-        const auto base = preload_fault_.synthetic_base_usage_bytes;
-        usage = base > ~VkDeviceSize{} - tracked ? ~VkDeviceSize{} : base + tracked;
+        usage = saturating_add_bytes(preload_fault_.synthetic_base_usage_bytes, tracked);
       }
+      if (device_local)
+        usage = saturating_add_bytes(usage, pending_heap_reservations_.pending_bytes(heap));
       const auto decision = evaluate_preload_budget(budget, usage, info->allocationSize);
       preload_stop_ = {PreloadStopReason::none, VK_SUCCESS, heap, info->allocationSize,
                        usage, budget, decision.headroom_bytes, tracked};
-      if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
-          !decision.admitted) {
+      if (device_local && !decision.admitted) {
+        ++denied_optional_uploads_;
         preload_stop_.reason = PreloadStopReason::budget_denied;
+        throw PreloadBudgetFailure{};
+      }
+      if (optional_upload && device_local &&
+          !optional_upload_fits_cap(optional_upload_cap_bytes_, tracked,
+                                    pending_heap_reservations_.pending_bytes(heap),
+                                    info->allocationSize)) {
+        const VkDeviceSize pending = pending_heap_reservations_.pending_bytes(heap);
+        ++denied_optional_uploads_;
+        preload_stop_ = {PreloadStopReason::budget_denied, VK_SUCCESS, heap,
+                         info->allocationSize, saturating_add_bytes(tracked, pending),
+                         optional_upload_cap_bytes_, 0ULL, tracked};
         throw PreloadBudgetFailure{};
       }
       if (preload_fault_.fail_on_allocation_attempt == preload_allocation_attempts_)
         return static_cast<VkResult>(preload_fault_.injected_result);
+    } else if (optional_upload && device_local) {
+      if (mission_heap_budget_active_) {
+        VkDeviceSize driver_usage = 0, driver_budget = 0;
+        const bool driver_figures = heap_budget(heap, driver_usage, driver_budget);
+        if (!pending_heap_reservations_.fits_budget(
+                heap, memory.memoryHeaps[heap].size, tracked, driver_usage,
+                driver_budget, driver_figures, info->allocationSize)) {
+          ++denied_optional_uploads_;
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+      }
+      if (!optional_upload_fits_cap(optional_upload_cap_bytes_, tracked,
+                                    pending_heap_reservations_.pending_bytes(heap),
+                                    info->allocationSize)) {
+        ++denied_optional_uploads_;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
     }
     VkDeviceMemory allocation{};
     VkResult result;
@@ -5224,6 +5764,11 @@ private:
       return result;
     try {
       memory_allocations_.emplace(allocation, MemoryAllocation{heap, info->allocationSize});
+      if (device_local) {
+        current_tracked_device_local_bytes_ += info->allocationSize;
+        peak_tracked_device_local_bytes_ =
+            std::max(peak_tracked_device_local_bytes_, current_tracked_device_local_bytes_);
+      }
     } catch (...) {
       f.vkFreeMemory(selected_device, allocation, callbacks);
       throw;
@@ -5242,13 +5787,18 @@ private:
         return;
       preload_memory_blocks_.erase(pooled);
     }
-    memory_allocations_.erase(allocation);
+    const auto alloc = memory_allocations_.find(allocation);
+    if (alloc != memory_allocations_.end()) {
+      if (memory.memoryHeaps[alloc->second.heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        current_tracked_device_local_bytes_ -= alloc->second.bytes;
+      memory_allocations_.erase(alloc);
+    }
     (releaser ? releaser : f.vkFreeMemory)(selected_device, allocation, callbacks);
   }
   void allocate_preload_resource(const VkMemoryRequirements &requirements,
                                  unsigned memory_type, VkImage image_handle,
                                  VkBuffer buffer_handle, VkDeviceMemory &allocation,
-                                 VkDeviceSize &offset) {
+                                 VkDeviceSize &offset, bool optional_upload = true) {
     VkMemoryDedicatedRequirements dedicated{};
     dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
     bool requirements_available = false;
@@ -5290,7 +5840,7 @@ private:
       if (play_model_buffer && take_play_fault(preload_fault_.fail_next_play_model_allocations))
         check_allocation(static_cast<VkResult>(preload_fault_.injected_result),
                          "immutable resource memory");
-      check_allocation(allocate_memory(device, &info, nullptr, &allocation),
+      check_allocation(allocate_memory(device, &info, nullptr, &allocation, nullptr, optional_upload),
                        preload_active_ ? "dedicated preload resource memory"
                                        : "immutable resource memory");
       offset = 0;
@@ -5318,7 +5868,7 @@ private:
     // space, before allocating it. Existing slices require no extra residency.
     info.allocationSize = preload_memory_block_cap_;
     VkDeviceMemory acquired{};
-    check_allocation(allocate_memory(device, &info, nullptr, &acquired),
+    check_allocation(allocate_memory(device, &info, nullptr, &acquired, nullptr, optional_upload),
                      "preload memory block");
     try {
       preload_memory_blocks_.emplace(
@@ -5604,7 +6154,73 @@ public:
   bool preload_stopped() const noexcept { return preload_stopped_; }
   const PreloadStopInfo &preload_stop_info() const noexcept { return preload_stop_; }
   void stop_preload_host_allocation() noexcept { stop_preload(VK_ERROR_OUT_OF_HOST_MEMORY); }
-  void set_preload_fault(const PreloadFaultInjection &fault) { preload_fault_ = fault; }
+  struct ZoomVramStats {
+    std::uint64_t cap_bytes{};
+    std::uint64_t target_allocations{};
+    std::size_t live_allocations{};
+    std::uint64_t zoom_open_transitions{};
+    std::uint64_t zoom_close_transitions{};
+    std::uint64_t zoom_target_alloc_growth{};
+    bool zoom_allocs_unchanged{true};
+    bool both_depth_snapshots_valid{};
+    std::uint64_t tracked_device_local_bytes{};
+    std::uint64_t peak_tracked_device_local_bytes{};
+    std::uint64_t denied_optional_uploads{};
+    std::uint64_t target_failures{};
+  };
+  void set_optional_upload_cap_bytes(std::uint64_t bytes) noexcept {
+    optional_upload_cap_bytes_ = bytes;
+  }
+  std::uint64_t optional_upload_cap_bytes() const noexcept {
+    return optional_upload_cap_bytes_;
+  }
+  void set_zoom_stats_enabled(bool enabled) noexcept { zoom_stats_enabled_ = enabled; }
+  ZoomVramStats zoom_vram_stats() const noexcept {
+    return {optional_upload_cap_bytes_,
+            target_allocation_count_,
+            memory_allocations_.size(),
+            zoom_open_transitions_,
+            zoom_close_transitions_,
+            zoom_target_alloc_growth_,
+            zoom_target_alloc_growth_ == 0ULL,
+            zoom_depth_snapshots_valid(),
+            current_tracked_device_local_bytes_,
+            peak_tracked_device_local_bytes_,
+            denied_optional_uploads_,
+            target_failure_count_};
+  }
+  bool first_target_failure_recorded_for_test() const noexcept {
+    return first_target_failure_.valid;
+  }
+  TargetFaultKind first_target_failure_kind_for_test() const noexcept {
+    return first_target_failure_.kind;
+  }
+  const char *last_target_transaction_outcome_for_test() const noexcept {
+    return target_transaction_outcome_name(last_target_transaction_outcome_);
+  }
+  unsigned last_target_transaction_attempts_for_test() const noexcept {
+    return last_target_transaction_attempts_;
+  }
+  std::size_t target_transaction_log_count_for_test() const noexcept {
+    return target_failure_log_count_;
+  }
+  std::size_t target_alloc_log_count_for_test() const noexcept {
+    return target_alloc_log_count_;
+  }
+  bool last_target_failure_size_known_for_test() const noexcept {
+    return last_target_transaction_record_.size_known;
+  }
+  bool last_target_failure_heap_known_for_test() const noexcept {
+    return last_target_transaction_record_.heap_known;
+  }
+  TargetFaultKind last_target_failure_kind_for_test() const noexcept {
+    return last_target_transaction_record_.kind;
+  }
+  void set_preload_fault(const PreloadFaultInjection &fault) {
+    preload_fault_ = fault;
+    reserved_target_faults_ = 0;
+  }
+  unsigned reserved_target_faults_for_test() const noexcept { return reserved_target_faults_; }
   std::size_t preload_allocation_attempts() const { return preload_allocation_attempts_; }
   std::size_t preload_allocation_successes() const { return preload_allocation_successes_; }
   std::size_t live_allocation_count() const { return memory_allocations_.size(); }
@@ -6446,8 +7062,8 @@ private:
     pool(256);
     // 1x1 opaque white texture for draws without a texture (D3DTA_TEXTURE then
     // reads 1.0).
-    create(white, 1, 1, TextureSource::guest);
-    create(flatNormal, 1, 1, TextureSource::normal);
+    create(white, 1, 1, TextureSource::guest, mw34::texture_staging::Pack16::none, false);
+    create(flatNormal, 1, 1, TextureSource::normal, mw34::texture_staging::Pack16::none, false);
     ensure(texUpload, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     const std::uint32_t one = 0xffffffffu;
     const std::uint32_t flat_norm = 0xffff8080u;
@@ -6722,7 +7338,23 @@ private:
   // spanning every requested mip; initial contents and layout remain undefined.
   void image(VkImage &img, VkDeviceMemory &mem, VkImageView &view, unsigned w,
              unsigned h, VkFormat format, VkImageUsageFlags usage,
-             VkImageAspectFlags aspect, unsigned levels = 1, Tex *preload_texture = nullptr) {
+             VkImageAspectFlags aspect, unsigned levels = 1, Tex *preload_texture = nullptr,
+             TargetFaultKind fault_kind = TargetFaultKind::none,
+             bool optional_upload = true) {
+    TargetFailureRecord snapshot{};
+    if (fault_kind != TargetFaultKind::none)
+      snapshot = make_target_failure_snapshot(fault_kind, "image", w, h, false, 0, false, 0);
+    auto cleanup = [&]() noexcept {
+      if (view)
+        f.vkDestroyImageView(device, view, nullptr);
+      if (img)
+        f.vkDestroyImage(device, img, nullptr);
+      if (mem)
+        release_memory(device, mem, nullptr);
+      img = {};
+      mem = {};
+      view = {};
+    };
     try {
       VkImageCreateInfo ii{};
       ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -6743,13 +7375,61 @@ private:
       ai.memoryTypeIndex = type(r, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
       VkDeviceSize memory_offset = 0;
       if (preload_texture) {
-        allocate_preload_resource(r, ai.memoryTypeIndex, img, VK_NULL_HANDLE, mem, memory_offset);
+        allocate_preload_resource(r, ai.memoryTypeIndex, img, VK_NULL_HANDLE, mem, memory_offset,
+                                  optional_upload);
         preload_texture->memory_offset = memory_offset;
         preload_texture->memory_size = r.size;
         preload_texture->memory_alignment = r.alignment;
       } else {
+        const unsigned heap = memory.memoryTypes[ai.memoryTypeIndex].heapIndex;
+        const bool device_local =
+            (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        if (fault_kind != TargetFaultKind::none) {
+          snapshot = make_target_failure_snapshot(fault_kind, "image memory", w, h, true, heap,
+                                                  true, r.size);
+          log_target_allocation(fault_kind, w, h, r.size, heap, snapshot.effective_budget_bytes);
+        }
+        struct PendingReservation {
+          HeapReservationLedger &ledger;
+          unsigned heap;
+          std::uint64_t bytes;
+          bool active{};
+          PendingReservation(HeapReservationLedger &owner, unsigned index, std::uint64_t size)
+              : ledger(owner), heap(index), bytes(size) {}
+          PendingReservation(const PendingReservation &) = delete;
+          PendingReservation &operator=(const PendingReservation &) = delete;
+          void consume() noexcept {
+            if (active) {
+              ledger.consume(heap, bytes);
+              active = false;
+            }
+          }
+          ~PendingReservation() {
+            if (active)
+              ledger.cancel(heap, bytes);
+          }
+        } pending(pending_heap_reservations_, heap, r.size);
+        if (device_local && fault_kind != TargetFaultKind::none) {
+          if (!pending_heap_reservations_.reserve(heap, r.size))
+            check_allocation(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                             target_fault_kind_name(fault_kind));
+          pending.active = true;
+        }
+        if (fault_kind != TargetFaultKind::none &&
+            preload_fault_.fail_target_kind == fault_kind &&
+            take_play_fault(preload_fault_.fail_next_target_allocations)) {
+          if (device_local && r.size && pending_heap_reservations_.pending_bytes(heap) >= r.size)
+            ++reserved_target_faults_;
+          check_allocation(static_cast<VkResult>(preload_fault_.injected_result),
+                           target_fault_kind_name(fault_kind));
+        }
         check_allocation(allocate_memory(device, &ai, nullptr, &mem), "image memory");
+        pending.consume();
+        if (fault_kind != TargetFaultKind::none)
+          ++target_allocation_count_;
       }
+      if (snapshot.valid)
+        snapshot.operation = "bind image";
       check_allocation(f.vkBindImageMemory(device, img, mem, memory_offset), "bind image");
       if (!(usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -6762,20 +7442,24 @@ private:
       vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
       vi.format = format;
       vi.subresourceRange = {aspect, 0, levels, 0, 1};
+      if (snapshot.valid)
+        snapshot.operation = "image view";
       check_allocation(f.vkCreateImageView(device, &vi, nullptr, &view), "image view");
+    } catch (const PreloadAllocationFailure &failure) {
+      if (snapshot.valid) {
+        last_target_failure_ = snapshot;
+        last_target_failure_.vk_result = failure.result;
+      }
+      cleanup();
+      throw;
     } catch (...) {
-      if (view)
-        f.vkDestroyImageView(device, view, nullptr);
-      if (img)
-        f.vkDestroyImage(device, img, nullptr);
-      if (mem)
-        release_memory(device, mem, nullptr);
-      img = {}; mem = {}; view = {};
+      cleanup();
       throw;
     }
   }
   void create(Tex &t, unsigned w, unsigned h, TextureSource source,
-              mw34::texture_staging::Pack16 pack = mw34::texture_staging::Pack16::none) {
+              mw34::texture_staging::Pack16 pack = mw34::texture_staging::Pack16::none,
+              bool optional_upload = true) {
     t.source = source;
     t.pack = pack;
     t.levels = 1;
@@ -6786,7 +7470,7 @@ private:
     image(t.image, t.memory, t.view, w, h, format_for(pack),
           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
               VK_IMAGE_USAGE_SAMPLED_BIT,
-          VK_IMAGE_ASPECT_COLOR_BIT, t.levels, &t);
+          VK_IMAGE_ASPECT_COLOR_BIT, t.levels, &t, TargetFaultKind::none, optional_upload);
     t.width = w;
     t.height = h;
     t.valid = false;
@@ -6801,144 +7485,114 @@ private:
       release_memory(device, t.memory, nullptr);
     t = {};
   }
-  // Target replacement waits for the whole device, including presentation
-  // users. width/height remain guest dimensions; rw/rh describe physical GPU
-  // storage. Guest-sized transfer images bridge the two without resizing guest
-  // allocations.
-  void target(unsigned w, unsigned h, bool frontend) {
-    invalidate_camera_history(mw34::temporal::Reset::transition);
-    target_frontend = frontend;
+  // Target replacement stages the complete candidate before touching live
+  // targets or descriptors, then drains the device and swaps atomically.
+  // A matching prebuilt mission set swaps in directly, and switching back to
+  // menus parks an active prepared mission set for reuse.
+  MissionTargetPrepResult target_transaction(unsigned w, unsigned h, bool frontend,
+                                             const MissionTargetConfig &config,
+                                             bool prepare_mission, bool return_on_oom) {
+    if (!w || !h)
+      throw std::runtime_error("Vulkan scene renderer: target requires nonzero dimensions");
+    if (!device)
+      init();
+    settle();
+    const bool require_mission =
+        !frontend && (prepare_mission || active_mission_targets_ ||
+                      retained_mission_targets_.has_value() ||
+                      speculative_mission_targets_.has_value());
+    MissionTargetConfig effective_config = config;
+    if (require_mission) {
+      const bool want_flare_sky =
+          config.flare_sky ||
+          (active_mission_targets_ && active_mission_config_.flare_sky) ||
+          (retained_mission_targets_ && retained_mission_targets_->mission_config.flare_sky) ||
+          (speculative_mission_targets_ &&
+           speculative_mission_targets_->mission_config.flare_sky) ||
+          flare_sky_requested_;
+      effective_config.flare_sky = effective_config.lens_flare && want_flare_sky;
+    }
+    const bool use_speculative =
+        !frontend && speculative_mission_targets_ &&
+        mission_config_matches_for_swap(*speculative_mission_targets_, w, h, effective_config);
+    const bool use_retained =
+        !frontend && !use_speculative && retained_mission_targets_ &&
+        mission_config_matches_for_swap(*retained_mission_targets_, w, h, effective_config);
+    if (use_speculative || use_retained) {
+      if (!warm_target_descriptors_with_retry("mission target swap", w, h, return_on_oom))
+        return MissionTargetPrepResult::out_of_device_memory;
+      f.vkDeviceWaitIdle(device);
+      invalidate_camera_history(mw34::temporal::Reset::transition);
+      TargetSet next = std::move(use_speculative ? *speculative_mission_targets_
+                                                 : *retained_mission_targets_);
+      if (use_speculative)
+        speculative_mission_targets_.reset();
+      else
+        retained_mission_targets_.reset();
+      swap_target_set(next);
+      reset_zoom_flare_depth();
+      flare_history_ready_ = false;
+      commit_target_descriptors();
+      destroy_target_set(next);
+      // Handoff succeeded: release any remaining parked or speculative set.
+      if (retained_mission_targets_) {
+        destroy_target_set(*retained_mission_targets_);
+        retained_mission_targets_.reset();
+      }
+      if (speculative_mission_targets_) {
+        destroy_target_set(*speculative_mission_targets_);
+        speculative_mission_targets_.reset();
+      }
+      mission_heap_budget_active_ = true;
+      ++target_generation_;
+      MW3_LOG(I,
+              "Mission target swap: extent %ux%u, raster %ux%u, generation %llu\n",
+              width, height, rw, rh,
+              static_cast<unsigned long long>(target_generation_));
+      log_zoom_vram_stats("mission_swap");
+      return MissionTargetPrepResult::ready;
+    }
+    ScopedTargetSet candidate{*this};
+    if (!stage_target_set_with_retry(candidate, w, h, frontend, require_mission, effective_config,
+                                     return_on_oom))
+      return MissionTargetPrepResult::out_of_device_memory;
     f.vkDeviceWaitIdle(device);
-    destroy_world_target();
-    if (framebuffer)
-      f.vkDestroyFramebuffer(device, framebuffer, nullptr);
-    for (Image *i :
-         {&colorImage, &depthImage, &softDepthImage, &sceneColorImage, &effectsColorImage, &colorLo, &depthLo, &qualitySource,
-          &menuRippleSource}) {
-        if (i->view)
-            f.vkDestroyImageView(device, i->view, nullptr);
-        if (i->image)
-            f.vkDestroyImage(device, i->image, nullptr);
-        if (i->memory)
-            release_memory(device, i->memory, nullptr);
-        *i = {};
-    }
-    scale = scale_req;
-    if (scale != 1.f || widescreen()) { // scaling needs blits of both formats
-      VkFormatProperties cp{}, dp{};
-      f.vkGetPhysicalDeviceFormatProperties(
-          gpu, rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
-          &cp);
-      f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_D32_SFLOAT, &dp);
-      const VkFormatFeatureFlags need =
-          VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-      if ((cp.optimalTilingFeatures & need) != need ||
-          (dp.optimalTilingFeatures & need) != need) {
-        if (remaster_width())
-          throw std::runtime_error("GPU cannot provide the requested "
-                                   "native-resolution color/depth blits");
-        scale = 1.f;
+    invalidate_camera_history(mw34::temporal::Reset::transition);
+    const bool keep_active_mission =
+        frontend && active_mission_targets_ && !retained_mission_targets_;
+    swap_target_set(candidate.set);
+    reset_zoom_flare_depth();
+    flare_history_ready_ = false;
+    commit_target_descriptors();
+    if (keep_active_mission) {
+      if (retained_mission_targets_) {
+        destroy_target_set(*retained_mission_targets_);
+        retained_mission_targets_.reset();
       }
-    }
-    rw = unsigned(std::lround(double(w) * scale));
-    rh = unsigned(std::lround(double(h) * scale));
-    // Guest buffers remain at the selected original resolution. A wider
-    // physical world target is paired with the original camera/frustum's
-    // explicit Hor+ correction; HUD coordinates are handled separately.
-    if (remaster_width()) {
-      if (target_frontend) {
-        const auto fit = mw34::frontend::CanvasFit::fit(w, h, remaster_width(),
-                                                        remaster_height());
-        rw = unsigned(fit.width);
-        rh = unsigned(fit.height);
-      } else {
-        rw = remaster_width();
-        rh = remaster_height();
+      retained_mission_targets_.emplace(std::move(candidate.set));
+      mission_heap_budget_active_ = true;
+    } else {
+      destroy_target_set(candidate.set);
+      if (!frontend && active_mission_targets_) {
+        if (retained_mission_targets_) {
+          destroy_target_set(*retained_mission_targets_);
+          retained_mission_targets_.reset();
+        }
+        if (speculative_mission_targets_) {
+          destroy_target_set(*speculative_mission_targets_);
+          speculative_mission_targets_.reset();
+        }
       }
+      mission_heap_budget_active_ =
+          active_mission_targets_ || retained_mission_targets_.has_value() ||
+          speculative_mission_targets_.has_value();
     }
-    const auto samples = sample_grid();
-    rw *= samples.x;
-    rh *= samples.y;
-    VkPhysicalDeviceProperties limits{};
-    f.vkGetPhysicalDeviceProperties(gpu, &limits);
-    if (rw > limits.limits.maxImageDimension2D ||
-        rh > limits.limits.maxImageDimension2D ||
-        rw > limits.limits.maxFramebufferWidth ||
-        rh > limits.limits.maxFramebufferHeight)
-      throw std::runtime_error(
-          "Requested resolution and SSAA exceed GPU target limits");
-    MW3_LOG(
-        I,
-        "Display target: output %ux%u, raster %ux%u, SSAA %ux%u, frontend %u\n",
-        remaster_width(), remaster_height(), rw, rh, samples.x, samples.y,
-        unsigned(target_frontend));
-    scale_x = float(rw) / float(w);
-    if (rw != w || rh != h || world_scale_percent() != 100) {
-      image(colorLo.image, colorLo.memory, colorLo.view, w, h,
-            rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT);
-      image(depthLo.image, depthLo.memory, depthLo.view, w, h,
-            VK_FORMAT_D32_SFLOAT,
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_IMAGE_ASPECT_DEPTH_BIT);
-    }
-    image(colorImage.image, colorImage.memory, colorImage.view, rw, rh,
-          rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
-          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-          VK_IMAGE_ASPECT_COLOR_BIT);
-    image(depthImage.image, depthImage.memory, depthImage.view, rw, rh,
-          VK_FORMAT_D32_SFLOAT,
-          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-              lens_flare_depth_usage(),
-          VK_IMAGE_ASPECT_DEPTH_BIT);
-    output_images_undefined = true;
-    softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    image(softDepthImage.image, softDepthImage.memory, softDepthImage.view, rw, rh,
-          VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-          VK_IMAGE_ASPECT_DEPTH_BIT);
-    sceneColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    image(sceneColorImage.image, sceneColorImage.memory, sceneColorImage.view, rw, rh,
-          rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
-          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    effectsColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    image(effectsColorImage.image, effectsColorImage.memory, effectsColorImage.view, rw, rh,
-          rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
-          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    update_soft_edge_set();
-    const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
-    VkFramebufferCreateInfo fi{};
-    fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fi.renderPass = renderPass;
-    fi.attachmentCount = 2;
-    fi.pAttachments = views.data();
-    fi.width = rw;
-    fi.height = rh;
-    fi.layers = 1;
-    check(f.vkCreateFramebuffer(device, &fi, nullptr, &framebuffer),
-          "framebuffer");
-    quality_world_dirty = false;
-    if (fxaa_enabled()) {
-      image(qualitySource.image, qualitySource.memory, qualitySource.view, rw,
-            rh, VK_FORMAT_R8G8B8A8_UNORM,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT);
-      VkDescriptorImageInfo info{sampler(3U | (3U << 4) | (3U << 8)),
-                                 qualitySource.view,
-                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      VkWriteDescriptorSet wr{};
-      wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      wr.dstSet = qualitySet;
-      wr.descriptorCount = 1;
-      wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-      wr.pImageInfo = &info;
-      f.vkUpdateDescriptorSets(device, 1, &wr, 0, nullptr);
-    }
-    width = w;
-    height = h;
-    create_world_target();
+    ++target_generation_;
+    return MissionTargetPrepResult::ready;
+  }
+  void target(unsigned w, unsigned h, bool frontend) {
+    const auto config = mission_target_config(false);
+    (void)target_transaction(w, h, frontend, config, false, false);
   }
   void pool(unsigned n) {
     if (n > (UINT32_MAX - 3U) / 9U)
@@ -6991,8 +7645,14 @@ private:
       ++af_samplers;
     }
     VkSampler s{};
-    check(f.vkCreateSampler(device, &si, nullptr, &s), "sampler");
-    return samplers[key] = s;
+    check_allocation(f.vkCreateSampler(device, &si, nullptr, &s), "sampler");
+    try {
+      samplers.emplace(key, s);
+    } catch (...) {
+      f.vkDestroySampler(device, s, nullptr);
+      throw;
+    }
+    return s;
   }
   VkPipeline pipeline(const PipelineKey &k, bool model = false,
                       bool world = false, bool lit = false,
@@ -7584,6 +8244,7 @@ private:
                  "adjacent TL draws combined\n",
                  (unsigned long long)draws, (unsigned long long)submitted_draws,
                  (unsigned long long)combined_draws);
+    log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
     if (qualityPipeline)
@@ -7666,9 +8327,22 @@ private:
                    (unsigned long long)other_promotions,
                    (unsigned long long)coverage_scenes);
     }
+    if (speculative_mission_targets_) {
+      destroy_target_set(*speculative_mission_targets_);
+      speculative_mission_targets_.reset();
+    }
+    if (retained_mission_targets_) {
+      destroy_target_set(*retained_mission_targets_);
+      retained_mission_targets_.reset();
+    }
+    active_mission_targets_ = false;
+    active_mission_config_ = {};
+    mission_heap_budget_active_ = false;
+    pending_heap_reservations_.clear();
     destroy_world_target();
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
+    framebuffer = VK_NULL_HANDLE;
     for (Image *i :
          {&colorImage, &depthImage, &softDepthImage, &sceneColorImage, &effectsColorImage, &colorLo, &depthLo, &qualitySource,
           &menuRippleSource}) {
@@ -7678,7 +8352,9 @@ private:
             f.vkDestroyImage(device, i->image, nullptr);
         if (i->memory)
             release_memory(device, i->memory, nullptr);
+        *i = {};
     }
+    menu_ripple_rw = menu_ripple_rh = 0;
     f.vkDestroyRenderPass(device, renderPass, nullptr);
     f.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
     if (modelLayout)
@@ -7742,5 +8418,567 @@ private:
 #include "lens_flare_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
+  // Move-only bundle of per-target Vulkan resources and layout/content flags
+  // staged and swapped atomically under device idle.
+  struct TargetSet {
+    unsigned width{}, height{};
+    unsigned rw{}, rh{};
+    unsigned alternate_width{}, alternate_height{};
+    float scale{1.f}, scale_x{1.f};
+    bool target_frontend{};
+    bool reduced_world_active{};
+    bool discarded_reduced_world{};
+    bool frame_has_reduced_world{};
+    bool in_attachment_layout{};
+    bool output_images_undefined{true};
+    bool quality_world_dirty{};
+    VkImageLayout softDepthLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageLayout sceneColorLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageLayout effectsColorLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    unsigned range_backdrop_set{};
+    unsigned flare_sky_target{};
+    std::uint64_t flare_sky_generation{};
+    unsigned zoom_flare_depth_target{};
+    bool flare_zoom_started{};
+    bool flare_zoom_ready{};
+    std::array<float, 4> flare_zoom_bounds{};
+    unsigned menu_ripple_rw{}, menu_ripple_rh{};
+    bool mission_prepared{};
+    MissionTargetConfig mission_config{};
+
+    Image colorImage{}, depthImage{}, softDepthImage{}, sceneColorImage{}, effectsColorImage{};
+    Image colorLo{}, depthLo{}, qualitySource{}, menuRippleSource{};
+    VkFramebuffer framebuffer{};
+    Image worldColor{}, worldDepth{}, reconstructedColor{};
+    VkFramebuffer worldFramebuffer{}, reconstructionFramebuffer{};
+    std::array<RangeBackdropSet, 2> range_backdrop_sets{};
+    std::array<FlareSkyTarget, 2> flare_sky_targets{};
+    std::array<ZoomDepthSnapshot, 2> zoom_main_depths{}, zoom_pass_depths{};
+
+    TargetSet() = default;
+    TargetSet(const TargetSet &) = delete;
+    TargetSet &operator=(const TargetSet &) = delete;
+    TargetSet(TargetSet &&other) noexcept { *this = std::move(other); }
+    TargetSet &operator=(TargetSet &&other) noexcept {
+      if (this == &other)
+        return *this;
+      width = std::exchange(other.width, 0u);
+      height = std::exchange(other.height, 0u);
+      rw = std::exchange(other.rw, 0u);
+      rh = std::exchange(other.rh, 0u);
+      alternate_width = std::exchange(other.alternate_width, 0u);
+      alternate_height = std::exchange(other.alternate_height, 0u);
+      scale = std::exchange(other.scale, 1.f);
+      scale_x = std::exchange(other.scale_x, 1.f);
+      target_frontend = std::exchange(other.target_frontend, false);
+      reduced_world_active = std::exchange(other.reduced_world_active, false);
+      discarded_reduced_world = std::exchange(other.discarded_reduced_world, false);
+      frame_has_reduced_world = std::exchange(other.frame_has_reduced_world, false);
+      in_attachment_layout = std::exchange(other.in_attachment_layout, false);
+      output_images_undefined = std::exchange(other.output_images_undefined, true);
+      quality_world_dirty = std::exchange(other.quality_world_dirty, false);
+      softDepthLayout = std::exchange(other.softDepthLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+      sceneColorLayout = std::exchange(other.sceneColorLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+      effectsColorLayout = std::exchange(other.effectsColorLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+      range_backdrop_set = std::exchange(other.range_backdrop_set, 0u);
+      flare_sky_target = std::exchange(other.flare_sky_target, 0u);
+      flare_sky_generation = std::exchange(other.flare_sky_generation, 0u);
+      zoom_flare_depth_target = std::exchange(other.zoom_flare_depth_target, 0u);
+      flare_zoom_started = std::exchange(other.flare_zoom_started, false);
+      flare_zoom_ready = std::exchange(other.flare_zoom_ready, false);
+      flare_zoom_bounds = std::exchange(other.flare_zoom_bounds, {});
+      menu_ripple_rw = std::exchange(other.menu_ripple_rw, 0u);
+      menu_ripple_rh = std::exchange(other.menu_ripple_rh, 0u);
+      mission_prepared = std::exchange(other.mission_prepared, false);
+      mission_config = std::exchange(other.mission_config, {});
+      colorImage = std::exchange(other.colorImage, {});
+      depthImage = std::exchange(other.depthImage, {});
+      softDepthImage = std::exchange(other.softDepthImage, {});
+      sceneColorImage = std::exchange(other.sceneColorImage, {});
+      effectsColorImage = std::exchange(other.effectsColorImage, {});
+      colorLo = std::exchange(other.colorLo, {});
+      depthLo = std::exchange(other.depthLo, {});
+      qualitySource = std::exchange(other.qualitySource, {});
+      menuRippleSource = std::exchange(other.menuRippleSource, {});
+      framebuffer = std::exchange(other.framebuffer, VK_NULL_HANDLE);
+      worldColor = std::exchange(other.worldColor, {});
+      worldDepth = std::exchange(other.worldDepth, {});
+      reconstructedColor = std::exchange(other.reconstructedColor, {});
+      worldFramebuffer = std::exchange(other.worldFramebuffer, VK_NULL_HANDLE);
+      reconstructionFramebuffer = std::exchange(other.reconstructionFramebuffer, VK_NULL_HANDLE);
+      range_backdrop_sets = std::exchange(other.range_backdrop_sets, {});
+      flare_sky_targets = std::exchange(other.flare_sky_targets, {});
+      zoom_main_depths = std::exchange(other.zoom_main_depths, {});
+      zoom_pass_depths = std::exchange(other.zoom_pass_depths, {});
+      return *this;
+    }
+  };
+  struct ScopedTargetSet {
+    Renderer &owner;
+    TargetSet set{};
+    ~ScopedTargetSet() { owner.destroy_target_set(set); }
+  };
+  std::optional<TargetSet> retained_mission_targets_{};
+  std::optional<TargetSet> speculative_mission_targets_{};
+  bool active_mission_targets_{};
+  MissionTargetConfig active_mission_config_{};
+  std::uint64_t target_generation_{};
+
+  void destroy_target_set(TargetSet &set) noexcept {
+    if (!device) {
+      set = TargetSet{};
+      return;
+    }
+    for (auto &backdrop_set : set.range_backdrop_sets)
+      destroy_range_backdrop_set(backdrop_set);
+    for (auto &sky_target : set.flare_sky_targets) {
+      destroy_backdrop(sky_target.backdrop);
+      destroy_range_image(sky_target.depth);
+      sky_target.width = sky_target.height = 0;
+    }
+    for (auto &snapshot : set.zoom_main_depths) {
+      destroy_range_image(snapshot.depth);
+      snapshot.extent = {};
+    }
+    for (auto &snapshot : set.zoom_pass_depths) {
+      destroy_range_image(snapshot.depth);
+      snapshot.extent = {};
+    }
+    if (set.reconstructionFramebuffer)
+      f.vkDestroyFramebuffer(device, set.reconstructionFramebuffer, nullptr);
+    if (set.worldFramebuffer)
+      f.vkDestroyFramebuffer(device, set.worldFramebuffer, nullptr);
+    if (set.framebuffer)
+      f.vkDestroyFramebuffer(device, set.framebuffer, nullptr);
+    for (Image *i : {&set.reconstructedColor, &set.worldColor, &set.worldDepth,
+                     &set.colorImage, &set.depthImage, &set.softDepthImage,
+                     &set.sceneColorImage, &set.effectsColorImage, &set.colorLo,
+                     &set.depthLo, &set.qualitySource, &set.menuRippleSource})
+      destroy_range_image(*i);
+    set = TargetSet{};
+  }
+  void swap_target_set(TargetSet &set) noexcept {
+    std::swap(width, set.width);
+    std::swap(height, set.height);
+    std::swap(rw, set.rw);
+    std::swap(rh, set.rh);
+    std::swap(alternate_width, set.alternate_width);
+    std::swap(alternate_height, set.alternate_height);
+    std::swap(scale, set.scale);
+    std::swap(scale_x, set.scale_x);
+    std::swap(target_frontend, set.target_frontend);
+    std::swap(reduced_world_active, set.reduced_world_active);
+    std::swap(discarded_reduced_world, set.discarded_reduced_world);
+    std::swap(frame_has_reduced_world, set.frame_has_reduced_world);
+    std::swap(in_attachment_layout, set.in_attachment_layout);
+    std::swap(output_images_undefined, set.output_images_undefined);
+    std::swap(quality_world_dirty, set.quality_world_dirty);
+    std::swap(softDepthLayout, set.softDepthLayout);
+    std::swap(sceneColorLayout, set.sceneColorLayout);
+    std::swap(effectsColorLayout, set.effectsColorLayout);
+    std::swap(range_backdrop_set, set.range_backdrop_set);
+    std::swap(flare_sky_target_, set.flare_sky_target);
+    std::swap(flare_sky_generation_, set.flare_sky_generation);
+    std::swap(zoom_flare_depth_target_, set.zoom_flare_depth_target);
+    std::swap(flare_zoom_started_, set.flare_zoom_started);
+    std::swap(flare_zoom_ready_, set.flare_zoom_ready);
+    std::swap(flare_zoom_bounds_, set.flare_zoom_bounds);
+    std::swap(menu_ripple_rw, set.menu_ripple_rw);
+    std::swap(menu_ripple_rh, set.menu_ripple_rh);
+    std::swap(active_mission_targets_, set.mission_prepared);
+    std::swap(active_mission_config_, set.mission_config);
+    std::swap(colorImage, set.colorImage);
+    std::swap(depthImage, set.depthImage);
+    std::swap(softDepthImage, set.softDepthImage);
+    std::swap(sceneColorImage, set.sceneColorImage);
+    std::swap(effectsColorImage, set.effectsColorImage);
+    std::swap(colorLo, set.colorLo);
+    std::swap(depthLo, set.depthLo);
+    std::swap(qualitySource, set.qualitySource);
+    std::swap(menuRippleSource, set.menuRippleSource);
+    std::swap(framebuffer, set.framebuffer);
+    std::swap(worldColor, set.worldColor);
+    std::swap(worldDepth, set.worldDepth);
+    std::swap(reconstructedColor, set.reconstructedColor);
+    std::swap(worldFramebuffer, set.worldFramebuffer);
+    std::swap(reconstructionFramebuffer, set.reconstructionFramebuffer);
+    std::swap(range_backdrop_sets, set.range_backdrop_sets);
+    std::swap(flare_sky_targets_, set.flare_sky_targets);
+    std::swap(zoom_main_depths_, set.zoom_main_depths);
+    std::swap(zoom_pass_depths_, set.zoom_pass_depths);
+  }
+  void warm_target_descriptors() {
+    (void)sampler((3U << 4) | (3U << 8));
+    (void)sampler(3U | (3U << 4) | (3U << 8));
+  }
+  void commit_target_descriptors() noexcept {
+    update_soft_edge_set();
+    if (fxaa_enabled() && qualitySet && qualitySource.view) {
+      const auto linear_it = samplers.find(3U | (3U << 4) | (3U << 8));
+      if (linear_it == samplers.end())
+        return;
+      VkDescriptorImageInfo info{linear_it->second,
+                                 qualitySource.view,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkWriteDescriptorSet wr{};
+      wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      wr.dstSet = qualitySet;
+      wr.descriptorCount = 1;
+      wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      wr.pImageInfo = &info;
+      f.vkUpdateDescriptorSets(device, 1, &wr, 0, nullptr);
+    }
+  }
+  bool config_changed_for_target() const {
+    const auto expected = mission_target_config(false);
+    return active_mission_config_.world_scale_percent != expected.world_scale_percent ||
+           active_mission_config_.remaster_width != expected.remaster_width ||
+           active_mission_config_.remaster_height != expected.remaster_height ||
+           active_mission_config_.samples_x != expected.samples_x ||
+           active_mission_config_.samples_y != expected.samples_y ||
+           active_mission_config_.fxaa != expected.fxaa ||
+           active_mission_config_.lens_flare != expected.lens_flare;
+  }
+  bool needs_target_update(unsigned w, unsigned h, bool frontend,
+                           bool require_mission = false) const {
+    if (!colorImage.image || w != width || h != height || scale_req != scale ||
+        frontend != target_frontend)
+      return true;
+    if (!frontend && (require_mission || retained_mission_targets_.has_value() ||
+                      speculative_mission_targets_.has_value()) &&
+        !active_mission_targets_)
+      return true;
+    if (!frontend &&
+        ((retained_mission_targets_ && mission_target_matches(*retained_mission_targets_, w, h)) ||
+         (speculative_mission_targets_ &&
+          mission_target_matches(*speculative_mission_targets_, w, h))))
+      return true;
+    return config_changed_for_target();
+  }
+  bool mission_config_matches_exact(const TargetSet &set, unsigned w, unsigned h,
+                                    const MissionTargetConfig &config) const {
+    return set.mission_prepared && !set.target_frontend && set.width == w && set.height == h &&
+           set.mission_config == config;
+  }
+  bool mission_config_matches_for_swap(const TargetSet &set, unsigned w, unsigned h,
+                                       const MissionTargetConfig &expected) const {
+    if (!set.mission_prepared || set.target_frontend || set.width != w || set.height != h)
+      return false;
+    const auto &actual = set.mission_config;
+    return actual.world_scale_percent == expected.world_scale_percent &&
+           actual.remaster_width == expected.remaster_width &&
+           actual.remaster_height == expected.remaster_height &&
+           actual.samples_x == expected.samples_x &&
+           actual.samples_y == expected.samples_y &&
+           actual.scale == expected.scale &&
+           actual.fxaa == expected.fxaa &&
+           actual.lens_flare == expected.lens_flare &&
+           (!expected.flare_sky || actual.flare_sky) &&
+           (!flare_sky_requested_ || actual.flare_sky);
+  }
+  bool mission_target_matches(const TargetSet &set, unsigned w, unsigned h) const {
+    return mission_config_matches_for_swap(set, w, h, mission_target_config(false));
+  }
+  void stage_target_set(TargetSet &dst, unsigned w, unsigned h, bool frontend,
+                        bool prepare_mission, const MissionTargetConfig &config) {
+    if ((config.remaster_width || config.remaster_height) &&
+        (config.remaster_width < 640 || config.remaster_height < 480 ||
+         config.remaster_width > 7680 || config.remaster_height > 4320))
+      throw std::runtime_error(
+          "Remaster output resolution outside 640x480..7680x4320");
+    if (config.world_scale_percent < 50 || config.world_scale_percent > 100)
+      throw std::runtime_error(
+          "--cc-world-scale requires an integer from 50 to 100");
+    if ((config.samples_x != 1 && config.samples_x != 2) ||
+        (config.samples_y != 1 && config.samples_y != 2) ||
+        (config.samples_x == 1 && config.samples_y != 1) ||
+        (config.fxaa && (config.samples_x != 1 || config.samples_y != 1)))
+      throw std::runtime_error("Invalid Vulkan quality configuration");
+    float next_scale = config.scale;
+    const bool config_widescreen =
+        config.remaster_width &&
+        std::uint64_t(config.remaster_width) * 3 >
+            std::uint64_t(config.remaster_height) * 4;
+    if (next_scale != 1.f || config_widescreen) {
+      VkFormatProperties cp{}, dp{};
+      f.vkGetPhysicalDeviceFormatProperties(
+          gpu, rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
+          &cp);
+      f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_D32_SFLOAT, &dp);
+      const VkFormatFeatureFlags need =
+          VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+      if ((cp.optimalTilingFeatures & need) != need ||
+          (dp.optimalTilingFeatures & need) != need) {
+        if (config.remaster_width)
+          throw std::runtime_error("GPU cannot provide the requested "
+                                   "native-resolution color/depth blits");
+        next_scale = 1.f;
+      }
+    }
+    unsigned next_rw = unsigned(std::lround(double(w) * next_scale));
+    unsigned next_rh = unsigned(std::lround(double(h) * next_scale));
+    if (config.remaster_width) {
+      if (frontend) {
+        const auto fit = mw34::frontend::CanvasFit::fit(w, h, config.remaster_width,
+                                                        config.remaster_height);
+        next_rw = unsigned(fit.width);
+        next_rh = unsigned(fit.height);
+      } else {
+        next_rw = config.remaster_width;
+        next_rh = config.remaster_height;
+      }
+    }
+    next_rw *= config.samples_x;
+    next_rh *= config.samples_y;
+    VkPhysicalDeviceProperties limits{};
+    f.vkGetPhysicalDeviceProperties(gpu, &limits);
+    if (next_rw > limits.limits.maxImageDimension2D ||
+        next_rh > limits.limits.maxImageDimension2D ||
+        next_rw > limits.limits.maxFramebufferWidth ||
+        next_rh > limits.limits.maxFramebufferHeight)
+      throw std::runtime_error(
+          "Requested resolution and SSAA exceed GPU target limits");
+    MW3_LOG(
+        I,
+        "Display target: output %ux%u, raster %ux%u, SSAA %ux%u, frontend %u\n",
+        config.remaster_width, config.remaster_height, next_rw, next_rh,
+        config.samples_x, config.samples_y, unsigned(frontend));
+    dst.width = w;
+    dst.height = h;
+    dst.rw = next_rw;
+    dst.rh = next_rh;
+    dst.scale = next_scale;
+    dst.scale_x = float(next_rw) / float(w);
+    dst.target_frontend = frontend;
+    dst.output_images_undefined = true;
+    dst.in_attachment_layout = false;
+    dst.quality_world_dirty = false;
+    dst.softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    dst.sceneColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    dst.effectsColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    dst.mission_prepared = prepare_mission;
+    dst.mission_config = config;
+    const auto color_format =
+        rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16;
+    const VkImageUsageFlags extra_depth_usage =
+        config.lens_flare ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
+    if (next_rw != w || next_rh != h || config.world_scale_percent != 100) {
+      image(dst.colorLo.image, dst.colorLo.memory, dst.colorLo.view, w, h,
+            color_format,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+      image(dst.depthLo.image, dst.depthLo.memory, dst.depthLo.view, w, h,
+            VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::resize);
+    }
+    image(dst.colorImage.image, dst.colorImage.memory, dst.colorImage.view,
+          next_rw, next_rh, color_format,
+          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+    image(dst.depthImage.image, dst.depthImage.memory, dst.depthImage.view,
+          next_rw, next_rh, VK_FORMAT_D32_SFLOAT,
+          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              extra_depth_usage,
+          VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::resize);
+    image(dst.softDepthImage.image, dst.softDepthImage.memory,
+          dst.softDepthImage.view, next_rw, next_rh, VK_FORMAT_D32_SFLOAT,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::resize);
+    image(dst.sceneColorImage.image, dst.sceneColorImage.memory,
+          dst.sceneColorImage.view, next_rw, next_rh, color_format,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+    image(dst.effectsColorImage.image, dst.effectsColorImage.memory,
+          dst.effectsColorImage.view, next_rw, next_rh, color_format,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+    const std::array<VkImageView, 2> views{dst.colorImage.view, dst.depthImage.view};
+    VkFramebufferCreateInfo fi{};
+    fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fi.renderPass = renderPass;
+    fi.attachmentCount = 2;
+    fi.pAttachments = views.data();
+    fi.width = next_rw;
+    fi.height = next_rh;
+    fi.layers = 1;
+    create_target_framebuffer(fi, dst.framebuffer, "framebuffer");
+    if (config.fxaa) {
+      image(dst.qualitySource.image, dst.qualitySource.memory,
+            dst.qualitySource.view, next_rw, next_rh, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+    }
+    if (config.world_scale_percent < 100 && !coverageFrag) {
+      VkShaderModuleCreateInfo mi{};
+      mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+      mi.codeSize = sizeof(world_coverage_frag_spv);
+      mi.pCode = world_coverage_frag_spv;
+      VkShaderModule module{};
+      try {
+        check_allocation(f.vkCreateShaderModule(device, &mi, nullptr, &module),
+                         "shader module");
+      } catch (const PreloadAllocationFailure &failure) {
+        last_target_failure_ = make_target_failure_snapshot(
+            TargetFaultKind::resize, "shader module", next_rw, next_rh,
+            false, 0, false, 0);
+        last_target_failure_.vk_result = failure.result;
+        throw;
+      }
+      coverageFrag = module;
+    }
+    create_world_target_into(dst.worldColor, dst.worldDepth, dst.worldFramebuffer,
+                             dst.reconstructedColor, dst.reconstructionFramebuffer,
+                             dst.alternate_width, dst.alternate_height,
+                             dst.depthImage.view, next_rw, next_rh, w, h, frontend,
+                             config.world_scale_percent, config.samples_x,
+                             config.samples_y, extra_depth_usage);
+    try {
+      warm_target_descriptors();
+    } catch (const PreloadAllocationFailure &failure) {
+      last_target_failure_ = make_target_failure_snapshot(
+          TargetFaultKind::resize, "sampler", next_rw, next_rh,
+          false, 0, false, 0);
+      last_target_failure_.vk_result = failure.result;
+      throw;
+    }
+    if (!prepare_mission)
+      return;
+    const auto allocate_extent_views = [&](unsigned index, unsigned ext_w, unsigned ext_h) {
+      if (rgba) {
+        auto &set = dst.range_backdrop_sets[index];
+        set.width = ext_w;
+        set.height = ext_h;
+        ensure_backdrop_at(set.backdrops[0], &set.depth, ext_w, ext_h, 0,
+                           TargetFaultKind::backdrop);
+        ensure_backdrop_at(set.backdrops[1], &set.depth, ext_w, ext_h, 0,
+                           TargetFaultKind::backdrop);
+      }
+      if (config.lens_flare && config.flare_sky) {
+        constexpr VkImageUsageFlags sky_depth_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        auto &sky_target = dst.flare_sky_targets[index];
+        ensure_backdrop_at(sky_target.backdrop, &sky_target.depth, ext_w, ext_h,
+                           sky_depth_usage, TargetFaultKind::backdrop);
+        sky_target.width = ext_w;
+        sky_target.height = ext_h;
+      }
+      if (config.lens_flare) {
+        ensure_zoom_depth_snapshot(dst.zoom_main_depths[index], ext_w, ext_h,
+                                   TargetFaultKind::zoom_main_depth);
+        ensure_zoom_depth_snapshot(dst.zoom_pass_depths[index], ext_w, ext_h,
+                                   TargetFaultKind::zoom_pass_depth);
+      }
+    };
+    allocate_extent_views(0, next_rw, next_rh);
+    if (dst.worldColor.image)
+      allocate_extent_views(1, dst.alternate_width, dst.alternate_height);
+  }
+  bool warm_target_descriptors_with_retry(const char *type, unsigned w, unsigned h,
+                                          bool return_on_oom) {
+    TargetFailureRecord retry_failure{};
+    bool retried = false;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      last_target_failure_ = {};
+      try {
+        warm_target_descriptors();
+        if (retried) {
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::succeeded_after_retry,
+                                         retry_failure);
+        }
+        return true;
+      } catch (const PreloadAllocationFailure &failure) {
+        ++target_failure_count_;
+        if (!last_target_failure_.valid) {
+          last_target_failure_ = make_target_failure_snapshot(
+              TargetFaultKind::resize, "sampler", w, h, false, 0, false, 0);
+          last_target_failure_.vk_result = failure.result;
+        }
+        if (!first_target_failure_.valid && last_target_failure_.valid)
+          first_target_failure_ = last_target_failure_;
+        if (failure.result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::error,
+                                         last_target_failure_);
+          throw;
+        }
+        if (attempt == 0) {
+          retried = true;
+          retry_failure = last_target_failure_;
+          note_allocation_failure(type, 0);
+          free_unused_resources();
+          continue;
+        }
+        const auto outcome = return_on_oom ? TargetTransactionOutcome::out_of_device_memory
+                                           : TargetTransactionOutcome::failed;
+        log_target_transaction_outcome(type, w, h, attempt + 1, outcome,
+                                       last_target_failure_);
+        if (return_on_oom)
+          return false;
+        throw;
+      }
+    }
+    return false;
+  }
+  bool stage_target_set_with_retry(ScopedTargetSet &out, unsigned w, unsigned h,
+                                   bool frontend, bool prepare_mission,
+                                   const MissionTargetConfig &config,
+                                   bool return_on_oom) {
+    const char *type = prepare_mission ? "mission targets" : "display target";
+    TargetFailureRecord retry_failure{};
+    bool retried = false;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      last_target_failure_ = {};
+      try {
+        stage_target_set(out.set, w, h, frontend, prepare_mission, config);
+        if (retried) {
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::succeeded_after_retry,
+                                         retry_failure);
+        }
+        return true;
+      } catch (const PreloadAllocationFailure &failure) {
+        destroy_target_set(out.set);
+        ++target_failure_count_;
+        if (!last_target_failure_.valid) {
+          last_target_failure_ = make_target_failure_snapshot(
+              TargetFaultKind::resize, "target staging", w, h, false, 0, false, 0);
+          last_target_failure_.vk_result = failure.result;
+        }
+        if (!first_target_failure_.valid && last_target_failure_.valid)
+          first_target_failure_ = last_target_failure_;
+        if (failure.result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+          log_target_transaction_outcome(type, w, h, attempt + 1,
+                                         TargetTransactionOutcome::error,
+                                         last_target_failure_);
+          throw;
+        }
+        if (attempt == 0) {
+          retried = true;
+          retry_failure = last_target_failure_;
+          note_allocation_failure(type, last_target_failure_.size_known
+                                            ? last_target_failure_.required_bytes
+                                            : 0);
+          free_unused_resources();
+          continue;
+        }
+        const auto outcome = return_on_oom ? TargetTransactionOutcome::out_of_device_memory
+                                           : TargetTransactionOutcome::failed;
+        log_target_transaction_outcome(type, w, h, attempt + 1, outcome,
+                                       last_target_failure_);
+        if (return_on_oom)
+          return false;
+        throw;
+      } catch (...) {
+        destroy_target_set(out.set);
+        throw;
+      }
+    }
+    return false;
+  }
 };
 } // namespace mw34::vkscene
