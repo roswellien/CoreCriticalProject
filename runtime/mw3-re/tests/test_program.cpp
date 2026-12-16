@@ -6844,8 +6844,15 @@ TEST(mission_with_its_files_gone_fails_with_a_box_headless) {
     for (const auto& e : fs::recursive_directory_iterator(MW3_GAME_DIR)) {
       const std::string rel = fs::relative(e.path(), MW3_GAME_DIR).generic_string();
       if (rel == gone) continue;
-      if (e.is_directory()) fs::create_directories(fs::path(copy) / rel, ec);
-      else fs::create_symlink(e.path(), fs::path(copy) / rel, ec);
+      if (e.is_directory()) {
+        fs::create_directories(fs::path(copy) / rel, ec);
+        EXPECT(!ec);
+        if (ec) return;
+      } else {
+        const bool copied = mirror_fixture_entry(e.path(), fs::path(copy) / rel, ec);
+        EXPECT(copied);
+        if (!copied) return;
+      }
     }
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(copy);
