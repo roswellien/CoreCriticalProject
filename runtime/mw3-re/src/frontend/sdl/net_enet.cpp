@@ -308,7 +308,7 @@ EnetTransport::EnetTransport(NetOptions o) : impl_(std::make_unique<Impl>()) {
   ENetAddress a{};
   if (enet_address_set_host(&a, o.bind.c_str()) != 0) return;
   a.port = o.port;
-  impl_->host = enet_host_create(&a, 64, 2, 0, 0);  // players and joins in progress
+  impl_->host = enet_host_create(&a, kDedicatedMaxPlayers + kDedicatedMaxPendingPeers, 2, 0, 0);  // players and joins in progress
   host_ = impl_->host;
   if (!impl_->host) return;
   // A search's probe to our game port: answered here, before ENet reads it.
@@ -732,7 +732,9 @@ void EnetTransport::Impl::service(uint32_t ms) {
             w.u32(kDedicatedProtocolVersion);
           }
           put(ev.peer, 0, w.b);
-        } else if (!is_dedicated_client()) {
+        } else if (is_dedicated_client()) {
+          enet_peer_disconnect_now(ev.peer, 0);
+        } else {
           if (Player* pl = by_link(ev.peer)) {  // our link to another player, as a new one
             Writer w;
             w.u8(kMesh), w.u32(local_id);
@@ -987,7 +989,8 @@ void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_
       d.max_players = r.u32();
       for (uint32_t& u : d.user) u = r.u32();
       const uint32_t count = r.u32();
-      if (r.bad || dedicated_version != kDedicatedProtocolVersion || d.max_players == 0 ||
+      if (r.bad || !validate_dedicated_name(d.name, nullptr) ||
+          dedicated_version != kDedicatedProtocolVersion || d.max_players == 0 ||
           d.max_players > kDedicatedMaxPlayers || count > d.max_players) {
         last_refusal = znet::RefusalReason::kInvalidState;
         refused = true;
@@ -1008,6 +1011,10 @@ void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_
         return;
       }
       session_mode = znet::SessionMode::kDedicatedServer;
+      // A peer may have connected before the welcome settled the session mode.
+      for (ENetPeer* p = host->peers; p < host->peers + host->peerCount; ++p) {
+        if (p != to_host && p->state == ENET_PEER_STATE_CONNECTED) enet_peer_disconnect_now(p, 0);
+      }
       desc = d;
       host_id = 0;
       players.clear();
@@ -1205,12 +1212,14 @@ void EnetTransport::Impl::on_disconnect(ENetPeer* p) {
     if (last_refusal == znet::RefusalReason::kNone) {
       last_refusal = znet::RefusalReason::kDisconnected;
     }
-    if (!opened || !local_id) return;
-    players.clear();
-    groups.clear();
-    opened = hosting = welcomed = false;
-    local_id = host_id = given_id = 0;
-    session_mode = znet::SessionMode::kLegacyPeerHost;
+    if (!local_id) {
+      // The server can disappear between welcome and registration.
+      const bool notify = opened;
+      reset_client_session(true);
+      if (!notify) return;
+    } else {
+      reset_client_session(true);
+    }
     znet::SystemEvent e;
     e.kind = znet::kSysSessionLost;
     event(e);

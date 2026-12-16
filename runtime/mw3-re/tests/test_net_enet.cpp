@@ -543,6 +543,60 @@ TEST(net_enet_dedicated_zero_occupancy_and_discovery) {
   browser.t->stop_search();
 }
 
+TEST(net_enet_dedicated_welcome_name) {
+  const std::vector<std::string> names = {"", "   ", "X\nY", std::string("A\0B", 3),
+                                          std::string(64, 'x'), std::string(63, 'y')};
+  for (const std::string& name : names) {
+    RawPeer server;
+    EXPECT(server.host != nullptr);
+    if (!server.host) return;
+    NetOptions opts = loopback();
+    opts.dedicated_client = true;
+    bool sent = false;
+    opts.while_waiting = [&] {
+      server.service_once();
+      if (sent || server.received.empty()) return;
+      sent = true;
+      server.peer = &server.host->peers[0];
+      WireBuilder w;
+      w.u8(16);  // kDedicatedWelcome
+      w.u32(sdlfe::kDedicatedProtocolVersion);
+      w.str(name);
+      w.u32(2);
+      for (int i = 0; i < 5; ++i) w.u32(0);  // four user words and empty roster
+      server.send_reliable(w.bytes);
+    };
+    Machine client(opts);
+    const bool joined = client.t->join("127.0.0.1:" + std::to_string(server.host->address.port));
+    EXPECT(sent && joined == (name.size() == 63));
+    if (!joined) EXPECT(client.t->last_refusal() == znet::RefusalReason::kInvalidState);
+  }
+  Machine host;
+  znet::SessionDesc desc;
+  desc.name = "   ";
+  desc.max_players = 2;
+  EXPECT(host.t->host_dedicated(desc) && host.t->session_desc().name == "MW3 Dedicated Lobby");
+}
+
+TEST(net_enet_dedicated_full_at_transport_limit) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Capacity";
+  desc.max_players = sdlfe::kDedicatedMaxPlayers;
+  EXPECT(server.t->host_dedicated(desc));
+  std::vector<std::unique_ptr<Machine>> clients;
+  for (uint32_t i = 0; i < desc.max_players; ++i) {
+    clients.push_back(std::make_unique<Machine>(dedicated_client_options(&server)));
+    EXPECT(clients.back()->t->join(at(*server.t)));
+    const std::string name = "Pilot" + std::to_string(i);
+    EXPECT(clients.back()->t->create_player(name, name) != 0);
+    for (const auto& client : clients) client->t->service(0);
+  }
+  Machine extra(dedicated_client_options(&server));
+  EXPECT(!extra.t->join(at(*server.t)));
+  EXPECT(extra.t->last_refusal() == znet::RefusalReason::kFull);
+}
+
 TEST(net_enet_dedicated_two_clients_roster_full_retry_and_reuse) {
   Machine server;
   znet::SessionDesc desc;
@@ -554,9 +608,28 @@ TEST(net_enet_dedicated_two_clients_roster_full_retry_and_reuse) {
   Machine b(dedicated_client_options(&server));
   Machine c(dedicated_client_options(&server));
 
+  // A dedicated client only needs its server, even if a silent peer arrived before welcome.
+  RawPeer early;
+  EXPECT(early.connect(a.t->port()));
+  EXPECT(pump({&a}, [&] {
+    early.service_once();
+    return early.connected;
+  }));
   EXPECT(a.t->join(at(*server.t)));
   const uint32_t a_id = a.t->create_player("Alpha", "Alpha");
   EXPECT(a_id != 0 && a.t->session_mode() == znet::SessionMode::kDedicatedServer);
+  EXPECT(pump({&server, &a}, [&] {
+    early.service_once();
+    return early.disconnected;
+  }));
+
+  RawPeer silent;
+  EXPECT(silent.connect(a.t->port()));
+  EXPECT(pump({&server, &a}, [&] {
+    silent.service_once();
+    return silent.disconnected;
+  }));
+  EXPECT(silent.connected && !a.has_event(znet::kSysSessionLost, 0));
 
   EXPECT(b.t->join(at(*server.t)));
   const uint32_t b_id = b.t->create_player("Beta", "Beta");
@@ -852,6 +925,16 @@ TEST(net_enet_dedicated_duplicate_registration_and_invalid_negotiation) {
 
 TEST(net_enet_dedicated_pending_timeout) {
   EXPECT(NetOptions{}.dedicated_pending_timeout_ms == sdlfe::kDedicatedPendingTimeoutMs);
+  sdlfe::DedicatedSession session;
+  znet::SessionDesc limits;
+  limits.max_players = 2;
+  int peer = 0;
+  constexpr uint32_t start = 0xfffffff0u;
+  constexpr uint32_t timeout = 0x80000000u;
+  EXPECT(session.open(limits, timeout) && session.on_connect(&peer, start));
+  EXPECT(session.collect_expired_pending(start + 1u).empty());
+  EXPECT(session.collect_expired_pending(start + timeout - 1u).empty());
+  EXPECT(session.collect_expired_pending(start + timeout).size() == 1);
 
   NetOptions server_opts = loopback();
   server_opts.dedicated_pending_timeout_ms = 150;
@@ -919,9 +1002,26 @@ TEST(net_enet_dedicated_server_loss_no_migration) {
   };
   EXPECT(!has_host_event(a) && !has_host_event(b));
   EXPECT(!a.t->is_host(a_id) && !b.t->is_host(b_id));
+  EXPECT(a.t->session_desc().name.empty());
+  EXPECT(b.t->session_desc().name.empty());
+  EXPECT(a.t->last_refusal() == znet::RefusalReason::kDisconnected);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kDisconnected);
   std::vector<znet::Transport::Member> ra, rb;
   EXPECT(!a.t->players(&ra) && ra.empty());
   EXPECT(!b.t->players(&rb) && rb.empty());
+  EXPECT(server.t->host_dedicated(desc));
+  EXPECT(a.t->join(at(*server.t)) && a.t->create_player("Alpha", "Alpha") != 0);
+  EXPECT(b.t->join(at(*server.t)));
+  EXPECT(b.t->players(&rb) && rb.size() == 1);
+  b.got.clear();
+  server.t->close();
+  EXPECT(pump({&server, &a, &b}, [&] { return b.has_event(znet::kSysSessionLost, 0); }));
+  EXPECT(!b.t->players(&rb) && rb.empty());
+  EXPECT(b.t->session_mode() == znet::SessionMode::kLegacyPeerHost);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kDisconnected);
+  EXPECT(server.t->host_dedicated(desc));
+  EXPECT(b.t->join(at(*server.t)) && b.t->create_player("Beta", "Beta") != 0);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kNone);
 }
 
 TEST(net_enet_dedicated_opt_in_client_joins_legacy_host) {

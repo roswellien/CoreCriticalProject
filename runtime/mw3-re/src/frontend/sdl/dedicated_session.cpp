@@ -97,6 +97,7 @@ bool DedicatedSession::open(const znet::SessionDesc& desc, uint32_t pending_time
 
   desc_ = desc;
   desc_.name = sanitize_session_name(desc.name);
+  if (desc_.name.find_first_not_of(' ') == std::string::npos) desc_.name = "MW3 Dedicated Lobby";
   if (desc_.user[1] == 0) {
     desc_.user[1] = mech3::kGameVersion;
   }
@@ -245,8 +246,8 @@ std::vector<void*> DedicatedSession::collect_expired_pending(uint32_t now_ms) {
 
   for (auto it = peers_.begin(); it != peers_.end();) {
     const bool is_pending = it->second.stage != PeerStage::kAdmitted;
-    const int32_t elapsed = static_cast<int32_t>(now_ms - it->second.connected_at_ms);
-    if (is_pending && elapsed >= static_cast<int32_t>(pending_timeout_ms_)) {
+    const uint32_t elapsed = now_ms - it->second.connected_at_ms;
+    if (is_pending && elapsed >= pending_timeout_ms_) {
       expired.push_back(it->first);
       it = peers_.erase(it);
     } else {
