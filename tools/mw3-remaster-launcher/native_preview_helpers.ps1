@@ -288,7 +288,31 @@ function Invoke-ApplicationSigning {
         [Parameter(Mandatory = $true)][string]$SigningMetadata,
         [Parameter(Mandatory = $true)][string]$ReceiptPath
     )
-    if ($null -ne $WheelInventory) { Assert-WheelInventory -Root $SitePackagesRoot -Inventory $WheelInventory }
+    $expectedSitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools/site-packages')).TrimEnd('\', '/')
+    $hasWheelInventory = ($null -ne $WheelInventory)
+    $hasSitePackagesRoot = -not [string]::IsNullOrEmpty($SitePackagesRoot)
+    if ($hasWheelInventory) {
+        if ([string]::IsNullOrWhiteSpace($SitePackagesRoot)) {
+            throw 'WheelInventory requires a non-empty SitePackagesRoot'
+        }
+        $resolvedSitePackagesRoot = [IO.Path]::GetFullPath($SitePackagesRoot).TrimEnd('\', '/')
+        if (-not $resolvedSitePackagesRoot.Equals($expectedSitePackagesRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "SitePackagesRoot must match staged site-packages path: $expectedSitePackagesRoot"
+        }
+    } elseif ($hasSitePackagesRoot) {
+        throw 'SitePackagesRoot requires a matching WheelInventory'
+    }
+    $assertStagedSitePackages = {
+        if ($hasWheelInventory) {
+            Assert-WheelInventory -Root $expectedSitePackagesRoot -Inventory $WheelInventory
+        } else {
+            Assert-UnlinkedPath -Path $expectedSitePackagesRoot -IncludeParents
+            if ([IO.Directory]::Exists($expectedSitePackagesRoot) -or [IO.File]::Exists($expectedSitePackagesRoot)) {
+                throw "Staged site-packages directory requires WheelInventory and SitePackagesRoot: $expectedSitePackagesRoot"
+            }
+        }
+    }
+    & $assertStagedSitePackages
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $VerifiedPeHashes
     $excludedPrefixes = @('NativePreview', 'Tools/PlannerPython', 'Tools/ModTools') | ForEach-Object {
         [IO.Path]::GetFullPath((Join-Path $PublishDirectory $_)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
@@ -303,7 +327,7 @@ function Invoke-ApplicationSigning {
     })
     & $SignScript -File $peFiles -SignTool $WindowsSignTool -Dlib $SigningDlib -Metadata $SigningMetadata -ReceiptPath $ReceiptPath
     if ($LASTEXITCODE) { throw 'Application signing failed' }
-    if ($null -ne $WheelInventory) { Assert-WheelInventory -Root $SitePackagesRoot -Inventory $WheelInventory }
+    & $assertStagedSitePackages
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $VerifiedPeHashes
 }
 

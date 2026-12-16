@@ -123,11 +123,24 @@ if ($Case -eq 'wrong-pin') {
     Get-WheelInventory -WheelPath $wheel -ExpectedSha256 ('0' * 64)
     exit 0
 }
+if ($Case -in @('no-wheel-valid', 'no-wheel-omitted')) {
+    New-Item -ItemType Directory -Path $Root | Out-Null
+    Copy-Item -LiteralPath '{{EscapeSingleQuoted(signedPe)}}' -Destination (Join-Path $Root 'launcher.exe')
+    if ($Case -eq 'no-wheel-valid') {
+        Invoke-ApplicationSigning -PublishDirectory $Root -VerifiedPeHashes $null -WheelInventory $null -SitePackagesRoot '' -SignScript '{{EscapeSingleQuoted(captureSigner)}}' -WindowsSignTool 'unused' -SigningDlib 'unused' -SigningMetadata 'unused' -ReceiptPath ($Root + '.signer-inputs')
+    } else {
+        Invoke-ApplicationSigning -PublishDirectory $Root -SignScript '{{EscapeSingleQuoted(captureSigner)}}' -WindowsSignTool 'unused' -SigningDlib 'unused' -SigningMetadata 'unused' -ReceiptPath ($Root + '.signer-inputs')
+    }
+    Assert-AllBinariesSigned -Root $Root
+    exit 0
+}
 $site = Join-Path $Root 'Tools/ModTools/site-packages'
 Expand-WheelArchive -WheelPath $wheel -Destination $site
 Copy-Item -LiteralPath '{{EscapeSingleQuoted(signedPe)}}' -Destination (Join-Path $Root 'launcher.exe')
 $pins = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 foreach ($key in $inventory.PeFiles.Keys) { $pins.Add('Tools/ModTools/site-packages/' + $key, $inventory.PeFiles[$key]) }
+$signingInventory = $inventory
+$signingSite = $site
 switch ($Case) {
     'tampered-pe' { Add-Content -LiteralPath (Join-Path $site 'PIL/_imaging.pyd') -Value 'tampered' }
     'tampered-module' { Add-Content -LiteralPath (Join-Path $site 'PIL/__init__.py') -Value 'tampered' }
@@ -138,9 +151,21 @@ switch ($Case) {
     'extra-tool-pe' { Copy-Item -LiteralPath (Join-Path $site 'PIL/_imaging.pyd') -Destination (Join-Path $Root 'Tools/ModTools/rogue.dll') }
     'unsigned-unrelated' { Copy-Item -LiteralPath (Join-Path $site 'PIL/_imaging.pyd') -Destination (Join-Path $Root 'unrelated.exe') }
     'linked-tools' { New-Item -ItemType Junction -Path (Join-Path $site 'linked') -Target (Join-Path $site 'PIL') | Out-Null }
+    'root-without-inventory' { $signingInventory = $null }
+    'inventory-without-root' { $signingSite = '' }
+    'inventory-with-blank-root' { $signingSite = '   ' }
+    'wrong-root-matching-files' {
+        $otherSite = $Root + '-other-site-packages'
+        Expand-WheelArchive -WheelPath $wheel -Destination $otherSite
+        $signingSite = $otherSite
+    }
+    'omitted-with-staged-site-packages' {
+        $signingInventory = $null
+        $signingSite = ''
+    }
 }
 $signTool = if ($Case -eq 'signer-tamper') { 'tamper' } else { 'unused' }
-Invoke-ApplicationSigning -PublishDirectory $Root -VerifiedPeHashes $pins -WheelInventory $inventory -SitePackagesRoot $site -SignScript '{{EscapeSingleQuoted(captureSigner)}}' -WindowsSignTool $signTool -SigningDlib 'unused' -SigningMetadata 'unused' -ReceiptPath ($Root + '.signer-inputs')
+Invoke-ApplicationSigning -PublishDirectory $Root -VerifiedPeHashes $pins -WheelInventory $signingInventory -SitePackagesRoot $signingSite -SignScript '{{EscapeSingleQuoted(captureSigner)}}' -WindowsSignTool $signTool -SigningDlib 'unused' -SigningMetadata 'unused' -ReceiptPath ($Root + '.signer-inputs')
 if ($Case -eq 'strict') { Assert-AllBinariesSigned -Root $Root }
 else { Assert-AllBinariesSigned -Root $Root -VerifiedPeHashes $pins }
 $include = Join-Path $Root 'wheel.iss'
@@ -156,19 +181,22 @@ foreach ($key in $inventory.Files.Keys) {
 }
 """, new UTF8Encoding(false));
 
-        var cases = new[] { "valid", "wrong-pin", "strict", "tampered-pe", "tampered-module",
-            "missing-module", "extra-module", "renamed-pe", "case-renamed-module", "extra-tool-pe",
-            "unsigned-unrelated", "linked-tools", "signer-tamper" };
+        var cases = new[] { "valid", "no-wheel-valid", "no-wheel-omitted", "wrong-pin", "strict",
+            "tampered-pe", "tampered-module", "missing-module", "extra-module", "renamed-pe",
+            "case-renamed-module", "extra-tool-pe", "unsigned-unrelated", "linked-tools", "signer-tamper",
+            "root-without-inventory", "inventory-without-root", "inventory-with-blank-root",
+            "wrong-root-matching-files", "omitted-with-staged-site-packages" };
         foreach (var name in cases)
         {
             var root = Path.Combine(directory, name);
             var run = RunPowerShellFile(powerShell, harness, "-Case", name, "-Root", root);
-            Check((run.ExitCode == 0) == (name == "valid"),
+            var expectPass = name is "valid" or "no-wheel-valid" or "no-wheel-omitted";
+            Check((run.ExitCode == 0) == expectPass,
                 $"Wheel gate case '{name}' had the wrong result: " + run.FormatOutput());
             var inputs = root + ".signer-inputs";
-            if (name == "valid")
+            if (expectPass)
                 Check(File.ReadAllLines(inputs).SequenceEqual(new[] { Path.Combine(root, "launcher.exe") }),
-                    "Application signer received wheel files or omitted the launcher.");
+                    $"Application signer received unexpected files for '{name}'.");
             else if (name is not "strict" and not "unsigned-unrelated" and not "signer-tamper")
                 Check(!File.Exists(inputs), $"Invalid tools '{name}' reached the signer.");
         }
