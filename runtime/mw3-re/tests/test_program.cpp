@@ -7574,7 +7574,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     return &fake;
   };
   znet::session() = znet::Session{};
-  {
+  const auto exercise = [&]() {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
     mech3::Mech3App app(&engine);
@@ -7590,7 +7590,11 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     auto* c = g ? dynamic_cast<mech3::ConnectScreen*>(engine.screen_of(g->screens[0])) : nullptr;
     auto* l = g ? dynamic_cast<mech3::LobbyScreen*>(engine.screen_of(g->screens[1])) : nullptr;
     EXPECT(g && c && l);
-    if (!g || !c || !l) return;
+    if (!g || !c || !l) {
+      app.exit_instance();
+      mech3::set_app(nullptr);
+      return;
+    }
 
     engine.network_set(1);
     c->take_pilot(1, "Beta");
@@ -7731,7 +7735,8 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     engine.network_set(0);
     app.exit_instance();
     mech3::set_app(nullptr);
-  }
+  };
+  exercise();
   znet::session() = znet::Session{};
   mech3::reset_states();
   reset_process_state();
