@@ -2806,6 +2806,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     o.bind = a.net_bind;
     o.port = static_cast<uint16_t>(a.net_port >= 0 ? a.net_port : sdlfe::kDefaultPort);
     o.discovery_port = a.net_discovery;
+    o.dedicated_client = true;
     menu_net = std::make_unique<sdlfe::EnetTransport>(o);
     if (!menu_net->ok()) {
       o.port = 0;

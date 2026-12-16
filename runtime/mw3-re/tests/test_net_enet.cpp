@@ -19,6 +19,7 @@
 #include "check.h"
 #include "frontend/sdl/dedicated_session.h"
 #include "frontend/sdl/net_enet.h"
+#include "gamez/znetwork/znet_dplay.h"
 #include "mech3/mp_version.h"
 
 namespace {
@@ -1042,4 +1043,129 @@ TEST(net_enet_dedicated_opt_in_client_joins_legacy_host) {
     return legacy_host.has_event(znet::kSysCreatePlayerOrGroup, 2) &&
            legacy_host.messages_from(2, 0x1f) == 1;
   }));
+}
+
+TEST(net_enet_dedicated_znet_join_roster_and_loss) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Dedicated ZNet";
+  desc.max_players = 2;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+
+  znet::session() = znet::Session{};
+  znet::initialise(a.t.get());
+  znet::session().address = at(*server.t);
+  uint32_t count = 0;
+  for (int i = 0; i < 200 && count == 0; ++i) {
+    EXPECT(znet::find_games(&count) == znet::kOk);
+    server.t->service(1), server.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  znet::GameInfo g;
+  EXPECT(count == 1 && znet::game_info(0, &g) && g.name == "Dedicated ZNet" && g.players == 0);
+  g.index = 0;
+  EXPECT(znet::open_join(g) == znet::kOk);
+  EXPECT(znet::session_mode() == znet::SessionMode::kDedicatedServer && znet::is_dedicated_session());
+  const uint32_t a_id = znet::create_player("Alpha");
+  EXPECT(a_id != 0 && !znet::is_host() && znet::session().host_id == 0);
+  EXPECT(znet::lists().players.size() == 1 && znet::player_name(a_id) != nullptr &&
+         std::string(znet::player_name(a_id)) == "Alpha");
+
+  // Second pilot arrives and departs: znet roster stays coherent with no host.
+  EXPECT(b.t->join(at(*server.t)));
+  const uint32_t b_id = b.t->create_player("Beta", "Beta");
+  EXPECT(b_id != 0);
+  bool saw_both = false;
+  for (int i = 0; i < 300 && !saw_both; ++i) {
+    server.t->service(1), server.drain();
+    b.t->service(1), b.drain();
+    znet::poll(-1);
+    saw_both = znet::lists().players.size() == 2;
+  }
+  EXPECT(saw_both && znet::enum_players() == 2 && znet::session().host_id == 0);
+  for (const auto& r : znet::lists().players) EXPECT(r && r->is_host == 0);
+
+  b.t->close();
+  bool saw_leave = false;
+  for (int i = 0; i < 300 && !saw_leave; ++i) {
+    server.t->service(1), server.drain();
+    b.t->service(1), b.drain();
+    znet::poll(-1);
+    saw_leave = znet::lists().players.size() == 1;
+  }
+  EXPECT(saw_leave && znet::enum_players() == 1);
+
+  // Server disconnect sets session_lost while znet keeps dedicated mode until close_session().
+  server.t->close();
+  for (int i = 0; i < 300 && !znet::session().session_lost; ++i) {
+    server.t->service(1), server.drain();
+    znet::poll(-1);
+  }
+  EXPECT(znet::session().session_lost);
+  EXPECT(znet::session_mode() == znet::SessionMode::kDedicatedServer);
+  EXPECT(znet::last_refusal() == znet::RefusalReason::kDisconnected);
+  EXPECT(a.t->session_mode() == znet::SessionMode::kLegacyPeerHost);
+
+  znet::close_session();
+  EXPECT(!znet::session().open && !znet::session().session_lost);
+  EXPECT(znet::session().initialised && znet::session_mode() == znet::SessionMode::kLegacyPeerHost);
+  EXPECT(znet::lists().players.empty());
+  znet::shutdown();
+  znet::session() = znet::Session{};
+}
+
+TEST(net_enet_dedicated_znet_refusal_preserves_reason_and_rejoin) {
+  Machine server;
+  znet::SessionDesc desc;
+  desc.name = "Dedicated Gate";
+  desc.max_players = 2;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+  Machine c(dedicated_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)) && a.t->create_player("Alpha", "Alpha") != 0);
+  EXPECT(b.t->join(at(*server.t)) && b.t->create_player("Beta", "Beta") != 0);
+
+  znet::session() = znet::Session{};
+  znet::initialise(c.t.get());
+  znet::session().address = at(*server.t);
+  uint32_t count = 0;
+  for (int i = 0; i < 200 && count == 0; ++i) {
+    EXPECT(znet::find_games(&count) == znet::kOk);
+    server.t->service(1), server.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  znet::GameInfo g;
+  EXPECT(count == 1 && znet::game_info(0, &g));
+  g.index = 0;
+
+  // Full server refuses open_join and preserves kFull.
+  EXPECT(znet::open_join(g) < 0);
+  EXPECT(znet::last_refusal() == znet::RefusalReason::kFull && !znet::session().open);
+
+  // Free a slot; case-insensitive duplicate name fails create_player and preserves kDuplicateName across close_session.
+  b.t->close();
+  std::vector<znet::Transport::Member> rs;
+  EXPECT(pump({&server, &a, &b}, [&] {
+    server.t->players(&rs);
+    return rs.size() == 1;
+  }));
+
+  EXPECT(znet::open_join(g) == znet::kOk && znet::is_dedicated_session());
+  EXPECT(znet::create_player("alpha") == 0);
+  EXPECT(znet::last_refusal() == znet::RefusalReason::kDuplicateName);
+  znet::close_session();
+  EXPECT(!znet::session().open && znet::session_mode() == znet::SessionMode::kLegacyPeerHost);
+  EXPECT(znet::last_refusal() == znet::RefusalReason::kDuplicateName);
+
+  // Immediate retry with a unique name succeeds.
+  EXPECT(znet::open_join(g) == znet::kOk && znet::create_player("Charlie") != 0);
+  EXPECT(znet::is_dedicated_session() && znet::last_refusal() == znet::RefusalReason::kNone);
+  EXPECT(znet::enum_players() == 2);
+  znet::shutdown();
+  znet::session() = znet::Session{};
 }
