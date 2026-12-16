@@ -548,6 +548,21 @@ Noted but not yet ported:
 - `SdlRender3D::read_back` (issues #7, #5; ours, the GPU stand-in for the exe's surface Lock in 0x00579500's grab): each step of the frame's download checked (its transfer buffer, command buffer, copy pass, fence, map), the buffer sized by the swapchain format's texel size and no readback for a format that is not 4 bytes; a failure is said once in the log and the grab takes the 16-bit buffer. 1.0.5's AppImage crashed inside SDL_DownloadFromGPUTexture (PLT call at mw3+0x12fab1, from the issue's backtrace) at a mission's start (the fade's still) on Pop!_OS and in the mech lab on Fedora; a null transfer buffer, by the disassembly of the AppImage's libSDL3 at the fault (+0x2e3f41, Vulkan's download: `mov (%r15),%rax` loads the buffer container's active buffer for vkCmdCopyImageToBuffer, layout 6, one region; SDL checks a null buffer only in its debug mode) and the player's log (the fault right after a message box's buttons were bound: the box's grab). 1.0.5 never checked SDL_CreateGPUTransferBuffer; why it failed on that Vulkan driver is not known, and the check now logs SDL's error.
 - The torso's update, 0x00464e80 (issue #10 item 2): FIX (bug), under SMALL FIXES. With TORSO AUTO RETURN on (the torso's +0xa0, set by the option or by mode 6 with a stick) the twist and pitch inputs are taken as positions, -1..1 of the limits; but with both axes on the mouse the controls give rates (the stroke over the frame times a constant, 0x00427870), unclamped, so a quick stroke aimed the torso past its limit and round. The inputs are held to -1..1 there. mw3tests `issue10_auto_return_torso_keeps_its_limit_headless` (a fake mouse: 3.34 rad against a 1.75 limit without, at most 1.46 with).
 
+- Vulkan zoom under video memory pressure (#1077). Mission preparation reserves
+  the gameplay views, distance-fade backdrop and enabled flare depth images
+  before optional texture uploads. If reclaiming unused memory and retrying
+  once fails, the player can retry from the briefing. A rejected resolution
+  change keeps the working view and the last accepted setting.
+  In non-package builds, `MW3_TEST_ZOOM_CAP_MIB` accepts an integer from 1 to
+  1048576 and limits optional uploads per device-local heap. It leaves the
+  health display switch `MW3_TEST_VRAM_BUDGET_MB` unchanged.
+  Use `MW3_TEST_ZOOM_STATS=1` to compare zoom transitions, target allocations
+  and denied uploads. Neither switch changes saved settings.
+  On an RX 9070 at 1280×960, threaded C1M3 with all six packs completed ten
+  cycles both uncapped and at 2600 MiB. The cap denied two optional uploads.
+  Both runs held at 17 target allocations. Confirmation on the reported
+  6 GB RTX 3060 Laptop remains pending.
+
 ## Original bugs still to fix
 
 Bugs whose intent is clear, fixed as the port reaches the code:

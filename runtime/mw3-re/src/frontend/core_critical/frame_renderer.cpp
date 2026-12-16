@@ -505,6 +505,28 @@ cc::geometry::Mode parse_geometry(const std::string &mode) {
       "--cc-geometry supports legacy, partial, gpu or cpu-reference");
 }
 
+#ifndef MW3_PACKAGE_BUILD
+// Development-only bounded optional-upload cap and zoom VRAM stress stats (#1077).
+// Never persisted to settings and never active in package builds.
+std::uint64_t parse_dev_zoom_cap_bytes() {
+  const auto parsed = vk::parse_zoom_cap_mib(std::getenv("MW3_TEST_ZOOM_CAP_MIB"));
+  if (!parsed.valid)
+    throw std::runtime_error(
+        "Invalid MW3_TEST_ZOOM_CAP_MIB (expected integer 1..1048576)");
+  return parsed.bytes;
+}
+bool parse_dev_zoom_stats_enabled() {
+  const char *value = std::getenv("MW3_TEST_ZOOM_STATS");
+  if (!value)
+    return false;
+  if (std::strcmp(value, "0") == 0)
+    return false;
+  if (std::strcmp(value, "1") == 0)
+    return true;
+  throw std::runtime_error("Invalid MW3_TEST_ZOOM_STATS (expected 0 or 1)");
+}
+#endif
+
 class FrameRenderer;
 } // namespace
 
@@ -578,6 +600,13 @@ public:
         bridge_config_.cloud_detail)
       surface_normals_load();
     local_lights_load();
+#ifndef MW3_PACKAGE_BUILD
+    if (dev_zoom_cap_bytes_)
+      MW3_LOG(I, "mw3: test switch MW3_TEST_ZOOM_CAP_MIB=%llu\n",
+              (unsigned long long)(dev_zoom_cap_bytes_ / (1024ULL * 1024ULL)));
+    if (dev_zoom_stats_enabled_)
+      MW3_LOG(I, "mw3: test switch MW3_TEST_ZOOM_STATS=1\n");
+#endif
     initialize_renderer();
     if (assets.render_thread) {
       worker_ = std::make_unique<RenderWorker>(8, staging::native_budget_bytes, [] {
@@ -3842,6 +3871,10 @@ private:
         geometry_mode_ != cc::geometry::Mode::legacy || !terrain_detail_.empty(),
         bridge_config_);
     renderer_->set_health_session(health_session_);
+#ifndef MW3_PACKAGE_BUILD
+    renderer_->set_optional_upload_cap_bytes(dev_zoom_cap_bytes_);
+    renderer_->set_zoom_stats_enabled(dev_zoom_stats_enabled_);
+#endif
     renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     renderer_->set_terrain_shadow_sources(terrain_shadow_sources(terrain_detail_));
     renderer_->producer_view_observer = producer_observer_;
@@ -4765,6 +4798,10 @@ private:
   // Totals the health line keeps across scene resets, which replace these sources.
   std::uint64_t retired_page_loads_{};
   bool test_switches_requested_{}, test_switches_applied_{};
+#ifndef MW3_PACKAGE_BUILD
+  const std::uint64_t dev_zoom_cap_bytes_{parse_dev_zoom_cap_bytes()};
+  const bool dev_zoom_stats_enabled_{parse_dev_zoom_stats_enabled()};
+#endif
   vk::Renderer::VideoMemoryPressure retired_memory_pressure_{};
   std::unique_ptr<vk::Renderer> renderer_;
   // Declared after renderer_: join before destroying the backend, including
@@ -4960,6 +4997,12 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   if (assets.benchmark_run) config.vsync = false;
   config.require_immediate_present = assets.benchmark_run != nullptr;
   config.strict_swapchain_readback = assets.benchmark_run && assets.benchmark_run->strict();
+#ifndef MW3_PACKAGE_BUILD
+  const std::uint64_t dev_zoom_cap_bytes = parse_dev_zoom_cap_bytes();
+  const bool dev_zoom_stats_enabled = parse_dev_zoom_stats_enabled();
+  if (assets.benchmark_run && (dev_zoom_cap_bytes || dev_zoom_stats_enabled))
+    throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
+#endif
   if (assets.benchmark_run && (config.cpu_profile || config.gpu_profile ||
                               config.vk_validation || config.detail_fixed_time ||
                               config.buffer_growth_trace || config.trace_native_bindings))

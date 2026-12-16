@@ -95,6 +95,49 @@ heap_allocation_fits_budget(std::uint64_t budget_bytes,
   return requested_bytes <= (after_base - pending_bytes);
 }
 
+// Development-only bounded optional-upload cap (#1077). Never persisted to
+// settings and never active in package builds.
+inline constexpr std::uint64_t kMinZoomCapMiB = 1ULL;
+inline constexpr std::uint64_t kMaxZoomCapMiB = 1048576ULL; // 1 TiB
+
+struct ZoomCapParseResult {
+  bool present{};
+  bool valid{};
+  std::uint64_t mib{};
+  std::uint64_t bytes{};
+};
+
+constexpr ZoomCapParseResult parse_zoom_cap_mib(const char *text) noexcept {
+  if (!text)
+    return {false, true, 0ULL, 0ULL};
+  if (*text == '\0')
+    return {true, false, 0ULL, 0ULL};
+  std::uint64_t mib = 0ULL;
+  for (const char *p = text; *p != '\0'; ++p) {
+    if (*p < '0' || *p > '9')
+      return {true, false, 0ULL, 0ULL};
+    const std::uint64_t digit = static_cast<std::uint64_t>(*p - '0');
+    if (mib > (kMaxZoomCapMiB - digit) / 10ULL)
+      return {true, false, 0ULL, 0ULL};
+    mib = mib * 10ULL + digit;
+  }
+  if (mib < kMinZoomCapMiB || mib > kMaxZoomCapMiB)
+    return {true, false, 0ULL, 0ULL};
+  return {true, true, mib, mib * 1024ULL * 1024ULL};
+}
+
+// Preflights an optional device-local upload separately against a development
+// cap using incremental tracked + pending + requested heap bytes without
+// integer overflow. A zero cap is inactive.
+constexpr bool
+optional_upload_fits_cap(std::uint64_t cap_bytes, std::uint64_t tracked_bytes,
+                         std::uint64_t pending_bytes,
+                         std::uint64_t requested_bytes) noexcept {
+  return cap_bytes == 0ULL ||
+         heap_allocation_fits_budget(cap_bytes, tracked_bytes, pending_bytes,
+                                     requested_bytes);
+}
+
 // Per-heap accounting of pending device-local view bytes reserved ahead of
 // allocation. Tracks actual aligned VkMemoryRequirements::size bytes; later
 // stages convert pending bytes to tracked allocations via consume() on
