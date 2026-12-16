@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -53,6 +54,105 @@ evaluate_preload_budget(std::uint64_t heap_budget_bytes,
   return {admitted,        heap_budget_bytes, heap_usage_bytes,
           headroom_bytes,  usable_bytes,      requested_bytes};
 }
+
+// Vulkan defines VK_MAX_MEMORY_HEAPS as 16; keep a local constant so
+// platform users of frame_renderer.hpp do not acquire a Vulkan SDK dependency.
+inline constexpr std::size_t kMaxDeviceLocalHeaps = 16;
+
+constexpr std::uint64_t saturating_add_bytes(std::uint64_t lhs,
+                                             std::uint64_t rhs) noexcept {
+  return lhs > ~std::uint64_t{} - rhs ? ~std::uint64_t{} : lhs + rhs;
+}
+
+constexpr std::uint64_t
+effective_heap_budget_bytes(std::uint64_t heap_size_bytes,
+                            std::uint64_t driver_budget_bytes,
+                            bool has_driver_figures) noexcept {
+  return has_driver_figures ? std::min(heap_size_bytes, driver_budget_bytes)
+                            : heap_size_bytes;
+}
+
+constexpr std::uint64_t
+conservative_heap_usage_bytes(std::uint64_t tracked_bytes,
+                              std::uint64_t driver_usage_bytes,
+                              bool has_driver_figures) noexcept {
+  return has_driver_figures ? std::max(tracked_bytes, driver_usage_bytes)
+                            : tracked_bytes;
+}
+
+// Safe subtraction fit predicate: returns true iff base_usage + pending +
+// requested <= budget without integer overflow.
+constexpr bool
+heap_allocation_fits_budget(std::uint64_t budget_bytes,
+                            std::uint64_t base_usage_bytes,
+                            std::uint64_t pending_bytes,
+                            std::uint64_t requested_bytes) noexcept {
+  if (base_usage_bytes > budget_bytes)
+    return false;
+  const std::uint64_t after_base = budget_bytes - base_usage_bytes;
+  if (pending_bytes > after_base)
+    return false;
+  return requested_bytes <= (after_base - pending_bytes);
+}
+
+// Per-heap accounting of pending device-local view bytes reserved ahead of
+// allocation. Tracks actual aligned VkMemoryRequirements::size bytes; later
+// stages convert pending bytes to tracked allocations via consume() on
+// allocation success or release them via cancel(). Optional uploads only read
+// pending bytes without mutating this ledger.
+class HeapReservationLedger {
+public:
+  static constexpr std::size_t kMaxHeaps = kMaxDeviceLocalHeaps;
+
+  constexpr std::uint64_t pending_bytes(unsigned heap_index) const noexcept {
+    return heap_index < kMaxHeaps ? pending_[heap_index] : 0ULL;
+  }
+
+  constexpr bool reserve(unsigned heap_index,
+                         std::uint64_t bytes) noexcept {
+    if (heap_index >= kMaxHeaps || bytes > ~std::uint64_t{} - pending_[heap_index])
+      return false;
+    pending_[heap_index] += bytes;
+    return true;
+  }
+
+  constexpr bool consume(unsigned heap_index,
+                         std::uint64_t bytes) noexcept {
+    if (heap_index >= kMaxHeaps || bytes > pending_[heap_index])
+      return false;
+    pending_[heap_index] -= bytes;
+    return true;
+  }
+
+  constexpr bool cancel(unsigned heap_index,
+                        std::uint64_t bytes) noexcept {
+    if (heap_index >= kMaxHeaps || bytes > pending_[heap_index])
+      return false;
+    pending_[heap_index] -= bytes;
+    return true;
+  }
+
+  constexpr bool fits_budget(unsigned heap_index,
+                             std::uint64_t heap_size_bytes,
+                             std::uint64_t tracked_bytes,
+                             std::uint64_t driver_usage_bytes,
+                             std::uint64_t driver_budget_bytes,
+                             bool has_driver_figures,
+                             std::uint64_t requested_bytes) const noexcept {
+    const std::uint64_t budget = effective_heap_budget_bytes(
+        heap_size_bytes, driver_budget_bytes, has_driver_figures);
+    const std::uint64_t base_usage = conservative_heap_usage_bytes(
+        tracked_bytes, driver_usage_bytes, has_driver_figures);
+    return heap_allocation_fits_budget(budget, base_usage,
+                                       pending_bytes(heap_index),
+                                       requested_bytes);
+  }
+
+  constexpr void clear() noexcept { pending_.fill(0ULL); }
+
+private:
+  std::array<std::uint64_t, kMaxHeaps> pending_{};
+};
 
 enum class PreloadStopReason {
   none,
