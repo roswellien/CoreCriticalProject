@@ -1,4 +1,4 @@
-"""Convert owner-authored mech placements to the runtime MWHDLT1 format."""
+"""Compile owner-authored stock and replacement mech headlight mounts."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,7 @@ DEFAULT_BINDING = (
 )
 MAGIC = b"MWHDLT1\0"
 PROFILE_LIMIT = 18
+REPLACEMENT_PROFILE_LIMIT = 64
 ELEMENTAL_STOCK_ID = 7
 LAMP_LIMIT = 8
 
@@ -91,7 +92,7 @@ def _vector(value, field: str, minimum: float, maximum: float) -> tuple[float, f
     return tuple(_number(component, field, minimum, maximum) for component in value)
 
 
-def _lamp(lamp: object, profile_name: str) -> bytes:
+def _lamp(lamp: object, profile_name: str, replacement: bool = False) -> bytes:
     required = {"id", "space", "attachment", "position", "direction", "color",
                 "intensity", "range", "inner_angle", "outer_angle"}
     if not isinstance(lamp, dict) or set(lamp) != required:
@@ -99,8 +100,11 @@ def _lamp(lamp: object, profile_name: str) -> bytes:
     result = bytearray()
     light_id = lamp["id"]
     result.extend(_string(light_id, "lamp id", 31, r"[a-z0-9_-]+"))
-    if lamp["space"] != "guest_node":
-        raise ValueError(profile_name + " original lamp must use guest_node space")
+    spaces = ("donor_bone", "mesh_batch") if replacement else ("guest_node",)
+    if lamp["space"] not in spaces:
+        raise ValueError(profile_name + " lamp uses the wrong attachment space")
+    if lamp["space"] == "mesh_batch":
+        _text(lamp["attachment"], "mesh batch", 3, r"[0-9]{1,3}")
     result.extend(_string(lamp["space"], "lamp space", 10))
     result.extend(_string(lamp["attachment"], "lamp attachment", 31, r"[A-Za-z0-9._-]+"))
 
@@ -113,7 +117,7 @@ def _lamp(lamp: object, profile_name: str) -> bytes:
     color = _vector(lamp["color"], "lamp color", 0, 1)
     scalars = (
         _number(lamp["intensity"], "lamp intensity", 0, 8),
-        _number(lamp["range"], "lamp range", 1, 315),
+        _number(lamp["range"], "lamp range", 1, 256 if replacement else 315),
         _number(lamp["inner_angle"], "lamp inner angle", 0, 89),
         _number(lamp["outer_angle"], "lamp outer angle", 0, 89),
     )
@@ -125,7 +129,60 @@ def _lamp(lamp: object, profile_name: str) -> bytes:
     return bytes(result)
 
 
-def compile_catalog(placements: object, binding_source: str) -> bytes:
+def _compile_replacements(replacements: object, stock_ids: dict[str, int], placements: dict) -> list[bytes]:
+    if not isinstance(replacements, list) or len(replacements) > REPLACEMENT_PROFILE_LIMIT:
+        raise ValueError("Invalid replacements list or exceeds limit")
+
+    unique_entries = set()
+    compiled_rows = []
+
+    for replacement in replacements:
+        if not isinstance(replacement, dict) or set(replacement) != {"chassis", "mesh_sha256", "lamps"}:
+            raise ValueError("Replacement profile fields do not match the source schema")
+        chassis = replacement.get("chassis")
+        mesh_sha256 = replacement.get("mesh_sha256")
+        lamps = replacement.get("lamps")
+
+        if not chassis or not isinstance(chassis, str) or chassis not in stock_ids:
+            raise ValueError("Invalid chassis in replacements")
+
+        if not mesh_sha256 or not isinstance(mesh_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", mesh_sha256) is None or not any(bytes.fromhex(mesh_sha256)):
+            raise ValueError("Invalid mesh SHA-256 in replacements")
+
+        if (chassis, mesh_sha256) in unique_entries:
+            raise ValueError("Duplicate entry for chassis and mesh SHA-256")
+
+        unique_entries.add((chassis, mesh_sha256))
+
+        if not isinstance(lamps, list) or not 1 <= len(lamps) <= LAMP_LIMIT:
+            raise ValueError("Invalid number of lamps in replacements")
+
+        lamp_ids = set()
+        for lamp in lamps:
+            lamp_id = lamp.get("id") if isinstance(lamp, dict) else None
+            if not lamp_id or not isinstance(lamp_id, str) or lamp_id in lamp_ids:
+                raise ValueError("Invalid or duplicate lamp ID in replacements")
+            lamp_ids.add(lamp_id)
+
+        row = [
+            struct.pack("<II", stock_ids[chassis], 1),
+            _string(placements[chassis]["original"]["model_sha256"], "original model hash", 64),
+            _string(mesh_sha256, "replacement model hash", 64),
+            struct.pack("<I", 0),
+            bytes.fromhex(mesh_sha256),
+            struct.pack("<I", len(lamps))
+        ]
+
+        for lamp in lamps:
+            row.append(_lamp(lamp, chassis, replacement=True))
+
+        compiled_rows.append((stock_ids[chassis], mesh_sha256, b"".join(row)))
+
+    return [row for _, _, row in sorted(compiled_rows)]
+
+
+def compile_catalog(placements: object, binding_source: str,
+                    replacements: object = ()) -> bytes:
     if not isinstance(placements, dict) or len(placements) != PROFILE_LIMIT:
         raise ValueError("Expected exactly 18 original mech placement profiles")
     stock_ids = read_bindings(binding_source)
@@ -167,19 +224,102 @@ def compile_catalog(placements: object, binding_source: str) -> bytes:
         for lamp in lamps:
             row.extend(_lamp(lamp, chassis))
         profiles.append(bytes(row))
-    return MAGIC + struct.pack("<I", len(profiles)) + b"".join(profiles)
+    if replacements != ():
+        profiles.extend(_compile_replacements(replacements, stock_ids, placements))
+    magic = b"MWHDLT2\0" if len(profiles) > PROFILE_LIMIT else MAGIC
+    return magic + struct.pack("<I", len(profiles)) + b"".join(profiles)
+
+
+class InvalidStockCatalog(ValueError):
+    """The stock bytes cannot supply the base for a replacement catalog."""
+
+
+def append_replacement_profiles(stock_catalog: bytes, replacements: list) -> bytes:
+    if len(stock_catalog) < 12 or stock_catalog[:8] != MAGIC:
+        raise InvalidStockCatalog("malformed stock headlight header")
+    (declared,) = struct.unpack_from("<I", stock_catalog, 8)
+    if declared != PROFILE_LIMIT:
+        raise InvalidStockCatalog("stock headlight profile count must be 18")
+
+    names = "annihilator avatar blackhawk bushwacker cauldron champion daishi elemental firefly madcat orion owens puma shadowcat strider sunder supernova thor vulture".split()
+    wire_ids = {name: wire_id for wire_id, name in enumerate(names) if wire_id != 7}
+    id_to_chassis = {wire_id: name for name, wire_id in wire_ids.items()}
+    expected_ids = list(wire_ids.values())
+
+    pos = 12
+
+    def take(size):
+        nonlocal pos
+        end = pos + size
+        if end > len(stock_catalog):
+            raise InvalidStockCatalog("truncated stock headlight catalog")
+        chunk = stock_catalog[pos:end]
+        pos = end
+        return chunk
+
+    def read_u32():
+        return struct.unpack("<I", take(4))[0]
+
+    def read_text(limit=None):
+        length = read_u32()
+        if limit is not None and length > limit:
+            raise InvalidStockCatalog("stock headlight text field too long")
+        return take(length)
+
+    stock_ids = {}
+    placements = {}
+    seen = set()
+    for index in range(declared):
+        chassis_id = read_u32()
+        if chassis_id != expected_ids[index] or chassis_id in seen:
+            raise InvalidStockCatalog("stock headlight rows out of order or duplicated")
+        seen.add(chassis_id)
+        chassis = id_to_chassis[chassis_id]
+        if read_u32() != 0:
+            raise InvalidStockCatalog("unsupported stock headlight row kind")
+        original = read_text()
+        if len(original) != 64 or re.fullmatch(rb"[0-9a-f]{64}", original) is None:
+            raise InvalidStockCatalog("invalid stock original model hash")
+        mesh_a = read_text()
+        mesh_b = read_text()
+        if mesh_a or mesh_b:
+            raise InvalidStockCatalog("stock mesh strings must be empty")
+        take(32)
+        lamp_count = read_u32()
+        if lamp_count > LAMP_LIMIT:
+            raise InvalidStockCatalog("stock headlight lamp count out of range")
+        for _ in range(lamp_count):
+            read_text(31)
+            read_text(10)
+            read_text(31)
+            take(52)
+        stock_ids[chassis] = chassis_id
+        placements[chassis] = {"original": {"model_sha256": original.decode("ascii")}}
+
+    if pos != len(stock_catalog):
+        raise InvalidStockCatalog("trailing stock headlight data")
+    if not replacements:
+        return stock_catalog
+    rows = _compile_replacements(replacements, stock_ids, placements)
+    return b"MWHDLT2\0" + struct.pack("<I", PROFILE_LIMIT + len(rows)) + stock_catalog[12:] + b"".join(rows)
 
 
 def build_catalog(placements_path: Path = DEFAULT_PLACEMENTS,
-                  binding_path: Path = DEFAULT_BINDING) -> bytes:
+                  binding_path: Path = DEFAULT_BINDING,
+                  replacements_path: Path | None = None) -> bytes:
+    replacements_path = replacements_path or placements_path.with_name("replacement-mounts.json")
     try:
         placements = json.loads(placements_path.read_text(encoding="utf-8"),
                                 object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         binding_source = binding_path.read_text(encoding="utf-8")
+        replacements = []
+        if replacements_path.exists():
+            replacements = json.loads(replacements_path.read_text(encoding="utf-8"),
+                                      object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         message = "Cannot read stock headlight inputs: " + str(error)
         raise ValueError(message) from None
-    return compile_catalog(placements, binding_source)
+    return compile_catalog(placements, binding_source, replacements)
 
 
 def main(argv=None) -> int:
