@@ -225,6 +225,11 @@ struct ProducerViewRestoreToken {
   bool active = false;
 };
 
+enum class MissionAdmission : uint8_t {
+  kReady,
+  kOutOfVideoMemory,
+};
+
 class Render3D {
  public:
   virtual ~Render3D() = default;
@@ -284,6 +289,18 @@ class Render3D {
   // Multiplayer and IA loads have a world even without a campaign identity.
   virtual void mission_scene_changed(const MissionIdentity& identity, bool) {
     mission_changed(identity);
+  }
+  // Prepares renderer state and required gameplay targets at the resolved
+  // gameplay dimensions before CoreState switches modes. Other backends inherit
+  // mission_scene_changed and admit the mission unchanged.
+  virtual MissionAdmission prepare_mission_scene(const MissionIdentity& identity,
+                                                 bool world_loaded,
+                                                 uint32_t gameplay_width,
+                                                 uint32_t gameplay_height) {
+    (void)gameplay_width;
+    (void)gameplay_height;
+    mission_scene_changed(identity, world_loaded);
+    return MissionAdmission::kReady;
   }
   // The Mech Lab preview: a briefing loads its mission before the Lab opens, but the
   // chassis on the turntable is not part of that mission's scene. While this is on, a

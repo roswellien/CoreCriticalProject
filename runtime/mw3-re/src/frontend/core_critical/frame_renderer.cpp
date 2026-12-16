@@ -1590,6 +1590,7 @@ public:
   // canonical mission ID and the resolved campaign lighting/policy. Unknown or
   // failed identities clear any prior state (no stale profile).
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
+    mission_targets_refused_ = false;
     mission_world_loaded_ = world_loaded;
     if (world_loaded)
       prepare_blast_sheets();  // before mission_changed, whose preload uploads them
@@ -1598,6 +1599,71 @@ public:
     if (world_loaded)
       prefetch_terrain_detail();
     mission_changed(identity);
+    verify_scenery_placeholder(identity, world_loaded);
+  }
+  ::platform::MissionAdmission prepare_mission_scene(
+      const ::platform::MissionIdentity& identity, bool world_loaded,
+      uint32_t gameplay_width, uint32_t gameplay_height) override {
+    VisualFloatScope fp_guard;
+    mission_targets_refused_ = false;
+    mission_world_loaded_ = world_loaded;
+    apply_mission_changed_state(identity);
+    if (!world_loaded) {
+      release_prepared_mission_targets_sync();
+      first_world_preload_pending_ = false;
+      scenery_drawn_.clear();
+      return ::platform::MissionAdmission::kReady;
+    }
+    if (renderer_ && gameplay_width > 0 && gameplay_height > 0) {
+      if (reset_pending_)
+        ensure_extent();
+      struct MissionTargetPrepOutcome {
+        vk::Renderer::MissionTargetPrepResult result{
+            vk::Renderer::MissionTargetPrepResult::ready};
+        std::exception_ptr failure{};
+      };
+      const auto prepare = [this, gameplay_width, gameplay_height]() -> MissionTargetPrepOutcome {
+        try {
+          const auto config = renderer_->mission_target_config(true);
+          return {renderer_->prepare_mission_targets(gameplay_width, gameplay_height, config), {}};
+        } catch (...) {
+          return {vk::Renderer::MissionTargetPrepResult::ready, std::current_exception()};
+        }
+      };
+      const auto outcome = worker_ ? worker_->call(prepare) : prepare();
+      if (outcome.failure)
+        std::rethrow_exception(outcome.failure);
+      if (outcome.result == vk::Renderer::MissionTargetPrepResult::out_of_device_memory) {
+        mission_targets_refused_ = true;
+        surface_normals_.preload_pending = false;
+        prepared_preload_pending_ = false;
+        first_world_preload_pending_ = false;
+        clear_producer_work(false);
+        drain();
+        scene_ = {};
+        invalidate_scene_bindings();
+        release_recycled_scenes();
+        scenery_drawn_.clear();
+        return ::platform::MissionAdmission::kOutOfVideoMemory;
+      }
+    }
+    prepare_blast_sheets();
+    prefetch_terrain_detail();
+    preload_mission_normal_textures();
+    first_world_preload_pending_ = true;
+    verify_scenery_placeholder(identity, true);
+    return ::platform::MissionAdmission::kReady;
+  }
+  void release_prepared_mission_targets_sync() {
+    if (!renderer_)
+      return;
+    const auto release = [this] { renderer_->release_prepared_mission_targets(); };
+    if (worker_)
+      worker_->call(release);
+    else
+      release();
+  }
+  void verify_scenery_placeholder(const ::platform::MissionIdentity& identity, bool world_loaded) {
     scenery_drawn_.clear();
     if (!scenery_placeholder_enabled_ || !world_loaded)
       return;
@@ -1638,6 +1704,13 @@ public:
     return campaign_enabled_ && base_lighting_.enabled;
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
+    VisualFloatScope fp_guard;
+    mission_targets_refused_ = false;
+    apply_mission_changed_state(identity);
+    preload_mission_normal_textures();
+    first_world_preload_pending_ = true;
+  }
+  void apply_mission_changed_state(const ::platform::MissionIdentity &identity) {
     VisualFloatScope fp_guard;
     missile_nozzles_.clear();  // ours (#895): no rocket outlives its mission
     missile_light_ids_.clear();
@@ -1772,8 +1845,6 @@ public:
       worker_->drain();
     if (renderer_)
       renderer_->reset_preload();
-    preload_mission_normal_textures();
-    first_world_preload_pending_ = true;
   }
   void set_lab_preview_lighting(bool on) override {
     VisualFloatScope fp_guard;
@@ -1843,7 +1914,9 @@ public:
     // identity before the scene resources are reset. The torn-down world no
     // longer gates local lights on (non-campaign maps rely on this flag).
     mission_world_loaded_ = false;
+    mission_targets_refused_ = false;
     mission_changed(::platform::MissionIdentity{});
+    release_prepared_mission_targets_sync();
     first_world_preload_pending_ = false;
     prepared_preload_pending_ = true;
     reset_pending_ = true;
@@ -2265,7 +2338,7 @@ public:
     begin_scene_housekeeping();
     // HUD source textures update during play. Bulk warmup belongs to loading
     // and this first world scene, after late player and IA assets arrive.
-    if (first_world_preload_pending_) {
+    if (first_world_preload_pending_ && !mission_targets_refused_) {
       prepared_preload_pending_ = true;
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
@@ -3358,9 +3431,9 @@ private:
     // Preload any matching world normal page once the texture's source identity
     // is published. No reference to entry is used after this point in case
     // later texture allocations reallocate textures_.
-    if (source_key.hash != 0)
+    if (source_key.hash != 0 && !mission_targets_refused_)
       prepared_preload_pending_ = true;
-    if (lighting_.normals && source_key.hash != 0) {
+    if (lighting_.normals && source_key.hash != 0 && !mission_targets_refused_) {
       VisualFloatScope float_scope;
       preload_surface_normal(source_key);
     }
@@ -3994,6 +4067,11 @@ private:
 
   void preload_mission_normal_textures() {
     VisualFloatScope guard;
+    if (mission_targets_refused_) {
+      surface_normals_.preload_pending = false;
+      prepared_preload_pending_ = false;
+      return;
+    }
     const bool world_normals = surface_normals_.preload_pending &&
                                lighting_.enabled && lighting_.normals;
     const bool prepared_assets = prepared_preload_pending_ && !prepared_.empty();
@@ -4492,6 +4570,7 @@ private:
   testing::PreloadTestState preload_test_state_;
   bool prepared_preload_pending_{true};
   bool first_world_preload_pending_{false};
+  bool mission_targets_refused_{false};
   // Texture memory lines printed after mission preloads; never reset (#518 checks).
   std::size_t texture_memory_log_count_{};
   bool logged_first_normal_trace_{false};

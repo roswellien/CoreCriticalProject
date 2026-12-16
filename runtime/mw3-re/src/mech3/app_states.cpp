@@ -293,7 +293,10 @@ bool CoreState::enter() {
   // Ours (#287): a spectator's launch has no vehicle by design (the arena's
   // seat), so only the pilot's absence sends it back to the menu.
   const bool no_vehicle = pilot != 0 && en.field32(pilot, 0x14) == 0;
-  if (pilot == 0 || (no_vehicle && !launch_spectator())) a().replace(a().state(2), 0);
+  if (en.mission_renderer_refused() || pilot == 0 || (no_vehicle && !launch_spectator())) {
+    a().replace(a().state(2), 0);
+    if (en.mission_renderer_refused()) return true;
+  }
   paused_ = 0;
   en.set_screen_mode(en.in_game_vmode());
   pick_renderer();

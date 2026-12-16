@@ -1051,6 +1051,10 @@ class Engine : public zgame::AppHooks {
   // The missions object [0x006098d0]: loaded (0x00490930), the launch
   // (0x00491150, true with the player's mech), the cleanup (0x00491780).
   virtual bool missions_loaded() { return unported("0x00490930", {}) != 0; }
+  // Renderer mission admission (#1077): tracked separately from mission file failure.
+  virtual bool mission_renderer_refused() { return false; }
+  virtual bool mission_retry_renderer_admission() { return true; }
+  virtual void mission_notify_renderer_refusal() {}
   virtual bool mission_launch() { return unported("0x00491150", {}) != 0; }
   virtual void mission_cleanup(int32_t unload) { unported("0x00491780", {unload}); }
   // The mission ended now as a failure (0x0048fa80; not in multiplayer).

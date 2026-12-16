@@ -3851,6 +3851,12 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       if (launch) pump.should_quit = [&] { return launch_done; };
       if (chain) pump.should_quit = [&] { return chain->done(); };
       if (modes) pump.should_quit = [&] { return modes->done(); };
+      {
+        auto prev_quit = std::move(pump.should_quit);
+        pump.should_quit = [&engine, prev_quit = std::move(prev_quit)] {
+          return engine.mission_launch_refused_exit() || (prev_quit && prev_quit());
+        };
+      }
       pump.stays_active = a.watch.benchmark_run || a.frames > 0 || !a.shot.empty() || chain || modes;  // a check: no pause for focus
       // MW3_FOCUS_LOST_AT=N (checks): the window's focus lost at the pump's
       // Nth pass, as when another app is in front.
@@ -3963,6 +3969,8 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       }
       // An arena match that could not start exits 1 (arena.h, Result::failed).
       if (result == 0 && !a.watch.arena_path.empty() && mech3::arena::arena_result().failed) result = 1;
+      // Noninteractive mission launch refused by renderer target admission exits 1 (#1077).
+      if (result == 0 && engine.mission_launch_refused_exit()) result = 1;
       if (strict_run) wait_for_strict_shutdown();
       else window.render()->drain();
       if (a.watch.benchmark_run) window.render()->benchmark_finish();

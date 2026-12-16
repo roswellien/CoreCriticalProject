@@ -1529,14 +1529,16 @@ public:
       mission_heap_budget_active_ = true;
       return MissionTargetPrepResult::ready;
     }
-    ScopedTargetSet candidate{*this};
-    if (!stage_target_set_with_retry(candidate, w, h, false, true, config, true))
-      return MissionTargetPrepResult::out_of_device_memory;
     if (retained_mission_targets_) {
       f.vkDeviceWaitIdle(device);
       destroy_target_set(*retained_mission_targets_);
       retained_mission_targets_.reset();
+      if (!active_mission_targets_)
+        mission_heap_budget_active_ = false;
     }
+    ScopedTargetSet candidate{*this};
+    if (!stage_target_set_with_retry(candidate, w, h, false, true, config, true))
+      return MissionTargetPrepResult::out_of_device_memory;
     retained_mission_targets_.emplace(std::move(candidate.set));
     mission_heap_budget_active_ = true;
     return MissionTargetPrepResult::ready;

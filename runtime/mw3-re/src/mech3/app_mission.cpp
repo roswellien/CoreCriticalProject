@@ -2645,10 +2645,81 @@ void wire_mission_hooks(GameEngine* e) {
   });
 }
 
+void GameEngine::resolve_mission_target_size(uint32_t* width, uint32_t* height) {
+  const int32_t mode = in_game_vmode();
+  int32_t frame_w = 0, frame_h = 0;
+  vmode_size(mode, &frame_w, &frame_h);
+  int32_t canvas_w = 0, canvas_h = 0;
+  vmode_canvas(mode, &canvas_w, &canvas_h);
+  int32_t w = frame_w > 0 && frame_h > 0 ? frame_w : canvas_w;
+  int32_t h = frame_w > 0 && frame_h > 0 ? frame_h : canvas_h;
+  if (w <= 0 || h <= 0) {
+    w = 640;
+    h = 480;
+  }
+  if (width) *width = static_cast<uint32_t>(w);
+  if (height) *height = static_cast<uint32_t>(h);
+}
+
+void GameEngine::clear_mission_admission(bool notify_renderer) {
+  ++mission_generation_;
+  mission_identity_type_ = 0;
+  mission_identity_index_ = 0;
+  mission_identity_number_ = 0;
+  mission_world_loaded_ = false;
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  mission_launch_refused_exit_ = false;
+  if (notify_renderer) {
+    const platform::MissionIdentity empty{};
+    zvid::producer_mission_changed(empty);
+    if (auto* render = platform_parts().render) {
+      render->prepare_mission_scene(empty, false, 0, 0);
+    }
+  }
+}
+
+bool GameEngine::mission_renderer_refused() { return mission_renderer_refused_; }
+
+void GameEngine::mission_notify_renderer_refusal() {
+  if (!mission_renderer_refused_ || !mission_renderer_warning_pending_) return;
+  mission_renderer_warning_pending_ = false;
+  if (may_ask || on_message_box)
+    message_box_plain(0, 0x1e0, kMissionVramWarning);
+}
+
+bool GameEngine::mission_retry_renderer_admission() {
+  if (!mission_renderer_refused_) return true;
+  if (!mission_world_loaded_ || missions().failed) return false;
+  const uint64_t generation = mission_generation_;
+  const platform::MissionIdentity identity = platform::make_mission_identity(
+      mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
+  uint32_t target_w = 0, target_h = 0;
+  resolve_mission_target_size(&target_w, &target_h);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
+  if (auto* render = platform_parts().render) {
+    platform::loading::Phase phase("renderer-mission-preparation");
+    admission = render->prepare_mission_scene(identity, true, target_w, target_h);
+  }
+  if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
+    return false;
+  if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    mission_renderer_refused_ = true;
+    mission_renderer_warning_pending_ = true;
+    std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+    return false;
+  }
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  return true;
+}
+
 // 0x00490880 on the missions object: the load, then (a debug launch, our
 // addition standing in for the briefing's Launch button) the Core state.
 void GameEngine::missions_start(uint32_t list) {
   if (list != 0x6098d0) return Engine::missions_start(list);
+  clear_mission_admission(false);
+  const uint64_t generation = mission_generation_;
   if (ReplayHooks* replay = replay_hooks()) replay->scene_load_enter();
   platform::loading::Session loading("mission-load", "Loading mission");
   Missions& m = missions();
@@ -2677,16 +2748,35 @@ void GameEngine::missions_start(uint32_t list) {
       launch_.type, static_cast<int32_t>(launch_.index),
       static_cast<int32_t>(launch_.number), !m.failed);
   zvid::producer_mission_changed(identity);
+  uint32_t target_w = 0, target_h = 0;
+  if (!m.failed) resolve_mission_target_size(&target_w, &target_h);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
   if (auto *render = platform_parts().render) {
     platform::loading::Phase phase("renderer-mission-preparation");
-    render->mission_scene_changed(identity, !m.failed);
+    admission = render->prepare_mission_scene(identity, !m.failed, target_w, target_h);
+  }
+  if (!m.failed && generation == mission_generation_) {
+    mission_identity_type_ = launch_.type;
+    mission_identity_index_ = static_cast<int32_t>(launch_.index);
+    mission_identity_number_ = static_cast<int32_t>(launch_.number);
+    mission_world_loaded_ = true;
+    mission_renderer_refused_ = (admission == platform::MissionAdmission::kOutOfVideoMemory);
+    mission_renderer_warning_pending_ = mission_renderer_refused_;
+    if (mission_renderer_refused_) {
+      std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+      const bool noninteractive = !may_ask && (launch_.auto_launch || !on_message_box);
+      if (noninteractive) {
+        mission_renderer_warning_pending_ = false;
+        mission_launch_refused_exit_ = true;
+      }
+    }
   }
   zcls::Node* cam = mission_node(*this, camera_);
   if (launch_.active && launch_.have_pos && cam) {  // as the debug viewer places it (render.md section 0)
     zcls::camera_set_rotation(cam, -launch_.pitch, launch_.yaw + 3.14159265f, 0.0f);
     zcls::camera_set_position(cam, launch_.eye[0], launch_.eye[1], launch_.eye[2]);
   }
-  if (launch_.active && launch_.auto_launch && !m.failed) {
+  if (launch_.active && launch_.auto_launch && !m.failed && !mission_renderer_refused_) {
     // The briefing's MAP pick (0x00405160 -> 0x004582a0), which a debug start
     // has none of (our addition): the campaign briefings' MAP is the
     // mission's name, c1m1 and so on.
@@ -2804,7 +2894,10 @@ void GameEngine::missions_reset(uint32_t list) {
   // Ours: the last mission's world is freed by now in the port (its cleanup's
   // world_clear); the waynets built here see none, as the exe's do before
   // the world parameters are read again.
-  if (list == 0x6098d0) world_hooks().world = nullptr, world_hooks().camera = nullptr;
+  if (list == 0x6098d0) {
+    clear_mission_admission(false);
+    world_hooks().world = nullptr, world_hooks().camera = nullptr;
+  }
   if (list != 0x6098d0 || !pilot_) return void(Engine::missions_reset(list));  // the exe reads the pilot's game
   missions().number = launch_.number;
   missions().open_readers(mission_dir(launch_.index));  // 0x00490630
