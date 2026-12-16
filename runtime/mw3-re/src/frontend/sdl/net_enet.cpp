@@ -1218,11 +1218,7 @@ void EnetTransport::Impl::on_disconnect(ENetPeer* p) {
       reset_client_session(true);
       if (!notify) return;
     } else {
-      players.clear();
-      groups.clear();
-      opened = hosting = welcomed = false;
-      local_id = host_id = given_id = 0;
-      session_mode = znet::SessionMode::kLegacyPeerHost;
+      reset_client_session(true);
     }
     znet::SystemEvent e;
     e.kind = znet::kSysSessionLost;

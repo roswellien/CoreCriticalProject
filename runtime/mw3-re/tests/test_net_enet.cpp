@@ -1001,6 +1001,10 @@ TEST(net_enet_dedicated_server_loss_no_migration) {
   };
   EXPECT(!has_host_event(a) && !has_host_event(b));
   EXPECT(!a.t->is_host(a_id) && !b.t->is_host(b_id));
+  EXPECT(a.t->session_desc().name.empty());
+  EXPECT(b.t->session_desc().name.empty());
+  EXPECT(a.t->last_refusal() == znet::RefusalReason::kDisconnected);
+  EXPECT(b.t->last_refusal() == znet::RefusalReason::kDisconnected);
   std::vector<znet::Transport::Member> ra, rb;
   EXPECT(!a.t->players(&ra) && ra.empty());
   EXPECT(!b.t->players(&rb) && rb.empty());
