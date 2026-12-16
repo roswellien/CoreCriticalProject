@@ -2988,6 +2988,82 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                 !mw34::vkscene::evaluate_preload_budget(8 * gib, ~std::uint64_t{}, 1).admitted &&
                 !mw34::vkscene::evaluate_preload_budget(gib, 0, 1).admitted,
             "Preload budget boundary, minimum reserve or overflow protection changed");
+    {
+      constexpr std::uint64_t mib = 1024ULL * 1024ULL;
+      mw34::vkscene::HeapReservationLedger ledger{};
+
+      // Exact boundary and one-over rejection with pending reservation.
+      require(ledger.reserve(0, 256 * mib) && ledger.pending_bytes(0) == 256 * mib,
+              "Heap reservation ledger failed to record initial reservation");
+      require(ledger.fits_budget(0, 4 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                 768 * mib) &&
+                  !ledger.fits_budget(0, 4 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                      768 * mib + 1),
+              "Heap reservation budget boundary or one-over check failed");
+
+      // Arithmetic overflow and out-of-range heap index protection.
+      constexpr unsigned invalid_heap =
+          static_cast<unsigned>(mw34::vkscene::HeapReservationLedger::kMaxHeaps);
+      require(!ledger.reserve(0, ~std::uint64_t{}) &&
+                  !ledger.reserve(0, (~std::uint64_t{} - 256 * mib) + 1) &&
+                  ledger.pending_bytes(0) == 256 * mib &&
+                  !mw34::vkscene::heap_allocation_fits_budget(
+                      ~std::uint64_t{}, ~std::uint64_t{}, 1, 0) &&
+                  !mw34::vkscene::heap_allocation_fits_budget(
+                      2 * gib, 1 * gib, 256 * mib, ~std::uint64_t{}) &&
+                  !mw34::vkscene::heap_allocation_fits_budget(
+                      2 * gib, ~std::uint64_t{}, 0, 1) &&
+                  !ledger.reserve(invalid_heap, 1) &&
+                  !ledger.consume(invalid_heap, 1) &&
+                  !ledger.cancel(invalid_heap, 1) &&
+                  ledger.pending_bytes(invalid_heap) == 0,
+              "Heap reservation overflow or bounds protection failed");
+
+      // Independent accounting across two device-local heaps.
+      require(ledger.reserve(1, 64 * mib) && ledger.pending_bytes(1) == 64 * mib &&
+                  ledger.pending_bytes(0) == 256 * mib &&
+                  !ledger.fits_budget(0, 2 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                      900 * mib) &&
+                  ledger.fits_budget(1, 2 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                     900 * mib),
+              "Heap reservation accounting leaked across heaps");
+
+      // Conservative usage and budget clamping against stale driver figures.
+      require(ledger.fits_budget(0, 4 * gib, 1500 * mib, 500 * mib, 2 * gib, true,
+                                 292 * mib) &&
+                  !ledger.fits_budget(0, 4 * gib, 1500 * mib, 500 * mib, 2 * gib, true,
+                                      293 * mib) &&
+                  ledger.fits_budget(0, 4 * gib, 500 * mib, 1500 * mib, 2 * gib, true,
+                                     292 * mib) &&
+                  !ledger.fits_budget(0, 4 * gib, 500 * mib, 1500 * mib, 2 * gib, true,
+                                      293 * mib) &&
+                  ledger.fits_budget(0, 1 * gib, 512 * mib, 0, 4 * gib, true, 256 * mib) &&
+                  !ledger.fits_budget(0, 1 * gib, 512 * mib, 0, 4 * gib, true,
+                                      256 * mib + 1) &&
+                  ledger.fits_budget(0, 1 * gib, 512 * mib, 4 * gib, 0, false, 256 * mib) &&
+                  !ledger.fits_budget(0, 1 * gib, 512 * mib, 4 * gib, 0, false,
+                                      256 * mib + 1),
+              "Conservative heap usage or driver budget clamping failed on stale figures");
+
+      // Repeated reservations, checked consume/cancel, and release restoring room.
+      require(ledger.reserve(0, 128 * mib) && ledger.reserve(0, 64 * mib) &&
+                  ledger.pending_bytes(0) == 448 * mib &&
+                  !ledger.consume(0, 448 * mib + 1) &&
+                  !ledger.cancel(0, 448 * mib + 1) &&
+                  ledger.pending_bytes(0) == 448 * mib &&
+                  ledger.consume(0, 192 * mib) &&
+                  ledger.pending_bytes(0) == 256 * mib &&
+                  !ledger.fits_budget(0, 1 * gib, 512 * mib, 512 * mib, 1 * gib, true,
+                                      384 * mib) &&
+                  ledger.cancel(0, 128 * mib) &&
+                  ledger.pending_bytes(0) == 128 * mib &&
+                  ledger.fits_budget(0, 1 * gib, 512 * mib, 512 * mib, 1 * gib, true,
+                                     384 * mib) &&
+                  ledger.cancel(0, 128 * mib) && ledger.pending_bytes(0) == 0 &&
+                  ledger.reserve(0, 32 * mib) && ledger.pending_bytes(0) == 32 * mib &&
+                  ledger.pending_bytes(1) == 64 * mib,
+              "Heap reservation repeated reserve, consume or cancel semantics failed");
+    }
 
     // Inspect the backend before and after the fence; completed frontend
     // mission calls alone cannot expose prematurely published cache state.
