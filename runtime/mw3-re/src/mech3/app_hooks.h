@@ -445,8 +445,9 @@ class Engine : public zgame::AppHooks {
   virtual int32_t set_screen_mode(int32_t mode);
   // Distinguish gameplay screen-mode transitions from menu transitions even when
   // the numeric mode equals menu_vmode() (e.g. mode 5).
-  bool set_gameplay_screen_mode(int32_t mode);
+  bool set_gameplay_screen_mode(int32_t mode, bool mandatory_entry = false);
   bool screen_mode_gameplay_intent() const { return screen_mode_gameplay_intent_; }
+  bool screen_mode_mandatory_entry() const { return screen_mode_mandatory_entry_; }
   bool vmode_is_gameplay() const { return vmode_is_gameplay_; }
   virtual void vmode_toggle();
   // Unified gameplay resolution admission check (#1077): returns false when
@@ -468,6 +469,7 @@ class Engine : public zgame::AppHooks {
   virtual void clear_pending_in_game_vmode() {}
   virtual void resume_pause_screen_mode() { set_gameplay_screen_mode(in_game_vmode()); }
   bool screen_mode_gameplay_intent_ = false;
+  bool screen_mode_mandatory_entry_ = false;
   bool vmode_is_gameplay_ = false;
   bool last_screen_mode_failed_ = false;
   // zVideo's mode (0x00576c80, ECX the mode: its sizes, the surfaces and the

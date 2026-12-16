@@ -302,11 +302,14 @@ void Engine::video_mode_range(int32_t device, int32_t* lo, int32_t* hi) {
 // options' rects, the render targets, the software spans (or the hardware
 // clears), the cursor, the message panel, and every mech's cockpit: the view's
 // own mech's HUD laid out for the mode (resolution.md step 3).
-bool Engine::set_gameplay_screen_mode(int32_t mode) {
+bool Engine::set_gameplay_screen_mode(int32_t mode, bool mandatory_entry) {
   const bool prev_intent = screen_mode_gameplay_intent_;
+  const bool prev_mandatory = screen_mode_mandatory_entry_;
   screen_mode_gameplay_intent_ = true;
+  screen_mode_mandatory_entry_ = mandatory_entry;
   const int32_t applied = set_screen_mode(mode);
   screen_mode_gameplay_intent_ = prev_intent;
+  screen_mode_mandatory_entry_ = prev_mandatory;
   return !last_screen_mode_failed_ && applied == mode;
 }
 
@@ -406,7 +409,10 @@ void Engine::vmode_toggle() {
   if (zfix::options().any_resolution && cur >= 7 && cur < hi) next = cur + 1;
   if (next > hi) next = lo;
   if (!admit_in_game_vmode(next)) return;
-  if (!set_gameplay_screen_mode(next)) return;
+  if (!set_gameplay_screen_mode(next)) {
+    clear_pending_in_game_vmode();
+    return;
+  }
   set_in_game_vmode(next);
 }
 void Engine::pop_state(uint32_t arg) { app().pop(arg); }

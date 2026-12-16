@@ -35028,12 +35028,13 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
 
   // 1. Interactive launch where actual drawable diverges at launch and exceeds
   // VRAM: CoreState::enter recovers to briefing without starting in wrong size
-  // or corrupting campaign state.
+  // or corrupting campaign state, and shows exact kMissionVramWarning once.
   bool interactive_recovered = false;
   bool interactive_campaign_intact = false;
   bool interactive_menu_restored = false;
   bool interactive_never_ran_core = true;
   bool interactive_not_exited = false;
+  std::vector<std::string> interactive_plain_boxes;
   {
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(MW3_GAME_DIR);
@@ -35054,7 +35055,16 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
     mech3::Platform p;
     p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
     p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
-    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    struct CapturingEngine : mech3::GameEngine {
+      using GameEngine::GameEngine;
+      std::vector<std::string>* plain_boxes = nullptr;
+      uint32_t message_box_plain(int32_t a, int32_t caption, const std::string& text) override {
+        if (plain_boxes) plain_boxes->push_back(text);
+        return GameEngine::message_box_plain(a, caption, text);
+      }
+    };
+    CapturingEngine engine(p, "mech3.exe -nofmv");
+    engine.plain_boxes = &interactive_plain_boxes;
     engine.quiet = true;
     engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t { return 1; };
     mech3::Mech3App app(&engine);
@@ -35121,6 +35131,9 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   EXPECT(interactive_menu_restored);
   EXPECT(interactive_never_ran_core);
   EXPECT(interactive_not_exited);
+  EXPECT(interactive_plain_boxes.size() == 1);
+  EXPECT(!interactive_plain_boxes.empty() &&
+         interactive_plain_boxes[0] == mech3::GameEngine::kMissionVramWarning);
 
   // 2. Noninteractive auto-launch where actual drawable diverges at launch:
   // exits cleanly with mission_launch_refused_exit() and no message box.
@@ -35128,6 +35141,7 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   bool noninteractive_no_core = true;
   bool noninteractive_no_mech = false;
   int noninteractive_boxes = 0;
+  std::vector<std::string> noninteractive_plain_boxes;
   {
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(MW3_GAME_DIR);
@@ -35150,7 +35164,16 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
     mech3::Platform p;
     p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
     p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
-    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    struct CapturingEngine : mech3::GameEngine {
+      using GameEngine::GameEngine;
+      std::vector<std::string>* plain_boxes = nullptr;
+      uint32_t message_box_plain(int32_t a, int32_t caption, const std::string& text) override {
+        if (plain_boxes) plain_boxes->push_back(text);
+        return GameEngine::message_box_plain(a, caption, text);
+      }
+    };
+    CapturingEngine engine(p, "mech3.exe -nofmv");
+    engine.plain_boxes = &noninteractive_plain_boxes;
     engine.quiet = true;
     engine.may_ask = false;
     engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
@@ -35181,6 +35204,7 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   EXPECT(noninteractive_no_core);
   EXPECT(noninteractive_no_mech);
   EXPECT(noninteractive_boxes == 0);
+  EXPECT(noninteractive_plain_boxes.empty());
 
   // 3. Non-OOM set_gameplay_screen_mode failure must not be conflated with
   // VRAM OOM (no VRAM dialog, no mission_launch_refused_exit, no gameplay start).
@@ -35189,6 +35213,7 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   bool non_oom_menu_restored = false;
   bool non_oom_no_mech = false;
   int non_oom_boxes = 0;
+  std::vector<std::string> non_oom_plain_boxes;
   {
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(MW3_GAME_DIR);
@@ -35212,6 +35237,11 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
     struct NonOomFailEngine : mech3::GameEngine {
       using GameEngine::GameEngine;
       bool fail_once = true;
+      std::vector<std::string>* plain_boxes = nullptr;
+      uint32_t message_box_plain(int32_t a, int32_t caption, const std::string& text) override {
+        if (plain_boxes) plain_boxes->push_back(text);
+        return GameEngine::message_box_plain(a, caption, text);
+      }
       int32_t video_set_mode(int32_t mode) override {
         if (fail_once && screen_mode_gameplay_intent()) {
           fail_once = false;
@@ -35221,6 +35251,7 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
       }
     };
     NonOomFailEngine engine(p, "mech3.exe -nofmv");
+    engine.plain_boxes = &non_oom_plain_boxes;
     engine.quiet = true;
     engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
       ++non_oom_boxes;
@@ -35255,6 +35286,7 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   EXPECT(non_oom_menu_restored);
   EXPECT(non_oom_no_mech);
   EXPECT(non_oom_boxes == 0);
+  EXPECT(non_oom_plain_boxes.empty());
 }
 
 TEST(zoom_vram_pause_accept_buttons_deferred_persistence_and_launcher_override) {

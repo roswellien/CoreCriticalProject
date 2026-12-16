@@ -313,6 +313,9 @@ class Render3D {
     (void)drawable_height;
     return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
   }
+  // Discards any tentative/speculative mission target set staged for an
+  // uncommitted resize while preserving the last active or parked working set.
+  virtual void discard_pending_mission_targets() {}
   // True when mandatory mission targets could not be reserved or rebuilt after
   // a device/target-generation invalidation, leaving no valid mission targets
   // until the engine unwinds cleanly at a safe frame boundary.

@@ -305,7 +305,7 @@ bool CoreState::enter() {
   }
   paused_ = 0;
   en.clear_gameplay_mode_oom();
-  if (!en.set_gameplay_screen_mode(en.in_game_vmode())) {
+  if (!en.set_gameplay_screen_mode(en.in_game_vmode(), /*mandatory_entry=*/true)) {
     photo_mode.teardown();
     if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
       const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
@@ -1048,7 +1048,19 @@ void CoreState::resume(uint32_t arg) {
   Engine& en = e();
   restart_fixed_step(true);  // ours (#485): the pause's time is not caught up
   en.mouse_set_accel(en.mouse_accel_x(), en.mouse_accel_y());
-  en.set_gameplay_screen_mode(en.in_game_vmode());
+  en.clear_gameplay_mode_oom();
+  if (!en.set_gameplay_screen_mode(en.in_game_vmode(), /*mandatory_entry=*/true)) {
+    photo_mode.teardown();
+    if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
+      const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+      a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+      return;
+    }
+    en.mission_cleanup(1);
+    en.set_screen_mode(en.menu_vmode());
+    a().replace(a().state(2), 0);
+    return;
+  }
   pick_renderer();
   if (arg == 4) {
     const Handle cfg = en.vcall(en.field32(en.pilot(), 0x6c), 0x34, {0});

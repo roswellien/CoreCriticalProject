@@ -1650,8 +1650,10 @@ public:
     mission_targets_admitted_ = false;
     mission_targets_device_generation_ = 0;
     failed_resize_extent_ = {};
-    if (!world_loaded)
+    if (!world_loaded) {
       mission_target_width_ = mission_target_height_ = 0;
+      committed_mission_target_width_ = committed_mission_target_height_ = 0;
+    }
     if (world_loaded)
       prepare_blast_sheets();  // before mission_changed, whose preload uploads them
     // Before mission_changed too, whose texture preparation takes most of the
@@ -1810,8 +1812,10 @@ public:
     mission_targets_admitted_ = false;
     mission_targets_device_generation_ = 0;
     failed_resize_extent_ = {};
-    if (!world_loaded)
+    if (!world_loaded) {
       mission_target_width_ = mission_target_height_ = 0;
+      committed_mission_target_width_ = committed_mission_target_height_ = 0;
+    }
     apply_mission_changed_state(identity);
     if (!world_loaded) {
       release_prepared_mission_targets_sync();
@@ -1851,6 +1855,8 @@ public:
       mission_targets_device_generation_ = device_generation_;
       mission_target_width_ = gameplay_width;
       mission_target_height_ = gameplay_height;
+      committed_mission_target_width_ = gameplay_width;
+      committed_mission_target_height_ = gameplay_height;
     }
     prepare_blast_sheets();
     prefetch_terrain_detail();
@@ -1858,6 +1864,18 @@ public:
     first_world_preload_pending_ = true;
     verify_scenery_placeholder(identity, true);
     return ::platform::MissionAdmission::kReady;
+  }
+  void discard_pending_mission_targets() override {
+    if (renderer_) {
+      const auto discard = [this] { renderer_->discard_speculative_mission_targets(); };
+      if (worker_)
+        worker_->call(discard);
+      else
+        discard();
+    }
+    mission_target_width_ = committed_mission_target_width_;
+    mission_target_height_ = committed_mission_target_height_;
+    failed_resize_extent_ = {};
   }
   void release_prepared_mission_targets_sync() {
     if (!renderer_)
@@ -4106,6 +4124,10 @@ private:
       failed_resize_extent_ = {};
       resident_width_ = next_width;
       resident_height_ = next_height;
+      if (!resident_frontend_ && resident_mission_targets_) {
+        committed_mission_target_width_ = mission_target_width_;
+        committed_mission_target_height_ = mission_target_height_;
+      }
       scene_.width = next_width;
       scene_.height = next_height;
       scene_.frontend_canvas = resident_frontend_;
@@ -4928,6 +4950,7 @@ private:
   std::uint64_t device_generation_{0};
   std::uint64_t mission_targets_device_generation_{0};
   uint32_t mission_target_width_{0}, mission_target_height_{0};
+  uint32_t committed_mission_target_width_{0}, committed_mission_target_height_{0};
   // Texture memory lines printed after mission preloads; never reset (#518 checks).
   std::size_t texture_memory_log_count_{};
   bool logged_first_normal_trace_{false};

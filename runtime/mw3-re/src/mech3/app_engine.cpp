@@ -861,24 +861,17 @@ int32_t GameEngine::video_set_mode(int32_t mode) {
           actual_h != mission_admitted_drawable_h_) {
         if (!admit_actual_in_game_drawable(mode, actual_w, actual_h)) {
           p_.window->restore_frame_state(saved_frame);
-          const int32_t cur_vmode = vmode();
-          const int32_t fallback_vmode =
-              (vmode_is_gameplay() && cur_vmode != mode) ? cur_vmode : mission_last_live_vmode_;
-          mission_admitted_vmode_ = fallback_vmode;
-          int restored_dw = 0, restored_dh = 0;
-          if (p_.window->drawable_size(&restored_dw, &restored_dh) &&
-              restored_dw > 0 && restored_dh > 0) {
-            mission_admitted_drawable_w_ = static_cast<uint32_t>(restored_dw);
-            mission_admitted_drawable_h_ = static_cast<uint32_t>(restored_dh);
-          } else {
-            mission_admitted_drawable_w_ = mission_admitted_drawable_h_ = 0;
-          }
+          restore_last_live_mission_admission();
           return -1;
         }
       }
     }
   }
-  if (gameplay_mode) mission_last_live_vmode_ = mode;
+  if (gameplay_mode) {
+    mission_last_live_vmode_ = mode;
+    mission_last_live_drawable_w_ = mission_admitted_drawable_w_;
+    mission_last_live_drawable_h_ = mission_admitted_drawable_h_;
+  }
   screen_size(w, h, fw, fh, !window_sized);
   return 0;
 }

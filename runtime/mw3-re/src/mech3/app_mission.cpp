@@ -2687,13 +2687,15 @@ void GameEngine::resolve_mission_target_size(uint32_t* width, uint32_t* height) 
 
 void GameEngine::clear_mission_admission(bool notify_renderer) {
   ++mission_generation_;
-  clear_pending_in_game_vmode();
+  clear_pending_in_game_vmode_state();
   vmode_is_gameplay_ = false;
   mission_identity_type_ = 0;
   mission_identity_index_ = 0;
   mission_identity_number_ = 0;
   mission_admitted_vmode_ = -1;
   mission_last_live_vmode_ = -1;
+  mission_last_live_drawable_w_ = 0;
+  mission_last_live_drawable_h_ = 0;
   mission_admitted_drawable_w_ = 0;
   mission_admitted_drawable_h_ = 0;
   mission_world_loaded_ = false;
@@ -2745,10 +2747,13 @@ bool GameEngine::admit_in_game_vmode(int32_t mode) {
     return false;
   if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
     last_vmode_admission_oom_ = true;
-    std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
-    const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
-    if (!suppress_box && (may_ask || on_message_box))
-      message_box_plain(0, 0x1e0, kResizeVramWarning);
+    restore_last_live_mission_admission();
+    if (!screen_mode_mandatory_entry()) {
+      std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
+      const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+      if (!suppress_box && (may_ask || on_message_box))
+        message_box_plain(0, 0x1e0, kResizeVramWarning);
+    }
     return false;
   }
   mission_admitted_vmode_ = mode;
@@ -2777,10 +2782,13 @@ bool GameEngine::admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w
     return false;
   if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
     last_vmode_admission_oom_ = true;
-    std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
-    const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
-    if (!suppress_box && (may_ask || on_message_box))
-      message_box_plain(0, 0x1e0, kResizeVramWarning);
+    restore_last_live_mission_admission();
+    if (!screen_mode_mandatory_entry()) {
+      std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
+      const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+      if (!suppress_box && (may_ask || on_message_box))
+        message_box_plain(0, 0x1e0, kResizeVramWarning);
+    }
     return false;
   }
   mission_admitted_vmode_ = mode;
@@ -2820,10 +2828,26 @@ void GameEngine::note_pending_in_game_vmode_persist() {
   }
 }
 
-void GameEngine::clear_pending_in_game_vmode() {
+void GameEngine::clear_pending_in_game_vmode_state() {
   pending_in_game_vmode_.reset();
   pending_in_game_vmode_generation_ = 0;
   pending_in_game_vmode_persist_ = false;
+}
+
+void GameEngine::restore_last_live_mission_admission() {
+  if (auto* render = platform_parts().render) {
+    render->discard_pending_mission_targets();
+  }
+  mission_admitted_vmode_ = mission_last_live_vmode_;
+  mission_admitted_drawable_w_ = mission_last_live_drawable_w_;
+  mission_admitted_drawable_h_ = mission_last_live_drawable_h_;
+}
+
+void GameEngine::clear_pending_in_game_vmode() {
+  clear_pending_in_game_vmode_state();
+  if (mission_world_loaded_ && !missions().failed) {
+    restore_last_live_mission_admission();
+  }
 }
 
 void GameEngine::resume_pause_screen_mode() {
@@ -2832,9 +2856,12 @@ void GameEngine::resume_pause_screen_mode() {
       pending_in_game_vmode_generation_ == mission_generation_;
   const std::optional<int32_t> pending = has_pending ? pending_in_game_vmode_ : std::nullopt;
   const bool persist = has_pending && pending_in_game_vmode_persist_;
-  clear_pending_in_game_vmode();
+  clear_pending_in_game_vmode_state();
   if (!pending.has_value()) {
-    set_gameplay_screen_mode(in_game_vmode());
+    if (!set_gameplay_screen_mode(in_game_vmode(), /*mandatory_entry=*/true)) {
+      restore_last_live_mission_admission();
+      set_screen_mode(menu_vmode());
+    }
     return;
   }
   const int32_t candidate = *pending;
@@ -2844,13 +2871,19 @@ void GameEngine::resume_pause_screen_mode() {
     if (persist) settings_write();
     return;
   }
-  set_gameplay_screen_mode(prior);
+  restore_last_live_mission_admission();
+  if (!set_gameplay_screen_mode(prior, /*mandatory_entry=*/true)) {
+    set_screen_mode(menu_vmode());
+  }
 }
 
 void GameEngine::note_mission_targets_unusable() {
   if (!mission_world_loaded_) return;
   mission_targets_unusable_ = true;
   mission_admitted_vmode_ = -1;
+  mission_last_live_vmode_ = -1;
+  mission_last_live_drawable_w_ = 0;
+  mission_last_live_drawable_h_ = 0;
   mission_admitted_drawable_w_ = 0;
   mission_admitted_drawable_h_ = 0;
 }
@@ -2894,11 +2927,9 @@ bool GameEngine::recover_failed_gameplay_mode_entry() {
   if (noninteractive) {
     mission_launch_refused_exit_ = true;
   }
-  if (unusable && !oom) {
-    std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
-    if (!noninteractive && (may_ask || on_message_box))
-      message_box_plain(0, 0x1e0, kMissionVramWarning);
-  }
+  std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+  if (!noninteractive && (may_ask || on_message_box))
+    message_box_plain(0, 0x1e0, kMissionVramWarning);
   return noninteractive;
 }
 
@@ -2930,6 +2961,8 @@ bool GameEngine::mission_retry_renderer_admission() {
   mission_renderer_warning_pending_ = false;
   mission_admitted_vmode_ = in_game_vmode();
   mission_last_live_vmode_ = in_game_vmode();
+  mission_last_live_drawable_w_ = drawable_w;
+  mission_last_live_drawable_h_ = drawable_h;
   mission_admitted_drawable_w_ = drawable_w;
   mission_admitted_drawable_h_ = drawable_h;
   return true;
@@ -2992,6 +3025,8 @@ void GameEngine::missions_start(uint32_t list) {
     if (!mission_renderer_refused_) {
       mission_admitted_vmode_ = in_game_vmode();
       mission_last_live_vmode_ = in_game_vmode();
+      mission_last_live_drawable_w_ = drawable_w;
+      mission_last_live_drawable_h_ = drawable_h;
       mission_admitted_drawable_w_ = drawable_w;
       mission_admitted_drawable_h_ = drawable_h;
     }

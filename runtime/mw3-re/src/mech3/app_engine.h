@@ -789,6 +789,8 @@ class GameEngine : public Engine {
   void resolve_vmode_prospective_drawable(int32_t mode, uint32_t* drawable_w, uint32_t* drawable_h);
   void resolve_mission_target_size(uint32_t* width, uint32_t* height);
   bool admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w, uint32_t drawable_h);
+  void clear_pending_in_game_vmode_state();
+  void restore_last_live_mission_admission();
   void clear_mission_admission(bool notify_renderer);
   Platform p_;
   uint64_t mission_generation_ = 0;
@@ -797,6 +799,8 @@ class GameEngine : public Engine {
   int32_t mission_identity_number_ = 0;
   int32_t mission_admitted_vmode_ = -1;
   int32_t mission_last_live_vmode_ = -1;
+  uint32_t mission_last_live_drawable_w_ = 0;
+  uint32_t mission_last_live_drawable_h_ = 0;
   std::optional<int32_t> pending_in_game_vmode_;
   uint64_t pending_in_game_vmode_generation_ = 0;
   bool pending_in_game_vmode_persist_ = false;
