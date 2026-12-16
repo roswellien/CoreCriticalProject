@@ -35963,3 +35963,122 @@ TEST(zoom_vram_shift_v_mode_5_wrap_actual_validation_and_launcher_override) {
   EXPECT(wrap_mode5_refused_and_override_untouched);
   EXPECT(wrap_mode5_succeeded);
 }
+
+TEST(zoom_vram_screen_mode_clear_frontend_scope) {
+  struct ScopeSpyGpu : platform::Render3D {
+    bool frontend_active = false;
+    bool throw_on_clear = false;
+    bool throw_on_restore = false;
+    std::vector<std::string> events;
+
+    bool set_frontend_canvas(bool active) override {
+      events.push_back(active ? "scope:1" : "scope:0");
+      const bool previous = frontend_active;
+      frontend_active = active;
+      if (!active && throw_on_restore)
+        throw std::runtime_error("simulated worker flush error");
+      return previous;
+    }
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {
+      events.push_back(frontend_active ? "clear:1" : "clear:0");
+      if (throw_on_clear)
+        throw std::runtime_error("simulated clear error");
+    }
+    void clear_depth_rect(int, int, int, int) override {
+      events.push_back(frontend_active ? "depth:1" : "depth:0");
+    }
+    void begin_scene() override {
+      events.push_back(frontend_active ? "begin:1" : "begin:0");
+    }
+    void end_scene() override {
+      events.push_back(frontend_active ? "end:1" : "end:0");
+    }
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+  };
+
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+  platform::Render3D* const saved_render3d = zvid::render3d();
+  const zvid::Surface saved_back = zvid::surfaces().back;
+  struct RestoreZvid {
+    platform::Render3D* render;
+    zvid::Surface back;
+    ~RestoreZvid() {
+      zvid::set_render3d(render);
+      zvid::surfaces().back = back;
+      zvid::scene_depth() = 0;
+    }
+  } restore_zvid{saved_render3d, saved_back};
+
+  ScopeSpyGpu gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.screen = &screen, p.render = &gpu;
+  mech3::GameEngine engine(p, "mech3.exe -nofmv");
+  engine.quiet = true;
+  engine.poke32(0x72f348, 1);  // hardware Direct3D path
+  zvid::set_render3d(&gpu);
+  zvid::surfaces().back.width = 640;
+  zvid::surfaces().back.height = 480;
+  engine.set_vmode(6);
+
+  // 1. Non-gameplay mode switch (e.g., Pause -> Options mode 5) wraps BOTH
+  // hardware clears in frontend canvas scope before depth_fill's scene starts.
+  gpu.events.clear();
+  EXPECT(engine.set_screen_mode(5) == 5);
+  EXPECT(!gpu.frontend_active);
+  EXPECT(!engine.vmode_is_gameplay());
+  EXPECT(gpu.events == std::vector<std::string>(
+                           {"scope:1", "begin:1", "depth:1", "end:1", "clear:1", "scope:0"}));
+
+  // 2. Gameplay mode switch to mode 5 keeps both clears non-frontend.
+  gpu.events.clear();
+  EXPECT(engine.set_gameplay_screen_mode(5));
+  EXPECT(!gpu.frontend_active);
+  EXPECT(engine.vmode_is_gameplay());
+  EXPECT(gpu.events == std::vector<std::string>({"begin:0", "depth:0", "end:0", "clear:0"}));
+
+  // 3. Exception during clear unwinds cleanly and restores prior scope without
+  // throwing during unwinding even if restore itself would throw.
+  EXPECT(engine.set_gameplay_screen_mode(6));
+  gpu.events.clear();
+  gpu.throw_on_clear = true;
+  gpu.throw_on_restore = true;
+  bool caught_clear_error = false;
+  try {
+    engine.set_screen_mode(5);
+  } catch (const std::runtime_error& error) {
+    caught_clear_error = (std::string(error.what()) == "simulated clear error");
+  }
+  EXPECT(caught_clear_error);
+  EXPECT(!gpu.frontend_active);
+  EXPECT(gpu.events == std::vector<std::string>(
+                           {"scope:1", "begin:1", "depth:1", "end:1", "clear:1", "scope:0"}));
+
+  // 4. Normal-path restore propagates flush/worker errors instead of swallowing them.
+  gpu.throw_on_clear = false;
+  gpu.throw_on_restore = false;
+  EXPECT(engine.set_gameplay_screen_mode(6));
+  gpu.events.clear();
+  gpu.throw_on_restore = true;
+  bool caught_restore_error = false;
+  try {
+    engine.set_screen_mode(5);
+  } catch (const std::runtime_error& error) {
+    caught_restore_error = (std::string(error.what()) == "simulated worker flush error");
+  }
+  EXPECT(caught_restore_error);
+  EXPECT(!gpu.frontend_active);
+  EXPECT(gpu.events == std::vector<std::string>(
+                           {"scope:1", "begin:1", "depth:1", "end:1", "clear:1", "scope:0"}));
+}

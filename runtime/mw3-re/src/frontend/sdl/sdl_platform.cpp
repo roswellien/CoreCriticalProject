@@ -433,34 +433,26 @@ class MenuCanvasScope {
  public:
   MenuCanvasScope(FrameRenderer& renderer, const FrameShape* previous, bool cover,
                   bool frontend_canvas = true)
-      : renderer_(renderer), previous_(previous), cover_(cover) {
-#ifdef CC_MW3_RE_ADAPTER
-    if (frontend_canvas) {
-      if (auto* vulkan = dynamic_cast<cc_mw3_re::VulkanFrameRenderer*>(&renderer_)) {
-        vulkan_ = vulkan;
-        previous_frontend_canvas_ = vulkan_->set_frontend_canvas(true);
-      }
-    }
-#else
-    (void)frontend_canvas;
-#endif
+      : renderer_(renderer), previous_(previous), cover_(cover),
+        frontend_canvas_(&renderer_, frontend_canvas) {
     if (cover_) renderer_.set_shape(&shape_);
+  }
+  void finish() {
+    if (cover_) {
+      cover_ = false;
+      renderer_.set_shape(previous_);
+    }
+    frontend_canvas_.restore();
   }
   ~MenuCanvasScope() {
     if (cover_) renderer_.set_shape(previous_);
-#ifdef CC_MW3_RE_ADAPTER
-    if (vulkan_) vulkan_->set_frontend_canvas(previous_frontend_canvas_);
-#endif
   }
  private:
   FrameRenderer& renderer_;
   const FrameShape* previous_;
   bool cover_;
   FrameShape shape_;
-#ifdef CC_MW3_RE_ADAPTER
-  cc_mw3_re::VulkanFrameRenderer* vulkan_{};
-  bool previous_frontend_canvas_{};
-#endif
+  platform::FrontendCanvasScope frontend_canvas_;
 };
 
 // Runtime escape hatch for live GPU menu presentation. The HD menu is the default (owner
@@ -761,6 +753,7 @@ bool SdlScreen2D::present_frame_rgba(const uint8_t* rgba, int width, int height,
     draw_menu_quad(*render_, {fit.x, fit.y, fit.w, fit.h}, uv, state);
     render_->end_scene();
     render_->present();
+    canvas.finish();
   }
   render_->set_viewport(vx, vy, vw, vh);
   ++frames;
@@ -1031,6 +1024,7 @@ void SdlScreen2D::present_16(const uint16_t* pixels, int width, int height, int 
   }
   render_->present();
   render_->set_viewport(vx, vy, vw, vh);
+  canvas.finish();
 }
 
 // Ours (#552): constructors can run before the new menu becomes the app's current state.

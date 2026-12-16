@@ -12,6 +12,7 @@ namespace zcls { struct Node; }
 namespace zimg { struct Texture; }
 namespace ztwod { class Object2D; class Dialog; }
 namespace zrdr { struct Node; }
+namespace platform { class Render3D; }
 
 // What the game's app and states call in code not ported yet (docs/game-loop.md).
 // One method per original function, its address in the key; by default each
@@ -449,6 +450,7 @@ class Engine : public zgame::AppHooks {
   bool screen_mode_gameplay_intent() const { return screen_mode_gameplay_intent_; }
   bool screen_mode_mandatory_entry() const { return screen_mode_mandatory_entry_; }
   bool vmode_is_gameplay() const { return vmode_is_gameplay_; }
+  virtual platform::Render3D* render3d() { return nullptr; }
   virtual void vmode_toggle();
   // Unified gameplay resolution admission check (#1077): returns false when
   // the renderer refuses the mode, before set_screen_mode / set_in_game_vmode

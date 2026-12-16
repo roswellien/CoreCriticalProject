@@ -30,6 +30,7 @@
 #include "mech3/music.h"
 #include "mech3/mission.h"
 #include "mech3/options.h"
+#include "platform/render3d.h"
 
 namespace mech3 {
 
@@ -303,13 +304,18 @@ void Engine::video_mode_range(int32_t device, int32_t* lo, int32_t* hi) {
 // clears), the cursor, the message panel, and every mech's cockpit: the view's
 // own mech's HUD laid out for the mode (resolution.md step 3).
 bool Engine::set_gameplay_screen_mode(int32_t mode, bool mandatory_entry) {
-  const bool prev_intent = screen_mode_gameplay_intent_;
-  const bool prev_mandatory = screen_mode_mandatory_entry_;
+  struct IntentGuard {
+    Engine& engine;
+    bool prev_intent;
+    bool prev_mandatory;
+    ~IntentGuard() {
+      engine.screen_mode_gameplay_intent_ = prev_intent;
+      engine.screen_mode_mandatory_entry_ = prev_mandatory;
+    }
+  } guard{*this, screen_mode_gameplay_intent_, screen_mode_mandatory_entry_};
   screen_mode_gameplay_intent_ = true;
   screen_mode_mandatory_entry_ = mandatory_entry;
   const int32_t applied = set_screen_mode(mode);
-  screen_mode_gameplay_intent_ = prev_intent;
-  screen_mode_mandatory_entry_ = prev_mandatory;
   return !last_screen_mode_failed_ && applied == mode;
 }
 
@@ -359,8 +365,10 @@ int32_t Engine::set_screen_mode(int32_t mode) {
       return old;
     }
   } else {
+    platform::FrontendCanvasScope frontend_scope(render3d(), !screen_mode_gameplay_intent_);
     video_clear_a(0);
     video_clear_b(0);
+    frontend_scope.restore();
   }
   video_show_cursor(static_cast<uint32_t>(pixel_double()));
   twod_set_cursor(static_cast<uint32_t>(pixel_double()));

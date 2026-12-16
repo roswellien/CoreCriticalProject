@@ -876,6 +876,8 @@ int32_t GameEngine::video_set_mode(int32_t mode) {
   return 0;
 }
 
+platform::Render3D* GameEngine::render3d() { return p_.render ? p_.render : zvid::render3d(); }
+
 // 0x0040f330 on the options' rects by their handles (1 render, 2 display, 3 window).
 void GameEngine::message_panel_place(Handle kept, Handle area) {
   auto rect = [](Handle r) -> const int32_t* {

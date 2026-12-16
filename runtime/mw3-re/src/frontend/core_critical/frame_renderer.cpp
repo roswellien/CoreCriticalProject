@@ -1627,14 +1627,24 @@ public:
     const bool previous = frontend_canvas_scope_;
     if (previous == active)
       return previous;
-    if (!producer_failed_ && !scene_.order.empty())
-      flush();
+    std::exception_ptr flush_error;
+    if (!producer_failed_ && !scene_.order.empty()) {
+      try {
+        flush();
+      } catch (...) {
+        if (active)
+          throw;
+        flush_error = std::current_exception();
+      }
+    }
     frontend_canvas_scope_ = active;
     scene_.frontend_canvas = active;
     if (scene_.order.empty()) {
       scene_.width = 0;
       scene_.height = 0;
     }
+    if (flush_error)
+      std::rethrow_exception(flush_error);
     return previous;
   }
   // Typed mission-change callback from the native missions object: owns the
@@ -1720,6 +1730,8 @@ public:
     bool usable{false};
     bool mission_targets_active{false};
     bool frontend_active{false};
+    unsigned scene_width{0};
+    unsigned scene_height{0};
     std::exception_ptr failure{};
   };
   SyncResizeOutcome try_resize_target_sync(unsigned next_width, unsigned next_height,
@@ -1735,10 +1747,11 @@ public:
                                 ? renderer_->has_usable_mission_targets()
                                 : renderer_->has_usable_targets();
         return {result, usable, renderer_->has_usable_mission_targets(),
-                renderer_->frontend_canvas(), {}};
+                renderer_->frontend_canvas(), renderer_->scene_width(),
+                renderer_->scene_height(), {}};
       } catch (...) {
         return {vk::Renderer::MissionTargetPrepResult::ready, false, false, false,
-                std::current_exception()};
+                0, 0, std::current_exception()};
       }
     };
     const auto outcome = worker_ ? worker_->call(resize) : resize();
@@ -2577,7 +2590,8 @@ public:
       return;
     // HUD source textures update during play. Bulk warmup belongs to loading
     // and this first world scene, after late player and IA assets arrive.
-    if (first_world_preload_pending_ && !mission_targets_refused_) {
+    if (first_world_preload_pending_ && !mission_targets_refused_ &&
+        !frontend_canvas_scope_) {
       prepared_preload_pending_ = true;
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
@@ -4108,6 +4122,10 @@ private:
           failed_resize_extent_ = {};
           mark_mission_targets_unusable();
           return;
+        }
+        if (outcome.usable && outcome.scene_width && outcome.scene_height) {
+          resident_width_ = outcome.scene_width;
+          resident_height_ = outcome.scene_height;
         }
         failed_resize_extent_ = {next_width, next_height, scene_.frontend_canvas,
                                  require_mission, device_generation_, true};

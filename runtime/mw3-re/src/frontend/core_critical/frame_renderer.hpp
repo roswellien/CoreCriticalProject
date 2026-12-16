@@ -63,12 +63,6 @@ public:
   virtual cc::geometry::Statistics geometry_statistics() const = 0;
   virtual SceneBindingStatistics scene_binding_statistics() { return {}; }
   virtual bool observe_producer_views(testing::ProducerViewObserver*) { return false; }
-  // Signals whether subsequent producer clear/canvas work belongs to a frontend
-  // menu/movie canvas rather than mission gameplay, returning the prior state.
-  virtual bool set_frontend_canvas(bool active) {
-    (void)active;
-    return false;
-  }
 };
 
 RendererBridgeConfig configure_bridge(

@@ -620,6 +620,7 @@ class GameEngine : public Engine {
   void video_restore_window() override {}
   void video_restore() override {}  // 0x00577cb0: the lost surfaces restored; none in the port
   int32_t video_set_mode(int32_t mode) override;  // 0x00576c80: the screen at the mode's size
+  platform::Render3D* render3d() override;
   void message_panel_place(Handle kept, Handle area) override;  // 0x0040f330
   void screen_mode_cockpits() override;
   void hud_setup(Handle hud, Handle mech) override;  // 0x0043bb80

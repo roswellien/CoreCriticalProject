@@ -1867,6 +1867,9 @@ public:
   // Times a set of range backdrop images was destroyed, by a target resize or teardown.
   // It must not grow from frame to frame while the target sizes stay the same.
   std::uint64_t range_backdrop_releases{};
+  // Scene dimensions stay in output pixels when SSAA or world scaling changes the raster.
+  unsigned scene_width() const { return width; }
+  unsigned scene_height() const { return height; }
   unsigned raster_width() const { return rw; }
   unsigned raster_height() const { return rh; }
   // A scene without copy-back is not waited for; the next scene or copy-back

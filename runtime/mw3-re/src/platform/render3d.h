@@ -320,6 +320,12 @@ class Render3D {
   // a device/target-generation invalidation, leaving no valid mission targets
   // until the engine unwinds cleanly at a safe frame boundary.
   virtual bool mission_targets_unusable() const noexcept { return false; }
+  // Signals whether subsequent producer clear/canvas work belongs to a frontend
+  // menu/movie canvas rather than mission gameplay, returning the prior state.
+  virtual bool set_frontend_canvas(bool active) {
+    (void)active;
+    return false;
+  }
   // The Mech Lab preview: a briefing loads its mission before the Lab opens, but the
   // chassis on the turntable is not part of that mission's scene. While this is on, a
   // renderer lights it with its configured stock lighting instead of the mission's
@@ -464,6 +470,36 @@ class Render3D {
   virtual bool hold_frame() { return false; }
   virtual bool restore_frame() { return false; }
   virtual void drop_frame() {}
+};
+
+// Scopes non-gameplay frontend canvas work (menus, movies, non-gameplay mode
+// transition clears). Call restore() on normal exit so flush/worker errors
+// propagate; unwinding restores the prior scope without throwing.
+class FrontendCanvasScope {
+ public:
+  FrontendCanvasScope(Render3D* render, bool active)
+      : render_(active ? render : nullptr) {
+    if (render_) previous_ = render_->set_frontend_canvas(true);
+  }
+  void restore() {
+    if (Render3D* render = std::exchange(render_, nullptr)) {
+      render->set_frontend_canvas(previous_);
+    }
+  }
+  ~FrontendCanvasScope() noexcept {
+    if (Render3D* render = std::exchange(render_, nullptr)) {
+      try {
+        render->set_frontend_canvas(previous_);
+      } catch (...) {
+      }
+    }
+  }
+  FrontendCanvasScope(const FrontendCanvasScope&) = delete;
+  FrontendCanvasScope& operator=(const FrontendCanvasScope&) = delete;
+
+ private:
+  Render3D* render_ = nullptr;
+  bool previous_ = false;
 };
 
 // Ours (#507): an AI arena match's chosen time of day, as the campaign mission
