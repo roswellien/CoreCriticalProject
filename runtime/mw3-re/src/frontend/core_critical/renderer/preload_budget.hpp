@@ -193,6 +193,33 @@ struct PreloadStopInfo {
   std::uint64_t tracked_heap_bytes{};
 };
 
+enum class TargetFaultKind {
+  none,
+  resize,
+  backdrop,
+  zoom_main_depth,
+  zoom_pass_depth,
+  framebuffer,
+};
+
+constexpr const char *target_fault_kind_name(TargetFaultKind kind) noexcept {
+  switch (kind) {
+  case TargetFaultKind::none:
+    return "none";
+  case TargetFaultKind::resize:
+    return "target resize";
+  case TargetFaultKind::backdrop:
+    return "range backdrop";
+  case TargetFaultKind::zoom_main_depth:
+    return "zoom main depth";
+  case TargetFaultKind::zoom_pass_depth:
+    return "zoom pass depth";
+  case TargetFaultKind::framebuffer:
+    return "target framebuffer";
+  }
+  return "unknown";
+}
+
 // Test-only C++ fault and budget-cap injection configuration. Default-inactive
 // in production builds and never driven by owner settings. One test environment
 // variable may arm it: MW3_TEST_FAIL_ALLOC sets fail_next_play_texture_allocations
@@ -211,6 +238,10 @@ struct PreloadFaultInjection {
   std::size_t fail_next_play_model_allocations{};
   std::size_t fail_next_play_texture_allocations{};
   std::size_t fail_next_height_staging_allocations{};
+  // Target/view transaction faults (#1077): fail the next N device-local
+  // allocations of the selected resource kind with injected_result.
+  TargetFaultKind fail_target_kind{TargetFaultKind::none};
+  std::size_t fail_next_target_allocations{};
 };
 
 } // namespace mw34::vkscene
