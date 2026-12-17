@@ -473,7 +473,8 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--install" && next(1)) a.install = argv[++i];
     else if (s == "--indeo-codec" && next(1)) a.indeo_codec = argv[++i];
     else if (s == "--assets" && next(1)) a.assets.emplace_back(argv[++i]);
-    else if (s == "--write-dir" && next(1)) a.write_dir = argv[++i], a.write_dir_explicit = true;
+    else if (s == "--write-dir" && next(1))
+      cc_mw3_re::frame_trace::apply_explicit_write_dir(a.write_dir, a.write_dir_explicit, argv[++i]);
     else if (s == "--pack-library") {
       if (!next(1) || !argv[i + 1][0] || std::string(argv[i + 1]).rfind("--", 0) == 0) {
         MW3_LOG(E, "mw3: --pack-library requires a folder\n");
@@ -1523,6 +1524,19 @@ class FrameTraceSession {
       published_ = false;
       main_role_.reset();
       recorder_->finalize();
+      const auto completeness = ft::inspect_trace_completeness(*recorder_);
+      if (completeness.is_incomplete()) {
+        std::fprintf(stderr,
+                     "mw3: frame trace warning: incomplete trace coverage ("
+                     "clock_unavailable=%u, missing_gpu_timestamps=%u, "
+                     "gpu_timestamp_unavailable=%u, calibration_missing=%u, "
+                     "coverage_gap=%u)\n",
+                     completeness.clock_unavailable ? 1u : 0u,
+                     completeness.missing_gpu_timestamps ? 1u : 0u,
+                     completeness.gpu_timestamp_unavailable ? 1u : 0u,
+                     completeness.calibration_missing ? 1u : 0u,
+                     completeness.coverage_gap ? 1u : 0u);
+      }
       const auto res = output_.write_and_close(*recorder_);
       if (!res.ok) std::fprintf(stderr, "mw3: frame trace warning: %s\n", res.diagnostic);
     } else {

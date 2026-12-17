@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include "platform/frame_trace.h"
@@ -80,6 +81,13 @@ struct TraceAdmissionDecision {
     TraceAdmissionAction action = TraceAdmissionAction::Disabled;
     const char *reason = nullptr;
 };
+
+inline bool apply_explicit_write_dir(std::string &write_dir, bool &write_dir_explicit,
+                                     const char *arg_value) {
+    write_dir = (arg_value != nullptr) ? arg_value : "";
+    write_dir_explicit = !write_dir.empty();
+    return write_dir_explicit;
+}
 
 inline bool is_local_windows_drive_path(const char *path) noexcept {
     if (path == nullptr || path[0] == '\0') return false;

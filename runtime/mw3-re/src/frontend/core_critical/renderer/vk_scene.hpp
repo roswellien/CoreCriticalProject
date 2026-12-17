@@ -6136,6 +6136,8 @@ private:
           "enumerate devices");
     // Prefer a discrete GPU with a graphics queue, then any device with one.
     int best = -1;
+    std::uint32_t selected_timestamp_valid_bits = 0u;
+    float selected_timestamp_period = 0.0f;
     std::string surface_failure;
     for (auto g : gpus) {
       unsigned n = 0;
@@ -6179,6 +6181,8 @@ private:
             family = i;
             device_name = p.deviceName;
             driver_version = p.driverVersion;
+            selected_timestamp_valid_bits = q[i].timestampValidBits;
+            selected_timestamp_period = p.limits.timestampPeriod;
           }
           break;
         }
@@ -6532,21 +6536,12 @@ private:
             "scene timestamp query pool");
     }
     if (cc_mw3_re::frame_trace::is_enabled()) {
-      VkPhysicalDeviceProperties trace_props{};
-      f.vkGetPhysicalDeviceProperties(gpu, &trace_props);
-      unsigned trace_qcount = 0;
-      f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &trace_qcount, nullptr);
-      std::vector<VkQueueFamilyProperties> trace_queues(trace_qcount);
-      if (trace_qcount > 0)
-        f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &trace_qcount,
-                                                   trace_queues.data());
-      const std::uint32_t valid_bits =
-          family < trace_queues.size() ? trace_queues[family].timestampValidBits : 0u;
       const trace::VkFrameTrace::Dispatch trace_dispatch{
           f.vkCreateQueryPool, f.vkDestroyQueryPool, f.vkGetQueryPoolResults,
           f.vkCmdResetQueryPool, f.vkCmdWriteTimestamp};
       vk_trace_.init_device(device, f.vkGetDeviceProcAddr, trace_dispatch,
-                            valid_bits, trace_props.limits.timestampPeriod);
+                            selected_timestamp_valid_bits,
+                            selected_timestamp_period);
     }
     const VkDescriptorSetLayoutBinding bindings[scene_texture_bindings]{
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,

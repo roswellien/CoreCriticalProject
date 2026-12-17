@@ -508,6 +508,44 @@ class Recorder {
 static_assert(sizeof(Recorder) <= kMetadataReserveBytes,
               "Recorder metadata must fit within reserved metadata budget");
 
+struct TraceCompleteness {
+    bool clock_unavailable = false;
+    bool missing_gpu_timestamps = false;
+    bool gpu_timestamp_unavailable = false;
+    bool calibration_missing = false;
+    bool coverage_gap = false;
+
+    constexpr bool is_incomplete() const noexcept {
+        return clock_unavailable || missing_gpu_timestamps || gpu_timestamp_unavailable ||
+               calibration_missing || coverage_gap;
+    }
+};
+
+inline TraceCompleteness inspect_trace_completeness(const Recorder &recorder) noexcept {
+    TraceCompleteness out{};
+    out.clock_unavailable =
+        (recorder.session_flags() & to_mask(SessionFlags::ClockUnavailable)) != 0u;
+    out.missing_gpu_timestamps =
+        (recorder.coverage_mask() & to_mask(CoverageFlags::GpuTimestamps)) == 0u;
+    if (recorder.is_finalized() && recorder.records() != nullptr) {
+        const TraceRecord *recs = recorder.records();
+        const std::size_t count = recorder.published_record_count();
+        for (std::size_t i = 0u; i < count; ++i) {
+            const std::uint32_t flags = recs[i].flags;
+            if ((flags & to_mask(SampleFlags::CoverageGap)) != 0u) {
+                out.coverage_gap = true;
+            }
+            if ((flags & to_mask(SampleFlags::CalibrationMissing)) != 0u) {
+                out.calibration_missing = true;
+            }
+            if ((flags & to_mask(SampleFlags::GpuTimestampUnavailable)) != 0u) {
+                out.gpu_timestamp_unavailable = true;
+            }
+        }
+    }
+    return out;
+}
+
 // Single inline shared active-recorder slot across all translation units (C++17).
 inline std::atomic<Recorder *> &active_recorder_slot() noexcept {
     static std::atomic<Recorder *> slot{nullptr};

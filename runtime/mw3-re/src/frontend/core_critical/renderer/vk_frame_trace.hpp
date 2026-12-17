@@ -20,7 +20,8 @@ namespace mw34::vkscene::trace {
 //
 // 1. EventKind::VulkanRecord (TickUnit::HostTicks)
 //    CPU span around command buffer recording (begin..end).
-//    - submission_id: monotonic per-renderer ID assigned BEFORE recording.
+//    - submission_id: monotonic process-wide ID (unique across renderer
+//      instances/resets within a trace) assigned BEFORE recording.
 //    - aux0: bits 0..15  = SubmissionKind
 //            bits 16..23 = Stream (0 = Scene/Quality/Aux, 1 = Present)
 //            bits 24..31 = query slot index (0xFF if no GPU query slot)
@@ -530,22 +531,19 @@ class VkFrameTrace {
 
     template <typename DxgiPresentFn>
     bool dxgi_present(PresentPath path, std::uint64_t submission_id,
-                      DxgiPresentFn &&present_fn) noexcept {
+                      DxgiPresentFn &&present_fn) {
         auto *rec = active_accepting_recorder();
-        std::size_t trace_slot = cc_mw3_re::frame_trace::kInvalidSlot;
-        std::uint32_t flags = 0u;
-        std::uint64_t begin_tick = 0u;
-        const auto &ctx = cc_mw3_re::frame_trace::current_thread_context();
-        if (rec != nullptr) {
-            trace_slot = rec->reserve_slot();
-            if (trace_slot != cc_mw3_re::frame_trace::kInvalidSlot) {
-                begin_tick = rec->sample_host_tick(flags);
-            }
+        if (rec == nullptr) {
+            return present_fn();
         }
-
-        const bool ok = present_fn();
-
-        if (rec != nullptr && trace_slot != cc_mw3_re::frame_trace::kInvalidSlot) {
+        const std::size_t trace_slot = rec->reserve_slot();
+        if (trace_slot == cc_mw3_re::frame_trace::kInvalidSlot) {
+            return present_fn();
+        }
+        std::uint32_t flags = 0u;
+        const std::uint64_t begin_tick = rec->sample_host_tick(flags);
+        const auto &ctx = cc_mw3_re::frame_trace::current_thread_context();
+        const auto finish = [&](bool ok) noexcept {
             const std::uint64_t end_tick = rec->sample_host_tick(flags);
             commit_host_record(rec, trace_slot, cc_mw3_re::frame_trace::EventKind::VulkanPresent,
                                ctx.current_event_id, ctx.frame_id, ctx.job_id, submission_id,
@@ -553,8 +551,15 @@ class VkFrameTrace {
                                static_cast<std::uint32_t>(path), ok ? 0u : 1u,
                                ok ? cc_mw3_re::frame_trace::EventStatus::Ok
                                   : cc_mw3_re::frame_trace::EventStatus::Failed);
+        };
+        try {
+            const bool ok = present_fn();
+            finish(ok);
+            return ok;
+        } catch (...) {
+            finish(false);
+            throw;
         }
-        return ok;
     }
 
     // Record an external wait (such as editor_wait_present) that throws on failure.
@@ -763,7 +768,7 @@ class VkFrameTrace {
     PFN_vkGetCalibratedTimestampsEXT get_calibrated_ext_{};
 #endif
 #endif
-    std::atomic<std::uint64_t> next_submission_id_{1u};
+    inline static std::atomic<std::uint64_t> next_submission_id_{1u};
     Tracker tracker_{};
 };
 

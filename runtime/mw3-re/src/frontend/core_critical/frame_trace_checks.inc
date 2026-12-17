@@ -453,6 +453,217 @@ inline void check_opt_out_and_scored_exclusion() {
           "check_frame_trace: scored-run exclusion failed");
 }
 
+inline void check_dxgi_present_exception_propagation() {
+  require(!ft::is_enabled(),
+          "check_frame_trace: dxgi_present check requires disabled initial state");
+  {
+    vkt::VkFrameTrace trace;
+    bool caught = false;
+    try {
+      (void)trace.dxgi_present(vkt::PresentPath::ResidentDxgi, 11u, []() -> bool {
+        throw std::runtime_error("synthetic dxgi present throw off");
+      });
+    } catch (const std::runtime_error &error) {
+      caught = std::string_view(error.what()) == "synthetic dxgi present throw off";
+    }
+    require(caught && !ft::is_enabled(),
+            "check_frame_trace: dxgi_present did not propagate exception when disabled");
+  }
+
+  {
+    ft::Recorder rec(16u, make_live_clock_source());
+    bool caught = false;
+    {
+      ft::ScopedActiveRecorder active(&rec);
+      require(ft::is_enabled() && active.is_published(),
+              "check_frame_trace: dxgi_present recorder failed to publish");
+      vkt::VkFrameTrace trace;
+      try {
+        (void)trace.dxgi_present(vkt::PresentPath::UploadDxgi, 42u, []() -> bool {
+          throw std::runtime_error("synthetic dxgi present throw on");
+        });
+      } catch (const std::runtime_error &error) {
+        caught = std::string_view(error.what()) == "synthetic dxgi present throw on";
+      }
+    }
+    rec.finalize();
+    require(caught && !ft::is_enabled() && rec.is_finalized() && !rec.is_invalid() &&
+                (rec.session_flags() &
+                 (ft::to_mask(ft::SessionFlags::UnjoinedWriters) |
+                  ft::to_mask(ft::SessionFlags::IncompleteRecords))) == 0u &&
+                rec.published_record_count() == 1u && rec.records() != nullptr,
+            "check_frame_trace: dxgi_present throw left invalid finalized recorder");
+    const ft::TraceRecord &r = rec.records()[0];
+    require(static_cast<ft::EventKind>(r.kind) == ft::EventKind::VulkanPresent &&
+                static_cast<ft::EventStatus>(r.status) == ft::EventStatus::Failed &&
+                r.submission_id == 42u &&
+                r.aux0 == static_cast<std::uint32_t>(vkt::PresentPath::UploadDxgi) &&
+                r.aux1 == 1u,
+            "check_frame_trace: dxgi_present throw did not record failed VulkanPresent");
+  }
+}
+
+inline void check_explicit_write_dir_admission() {
+  const char *synthetic_profile = "C:\\Users\\example\\AppData\\Roaming\\MechWarrior 3";
+  auto eval_with_fallback = [&](std::string write_dir, bool write_dir_explicit) {
+    if (write_dir.empty())
+      write_dir = synthetic_profile;
+    ft::TraceAdmissionInput in{};
+    in.env_value = "1";
+    in.windows_platform = true;
+    in.diagnostic_vulkan_wsi = true;
+    in.write_dir_explicit = write_dir_explicit;
+    in.write_dir = write_dir.c_str();
+    in.local_drive_verified = true;
+    return ft::evaluate_trace_admission(in);
+  };
+
+  std::string write_dir;
+  bool write_dir_explicit = false;
+  require(!ft::apply_explicit_write_dir(write_dir, write_dir_explicit, "") &&
+              write_dir.empty() && !write_dir_explicit,
+          "check_frame_trace: empty --write-dir must not set explicit intent");
+  require(eval_with_fallback(write_dir, write_dir_explicit).action ==
+              ft::TraceAdmissionAction::WarnAndDisable,
+          "check_frame_trace: empty --write-dir with profile fallback was admitted");
+
+  require(ft::apply_explicit_write_dir(write_dir, write_dir_explicit, "C:\\trace_out") &&
+              write_dir_explicit && write_dir == "C:\\trace_out",
+          "check_frame_trace: valid --write-dir did not set explicit intent");
+  require(eval_with_fallback(write_dir, write_dir_explicit).action ==
+              ft::TraceAdmissionAction::Enable,
+          "check_frame_trace: valid explicit --write-dir was not admitted");
+
+  require(!ft::apply_explicit_write_dir(write_dir, write_dir_explicit, "") &&
+              write_dir.empty() && !write_dir_explicit,
+          "check_frame_trace: repeated empty --write-dir did not clear explicit intent");
+  require(eval_with_fallback(write_dir, write_dir_explicit).action ==
+              ft::TraceAdmissionAction::WarnAndDisable,
+          "check_frame_trace: repeated empty --write-dir with fallback was admitted");
+
+  require(ft::apply_explicit_write_dir(write_dir, write_dir_explicit, "C:\\trace_out_2") &&
+              write_dir_explicit && write_dir == "C:\\trace_out_2" &&
+              eval_with_fallback(write_dir, write_dir_explicit).action ==
+                  ft::TraceAdmissionAction::Enable,
+          "check_frame_trace: repeated valid --write-dir after empty was not admitted");
+}
+
+inline void check_trace_completeness_inspection() {
+  const ft::ClockSource valid_clocks = make_live_clock_source();
+  const std::uint32_t full_cov =
+      ft::to_mask(ft::CoverageFlags::CpuOnly) | ft::to_mask(ft::CoverageFlags::GpuTimestamps);
+
+  // Negative case: valid clocks, GPU timestamp coverage, no degradation flags.
+  {
+    ft::Recorder rec(16u, valid_clocks, full_cov);
+    require(rec.record_aggregate(ft::EventKind::ModelAggregate, 10u, 1u, 0u, 0u),
+            "check_frame_trace: completeness baseline record failed");
+    rec.finalize();
+    const auto c = ft::inspect_trace_completeness(rec);
+    require(!c.is_incomplete() && !c.clock_unavailable && !c.missing_gpu_timestamps &&
+                !c.gpu_timestamp_unavailable && !c.calibration_missing && !c.coverage_gap,
+            "check_frame_trace: complete trace was flagged incomplete");
+  }
+
+  // Positive case: missing GPU timestamp coverage.
+  {
+    ft::Recorder rec(16u, valid_clocks, ft::to_mask(ft::CoverageFlags::CpuOnly));
+    require(rec.record_aggregate(ft::EventKind::ModelAggregate, 10u, 1u, 0u, 0u),
+            "check_frame_trace: missing-gpu completeness record failed");
+    rec.finalize();
+    const auto c = ft::inspect_trace_completeness(rec);
+    require(c.is_incomplete() && c.missing_gpu_timestamps && !c.clock_unavailable &&
+                !c.gpu_timestamp_unavailable && !c.calibration_missing && !c.coverage_gap,
+            "check_frame_trace: missing GPU timestamp coverage was not detected");
+  }
+
+  // Positive case: ClockUnavailable session flag.
+  {
+    ft::Recorder rec(16u, ft::ClockSource{}, full_cov);
+    rec.finalize();
+    const auto c = ft::inspect_trace_completeness(rec);
+    require(c.is_incomplete() && c.clock_unavailable && !c.missing_gpu_timestamps,
+            "check_frame_trace: ClockUnavailable was not detected");
+  }
+
+  // Positive cases: per-record CoverageGap, CalibrationMissing, GpuTimestampUnavailable.
+  {
+    ft::Recorder rec(16u, valid_clocks, full_cov);
+    require(rec.record_aggregate(ft::EventKind::Marker, 0u, 1u, 0u,
+                                 ft::to_mask(ft::SampleFlags::CoverageGap)),
+            "check_frame_trace: CoverageGap record failed");
+    rec.finalize();
+    const auto c = ft::inspect_trace_completeness(rec);
+    require(c.is_incomplete() && c.coverage_gap && !c.calibration_missing &&
+                !c.gpu_timestamp_unavailable,
+            "check_frame_trace: CoverageGap was not detected");
+  }
+  {
+    ft::Recorder rec(16u, valid_clocks, full_cov);
+    require(rec.record_aggregate(ft::EventKind::Marker, 0u, 1u, 0u,
+                                 ft::to_mask(ft::SampleFlags::CalibrationMissing)),
+            "check_frame_trace: CalibrationMissing record failed");
+    rec.finalize();
+    const auto c = ft::inspect_trace_completeness(rec);
+    require(c.is_incomplete() && c.calibration_missing && !c.coverage_gap &&
+                !c.gpu_timestamp_unavailable,
+            "check_frame_trace: CalibrationMissing was not detected");
+  }
+  {
+    ft::Recorder rec(16u, valid_clocks, full_cov);
+    require(rec.record_aggregate(ft::EventKind::Marker, 0u, 1u, 0u,
+                                 ft::to_mask(ft::SampleFlags::GpuTimestampUnavailable)),
+            "check_frame_trace: GpuTimestampUnavailable record failed");
+    rec.finalize();
+    const auto c = ft::inspect_trace_completeness(rec);
+    require(c.is_incomplete() && c.gpu_timestamp_unavailable && !c.coverage_gap &&
+                !c.calibration_missing,
+            "check_frame_trace: GpuTimestampUnavailable was not detected");
+  }
+}
+
+inline void check_submission_id_uniqueness_across_renderers() {
+  require(!ft::is_enabled(),
+          "check_frame_trace: submission-id check requires disabled initial state");
+  ft::Recorder rec(32u, make_live_clock_source());
+  std::uint64_t first_sub = 0u;
+  std::uint64_t second_sub = 0u;
+  {
+    ft::ScopedActiveRecorder active(&rec);
+    require(ft::is_enabled() && active.is_published(),
+            "check_frame_trace: submission-id recorder failed to publish");
+    {
+      vkt::VkFrameTrace first_renderer;
+      vkt::VkFrameTrace::ScopedRecord scope(first_renderer, vkt::Stream::Scene,
+                                            vkt::SubmissionKind::Scene);
+      first_sub = scope.submission_id();
+      require(scope.submit([]() noexcept { return VK_SUCCESS; }) == VK_SUCCESS,
+              "check_frame_trace: first renderer synthetic submit failed");
+    }
+    {
+      vkt::VkFrameTrace recreated_renderer;
+      vkt::VkFrameTrace::ScopedRecord scope(
+          recreated_renderer, vkt::Stream::Scene, vkt::SubmissionKind::Scene);
+      second_sub = scope.submission_id();
+      require(scope.submit([]() noexcept { return VK_SUCCESS; }) == VK_SUCCESS,
+              "check_frame_trace: recreated renderer synthetic submit failed");
+    }
+  }
+  rec.finalize();
+  require(!ft::is_enabled() && rec.is_finalized() && !rec.is_invalid() &&
+              first_sub > 0u && second_sub > first_sub &&
+              rec.published_record_count() == 4u && rec.records() != nullptr,
+          "check_frame_trace: submission_id did not stay unique/increasing across renderers");
+  const ft::TraceRecord *recs = rec.records();
+  require(static_cast<ft::EventKind>(recs[0].kind) == ft::EventKind::VulkanRecord &&
+              static_cast<ft::EventKind>(recs[1].kind) == ft::EventKind::VulkanSubmit &&
+              static_cast<ft::EventKind>(recs[2].kind) == ft::EventKind::VulkanRecord &&
+              static_cast<ft::EventKind>(recs[3].kind) == ft::EventKind::VulkanSubmit &&
+              recs[0].submission_id == first_sub && recs[1].submission_id == first_sub &&
+              recs[2].submission_id == second_sub && recs[3].submission_id == second_sub,
+          "check_frame_trace: recorded submission_ids mismatched across recreated renderers");
+}
+
 inline void check_failure_overflow_and_incomplete(
     SDL_Window *window, sdlfe::RendererBackend backend,
     const sdlfe::CoreCriticalQuality &quality,
@@ -545,6 +756,10 @@ void check_frame_trace(SDL_Window *window, sdlfe::RendererBackend backend) {
   namespace ft = cc_mw3_re::frame_trace;
 
   ft_checks::check_opt_out_and_scored_exclusion();
+  ft_checks::check_dxgi_present_exception_propagation();
+  ft_checks::check_explicit_write_dir_admission();
+  ft_checks::check_trace_completeness_inspection();
+  ft_checks::check_submission_id_uniqueness_across_renderers();
   require(SDL_SetWindowSize(window, 64, 64) && SDL_ShowWindow(window) &&
               SDL_SyncWindow(window),
           SDL_GetError());
