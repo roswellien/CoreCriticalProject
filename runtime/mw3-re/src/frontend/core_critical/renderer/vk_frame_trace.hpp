@@ -121,6 +121,13 @@ enum class SubmissionKind : std::uint16_t {
     AuxDumpFullres = 11u,
     AuxTiledProbe = 12u,
     AuxTextureReadback = 13u,
+    AuxReconstruction = 14u,
+    AuxWorldTransfer = 15u,
+    AuxZoomDepthCopy = 16u,
+    AuxLensFlare = 17u,
+    AuxSkinProbe = 18u,
+    AuxZoomBackdropCopy = 19u,
+    AuxMenuRipple = 20u,
 };
 
 enum class GpuRangeKind : std::uint16_t {
@@ -202,6 +209,13 @@ inline constexpr GpuRangeKind gpu_range_for_submission(SubmissionKind kind) noex
     case SubmissionKind::AuxDumpFullres:
     case SubmissionKind::AuxTiledProbe:
     case SubmissionKind::AuxTextureReadback:
+    case SubmissionKind::AuxReconstruction:
+    case SubmissionKind::AuxWorldTransfer:
+    case SubmissionKind::AuxZoomDepthCopy:
+    case SubmissionKind::AuxLensFlare:
+    case SubmissionKind::AuxSkinProbe:
+    case SubmissionKind::AuxZoomBackdropCopy:
+    case SubmissionKind::AuxMenuRipple:
         return GpuRangeKind::Aux;
     default:
         return GpuRangeKind::Unknown;
@@ -268,6 +282,12 @@ class VkFrameTrace {
             if (r == VK_ERROR_DEVICE_LOST) {
                 flags |= cc_mw3_re::frame_trace::to_mask(
                     cc_mw3_re::frame_trace::SampleFlags::DeviceLost);
+            }
+            if (kind == WaitKind::SceneFenceSettle && owner_sub == 0u) {
+                flags |= cc_mw3_re::frame_trace::to_mask(
+                             cc_mw3_re::frame_trace::SampleFlags::CoverageGap) |
+                         cc_mw3_re::frame_trace::to_mask(
+                             cc_mw3_re::frame_trace::SampleFlags::Uncertain);
             }
             const auto status = r == VK_SUCCESS
                                     ? cc_mw3_re::frame_trace::EventStatus::Ok
