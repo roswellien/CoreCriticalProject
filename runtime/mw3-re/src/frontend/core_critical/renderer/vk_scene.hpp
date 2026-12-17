@@ -4640,6 +4640,8 @@ private:
   bool preload_stopped_{};
   PreloadStopInfo preload_stop_{};
   PreloadFaultInjection preload_fault_{};
+  HeapReservationLedger pending_heap_reservations_{};
+  bool mission_heap_budget_active_{};
   std::size_t preload_allocation_attempts_{}, preload_allocation_successes_{};
   struct PendingPreloadTexture {
     std::uint64_t key{}, hash{}, source_rgb565_hash{}, source_rgba8_hash{};
@@ -5176,13 +5178,14 @@ private:
   }
   VkResult allocate_memory(VkDevice selected_device, const VkMemoryAllocateInfo *info,
                            const VkAllocationCallbacks *callbacks, VkDeviceMemory *output,
-                           PFN_vkAllocateMemory allocator = nullptr) {
+                           PFN_vkAllocateMemory allocator = nullptr,
+                           bool optional_upload = false) {
     const unsigned heap = memory.memoryTypes[info->memoryTypeIndex].heapIndex;
+    const bool device_local =
+        (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
     const VkDeviceSize tracked = tracked_heap_bytes(heap);
     if (preload_active_) {
       ++preload_allocation_attempts_;
-      VkDeviceSize budget = memory.memoryHeaps[heap].size;
-      VkDeviceSize usage = tracked;
       VkDeviceSize driver_usage = 0, driver_budget = 0;
       bool driver_figures = false;
       {
@@ -5190,27 +5193,34 @@ private:
             gpu_resource_timing_.enabled ? &preload_budget_nanoseconds_ : nullptr);
         driver_figures = heap_budget(heap, driver_usage, driver_budget);
       }
-      if (driver_figures) {
-        budget = std::min(budget, driver_budget);
-        // The driver estimate can lag a burst of allocations. Our exact ledger
-        // provides a conservative lower bound until the next driver update.
-        usage = std::max(tracked, driver_usage);
-      }
+      // The driver estimate can lag a burst of allocations. Our exact ledger
+      // provides a conservative lower bound until the next driver update.
+      VkDeviceSize budget = effective_heap_budget_bytes(
+          memory.memoryHeaps[heap].size, driver_budget, driver_figures);
+      VkDeviceSize usage = conservative_heap_usage_bytes(
+          tracked, driver_usage, driver_figures);
       if (preload_fault_.override_budget) {
         budget = preload_fault_.synthetic_heap_budget_bytes;
-        const auto base = preload_fault_.synthetic_base_usage_bytes;
-        usage = base > ~VkDeviceSize{} - tracked ? ~VkDeviceSize{} : base + tracked;
+        usage = saturating_add_bytes(preload_fault_.synthetic_base_usage_bytes, tracked);
       }
+      if (device_local)
+        usage = saturating_add_bytes(usage, pending_heap_reservations_.pending_bytes(heap));
       const auto decision = evaluate_preload_budget(budget, usage, info->allocationSize);
       preload_stop_ = {PreloadStopReason::none, VK_SUCCESS, heap, info->allocationSize,
                        usage, budget, decision.headroom_bytes, tracked};
-      if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
-          !decision.admitted) {
+      if (device_local && !decision.admitted) {
         preload_stop_.reason = PreloadStopReason::budget_denied;
         throw PreloadBudgetFailure{};
       }
       if (preload_fault_.fail_on_allocation_attempt == preload_allocation_attempts_)
         return static_cast<VkResult>(preload_fault_.injected_result);
+    } else if (mission_heap_budget_active_ && optional_upload && device_local) {
+      VkDeviceSize driver_usage = 0, driver_budget = 0;
+      const bool driver_figures = heap_budget(heap, driver_usage, driver_budget);
+      if (!pending_heap_reservations_.fits_budget(
+              heap, memory.memoryHeaps[heap].size, tracked, driver_usage,
+              driver_budget, driver_figures, info->allocationSize))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     VkDeviceMemory allocation{};
     VkResult result;
@@ -5290,7 +5300,7 @@ private:
       if (play_model_buffer && take_play_fault(preload_fault_.fail_next_play_model_allocations))
         check_allocation(static_cast<VkResult>(preload_fault_.injected_result),
                          "immutable resource memory");
-      check_allocation(allocate_memory(device, &info, nullptr, &allocation),
+      check_allocation(allocate_memory(device, &info, nullptr, &allocation, nullptr, true),
                        preload_active_ ? "dedicated preload resource memory"
                                        : "immutable resource memory");
       offset = 0;
@@ -5318,7 +5328,7 @@ private:
     // space, before allocating it. Existing slices require no extra residency.
     info.allocationSize = preload_memory_block_cap_;
     VkDeviceMemory acquired{};
-    check_allocation(allocate_memory(device, &info, nullptr, &acquired),
+    check_allocation(allocate_memory(device, &info, nullptr, &acquired, nullptr, true),
                      "preload memory block");
     try {
       preload_memory_blocks_.emplace(
