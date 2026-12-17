@@ -179,7 +179,10 @@ void reconstruct_world_color() {
   VkCommandBufferBeginInfo begin{};
   begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  trace::VkFrameTrace::ScopedRecord aux_trace(
+      vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxReconstruction);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin reconstruction");
+  aux_trace.on_cmd_began(cmd);
   barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -234,13 +237,17 @@ void reconstruct_world_color() {
   in_attachment_layout = false;
   if (gameplay_phase_ == GameplayPhase::implicit)
     quality_world_dirty = false;
-  check(f.vkEndCommandBuffer(cmd), "end reconstruction");
+  aux_trace.on_before_cmd_end(cmd);
+  const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+  aux_trace.on_cmd_ended(aux_end_r);
+  check(aux_end_r, "end reconstruction");
   check(f.vkResetFences(device, 1, &fence), "reset reconstruction fence");
   VkSubmitInfo submit{};
   submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &cmd;
-  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit reconstruction");
+  check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+        "submit reconstruction");
   scene_pending = true;
 }
 unsigned world_scale_percent() const {
@@ -403,7 +410,10 @@ void select_world_target(bool reduced, bool discard,
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxWorldTransfer);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin world transfer");
+    aux_trace.on_cmd_began(cmd);
     auto source_color_layout =
         in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -458,13 +468,17 @@ void select_world_target(bool reduced, bool discard,
               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               aspect);
-    check(f.vkEndCommandBuffer(cmd), "end world transfer");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(aux_end_r);
+    check(aux_end_r, "end world transfer");
     check(f.vkResetFences(device, 1, &fence), "reset world transfer fence");
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit world transfer");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+          "submit world transfer");
     scene_pending = true;
     output_images_undefined = false;
   }
