@@ -909,61 +909,7 @@ void frame_trace_worker_failure_timeout_and_late_completion() {
             "Failure, cancellation, timeout or late-completion trace records missing");
 }
 
-void frame_trace_inline_aggregation_and_disabled_parity() {
-    FakeClockState fake{};
-    ft::Recorder recorder(64u, make_fake_clock(fake));
-    {
-        ft::ScopedActiveRecorder active(&recorder);
-        ft::ScopedContext ctx(401u, 0u, 0u, ft::ThreadRole::Main);
-        {
-            ft::ScopedEvent inline_ev(ft::EventKind::Scope, false, ft::active_recorder(),
-                                      ft::kScopeInlineRender, 0u);
-            ft::ScopedModelAggregateSample sel(ft::prepared_model_aggregators().selection);
-            ft::ScopedModelAggregateSample ret(ft::prepared_model_aggregators().retarget);
-        }
-        ft::prepared_model_aggregators().flush();
-    }
-    recorder.finalize();
-    require(!recorder.is_invalid() && recorder.published_record_count() == 3u,
-            "Inline + model aggregation record count mismatch");
-    bool saw_inline = false, saw_sel = false, saw_ret = false;
-    for (std::size_t i = 0u; i < recorder.published_record_count(); ++i) {
-        const auto &r = recorder.records()[i];
-        require(r.job_id == 0u, "Inline work must not invent worker job numbers");
-        const auto kind = static_cast<ft::EventKind>(r.kind);
-        require(kind != ft::EventKind::WorkerEnqueue && kind != ft::EventKind::WorkerExecute,
-                "Inline work must not emit worker job events");
-        if (kind == ft::EventKind::Scope && r.aux0 == ft::kScopeInlineRender && r.frame_id == 401u)
-            saw_inline = true;
-        if (kind == ft::EventKind::ModelAggregate && r.aux1 == ft::kModelAggregateSelection &&
-            r.aux0 == 1u)
-            saw_sel = true;
-        if (kind == ft::EventKind::ModelAggregate && r.aux1 == ft::kModelAggregateRetarget &&
-            r.aux0 == 1u)
-            saw_ret = true;
-    }
-    require(saw_inline && saw_sel && saw_ret, "Inline or model aggregation records missing");
-
-    // Disabled parity: no active recorder -> worker and model aggregator perform zero trace calls.
-    const std::uint64_t calls_before = fake.host_calls.load(std::memory_order_relaxed);
-    require(!ft::is_enabled(), "Recorder should be inactive for disabled parity check");
-    {
-        RenderWorker worker;
-        const auto n = worker.post_numbered([] {});
-        worker.wait_for_job(n);
-        const int v = worker.call([] { return 42; });
-        worker.drain();
-        const auto stats = worker.statistics();
-        worker.stop();
-        require(v == 42 && stats.submitted == 2u && stats.completed == 2u,
-                "Disabled worker parity behavior mismatch");
-        ft::ScopedModelAggregateSample sel(ft::prepared_model_aggregators().selection);
-        require(ft::prepared_model_aggregators().selection.call_count() == 0u,
-                "Disabled model aggregator should not accumulate samples");
-    }
-    require(fake.host_calls.load(std::memory_order_relaxed) == calls_before,
-            "Disabled path should not invoke trace clocks");
-}
+#include "frame_trace_gpu_checks.inc"
 } // namespace
 
 int main() {
@@ -988,6 +934,8 @@ int main() {
         frame_trace_worker_fifo_and_blocked_producer();
         frame_trace_worker_failure_timeout_and_late_completion();
         frame_trace_inline_aggregation_and_disabled_parity();
+        frame_trace_portable_gpu_clock_math_and_wraps();
+        frame_trace_gpu_slot_tracker_and_failed_idle();
         std::puts("Render worker ownership, bounds, FP and failure checks passed");
         std::puts("Frame trace portable and desktop output checks passed");
         return 0;

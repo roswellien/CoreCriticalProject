@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -75,6 +76,13 @@ enum class SampleFlags : std::uint32_t {
     ClockReadFailed = 1u << 4,
     WrappedOrNonMonotonic = 1u << 5,
     ThreadTimeSampled = 1u << 6,
+    GpuTimestampUnavailable = 1u << 7,
+    CalibrationMissing = 1u << 8,
+    CalibrationDrift = 1u << 9,
+    CoverageGap = 1u << 10,
+    DeviceLost = 1u << 11,
+    QueryPoolExhausted = 1u << 12,
+    Suboptimal = 1u << 13,
 };
 
 enum class SessionFlags : std::uint32_t {
@@ -293,7 +301,13 @@ class Recorder {
     std::uint32_t session_flags() const noexcept {
         return session_flags_.load(std::memory_order_acquire);
     }
-    std::uint32_t coverage_mask() const noexcept { return coverage_mask_; }
+    std::uint32_t coverage_mask() const noexcept {
+        return coverage_mask_.load(std::memory_order_acquire);
+    }
+    void add_coverage_flags(std::uint32_t mask) noexcept {
+        coverage_mask_.fetch_or(mask, std::memory_order_release);
+    }
+    void add_coverage(CoverageFlags flag) noexcept { add_coverage_flags(to_mask(flag)); }
     const ClockSource &clock_source() const noexcept { return clocks_; }
     std::uint64_t session_begin_tick() const noexcept { return session_begin_tick_; }
     std::uint64_t session_end_tick() const noexcept { return session_end_tick_; }
@@ -477,7 +491,7 @@ class Recorder {
   private:
     ClockSource clocks_{};
     std::size_t capacity_ = 0u;
-    std::uint32_t coverage_mask_ = 0u;
+    std::atomic<std::uint32_t> coverage_mask_{0u};
     [[maybe_unused]] std::uint32_t reserved_pad_ = 0u;
     TraceRecord *records_ = nullptr;
     std::uint64_t session_begin_tick_ = 0u;
@@ -751,5 +765,7 @@ class FrameModelAggregator {
     std::uint32_t call_count_ = 0u;
     std::uint32_t flags_ = 0u;
 };
+
+#include "frame_trace_gpu.inc"
 
 } // namespace cc_mw3_re::frame_trace

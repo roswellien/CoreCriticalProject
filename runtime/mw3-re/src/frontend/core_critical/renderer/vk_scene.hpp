@@ -79,6 +79,7 @@
 #include "world_coverage_frag.h"
 #include "world_fast_binding.hpp"
 #include "world_scene_vert.h"
+#include "vk_frame_trace.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -562,13 +563,31 @@ public:
     // vkQueuePresentKHR (presentation stays one frame per Flip).
     if (presentInFlight) {
 #if defined(_WIN32)
-      if (editor_.pending)
-        editor_wait_present();
-      else
+      if (editor_.pending) {
+        std::uint32_t wait_flags = 0u;
+        const std::uint64_t wait_begin = vk_trace_.sample_host_now(wait_flags);
+        try {
+          editor_wait_present();
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, true);
+        } catch (...) {
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, false);
+          throw;
+        }
+      } else
 #endif
-      check(
-          f.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 10000000000ULL),
-          "wait present");
+      {
+        check(vk_trace_.wait_fence(
+                  trace::Stream::Present, trace::WaitKind::PresentFence, [&] {
+                    return f.vkWaitForFences(device, 1, &presentFence, VK_TRUE,
+                                             10000000000ULL);
+                  }),
+              "wait present");
+        vk_trace_.collect_completed(trace::Stream::Present);
+      }
       presentInFlight = false;
     }
     if (child) {
@@ -588,15 +607,21 @@ public:
     unsigned index = 0;
     VkResult r = VK_SUCCESS;
     if (!dxgi.active()) {
-      r = f.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired,
-                                  VK_NULL_HANDLE, &index);
+      r = vk_trace_.acquire_next_image(
+          trace::PresentPath::UploadWsi, 0u, &index, [&] {
+            return f.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
+                                           acquired, VK_NULL_HANDLE, &index);
+          });
       if ((r == VK_ERROR_OUT_OF_DATE_KHR ||
            r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)) {
         dropSwapchain();
         if (!swapchainReady())
           return true;
-        r = f.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired,
-                                    VK_NULL_HANDLE, &index);
+        r = vk_trace_.acquire_next_image(
+            trace::PresentPath::UploadWsi, 1u, &index, [&] {
+              return f.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
+                                             acquired, VK_NULL_HANDLE, &index);
+            });
       }
       if (r == VK_ERROR_OUT_OF_DATE_KHR ||
           r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
@@ -619,11 +644,14 @@ public:
     if (editor_frame)
       game_target = editor_.composition.color.image;
 #endif
+    trace::VkFrameTrace::ScopedRecord present_trace(
+        vk_trace_, trace::Stream::Present, trace::SubmissionKind::PresentUpload);
     check(f.vkResetCommandPool(device, presentPool, 0), "reset present pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(presentCmd, &bi), "begin present");
+    present_trace.on_cmd_began(presentCmd);
     auto bar = [&](VkImage img, VkImageLayout from, VkImageLayout to,
                    VkAccessFlags sa, VkAccessFlags da) {
       VkImageMemoryBarrier b{};
@@ -706,7 +734,10 @@ public:
     else
       bar(swap_target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
-    check(f.vkEndCommandBuffer(presentCmd), "end present");
+    present_trace.on_before_cmd_end(presentCmd);
+    const VkResult present_end_r = f.vkEndCommandBuffer(presentCmd);
+    present_trace.on_cmd_ended(present_end_r);
+    check(present_end_r, "end present");
     const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -721,14 +752,26 @@ public:
     si.pSignalSemaphores = dxgi.active() ? nullptr : &swapRendered[index];
     check(f.vkResetFences(device, 1, &presentFence), "reset present fence");
 #if defined(_WIN32)
-    if (editor_frame)
-      editor_submit(si);
-    else
+    if (editor_frame) {
+      try {
+        editor_submit(si);
+        present_trace.on_external_submit_result(VK_SUCCESS, true);
+      } catch (...) {
+        present_trace.on_external_submit_result(VK_ERROR_UNKNOWN, true);
+        throw;
+      }
+    } else
 #endif
-    check(f.vkQueueSubmit(queue, 1, &si, presentFence), "submit present");
+    check(present_trace.submit([&] {
+            return f.vkQueueSubmit(queue, 1, &si, presentFence);
+          }),
+          "submit present");
     if (dxgi.active()) {
       presentInFlight = true;
-      if (dxgi.present(bridge_config.vsync)) {
+      if (vk_trace_.dxgi_present(trace::PresentPath::UploadDxgi,
+                                 present_trace.submission_id(), [&] {
+                                   return dxgi.present(bridge_config.vsync);
+                                 })) {
         ++presents;
         count_reduced_world_frame();
       } else {
@@ -743,7 +786,9 @@ public:
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain;
     pi.pImageIndices = &index;
-    r = f.vkQueuePresentKHR(queue, &pi);
+    r = vk_trace_.queue_present(
+        trace::PresentPath::UploadWsi, present_trace.submission_id(), index,
+        [&] { return f.vkQueuePresentKHR(queue, &pi); });
     // SUBOPTIMAL still queues a successful presentation and must signal
     // readiness.
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
@@ -759,13 +804,32 @@ public:
           r != VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
         check(r, "present");
 #if defined(_WIN32)
-      if (editor_.pending)
-        editor_wait_present();
-      else
+      if (editor_.pending) {
+        std::uint32_t wait_flags = 0u;
+        const std::uint64_t wait_begin = vk_trace_.sample_host_now(wait_flags);
+        try {
+          editor_wait_present();
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, true);
+        } catch (...) {
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, false);
+          throw;
+        }
+      } else
 #endif
-      check(
-          f.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 10000000000ULL),
-          "wait present");
+      {
+        check(vk_trace_.wait_fence(
+                  trace::Stream::Present, trace::WaitKind::PresentFenceSuboptimal,
+                  [&] {
+                    return f.vkWaitForFences(device, 1, &presentFence, VK_TRUE,
+                                             10000000000ULL);
+                  }),
+              "wait present");
+        vk_trace_.collect_completed(trace::Stream::Present);
+      }
       dropSwapchain();
       return true;
     }
@@ -824,13 +888,31 @@ public:
       return false;
     if (presentInFlight) {
 #if defined(_WIN32)
-      if (editor_.pending)
-        editor_wait_present();
-      else
+      if (editor_.pending) {
+        std::uint32_t wait_flags = 0u;
+        const std::uint64_t wait_begin = vk_trace_.sample_host_now(wait_flags);
+        try {
+          editor_wait_present();
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, true);
+        } catch (...) {
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, false);
+          throw;
+        }
+      } else
 #endif
-      check(
-          f.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 10000000000ULL),
-          "wait present");
+      {
+        check(vk_trace_.wait_fence(
+                  trace::Stream::Present, trace::WaitKind::PresentFence, [&] {
+                    return f.vkWaitForFences(device, 1, &presentFence, VK_TRUE,
+                                             10000000000ULL);
+                  }),
+              "wait present");
+        vk_trace_.collect_completed(trace::Stream::Present);
+      }
       presentInFlight = false;
     }
     if (manage_window)
@@ -846,8 +928,11 @@ public:
     VkResult r = VK_SUCCESS;
     if (!dxgi.active()) {
       const uint64_t acquire_timeout_ns = read_strict_pixels ? 5000000000ULL : UINT64_MAX;
-      r = f.vkAcquireNextImageKHR(device, swapchain, acquire_timeout_ns, acquired,
-                                  VK_NULL_HANDLE, &index);
+      r = vk_trace_.acquire_next_image(
+          trace::PresentPath::ResidentWsi, 0u, &index, [&] {
+            return f.vkAcquireNextImageKHR(device, swapchain, acquire_timeout_ns,
+                                           acquired, VK_NULL_HANDLE, &index);
+          });
       if (result) result->acquire = r;
       if (read_strict_pixels && r != VK_SUCCESS)
         return false;
@@ -856,8 +941,11 @@ public:
         dropSwapchain();
         if (!swapchainReady())
           return true;
-        r = f.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired,
-                                    VK_NULL_HANDLE, &index);
+        r = vk_trace_.acquire_next_image(
+            trace::PresentPath::ResidentWsi, 1u, &index, [&] {
+              return f.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
+                                             acquired, VK_NULL_HANDLE, &index);
+            });
       }
       if (r == VK_ERROR_OUT_OF_DATE_KHR ||
           r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
@@ -880,11 +968,14 @@ public:
     if (editor_frame)
       game_target = editor_.composition.color.image;
 #endif
+    trace::VkFrameTrace::ScopedRecord present_trace(
+        vk_trace_, trace::Stream::Present, trace::SubmissionKind::PresentResident);
     check(f.vkResetCommandPool(device, presentPool, 0), "reset present pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(presentCmd, &bi), "begin resident present");
+    present_trace.on_cmd_began(presentCmd);
     auto bar = [&](VkImage img, VkImageLayout from, VkImageLayout to,
                    VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss,
                    VkPipelineStageFlags ds,
@@ -1001,7 +1092,10 @@ public:
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
           VK_IMAGE_ASPECT_DEPTH_BIT);
     in_attachment_layout = true;
-    check(f.vkEndCommandBuffer(presentCmd), "end resident present");
+    present_trace.on_before_cmd_end(presentCmd);
+    const VkResult present_end_r = f.vkEndCommandBuffer(presentCmd);
+    present_trace.on_cmd_ended(present_end_r);
+    check(present_end_r, "end resident present");
     const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1016,16 +1110,27 @@ public:
     si.pSignalSemaphores = dxgi.active() ? nullptr : &swapRendered[index];
     check(f.vkResetFences(device, 1, &presentFence), "reset present fence");
 #if defined(_WIN32)
-    if (editor_frame)
-      editor_submit(si);
-    else
+    if (editor_frame) {
+      try {
+        editor_submit(si);
+        present_trace.on_external_submit_result(VK_SUCCESS, true);
+      } catch (...) {
+        present_trace.on_external_submit_result(VK_ERROR_UNKNOWN, true);
+        throw;
+      }
+    } else
 #endif
-    check(f.vkQueueSubmit(queue, 1, &si, presentFence),
+    check(present_trace.submit([&] {
+            return f.vkQueueSubmit(queue, 1, &si, presentFence);
+          }),
           "submit resident present");
     output_images_undefined = false;
     if (dxgi.active()) {
       presentInFlight = true;
-      if (dxgi.present(bridge_config.vsync)) {
+      if (vk_trace_.dxgi_present(trace::PresentPath::ResidentDxgi,
+                                 present_trace.submission_id(), [&] {
+                                   return dxgi.present(bridge_config.vsync);
+                                 })) {
         ++presents;
         count_reduced_world_frame();
         ++resident_presents;
@@ -1041,7 +1146,9 @@ public:
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain;
     pi.pImageIndices = &index;
-    r = f.vkQueuePresentKHR(queue, &pi);
+    r = vk_trace_.queue_present(
+        trace::PresentPath::ResidentWsi, present_trace.submission_id(), index,
+        [&] { return f.vkQueuePresentKHR(queue, &pi); });
     if (result) {
       result->completion = std::chrono::duration<double>(
           std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1065,21 +1172,46 @@ public:
           r != VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
         check(r, "present");
 #if defined(_WIN32)
-      if (editor_.pending)
-        editor_wait_present();
-      else
+      if (editor_.pending) {
+        std::uint32_t wait_flags = 0u;
+        const std::uint64_t wait_begin = vk_trace_.sample_host_now(wait_flags);
+        try {
+          editor_wait_present();
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, true);
+        } catch (...) {
+          vk_trace_.note_external_wait_completed(
+              trace::Stream::Present, trace::WaitKind::EditorPresentWait,
+              wait_begin, wait_flags, false);
+          throw;
+        }
+      } else
 #endif
-      check(
-          f.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 10000000000ULL),
-          "wait present");
+      {
+        check(vk_trace_.wait_fence(
+                  trace::Stream::Present, trace::WaitKind::PresentFenceSuboptimal,
+                  [&] {
+                    return f.vkWaitForFences(device, 1, &presentFence, VK_TRUE,
+                                             10000000000ULL);
+                  }),
+              "wait present");
+        vk_trace_.collect_completed(trace::Stream::Present);
+      }
       dropSwapchain();
       return true;
     }
     check(r, "present");
     presentInFlight = true;
     if (read_strict_pixels) {
-      check(f.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 10000000000ULL),
+      check(vk_trace_.wait_fence(
+                trace::Stream::Present,
+                trace::WaitKind::PresentFenceStrictReadback, [&] {
+                  return f.vkWaitForFences(device, 1, &presentFence, VK_TRUE,
+                                           10000000000ULL);
+                }),
             "wait for strict swapchain pixel readback");
+      vk_trace_.collect_completed(trace::Stream::Present);
       presentInFlight = false;
       result->pixels = {static_cast<const uint8_t *>(readback.mapped), pixel_bytes};
       result->rgba_pixels = swapFormat == VK_FORMAT_R8G8B8A8_UNORM ||
@@ -1114,17 +1246,23 @@ public:
   // Diagnostic: the resident colour image at the render resolution as a binary
   // PPM.
   void dump_fullres(const char *path) {
+    cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+        cc_mw3_re::frame_trace::EventKind::Scope, false,
+        cc_mw3_re::frame_trace::active_recorder(), trace::kVkScopeAuxDump, 0u);
     finish_world();
     settle();
     const VkDeviceSize bytes = VkDeviceSize(rw) * rh * (rgba ? 4 : 2);
     ensure(readback,
            std::max<VkDeviceSize>(bytes, VkDeviceSize(width) * height * 4),
            VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxDumpFullres);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin dump");
+    aux_trace.on_cmd_began(cmd);
     if (in_attachment_layout || output_images_undefined) {
       barrier(colorImage.image,
               output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
@@ -1156,16 +1294,25 @@ public:
     f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0,
                            nullptr);
-    check(f.vkEndCommandBuffer(cmd), "end dump");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult dump_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(dump_end_r);
+    check(dump_end_r, "end dump");
     check(f.vkResetFences(device, 1, &fence), "reset fence");
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit dump");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &si, fence); }),
+          "submit dump");
     output_images_undefined = false;
-    check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
+    check(vk_trace_.wait_fence(
+              trace::Stream::Scene, trace::WaitKind::AuxFenceWait, [&] {
+                return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                         10000000000ULL);
+              }),
           "wait dump");
+    vk_trace_.collect_completed(trace::Stream::Scene);
     in_attachment_layout = false;
     FILE *out = std::fopen(path, "wb");
     if (!out)
@@ -1199,6 +1346,9 @@ public:
   // memory.
   void capture_fullres_rgb(std::vector<std::uint8_t> &out_rgb, unsigned &out_w,
                            unsigned &out_h) {
+    cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+        cc_mw3_re::frame_trace::EventKind::Scope, false,
+        cc_mw3_re::frame_trace::active_recorder(), trace::kVkScopeAuxCapture, 0u);
     finish_world();
     settle();
     out_w = rw;
@@ -1211,11 +1361,14 @@ public:
     ensure(readback,
            std::max<VkDeviceSize>(bytes, VkDeviceSize(width) * height * 4),
            VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxCaptureRgb);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
+    aux_trace.on_cmd_began(cmd);
     if (in_attachment_layout || output_images_undefined) {
       barrier(colorImage.image,
               output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
@@ -1247,16 +1400,25 @@ public:
     f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0,
                            nullptr);
-    check(f.vkEndCommandBuffer(cmd), "end capture");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult cap_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(cap_end_r);
+    check(cap_end_r, "end capture");
     check(f.vkResetFences(device, 1, &fence), "reset fence");
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &si, fence); }),
+          "submit capture");
     output_images_undefined = false;
-    check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
+    check(vk_trace_.wait_fence(
+              trace::Stream::Scene, trace::WaitKind::AuxFenceWait, [&] {
+                return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                         10000000000ULL);
+              }),
           "wait capture");
+    vk_trace_.collect_completed(trace::Stream::Scene);
     in_attachment_layout = false;
     const auto *src = static_cast<const unsigned char *>(readback.mapped);
     out_rgb.resize(size_t(rw) * rh * 3);
@@ -1282,6 +1444,9 @@ public:
   // Return BGRA with the alpha needed to restore a held RGBA frame.
   void capture_fullres_bgra(std::vector<std::uint8_t> &out_rgba,
                             unsigned &out_w, unsigned &out_h) {
+    cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+        cc_mw3_re::frame_trace::EventKind::Scope, false,
+        cc_mw3_re::frame_trace::active_recorder(), trace::kVkScopeAuxCapture, 1u);
     finish_world();
     settle();
     out_w = rw;
@@ -1294,11 +1459,14 @@ public:
     ensure(readback,
            std::max<VkDeviceSize>(bytes, VkDeviceSize(width) * height * 4),
            VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxCaptureBgra);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
+    aux_trace.on_cmd_began(cmd);
     if (in_attachment_layout || output_images_undefined) {
       barrier(colorImage.image,
               output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
@@ -1330,16 +1498,25 @@ public:
     f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0,
                            nullptr);
-    check(f.vkEndCommandBuffer(cmd), "end capture");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult cap_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(cap_end_r);
+    check(cap_end_r, "end capture");
     check(f.vkResetFences(device, 1, &fence), "reset fence");
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &si, fence); }),
+          "submit capture");
     output_images_undefined = false;
-    check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
+    check(vk_trace_.wait_fence(
+              trace::Stream::Scene, trace::WaitKind::AuxFenceWait, [&] {
+                return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                         10000000000ULL);
+              }),
           "wait capture");
+    vk_trace_.collect_completed(trace::Stream::Scene);
     in_attachment_layout = false;
     const auto *src = static_cast<const unsigned char *>(readback.mapped);
     out_rgba.resize(size_t(rw) * rh * 4);
@@ -1429,19 +1606,28 @@ public:
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
     settle();
+    trace::VkFrameTrace::ScopedRecord quality_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::SeparateQuality);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset quality pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin quality");
+    quality_trace.on_cmd_began(cmd);
     record_fxaa();
-    check(f.vkEndCommandBuffer(cmd), "end quality");
+    quality_trace.on_before_cmd_end(cmd);
+    const VkResult end_r = f.vkEndCommandBuffer(cmd);
+    quality_trace.on_cmd_ended(end_r);
+    check(end_r, "end quality");
     check(f.vkResetFences(device, 1, &fence), "reset quality fence");
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit quality");
+    check(quality_trace.submit([&] {
+            return f.vkQueueSubmit(queue, 1, &si, fence);
+          }),
+          "submit quality");
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
@@ -1507,6 +1693,11 @@ public:
     }
   }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
+      cc_mw3_re::frame_trace::ScopedEvent canvas_trace(
+          cc_mw3_re::frame_trace::EventKind::Scope, false,
+          cc_mw3_re::frame_trace::active_recorder(),
+          trace::kVkScopePrepareCanvasTextures,
+          static_cast<std::uint32_t>(references.size()));
       // No commands reference these allocations yet. Settle earlier GPU work
       // before resizing shared staging storage or replacing an image.
       if (!device)
@@ -1644,6 +1835,8 @@ public:
   float profile_timestamp_period{};
   std::uint64_t profile_gpu_ticks{}, profile_gpu_submissions{},
       profile_wait_ticks{};
+  trace::VkFrameTrace vk_trace_{};
+  trace::VkFrameTrace::RecordHandle preload_trace_handle_{};
   void collect_profile_queries() {
     if (!profile_queries_pending)
       return;
@@ -1669,10 +1862,15 @@ public:
           preload_batch_inflight_ && gpu_resource_timing_.enabled
               ? &preload_wait_nanoseconds_
               : nullptr);
-      check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
+      check(vk_trace_.wait_fence(
+                trace::Stream::Scene, trace::WaitKind::SceneFenceSettle, [&] {
+                  return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                           10000000000ULL);
+                }),
             "wait previous scene");
     }
     collect_profile_queries();
+    vk_trace_.collect_completed(trace::Stream::Scene);
     scene_pending = false;
     if (preload_batch_inflight_)
       complete_preload_batch();
@@ -2806,11 +3004,14 @@ private:
         f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
       }
     }
+    trace::VkFrameTrace::ScopedRecord scene_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::Scene);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin");
+    scene_trace.on_cmd_began(cmd);
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
     if (profile_queries) {
@@ -2963,8 +3164,11 @@ private:
     // new reduced world restores the guest-write boundary for live work.
     if (gameplay_phase_ == GameplayPhase::implicit && !defer_reduced_world_fxaa &&
         (s.hud || (s.guest_surface_write && worldColor.image && !discarded_reduced_world)) &&
-        quality_world_dirty && fxaa_enabled())
+        quality_world_dirty && fxaa_enabled()) {
+      scene_trace.on_inline_quality_begin(cmd);
       record_fxaa();
+      scene_trace.on_inline_quality_end(cmd);
+    }
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
       if (shadowFrame->active && !shadowFrame->reused)
         record_shadow(*shadowFrame);
@@ -3446,13 +3650,17 @@ private:
     if (profile_queries)
       f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             profile_queries, 1);
-    check(f.vkEndCommandBuffer(cmd), "end");
+    scene_trace.on_before_cmd_end(cmd);
+    const VkResult scene_end_r = f.vkEndCommandBuffer(cmd);
+    scene_trace.on_cmd_ended(scene_end_r);
+    check(scene_end_r, "end");
     check(f.vkResetFences(device, 1, &fence), "reset fence");
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit");
+    check(scene_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &si, fence); }),
+          "submit");
     if (!recording_backdrop && !reduced_world_active)
       output_images_undefined = false;
     // Keep retirement/reuse blocked even when a later readback wait fails.
@@ -3467,9 +3675,14 @@ private:
     if (reconstruction_stage != ReconstructionStage::coverage && !recording_backdrop)
       ++scenes;
     if (readback_out) {
-      check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
+      check(vk_trace_.wait_fence(
+                trace::Stream::Scene, trace::WaitKind::SceneFenceReadback, [&] {
+                  return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                           10000000000ULL);
+                }),
             "wait");
       collect_profile_queries();
+      vk_trace_.collect_completed(trace::Stream::Scene);
       scene_pending = false;
       copy_back(s);
     }
@@ -3509,10 +3722,16 @@ public:
                                      VkDeviceSize(tiledOffsets[i]) * 4 + tiledLengths[i]);
     if (total_readback_bytes)
       ensure(tiledReadback, total_readback_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+        cc_mw3_re::frame_trace::EventKind::Scope, false,
+        cc_mw3_re::frame_trace::active_recorder(), trace::kVkScopeAuxTiledProbe, 0u);
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxTiledProbe);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset tiled probe pool");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin tiled probe");
+    aux_trace.on_cmd_began(cmd);
     record_tiled(views);
     if (total_readback_bytes) {
       const VkBufferCopy region{0, 0, total_readback_bytes};
@@ -3527,12 +3746,18 @@ public:
       f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                             0, 0, nullptr, 1, &barrier, 0, nullptr);
     }
-    check(f.vkEndCommandBuffer(cmd), "end tiled probe");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult probe_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(probe_end_r);
+    check(probe_end_r, "end tiled probe");
     check(f.vkResetFences(device, 1, &fence), "reset tiled probe fence");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit tiled probe");
+    check(aux_trace.submit([&] {
+            return f.vkQueueSubmit(queue, 1, &submit, fence);
+          }),
+          "submit tiled probe");
     scene_pending = true;
     settle();
     std::vector<std::vector<uint32_t>> result;
@@ -3556,16 +3781,22 @@ public:
   // Copies the resident target images into s.color/s.depth (s sized to the
   // target).
   void fetch_resident(Scene &s) {
+    cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+        cc_mw3_re::frame_trace::EventKind::Scope, false,
+        cc_mw3_re::frame_trace::active_recorder(), trace::kVkScopeAuxReadback, 0u);
     finish_world();
     settle();
     if (s.width != width || s.height != height)
       throw std::runtime_error(
           "Readback size differs from the resident target");
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxReadback);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin readback");
+    aux_trace.on_cmd_began(cmd);
     const VkDeviceSize pixels = VkDeviceSize(width) * height,
                        colorBytes = pixels * (rgba ? 4 : 2);
     ensure(readback,
@@ -3598,16 +3829,25 @@ public:
     f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0,
                            nullptr);
-    check(f.vkEndCommandBuffer(cmd), "end readback");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult rb_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(rb_end_r);
+    check(rb_end_r, "end readback");
     check(f.vkResetFences(device, 1, &fence), "reset fence");
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit readback");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &si, fence); }),
+          "submit readback");
     output_images_undefined = false;
-    check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
+    check(vk_trace_.wait_fence(
+              trace::Stream::Scene, trace::WaitKind::AuxFenceWait, [&] {
+                return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                         10000000000ULL);
+              }),
           "wait readback");
+    vk_trace_.collect_completed(trace::Stream::Scene);
     in_attachment_layout = false;
     ++readbacks;
     copy_back(s);
@@ -4676,12 +4916,20 @@ private:
     if (preload_batch_recording_)
       return;
     settle();
-    check(f.vkResetCommandPool(device, commandPool, 0), "reset preload command pool");
-    VkCommandBufferBeginInfo begin_info{};
-    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(f.vkBeginCommandBuffer(cmd, &begin_info), "begin preload batch");
-    preload_batch_recording_ = true;
+    preload_trace_handle_ =
+        vk_trace_.begin_record(trace::Stream::Scene, trace::SubmissionKind::AuxPreload);
+    try {
+      check(f.vkResetCommandPool(device, commandPool, 0), "reset preload command pool");
+      VkCommandBufferBeginInfo begin_info{};
+      begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      check(f.vkBeginCommandBuffer(cmd, &begin_info), "begin preload batch");
+      vk_trace_.on_cmd_began(preload_trace_handle_, cmd);
+      preload_batch_recording_ = true;
+    } catch (...) {
+      vk_trace_.abandon_record(preload_trace_handle_);
+      throw;
+    }
   }
   void account_preload_bytes(VkDeviceSize bytes) noexcept {
     preload_batch_bytes_ += bytes;
@@ -5403,15 +5651,29 @@ public:
     preload_active_ = true;
   }
   void flush_preload() {
+    cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+        cc_mw3_re::frame_trace::EventKind::Scope, false,
+        cc_mw3_re::frame_trace::active_recorder(), trace::kVkScopeAuxPreload, 0u);
     mw34::timing::ScopedDuration flush_timer(
         gpu_resource_timing_.enabled ? &preload_flush_nanoseconds_ : nullptr);
     if (!preload_batch_recording_) {
       settle();
       return;
     }
-    check(f.vkEndCommandBuffer(cmd), "end preload batch");
+    vk_trace_.on_before_cmd_end(preload_trace_handle_, cmd);
+    const VkResult preload_end_r = f.vkEndCommandBuffer(cmd);
+    vk_trace_.on_cmd_ended(preload_trace_handle_, preload_end_r);
+    if (preload_end_r != VK_SUCCESS) {
+      vk_trace_.abandon_record(preload_trace_handle_);
+      check(preload_end_r, "end preload batch");
+    }
     preload_batch_recording_ = false;
-    check(f.vkResetFences(device, 1, &fence), "reset preload batch fence");
+    try {
+      check(f.vkResetFences(device, 1, &fence), "reset preload batch fence");
+    } catch (...) {
+      vk_trace_.abandon_record(preload_trace_handle_);
+      throw;
+    }
     VkSubmitInfo submit_info{};
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.commandBufferCount = 1;
@@ -5419,8 +5681,12 @@ public:
     {
       mw34::timing::ScopedDuration submit_timer(
           gpu_resource_timing_.enabled ? &preload_submit_nanoseconds_ : nullptr);
-      check(f.vkQueueSubmit(queue, 1, &submit_info, fence), "submit preload batch");
+      check(vk_trace_.submit(preload_trace_handle_, [&] {
+              return f.vkQueueSubmit(queue, 1, &submit_info, fence);
+            }),
+            "submit preload batch");
     }
+    preload_trace_handle_ = {};
     ++preload_batch_submissions_;
     preload_batch_inflight_ = true;
     scene_pending = true;
@@ -5462,6 +5728,10 @@ public:
       discard_model_buffer(key);
     pending_preload_textures_.clear();
     pending_preload_models_.clear();
+    if (preload_trace_handle_.active && !preload_trace_handle_.submitted) {
+      vk_trace_.abandon_record(preload_trace_handle_);
+    }
+    preload_trace_handle_ = {};
     preload_batch_recording_ = false;
     preload_batch_bytes_ = preload_texture_bytes_ = 0;
   }
@@ -5539,11 +5809,18 @@ public:
     const std::size_t texel_count = std::size_t(texture.width) * texture.height;
     const VkDeviceSize bytes = VkDeviceSize(texel_count) * (sixteen_bit ? 2 : 4);
     ensure(readback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+        cc_mw3_re::frame_trace::EventKind::Scope, false,
+        cc_mw3_re::frame_trace::active_recorder(),
+        trace::kVkScopeAuxTextureReadback, 0u);
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxTextureReadback);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo begin_info{};
     begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &begin_info), "begin texture readback");
+    aux_trace.on_cmd_began(cmd);
     barrier(texture.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -5560,15 +5837,26 @@ public:
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    check(f.vkEndCommandBuffer(cmd), "end texture readback");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult tex_rb_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(tex_rb_end_r);
+    check(tex_rb_end_r, "end texture readback");
     check(f.vkResetFences(device, 1, &fence), "reset fence");
     VkSubmitInfo submit_info{};
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit_info, fence), "submit texture readback");
-    check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
+    check(aux_trace.submit([&] {
+            return f.vkQueueSubmit(queue, 1, &submit_info, fence);
+          }),
+          "submit texture readback");
+    check(vk_trace_.wait_fence(
+              trace::Stream::Scene, trace::WaitKind::AuxFenceWait, [&] {
+                return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                         10000000000ULL);
+              }),
           "wait texture readback");
+    vk_trace_.collect_completed(trace::Stream::Scene);
     std::vector<std::uint32_t> pixels(texel_count);
     if (!sixteen_bit) {
       std::memcpy(pixels.data(), readback.mapped, bytes);
@@ -5985,6 +6273,7 @@ private:
             "GPU cannot provide the FXAA color-copy/sampling contract");
     }
     const char *swapExt = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char *trace_calibrated_ext = nullptr;
     std::vector<const char *> deviceExtensions;
     {
       unsigned n = 0;
@@ -5993,6 +6282,12 @@ private:
           VK_SUCCESS) {
         props.resize(n);
         f.vkEnumerateDeviceExtensionProperties(gpu, nullptr, &n, props.data());
+      }
+      if (cc_mw3_re::frame_trace::is_enabled()) {
+        trace_calibrated_ext = vk_trace_.probe_calibrated_extension(
+            instance, gpu, get, props.data(), props.size());
+        if (trace_calibrated_ext)
+          deviceExtensions.push_back(trace_calibrated_ext);
       }
       for (const auto &p : props) {
         if (memory_properties2_ && !std::strcmp(p.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
@@ -6048,7 +6343,22 @@ private:
     enabled_device_extensions_.clear();
     for (const auto *extension : deviceExtensions)
       enabled_device_extensions_.emplace_back(extension);
-    check(f.vkCreateDevice(gpu, &dci, nullptr, &device), "create device");
+    VkResult create_device_result = f.vkCreateDevice(gpu, &dci, nullptr, &device);
+    if (create_device_result == VK_ERROR_EXTENSION_NOT_PRESENT &&
+        trace_calibrated_ext) {
+      deviceExtensions.erase(
+          std::remove(deviceExtensions.begin(), deviceExtensions.end(),
+                      trace_calibrated_ext),
+          deviceExtensions.end());
+      dci.enabledExtensionCount = unsigned(deviceExtensions.size());
+      dci.ppEnabledExtensionNames = deviceExtensions.data();
+      enabled_device_extensions_.clear();
+      for (const auto *extension : deviceExtensions)
+        enabled_device_extensions_.emplace_back(extension);
+      vk_trace_.on_calibrated_extension_rejected();
+      create_device_result = f.vkCreateDevice(gpu, &dci, nullptr, &device);
+    }
+    check(create_device_result, "create device");
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
     if (device_fault_features_.deviceFault)
       device_fault_info_ = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
@@ -6220,6 +6530,23 @@ private:
       query.queryCount = 2;
       check(f.vkCreateQueryPool(device, &query, nullptr, &profile_queries),
             "scene timestamp query pool");
+    }
+    if (cc_mw3_re::frame_trace::is_enabled()) {
+      VkPhysicalDeviceProperties trace_props{};
+      f.vkGetPhysicalDeviceProperties(gpu, &trace_props);
+      unsigned trace_qcount = 0;
+      f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &trace_qcount, nullptr);
+      std::vector<VkQueueFamilyProperties> trace_queues(trace_qcount);
+      if (trace_qcount > 0)
+        f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &trace_qcount,
+                                                   trace_queues.data());
+      const std::uint32_t valid_bits =
+          family < trace_queues.size() ? trace_queues[family].timestampValidBits : 0u;
+      const trace::VkFrameTrace::Dispatch trace_dispatch{
+          f.vkCreateQueryPool, f.vkDestroyQueryPool, f.vkGetQueryPoolResults,
+          f.vkCmdResetQueryPool, f.vkCmdWriteTimestamp};
+      vk_trace_.init_device(device, f.vkGetDeviceProcAddr, trace_dispatch,
+                            valid_bits, trace_props.limits.timestampPeriod);
     }
     const VkDescriptorSetLayoutBinding bindings[scene_texture_bindings]{
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -6453,49 +6780,68 @@ private:
     const std::uint32_t flat_norm = 0xffff8080u;
     std::memcpy(texUpload.mapped, &one, 4);
     std::memcpy(static_cast<char *>(texUpload.mapped) + 4, &flat_norm, 4);
-    check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    check(f.vkBeginCommandBuffer(cmd, &bi), "begin");
-    barrier(white.image, VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    barrier(flatNormal.image, VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    copyIn(texUpload.buffer, 0, white.image, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT);
-    copyIn(texUpload.buffer, 4, flatNormal.image, 1, 1,
-           VK_IMAGE_ASPECT_COLOR_BIT);
-    barrier(white.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    barrier(flatNormal.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (shadowImage)
-      barrier(shadowImage, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
-              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
-    if (fixtureShadowImage)
-      barrier(fixtureShadowImage, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
-              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
-    check(f.vkEndCommandBuffer(cmd), "end");
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &si, fence), "submit");
-    check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
-          "wait");
+    {
+      cc_mw3_re::frame_trace::ScopedEvent aux_scope(
+          cc_mw3_re::frame_trace::EventKind::Scope, false,
+          cc_mw3_re::frame_trace::active_recorder(), trace::kVkScopeAuxInit, 0u);
+      trace::VkFrameTrace::ScopedRecord init_trace(
+          vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxInit);
+      check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
+      VkCommandBufferBeginInfo bi{};
+      bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      check(f.vkBeginCommandBuffer(cmd, &bi), "begin");
+      init_trace.on_cmd_began(cmd);
+      barrier(white.image, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(flatNormal.image, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      copyIn(texUpload.buffer, 0, white.image, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+      copyIn(texUpload.buffer, 4, flatNormal.image, 1, 1,
+             VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(white.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(flatNormal.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      if (shadowImage)
+        barrier(shadowImage, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+      if (fixtureShadowImage)
+        barrier(fixtureShadowImage, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+      init_trace.on_before_cmd_end(cmd);
+      const VkResult init_end_r = f.vkEndCommandBuffer(cmd);
+      init_trace.on_cmd_ended(init_end_r);
+      check(init_end_r, "end");
+      VkSubmitInfo si{};
+      si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+      si.commandBufferCount = 1;
+      si.pCommandBuffers = &cmd;
+      check(init_trace.submit([&] {
+              return f.vkQueueSubmit(queue, 1, &si, fence);
+            }),
+            "submit");
+      check(vk_trace_.wait_fence(
+                trace::Stream::Scene, trace::WaitKind::AuxFenceWait, [&] {
+                  return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
+                                           10000000000ULL);
+                }),
+            "wait");
+      vk_trace_.collect_completed(trace::Stream::Scene);
+    }
     white.valid = true;
     flatNormal.valid = true;
   }
@@ -6808,7 +7154,8 @@ private:
   void target(unsigned w, unsigned h, bool frontend) {
     invalidate_camera_history(mw34::temporal::Reset::transition);
     target_frontend = frontend;
-    f.vkDeviceWaitIdle(device);
+    (void)vk_trace_.wait_device_idle(trace::WaitKind::DeviceWaitIdleTargetResize,
+                                     [&] { return f.vkDeviceWaitIdle(device); });
     destroy_world_target();
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
@@ -7340,7 +7687,9 @@ private:
       return;
     ++swapchain_generation;
     swapchain_mode = VK_PRESENT_MODE_MAX_ENUM_KHR;
-    f.vkDeviceWaitIdle(device);
+    (void)vk_trace_.wait_device_idle(
+        trace::WaitKind::DeviceWaitIdleDropSwapchain,
+        [&] { return f.vkDeviceWaitIdle(device); });
     exclusive_fullscreen_.release(device, swapchain);
     f.vkDestroySwapchainKHR(device, swapchain, nullptr);
     for (auto sem : swapRendered)
@@ -7520,7 +7869,9 @@ private:
   }
   bool srcRgba{};
   void presentSource(unsigned w, unsigned h, bool rgba32 = false) {
-    f.vkDeviceWaitIdle(device);
+    (void)vk_trace_.wait_device_idle(
+        trace::WaitKind::DeviceWaitIdlePresentSource,
+        [&] { return f.vkDeviceWaitIdle(device); });
     if (srcImage.view)
       f.vkDestroyImageView(device, srcImage.view, nullptr);
     if (srcImage.image)
@@ -7549,13 +7900,17 @@ private:
     editor_retire_for_shutdown();
 #endif
     if (!device) {
+      vk_trace_.destroy_device();
       dropSurface();
       if (instance && f.vkDestroyInstance)
         f.vkDestroyInstance(instance, nullptr);
       loader.unload();
       return;
     }
-    f.vkDeviceWaitIdle(device);
+    const VkResult shutdown_idle_result = vk_trace_.wait_device_idle(
+        trace::WaitKind::DeviceWaitIdleShutdown,
+        [&] { return f.vkDeviceWaitIdle(device); });
+    (void)shutdown_idle_result;
     if (coverage_scenes)
       MW3_LOG(
           I,
@@ -7731,6 +8086,7 @@ private:
     f.vkDestroyShaderModule(device, softFrag, nullptr);
     f.vkDestroyFence(device, fence, nullptr);
     f.vkDestroyCommandPool(device, commandPool, nullptr);
+    vk_trace_.destroy_device();
     f.vkDestroyDevice(device, nullptr);
     f.vkDestroyInstance(instance, nullptr);
     loader.unload();
