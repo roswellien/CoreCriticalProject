@@ -51,9 +51,15 @@
 #include "renderer/vk_scene.hpp"
 #include "renderer/lens_flare.hpp"
 #include "gamez/zrender/zrndr_flare.h"
+#include "platform/frame_trace.h"
+#include "frontend/sdl/frame_trace_output.h"
+#include "frontend/core_critical/render_worker.hpp"
+#include "renderer/vk_frame_trace.hpp"
 #include "platform/sha256.hpp"
 #include <sstream>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace mw34::materials {
 void set_active_surface_key(const SurfaceKey &key);
@@ -201,6 +207,7 @@ void quad(platform::Render3D &renderer, float low, float high, float depth,
 }
 
 #include "local_light_gpu_checks.inc"
+#include "frame_trace_checks.inc"
 
 void check_menu_ripple_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
     auto renderer = make_check_renderer(window, backend);
@@ -8131,6 +8138,7 @@ int main(int argc, char **argv) {
       check_scene(window, backend);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
+      check_frame_trace(window, backend);
     }
     if (native_wsi || material_check)
       check_fullscreen_resize(window, backend);
