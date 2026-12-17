@@ -6840,12 +6840,38 @@ TEST(mission_with_its_files_gone_fails_with_a_box_headless) {
   for (const char* gone : {"zbd/c1/gamez.zbd", "zbd/interp.zbd"}) {
     SavedMounts keep;
     const std::string copy = temp_dir("mission_files_gone"), wd = temp_dir("mission_files_gone_write");
+    const fs::path dst_root(copy);
     std::error_code ec;
     for (const auto& e : fs::recursive_directory_iterator(MW3_GAME_DIR)) {
-      const std::string rel = fs::relative(e.path(), MW3_GAME_DIR).generic_string();
+      const fs::path rel_path = e.path().lexically_relative(MW3_GAME_DIR);
+      bool safe_rel = !rel_path.empty() && !rel_path.has_root_path() && !rel_path.is_absolute();
+      for (const fs::path& part : rel_path) {
+        if (part == ".." || part == ".") {
+          safe_rel = false;
+          break;
+        }
+      }
+      EXPECT(safe_rel);
+      if (!safe_rel) return;
+      const std::string rel = rel_path.generic_string();
       if (rel == gone) continue;
-      if (e.is_directory()) fs::create_directories(fs::path(copy) / rel, ec);
-      else fs::create_symlink(e.path(), fs::path(copy) / rel, ec);
+      const fs::file_status sym_status = e.symlink_status(ec);
+      EXPECT(!ec);
+      if (ec) return;
+      const bool is_dir = fs::is_directory(sym_status);
+      const bool is_reg = fs::is_regular_file(sym_status);
+      EXPECT(!fs::is_symlink(sym_status) && (is_dir || is_reg));
+      if (fs::is_symlink(sym_status) || (!is_dir && !is_reg)) return;
+      const fs::path dst = dst_root / rel_path;
+      if (is_dir) {
+        fs::create_directories(dst, ec);
+        EXPECT(!ec);
+        if (ec) return;
+      } else {
+        const bool copied = mirror_fixture_entry(e.path(), dst, ec);
+        EXPECT(copied);
+        if (!copied) return;
+      }
     }
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(copy);
