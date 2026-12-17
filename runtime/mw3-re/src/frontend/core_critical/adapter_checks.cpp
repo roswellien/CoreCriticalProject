@@ -7558,6 +7558,65 @@ void check_mission_target_transaction() {
 }
 
 void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
+  {
+    class FakeRender3D final : public platform::Render3D {
+     public:
+      int32_t create_texture(int width, int height, const uint8_t* rgba, uint8_t type) override { return 0; }
+      void release_texture(int32_t handle) override {}
+      void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) override {}
+      void set_viewport(int x, int y, int width, int height) override {}
+      void clear(bool color, uint8_t r, uint8_t g, uint8_t b) override {}
+      void begin_scene() override {}
+      void end_scene() override {}
+      void draw(platform::Primitive type, const platform::TLVertex* vertices, int count, const platform::DrawState& state) override {}
+      void set_fog_color(uint8_t r, uint8_t g, uint8_t b) override {}
+      void present() override {}
+
+      bool set_frontend_canvas(bool active) override {
+        bool prev = previous_;
+        previous_ = active;
+        if (!active) {
+          throw std::runtime_error("flush rejected");
+        }
+        return prev;
+      }
+
+      void abandon_producer_work() noexcept override {
+        abandonment_count++;
+        pending = false;
+      }
+
+      bool previous_ = false;
+      int abandonment_count = 0;
+      bool pending = true;
+    };
+
+    FakeRender3D render;
+    const bool prev = render.previous_;
+
+    {
+      platform::FrontendCanvasScope scope(&render, true);
+      try {
+        scope.restore();
+        require(false, "restore did not rethrow");
+      } catch (const std::runtime_error& e) {
+        require(std::string(e.what()) == "flush rejected", "restore did not throw correct exception");
+        require(render.previous_ == prev, "previous bool not restored");
+        require(render.abandonment_count == 1, "abandonment count incorrect");
+      }
+    }
+
+    require(!render.pending && render.abandonment_count == 1, "Failed canvas replayed on destruction");
+    render.pending = true;
+    try {
+      platform::FrontendCanvasScope scope(&render, true);
+      throw std::runtime_error("outer");
+    } catch (const std::runtime_error& e) {
+      require(std::string(e.what()) == "outer", "outer exception not preserved");
+      require(render.previous_ == prev, "previous bool not restored");
+      require(!render.pending && render.abandonment_count == 2, "abandonment count incorrect");
+    }
+  }
   auto *window = SDL_CreateWindow(
       "Core Critical menu handoff check", 160, 120,
       SDL_WINDOW_HIDDEN |

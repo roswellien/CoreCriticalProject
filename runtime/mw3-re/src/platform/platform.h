@@ -80,7 +80,7 @@ class Window {
     return false;
   }
   // Current drawable pixel size of the window. False when unknown (default
-  // preserves ABI/behavior for hosts without drawable-size reporting).
+  // preserves source compatibility for hosts without drawable-size reporting).
   virtual bool drawable_size(int* width, int* height) const {
     (void)width, (void)height;
     return false;

@@ -483,15 +483,18 @@ class FrontendCanvasScope {
   }
   void restore() {
     if (Render3D* render = std::exchange(render_, nullptr)) {
-      render->set_frontend_canvas(previous_);
-    }
-  }
-  ~FrontendCanvasScope() noexcept {
-    if (Render3D* render = std::exchange(render_, nullptr)) {
       try {
         render->set_frontend_canvas(previous_);
       } catch (...) {
+        render->abandon_producer_work();
+        throw;
       }
+    }
+  }
+  ~FrontendCanvasScope() noexcept {
+    try {
+      restore();
+    } catch (...) {
     }
   }
   FrontendCanvasScope(const FrontendCanvasScope&) = delete;
