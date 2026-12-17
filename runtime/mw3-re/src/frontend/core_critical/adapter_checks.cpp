@@ -6202,6 +6202,414 @@ void check_mech_normal_levels() {
   require(uses_mech_normals(mech_model), "GPU mech model draw used the ground strength");
 }
 
+void check_mission_target_transaction() {
+  using namespace mw34::vkscene;
+
+  auto make_clear_scene = [](unsigned w, unsigned h, bool frontend, unsigned clear_flags = 3) {
+    Scene scene{};
+    scene.width = w;
+    scene.height = h;
+    scene.has_depth = true;
+    scene.frontend_canvas = frontend;
+    if (clear_flags) {
+      Clear clear{};
+      clear.flags = clear_flags;
+      clear.color[0] = 0.2f;
+      clear.color[1] = 0.3f;
+      clear.color[2] = 0.4f;
+      clear.color[3] = 1.f;
+      clear.z = 1.f;
+      clear.rects.push_back({{0, 0}, {w, h}});
+      scene.clears.push_back(std::move(clear));
+      scene.order.push_back({true, 0});
+    }
+    return scene;
+  };
+  auto make_texture = [](std::uint64_t key) {
+    return TextureRef{key, 1, 2, 2, TexFormat::rgba8888, {},
+                      {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu}};
+  };
+  auto make_config = [] {
+    cc_mw3_re::RendererBridgeConfig cfg{};
+    cfg.world_scale_percent = 75;
+    cfg.lens_flare = true;
+    return cfg;
+  };
+
+  constexpr std::array<TargetFaultKind, 4> kFaultKinds{
+      TargetFaultKind::resize,
+      TargetFaultKind::backdrop,
+      TargetFaultKind::zoom_main_depth,
+      TargetFaultKind::zoom_pass_depth,
+  };
+
+  // 1. Twice-failing OOM rolls back cleanly with unchanged resource counts and
+  // keeps the active briefing target valid; non-OOM errors are not swallowed.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto base_allocs = renderer.live_allocation_count();
+    const auto base_bytes = renderer.tracked_device_local_bytes();
+    const auto base_rw = renderer.raster_width();
+    const auto base_rh = renderer.raster_height();
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0,
+            "Mission transaction fixture did not start in a clean briefing state");
+
+    for (const auto kind : kFaultKinds) {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = kind;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh,
+              "Twice-failing mission target preparation did not roll back cleanly");
+      require(renderer.reserved_target_faults_for_test() == 2,
+              "Both failed target allocations must hold a live reservation");
+      renderer.set_preload_fault({});
+      renderer.render(briefing, false, false);
+      renderer.settle();
+    }
+
+    // Target framebuffer OOM (twice failing) rolls back cleanly, non-OOM
+    // propagates without retry, and direct target() resize preserves active raster.
+    {
+      PreloadFaultInjection fb_oom{};
+      fb_oom.fail_target_kind = TargetFaultKind::framebuffer;
+      fb_oom.fail_next_target_allocations = 2;
+      fb_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fb_oom);
+      const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+      renderer.set_preload_fault({});
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh,
+              "Twice-failing target framebuffer OOM did not roll back cleanly");
+      renderer.render(briefing, false, false);
+      renderer.settle();
+
+      PreloadFaultInjection fb_host{};
+      fb_host.fail_target_kind = TargetFaultKind::framebuffer;
+      fb_host.fail_next_target_allocations = 1;
+      fb_host.injected_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      renderer.set_preload_fault(fb_host);
+      bool host_threw = false;
+      try {
+        (void)renderer.prepare_mission_targets(128, 96, mission_cfg);
+      } catch (const std::runtime_error &) {
+        host_threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(host_threw && !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh,
+              "Non-OOM target framebuffer error was swallowed or retried");
+
+      renderer.set_preload_fault(fb_oom);
+      auto resized = make_clear_scene(128, 96, true);
+      bool resize_threw = false;
+      try {
+        renderer.render(resized, false, false);
+      } catch (const std::runtime_error &) {
+        resize_threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(resize_threw && renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes,
+              "Failed target framebuffer resize did not preserve the active raster or leaked allocations");
+      renderer.render(briefing, false, false);
+      renderer.settle();
+    }
+
+    // Non-OOM error must propagate without retry and still roll back cleanly.
+    {
+      PreloadFaultInjection host_fault{};
+      host_fault.fail_target_kind = TargetFaultKind::backdrop;
+      host_fault.fail_next_target_allocations = 1;
+      host_fault.injected_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      renderer.set_preload_fault(host_fault);
+      bool threw = false;
+      try {
+        (void)renderer.prepare_mission_targets(128, 96, mission_cfg);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(threw && !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes,
+              "Non-OOM mission target error was swallowed or leaked partial resources");
+    }
+
+    // Direct target() resize failure (twice failing) must preserve the active
+    // raster and allocation counts without leaking partials.
+    {
+      PreloadFaultInjection resize_fault{};
+      resize_fault.fail_target_kind = TargetFaultKind::resize;
+      resize_fault.fail_next_target_allocations = 2;
+      resize_fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(resize_fault);
+      auto resized = make_clear_scene(128, 96, true);
+      bool threw = false;
+      try {
+        renderer.render(resized, false, false);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(threw && renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes,
+              "Failed target resize did not preserve the active raster or leaked allocations");
+      renderer.render(briefing, false, false);
+      renderer.settle();
+    }
+  }
+
+  // 2. Single OOM triggers one reclaim via free_unused_resources() and retries
+  // the whole candidate to success for every resource kind, including framebuffers.
+  constexpr std::array<TargetFaultKind, 5> kRetryFaultKinds{
+      TargetFaultKind::resize,
+      TargetFaultKind::backdrop,
+      TargetFaultKind::zoom_main_depth,
+      TargetFaultKind::zoom_pass_depth,
+      TargetFaultKind::framebuffer,
+  };
+  for (const auto kind : kRetryFaultKinds) {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    renderer.set_preload_memory_block_cap_for_test(1);
+    renderer.begin_preload();
+    require(renderer.preload_texture(make_texture(0x10770001ULL)),
+            "Could not preload aged texture for mission target retry check");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    renderer.advance_render_frames_for_test(301);
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    PreloadFaultInjection fault{};
+    fault.fail_target_kind = kind;
+    fault.fail_next_target_allocations = 1;
+    fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fault);
+    const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep == Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                !renderer.texture_resident(0x10770001ULL) &&
+                renderer.frontend_canvas() && renderer.raster_width() == 64 &&
+                renderer.raster_height() == 64,
+            "Single-OOM mission target retry did not reclaim and succeed cleanly");
+  }
+
+  // 3. Swap to prepared mission set, zero-allocation zoom depth snapshots on
+  // both reduced and full extents, menu round-trip retention, repeat & cleanup.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto briefing_allocs = renderer.live_allocation_count();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.frontend_canvas(),
+            "Mission target preparation did not retain set while keeping briefing active");
+
+    // Swap into the prebuilt mission set on matching target(..., false).
+    auto mission_scene = make_clear_scene(128, 96, false);
+    renderer.begin_gameplay_world();
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && renderer.reduced_world_active_for_test() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Matching mission render did not swap to the prepared mission target set");
+    const auto mission_allocs = renderer.live_allocation_count();
+    const auto mission_bytes = renderer.tracked_device_local_bytes();
+
+    // Toggling zoom depth snapshots at reduced extent must not allocate.
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 1 &&
+                renderer.zoom_pass_depth_target_for_test() == 1,
+            "Reduced-extent zoom depth snapshots did not record reduced target indices");
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(!renderer.reduced_world_active_for_test() &&
+                renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Reduced-extent zoom depth snapshots triggered allocations");
+
+    // Toggling zoom depth snapshots at full output extent must not allocate.
+    renderer.begin_gameplay_world();
+    auto output_world = make_clear_scene(128, 96, false, 2);
+    renderer.render(output_world, false, false);
+    renderer.settle();
+    require(!renderer.reduced_world_active_for_test(),
+            "Depth-only world scene unexpectedly switched to reduced extent");
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 0 &&
+                renderer.zoom_pass_depth_target_for_test() == 0,
+            "Full-extent zoom depth snapshots did not record full target indices");
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Full-extent zoom depth snapshots triggered allocations");
+
+    // Mixed-extent zoom snapshots (main at reduced extent, zoom pass after
+    // promotion to full extent) keep distinct indices without allocating.
+    renderer.begin_gameplay_world();
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(renderer.reduced_world_active_for_test(),
+            "Mixed-extent zoom check did not start on reduced world target");
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.finish_world();
+    require(!renderer.reduced_world_active_for_test(),
+            "Mixed-extent zoom check did not promote to full output extent");
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 1 &&
+                renderer.zoom_pass_depth_target_for_test() == 0 &&
+                renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Mixed-extent zoom depth snapshots clobbered main index or allocated");
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    // Switching back to menus retains the mission set for immediate reuse.
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    require(renderer.frontend_canvas() && renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Switching back to menus did not retain the prepared mission set");
+    const auto menu_with_retained_allocs = renderer.live_allocation_count();
+    const auto menu_with_retained_bytes = renderer.tracked_device_local_bytes();
+
+    // Repeat prepare_mission_targets with matching config is a no-op.
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.live_allocation_count() == menu_with_retained_allocs &&
+                renderer.tracked_device_local_bytes() == menu_with_retained_bytes,
+            "Repeated matching mission target preparation reallocated resources");
+
+    // Switching back to mission reuses the retained set with identical counts.
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Returning from menus to mission did not reuse the retained mission set");
+
+    // Return to menus and release the retained mission set cleanly.
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    renderer.release_prepared_mission_targets();
+    const auto after_release_allocs = renderer.live_allocation_count();
+    const auto after_release_bytes = renderer.tracked_device_local_bytes();
+    require(!renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                after_release_allocs == briefing_allocs &&
+                after_release_bytes < menu_with_retained_bytes,
+            "Releasing prepared mission targets did not restore briefing allocation counts");
+
+    // Repeat prepare + release returns to the exact same steady-state counts.
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Repeated mission target preparation after release failed");
+    renderer.release_prepared_mission_targets();
+    require(!renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == after_release_allocs &&
+                renderer.tracked_device_local_bytes() == after_release_bytes,
+            "Repeated mission target release leaked allocations or tracked bytes");
+  }
+
+  // 4. Non-preallocated mixed-extent zoom snapshots bind each captured view
+  // cleanly when drawing lens flares (uncaptured opposite slots remain null).
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto mission_scene = make_clear_scene(128, 96, false);
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    renderer.begin_gameplay_world();
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(renderer.reduced_world_active_for_test(),
+            "Lazy mixed-extent flare check did not start on reduced world target");
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.finish_world();
+    require(!renderer.reduced_world_active_for_test(),
+            "Lazy mixed-extent flare check did not promote to full output extent");
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 1 &&
+                renderer.zoom_pass_depth_target_for_test() == 0,
+            "Lazy mixed-extent zoom snapshots did not preserve distinct target indices");
+    mw34::flare::Frame flare{};
+    flare.sources.push_back({{0.3f, 0.3f}, {1.f, 1.f, 1.f}, 0.5f, 1.f, 0, true});
+    flare.weight = 1.f;
+    renderer.draw_lens_flares(flare);
+    renderer.settle();
+    renderer.end_gameplay_world();
+    renderer.settle();
+  }
+
+  std::fprintf(stderr, "check_mission_target_transaction: passed\n");
+}
+
 int main(int argc, char **argv) {
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
@@ -6416,6 +6824,7 @@ int main(int argc, char **argv) {
       check_upload_key_formats(window, backend);
       check_16bit_texture_storage();
       check_texture_memory_line(window, backend);
+      check_mission_target_transaction();
       check_prepared(window, backend, quality, material_check);
     } else if (quality_check)
       check_quality(window, backend, quality);
