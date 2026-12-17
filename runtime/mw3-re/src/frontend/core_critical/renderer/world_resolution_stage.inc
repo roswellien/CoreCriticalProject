@@ -320,8 +320,11 @@ void create_world_target_into(Image &out_world_color, Image &out_world_depth,
   if (percent < 50 || percent > 100)
     throw std::runtime_error(
         "--cc-world-scale requires an integer from 50 to 100");
-  if (percent == 100 || is_frontend)
+  if (percent == 100 || is_frontend) {
+    out_alternate_width = 0;
+    out_alternate_height = 0;
     return;
+  }
   if (samples_x != 1 || samples_y != 1)
     throw std::runtime_error(
         "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
