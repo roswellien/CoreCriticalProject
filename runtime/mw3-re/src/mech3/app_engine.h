@@ -811,6 +811,7 @@ class GameEngine : public Engine {
   bool mission_renderer_warning_pending_ = false;
   bool mission_launch_refused_exit_ = false;
   bool mission_targets_unusable_ = false;
+  bool mission_drawable_unavailable_ = false;
   bool last_vmode_admission_oom_ = false;
   bool suppress_next_load_autolaunch_ = false;
   bool restoring_mission_loadout_ = false;

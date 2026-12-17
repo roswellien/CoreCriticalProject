@@ -34498,6 +34498,110 @@ TEST(zoom_vram_noninteractive_autolaunch_exits_unsuccessfully) {
   EXPECT(gpu.unload_calls >= 1);
 }
 
+TEST(zoom_vram_unreadable_drawable_rolls_back_and_allows_retry) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_unknown_drawable"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+
+  struct TestWindow : FakeWindow {
+    enum class Report { valid, failed, zero } report = Report::valid;
+    FrameState frame{};
+    int restores = 0;
+    bool requires_drawable_size() const override { return true; }
+    void frame_size(int w, int h, int cw, int ch) override {
+      frame = {w, h, cw, ch, w, h, 0, 0, false, true};
+    }
+    FrameState save_frame_state() const override { return frame; }
+    void restore_frame_state(const FrameState& saved) override {
+      ++restores;
+      frame = saved;
+    }
+    bool drawable_size(int* w, int* h) const override {
+      if (w) *w = frame.frame_w;
+      if (h) *h = report == Report::zero ? 0 : frame.frame_h;
+      return report != Report::failed;
+    }
+  } window;
+  struct TestGpu : ZoomVramFakeGpu {
+    int discards = 0;
+    void discard_pending_mission_targets() override { ++discards; }
+  } gpu;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  mech3::GameEngine engine(p, "mech3.exe -nofmv");
+  engine.quiet = true;
+  engine.may_ask = false;
+  mech3::Mech3App app(&engine);
+  mech3::set_app(&app);
+  EXPECT(app.init_instance());
+  engine.set_in_game_vmode(5);
+  engine.set_launch(mech3::GameEngine::Launch{});
+  app.post_intro_ = &mech3::states().load;
+  bool exercised = false;
+  engine.on_present = [&](int) {
+    if (exercised || app.current() != &mech3::states().core) return;
+    exercised = true;
+    const auto original = window.frame;
+    EXPECT(original.valid && engine.vmode() == 5);
+    for (auto report : {TestWindow::Report::failed, TestWindow::Report::zero}) {
+      window.report = report;
+      const int restores = window.restores;
+      const int discards = gpu.discards;
+      engine.vmode_toggle();
+      EXPECT(window.restores == restores + 1 && gpu.discards > discards);
+      EXPECT(window.frame.frame_w == original.frame_w && window.frame.frame_h == original.frame_h);
+      EXPECT(engine.vmode() == 5 && engine.in_game_vmode() == 5);
+      EXPECT(!engine.mission_targets_unusable() && !engine.last_gameplay_mode_oom());
+    }
+    window.report = TestWindow::Report::valid;
+    engine.vmode_toggle();
+    EXPECT(engine.vmode() == 6 && engine.in_game_vmode() == 6);
+    EXPECT(window.frame.frame_w == 800 && window.frame.frame_h == 600);
+
+    // A failed return from Options must leave Pause able to draw and retry.
+    for (bool pending : {false, true}) {
+      engine.set_screen_mode(engine.menu_vmode());
+      if (pending) engine.stage_pending_in_game_vmode(7);
+      window.report = TestWindow::Report::failed;
+      engine.resume_pause_screen_mode();
+      EXPECT(!engine.mission_targets_unusable() && engine.in_game_vmode() == 6);
+      const int frames = engine.frames_presented;
+      engine.video_flip(0, 0, 0, 0);
+      EXPECT(engine.frames_presented == frames + 1);
+      window.report = TestWindow::Report::valid;
+      EXPECT(engine.set_gameplay_screen_mode(6, /*mandatory_entry=*/true));
+      EXPECT(!engine.mission_targets_unusable());
+    }
+
+    window.report = TestWindow::Report::failed;
+    EXPECT(!engine.set_gameplay_screen_mode(7, /*mandatory_entry=*/true));
+    EXPECT(engine.mission_targets_unusable() && !engine.last_gameplay_mode_oom());
+  };
+  CountingPump pump;
+  pump.stop = [&] { return engine.mission_launch_refused_exit(); };
+  pump.limit = 1000;
+  app.run(pump);
+  EXPECT(exercised && engine.mission_launch_refused_exit());
+  EXPECT(!engine.mission_targets_unusable() && gpu.unload_calls >= 1);
+  app.stop_game();
+  app.exit_instance();
+  mech3::set_app(nullptr);
+}
+
 TEST(zoom_vram_noninteractive_live_target_loss_exits_unsuccessfully) {
   if (!have_game()) return;
   SavedMounts keep;

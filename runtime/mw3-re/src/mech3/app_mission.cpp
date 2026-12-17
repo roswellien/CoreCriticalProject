@@ -2704,6 +2704,7 @@ void GameEngine::clear_mission_admission(bool notify_renderer) {
   mission_launch_refused_exit_ = false;
   restoring_mission_loadout_ = false;
   mission_targets_unusable_ = false;
+  mission_drawable_unavailable_ = false;
   last_vmode_admission_oom_ = false;
   if (notify_renderer) {
     const platform::MissionIdentity empty{};
@@ -2851,6 +2852,12 @@ void GameEngine::clear_pending_in_game_vmode() {
 }
 
 void GameEngine::resume_pause_screen_mode() {
+  // Pause can draw its menu frame while the gameplay drawable is unavailable.
+  // Keep actual renderer failures intact for Core to handle on resume.
+  const auto restore_pause_frame = [&] {
+    mission_drawable_unavailable_ = false;
+    set_screen_mode(menu_vmode());
+  };
   const bool has_pending =
       pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
       pending_in_game_vmode_generation_ == mission_generation_;
@@ -2860,7 +2867,7 @@ void GameEngine::resume_pause_screen_mode() {
   if (!pending.has_value()) {
     if (!set_gameplay_screen_mode(in_game_vmode(), /*mandatory_entry=*/true)) {
       restore_last_live_mission_admission();
-      set_screen_mode(menu_vmode());
+      restore_pause_frame();
     }
     return;
   }
@@ -2873,7 +2880,7 @@ void GameEngine::resume_pause_screen_mode() {
   }
   restore_last_live_mission_admission();
   if (!set_gameplay_screen_mode(prior, /*mandatory_entry=*/true)) {
-    set_screen_mode(menu_vmode());
+    restore_pause_frame();
   }
 }
 
@@ -2889,6 +2896,7 @@ void GameEngine::note_mission_targets_unusable() {
 }
 
 bool GameEngine::mission_targets_unusable() {
+  if (mission_drawable_unavailable_) return true;
   if (mission_world_loaded_ && !mission_targets_unusable_) {
     if (auto* render = platform_parts().render; render && render->mission_targets_unusable()) {
       note_mission_targets_unusable();
@@ -2901,6 +2909,9 @@ bool GameEngine::recover_failed_gameplay_mode_entry() {
   const bool unusable = mission_targets_unusable();
   const bool oom = std::exchange(last_vmode_admission_oom_, false);
   if (!unusable && !oom && !mission_renderer_refused_) return false;
+  const char* warning = mission_drawable_unavailable_
+                            ? "Cannot verify the game window size. Restore the window and try again."
+                            : kMissionVramWarning;
   const bool noninteractive = mission_launch_refused_exit_ || (!may_ask && (launch_.auto_launch || !on_message_box));
   mission_targets_unusable_ = false;
   launch_.auto_launch = false;
@@ -2910,9 +2921,9 @@ bool GameEngine::recover_failed_gameplay_mode_entry() {
   if (noninteractive) {
     mission_launch_refused_exit_ = true;
   }
-  std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+  std::fprintf(stderr, "mw3: %s\n", warning);
   if (!noninteractive && (may_ask || on_message_box))
-    message_box_plain(0, 0x1e0, kMissionVramWarning);
+    message_box_plain(0, 0x1e0, warning);
   return noninteractive;
 }
 

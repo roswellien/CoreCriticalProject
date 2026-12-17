@@ -79,6 +79,9 @@ class Window {
     (void)width, (void)height;
     return false;
   }
+  // SDL must validate the actual pixels after a tentative gameplay resize.
+  // Hosts without pixel-size reporting keep their existing mode handling.
+  virtual bool requires_drawable_size() const { return false; }
   // Current drawable pixel size of the window. False when unknown (default
   // preserves source compatibility for hosts without drawable-size reporting).
   virtual bool drawable_size(int* width, int* height) const {

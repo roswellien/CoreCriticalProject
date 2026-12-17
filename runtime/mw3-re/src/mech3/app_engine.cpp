@@ -854,7 +854,17 @@ int32_t GameEngine::video_set_mode(int32_t mode) {
     p_.window->frame_size(eff_fw, eff_fh, w, h);
     window_sized = true;
     int actual_dw = 0, actual_dh = 0;
-    if (p_.window->drawable_size(&actual_dw, &actual_dh) && actual_dw > 0 && actual_dh > 0) {
+    const bool measured = p_.window->drawable_size(&actual_dw, &actual_dh) &&
+                          actual_dw > 0 && actual_dh > 0;
+    if (!measured && p_.window->requires_drawable_size()) {
+      p_.window->restore_frame_state(saved_frame);
+      restore_last_live_mission_admission();
+      // A rejected toggle can keep playing. Entry has no verified gameplay view.
+      if (screen_mode_mandatory_entry()) mission_drawable_unavailable_ = true;
+      std::fprintf(stderr, "mw3: Cannot verify window pixel size. Restoring previous frame.\n");
+      return -1;
+    }
+    if (measured) {
       const uint32_t actual_w = static_cast<uint32_t>(actual_dw);
       const uint32_t actual_h = static_cast<uint32_t>(actual_dh);
       if (actual_w != mission_admitted_drawable_w_ ||
@@ -868,6 +878,7 @@ int32_t GameEngine::video_set_mode(int32_t mode) {
     }
   }
   if (gameplay_mode) {
+    mission_drawable_unavailable_ = false;
     mission_last_live_vmode_ = mode;
     mission_last_live_drawable_w_ = mission_admitted_drawable_w_;
     mission_last_live_drawable_h_ = mission_admitted_drawable_h_;
