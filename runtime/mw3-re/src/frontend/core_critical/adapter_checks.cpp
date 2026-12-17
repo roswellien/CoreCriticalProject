@@ -6279,9 +6279,23 @@ void check_mission_target_transaction() {
               "Twice-failing mission target preparation did not roll back cleanly");
       require(renderer.reserved_target_faults_for_test() == 2,
               "Both failed target allocations must hold a live reservation");
+      require(renderer.first_target_failure_recorded_for_test() &&
+                  renderer.first_target_failure_kind_for_test() == TargetFaultKind::resize &&
+                  renderer.zoom_vram_stats().target_failures >= 2 &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                              "out_of_device_memory") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 2 &&
+                  renderer.target_transaction_log_count_for_test() == 1 &&
+                  renderer.last_target_failure_size_known_for_test() &&
+                  renderer.last_target_failure_heap_known_for_test() &&
+                  renderer.target_alloc_log_count_for_test() > 0,
+              "Target transaction failures did not retain first failure, terminal outcome, and totals");
+      const auto alloc_logs_before_briefing = renderer.target_alloc_log_count_for_test();
       renderer.set_preload_fault({});
       renderer.render(briefing, false, false);
       renderer.settle();
+      require(renderer.target_alloc_log_count_for_test() == alloc_logs_before_briefing,
+              "Repeated identical briefing extent grew distinct target allocation logs");
     }
 
     // Target framebuffer OOM (twice failing) rolls back cleanly, non-OOM
@@ -6364,7 +6378,9 @@ void check_mission_target_transaction() {
                   !renderer.mission_heap_budget_active() &&
                   renderer.pending_device_local_bytes() == 0 &&
                   renderer.live_allocation_count() == base_allocs &&
-                  renderer.tracked_device_local_bytes() == base_bytes,
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(), "error") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 1,
               "Non-OOM mission target error was swallowed or leaked partial resources");
     }
 
@@ -6388,11 +6404,133 @@ void check_mission_target_transaction() {
                   renderer.raster_height() == base_rh &&
                   renderer.pending_device_local_bytes() == 0 &&
                   renderer.live_allocation_count() == base_allocs &&
-                  renderer.tracked_device_local_bytes() == base_bytes,
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(), "failed") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 2,
               "Failed target resize did not preserve the active raster or leaked allocations");
       renderer.render(briefing, false, false);
       renderer.settle();
     }
+  }
+
+  // 1b. Candidate framebuffer OOM: twice-failing typed rollback, rate-limited
+  // repeat terminal logging, unknown size/heap flags, non-OOM propagation, and
+  // single-OOM retry-once success with diagnostic outcome reporting.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto base_allocs = renderer.live_allocation_count();
+    const auto base_bytes = renderer.tracked_device_local_bytes();
+    const auto base_rw = renderer.raster_width();
+    const auto base_rh = renderer.raster_height();
+    const auto mission_cfg = renderer.mission_target_config(true);
+
+    PreloadFaultInjection fb_oom{};
+    fb_oom.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_oom.fail_next_target_allocations = 2;
+    fb_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fb_oom);
+    const auto prep1 = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep1 == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                !renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                renderer.raster_height() == base_rh &&
+                renderer.first_target_failure_recorded_for_test() &&
+                renderer.first_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                renderer.last_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                !renderer.last_target_failure_size_known_for_test() &&
+                !renderer.last_target_failure_heap_known_for_test() &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "out_of_device_memory") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 2,
+            "Twice-failing candidate framebuffer OOM did not roll back or report terminal diagnostics");
+
+    // Repeated failure within the rate-limit window increments totals without spamming logs.
+    fb_oom.fail_next_target_allocations = 2;
+    renderer.set_preload_fault(fb_oom);
+    const auto prep2 = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep2 == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 4,
+            "Repeated candidate framebuffer OOM was not rate-limited after terminal result");
+
+    // Non-OOM candidate framebuffer error propagates without retry and preserves active targets.
+    PreloadFaultInjection fb_host{};
+    fb_host.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_host.fail_next_target_allocations = 1;
+    fb_host.injected_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    renderer.set_preload_fault(fb_host);
+    bool threw = false;
+    try {
+      (void)renderer.prepare_mission_targets(128, 96, mission_cfg);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    renderer.set_preload_fault({});
+    require(threw && !renderer.has_prepared_mission_targets() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                renderer.raster_height() == base_rh &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(), "error") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 1,
+            "Non-OOM candidate framebuffer error was swallowed or retried");
+    renderer.render(briefing, false, false);
+    renderer.settle();
+  }
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    renderer.set_preload_memory_block_cap_for_test(1);
+    renderer.begin_preload();
+    require(renderer.preload_texture(make_texture(0x10770002ULL)),
+            "Could not preload aged texture for candidate framebuffer retry check");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    renderer.advance_render_frames_for_test(301);
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    PreloadFaultInjection fb_retry{};
+    fb_retry.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_retry.fail_next_target_allocations = 1;
+    fb_retry.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fb_retry);
+    const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep == Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                !renderer.texture_resident(0x10770002ULL) &&
+                renderer.frontend_canvas() && renderer.raster_width() == 64 &&
+                renderer.raster_height() == 64 &&
+                renderer.first_target_failure_recorded_for_test() &&
+                renderer.first_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                !renderer.last_target_failure_size_known_for_test() &&
+                !renderer.last_target_failure_heap_known_for_test() &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "succeeded_after_retry") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 1,
+            "Single-OOM candidate framebuffer retry did not reclaim, succeed, and log terminal outcome");
   }
 
   // 2. Single OOM triggers one reclaim via free_unused_resources() and retries
@@ -6432,7 +6570,11 @@ void check_mission_target_transaction() {
                 renderer.pending_device_local_bytes() == 0 &&
                 !renderer.texture_resident(0x10770001ULL) &&
                 renderer.frontend_canvas() && renderer.raster_width() == 64 &&
-                renderer.raster_height() == 64,
+                renderer.raster_height() == 64 &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "succeeded_after_retry") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1,
             "Single-OOM mission target retry did not reclaim and succeed cleanly");
   }
 
@@ -6905,6 +7047,228 @@ void check_mission_target_transaction() {
                 generic_renderer.raster_width() == 128 &&
                 generic_renderer.raster_height() == 96,
             "Same-size try_resize_target did not consume retained mission targets");
+  }
+
+  // 6. Development-only optional upload cap parser, admission, unconstrained
+  // vs capped comparison, repeated zoom zero growth, flare depth snapshots,
+  // distance-fade backdrops, unaffected pixels and pass ordering (#1077).
+  {
+    const auto unset_cap = parse_zoom_cap_mib(nullptr);
+    require(!unset_cap.present && unset_cap.valid && unset_cap.mib == 0 &&
+                unset_cap.bytes == 0,
+            "Unset MW3_TEST_ZOOM_CAP_MIB must parse as inactive and valid");
+    const auto min_cap = parse_zoom_cap_mib("1");
+    require(min_cap.present && min_cap.valid && min_cap.mib == kMinZoomCapMiB &&
+                min_cap.bytes == 1048576ULL,
+            "Minimum MW3_TEST_ZOOM_CAP_MIB did not parse cleanly");
+    const auto mid_cap = parse_zoom_cap_mib("256");
+    require(mid_cap.present && mid_cap.valid && mid_cap.mib == 256ULL &&
+                mid_cap.bytes == 256ULL * 1024ULL * 1024ULL,
+            "Valid MW3_TEST_ZOOM_CAP_MIB did not convert to bytes");
+    const auto max_cap = parse_zoom_cap_mib("1048576");
+    require(max_cap.present && max_cap.valid && max_cap.mib == kMaxZoomCapMiB &&
+                max_cap.bytes == kMaxZoomCapMiB * 1024ULL * 1024ULL,
+            "Maximum MW3_TEST_ZOOM_CAP_MIB did not parse cleanly");
+    for (const char *bad : {"", "0", "-1", "+64", " 64", "64 ", "64m", "12.5",
+                            "1048577", "99999999999999999999999"}) {
+      const auto parsed = parse_zoom_cap_mib(bad);
+      require(parsed.present && !parsed.valid && parsed.mib == 0 && parsed.bytes == 0,
+              "Invalid MW3_TEST_ZOOM_CAP_MIB input was not rejected");
+    }
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    require(optional_upload_fits_cap(0, kMaxU64, kMaxU64, kMaxU64) &&
+                optional_upload_fits_cap(200, 100, 50, 50) &&
+                !optional_upload_fits_cap(200, 100, 50, 51) &&
+                !optional_upload_fits_cap(1000, kMaxU64, 0, 1) &&
+                !optional_upload_fits_cap(1000, 100, kMaxU64, 1),
+            "Optional upload cap preflight boundary or overflow check failed");
+
+#ifndef MW3_PACKAGE_BUILD
+    struct RestoreZoomEnv {
+      struct Entry {
+        const char *name;
+        std::optional<std::string> previous;
+      } entries[3];
+      RestoreZoomEnv() {
+        const std::array<const char *, 3> names{
+            "MW3_TEST_ZOOM_CAP_MIB", "MW3_TEST_ZOOM_STATS", "MW3_TEST_VRAM_BUDGET_MB"};
+        for (std::size_t i = 0; i < names.size(); ++i) {
+          entries[i].name = names[i];
+          if (const char *v = std::getenv(names[i]))
+            entries[i].previous = v;
+        }
+      }
+      ~RestoreZoomEnv() {
+        for (const auto &entry : entries)
+          local_light_test_env(entry.name, entry.previous ? entry.previous->c_str() : nullptr);
+      }
+    } restore_zoom_env;
+
+    local_light_test_env("MW3_TEST_VRAM_BUDGET_MB", "512");
+    local_light_test_env("MW3_TEST_ZOOM_CAP_MIB", "64");
+    local_light_test_env("MW3_TEST_ZOOM_STATS", "1");
+    const auto valid_bridge = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, {});
+    require(valid_bridge.test_vram_budget_mb == 512,
+            "MW3_TEST_VRAM_BUDGET_MB behavior changed under zoom cap env");
+
+    for (const char *bad_cap : {"0", "-5", "abc", "1048577"}) {
+      local_light_test_env("MW3_TEST_ZOOM_CAP_MIB", bad_cap);
+      bool rejected = false;
+      try {
+        (void)cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, {});
+      } catch (const std::runtime_error &) {
+        rejected = true;
+      }
+      require(rejected, "configure_bridge accepted invalid MW3_TEST_ZOOM_CAP_MIB");
+    }
+    local_light_test_env("MW3_TEST_ZOOM_CAP_MIB", nullptr);
+    for (const char *bad_stats : {"2", "yes"}) {
+      local_light_test_env("MW3_TEST_ZOOM_STATS", bad_stats);
+      bool rejected = false;
+      try {
+        (void)cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, {});
+      } catch (const std::runtime_error &) {
+        rejected = true;
+      }
+      require(rejected, "configure_bridge accepted invalid MW3_TEST_ZOOM_STATS");
+    }
+    local_light_test_env("MW3_TEST_ZOOM_STATS", nullptr);
+#endif
+
+    // Unconstrained vs capped optional uploads and repeated zoom under tight cap.
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, true, {}, false,
+                      make_config());
+    renderer.set_preload_memory_block_cap_for_test(1);
+    renderer.set_zoom_stats_enabled(true);
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready,
+            "Mission target preparation failed before capped zoom stress check");
+    auto main_scene = make_clear_scene(128, 96, false, 3);
+    renderer.begin_gameplay_world();
+    renderer.render(main_scene, false, false);
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    // Unconstrained optional preload succeeds cleanly.
+    renderer.begin_preload();
+    require(renderer.preload_texture(make_texture(0x10772001ULL)),
+            "Unconstrained optional preload texture failed");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    require(renderer.texture_resident(0x10772001ULL) &&
+                renderer.zoom_vram_stats().denied_optional_uploads == 0,
+            "Unconstrained optional preload did not complete without denials");
+
+    // Cap optional uploads at current residency so new optional uploads are
+    // denied cleanly without unhandled failures while zoom targets stay intact.
+    renderer.set_optional_upload_cap_bytes(renderer.tracked_device_local_bytes());
+    renderer.reset_preload();
+    renderer.begin_preload();
+    require(!renderer.preload_texture(make_texture(0x10772002ULL)) &&
+                renderer.preload_stopped() &&
+                renderer.preload_stop_info().reason == PreloadStopReason::budget_denied,
+            "Capped optional preload texture was not cleanly budget-denied");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    const auto denied_after_preload = renderer.zoom_vram_stats().denied_optional_uploads;
+    require(!renderer.texture_resident(0x10772002ULL) && denied_after_preload >= 1,
+            "Capped optional preload denial did not record skipped optional count");
+
+    // Play-time optional model upload under tight cap must deny cleanly without throwing.
+    auto play_model = std::make_shared<ModelGeometry>();
+    play_model->key = 0x10773001ULL;
+    play_model->hash = 1;
+    play_model->vertices.resize(3);
+    auto play_scene = make_clear_scene(128, 96, false, 3);
+    play_scene.model_warmup.push_back(play_model);
+    renderer.begin_gameplay_world();
+    renderer.render(play_scene, false, false);
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(!renderer.model_uploaded(play_model->key) &&
+                renderer.zoom_vram_stats().denied_optional_uploads > denied_after_preload,
+            "Capped play-time optional model upload was not cleanly denied");
+
+    // Warm the host-visible readback buffer before measuring zoom-cycle invariance.
+    auto warmup_readback = make_clear_scene(128, 96, false, 0);
+    warmup_readback.color.resize(128u * 96u);
+    warmup_readback.depth.resize(128u * 96u);
+    renderer.render(warmup_readback, false, true);
+    renderer.settle();
+
+    // Repeated zoom open/close cycles under cap: zero new target allocations,
+    // both flare depth inputs and distance-fade backdrops retained, unaffected
+    // pixels and pass ordering preserved.
+    const auto base_stats = renderer.zoom_vram_stats();
+    const auto base_live_allocs = renderer.live_allocation_count();
+    const auto base_tracked_bytes = renderer.tracked_device_local_bytes();
+    const auto base_gen = renderer.target_generation();
+    const std::array<float, 4> zoom_bounds{0.125f, 0.125f, 0.5f, 0.5f};
+
+    Scene zoom_pass{};
+    zoom_pass.width = 128;
+    zoom_pass.height = 96;
+    zoom_pass.has_depth = true;
+    Clear zoom_clear{};
+    zoom_clear.flags = 3;
+    zoom_clear.color[0] = 0.1f;
+    zoom_clear.color[1] = 0.9f;
+    zoom_clear.color[2] = 0.1f;
+    zoom_clear.color[3] = 1.f;
+    zoom_clear.z = 0.25f;
+    zoom_clear.rects.push_back({{16, 12}, {48, 36}});
+    zoom_pass.clears.push_back(zoom_clear);
+    zoom_pass.order.push_back({true, 0});
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+      renderer.begin_gameplay_world();
+      renderer.render(main_scene, false, false);
+      renderer.capture_zoom_flare_depth(true, zoom_bounds);
+      renderer.render(zoom_pass, false, false);
+      renderer.capture_zoom_flare_depth(false, zoom_bounds);
+      renderer.settle();
+      require(renderer.flare_zoom_ready_for_test() &&
+                  renderer.zoom_vram_stats().both_depth_snapshots_valid &&
+                  renderer.distance_fade_backdrops_valid_for_test(),
+              "Capped zoom cycle lost flare depth snapshots or distance-fade backdrops");
+      renderer.end_gameplay_world();
+      renderer.settle();
+
+      auto readback = warmup_readback;
+      renderer.render(readback, false, true);
+      renderer.settle();
+      require(readback.color.size() == 128u * 96u,
+              "Capped zoom readback returned unexpected pixel count");
+      const std::uint16_t inside_zoom = readback.color[24u * 128u + 32u];
+      const std::uint16_t outside_zoom = readback.color[80u * 128u + 100u];
+      const unsigned inside_g = (inside_zoom >> 5) & 0x3fu;
+      const unsigned outside_g = (outside_zoom >> 5) & 0x3fu;
+      const unsigned outside_b = outside_zoom & 0x1fu;
+      require(inside_zoom != outside_zoom && inside_g > 45u &&
+                  outside_g < 30u && outside_b >= 10u,
+              "Capped zoom pass ordering or unaffected pixels were corrupted");
+
+      // Closing transition frame (no zoom capture).
+      renderer.begin_gameplay_world();
+      renderer.render(main_scene, false, false);
+      renderer.end_gameplay_world();
+      renderer.settle();
+    }
+
+    const auto final_stats = renderer.zoom_vram_stats();
+    require(final_stats.zoom_open_transitions == 3 &&
+                final_stats.zoom_close_transitions == 3 &&
+                final_stats.zoom_target_alloc_growth == 0 &&
+                final_stats.zoom_allocs_unchanged &&
+                final_stats.target_allocations == base_stats.target_allocations &&
+                final_stats.both_depth_snapshots_valid &&
+                final_stats.peak_tracked_device_local_bytes >= base_tracked_bytes &&
+                renderer.live_allocation_count() == base_live_allocs &&
+                renderer.tracked_device_local_bytes() == base_tracked_bytes &&
+                renderer.target_generation() == base_gen,
+            "Repeated zoom under constrained VRAM grew allocations or broke stats");
   }
 
   std::fprintf(stderr, "check_mission_target_transaction: passed\n");
