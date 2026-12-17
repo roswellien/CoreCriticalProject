@@ -1,12 +1,16 @@
 #include "frontend/core_critical/native_staging_budget.hpp"
 #include "frontend/core_critical/render_worker.hpp"
+#include "frontend/sdl/frame_trace_output.h"
+#include "platform/frame_trace.h"
 
 #include <atomic>
-#include <thread>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -220,6 +224,410 @@ void timed_present_wait() {
             "Timed worker wait missed a released job");
 }
 
+namespace {
+namespace ft = cc_mw3_re::frame_trace;
+
+struct FakeClockState {
+    std::atomic<std::uint64_t> host_ticks{1000u};
+    std::uint64_t host_step = 10u;
+    std::atomic<std::uint64_t> kernel_ticks{500u};
+    std::atomic<std::uint64_t> user_ticks{800u};
+    std::uint64_t kernel_step = 20u;
+    std::uint64_t user_step = 30u;
+    std::atomic<std::uint64_t> host_calls{0u};
+    std::atomic<std::uint64_t> thread_calls{0u};
+    bool fail_host = false;
+    bool fail_thread = false;
+    bool backwards_host = false;
+};
+
+bool fake_host_now(void *ctx, std::uint64_t *out_ticks) noexcept {
+    auto *state = static_cast<FakeClockState *>(ctx);
+    state->host_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (state->fail_host) {
+        return false;
+    }
+    if (state->backwards_host) {
+        *out_ticks = state->host_ticks.fetch_sub(state->host_step, std::memory_order_relaxed);
+        return true;
+    }
+    *out_ticks = state->host_ticks.fetch_add(state->host_step, std::memory_order_relaxed);
+    return true;
+}
+
+bool fake_thread_time(void *ctx, ft::ThreadTimeSample *out) noexcept {
+    auto *state = static_cast<FakeClockState *>(ctx);
+    state->thread_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (state->fail_thread) {
+        return false;
+    }
+    out->kernel_ticks =
+        state->kernel_ticks.fetch_add(state->kernel_step, std::memory_order_relaxed);
+    out->user_ticks = state->user_ticks.fetch_add(state->user_step, std::memory_order_relaxed);
+    out->flags = ft::to_mask(ft::SampleFlags::CoarseGranularity);
+    return true;
+}
+
+ft::ClockSource make_fake_clock(FakeClockState &state) noexcept {
+    ft::ClockSource cs{};
+    cs.context = &state;
+    cs.host_now = &fake_host_now;
+    cs.thread_time = &fake_thread_time;
+    cs.host_frequency_hz = 10000000ULL;
+    cs.thread_time_frequency_hz = 10000000ULL;
+    cs.host_flags = 0u;
+    cs.thread_time_flags = ft::to_mask(ft::SampleFlags::CoarseGranularity);
+    return cs;
+}
+
+struct VectorSink {
+    std::vector<std::uint8_t> bytes;
+    std::size_t max_bytes = ~std::size_t{0};
+    bool fail_on_limit = false;
+};
+
+bool vector_write_sink(void *ctx, const std::uint8_t *data, std::size_t size,
+                       std::size_t *out_written) noexcept {
+    auto *sink = static_cast<VectorSink *>(ctx);
+    const std::size_t room =
+        sink->bytes.size() < sink->max_bytes ? (sink->max_bytes - sink->bytes.size()) : 0u;
+    const std::size_t to_copy = size < room ? size : room;
+    try {
+        sink->bytes.insert(sink->bytes.end(), data, data + to_copy);
+    } catch (...) {
+        *out_written = 0u;
+        return false;
+    }
+    *out_written = to_copy;
+    if (to_copy < size && sink->fail_on_limit) {
+        return false;
+    }
+    return to_copy == size;
+}
+
+void frame_trace_disabled_and_fp_state() {
+    require(!ft::is_enabled(), "Frame trace should be disabled by default");
+    {
+        ft::ScopedEvent disabled_scope(ft::EventKind::Frame, true);
+        require(!disabled_scope.active() && disabled_scope.event_id() == 0u,
+                "Disabled ScopedEvent should not activate");
+    }
+
+    FakeClockState fake{};
+    ft::Recorder recorder(16u, make_fake_clock(fake));
+    std::fenv_t saved{};
+    std::fegetenv(&saved);
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+    const unsigned original_mxcsr = _mm_getcsr();
+#endif
+    std::fesetround(FE_DOWNWARD);
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+    const unsigned current_mxcsr = _mm_getcsr();
+    _mm_setcsr(current_mxcsr ^ (1U << 15));
+    const unsigned expected_mxcsr = _mm_getcsr();
+#endif
+    {
+        ft::ScopedEvent ev(ft::EventKind::Scope, true, &recorder);
+        ft::FrameModelAggregator agg;
+        agg.add_sample(100u, 125u);
+        agg.add_sample(130u, 170u);
+        agg.flush(&recorder, 42u);
+    }
+    const int rounding_after = std::fegetround();
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+    const unsigned mxcsr_after = _mm_getcsr();
+#endif
+    std::fesetenv(&saved);
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+    _mm_setcsr(original_mxcsr);
+    require((mxcsr_after & (1U << 15)) == (expected_mxcsr & (1U << 15)),
+            "Frame trace altered SSE MXCSR state");
+#endif
+    require(rounding_after == FE_DOWNWARD, "Frame trace altered FP rounding state");
+    recorder.finalize();
+    require(!recorder.is_invalid() && recorder.published_record_count() == 2u,
+            "FP preservation trace run did not record expected events");
+}
+
+void frame_trace_overflow_and_unavailable_clocks() {
+    FakeClockState fake{};
+    ft::Recorder overflow_rec(4u, make_fake_clock(fake));
+    for (int i = 0; i < 10; ++i) {
+        ft::ScopedEvent ev(ft::EventKind::Scope, false, &overflow_rec);
+    }
+    overflow_rec.finalize();
+    require(overflow_rec.has_overflow() && overflow_rec.is_invalid() &&
+                overflow_rec.published_record_count() == 4u && overflow_rec.dropped_count() == 6u,
+            "Overflow did not set sticky invalid flag and drop excess records");
+
+    VectorSink sink{};
+    const ft::OutputResult out = ft::serialize_trace(overflow_rec, &vector_write_sink, &sink);
+    require(!out.ok && out.status == ft::OutputStatus::RecorderInvalid &&
+                out.bytes_written == ft::kFileHeaderBytes + 4u * ft::kRecordBytes + ft::kFileFooterBytes,
+            "Overflowed trace serialization did not report invalid status");
+
+    ft::DecodedTrace decoded{};
+    require(ft::decode_trace_bytes(sink.bytes.data(), sink.bytes.size(), decoded) ==
+                    ft::DecodeStatus::Ok &&
+                !decoded.trace_valid &&
+                decoded.footer.completion_state == ft::kCompletionInvalidMagic &&
+                decoded.footer.dropped_count == 6u &&
+                (decoded.footer.session_flags & ft::to_mask(ft::SessionFlags::Overflow)) != 0u &&
+                (decoded.footer.session_flags & ft::to_mask(ft::SessionFlags::Invalid)) != 0u,
+            "Decoded overflow trace was not unmistakably marked invalid");
+
+    // Unavailable clocks (null callbacks / zero frequency).
+    ft::Recorder no_clock_rec(4u, ft::ClockSource{});
+    { ft::ScopedEvent ev(ft::EventKind::Scope, true, &no_clock_rec); }
+    no_clock_rec.finalize();
+    require((no_clock_rec.session_flags() & ft::to_mask(ft::SessionFlags::ClockUnavailable)) != 0u &&
+                no_clock_rec.published_record_count() == 1u &&
+                (no_clock_rec.records()[0].flags &
+                 ft::to_mask(ft::SampleFlags::UnsupportedClock)) != 0u &&
+                (no_clock_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::Uncertain)) != 0u,
+            "Unavailable clock was not reported as unsupported and uncertain");
+
+    // Failing clock read callbacks.
+    FakeClockState failing{};
+    failing.fail_host = true;
+    failing.fail_thread = true;
+    ft::Recorder failing_rec(4u, make_fake_clock(failing));
+    { ft::ScopedEvent ev(ft::EventKind::Scope, true, &failing_rec); }
+    failing_rec.finalize();
+    require(failing_rec.published_record_count() == 1u &&
+                (failing_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::ClockReadFailed)) !=
+                    0u &&
+                (failing_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::Uncertain)) != 0u,
+            "Failing clock callback was not flagged as uncertain");
+}
+
+void frame_trace_schema_round_trip_and_partial_output() {
+    auto verify_schema = [](const auto &schema, std::size_t expected_total) {
+        std::size_t cursor = 0u;
+        for (const auto &field : schema) {
+            require(field.name != nullptr && field.unit != nullptr && field.offset == cursor,
+                    "Schema descriptor offset discontinuity");
+            cursor += field.size;
+        }
+        require(cursor == expected_total, "Schema descriptor size mismatch");
+    };
+    verify_schema(ft::kHeaderSchema, ft::kFileHeaderBytes);
+    verify_schema(ft::kRecordSchema, ft::kRecordBytes);
+    verify_schema(ft::kFooterSchema, ft::kFileFooterBytes);
+
+    FakeClockState fake{};
+    ft::Recorder recorder(16u, make_fake_clock(fake));
+    {
+        ft::ScopedContext ctx(77u, 12u, 34u, ft::ThreadRole::RenderWorker);
+        ft::ScopedEvent e1(ft::EventKind::WorkerExecute, true, &recorder, 5u, 6u);
+        ft::ScopedEvent e2(ft::EventKind::VulkanSubmit, false, &recorder, 7u, 8u);
+    }
+    recorder.finalize();
+
+    VectorSink full_sink{};
+    const ft::OutputResult full_res = ft::serialize_trace(recorder, &vector_write_sink, &full_sink);
+    require(full_res.ok && full_res.status == ft::OutputStatus::Ok,
+            "Valid trace serialization failed");
+
+    ft::DecodedTrace decoded{};
+    require(ft::decode_trace_bytes(full_sink.bytes.data(), full_sink.bytes.size(), decoded) ==
+                ft::DecodeStatus::Ok,
+            "Round-trip decode failed");
+    require(decoded.trace_valid && decoded.header.schema_version == ft::kSchemaVersion &&
+                decoded.header.byte_order == ft::kLittleEndianMarker &&
+                decoded.header.host_frequency_hz == 10000000ULL &&
+                decoded.header.coverage_mask == ft::to_mask(ft::CoverageFlags::CpuOnly) &&
+                decoded.footer.record_count == 2u && decoded.footer.dropped_count == 0u &&
+                decoded.footer.completion_state == ft::kCompletionValidMagic &&
+                decoded.records.size() == 2u,
+            "Round-trip header/footer mismatch");
+    for (std::size_t i = 0u; i < 2u; ++i) {
+        require(std::memcmp(&decoded.records[i], &recorder.records()[i], sizeof(ft::TraceRecord)) ==
+                    0,
+                "Round-trip record payload mismatch");
+    }
+
+    // Partial write / truncation must fail unmistakably.
+    VectorSink partial_sink{};
+    partial_sink.max_bytes = ft::kFileHeaderBytes + ft::kRecordBytes / 2u;
+    partial_sink.fail_on_limit = true;
+    const ft::OutputResult partial_res =
+        ft::serialize_trace(recorder, &vector_write_sink, &partial_sink);
+    require(!partial_res.ok && partial_res.status == ft::OutputStatus::PartialWrite &&
+                partial_res.diagnostic != nullptr,
+            "Partial write did not report PartialWrite status");
+    ft::DecodedTrace partial_decoded{};
+    const ft::DecodeStatus partial_status = ft::decode_trace_bytes(
+        partial_sink.bytes.data(), partial_sink.bytes.size(), partial_decoded);
+    require(partial_status != ft::DecodeStatus::Ok && !partial_decoded.trace_valid,
+            "Truncated partial output was not rejected by decoder");
+
+    // Single-byte truncation of a valid file must also fail decoding.
+    ft::DecodedTrace truncated_decoded{};
+    require(ft::decode_trace_bytes(full_sink.bytes.data(), full_sink.bytes.size() - 1u,
+                                   truncated_decoded) == ft::DecodeStatus::MissingOrCorruptFooter,
+            "Single-byte truncated trace was not rejected");
+}
+
+#ifdef _WIN32
+void frame_trace_windows_desktop_output() {
+    const ft::ClockSource win_clocks = ft::make_windows_clock_source();
+    require(win_clocks.host_now != nullptr && win_clocks.host_frequency_hz > 0u &&
+                win_clocks.thread_time != nullptr &&
+                win_clocks.thread_time_frequency_hz == 10000000ULL &&
+                (win_clocks.thread_time_flags & ft::to_mask(ft::SampleFlags::CoarseGranularity)) !=
+                    0u &&
+                (win_clocks.thread_time_flags & ft::to_mask(ft::SampleFlags::Uncertain)) != 0u,
+            "Windows clock source did not initialize QPC and coarse thread time");
+
+    wchar_t temp_root[MAX_PATH]{};
+    const DWORD temp_len = GetTempPathW(MAX_PATH, temp_root);
+    require(temp_len > 0u && temp_len < MAX_PATH, "GetTempPathW failed");
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    std::wstring unique_dir(temp_root);
+    if (!unique_dir.empty() && unique_dir.back() != L'\\') {
+        unique_dir.push_back(L'\\');
+    }
+    unique_dir += L"mw3_ft_test_";
+    unique_dir += std::to_wstring(GetCurrentProcessId());
+    unique_dir += L"_";
+    unique_dir += std::to_wstring(static_cast<unsigned long long>(qpc.QuadPart));
+    require(CreateDirectoryW(unique_dir.c_str(), nullptr) != 0,
+            "Failed to create fresh local temp directory for trace test");
+
+    const std::wstring trace_file_path = unique_dir + L"\\" + ft::kFixedTraceFileNameWide;
+    struct TempCleanup {
+        std::wstring file;
+        std::wstring dir;
+        ~TempCleanup() {
+            DeleteFileW(file.c_str());
+            RemoveDirectoryW(dir.c_str());
+        }
+    } cleanup{trace_file_path, unique_dir};
+
+    require(ft::win32_detail::is_allowed_local_drive_type(DRIVE_FIXED) &&
+                ft::win32_detail::is_allowed_local_drive_type(DRIVE_REMOVABLE) &&
+                ft::win32_detail::is_allowed_local_drive_type(DRIVE_RAMDISK) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_REMOTE) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_UNKNOWN) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_NO_ROOT_DIR) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_CDROM),
+            "Local drive type acceptance policy mismatch");
+
+    {
+        auto fake_remote = [](const wchar_t *) noexcept -> UINT { return DRIVE_REMOTE; };
+        ft::TraceOutputFile remote_out;
+        const ft::OutputResult rem =
+            remote_out.preflight_with_drive_type(unique_dir.c_str(), fake_remote);
+        require(!rem.ok && rem.status == ft::OutputStatus::InvalidDirectory && !remote_out.is_open() &&
+                    GetFileAttributesW(trace_file_path.c_str()) == INVALID_FILE_ATTRIBUTES,
+                "Fake DRIVE_REMOTE was not rejected without creating output");
+
+        const wchar_t *bad_paths[] = {
+            nullptr,          L"",           L"C:",           L"C:rel",
+            L"rel",           L"\\root",     L"/root",        L"\\\\srv\\sh",
+            L"//srv/sh",      L"\\/srv/sh",  L"/\\srv\\sh",   L"\\\\?\\C:\\",
+            L"\\\\.\\C:\\",   L"C:\\\\a",    L"C:\\a\\\\b",   L"C:\\a\\..",
+            L"C:\\a\\.",      L"C:\\a.",     L"C:\\a ",       L"C:\\a:s",
+            L"C:\\a*b",
+        };
+        for (const wchar_t *bad : bad_paths) {
+            ft::TraceOutputFile bad_out;
+            const ft::OutputResult res = bad_out.preflight(bad);
+            require(!res.ok && res.status == ft::OutputStatus::InvalidDirectory && !bad_out.is_open(),
+                    "Unsafe or ambiguous Windows trace directory path was not rejected");
+        }
+    }
+
+    ft::TraceOutputFile out_file;
+    const ft::OutputResult preflight = out_file.preflight(unique_dir.c_str());
+    require(preflight.ok && preflight.status == ft::OutputStatus::Ok && out_file.is_open(),
+            "Windows trace preflight failed in fresh directory");
+
+    // Collision while exclusive handle is open must fail and not overwrite.
+    ft::TraceOutputFile colliding_open;
+    const ft::OutputResult collide1 = colliding_open.preflight(unique_dir.c_str());
+    require(!collide1.ok && collide1.status == ft::OutputStatus::Collision,
+            "Open-file collision was not rejected");
+
+    ft::Recorder recorder(16u, win_clocks);
+    {
+        ft::ScopedContext ctx(1u, 1u, 0u, ft::ThreadRole::Main);
+        ft::ScopedEvent ev(ft::EventKind::Frame, true, &recorder);
+        std::atomic<std::uint64_t> spin{0u};
+        for (std::uint64_t i = 0u; i < 10000u; ++i) {
+            spin.fetch_add(i, std::memory_order_relaxed);
+        }
+    }
+    recorder.finalize();
+
+    const ft::OutputResult write_res = out_file.write_and_close(recorder);
+    require(write_res.ok && write_res.status == ft::OutputStatus::Ok && !out_file.is_open(),
+            "Windows trace write_and_close failed");
+
+    // Collision after close must still fail and never overwrite.
+    ft::TraceOutputFile colliding_closed;
+    const ft::OutputResult collide2 = colliding_closed.preflight(unique_dir.c_str());
+    require(!collide2.ok && collide2.status == ft::OutputStatus::Collision,
+            "Existing-file collision was not rejected");
+
+    // Read back from disk and round-trip decode.
+    HANDLE reader = CreateFileW(trace_file_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(reader != INVALID_HANDLE_VALUE, "Failed to reopen written trace file");
+    LARGE_INTEGER file_size{};
+    const BOOL got_size = GetFileSizeEx(reader, &file_size);
+    std::vector<std::uint8_t> disk_bytes;
+    if (got_size && file_size.QuadPart > 0) {
+        disk_bytes.resize(static_cast<std::size_t>(file_size.QuadPart));
+        DWORD bytes_read = 0u;
+        const BOOL read_ok =
+            ReadFile(reader, disk_bytes.data(), static_cast<DWORD>(disk_bytes.size()), &bytes_read,
+                     nullptr);
+        CloseHandle(reader);
+        require(read_ok && bytes_read == disk_bytes.size(), "Failed to read trace file bytes");
+    } else {
+        CloseHandle(reader);
+        throw std::runtime_error("Written trace file was empty");
+    }
+
+    ft::DecodedTrace decoded{};
+    require(ft::decode_trace_bytes(disk_bytes.data(), disk_bytes.size(), decoded) ==
+                    ft::DecodeStatus::Ok &&
+                decoded.trace_valid && decoded.header.host_frequency_hz == win_clocks.host_frequency_hz &&
+                decoded.records.size() == 1u,
+            "Windows disk round-trip decode failed");
+
+    {
+        ft::TraceOutputFile file_as_dir;
+        const ft::OutputResult not_dir = file_as_dir.preflight(trace_file_path.c_str());
+        require(!not_dir.ok && not_dir.status == ft::OutputStatus::InvalidDirectory &&
+                    !file_as_dir.is_open(),
+                "Regular file path was not rejected as write directory");
+
+        const std::wstring sub_dir = unique_dir + L"\\slash_sub";
+        require(CreateDirectoryW(sub_dir.c_str(), nullptr) != 0,
+                "Failed to create subdir for slash separator test");
+        const std::wstring sub_trace = sub_dir + L"\\" + ft::kFixedTraceFileNameWide;
+        TempCleanup sub_cleanup{sub_trace, sub_dir};
+        std::wstring slash_path = sub_dir;
+        for (wchar_t &ch : slash_path) {
+            if (ch == L'\\') {
+                ch = L'/';
+            }
+        }
+        slash_path.push_back(L'/');
+        ft::TraceOutputFile slash_out;
+        const ft::OutputResult slash_res = slash_out.preflight(slash_path.c_str());
+        require(slash_res.ok && slash_res.status == ft::OutputStatus::Ok && slash_out.is_open(),
+                "Legitimate absolute path with forward and trailing slashes failed preflight");
+        slash_out.close();
+    }
+}
+#endif
+} // namespace
+
 int main() {
     try {
         native_staging_bounds();
@@ -230,7 +638,14 @@ int main() {
         failure_cancels_barrier();
         numbered_wait();
         timed_present_wait();
+        frame_trace_disabled_and_fp_state();
+        frame_trace_overflow_and_unavailable_clocks();
+        frame_trace_schema_round_trip_and_partial_output();
+#ifdef _WIN32
+        frame_trace_windows_desktop_output();
+#endif
         std::puts("Render worker ownership, bounds, FP and failure checks passed");
+        std::puts("Frame trace portable and desktop output checks passed");
         return 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "%s\n", error.what());
