@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -75,6 +76,13 @@ enum class SampleFlags : std::uint32_t {
     ClockReadFailed = 1u << 4,
     WrappedOrNonMonotonic = 1u << 5,
     ThreadTimeSampled = 1u << 6,
+    GpuTimestampUnavailable = 1u << 7,
+    CalibrationMissing = 1u << 8,
+    CalibrationDrift = 1u << 9,
+    CoverageGap = 1u << 10,
+    DeviceLost = 1u << 11,
+    QueryPoolExhausted = 1u << 12,
+    Suboptimal = 1u << 13,
 };
 
 enum class SessionFlags : std::uint32_t {
@@ -293,7 +301,13 @@ class Recorder {
     std::uint32_t session_flags() const noexcept {
         return session_flags_.load(std::memory_order_acquire);
     }
-    std::uint32_t coverage_mask() const noexcept { return coverage_mask_; }
+    std::uint32_t coverage_mask() const noexcept {
+        return coverage_mask_.load(std::memory_order_acquire);
+    }
+    void add_coverage_flags(std::uint32_t mask) noexcept {
+        coverage_mask_.fetch_or(mask, std::memory_order_release);
+    }
+    void add_coverage(CoverageFlags flag) noexcept { add_coverage_flags(to_mask(flag)); }
     const ClockSource &clock_source() const noexcept { return clocks_; }
     std::uint64_t session_begin_tick() const noexcept { return session_begin_tick_; }
     std::uint64_t session_end_tick() const noexcept { return session_end_tick_; }
@@ -477,7 +491,7 @@ class Recorder {
   private:
     ClockSource clocks_{};
     std::size_t capacity_ = 0u;
-    std::uint32_t coverage_mask_ = 0u;
+    std::atomic<std::uint32_t> coverage_mask_{0u};
     [[maybe_unused]] std::uint32_t reserved_pad_ = 0u;
     TraceRecord *records_ = nullptr;
     std::uint64_t session_begin_tick_ = 0u;
@@ -493,6 +507,44 @@ class Recorder {
 
 static_assert(sizeof(Recorder) <= kMetadataReserveBytes,
               "Recorder metadata must fit within reserved metadata budget");
+
+struct TraceCompleteness {
+    bool clock_unavailable = false;
+    bool missing_gpu_timestamps = false;
+    bool gpu_timestamp_unavailable = false;
+    bool calibration_missing = false;
+    bool coverage_gap = false;
+
+    constexpr bool is_incomplete() const noexcept {
+        return clock_unavailable || missing_gpu_timestamps || gpu_timestamp_unavailable ||
+               calibration_missing || coverage_gap;
+    }
+};
+
+inline TraceCompleteness inspect_trace_completeness(const Recorder &recorder) noexcept {
+    TraceCompleteness out{};
+    out.clock_unavailable =
+        (recorder.session_flags() & to_mask(SessionFlags::ClockUnavailable)) != 0u;
+    out.missing_gpu_timestamps =
+        (recorder.coverage_mask() & to_mask(CoverageFlags::GpuTimestamps)) == 0u;
+    if (recorder.is_finalized() && recorder.records() != nullptr) {
+        const TraceRecord *recs = recorder.records();
+        const std::size_t count = recorder.published_record_count();
+        for (std::size_t i = 0u; i < count; ++i) {
+            const std::uint32_t flags = recs[i].flags;
+            if ((flags & to_mask(SampleFlags::CoverageGap)) != 0u) {
+                out.coverage_gap = true;
+            }
+            if ((flags & to_mask(SampleFlags::CalibrationMissing)) != 0u) {
+                out.calibration_missing = true;
+            }
+            if ((flags & to_mask(SampleFlags::GpuTimestampUnavailable)) != 0u) {
+                out.gpu_timestamp_unavailable = true;
+            }
+        }
+    }
+    return out;
+}
 
 // Single inline shared active-recorder slot across all translation units (C++17).
 inline std::atomic<Recorder *> &active_recorder_slot() noexcept {
@@ -751,5 +803,7 @@ class FrameModelAggregator {
     std::uint32_t call_count_ = 0u;
     std::uint32_t flags_ = 0u;
 };
+
+#include "frame_trace_gpu.inc"
 
 } // namespace cc_mw3_re::frame_trace

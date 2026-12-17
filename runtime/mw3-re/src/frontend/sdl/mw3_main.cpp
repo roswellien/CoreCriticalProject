@@ -1524,6 +1524,19 @@ class FrameTraceSession {
       published_ = false;
       main_role_.reset();
       recorder_->finalize();
+      const auto completeness = ft::inspect_trace_completeness(*recorder_);
+      if (completeness.is_incomplete()) {
+        std::fprintf(stderr,
+                     "mw3: frame trace warning: incomplete trace coverage ("
+                     "clock_unavailable=%u, missing_gpu_timestamps=%u, "
+                     "gpu_timestamp_unavailable=%u, calibration_missing=%u, "
+                     "coverage_gap=%u)\n",
+                     completeness.clock_unavailable ? 1u : 0u,
+                     completeness.missing_gpu_timestamps ? 1u : 0u,
+                     completeness.gpu_timestamp_unavailable ? 1u : 0u,
+                     completeness.calibration_missing ? 1u : 0u,
+                     completeness.coverage_gap ? 1u : 0u);
+      }
       const auto res = output_.write_and_close(*recorder_);
       if (!res.ok) std::fprintf(stderr, "mw3: frame trace warning: %s\n", res.diagnostic);
     } else {
