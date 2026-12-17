@@ -225,6 +225,11 @@ struct ProducerViewRestoreToken {
   bool active = false;
 };
 
+enum class MissionAdmission : uint8_t {
+  kReady,
+  kOutOfVideoMemory,
+};
+
 class Render3D {
  public:
   virtual ~Render3D() = default;
@@ -284,6 +289,42 @@ class Render3D {
   // Multiplayer and IA loads have a world even without a campaign identity.
   virtual void mission_scene_changed(const MissionIdentity& identity, bool) {
     mission_changed(identity);
+  }
+  // Prepares renderer state and required gameplay targets at the resolved
+  // gameplay dimensions before CoreState switches modes. Other backends inherit
+  // mission_scene_changed and admit the mission unchanged.
+  virtual MissionAdmission prepare_mission_scene(const MissionIdentity& identity,
+                                                 bool world_loaded,
+                                                 uint32_t gameplay_width,
+                                                 uint32_t gameplay_height) {
+    (void)gameplay_width;
+    (void)gameplay_height;
+    mission_scene_changed(identity, world_loaded);
+    return MissionAdmission::kReady;
+  }
+  // Prepares renderer state and required gameplay targets for a prospective or
+  // actual drawable pixel size. Zero drawable dimensions fall back to the
+  // renderer's current drawable. Default delegates to prepare_mission_scene().
+  virtual MissionAdmission prepare_mission_scene_for_drawable(
+      const MissionIdentity& identity, bool world_loaded,
+      uint32_t gameplay_width, uint32_t gameplay_height,
+      uint32_t drawable_width, uint32_t drawable_height) {
+    (void)drawable_width;
+    (void)drawable_height;
+    return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+  }
+  // Discards any tentative/speculative mission target set staged for an
+  // uncommitted resize while preserving the last active or parked working set.
+  virtual void discard_pending_mission_targets() {}
+  // True when mandatory mission targets could not be reserved or rebuilt after
+  // a device/target-generation invalidation, leaving no valid mission targets
+  // until the engine unwinds cleanly at a safe frame boundary.
+  virtual bool mission_targets_unusable() const noexcept { return false; }
+  // Signals whether subsequent producer clear/canvas work belongs to a frontend
+  // menu/movie canvas rather than mission gameplay, returning the prior state.
+  virtual bool set_frontend_canvas(bool active) {
+    (void)active;
+    return false;
   }
   // The Mech Lab preview: a briefing loads its mission before the Lab opens, but the
   // chassis on the turntable is not part of that mission's scene. While this is on, a
@@ -429,6 +470,36 @@ class Render3D {
   virtual bool hold_frame() { return false; }
   virtual bool restore_frame() { return false; }
   virtual void drop_frame() {}
+};
+
+// Scopes non-gameplay frontend canvas work (menus, movies, non-gameplay mode
+// transition clears). Call restore() on normal exit so flush/worker errors
+// propagate; unwinding restores the prior scope without throwing.
+class FrontendCanvasScope {
+ public:
+  FrontendCanvasScope(Render3D* render, bool active)
+      : render_(active ? render : nullptr) {
+    if (render_) previous_ = render_->set_frontend_canvas(true);
+  }
+  void restore() {
+    if (Render3D* render = std::exchange(render_, nullptr)) {
+      render->set_frontend_canvas(previous_);
+    }
+  }
+  ~FrontendCanvasScope() noexcept {
+    if (Render3D* render = std::exchange(render_, nullptr)) {
+      try {
+        render->set_frontend_canvas(previous_);
+      } catch (...) {
+      }
+    }
+  }
+  FrontendCanvasScope(const FrontendCanvasScope&) = delete;
+  FrontendCanvasScope& operator=(const FrontendCanvasScope&) = delete;
+
+ private:
+  Render3D* render_ = nullptr;
+  bool previous_ = false;
 };
 
 // Ours (#507): an AI arena match's chosen time of day, as the campaign mission

@@ -7557,6 +7557,294 @@ void check_mission_target_transaction() {
   std::fprintf(stderr, "check_mission_target_transaction: passed\n");
 }
 
+void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
+  auto *window = SDL_CreateWindow(
+      "Core Critical menu handoff check", 160, 120,
+      SDL_WINDOW_HIDDEN |
+          (backend == sdlfe::RendererBackend::core_critical_wsi ? SDL_WINDOW_VULKAN : 0));
+  require(window != nullptr, SDL_GetError());
+  struct WindowGuard {
+    SDL_Window *handle;
+    ~WindowGuard() {
+      if (handle)
+        SDL_DestroyWindow(handle);
+    }
+  } guard{window};
+
+  int win_w = 0, win_h = 0;
+  require(SDL_GetWindowSizeInPixels(window, &win_w, &win_h) && win_w > win_h && win_h >= 32,
+          "Menu handoff check requires a 4:3 hidden window");
+
+  sdlfe::FrameShape menu_shape{};
+  menu_shape.frame_w = 1;
+  menu_shape.frame_h = 1;
+  menu_shape.fit = true;
+  const auto menu_fit = sdlfe::fit_rect(float(win_w), float(win_h), menu_shape);
+  const unsigned menu_w = unsigned(std::max(1.0f, menu_fit.w));
+  const unsigned menu_h = unsigned(std::max(1.0f, menu_fit.h));
+
+  sdlfe::FrameShape gameplay_shape{};
+  gameplay_shape.frame_w = 4;
+  gameplay_shape.frame_h = 3;
+  gameplay_shape.fit = true;
+  const auto gameplay_fit = sdlfe::fit_rect(float(win_w), float(win_h), gameplay_shape);
+  const unsigned gameplay_w = unsigned(std::max(1.0f, gameplay_fit.w));
+  const unsigned gameplay_h = unsigned(std::max(1.0f, gameplay_fit.h));
+  require(menu_w != gameplay_w || menu_h != gameplay_h,
+          "Menu handoff check requires distinct menu and gameplay target sizes");
+
+  const auto check_handoff = [&](bool render_thread, unsigned samples_x) {
+    sdlfe::CoreCriticalAssets assets{};
+    assets.render_thread = render_thread;
+    assets.world_scale_percent = samples_x == 1 ? 75 : 100;
+    assets.lens_flare_explicit = true;
+    assets.lens_flare = true;
+    sdlfe::CoreCriticalQuality quality{};
+    quality.antialiasing = samples_x == 1 ? "off" : "ssaa2";
+    auto renderer = cc_mw3_re::make_renderer(window, backend, quality, assets);
+    require(renderer && renderer->ok(), "Menu handoff check failed to create FrameRenderer");
+
+    sdlfe::FrameShape shape = menu_shape;
+    renderer->set_shape(&shape);
+
+    sdlfe::HudOptions hud_opts{};
+    hud_opts.mode = "original";
+    hud_opts.menu_background_renderer = "cpu";
+    sdlfe::SdlScreen2D screen(renderer.get(), hud_opts, window, &shape);
+
+    std::vector<std::uint16_t> menu_pixels(64u * 64u, 0x1234u);
+    std::vector<std::uint16_t> hud_pixels(64u * 64u, 0x07e0u);
+
+    // 1. Initial SDL menu frame establishes a frontend target at menu size.
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto initial = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(initial.frontend_canvas && initial.has_usable_targets &&
+                !initial.has_usable_mission_targets && !initial.has_prepared_mission_targets &&
+                initial.raster_width == samples_x * menu_w && initial.raster_height == menu_h,
+            "Initial SDL menu frame did not establish a frontend canvas at menu size");
+
+    // 2. Admit a mission at different-sized gameplay dimensions while still in menu shape.
+    platform::MissionIdentity mission{};
+    mission.world_index = 0;
+    mission.number = 1;
+    require(renderer->prepare_mission_scene_for_drawable(
+                mission, true, 4, 3, static_cast<uint32_t>(win_w),
+                static_cast<uint32_t>(win_h)) == platform::MissionAdmission::kReady,
+            "Mission admission failed before briefing menu frames");
+    const auto after_prep = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(after_prep.frontend_canvas && after_prep.has_prepared_mission_targets &&
+                !after_prep.has_usable_mission_targets &&
+                after_prep.raster_width == samples_x * menu_w && after_prep.raster_height == menu_h,
+            "Mission admission disturbed the active briefing frontend target");
+
+    // 3. Arm target allocation OOM fault, then present multiple SDL menu frames
+    // during briefing (exercising flush and recycled Scene reset) followed by
+    // the first gameplay draw + HUD overlay. Zero target reallocations may occur.
+    mw34::vkscene::PreloadFaultInjection no_alloc_fault{};
+    no_alloc_fault.fail_target_kind = mw34::vkscene::TargetFaultKind::resize;
+    no_alloc_fault.fail_next_target_allocations = 4;
+    no_alloc_fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, no_alloc_fault);
+
+    menu_pixels[0] ^= 0x001fu;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    menu_pixels[1] ^= 0x07e0u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_briefing = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_briefing.frontend_canvas &&
+                after_briefing.has_prepared_mission_targets &&
+                !after_briefing.has_usable_mission_targets &&
+                after_briefing.target_allocations == after_prep.target_allocations &&
+                after_briefing.raster_width == samples_x * menu_w && after_briefing.raster_height == menu_h,
+            "Briefing SDL menu frames allocated targets or lost the retained gameplay set");
+
+    shape = gameplay_shape;
+    renderer->set_viewport(0, 0, int(gameplay_w), int(gameplay_h));
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 16, 32, 48);
+    renderer->begin_scene();
+    const platform::TLVertex quad[4] = {
+        {0.0f, 0.0f, 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 0.0f, 0.0f},
+        {float(gameplay_w), 0.0f, 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 1.0f, 0.0f},
+        {float(gameplay_w), float(gameplay_h), 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 1.0f, 1.0f},
+        {0.0f, float(gameplay_h), 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 0.0f, 1.0f}};
+    platform::DrawState world_state{};
+    world_state.depth_write = true;
+    renderer->draw(platform::Primitive::kFan, quad, 4, world_state);
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    screen.overlay_16(hud_pixels.data(), 64, 64, 64 * 2, true, 0, nullptr, nullptr);
+    const auto after_handoff = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && !after_handoff.frontend_canvas &&
+                after_handoff.has_usable_mission_targets &&
+                !after_handoff.has_prepared_mission_targets &&
+                after_handoff.target_allocations == after_prep.target_allocations &&
+                after_handoff.target_generation > after_briefing.target_generation &&
+                after_handoff.raster_width == samples_x * gameplay_w &&
+                after_handoff.raster_height == gameplay_h,
+            "First gameplay handoff reallocated targets or failed to swap the retained mission set");
+
+    // 4. Equal-size pause menu under low memory reuses the current usable view
+    // without staging a second full menu target set.
+    menu_pixels[2] ^= 0xf800u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_equal_pause = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() &&
+                after_equal_pause.has_usable_mission_targets &&
+                after_equal_pause.target_allocations == after_prep.target_allocations &&
+                after_equal_pause.raster_width == samples_x * gameplay_w &&
+                after_equal_pause.raster_height == gameplay_h,
+            "Equal-size menu frame allocated a second full target set under low memory");
+
+    // 4b. Unequal-size pause transition (e.g., auto-sized gameplay -> Pause -> Options
+    // menu mode): Engine::set_screen_mode runs hardware depth + color clears BEFORE
+    // present_16 inside platform::FrontendCanvasScope. Those clears must park the
+    // original gameplay targets rather than rebuilding non-frontend mission targets at
+    // menu size, so after a prospective candidate and sustained injected actual refusal
+    // + discard, original gameplay returns with zero allocations despite the fault.
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, {});
+    shape = menu_shape;
+    {
+      platform::FrontendCanvasScope transition_scope(renderer.get(), true);
+      renderer->set_viewport(0, 0, int(menu_w), int(menu_h));
+      renderer->begin_scene();
+      renderer->clear_depth_rect(0, 0, int(menu_w), int(menu_h));
+      renderer->end_scene();
+      renderer->clear(true, 0, 0, 0);
+      transition_scope.restore();
+    }
+    const auto after_pause_clear = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_pause_clear.frontend_canvas &&
+                after_pause_clear.has_usable_targets &&
+                !after_pause_clear.has_usable_mission_targets &&
+                after_pause_clear.has_prepared_mission_targets &&
+                after_pause_clear.raster_width == samples_x * menu_w &&
+                after_pause_clear.raster_height == menu_h,
+            "Unequal pause hardware clears did not park original gameplay targets");
+    menu_pixels[2] ^= 0x07e0u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_unequal_menu = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_unequal_menu.frontend_canvas &&
+                after_unequal_menu.has_prepared_mission_targets &&
+                after_unequal_menu.target_allocations == after_pause_clear.target_allocations &&
+                after_unequal_menu.raster_width == samples_x * menu_w &&
+                after_unequal_menu.raster_height == menu_h,
+            "Unequal pause menu draw disturbed the parked gameplay target set");
+    require(renderer->prepare_mission_scene_for_drawable(
+                mission, true, 4, 3, static_cast<uint32_t>(win_w + 16),
+                static_cast<uint32_t>(win_h + 12)) == platform::MissionAdmission::kReady,
+            "Prospective pause candidate mission target prep failed");
+    mw34::vkscene::PreloadFaultInjection sustained_oom{};
+    sustained_oom.fail_target_kind = mw34::vkscene::TargetFaultKind::resize;
+    sustained_oom.fail_next_target_allocations = 100;
+    sustained_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, sustained_oom);
+    require(renderer->prepare_mission_scene_for_drawable(
+                mission, true, 4, 3, static_cast<uint32_t>(win_w + 32),
+                static_cast<uint32_t>(win_h + 24)) ==
+                platform::MissionAdmission::kOutOfVideoMemory,
+            "Sustained fault did not refuse actual pause candidate drawable");
+    renderer->discard_pending_mission_targets();
+    const auto before_gameplay_return = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    shape = gameplay_shape;
+    renderer->set_viewport(0, 0, int(gameplay_w), int(gameplay_h));
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 16, 32, 48);
+    renderer->begin_scene();
+    renderer->draw(platform::Primitive::kFan, quad, 4, world_state);
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    screen.overlay_16(hud_pixels.data(), 64, 64, 64 * 2, true, 0, nullptr, nullptr);
+    const auto after_gameplay_return = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && !after_gameplay_return.frontend_canvas &&
+                after_gameplay_return.has_usable_mission_targets &&
+                !after_gameplay_return.has_prepared_mission_targets &&
+                after_gameplay_return.target_allocations ==
+                    before_gameplay_return.target_allocations &&
+                after_gameplay_return.raster_width == samples_x * gameplay_w &&
+                after_gameplay_return.raster_height == gameplay_h,
+            "Original gameplay return after pause refusal reallocated or lost parked targets");
+
+    // 4c. Failed unequal-size pause resize under sustained OOM fault retains the
+    // usable gameplay view across both hardware clears and repeated menu draws
+    // without repeated allocations or stale scene dimensions.
+    const auto before_failed_pause = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    shape = menu_shape;
+    {
+      platform::FrontendCanvasScope transition_scope(renderer.get(), true);
+      renderer->set_viewport(0, 0, int(menu_w), int(menu_h));
+      renderer->begin_scene();
+      renderer->clear_depth_rect(0, 0, int(menu_w), int(menu_h));
+      renderer->end_scene();
+      renderer->clear(true, 0, 0, 0);
+      transition_scope.restore();
+    }
+    menu_pixels[2] ^= 0x001fu;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    menu_pixels[2] ^= 0x07e0u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_failed_pause = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && !after_failed_pause.frontend_canvas &&
+                after_failed_pause.has_usable_targets &&
+                after_failed_pause.has_usable_mission_targets &&
+                after_failed_pause.target_allocations ==
+                    before_failed_pause.target_allocations &&
+                after_failed_pause.raster_width == samples_x * gameplay_w &&
+                after_failed_pause.raster_height == gameplay_h,
+            "Failed unequal pause menu resize did not retain usable gameplay view");
+    shape = gameplay_shape;
+    renderer->set_viewport(0, 0, int(gameplay_w), int(gameplay_h));
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 16, 32, 48);
+    renderer->begin_scene();
+    renderer->draw(platform::Primitive::kFan, quad, 4, world_state);
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    screen.overlay_16(hud_pixels.data(), 64, 64, 64 * 2, true, 0, nullptr, nullptr);
+    const auto after_failed_pause_return =
+        cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() &&
+                !after_failed_pause_return.frontend_canvas &&
+                after_failed_pause_return.has_usable_mission_targets &&
+                after_failed_pause_return.target_allocations ==
+                    before_failed_pause.target_allocations &&
+                after_failed_pause_return.raster_width == samples_x * gameplay_w &&
+                after_failed_pause_return.raster_height == gameplay_h,
+            "Gameplay return after failed unequal pause menu resize reallocated targets");
+
+    // 5. Different-size menu resize OOM refusal retains the valid prior menu target.
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, {});
+    require(renderer->prepare_mission_scene_for_drawable({}, false, 0, 0, 0, 0) ==
+                platform::MissionAdmission::kReady,
+            "Mission unload failed during menu handoff check");
+    shape = menu_shape;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto before_refused_resize = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(before_refused_resize.frontend_canvas &&
+                before_refused_resize.raster_width == samples_x * menu_w &&
+                before_refused_resize.raster_height == menu_h,
+            "Menu target did not return to menu size after mission unload");
+
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, no_alloc_fault);
+    shape = gameplay_shape;
+    menu_pixels[3] ^= 0xffffu;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_refused_resize = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_refused_resize.frontend_canvas &&
+                after_refused_resize.has_usable_targets &&
+                after_refused_resize.raster_width == samples_x * menu_w &&
+                after_refused_resize.raster_height == menu_h,
+            "Menu resize OOM refusal did not retain the valid prior menu target");
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, {});
+  };
+  for (const bool render_thread : {false, true}) {
+    check_handoff(render_thread, 1);  // reduced world
+    check_handoff(render_thread, 2);  // SSAA doubles raster width, not scene width
+  }
+
+  std::fprintf(stderr, "check_frame_renderer_menu_handoff: passed\n");
+}
+
 int main(int argc, char **argv) {
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
@@ -7772,6 +8060,7 @@ int main(int argc, char **argv) {
       check_16bit_texture_storage();
       check_texture_memory_line(window, backend);
       check_mission_target_transaction();
+      check_frame_renderer_menu_handoff(backend);
       check_prepared(window, backend, quality, material_check);
     } else if (quality_check)
       check_quality(window, backend, quality);
