@@ -14,6 +14,12 @@ void flush() override {
         invalidate_scene_bindings();
         return;
     }
+    frame_trace::ScopedEvent flush_trace(
+        frame_trace::EventKind::DrawPrep, false, frame_trace::active_recorder(),
+        local_active_ ? frame_trace::kDrawPrepFlushLocalStage
+                      : (scene_.hud ? frame_trace::kDrawPrepFlushHud
+                                    : frame_trace::kDrawPrepFlushWorld),
+        static_cast<std::uint32_t>(scene_.draws.size()));
     if (!local_active_)
       local_lights_attach(scene_);
     CpuInterval interval(cpu_profile_ ? &render_ticks_ : nullptr);
@@ -150,6 +156,7 @@ void flush() override {
         scene_ = std::move(recycled_scenes_.back());
         recycled_scenes_.pop_back();
       }
+      scene_.frontend_canvas = frontend_canvas_scope_;
       invalidate_scene_bindings();
       return;
     }
@@ -179,10 +186,14 @@ void flush() override {
             recycled_scenes_.pop_back();
         }
     } else {
+        frame_trace::ScopedEvent inline_trace(frame_trace::EventKind::Scope, false,
+                                              frame_trace::active_recorder(),
+                                              frame_trace::kScopeInlineRender, 0u);
         observe_worker_packet(scene_, packet_id);
         renderer_->render(scene_, initialize, false);
         recycle_scene(scene_);
     }
+    scene_.frontend_canvas = frontend_canvas_scope_;
     invalidate_scene_bindings();
 }
 
@@ -225,6 +236,11 @@ private:
     auto packets = std::move(pending_local_packets_);
     pending_local_packets_.clear();
     pending_local_bytes_ = 0;
+    frame_trace::ScopedEvent local_submit_trace(
+        frame_trace::EventKind::DrawPrep, false,
+        packets.empty() ? nullptr : frame_trace::active_recorder(),
+        frame_trace::kDrawPrepLocalPacketSubmit,
+        static_cast<std::uint32_t>(packets.size()));
     for (const auto &pending : packets) {
       auto packet = pending.packet;
       const bool initialize = pending.initialize;
@@ -246,6 +262,9 @@ private:
             },
             pending.bytes);
       } else {
+        frame_trace::ScopedEvent inline_trace(frame_trace::EventKind::Scope, false,
+                                              frame_trace::active_recorder(),
+                                              frame_trace::kScopeInlineRender, 1u);
         observe_worker_packet(*packet, packet_id);
         renderer_->render(*packet, initialize, false);
         recycle_scene(*packet);

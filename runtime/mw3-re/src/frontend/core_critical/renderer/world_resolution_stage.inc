@@ -179,7 +179,10 @@ void reconstruct_world_color() {
   VkCommandBufferBeginInfo begin{};
   begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  trace::VkFrameTrace::ScopedRecord aux_trace(
+      vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxReconstruction);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin reconstruction");
+  aux_trace.on_cmd_began(cmd);
   barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -234,13 +237,17 @@ void reconstruct_world_color() {
   in_attachment_layout = false;
   if (gameplay_phase_ == GameplayPhase::implicit)
     quality_world_dirty = false;
-  check(f.vkEndCommandBuffer(cmd), "end reconstruction");
+  aux_trace.on_before_cmd_end(cmd);
+  const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+  aux_trace.on_cmd_ended(aux_end_r);
+  check(aux_end_r, "end reconstruction");
   check(f.vkResetFences(device, 1, &fence), "reset reconstruction fence");
   VkSubmitInfo submit{};
   submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &cmd;
-  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit reconstruction");
+  check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+        "submit reconstruction");
   scene_pending = true;
 }
 unsigned world_scale_percent() const {
@@ -269,8 +276,15 @@ static unsigned leading_full_clear(const Scene &scene) {
 void destroy_world_target() {
   frame_has_reduced_world = false;
   destroy_range_backdrops();
-  destroy_range_image(zoom_main_depth_.depth);
-  destroy_range_image(zoom_pass_depth_.depth);
+  for (auto &snapshot : zoom_main_depths_) {
+    destroy_range_image(snapshot.depth);
+    snapshot.extent = {};
+  }
+  for (auto &snapshot : zoom_pass_depths_) {
+    destroy_range_image(snapshot.depth);
+    snapshot.extent = {};
+  }
+  zoom_main_depth_target_ = zoom_pass_depth_target_ = 0;
   reset_zoom_flare_depth();
   destroy_flare_sky_targets();
   if (reconstructionFramebuffer)
@@ -298,16 +312,33 @@ void destroy_world_target() {
   reduced_world_active = false;
   discarded_reduced_world = false;
 }
-void create_world_target() {
-  const auto percent = world_scale_percent();
-  if (percent == 100 || target_frontend)
+void create_world_target_into(Image &out_world_color, Image &out_world_depth,
+                              VkFramebuffer &out_world_framebuffer,
+                              Image &out_reconstructed_color,
+                              VkFramebuffer &out_reconstruction_framebuffer,
+                              unsigned &out_alternate_width,
+                              unsigned &out_alternate_height,
+                              VkImageView output_depth_view,
+                              unsigned output_rw, unsigned output_rh,
+                              unsigned guest_w, unsigned guest_h,
+                              bool is_frontend, unsigned percent,
+                              unsigned samples_x, unsigned samples_y,
+                              VkImageUsageFlags extra_depth_usage) {
+  if (percent < 50 || percent > 100)
+    throw std::runtime_error(
+        "--cc-world-scale requires an integer from 50 to 100");
+  if (percent == 100 || is_frontend) {
+    out_alternate_width = 0;
+    out_alternate_height = 0;
     return;
-  const auto samples = sample_grid();
-  if (samples.x != 1 || samples.y != 1)
+  }
+  if (samples_x != 1 || samples_y != 1)
     throw std::runtime_error(
         "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
-  alternate_width = std::max(1U, unsigned(std::uint64_t(rw) * percent / 100));
-  alternate_height = std::max(1U, unsigned(std::uint64_t(rh) * percent / 100));
+  out_alternate_width =
+      std::max(1U, unsigned(std::uint64_t(output_rw) * percent / 100));
+  out_alternate_height =
+      std::max(1U, unsigned(std::uint64_t(output_rh) * percent / 100));
   const auto color_format =
       rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16;
   for (auto format : {color_format, VK_FORMAT_D32_SFLOAT}) {
@@ -321,44 +352,52 @@ void create_world_target() {
       throw std::runtime_error("Reduced world resolution needs color/depth "
                                "blits and linear color filtering");
   }
-  image(worldColor.image, worldColor.memory, worldColor.view, alternate_width,
-        alternate_height, color_format,
+  image(out_world_color.image, out_world_color.memory, out_world_color.view,
+        out_alternate_width, out_alternate_height, color_format,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
-  image(worldDepth.image, worldDepth.memory, worldDepth.view, alternate_width,
-        alternate_height, VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+  image(out_world_depth.image, out_world_depth.memory, out_world_depth.view,
+        out_alternate_width, out_alternate_height, VK_FORMAT_D32_SFLOAT,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-            lens_flare_depth_usage(),
-        VK_IMAGE_ASPECT_DEPTH_BIT);
-  const VkImageView views[]{worldColor.view, worldDepth.view};
+            extra_depth_usage,
+        VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::resize);
+  const VkImageView views[]{out_world_color.view, out_world_depth.view};
   VkFramebufferCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
   info.renderPass = renderPass;
   info.attachmentCount = 2;
   info.pAttachments = views;
-  info.width = alternate_width;
-  info.height = alternate_height;
+  info.width = out_alternate_width;
+  info.height = out_alternate_height;
   info.layers = 1;
-  check(f.vkCreateFramebuffer(device, &info, nullptr, &worldFramebuffer),
-        "world framebuffer");
-  image(reconstructedColor.image, reconstructedColor.memory,
-        reconstructedColor.view, rw, rh, color_format,
+  create_target_framebuffer(info, out_world_framebuffer, "world framebuffer");
+  image(out_reconstructed_color.image, out_reconstructed_color.memory,
+        out_reconstructed_color.view, output_rw, output_rh, color_format,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
-  const VkImageView reconstruction_views[]{reconstructedColor.view,
-                                           depthImage.view};
+        VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+  const VkImageView reconstruction_views[]{out_reconstructed_color.view,
+                                           output_depth_view};
   info.pAttachments = reconstruction_views;
-  info.width = rw;
-  info.height = rh;
-  check(
-      f.vkCreateFramebuffer(device, &info, nullptr, &reconstructionFramebuffer),
-      "reconstruction framebuffer");
+  info.width = output_rw;
+  info.height = output_rh;
+  create_target_framebuffer(info, out_reconstruction_framebuffer,
+                            "reconstruction framebuffer");
   MW3_LOG(I,
-               "World resolution: internal %ux%u, output %ux%u, guest %ux%u\n",
-               alternate_width, alternate_height, rw, rh, width, height);
+          "World resolution: internal %ux%u, output %ux%u, guest %ux%u\n",
+          out_alternate_width, out_alternate_height, output_rw, output_rh,
+          guest_w, guest_h);
+}
+void create_world_target() {
+  const auto samples = sample_grid();
+  create_world_target_into(worldColor, worldDepth, worldFramebuffer,
+                           reconstructedColor, reconstructionFramebuffer,
+                           alternate_width, alternate_height, depthImage.view,
+                           rw, rh, width, height, target_frontend,
+                           world_scale_percent(), samples.x, samples.y,
+                           lens_flare_depth_usage());
 }
 void select_world_target(bool reduced, bool discard,
                          WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
@@ -371,7 +410,10 @@ void select_world_target(bool reduced, bool discard,
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxWorldTransfer);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin world transfer");
+    aux_trace.on_cmd_began(cmd);
     auto source_color_layout =
         in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -426,13 +468,17 @@ void select_world_target(bool reduced, bool discard,
               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               aspect);
-    check(f.vkEndCommandBuffer(cmd), "end world transfer");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(aux_end_r);
+    check(aux_end_r, "end world transfer");
     check(f.vkResetFences(device, 1, &fence), "reset world transfer fence");
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit world transfer");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+          "submit world transfer");
     scene_pending = true;
     output_images_undefined = false;
   }

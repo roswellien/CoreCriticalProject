@@ -1,4 +1,8 @@
 void present() override {
+  frame_trace::ScopedEvent present_trace(frame_trace::EventKind::Scope, false,
+                                         frame_trace::active_recorder(),
+                                         frame_trace::kScopePresent, 0u);
+  frame_trace::prepared_model_aggregators().flush();
   prepared_bone_history_.next_frame();
   if (bridge_config_.lens_flare && !std::exchange(flare_world_drawn_, false))
     reset_lens_flare_history();
@@ -8,12 +12,14 @@ void present() override {
     if (benchmark) benchmark->invalidate(benchmark->next_frame(playback_time.value_or(0)), reason);
   };
   if (benchmark && (!playback_time || !window_bound_ || !worker_ || !native_wsi_)) {
+    present_trace.set_status(frame_trace::EventStatus::Skipped);
     discard_gameplay_frame();
     reject("presentation outside the benchmark resident worker path");
     return;
   }
   if (benchmark && (benchmark->failed() ||
                     (!benchmark->strict() && benchmark->elapsed() >= benchmark->scene.end()))) {
+    present_trace.set_status(frame_trace::EventStatus::Skipped);
     discard_gameplay_frame();
     return;
   }
@@ -41,6 +47,7 @@ void present() override {
   }
   if (!resident_width_) {
     // Ours (#781): never substitute the previous resident image for a missing frame.
+    present_trace.set_status(frame_trace::EventStatus::Skipped);
     if (png_capture_pending()) fail_png_capture("Screenshot has no completed Vulkan frame");
     reject("no resident frame");
     return;
@@ -65,6 +72,7 @@ void present() override {
                  (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0,
                 0, 0};
   if (!window_state.visible) {
+    present_trace.set_status(frame_trace::EventStatus::Skipped);
     reject("benchmark window is no longer visible");
     return;
   }
@@ -79,6 +87,7 @@ void present() override {
   }
   CpuInterval interval(cpu_profile_ ? &transport_ticks_ : nullptr);
   if (!window_bound_) {
+    present_trace.set_aux(frame_trace::kScopePresent, 1u);
     std::vector<uint32_t> argb;
     int width = 0, height = 0;
     if (!read_back(&argb, &width, &height)) {
@@ -162,6 +171,7 @@ void present() override {
         resident_draws_.store(renderer_->draws);
     };
     if (editor) {
+      present_trace.set_aux(frame_trace::kScopePresent, 2u);
       // This is deliberately outside the worker closure: no source, CPU
       // context or ImDrawData borrow crosses the producer/worker boundary.
       const auto before = renderer_->presents;
@@ -185,6 +195,9 @@ void present() override {
                                  : sdlfe::benchmark::FrameTag{};
       last_present_job_ = worker_->post_numbered([present, tag] { present(tag); });
     } else {
+      frame_trace::ScopedEvent inline_present(frame_trace::EventKind::Scope, false,
+                                              frame_trace::active_recorder(),
+                                              frame_trace::kScopeInlinePresent, 0u);
       present({});
     }
   }
