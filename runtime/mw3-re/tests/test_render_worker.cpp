@@ -349,6 +349,116 @@ void frame_trace_disabled_and_fp_state() {
             "FP preservation trace run did not record expected events");
 }
 
+void frame_trace_fake_clocks_and_nested_scopes() {
+    FakeClockState fake{};
+    ft::Recorder recorder(32u, make_fake_clock(fake));
+    {
+        ft::ScopedActiveRecorder active(&recorder);
+        require(ft::is_enabled() && active.is_published(), "Active recorder failed to publish");
+        ft::ScopedContext ctx(10u, 3u, 7u, ft::ThreadRole::Main);
+        {
+            ft::ScopedEvent outer(ft::EventKind::Frame, true);
+            require(outer.event_id() == 1u, "Outer scope event_id mismatch");
+            {
+                ft::ScopedEvent inner(ft::EventKind::DrawPrep, false);
+                require(inner.event_id() == 2u, "Inner scope event_id mismatch");
+                inner.set_aux(99u, 11u);
+            }
+            ft::FrameModelAggregator agg;
+            for (std::uint64_t i = 0u; i < 5u; ++i) {
+                agg.add_sample(1000u + i * 10u, 1005u + i * 10u);
+            }
+            require(agg.flush(), "Model aggregator failed to flush");
+        }
+        require(ft::current_thread_context().current_event_id == 0u,
+                "Per-thread current_event_id was not restored");
+    }
+    require(!ft::is_enabled(), "ScopedActiveRecorder did not unpublish");
+    recorder.finalize();
+
+    require(!recorder.is_invalid() && recorder.published_record_count() == 3u,
+            "Unexpected record count for nested scopes");
+    const ft::TraceRecord *recs = recorder.records();
+    require(recs[0].event_id == 1u && recs[0].parent_id == 0u &&
+                recs[0].frame_id == 10u && recs[0].job_id == 3u && recs[0].submission_id == 7u &&
+                recs[0].thread_role == static_cast<std::uint16_t>(ft::ThreadRole::Main) &&
+                recs[0].thread_kernel_delta == 20u && recs[0].thread_user_delta == 30u &&
+                recs[0].end_tick > recs[0].begin_tick,
+            "Outer nested record fields mismatch");
+    require(recs[1].event_id == 2u && recs[1].parent_id == 1u &&
+                recs[1].kind == static_cast<std::uint16_t>(ft::EventKind::DrawPrep) &&
+                recs[1].aux0 == 99u && recs[1].aux1 == 11u &&
+                recs[1].thread_kernel_delta == 0u && recs[1].thread_user_delta == 0u,
+            "Inner nested record fields mismatch");
+    require(recs[2].event_id == 3u && recs[2].parent_id == 1u &&
+                recs[2].kind == static_cast<std::uint16_t>(ft::EventKind::ModelAggregate) &&
+                recs[2].aux0 == 5u && recs[2].end_tick == 25u,
+            "Aggregated model call record mismatch");
+
+    // Zero-resolution and non-monotonic fake clocks must be flagged as uncertain.
+    FakeClockState zero_state{};
+    zero_state.host_step = 0u;
+    zero_state.kernel_step = 0u;
+    zero_state.user_step = 0u;
+    ft::Recorder zero_rec(8u, make_fake_clock(zero_state));
+    { ft::ScopedEvent ev(ft::EventKind::Scope, true, &zero_rec); }
+    zero_rec.finalize();
+    require(zero_rec.published_record_count() == 1u &&
+                (zero_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::ZeroResolution)) != 0u &&
+                (zero_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::Uncertain)) != 0u &&
+                zero_rec.records()[0].status ==
+                    static_cast<std::uint16_t>(ft::EventStatus::Uncertain),
+            "Zero-resolution sample was not flagged uncertain");
+
+    FakeClockState backwards_state{};
+    backwards_state.backwards_host = true;
+    ft::Recorder backwards_rec(8u, make_fake_clock(backwards_state));
+    { ft::ScopedEvent ev(ft::EventKind::Scope, false, &backwards_rec); }
+    backwards_rec.finalize();
+    require(backwards_rec.published_record_count() == 1u &&
+                (backwards_rec.records()[0].flags &
+                 ft::to_mask(ft::SampleFlags::WrappedOrNonMonotonic)) != 0u &&
+                (backwards_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::Uncertain)) != 0u,
+            "Non-monotonic clock sample was not flagged uncertain");
+}
+
+void frame_trace_multiple_writers() {
+    FakeClockState fake{};
+    constexpr std::size_t kThreads = 4u;
+    constexpr std::size_t kPairsPerThread = 32u;
+    constexpr std::size_t kExpected = kThreads * kPairsPerThread * 2u;
+
+    ft::Recorder recorder(kExpected + 16u, make_fake_clock(fake));
+    std::vector<std::thread> writers;
+    writers.reserve(kThreads);
+    for (std::size_t t = 0u; t < kThreads; ++t) {
+        writers.emplace_back([&, t] {
+            ft::ScopedContext ctx(t + 1u, 0u, 0u,
+                                  t == 0u ? ft::ThreadRole::Main : ft::ThreadRole::RenderWorker);
+            for (std::size_t i = 0u; i < kPairsPerThread; ++i) {
+                ft::ScopedEvent outer(ft::EventKind::WorkerExecute, false, &recorder);
+                ft::ScopedEvent inner(ft::EventKind::Scope, false, &recorder);
+            }
+        });
+    }
+    for (auto &w : writers) {
+        w.join();
+    }
+    recorder.finalize();
+
+    require(!recorder.is_invalid() && recorder.published_record_count() == kExpected,
+            "Multi-writer record count mismatch");
+    std::vector<bool> seen(kExpected + 1u, false);
+    const ft::TraceRecord *recs = recorder.records();
+    for (std::size_t i = 0u; i < kExpected; ++i) {
+        const auto id = recs[i].event_id;
+        require(id >= 1u && id <= kExpected && !seen[static_cast<std::size_t>(id)],
+                "Duplicate or out-of-range event_id across multiple writers");
+        seen[static_cast<std::size_t>(id)] = true;
+        require(recs[i].thread_index != 0u, "Writer thread_index was zero");
+    }
+}
+
 void frame_trace_overflow_and_unavailable_clocks() {
     FakeClockState fake{};
     ft::Recorder overflow_rec(4u, make_fake_clock(fake));
@@ -626,6 +736,294 @@ void frame_trace_windows_desktop_output() {
     }
 }
 #endif
+
+void frame_trace_admission_policy() {
+    auto base = [] {
+        ft::TraceAdmissionInput in{};
+        in.env_value = "1";
+        in.benchmark_run = false;
+        in.windows_platform = true;
+        in.diagnostic_vulkan_wsi = true;
+        in.write_dir_explicit = true;
+        in.write_dir = "C:\\trace_out";
+        in.local_drive_verified = true;
+        return in;
+    };
+
+    // Disabled when unset or 0 (with or without scored benchmark run).
+    for (const char *off : {static_cast<const char *>(nullptr), "", "0"}) {
+        for (bool bench : {false, true}) {
+            auto in = base();
+            in.env_value = off;
+            in.benchmark_run = bench;
+            const auto d = ft::evaluate_trace_admission(in);
+            require(d.action == ft::TraceAdmissionAction::Disabled,
+                    "Unset or zero MW3_CC_FRAME_TRACE should stay disabled");
+        }
+    }
+
+    // Scored benchmark run must refuse trace request before opening output.
+    {
+        auto in = base();
+        in.benchmark_run = true;
+        const auto d = ft::evaluate_trace_admission(in);
+        require(d.action == ft::TraceAdmissionAction::RejectBenchmark && d.reason != nullptr,
+                "Scored benchmark run did not refuse MW3_CC_FRAME_TRACE");
+    }
+
+    // Valid Windows WSI + explicit local drive path enables tracing.
+    {
+        auto in = base();
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::Enable,
+                "Valid local backslash path should enable tracing");
+        in.write_dir = "D:/trace_out";
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::Enable,
+                "Valid local forward-slash path should enable tracing");
+    }
+
+    // Invalid/unsupported requests warn and run without tracing.
+    {
+        auto in = base();
+        in.env_value = "2";
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::WarnAndDisable,
+                "Invalid env value should warn and disable");
+    }
+    {
+        auto in = base();
+        in.windows_platform = false;
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::WarnAndDisable,
+                "Non-Windows platform should warn and disable");
+    }
+    {
+        auto in = base();
+        in.diagnostic_vulkan_wsi = false;
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::WarnAndDisable,
+                "Non-WSI backend should warn and disable");
+    }
+    {
+        auto in = base();
+        in.write_dir_explicit = false;
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::WarnAndDisable,
+                "Implicit write-dir should warn and disable");
+    }
+    for (const char *bad : {"relative\\dir", "\\\\server\\share", "\\\\?\\C:\\dir", "C:rel"}) {
+        auto in = base();
+        in.write_dir = bad;
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::WarnAndDisable,
+                "Non-local or non-absolute write-dir should warn and disable");
+    }
+    {
+        auto in = base();
+        in.local_drive_verified = false;
+        require(ft::evaluate_trace_admission(in).action == ft::TraceAdmissionAction::WarnAndDisable,
+                "Mapped/remote drive should warn and disable");
+    }
+}
+
+void frame_trace_worker_fifo_and_blocked_producer() {
+    FakeClockState fake{};
+    ft::Recorder recorder(128u, make_fake_clock(fake));
+    {
+        ft::ScopedActiveRecorder active(&recorder);
+        ft::ScopedContext main_ctx(101u, 0u, 0u, ft::ThreadRole::Main);
+        RenderWorker worker(1u, 64u);
+        std::promise<void> entered, release;
+        auto gate = release.get_future().share();
+        const auto job1 = worker.post_numbered(
+            [&] {
+                entered.set_value();
+                gate.wait();
+            },
+            16u);
+        entered.get_future().get();
+
+        std::promise<void> submitting;
+        std::size_t job2 = 0u;
+        auto producer = std::async(std::launch::async, [&] {
+            ft::ScopedContext pctx(102u, 0u, 0u, ft::ThreadRole::Main);
+            submitting.set_value();
+            job2 = worker.post_numbered([] {}, 16u);
+        });
+        submitting.get_future().get();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!worker.statistics().waits && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        release.set_value();
+        producer.get();
+        worker.drain();
+        worker.stop();
+        require(job1 == 1u && job2 == 2u, "FIFO job numbers mismatch");
+    }
+    recorder.finalize();
+    require(!recorder.is_invalid() && recorder.published_record_count() > 0u,
+            "Worker FIFO trace recorder invalid");
+
+    bool saw_enq1 = false, saw_enq2 = false, saw_deq1 = false, saw_deq2 = false;
+    bool saw_exec1 = false, saw_exec2 = false, saw_cap_wait = false, saw_drain_wait = false;
+    std::vector<std::uint64_t> exec_order;
+    const ft::TraceRecord *recs = recorder.records();
+    for (std::size_t i = 0u; i < recorder.published_record_count(); ++i) {
+        const auto &r = recs[i];
+        const auto kind = static_cast<ft::EventKind>(r.kind);
+        if (kind == ft::EventKind::WorkerEnqueue && r.job_id == 1u && r.frame_id == 101u) saw_enq1 = true;
+        if (kind == ft::EventKind::WorkerEnqueue && r.job_id == 2u && r.frame_id == 102u) saw_enq2 = true;
+        if (kind == ft::EventKind::WorkerDequeue && r.job_id == 1u && r.frame_id == 101u) saw_deq1 = true;
+        if (kind == ft::EventKind::WorkerDequeue && r.job_id == 2u && r.frame_id == 102u) saw_deq2 = true;
+        if (kind == ft::EventKind::WorkerExecute &&
+            r.status == static_cast<std::uint16_t>(ft::EventStatus::Ok)) {
+            require(r.thread_role == static_cast<std::uint16_t>(ft::ThreadRole::RenderWorker),
+                    "WorkerExecute missing RenderWorker role");
+            exec_order.push_back(r.job_id);
+            if (r.job_id == 1u && r.frame_id == 101u) saw_exec1 = true;
+            if (r.job_id == 2u && r.frame_id == 102u) saw_exec2 = true;
+        }
+        if (kind == ft::EventKind::WorkerWait && r.aux0 == ft::kWorkerWaitCapacity) saw_cap_wait = true;
+        if (kind == ft::EventKind::WorkerWait && r.aux0 == ft::kWorkerWaitDrain) saw_drain_wait = true;
+    }
+    require(saw_enq1 && saw_enq2 && saw_deq1 && saw_deq2 && saw_exec1 && saw_exec2 &&
+                saw_cap_wait && saw_drain_wait && exec_order == std::vector<std::uint64_t>{1u, 2u},
+            "Worker FIFO / blocked-producer trace records incomplete");
+}
+
+void frame_trace_worker_failure_timeout_and_late_completion() {
+    FakeClockState fake{};
+    ft::Recorder recorder(128u, make_fake_clock(fake));
+    {
+        ft::ScopedActiveRecorder active(&recorder);
+        // Subtest A: timeout + late completion across frames.
+        {
+            RenderWorker worker;
+            std::promise<void> release;
+            auto gate = release.get_future().share();
+            std::size_t job1 = 0u;
+            {
+                ft::ScopedContext f1(201u, 0u, 0u, ft::ThreadRole::Main);
+                job1 = worker.post_numbered([gate] { gate.wait(); });
+            }
+            {
+                ft::ScopedContext f2(202u, 0u, 0u, ft::ThreadRole::Main);
+                const bool done = worker.wait_for_job_until(
+                    job1, std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+                require(!done, "Expected timed wait to time out");
+                release.set_value();
+                worker.wait_for_job(job1);
+            }
+            worker.stop();
+        }
+        // Subtest B: failure cancels queued job and propagates failure.
+        {
+            RenderWorker worker;
+            std::promise<void> entered, release;
+            auto gate = release.get_future().share();
+            {
+                ft::ScopedContext f1(301u, 0u, 0u, ft::ThreadRole::Main);
+                worker.post([&] {
+                    entered.set_value();
+                    gate.wait();
+                    throw std::runtime_error("trace worker boom");
+                });
+            }
+            entered.get_future().get();
+            {
+                ft::ScopedContext f2(302u, 0u, 0u, ft::ThreadRole::Main);
+                worker.post([] {});
+            }
+            release.set_value();
+            bool caught = false;
+            try {
+                worker.drain();
+            } catch (const std::runtime_error &) {
+                caught = true;
+            }
+            require(caught, "Worker failure was not propagated");
+            worker.stop();
+        }
+    }
+    recorder.finalize();
+    require(!recorder.is_invalid(), "Failure/timeout trace recorder invalid");
+
+    bool saw_timed_out = false, saw_numbered_ok = false, saw_late_exec = false;
+    bool saw_failed = false, saw_cancelled = false;
+    const ft::TraceRecord *recs = recorder.records();
+    for (std::size_t i = 0u; i < recorder.published_record_count(); ++i) {
+        const auto &r = recs[i];
+        const auto kind = static_cast<ft::EventKind>(r.kind);
+        const auto status = static_cast<ft::EventStatus>(r.status);
+        if (kind == ft::EventKind::WorkerWait && r.aux0 == ft::kWorkerWaitTimed &&
+            status == ft::EventStatus::TimedOut && r.frame_id == 202u)
+            saw_timed_out = true;
+        if (kind == ft::EventKind::WorkerWait && r.aux0 == ft::kWorkerWaitNumbered &&
+            status == ft::EventStatus::Ok && r.frame_id == 202u)
+            saw_numbered_ok = true;
+        if (kind == ft::EventKind::WorkerExecute && status == ft::EventStatus::Ok &&
+            r.frame_id == 201u && r.job_id == 1u)
+            saw_late_exec = true;
+        if (kind == ft::EventKind::WorkerExecute && status == ft::EventStatus::Failed &&
+            r.frame_id == 301u && r.job_id == 1u)
+            saw_failed = true;
+        if (kind == ft::EventKind::WorkerExecute && status == ft::EventStatus::Cancelled &&
+            r.frame_id == 302u && r.job_id == 2u)
+            saw_cancelled = true;
+    }
+    require(saw_timed_out && saw_numbered_ok && saw_late_exec && saw_failed && saw_cancelled,
+            "Failure, cancellation, timeout or late-completion trace records missing");
+}
+
+void frame_trace_inline_aggregation_and_disabled_parity() {
+    FakeClockState fake{};
+    ft::Recorder recorder(64u, make_fake_clock(fake));
+    {
+        ft::ScopedActiveRecorder active(&recorder);
+        ft::ScopedContext ctx(401u, 0u, 0u, ft::ThreadRole::Main);
+        {
+            ft::ScopedEvent inline_ev(ft::EventKind::Scope, false, ft::active_recorder(),
+                                      ft::kScopeInlineRender, 0u);
+            ft::ScopedModelAggregateSample sel(ft::prepared_model_aggregators().selection);
+            ft::ScopedModelAggregateSample ret(ft::prepared_model_aggregators().retarget);
+        }
+        ft::prepared_model_aggregators().flush();
+    }
+    recorder.finalize();
+    require(!recorder.is_invalid() && recorder.published_record_count() == 3u,
+            "Inline + model aggregation record count mismatch");
+    bool saw_inline = false, saw_sel = false, saw_ret = false;
+    for (std::size_t i = 0u; i < recorder.published_record_count(); ++i) {
+        const auto &r = recorder.records()[i];
+        require(r.job_id == 0u, "Inline work must not invent worker job numbers");
+        const auto kind = static_cast<ft::EventKind>(r.kind);
+        require(kind != ft::EventKind::WorkerEnqueue && kind != ft::EventKind::WorkerExecute,
+                "Inline work must not emit worker job events");
+        if (kind == ft::EventKind::Scope && r.aux0 == ft::kScopeInlineRender && r.frame_id == 401u)
+            saw_inline = true;
+        if (kind == ft::EventKind::ModelAggregate && r.aux1 == ft::kModelAggregateSelection &&
+            r.aux0 == 1u)
+            saw_sel = true;
+        if (kind == ft::EventKind::ModelAggregate && r.aux1 == ft::kModelAggregateRetarget &&
+            r.aux0 == 1u)
+            saw_ret = true;
+    }
+    require(saw_inline && saw_sel && saw_ret, "Inline or model aggregation records missing");
+
+    // Disabled parity: no active recorder -> worker and model aggregator perform zero trace calls.
+    const std::uint64_t calls_before = fake.host_calls.load(std::memory_order_relaxed);
+    require(!ft::is_enabled(), "Recorder should be inactive for disabled parity check");
+    {
+        RenderWorker worker;
+        const auto n = worker.post_numbered([] {});
+        worker.wait_for_job(n);
+        const int v = worker.call([] { return 42; });
+        worker.drain();
+        const auto stats = worker.statistics();
+        worker.stop();
+        require(v == 42 && stats.submitted == 2u && stats.completed == 2u,
+                "Disabled worker parity behavior mismatch");
+        ft::ScopedModelAggregateSample sel(ft::prepared_model_aggregators().selection);
+        require(ft::prepared_model_aggregators().selection.call_count() == 0u,
+                "Disabled model aggregator should not accumulate samples");
+    }
+    require(fake.host_calls.load(std::memory_order_relaxed) == calls_before,
+            "Disabled path should not invoke trace clocks");
+}
 } // namespace
 
 int main() {
@@ -639,11 +1037,17 @@ int main() {
         numbered_wait();
         timed_present_wait();
         frame_trace_disabled_and_fp_state();
+        frame_trace_fake_clocks_and_nested_scopes();
+        frame_trace_multiple_writers();
         frame_trace_overflow_and_unavailable_clocks();
         frame_trace_schema_round_trip_and_partial_output();
 #ifdef _WIN32
         frame_trace_windows_desktop_output();
 #endif
+        frame_trace_admission_policy();
+        frame_trace_worker_fifo_and_blocked_producer();
+        frame_trace_worker_failure_timeout_and_late_completion();
+        frame_trace_inline_aggregation_and_disabled_parity();
         std::puts("Render worker ownership, bounds, FP and failure checks passed");
         std::puts("Frame trace portable and desktop output checks passed");
         return 0;
