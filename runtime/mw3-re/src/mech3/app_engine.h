@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -319,6 +320,29 @@ class GameEngine : public Engine {
   void briefing_start(Handle s) override;
   void briefing_map_image(ztwod::Dialog* screen, zrdr::Node* section) override;
   bool missions_loaded() override;
+  bool mission_renderer_refused() override;
+  bool mission_retry_renderer_admission() override;
+  void mission_notify_renderer_refusal() override;
+  bool admit_in_game_vmode(int32_t mode) override;
+  bool defer_in_game_vmode_changes() override;
+  int32_t displayed_in_game_vmode() override;
+  void stage_pending_in_game_vmode(int32_t mode) override;
+  void note_pending_in_game_vmode_persist() override;
+  void clear_pending_in_game_vmode() override;
+  void resume_pause_screen_mode() override;
+  bool mission_targets_unusable() override;
+  bool restoring_mission_loadout() override { return restoring_mission_loadout_; }
+  void recover_unusable_mission_targets() override;
+  void clear_gameplay_mode_oom() override { last_vmode_admission_oom_ = false; }
+  bool last_gameplay_mode_oom() const override { return last_vmode_admission_oom_; }
+  bool recover_failed_gameplay_mode_entry() override;
+  void note_mission_targets_unusable();
+  bool mission_launch_refused_exit() const { return mission_launch_refused_exit_; }
+  uint64_t mission_generation() const { return mission_generation_; }
+  static constexpr const char* kMissionVramWarning =
+      "Not enough video memory to load this mission. Close other applications or disable optional texture packs, then try again.";
+  static constexpr const char* kResizeVramWarning =
+      "Not enough video memory for the requested resolution. Keeping the current resolution.";
   bool mission_launch() override;
   void mission_cleanup(int32_t unload) override;
   void replace_state(int32_t n) override;
@@ -596,6 +620,7 @@ class GameEngine : public Engine {
   void video_restore_window() override {}
   void video_restore() override {}  // 0x00577cb0: the lost surfaces restored; none in the port
   int32_t video_set_mode(int32_t mode) override;  // 0x00576c80: the screen at the mode's size
+  platform::Render3D* render3d() override;
   void message_panel_place(Handle kept, Handle area) override;  // 0x0040f330
   void screen_mode_cockpits() override;
   void hud_setup(Handle hud, Handle mech) override;  // 0x0043bb80
@@ -759,8 +784,37 @@ class GameEngine : public Engine {
   friend class PhotoMode;  // Ours (#781): only the mission lifecycle may register a clock hold.
   PhotoMode* photo_mode_ = nullptr;
   // The 2D buffer at the canvas (w x h), the viewport, the window at the 3D frame (video_open, video_set_mode).
-  void screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h);
+  void screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h,
+                   bool apply_window_frame_size = true);
+  void resolve_vmode_target_size(int32_t mode, uint32_t* width, uint32_t* height);
+  void resolve_vmode_prospective_drawable(int32_t mode, uint32_t* drawable_w, uint32_t* drawable_h);
+  void resolve_mission_target_size(uint32_t* width, uint32_t* height);
+  bool admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w, uint32_t drawable_h);
+  void clear_pending_in_game_vmode_state();
+  void restore_last_live_mission_admission();
+  void clear_mission_admission(bool notify_renderer);
   Platform p_;
+  uint64_t mission_generation_ = 0;
+  int32_t mission_identity_type_ = 0;
+  int32_t mission_identity_index_ = 0;
+  int32_t mission_identity_number_ = 0;
+  int32_t mission_admitted_vmode_ = -1;
+  int32_t mission_last_live_vmode_ = -1;
+  uint32_t mission_last_live_drawable_w_ = 0;
+  uint32_t mission_last_live_drawable_h_ = 0;
+  std::optional<int32_t> pending_in_game_vmode_;
+  uint64_t pending_in_game_vmode_generation_ = 0;
+  bool pending_in_game_vmode_persist_ = false;
+  uint32_t mission_admitted_drawable_w_ = 0;
+  uint32_t mission_admitted_drawable_h_ = 0;
+  bool mission_world_loaded_ = false;
+  bool mission_renderer_refused_ = false;
+  bool mission_renderer_warning_pending_ = false;
+  bool mission_launch_refused_exit_ = false;
+  bool mission_targets_unusable_ = false;
+  bool last_vmode_admission_oom_ = false;
+  bool suppress_next_load_autolaunch_ = false;
+  bool restoring_mission_loadout_ = false;
   bool network_on_ = false;  // the app's +0x1bd (0x0047fc40)
   int lobby_entries_ = 0;    // ours: the lobby's entries (multiplayer_switch), for the tests
   std::string command_line_;

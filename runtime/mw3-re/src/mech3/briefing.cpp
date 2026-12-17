@@ -1,7 +1,6 @@
 #include "mech3/briefing.h"
 
 #include <algorithm>
-
 #include <cstring>
 
 #include "gamez/zimage/zimg_library.h"
@@ -379,7 +378,19 @@ void BriefingScreen::update(float dt) {
   bar.set_value(v);
   Window::update(dt);
   if (loaded) {
-    if (e.key_state(kKeyL) & 3) launch_btn.on_left_up();
+    const uint32_t l_state = e.key_state(kKeyL);
+    if (suppress_launch_key_) {
+      if ((l_state & 3) == 0) suppress_launch_key_ = false;
+    } else if (l_state & 3) {
+      if (e.mission_renderer_refused()) {
+        if (l_state == 1) {
+          suppress_launch_key_ = true;
+          launch_btn.on_left_up();
+        }
+      } else {
+        launch_btn.on_left_up();
+      }
+    }
     if (e.key_state(kKeyM) & 3) lab_btn.on_left_up();
   }
   if ((e.key_state(kKeySpace) & 3) || (e.key_state(kKeyS) & 3)) {
@@ -431,6 +442,7 @@ void BriefingScreen::on_button(int32_t id, int32_t a, int32_t b) {
 void BriefingScreen::set_loaded(bool on) {
   if ((loaded != 0) == on) return;
   Engine& e = engine();
+  const bool refused = on && e.mission_renderer_refused();
   bool lab = on, abort_on = on, replay = on, salvage = false, auto_launch = false;
   switch (e.game_kind()) {
     case kMechLab:
@@ -453,9 +465,15 @@ void BriefingScreen::set_loaded(bool on) {
       lab_btn.hide();
       salvage_btn.hide();
       replay_btn.hide();
-      abort_btn.hide();
-      lab = abort_on = replay = false;
-      auto_launch = on;
+      if (refused) {
+        abort_btn.show_for(-1.0f);
+        abort_on = true;
+      } else {
+        abort_btn.hide();
+        abort_on = false;
+      }
+      lab = replay = false;
+      auto_launch = on && !refused;
       break;
     case kTraining:
       salvage_btn.hide();
@@ -474,7 +492,14 @@ void BriefingScreen::set_loaded(bool on) {
   replay_btn.enable(replay);
   loaded = on ? 1 : 0;
   if (loaded) loading.hide();
-  if (loaded) lance_loadouts();
+  // On renderer recovery the lance is already equipped. Fitting again would
+  // take a second set of mechs from the store or clear the selected slots.
+  if (loaded && !e.restoring_mission_loadout()) lance_loadouts();
+  if (refused) {
+    suppress_launch_key_ = true;
+    e.input_clear();
+    e.mission_notify_renderer_refusal();
+  }
   if (auto_launch) launch();
 }
 
@@ -483,8 +508,10 @@ void BriefingScreen::set_loaded(bool on) {
 void BriefingScreen::abort() {
   if (!loaded) return;
   Engine& e = engine();
-  e.pilot_record_mission(e.pilot(), 0);
-  if (e.game_kind() == kCampaign) e.campaign_merge_salvage();
+  if (!e.mission_renderer_refused()) {
+    e.pilot_record_mission(e.pilot(), 0);
+    if (e.game_kind() == kCampaign) e.campaign_merge_salvage();
+  }
   e.mission_cleanup(1);
   e.replace_state(2);
 }
@@ -493,6 +520,14 @@ void BriefingScreen::abort() {
 // first (messages 0x1e0, 0x1e1); a failed launch goes back to the main menu.
 void BriefingScreen::launch() {
   Engine& e = engine();
+  if (e.mission_renderer_refused()) {
+    if (!e.mission_retry_renderer_admission()) {
+      suppress_launch_key_ = true;
+      e.input_clear();
+      e.mission_notify_renderer_refusal();
+      return;
+    }
+  }
   const int32_t kind = e.game_kind();
   if (kind == kCampaign) {
     if (!salvage_seen && e.game_salvage_left()) {
