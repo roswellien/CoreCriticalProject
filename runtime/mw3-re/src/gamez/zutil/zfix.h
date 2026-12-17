@@ -136,11 +136,11 @@ inline bool& core_critical_fixed_step() {
 // Ours (#766): upstream's fixed clock (BT-47..51) does the same job as Core
 // Critical's fixed step (#485, #715, docs/fixed-step.md), which is the one that
 // runs here. Both at once would step the game twice per tick, so the clock is
-// forced off while the fixed step is on, whatever mw3.cfg or the command line
-// says. Its code stays compiled so later upstream catch-ups still merge.
-inline bool fixed_clock_on() {
-  return !core_critical_fixed_step() && options().fixed && options().fixed_clock;
-}
+// forced off, whatever mw3.cfg or the command line says. Nothing here enters
+// its frame_stepped, so it is off under --variable-step too: reading it as on
+// there would drop the per-second fixes with nothing stepping the game (#766
+// review). Its code stays compiled so later upstream catch-ups still merge.
+inline bool fixed_clock_on() { return false; }
 // The per_second fixes on game logic that are not the exe's to the bit at a 1/30 s step: under the fixed clock its
 // steps are the exe's 30 fps frames, so those take the exe's own form (docs/fixed-clock.md).
 inline bool step_fixes() { return options().per_second && !fixed_clock_on(); }

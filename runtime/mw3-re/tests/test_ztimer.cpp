@@ -113,3 +113,24 @@ TEST(ztimer_counts_nanoseconds_reading_the_clock_once) {
     EXPECT(clock.reads == 3);
   }
 }
+
+// Ours (#766 review): photo mode holds the clock for as long as the player looks around; rebase_ns
+// makes the next frame count only from there, so the fixed step isn't fed the whole hold.
+TEST(ztimer_rebase_ns_counts_the_next_frame_from_now) {
+  struct Fine : platform::Clock {
+    uint64_t ns = 0;
+    uint32_t ticks_ms() override { return static_cast<uint32_t>(ns / 1000000u); }
+    uint64_t ticks_ns() override { return ns; }
+    ~Fine() override { ztimer::set_clock(nullptr); }
+  };
+  reset();
+  Fine clock;
+  ztimer::set_clock(&clock);
+  ztimer::init();
+  clock.ns += 5000000000u;  // five seconds held in photo mode
+  ztimer::rebase_ns();
+  EXPECT(ztimer::state().raw_ns == 0u);
+  clock.ns += 16666667u;
+  ztimer::update();
+  EXPECT(ztimer::state().raw_ns == 16666667u);
+}

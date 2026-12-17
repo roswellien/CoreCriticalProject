@@ -272,24 +272,25 @@ bool step_scripted(int cmd, uint64_t s) {
     if (h.cmd == cmd && s >= h.from && s <= h.to) return true;
   return false;
 }
+// Ours (#766): the mission clock --step-state and --fight-report read. On Core Critical's fixed
+// step the Core state's elapsed_ (+0x14) runs on drawn frames, so at a given step it is wherever
+// the last frame landed; nothing in the simulation reads it. Upstream's clock added one step's
+// time to it per step from the mission's start, so the same sum is taken here from the steps run.
+// (The timer's total, which the turrets and AMS read, starts from the time loading took on both
+// clocks; --pin-start pins it.) The variable step has no steps and keeps elapsed_.
+float hooks_mission_clock() {
+  if (!mech3::fixed_step_enabled()) return mech3::states().core.elapsed_;
+  float clock = 0.0f;
+  const float step_seconds = static_cast<float>(mech3::FixedStep::kStepSeconds);
+  for (uint64_t step = 0; step < fclock::state().steps; ++step) clock += step_seconds;
+  return clock;
+}
 void step_state_at(uint64_t s) {
   g_step = s;
   if (g_step_done || s <= static_cast<uint64_t>(g_step_state)) return;
   g_step_done = true;
   std::printf("mw3: aim previews %llu\n", static_cast<unsigned long long>(fclock::state().previewed));
-  // Ours (#766): on Core Critical's fixed step the Core state's elapsed_ (+0x14) runs on drawn
-  // frames, so at a given step it is wherever the last frame landed; nothing in the simulation
-  // reads it. Upstream's clock added one step's time to it per step from the mission's start, so
-  // the same sum is taken here from the steps run. (The timer's total, which the turrets and AMS
-  // read, starts from the time loading took on both clocks; --pin-start pins it.) The variable
-  // step has no steps and keeps elapsed_.
-  float mission_clock = mech3::states().core.elapsed_;
-  if (zfix::core_critical_fixed_step()) {
-    mission_clock = 0.0f;
-    const float step_seconds = static_cast<float>(mech3::FixedStep::kStepSeconds);
-    for (uint64_t step = 0; step < fclock::state().steps; ++step) mission_clock += step_seconds;
-  }
-  std::printf("mw3: state after %d steps\n%s", g_step_state, fclock::state_digest(mission_clock).c_str());
+  std::printf("mw3: state after %d steps\n%s", g_step_state, fclock::state_digest(hooks_mission_clock()).c_str());
   std::fflush(stdout);
 }
 // --fight-report S (ours, BT-48, docs/fixed-clock.md, The AI): the fight measured at each game update (a step under
@@ -298,7 +299,7 @@ void step_state_at(uint64_t s) {
 float g_fight_secs = 0;
 bool g_fight_done = false;
 void fight_at() {
-  const float t = mech3::states().core.elapsed_;
+  const float t = hooks_mission_clock();
   fclock::fight_sample(t);
   if (g_fight_done || (t < g_fight_secs && !fclock::fight_player_dead())) return;
   g_fight_done = true;
@@ -312,11 +313,11 @@ void pin_start() {
   zcls::frames().step = 1000000;  // ours (#766): Core Critical's simulation counts steps here (#485)
   ztimer::state().total_scaled = ztimer::state().total_raw = 1000.0f;
 }
-// Ours (#766): whether a fixed step runs the mission and calls the step hooks
-// above itself: Core Critical's (#485, off with --variable-step) or upstream's
-// clock (forced off while ours runs). Without one, --step-state and
+// Ours (#766): whether Core Critical's fixed step (#485, off with
+// --variable-step) runs the mission and calls the step hooks above itself;
+// upstream's clock never runs here. Without it, --step-state and
 // --fight-report fall back to the drawn frame's mission clock.
-bool steps_call_hooks() { return zfix::fixed_clock_on() || mech3::fixed_step_enabled(); }
+bool steps_call_hooks() { return mech3::fixed_step_enabled(); }
 void step_end(uint64_t s) {
   if (g_step_state > 0) step_mouse(s);
   if (g_fight_secs > 0) fight_at();

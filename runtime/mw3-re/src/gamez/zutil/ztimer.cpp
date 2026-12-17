@@ -29,6 +29,13 @@ void init() {
   s.raw_ns = 0;
 }
 
+void rebase_ns() {
+  State& s = g_state;
+  const uint64_t ns = g_clock ? g_clock->ticks_ns() : 0;
+  s.prev_ns = ns ? ns : uint64_t{ticks_ms()} * 1000000u;
+  s.raw_ns = 0;
+}
+
 // Mech3.exe 1.2 @ 0x00575a00
 // FIX (B): ticks since game start, not since boot (docs/fixes.md). The product
 // stays unrounded on the x87 stack, hence the double.

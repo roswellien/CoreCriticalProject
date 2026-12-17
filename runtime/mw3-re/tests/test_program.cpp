@@ -16328,6 +16328,25 @@ TEST(mission_c1m1_jump_jets_lift_in_every_state_headless) {
   std::printf("  jets %-20s fixes 0, variable step: firing %d, climb %6.2f m\n", skim.what, r.firing, r.climb);
   EXPECT(r.firing && r.climb < 3.0f);
 }
+
+// Ours (#766 review): upstream's fixed clock never runs in Core Critical, so its switch reads off
+// even under --variable-step with fixedclock on (a player's default), and the per-second fixes
+// (lava heat, smoke drag, the turrets' picks, the skis' catch-up) stay on there.
+TEST(variable_step_keeps_the_per_second_fixes_with_fixedclock_on) {
+  const bool fixed_was = mech3::fixed_step_enabled();
+  const bool clock_was = zfix::options().fixed_clock;
+  const bool per_second_was = zfix::options().per_second;
+  mech3::set_fixed_step_enabled(false);
+  zfix::options().fixed_clock = true;
+  zfix::options().per_second = true;
+  const bool clock_on = zfix::fixed_clock_on();
+  const bool fixes_on = zfix::step_fixes();
+  mech3::set_fixed_step_enabled(fixed_was);
+  zfix::options().fixed_clock = clock_was;
+  zfix::options().per_second = per_second_was;
+  EXPECT(!clock_on);
+  EXPECT(fixes_on);
+}
 // The view leaving the player's mech (0x0041b980, the mech's vt+0x104 from the view's attach 0x0040adf0)
 // suspends it (state 14: Mech::update returns at once) and hides its HUD; coming back (0x0041b930, vt+0x100)
 // gives the state it had back and shows the HUD. Here the game editor's views: onto the stealth object
