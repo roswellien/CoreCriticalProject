@@ -1873,7 +1873,12 @@ public:
     }
     prepare_blast_sheets();
     prefetch_terrain_detail();
-    preload_mission_normal_textures();
+    {
+      frame_trace::ScopedEvent preload_ev(frame_trace::EventKind::Scope, false,
+                                          frame_trace::active_recorder(),
+                                          frame_trace::kScopePreload, 1u);
+      preload_mission_normal_textures();
+    }
     first_world_preload_pending_ = true;
     verify_scenery_placeholder(identity, true);
     return ::platform::MissionAdmission::kReady;
@@ -1946,7 +1951,12 @@ public:
     mission_targets_admitted_ = false;
     mission_targets_device_generation_ = 0;
     apply_mission_changed_state(identity);
-    preload_mission_normal_textures();
+    {
+      frame_trace::ScopedEvent preload_ev(frame_trace::EventKind::Scope, false,
+                                          frame_trace::active_recorder(),
+                                          frame_trace::kScopePreload, 1u);
+      preload_mission_normal_textures();
+    }
     first_world_preload_pending_ = true;
   }
   void apply_mission_changed_state(const ::platform::MissionIdentity &identity) {
@@ -2190,6 +2200,9 @@ public:
   }
 
   ~FrameRenderer() override {
+    frame_trace::ScopedEvent teardown_ev(frame_trace::EventKind::Scope, false,
+                                         frame_trace::active_recorder(),
+                                         frame_trace::kScopeTerminalTeardown, 0u);
     hemisphere_log_no_terrain();
     try {
       detach_editor();
@@ -2583,6 +2596,9 @@ public:
     fog_ = {red / 255.0f, green / 255.0f, blue / 255.0f};
   }
   void begin_scene() override {
+    frame_trace::ScopedEvent scene_begin_ev(frame_trace::EventKind::DrawPrep, false,
+                                            frame_trace::active_recorder(),
+                                            frame_trace::kDrawPrepSceneBegin, 0u);
     if (mission_targets_unusable_)
       return;
     begin_scene_housekeeping();
@@ -2592,6 +2608,9 @@ public:
     // and this first world scene, after late player and IA assets arrive.
     if (first_world_preload_pending_ && !mission_targets_refused_ &&
         !frontend_canvas_scope_) {
+      frame_trace::ScopedEvent preload_ev(frame_trace::EventKind::Scope, false,
+                                          frame_trace::active_recorder(),
+                                          frame_trace::kScopePreload, 0u);
       prepared_preload_pending_ = true;
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
@@ -2613,6 +2632,9 @@ public:
     local_native_.clear();
   }
   void end_scene() override {
+    frame_trace::ScopedEvent scene_end_ev(frame_trace::EventKind::DrawPrep, false,
+                                          frame_trace::active_recorder(),
+                                          frame_trace::kDrawPrepSceneEnd, 0u);
     if (mission_targets_unusable_) {
       scene_ = {};
       local_active_ = false;
@@ -3564,6 +3586,9 @@ private:
 
   bool read_back(std::vector<uint32_t> *argb, int *width,
                  int *height) override {
+    frame_trace::ScopedEvent readback_ev(
+        frame_trace::EventKind::Scope, false, frame_trace::active_recorder(),
+        png_readback_ ? frame_trace::kScopeReadbackPng : frame_trace::kScopeReadback, 0u);
     std::vector<uint8_t> bgra;
     unsigned w = 0, h = 0;
     flush();
