@@ -250,6 +250,12 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
               "Loading canvas lost its RGB565 pixels");
       require_native_state();
 
+      // Initialize the mission target to the same red RGB565 canvas
+      screen.in_mission = []() { return true; };
+      preserve_float_state("screen-mission-target", [&] {
+        screen.present_16(canvas.data(), 32, 32, 32 * 2, true);
+      });
+
       // A recorded HUD span must reach GpuHud::finish, not the CPU shadow
       // fallback, with the same missing world projection.
       zrndr::target2d().format = 6;

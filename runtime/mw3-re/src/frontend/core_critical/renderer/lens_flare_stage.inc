@@ -63,7 +63,10 @@ bool copy_zoom_flare_depth(std::array<ZoomDepthSnapshot, 2> &snapshots,
   check(f.vkResetCommandPool(device, commandPool, 0), "reset zoom depth pool");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  trace::VkFrameTrace::ScopedRecord aux_trace(
+      vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxZoomDepthCopy);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin zoom depth copy");
+  aux_trace.on_cmd_began(cmd);
 
   constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
   constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -85,12 +88,16 @@ bool copy_zoom_flare_depth(std::array<ZoomDepthSnapshot, 2> &snapshots,
           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, transfer, all, aspect);
   barrier(depth.image, destination, sampled, VK_ACCESS_TRANSFER_WRITE_BIT,
           VK_ACCESS_SHADER_READ_BIT, transfer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, aspect);
-  check(f.vkEndCommandBuffer(cmd), "end zoom depth copy");
+  aux_trace.on_before_cmd_end(cmd);
+  const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+  aux_trace.on_cmd_ended(aux_end_r);
+  check(aux_end_r, "end zoom depth copy");
   check(f.vkResetFences(device, 1, &fence), "reset zoom depth fence");
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &cmd;
-  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit zoom depth copy");
+  check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+        "submit zoom depth copy");
   scene_pending = true;
   captured_target = target_index;
   return true;
@@ -433,7 +440,10 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
   check(f.vkResetCommandPool(device, commandPool, 0), "reset lens flare pool");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  trace::VkFrameTrace::ScopedRecord aux_trace(
+      vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxLensFlare);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin lens flare");
+  aux_trace.on_cmd_began(cmd);
 
   constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
   constexpr auto attachment = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -485,12 +495,16 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
                            0, 1, &flare_set_, 0, nullptr);
   f.vkCmdDraw(cmd, 6, unsigned(sprites.size()), 0, 0);
   f.vkCmdEndRenderPass(cmd);
-  check(f.vkEndCommandBuffer(cmd), "end lens flare");
+  aux_trace.on_before_cmd_end(cmd);
+  const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+  aux_trace.on_cmd_ended(aux_end_r);
+  check(aux_end_r, "end lens flare");
   check(f.vkResetFences(device, 1, &fence), "reset lens flare fence");
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &cmd;
-  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit lens flare");
+  check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+        "submit lens flare");
   scene_pending = in_attachment_layout = true;
   flare_history_ready_ = true;
   if (gameplay_phase_ == GameplayPhase::world)

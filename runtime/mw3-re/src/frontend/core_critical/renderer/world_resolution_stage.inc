@@ -81,8 +81,11 @@ void create_world_target_into(Image &out_world_color, Image &out_world_depth,
   if (percent < 50 || percent > 100)
     throw std::runtime_error(
         "--cc-world-scale requires an integer from 50 to 100");
-  if (percent == 100 || is_frontend)
+  if (percent == 100 || is_frontend) {
+    out_alternate_width = 0;
+    out_alternate_height = 0;
     return;
+  }
   if (samples_x != 1 || samples_y != 1)
     throw std::runtime_error(
         "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
@@ -148,7 +151,10 @@ void select_world_target(bool reduced, bool discard,
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxWorldTransfer);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin world transfer");
+    aux_trace.on_cmd_began(cmd);
     auto source_color_layout =
         in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -203,13 +209,17 @@ void select_world_target(bool reduced, bool discard,
               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               aspect);
-    check(f.vkEndCommandBuffer(cmd), "end world transfer");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(aux_end_r);
+    check(aux_end_r, "end world transfer");
     check(f.vkResetFences(device, 1, &fence), "reset world transfer fence");
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit world transfer");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+          "submit world transfer");
     scene_pending = true;
     output_images_undefined = false;
   }
