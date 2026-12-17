@@ -278,11 +278,16 @@ bool step_scripted(int cmd, uint64_t s) {
 // time to it per step from the mission's start, so the same sum is taken here from the steps run.
 // (The timer's total, which the turrets and AMS read, starts from the time loading took on both
 // clocks; --pin-start pins it.) The variable step has no steps and keeps elapsed_.
+// The sum runs on from its last call (--fight-report reads it every step), and starts again when
+// the step count does (a new mission).
 float hooks_mission_clock() {
   if (!mech3::fixed_step_enabled()) return mech3::states().core.elapsed_;
-  float clock = 0.0f;
+  static uint64_t summed_steps = 0;
+  static float clock = 0.0f;
+  const uint64_t steps = fclock::state().steps;
+  if (steps < summed_steps) summed_steps = 0, clock = 0.0f;
   const float step_seconds = static_cast<float>(mech3::FixedStep::kStepSeconds);
-  for (uint64_t step = 0; step < fclock::state().steps; ++step) clock += step_seconds;
+  for (; summed_steps < steps; ++summed_steps) clock += step_seconds;
   return clock;
 }
 void step_state_at(uint64_t s) {

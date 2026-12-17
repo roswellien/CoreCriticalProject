@@ -16336,12 +16336,15 @@ TEST(variable_step_keeps_the_per_second_fixes_with_fixedclock_on) {
   const bool fixed_was = mech3::fixed_step_enabled();
   const bool clock_was = zfix::options().fixed_clock;
   const bool per_second_was = zfix::options().per_second;
+  const bool fixes_was = zfix::options().fixed;
   mech3::set_fixed_step_enabled(false);
+  zfix::options().fixed = true;  // the condition the old code read the clock as on under
   zfix::options().fixed_clock = true;
   zfix::options().per_second = true;
   const bool clock_on = zfix::fixed_clock_on();
   const bool fixes_on = zfix::step_fixes();
   mech3::set_fixed_step_enabled(fixed_was);
+  zfix::options().fixed = fixes_was;
   zfix::options().fixed_clock = clock_was;
   zfix::options().per_second = per_second_was;
   EXPECT(!clock_on);
