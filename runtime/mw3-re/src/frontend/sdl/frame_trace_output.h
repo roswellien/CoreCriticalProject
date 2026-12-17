@@ -534,15 +534,105 @@ inline bool write_handle_sink(void *context, const std::uint8_t *data, std::size
     return true;
 }
 
-inline bool is_rejected_remote_or_device_prefix(const wchar_t *path) noexcept {
-    if (path == nullptr || path[0] == L'\0') {
-        return true;
-    }
-    if ((path[0] == L'\\' && path[1] == L'\\') || (path[0] == L'/' && path[1] == L'/')) {
-        return true;
-    }
-    return false;
+using DriveTypeFn = UINT (*)(const wchar_t *) noexcept;
+
+inline bool is_ascii_alpha(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
 }
+
+inline bool is_path_sep(wchar_t c) noexcept { return c == L'\\' || c == L'/'; }
+
+inline bool is_invalid_component_char(wchar_t c) noexcept {
+    return c < 0x20 || c == L'<' || c == L'>' || c == L':' || c == L'"' || c == L'|' ||
+           c == L'?' || c == L'*';
+}
+
+inline bool is_allowed_local_drive_type(UINT drive_type) noexcept {
+    return drive_type == DRIVE_FIXED || drive_type == DRIVE_REMOVABLE ||
+           drive_type == DRIVE_RAMDISK;
+}
+
+inline UINT query_drive_type(const wchar_t *root) noexcept { return GetDriveTypeW(root); }
+
+// Returns 0 on success, 1 on invalid/ambiguous path, 2 on allocation failure.
+inline int parse_local_directory_path(const wchar_t *path, std::wstring &out_root,
+                                      std::vector<std::wstring> &out_components) noexcept {
+    out_root.clear();
+    out_components.clear();
+    if (path == nullptr || !is_ascii_alpha(path[0]) || path[1] != L':' || !is_path_sep(path[2])) {
+        return 1;
+    }
+    const wchar_t drive =
+        (path[0] >= L'a' && path[0] <= L'z') ? static_cast<wchar_t>(path[0] - L'a' + L'A') : path[0];
+    try {
+        out_root.assign(1u, drive);
+        out_root.append(L":\\");
+    } catch (...) {
+        return 2;
+    }
+
+    std::size_t i = 3u;
+    if (path[i] == L'\0') {
+        return 0;
+    }
+    if (is_path_sep(path[i])) {
+        return 1;
+    }
+
+    while (path[i] != L'\0') {
+        const std::size_t start = i;
+        while (path[i] != L'\0' && !is_path_sep(path[i])) {
+            if (i >= 32767u || is_invalid_component_char(path[i])) {
+                return 1;
+            }
+            ++i;
+        }
+        const std::size_t len = i - start;
+        if (len == 0u) {
+            return 1;
+        }
+        const wchar_t last = path[start + len - 1u];
+        if (last == L'.' || last == L' ') {
+            return 1;
+        }
+        try {
+            out_components.emplace_back(path + start, len);
+        } catch (...) {
+            return 2;
+        }
+        if (is_path_sep(path[i])) {
+            ++i;
+            if (path[i] != L'\0' && is_path_sep(path[i])) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+struct HandleGuardList {
+    std::vector<HANDLE> handles;
+
+    ~HandleGuardList() noexcept {
+        for (std::size_t i = handles.size(); i > 0u; --i) {
+            if (handles[i - 1u] != INVALID_HANDLE_VALUE) {
+                CloseHandle(handles[i - 1u]);
+            }
+        }
+    }
+
+    bool push(HANDLE h) noexcept {
+        try {
+            handles.push_back(h);
+            return true;
+        } catch (...) {
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+            }
+            return false;
+        }
+    }
+};
 
 } // namespace win32_detail
 
@@ -579,27 +669,100 @@ class TraceOutputFile {
     bool is_open() const noexcept { return handle_ != INVALID_HANDLE_VALUE; }
 
     OutputResult preflight(const wchar_t *directory_path) noexcept {
+        return preflight_with_drive_type(directory_path, &win32_detail::query_drive_type);
+    }
+
+    OutputResult preflight_with_drive_type(const wchar_t *directory_path,
+                                           win32_detail::DriveTypeFn drive_type_fn) noexcept {
         close();
-        if (win32_detail::is_rejected_remote_or_device_prefix(directory_path)) {
+        if (drive_type_fn == nullptr) {
+            return {false, OutputStatus::InvalidDirectory, 0u,
+                    "frame_trace: invalid drive type query"};
+        }
+
+        std::wstring current_path;
+        std::vector<std::wstring> components;
+        const int parse_rc =
+            win32_detail::parse_local_directory_path(directory_path, current_path, components);
+        if (parse_rc == 2) {
+            return {false, OutputStatus::AllocationFailed, 0u,
+                    "frame_trace: destination path allocation failed"};
+        }
+        if (parse_rc != 0) {
             return {false, OutputStatus::InvalidDirectory, 0u,
                     "frame_trace: invalid or non-local write directory"};
         }
 
-        const DWORD dir_attrs = GetFileAttributesW(directory_path);
-        if (dir_attrs == INVALID_FILE_ATTRIBUTES ||
-            (dir_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        if (!win32_detail::is_allowed_local_drive_type(drive_type_fn(current_path.c_str()))) {
             return {false, OutputStatus::InvalidDirectory, 0u,
-                    "frame_trace: write directory does not exist"};
+                    "frame_trace: non-local drive rejected"};
         }
-        if ((dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
-            return {false, OutputStatus::ReparsePointRejected, 0u,
-                    "frame_trace: write directory reparse point rejected"};
+
+        win32_detail::HandleGuardList pinned_dirs;
+        try {
+            pinned_dirs.handles.reserve(components.size() + 1u);
+        } catch (...) {
+            return {false, OutputStatus::AllocationFailed, 0u,
+                    "frame_trace: directory handle table allocation failed"};
+        }
+
+        auto pin_dir = [&](const wchar_t *dir_path, OutputResult &err) noexcept -> bool {
+            HANDLE h = CreateFileW(dir_path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                                   nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                err = {false, OutputStatus::InvalidDirectory, 0u,
+                       "frame_trace: write directory does not exist"};
+                return false;
+            }
+            if (!pinned_dirs.push(h)) {
+                err = {false, OutputStatus::AllocationFailed, 0u,
+                       "frame_trace: directory handle tracking failed"};
+                return false;
+            }
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(h, &info) || GetFileType(h) != FILE_TYPE_DISK) {
+                err = {false, OutputStatus::InvalidDirectory, 0u,
+                       "frame_trace: failed to inspect write directory handle"};
+                return false;
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                err = {false, OutputStatus::ReparsePointRejected, 0u,
+                       "frame_trace: write directory reparse point rejected"};
+                return false;
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                err = {false, OutputStatus::InvalidDirectory, 0u,
+                       "frame_trace: write directory path component is not a directory"};
+                return false;
+            }
+            return true;
+        };
+
+        OutputResult walk_err{};
+        if (!pin_dir(current_path.c_str(), walk_err)) {
+            return walk_err;
+        }
+        for (std::size_t idx = 0u; idx < components.size(); ++idx) {
+            try {
+                if (idx > 0u) {
+                    current_path.push_back(L'\\');
+                }
+                current_path.append(components[idx]);
+            } catch (...) {
+                return {false, OutputStatus::AllocationFailed, 0u,
+                        "frame_trace: destination path allocation failed"};
+            }
+            if (!pin_dir(current_path.c_str(), walk_err)) {
+                return walk_err;
+            }
         }
 
         std::wstring full_path;
         try {
-            full_path.assign(directory_path);
-            if (!full_path.empty() && full_path.back() != L'\\' && full_path.back() != L'/') {
+            full_path = current_path;
+            if (!full_path.empty() && full_path.back() != L'\\') {
                 full_path.push_back(L'\\');
             }
             full_path.append(kFixedTraceFileNameWide);

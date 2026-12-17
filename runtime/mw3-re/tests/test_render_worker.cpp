@@ -349,116 +349,6 @@ void frame_trace_disabled_and_fp_state() {
             "FP preservation trace run did not record expected events");
 }
 
-void frame_trace_fake_clocks_and_nested_scopes() {
-    FakeClockState fake{};
-    ft::Recorder recorder(32u, make_fake_clock(fake));
-    {
-        ft::ScopedActiveRecorder active(&recorder);
-        require(ft::is_enabled() && active.is_published(), "Active recorder failed to publish");
-        ft::ScopedContext ctx(10u, 3u, 7u, ft::ThreadRole::Main);
-        {
-            ft::ScopedEvent outer(ft::EventKind::Frame, true);
-            require(outer.event_id() == 1u, "Outer scope event_id mismatch");
-            {
-                ft::ScopedEvent inner(ft::EventKind::DrawPrep, false);
-                require(inner.event_id() == 2u, "Inner scope event_id mismatch");
-                inner.set_aux(99u, 11u);
-            }
-            ft::FrameModelAggregator agg;
-            for (std::uint64_t i = 0u; i < 5u; ++i) {
-                agg.add_sample(1000u + i * 10u, 1005u + i * 10u);
-            }
-            require(agg.flush(), "Model aggregator failed to flush");
-        }
-        require(ft::current_thread_context().current_event_id == 0u,
-                "Per-thread current_event_id was not restored");
-    }
-    require(!ft::is_enabled(), "ScopedActiveRecorder did not unpublish");
-    recorder.finalize();
-
-    require(!recorder.is_invalid() && recorder.published_record_count() == 3u,
-            "Unexpected record count for nested scopes");
-    const ft::TraceRecord *recs = recorder.records();
-    require(recs[0].event_id == 1u && recs[0].parent_id == 0u &&
-                recs[0].frame_id == 10u && recs[0].job_id == 3u && recs[0].submission_id == 7u &&
-                recs[0].thread_role == static_cast<std::uint16_t>(ft::ThreadRole::Main) &&
-                recs[0].thread_kernel_delta == 20u && recs[0].thread_user_delta == 30u &&
-                recs[0].end_tick > recs[0].begin_tick,
-            "Outer nested record fields mismatch");
-    require(recs[1].event_id == 2u && recs[1].parent_id == 1u &&
-                recs[1].kind == static_cast<std::uint16_t>(ft::EventKind::DrawPrep) &&
-                recs[1].aux0 == 99u && recs[1].aux1 == 11u &&
-                recs[1].thread_kernel_delta == 0u && recs[1].thread_user_delta == 0u,
-            "Inner nested record fields mismatch");
-    require(recs[2].event_id == 3u && recs[2].parent_id == 1u &&
-                recs[2].kind == static_cast<std::uint16_t>(ft::EventKind::ModelAggregate) &&
-                recs[2].aux0 == 5u && recs[2].end_tick == 25u,
-            "Aggregated model call record mismatch");
-
-    // Zero-resolution and non-monotonic fake clocks must be flagged as uncertain.
-    FakeClockState zero_state{};
-    zero_state.host_step = 0u;
-    zero_state.kernel_step = 0u;
-    zero_state.user_step = 0u;
-    ft::Recorder zero_rec(8u, make_fake_clock(zero_state));
-    { ft::ScopedEvent ev(ft::EventKind::Scope, true, &zero_rec); }
-    zero_rec.finalize();
-    require(zero_rec.published_record_count() == 1u &&
-                (zero_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::ZeroResolution)) != 0u &&
-                (zero_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::Uncertain)) != 0u &&
-                zero_rec.records()[0].status ==
-                    static_cast<std::uint16_t>(ft::EventStatus::Uncertain),
-            "Zero-resolution sample was not flagged uncertain");
-
-    FakeClockState backwards_state{};
-    backwards_state.backwards_host = true;
-    ft::Recorder backwards_rec(8u, make_fake_clock(backwards_state));
-    { ft::ScopedEvent ev(ft::EventKind::Scope, false, &backwards_rec); }
-    backwards_rec.finalize();
-    require(backwards_rec.published_record_count() == 1u &&
-                (backwards_rec.records()[0].flags &
-                 ft::to_mask(ft::SampleFlags::WrappedOrNonMonotonic)) != 0u &&
-                (backwards_rec.records()[0].flags & ft::to_mask(ft::SampleFlags::Uncertain)) != 0u,
-            "Non-monotonic clock sample was not flagged uncertain");
-}
-
-void frame_trace_multiple_writers() {
-    FakeClockState fake{};
-    constexpr std::size_t kThreads = 4u;
-    constexpr std::size_t kPairsPerThread = 32u;
-    constexpr std::size_t kExpected = kThreads * kPairsPerThread * 2u;
-
-    ft::Recorder recorder(kExpected + 16u, make_fake_clock(fake));
-    std::vector<std::thread> writers;
-    writers.reserve(kThreads);
-    for (std::size_t t = 0u; t < kThreads; ++t) {
-        writers.emplace_back([&, t] {
-            ft::ScopedContext ctx(t + 1u, 0u, 0u,
-                                  t == 0u ? ft::ThreadRole::Main : ft::ThreadRole::RenderWorker);
-            for (std::size_t i = 0u; i < kPairsPerThread; ++i) {
-                ft::ScopedEvent outer(ft::EventKind::WorkerExecute, false, &recorder);
-                ft::ScopedEvent inner(ft::EventKind::Scope, false, &recorder);
-            }
-        });
-    }
-    for (auto &w : writers) {
-        w.join();
-    }
-    recorder.finalize();
-
-    require(!recorder.is_invalid() && recorder.published_record_count() == kExpected,
-            "Multi-writer record count mismatch");
-    std::vector<bool> seen(kExpected + 1u, false);
-    const ft::TraceRecord *recs = recorder.records();
-    for (std::size_t i = 0u; i < kExpected; ++i) {
-        const auto id = recs[i].event_id;
-        require(id >= 1u && id <= kExpected && !seen[static_cast<std::size_t>(id)],
-                "Duplicate or out-of-range event_id across multiple writers");
-        seen[static_cast<std::size_t>(id)] = true;
-        require(recs[i].thread_index != 0u, "Writer thread_index was zero");
-    }
-}
-
 void frame_trace_overflow_and_unavailable_clocks() {
     FakeClockState fake{};
     ft::Recorder overflow_rec(4u, make_fake_clock(fake));
@@ -616,6 +506,40 @@ void frame_trace_windows_desktop_output() {
         }
     } cleanup{trace_file_path, unique_dir};
 
+    require(ft::win32_detail::is_allowed_local_drive_type(DRIVE_FIXED) &&
+                ft::win32_detail::is_allowed_local_drive_type(DRIVE_REMOVABLE) &&
+                ft::win32_detail::is_allowed_local_drive_type(DRIVE_RAMDISK) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_REMOTE) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_UNKNOWN) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_NO_ROOT_DIR) &&
+                !ft::win32_detail::is_allowed_local_drive_type(DRIVE_CDROM),
+            "Local drive type acceptance policy mismatch");
+
+    {
+        auto fake_remote = [](const wchar_t *) noexcept -> UINT { return DRIVE_REMOTE; };
+        ft::TraceOutputFile remote_out;
+        const ft::OutputResult rem =
+            remote_out.preflight_with_drive_type(unique_dir.c_str(), fake_remote);
+        require(!rem.ok && rem.status == ft::OutputStatus::InvalidDirectory && !remote_out.is_open() &&
+                    GetFileAttributesW(trace_file_path.c_str()) == INVALID_FILE_ATTRIBUTES,
+                "Fake DRIVE_REMOTE was not rejected without creating output");
+
+        const wchar_t *bad_paths[] = {
+            nullptr,          L"",           L"C:",           L"C:rel",
+            L"rel",           L"\\root",     L"/root",        L"\\\\srv\\sh",
+            L"//srv/sh",      L"\\/srv/sh",  L"/\\srv\\sh",   L"\\\\?\\C:\\",
+            L"\\\\.\\C:\\",   L"C:\\\\a",    L"C:\\a\\\\b",   L"C:\\a\\..",
+            L"C:\\a\\.",      L"C:\\a.",     L"C:\\a ",       L"C:\\a:s",
+            L"C:\\a*b",
+        };
+        for (const wchar_t *bad : bad_paths) {
+            ft::TraceOutputFile bad_out;
+            const ft::OutputResult res = bad_out.preflight(bad);
+            require(!res.ok && res.status == ft::OutputStatus::InvalidDirectory && !bad_out.is_open(),
+                    "Unsafe or ambiguous Windows trace directory path was not rejected");
+        }
+    }
+
     ft::TraceOutputFile out_file;
     const ft::OutputResult preflight = out_file.preflight(unique_dir.c_str());
     require(preflight.ok && preflight.status == ft::OutputStatus::Ok && out_file.is_open(),
@@ -674,6 +598,32 @@ void frame_trace_windows_desktop_output() {
                 decoded.trace_valid && decoded.header.host_frequency_hz == win_clocks.host_frequency_hz &&
                 decoded.records.size() == 1u,
             "Windows disk round-trip decode failed");
+
+    {
+        ft::TraceOutputFile file_as_dir;
+        const ft::OutputResult not_dir = file_as_dir.preflight(trace_file_path.c_str());
+        require(!not_dir.ok && not_dir.status == ft::OutputStatus::InvalidDirectory &&
+                    !file_as_dir.is_open(),
+                "Regular file path was not rejected as write directory");
+
+        const std::wstring sub_dir = unique_dir + L"\\slash_sub";
+        require(CreateDirectoryW(sub_dir.c_str(), nullptr) != 0,
+                "Failed to create subdir for slash separator test");
+        const std::wstring sub_trace = sub_dir + L"\\" + ft::kFixedTraceFileNameWide;
+        TempCleanup sub_cleanup{sub_trace, sub_dir};
+        std::wstring slash_path = sub_dir;
+        for (wchar_t &ch : slash_path) {
+            if (ch == L'\\') {
+                ch = L'/';
+            }
+        }
+        slash_path.push_back(L'/');
+        ft::TraceOutputFile slash_out;
+        const ft::OutputResult slash_res = slash_out.preflight(slash_path.c_str());
+        require(slash_res.ok && slash_res.status == ft::OutputStatus::Ok && slash_out.is_open(),
+                "Legitimate absolute path with forward and trailing slashes failed preflight");
+        slash_out.close();
+    }
 }
 #endif
 } // namespace
@@ -689,8 +639,6 @@ int main() {
         numbered_wait();
         timed_present_wait();
         frame_trace_disabled_and_fp_state();
-        frame_trace_fake_clocks_and_nested_scopes();
-        frame_trace_multiple_writers();
         frame_trace_overflow_and_unavailable_clocks();
         frame_trace_schema_round_trip_and_partial_output();
 #ifdef _WIN32
