@@ -1,6 +1,10 @@
 // adapter_checks.cpp includes this file inside its private namespace.
 }  // namespace
+// The Windows RPC headers define small, also an SDL input counter.
+#pragma push_macro("small")
+#undef small
 #include "frontend/sdl/sdl_input.h"
+#pragma pop_macro("small")
 #include "renderer/mech_headlights.hpp"
 namespace {
 
@@ -499,11 +503,15 @@ void check_local_light_core() {
     require(obs.size() == 4, "fire sprites observed separately");
     auto fires = obs.candidates(0.0);
     require(fires.size() == 2, "nearby fire sprites share one light");
-    // A burning fire (reach 28): 2.5 catalog strength * 0.2 = 0.5, below sunlight (0.85..1.35).
-    require(fabs(fires[0].light.color[3] - 0.5f) < 1e-5,
+    // A burning fire (reach 28): 2.5 catalog strength * 0.45 = 1.125, about sunlight
+    // (0.85..1.35; raised by the owner on 2026-12-13, #939).
+    require(fabs(fires[0].light.color[3] - 1.125f) < 1e-5,
             "merged fire strength is one sprite's, not the sum");
-    require(fabs(fires[1].light.color[3] - 0.5f) < 1e-5, "far fire strength");
-    // An explosion flash (reach 45, strength 4) stays at the 0.03 gain: 0.12.
+    require(fabs(fires[1].light.color[3] - 1.125f) < 1e-5, "far fire strength");
+    // Its light reaches 1.4 times the catalog's reach.
+    require(fabs(fires[0].light.start[3] - 28.0f * 1.4f) < 1e-4,
+            "fire light reach is scaled");
+    // An explosion flash (reach 45, strength 4) stays at the 0.07 gain: 0.28.
     {
       ObservedLights blast;
       Emitter nuke = fire;
@@ -511,7 +519,7 @@ void check_local_light_core() {
       nuke.intensity = 4.0f;
       blast.observe(nuke, {{0.0f, 0.0f, 0.0f}}, 0.0);
       const auto flash = blast.candidates(0.0);
-      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.12f) < 1e-5,
+      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.28f) < 1e-5,
               "an explosion flash is dimmed more than a burning fire");
     }
     require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
@@ -535,7 +543,7 @@ void check_local_light_core() {
         chain.observe(fire, {sprite}, 0.0);
       const auto chained = chain.candidates(0.0);
       require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
-                  fabs(chained[0].light.color[3] - 0.5f) < 1e-5,
+                  fabs(chained[0].light.color[3] - 1.125f) < 1e-5,
               "a chain of fire sprites is one fire whatever the order");
     }
     // The ranker rejects malformed lights, so this also proves the merged light is valid.
@@ -559,7 +567,7 @@ void check_local_light_core() {
     impacts.observe(impact, {{0.0f, 0.0f, 0.0f}}, 0.0);
     impacts.observe(impact, {{4.0f, 0.0f, 0.0f}}, 0.0);
     auto impact_lights = impacts.candidates(0.0);
-    require(impact_lights.size() == 2 && fabs(impact_lights[0].light.color[3] - 0.75f) < 1e-5,
+    require(impact_lights.size() == 2 && fabs(impact_lights[0].light.color[3] - 1.125f) < 1e-5,
             "impact flashes are dimmed but not merged");
   }
 
@@ -576,9 +584,10 @@ void check_local_light_core() {
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
     const auto first = obs.fire_glows(0.0);
     require(first.size() == 1, "one glow per fire");
-    // A burning fire's ground light is 0.5, but its glow keeps the 0.03 gain:
-    // 2.5 x 0.03 = 0.075.
-    require(fabs(first[0].power - 0.075f) < 1e-5 && first[0].light_radius == 28.0f,
+    // A burning fire's ground light is 1.125, but its glow keeps the 0.07 gain:
+    // 2.5 x 0.07 = 0.175. The glow follows the light's scaled reach.
+    require(fabs(first[0].power - 0.175f) < 1e-5 &&
+                fabs(first[0].light_radius - 28.0f * 1.4f) < 1e-4,
             "glow carries the fire's glow strength and reach");
     // The first sprite expires; a new one appears a little to the side.
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);
@@ -596,7 +605,7 @@ void check_local_light_core() {
                                    lights[0].source == two[1].source),
             "fire light and glow share an id");
     rank_frame_lights(lights, Point{0.0f, 0.0f, 0.0f}, 64, 16);
-    // An explosion flash glows at its light strength: 4 x 0.03 = 0.12, brighter
+    // An explosion flash glows at its light strength: 4 x 0.07 = 0.28, brighter
     // than a burning fire's glow.
     ObservedLights blast_lights;
     Emitter blast = fire;
@@ -604,7 +613,7 @@ void check_local_light_core() {
     blast.intensity = 4.0f;
     blast_lights.observe(blast, {{0.0f, 0.0f, 0.0f}}, 0.0);
     const auto blast_glows = blast_lights.fire_glows(0.0);
-    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.12f) < 1e-5,
+    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.28f) < 1e-5,
             "an explosion flash glows at its light strength");
     // A wide fire chained from five sprites keeps its id while one end keeps
     // burning and the rest fade, although its middle moves further (from 20
@@ -649,6 +658,171 @@ void check_local_light_core() {
     flash.kind = 5;
     weapon.observe(flash, {{0.0f, 0.0f, 0.0f}}, 0.0);
     require(weapon.fire_glows(0.0).empty(), "impact flashes do not glow");
+  }
+
+  // --- Part 2d: a fire's light follows its animation frame (#921) ---
+  {
+    // Brightness: luminance weighted by alpha, 0 to 1.
+    const vector<uint32_t> white(16, 0xFFFFFFFFu);
+    const vector<uint32_t> clear(16, 0x00FFFFFFu);  // white colour, no alpha
+    const vector<uint32_t> half_alpha_white(16, 0x80FFFFFFu);
+    require(fabs(frame_brightness(white) - 1.0) < 1e-9, "opaque white frame is full brightness");
+    require(frame_brightness(clear) == 0.0, "clear pixels count as dark");
+    require(fabs(frame_brightness(half_alpha_white) - 128.0 / 255.0) < 1e-9,
+            "brightness is weighted by alpha");
+    require(frame_brightness({}) == 0.0, "an empty frame is dark");
+
+    Emitter fire{};
+    fire.kind = kFlameCatalogKind;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 1.0f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    Emitter nuke = fire;
+    nuke.radius = 45.0f;
+    nuke.intensity = 4.0f;
+    const mw34::materials::SurfaceKey opening{32, 32, 1, 501};
+    const mw34::materials::SurfaceKey fading{32, 32, 1, 502};
+    const mw34::materials::SurfaceKey blast{32, 32, 1, 503};
+    const mw34::materials::SurfaceKey empty_frame{32, 32, 1, 504};
+
+    FlameBrightness flames;
+    require(fabs(flames.share(opening, fire, white) - 1.0) < 1e-9,
+            "the brightest frame lights at full strength");
+    require(fabs(flames.share(fading, fire, half_alpha_white) - 128.0 / 255.0) < 1e-9,
+            "a fading frame lights by its share of the brightest");
+    // A frame is measured once: its key, not the pixels passed later, decides.
+    require(fabs(flames.share(fading, fire, white) - 128.0 / 255.0) < 1e-9,
+            "a frame's brightness is remembered by its key");
+    // An explosion compares with its own frames, not the fire's.
+    require(fabs(flames.share(blast, nuke, half_alpha_white) - 1.0) < 1e-9,
+            "each fire look has its own brightest frame");
+    require(flames.share(empty_frame, Emitter{7, 1.0f, 1.0f, 1.0f, {}}, clear) == 1.0,
+            "a look with no bright frame keeps the catalog strength");
+    // The installed radius-14 frames vary in intensity within one animation.
+    FlameBrightness installed;
+    Emitter fire14 = fire;
+    fire14.radius = 14.0f;
+    fire14.intensity = 2.0f;
+    fire14.lifetime = 0.14f;
+    require(fabs(installed.share(opening, fire14, white) - 1.0) < 1e-9, "the brightest frame lights at full strength");
+    fire14.intensity = 0.44f;
+    require(fabs(installed.share(fading, fire14, half_alpha_white) - 128.0 / 255.0) < 1e-9, "a fading frame lights by its share of the brightest");
+
+    // A dim first frame lights fully until a brighter one is seen.
+    FlameBrightness late;
+    require(fabs(late.share(fading, fire, half_alpha_white) - 1.0) < 1e-9 &&
+                fabs(late.share(opening, fire, white) - 1.0) < 1e-9 &&
+                fabs(late.share(fading, fire, half_alpha_white) - 128.0 / 255.0) < 1e-9,
+            "the brightest frame seen so far is the reference");
+    flames.clear();
+    require(fabs(flames.share(fading, fire, half_alpha_white) - 1.0) < 1e-9,
+            "clear forgets measured frames");
+
+    // The share scales the sprite's light: a burning fire at 1.125 becomes 0.5625.
+    ObservedLights obs;
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, 0.5);
+    auto lights = obs.candidates(0.0);
+    require(lights.size() == 1 && fabs(lights[0].light.color[3] - 0.5625f) < 1e-5,
+            "a fire sprite's light follows its frame's share");
+    // A sprite seen again takes its new frame's share.
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, 1.0);
+    lights = obs.candidates(0.0);
+    require(lights.size() == 1 && fabs(lights[0].light.color[3] - 1.125f) < 1e-5,
+            "a sprite's light brightens with its next frame");
+
+    // A fresh puff beside a fading one: the light takes the fresh puff's
+    // strength and its middle leans towards it, (0 * 1 + 4 * 0.25) / 1.25.
+    ObservedLights puffs;
+    puffs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0, 0.25);
+    puffs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, 1.0);
+    lights = puffs.candidates(0.0);
+    require(lights.size() == 1 && fabs(lights[0].light.color[3] - 1.125f) < 1e-5 &&
+                fabs(lights[0].light.start[0] - 0.8f) < 1e-5,
+            "a fire's light leans towards its brightest puff");
+    // The glow follows the same light.
+    const auto glows = puffs.fire_glows(0.0);
+    require(glows.size() == 1 && fabs(glows[0].position[0] - 0.8f) < 1e-5,
+            "the fire glow follows the brightest puff");
+
+    for (const double bad : {-0.1, 1.1, numeric_limits<double>::quiet_NaN()}) {
+      bool threw = false;
+      try {
+        ObservedLights rejected;
+        rejected.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, bad);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      require(threw, "a flame share outside 0..1 is refused");
+    }
+  }
+
+  // --- Part 2e: big blasts are found from their sprites (#939) ---
+  {
+    using namespace mw34::blasts;
+    Emitter nuke{};
+    nuke.kind = 6;
+    nuke.radius = 45.0f;
+    Emitter burning = nuke;
+    burning.radius = 28.0f;
+    Emitter impact = nuke;
+    impact.kind = 5;
+    Emitter puff = nuke;  // the packs' short-reach explosion frames
+    puff.radius = 14.0f;
+    require(is_blast(nuke) && is_blast(puff) && !is_blast(burning) && !is_blast(impact),
+            "explosion frames are big blasts; burning fire and impacts are not");
+
+    // A square sprite 6 wide, centred at (10, 2, 0).
+    const vector<Point> corners = {
+        {7.0f, -1.0f, 0.0f}, {13.0f, -1.0f, 0.0f}, {13.0f, 5.0f, 0.0f}, {7.0f, 5.0f, 0.0f}};
+    const SpriteSize size = sprite_size(corners);
+    require(fabs(size.centre[0] - 10.0f) < 1e-5f && fabs(size.centre[1] - 2.0f) < 1e-5f &&
+                fabs(size.radius - 3.0f) < 1e-4f,
+            "a sprite's middle and half width");
+
+    BlastTracker tracker;
+    tracker.observe(size, 1.0);
+    // The next frames of the same blast are not new blasts.
+    tracker.observe(size, 1.05);
+    SpriteSize nearby = size;
+    nearby.centre[0] += 4.0f;  // within 1.5 radii and the 6-unit minimum
+    tracker.observe(nearby, 1.1);
+    require(tracker.pending() == 1, "one blast for its frames and nearby sprites");
+    platform::Blast taken[4];
+    require(tracker.take(taken, 4) == 1 && taken[0].id == 1 && taken[0].radius == size.radius &&
+                taken[0].position[0] == size.centre[0],
+            "a new blast is handed over with its place and size");
+    require(tracker.take(taken, 4) == 0, "a blast is handed over once");
+    // Another blast far away is new.
+    SpriteSize far = size;
+    far.centre[0] += 100.0f;
+    tracker.observe(far, 1.2);
+    // The first place again after the blast was forgotten: new.
+    tracker.observe(size, 1.1 + kForgetSeconds + 0.5);
+    require(tracker.pending() == 2, "a far blast and a later blast in the same place are new");
+    require(tracker.take(taken, 1) == 1 && taken[0].id == 2 && tracker.pending() == 1,
+            "take hands over at most the capacity, oldest first");
+    // The clock running backwards (a new mission) forgets everything.
+    tracker.observe(far, 0.5);
+    require(tracker.pending() == 1 && tracker.take(taken, 4) == 1 && taken[0].id == 4,
+            "a restarted clock starts tracking afresh");
+    // A degenerate sprite is ignored.
+    tracker.observe(SpriteSize{}, 0.6);
+    require(tracker.pending() == 0, "a sprite with no size is not a blast");
+
+    // The flipbook sheets: 8 square frames across, the table's rows down.
+    require(blast_sheet_frame_size(2048, 2048, 8) == 256 && blast_sheet_frame_size(2048, 1024, 4) == 256 &&
+                blast_sheet_frame_size(2048, 2000, 8) == 0 && blast_sheet_frame_size(2047, 2047, 8) == 0 &&
+                blast_sheet_frame_size(0, 0, 8) == 0,
+            "a blast sheet's frame size, or 0 when it is the wrong shape");
+    // A folder without the sheets is refused, naming the first one missing.
+    bool refused = false;
+    try {
+      load_blast_sheet_images(std::filesystem::temp_directory_path() / "mw34-no-blast-sheets-here");
+    } catch (const std::runtime_error &error) {
+      refused = std::string(error.what()).find("fireball_radial.mw3h") != std::string::npos;
+    }
+    require(refused, "a missing blast sheet is reported by name");
   }
 
   // --- Part 3: Beam kind 1 ---
@@ -705,8 +879,8 @@ void check_local_light_core() {
     list.list[0].data = &data;
     const auto before = data;
     const auto lights = collect_native_lights(list);
-    // Ambient 1 counts, at the game-light gain of 0.2 (#882).
-    require(lights.size() == 1 && std::fabs(lights[0].light.color[3] - 0.2f) < 1e-6f,
+    // Ambient 1 counts, at the game-light gain of 0.3 (#882, raised 2026-12-09).
+    require(lights.size() == 1 && std::fabs(lights[0].light.color[3] - 0.3f) < 1e-6f,
             "Ambient-only native light discarded or not dimmed");
     require(!std::memcmp(before.raw, data.raw, sizeof data.raw),
             "Ambient light collection mutated native data");
@@ -791,4 +965,6 @@ void check_local_light_core() {
       throw std::runtime_error("64-level root skipped");
     rejects([&] { mw34::effects::light_world_transform(chain[64]); });
   }
+
+#include "blast_checks.inc"
 }

@@ -33,6 +33,7 @@
 #include "gamez/zclass/interp.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/ztwod/twod_weather.h"
+#include "platform/frame_trace.h"
 
 namespace mech3 {
 
@@ -454,7 +455,18 @@ void CoreState::start_mission() {
 }
 
 namespace {
-void world_tick(Engine& en);  // below, with the drawing paths that call it
+void world_tick(Engine& en, bool in_draw = false);  // below, with the drawing paths that call it
+
+std::atomic<std::uint64_t> g_next_producer_frame_token{1u};
+constexpr std::uint32_t kTraceFrameCore = 1u;
+constexpr std::uint32_t kTraceFramePhotoBypass = 2u;
+constexpr std::uint32_t kTraceFrameReplay = 3u;
+constexpr std::uint32_t kTraceFrameTransition = 4u;
+constexpr std::uint32_t kTraceSimFixedSteps = 1u;
+constexpr std::uint32_t kTraceSimPollLists = 2u;
+constexpr std::uint32_t kTraceSimWorldTick = 3u;
+constexpr std::uint32_t kTraceDrawPrepWorld = 10u;
+constexpr std::uint32_t kTraceDrawPrepHud = 11u;
 }  // namespace
 
 // Mech3.exe 1.2 @ 0x00481e70, one mission frame. True when command 1 (Escape)
@@ -462,6 +474,9 @@ void world_tick(Engine& en);  // below, with the drawing paths that call it
 // The input poll and the action lists, the frame's first half in the exe.
 // False when a 3D replay has stopped and no world frame should follow.
 bool CoreState::poll_and_run_lists(bool replay) {
+  cc_mw3_re::frame_trace::ScopedEvent poll_ev(
+      cc_mw3_re::frame_trace::EventKind::Simulation, false,
+      cc_mw3_re::frame_trace::active_recorder(), kTraceSimPollLists, replay ? 1u : 0u);
   Engine& en = e();
   ++zcls::frames().step;  // ours (#485): a step begins
   if (!paused_) {
@@ -472,7 +487,11 @@ bool CoreState::poll_and_run_lists(bool replay) {
       en.mouse_set_pos(x, y);
     }
   }
-  if (replay && !en.replay_before_lists()) return false;
+  if (replay && !en.replay_before_lists()) {
+    poll_ev.set_aux(kTraceSimPollLists, 3u);
+    poll_ev.set_status(cc_mw3_re::frame_trace::EventStatus::Skipped);
+    return false;
+  }
   if (!replay || en.replay_advance_lists()) {
     en.lists_update();
     if (replay) en.replay_after_lists();  // update the replay time and puppets
@@ -489,6 +508,11 @@ void CoreState::run_fixed_steps() {
   ztimer::State& timer = ztimer::state();
   const ztimer::State frame_clock = timer;
   const int steps = mission_fixed_step().feed(frame_clock.dt);
+  cc_mw3_re::frame_trace::ScopedEvent steps_ev(
+      cc_mw3_re::frame_trace::EventKind::Simulation, false,
+      cc_mw3_re::frame_trace::active_recorder(), kTraceSimFixedSteps,
+      static_cast<std::uint32_t>(steps > 0 ? steps : 0));
+  if (steps == 0) steps_ev.set_status(cc_mw3_re::frame_trace::EventStatus::Skipped);
   const float step_seconds = static_cast<float>(FixedStep::kStepSeconds);
   for (int i = 0; i < steps; ++i) {
     step_total_scaled_ += step_seconds;
@@ -540,9 +564,22 @@ void CoreState::restart_fixed_step(bool resuming) {
 }
 
 bool CoreState::frame() {
+  namespace ft = cc_mw3_re::frame_trace;
+  auto* trace_rec = ft::active_recorder();
+  const std::uint64_t frame_token =
+      (trace_rec != nullptr && trace_rec->is_accepting())
+          ? g_next_producer_frame_token.fetch_add(1u, std::memory_order_relaxed)
+          : 0u;
+  std::optional<ft::ScopedContext> frame_ctx;
+  if (frame_token != 0u) {
+    frame_ctx.emplace(frame_token, 0u, 0u, ft::ThreadRole::Main);
+  }
+  ft::ScopedEvent frame_ev(ft::EventKind::Frame, true, frame_token != 0u ? trace_rec : nullptr,
+                           kTraceFrameCore, static_cast<std::uint32_t>(renderer_));
     // Ours (#781): frozen and resume-transition frames bypass all simulation,
     // input, action lists, sound updates and HUD/message-box updates.
     if (photo_mode.state() != PhotoMode::State::kInactive) {
+        frame_ev.set_aux(kTraceFramePhotoBypass, static_cast<std::uint32_t>(photo_mode.state()));
         world_tick_in_draw_ = false;
         return draw_photo_frame();
     }
@@ -552,6 +589,7 @@ bool CoreState::frame() {
   // Ours (#289): a 3D replay polls without the command callbacks, so no game
   // command fires (replay_hooks.h).
   const bool replay = en.replay_on();
+  if (replay) frame_ev.set_aux(kTraceFrameReplay, static_cast<std::uint32_t>(renderer_));
   // Ours (#485): with the fixed step, world_tick runs in the steps, not in the
   // drawing paths, and the drawing's random numbers come from their own state.
   // A 3D replay simulates nothing (it poses every mech from the log's time) and
@@ -571,6 +609,7 @@ bool CoreState::frame() {
     drawn_frame_random.emplace();
     drawn_frame_input.emplace();
   } else if (!poll_and_run_lists(replay)) {
+    frame_ev.set_status(ft::EventStatus::Skipped);
     return false;  // a replay that has stopped: no world frame
   }
   // The replay's end of the frame (its real clock back), however it returns.
@@ -618,11 +657,16 @@ bool CoreState::frame() {
       const LiveFrame& drawn = live_view_before_draw(alpha);
       if (latency_trace_on()) latency_trace_frame(drawn, ztimer::state().raw_dt);
     }
-    switch (renderer_) {
-      case kSoftware: stop = draw_software(veh, flag); break;
-      case kDoubled: stop = draw_doubled(veh, flag); break;
-      case kHardware: stop = draw_hardware(veh, flag); break;
-      default: break;  // the original calls through a null object here
+    {
+      ft::ScopedEvent draw_ev(ft::EventKind::DrawPrep, false,
+                              frame_token != 0u ? trace_rec : nullptr, kTraceDrawPrepWorld,
+                              static_cast<std::uint32_t>(renderer_));
+      switch (renderer_) {
+        case kSoftware: stop = draw_software(veh, flag); break;
+        case kDoubled: stop = draw_doubled(veh, flag); break;
+        case kHardware: stop = draw_hardware(veh, flag); break;
+        default: break;  // the original calls through a null object here
+      }
     }
   }
   if (stop) {
@@ -662,6 +706,9 @@ Handle mech_torso(Engine& en, Handle veh) { return en.cockpit_node(veh); }
 // The HUD update and the overlay (0x0040fac0, 0x0040e4b0, then the debug view or
 // 0x0041ab90 on the pilot's mech).
 void hud(Engine& en) {
+  cc_mw3_re::frame_trace::ScopedEvent hud_ev(cc_mw3_re::frame_trace::EventKind::DrawPrep, false,
+                                             cc_mw3_re::frame_trace::active_recorder(),
+                                             kTraceDrawPrepHud, 0u);
   en.hud_update();
   en.hud_draw();
   if (Handle dv = globals().debug_view) en.vcall(dv, 0x04, {});
@@ -680,7 +727,11 @@ void zoom_pass(Engine& en, Handle veh) {
   if (!veh) return;
   en.hud_zoom_pass(en.pilot_hud(en.field32(veh, 0x684)), en.frame_dt());
 }
-void world_tick(Engine& en) {
+void world_tick(Engine& en, bool in_draw) {
+  cc_mw3_re::frame_trace::ScopedEvent tick_ev(
+      cc_mw3_re::frame_trace::EventKind::Simulation, false,
+      cc_mw3_re::frame_trace::active_recorder(), kTraceSimWorldTick,
+      (en.replay_on() ? 1u : 0u) | (in_draw ? 2u : 0u));
   // Ours (#289): a 3D replay simulates nothing; only its camera runs.
   if (en.replay_on()) {
     en.camera_update();
@@ -718,7 +769,7 @@ bool CoreState::draw_software(Handle veh, bool flag) {
     if (flag && veh) en.node_set_active(en.vehicle_node(veh), 1);
     return true;
   }
-  if (world_tick_in_draw_) world_tick(en);
+  if (world_tick_in_draw_) world_tick(en, true);
   en.weather_rect(0, render);
   en.video_lock();
   en.weather_tick(en.frame_dt());
@@ -846,7 +897,7 @@ bool CoreState::draw_hardware(Handle veh, bool flag) {
     en.end_gameplay_world();
     return true;
   }
-  if (world_tick_in_draw_) world_tick(en);
+  if (world_tick_in_draw_) world_tick(en, true);
   en.weather_rect(0, window);
   en.video_begin_3d();
   en.weather_tick(en.frame_dt());
@@ -952,7 +1003,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
     draw_part(en, mech_torso(en, veh));
     en.scene_draw(scene);
   }
-  if (world_tick_in_draw_) world_tick(en);
+  if (world_tick_in_draw_) world_tick(en, true);
   en.weather_rect(0, render);
   en.video_begin_3d();
   en.weather_tick(en.frame_dt());
@@ -1675,6 +1726,9 @@ void FadeState::leave() {
 // still it ends at once.
 bool FadeState::step(float dt) {
   if (!image_) return false;
+  cc_mw3_re::frame_trace::ScopedEvent fade_ev(cc_mw3_re::frame_trace::EventKind::Frame, false,
+                                              cc_mw3_re::frame_trace::active_recorder(),
+                                              kTraceFrameTransition, 0u);
   Engine& en = e();
   bool going = true;
   float alpha = t_ = rate_ * dt + t_;

@@ -58,7 +58,8 @@ existing private GitHub issue flow. A failed archive save doesn't stop GitHub
 delivery; the issue says the report wasn't archived. Apply `migrations/0002_crash_report_archive.sql` to the production
 D1 database before deploying code that writes or reads the archive.
 
-Protect `corecritical.dev/admin/crash-reports*` with a Cloudflare Access
+Protect `corecritical.dev/admin/crash-reports*` and `corecritical.dev/admin/player-reports*`
+(or `corecritical.dev/admin/*`) with a Cloudflare Access
 self-hosted application. Enable the **One-time PIN** identity provider and add
 an Allow policy for the email address or addresses that should administer the
 archive. At sign-in, an allowed admin enters their email and Cloudflare sends a
@@ -75,6 +76,68 @@ reading D1. A direct Pages URL without a valid admin JWT returns no report data.
 No Access token or private signing key is stored in the repository. D1 rows persist until manually
 deleted with Wrangler; there is no automatic expiry or delete control in the
 page. See the archive setup and deletion instructions in `README.md`.
+
+## Player report endpoint
+
+The Pages Functions in `website/functions/api/player-reports/index.js` (`POST /api/player-reports`)
+and `website/functions/api/player-reports/media/[[path]].js`
+(`GET /api/player-reports/media/<report-id>/<n>`) accept guided player problem reports from the
+launcher, upload attached PNG/JPEG screenshots to R2, file GitHub issues in
+`roswellien/CoreCriticalProject`, add each new issue to the user-owned GitHub Projects v2 board
+with **Status = Backlog**, and archive report metadata (including optional Discord handles, which
+are never sent to GitHub) in D1. Authenticated admins can review archived player reports at
+`corecritical.dev/admin/player-reports`.
+
+Before deploying, provision the R2 bucket, apply migration `0003` to the existing D1 database,
+and configure the Pages bindings and variables:
+
+- **R2 bucket**: create `corecritical-player-reports` and bind it to Pages as
+  `PLAYER_REPORT_MEDIA` (declared in `wrangler.jsonc`).
+- **D1 migration**: reuses the existing `CRASH_REPORT_DB` database (`corecritical-crash-reports`).
+  Apply `migrations/0003_player_reports.sql` before deploying:
+
+  ```powershell
+  npx wrangler d1 execute corecritical-crash-reports --remote --file migrations/0003_player_reports.sql
+  ```
+
+- **Pages variables** (defaults declared in `wrangler.jsonc`):
+  - `PLAYER_REPORT_REPOSITORY=roswellien/CoreCriticalProject`
+  - `PLAYER_REPORT_PROJECT_ID=PVT_kwHODf7y6M4BpC8L`
+  - `PLAYER_REPORT_STATUS_FIELD_ID=PVTSSF_lAHODf7y6M4BpC8LzhngSSM`
+  - `PLAYER_REPORT_BACKLOG_OPTION_ID=f75ad846`
+  - `PLAYER_REPORT_PER_IP_LIMIT` (default `5` per UTC day, returns HTTP 429 before reading the body).
+  - `PLAYER_REPORT_MIN_INTERVAL_SECONDS` (default `60` seconds between accepted reports per IP and
+    per installation, returns HTTP 429 with a `Retry-After` header).
+  - Optional `PLAYER_REPORT_OVERFLOW_ISSUE_NUMBER`: leave unset until an overflow issue exists in
+    `PLAYER_REPORT_REPOSITORY`. When unset and the global daily limit is hit, the endpoint returns
+    HTTP 503 (`{"error":"daily report limit reached"}`) without burning per-IP or per-install
+    counts; when set, overflow reports are posted as comments on that issue, skipped from the
+    project board, and still subject to all per-IP and per-install limits.
+  - Optional `PLAYER_REPORT_PER_INSTALL_LIMIT` (default `3` per UTC day, returns HTTP 429).
+  - Optional `PLAYER_REPORT_DAILY_ISSUE_LIMIT` (default `25` per UTC day).
+  - Optional `PLAYER_REPORT_MEDIA_BASE_URL` (default `https://corecritical.dev/api/player-reports/media`).
+
+- **`PLAYER_REPORT_IP_SALT` secret**: required secret (generate 32+ random bytes and keep it outside
+  Git). The Function hashes `CF-Connecting-IP` with `HMAC-SHA256(PLAYER_REPORT_IP_SALT, "<utc-day>|<ip>")`
+  so raw IP addresses are never stored and daily rate-limit keys cannot be linked across days. If
+  this secret is missing, the endpoint fails closed with HTTP 503. Set it in Pages before deploying:
+
+  ```powershell
+  npx wrangler pages secret put PLAYER_REPORT_IP_SALT --project-name core-critical
+  ```
+
+- **Recommended Cloudflare WAF rate-limiting rule**: as an edge defense layer that stops floods
+  before the Pages Function runs or queries D1, add a Cloudflare WAF rate-limiting rule matching
+  `URI Path equals /api/player-reports` (for example, 10 requests per 10 minutes per IP, block for
+  1 hour).
+
+- **`GITHUB_TOKEN` secret permissions**: the shared Pages secret `GITHUB_TOKEN` must grant:
+  - **Issues: Read and write** on both `roswellien/corecritical-crash-reports` and
+    `roswellien/CoreCriticalProject` (plus metadata read).
+  - **Account-level Projects: Read and write** (user-owned Projects v2) so the Function can call
+    `addProjectV2ItemById` and `updateProjectV2ItemFieldValue` to place new player reports in the
+    Backlog column. If the board step fails (for example due to missing Projects permission), the
+    GitHub issue is still kept and the error is recorded in `player_reports.board_error`.
 
 References:
 

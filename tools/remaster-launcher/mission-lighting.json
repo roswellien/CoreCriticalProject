@@ -851,67 +851,67 @@
       "env_lights": []
     },
     "c3m5": {
-      "azimuth": 0.0,
-      "elevation": 90.0,
+      "azimuth": 140.0,
+      "elevation": 38.0,
       "sun_color": [
-        0.0,
-        0.0,
-        0.0
+        0.5,
+        0.6,
+        0.86
       ],
-      "sun_strength": 0.0,
+      "sun_strength": 0.90,
       "ambient_color": [
-        0.12,
-        0.14,
-        0.16
+        0.22,
+        0.26,
+        0.38
       ],
-      "ambient_strength": 0.18,
-      "night_world_gain": 0.3,
+      "ambient_strength": 0.25,
+      "night_world_gain": 0.26,
       "sky_tint": [
-        0.0,
-        0.0,
-        0.0
+        0.12,
+        0.18,
+        0.32
       ],
-      "sky_brightness": 0.0,
+      "sky_brightness": 0.35,
       "sky_glow_color": [
-        0.0,
-        0.0,
-        0.0
+        0.45,
+        0.55,
+        0.8
       ],
-      "sky_glow_strength": 0.0,
-      "sky_glow_focus": 1.0,
+      "sky_glow_strength": 0.25,
+      "sky_glow_focus": 1.8,
       "sky_grade": [
-        1.0,
-        1.0,
-        1.0
+        0.8,
+        0.75,
+        0.9
       ],
-      "horizon_low": 0.0,
-      "horizon_high": 0.0,
+      "horizon_low": 0.01,
+      "horizon_high": 0.18,
       "haze_color": [
-        0.08,
-        0.1,
-        0.12
+        0.025,
+        0.035,
+        0.06
       ],
       "haze_scale": [
-        0.2,
-        0.2,
-        0.2
+        0.45,
+        0.55,
+        0.8
       ],
-      "fog_distance": 900.0,
-      "shadows": false,
-      "shadow_range": 100.0,
-      "shadow_bias": 0.05,
-      "shadow_darkness": 0.0,
+      "fog_distance": 1100.0,
+      "shadows": true,
+      "shadow_range": 220.0,
+      "shadow_bias": 0.04,
+      "shadow_darkness": 0.8,
       "rain_intensity": 0.0,
-      "wet_reflection": 0.1,
+      "wet_reflection": 0.0,
       "has_lightning": false,
-      "valley_fog_altitude": 80.0,
-      "valley_fog_density": 0.035,
+      "valley_fog_altitude": 0.0,
+      "valley_fog_density": 0.0,
       "dust_intensity": 0.0,
       "smog_intensity": 0.0,
       "heat_shimmer": 0.0,
       "volcanic_ash": 0.0,
       "lava_glow": 0.0,
-      "is_interior": true,
+      "is_interior": false,
       "env_lights": [
         [
           [
@@ -997,7 +997,7 @@
     },
     "c3m6": {
       "azimuth": 140.0,
-      "elevation": 38.0,
+      "elevation": 77.0,
       "sun_color": [
         0.5,
         0.6,
@@ -1046,7 +1046,7 @@
       "shadow_range": 220.0,
       "shadow_bias": 0.04,
       "shadow_darkness": 0.8,
-      "rain_intensity": 0.0,
+      "rain_intensity": 0.55,
       "wet_reflection": 0.0,
       "has_lightning": false,
       "valley_fog_altitude": 0.0,

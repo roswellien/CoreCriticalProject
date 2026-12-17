@@ -79,6 +79,8 @@
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zweapon/zwep_init.h"
 #include "mech3/missile_exhaust.h"
+#include "mech3/blast.h"
+#include "frontend/core_critical/renderer/blast_tracker.hpp"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
 #include "mech3/fixed_step.h"
@@ -4654,6 +4656,25 @@ TEST(mission_c4m2_rain_made_and_drawn_headless) {
   EXPECT(seen.gone_after);
 }
 
+TEST(campaign_rain_uses_private_random_state) {
+  const ztwod::WeatherHooks keep_hooks = ztwod::weather_hooks();
+  ztwod::weather_hooks() = ztwod::WeatherHooks{};
+  {
+    crt::PhotoFrameRandom guard;
+    const uint32_t sim_before = crt::msvc_rand_state();
+    const uint32_t drawn_before = crt::msvc_drawn_rand_state();
+    ztwod::Rain private_rain(16, 947u);
+    private_rain.reset(0);
+    EXPECT(crt::msvc_rand_state() == sim_before);
+    EXPECT(crt::msvc_drawn_rand_state() == drawn_before);
+    ztwod::Rain legacy_rain(16);
+    legacy_rain.reset(0);
+    EXPECT(crt::msvc_rand_state() == sim_before);
+    EXPECT(crt::msvc_drawn_rand_state() != drawn_before);
+  }
+  ztwod::weather_hooks() = keep_hooks;
+}
+
 // c4b mission 4's snow (0x005a5ad0, 0x005a5b40): 100 flakes, gravity 0.2,
 // wind 0.1, alpha_gradient 1 0.25; flakes 1 to 3 pixels thick by depth.
 TEST(mission_c4b_m4_snow_made_and_drawn_headless) {
@@ -6819,12 +6840,38 @@ TEST(mission_with_its_files_gone_fails_with_a_box_headless) {
   for (const char* gone : {"zbd/c1/gamez.zbd", "zbd/interp.zbd"}) {
     SavedMounts keep;
     const std::string copy = temp_dir("mission_files_gone"), wd = temp_dir("mission_files_gone_write");
+    const fs::path dst_root(copy);
     std::error_code ec;
     for (const auto& e : fs::recursive_directory_iterator(MW3_GAME_DIR)) {
-      const std::string rel = fs::relative(e.path(), MW3_GAME_DIR).generic_string();
+      const fs::path rel_path = e.path().lexically_relative(MW3_GAME_DIR);
+      bool safe_rel = !rel_path.empty() && !rel_path.has_root_path() && !rel_path.is_absolute();
+      for (const fs::path& part : rel_path) {
+        if (part == ".." || part == ".") {
+          safe_rel = false;
+          break;
+        }
+      }
+      EXPECT(safe_rel);
+      if (!safe_rel) return;
+      const std::string rel = rel_path.generic_string();
       if (rel == gone) continue;
-      if (e.is_directory()) fs::create_directories(fs::path(copy) / rel, ec);
-      else fs::create_symlink(e.path(), fs::path(copy) / rel, ec);
+      const fs::file_status sym_status = e.symlink_status(ec);
+      EXPECT(!ec);
+      if (ec) return;
+      const bool is_dir = fs::is_directory(sym_status);
+      const bool is_reg = fs::is_regular_file(sym_status);
+      EXPECT(!fs::is_symlink(sym_status) && (is_dir || is_reg));
+      if (fs::is_symlink(sym_status) || (!is_dir && !is_reg)) return;
+      const fs::path dst = dst_root / rel_path;
+      if (is_dir) {
+        fs::create_directories(dst, ec);
+        EXPECT(!ec);
+        if (ec) return;
+      } else {
+        const bool copied = mirror_fixture_entry(e.path(), dst, ec);
+        EXPECT(copied);
+        if (!copied) return;
+      }
     }
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(copy);
@@ -7406,6 +7453,316 @@ TEST(net_lobby_screen_headless) {
     app.exit_instance();
     mech3::set_app(nullptr);
   }
+  znet::session() = znet::Session{};
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
+  if (!have_game()) return;
+  struct FakeDedicatedTransport : znet::Transport {
+    znet::FoundGame advertised;
+    znet::SessionDesc actual_desc;
+    std::vector<Member> roster;
+    std::vector<znet::Packet> inbox;
+    bool opened = false;
+    bool join_ok = true;
+    bool create_ok = true;
+    znet::RefusalReason join_refusal = znet::RefusalReason::kNone;
+    znet::RefusalReason create_refusal = znet::RefusalReason::kNone;
+    znet::SessionMode mode = znet::SessionMode::kLegacyPeerHost;
+    znet::RefusalReason refusal = znet::RefusalReason::kNone;
+    uint32_t next_id = 2;
+    uint32_t local_id = 0;
+    int send_calls = 0;
+    int set_data_calls = 0;
+    int create_group_calls = 0;
+    int set_session_desc_calls = 0;
+
+    void push_event(const znet::SystemEvent& e) {
+      znet::Packet p;
+      p.sys = e;
+      const uint32_t about = e.kind == znet::kSysSendComplete ? e.msg_id : e.id;
+      p.data.resize(8);
+      std::memcpy(p.data.data(), &e.kind, 4);
+      std::memcpy(p.data.data() + 4, &about, 4);
+      inbox.push_back(std::move(p));
+    }
+    void simulate_server_loss() {
+      roster.clear();
+      opened = false;
+      local_id = 0;
+      mode = znet::SessionMode::kLegacyPeerHost;
+      refusal = znet::RefusalReason::kDisconnected;
+      znet::SystemEvent e;
+      e.kind = znet::kSysSessionLost;
+      push_event(e);
+    }
+
+    bool host(const znet::SessionDesc&) override { return false; }
+    bool join(const std::string&) override {
+      if (opened || !join_ok) {
+        refusal = join_refusal;
+        mode = znet::SessionMode::kLegacyPeerHost;
+        return false;
+      }
+      opened = true;
+      mode = znet::SessionMode::kDedicatedServer;
+      refusal = znet::RefusalReason::kNone;
+      return true;
+    }
+    uint32_t create_player(const std::string& short_name, const std::string& long_name) override {
+      if (!opened || !create_ok) {
+        refusal = create_refusal;
+        opened = false;
+        mode = znet::SessionMode::kLegacyPeerHost;
+        return 0;
+      }
+      local_id = next_id++;
+      roster.push_back(Member{local_id, short_name, long_name});
+      return local_id;
+    }
+    znet::SessionDesc session_desc() const override { return actual_desc; }
+    bool set_session_desc(const znet::SessionDesc&) override {
+      ++set_session_desc_calls;
+      return false;
+    }
+    void close() override {
+      opened = false;
+      local_id = 0;
+      mode = znet::SessionMode::kLegacyPeerHost;
+      refusal = znet::RefusalReason::kNone;
+      inbox.clear();
+    }
+    bool send(uint32_t, const void*, size_t, bool, uint32_t*) override {
+      ++send_calls;
+      return false;
+    }
+    bool receive(znet::Packet* out) override {
+      if (inbox.empty()) return false;
+      *out = std::move(inbox.front());
+      inbox.erase(inbox.begin());
+      return true;
+    }
+    bool is_host(uint32_t) const override { return false; }
+    znet::SessionMode session_mode() const override { return mode; }
+    znet::RefusalReason last_refusal() const override { return refusal; }
+    uint32_t create_group(const std::string&) override {
+      ++create_group_calls;
+      return 0;
+    }
+    bool players(std::vector<Member>* out) override {
+      *out = roster;
+      return opened;
+    }
+    bool set_data(bool, uint32_t, const void*, uint32_t) override {
+      ++set_data_calls;
+      return false;
+    }
+    int32_t find_sessions(const std::string&, std::vector<znet::FoundGame>* out) override {
+      out->clear();
+      out->push_back(advertised);
+      return znet::kOk;
+    }
+  };
+
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("net_lobby_dedicated_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(),
+  p.screen = &screen, p.sound = &sound, p.files = &files;
+
+  FakeDedicatedTransport fake;
+  fake.advertised.desc.name = "Ded Room";
+  fake.advertised.desc.max_players = 4;
+  fake.advertised.desc.user[1] = mech3::kGameVersion;
+  fake.advertised.players = 1;
+  fake.advertised.address = "127.0.0.1:27930";
+  fake.actual_desc = fake.advertised.desc;
+  fake.roster = {{1, "Alpha", "Alpha"}};
+
+  std::unique_ptr<znet::Hub> legacy_hub;
+  bool use_legacy_hub = false;
+  p.network_open = [&]() -> znet::Transport* {
+    if (use_legacy_hub) return legacy_hub->endpoint();
+    return &fake;
+  };
+  znet::session() = znet::Session{};
+  const auto exercise = [&]() {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    std::vector<int32_t> boxes;
+    engine.on_message_box = [&boxes](int32_t, int32_t, int32_t text) {
+      boxes.push_back(text);
+      return 1u;
+    };
+    const mech3::Handle st = engine.construct(0x49c900, {});
+    auto* g = dynamic_cast<mech3::GameMenuState*>(engine.menu_state_of(st));
+    auto* c = g ? dynamic_cast<mech3::ConnectScreen*>(engine.screen_of(g->screens[0])) : nullptr;
+    auto* l = g ? dynamic_cast<mech3::LobbyScreen*>(engine.screen_of(g->screens[1])) : nullptr;
+    EXPECT(g && c && l);
+    if (!g || !c || !l) {
+      app.exit_instance();
+      mech3::set_app(nullptr);
+      return;
+    }
+
+    engine.network_set(1);
+    c->take_pilot(1, "Beta");
+    g->want = 1, g->x19 = 0;
+    c->update(1.0f);
+    EXPECT(c->sessions.item_count() == 1);
+
+    // 1. Full refusal on open_join: single visible error, stays ready to retry.
+    fake.join_ok = false;
+    fake.join_refusal = znet::RefusalReason::kFull;
+    c->sessions.select(0);
+    c->join();
+    EXPECT(boxes.size() == 1 && engine.last_box_text == "This session is full.");
+    EXPECT(!znet::session().open && znet::session().initialised);
+
+    // 2. Actual dedicated session version mismatch (even when discovery advertised kGameVersion).
+    boxes.clear();
+    fake.join_ok = true;
+    fake.actual_desc.user[1] = mech3::kGameVersion + 1;
+    c->join();
+    EXPECT(boxes.size() == 1 && boxes[0] == 0xfde);
+    EXPECT(!znet::session().open && znet::session().initialised);
+
+    // 3. Server-side duplicate name refusal during create_player: cleaned up for retry.
+    boxes.clear();
+    fake.actual_desc.user[1] = mech3::kGameVersion;
+    fake.create_ok = false;
+    fake.create_refusal = znet::RefusalReason::kDuplicateName;
+    c->join();
+    EXPECT(boxes.size() == 1 && boxes[0] == 0x2a9);
+    EXPECT(!znet::session().open && znet::local_id() == 0 && znet::session().initialised);
+
+    // 4. Immediate retry succeeds into dedicated roster-only lobby.
+    boxes.clear();
+    fake.create_ok = true;
+    c->join();
+    EXPECT(boxes.empty() && znet::is_dedicated_session() && znet::local_id() == 2);
+    EXPECT(g->want == 2 && g->x19 == 1);
+
+    mech3::MultiplayerGame game(nullptr);
+    l->take_pilot(1, &game);
+    l->enter();
+    l->update(0.1f);
+    EXPECT(l->mods_checked == 0);
+    EXPECT(l->players_list.item_count() == 2 && l->teams_list.item_count() == 0);
+    if (l->players_list.item_count() == 2) {
+      EXPECT(std::string(l->players_list.items[0]->text) == "Alpha");
+      EXPECT(std::string(l->players_list.items[1]->text) == "Beta");
+    }
+    EXPECT(fake.send_calls == 0 && fake.set_data_calls == 0 && fake.set_session_desc_calls == 0);
+    EXPECT(l->cancel_btn.enabled != 0);
+    EXPECT(l->start_btn.enabled == 0 && l->mechlab_btn.enabled == 0 && l->lock_btn.enabled == 0 &&
+           l->ready_box.enabled == 0 && l->chat_edit.enabled == 0 && l->new_team_btn.enabled == 0);
+
+    // 5. Arrival and departure update the roster cleanly.
+    fake.roster.push_back({3, "Charlie", "Charlie"});
+    znet::SystemEvent arrive;
+    arrive.kind = znet::kSysCreatePlayerOrGroup;
+    arrive.player_type = 1;
+    arrive.id = 3;
+    arrive.short_name = arrive.long_name = "Charlie";
+    fake.push_event(arrive);
+    znet::poll(-1);
+    l->update(0.1f);
+    EXPECT(l->players_list.item_count() == 3);
+    if (l->players_list.item_count() == 3) {
+      EXPECT(std::string(l->players_list.items[2]->text) == "Charlie");
+    }
+
+    fake.roster.erase(fake.roster.begin());  // Alpha leaves
+    znet::SystemEvent depart;
+    depart.kind = znet::kSysDestroyPlayerOrGroup;
+    depart.player_type = 1;
+    depart.id = 1;
+    fake.push_event(depart);
+    znet::poll(-1);
+    l->update(0.1f);
+    EXPECT(l->players_list.item_count() == 2);
+    if (l->players_list.item_count() == 2) {
+      EXPECT(std::string(l->players_list.items[0]->text) == "Beta");
+      EXPECT(std::string(l->players_list.items[1]->text) == "Charlie");
+    }
+
+    // 6. All non-exit actions (UI, keyboard, inbound messages) are disabled.
+    for (int32_t btn : {0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xb, 0xc, 0xd, 0x15, 0x16, 0x17}) {
+      l->on_button(btn, 0, 0);
+    }
+    l->chat_edit.set_text("ignored");
+    l->chat_edit.on_return();
+    const uint8_t msg_host[4] = {0x0d, 0, 4, 0};
+    const uint8_t msg_rules[0x10] = {0x20, 0, 0x10, 0, 0x20, 0, 0, 0, 0, 1, 5, 0, 10, 0, 90, 0};
+    const uint8_t msg_start[0x24] = {0x1e, 0, 0x24, 0, 2, 0, 0, 0};
+    const uint8_t msg_chat[12] = {0x1f, 0, 12, 0, 0, 0, 0, 0, 'h', 'i', 0, 0};
+    znet::dispatch(3, msg_host, sizeof msg_host);
+    znet::dispatch(3, msg_rules, sizeof msg_rules);
+    znet::dispatch(3, msg_start, sizeof msg_start);
+    znet::dispatch(3, msg_chat, sizeof msg_chat);
+    l->update(0.1f);
+    EXPECT(fake.send_calls == 0 && fake.set_data_calls == 0 && fake.create_group_calls == 0 &&
+           fake.set_session_desc_calls == 0);
+    EXPECT(l->start_pending == 0 && l->locked == 0 && l->chat_log.history.size() == 1);
+    EXPECT(!znet::is_host() && znet::session().host_id == 0);
+
+    // 7. Server loss: marked during poll, handled once in update, returns to page 1 with working transport.
+    boxes.clear();
+    fake.simulate_server_loss();
+    znet::poll(-1);
+    EXPECT(znet::session().session_lost && boxes.empty());
+    l->update(0.1f);
+    EXPECT(boxes.size() == 1 && !znet::session().open && !znet::session().session_lost);
+    EXPECT(znet::session().initialised && g->want == 1 && g->x19 == 1 && game.lobby_players.empty());
+    l->update(0.1f);  // second update must not re-fire the disconnect box
+    EXPECT(boxes.size() == 1);
+
+    // 8. Rejoin on the same transport, then exit via CANCEL and verify ordinary legacy hosting works.
+    boxes.clear();
+    fake.roster = {{1, "Alpha", "Alpha"}};
+    c->take_pilot(1, "Beta");
+    c->update(1.0f);
+    c->sessions.select(0);
+    c->join();
+    EXPECT(boxes.empty() && znet::is_dedicated_session() && g->want == 2);
+    l->enter();
+    l->on_button(1, 0, 0);  // CANCEL exits cleanly
+    EXPECT(!znet::session().initialised);
+
+    use_legacy_hub = true;
+    legacy_hub = std::make_unique<znet::Hub>();
+    engine.network_set(1);
+    c->take_pilot(1, "Ann");
+    c->session_name.set_text("Ordinary Host");
+    c->host();
+    EXPECT(znet::session().open && znet::is_host() && !znet::is_dedicated_session());
+    l->enter();
+    l->update(0.1f);
+    EXPECT(l->lock_btn.enabled == 1 && l->chat_edit.enabled != 0);
+
+    engine.network_set(0);
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  };
+  exercise();
   znet::session() = znet::Session{};
   mech3::reset_states();
   reset_process_state();
@@ -14438,6 +14795,345 @@ TEST(missile_exhaust_flame_geometry) {
   body.nozzle[2] = 10.0f;
   body.axis[2] = 0.0f, body.axis[1] = -1.0f;
   EXPECT(mech3::flame_fans(body, view, 0.0f).size() == 3);
+}
+
+// Ours (#939): the modern big blast's particles over its lifetime, seen
+// from a camera at the origin looking down +z with world +Y down the screen.
+TEST(modern_blast_particles) {
+  mech3::FlameView view;
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f;
+  view.near_plane = 1.0f, view.z_scale = 1.0f;
+  mech3::ActiveBlast blast;
+  blast.blast.id = 11;
+  blast.blast.position[2] = 60.0f;
+  blast.blast.radius = 5.0f;
+  blast.start = 10.0f;
+
+  struct Counts {
+    int fire = 0, smoke = 0, spark = 0, flash_or_fireball = 0;
+    float smoke_screen_y = 0;  // the smoke's average height on screen
+  };
+  auto count = [&](float now) {
+    Counts c;
+    for (const auto& particle : mech3::blast_particles(blast, view, now)) {
+      EXPECT(particle.fan.count >= 3 && particle.fan.count <= 5);
+      const float u = particle.fan.v[0].tu;
+      const bool smoke = particle.kind == platform::EffectSpriteKind::BlastSmoke;
+      EXPECT(smoke || particle.kind == platform::EffectSpriteKind::BlastFire);
+      // Every particle is in front of the camera and fogless (specular alpha 0xff).
+      for (int i = 0; i < particle.fan.count; ++i)
+        EXPECT(particle.fan.v[i].sz > 0.0f && (particle.fan.v[i].specular >> 24) == 0xffu);
+      if (smoke) {
+        EXPECT(u >= mech3::kBlastSmokeU && u <= mech3::kBlastSmokeU + 1.0f);
+        ++c.smoke;
+        float y = 0;
+        for (int i = 0; i < particle.fan.count; ++i) y += particle.fan.v[i].sy / particle.fan.count;
+        c.smoke_screen_y += y;
+      } else if (u >= mech3::kBlastSparkU) {
+        ++c.spark;
+      } else {
+        EXPECT(u >= mech3::kBlastFireU && u <= mech3::kBlastFireU + 1.0f);
+        ++c.flash_or_fireball;
+      }
+      c.fire += !smoke;
+    }
+    if (c.smoke) c.smoke_screen_y /= static_cast<float>(c.smoke);
+    return c;
+  };
+
+  // Nothing before it starts or after its lifetime.
+  EXPECT(mech3::blast_particles(blast, view, 9.9f).empty());
+  EXPECT(mech3::blast_particles(blast, view, 10.0f + mech3::kBlastLifetime).empty());
+  // The first instant: the flash and fireball, sparks, and the dust ring
+  // (blended), but no smoke above yet.
+  const Counts start = count(10.05f);
+  EXPECT(start.flash_or_fireball > 0 && start.spark > 0 && start.smoke > 0);
+  // After two seconds: the fire and sparks are out, smoke remains.
+  const Counts later = count(12.0f);
+  EXPECT(later.fire == 0 && later.smoke > 0);
+  // The smoke rises: world up is down the screen in this view.
+  const Counts risen = count(14.0f);
+  EXPECT(risen.smoke > 0 && risen.smoke_screen_y > later.smoke_screen_y);
+  // The sparks and flash are the brightest light, still under full brightness.
+  const auto first = mech3::blast_particles(blast, view, 10.0f);
+  std::uint32_t brightest_red = 0;
+  for (const auto& particle : first)
+    if (particle.kind == platform::EffectSpriteKind::BlastFire)
+      brightest_red = std::max(brightest_red, (particle.fan.v[0].diffuse >> 16) & 255u);
+  EXPECT(brightest_red > 150u && brightest_red < 250u);  // sparks 0.96, the flash 0.84
+  // The same blast looks the same every time; another blast differs.
+  const auto again = mech3::blast_particles(blast, view, 10.5f);
+  const auto repeat = mech3::blast_particles(blast, view, 10.5f);
+  EXPECT(again.size() == repeat.size());
+  for (std::size_t i = 0; i < again.size() && i < repeat.size(); ++i)
+    EXPECT(std::memcmp(&again[i].fan, &repeat[i].fan, sizeof again[i].fan) == 0);
+  mech3::ActiveBlast other = blast;
+  other.blast.id = 12;
+  const auto different = mech3::blast_particles(other, view, 10.5f);
+  bool differs = different.size() != again.size();
+  for (std::size_t i = 0; !differs && i < again.size(); ++i)
+    differs = std::memcmp(&again[i].fan, &different[i].fan, sizeof again[i].fan) != 0;
+  EXPECT(differs);
+  // Behind the camera: nothing to draw.
+  mech3::ActiveBlast behind = blast;
+  behind.blast.position[2] = -60.0f;
+  EXPECT(mech3::blast_particles(behind, view, 10.5f).empty());
+}
+
+// Ours (#939): the shipped death and explosion scripts map to blast types,
+// and a script and the sprite it draws count as one blast.
+// Ours (#939): a wreck's burning fire sprites are hidden and tracked as fires:
+// the sprites of one wreck are one fire, which keeps its place and id while
+// drawn and is forgotten soon after its sprites stop.
+TEST(modern_blast_wreck_fires) {
+  mw34::effects::Emitter burning;
+  burning.kind = mw34::blasts::kCatalogFireKind;
+  burning.radius = mw34::blasts::kBurningFireReach;
+  mw34::effects::Emitter explosion = burning;
+  explosion.radius = 45.0f;
+  EXPECT(mw34::blasts::is_burning_fire(burning) && !mw34::blasts::is_blast(burning));
+  EXPECT(!mw34::blasts::is_burning_fire(explosion) && mw34::blasts::is_blast(explosion));
+  mw34::blasts::FireTracker fires;
+  const mw34::blasts::SpriteSize near_a{{0.0f, 0.0f, 0.0f}, 3.0f};
+  // Stacked above the first, as a wreck's fire column is: the same fire.
+  const mw34::blasts::SpriteSize near_b{{4.0f, 9.0f, 0.0f}, 3.0f};
+  const mw34::blasts::SpriteSize far{{50.0f, 0.0f, 0.0f}, 3.0f};
+  // Where a weapon hit a mech that lives on: the same sprite, no wreck there.
+  const mw34::blasts::SpriteSize hit{{200.0f, 6.0f, 0.0f}, 1.2f};
+  // Before the game side names any burning wreck, no sprite is a wreck's fire.
+  EXPECT(!fires.observe(near_a, 0.9));
+  platform::Blast wrecks[2]{};
+  wrecks[0].radius = 20.0f;
+  wrecks[1].position[0] = 50.0f;
+  wrecks[1].radius = 20.0f;
+  fires.set_wreck_areas(wrecks, 2);
+  EXPECT(fires.observe(near_a, 1.0));
+  EXPECT(fires.observe(near_b, 1.0));
+  EXPECT(fires.observe(far, 1.0));
+  EXPECT(!fires.observe(hit, 1.0));  // left for the renderer to draw as it is
+  platform::Blast out[4];
+  EXPECT(fires.live(out, 4, 1.1) == 2);
+  EXPECT(out[0].position[0] == 0.0f && out[1].position[0] == 50.0f);
+  EXPECT(out[0].position[1] == -3.0f);  // the bottom of its lowest sprite
+  const std::uint64_t wreck = out[0].id;
+  // Only the first wreck keeps burning; the other is forgotten after 0.5 s.
+  fires.observe(near_b, 1.4);
+  EXPECT(fires.live(out, 4, 1.7) == 1 && out[0].id == wreck && out[0].position[0] == 0.0f);
+  EXPECT(fires.live(out, 4, 2.5) == 0);
+  // A new mission restarts the clock: a fire still burning when the last one
+  // ended is forgotten, not carried over until the new clock catches up.
+  fires.observe(far, 120.0);
+  EXPECT(fires.live(out, 4, 120.1) == 1);
+  EXPECT(fires.live(out, 4, 0.1) == 0);
+  fires.set_wreck_areas(wrecks, 2);
+  fires.observe(far, 1.0);
+  fires.clear();
+  EXPECT(fires.live(out, 4, 1.1) == 0);
+  // A mission's unload forgets the wrecks too.
+  EXPECT(!fires.observe(far, 1.2));
+}
+
+TEST(modern_blast_types) {
+  using mech3::BlastType;
+  EXPECT(mech3::blast_type_for("mech_deathfall") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("mech_mdeathfall") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("owens_disable") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("mech_disable01") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("dust_explode_small") == BlastType::None);
+  EXPECT(mech3::blast_type_for("owens_larm_stub") == BlastType::None);
+  EXPECT(mech3::blast_type_for("madcat_destroy") == BlastType::MechBlast);
+  EXPECT(mech3::blast_type_for("madcat_mdestroy") == BlastType::MechBlast);
+  EXPECT(mech3::blast_type_for("mech_destroy01") == BlastType::MechBlast);
+  EXPECT(mech3::blast_type_for("madcat_rarm_destroy") == BlastType::Component);
+  EXPECT(mech3::blast_type_for("mech_lthigh_destroy01") == BlastType::Component);
+  EXPECT(mech3::blast_type_for("madcat_larm_mdestroy") == BlastType::Component);
+  EXPECT(mech3::blast_type_for("truck_explode") == BlastType::Vehicle);
+  EXPECT(mech3::blast_type_for("destroy_comm_radar") == BlastType::Structure);
+  EXPECT(mech3::blast_type_for("Destroy_Anim") == BlastType::Structure);
+  // A script that only calls another is not a blast of its own.
+  EXPECT(mech3::blast_type_for("call_destroy") == BlastType::None);
+  EXPECT(mech3::blast_type_for("call_destroy_rarm") == BlastType::None);
+  EXPECT(mech3::blast_type_for("fire_f") == BlastType::None);
+  EXPECT(mech3::blast_type_for("") == BlastType::None);
+  EXPECT(mech3::blast_type_for(nullptr) == BlastType::None);
+  // Bigger things make bigger blasts.
+  EXPECT(mech3::blast_radius_for(BlastType::Component) < mech3::blast_radius_for(BlastType::Vehicle));
+  EXPECT(mech3::blast_radius_for(BlastType::MechFall) < mech3::blast_radius_for(BlastType::MechBlast));
+
+  mech3::ActiveBlast earlier;
+  earlier.blast.radius = 6.0f;
+  earlier.start = 10.0f;
+  platform::Blast later;
+  later.radius = 4.0f;
+  later.position[0] = 8.0f;  // within 1.5 x 6
+  EXPECT(mech3::same_blast(earlier, later, 10.2f));
+  later.position[0] = 18.0f;  // past 1.5 x 6, within the 20-unit minimum (a mech's width)
+  EXPECT(mech3::same_blast(earlier, later, 10.2f));
+  later.position[0] = 25.0f;  // too far
+  EXPECT(!mech3::same_blast(earlier, later, 10.2f));
+  later.position[0] = 8.0f;
+  EXPECT(!mech3::same_blast(earlier, later, 10.0f + mech3::kSameBlastSeconds));  // too late
+  // Two vehicles or buildings dying close together are two blasts; a mech's
+  // own reports, and anything with a sprite or script, still merge.
+  EXPECT(mech3::separate_deaths(BlastType::Vehicle, BlastType::Vehicle));
+  EXPECT(mech3::separate_deaths(BlastType::Vehicle, BlastType::Structure));
+  EXPECT(!mech3::separate_deaths(BlastType::Component, BlastType::Component));
+  EXPECT(!mech3::separate_deaths(BlastType::Sprite, BlastType::Vehicle));
+  // A limb lost, then the mech's death a moment later: two blasts, either order.
+  EXPECT(mech3::separate_deaths(BlastType::Component, BlastType::MechFall));
+  EXPECT(mech3::separate_deaths(BlastType::MechBlast, BlastType::Component));
+  EXPECT(!mech3::separate_deaths(BlastType::MechFall, BlastType::MechFall));
+}
+
+// Ours (#939): each type of blast has its own look, and a reactor going
+// critical makes a mushroom cloud whose fire is gone after the first seconds.
+TEST(modern_blast_styles) {
+  mech3::FlameView view;
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f;
+  view.near_plane = 1.0f, view.z_scale = 1.0f;
+  auto counts = [&](mech3::BlastType type, float t, int& fire, int& smoke, int& sparks) {
+    mech3::ActiveBlast blast;
+    blast.blast.id = 21;
+    blast.blast.position[2] = 150.0f;
+    blast.blast.radius = mech3::blast_radius_for(type);
+    blast.type = type;
+    fire = smoke = sparks = 0;
+    for (const auto& particle : mech3::blast_particles(blast, view, blast.start + t)) {
+      if (particle.kind == platform::EffectSpriteKind::BlastSmoke) ++smoke;
+      else if (particle.fan.v[0].tu >= mech3::kBlastSparkU) ++sparks;
+      else ++fire;
+    }
+  };
+  int component_fire, component_smoke, component_sparks;
+  int vehicle_fire, vehicle_smoke, vehicle_sparks;
+  counts(mech3::BlastType::Component, 0.05f, component_fire, component_smoke, component_sparks);
+  counts(mech3::BlastType::Vehicle, 0.05f, vehicle_fire, vehicle_smoke, vehicle_sparks);
+  EXPECT(vehicle_sparks > component_sparks && vehicle_fire > component_fire);
+  EXPECT(component_smoke == 0);  // no dust ring for a lost arm; its smoke comes later
+  // The reactor: cap and stem fire first, a smoke cloud later, no fire then.
+  int fire, smoke, sparks;
+  counts(mech3::BlastType::MechBlast, 0.5f, fire, smoke, sparks);
+  EXPECT(fire > 40);
+  counts(mech3::BlastType::MechBlast, 4.0f, fire, smoke, sparks);
+  EXPECT(fire == 0 && smoke > 40);
+  // It lasts longer than the other blasts' smoke, and is over at the lifetime.
+  counts(mech3::BlastType::MechBlast, 10.0f, fire, smoke, sparks);
+  EXPECT(smoke > 0);
+  counts(mech3::BlastType::MechBlast, mech3::kBlastLifetime, fire, smoke, sparks);
+  EXPECT(fire + smoke + sparks == 0);
+  // A falling mech has secondary blasts going off after the first.
+  counts(mech3::BlastType::MechFall, 1.9f, fire, smoke, sparks);
+  int general_fire;
+  counts(mech3::BlastType::Sprite, 1.9f, general_fire, smoke, sparks);
+  EXPECT(fire > general_fire);
+}
+
+// Ours (#939): with the explosion flipbook sheets loaded, each type of blast
+// plays its own sheets, at the speed they were made for, upright on screen.
+TEST(modern_blast_sheets) {
+  using platform::BlastSheet;
+  mech3::SheetFrame frame;
+  EXPECT(mech3::sheet_frame_at(BlastSheet::FireballRadial, 0.0f, frame) && frame.frame == 0 &&
+         frame.blend == 0.0f);
+  EXPECT(mech3::sheet_frame_at(BlastSheet::FireballRadial, 1.2f + 0.0375f * 0.5f, frame) &&
+         frame.frame == 32 && frame.blend > 0.4f && frame.blend < 0.6f);
+  EXPECT(!mech3::sheet_frame_at(BlastSheet::FireballRadial, 2.4f, frame));  // over
+  EXPECT(!mech3::sheet_frame_at(BlastSheet::FireballRadial, -0.1f, frame));  // not yet
+  // Flames loop: 32 frames in 1.6 s, so 0.1 s past the end is frame 2.
+  EXPECT(mech3::sheet_frame_at(BlastSheet::FlamesBurning, 1.7f, frame) && frame.frame == 2);
+
+  mech3::FlameView view;
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f;
+  view.near_plane = 1.0f, view.z_scale = 1.0f;
+  auto sheets_of = [&](mech3::BlastType type, float t) {
+    mech3::ActiveBlast blast;
+    blast.blast.id = 21;
+    blast.blast.position[2] = 150.0f;
+    blast.blast.radius = mech3::blast_radius_for(type);
+    blast.type = type;
+    std::vector<mech3::BlastParticle> sheets;
+    for (const auto& particle : mech3::blast_particles(blast, view, blast.start + t, true)) {
+      if (particle.kind == platform::EffectSpriteKind::BlastSheet) sheets.push_back(particle);
+      else EXPECT(particle.kind == platform::EffectSpriteKind::BlastFire);  // only sparks besides
+    }
+    return sheets;
+  };
+  auto has = [](const std::vector<mech3::BlastParticle>& sheets, BlastSheet sheet) {
+    for (const auto& particle : sheets)
+      if (particle.sheet == static_cast<std::uint8_t>(sheet)) return true;
+    return false;
+  };
+  const auto arm = sheets_of(mech3::BlastType::Component, 0.0f);
+  EXPECT(arm.size() == 1 && has(arm, BlastSheet::FireballRadial));
+  // Frame 0 sits in the sheet's first cell, its top edge (v 0) on the side of
+  // the screen where the world's up points (here, larger screen y).
+  float top_y = 0, bottom_y = 0;
+  int top = 0, bottom = 0;
+  for (int i = 0; i < arm[0].fan.count; ++i) {
+    const auto& vertex = arm[0].fan.v[i];
+    EXPECT(vertex.tu >= mech3::kBlastSheetU && vertex.tu <= mech3::kBlastSheetU + 0.125f);
+    EXPECT(vertex.tv >= 0.0f && vertex.tv <= 0.125f);
+    if (vertex.tv == 0.0f) top_y += vertex.sy, ++top;
+    else bottom_y += vertex.sy, ++bottom;
+  }
+  EXPECT(top == 2 && bottom == 2 && top_y / top > bottom_y / bottom);
+  EXPECT(has(sheets_of(mech3::BlastType::Structure, 0.1f), BlastSheet::FireballDome));
+  EXPECT(has(sheets_of(mech3::BlastType::Structure, 0.1f), BlastSheet::DustBurst));
+  EXPECT(has(sheets_of(mech3::BlastType::MechBlast, 0.1f), BlastSheet::ReactorMushroom));
+  const auto wreck = sheets_of(mech3::BlastType::Vehicle, 2.0f);
+  EXPECT(has(wreck, BlastSheet::FlamesBurning) && has(wreck, BlastSheet::SmokeBillow));
+  const auto fallen = sheets_of(mech3::BlastType::MechFall, 1.0f);
+  int fireballs = 0;
+  for (const auto& particle : fallen)
+    if (particle.sheet == static_cast<std::uint8_t>(BlastSheet::FireballRadial)) ++fireballs;
+  EXPECT(fireballs >= 3);  // the first and the secondaries going off
+  EXPECT(sheets_of(mech3::BlastType::MechFall, mech3::kBlastLifetime).empty());
+  // The fireball swells from a point instead of popping in at full size, and
+  // the smoke is already thickening out of it by the time it turns smoky.
+  auto screen_width = [&](const std::vector<mech3::BlastParticle>& sheets, BlastSheet sheet) {
+    for (const auto& particle : sheets) {
+      if (particle.sheet != static_cast<std::uint8_t>(sheet)) continue;
+      float low = particle.fan.v[0].sx, high = low;
+      for (int i = 1; i < particle.fan.count; ++i)
+        low = std::min(low, particle.fan.v[i].sx), high = std::max(high, particle.fan.v[i].sx);
+      return high - low;
+    }
+    return 0.0f;
+  };
+  const float opening = screen_width(sheets_of(mech3::BlastType::Vehicle, 0.0f), BlastSheet::FireballRadial);
+  const float grown = screen_width(sheets_of(mech3::BlastType::Vehicle, 0.5f), BlastSheet::FireballRadial);
+  EXPECT(opening > 0.0f && opening < grown * 0.5f);
+  EXPECT(has(sheets_of(mech3::BlastType::Vehicle, 1.2f), BlastSheet::SmokeBillow));
+  // An arm's fireball is about the limb's size, well under a vehicle's.
+  EXPECT(screen_width(sheets_of(mech3::BlastType::Component, 0.5f), BlastSheet::FireballRadial) <
+         grown * 0.5f);
+  // The arm's smoke ball lingers as the fireball's own smoke, growing as it
+  // thins, instead of turning into a plume or another sheet's darker cloud.
+  const auto lingering = sheets_of(mech3::BlastType::Component, 3.5f);
+  EXPECT(lingering.size() == 1 && has(lingering, BlastSheet::FireballRadial));
+  EXPECT(screen_width(lingering, BlastSheet::FireballRadial) >
+         screen_width(sheets_of(mech3::BlastType::Component, 1.4f), BlastSheet::FireballRadial));
+  EXPECT(sheets_of(mech3::BlastType::Component, 4.5f).empty());
+  // The reactor's mushroom stands for most of the blast's life, with a stem
+  // under its cap, and the cap climbs (up is larger screen y here).
+  auto screen_middle_y = [&](const std::vector<mech3::BlastParticle>& sheets, BlastSheet sheet) {
+    for (const auto& particle : sheets) {
+      if (particle.sheet != static_cast<std::uint8_t>(sheet)) continue;
+      float sum = 0.0f;
+      for (int i = 0; i < particle.fan.count; ++i) sum += particle.fan.v[i].sy;
+      return sum / static_cast<float>(particle.fan.count);
+    }
+    return 0.0f;
+  };
+  const auto standing = sheets_of(mech3::BlastType::MechBlast, 8.0f);
+  EXPECT(has(standing, BlastSheet::ReactorMushroom) && has(standing, BlastSheet::SmokeBillow));
+  // Its stem goes with the cap instead of standing alone as a column after it.
+  EXPECT(sheets_of(mech3::BlastType::MechBlast, 9.5f).empty());
+  EXPECT(screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 6.0f), BlastSheet::ReactorMushroom) >
+         screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 1.0f), BlastSheet::ReactorMushroom));
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.
@@ -21685,6 +22381,97 @@ TEST(mission_c1m1_owens_dies_headless) {
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();  // as a new process: zSound not yet initialised
+  mech3::options() = mech3::Options{};
+}
+
+// Ours (#939): which effect scripts a mech's lost arm and its death start,
+// for the modern blast's types. The scripts are recorded through the effect
+// system's started hook, as the blast module receives them in play.
+TEST(mission_c1m1_death_scripts_for_blasts_headless) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_death_scripts_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  static std::vector<std::string> started;
+  started.clear();
+  static std::vector<std::string>* phase = nullptr;
+  static std::vector<std::string> arm_scripts, death_scripts;
+  arm_scripts.clear(), death_scripts.clear();
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0;
+    void* owens = nullptr;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        int32_t made = 0;
+        const mech3::AiMechMade* ai = mech3::mission_ai_mechs(&made);
+        owens = made == 1 ? ai[0].mech : nullptr;
+        if (mech3::ai::Valve* b = mech3::ai::valve_find("bramp")) b->set(1);
+        zeff::anim_run_hooks().started = [](void*, zeff::AnimDef* def) {
+          if (phase && def) phase->push_back(def->name());
+        };
+      } else if (frames == 40 && owens) {
+        phase = &arm_scripts;
+        mech3::mech_destroy_part(owens, 2);
+        phase = nullptr;
+      } else if (frames == 60 && owens) {
+        phase = &death_scripts;
+        mech3::mech_kill(owens, engine.object_of(engine.field32(engine.pilot(), 0x14)));
+      } else if (frames == 62) {
+        phase = nullptr;
+      }
+    };
+    CountingPump pump;
+    pump.limit = 200;
+    app.run(pump);
+    phase = nullptr;
+    std::printf("  lost arm started:");
+    for (const auto& n : arm_scripts) std::printf(" %s (%d)", n.c_str(), static_cast<int>(mech3::blast_type_for(n.c_str())));
+    std::printf("\n  death started:");
+    for (const auto& n : death_scripts) std::printf(" %s (%d)", n.c_str(), static_cast<int>(mech3::blast_type_for(n.c_str())));
+    std::printf("\n");
+    EXPECT(frames >= 62);
+    auto has_type = [](const std::vector<std::string>& names, mech3::BlastType type) {
+      for (const auto& n : names)
+        if (mech3::blast_type_for(n.c_str()) == type) return true;
+      return false;
+    };
+    // The lost arm's script is a component blast; the death's scripts include
+    // the mech's fall (owens_disable, mech_disable01).
+    EXPECT(has_type(arm_scripts, mech3::BlastType::Component));
+    EXPECT(has_type(death_scripts, mech3::BlastType::MechFall));
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
   mech3::options() = mech3::Options{};
 }
 
