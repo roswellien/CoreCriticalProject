@@ -95,6 +95,10 @@ struct CoreCriticalAssets {
   unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
   bool geometry_debug_normals = false;
+  // Ours (#1003, #1011, prototype): refined terrain sidecars (terrain_detail.py),
+  // one per operation world, drawn in place of the matching stock terrain
+  // models; the simulation keeps theirs.
+  std::vector<std::string> terrain_detail;
   std::string textures;
   std::vector<PreparedModelBinding> models;
   std::vector<PreparedNormalBinding> normals;
@@ -121,8 +125,11 @@ struct CoreCriticalAssets {
   // Ours (#895): rocket flames, nozzle lights and shaded trails; on unless a
   // launcher passes --cc-missile-exhaust 0.
   bool missile_exhaust_explicit = false, missile_exhaust = true;
+  // Ours (#1049): opt-in catalog for enhanced explosions (--cc-enhanced-explosions);
+  // nonempty is the sole opt-in, independent of dynamic lighting.
+  std::string enhanced_explosions_catalog;
   // Ours (#939): a folder of explosion flipbook sheets (platform/blast_sheets.h)
-  // for the modern blasts; empty draws their procedural puffs.
+  // for the modern blasts; data only (never an opt-in on its own).
   std::string blast_sheets;
   // Ours (#997): falling rain drops and splashes in the world in place of the
   // original screen streaks. An optional layer: off unless a launcher passes
@@ -145,10 +152,12 @@ struct CoreCriticalAssets {
            !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
-           !cloud_detail_explicit && !missile_exhaust_explicit && !world_rain_explicit && blast_sheets.empty() && !effect_lights && !fixture_lights &&
+           !cloud_detail_explicit && !missile_exhaust_explicit && !world_rain_explicit &&
+           enhanced_explosions_catalog.empty() && blast_sheets.empty() && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
+           terrain_detail.empty() &&
            !lens_flare_explicit && mech_normals == "light" &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && cockpits.empty() && skin_catalog.empty() &&

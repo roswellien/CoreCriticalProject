@@ -47,8 +47,12 @@ endif()
 # The rebuilt game and engine. No platform or engine types in here: the front end
 # (SDL3, with Godot as the fallback) talks to it through src/platform.
 add_library(cc_geometry_resources STATIC
-  src/frontend/core_critical/renderer/geometry/resource.cpp)
+  src/frontend/core_critical/renderer/geometry/resource.cpp
+  src/frontend/core_critical/renderer/geometry/terrain_detail.cpp)
 target_compile_features(cc_geometry_resources PUBLIC cxx_std_17)
+# The setup kit's tinfl (miniz's inflate, extern/re-setup-kit) inflates the
+# terrain sidecars' meshes (#1011).
+target_link_libraries(cc_geometry_resources PRIVATE rekit)
 if(MSVC)
   target_compile_options(cc_geometry_resources PRIVATE /EHsc)
 endif()
@@ -102,6 +106,7 @@ add_library(mw3core STATIC
   src/mech3/replay_hooks.cpp  # ours (#289): what a 3D replay changes in the game's frame
   src/gamez/zmodel/gmod_cockpit.cpp
   src/gamez/zmodel/gmod_geometry.cpp
+  src/gamez/zmodel/gmod_detail.cpp
   src/platform/prepared_visuals.cpp
   src/platform/prepared_hud.cpp
   src/platform/prepared_menu_background.cpp
@@ -513,6 +518,15 @@ add_library(enet STATIC
   third_party/enet/callbacks.c third_party/enet/compress.c third_party/enet/host.c third_party/enet/list.c
   third_party/enet/packet.c third_party/enet/peer.c third_party/enet/protocol.c third_party/enet/unix.c
   third_party/enet/win32.c)
+
+if(NOT EMSCRIPTEN)
+  add_library(mw3net STATIC src/frontend/sdl/net_enet.cpp src/frontend/sdl/dedicated_session.cpp)
+  target_include_directories(mw3net PUBLIC src)
+  target_link_libraries(mw3net PUBLIC enet)
+
+  add_executable(mw3server src/server/main.cpp)
+  target_link_libraries(mw3server PRIVATE mw3net)
+endif()
 target_include_directories(enet PUBLIC third_party/enet/include)
 target_compile_options(enet PRIVATE "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
 if(WIN32)
@@ -951,12 +965,25 @@ target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
+if(NOT EMSCRIPTEN)
+  target_sources(mw3tests PRIVATE tests/test_net_enet.cpp)
+  target_link_libraries(mw3tests PRIVATE mw3net)
+endif()
+
 add_executable(mw3geometry_checks tests/test_geometry_handoff.cpp)
 target_link_libraries(mw3geometry_checks PRIVATE mw3core)
 if(MSVC)
   target_compile_options(mw3geometry_checks PRIVATE /EHsc)
 endif()
 add_test(NAME mw3geometry_checks COMMAND mw3geometry_checks)
+# Draw-only terrain sidecars, one per operation world (#1011).
+add_executable(mw3terrain_detail_checks tests/test_terrain_detail.cpp)
+target_link_libraries(mw3terrain_detail_checks PRIVATE cc_geometry_resources)
+target_include_directories(mw3terrain_detail_checks PRIVATE src)
+if(MSVC)
+  target_compile_options(mw3terrain_detail_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3terrain_detail_checks COMMAND mw3terrain_detail_checks)
 # The HD movie decoder on a clip it makes itself (#559); 77, CTest's skip,
 # when this Windows can't encode H.264/AAC.
 if(WIN32)
@@ -1039,7 +1066,7 @@ if(NOT EMSCRIPTEN)
     endif()
   endif()
 endif()
-if(SDL3_FOUND)
+if(NOT EMSCRIPTEN AND SDL3_FOUND)
   # Platform implementations on SDL (docs/program.md): window and message
   # pump, input, render3d, sound, music; the debug world loader.
   add_library(mw3sdl STATIC
@@ -1061,14 +1088,13 @@ if(SDL3_FOUND)
     src/frontend/sdl/screenshot.cpp  # Ours (#781): owned PNG publication
     src/frontend/sdl/sdl_sound.cpp
     src/frontend/sdl/sdl_vfw.cpp
-    src/frontend/sdl/net_enet.cpp
     src/frontend/sdl/net_upnp.cpp
     src/frontend/sdl/sdl_child.cpp
     src/frontend/sdl/sdl_focus.cpp
     src/frontend/sdl/log_start.cpp
     src/frontend/sdl/editor_imgui.cpp
   )
-  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 enet miniupnpc rekit_sdl)  # rekit_sdl: the setup kit's pickers and helpers
+  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 mw3net miniupnpc rekit_sdl)  # rekit_sdl: the setup kit's pickers and helpers
   if(MSVC)
     target_compile_options(mw3sdl PRIVATE /EHsc)
   endif()

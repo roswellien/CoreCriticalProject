@@ -43,8 +43,15 @@ static unsigned leading_full_clear(const Scene &scene) {
 void destroy_world_target() {
   frame_has_reduced_world = false;
   destroy_range_backdrops();
-  destroy_range_image(zoom_main_depth_.depth);
-  destroy_range_image(zoom_pass_depth_.depth);
+  for (auto &snapshot : zoom_main_depths_) {
+    destroy_range_image(snapshot.depth);
+    snapshot.extent = {};
+  }
+  for (auto &snapshot : zoom_pass_depths_) {
+    destroy_range_image(snapshot.depth);
+    snapshot.extent = {};
+  }
+  zoom_main_depth_target_ = zoom_pass_depth_target_ = 0;
   reset_zoom_flare_depth();
   destroy_flare_sky_targets();
   if (worldFramebuffer)
@@ -62,16 +69,27 @@ void destroy_world_target() {
   reduced_world_active = false;
   discarded_reduced_world = false;
 }
-void create_world_target() {
-  const auto percent = world_scale_percent();
-  if (percent == 100 || target_frontend)
+void create_world_target_into(Image &out_world_color, Image &out_world_depth,
+                              VkFramebuffer &out_world_framebuffer,
+                              unsigned &out_alternate_width,
+                              unsigned &out_alternate_height,
+                              unsigned output_rw, unsigned output_rh,
+                              unsigned guest_w, unsigned guest_h,
+                              bool is_frontend, unsigned percent,
+                              unsigned samples_x, unsigned samples_y,
+                              VkImageUsageFlags extra_depth_usage) {
+  if (percent < 50 || percent > 100)
+    throw std::runtime_error(
+        "--cc-world-scale requires an integer from 50 to 100");
+  if (percent == 100 || is_frontend)
     return;
-  const auto samples = sample_grid();
-  if (samples.x != 1 || samples.y != 1)
+  if (samples_x != 1 || samples_y != 1)
     throw std::runtime_error(
         "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
-  alternate_width = std::max(1U, unsigned(std::uint64_t(rw) * percent / 100));
-  alternate_height = std::max(1U, unsigned(std::uint64_t(rh) * percent / 100));
+  out_alternate_width =
+      std::max(1U, unsigned(std::uint64_t(output_rw) * percent / 100));
+  out_alternate_height =
+      std::max(1U, unsigned(std::uint64_t(output_rh) * percent / 100));
   const auto color_format =
       rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16;
   for (auto format : {color_format, VK_FORMAT_D32_SFLOAT}) {
@@ -85,31 +103,39 @@ void create_world_target() {
       throw std::runtime_error("Reduced world resolution needs color/depth "
                                "blits and linear color filtering");
   }
-  image(worldColor.image, worldColor.memory, worldColor.view, alternate_width,
-        alternate_height, color_format,
+  image(out_world_color.image, out_world_color.memory, out_world_color.view,
+        out_alternate_width, out_alternate_height, color_format,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
-  image(worldDepth.image, worldDepth.memory, worldDepth.view, alternate_width,
-        alternate_height, VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+  image(out_world_depth.image, out_world_depth.memory, out_world_depth.view,
+        out_alternate_width, out_alternate_height, VK_FORMAT_D32_SFLOAT,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-            lens_flare_depth_usage(),
-        VK_IMAGE_ASPECT_DEPTH_BIT);
-  const VkImageView views[]{worldColor.view, worldDepth.view};
+            extra_depth_usage,
+        VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::resize);
+  const VkImageView views[]{out_world_color.view, out_world_depth.view};
   VkFramebufferCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
   info.renderPass = renderPass;
   info.attachmentCount = 2;
   info.pAttachments = views;
-  info.width = alternate_width;
-  info.height = alternate_height;
+  info.width = out_alternate_width;
+  info.height = out_alternate_height;
   info.layers = 1;
-  check(f.vkCreateFramebuffer(device, &info, nullptr, &worldFramebuffer),
-        "world framebuffer");
+  create_target_framebuffer(info, out_world_framebuffer, "world framebuffer");
   MW3_LOG(I,
-               "World resolution: internal %ux%u, output %ux%u, guest %ux%u\n",
-               alternate_width, alternate_height, rw, rh, width, height);
+          "World resolution: internal %ux%u, output %ux%u, guest %ux%u\n",
+          out_alternate_width, out_alternate_height, output_rw, output_rh,
+          guest_w, guest_h);
+}
+void create_world_target() {
+  const auto samples = sample_grid();
+  create_world_target_into(worldColor, worldDepth, worldFramebuffer,
+                           alternate_width, alternate_height,
+                           rw, rh, width, height, target_frontend,
+                           world_scale_percent(), samples.x, samples.y,
+                           lens_flare_depth_usage());
 }
 void select_world_target(bool reduced, bool discard,
                          WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
