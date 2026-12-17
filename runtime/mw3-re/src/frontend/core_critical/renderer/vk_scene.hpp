@@ -1521,6 +1521,11 @@ public:
     settle();
     if (active_mission_targets_ && !target_frontend && width == w && height == h &&
         active_mission_config_ == config) {
+      if (retained_mission_targets_) {
+        f.vkDeviceWaitIdle(device);
+        destroy_target_set(*retained_mission_targets_);
+        retained_mission_targets_.reset();
+      }
       mission_heap_budget_active_ = true;
       return MissionTargetPrepResult::ready;
     }
@@ -1529,6 +1534,8 @@ public:
       mission_heap_budget_active_ = true;
       return MissionTargetPrepResult::ready;
     }
+    // Stage the full replacement before touching any existing retained mission
+    // target set so a rejected resize preserves the last accepted targets.
     ScopedTargetSet candidate{*this};
     if (!stage_target_set_with_retry(candidate, w, h, false, true, config, true))
       return MissionTargetPrepResult::out_of_device_memory;
@@ -1543,6 +1550,70 @@ public:
   }
   MissionTargetPrepResult prepare_mission_targets(unsigned w, unsigned h) {
     return prepare_mission_targets(w, h, mission_target_config(flare_sky_requested_));
+  }
+  // Optional target replacement transactions: reuse the same candidate
+  // staging/swap path for extent, frontend transitions, supersampling scale
+  // and world scale, keeping prior targets and mode intact on OOM.
+  MissionTargetPrepResult try_resize_target(unsigned w, unsigned h, bool frontend) {
+    if (!w || !h)
+      throw std::runtime_error("Vulkan scene renderer: target requires nonzero dimensions");
+    if (preload_active_ || preload_batch_recording_)
+      throw std::runtime_error("Vulkan scene renderer: resizing targets during preload");
+    if (!device)
+      init();
+    if (!needs_target_update(w, h, frontend))
+      return MissionTargetPrepResult::ready;
+    const bool preserve_mission = !frontend && active_mission_targets_;
+    const auto config = mission_target_config(
+        preserve_mission ? active_mission_config_.flare_sky : false);
+    return target_transaction(w, h, frontend, config, preserve_mission, true);
+  }
+  MissionTargetPrepResult try_set_scale(float s) {
+    if (!(s > 0.f) || !std::isfinite(s))
+      throw std::runtime_error("Vulkan scene renderer: invalid target scale");
+    if (preload_active_ || preload_batch_recording_)
+      throw std::runtime_error("Vulkan scene renderer: changing target scale during preload");
+    if (!colorImage.image) {
+      scale_req = s;
+      return MissionTargetPrepResult::ready;
+    }
+    auto config = active_mission_targets_ ? active_mission_config_ : mission_target_config(false);
+    config.scale = s;
+    const auto result =
+        target_transaction(width, height, target_frontend, config, active_mission_targets_, true);
+    if (result == MissionTargetPrepResult::ready)
+      scale_req = scale;
+    return result;
+  }
+  MissionTargetPrepResult try_set_world_scale(unsigned percent) {
+    if (percent < 50 || percent > 100)
+      throw std::runtime_error("--cc-world-scale requires an integer from 50 to 100");
+    if (percent < 100 && (quality_settings.samples_x != 1 || quality_settings.samples_y != 1))
+      throw std::runtime_error("--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
+    if (preload_active_ || preload_batch_recording_)
+      throw std::runtime_error("Vulkan scene renderer: changing world scale during preload");
+    if (!colorImage.image) {
+      bridge_config.world_scale_percent = percent;
+      return MissionTargetPrepResult::ready;
+    }
+    auto config = active_mission_targets_ ? active_mission_config_ : mission_target_config(false);
+    config.world_scale_percent = percent;
+    const auto result =
+        target_transaction(width, height, target_frontend, config, active_mission_targets_, true);
+    if (result == MissionTargetPrepResult::ready)
+      bridge_config.world_scale_percent = percent;
+    return result;
+  }
+  bool has_usable_targets() const noexcept {
+    return device != VK_NULL_HANDLE && colorImage.image != VK_NULL_HANDLE &&
+           depthImage.image != VK_NULL_HANDLE && framebuffer != VK_NULL_HANDLE &&
+           width > 0 && height > 0 && rw > 0 && rh > 0;
+  }
+  std::uint64_t target_generation() const noexcept { return target_generation_; }
+  bool flare_zoom_ready_for_test() const noexcept { return flare_zoom_ready_; }
+  bool flare_history_ready_for_test() const noexcept { return flare_history_ready_; }
+  unsigned world_scale_percent_for_test() const noexcept {
+    return bridge_config.world_scale_percent;
   }
   void release_prepared_mission_targets() noexcept {
     if (retained_mission_targets_) {
@@ -2052,8 +2123,7 @@ public:
     // #521: at most once a second; every frame renders here, shown or not. After
     // init(), so the first snapshot sees the heaps and the test hang has a device.
     refresh_health_snapshot();
-    if (s.width != width || s.height != height || scale_req != scale ||
-        s.frontend_canvas != target_frontend)
+    if (needs_target_update(s.width, s.height, s.frontend_canvas))
       target(s.width, s.height, s.frontend_canvas);
     s.pom_rgba8.clear();
     s.pom_depth32.clear();
@@ -2142,8 +2212,7 @@ private:
     settle();
     if (!device)
       init();
-    if (s.width != width || s.height != height || scale_req != scale ||
-        s.frontend_canvas != target_frontend)
+    if (needs_target_update(s.width, s.height, s.frontend_canvas))
       target(s.width, s.height, s.frontend_canvas);
     const bool select_scene_target = !recording_backdrop && worldColor.image &&
         reconstruction_stage == ReconstructionStage::normal;
@@ -6968,28 +7037,46 @@ private:
   // targets or descriptors, then drains the device and swaps atomically.
   // A matching prebuilt mission set swaps in directly, and switching back to
   // menus parks an active prepared mission set for reuse.
-  void target(unsigned w, unsigned h, bool frontend) {
+  MissionTargetPrepResult target_transaction(unsigned w, unsigned h, bool frontend,
+                                             const MissionTargetConfig &config,
+                                             bool prepare_mission, bool return_on_oom) {
+    if (!w || !h)
+      throw std::runtime_error("Vulkan scene renderer: target requires nonzero dimensions");
+    if (!device)
+      init();
+    settle();
     if (!frontend && retained_mission_targets_ &&
-        mission_target_matches(*retained_mission_targets_, w, h)) {
+        mission_config_matches_for_swap(*retained_mission_targets_, w, h, config)) {
       warm_target_descriptors();
       f.vkDeviceWaitIdle(device);
       invalidate_camera_history(mw34::temporal::Reset::transition);
       TargetSet next = std::move(*retained_mission_targets_);
       retained_mission_targets_.reset();
       swap_target_set(next);
+      reset_zoom_flare_depth();
+      flare_history_ready_ = false;
       commit_target_descriptors();
       destroy_target_set(next);
       mission_heap_budget_active_ = true;
-      return;
+      ++target_generation_;
+      MW3_LOG(I,
+              "Mission target swap: extent %ux%u, raster %ux%u, generation %llu\n",
+              width, height, rw, rh,
+              static_cast<unsigned long long>(target_generation_));
+      return MissionTargetPrepResult::ready;
     }
-    const auto config = mission_target_config(false);
     ScopedTargetSet candidate{*this};
-    stage_target_set_with_retry(candidate, w, h, frontend, false, config, false);
+    if (!stage_target_set_with_retry(candidate, w, h, frontend, prepare_mission, config,
+                                     return_on_oom))
+      return MissionTargetPrepResult::out_of_device_memory;
     warm_target_descriptors();
     f.vkDeviceWaitIdle(device);
     invalidate_camera_history(mw34::temporal::Reset::transition);
-    const bool keep_active_mission = frontend && active_mission_targets_;
+    const bool keep_active_mission =
+        frontend && active_mission_targets_ && !retained_mission_targets_;
     swap_target_set(candidate.set);
+    reset_zoom_flare_depth();
+    flare_history_ready_ = false;
     commit_target_descriptors();
     if (keep_active_mission) {
       if (retained_mission_targets_) {
@@ -7003,6 +7090,12 @@ private:
       if (!active_mission_targets_ && !retained_mission_targets_)
         mission_heap_budget_active_ = false;
     }
+    ++target_generation_;
+    return MissionTargetPrepResult::ready;
+  }
+  void target(unsigned w, unsigned h, bool frontend) {
+    const auto config = mission_target_config(false);
+    (void)target_transaction(w, h, frontend, config, false, false);
   }
   void pool(unsigned n) {
     if (n > (UINT32_MAX - 3U) / 9U)
@@ -7921,6 +8014,7 @@ private:
   std::optional<TargetSet> retained_mission_targets_{};
   bool active_mission_targets_{};
   MissionTargetConfig active_mission_config_{};
+  std::uint64_t target_generation_{};
 
   void destroy_target_set(TargetSet &set) noexcept {
     if (!device) {
@@ -8025,15 +8119,34 @@ private:
       f.vkUpdateDescriptorSets(device, 1, &wr, 0, nullptr);
     }
   }
+  bool config_changed_for_target() const {
+    const auto expected = mission_target_config(false);
+    return active_mission_config_.world_scale_percent != expected.world_scale_percent ||
+           active_mission_config_.remaster_width != expected.remaster_width ||
+           active_mission_config_.remaster_height != expected.remaster_height ||
+           active_mission_config_.samples_x != expected.samples_x ||
+           active_mission_config_.samples_y != expected.samples_y ||
+           active_mission_config_.fxaa != expected.fxaa ||
+           active_mission_config_.lens_flare != expected.lens_flare;
+  }
+  bool needs_target_update(unsigned w, unsigned h, bool frontend) const {
+    if (!colorImage.image || w != width || h != height || scale_req != scale ||
+        frontend != target_frontend)
+      return true;
+    if (!frontend && retained_mission_targets_ &&
+        mission_target_matches(*retained_mission_targets_, w, h))
+      return true;
+    return config_changed_for_target();
+  }
   bool mission_config_matches_exact(const TargetSet &set, unsigned w, unsigned h,
                                     const MissionTargetConfig &config) const {
     return set.mission_prepared && !set.target_frontend && set.width == w && set.height == h &&
            set.mission_config == config;
   }
-  bool mission_target_matches(const TargetSet &set, unsigned w, unsigned h) const {
+  bool mission_config_matches_for_swap(const TargetSet &set, unsigned w, unsigned h,
+                                       const MissionTargetConfig &expected) const {
     if (!set.mission_prepared || set.target_frontend || set.width != w || set.height != h)
       return false;
-    const auto expected = mission_target_config(false);
     const auto &actual = set.mission_config;
     return actual.world_scale_percent == expected.world_scale_percent &&
            actual.remaster_width == expected.remaster_width &&
@@ -8043,7 +8156,11 @@ private:
            actual.scale == expected.scale &&
            actual.fxaa == expected.fxaa &&
            actual.lens_flare == expected.lens_flare &&
+           (!expected.flare_sky || actual.flare_sky) &&
            (!flare_sky_requested_ || actual.flare_sky);
+  }
+  bool mission_target_matches(const TargetSet &set, unsigned w, unsigned h) const {
+    return mission_config_matches_for_swap(set, w, h, mission_target_config(false));
   }
   void stage_target_set(TargetSet &dst, unsigned w, unsigned h, bool frontend,
                         bool prepare_mission, const MissionTargetConfig &config) {
@@ -8176,6 +8293,14 @@ private:
             dst.qualitySource.view, next_rw, next_rh, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
+    }
+    if (config.world_scale_percent < 100 && !coverageFrag) {
+      VkShaderModuleCreateInfo mi{};
+      mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+      mi.codeSize = sizeof(world_coverage_frag_spv);
+      mi.pCode = world_coverage_frag_spv;
+      check(f.vkCreateShaderModule(device, &mi, nullptr, &coverageFrag),
+            "shader module");
     }
     create_world_target_into(dst.worldColor, dst.worldDepth, dst.worldFramebuffer,
                              dst.reconstructedColor, dst.reconstructionFramebuffer,

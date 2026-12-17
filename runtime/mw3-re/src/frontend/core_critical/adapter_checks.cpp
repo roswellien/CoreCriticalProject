@@ -6607,6 +6607,306 @@ void check_mission_target_transaction() {
     renderer.settle();
   }
 
+  // 4. Mid-mission replacement failure at every stage preserves active targets
+  // and mismatched retained mission targets; repeated resize, supersampling,
+  // world-scale, success after rejection, zoom validity reset, and 3 reloads.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto briefing_allocs = renderer.live_allocation_count();
+    const auto mission_cfg = renderer.mission_target_config(true);
+
+    // Prepare and enter mission at 128x96.
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready,
+            "Could not prepare initial mission targets for resize preservation check");
+    auto mission_128 = make_clear_scene(128, 96, false);
+    renderer.begin_gameplay_world();
+    renderer.render(mission_128, false, false);
+    renderer.settle();
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.flare_zoom_ready_for_test(),
+            "Zoom flare depth snapshot did not become ready before resize check");
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    const auto active_allocs = renderer.live_allocation_count();
+    const auto active_bytes = renderer.tracked_device_local_bytes();
+    const auto active_rw = renderer.raster_width();
+    const auto active_rh = renderer.raster_height();
+    const auto gen_before_reject = renderer.target_generation();
+
+    // Reject mid-mission prepare_mission_targets at every replacement stage.
+    for (const auto kind : kFaultKinds) {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = kind;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      const auto prep = renderer.prepare_mission_targets(160, 120, mission_cfg);
+      renderer.set_preload_fault({});
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  !renderer.has_prepared_mission_targets() &&
+                  renderer.has_usable_targets() &&
+                  !renderer.frontend_canvas() &&
+                  renderer.raster_width() == active_rw &&
+                  renderer.raster_height() == active_rh &&
+                  renderer.target_generation() == gen_before_reject &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Mid-mission target replacement failure corrupted active mission targets");
+    }
+
+    // Optional try_resize_target, try_set_scale and try_set_world_scale must
+    // preserve old targets and mode on OOM.
+    {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = TargetFaultKind::resize;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      require(renderer.try_resize_target(160, 120, false) ==
+                      Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.raster_width() == active_rw &&
+                  renderer.raster_height() == active_rh &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Failed optional extent resize did not preserve old targets");
+
+      fault.fail_next_target_allocations = 2;
+      renderer.set_preload_fault(fault);
+      require(renderer.try_set_scale(1.5f) ==
+                      Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.current_scale() == 1.0f &&
+                  renderer.raster_width() == active_rw &&
+                  renderer.raster_height() == active_rh &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Failed optional supersampling change did not preserve old targets and scale");
+
+      fault.fail_next_target_allocations = 2;
+      renderer.set_preload_fault(fault);
+      require(renderer.try_set_world_scale(100) ==
+                      Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.world_scale_percent_for_test() == 75 &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Failed optional world-scale change did not preserve old targets and world scale");
+      renderer.set_preload_fault({});
+    }
+
+    // Switch to menus (parks 128x96 mission set in retained_mission_targets_),
+    // then fail replacement for 160x120: mismatched retained targets must survive.
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    require(renderer.frontend_canvas() && renderer.has_prepared_mission_targets(),
+            "Switching to menu did not park active mission targets");
+    const auto parked_allocs = renderer.live_allocation_count();
+    const auto parked_bytes = renderer.tracked_device_local_bytes();
+    for (const auto kind : kFaultKinds) {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = kind;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      const auto prep = renderer.prepare_mission_targets(160, 120, mission_cfg);
+      renderer.set_preload_fault({});
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.has_prepared_mission_targets() &&
+                  renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == parked_allocs &&
+                  renderer.tracked_device_local_bytes() == parked_bytes,
+              "Rejected replacement destroyed mismatched retained mission targets");
+    }
+
+    // Success after rejection: 160x120 replaces parked 128x96 and swaps in
+    // cleanly, resetting zoom validity and advancing target generation.
+    require(renderer.prepare_mission_targets(160, 120, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets(),
+            "Success after rejection failed to stage replacement mission targets");
+    auto mission_160 = make_clear_scene(160, 120, false);
+    renderer.render(mission_160, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120 &&
+                !renderer.flare_zoom_ready_for_test() &&
+                renderer.target_generation() > gen_before_reject,
+            "Swapping replacement mission targets did not update extent or reset zoom validity");
+
+    // Repeated resize + world-scale toggle + supersampling change.
+    for (const auto extent : {std::array{96U, 72U}, std::array{144U, 108U}, std::array{128U, 96U}}) {
+      require(renderer.try_resize_target(extent[0], extent[1], false) ==
+                      Renderer::MissionTargetPrepResult::ready &&
+                  renderer.raster_width() == extent[0] &&
+                  renderer.raster_height() == extent[1] &&
+                  !renderer.flare_zoom_ready_for_test(),
+              "Repeated target resize did not succeed cleanly");
+    }
+    require(renderer.try_set_world_scale(100) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.world_scale_percent_for_test() == 100 &&
+                renderer.try_set_world_scale(75) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.world_scale_percent_for_test() == 75,
+            "World-scale target transaction did not round-trip cleanly");
+    require(renderer.try_set_scale(1.25f) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.try_set_scale(1.0f) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.current_scale() == 1.0f,
+            "Supersampling target transaction did not round-trip cleanly");
+
+    // Three full mission reload cycles return to exact briefing baseline.
+    for (int reload = 0; reload < 3; ++reload) {
+      renderer.render(briefing, false, false);
+      renderer.settle();
+      renderer.release_prepared_mission_targets();
+      require(!renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.live_allocation_count() == briefing_allocs,
+              "Mission reload cleanup did not return to briefing allocation baseline");
+      require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                  Renderer::MissionTargetPrepResult::ready,
+              "Mission reload prepare_mission_targets failed");
+      renderer.render(mission_128, false, false);
+      renderer.settle();
+      require(!renderer.frontend_canvas() && renderer.raster_width() == 128 &&
+                  renderer.raster_height() == 96,
+              "Mission reload did not activate prepared mission targets");
+    }
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    renderer.release_prepared_mission_targets();
+    require(renderer.live_allocation_count() == briefing_allocs &&
+                renderer.pending_device_local_bytes() == 0,
+            "Final mission reload release leaked allocations");
+  }
+
+  // 5. Generic non-frontend target at the same size must still consume a
+  // staged mission target set on render or try_resize_target, stay allocation-
+  // free across repeated zoom captures, and keep a newer retained mission set
+  // across a frontend transition.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto generic_nonfrontend = make_clear_scene(128, 96, false);
+    renderer.render(generic_nonfrontend, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() && renderer.raster_width() == 128 &&
+                renderer.raster_height() == 96,
+            "Same-size mission swap fixture did not start with generic non-frontend targets");
+    const auto gen_before_swap = renderer.target_generation();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Staging mission targets over same-size generic targets failed");
+
+    // Rendering at the same non-frontend extent must consume the retained set.
+    renderer.begin_gameplay_world();
+    renderer.render(generic_nonfrontend, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.target_generation() > gen_before_swap &&
+                renderer.raster_width() == 96 && renderer.raster_height() == 72,
+            "Same-size non-frontend render did not consume retained mission targets");
+
+    const auto mission_allocs = renderer.live_allocation_count();
+    const auto mission_bytes = renderer.tracked_device_local_bytes();
+    const auto mission_gen = renderer.target_generation();
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+
+    for (int i = 0; i < 3; ++i) {
+      renderer.capture_zoom_flare_depth(true, zoom_bounds);
+      renderer.capture_zoom_flare_depth(false, zoom_bounds);
+      renderer.settle();
+      require(renderer.flare_zoom_ready_for_test() &&
+                  renderer.live_allocation_count() == mission_allocs &&
+                  renderer.tracked_device_local_bytes() == mission_bytes &&
+                  renderer.target_generation() == mission_gen,
+              "Repeated reduced-extent zoom after same-size swap grew target allocations");
+    }
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(renderer.raster_width() == 128 && renderer.raster_height() == 96,
+            "Same-size mission swap did not restore the output extent after the 75% world pass");
+
+    renderer.begin_gameplay_world();
+    auto output_world = make_clear_scene(128, 96, false, 2);
+    renderer.render(output_world, false, false);
+    renderer.settle();
+    for (int i = 0; i < 3; ++i) {
+      renderer.capture_zoom_flare_depth(true, zoom_bounds);
+      renderer.capture_zoom_flare_depth(false, zoom_bounds);
+      renderer.settle();
+      require(renderer.flare_zoom_ready_for_test() &&
+                  renderer.live_allocation_count() == mission_allocs &&
+                  renderer.tracked_device_local_bytes() == mission_bytes &&
+                  renderer.target_generation() == mission_gen,
+              "Repeated full-extent zoom after same-size swap grew target allocations");
+    }
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    // Stage a newer 160x120 mission while 128x96 is active, transition to a
+    // frontend canvas, and verify the newer retained set survives and swaps in
+    // without allocating.
+    require(renderer.prepare_mission_targets(160, 120, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets(),
+            "Staging newer replacement mission targets before frontend transition failed");
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    require(renderer.frontend_canvas() && renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Frontend transition dropped newer retained mission targets");
+
+    PreloadFaultInjection no_alloc_fault{};
+    no_alloc_fault.fail_target_kind = TargetFaultKind::resize;
+    no_alloc_fault.fail_next_target_allocations = 2;
+    no_alloc_fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(no_alloc_fault);
+    const auto swap_160 = renderer.try_resize_target(160, 120, false);
+    renderer.set_preload_fault({});
+    require(swap_160 == Renderer::MissionTargetPrepResult::ready &&
+                !renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120,
+            "Frontend transition overwrote newer retained mission set with old active targets");
+
+    // Same-size try_resize_target over generic non-frontend targets also
+    // consumes a matching retained mission set without allocating.
+    Renderer generic_renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                              make_config());
+    generic_renderer.render(generic_nonfrontend, false, false);
+    generic_renderer.settle();
+    const auto generic_gen = generic_renderer.target_generation();
+    const auto generic_mission_cfg = generic_renderer.mission_target_config(true);
+    require(generic_renderer.prepare_mission_targets(128, 96, generic_mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                generic_renderer.has_prepared_mission_targets(),
+            "Staging mission targets before same-size try_resize_target failed");
+    generic_renderer.set_preload_fault(no_alloc_fault);
+    const auto swap_same = generic_renderer.try_resize_target(128, 96, false);
+    generic_renderer.set_preload_fault({});
+    require(swap_same == Renderer::MissionTargetPrepResult::ready &&
+                !generic_renderer.frontend_canvas() &&
+                !generic_renderer.has_prepared_mission_targets() &&
+                generic_renderer.target_generation() > generic_gen &&
+                generic_renderer.raster_width() == 128 &&
+                generic_renderer.raster_height() == 96,
+            "Same-size try_resize_target did not consume retained mission targets");
+  }
+
   std::fprintf(stderr, "check_mission_target_transaction: passed\n");
 }
 
