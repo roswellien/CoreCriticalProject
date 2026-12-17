@@ -142,6 +142,8 @@ struct PlayerControls : MechControls {
   // 0x00427870: the joystick and mouse axes into the frame's inputs.
   void read_axes(float dt, float* throttle, float* turn, float* pitch, float* twist, float* look_pitch,
                  float* look_yaw);
+  bool preview_turn(float* yaw, float* pitch) const;  // ours (BT-50): the next step's turn from the mouse so far
+  bool preview_pointer(float* x, float* y) const;     // ours (BT-50): and the pointer's place
 };
 
 // Ours (#289): a replay puppet's controls. The replay sets the puppet's pose

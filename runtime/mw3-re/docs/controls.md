@@ -378,8 +378,9 @@ fprintf):
 
 KEYS lists every name in the map in strcmp order (0x410fe0 finds each one's
 command again) with what it has: keya (key1), keyb (key2), mousebtn,
-joybtn, each written only when not 0. AXES lists each axis whose source is
-not 0 by name (Throttle, Twist, Pitch, LR for the turn) with `joystick` (a
+joybtn, each written only when not 0 (joybtn is the button's number, up
+to 0x80 with the rebuild's FIX (B), input.md section 4). AXES lists each
+axis whose source is not 0 by name (Throttle, Twist, Pitch, LR for the turn) with `joystick` (a
 source below 9) or `mouse` and the source's name (0x4300e0: X, Y, Z, Rx, Ry,
 Rz, Slider0, Slider1; 9..11 X, Y, Z), then the three floats as `%f`.
 

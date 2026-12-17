@@ -60,6 +60,7 @@ struct Node {                      // 0xd4-byte pool slot
   uint32_t source_model_vertices = 0;
   int32_t prepared_skin_index = 0; // Host-only per-instance visual selection.
   std::uint64_t fixture_life = 0; // Never serialized or copied by copy_node_base.
+  uint32_t serial = 0;            // ours (BT-49): new at each node_alloc, so the drawing's blend knows a reused slot
 
   template <typename T> T get(int off) const {
     T v;
@@ -144,8 +145,13 @@ struct Frames {
   // the shots' static hits read them, so a node is static once unchanged for
   // 160 steps (5.3 s, as at the exe's 30 fps) at any frame rate.
   uint32_t step = 0;
+  // Ours (BT-47): the flips, counted always. Under the fixed clock `frame` counts its steps (the logic's clock) and
+  // the drawing's once-a-frame guards read this (draw_frame).
+  uint32_t drawn = 0;
 };
 Frames& frames();
+// The counter the drawing's once-a-frame guards read: the flips under the fixed clock, else the exe's [0x0072f338].
+uint32_t draw_frame();
 // The frame counter reset to 1 and the stamps unfrozen; 0. Nothing calls it (ported for preservation).
 int32_t frames_reset();            // 0x004f8f20
 

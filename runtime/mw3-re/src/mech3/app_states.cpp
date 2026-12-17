@@ -10,6 +10,8 @@
 #include "mech3/app_states.h"
 #include "gamez/zutil/zfix.h"
 #include "mech3/app_shadows.h"
+#include "upgrades/clock/blend.h"
+#include "upgrades/clock/fixed_clock.h"
 
 #include <cstdio>
 
@@ -312,6 +314,11 @@ bool CoreState::enter() {
   }
   en.mouse_set_accel(en.mouse_accel_x(), en.mouse_accel_y());
   active_ = 1;
+  fclock::start(true);  // ours (BT-47): the step count from 0, and --pin-start's hook
+  // Ours (#766): --pin-start (fclock's start hook) may have just set ztimer's
+  // totals; our fixed step's clock starts from them too.
+  step_total_scaled_ = ztimer::state().total_scaled;
+  step_total_raw_ = ztimer::state().total_raw;
   return true;
 }
 
@@ -459,6 +466,8 @@ void world_tick(Engine& en);  // below, with the drawing paths that call it
 // asks for the pause menu; in multiplayer the message box asks instead.
 // The input poll and the action lists, the frame's first half in the exe.
 // False when a 3D replay has stopped and no world frame should follow.
+// (Upstream's fixed clock entered frame_stepped() from here; that clock is
+// forced off while Core Critical's fixed step runs, #766.)
 bool CoreState::poll_and_run_lists(bool replay) {
   Engine& en = e();
   ++zcls::frames().step;  // ours (#485): a step begins
@@ -486,9 +495,17 @@ void CoreState::run_fixed_steps() {
   Engine& en = e();
   ztimer::State& timer = ztimer::state();
   const ztimer::State frame_clock = timer;
-  const int steps = mission_fixed_step().feed(frame_clock.dt);
+  // The clock's whole nanoseconds when the frame's time is its raw time (no
+  // one-frame scale, not capped), so the steps owed add up exactly (BT-47's
+  // counter); a scaled or capped frame is counted from its dt as before.
+  const bool raw_time = frame_clock.raw_ns != 0 && frame_clock.dt == frame_clock.raw_dt;
+  const int steps = raw_time ? mission_fixed_step().feed_ns(frame_clock.raw_ns)
+                             : mission_fixed_step().feed(frame_clock.dt);
   const float step_seconds = static_cast<float>(FixedStep::kStepSeconds);
+  fclock::State& counted = fclock::state();  // the mission's step count (--step-state, the digest)
   for (int i = 0; i < steps; ++i) {
+    // Ours (#766, BT-47's test): --step-state's held controls by step number.
+    if (fclock::step_hook()) fclock::step_hook()(counted.steps + 1);
     step_total_scaled_ += step_seconds;
     step_total_raw_ += step_seconds;
     timer.dt = timer.raw_dt = step_seconds;
@@ -511,6 +528,9 @@ void CoreState::run_fixed_steps() {
     // The step's transforms, for drawing between steps (none drawn in a hidden arena run).
     if (!arena::arena_headless()) zcls::interp::record();
     if (after_each_step()) after_each_step()();  // the tests' look at each step
+    ++counted.steps;
+    en.aim_step();  // ours (BT-50): the torso's angles the aim preview starts from
+    if (fclock::step_end_hook()) fclock::step_end_hook()(counted.steps);
   }
   timer.dt = frame_clock.dt, timer.raw_dt = frame_clock.raw_dt;
   timer.total_scaled = frame_clock.total_scaled, timer.total_raw = frame_clock.total_raw;
@@ -590,15 +610,31 @@ bool CoreState::frame() {
     // blended camera, transform or zoom window size outlives the draw.
     struct BlendedDrawScope {
       Engine* engine;
+      bool previewed = false;
       ~BlendedDrawScope() {
         if (!engine) return;
+        if (previewed) {  // the reticle back before the HUD's blend is undone
+          engine->aim_preview_end();
+          engine->aim_preview_blend(-1.0f);
+        }
         engine->hud_draw_end();
-        zcls::interp::restore();
+        zcls::interp::restore();  // the held torso and camera back with the rest
       }
     };
     if (blend) zcls::interp::apply(alpha);
     BlendedDrawScope blended_draw{blend ? &en : nullptr};  // from here, even if hud_draw_begin throws
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
+    // Ours (#766, upstream's BT-50 aim preview on our step): what the mouse has
+    // moved since the last step, drawn as the next step will take it (the
+    // reticle in mouse mode 2; the torso and cockpit camera in modes 0 and 3
+    // with PRECISE MOUSE), held through the blend and put back after the draw.
+    // The motion stays in the input for that step, so no step's result changes.
+    // Off with --no-aim-preview (fclock's switch, shared by both clocks).
+    if (blend && fclock::state().preview) {
+      blended_draw.previewed = true;
+      en.aim_preview_blend(alpha);
+      en.aim_preview();
+    }
     switch (renderer_) {
       case kSoftware: stop = draw_software(veh, flag); break;
       case kDoubled: stop = draw_doubled(veh, flag); break;
@@ -613,6 +649,69 @@ bool CoreState::frame() {
   // The hardware path's, past its stop, is in its 2D with the HUD (W46).
   if (renderer_ != kHardware || stop) en.vcall(message_box_, 0x00, {zgame::bits(en.frame_dt())});
   en.video_flip(0, 0, 0, 0);
+  return false;
+}
+
+// Ours (BT-47, docs/fixed-clock.md): 0x00481e70 under the fixed clock. Its logic (the mission clock, the input,
+// the action lists, the sensors, missions and pilot, the HUD's lock and aim) runs once for each 1/30 s step owed;
+// the rest (sound, the drawing, the HUD, the message box, the flip) once, with the frame's own time.
+// Core Critical (#766): unused. Core Critical's fixed step (run_fixed_steps, docs/fixed-step.md) is the one
+// clock; this stays compiled, and zfix::fixed_clock_on() stays false, so weekly upstream pulls still merge.
+bool CoreState::frame_stepped() {
+  Engine& en = e();
+  const int steps = fclock::begin_frame();
+  for (int i = 0; i < steps; ++i) {
+    fclock::begin_step();
+    en.step_sync();
+    const float dt = en.frame_dt();
+    elapsed_ = dt + elapsed_;
+    if (!paused_) {
+      en.input_poll(1);
+      if (!a().fullscreen() && (a().input_mode_ & 0xc) == 8) {
+        int32_t x = 0, y = 0;
+        en.cursor_pos(&x, &y);
+        en.mouse_set_pos(x, y);
+      }
+    }
+    en.network_poll(-1, 0);
+    en.lists_update();
+    en.sensors_update();
+    en.missions_update(0x6098d0, dt);
+    en.pilot_update(en.pilot(), dt);
+    en.hud_step(dt);
+    fclock::end_step();
+    en.aim_step();  // ours (BT-50)
+  }
+  fclock::begin_draw();
+  fclock::blend_apply(fclock::draw_alpha());  // ours (BT-49): the world between its last two steps
+  if (fclock::state().preview) en.aim_preview();  // ours (BT-50): the mouse's motion since the step
+  en.sound_update(0, 1);
+  const Handle view = en.player_view();
+  const Handle target = en.field32(view, 0x64);
+  const Handle veh = target ? en.vcall(target, 0x50, {}) : 0;
+  bool flag = false;
+  if (veh) {
+    const Handle cam = en.field32(en.player_view(), 0x58);
+    flag = cam && en.field32(cam, 0x4) == 1;
+  }
+  bool stop = false;
+  switch (renderer_) {
+    case kSoftware: stop = draw_software(veh, flag); break;
+    case kDoubled: stop = draw_doubled(veh, flag); break;
+    case kHardware: stop = draw_hardware(veh, flag); break;
+    default: break;
+  }
+  en.aim_preview_end();     // ours (BT-50): the reticle back
+  fclock::blend_restore();  // the steps' matrices back, and the camera made from them (BT-49)
+  en.view_settle();
+  if (stop && en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}) != 3) {
+    fclock::end_frame();
+    return true;
+  }
+  if (stop) en.message_box_quit_prompt(message_box_);
+  if (renderer_ != kHardware || stop) en.vcall(message_box_, 0x00, {zgame::bits(en.frame_dt())});
+  en.video_flip(0, 0, 0, 0);
+  fclock::end_frame();
   return false;
 }
 

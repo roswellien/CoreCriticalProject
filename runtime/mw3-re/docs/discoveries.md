@@ -294,6 +294,14 @@ From the port of the damage code, checked in an emulator against the original
 - **Turrets swing half way to their target every eighth of a second**,
   however far they have to turn, so a turret is never caught facing the
   wrong way for long.
+- **Every turret can aim straight down.** The game gives every turret the
+  same reach up and down, from straight down to straight up, and the turrets'
+  file (`aiTurrets.zrd`) has a setting only for how far one turns side to
+  side. So a tower turret shoots a mech standing at its foot. The check for
+  the up and down reach is there and works: given a narrower one, a turret
+  holds its fire on anything outside it. The weapons patch's stand-in DLL and
+  this rebuild (TURRET PITCH) read a `PITCH` setting for it
+  (docs/vehicles.md, The turrets).
 - **Tanks and trucks don't check for walls ahead.** Each vehicle has
   twelve collision points on its body, but a slip in how they are read from
   the model leaves their count at zero, so a vehicle checks for walls only
@@ -740,6 +748,12 @@ From the weapon code (weapons.md).
   that. So the autocannons', Gauss rifle's, missiles' and machine gun's
   surface marks for those three ground types are read and shown (28 weapons
   have one).
+- **Only the first DAMAGE_ANIMATION in a weapon's IMPACT counts, for every
+  hit.** The game reads it once per weapon, from the first place it appears
+  in IMPACT, even inside a ground type's block such as "default", and plays
+  it on every hit that damages, on anything (0x556930). A second one in
+  another ground type's block, say "mech", is never read. KILL_ANIMATION
+  works the same way.
 - **Lasers lose up to a quarter of their damage with distance**, on a cosine
   curve: full damage up close, 75% at maximum range (`DAMAGE_AT_MAX_RANGE`
   0.75, 0x583020). A short laser shot deals its damage once, to the first
@@ -889,7 +903,19 @@ From the weapon code (weapons.md).
   missiles), gives its missiles health so that gunfire can destroy them in flight: `FLYOUT_HEALTH [1.0]`, one
   point. The loader reads that number as a whole number, so the decimal 1.0 comes out as 1,065,353,216, and no
   hit wears it down. Anti-missile systems still take them out; they don't use health. (0x583880, `zwep_init`.
-  For modders: write FLYOUT_HEALTH as a whole number, `[1]`.)
+  For modders: write FLYOUT_HEALTH as a whole number, `[1]`, or use the weapon patch's `FLYOUT_HEALTH_DECIMALS`,
+  which has a decimal read as a decimal. A player saw `[1]` work in the original game: Medium Lasers and machine guns
+  shot LRMs down, a four-missile model at a time.)
+- **Pulse lasers deal their damage per second; the other lasers deal it once a shot.** Every `BEAM` weapon is
+  timed unless its BEAM block says `TIMED_DAMAGE [0]` (0x583880 sets both flags together). The plain and ER
+  lasers say so: each shot hands its whole `DAMAGE` to the first thing it touches, even for a single frame. The
+  pulse lasers don't: their `DAMAGE` (4 for the Medium) is per second while the beam stays on the target, less
+  with range (down to 75%) (0x583020). So a missile with `FLYOUT_HEALTH [1]` dies to a single touch from a
+  Medium Laser, while a Medium Pulse Laser swept across it gets only a frame or two of its 3 to 4 a second, and
+  the missile flies on. The beam has to stay on one missile for about a third of a second. (BT-77: in the
+  rebuild at 16 ms a frame, c1m1's LRM10s with FLYOUT_HEALTH 1, a beam held head-on up their path from about
+  380 m: the ER Medium Laser downed the first missile it touched on the first frame; the Medium Pulse Laser took
+  0.05 a frame (3 a second at that range) and about 20 frames to bring one down.)
 - **For modders: a SALVO multiplies the ammo per ton.** A weapon's `MASS`
   `ammo` is rounds per ton before the salvo: with a `SALVO`, the game
   multiplies it by the salvo's `truecount` (the machine gun's 50 is really 200,
@@ -2637,7 +2663,7 @@ file (docs/assets.md, Data versions):
 - **The Beagle Active Probe finds ambushes.** Two in three of the
   campaign's enemy mechs (106 of 168) start a mission powered down and wait
   for a script to wake them, usually as you come near. Until then they are
-  on your radar but the target keys skip them. A mech with a BAP and its
+  not on your radar and the target keys skip them. A mech with a BAP and its
   radar on active (not passive) can target them while they sleep, unless
   they carry ECM: you see the ambush and can shoot first. That is all the
   BAP does; it adds no range.
@@ -4180,7 +4206,11 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
 
 - **Field bases take damage the way your own mech does.** On the side
   you are on, a field base's hits are scaled by the difficulty like the
-  player's mech's: 70% on easy, 130% on hard (not in multiplayer). A base
+  player's mech's (x0.4 low, x0.7 medium, x1.0 high, from intensity.zrd;
+  not in multiplayer), on top of every vehicle's x2 low and x0.5 high: in
+  all, x0.8 on low, x0.7 on medium and x0.5 on high, so your bases are
+  toughest on high. A field base has one health pool of 75 (no hit
+  locations), no weapons and a top speed of 18 m/s (65 km/h). A base
   hit by your side calls friendly fire on the radio, by anyone else "under
   attack"; one destroyed calls the loss while another still stands.
   (docs/vehicles.md)
@@ -4262,6 +4292,41 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   MFB depolyment point", misspelt in the game. Your mech is set on the
   station, shut down for the station's animation, and powered up again
   repaired when it ends. (docs/vehicles.md, The repair dock)
+
+- **How to get a lancemate repaired at the field bases, step by step.**
+  The same in the original 1.2 and the rebuild, from the code (issue #3):
+  1. The mission has to have field bases, with at least one still
+     standing. Without them the order is turned down.
+  2. Call the bases yourself first. Press M (Order MFB): your waypoints
+     switch to the field base points and the one nearest you is picked;
+     N and Shift+N pick another. Press M again and the bases drive there.
+     In the original, don't pick the point where they last repaired
+     someone: they never come to it again (see "Call the mobile field
+     bases to the same point twice" above). That is where the old tip
+     "deploy the MFB at different waypoints until it works" comes from.
+  3. While the bases are on their way or waiting for you, and before
+     anyone is being repaired, give the lancemate the repair order. Either
+     select him as your target with W (target next ally) and press F10
+     (Repair in MFB), or open the command panel (F11), pick him alone
+     ("Repair" lights only with exactly one lancemate picked) and choose
+     Repair. F10 with no lancemate selected does nothing. The order goes
+     to the lancemate's view of you, so he has to have you on his sensors.
+  4. Keep off the field base point yourself, more than 30 m away. He
+     walks to a spot 40 m short of the point, then onto it, waits for the
+     bases, powers down, and the repair runs for 12 seconds. Then he
+     powers up and carries on. He is repaired from the ammo and armor you
+     carry, as you would be.
+  5. Order him once. In the original a second repair order while he sits
+     powered down on the point leaves him powered down for the rest of
+     the mission.
+  6. In the original the bases pack up after every repair, so the next
+     lancemate (or you) needs a new call (M, M, at another point). In the
+     rebuild, with MFB REGROUP on (the default), the bases stay where they
+     are after a repair and the next lancemate can be sent with F10 at
+     once.
+  Walking a lancemate onto the point with any other order does nothing:
+  only the repair order makes the bases take him. (docs/vehicles.md, The
+  AI at the dock; the details in the entries below.)
 
 - **A lancemate can take your field base repair, but only after you call
   it.** The lance order to repair works only while the field bases are

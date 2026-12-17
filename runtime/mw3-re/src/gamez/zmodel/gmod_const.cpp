@@ -1168,7 +1168,8 @@ float scroll_step(float d, float lo, float hi) {
 int model_scroll_tick(Model* m) {
   if (!m) return -1;
   // Ours (#485): a script action, run once a simulation step with the step's
-  // dt, so its once-only mark counts steps (docs/fixed-step.md).
+  // dt, so its once-only mark counts steps (docs/fixed-step.md). (Upstream's
+  // fixed clock read draw_frame() here; its `frame` already counts steps.)
   const uint32_t frame = zcls::frames().step;
   if (hget<uint32_t>(*m, 0x30) == frame) return 0;
   hput<uint32_t>(*m, 0x30, frame);

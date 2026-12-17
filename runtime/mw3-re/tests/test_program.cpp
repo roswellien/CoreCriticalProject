@@ -152,6 +152,7 @@
 #include "gamez/znetwork/znet_session.h"
 #include "mech3/briefing.h"
 #include "gamez/zutil/zfix.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "mech3/debriefing.h"
 #include "mech3/salvage_screen.h"
 #include "mech3/action_menu.h"
@@ -3744,6 +3745,12 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
     bool launch_current = false;
     int32_t loadouts = 0;
     int32_t weapons_before = -1, weapons_after = -1, engine_before = -1, ct_before = -1;
+    // LAB DRAG (BT-60): the left torso's number (toggle 1) dragged and wheeled in the real lab, switch on and off.
+    struct LabDrag {
+      bool ran = false, found = false, off_still = false, left_exact = false, right_exact = false, wheel_up = false, wheel_down = false,
+           limits = false, clicks_unchanged = false;
+      int32_t base = -1, cap = -1;
+    } labdrag;
     bool second_launched = false;
     mech3::LaunchedMech mech2;
     int core2_frames = 0;
@@ -3930,6 +3937,57 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
           }
           ls->on_button(20, 0, 0);  // slower
           ls->armor_titles->toggles[0].step(-1);
+          {
+            mech3::LabArmorTitles& at = *ls->armor_titles;
+            mech3::LabArmorToggle& t = at.toggles[1];
+            ls->on_button(26, 0, 0);  // the ARMOR tab: the toggles shown, the arrows on while editable
+            const zfix::Options fix_was = zfix::options();
+            int32_t px = -1, py = -1;  // a point on the number itself, not on an arrow
+            for (int32_t yy = t.get_y() - 20; yy < t.get_y() + 40 && px < 0; ++yy)
+              for (int32_t xx = t.get_x() - 40; xx < t.get_x() + 120; ++xx)
+                if (t.ztwod::Control::hit(xx, yy) && !t.prev.hit(xx, yy) && !t.next.hit(xx, yy)) {
+                  px = xx, py = yy;
+                  break;
+                }
+            labdrag.found = px >= 0;
+            auto drag = [&](int32_t dx) {  // press on the number, move, release (the window's calls)
+              t.drag_press(px, py);
+              t.on_drag(px + dx, py);
+              t.on_left_up();
+              return edited->armor[1];
+            };
+            labdrag.ran = true;
+            labdrag.base = edited->armor[1];
+            labdrag.cap = t.most ? std::atoi(t.most->text) : -1;
+            const int32_t rear_base = edited->armor[4];
+            zfix::options().fixed = true;
+            zfix::options().lab_drag = false;
+            labdrag.off_still = drag(-4000) == labdrag.base && drag(40) == labdrag.base && (t.wheel_at(px, py, 0), t.wheel_at(px, py, 1),
+                                edited->armor[1] == labdrag.base);
+            zfix::options().lab_drag = true;
+            const int32_t from = drag(-4 * 3 - 1);  // a drag left of 3 whole steps (13 px: three)
+            labdrag.left_exact = labdrag.base >= 3 && from == labdrag.base - 3;
+            const int32_t back = drag(4 * 2 + 3);   // right of 2 steps
+            labdrag.right_exact = back == from + 2;
+            t.drag.wheel_read = false;                       // (the frames before read the wheel at 0)
+            t.wheel_at(px, py, 10), t.wheel_at(px, py, 11);  // the first read takes the position; one notch up
+            labdrag.wheel_up = edited->armor[1] == back + 1;
+            t.wheel_at(px, py, 10);                          // one notch down
+            labdrag.wheel_down = edited->armor[1] == back;
+            // The limits: far left stops at 0; far right at the most (the pair with the rear torso) or the points left.
+            const int32_t zero = drag(-4000);
+            const int32_t full = drag(4000);
+            int32_t total = 0;
+            for (int32_t k = 0; k < 11; ++k) total += edited->armor[k];
+            labdrag.limits = zero == 0 && full >= zero && full + edited->armor[4] <= labdrag.cap && edited->armor[4] >= 0 &&
+                             total <= mech3::armor_points(edited->armor_tech, edited->ferro != 0, edited->armor_tons);
+            // A press that does not move is the original's click: left alone by LAB DRAG.
+            t.drag_press(px, py);
+            t.on_left_up();
+            labdrag.clicks_unchanged = edited->armor[1] == full;
+            (void)rear_base;
+            zfix::options() = fix_was;
+          }
           weapons_after = weapons_of(edited);
         }
         if (ls) ls->on_button(6, 0, 0);  // ACCEPT
@@ -3975,6 +4033,11 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
     EXPECT(edited && second_launched && mech2.config == edited);
     EXPECT(weapons_after == weapons_before - 1 && mech2.weapons == weapons_after);
     EXPECT(edited && edited->engine == engine_before - 1 && mech2.max_speed < mech.max_speed);
+    std::printf("  lab drag: base %d cap %d; off still %d, left %d, right %d, wheel up %d down %d, limits %d, click %d\n",
+                labdrag.base, labdrag.cap, labdrag.off_still, labdrag.left_exact, labdrag.right_exact, labdrag.wheel_up,
+                labdrag.wheel_down, labdrag.limits, labdrag.clicks_unchanged);
+    EXPECT(labdrag.ran && labdrag.found && labdrag.off_still && labdrag.left_exact && labdrag.right_exact && labdrag.wheel_up &&
+           labdrag.wheel_down && labdrag.limits && labdrag.clicks_unchanged);
     EXPECT(edited && edited->armor[0] == ct_before - 1 && ct_before > 1 &&
            std::fabs(mech2.torso_armor_scale - 100.0f / static_cast<float>(edited->armor[0])) < 1e-4f);
     EXPECT(engine.unported_counts().count("0x0044b920") == 0);  // the screen is the port
@@ -5383,6 +5446,13 @@ TEST(mission_c1m1_mfd_shows_the_mech_and_target_its_target_headless) {
 // object is dead; a building (a node with a damage record and no object) is
 // over at any range. Until W6 only a mech's flag was read: a turret, a
 // vehicle or a targets.zrd object stayed green.
+// BT-51 (docs/fixed-clock.md, The tests under the clock): a twin's run under the fixed clock, as a player's game
+// runs by default; the switch put back after.
+struct ClockOn {
+  zfix::Options was = zfix::options();
+  ClockOn() { zfix::options().fixed_clock = true; }
+  ~ClockOn() { zfix::options() = was; }
+};
 TEST(mission_c1m1_reticle_turns_yellow_over_each_kind_headless) {
   if (!have_game()) return;
   SavedMounts keep;
@@ -14154,8 +14224,11 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
     uint32_t fire = 0, left = 0, next_enemy = 0;
     float yaw0 = 0;
     mech3::LaunchedMech o;
+    uint64_t stepped = ~0ull;  // BT-51: under the fixed clock the script runs once a step, its frames counted in steps
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
+      if (fclock::on() && fclock::state().steps == stepped) return;
+      stepped = fclock::state().steps;
       ++frames;
       if (frames == 3) {
         player = engine.object_of(engine.field32(engine.pilot(), 0x14));
@@ -14189,7 +14262,9 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
         if (turn_away) keys.key(left, true);
       }
       // Turned away until the reticle is 10 degrees off (ours, #485: by the
-      // angle, not a count of ticks), at most 3 s, inside the lock's 3.5 s.
+      // angle, not a count of ticks, so it holds at any step rate; upstream's
+      // fixed-clock count of 12 steps or 25 frames is not needed), at most 3 s,
+      // inside the lock's 3.5 s.
       float turned_now = 0.0f;
       if (r.lock_frame > 0 && fire_frame < 0) {
         mech3::LaunchedMech me;
@@ -14229,7 +14304,7 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
   mech3::options() = mech3::Options{};
   return r;
 }
-TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
+static void lrm_homes_check() {
   if (!have_game()) return;
   const LrmRun r = lrm_after_lock(true);
   std::printf("  lrm (%s): targeted %d, locked on frame %d, turned %.1f deg, still locked %d; the Owens' armour %.3f -> %.3f\n",
@@ -14237,6 +14312,11 @@ TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
   EXPECT(r.targeted && r.lock_frame > 0 && r.locked);
   EXPECT(std::fabs(r.turned) > 0.14f);  // the reticle off the Owens (8 degrees: 20 m at 150 m)
   EXPECT(r.armor1 < r.armor0);          // and the missiles found it
+}
+TEST(mission_c1m1_lrm_homes_on_the_lock_headless) { lrm_homes_check(); }
+TEST(mission_c1m1_lrm_homes_on_the_lock_fixed_clock_headless) {
+  ClockOn on;
+  lrm_homes_check();
 }
 
 // Ours (#895): the missile exhaust shades a rocket's smoke trail, so it must
@@ -15355,8 +15435,11 @@ static LaserAim laser_on_the_reticle(bool turning) {
     uint32_t fire = 0, left = 0;
     uint32_t clicked_step = 0;  // the step count at the click
     bool fire_seen = false, held_seen = false;
+    uint64_t stepped = ~0ull;  // BT-51: under the fixed clock the script runs once a step, its frames counted in steps
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
+      if (fclock::on() && fclock::state().steps == stepped) return;
+      stepped = fclock::state().steps;
       ++frames;
       if (frames == 3) {
         player = engine.object_of(engine.field32(engine.pilot(), 0x14));
@@ -15437,7 +15520,7 @@ static LaserAim laser_on_the_reticle(bool turning) {
   mech3::options() = mech3::Options{};
   return r;
 }
-TEST(mission_c1m1_laser_lands_on_the_reticle_headless) {
+static void laser_lands_check() {
   if (!have_game()) return;
   const LaserAim r = laser_on_the_reticle(false);
   std::printf("  laser (%s): the aim point (hit %d) %.3f m off the beam's line; the Owens' armour %.3f -> %.3f\n",
@@ -15446,10 +15529,15 @@ TEST(mission_c1m1_laser_lands_on_the_reticle_headless) {
   EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f);  // the beam goes where the reticle points
   EXPECT(r.armor1 < r.armor0);                       // through the Owens in front
 }
+TEST(mission_c1m1_laser_lands_on_the_reticle_headless) { laser_lands_check(); }
+TEST(mission_c1m1_laser_lands_on_the_reticle_fixed_clock_headless) {
+  ClockOn on;
+  laser_lands_check();
+}
 // The same turning left: the beam fires at the aim point the click saw
 // (the HUD's of the frame before the tick), and while held follows the
 // reticle (0x004b41b0 re-aims each frame at the manager's aim).
-TEST(mission_c1m1_laser_turning_on_the_reticle_headless) {
+static void laser_turning_check() {
   if (!have_game()) return;
   const LaserAim r = laser_on_the_reticle(true);
   std::printf("  laser turning: off the fired beam's line, the click's aim point %.3f m, the fire frame's %.3f m; "
@@ -15457,6 +15545,11 @@ TEST(mission_c1m1_laser_turning_on_the_reticle_headless) {
   EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f && !r.step_skipped);
   EXPECT(r.beam_off2 > 1.0f);  // the turn moved the reticle meanwhile
   EXPECT(r.beam_held >= 0.0f && r.beam_held < 0.25f);
+}
+TEST(mission_c1m1_laser_turning_on_the_reticle_headless) { laser_turning_check(); }
+TEST(mission_c1m1_laser_turning_on_the_reticle_fixed_clock_headless) {
+  ClockOn on;
+  laser_turning_check();
 }
 // Playtest #28, recoil (WeaponCalls::recoil -> the part's vt+0x24): the
 // Bushwhacker (roster 3) fires each group in turn in c1m1; a projectile
@@ -23186,14 +23279,18 @@ TEST(options_mouse_sensitivity_slider_headless) {
         page_read = u->wide_menus.selected_value() == (zfix::options().wide_menus ? 1 : 0) &&
                     u->precise_mouse.selected_value() == 0 && u->precise_mouse.count() == 2 &&  // off by default
                     u->precise_mouse.get_y() == u->wide_menus.get_y() + 30 && u->box[6].get_y() == u->box[5].get_y() + 30 &&
+                    u->mouse_vector.selected_value() == 0 && u->mouse_vector.count() == 2 &&  // off by default
+                    u->mouse_vector.get_y() == u->precise_mouse.get_y() + 30 && u->box[7].get_y() == u->box[6].get_y() + 30 &&
+                    u->lab_drag.selected_value() == 0 && u->lab_drag.count() == 2 &&  // off by default
+                    u->lab_drag.get_y() == u->mouse_vector.get_y() + 30 && u->box[8].get_y() == u->box[7].get_y() + 30 &&
                     u->small_list.item_count() == static_cast<int32_t>(upgrades::small_fixes_list().size());
         for (mech3::OnOffCycle* c : u->five) page_read = page_read && c->selected_value() == 0;
-        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1);
+        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1), u->mouse_vector.select(1), u->lab_drag.select(1);
         u->apply(1);
         const zfix::Options& o = zfix::options();
         page_left_raw = o.raw_mouse == !raw_was;
         page_applied = o.water && o.small_fixes && !o.mfb_regroup && !o.improved_ai && !o.artemis && !o.wide_menus &&
-                       o.precise_mouse && !o.fixed;  // the page never touches the always-on fixes
+                       o.precise_mouse && o.mouse_vector && o.lab_drag && !o.fixed;  // the page never touches the always-on fixes
         stage = 3;
       }
     };
@@ -23240,7 +23337,7 @@ TEST(options_mouse_sensitivity_slider_headless) {
   EXPECT(zfix::raw_mouse_of_line("rawmouse=2", false) == -1 && zfix::raw_mouse_of_line("rawmouse=10", false) == -1);
   EXPECT(page && page_read && page_applied);
   EXPECT(saved == std::vector<std::string>({"upgrade_water=1", "upgrade_mfb_regroup=0", "upgrade_improved_ai=0", "upgrade_artemis=0",
-                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1"}));
+                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1"}));
   mech3::options_upgrades_saver() = nullptr;
   // The mission's step: zInput's read counts times the acceleration (cut toward zero).
   zin::State& st = zin::state();
@@ -23321,13 +23418,13 @@ TEST(options_our_records_take_the_dialogs_font) {
                 font("WIDE_MENUS").c_str(),
                 zrdr::find(r, "UPGRADES_DIALOG") != nullptr, zrdr::find(r, "MOUSE_SENSITIVITY") != nullptr);
     EXPECT(font("CONTROLS_CFG") == want && font("UPGRADES") == want && font("WIDE_MENUS") == want &&
-           font("PRECISE_MOUSE") == want);
+           font("PRECISE_MOUSE") == want && font("MOUSE_VECTOR") == want && font("LAB_DRAG") == want);
     for (const char* k : {"WATER", "MFB_REGROUP", "IMPROVED_AI", "ARTEMIS", "SMALL_FIXES", "RAW_MOUSE", "RUMBLE"}) EXPECT(font(k) == want);
     // RAW MOUSE's one row is the game options', not the page's (2026-11-25).
     zrdr::Node* page = zrdr::find(r, "UPGRADES_DIALOG");
     zrdr::Node* game = zrdr::find(r, "GAME_OPTION_DIALOG");
-    EXPECT(page && !zrdr::find(page, "RAW_MOUSE") && !zrdr::find(page, "BOX8") && zrdr::find(page, "BOX7") &&
-           zrdr::find(page, "PRECISE_MOUSE"));
+    EXPECT(page && !zrdr::find(page, "RAW_MOUSE") && !zrdr::find(page, "BOX10") && zrdr::find(page, "BOX9") &&
+           zrdr::find(page, "PRECISE_MOUSE") && zrdr::find(page, "MOUSE_VECTOR") && zrdr::find(page, "LAB_DRAG"));
     EXPECT(game && zrdr::find(game, "RAW_MOUSE") && zrdr::find(game, "RAW_MOUSE_BOX"));
     EXPECT(game && zrdr::find(game, "RUMBLE") && zrdr::find(game, "RUMBLE_BOX") && !zrdr::find(page, "RUMBLE"));  // issue #22
     EXPECT(zrdr::find(r, "UPGRADES_DIALOG") != nullptr && zrdr::find(r, "MOUSE_SENSITIVITY") != nullptr);

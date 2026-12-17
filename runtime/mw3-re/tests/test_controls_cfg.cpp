@@ -234,6 +234,56 @@ TEST(controls_issue14_pad_buttons_saved_and_loaded) {
   EXPECT(zin::joy_of(fire) == 0 && zin::joy_command(16) == 0);
 }
 
+// A HOTAS's buttons past 16 (BT-41: a stick with add-on modules has more than
+// 63): the field is eight bits (bits 28-31 the high four), 1..128, saved and
+// loaded with the controls file. Fixes off: 10 and four bits.
+TEST(controls_joy_buttons_to_128_bound_saved_and_loaded) {
+  fresh();
+  const zfix::Options saved = zfix::options();
+  EXPECT(mech3::controls_set_defaults() == 1);
+  const int32_t fire = 0x3d, jump = mech3::controls_command("CMD_COOLANTFLUSH"), next = mech3::controls_command("CMD_NEXT_WEAPON");
+  EXPECT(jump > 0 && next > 0 && zin::joy_command(1) == fire);
+  EXPECT(zin::joy_last_button() == 128);
+  zin::bind_joy(17, fire);   // low four bits 1: button 1 given up, not shared
+  zin::bind_joy(100, jump);  // 0x64: bits 28-30
+  zin::bind_joy(128, next);  // 0x80: bit 31 alone, low four bits 0
+  std::printf("  joy_of: fire %u, jump %u, next %u; words %#x %#x %#x\n", zin::joy_of(fire), zin::joy_of(jump),
+              zin::joy_of(next), zin::pack(0, 0, 17, 0), zin::pack(0, 0, 100, 0), zin::pack(0, 0, 128, 0));
+  EXPECT(zin::pack(0, 0, 100, 0) == (6u << 28 | 4u << 22) && zin::pack(0, 0, 128, 0) == 1u << 31);
+  EXPECT(zin::joy_of(fire) == 17 && zin::joy_of(jump) == 100 && zin::joy_of(next) == 128);
+  EXPECT(zin::joy_command(17) == fire && zin::joy_command(100) == jump && zin::joy_command(128) == next);
+  EXPECT(zin::joy_command(1) == 0 && zin::joy_command(0) == 0 && zin::joy_command(36) == 0);
+  EXPECT(zin::joy_command(4) == 0x2a && zin::joy_of(0x2a) == 4);  // WEPGRP_NEXT's default keeps 100's low bits
+  EXPECT(zin::key1_of(fire) == 0x39 && zin::mouse_of(fire) == 1 && zin::mouse_command(1) == fire);
+  zin::bind_joy(128, fire);  // moved: off next, and fire's 17 given up
+  EXPECT(zin::joy_of(fire) == 128 && zin::joy_of(next) == 0 && zin::joy_command(17) == 0);
+  EXPECT(zin::joy_command(128) == fire && zin::key1_of(fire) == 0x39 && zin::mouse_of(fire) == 1);
+  zin::bind_joy(17, next);
+  mech3::controls_save("keys\\hotas.zrd");
+  std::FILE* f = zutl::open("keys\\hotas.zrd", "rb");
+  std::string text(1 << 16, '\0');
+  text.resize(f ? std::fread(&text[0], 1, text.size(), f) : 0);
+  if (f) std::fclose(f);
+  EXPECT(text.find("joybtn(0x80)") != std::string::npos && text.find("joybtn(0x64)") != std::string::npos &&
+         text.find("joybtn(0x11)") != std::string::npos);
+  zin::bind_joy(0, fire), zin::bind_joy(0, jump), zin::bind_joy(0, next);
+  zin::bind_joy(1, fire);
+  mech3::controls_load("keys\\hotas.zrd");
+  EXPECT(zin::joy_of(fire) == 128 && zin::joy_of(jump) == 100 && zin::joy_of(next) == 17);
+  EXPECT(zin::joy_command(128) == fire && zin::joy_command(100) == jump && zin::joy_command(17) == next);
+  EXPECT(zin::joy_command(1) == 0 && zin::key1_of(fire) == 0x39 && zin::mouse_of(fire) == 1);
+  // The original: ten buttons read, a four-bit field (100 wraps to 4, 128 to
+  // none), and bits 28-31 neither written nor read.
+  zfix::options().fixed = false;
+  EXPECT(zin::joy_last_button() == 10);
+  EXPECT(zin::pack(0, 0, 100, 0) == 4u << 22 && zin::pack(0, 0, 128, 0) == 0);
+  EXPECT(zin::joy_field(0xfu << 28 | 0xfu << 22) == 15);
+  zfix::options() = saved;
+  // A word of the 63 rebuild (bits 28-29) reads the same; past 128 is none.
+  EXPECT(zin::joy_field(3u << 28 | 0xfu << 22) == 63 && zin::joy_field(1u << 31) == 128);
+  EXPECT(zin::pack(0, 0, 129, 0) == 0 && zin::pack(0, 0, 0xff, 0) == 0 && zin::pack(0, 0, 0x181, 0) == 0);
+}
+
 // Playtest W40: a map saved with the quit box up (mouse button 1 on nothing,
 // TRIGGER1 without a mouse button) gets the button back on TRIGGER1; maps the
 // player rebound on purpose stay as they are.

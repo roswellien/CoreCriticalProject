@@ -1,8 +1,13 @@
-// A stand-in for IFORCE2.dll that adds rows to the mech lab's weapon table in memory, leaving Mech3.exe
-// untouched on disk. Its exports forward to the renamed original (iforce2_proxy.def). See ../README.md.
+// A stand-in for IFORCE2.dll that adds rows to the mech lab's weapon table in memory, reads a turret's
+// LIMITS / PITCH in aiTurrets.zrd, hides an ECM mech from its enemies' sensors beyond ECM_HIDE metres, reads a
+// decimal FLYOUT_HEALTH as a decimal, and keeps a shooter's shots off its own shootable ones (all three in
+// weapon-patch-settings.txt), leaving Mech3.exe untouched on disk. Its exports forward to the renamed original
+// (iforce2_proxy.def). See ../README.md.
 //
-// It runs before the game's entry point. Whatever goes wrong, it changes nothing, writes one line to
-// weapon-patch.log beside it, and lets the game run as it is: it never fails the load.
+// It runs before the game's entry point. Whatever goes wrong, it changes nothing, writes why to
+// weapon-patch.log beside it (a line each for the weapons, the turrets, ECM, FLYOUT_HEALTH and FLYOUT_IGNORE_OWN), and lets
+// the game run as it
+// is: it never fails the load.
 #include <windows.h>
 
 #define IMAGE 0x400000u
@@ -81,13 +86,13 @@ static char* put_num(char* p, DWORD v) {
   return p;
 }
 
-// The one line of this run. A log that can't be written is not an error.
+static char g_log[2048];
+static DWORD g_log_len;
+
+// A line of this run's log, written by flush_log. Each part's text is short, so every line fits.
 static void log_line(const char* what, DWORD number, const char* detail) {
-  char path[MAX_PATH], line[256];
-  char* p = line;
-  HANDLE f;
-  DWORD done;
-  if (!beside("weapon-patch.log", path, sizeof path)) return;
+  char* p = g_log + g_log_len;
+  if (g_log_len > sizeof g_log - 256) return;
   p = put_str(p, MARKER);
   p = put_str(p, ": ");
   p = put_str(p, what);
@@ -101,9 +106,18 @@ static void log_line(const char* what, DWORD number, const char* detail) {
   }
   *p++ = '\r';
   *p++ = '\n';
+  g_log_len = (DWORD)(p - g_log);
+}
+
+// The log, in one write. A log that can't be written is not an error.
+static void flush_log(void) {
+  char path[MAX_PATH];
+  HANDLE f;
+  DWORD done;
+  if (!g_log_len || !beside("weapon-patch.log", path, sizeof path)) return;
   f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   if (f == INVALID_HANDLE_VALUE) return;
-  WriteFile(f, line, (DWORD)(p - line), &done, NULL);
+  WriteFile(f, g_log, g_log_len, &done, NULL);
   CloseHandle(f);
 }
 
@@ -375,7 +389,7 @@ static BYTE* build_table(const Row* rows, DWORD count) {
   return table;
 }
 
-static void apply(void) {
+static void apply_weapons(void) {
   char path[MAX_PATH];
   BYTE* text = NULL;
   Row* rows = NULL;
@@ -387,10 +401,6 @@ static void apply(void) {
   const char* bad;
   int found;
 
-  if (!known_exe()) {
-    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2's)", 0, NULL);
-    return;
-  }
   if (!beside("weapon-rows.txt", path, sizeof path) || !(text = read_file(path, MAX_ROW_FILE, &text_size))) {
     log_line("no changes: no weapon-rows.txt it can read", 0, NULL);
     return;
@@ -447,6 +457,465 @@ done:
   if (msg) VirtualFree(msg, 0, MEM_RELEASE);
 }
 
+// ---- the turrets: LIMITS / PITCH in aiTurrets.zrd (docs/vehicles.md, The turrets) ----
+
+#define TURRET_CALL 0x4a5fa1u   // the constructor 0x4a5c60's `call 0x4a6270`
+#define TURRET_SETUP 0x4a6270u  // thiscall (destroy animation, definition), ret 8
+#define READER_FIND 0x5569e0u   // fastcall (node, key): the item after key, lists searched depth first
+#define READER_VEC2 0x5570d0u   // fastcall (node, key, float[2]), ret 4: false without two items
+#define LIMITS_MAKE 0x4a4b30u   // thiscall on turret +0x20c (pitch lo, pitch hi, yaw lo, yaw hi), ret 0x10
+#define DEG_TO_RAD 0x5c8860u    // the double YAW's degrees are taken by (0x4a678f)
+
+// Each a byte or a dword the hook relies on, as Mech3.exe 1.2 has it.
+static const struct { DWORD at, size, value; } TURRET_SITES[] = {
+    {TURRET_CALL, 1, 0xe8}, {TURRET_CALL + 1, 4, TURRET_SETUP - (TURRET_CALL + 5)},
+    {0x4a6278, 1, 0x68}, {0x4a6279, 4, 0x5b692b},  // the setup's own exception handler
+    {0x4a6bd4, 1, 0xc2}, {0x4a6bd5, 1, 0x08},
+    // YAW's path: "LIMITS", "YAW", lea ecx [esi+0x20c], fstp [esi+0x204], fstp [esi+0x208], call 0x4a4b30
+    {0x4a674b, 4, 0x5e8474}, {0x4a6767, 4, 0x5e8470}, {0x4a67a9, 4, 0x20c}, {0x4a67c0, 4, 0x204},
+    {0x4a67cc, 4, 0x208}, {0x4a67d5, 1, 0xe8}, {0x4a67d6, 4, LIMITS_MAKE - 0x4a67da},
+    {READER_FIND, 1, 0x6a}, {READER_FIND + 1, 1, 1}, {READER_FIND + 2, 1, 0xe8}, {READER_FIND + 3, 4, 0x556930 - 0x5569e7},
+    {READER_VEC2, 1, 0xe8}, {READER_VEC2 + 1, 4, READER_FIND - 0x5570d5}, {0x5570db, 1, 0xe8},
+    {0x5570dc, 4, 0x556c00 - 0x5570e0}, {0x5570e0, 1, 0xc2}, {0x5570e1, 1, 4},
+    {LIMITS_MAKE, 1, 0x56}, {LIMITS_MAKE + 1, 1, 0x8b}, {LIMITS_MAKE + 2, 1, 0xf1}, {0x4a4b83, 1, 0xc2},
+    {0x4a4b84, 1, 0x10},
+    {DEG_TO_RAD, 4, 0xa2529983}, {DEG_TO_RAD + 4, 4, 0x3f91df46},
+};
+#define TURRET_SITE_COUNT (sizeof TURRET_SITES / sizeof TURRET_SITES[0])
+
+typedef void(__thiscall* SetupFn)(void* turret, void* anim, void* def);
+typedef void*(__fastcall* FindFn)(void* node, const char* key);
+typedef int(__fastcall* Vec2Fn)(void* node, const char* key, float* out);
+typedef void(__thiscall* MakeFn)(void* limits, float lo, float hi, float yaw_lo, float yaw_hi);
+
+static int turret_sites(void) {
+  DWORD i;
+  for (i = 0; i < TURRET_SITE_COUNT; i++)
+    if ((TURRET_SITES[i].size == 1 ? at8(TURRET_SITES[i].at) : at32(TURRET_SITES[i].at)) != TURRET_SITES[i].value)
+      return 0;
+  return 1;
+}
+
+// The setup, then PITCH as 0x4a674a..0x4a67d5 take YAW: degrees (default -90, 90) into the turn limits, with
+// the yaw the setup left at +0x204 / +0x208. No PITCH: nothing more.
+static void __thiscall turret_setup(BYTE* turret, void* anim, void* def) {
+  float pitch[2] = {-90.0f, 90.0f};
+  void* limits;
+  double rad;
+  ((SetupFn)TURRET_SETUP)(turret, anim, def);
+  limits = ((FindFn)READER_FIND)(def, "LIMITS");
+  if (!limits || !((Vec2Fn)READER_VEC2)(limits, "PITCH", pitch)) return;
+  rad = *(const double*)DEG_TO_RAD;
+  ((MakeFn)LIMITS_MAKE)(turret + 0x20c, (float)(pitch[0] * rad), (float)(pitch[1] * rad),
+                        *(const float*)(turret + 0x204), *(const float*)(turret + 0x208));
+}
+
+static void apply_turrets(void) {
+  DWORD at = TURRET_CALL + 1, value = (DWORD)(ULONG_PTR)turret_setup - (TURRET_CALL + 5);
+  BYTE size = 4;
+  if (!turret_sites()) {
+    log_line("turrets: no changes: the turret setup differs from Mech3.exe 1.2's", 0, NULL);
+    return;
+  }
+  if (!write_sites(&at, &value, &size, 1)) {
+    log_line("turrets: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("turrets: LIMITS / PITCH in aiTurrets.zrd is read", 0, NULL);
+}
+
+// ---- ECM: ECM_HIDE in weapon-patch-settings.txt (docs/ai.md, the sensors) ----
+
+#define CONTACT_MAKE 0x4a9530u  // thiscall on a sensor record (entity, offset, squared distance, in sight), ret 0x10
+#define MAX_SETTINGS_FILE 0x10000u
+#define MAX_ECM_HIDE 50000u  // the sensors' range in Instant Action
+
+// The five calls that make every sensor contact: 0x4a92c0 both ways, 0x4a9680, 0x4a9980, 0x4a9cf0.
+static const DWORD CONTACT_CALLS[] = {0x4a9444u, 0x4a9512u, 0x4a976du, 0x4a9a45u, 0x4a9e55u};
+#define CONTACT_CALL_COUNT (sizeof CONTACT_CALLS / sizeof CONTACT_CALLS[0])
+
+// Code the hook relies on, as Mech3.exe 1.2 has it.
+static const struct { DWORD at, n; BYTE bytes[20]; } ECM_SITES[] = {
+    {CONTACT_MAKE, 3, {0x6a, 0xff, 0x68}},
+    {0x4a967d, 3, {0xc2, 0x10, 0x00}},  // its ret 0x10
+    {0x4a95d9, 7, {0x8b, 0x03, 0x8b, 0xcb, 0xff, 0x50, 0x2c}},  // the seen one's vehicle: vt+0x2c
+    // the observer [record+4], its vt+0x28's team +0xc0, the seen vehicle's enemies +0xc8
+    {0x4a960e, 20, {0x8b, 0x4f, 0x04, 0x8b, 0x11, 0xff, 0x52, 0x28, 0x8b, 0x80, 0xc0, 0x00, 0x00, 0x00, 0x8b, 0x8d,
+                    0xc8, 0x00, 0x00, 0x00}},
+    {0x4a80cf, 3, {0xff, 0x50, 0x50}},                     // a vehicle's mech: vt+0x50 (0x4a7fd0)
+    {0x4a8134, 6, {0x8b, 0x98, 0xcc, 0x03, 0x00, 0x00}},  // the mech's ECM count +0x3cc
+};
+#define ECM_SITE_COUNT (sizeof ECM_SITES / sizeof ECM_SITES[0])
+
+typedef BYTE*(__thiscall* GetFn)(BYTE* self);
+typedef void*(__thiscall* ContactFn)(BYTE* record, BYTE* seen, void* offset, DWORD d2, DWORD in_sight);
+
+static float g_ecm_hide2;  // ECM_HIDE squared; the hook is only put in with it set
+
+static BYTE* vcall(BYTE* self, DWORD slot) { return ((GetFn)(*(DWORD**)self)[slot / 4])(self); }
+
+static int ecm_sites(void) {
+  DWORD i, j;
+  for (i = 0; i < CONTACT_CALL_COUNT; i++)
+    if (at8(CONTACT_CALLS[i]) != 0xe8 || at32(CONTACT_CALLS[i] + 1) != CONTACT_MAKE - (CONTACT_CALLS[i] + 5)) return 0;
+  for (i = 0; i < ECM_SITE_COUNT; i++)
+    for (j = 0; j < ECM_SITES[i].n; j++)
+      if (at8(ECM_SITES[i].at + j) != ECM_SITES[i].bytes[j]) return 0;
+  return 1;
+}
+
+// Whether the seen one is a mech carrying ECM, an enemy of the observer, beyond ECM_HIDE. The same reads as
+// 0x4a9530's own (its vehicle, the team test) and 0x4a7fd0's (the mech, its ECM).
+static int ecm_hides(BYTE* observer, BYTE* seen, float d2) {
+  BYTE *vehicle, *mech, *team;
+  if (!(d2 > g_ecm_hide2) || !seen || !observer) return 0;
+  vehicle = vcall(seen, 0x2c);
+  if (!vehicle) return 0;
+  mech = vcall(vehicle, 0x50);
+  if (!mech || *(const int*)(mech + 0x3cc) <= 0) return 0;
+  team = vcall(observer, 0x28);
+  return team && (*(const DWORD*)(vehicle + 0xc8) & *(const DWORD*)(team + 0xc0)) != 0;
+}
+
+// No contact, as for one beyond the observer's sensor range; else the game's, the distance's bits passed on.
+static void* __thiscall contact_make(BYTE* record, BYTE* seen, void* offset, DWORD d2, DWORD in_sight) {
+  union {
+    DWORD bits;
+    float f;
+  } d;
+  d.bits = d2;
+  if (ecm_hides(*(BYTE**)(record + 4), seen, d.f)) return NULL;
+  return ((ContactFn)CONTACT_MAKE)(record, seen, offset, d2, in_sight);
+}
+
+// The settings: ECM_HIDE <metres>, FLYOUT_HEALTH_DECIMALS and FLYOUT_IGNORE_OWN from the text, split in place; NULL
+// is good, *metres, *decimals and *own 0 when their lines are absent.
+static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* decimals, DWORD* own, DWORD* line) {
+  char* p = text;
+  char* end = text + size;
+  DWORD i;
+  for (i = 0; i < size; i++) {
+    BYTE c = (BYTE)text[i];
+    if (c >= 0x7f || (c < 0x20 && c != '\t' && c != '\r' && c != '\n')) return "a character that is not plain text";
+  }
+  *metres = 0;
+  *decimals = 0;
+  *own = 0;
+  *line = 0;
+  while (p < end) {
+    char* words[2];
+    char* stop = p;
+    DWORD n;
+    (*line)++;
+    while (stop < end && *stop != '\n') stop++;
+    *stop = 0;  // the buffer has a byte past the file for this
+    for (i = 0; p + i < stop; i++)
+      if (p[i] == '#') {
+        p[i] = 0;
+        break;
+      }
+    n = split(p, words, 2);
+    p = stop + 1;
+    if (!n) continue;
+    if (same(words[0], "FLYOUT_HEALTH_DECIMALS")) {
+      if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";
+      if (*decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";
+      *decimals = 1;
+      continue;
+    }
+    if (same(words[0], "FLYOUT_IGNORE_OWN")) {
+      if (n != 1) return "wants FLYOUT_IGNORE_OWN alone";
+      if (*own) return "FLYOUT_IGNORE_OWN is there twice";
+      *own = 1;
+      continue;
+    }
+    if (!same(words[0], "ECM_HIDE"))
+      return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN)";
+    if (n != 2) return "wants ECM_HIDE and a number of metres";
+    if (*metres) return "ECM_HIDE is there twice";
+    if (!number(words[1], 0, metres) || !*metres || *metres > MAX_ECM_HIDE) return "ECM_HIDE is not 1 to 50000 metres";
+  }
+  return NULL;
+}
+
+// weapon-patch-settings.txt, read once for all three: readable 0 when there is none it can read.
+typedef struct {
+  int readable;
+  const char* bad;
+  DWORD line, metres, decimals, own;
+} Settings;
+
+static void read_settings(Settings* st) {
+  char path[MAX_PATH];
+  BYTE* text;
+  DWORD size = 0;
+  st->readable = 0, st->bad = NULL, st->line = st->metres = st->decimals = st->own = 0;
+  if (!beside("weapon-patch-settings.txt", path, sizeof path) || !(text = read_file(path, MAX_SETTINGS_FILE, &size)))
+    return;
+  st->readable = 1;
+  st->bad = parse_settings((char*)text, size, &st->metres, &st->decimals, &st->own, &st->line);
+  VirtualFree(text, 0, MEM_RELEASE);
+}
+
+static void apply_ecm(const Settings* st) {
+  DWORD metres = st->metres, i, at[CONTACT_CALL_COUNT], value[CONTACT_CALL_COUNT];
+  BYTE sizes[CONTACT_CALL_COUNT];
+  if (!st->readable) {
+    log_line("ECM: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
+    return;
+  }
+  if (st->bad) {
+    log_line("ECM: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+    return;
+  }
+  if (!metres) {
+    log_line("ECM: as in the original: no ECM_HIDE line", 0, NULL);
+    return;
+  }
+  if (!ecm_sites()) {
+    log_line("ECM: no changes: the sensors differ from Mech3.exe 1.2's", 0, NULL);
+    return;
+  }
+  g_ecm_hide2 = (float)metres * (float)metres;
+  for (i = 0; i < CONTACT_CALL_COUNT; i++)
+    at[i] = CONTACT_CALLS[i] + 1, value[i] = (DWORD)(ULONG_PTR)contact_make - (CONTACT_CALLS[i] + 5), sizes[i] = 4;
+  if (!write_sites(at, value, sizes, CONTACT_CALL_COUNT)) {
+    log_line("ECM: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);
+}
+
+
+// ---- FLYOUT_HEALTH: FLYOUT_HEALTH_DECIMALS in weapon-patch-settings.txt ----
+
+// The weapon reader (0x583880) loads FLYOUT_HEALTH's value with fild whatever its type, so a decimal's bits are
+// taken as a whole number (1.0 is 1,065,353,216). The game's own number reader (0x556a60) checks the type first.
+// 0x5842c9's mov eax, [ebx+0x100] and fild [edx+0xc] become a call to flyout_health_load and four nops.
+#define FLYOUT_SITE 0x5842c9u
+
+// Code the hook relies on, as Mech3.exe 1.2 has it: the key, the flag, EDX the value's list, the two
+// instructions replaced, and the test and store after them.
+static const struct { DWORD at, n; BYTE bytes[24]; } FLYOUT_SITES[] = {
+    {0x5842ad, 5, {0xba, 0x20, 0x1f, 0x5f, 0x00}},  // mov edx, "FLYOUT_HEALTH"
+    {0x5f1f20, 14, {'F', 'L', 'Y', 'O', 'U', 'T', '_', 'H', 'E', 'A', 'L', 'T', 'H', 0}},
+    {0x5842bd, 24, {0x8b, 0x4b, 0x6c, 0x83, 0xc9, 0x08, 0x89, 0x4b, 0x6c, 0x8b, 0x50, 0x04, 0x8b, 0x83, 0x00, 0x01,
+                    0x00, 0x00, 0xdb, 0x42, 0x0c, 0x85, 0xc0, 0xd9}},
+    {0x5842d5, 5, {0x9b, 0x80, 0x00, 0x00, 0x00}},  // fstp [ebx+0x80]
+};
+#define FLYOUT_SITE_COUNT (sizeof FLYOUT_SITES / sizeof FLYOUT_SITES[0])
+
+// EDX the value's list (its first item at +8: type, +0xc: value), EBX the definition. A float (type 2) is loaded
+// as it is, anything else with fild as before; then the mov the call replaced.
+__attribute__((naked)) static void flyout_health_load(void) {
+  __asm__(
+      "cmpl $2, 8(%edx)\n\t"
+      "jne 1f\n\t"
+      "flds 12(%edx)\n\t"
+      "jmp 2f\n"
+      "1:\n\t"
+      "fildl 12(%edx)\n"
+      "2:\n\t"
+      "movl 0x100(%ebx), %eax\n\t"
+      "ret");
+}
+
+static int flyout_sites(void) {
+  DWORD i, j;
+  for (i = 0; i < FLYOUT_SITE_COUNT; i++)
+    for (j = 0; j < FLYOUT_SITES[i].n; j++)
+      if (at8(FLYOUT_SITES[i].at + j) != FLYOUT_SITES[i].bytes[j]) return 0;
+  return 1;
+}
+
+static void apply_flyout(const Settings* st) {
+  DWORD at[3], value[3];
+  BYTE sizes[3] = {1, 4, 4};
+  if (!st->readable) {
+    log_line("FLYOUT_HEALTH: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
+    return;
+  }
+  if (st->bad) {
+    log_line("FLYOUT_HEALTH: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+    return;
+  }
+  if (!st->decimals) {
+    log_line("FLYOUT_HEALTH: as in the original: no FLYOUT_HEALTH_DECIMALS line", 0, NULL);
+    return;
+  }
+  if (!flyout_sites()) {
+    log_line("FLYOUT_HEALTH: no changes: the weapon reader differs from Mech3.exe 1.2's", 0, NULL);
+    return;
+  }
+  at[0] = FLYOUT_SITE, value[0] = 0xe8;
+  at[1] = FLYOUT_SITE + 1, value[1] = (DWORD)(ULONG_PTR)flyout_health_load - (FLYOUT_SITE + 5);
+  at[2] = FLYOUT_SITE + 5, value[2] = 0x90909090u;
+  if (!write_sites(at, value, sizes, 3)) {
+    log_line("FLYOUT_HEALTH: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("FLYOUT_HEALTH: a decimal is read as a decimal (FLYOUT_HEALTH_DECIMALS)", 0, NULL);
+}
+
+// ---- FLYOUT_IGNORE_OWN in weapon-patch-settings.txt ----
+
+// A shot with FLYOUT_HEALTH can be hit (0x585681), and before each shot's hit test in the shot frame (0x585710)
+// 0x586160 takes out only its shooter and the shot itself. A salvo fires one shot a frame from one muzzle and a
+// missile starts at its shooter's speed, so each runs into the one before it. With the line, the frame's two calls
+// (0x586160 before the test, 0x5861c0 after) go to own_hide and own_show, which also take out, then put back, every
+// other shootable shot of the same shooter. The hit test between them can end shots (an explosion, a shooter killed
+// by its own splash), so own_show puts back only shots still in their lists, found by walking them again.
+#define SHOT_HIDE 0x586160u  // ECX the definition, EDX the shot
+#define SHOT_SHOW 0x5861c0u
+#define HIDE_CALL 0x58584eu
+#define SHOW_CALL 0x585887u
+#define DEFS 0x9a0eacu       // the definitions, DEF_SIZE each, [DEF_COUNT] of them
+#define DEF_COUNT 0x9a0ea8u
+#define DEF_SIZE 0x1f4u
+#define MAX_HIDDEN 1024u
+#define MAX_WALK 0x10000u    // shots looked at in one test, at most
+
+// Code the hook relies on, as Mech3.exe 1.2 has it.
+static const struct { DWORD at, n; BYTE bytes[24]; } OWN_SITES[] = {
+    {0x58584a, 4, {0x8b, 0xd6, 0x8b, 0xcf}},  // mov edx, esi; mov ecx, edi before each call
+    {0x585883, 4, {0x8b, 0xd6, 0x8b, 0xcf}},
+    {0x585853, 8, {0x8d, 0x5e, 0x54, 0x8b, 0xd6, 0x53, 0x8b, 0xcf}},  // after the hide: EAX, ECX, EDX set anew
+    {0x58588c, 5, {0x33, 0xdb, 0x8b, 0x47, 0x6c}},                    // after the show
+    {0x585719, 7, {0x8b, 0xf9, 0x33, 0xdb, 0x8b, 0x77, 0x7c}},        // a definition's shots: +0x7c
+    {0x585899, 2, {0x8b, 0x36}},                                      // the next: +0
+    {0x586198, 3, {0x8b, 0x4e, 0x04}},                                // the shooter: +4
+    {0x5861a2, 9, {0xf6, 0x47, 0x6c, 0x08, 0x74, 0x0a, 0x8b, 0x4e, 0x0c}},  // shootable: flag 8 at +0x6c; the node +0xc
+    {0x4eb6f6, 9, {0x8b, 0x41, 0x24, 0x85, 0xd2, 0x74, 0x08, 0x0c, 0x10}},  // the node takes hits: bit 0x10 at +0x24
+    {0x5823c0, 11, {0xa1, 0xa8, 0x0e, 0x9a, 0x00, 0x8b, 0x0d, 0xac, 0x0e, 0x9a, 0x00}},  // the count, the definitions
+    {0x58244e, 3, {0x83, 0x3e, 0x00}},                                // an empty one has no key at +0
+    {0x582468, 6, {0x81, 0xc6, 0xf4, 0x01, 0x00, 0x00}},              // DEF_SIZE
+};
+#define OWN_SITE_COUNT (sizeof OWN_SITES / sizeof OWN_SITES[0])
+
+typedef void(__fastcall* ShotFn)(BYTE* def, BYTE* shot);
+
+static BYTE* g_hidden[MAX_HIDDEN];  // the shots whose nodes were taken out, in the lists' order
+static DWORD g_hidden_n;
+static void* g_owner;
+
+static int own_sites(void) {
+  DWORD i, j;
+  if (at8(HIDE_CALL) != 0xe8 || at32(HIDE_CALL + 1) != SHOT_HIDE - (HIDE_CALL + 5) || at8(SHOW_CALL) != 0xe8 ||
+      at32(SHOW_CALL + 1) != SHOT_SHOW - (SHOW_CALL + 5))
+    return 0;
+  for (i = 0; i < OWN_SITE_COUNT; i++)
+    for (j = 0; j < OWN_SITES[i].n; j++)
+      if (at8(OWN_SITES[i].at + j) != OWN_SITES[i].bytes[j]) return 0;
+  return 1;
+}
+
+typedef int (*OwnVisit)(BYTE* q, DWORD* flags);
+
+// Every other shot of g_owner's in a list of a weapon with FLYOUT_HEALTH that has a node, MAX_WALK shots looked at
+// at most; visit's 0 stops the walk.
+static void own_walk(BYTE* shot, OwnVisit visit) {
+  BYTE* defs = *(BYTE**)(ULONG_PTR)DEFS;
+  DWORD i, count = *(const DWORD*)(ULONG_PTR)DEF_COUNT, walked = 0;
+  if (!g_owner || !defs) return;
+  for (i = 0; i < count; i++) {
+    BYTE* d = defs + i * DEF_SIZE;
+    BYTE* q;
+    if (!*(const DWORD*)d || !(*(const DWORD*)(d + 0x6c) & 8)) continue;
+    for (q = *(BYTE**)(d + 0x7c); q; q = *(BYTE**)q) {
+      if (++walked > MAX_WALK) return;
+      if (q == shot || *(void**)(q + 4) != g_owner || !*(BYTE**)(q + 0xc)) continue;
+      if (!visit(q, (DWORD*)(*(BYTE**)(q + 0xc) + 0x24))) return;
+    }
+  }
+}
+
+static int own_take_out(BYTE* q, DWORD* flags) {
+  if (!(*flags & 0x10)) return 1;
+  if (g_hidden_n == MAX_HIDDEN) return 0;
+  *flags &= ~0x10u;
+  g_hidden[g_hidden_n++] = q;
+  return 1;
+}
+
+// A shot still listed that was taken out gets its node back. The lists keep their order, so the search starts after
+// the last one found, and goes round once for one that moved.
+static DWORD g_next;
+static int own_put_back(BYTE* q, DWORD* flags) {
+  DWORD j, k;
+  for (k = 0; k < g_hidden_n; k++) {
+    j = g_next + k;
+    if (j >= g_hidden_n) j -= g_hidden_n;
+    if (g_hidden[j] != q) continue;
+    *flags |= 0x10u;
+    g_hidden[j] = NULL;
+    g_next = j + 1;
+    break;
+  }
+  return 1;
+}
+
+// The game's, then every other shootable shot of this one's shooter whose node takes hits is taken out.
+static void __fastcall own_hide(BYTE* def, BYTE* shot) {
+  ((ShotFn)SHOT_HIDE)(def, shot);
+  g_hidden_n = 0;
+  g_owner = *(void**)(shot + 4);
+  own_walk(shot, own_take_out);
+}
+
+// Those still listed put back, then the game's.
+static void __fastcall own_show(BYTE* def, BYTE* shot) {
+  g_next = 0;
+  if (g_hidden_n) own_walk(shot, own_put_back);
+  g_hidden_n = 0;
+  ((ShotFn)SHOT_SHOW)(def, shot);
+}
+
+static void apply_own(const Settings* st) {
+  DWORD at[2], value[2];
+  BYTE sizes[2] = {4, 4};
+  if (!st->readable) {
+    log_line("FLYOUT_IGNORE_OWN: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
+    return;
+  }
+  if (st->bad) {
+    log_line("FLYOUT_IGNORE_OWN: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+    return;
+  }
+  if (!st->own) {
+    log_line("FLYOUT_IGNORE_OWN: as in the original: no FLYOUT_IGNORE_OWN line", 0, NULL);
+    return;
+  }
+  if (!own_sites()) {
+    log_line("FLYOUT_IGNORE_OWN: no changes: the shot frame differs from Mech3.exe 1.2's", 0, NULL);
+    return;
+  }
+  at[0] = HIDE_CALL + 1, value[0] = (DWORD)(ULONG_PTR)own_hide - (HIDE_CALL + 5);
+  at[1] = SHOW_CALL + 1, value[1] = (DWORD)(ULONG_PTR)own_show - (SHOW_CALL + 5);
+  if (!write_sites(at, value, sizes, 2)) {
+    log_line("FLYOUT_IGNORE_OWN: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("FLYOUT_IGNORE_OWN: a shooter's shots don't hit its own shootable shots", 0, NULL);
+}
+
+static void apply(void) {
+  Settings st;
+  if (!known_exe()) {
+    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2's)", 0, NULL);
+    return;
+  }
+  apply_weapons();
+  apply_turrets();
+  read_settings(&st);
+  apply_ecm(&st);
+  apply_flyout(&st);
+  apply_own(&st);
+}
+
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -456,6 +925,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
       g_dir_len = n;
       g_dir[n] = 0;
       apply();
+      flush_log();
     }
   }
   return TRUE;

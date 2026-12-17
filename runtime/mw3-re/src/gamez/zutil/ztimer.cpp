@@ -24,6 +24,9 @@ void init() {
   s.dt = 0;
   const uint32_t ticks = g_clock ? g_clock->ticks_ms() : 0;
   s.prev_s = static_cast<float>(static_cast<double>(ticks) * static_cast<double>(0.001f));  // 0x005ce748
+  const uint64_t ns = g_clock ? g_clock->ticks_ns() : 0;  // ours (BT-47)
+  s.prev_ns = ns ? ns : uint64_t{ticks} * 1000000u;
+  s.raw_ns = 0;
 }
 
 // Mech3.exe 1.2 @ 0x00575a00
@@ -42,6 +45,10 @@ void update() {
   if (s.clamp_enabled != 0 && s.max_dt < s.dt) s.dt = s.max_dt;
   s.prev_s = s.now_s;
   s.total_scaled = s.total_scaled + s.dt;
+  uint64_t ns = g_clock ? g_clock->ticks_ns() : 0;  // ours (BT-47)
+  if (!ns) ns = uint64_t{ticks} * 1000000u;
+  s.raw_ns = ns > s.prev_ns ? ns - s.prev_ns : 0;
+  s.prev_ns = ns;
 }
 
 // Mech3.exe 1.2 @ 0x00575ab0: sets the lowest frame rate the clamp allows and

@@ -56,6 +56,8 @@ class SdlInput : public platform::Input {
   int32_t unacquire(Device d) override;
   int32_t keyboard_data(platform::KeyEvent* out, uint32_t* count) override;
   int32_t mouse_state(platform::MouseState* out) override;
+  bool mouse_pending(float* x, float* y, int32_t* whole_x, int32_t* whole_y) override;  // ours (BT-50)
+  void add_motion(float x, float y) { dx_ += x, dy_ += y; }  // ours: the tests' scripted mouse
   bool mouse_exact(float* x, float* y) override;  // ours: PRECISE MOUSE (platform.h)
   int32_t joystick_state(platform::JoyState* out) override;
   void set_cooperative_level(Device d, uint32_t flags) override;
@@ -278,6 +280,7 @@ class SdlInput : public platform::Input {
   bool raw_wanted() const { return raw_mouse && raw_mouse(); }
   bool raw_source() const { return raw_wanted() && raw_counts; }
   void take_raw(float rx, float ry, bool got);  // the raw source's counts into dx_, dy_ (or SDL's held, when it is silent)
+  bool raw_peeked_ = false;          // ours (BT-50): mouse_pending took raw counts since the last read
   float held_x_ = 0, held_y_ = 0;    // SDL's motion (frame pixels) held while the raw source is in use
   bool raw_silent_ = false;          // SDL's motion taken: the raw source gave none
   bool raw_said_ = false;            // The log's line said (once a run)

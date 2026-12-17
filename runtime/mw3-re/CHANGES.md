@@ -58,6 +58,19 @@ it is clear what the designers meant.
 - **A vehicle driving over burning ground no longer crashes the game.** When a tank's collision check touched a floor marked as fire, the original wrote into memory it should not have and could crash.
 - **A vehicle gun's pitch limit is worked out with the right length.** The original's function for putting an aim on a vehicle gun's top or bottom angle used the wrong length (a slip of one letter), so the result missed the limit. Nothing in the game uses that result (the AI aims with the unclipped direction), so this changes nothing you can see; it matters only if a mod or later code relies on it.
 - **A vehicle with chassis pitch settings and no roll settings keeps its pitch.** The original zeroed the pitch values when the roll values were missing (a copy slip). No vehicle in the game has either setting, so this only matters for modded vehicles.
+- **A fixed game clock.** A mission's game runs in steps of exactly 1/30 of
+  a second, the pace the original was made at, however fast your screen
+  draws: walking, jets, falls, heat, weapons, turrets and the missile lock
+  then play as the original did at 30 fps, at any frame rate, and the
+  picture still moves smoothly on a fast screen (it is drawn between the
+  game's steps). The mouse aim is drawn every frame, not just at each step:
+  the reticle follows the mouse at once, and with PRECISE MOUSE so do the
+  torso and the cockpit view. To turn the clock off, put `fixedclock=0` in
+  mw3.cfg, or start with `--no-fixed-clock` for one run.
+- **Linked fire steps past a switched-off weapon.** In linked fire a press that could not fire, because the current weapon was off (an arm weapon turned out of view, a weapon that cannot fire under water), dropped the trigger and the release never stepped the cycle, so it stuck on that weapon until Next Weapon (issue #24). The release now steps on to the next weapon and the HUD follows, as Pirate's Moon 1.0 does. Under SMALL FIXES.
+- **A MOUSE VECTOR option.** The aim eases toward the mouse on each axis on its own, so a small diagonal stroke snapped one axis while the other still eased and the aim leaned toward the long axis (issue #24). With MOUSE VECTOR on, the two axes ease as one and keep the stroke's direction. The Upgrades page's row, off by default (`mousevector=1` in mw3.cfg, `--mouse-vector`).
+- **A LAB DRAG option.** In the mech lab's armor page a number can be dragged sideways (one step for each 4 pixels) or turned with the mouse wheel, each step the arrow's own, so the limits hold (issue #24). The Upgrades page's row, off by default (`labdrag=1` in mw3.cfg, `--lab-drag`).
+- **A TURRET PITCH option, for modders.** A turret in `aiTurrets.zrd` may have `PITCH` low high (degrees, beside `YAW` under `LIMITS`) to set how far it aims down and up; the original gives every turret straight down to straight up and has no such setting. Off by default (`turretpitch=1` in mw3.cfg, `--turret-pitch`); the weapons patch's stand-in IFORCE2.dll reads the same key for the original game.
 - **Lava heats the same at any frame rate.** The original added heat on
   every frame a foot touched lava, so a faster computer cooked you faster
   (1.5 heat a second at 30 fps, over 7 at 144). It is now 1.5 a second
@@ -449,15 +462,22 @@ These change how the game talks to the computer, not how it plays.
   for a joystick only at its start, so one plugged in later did nothing
   until the game was started again. Now it is taken when it is plugged in,
   with your joystick setting and axes as they were saved.
-- **Joystick buttons 11 to 16 can be bound.** The original read only the
-  first ten buttons, so the extra buttons on today's pads and sticks did
-  nothing. In the controls screen they bind like the others.
+- **Joystick buttons 11 to 128 can be bound.** The original read only the
+  first ten buttons, so the extra buttons on today's pads, sticks and HOTAS
+  setups did nothing. In the controls screen they bind like the others. I
+  raised the limit from 16 to 63 after a player's HOTAS had buttons past 16
+  that it could not bind, then to 128, the most Windows gives one device,
+  for a stick with add-on modules that has more than 63; a controls file
+  with a button past 15 reads in the original and in older rebuilds as a
+  different button or none. A stick or HOTAS the system sees as a gamepad
+  also has its other buttons, from 17 up, besides the pad buttons its
+  mapping names.
 - **A gamepad's d-pad and triggers can be bound as buttons** (issue #14).
   The original saw a pad's d-pad only as the free look and its triggers only
   as the throttle, so a pad could not reach enough commands. In the controls
   screen's joystick column they now bind like buttons, shown as D-pad Up,
   D-pad Right, D-pad Down, D-pad Left, Left Trigger and Right Trigger (a
-  trigger counts as pressed half way down). A d-pad direction bound to a
+  trigger counts as pressed halfway down). A d-pad direction bound to a
   command stops moving the view, and a trigger bound to one stops moving
   the throttle; the ones left unbound work as before. The controls file
   keeps them; the original and older rebuilds read a right trigger

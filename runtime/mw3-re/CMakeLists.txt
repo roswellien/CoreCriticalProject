@@ -311,7 +311,11 @@ add_library(mw3core STATIC
   src/mech3/game_editor_tree.cpp
   src/mech3/game_editor_vehicles.cpp
   src/upgrades/sounds/menu_sounds.cpp
+  src/upgrades/clock/blend.cpp
+  src/upgrades/clock/clock_check.cpp
+  src/upgrades/clock/fixed_clock.cpp
   src/upgrades/lance/repair_wait.cpp
+  src/upgrades/lab/lab_drag.cpp
   src/upgrades/lance/order_log.cpp
   src/upgrades/editor/ddx.cpp
   src/upgrades/editor/form.cpp
@@ -445,6 +449,7 @@ add_library(mw3core STATIC
   src/upgrades/mods/import_texts.cpp
   src/upgrades/mods/import_loadout.cpp
   src/upgrades/mods/salvage_chance.cpp
+  src/upgrades/mods/turret_pitch.cpp
   src/upgrades/mods/loadout_fallback.cpp
   src/upgrades/mods/entry_archives.cpp
   src/upgrades/mods/bz2_read.cpp
@@ -873,6 +878,7 @@ add_executable(mw3tests
   tests/test_fixed_step.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
+  tests/test_fixed_clock.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp
   tests/test_mainmenu.cpp

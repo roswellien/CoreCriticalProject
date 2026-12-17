@@ -32,6 +32,9 @@ void hud_zoom_photo(Mech &m);
 // Ours (#485): 0x0041cd40's lock and aim once a fixed step (hud_in_steps(),
 // hud.h; hud_handoff then leaves them out).
 void hud_step(Mech& m, float dt);
+// Ours (BT-50): the reticle drawn where the pointer will be after the next step (HudReticle::preview_at), and back.
+void hud_preview_pointer(Mech& m, float x, float y);
+void hud_preview_end(Mech& m);
 // The view taking (vt+0x100, 0x0041b930) and leaving (vt+0x104, 0x0041b980) a mech: the mission's player is
 // suspended (state 14, mech_update.cpp) while the view is off it and given its state back after; its HUD
 // shown on the way in and hidden on the way out.

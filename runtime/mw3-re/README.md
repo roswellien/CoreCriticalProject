@@ -1,5 +1,7 @@
 # MechWarrior 3 Rebuild
 
+**Website:** [reverse-engineered.com/mechwarrior-3](https://reverse-engineered.com/mechwarrior-3/), with the downloads, the other BattleTech games, and the campaign to play in your web browser.
+
 An unofficial fan rebuild of **MechWarrior 3** (Zipper Interactive and
 MicroProse, 1999) for today's computers: Windows 10 and 11, macOS and Linux,
 with no Wine, DirectX wrappers, DDrawCompat or dgVoodoo.
@@ -45,6 +47,25 @@ too.
 Every release's full notes are on the [Releases](../../releases) page, and
 [CHANGES.md](CHANGES.md) lists everything the rebuild changes from the
 original.
+
+**1.12.0 (2026-12-09)** (the full notes are in
+[docs/release-notes-1.12.0.md](docs/release-notes-1.12.0.md)): linked fire
+steps past a switched-off weapon, a MOUSE VECTOR option and a LAB DRAG option
+(both off by default), and a Windows crash's log names where it happened.
+
+**1.11.0 (2026-12-07)** (the full notes are in
+[docs/release-notes-1.11.0.md](docs/release-notes-1.11.0.md)): a fixed game
+clock, so the game plays the same at any frame rate and stays smooth on a
+fast screen, and the mouse's aim moves every frame.
+
+**1.10.1 (2026-12-04)** (the full notes are in
+[docs/release-notes-1.10.1.md](docs/release-notes-1.10.1.md)): joystick
+buttons up to 128 bind.
+
+**1.10.0 (2026-12-03)** (the full notes are in
+[docs/release-notes-1.10.0.md](docs/release-notes-1.10.0.md)): a gamepad's
+d-pad and triggers bind as buttons, a HOTAS's buttons up to 63 bind, and
+LAUNCH no longer pauses before a mission.
 
 **1.9.0 (2026-12-01)** (the full notes are in
 [docs/release-notes-1.9.0.md](docs/release-notes-1.9.0.md)): a portable zip on

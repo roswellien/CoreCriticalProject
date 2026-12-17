@@ -151,6 +151,7 @@ size_t g_module_image_size = 0;
 
 void crash_log(const char* format, ...);
 void report_exception();
+void log_where(const EXCEPTION_POINTERS* e);  // ours (#766): upstream's BT-56 lines, from the worker
 void say_crash();
 void request_crash_report(EXCEPTION_POINTERS* exception, CrashReportCause cause);
 
@@ -370,6 +371,7 @@ void report_exception() {
       crash_log("%s: registers: context is not x64\n", g_program);
 #endif
     }
+    log_where(e);  // the module and offset, then the stack (upstream's BT-56)
   } else {
     crash_log("%s: crashed: exception details unavailable\n", g_program);
   }
@@ -432,6 +434,84 @@ void request_crash_report(EXCEPTION_POINTERS* exception, CrashReportCause cause)
     // No box: a short grace so the log's tee thread can drain before the process ends.
     Sleep(200);
   }
+}
+
+// "name+0xoffset" for an address, the module's base name only (a path names the
+// player's folders). Fixed buffers: nothing here allocates.
+void where(void* addr, char* out, size_t size) {
+  HMODULE mod = nullptr;
+  wchar_t path[MAX_PATH];
+  DWORD len = 0;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         static_cast<LPCWSTR>(addr), &mod) &&
+      (len = GetModuleFileNameW(mod, path, MAX_PATH)) > 0 && len < MAX_PATH) {
+    const wchar_t* base = path;
+    for (const wchar_t* c = path; *c; ++c)
+      if (*c == L'\\' || *c == L'/') base = c + 1;
+    char name[128];
+    const int n = WideCharToMultiByte(CP_UTF8, 0, base, -1, name, sizeof name - 1, nullptr, nullptr);
+    name[n > 0 ? n : 0] = 0;
+    std::snprintf(out, size, "%s+0x%llx", name,
+                  static_cast<unsigned long long>(static_cast<char*>(addr) - reinterpret_cast<char*>(mod)));
+  } else {
+    std::snprintf(out, size, "(no module) %p", addr);
+  }
+}
+
+void walk_stack(const EXCEPTION_POINTERS* e) {
+  char at[192];
+#if defined(_M_X64)
+  // Walked from the exception's own context: a stack taken in the filter shows
+  // the filter's frames, not the crash's.
+  CONTEXT ctx = *e->ContextRecord;
+  for (int i = 0; i < 32 && ctx.Rip; ++i) {
+    where(reinterpret_cast<void*>(ctx.Rip), at, sizeof at);
+    crash_log("%s:   #%d %s\n", g_program, i, at);
+    DWORD64 base = 0;
+    RUNTIME_FUNCTION* fn = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
+    if (fn) {
+      void* handler_data = nullptr;
+      DWORD64 frame = 0;
+      RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
+    } else {  // a leaf with no unwind data: the return address is at the stack's top
+      if (!ctx.Rsp) break;
+      ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+      ctx.Rsp += 8;
+    }
+  }
+#else
+  void* frames[32];
+  const USHORT n = CaptureStackBackTrace(0, 32, frames, nullptr);
+  for (USHORT i = 0; i < n; ++i) {
+    where(frames[i], at, sizeof at);
+    crash_log("%s:   #%d %s\n", g_program, i, at);
+  }
+#endif
+}
+
+// A corrupt stack can fault the walk; that must not end the report before the
+// log tail and the exit code (no C++ objects here: __try).
+// Ours (#766): upstream (BT-56) walked the stack inside the exception filter
+// and wrote to stderr there. Core Critical's filter only hands off to the
+// minidump worker and never touches the stderr pipe, so the walk runs in the
+// worker (report_exception) from the saved context, through crash_log. The
+// faulting thread waits in request_crash_report meanwhile, so its stack is
+// still there to read.
+void log_stack(const EXCEPTION_POINTERS* e) {
+  __try {
+    walk_stack(e);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    crash_log("%s:   (stack walk stopped)\n", g_program);
+  }
+}
+
+// Upstream's module name and offset for the crash address (BT-56); Core
+// Critical's report_exception already logs the access kind and target.
+void log_where(const EXCEPTION_POINTERS* e) {
+  char at[192];
+  where(e->ExceptionRecord->ExceptionAddress, at, sizeof at);
+  crash_log("%s:   at %s\n", g_program, at);
+  if (e->ContextRecord) log_stack(e);
 }
 
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
