@@ -1772,7 +1772,12 @@ public:
       worker_->drain();
     if (renderer_)
       renderer_->reset_preload();
-    preload_mission_normal_textures();
+    {
+      frame_trace::ScopedEvent preload_ev(frame_trace::EventKind::Scope, false,
+                                          frame_trace::active_recorder(),
+                                          frame_trace::kScopePreload, 1u);
+      preload_mission_normal_textures();
+    }
     first_world_preload_pending_ = true;
   }
   void set_lab_preview_lighting(bool on) override {
@@ -1871,6 +1876,9 @@ public:
   }
 
   ~FrameRenderer() override {
+    frame_trace::ScopedEvent teardown_ev(frame_trace::EventKind::Scope, false,
+                                         frame_trace::active_recorder(),
+                                         frame_trace::kScopeTerminalTeardown, 0u);
     hemisphere_log_no_terrain();
     try {
       detach_editor();
@@ -2262,10 +2270,16 @@ public:
     fog_ = {red / 255.0f, green / 255.0f, blue / 255.0f};
   }
   void begin_scene() override {
+    frame_trace::ScopedEvent scene_begin_ev(frame_trace::EventKind::DrawPrep, false,
+                                            frame_trace::active_recorder(),
+                                            frame_trace::kDrawPrepSceneBegin, 0u);
     begin_scene_housekeeping();
     // HUD source textures update during play. Bulk warmup belongs to loading
     // and this first world scene, after late player and IA assets arrive.
     if (first_world_preload_pending_) {
+      frame_trace::ScopedEvent preload_ev(frame_trace::EventKind::Scope, false,
+                                          frame_trace::active_recorder(),
+                                          frame_trace::kScopePreload, 0u);
       prepared_preload_pending_ = true;
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
@@ -2283,6 +2297,9 @@ public:
     local_native_.clear();
   }
   void end_scene() override {
+    frame_trace::ScopedEvent scene_end_ev(frame_trace::EventKind::DrawPrep, false,
+                                          frame_trace::active_recorder(),
+                                          frame_trace::kDrawPrepSceneEnd, 0u);
     // If any draws have already reached the renderer, keep the same fill
     // for the rest of this scene and publish its sample for the next one.
     const bool publish_after_submission = hemisphere_scene_submitted_;
@@ -3215,6 +3232,9 @@ private:
 
   bool read_back(std::vector<uint32_t> *argb, int *width,
                  int *height) override {
+    frame_trace::ScopedEvent readback_ev(
+        frame_trace::EventKind::Scope, false, frame_trace::active_recorder(),
+        png_readback_ ? frame_trace::kScopeReadbackPng : frame_trace::kScopeReadback, 0u);
     std::vector<uint8_t> bgra;
     unsigned w = 0, h = 0;
     flush();

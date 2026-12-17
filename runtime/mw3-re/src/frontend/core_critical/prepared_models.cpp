@@ -1,5 +1,6 @@
 #include "prepared_models.hpp"
 #include "prepared_model_nodes.hpp"
+#include "render_worker.hpp"
 
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -722,6 +723,8 @@ std::optional<Matrix> PreparedModels::donor_headlight_socket(
 PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &context,
                                        bool gpu_skinning, bool lab_preview) const {
     sdlfe::CpuInterval interval(cpu_profile_ ? &cpu_statistics_.selection_ticks : nullptr);
+    frame_trace::ScopedModelAggregateSample trace_selection(
+        frame_trace::prepared_model_aggregators().selection);
     if (cpu_profile_)
         ++cpu_statistics_.calls;
     PreparedModelDraw output;
@@ -821,6 +824,8 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     math::Pose donor;
     if (selected->mesh.version == 4) {
         sdlfe::CpuInterval retarget(cpu_profile_ ? &cpu_statistics_.retarget_ticks : nullptr);
+        frame_trace::ScopedModelAggregateSample trace_retarget(
+            frame_trace::prepared_model_aggregators().retarget);
         donor = donor_pose(platform::prepared::rig_for(selected->mesh.rig), live.poses);
     }
     std::array<float, 2> guard_weights{};
