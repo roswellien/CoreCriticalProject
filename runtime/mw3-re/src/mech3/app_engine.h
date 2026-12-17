@@ -332,7 +332,6 @@ class GameEngine : public Engine {
   void resume_pause_screen_mode() override;
   bool mission_targets_unusable() override;
   bool restoring_mission_loadout() override { return restoring_mission_loadout_; }
-  void recover_unusable_mission_targets() override;
   void clear_gameplay_mode_oom() override { last_vmode_admission_oom_ = false; }
   bool last_gameplay_mode_oom() const override { return last_vmode_admission_oom_; }
   bool recover_failed_gameplay_mode_entry() override;

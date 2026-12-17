@@ -1087,7 +1087,6 @@ class Engine : public zgame::AppHooks {
   virtual void mission_notify_renderer_refusal() {}
   virtual bool mission_targets_unusable() { return false; }
   virtual bool restoring_mission_loadout() { return false; }
-  virtual void recover_unusable_mission_targets() {}
   virtual void clear_gameplay_mode_oom() {}
   virtual bool last_gameplay_mode_oom() const { return false; }
   virtual bool recover_failed_gameplay_mode_entry() { return false; }

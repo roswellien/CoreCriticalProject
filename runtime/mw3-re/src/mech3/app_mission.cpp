@@ -2897,31 +2897,14 @@ bool GameEngine::mission_targets_unusable() {
   return mission_targets_unusable_;
 }
 
-void GameEngine::recover_unusable_mission_targets() {
-  if (!mission_targets_unusable()) return;
-  mission_targets_unusable_ = false;
-  last_vmode_admission_oom_ = false;
-  launch_.auto_launch = false;
-  suppress_next_load_autolaunch_ = true;
-  // Release mission GPU state and mission objects cleanly, bypassing defeat,
-  // salvage, scoring and campaign progression.
-  mission_cleanup(1);
-  set_screen_mode(menu_vmode());
-  std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
-  if (may_ask || on_message_box)
-    message_box_plain(0, 0x1e0, kMissionVramWarning);
-}
-
 bool GameEngine::recover_failed_gameplay_mode_entry() {
   const bool unusable = mission_targets_unusable();
   const bool oom = std::exchange(last_vmode_admission_oom_, false);
-  if (!unusable && !oom) return false;
-  const bool noninteractive = !may_ask && (launch_.auto_launch || !on_message_box);
+  if (!unusable && !oom && !mission_renderer_refused_) return false;
+  const bool noninteractive = mission_launch_refused_exit_ || (!may_ask && (launch_.auto_launch || !on_message_box));
   mission_targets_unusable_ = false;
   launch_.auto_launch = false;
   suppress_next_load_autolaunch_ = true;
-  // Release mission GPU state and mission objects cleanly, bypassing defeat,
-  // salvage, scoring and campaign progression.
   mission_cleanup(1);
   set_screen_mode(menu_vmode());
   if (noninteractive) {

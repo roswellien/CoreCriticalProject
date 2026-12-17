@@ -34498,6 +34498,82 @@ TEST(zoom_vram_noninteractive_autolaunch_exits_unsuccessfully) {
   EXPECT(gpu.unload_calls >= 1);
 }
 
+TEST(zoom_vram_noninteractive_live_target_loss_exits_unsuccessfully) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_live_loss_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  bool entered_core = false;
+  bool refused_exit = false;
+  bool no_box = false;
+  bool no_reload = false;
+  bool unloaded = false;
+  bool targets_cleared = false;
+  bool flag_cleared_after_cleanup = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.may_ask = false;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 with auto_launch = true
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    engine.on_present = [&](int) {
+      if (!entered_core && app.current() == &mech3::states().core) {
+        entered_core = true;
+        gpu.targets_unusable = true;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return engine.mission_launch_refused_exit(); };
+    pump.limit = 1000;
+    app.run(pump);
+    no_box = (box_count == 0);
+    no_reload = (gpu.loaded_calls == 1);
+    unloaded = (gpu.unload_calls >= 1);
+    targets_cleared = (!gpu.targets_unusable && !engine.mission_targets_unusable());
+    refused_exit = engine.mission_launch_refused_exit();
+    engine.mission_cleanup(1);
+    flag_cleared_after_cleanup = (!engine.mission_launch_refused_exit());
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(refused_exit);
+  EXPECT(flag_cleared_after_cleanup);
+  EXPECT(entered_core);
+  EXPECT(no_box);
+  EXPECT(no_reload);
+  EXPECT(unloaded);
+  EXPECT(targets_cleared);
+  EXPECT(gpu.loaded_calls == 1);
+  EXPECT(gpu.unload_calls >= 1);
+}
+
 TEST(zoom_vram_unrelated_file_failure_keeps_reinstall_prompt) {
   if (!have_game()) return;
   SavedMounts keep;
