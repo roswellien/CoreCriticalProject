@@ -56,6 +56,18 @@ class BuildStockHeadlightsTests(unittest.TestCase):
         cls.placements = json.loads(PLACEMENTS.read_text(encoding="utf-8"))
         cls.binding_source = BINDING.read_text(encoding="utf-8")
 
+    def test_orion_owens_swap(self):
+        modified_header = self.binding_source.replace("mech_orion.flt", "mech_owens_placeholder.flt")
+        modified_header = modified_header.replace("mech_owens.flt", "mech_orion.flt")
+        modified_header = modified_header.replace("mech_owens_placeholder.flt", "mech_owens.flt")
+        with self.assertRaises(ValueError):
+            converter.compile_catalog(self.placements, modified_header)
+
+    def test_elemental_fake_swap(self):
+        modified_header = self.binding_source.replace("mech_elemental.flt", "mech_fake.flt")
+        with self.assertRaises(ValueError):
+            converter.compile_catalog(self.placements, modified_header)
+
     def test_real_catalog_round_trip_has_all_original_profiles_and_lamps(self):
         data = converter.compile_catalog(self.placements, self.binding_source)
         self.assertEqual(data, converter.compile_catalog(self.placements, self.binding_source))

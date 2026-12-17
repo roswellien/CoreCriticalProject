@@ -174,6 +174,8 @@ public static class Mw3ReLaunchRequest
         };
         if (preview.SceneryPacks.Count > 0)
             ((JsonObject)request["preview"]!)["scenery_packs"] = Paths(preview.SceneryPacks);
+        if (contract.SupportsReplacementHeadlights)
+            ((JsonObject)request["preview"]!)["replacement_headlights"] = true;
         if (preview.MechNormalMaps is not null)
             ((JsonObject)request["preview"]!)["mech_normal_maps"] = preview.MechNormalMaps;
         if (preview.MissileExhaust is bool missileExhaust)

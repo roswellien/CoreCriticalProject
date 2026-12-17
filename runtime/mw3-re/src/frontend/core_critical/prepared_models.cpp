@@ -1,5 +1,6 @@
 #include "prepared_models.hpp"
 #include "prepared_model_nodes.hpp"
+#include "render_worker.hpp"
 
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -403,9 +404,9 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         if (!selected.insert(model.source_asset).second)
             throw std::runtime_error("Duplicate prepared model selection");
         const auto mat = surface_materials.find({binding.chassis, binding.lod});
-        const auto source_sha = mat == surface_materials.end()
-                                    ? std::string{}
-                                    : hash_payload(binding.mesh, source != nullptr);
+        if (options.mech_headlights || mat != surface_materials.end())
+            model.mesh_sha256 = hash_payload(binding.mesh, source != nullptr);
+        const auto &source_sha = model.mesh_sha256;
         auto geometry = open_payload(binding.mesh, source != nullptr);
         auto textures = open_payload(binding.textures, source != nullptr);
         model.mesh = platform::prepared::read_mesh(*geometry);
@@ -722,6 +723,8 @@ std::optional<Matrix> PreparedModels::donor_headlight_socket(
 PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &context,
                                        bool gpu_skinning, bool lab_preview) const {
     sdlfe::CpuInterval interval(cpu_profile_ ? &cpu_statistics_.selection_ticks : nullptr);
+    frame_trace::ScopedModelAggregateSample trace_selection(
+        frame_trace::prepared_model_aggregators().selection);
     if (cpu_profile_)
         ++cpu_statistics_.calls;
     PreparedModelDraw output;
@@ -821,6 +824,8 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     math::Pose donor;
     if (selected->mesh.version == 4) {
         sdlfe::CpuInterval retarget(cpu_profile_ ? &cpu_statistics_.retarget_ticks : nullptr);
+        frame_trace::ScopedModelAggregateSample trace_retarget(
+            frame_trace::prepared_model_aggregators().retarget);
         donor = donor_pose(platform::prepared::rig_for(selected->mesh.rig), live.poses);
     }
     std::array<float, 2> guard_weights{};
@@ -867,6 +872,7 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
             continue;
         PreparedBatchDraw draw;
         draw.batch = &batch;
+        draw.source_mesh_sha256 = selected->mesh_sha256;
         draw.texture_owner = skin_owner;
         draw.texture = &textures.images.at(textures.bindings[index]);
         if (!skin_emissions || skin_emissions->count(index)) {
@@ -997,6 +1003,66 @@ PreparedModels::donor_headlight_socket_impl(const platform::ModelDrawContext &co
         math::product(from_native(context.model_to_world), math::inverse(it_node->second));
     const auto world = math::product(root_world, math::inverse(math::axis()));
     return math::product(world, donor.world.at(static_cast<std::size_t>(bone_index)));
+}
+
+std::string_view PreparedModels::headlight_mesh_identity(const std::string &source_asset) const {
+    const auto *selected = model_for_asset(source_asset);
+    if (selected && selected->source_asset == source_asset) {
+        return selected->mesh_sha256;
+    }
+    return {};
+}
+
+std::optional<Matrix> PreparedModels::batch_headlight_socket(const platform::ModelDrawContext &context, std::size_t batch_index, std::vector<std::uintptr_t> *ancestry) const {
+    if (ancestry) ancestry->clear();
+    const auto *node = static_cast<const Node *>(context.node);
+    if (!node || !node->source_asset || !context.model_to_world || !context.ordinary || context.morphing || context.overlay || context.opacity != 1) {
+        return std::nullopt;
+    }
+
+    const auto *root = source_root(node);
+    if (!root) return std::nullopt;
+    const auto *selected = model_for_asset(node->source_asset->name);
+    if (!selected || selected->source_asset != node->source_asset->name || selected->mesh.version == 4 || batch_index >= selected->mesh.batches.size()) {
+        return std::nullopt;
+    }
+
+    try {
+        const auto live = hierarchy(root);
+        const auto node_pose = live.nodes.find(node);
+        if (node_pose == live.nodes.end()) return std::nullopt;
+        const auto &batch = selected->mesh.batches[batch_index];
+        if (!batch_frames_present(batch, live.poses)) return std::nullopt;
+
+        const auto receiver = live.targets.find(batch.visibility.empty() ? batch.owner : batch.visibility);
+        if (receiver == live.targets.end()) return std::nullopt;
+        const Node *current = receiver->second;
+        std::vector<std::uintptr_t> chain;
+        while (current && chain.size() < 64) {
+            chain.push_back(reinterpret_cast<std::uintptr_t>(current));
+            if (current == root) break;
+            if (current->parent_count() != 1 || !current->parents || !current->parents[0] || current->parents[0]->source_asset != root->source_asset) {
+                return std::nullopt;
+            }
+            current = current->parents[0];
+        }
+        if (!current || current != root) return std::nullopt;
+
+        const auto root_world = math::product(from_native(context.model_to_world), math::inverse(node_pose->second));
+        auto world = placed(root_world, live.poses, batch);
+        if (selected->mesh.guard_fit && batch.guard_side) {
+            const auto side = batch.guard_side - 1;
+            const auto &fit = *selected->mesh.guard_fit;
+            const auto weights = orion_guard_weights(live, fit);
+            shift_orion_guard(world, fit.shifts[side], weights[side]);
+        }
+        if (ancestry) *ancestry = std::move(chain);
+        return world;
+    } catch (const std::exception &error) {
+        if (selected->pack.empty()) throw;
+        disable_pack_model(*selected, error);
+        return std::nullopt;
+    }
 }
 
 } // namespace cc_mw3_re

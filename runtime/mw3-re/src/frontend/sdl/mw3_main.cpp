@@ -173,6 +173,9 @@
 #include "frontend/sdl/indeo_codec_path.h"
 #include "frontend/sdl/net_enet.h"
 #include "frontend/sdl/net_upnp.h"
+#include "frontend/core_critical/render_worker.hpp"
+#include "frontend/sdl/frame_trace_output.h"
+#include "platform/frame_trace.h"
 
 #ifndef MW3_VERSION
 #define MW3_VERSION "unknown"
@@ -340,6 +343,7 @@ struct Args {
   sdlfe::CoreCriticalAssets cc_assets;
   SDL_Window* launcher_window = nullptr;  // the launcher's, for the game to take (one window; ours)
   std::string install, indeo_codec, write_dir, mission, variant, dialog_file, dialog_name, shot, movie;
+  bool write_dir_explicit = false;
   std::string cfg_install;  // mw3.cfg's install= (the command line's wins)
   std::string start_note;   // ours: the menu corner's one-time words (the settle step's leftovers, old installs)
   std::string cfg_mw1_game;  // mw3.cfg's mw1_game= (ours: the launcher's MechWarrior 1989 folder)
@@ -552,7 +556,8 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--install" && next(1)) a.install = argv[++i];
     else if (s == "--indeo-codec" && next(1)) a.indeo_codec = argv[++i];
     else if (s == "--assets" && next(1)) a.assets.emplace_back(argv[++i]);
-    else if (s == "--write-dir" && next(1)) a.write_dir = argv[++i];
+    else if (s == "--write-dir" && next(1))
+      cc_mw3_re::frame_trace::apply_explicit_write_dir(a.write_dir, a.write_dir_explicit, argv[++i]);
     else if (s == "--pack-library") {
       if (!next(1) || !argv[i + 1][0] || std::string(argv[i + 1]).rfind("--", 0) == 0) {
         MW3_LOG(E, "mw3: --pack-library requires a folder\n");
@@ -1464,6 +1469,14 @@ void prepare_benchmark(Args& a, std::optional<double> process_epoch) {
       !a.shot.empty() || a.shot_series || a.shot_any || std::getenv("MW3_BENCHMARK_TIMESTAMPS"))
     throw std::runtime_error("benchmark requires visible --cc-vulkan-wsi --cc-render-thread 1 "
                              "with no fixed step, frame limit or capture");
+  {
+    cc_mw3_re::frame_trace::TraceAdmissionInput trace_in{};
+    trace_in.env_value = std::getenv("MW3_CC_FRAME_TRACE");
+    trace_in.benchmark_run = true;
+    const auto trace_decision = cc_mw3_re::frame_trace::evaluate_trace_admission(trace_in);
+    if (trace_decision.action == cc_mw3_re::frame_trace::TraceAdmissionAction::RejectBenchmark)
+      throw std::runtime_error(trace_decision.reason);
+  }
   if (!watch.replay3d_path.empty() || !watch.replay_path.empty() || !watch.replay_script.empty() ||
       !watch.arena_path.empty() || !watch.catalog_dir.empty() || !a.mission.empty() ||
       a.net_host || !a.net_join.empty() || !a.net_upnp.empty() || a.fly || a.play_original ||
@@ -1547,6 +1560,107 @@ void prepare_benchmark(Args& a, std::optional<double> process_epoch) {
 // A watched arena match (ours, #516): one with a window. It runs on the wall
 // clock; a hidden one steps by --frame-ms so its log repeats.
 bool watched_arena(const Args& a) { return !a.watch.arena_path.empty() && !a.hidden; }
+
+class FrameTraceSession {
+ public:
+  explicit FrameTraceSession(const Args& a) noexcept {
+    namespace ft = cc_mw3_re::frame_trace;
+    ft::TraceAdmissionInput in{};
+    in.env_value = std::getenv("MW3_CC_FRAME_TRACE");
+    in.benchmark_run = static_cast<bool>(a.watch.benchmark_run);
+    in.diagnostic_vulkan_wsi = a.backend == sdlfe::RendererBackend::core_critical_wsi;
+    in.write_dir_explicit = a.write_dir_explicit;
+    in.write_dir = a.write_dir.c_str();
+#ifdef _WIN32
+    if (in.write_dir_explicit && ft::is_local_windows_drive_path(in.write_dir)) {
+      const wchar_t root[4] = {
+          static_cast<wchar_t>(static_cast<unsigned char>(in.write_dir[0])), L':', L'\\', L'\0'};
+      const UINT drive_type = GetDriveTypeW(root);
+      in.local_drive_verified = (drive_type == DRIVE_FIXED || drive_type == DRIVE_RAMDISK ||
+                                 drive_type == DRIVE_REMOVABLE);
+    }
+#endif
+    const auto decision = ft::evaluate_trace_admission(in);
+    if (decision.action == ft::TraceAdmissionAction::Disabled) return;
+    if (decision.action == ft::TraceAdmissionAction::RejectBenchmark) {
+      std::fprintf(stderr, "mw3: frame trace refused: %s\n", decision.reason);
+      return;
+    }
+    if (decision.action == ft::TraceAdmissionAction::WarnAndDisable) {
+      std::fprintf(stderr, "mw3: frame trace warning: %s\n", decision.reason);
+      return;
+    }
+#ifdef _WIN32
+    const auto preflight = output_.preflight_utf8(a.write_dir.c_str());
+    if (!preflight.ok) {
+      std::fprintf(stderr, "mw3: frame trace warning: %s; running without frame trace\n",
+                   preflight.diagnostic);
+      return;
+    }
+    recorder_.reset(new (std::nothrow) ft::Recorder(
+        ft::kMaxRecordCapacity, ft::make_windows_clock_source(),
+        ft::to_mask(ft::CoverageFlags::CpuOnly)));
+    if (!recorder_ || recorder_->is_invalid()) {
+      std::fprintf(stderr,
+                   "mw3: frame trace warning: recorder allocation failed; running without frame trace\n");
+      recorder_.reset();
+      output_.close();
+      return;
+    }
+    published_ = ft::publish_active_recorder(recorder_.get());
+    if (!published_) {
+      recorder_.reset();
+      output_.close();
+      return;
+    }
+    main_role_.emplace(ft::ThreadRole::Main);
+    ft::record_clock_calibration(recorder_.get(), SDL_GetPerformanceCounter(),
+                                 SDL_GetPerformanceFrequency());
+#endif
+  }
+
+  ~FrameTraceSession() noexcept {
+    namespace ft = cc_mw3_re::frame_trace;
+#ifdef _WIN32
+    if (published_ && recorder_) {
+      ft::record_clock_calibration(recorder_.get(), SDL_GetPerformanceCounter(),
+                                   SDL_GetPerformanceFrequency());
+      ft::unpublish_active_recorder(recorder_.get());
+      published_ = false;
+      main_role_.reset();
+      recorder_->finalize();
+      const auto completeness = ft::inspect_trace_completeness(*recorder_);
+      if (completeness.is_incomplete()) {
+        std::fprintf(stderr,
+                     "mw3: frame trace warning: incomplete trace coverage ("
+                     "clock_unavailable=%u, missing_gpu_timestamps=%u, "
+                     "gpu_timestamp_unavailable=%u, calibration_missing=%u, "
+                     "coverage_gap=%u)\n",
+                     completeness.clock_unavailable ? 1u : 0u,
+                     completeness.missing_gpu_timestamps ? 1u : 0u,
+                     completeness.gpu_timestamp_unavailable ? 1u : 0u,
+                     completeness.calibration_missing ? 1u : 0u,
+                     completeness.coverage_gap ? 1u : 0u);
+      }
+      const auto res = output_.write_and_close(*recorder_);
+      if (!res.ok) std::fprintf(stderr, "mw3: frame trace warning: %s\n", res.diagnostic);
+    } else {
+      output_.close();
+    }
+#endif
+  }
+
+  FrameTraceSession(const FrameTraceSession&) = delete;
+  FrameTraceSession& operator=(const FrameTraceSession&) = delete;
+
+ private:
+#ifdef _WIN32
+  cc_mw3_re::frame_trace::TraceOutputFile output_;
+  std::unique_ptr<cc_mw3_re::frame_trace::Recorder> recorder_;
+  std::optional<cc_mw3_re::frame_trace::ScopedThreadRole> main_role_;
+  bool published_ = false;
+#endif
+};
 
 }  // namespace
 
@@ -2398,6 +2512,7 @@ int program(int argc, char** argv) {
         fingerprint(key + ".content", skin.path);
       }
     }
+    FrameTraceSession frame_trace_session(a);
     result = run(a, vfw.get());
     std::printf("mw3: closed, result %d\n", result);
   } catch (const std::exception& error) {
@@ -2929,6 +3044,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     o.bind = a.net_bind;
     o.port = static_cast<uint16_t>(a.net_port >= 0 ? a.net_port : sdlfe::kDefaultPort);
     o.discovery_port = a.net_discovery;
+    o.dedicated_client = true;
     menu_net = std::make_unique<sdlfe::EnetTransport>(o);
     if (!menu_net->ok()) {
       o.port = 0;
@@ -3067,11 +3183,14 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     auto report_health = [&health](bool drew_scene) { health.frame(drew_scene); };
     uint64_t frame_last = 0;
     auto record_frame_time = [&](int frame) {
-      if (a.frame_times <= 0 || frame < a.frame_times) return;
+      if (a.frame_times <= 0 || frame < a.frame_times) return false;
       const uint64_t now = SDL_GetPerformanceCounter();
       if (benchmark_timestamps) frame_timestamps.push_back({frame,now});
       if (frame_last) frame_ms.push_back(static_cast<double>(now - frame_last) * 1000.0 / SDL_GetPerformanceFrequency());
       frame_last = now;
+      if (auto* rec = cc_mw3_re::frame_trace::active_recorder())
+        cc_mw3_re::frame_trace::record_clock_calibration(rec, now, SDL_GetPerformanceFrequency());
+      return true;
     };
     sdlfe::LightSimulationTrace light_trace(
         a.frames, !a.mission.empty() && !a.fly && !a.shot_any);
@@ -3238,9 +3357,25 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         // Counted from the first frame with the scene: then every frame shown
         // (the pause and end screens draw none, and --frames must still end the run).
         report_health(engine.drew_scene());
-        if (!a.shot_any && !engine.drew_scene() && shots == 0) return;
+        if (!a.shot_any && !engine.drew_scene() && shots == 0) {
+          if (auto* rec = cc_mw3_re::frame_trace::active_recorder()) {
+            rec->record_instant(cc_mw3_re::frame_trace::EventKind::Marker,
+                                cc_mw3_re::frame_trace::EventStatus::Skipped,
+                                cc_mw3_re::frame_trace::kPresentLaunchPath, 0u);
+          }
+          return;
+        }
         ++shots;
-        record_frame_time(shots);
+        const bool sampled_frame_time = record_frame_time(shots);
+        if (auto* rec = cc_mw3_re::frame_trace::active_recorder()) {
+          const std::uint32_t kind_bits =
+              cc_mw3_re::frame_trace::kPresentLaunchPath |
+              (app.current() == &mech3::states().core ? cc_mw3_re::frame_trace::kPresentCoreBit : 0u) |
+              (sampled_frame_time ? cc_mw3_re::frame_trace::kPresentFrameTimeBit : 0u);
+          rec->record_instant(cc_mw3_re::frame_trace::EventKind::Marker,
+                              cc_mw3_re::frame_trace::EventStatus::Ok, kind_bits,
+                              static_cast<std::uint32_t>(shots));
+        }
         if (a.step_state > 0 && !steps_call_hooks() && app.current() == &mech3::states().core)
           step_state_at(static_cast<uint64_t>(mech3::states().core.elapsed_ * 30.0f) + 1);  // --step-state's break
         if (g_fight_secs > 0 && !steps_call_hooks() && app.current() == &mech3::states().core) fight_at();
@@ -3466,7 +3601,16 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         ++menu_frames;
         report_health(engine.drew_scene());
         if (app.current() == &mech3::states().main) sdlfe::mark_menu_ready();
-        record_frame_time(menu_frames);
+        const bool sampled_frame_time = record_frame_time(menu_frames);
+        if (auto* rec = cc_mw3_re::frame_trace::active_recorder()) {
+          const std::uint32_t kind_bits =
+              cc_mw3_re::frame_trace::kPresentMenuPath |
+              (app.current() == &mech3::states().core ? cc_mw3_re::frame_trace::kPresentCoreBit : 0u) |
+              (sampled_frame_time ? cc_mw3_re::frame_trace::kPresentFrameTimeBit : 0u);
+          rec->record_instant(cc_mw3_re::frame_trace::EventKind::Marker,
+                              cc_mw3_re::frame_trace::EventStatus::Ok, kind_bits,
+                              static_cast<std::uint32_t>(menu_frames));
+        }
         if (a.step_state > 0 && !steps_call_hooks() && app.current() == &mech3::states().core)  // as the launch's
           step_state_at(static_cast<uint64_t>(mech3::states().core.elapsed_ * 30.0f) + 1);
         if (g_fight_secs > 0 && !steps_call_hooks() && app.current() == &mech3::states().core) fight_at();

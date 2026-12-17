@@ -413,6 +413,24 @@ the Hatamoto model renders correctly or that the native game reaches Instant Act
 pack active. For the attended check, import a fitted candidate, map both LODs, convert,
 export and install. Record the result in Instant Action.
 
+### Installer upgrades and recovery
+
+Normal launcher builds include Mod Studio, shared Planner Python and the Mod Tools
+with hash-checked Pillow. Before a full or launcher-only install, setup moves the
+existing `ModStudio` and `Tools/ModTools` folders into a new
+`Studio-backup-YYYYMMDD-HHMMSS-N` folder under the launcher installation.
+This also happens when rolling back to a build made with `-IncludeModStudio:$false`.
+Runtime-only updates leave these folders alone.
+
+Close Studio first. Setup stops if it cannot move a folder. If the second move
+fails, setup tries to put the first folder back. Check the reported backup path
+before retrying. If installation stops later, the old files remain in the backup.
+Setup logs the location. Upgrades and uninstall leave backups in place.
+
+Keep projects outside the launcher folder. To recover an older project, copy its
+entire project folder from the backup to a location outside the launcher and game
+folders. Verify the copy before removing any backup.
+
 ### Run from source
 
 Run from a repository checkout on Windows (source mode, requiring the .NET 8 SDK and Python 3.11+

@@ -31,6 +31,11 @@ struct NetOptions {
   // A host answers the LAN's search on this UDP port (0: the system picks,
   // -1: none); a search sent to an address asks its game port itself.
   int32_t discovery_port = kDiscoveryPort;
+  // Opt in to joining a dedicated server: appends the dedicated capability
+  // tag/version to kHello (legacy hosts ignore the trailing bytes).
+  bool dedicated_client = false;
+  // Pending connection expiry for dedicated hosting (default 5 s from connect).
+  uint32_t dedicated_pending_timeout_ms = 5000;
 };
 constexpr uint16_t kDefaultPort = 27930;
 
@@ -42,6 +47,7 @@ class EnetTransport : public znet::Transport {
   uint16_t port() const;                       // the bound port
 
   bool host(const znet::SessionDesc& desc) override;
+  bool host_dedicated(const znet::SessionDesc& desc);
   bool join(const std::string& address) override;  // "host[:port]"
   uint32_t create_player(const std::string& short_name, const std::string& long_name) override;
   znet::SessionDesc session_desc() const override;
@@ -51,6 +57,8 @@ class EnetTransport : public znet::Transport {
   bool receive(znet::Packet* out) override;
   bool async_sends() const override { return true; }
   bool is_host(uint32_t id) const override;
+  znet::SessionMode session_mode() const override;
+  znet::RefusalReason last_refusal() const override;
   uint32_t create_group(const std::string& name) override;
   bool destroy_group(uint32_t group) override;
   bool add_to_group(uint32_t group, uint32_t player) override;

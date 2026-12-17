@@ -48,6 +48,9 @@ public sealed class Mw3ReRuntimeContract
     public bool SupportsMissileExhaust => Capabilities.TryGetValue("missile-exhaust", out var versions) &&
         versions.Contains(1);
 
+    public bool SupportsReplacementHeadlights => Capabilities.TryGetValue("mech-headlights", out var versions) &&
+        versions.Contains(2);
+
     private Mw3ReRuntimeContract(string root, Dictionary<string, string> roles,
         List<string> dependencies, Dictionary<string, IReadOnlyList<int>> capabilities,
         string sourceCommit, string buildId, string builder, Dictionary<string, string> paths,

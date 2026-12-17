@@ -82,6 +82,33 @@ class Window {
     (void)width, (void)height;
     return false;
   }
+  // Current drawable pixel size of the window. False when unknown (default
+  // preserves source compatibility for hosts without drawable-size reporting).
+  virtual bool drawable_size(int* width, int* height) const {
+    (void)width, (void)height;
+    return false;
+  }
+  // Prospective drawable pixel size that `frame_size(frame_w, frame_h, canvas_w, canvas_h)`
+  // would produce (including windowed auto-size, usable display bounds, DPI,
+  // fullscreen and hidden state). False when the host does not predict one.
+  virtual bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                         int* drawable_w, int* drawable_h) const {
+    (void)frame_w, (void)frame_h, (void)canvas_w, (void)canvas_h;
+    (void)drawable_w, (void)drawable_h;
+    return false;
+  }
+  // Snapshot/restore of window geometry and frame shape around a tentative
+  // frame_size() when actual-drawable validation refuses a mode change.
+  struct FrameState {
+    int frame_w = 0, frame_h = 0;
+    int canvas_w = 0, canvas_h = 0;
+    int window_w = 0, window_h = 0;
+    int window_x = 0, window_y = 0;
+    bool fit = false;
+    bool valid = false;
+  };
+  virtual FrameState save_frame_state() const { return {}; }
+  virtual void restore_frame_state(const FrameState& state) { (void)state; }
 };
 
 // Stands in for the DirectDraw primary surface the menus' 16-bit back buffer
