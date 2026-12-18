@@ -13114,12 +13114,24 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   const fs::path top = fs::path(MW3_TEST_TMP) / "mw3_portable", L = top / "MechWarrior 3", home = top / "home";
   fs::remove_all(top, ec);
   std::vector<std::pair<std::string, std::string>> was;
-  for (const char* n : {"REKIT_PORTABLE_ANY_SYSTEM", "MW3_USUAL_FOLDER", "HOME", "XDG_DATA_HOME"}) was.push_back({n, std::getenv(n) ? std::getenv(n) : "\x01"});
+  for (const char* n : {"REKIT_PORTABLE_ANY_SYSTEM", "MW3_USUAL_FOLDER", "HOME", "XDG_DATA_HOME", "APPDATA"})
+    was.push_back({n, std::getenv(n) ? std::getenv(n) : "\x01"});
   setenv("REKIT_PORTABLE_ANY_SYSTEM", "1", 1), setenv("HOME", home.string().c_str(), 1);
   setenv("XDG_DATA_HOME", (home / "share").string().c_str(), 1);
+  setenv("APPDATA", (home / "AppData").string().c_str(), 1);  // Windows' user_data_base (BT-58: HOME alone reached the real one)
   unsetenv("MW3_USUAL_FOLDER");
+  auto env_back = [&] {
+    for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+  };
   sdlfe::portable_at_start();  // this binary's own folder, unmarked: off; the test's copy is set below
   const fs::path usual = fs::path(rekit::user_data_base()) / "BattleTech" / "MechWarrior 3";
+  // Nothing is written in a usual folder outside the test's own.
+  EXPECT(usual.string().rfind(home.string(), 0) == 0);
+  if (usual.string().rfind(home.string(), 0) != 0) {
+    std::printf("the usual folder %s is not the test's: nothing written\n", usual.string().c_str());
+    env_back();
+    return;
+  }
   auto put = [&](const fs::path& p, const std::string& text) {
     fs::create_directories(p.parent_path(), ec);
     std::ofstream(p, std::ios::binary) << text;
@@ -13147,7 +13159,7 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   // ignores HOME; a launcher test's break once wrote mw3.cfg into it, 2026-11-30).
   if (dir.rfind(top.string(), 0) != 0) {
     rekit::use_portable(rekit::Portable{});
-    for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+    env_back();
     return;
   }
   for (const char* f : {"pilots/Jose.mw3", "configs/Mad Cat.mw3", "keys/mine.zrd", "settings.reg"}) EXPECT(fs::is_regular_file(L / rekit::kPortableData / f, ec));
@@ -13173,7 +13185,11 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   const fs::path L3 = top / "locked" / "MechWarrior 3", stand_in = top / "usual";
   put(L3 / rekit::kPortableMark, "portable\n");
   fs::create_directories(stand_in, ec);
+#if defined(_WIN32)  // a folder's read-only mark doesn't stop writes there: a file where user-data would go
+  put(L3 / rekit::kPortableData, "not a folder");
+#else
   fs::permissions(L3, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
+#endif
   setenv("MW3_USUAL_FOLDER", stand_in.string().c_str(), 1);
   rekit::use_portable(rekit::portable_mode(L3.string()));
   sdlfe::portable_start_note().clear();
@@ -13184,6 +13200,6 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   EXPECT(sdlfe::data_folder_at_start(&dir, false) && sdlfe::portable_start_note().empty());
   fs::permissions(L3, fs::perms::owner_write, fs::perm_options::add, ec);
   rekit::use_portable(rekit::Portable{});
-  for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+  env_back();
   fs::remove_all(top, ec);
 }
