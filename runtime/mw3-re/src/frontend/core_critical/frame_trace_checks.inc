@@ -82,6 +82,75 @@ inline std::vector<std::uint8_t> read_file_bytes(const std::filesystem::path &pa
   return bytes;
 }
 
+void check_hud_reuse(SDL_Window *window, sdlfe::RendererBackend backend,
+                     const sdlfe::CoreCriticalQuality &quality, bool threaded) {
+  ft::Recorder recorder(65536u, ft_checks::make_live_clock_source());
+  {
+    ft::ScopedActiveRecorder active(&recorder);
+    auto renderer = make_check_renderer(window, backend, quality);
+    renderer->set_viewport(0, 0, 64, 64);
+
+    std::vector<std::uint8_t> glyph(64 * 64 * 4, 255);
+    int32_t handle = renderer->create_texture(64, 64, glyph.data(), 4);
+
+    std::vector<std::uint32_t> captured_pixels[2];
+    int width = 0, height = 0;
+    for (std::uint64_t frame = 1u; frame <= 2u; ++frame) {
+      ft::ScopedContext frame_ctx(frame, 0u, 0u, ft::ThreadRole::Main);
+      renderer->clear(true, 0, 0, 0);
+      if (frame == 2u) {
+        for (std::size_t i = 1; i < glyph.size(); i += 4) {
+          glyph[i] = 0; // Set green channel to zero
+        }
+        renderer->update_texture(handle, 64, 64, glyph.data());
+      }
+      renderer->prepare_hud_textures({handle});
+      renderer->begin_scene();
+      platform::DrawState hud{};
+      hud.texture = handle;
+      hud.sharp = hud.blend = hud.depth_always = true;
+      hud.depth_write = false;
+      hud.address_u = hud.address_v = 3;
+      quad(*renderer, 0, 64, 0, 0xffffffff, hud);
+      renderer->end_scene();
+
+      if (frame == 1u) {
+        require(renderer->read_back(&captured_pixels[0], &width, &height) && width == 64 &&
+                    height == 64 && captured_pixels[0].size() == 64u * 64u,
+                "check_hud_reuse: first frame readback failed");
+      } else {
+        require(renderer->read_back(&captured_pixels[1], &width, &height) && width == 64 &&
+                    height == 64 && captured_pixels[1].size() == 64u * 64u,
+                "check_hud_reuse: second frame readback failed");
+      }
+    }
+
+    // Compare center pixels across frames
+    require(captured_pixels[0][64 * 32 + 32] != captured_pixels[1][64 * 32 + 32],
+            "check_hud_reuse: center pixels are the same across frames");
+
+    const auto second = renderer->create_texture(64, 64, glyph.data(), 4);
+    renderer->prepare_hud_textures({handle, second});
+    renderer->prepare_hud_textures({handle});
+    renderer->release_texture(second);
+    renderer->release_texture(handle);
+    renderer->prepare_canvas_textures({});
+    renderer->drain();
+    renderer.reset();
+  }
+  recorder.finalize();
+
+  unsigned calls = 0;
+  for (unsigned i = 0; i < recorder.published_record_count(); ++i) {
+    const auto &r = recorder.records()[i];
+    if (static_cast<ft::EventKind>(r.kind) == ft::EventKind::Scope &&
+        r.aux0 == vkt::kVkScopePrepareCanvasTextures) {
+      ++calls;
+    }
+  }
+  require(calls == (threaded ? 4u : 5u), "HUD storage should skip only the unchanged preflight");
+}
+
 inline std::vector<std::uint32_t>
 run_deterministic_trace_scene(SDL_Window *window,
                               sdlfe::RendererBackend backend,
@@ -765,6 +834,7 @@ void check_frame_trace(SDL_Window *window, sdlfe::RendererBackend backend) {
           SDL_GetError());
   const sdlfe::CoreCriticalQuality quality{"fxaa", "16"};
 
+  ft_checks::check_hud_reuse(window, backend, quality, threaded_checks);
   require(!ft::is_enabled(), "check_frame_trace: recorder active before baseline");
   const auto baseline_pixels =
       ft_checks::run_deterministic_trace_scene(window, backend, quality, false);

@@ -1706,6 +1706,7 @@ public:
   }
   vk::Renderer::MissionTargetPrepResult prepare_mission_targets_sync(
       uint32_t target_width, uint32_t target_height) {
+    forget_hud();
     struct MissionTargetPrepOutcome {
       vk::Renderer::MissionTargetPrepResult result{
           vk::Renderer::MissionTargetPrepResult::ready};
@@ -1738,6 +1739,7 @@ public:
                                            bool frontend, bool require_mission) {
     if (worker_)
       worker_->drain();
+    forget_hud();
     const auto resize = [this, next_width, next_height, frontend,
                          require_mission]() -> SyncResizeOutcome {
       try {
@@ -1885,6 +1887,7 @@ public:
   }
   void discard_pending_mission_targets() override {
     if (renderer_) {
+      forget_hud();
       const auto discard = [this] { renderer_->discard_speculative_mission_targets(); };
       if (worker_)
         worker_->call(discard);
@@ -1898,6 +1901,7 @@ public:
   void release_prepared_mission_targets_sync() {
     if (!renderer_)
       return;
+    forget_hud();
     const auto release = [this] { renderer_->release_prepared_mission_targets(); };
     if (worker_)
       worker_->call(release);
@@ -2092,6 +2096,7 @@ public:
     // code between them ever queues work.
     if (worker_)
       worker_->drain();
+    forget_hud();
     if (renderer_)
       renderer_->reset_preload();
   }
@@ -2155,6 +2160,7 @@ public:
     return shown.ground_albedo;
   }
   void reset_scene_resources() override {
+    forget_hud();
     // Clear pending preload before the empty mission callback so scene teardown
     // does not warm old mission textures right before resetting them.
     surface_normals_.preload_pending = false;
@@ -2214,6 +2220,7 @@ public:
     }
     try {
       drain();
+      forget_hud();
     } catch (const std::exception &error) {
       MW3_LOG(W, "Core Critical render worker shutdown: %s\n",
                    error.what());
@@ -2461,35 +2468,91 @@ public:
           renderer_->apply_menu_ripple(vk_pass);
   }
 
+  std::uint64_t hud_serial_ = 0;
+  std::uint64_t hud_active_ = 0;
+  std::uint64_t hud_device_ = 0;
+  bool hud_used_ = false;
+  std::vector<vk::TextureRef> hud_set_;
+
+  std::uint64_t hud_expiring_ = 0;
+  void forget_hud() {
+    hud_expiring_ = 0;
+    const auto id = std::exchange(hud_active_, 0);
+    if (!id)
+      return;
+    hud_set_.clear();
+    hud_used_ = false;
+    if (worker_)
+      worker_->call([this, id] { renderer_->retire_hud(id); });
+    else
+      renderer_->retire_hud(id);
+  }
   void prepare_canvas_textures(const std::vector<int32_t> &handles) override {
-      std::vector<vk::TextureRef> references;
-      for (const auto handle : handles) {
-          auto &entry = textures_.at(handle);
-          // The HUD and menus draw into these every frame, so they are counted
-          // apart and never stored at 16 bits (#518).
-          entry.source = vk::TextureSource::canvas;
-          references.push_back({std::uint64_t(handle) * 2 + 2,
-                                entry.version,
-                                entry.width,
-                                entry.height,
-                                vk::TexFormat::rgba8888,
-                                {},
-                                {},
-                                entry.source});
+    prepare_canvas_impl(handles, false);
+  }
+
+  void prepare_hud_textures(const std::vector<int32_t> &handles) override {
+    prepare_canvas_impl(handles, worker_ && !reset_pending_ && !mission_targets_unusable_ &&
+                                     !handles.empty() && handles.size() <= 64);
+  }
+
+  void prepare_canvas_impl(const std::vector<int32_t> &handles, bool hud) {
+    if (hud_expiring_) {
+      forget_hud();
+    }
+    std::vector<vk::TextureRef> references;
+    for (const auto handle : handles) {
+      auto &entry = textures_.at(handle);
+      // The HUD and menus draw into these every frame, so they are counted
+      // apart and never stored at 16 bits (#518).
+      entry.source = vk::TextureSource::canvas;
+      if (entry.pixels.empty() || !entry.width || !entry.height)
+        hud = false;
+      references.push_back({std::uint64_t(handle) * 2 + 2,
+                            entry.version,
+                            entry.width,
+                            entry.height,
+                            vk::TexFormat::rgba8888,
+                            {},
+                            {},
+                            entry.source});
+    }
+    // The reservation covers storage only. Content versions still flow through bind_texture.
+    if (hud && hud_active_ && hud_device_ == device_generation_ &&
+        hud_set_.size() == references.size() &&
+        std::equal(hud_set_.begin(), hud_set_.end(), references.begin(), references.end(),
+                   [](const vk::TextureRef &a, const vk::TextureRef &b) {
+                     return a.key == b.key && a.width == b.width && a.height == b.height;
+                   })) {
+      worker_->require_running();
+      hud_used_ = true;
+      return;
+    }
+    forget_hud();
+
+    const auto id = hud ? ++hud_serial_ : 0;
+    bool reserved = false;
+
+    const auto prepare = [this, id, &references, &reserved] {
+      try {
+        renderer_->prepare_canvas_textures(references);
+        reserved = id && renderer_->reserve_hud(id, references);
+        return std::exception_ptr{};
+      } catch (...) {
+        return std::current_exception();
       }
-      const auto prepare = [this, &references] {
-          // Return the failure as data: letting it escape a worker job permanently
-          // stops that worker, including the CPU compositor's subsequent uploads.
-          try {
-              renderer_->prepare_canvas_textures(references);
-              return std::exception_ptr{};
-          } catch (...) {
-              return std::current_exception();
-          }
-      };
-      const auto failure = worker_ ? worker_->call(prepare) : prepare();
-      if (failure)
-          std::rethrow_exception(failure);
+    };
+
+    const auto failure = worker_ ? worker_->call(prepare) : prepare();
+    if (failure)
+      std::rethrow_exception(failure);
+
+    if (reserved) {
+      hud_set_ = std::move(references);
+      hud_device_ = device_generation_;
+      hud_active_ = id;
+      hud_used_ = true;
+    }
   }
 
   int32_t create_texture(int width, int height, const uint8_t *rgba,
@@ -2578,6 +2641,9 @@ public:
     auto &entry = textures_.at(handle);
     if (entry.scene_index != no_binding || entry.sharp_index != no_binding) {
       flush();
+    }
+    if (hud_active_ && std::any_of(hud_set_.begin(), hud_set_.end(), [handle](const auto& ref) { return ref.key == std::uint64_t(handle) * 2 + 2; })) {
+      forget_hud();
     }
     entry = {};
   }
@@ -3971,6 +4037,7 @@ private:
   }
 
   void initialize_renderer() {
+    forget_hud();
     if (renderer_) {
       // A normal scene reset retires the old device's owner on the producer.
       // Never turn a failed editor/device lifetime into automatic recovery.
@@ -4533,6 +4600,7 @@ private:
       worker_->drain();
     if (reset_pending_)
       ensure_extent();
+    forget_hud();
     renderer_->begin_preload();
     struct PreloadGuard {
       vk::Renderer &renderer;

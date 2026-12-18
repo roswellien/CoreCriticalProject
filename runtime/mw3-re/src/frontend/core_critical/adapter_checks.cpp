@@ -2574,6 +2574,13 @@ void check_16bit_texture_storage() {
   played.prepare_canvas_textures({reference(17, 2, {}, TextureSource::canvas)});
   require(played.texture_format_for_test(17) == Pack16::none,
           "Canvas setup kept a 16-bit image for a canvas");
+  const std::vector<TextureRef> hud_refs{reference(17, 2, {}, TextureSource::canvas)};
+  require(played.reserve_hud(1, hud_refs) && played.hud_protected(17), "Canvas reserve failed");
+  played.retire_hud(2);
+  require(played.hud_protected(17), "Stale retirement unpinned canvas");
+  played.retire_hud(1);
+  require(!played.hud_protected(17), "Canvas still protected");
+  require(!played.reserve_hud(3, {reference(9000, 2, {}, TextureSource::canvas)}), "Missing canvas admitted");
 }
 
 // The texture memory line prints once per mission, after the first world
