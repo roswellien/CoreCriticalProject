@@ -129,6 +129,24 @@ void check_hud_reuse(SDL_Window *window, sdlfe::RendererBackend backend,
     require(captured_pixels[0][64 * 32 + 32] != captured_pixels[1][64 * 32 + 32],
             "check_hud_reuse: center pixels are the same across frames");
 
+    renderer->prepare_canvas_textures({});
+    for (unsigned step = 0; step < 5; ++step) {
+      ft::ScopedContext frame_ctx(step + 3u, 0u, 0u, ft::ThreadRole::Main);
+      renderer->clear(true, 0, 0, 0);
+      platform::DrawState state{};
+      if (step == 2 || step == 4) {
+        state.texture = handle;
+        state.sharp = true;
+        renderer->prepare_hud_textures({handle});
+      }
+      renderer->begin_scene();
+      quad(*renderer, 0, 64, 0, 0xffffffff, state);
+      renderer->end_scene();
+      SDL_PumpEvents();
+      renderer->present();
+      renderer->drain();
+    }
+    // Step 3 retires the HUD storage so step 4 must preflight again.
     const auto second = renderer->create_texture(64, 64, glyph.data(), 4);
     renderer->prepare_hud_textures({handle, second});
     renderer->prepare_hud_textures({handle});
@@ -148,7 +166,7 @@ void check_hud_reuse(SDL_Window *window, sdlfe::RendererBackend backend,
       ++calls;
     }
   }
-  require(calls == (threaded ? 4u : 5u), "HUD storage should skip only the unchanged preflight");
+  require(calls == (threaded ? 7u : 8u), "HUD reuse or skipped frame retirement mismatch");
 }
 
 inline std::vector<std::uint32_t>
