@@ -1,4 +1,4 @@
-# MechWarrior 3 Rebuild 1.13.0 ([DATE])
+# MechWarrior 3 Rebuild 1.13.0 (2026-12-18)
 
 A lost graphics device closes the game and says why, modders can limit how far
 a turret aims up and down, and a short start screen shows the setup keys.
