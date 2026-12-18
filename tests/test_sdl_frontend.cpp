@@ -13113,7 +13113,8 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   fs::remove_all(top, ec);
   std::vector<std::pair<std::string, std::string>> was;
   for (const char* n : {"REKIT_PORTABLE_ANY_SYSTEM", "MW3_USUAL_FOLDER", "HOME", "XDG_DATA_HOME"}) was.push_back({n, std::getenv(n) ? std::getenv(n) : "\x01"});
-  setenv("REKIT_PORTABLE_ANY_SYSTEM", "1", 1), setenv("HOME", home.c_str(), 1), setenv("XDG_DATA_HOME", (home / "share").c_str(), 1);
+  setenv("REKIT_PORTABLE_ANY_SYSTEM", "1", 1), setenv("HOME", home.string().c_str(), 1);
+  setenv("XDG_DATA_HOME", (home / "share").string().c_str(), 1);
   unsetenv("MW3_USUAL_FOLDER");
   sdlfe::portable_at_start();  // this binary's own folder, unmarked: off; the test's copy is set below
   const fs::path usual = fs::path(rekit::user_data_base()) / "BattleTech" / "MechWarrior 3";
@@ -13171,7 +13172,7 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   put(L3 / rekit::kPortableMark, "portable\n");
   fs::create_directories(stand_in, ec);
   fs::permissions(L3, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
-  setenv("MW3_USUAL_FOLDER", stand_in.c_str(), 1);
+  setenv("MW3_USUAL_FOLDER", stand_in.string().c_str(), 1);
   rekit::use_portable(rekit::portable_mode(L3.string()));
   sdlfe::portable_start_note().clear();
   EXPECT(sdlfe::data_folder_at_start(&dir, false) && fs::path(dir) == stand_in);
