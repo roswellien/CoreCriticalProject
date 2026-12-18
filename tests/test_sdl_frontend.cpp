@@ -2050,6 +2050,41 @@ TEST(sdl_render_keeps_a_shown_frame) {
   EXPECT(!r->restore_frame());
 }
 
+// FIX (A), BT-53: a lost graphics device (the probe's fence no longer signalled) is said once, with a reason,
+// and nothing is drawn after it: SDL 3.4's next uniform push would read a null (docs/fixes.md).
+TEST(sdl_render_stops_drawing_once_the_gpu_is_lost) {
+  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return;
+  sdlfe::SdlWindow w;
+  EXPECT(w.init(true));
+  w.create("mw3 lost device test", 640, 480);
+  w.frame_size(640, 480, 640, 480);
+  sdlfe::SdlRender3D* r = w.render();
+  auto frame = [&](uint8_t red) {
+    r->set_viewport(0, 0, 640, 480);
+    r->clear(true, red, 40, 200);
+    r->begin_scene();
+    r->end_scene();
+    r->present();
+  };
+  int said = 0;
+  std::string why;
+  r->on_gpu_lost = [&](const std::string& reason) { ++said, why = reason; };
+  frame(10);
+  std::vector<uint32_t> before, after;
+  int bw = 0, bh = 0, aw = 0, ah = 0;
+  if (!r->read_back(&before, &bw, &bh)) return;  // no GPU on this runner
+  EXPECT(!r->gpu_lost() && said == 0);
+  r->query_fence = [](SDL_GPUDevice*, SDL_GPUFence*) { return false; };
+  frame(250);
+  frame(120);
+  EXPECT(r->gpu_lost());
+  EXPECT(said == 1 && !why.empty());
+  EXPECT(r->read_back(&after, &aw, &ah) && aw == bw && ah == bh);
+  std::printf("lost: said %d (%s), frame kept %d\n", said, why.c_str(), after == before);
+  EXPECT(after == before);
+  r->on_gpu_lost = nullptr;
+}
+
 // A mission's colour clear is off (start_mission): a new back buffer, at the first frame or after
 // a size change, still starts a defined black where no draw reaches. Metal's undefined memory
 // happened to be magenta; anything but the defined colour fails here.

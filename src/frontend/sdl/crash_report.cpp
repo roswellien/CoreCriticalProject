@@ -148,6 +148,9 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
   std::fprintf(stderr, "%s: crashed: exception 0x%08lx at %p\n", g_program, e->ExceptionRecord->ExceptionCode,
                e->ExceptionRecord->ExceptionAddress);
   log_where(e);
+  // BT-53: SDL's last error, a lost graphics device's reason among them (docs/fixes.md).
+  const char* sdl_error = SDL_GetError();
+  if (sdl_error && *sdl_error) std::fprintf(stderr, "%s:   SDL's last error: %s\n", g_program, sdl_error);
   char reason[32];
   std::snprintf(reason, sizeof reason, "exception 0x%08lx", e->ExceptionRecord->ExceptionCode);
   say_crash(reason);

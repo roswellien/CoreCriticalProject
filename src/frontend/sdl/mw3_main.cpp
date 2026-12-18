@@ -2754,6 +2754,14 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       if (window.render())
         window.render()->overlay = [&](SDL_GPUCommandBuffer* c, SDL_GPUTexture* t, Uint32 w, Uint32 h) { editor_ui.overlay(c, t, w, h); };
       sdlfe::SdlPump pump(&input, &app);
+      // FIX (A), BT-53: a lost graphics device closes the game as its close button does, with the reason.
+      if (window.render())
+        window.render()->on_gpu_lost = [&](const std::string& why) {
+          sdlfe::fatal_box("MechWarrior 3 has to close: the graphics driver stopped responding (" + why +
+                               "). Updating the graphics driver may help.",
+                           a.hidden);
+          pump.post_quit();
+        };
       // Ours: the setup menu inside the game (rekit/sdl/game_menu.h; docs/in-game-menu.md), over every screen.
       // It sees each event first and hands the game's on (the editor's ImGui, then zInput).
       MenuPause menu_pause;
@@ -2862,7 +2870,8 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       // and leaves the world to the process's end: stop_game after zSound's shutdown freed
       // the sounds the world's nodes still held (the exit's SIGTRAP, docs/program.md).
       result = app.run(pump);
-      if (window.render()) window.render()->before_present = nullptr, window.render()->clear_layer();
+      if (window.render())
+        window.render()->before_present = nullptr, window.render()->on_gpu_lost = nullptr, window.render()->clear_layer();
       if (!frame_ms.empty()) {  // --frame-times: the frames' wall times
         std::vector<double> s = frame_ms;
         std::sort(s.begin(), s.end());

@@ -132,11 +132,40 @@ SdlRender3D::SdlRender3D(SDL_GPUDevice* device, SDL_Window* window) : dev_(devic
   fs_flat_ = make_shader(dev_, "fs_flat", SDL_GPU_SHADERSTAGE_FRAGMENT, 0);
   ok_ = vs_ && fs_tex_ && fs_flat_;
   if (!ok_) std::fprintf(stderr, "SdlRender3D shaders: %s\n", SDL_GetError());
+  if (SDL_GPUCommandBuffer* cmd = ok_ ? SDL_AcquireGPUCommandBuffer(dev_) : nullptr) {
+    alive_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (alive_fence_) SDL_WaitForGPUFences(dev_, true, &alive_fence_, 1);
+  }
+}
+
+// FIX (A), BT-53 (docs/fixes.md): the device probe, before each command buffer that pushes uniforms.
+bool SdlRender3D::alive() {
+  if (lost_) return false;
+  if (alive_fence_ && !query_fence(dev_, alive_fence_)) lose("the device probe");
+  return !lost_;
+}
+
+void SdlRender3D::lose(const char* seen) {
+  lost_ = true;
+  SDL_ClearError();  // an empty submit's error carries D3D12's removed reason (docs/fixes.md)
+  if (SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev_)) SDL_SubmitGPUCommandBuffer(cmd);
+  const char* e = SDL_GetError();
+  const std::string reason = e && *e ? e : "no reason given";
+  std::printf("mw3: GPU: the graphics device stopped (seen at %s): %s\n", seen, reason.c_str());
+  std::fflush(stdout);
+  if (on_gpu_lost) on_gpu_lost(reason);
+}
+
+void SdlRender3D::submit(SDL_GPUCommandBuffer* cmd) {
+  if (SDL_SubmitGPUCommandBuffer(cmd) || lost_) return;
+  std::printf("mw3: GPU: a submit failed: %s\n", SDL_GetError());
+  alive();
 }
 
 SdlRender3D::~SdlRender3D() {
   flush_uploads();
   if (last_frame_) SDL_WaitForGPUFences(dev_, true, &last_frame_, 1), SDL_ReleaseGPUFence(dev_, last_frame_);
+  if (alive_fence_) SDL_ReleaseGPUFence(dev_, alive_fence_);
   for (auto& [k, p] : pipelines_) SDL_ReleaseGPUGraphicsPipeline(dev_, p);
   for (auto& [k, s] : samplers_) SDL_ReleaseGPUSampler(dev_, s);
   for (SDL_GPUTexture* t : textures_)
@@ -341,7 +370,7 @@ void SdlRender3D::upload(SDL_GPUTexture* t, int width, int height, const uint8_t
 // past it the next allocation, a readback's buffer, failed and the driver crashed).
 void SdlRender3D::flush_uploads() {
   if (!upload_cmd_) return;
-  SDL_SubmitGPUCommandBuffer(upload_cmd_);
+  submit(upload_cmd_);
   upload_cmd_ = nullptr, upload_n_ = 0;
   ++n_batches_;
 }
@@ -462,6 +491,7 @@ void SdlRender3D::end_scene() {
     std::fprintf(stderr, "Render3D scene: %zu triangles in %zu runs, %zu textures, viewport %d %d %d %d\n",
                  vertices_.size() / 3, runs_.size(), textures_.size(), vx_, vy_, vw_, vh_);
   if (!ensure_frame()) return;
+  if (!alive()) return vertices_.clear(), runs_.clear();
   ++n_scenes_;
   flush_uploads();
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev_);
@@ -523,7 +553,7 @@ void SdlRender3D::end_scene() {
     SDL_DrawGPUPrimitives(pass, r.count, 1, r.first, 0);
   }
   SDL_EndGPURenderPass(pass);
-  SDL_SubmitGPUCommandBuffer(cmd);
+  submit(cmd);
   vertices_.clear();
   runs_.clear();
 }
@@ -791,7 +821,7 @@ void SdlRender3D::draw_layer(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, 
 
 void SdlRender3D::present() {
   if (before_present) before_present();
-  if (!frame_) return;
+  if (!frame_ || !alive()) return;
   // MW3_GPU_COUNT=N (ours, issue #7): every N frames, the textures alive and their size, to see one that grows.
   static const int count_every = [] {
     const char* e = std::getenv("MW3_GPU_COUNT");
@@ -862,6 +892,7 @@ void SdlRender3D::present() {
   const Uint64 wait_from = SDL_GetPerformanceCounter();
   if (!hidden && SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window_, &sc, &w, &h) && sc) {
     note_frame_time(wait_from);
+    if (!alive()) return (void)SDL_SubmitGPUCommandBuffer(cmd);  // FIX (A), BT-53: lost during the wait
     SDL_GPUBlitInfo bi{};
     bi.source.texture = frame_, bi.source.w = frame_w_, bi.source.h = frame_h_;
     bi.destination.texture = sc, bi.destination.w = w, bi.destination.h = h;
@@ -877,7 +908,7 @@ void SdlRender3D::present() {
     SDL_BlitGPUTexture(cmd, &bi);
     if (overlay) overlay(cmd, sc, w, h);
     draw_layer(cmd, sc, w, h);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    submit(cmd);
     mark_ready();  // a frame on the screen: the launcher may hide (sdl_child.h)
     return;
   }
