@@ -105,6 +105,7 @@ ALLOWED_EXACT_NAMES = frozenset(
         "tools/mw3-remaster-launcher/installer.iss",
         "tools/mw3-remaster-launcher-tests/LauncherChecks.csproj",
         "website/wrangler.jsonc",
+        "services/mw3-directory/Server/DirectoryServer.csproj",
     ]
 )
 FORBIDDEN_PREFIXES = (
