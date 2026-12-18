@@ -35,6 +35,7 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include <vector>
 
 #include "check.h"
+#include "own_home.h"  // before the archive block's #undef far: its Windows headers use FAR (BT-119)
 // A test's own user folders (the kit's own_home.h, BT-119): refused, nothing written, unless the kit's resolve inside.
 #define OWN_HOME(var, path)                                                                                       \
   const rekit_test::UserFolders var(path);                                                                        \
@@ -81,7 +82,6 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include "frontend/sdl/font_search.h"
 #include "frontend/sdl/launcher.h"
 #include "count_server.h"  // the kit's stand-in counts server
-#include "own_home.h"
 #include "rekit/update.h"
 #include "rekit/hash.h"
 #include "test_keys.h"
