@@ -35,6 +35,14 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include <vector>
 
 #include "check.h"
+// A test's own user folders (the kit's own_home.h, BT-119): refused, nothing written, unless the kit's resolve inside.
+#define OWN_HOME(var, path)                                                                                       \
+  const rekit_test::UserFolders var(path);                                                                        \
+  if (!var.ok()) {                                                                                                \
+    std::printf("  FAILED %s:%d: %s: nothing written\n", __FILE__, __LINE__, var.why().c_str());                 \
+    ++check::failures;                                                                                            \
+    return;                                                                                                       \
+  }
 #if MW3_HAVE_LIBARCHIVE
 #if defined(_WIN32)  // archive_entry.h brings in <windows.h>: none of its macros (max, near, small) past here
 #ifndef NOMINMAX
@@ -73,6 +81,7 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include "frontend/sdl/font_search.h"
 #include "frontend/sdl/launcher.h"
 #include "count_server.h"  // the kit's stand-in counts server
+#include "own_home.h"
 #include "rekit/update.h"
 #include "rekit/hash.h"
 #include "test_keys.h"
@@ -6526,6 +6535,7 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/status_setup";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   for (const char* d : {"/wd", "/wd2", "/wd3", "/wd4", "/disc"}) std::filesystem::create_directories(dir + d, ec);
   auto run = [&](const std::vector<std::string>& args, const std::string& log, int* code) {
     int status = 0;
@@ -6615,7 +6625,8 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   // served with an empty folder (the install would go to ".new" in the working folder) or played with nothing saved.
   {
     const char* had_home = std::getenv("HOME");
-    const std::string old_home = had_home ? had_home : "", home = dir + "/no_folder_home";
+    const char* had_xdg = std::getenv("XDG_DATA_HOME");
+    const std::string old_home = had_home ? had_home : "", old_xdg = had_xdg ? had_xdg : "", home = dir + "/no_folder_home";
 #if defined(__APPLE__)
     const std::string base = home + "/Library/Application Support";
 #else
@@ -6640,7 +6651,8 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
     EXPECT(code == 1 && no_folder.find(fallback + " cannot be made or written") != std::string::npos);
     fs::permissions(home, fs::perms::owner_all, ec);
     unsetenv("MW3_USUAL_FOLDER");
-    unsetenv("XDG_DATA_HOME");
+    if (had_xdg) setenv("XDG_DATA_HOME", old_xdg.c_str(), 1);
+    else unsetenv("XDG_DATA_HOME");
     if (had_home) setenv("HOME", old_home.c_str(), 1);
     else unsetenv("HOME");
   }
@@ -10107,6 +10119,7 @@ TEST(sdl_program_launcher_plays_the_menus_sounds) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_sounds";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   std::filesystem::create_directories(dir + "/wd", ec);
   const std::string log = dir + "/sounds.log";
   setenv("MW3_LAUNCHER_MUTE", "1", 1);  // played at no volume (the machine may be streaming)
@@ -10381,6 +10394,7 @@ TEST(sdl_program_launcher_starts_pirates_moon) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher pm's caf\xc3\xa9";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   std::filesystem::create_directories(dir + "/wd", ec);
   setenv("MW3_PM_WRITE_DIR", (dir + "/pmwd").c_str(), 1);  // never the player's own
   std::filesystem::path install = std::filesystem::path(MW3_GAME_DIR).parent_path() / "pm";
@@ -10490,6 +10504,7 @@ TEST(sdl_program_launcher_finds_pirates_moon) {
   }
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher finds pm", home = dir + "/home";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   const fs::path wine = fs::path(home) / ".wine/drive_c/Program Files/MicroProse/MechWarrior 3";
   const fs::path bottle = fs::path(home) / "Library/Application Support/CrossOver/Bottles/Games/drive_c/Program Files/MicroProse/MechWarrior 3 Pirate's Moon";
   // MW3's data under a PM name, in the prefix searched first: never taken.
@@ -11454,6 +11469,7 @@ TEST(sdl_program_launcher_game_files_pirates_moon) {
   if (!fs::is_regular_file(cue, ec) || !fs::is_regular_file(game / "pm" / "zbd" / "soundsH.zbd", ec)) return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher pm files";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   const std::string wd = dir + "/wd", usual = dir + "/usual/MechWarrior 3", pmwd = dir + "/usual/Pirate's Moon";
   for (const std::string& d : {wd, usual, dir + "/home"}) fs::create_directories(d, ec);
   std::ofstream(wd + "/mw3.cfg") << "install=" << MW3_GAME_DIR << "\n";
@@ -11752,6 +11768,7 @@ TEST(sdl_program_launcher_game_files_through_the_game) {
   std::error_code ec;
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher files served", wd = dir + "/wd", pmwd = dir + "/pmwd";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   for (const std::string& d : {wd, pmwd, dir + "/disc", dir + "/home"}) fs::create_directories(d, ec);
   auto text = [](const std::string& path) {
     std::ifstream in(path);
@@ -12162,6 +12179,7 @@ TEST(sdl_pm_find_screen_lists_its_copy) {
   if (!fs::is_regular_file(pm / "Mech3.exe", ec)) return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/pm_copies";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   fs::create_directories(dir + "/pmwd", ec), fs::create_directories(dir + "/home", ec);
   std::ofstream(dir + "/pmwd/mw3.cfg") << "install=" << pm.string() << "\n";
   int code = -1;
@@ -12186,6 +12204,7 @@ TEST(sdl_pm_status_checks_its_copy) {
   if (!fs::is_regular_file(game / "Mech3.exe", ec) || !fs::is_regular_file(game / "zbd" / "soundsH.zbd", ec)) return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/pm status checks";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   fs::create_directories(dir + "/home", ec);
   auto copy = [&](const std::string& name, const std::string& gone, const std::string& empty, const std::string& changed) {
     const fs::path to = fs::path(dir) / name;
@@ -12254,6 +12273,7 @@ TEST(sdl_pm_find_screen_game_files) {
     return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/pm find files", wd = dir + "/wd", install = wd + "/install";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   fs::create_directories(wd, ec), fs::create_directories(dir + "/home", ec);
   auto setup = [&](const char* name, std::vector<std::pair<const char*, std::string>> env, int* code) {
     env.push_back({"HOME", dir + "/home"}), env.push_back({"MW3_FIND_INSTALL", "1"}), env.push_back({"MW3_NO_IMPORT", "1"});
