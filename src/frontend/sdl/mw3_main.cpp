@@ -98,6 +98,8 @@
 #include "rekit/sdl/setup_serve.h"
 #include "rekit/update.h"  // note_first_setup
 #include "rekit/status.h"
+#include "rekit/family.h"
+#include "rekit/disc_images.h"
 #if defined(_WIN32)
 #include <io.h>
 #else
@@ -916,7 +918,7 @@ int program(int argc, char** argv);
 // a MODS campaign entry or back out of one, once everything of the run (its
 // log, SDL, its helpers) is gone.
 
-// --status (ours: the launcher contract, re-setup-kit's DESIGN.md): what this
+// --status (ours: the launcher contract, re-kit's DESIGN.md): what this
 // game has, as one JSON line on stdout, exit 0; no window, no log, nothing
 // asked or saved. The search is the launcher's (mw3_status_find: the game's own
 // folder first; a find it would offer, not take, noted); anything it prints goes
@@ -1041,6 +1043,8 @@ int program(int argc, char** argv) {
   g_start_args.assign(argv + 1, argv + argc);
   if (sdlfe::crash_box_main(argc, argv)) return 0;
   sdlfe::raise_open_file_limit();
+  rekit::use_family(rekit::kBattleTechFamily);  // BT-86: before any folder or family lookup (rekit/family.h)
+  rekit::register_disc_images();                // BT-124: rekit_core plus rekit_disc (rekit/disc_images.h)
   sdlfe::portable_at_start();  // first: every folder and family lookup follows it (rekit/portable.h)
   // In order with the log on stderr. Windows' CRT has no line buffering (and takes size 0 as
   // an invalid argument): unbuffered there.

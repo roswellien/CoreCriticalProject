@@ -1037,7 +1037,7 @@ anything is opened or made (2026-11-11: a package check wants all three programs
 
 ## The setup kit's contract (2026-11-21, branch setup-kit)
 
-The shared setup kit (github.com/telltaleatheist/re-setup-kit, `extern/re-setup-kit`)
+The shared setup kit (github.com/telltaleatheist/re-kit, `extern/re-kit`)
 lets each game answer the launcher on its own, so the launcher need not carry
 each game's recipe (DESIGN.md there):
 - `mw3 --status`: one JSON line on stdout, exit 0, no window and no log; the
@@ -1619,7 +1619,7 @@ folder refused), the screens test and PM's GAME FILES test (the headers).
 A player's own start of `mw3` that finds no game files (no `--setup`: a
 launcher that drives the setup downloads them itself) opens the find screen
 as before, and now searches at once, as FIND THE GAME would. While it does,
-the launcher's signed catalog is asked on a thread (re-setup-kit's
+the launcher's signed catalog is asked on a thread (re-kit's
 `catalog_sources`: `reverse-engineered.com/launcher/catalog.json`, then the
 hub's copy on GitHub, each read only when its `.sig` checks against the
 catalog key; `kOriginalCatalogs`, `kOriginalKeys` in launcher.cpp).

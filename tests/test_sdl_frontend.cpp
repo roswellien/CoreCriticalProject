@@ -6495,7 +6495,7 @@ TEST(sdl_program_plain_start_takes_the_copy_the_status_shows) {
   if (!check::failures) fs::remove_all(dir, ec);
 }
 
-// The launcher contract (re-setup-kit's DESIGN.md): --status prints one JSON
+// The launcher contract (re-kit's DESIGN.md): --status prints one JSON
 // line and exits 0 without a window or a log; --setup shows the find screen
 // alone whatever is found, exits 0 once a pick is installed (saved to
 // mw3.cfg), 1 when the player quits it.
@@ -8844,7 +8844,7 @@ TEST(sdl_program_launcher_takes_a_fetched_catalog) {
   if (!check::failures) fs::remove_all(dir, ec);
 }
 
-// A kit game that serves its setup (its status says `"setup": 1`; re-setup-kit's rekit/sdl/setup_serve.h) has its game
+// A kit game that serves its setup (its status says `"setup": 1`; re-kit's rekit/sdl/setup_serve.h) has its game
 // files found and copied in on the launcher's own screens; its own setup window never opens. A stand-in answers.
 TEST(sdl_program_launcher_sets_a_kit_game_up) {
   namespace fs = std::filesystem;

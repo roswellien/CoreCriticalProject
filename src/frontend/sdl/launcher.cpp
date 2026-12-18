@@ -518,7 +518,7 @@ class Launcher {
     return i == 0 ? o_.game_bin : i == 1 ? o_.pm_bin : i == 2 ? o_.mw1_bin : i == 3 ? o_.mw1r_bin : i == 4 ? o_.chi_bin : i == 5 ? o_.chirm_bin : more_bin_[i];
   }
   std::string more_bin_[upgrades::update::kMaxGames];  // a fetched catalog's new games (b7): their own copies or linked
-  // The games on the setup kit's contract (re-setup-kit, rekit/status.h): MW1 Rebuild and Inception's two. Their
+  // The games on the setup kit's contract (re-kit, rekit/status.h): MW1 Rebuild and Inception's two. Their
   // --status read at the start and after each run or install; PLAY starts them plain (their own setup opens when
   // their game files are missing).
   static bool kit_game(int i) { return i >= 3; }  // a fetched catalog's new games too: the kit's contract only
@@ -3493,7 +3493,7 @@ void Launcher::search() {
 }
 
 // The original game files (o_.offer_download; ours, 2026-11-27, docs/launcher.md, The original game files): the
-// launcher's signed catalog asked on a thread (re-setup-kit's catalog_sources: its sources for this game, each
+// launcher's signed catalog asked on a thread (re-kit's catalog_sources: its sources for this game, each
 // address's .sig checked against kOriginalKeys), so the search and the screen never wait on the network.
 // MW3_ORIGINAL_CATALOG (checks): that one address instead, file:/// allowed, signed by MW3_ORIGINAL_KEY; "" asks none.
 void Launcher::ask_catalog() {
@@ -3555,7 +3555,7 @@ std::string Launcher::download_question() const {
          " Download the original game files" + (o.note.empty() ? "" : " from " + o.note) + " (" + mb + ")?";
 }
 
-// DOWNLOAD THE GAME FILES: each source in turn (re-setup-kit's fetch_original: HTTPS, its size and SHA-256 checked),
+// DOWNLOAD THE GAME FILES: each source in turn (re-kit's fetch_original: HTTPS, its size and SHA-256 checked),
 // then looked at and installed as a pick of it would be, without the question (the press is the go).
 void Launcher::get_original() {
   if (offer_.empty() || original_dir_.empty()) return;
