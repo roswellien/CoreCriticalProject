@@ -43,6 +43,8 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>  // count_server.h's, before <windows.h> and the #undef far below (BT-58)
+#include <ws2tcpip.h>
 #endif
 #include <archive.h>
 #include <archive_entry.h>
