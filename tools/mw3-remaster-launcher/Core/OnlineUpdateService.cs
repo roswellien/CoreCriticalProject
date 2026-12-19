@@ -219,9 +219,25 @@ public sealed class OnlineUpdateService : IDisposable
     public static string InstalledRuntimeVersion(string application, string? dataRoot = null, bool bundled = false)
     {
         if (NativeGameRunner.UsesBundledMw3Re(application))
-            return new NativeGameRunner(application, dataRoot).FindRuntimeRoot() == null
+        {
+            if (bundled)
+            {
+                var bundledRuntime = Mw3ReUpdateLayout.TryReadBundled(application);
+                return bundledRuntime == null
+                    ? "MW3-RE missing (repair the installation)"
+                    : bundledRuntime.Version != null
+                        ? $"MW3-RE {bundledRuntime.Version} (bundled)"
+                        : "MW3-RE (bundled; full installer required for updates)";
+            }
+            var resolved = Mw3ReUpdateLayout.ResolveRuntime(application, dataRoot, gateHeld: false, allowRetire: false);
+            return resolved == null
                 ? "MW3-RE missing (repair the installation)"
-                : "MW3-RE (bundled with Core Critical)";
+                : resolved.IsUpdated
+                    ? $"MW3-RE {resolved.Version}"
+                    : resolved.Version != null
+                        ? $"MW3-RE {resolved.Version} (bundled)"
+                        : "MW3-RE (bundled; full installer required for updates)";
+        }
 
         var root = bundled ? Path.Combine(application, "Runtime") :
             RuntimeUpdates.SelectedRoot(application, dataRoot) ?? Path.Combine(application, "Runtime");

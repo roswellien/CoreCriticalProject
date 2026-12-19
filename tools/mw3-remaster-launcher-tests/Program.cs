@@ -360,6 +360,28 @@ if (args.Length == 6 && args[0] == "--check-precompiled-update")
     await updates.PrepareAsync(update, args[2], args[5], new Progress<string>(Console.WriteLine));
     var selected = RuntimeUpdates.SelectedRoot(args[1], args[3])
         ?? throw new InvalidDataException("Precompiled update was not activated.");
+    if (NativeGameRunner.UsesBundledMw3Re(args[1]))
+    {
+        var runner = new NativeGameRunner(args[1], args[3]);
+        var resolvedRoot = runner.FindRuntimeRoot()
+            ?? throw new InvalidDataException("NativeGameRunner did not resolve the active MW3-RE update.");
+        if (!string.Equals(Path.GetFullPath(resolvedRoot), Path.GetFullPath(selected), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("NativeGameRunner did not select the active MW3-RE update root.");
+        var contract = Mw3ReUpdateLayout.ValidateRuntimeDirectory(selected, update.Manifest);
+        var version = Mw3ReUpdateLayout.ReadPinnedRuntimeVersion(contract);
+        if (version.ToString() != update.Manifest.Version)
+            throw new InvalidDataException("Selected MW3-RE version marker does not match manifest version.");
+        if (!OnlineUpdateService.InstalledRuntimeVersion(args[1], args[3]).Contains(update.Manifest.Version, StringComparison.Ordinal))
+            throw new InvalidDataException("InstalledRuntimeVersion did not report the selected MW3-RE update.");
+        updates.Rollback();
+        if (updates.State().Active != null || updates.State().HighestSequence != update.Manifest.Sequence ||
+            RuntimeUpdates.SelectedRoot(args[1], args[3]) != null ||
+            !string.Equals(Path.GetFullPath(runner.FindRuntimeRoot() ?? ""),
+                Path.GetFullPath(Path.Combine(args[1], NativeGameRunner.RuntimeFolder)), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("MW3-RE precompiled rollback or sequence retention failed.");
+        Console.WriteLine("Signed MW3-RE precompiled update verified, installed, activated, validated and rolled back.");
+        return;
+    }
     RuntimeUpdates.ValidateGeneratedRuntime(selected);
     updates.Rollback();
     if (updates.State().Active != null || updates.State().HighestSequence != update.Manifest.Sequence)
