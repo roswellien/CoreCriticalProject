@@ -1956,6 +1956,55 @@ public:
       }
     }
   }
+  std::array<std::uint64_t, 64> hud_keys_;
+  std::uint32_t hud_count_ = 0;
+  std::uint64_t hud_id_ = 0;
+  bool hud_protected(std::uint64_t key) const noexcept {
+    for (std::uint32_t i = 0; i < hud_count_; ++i) {
+      if (hud_keys_[i] == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void retire_hud(std::uint64_t id) {
+    if (id == 0 || id != hud_id_) {
+      return;
+    }
+    settle();
+    hud_id_ = 0;
+    hud_count_ = 0;
+  }
+
+  bool reserve_hud(std::uint64_t id, const std::vector<TextureRef> &references) noexcept {
+    if (preload_active_ || id == 0 || hud_id_ != 0 || references.empty() ||
+        references.size() > hud_keys_.size() || !texUpload.buffer || !texUpload.mapped) {
+      return false;
+    }
+    VkDeviceSize remaining = texUpload.size;
+    for (const auto &r : references) {
+      if (!r.width || !r.height || r.width > remaining / 4 / r.height) {
+        return false;
+      }
+      remaining -= VkDeviceSize(r.width) * r.height * 4;
+      if (textures_awaiting_pixels_.count(r.key) || texture_retry_at_.count(r.key)) {
+        return false;
+      }
+      auto it = textures.find(r.key);
+      if (it == textures.end() || !it->second.image || it->second.width != r.width ||
+          it->second.height != r.height || it->second.pack != mw34::texture_staging::Pack16::none) {
+        return false;
+      }
+    }
+    hud_id_ = id;
+    hud_count_ = 0;
+    for (const auto &r : references) {
+      hud_keys_[hud_count_++] = r.key;
+    }
+    return true;
+  }
+
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       cc_mw3_re::frame_trace::ScopedEvent canvas_trace(
           cc_mw3_re::frame_trace::EventKind::Scope, false,
@@ -5741,8 +5790,10 @@ private:
       const bool held_by_preload =
           std::any_of(pending_preload_textures_.begin(), pending_preload_textures_.end(),
                       [key = key](const PendingPreloadTexture &p) { return p.key == key; });
-      if (!old_enough || held_by_preload)
-        continue;
+      // Protected key excluded from eviction to ensure whole-block reclaim logic.
+      if (!old_enough || held_by_preload || hud_protected(key)) {
+          continue;
+      }
       old_keys.push_back(key);
       if (preload_memory_blocks_.count(texture.memory))
         ++old_in_block[texture.memory];

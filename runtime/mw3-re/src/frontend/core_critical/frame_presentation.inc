@@ -1,6 +1,9 @@
 void present() override {
   if (bridge_config_.temporal_inputs && !std::exchange(temporal_frame_since_present_, false))
     reset_drawn_camera_history();  // menus, cinematics and Lab never own mission history
+  if (!std::exchange(hud_used_, false) && hud_active_) {
+    hud_expiring_ = hud_active_; // mark stale; skip reusing on early return by forcing slow path next time.
+  }
   frame_trace::ScopedEvent present_trace(frame_trace::EventKind::Scope, false,
                                          frame_trace::active_recorder(),
                                          frame_trace::kScopePresent, 0u);
@@ -129,6 +132,7 @@ void present() override {
       }
       if (worker_)
         worker_->drain();
+      forget_hud();
       renderer_->resize_present_window(native_window_);
       present_window_width_ = window_width;
       present_window_height_ = window_height;
@@ -138,13 +142,14 @@ void present() override {
       reject("benchmark resident size changed");
       return;
     }
-    const auto present = [this, width = resident_width_, height = resident_height_, window_state,
-                          benchmark](sdlfe::benchmark::FrameTag tag) {
-      CpuInterval interval(worker_ && cpu_profile_ ? &worker_present_ticks_
-                                                   : nullptr);
-      cc_mw3_re::platform::SdlWindowStateScope job_scope(
-          window_state_tracker_.get(), window_state);
+    const auto retiring_hud = hud_expiring_; // Producer must retain protection until worker post succeeds.
+    const auto present = [this, width = resident_width_, height = resident_height_, window_state, benchmark, retiring_hud](sdlfe::benchmark::FrameTag tag) {
+      CpuInterval interval(worker_ && cpu_profile_ ? &worker_present_ticks_ : nullptr);
+      cc_mw3_re::platform::SdlWindowStateScope job_scope(window_state_tracker_.get(), window_state);
       const auto before = renderer_->presents;
+      if (retiring_hud) {
+        renderer_->retire_hud(retiring_hud);
+      }
       if (benchmark) {
         vk::Renderer::ResidentPresentResult status;
         try {
@@ -196,6 +201,11 @@ void present() override {
       const auto tag = benchmark ? benchmark->submit(*playback_time, benchmark_effects_)
                                  : sdlfe::benchmark::FrameTag{};
       last_present_job_ = worker_->post_numbered([present, tag] { present(tag); });
+      if (retiring_hud && retiring_hud == hud_active_ && retiring_hud == hud_expiring_) {
+        hud_active_ = 0;
+        hud_expiring_ = 0;
+        hud_set_.clear();
+      }
     } else {
       frame_trace::ScopedEvent inline_present(frame_trace::EventKind::Scope, false,
                                               frame_trace::active_recorder(),

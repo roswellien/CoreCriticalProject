@@ -3,6 +3,7 @@
 
 #include "mech3/hud.h"
 #include "mech3/mech_hud.h"
+#include "mech3/world_rain.h"
 
 #include <cstring>
 #include <memory>
@@ -122,7 +123,9 @@ struct ProgramViewHooks : ViewHooks {
     return !w || zcls::ground_point(zn(w), x, y, z, &ground) != 0;
   }
   float water_query(float y, float height, int32_t* index, uint8_t flag, int32_t* kind, float* level) override {
-    return ground_pick(ground, y, height, index, flag, kind, level);  // 0x004abd90
+    const float found = ground_pick(ground, y, height, index, flag, kind, level);  // 0x004abd90
+    mech3::set_camera_ground(found);  // ours (#997): the world rain's splashes land near it
+    return found;
   }
   uint8_t water_flag() override { return 1; }
   // Mech3.exe 1.2 @ 0x0040b080 on the ground's hit `index`: the camera's

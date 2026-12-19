@@ -205,6 +205,7 @@ static class NativeRuntimeLayoutChecks
             File.WriteAllText(manifestPath, baseJson);
             CheckLegacyProfileRouting(root);
             CheckMw3ReIntegrityContract();
+            CheckMw3ReUpdateLayout();
             Console.WriteLine("MW3-RE stage A installed-descriptor engine routing checks passed.");
         }
         finally { Directory.Delete(app, true); }
@@ -1489,6 +1490,77 @@ static class NativeRuntimeLayoutChecks
 
     private static string WithManifestFields(string baseJson, params string[] fields) =>
         fields.Length == 0 ? baseJson : baseJson[..^1] + "," + string.Join(",", fields) + "}";
+
+    private static void CheckMw3ReUpdateLayout()
+    {
+        foreach (var valid in new[] { "0.1.0", "1.0.73", "2.10.5" })
+            if (!Mw3ReUpdateLayout.TryParseStrictVersion(valid, out _))
+                throw new Exception("Valid strict MW3-RE version was rejected: " + valid);
+        foreach (var invalid in new[] { "", "1.0", "1.0.73.0", "1.0.73\n", "1.0.73\r\n", " 1.0.73", "v1.0.73", "01.0.73", "1.0.73-preview" })
+            if (Mw3ReUpdateLayout.TryParseStrictVersion(invalid, out _))
+                throw new Exception("Invalid MW3-RE version was accepted: " + invalid);
+        var bomVersion = new byte[] { 0xef, 0xbb, 0xbf }.Concat(Encoding.ASCII.GetBytes("1.0.73")).ToArray();
+        if (Mw3ReUpdateLayout.TryParseStrictVersionBytes(bomVersion, out _))
+            throw new Exception("UTF-8 BOM version marker was accepted.");
+
+        var app = Path.Combine(Path.GetTempPath(), "MW3 re-layout-" + Guid.NewGuid().ToString("N"));
+        var bundledRoot = Path.Combine(app, NativeGameRunner.RuntimeFolder);
+        Directory.CreateDirectory(Path.Combine(bundledRoot, "bin"));
+        try
+        {
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"), Path.Combine(bundledRoot, "bin", "mw3.exe"));
+            File.WriteAllText(Path.Combine(bundledRoot, "profile.json"),
+                """{"schema_version":1,"engine":"mw3-re","purpose":"planning-defaults","options":{"renderer":"vulkan-wsi","width":1280,"height":720,"aa":"fxaa","af":16,"window_mode":"windowed","render_thread":true,"lighting":"off"}}""");
+            JsonObject PinEntry(string relative)
+            {
+                var bytes = File.ReadAllBytes(Path.Combine(bundledRoot, relative));
+                return new JsonObject { ["bytes"] = bytes.Length, ["sha256"] = Convert.ToHexString(SHA256.HashData(bytes)) };
+            }
+            var baseDescriptor = new JsonObject
+            {
+                ["schema_version"] = 2,
+                ["engine"] = "mw3-re",
+                ["roles"] = new JsonObject { ["executable"] = "bin/mw3.exe", ["profile"] = "profile.json" },
+                ["dependencies"] = new JsonArray(),
+                ["files"] = new JsonObject { ["bin/mw3.exe"] = PinEntry("bin/mw3.exe"), ["profile.json"] = PinEntry("profile.json") },
+                ["provenance"] = new JsonObject { ["source_commit"] = new string('b', 40), ["build_id"] = "premarker", ["builder"] = "fixture" },
+                ["capabilities"] = new JsonObject()
+            };
+            var runtimeJsonPath = Path.Combine(bundledRoot, "runtime.json");
+            File.WriteAllText(runtimeJsonPath, GameRunner.SerializeLaunchProfile(baseDescriptor));
+
+            // Unknown pre-marker bundle remains playable (contract loads) but requires full installer for updates.
+            var unknown = Mw3ReUpdateLayout.TryReadBundled(app)
+                ?? throw new Exception("Unknown pre-marker MW3-RE bundle was not readable.");
+            if (unknown.Version != null || Mw3ReUpdateLayout.CanUseRuntimeUpdates(app))
+                throw new Exception("Unknown pre-marker MW3-RE bundle unexpectedly allowed updates.");
+
+            // An unpinned metadata/runtime-version.txt file must not be trusted.
+            Directory.CreateDirectory(Path.Combine(bundledRoot, "metadata"));
+            File.WriteAllBytes(Path.Combine(bundledRoot, "metadata", "runtime-version.txt"), Encoding.ASCII.GetBytes("1.0.73"));
+            if (Mw3ReUpdateLayout.TryReadBundled(app)?.Version != null || Mw3ReUpdateLayout.CanUseRuntimeUpdates(app))
+                throw new Exception("Unpinned metadata/runtime-version.txt was trusted.");
+
+            // Recognized pre-marker bundle via exact runtime.json SHA-256 mapping.
+            var runtimeSha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(runtimeJsonPath))).ToLowerInvariant();
+            var knownHashes = new Dictionary<string, Version>(StringComparer.OrdinalIgnoreCase) { [runtimeSha] = new Version(1, 0, 72) };
+            var recognized = Mw3ReUpdateLayout.TryReadBundled(app, knownHashes);
+            if (recognized?.Version != new Version(1, 0, 72) || !Mw3ReUpdateLayout.CanUseRuntimeUpdates(app, knownHashes))
+                throw new Exception("Recognized pre-marker MW3-RE bundle was not matched by exact runtime.json hash.");
+
+            // Pinned metadata/runtime-version.txt identifies the bundled version directly.
+            var marked = baseDescriptor.DeepClone().AsObject();
+            marked["dependencies"] = new JsonArray(Mw3ReUpdateLayout.RuntimeVersionMarker);
+            marked["files"]![Mw3ReUpdateLayout.RuntimeVersionMarker] = PinEntry(Mw3ReUpdateLayout.RuntimeVersionMarker);
+            File.WriteAllText(runtimeJsonPath, GameRunner.SerializeLaunchProfile(marked));
+            var versioned = Mw3ReUpdateLayout.TryReadBundled(app);
+            if (versioned?.Version != new Version(1, 0, 73) || !versioned.HasVersionMarker || !Mw3ReUpdateLayout.CanUseRuntimeUpdates(app))
+                throw new Exception("Pinned MW3-RE runtime version marker was not recognized.");
+
+            Console.WriteLine("MW3-RE update layout checks passed: strict version marker, recognized and unknown pre-marker bundles.");
+        }
+        finally { Directory.Delete(app, true); }
+    }
 
     private static void CheckLegacyProfileRouting(string root)
     {

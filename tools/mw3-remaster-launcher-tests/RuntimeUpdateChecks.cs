@@ -18,8 +18,25 @@ static class RuntimeUpdateChecks
         var version = Arg("--version");
         if (version == "fail") { Environment.ExitCode = 7; return; }
         if (version == "cancel") await Task.Delay(TimeSpan.FromSeconds(30));
+        var stagedRuntime = Path.Combine(Environment.CurrentDirectory, "Runtime");
+        if (Directory.Exists(stagedRuntime) && File.Exists(Path.Combine(stagedRuntime, "runtime.json")))
+        {
+            CopyTree(stagedRuntime, Arg("--output"));
+            return;
+        }
         WriteRuntime(Arg("--output"));
         if (version == "invalid") File.AppendAllText(Path.Combine(Arg("--output"), "host.exe"), "corrupt");
+    }
+
+    private static void CopyTree(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(destination, Path.GetRelativePath(source, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target, true);
+        }
     }
 
     private static void WriteRuntime(string root)
@@ -185,6 +202,251 @@ static class RuntimeUpdateChecks
                 await Reject(() => updates.PrepareAsync(updates.Verify(Sign(manifest with { Version = "v3", Sequence = 3 })), game, archive));
             if (File.ReadAllText(Path.Combine(game, "MECH3.EXE")) != original) throw new Exception("Original input changed.");
             Console.WriteLine("Signed runtime update checks passed: real preparation child process, activation/discovery, tampering, unknown keys/services, source integrity, failed output, cancellation, downgrade rejection, rollback and locking. Authored fixtures only; no gameplay credit.");
+            await RunMw3ReChecks();
+        }
+        finally { Directory.Delete(trial, true); }
+    }
+
+    private static void WriteMw3ReRuntime(string root, string? versionMarker, string? markerOverride = null)
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        Directory.CreateDirectory(Path.Combine(root, "bin"));
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"), Path.Combine(root, "bin", "mw3.exe"), true);
+        File.WriteAllText(Path.Combine(root, "profile.json"),
+            """{"schema_version":1,"engine":"mw3-re","purpose":"planning-defaults","options":{"renderer":"vulkan-wsi","width":1280,"height":720,"aa":"fxaa","af":16,"window_mode":"windowed","render_thread":true,"lighting":"off"}}""");
+        var dependencies = new List<string>();
+        var pinnedNames = new List<string> { "bin/mw3.exe", "profile.json" };
+        if (versionMarker != null)
+        {
+            Directory.CreateDirectory(Path.Combine(root, "metadata"));
+            File.WriteAllBytes(Path.Combine(root, "metadata", "runtime-version.txt"),
+                Encoding.ASCII.GetBytes(markerOverride ?? versionMarker));
+            dependencies.Add(Mw3ReUpdateLayout.RuntimeVersionMarker);
+            pinnedNames.Add(Mw3ReUpdateLayout.RuntimeVersionMarker);
+        }
+        var files = new JsonObject();
+        foreach (var relative in pinnedNames)
+        {
+            var pin = Pin(Path.Combine(root, relative));
+            files[relative] = new JsonObject { ["bytes"] = pin.Bytes, ["sha256"] = pin.Sha256 };
+        }
+        var descriptor = new JsonObject
+        {
+            ["schema_version"] = 2,
+            ["engine"] = "mw3-re",
+            ["roles"] = new JsonObject { ["executable"] = "bin/mw3.exe", ["profile"] = "profile.json" },
+            ["dependencies"] = new JsonArray(dependencies.Select(item => (JsonNode)JsonValue.Create(item)!).ToArray()),
+            ["files"] = files,
+            ["provenance"] = new JsonObject
+            {
+                ["source_commit"] = new string('a', 40),
+                ["build_id"] = "authored-mw3-re-" + (versionMarker ?? "premarker"),
+                ["builder"] = "fixture"
+            },
+            ["capabilities"] = new JsonObject()
+        };
+        File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
+    }
+
+    private static async Task RunMw3ReChecks()
+    {
+        var trial = Path.Combine(Path.GetTempPath(), "MW3-re-update-checks-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(trial);
+        try
+        {
+            var app = Path.Combine(trial, "App");
+            var legacyApp = Path.Combine(trial, "LegacyApp");
+            var data = Path.Combine(trial, "UserData");
+            var game = Path.Combine(trial, "OriginalGame");
+            Directory.CreateDirectory(app);
+            Directory.CreateDirectory(legacyApp);
+            Directory.CreateDirectory(game);
+            Directory.CreateDirectory(Path.Combine(app, "Planner"));
+            Directory.CreateDirectory(Path.Combine(app, "Tools", "PlannerPython"));
+            File.WriteAllText(Path.Combine(app, "Planner", "mw3_re_launch.py"), "# authored planner fixture");
+            File.WriteAllText(Path.Combine(game, "MECH3.EXE"), "AUTHORED original input fixture");
+            WriteMw3ReRuntime(Path.Combine(app, NativeGameRunner.RuntimeFolder), "1.0.73");
+            WriteRuntime(Path.Combine(legacyApp, "Runtime"));
+
+            using var rsa = RSA.Create(3072);
+            var trust = new RuntimeUpdateTrust("", new() { ["fixture"] = rsa.ExportSubjectPublicKeyInfoPem() });
+            var trustJson = JsonSerializer.Serialize(trust, Json);
+            File.WriteAllText(Path.Combine(app, "update-trust.json"), trustJson);
+            File.WriteAllText(Path.Combine(legacyApp, "update-trust.json"), trustJson);
+
+            byte[] Sign(RuntimeUpdateManifest value)
+            {
+                var payload = JsonSerializer.SerializeToUtf8Bytes(value, Json);
+                return JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    key_id = "fixture",
+                    payload = Convert.ToBase64String(payload),
+                    signature = Convert.ToBase64String(rsa.SignData(payload, HashAlgorithmName.SHA256, RSASignaturePadding.Pss))
+                });
+            }
+
+            (string Archive, RuntimeUpdateManifest Manifest) BuildPackage(string version, long sequence,
+                string minimumLauncher = "1.0.73", string? markerOverride = null)
+            {
+                var stage = Path.Combine(trial, "stage-" + version + "-" + sequence + "-" + Guid.NewGuid().ToString("N")[..8]);
+                var stagedRuntime = Path.Combine(stage, "Runtime");
+                WriteMw3ReRuntime(stagedRuntime, version, markerOverride);
+                var archivePath = Path.Combine(stage, "mw3-re-update.zip");
+                var files = new Dictionary<string, UpdateFile>();
+                using (var zip = ZipFile.Open(archivePath, ZipArchiveMode.Create))
+                {
+                    foreach (var file in Directory.GetFiles(AppContext.BaseDirectory).Where(p =>
+                        p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
+                        Path.GetFileName(p).Equals("LauncherChecks.exe", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var name = Path.GetFileName(file).Equals("LauncherChecks.exe", StringComparison.OrdinalIgnoreCase)
+                            ? Mw3ReUpdateLayout.PreparerName : Path.GetFileName(file);
+                        zip.CreateEntryFromFile(file, name);
+                        files[name] = Pin(file);
+                    }
+                    foreach (var file in Directory.GetFiles(stagedRuntime, "*", SearchOption.AllDirectories))
+                    {
+                        var relative = "Runtime/" + Path.GetRelativePath(stagedRuntime, file).Replace('\\', '/');
+                        zip.CreateEntryFromFile(file, relative);
+                        files[relative] = Pin(file);
+                    }
+                }
+                var package = Pin(archivePath);
+                var manifest = new RuntimeUpdateManifest(1, version, sequence, minimumLauncher,
+                    Mw3ReUpdateLayout.PreparationContract, "", package.Bytes, package.Sha256,
+                    Mw3ReUpdateLayout.PreparerName, files,
+                    new() { ["MECH3.EXE"] = Pin(Path.Combine(game, "MECH3.EXE")) });
+                return (archivePath, manifest);
+            }
+
+            async Task Reject(Func<Task> operation)
+            {
+                try { await operation(); }
+                catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or CryptographicException)
+                { return; }
+                throw new Exception("Invalid MW3-RE update operation was accepted.");
+            }
+
+            var updates = new RuntimeUpdates(app, trust, data);
+            var legacyUpdates = new RuntimeUpdates(legacyApp, trust, data);
+            if (!updates.Store.EndsWith(Path.DirectorySeparatorChar + "mw3-re", StringComparison.OrdinalIgnoreCase))
+                throw new Exception("MW3-RE updates did not use an isolated mw3-re store.");
+
+            var pkg74 = BuildPackage("1.0.74", 1);
+            var pkg75 = BuildPackage("1.0.75", 2);
+
+            // Wrong-engine and contract validation rejections.
+            await Reject(() => { legacyUpdates.Verify(Sign(pkg74.Manifest)); return Task.CompletedTask; });
+            await Reject(() => { updates.Verify(Sign(pkg74.Manifest with { PreparationContract = "mw3-local-runtime-v1" })); return Task.CompletedTask; });
+            await Reject(() => { updates.Verify(Sign(pkg74.Manifest with { PreparationContract = "mw3-source-runtime-v2" })); return Task.CompletedTask; });
+            await Reject(() => { updates.Verify(Sign(pkg74.Manifest with { MinimumLauncherVersion = "1.0.72" })); return Task.CompletedTask; });
+            await Reject(() => { updates.Verify(Sign(pkg74.Manifest with { MinimumLauncherVersion = "999.0.0" })); return Task.CompletedTask; });
+            await Reject(() => { updates.Verify(Sign(pkg74.Manifest with { Version = "v1" })); return Task.CompletedTask; });
+            await Reject(() => { updates.Verify(Sign(pkg74.Manifest with { Preparer = "Other.exe" })); return Task.CompletedTask; });
+            var extraInputs = new Dictionary<string, UpdateFile>(pkg74.Manifest.OriginalInputs)
+            {
+                ["MECH3MSG.DLL"] = pkg74.Manifest.OriginalInputs["MECH3.EXE"]
+            };
+            await Reject(() => { updates.Verify(Sign(pkg74.Manifest with { OriginalInputs = extraInputs })); return Task.CompletedTask; });
+
+            // Downgrade against bundled 1.0.73 and mismatched version marker in archive rejected.
+            var pkg73 = BuildPackage("1.0.73", 1);
+            await Reject(() => updates.PrepareAsync(updates.Verify(Sign(pkg73.Manifest)), game, pkg73.Archive));
+            var pkgBadMarker = BuildPackage("1.0.74", 1, markerOverride: "1.0.99");
+            await Reject(() => updates.PrepareAsync(updates.Verify(Sign(pkgBadMarker.Manifest)), game, pkgBadMarker.Archive));
+
+            // Install and activate 1.0.74.
+            var verified74 = updates.Verify(Sign(pkg74.Manifest));
+            await updates.PrepareAsync(verified74, game, pkg74.Archive);
+            var selected74 = RuntimeUpdates.SelectedRoot(app, data)
+                ?? throw new Exception("MW3-RE 1.0.74 was not selected.");
+            var runner = new NativeGameRunner(app, data);
+            if (!string.Equals(Path.GetFullPath(runner.FindRuntimeRoot() ?? ""), Path.GetFullPath(selected74), StringComparison.OrdinalIgnoreCase))
+                throw new Exception("NativeGameRunner did not resolve active MW3-RE 1.0.74.");
+            if (File.Exists(Path.Combine(selected74, ".prepared-update.json")) ||
+                !File.Exists(Mw3ReUpdateLayout.EnvelopePath(updates.Store, "1.0.74")))
+                throw new Exception("MW3-RE signed envelope must stay outside the runtime payload.");
+            if (!OnlineUpdateService.InstalledRuntimeVersion(app, data, bundled: false).Contains("1.0.74", StringComparison.Ordinal) ||
+                !OnlineUpdateService.InstalledRuntimeVersion(app, data, bundled: true).Contains("1.0.73", StringComparison.Ordinal))
+                throw new Exception("OnlineUpdateService did not distinguish selected and bundled MW3-RE versions.");
+            await Reject(() => { NativeRuntimeLayout.ReadRoot(selected74); return Task.CompletedTask; });
+
+            // Tampering and unlisted file detection block selection without silent fallback.
+            var exe74 = Path.Combine(selected74, "bin", "mw3.exe");
+            var exe74Bytes = File.ReadAllBytes(exe74);
+            File.AppendAllText(exe74, "tamper");
+            await Reject(() => { runner.FindRuntimeRoot(); return Task.CompletedTask; });
+            await Reject(() => { RuntimeUpdates.SelectedRoot(app, data); return Task.CompletedTask; });
+            File.WriteAllBytes(exe74, exe74Bytes);
+            var unlisted = Path.Combine(selected74, "unlisted.txt");
+            File.WriteAllText(unlisted, "extra");
+            await Reject(() => { runner.FindRuntimeRoot(); return Task.CompletedTask; });
+            File.Delete(unlisted);
+
+            // Interrupted activation (missing selection.json) resumes cleanly after full re-verification.
+            var selectionFile = Path.Combine(updates.Store, "selection.json");
+            File.Delete(selectionFile);
+            await updates.PrepareAsync(updates.Verify(Sign(pkg74.Manifest)), game, pkg74.Archive);
+            if (updates.State().Active != "1.0.74") throw new Exception("Interrupted MW3-RE activation did not resume.");
+
+            // Tampered reuse is rejected before replacing selection.json.
+            File.Delete(selectionFile);
+            File.AppendAllText(exe74, "bad-reuse");
+            await Reject(() => updates.PrepareAsync(updates.Verify(Sign(pkg74.Manifest)), game, pkg74.Archive));
+            if (File.Exists(selectionFile)) throw new Exception("Tampered MW3-RE reuse wrote selection.json.");
+            File.WriteAllBytes(exe74, exe74Bytes);
+            await updates.PrepareAsync(updates.Verify(Sign(pkg74.Manifest)), game, pkg74.Archive);
+
+            // Replay rejection and upgrade to 1.0.75.
+            await Reject(() => updates.PrepareAsync(updates.Verify(Sign(pkg74.Manifest)), game, pkg74.Archive));
+            await updates.PrepareAsync(updates.Verify(Sign(pkg75.Manifest)), game, pkg75.Archive);
+            if (updates.State().Active != "1.0.75" || updates.State().Previous != "1.0.74" || updates.State().HighestSequence != 2)
+                throw new Exception("MW3-RE upgrade to 1.0.75 did not record active/previous/sequence.");
+
+            // Rollback with empty trust placeholder must read installed update-trust.json.
+            new RuntimeUpdates(app, new("", new()), data).Rollback();
+            if (updates.State().Active != "1.0.74" || updates.State().HighestSequence != 2)
+                throw new Exception("MW3-RE rollback to 1.0.74 failed or lost sequence watermark.");
+
+            // Tampered rollback target (1.0.75) must be rejected.
+            var exe75 = Path.Combine(updates.Store, "versions", "1.0.75", "bin", "mw3.exe");
+            var exe75Bytes = File.ReadAllBytes(exe75);
+            File.AppendAllText(exe75, "corrupt-75");
+            await Reject(() => { new RuntimeUpdates(app, new("", new()), data).Rollback(); return Task.CompletedTask; });
+            if (updates.State().Active != "1.0.74") throw new Exception("Corrupt MW3-RE rollback target changed active selection.");
+            File.WriteAllBytes(exe75, exe75Bytes);
+
+            // Lock contention: GameUpdateGate blocks updates/rollback while ResolveForLaunch avoids recursive lock.
+            using (var gate = GameUpdateGate.Acquire(data))
+            {
+                if (Mw3ReUpdateLayout.ResolveForLaunch(app, data).Version?.ToString() != "1.0.74")
+                    throw new Exception("ResolveForLaunch failed while GameUpdateGate was held.");
+                await Reject(() => updates.PrepareAsync(updates.Verify(Sign(pkg75.Manifest with { Sequence = 3 })), game, pkg75.Archive));
+                await Reject(() => { updates.Rollback(); return Task.CompletedTask; });
+            }
+
+            // Newer full installer (1.0.76) supersedes active 1.0.74 under lock and preserves watermark.
+            WriteMw3ReRuntime(Path.Combine(app, NativeGameRunner.RuntimeFolder), "1.0.76");
+            var afterFullInstall = runner.FindRuntimeRoot()
+                ?? throw new Exception("Newer bundled MW3-RE 1.0.76 was not selected.");
+            if (!string.Equals(Path.GetFullPath(afterFullInstall),
+                    Path.GetFullPath(Path.Combine(app, NativeGameRunner.RuntimeFolder)), StringComparison.OrdinalIgnoreCase) ||
+                updates.State().Active != null || updates.State().HighestSequence != 2)
+                throw new Exception("Newer full installer did not retire superseded MW3-RE selection while preserving watermark.");
+
+            // Rollback to bundled NativePreview when Previous is null.
+            var pkg77 = BuildPackage("1.0.77", 3);
+            await updates.PrepareAsync(updates.Verify(Sign(pkg77.Manifest)), game, pkg77.Archive);
+            new RuntimeUpdates(app, new("", new()), data).Rollback();
+            if (updates.State().Active != null || updates.State().HighestSequence != 3 ||
+                RuntimeUpdates.SelectedRoot(app, data) != null)
+                throw new Exception("MW3-RE rollback to bundled NativePreview failed.");
+
+            // Storage lock contention blocks mutation.
+            using (var storageLock = new FileStream(Path.Combine(updates.Store, ".update-lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                await Reject(() => updates.PrepareAsync(updates.Verify(Sign(pkg77.Manifest with { Version = "1.0.78", Sequence = 4 })), game, pkg77.Archive));
+
+            Console.WriteLine("Signed MW3-RE runtime update checks passed: routing, floor, tampering, reuse, replay, lock contention, superseding, and rollback.");
         }
         finally { Directory.Delete(trial, true); }
     }
