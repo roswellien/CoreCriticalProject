@@ -1,0 +1,231 @@
+#include <charconv>
+#include <csignal>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#include "frontend/sdl/net_enet.h"
+#include "mech3/mp_version.h"
+
+namespace {
+
+constexpr const char* kDefaultBind = "127.0.0.1";
+constexpr uint16_t kDefaultPort = sdlfe::kDefaultPort;
+constexpr uint32_t kDefaultMaxPlayers = 2;
+constexpr uint32_t kMinMaxPlayers = 2;
+constexpr uint32_t kMaxMaxPlayers = 8;
+constexpr uint32_t kServiceTimeoutMs = 10;
+constexpr int kMaxPacketsPerTick = 64;
+
+volatile std::sig_atomic_t stop_requested = 0;
+
+void handle_stop_signal(int /*signal_number*/) {
+  stop_requested = 1;
+}
+
+void print_usage(std::ostream& out, const char* program_name) {
+  out << "Usage: " << program_name
+      << " [--bind IPV4] [--port PORT] [--max-players LIMIT]\n"
+      << "Options:\n"
+      << "  --bind IPV4          Unicast IPv4 address (default: " << kDefaultBind << ")\n"
+      << "  --port PORT          UDP port 1..65535 (default: " << kDefaultPort << ")\n"
+      << "  --max-players LIMIT  Player limit " << kMinMaxPlayers << ".." << kMaxMaxPlayers
+      << " (default: " << kDefaultMaxPlayers << ")\n"
+      << "  --help               Show this help text\n";
+}
+
+bool parse_strict_uint(std::string_view text, uint32_t low, uint32_t high, uint32_t* out) {
+  if (text.empty()) return false;
+  if (text.size() > 1 && text[0] == '0') return false;
+  for (char ch : text) {
+    if (ch < '0' || ch > '9') return false;
+  }
+
+  uint32_t value = 0;
+  const char* begin = text.data();
+  const char* end = begin + text.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc() || ptr != end) return false;
+  if (value < low || value > high) return false;
+
+  *out = value;
+  return true;
+}
+
+// Accepts dotted-decimal unicast IPv4 (including loopback and private LAN
+// ranges) and rejects wildcard/0-network, multicast, reserved/broadcast, DNS
+// names, and leading zeros.
+bool is_valid_unicast_ipv4(std::string_view text) {
+  uint32_t octets[4] = {};
+  size_t start = 0;
+  for (int i = 0; i < 4; ++i) {
+    std::string_view part;
+    if (i < 3) {
+      const size_t dot = text.find('.', start);
+      if (dot == std::string_view::npos) return false;
+      part = text.substr(start, dot - start);
+      start = dot + 1;
+    } else {
+      part = text.substr(start);
+    }
+    if (!parse_strict_uint(part, 0, 255, &octets[i])) return false;
+  }
+
+  const uint32_t first_octet = octets[0];
+  if (first_octet == 0 || first_octet >= 224) return false;
+  return true;
+}
+
+struct ServerConfig {
+  std::string bind_ip = kDefaultBind;
+  uint16_t port = kDefaultPort;
+  uint32_t max_players = kDefaultMaxPlayers;
+  bool show_help = false;
+};
+
+bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error) {
+  if (argc == 2 && std::string_view(argv[1]) == "--help") {
+    config->show_help = true;
+    return true;
+  }
+
+  bool bind_set = false;
+  bool port_set = false;
+  bool max_players_set = false;
+
+  for (int i = 1; i < argc; i += 2) {
+    const std::string_view option(argv[i]);
+    if (option == "--help") {
+      *error = "--help cannot be combined with other options";
+      return false;
+    }
+
+    const bool is_known =
+        option == "--bind" || option == "--port" || option == "--max-players";
+    if (!is_known) {
+      *error = "Unknown option: " + std::string(option);
+      return false;
+    }
+    if (i + 1 >= argc) {
+      *error = "Missing value for option: " + std::string(option);
+      return false;
+    }
+
+    const std::string_view value(argv[i + 1]);
+    if (option == "--bind") {
+      if (bind_set) {
+        *error = "Duplicate option: --bind";
+        return false;
+      }
+      if (!is_valid_unicast_ipv4(value)) {
+        *error = "Invalid IPv4 bind address: " + std::string(value);
+        return false;
+      }
+      config->bind_ip = std::string(value);
+      bind_set = true;
+    } else if (option == "--port") {
+      if (port_set) {
+        *error = "Duplicate option: --port";
+        return false;
+      }
+      uint32_t parsed_port = 0;
+      if (!parse_strict_uint(value, 1, 65535, &parsed_port)) {
+        *error = "Invalid UDP port: " + std::string(value);
+        return false;
+      }
+      config->port = static_cast<uint16_t>(parsed_port);
+      port_set = true;
+    } else if (option == "--max-players") {
+      if (max_players_set) {
+        *error = "Duplicate option: --max-players";
+        return false;
+      }
+      uint32_t parsed_limit = 0;
+      if (!parse_strict_uint(value, kMinMaxPlayers, kMaxMaxPlayers, &parsed_limit)) {
+        *error = "Invalid max-players limit: " + std::string(value);
+        return false;
+      }
+      config->max_players = parsed_limit;
+      max_players_set = true;
+    }
+  }
+
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+  ServerConfig config;
+  std::string error;
+  if (!parse_args(argc, argv, &config, &error)) {
+    std::cerr << error << "\n";
+    return 1;
+  }
+  if (config.show_help) {
+    const char* program_name = (argc > 0 && argv[0] != nullptr) ? argv[0] : "mw3server";
+    print_usage(std::cout, program_name);
+    std::cout << std::flush;
+    return 0;
+  }
+
+  sdlfe::NetOptions options;
+  options.bind = config.bind_ip;
+  options.port = config.port;
+  options.discovery_port = -1;
+
+  sdlfe::EnetTransport server(options);
+  if (!server.ok() || server.port() != config.port) {
+    std::cerr << "Failed to bind " << config.bind_ip << ":" << config.port << "\n";
+    return 1;
+  }
+
+  znet::SessionDesc desc;
+  desc.name = "MW3 Dedicated Lobby";
+  desc.max_players = config.max_players;
+  desc.user[0] = 1;
+  desc.user[1] = mech3::kGameVersion;
+  desc.user[2] = 0;
+  desc.user[3] = 1;
+
+  if (!server.host_dedicated(desc)) {
+    std::cerr << "Failed to host dedicated session\n";
+    return 1;
+  }
+
+  std::signal(SIGINT, handle_stop_signal);
+  std::signal(SIGTERM, handle_stop_signal);
+#ifdef SIGBREAK
+  std::signal(SIGBREAK, handle_stop_signal);
+#endif
+
+  std::cout << "Listening " << config.bind_ip << ":" << config.port << " 0/" << config.max_players
+            << "\n"
+            << std::flush;
+
+  int occupancy = 0;
+  while (!stop_requested) {
+    server.service(kServiceTimeoutMs);
+    for (int i = 0; i < kMaxPacketsPerTick; ++i) {
+      znet::Packet packet;
+      if (!server.receive(&packet)) break;
+      if (packet.from != 0 || packet.sys.player_type != 1) continue;
+
+      int next_occupancy = occupancy;
+      if (packet.sys.kind == znet::kSysCreatePlayerOrGroup) {
+        ++next_occupancy;
+      } else if (packet.sys.kind == znet::kSysDestroyPlayerOrGroup) {
+        if (next_occupancy > 0) --next_occupancy;
+      }
+
+      if (next_occupancy != occupancy) {
+        occupancy = next_occupancy;
+        std::cout << "Players " << occupancy << "/" << config.max_players << "\n" << std::flush;
+      }
+    }
+  }
+
+  server.close();
+  return 0;
+}

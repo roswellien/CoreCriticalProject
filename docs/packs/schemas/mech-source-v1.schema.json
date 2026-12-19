@@ -16,11 +16,14 @@
         "additionalProperties": false,
         "required": ["kind", "name", "source"],
         "properties": {
-          "kind": {"enum": ["sound", "effect", "node", "weapon"]},
+          "kind": {"enum": ["sound", "effect", "node", "weapon", "model-animation"]},
           "name": {"type": "string", "pattern": "^[a-z0-9_.-]+$", "minLength": 1, "maxLength": 63},
           "source": {"enum": ["stock", "absent"]}
         },
-        "allOf": [{"if": {"properties": {"source": {"const": "absent"}}}, "then": {"properties": {"kind": {"const": "sound"}}}}]
+        "allOf": [
+          {"if": {"properties": {"source": {"const": "absent"}}}, "then": {"properties": {"kind": {"enum": ["sound", "model-animation"]}}}},
+          {"if": {"properties": {"kind": {"const": "model-animation"}}}, "then": {"properties": {"source": {"const": "absent"}}}}
+        ]
       }
     },
     "omissions": {

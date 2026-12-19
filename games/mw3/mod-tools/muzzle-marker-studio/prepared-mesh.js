@@ -79,6 +79,6 @@ function readPreparedMesh(buffer) {
     geometry.computeVertexNormals();
     return new THREE.Mesh(
         geometry,
-        new THREE.MeshStandardMaterial({ color: 0xa7a4ba, side: THREE.DoubleSide }),
+        new THREE.MeshStandardMaterial({ color: 0x586c80, side: THREE.DoubleSide }),
     );
 }

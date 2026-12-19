@@ -8,7 +8,7 @@
 
 #include "gamez/zutil/zutl_json.h"
 
-// Contract 1 version 1.3 and contract 4 version 1.4: shared by discovery and the content
+// Contract 1 version 1.3 and contract 4 version 1.5: shared by discovery and the content
 // report. This reader checks metadata and optionally hashes files; it never decodes assets,
 // mounts a payload or writes to the pack. Problems never contain machine paths.
 namespace mech3 {
@@ -33,6 +33,11 @@ struct PackVisual {
     bool needs_gameplay = false;
     std::map<std::string, std::string> files;
     zutl_json::Value options;
+    // Faults that drop only this binding, never the whole pack. Only a cockpit
+    // binding records them (contract 4, Cockpits): the mech keeps its native
+    // cockpit and the rest of the pack still loads. A binding with any entry
+    // here must not be used; the content report lists it as not used.
+    std::vector<ContentProblem> binding_problems;
 };
 
 struct PackManifest {

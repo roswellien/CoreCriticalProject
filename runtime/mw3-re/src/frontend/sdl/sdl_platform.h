@@ -69,6 +69,11 @@ class SdlWindow : public platform::Window {
   // A play run's --window WxH: this run's frame follows the launcher's resolution.
   void set_launch_size(int width, int height) { launch_w_ = width, launch_h_ = height; }
   bool launch_size(int* width, int* height) override;
+  bool drawable_size(int* width, int* height) const override;
+  bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                 int* drawable_w, int* drawable_h) const override;
+  FrameState save_frame_state() const override;
+  void restore_frame_state(const FrameState& state) override;
 
   SDL_Window* sdl() const { return window_; }
   SDL_GPUDevice* device() const { return device_; }
@@ -84,6 +89,7 @@ class SdlWindow : public platform::Window {
   bool fullscreen_ = false;
   bool first_start_desktop_ = false;
   int launch_w_ = 0, launch_h_ = 0;  // set_launch_size; zero: none
+  bool compute_auto_window_size(const FrameShape& shape, int* w, int* h) const;
   void inside_usable(int* w, int* h) const;  // shrunk into the display's usable area
   int windowed_w_ = 1280, windowed_h_ = 960;  // the size create() asked for
   FrameShape shape_;
@@ -257,6 +263,9 @@ class SdlPump : public platform::MessagePump {
   // Ours (#289): a layer ahead of the game's input (mw3 --replay3d's
   // controls), after the editor's; true when it took the event.
   std::function<bool(const SDL_Event&)> intercept;
+  // Ours: true while the in-game setup menu holds the game paused (rekit/sdl/game_menu.h): the focus coming back
+  // does not wake the game under it (the menu's closing does, as the focus then stands).
+  std::function<bool()> hold_inactive;
   // Ours (#781): optional photo camera wall-clock update before the next game frame.
   std::function<void()> photo_idle;
 

@@ -38,7 +38,60 @@ class InstalledPreparationTests(unittest.TestCase):
         self.assertIn("resources/stock-headlights.bin", descriptor["dependencies"])
         self.assertEqual(descriptor["capabilities"], {"controller-profile": [1], "input-bindings": [1], "vsync": [1]})
 
-    def test_source_capabilities_omit_input_bindings_for_older_sources(self):
+    def test_vendored_components_match_the_source_tree(self):
+        import stage_mw3_re_runtime as producer
+
+        native = Path(__file__).resolve().parents[2] / "runtime/mw3-re"
+        with tempfile.TemporaryDirectory() as temporary:
+            copy = Path(temporary) / "mw3-re"
+            # The libraries kept in this repo are copied from the real tree, so their pinned versions are
+            # checked against what is committed.
+            for relative in ("third_party/pl_mpeg/README.md", "third_party/enet/LICENSE",
+                             "third_party/enet/include/enet/enet.h", "third_party/miniupnpc/LICENSE",
+                             "third_party/miniupnpc/VERSION", "third_party/imgui/LICENSE.txt",
+                             "third_party/imgui/VERSION.txt", "third_party/rmlui/LICENSE.txt",
+                             "third_party/rmlui/Include/RmlUi/Core/Containers/LICENSE.txt",
+                             "third_party/rmlui/VERSION.txt"):
+                (copy / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(native / relative, copy / relative)
+            # The setup kit is a submodule that CI does not check out, so its files are written here with the
+            # version lines the staging script pins; a release run checks the real kit.
+            kit_files = {
+                "LICENSE": "MIT License\n",
+                "THIRD-PARTY.md": "| Monocypher 4.0.2 | BSD-2-Clause or CC0 |\n",
+                "assets/OFL.txt": "SIL Open Font License\n",
+                "third_party/miniz/LICENSE": "MIT License\n",
+                "third_party/miniz/README.md": "Copied from miniz tag 3.0.2.\n",
+                "third_party/monocypher/LICENCE.md": "BSD-2-Clause or CC0\n",
+                "third_party/stb/LICENSE": "MIT or public domain\n",
+                "third_party/stb/stb_truetype.h": "// stb_truetype.h - v1.28 - public domain\n",
+                "third_party/stb/stb_image.h": "/* stb_image - v2.34 - public domain\n",
+            }
+            for relative, text in kit_files.items():
+                path = copy / "extern/re-setup-kit" / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            components = producer._vendored_components(copy)
+            names = [name for name, _, _ in components]
+            # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
+            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
+                                     "monocypher", "stb", "saira-condensed"])
+            for name, _, files in components:
+                for path in files.values():
+                    with self.subTest(component=name, notice=path.name):
+                        self.assertTrue(path.is_file())
+            # miniz moved into the setup kit with the merge; the old copy must not be what gets staged.
+            miniz = dict((name, files) for name, _, files in components)["miniz"]
+            self.assertIn("extern/re-setup-kit", miniz["LICENSE"].as_posix())
+
+            # A different stb_truetype than the pinned one is refused.
+            header = copy / "extern/re-setup-kit/third_party/stb/stb_truetype.h"
+            header.write_text("// stb_truetype.h - v1.29 - public domain\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unexpected vendored static component version"):
+                producer._vendored_components(copy)
+
+    def test_source_capabilities_for_current_repository(self):
         import stage_mw3_re_runtime as producer
 
         repo_caps = producer._source_capabilities(Path(__file__).resolve().parents[2])
@@ -49,10 +102,42 @@ class InstalledPreparationTests(unittest.TestCase):
         self.assertEqual(repo_caps, repo_defaults + (
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
-            ("scenery-replacements", (1,)),
+            ("mech-headlights", (2,)), ("scenery-replacements", (1,)),
             ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
             ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)), ("ui-artwork", (1,)),
         ))
+
+    def test_headlight_capability_requires_all_three_markers(self):
+        import stage_mw3_re_runtime as producer
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            core = source / "runtime/mw3-re/src/frontend/core_critical"
+            renderer = core / "renderer"
+            renderer.mkdir(parents=True)
+
+            markers = {
+                renderer / "headlight_catalog.hpp": br"MWHDLT2\0",
+                renderer / "local_light_runtime.inc": b"prepared_.batch_headlight_socket(context, batch, ancestry)",
+                core / "prepared_models.cpp": b"PreparedModels::batch_headlight_socket(",
+            }
+
+            for path, data in markers.items():
+                path.write_bytes(data)
+
+            self.assertIn(("mech-headlights", (2,)), producer._source_capabilities(source))
+
+            for path, data in markers.items():
+                with self.subTest(missing=path.name):
+                    path.write_bytes(b"")
+                    self.assertNotIn(("mech-headlights", (2,)), producer._source_capabilities(source))
+                    path.write_bytes(data)
+
+    def test_source_capabilities_omit_input_bindings_for_older_sources(self):
+        import stage_mw3_re_runtime as producer
+
         with tempfile.TemporaryDirectory() as temporary:
             old_source = Path(temporary)
             (old_source / "runtime/mw3-re/src/frontend/sdl").mkdir(parents=True)
@@ -208,9 +293,11 @@ class InstalledPreparationTests(unittest.TestCase):
                 "sdl3_sound": root / "sdl3-sound" / "cmake", "vulkan_headers": root / "vulkan",
                 "glslang": root / "glslangValidator.exe", "dxc": root / "dxc.exe",
                 "archive_prefix": root / "archive", "archive_lib": root / "archive.lib",
-                "zlib_lib": root / "zlib.lib", "lzma_lib": root / "lzma.lib"})
+                "zlib_lib": root / "zlib.lib", "lzma_lib": root / "lzma.lib", "freetype": root / "freetype"})
             # Like SDL3 and SDL3_ttf, --sdl3-sound names the package's cmake directory.
             self.assertEqual(options["SDL3_sound_DIR"], root / "sdl3-sound" / "cmake")
+            # --freetype is a static FreeType install prefix: mw3 links it through RmlUi.
+            self.assertEqual(options["Freetype_ROOT"], root / "freetype")
             self.assertEqual(options["CMAKE_DISABLE_FIND_PACKAGE_SDL3_sound"], "FALSE")
 
     def test_staged_coordinator_prepares_without_the_development_checkout(self):
@@ -1136,7 +1223,8 @@ def native_recipe_tests(inputs):
             from argparse import Namespace
             arguments = dict(self.paths, vs=Path(inputs.vs), commit="a" * 40, jobs=1,
                              build=self.root / "never-built", output=self.root / "never-staged")
-            for name in ("sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "vulkan_headers", "ttf_notices"):
+            for name in ("sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "vulkan_headers", "ttf_notices",
+                         "freetype"):
                 directory = self.root / ("path-" + name)
                 directory.mkdir()
                 arguments[name] = directory

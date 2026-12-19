@@ -42,7 +42,8 @@ class MissionLightingTests(unittest.TestCase):
             'c1m1': (3.20, .40), 'c1m2': (.90, .16), 'c1m3': (.50, .45),
             'c1m4': (2.15, .42), 'c2m1': (2.50, .39), 'c2m3': (1.26, .65),
             'c3m1': (1.80, .32), 'c3m2': (1.78, .42), 'c3m3': (2.41, .43),
-            'c3m4': (.99, .27), 'c3m6': (.90, .25), 'c4m1': (.30, .31),
+            'c3m4': (.99, .27), 'c3m5': (.90, .25), 'c3m6': (.90, .25),
+            'c4m1': (.30, .31),
             'c4m2': (.60, .38), 'c4m3': (.75, .35), 'c4m4': (2.40, .34),
             'c4m5': (2.89, .35), 'c4m6': (2.64, .39), 't1m1': (2.40, .40),
             't1m2': (2.30, .42), 't1m3': (.65, .60), 't1m4': (2.65, .40),
@@ -87,6 +88,15 @@ class MissionLightingTests(unittest.TestCase):
         self.assertEqual([AUTHORED[f't1m{mission}']['elevation'] for mission in range(1, 5)], [6, 18, 58, 8])
         self.assertGreater(AUTHORED['t1m3']['rain_intensity'], .5)
         self.assertEqual([AUTHORED[f't1m{mission}']['rain_intensity'] for mission in (1, 2, 4)], [0, 0, 0])
+        self.assertFalse(AUTHORED['c3m5']['is_interior'])
+        self.assertEqual((AUTHORED['c3m5']['azimuth'], AUTHORED['c3m5']['elevation']), (140.0, 38.0))
+        self.assertEqual(AUTHORED['c3m5']['rain_intensity'], 0.0)
+        self.assertEqual(AUTHORED['c3m5']['wet_reflection'], 0.0)
+        self.assertEqual(len(AUTHORED['c3m5']['env_lights']), 4)
+        self.assertFalse(AUTHORED['c3m6']['is_interior'])
+        self.assertEqual((AUTHORED['c3m6']['azimuth'], AUTHORED['c3m6']['elevation']), (140.0, 77.0))
+        self.assertEqual(AUTHORED['c3m6']['rain_intensity'], 0.55)
+        self.assertEqual(AUTHORED['c3m6']['wet_reflection'], 0.0)
 
     def test_conflict_relocation_disable_and_capability(self):
         fixture=fixtures.EnvironmentPackTests()

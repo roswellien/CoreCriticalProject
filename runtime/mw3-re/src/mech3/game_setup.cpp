@@ -1,4 +1,7 @@
 #include "mech3/game_setup.h"
+#include "mech3/compact.h"
+#include "rekit/files.h"
+#include "rekit/manifest.h"
 
 #include <algorithm>
 #include <cctype>
@@ -110,7 +113,18 @@ Result install_from_disc(const std::string& source, const std::string& out_dir, 
   r.files = d.files, r.movies = d.movies, r.music_tracks = d.music, r.bytes = d.bytes;
   for (const std::string& l : d.log) r.detail += l + "\n";
   if (d.ok) {
-    r.summary = version_words(r.version, pirates_moon) + " is installed in " + out_dir + " (" +
+    // Ours: the record of the files the in-game menu's CHECK MY FILES reads (rekit/manifest.h), written once as the
+    // kit's own installs write it (its setup_ops.cpp install(): the whole folder, nothing left out). --install-from is
+    // this function's one caller and the one install that does not go through the kit. Not cancellable: the install
+    // stands; without a record the menu uses own_check.
+    std::string why;
+    p(Progress{"Recording the files", 1.0, ""});
+    if (!rekit::write_manifest(out_dir, {}, [&](int, int, const std::string& path) {
+          p(Progress{"Recording the files", 1.0, path});
+          return true;
+        }, &why))
+      r.warnings.push_back("The record of the files (for CHECK MY FILES) could not be written: " + why + ".");
+    r.summary = version_words(r.version, pirates_moon) + " is installed in " + fs::path(out_dir).make_preferred().string() + " (" +
                 std::to_string(d.files) + " files" + (pirates_moon ? "" : " and " + std::to_string(d.movies) + " movies") +
                 ", " + mb(d.bytes) + ").";
     if (d.music)
@@ -153,6 +167,27 @@ Result install_from_disc(const std::string& source, const std::string& out_dir, 
   return r;
 }
 
+namespace {
+
+// The files of a staged folder into `to`, over the ones there; how many.
+int move_files_in(const std::string& from, const fs::path& to) {
+  int n = 0;
+  if (from.empty()) return n;
+  std::error_code ec;
+  fs::create_directories(to, ec);
+  for (const auto& e : fs::directory_iterator(from, ec)) {
+    const fs::path dst = to / e.path().filename();
+    std::error_code mv;
+    fs::remove(dst, mv);
+    fs::rename(e.path(), dst, mv);
+    if (mv) fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, mv);  // another volume
+    n += !mv;
+  }
+  return n;
+}
+
+}  // namespace
+
 Result install_from_source(const source::Found& found, const std::string& out_dir, const std::string& patch,
                            const std::string& music_dir, const std::string& write_dir, const ProgressFn& progress) {
   using source::Found;
@@ -166,24 +201,41 @@ Result install_from_source(const source::Found& found, const std::string& out_di
     return r;
   }
   const std::string patch_for = pm ? std::string() : patch;
-  if (found.on_disk && found.kind == Found::kInstall) return check_install(found.path, write_dir, pm);
-  if (found.on_disk) return install_from_disc(found.path, out_dir, patch_for, music_dir, progress, "", pm);
-
   const fs::path out(out_dir), staging = fs::path(write_dir) / "setup-staging";
   std::error_code ec;
+  // An installed copy on disk is copied in like one in an archive (2026-11-21: once found, the original
+  // may be deleted); only this folder's own copy is used where it is.
+  const bool copy_folder = found.on_disk && found.kind == Found::kInstall;
+  if (copy_folder && fs::equivalent(found.path, out, ec)) return check_install(found.path, write_dir, pm);
+  if (found.on_disk && !copy_folder) return install_from_disc(found.path, out_dir, patch_for, music_dir, progress, "", pm);
+
+  // Put together inside an install folder that is there (an all-users Setup's install\, the only part of {app} every
+  // user may write: its rights kept), else beside it (rekit/files.h, A folder filled in place). A stopped run's stage
+  // is cleared first, a stopped put in place finished.
+  const std::string tmp = rekit::stage_folder(out_dir);
   if (fs::exists(out, ec) && !fs::exists(out / "mw3-install.txt", ec) && !fs::is_empty(out, ec)) {
     r.summary = "The folder " + out_dir + " already has other files in it. Choose an empty folder.";
     return r;
   }
-  const std::string tmp = out_dir + ".new";
   fs::remove_all(tmp, ec);
   fs::remove_all(staging, ec);
   // The read: most of the time for a disc image, all of it for a copy.
   const double share = found.kind == Found::kInstall ? 0.95 : 0.6;
-  const Staged s = source::stage_source(found, staging.string(), found.kind == Found::kInstall ? tmp : std::string(),
-                                        [&](double f, const std::string& entry) {
-                                          return p(Progress{"Reading " + fs::path(found.path).filename().string(), f * share, entry});
-                                        });
+  Staged s;
+  if (copy_folder) {
+    const rekit::CopyResult c = rekit::copy_folder(found.path, tmp, [&](uint64_t done, uint64_t total, const std::string& file) {
+      return p(Progress{"Copying " + fs::path(found.path).filename().string(), total ? share * done / total : 0, file});
+    });
+    s.ok = c.ok, s.files = c.files, s.bytes = c.bytes, s.error = c.error;
+    if (!c.ok) s.failure = c.cancelled ? Staged::kCancelled : c.no_space ? Staged::kNoSpace : Staged::kCannotWrite;
+    s.space_needed = c.needed, s.space_free = c.free, s.space_where = out.parent_path().string();
+    s.log.push_back("copied " + std::to_string(c.files) + " files from " + found.path);
+  } else {
+    s = source::stage_source(found, staging.string(), found.kind == Found::kInstall ? tmp : std::string(),
+                             [&](double f, const std::string& entry) {
+                               return p(Progress{"Reading " + fs::path(found.path).filename().string(), f * share, entry});
+                             });
+  }
   for (const std::string& l : s.log) r.detail += l + "\n";
   if (!s.ok) {
     r.detail += s.error + "\n";
@@ -220,8 +272,26 @@ Result install_from_source(const source::Found& found, const std::string& out_di
     };
     if (!fs::exists(fs::path(tmp) / "zbd" / "reader.zbd", ec))
       return abandon("Nothing was installed: the copy's zbd\\reader.zbd was not found again.");
+    // A compact original (docs/compact.md): every file checked against its manifest, its music moved to the music
+    // folder as a disc's is; its movies stay in video\ for the first start's import.
+    compact::Manifest cm;
+    const bool is_compact = fs::exists(fs::path(tmp) / compact::kManifest, ec);
+    int compact_music = 0;
+    if (is_compact) {
+      if (!p(Progress{"Checking the files", 0.95, ""})) {
+        r.cancelled = true;
+        return abandon("The installation was cancelled. Nothing was changed.");
+      }
+      std::string why;
+      if (!compact::verify(tmp, pm ? "pm" : "mw3", &cm, &why)) return abandon("Nothing was installed: " + why);
+      const fs::path music = fs::path(tmp) / "music";
+      if (fs::is_directory(music, ec)) {
+        if (!music_dir.empty()) compact_music = move_files_in(music.string(), music_dir);
+        fs::remove_all(music, ec);
+      }
+    }
     const std::string note = "Installed by mw3 from " + found.path + " (docs/setup-sources.md).\nfiles=" +
-                             std::to_string(s.files) + "\n";
+                             std::to_string(s.files) + "\n" + (is_compact ? "compact=" + cm.name + "\n" : std::string());
     std::FILE* m = std::fopen((fs::path(tmp) / "mw3-install.txt").string().c_str(), "wb");
     const bool marked = m && std::fwrite(note.data(), 1, note.size(), m) == note.size();
     const bool closed = m && std::fclose(m) == 0;
@@ -235,8 +305,13 @@ Result install_from_source(const source::Found& found, const std::string& out_di
     r.detail = found.detail;
     for (const std::string& l : s.log) r.detail += l + "\n";
     r.files = s.files, r.bytes = s.bytes;
-    if (r.ok) r.summary = version_words(r.version, pm) + " is installed in " + out_dir + " (" + std::to_string(s.files) +
+    if (r.ok) r.summary = version_words(r.version, pm) + " is installed in " + fs::path(out_dir).make_preferred().string() + " (" + std::to_string(s.files) +
                           " files, " + mb(s.bytes) + "), copied from " + fs::path(found.path).filename().string() + ".";
+    if (r.ok && is_compact) {
+      r.music_tracks = compact_music;
+      r.summary = version_words(r.version, pm) + " is installed in " + fs::path(out_dir).make_preferred().string() + " from " + compact::words(cm) + ", every file checked." +
+                  (compact_music ? " Its music was added too." : "") + " The movies are converted at the first start.";
+    }
     p(Progress{"Done", 1, ""});
     return r;
   }
@@ -247,24 +322,10 @@ Result install_from_source(const source::Found& found, const std::string& out_di
                         s.video_dir, pm);
   r.detail = found.detail + r.detail;
   for (const std::string& l : s.log) r.detail += l + "\n";
-  auto move_in = [&](const std::string& from, const fs::path& to) {
-    int n = 0;
-    if (from.empty()) return n;
-    fs::create_directories(to, ec);
-    for (const auto& e : fs::directory_iterator(from, ec)) {
-      const fs::path dst = to / e.path().filename();
-      std::error_code mv;
-      fs::remove(dst, mv);
-      fs::rename(e.path(), dst, mv);
-      if (mv) fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, mv);  // another volume
-      n += !mv;
-    }
-    return n;
-  };
   if (r.ok) {
-    if (!music_dir.empty()) r.music_tracks = move_in(s.music_dir, music_dir);
+    if (!music_dir.empty()) r.music_tracks = move_files_in(s.music_dir, music_dir);
     if (r.music_tracks < s.music && !music_dir.empty()) r.warnings.push_back("Some of the music could not be copied.");
-    r.summary = version_words(r.version, pm) + " is installed in " + out_dir + " (" + std::to_string(r.files) + " files" +
+    r.summary = version_words(r.version, pm) + " is installed in " + fs::path(out_dir).make_preferred().string() + " (" + std::to_string(r.files) + " files" +
                 (pm ? "" : " and " + std::to_string(r.movies) + " movies") + "), from " + fs::path(found.path).filename().string() + ".";
     if (r.music_tracks)
       r.summary += r.music_tracks == 1 ? " The disc's music track was added too."
@@ -330,7 +391,7 @@ Result add_movies(const std::string& source, const std::string& video_dir, const
     r.summary = "That has no VIDEO folder with the movies, so it is not the MechWarrior 3 disc.";
     return r;
   }
-  const fs::path tmp = video_dir + ".new";
+  const fs::path tmp = rekit::stage_folder(video_dir);  // inside video\ when it is there (a Setup's: its rights)
   std::error_code ec;
   fs::remove_all(tmp, ec);
   fs::create_directories(tmp, ec);
@@ -368,9 +429,83 @@ Result add_movies(const std::string& source, const std::string& video_dir, const
   return r;
 }
 
-Result add_from_disc(const std::string& source, const std::string& video_dir, const std::string& music_dir,
+namespace {
+
+// ADD FROM MY DISC's pick (2026-11-24): a disc, an image or a folder of one as it is; a disc somewhere under a folder
+// by its own path; an archive's disc unpacked into `staging` (the caller removes it). False with r.summary when there
+// is none of this game's.
+struct DiscPick {
+  std::string source;      // what add_movies, add_pm_sounds and add_music read; "" a staged one's
+  source::Staged staged;   // an archive's
+};
+bool disc_pick(const std::string& path, bool pm, const fs::path& staging, DiscPick* out, Result* r, const ProgressFn& p) {
+  using source::Found;
+  std::error_code ec;
+  std::string ext = fs::path(path).extension().string();
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  out->source = path;
+  const bool dir = fs::is_directory(path, ec);
+  if (dir ? !zutl::any_case(path, "DATA1.HDR").empty() || !zutl::any_case(path, "video").empty()
+          : ext == ".cue" || ext == ".iso" || ext == ".img" || !fs::is_regular_file(path, ec))
+    return true;
+  const Found f = source::map_source(path, [&](double at, const std::string& entry) {
+    return p(Progress{"Looking in " + fs::path(path).filename().string(), at * 0.2, entry});
+  });
+  const std::string name = fs::path(path).filename().string();
+  if (f.cancelled) return r->cancelled = true, r->summary = "Cancelled. Nothing was changed.", false;
+  if (f.kind != Found::kDisc || f.game != (pm ? Found::kPiratesMoon : Found::kMw3)) {
+    if (dir && f.kind != Found::kDisc) return true;  // as before: said by what reads it
+    r->detail = f.detail;
+    r->summary = f.kind == Found::kDisc ? name + (f.game == Found::kMw3 ? " holds MechWarrior 3's disc" : f.game == Found::kPiratesMoon ? " holds Pirate's Moon's disc" : " holds another disc") +
+                                              (pm ? ", not Pirate's Moon's." : ", not MechWarrior 3's.")
+                 : f.kind == Found::kInstall ? name + " is an installed copy, which has no disc's music or movies in it."
+                                             : name + " has no disc of the game in it.";
+    return false;
+  }
+  if (f.on_disk) return out->source = f.path, true;
+  out->source.clear();
+  fs::remove_all(staging, ec);
+  out->staged = source::stage_source(f, staging.string(), "", [&](double at, const std::string& entry) {
+    return p(Progress{"Reading " + name, 0.2 + at * 0.6, entry});
+  });
+  if (out->staged.ok) return true;
+  r->detail = f.detail + out->staged.error + "\n";
+  r->cancelled = out->staged.failure == source::Staged::kCancelled;
+  r->summary = r->cancelled ? "Cancelled. Nothing was changed."
+               : out->staged.failure == source::Staged::kNoSpace ? "There is not enough free space to unpack " + name + "."
+                                                                 : name + " could not be read: it may be damaged or incomplete.";
+  return false;
+}
+
+const char kNoDiscMusic[] = "There is no music in that: only a disc image that kept the CD audio (a .cue with its .bin files) has it.";
+
+std::string tracks_words(int n) { return std::to_string(n) + (n == 1 ? " music track was" : " music tracks were") + " added."; }
+
+}  // namespace
+
+Result add_from_disc(const std::string& pick, const std::string& video_dir, const std::string& music_dir,
                      const ProgressFn& progress) {
   const ProgressFn p = forward_only(progress);
+  if (video_dir.empty() && music_dir.empty()) return {};
+  // Inside the folder it fills when that is there: its parent may be an all-users Setup's {app}, which no user writes.
+  const fs::path staging = rekit::stage_folder(video_dir.empty() ? music_dir : video_dir);
+  std::error_code ec;
+  DiscPick d;
+  Result a;
+  if (!disc_pick(pick, false, staging, &d, &a, p)) return a;
+  if (d.source.empty()) {  // an archive's, unpacked
+    if (!video_dir.empty()) a.movies = move_files_in(d.staged.video_dir, video_dir);
+    if (!music_dir.empty()) a.music_tracks = move_files_in(d.staged.music_dir, music_dir);
+    fs::remove_all(staging, ec);
+    a.ok = a.movies > 0 || a.music_tracks > 0;
+    if (a.movies) a.summary = std::to_string(a.movies) + (a.movies == 1 ? " movie was added." : " movies were added.");
+    if (a.music_tracks) a.summary += (a.summary.empty() ? "" : " ") + tracks_words(a.music_tracks);
+    else if (!music_dir.empty()) a.ok ? a.warnings.push_back(kNoDiscMusic) : void(a.summary = kNoDiscMusic);
+    if (a.summary.empty()) a.summary = "That has no movies in it.";
+    p(Progress{"Done", 1, ""});
+    return a;
+  }
+  const std::string source = d.source;
   std::string ext = fs::path(source).extension().string();
   for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   const bool both = !video_dir.empty() && !music_dir.empty();
@@ -383,7 +518,7 @@ Result add_from_disc(const std::string& source, const std::string& video_dir, co
   }
   if (music_dir.empty()) return r;
   if (ext != ".cue") {  // a drive, a folder or an .iso: no CD audio to read
-    const std::string why = "The music comes only from a disc image that kept the CD audio (a .cue with its .bin files).";
+    const std::string why = kNoDiscMusic;
     if (r.ok) r.warnings.push_back(why);
     else r.summary = why;
     return r;
@@ -415,7 +550,7 @@ Result add_music(const std::string& cue, const std::string& music_dir, const Pro
                 "the audio, such as a .cue with its .bin files, has the music.)";
     return r;
   }
-  const std::string tmp = music_dir + ".new";
+  const std::string tmp = rekit::stage_folder(music_dir);  // inside music\ when it is there (a Setup's: its rights)
   std::error_code ec;
   fs::remove_all(tmp, ec);
   const int32_t n = platform::write_cue_audio(cue, tmp, nullptr, &err, [&](uint64_t got, uint64_t all) {
@@ -445,9 +580,35 @@ Result add_music(const std::string& cue, const std::string& music_dir, const Pro
   return r;
 }
 
-Result add_pm_from_disc(const std::string& source, const std::string& music_dir, const std::string& write_dir,
+Result add_pm_from_disc(const std::string& pick, const std::string& music_dir, const std::string& write_dir,
                         const ProgressFn& progress) {
   const ProgressFn p = forward_only(progress);
+  if (music_dir.empty() && write_dir.empty()) return {};
+  const fs::path staging = music_dir.empty() ? fs::path(write_dir) / "setup-staging" : fs::path(rekit::stage_folder(music_dir));
+  std::error_code ec;
+  DiscPick d;
+  Result a;
+  a.pirates_moon = true;
+  if (!disc_pick(pick, true, staging, &d, &a, p)) return a;
+  if (d.source.empty()) {  // an archive's, unpacked: its cabinet's sounds, its cue's music
+    bool sounds = false;
+    if (!write_dir.empty()) {
+      a = add_pm_sounds(d.staged.disc_dir, write_dir, [&](const Progress& g) {
+        return p(Progress{g.stage, 0.8 + g.fraction * 0.15, g.message});
+      });
+      sounds = a.ok;
+    }
+    if (!music_dir.empty() && !a.cancelled) {
+      a.music_tracks = move_files_in(d.staged.music_dir, music_dir);
+      if (a.music_tracks) a.summary += (a.summary.empty() ? "" : " ") + tracks_words(a.music_tracks), a.ok = true;
+      else if (sounds) a.warnings.push_back(kNoDiscMusic);
+      else a.summary += (a.summary.empty() ? "" : " ") + std::string(kNoDiscMusic);
+    }
+    fs::remove_all(staging, ec);
+    p(Progress{"Done", 1, ""});
+    return a;
+  }
+  const std::string source = d.source;
   std::string ext = fs::path(source).extension().string();
   for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   const bool both = !music_dir.empty() && !write_dir.empty();
@@ -461,7 +622,7 @@ Result add_pm_from_disc(const std::string& source, const std::string& music_dir,
   }
   if (music_dir.empty()) return r;
   if (ext != ".cue") {  // a drive, a folder or an .iso: no CD audio to read
-    const std::string why = "The music comes only from a disc image that kept the CD audio (a .cue with its .bin files).";
+    const std::string why = kNoDiscMusic;
     if (r.ok) r.warnings.push_back(why);
     else r.summary = why;
     return r;
@@ -591,7 +752,7 @@ Result start_check(const std::string& dir, const std::string& write_dir, bool pi
     return r;
   }
   r.ok = true;
-  r.summary = "Found " + name + " at " + dir + ".";
+  r.summary = "Found " + name + " at " + fs::path(dir).make_preferred().string() + ".";  // native separators
   std::string core;
   for (const char* f : {"zbd/interp.zbd", "zbd/mechlib.zbd", "zbd/motion.zbd"})
     if (size_of(f) <= 0) core += std::string(core.empty() ? "" : ", ") + "zbd\\" + (f + 4);
@@ -646,10 +807,44 @@ Result check_pm(const std::string& dir, const std::string& write_dir) {
 }
 }  // namespace
 
+std::string game_version_words(const std::string& version, bool pirates_moon) { return version_words(version, pirates_moon); }
+
+std::vector<std::string> own_check(const std::string& dir, const std::string& write_dir) {
+  std::vector<std::string> out;
+  const Result r = start_check(dir, write_dir, false);
+  if (!r.ok) return {r.summary};
+  out = r.warnings;
+  int n = 0;
+  const DataFile* files = data_files(&n);
+  const fs::path overlay = write_dir.empty() ? fs::path() : fs::path(write_dir) / "patch12";
+  std::vector<uint8_t> d;
+  std::error_code ec;
+  for (int i = 0; i < n; ++i) {
+    const DataFile& f = files[i];
+    const fs::path in_overlay = overlay.empty() ? fs::path() : overlay / f.path;
+    std::string at = !overlay.empty() && fs::exists(in_overlay, ec) ? in_overlay.string() : zutl::any_case(dir, f.path);
+    std::string shown = f.path;
+    std::replace(shown.begin(), shown.end(), '/', '\\');
+    if (at.empty() || !slurp(at, &d)) {
+      if (f.size_10) out.push_back(shown + " is missing.");  // a 1.0 install lacks the patch's own files
+      continue;
+    }
+    const uint32_t crc = zutl_zar::crc32(0, d.data(), d.size());
+    const bool known = (d.size() == f.size_12 && crc == f.crc_12) || (f.size_10 && d.size() == f.size_10 && crc == f.crc_10);
+    if (!known) out.push_back(shown + " is not as MechWarrior 3 1.0 or 1.2 has it (damaged, or changed by a mod).");
+  }
+  return out;
+}
+
 Result check_install(const std::string& dir, const std::string& write_dir, bool pirates_moon) {
   Result r;
   r.install_dir = dir, r.pirates_moon = pirates_moon;
   std::error_code ec;
+  rekit::finish_fill(dir);  // a put in place stopped part way (its stage was whole): finished
+  if (rekit::filling(dir)) {
+    r.summary = "The game's files in " + dir + " were being put in place and could not be finished: set the game up again.";
+    return r;
+  }
   if (zutl::any_case(dir, "zbd/reader.zbd").empty()) {
     r.summary = std::string("No ") + (pirates_moon ? "Pirate's Moon" : "MechWarrior 3") + " was found in " + dir + ": it has no zbd folder with the game's data.";
     return r;
@@ -658,7 +853,7 @@ Result check_install(const std::string& dir, const std::string& write_dir, bool 
   const std::string overlay = write_dir.empty() ? std::string() : write_dir + "/patch12";
   r.version = version_of(dir, fs::is_directory(overlay, ec) ? overlay : std::string());
   r.ok = true;
-  r.summary = "Found " + version_words(r.version) + " at " + dir + ".";
+  r.summary = "Found " + version_words(r.version) + " at " + fs::path(dir).make_preferred().string() + ".";
   if (r.version == "1.0" || r.version == "1.0 with 1.2 files")
     r.warnings.push_back("Applying the official 1.2 patch is recommended.");
   if (zutl::any_case(dir, "video").empty())
@@ -740,6 +935,12 @@ std::vector<DiscSource> find_discs() {
     std::error_code ec;
     return fs::exists(root / "DATA1.HDR", ec) || fs::exists(root / "data1.hdr", ec);
   };
+  if (const char* at = std::getenv("MW3_DISC_DRIVES")) {  // checks: stand-in drives
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::path(at), ec))
+      if (e.is_directory(ec) && has_disc(e.path())) out.push_back({e.path().string(), e.path().filename().string()});
+    return out;
+  }
 #if defined(_WIN32)
   const DWORD drives = GetLogicalDrives();
   for (int i = 0; i < 26; ++i) {

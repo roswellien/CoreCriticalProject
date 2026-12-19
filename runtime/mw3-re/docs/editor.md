@@ -8,7 +8,7 @@ key is bound to (0x0040db60 registers only 0x61, 0x70, 0x7e and 0x6c to the
 debug handler 0x0040dba0). Mapped 2026-10-31 (dev 2); the entry, exit,
 panel, main menu and the view on the stealth ported 2026-11-01 (S4, below;
 the AI net and vehicle editors behind its rows come after v1.0). The
-port first reached it with Shift+F12 under `--debug-camera` only, as Owen
+port first reached it with Shift+F12 under `--debug-camera` only, as
 asked: "exactly what they did", a developer's tool. Since 2026-11-09 players
 reach it only from the MODS screen (The way in, below); `--debug-camera`
 stays a developer's command-line flag that no player reaches (mw3.cfg's
@@ -61,7 +61,7 @@ no load found as menus.
 | | Node Parameters (180) | Node Params; node slot +0x90, 0x004c7190 -> 0x004c7840 |
 | | Ai Network Editor (181) | Change Net Params, 0x004bd330 -> 0x004bf670; also the Mech AI dialog |
 | | the tree (155, untitled) | Tree View, 0x00402bf0 -> 0x004b5580 |
-| Template only | Controls (118), Graphics and Sound (119), Configure Controls (134), Multi Player Missions (136), Enter Cheat Code (138), Net Edit (140), Map Area Editor (142), New Game (146), Mech Editor (149), the untitled 152, 154, 179, Global Light Properties (160), Mech Animation Transitions (182) | nothing constructs them |
+| Template only | Controls (118), Graphics and Sound (119), Configure Controls (134), Multi Player Missions (136), Enter Cheat Code (138), Net Edit (140), Map Area Editor (142), New Game (146), Mech Editor (149), the untitled 152 (its Conform button has code, 0x0049d140, below), 154, 179, Global Light Properties (160), Mech Animation Transitions (182) | nothing constructs them |
 
 So 1 is live, 23 have working code behind no way in, and 14 are only
 templates. Everything behind 0x9a is reachable in the port through Shift+F12;
@@ -81,6 +81,61 @@ keep every other member's table entry as it stands (name, comment, time).
 Its docs put a project path in a member's name for Recoil and don't say so
 for MW3, and our lookup matches the name alone. Its MW3 map editing is
 deferred and PM is not supported; world editing is not ours to duplicate.
+
+## The debug menu (S9, 2026-11-14)
+
+Resource 147 is the frame window's menu (0x00482d10 loads it; 0x00480570 takes it off at engine start, so no player
+has seen it). Its handlers are in the frame's message map (0x005c41c0..); each item has a command and an update handler
+(MFC's `CCmdUI`: Enable, SetCheck, SetText). Ported for preservation in `mech3/debug_dialogs` and checked against the
+exe in `test_debug_dialogs.py` (12,028 cases); nothing calls them.
+
+| Item (id) | Command | Update |
+|---|---|---|
+| Video: Fullscreen (40014) | 0x00483150 flips the app's +0x1c7 | 0x00483170: on only with a 3D card whose device is "Primary Display Driver"; checked by +0x1c7 |
+| Video: Direct 3D (40071) | 0x00483620: the device pick, `restore_video(no card, pick)` 0x0047fe10 | 0x00483640: off with no devices; checked with a card; text message 0x277 with the card's name, else 0x278 |
+| Video: 320 x 240 (40069), 640 x 480 (40067) | 0x004834a0 / 0x00483500: video mode 3 / 5 (0x0047fc10) | 0x004834b0 / 0x00483510: off with a card (the 320's also unchecked; the 640's keeps its mark); checked in its mode |
+| Video: Texture LOD (40075..40079), Audio: Sound LOD (40080..40082), Control: Auto Center (40072), Other: Heat Tracking (40083) | no handler anywhere in the exe | none (MFC greys such an item) |
+| Audio: Play CD Tracks (40063) | 0x005ac5c0, a bare `ret` | 0x00483600: checked and off |
+| Control: Joystick (40016) | 0x00483200: use_joystick flipped (0x0040d070) | 0x00483230: checked when on |
+| Other: Third Person View (40055) | 0x00483550 flips +0x1b3 | 0x00483570; nothing else reads +0x1b3 |
+| Other: Enable AI (40039) | 0x00483310 flips +0x1b2 | 0x00483330; the mission start's CL (mission-start.md) |
+| Other: Invincible (40070) | 0x004835a0 flips +0x1b8 ([0x00608e40], applied at spawn; damage.md) | 0x004835c0 |
+| Reset Options (40051) | 0x004835f0: the app's defaults (0x0047fb80) | |
+| (no item) 40058..40062, 40065 | 0x00483390..0x004833e0: one of +0x1ac..+0x1b1 cleared | 0x004833f0: always checked |
+| (no item) 40066 | 0x00483400: all six cleared at once | 0x00483410: text message 0x274 |
+| (no item) 40037 | 0x00483430: Select Mech, the pick the default mech (+0x198) | 0x00483460: text message 0x276 with the mech |
+
+The six bytes +0x1ac..+0x1b1 are set to 1 by the defaults; no read of them by address was found outside these
+handlers, so whatever they once switched is likely gone. **The Game menu** (S9b, 2026-11-14; `DebugStartHooks`, test_debug_start.py: 207 cases). Every start first asks
+0x00480420 whether the install has the renderer's files (InstallOptions & 0xff with a 3D card, & 0xff00 without;
+else message 0xf42 or 0xf41 in a box) and does nothing on a no. Start (104, 0x00483100) goes to the main menu. The
+campaign jumps (40085..40104, and 40114 in no menu, which asks for campaign 4 mission 7 and gets 6 by 0x00478a40's
+clamp; 0x00483720..0x00483e20) start the
+"DefaultPlayer" pilot on that mission (0x00478a40) and put mechs in its store with message 0xf20's configuration
+(0x004836e0): the Bushwacker (3) alone for the first mission, then by operation the Owens (11), Firefly (8),
+Strider (14), Shadow Cat (13), Blackhawk (2), Orion (10) and Puma (12), up to seven; 40090 selects the
+campaign game again, and campaign 3 mission 5 also gets weapon 0x20 (tech 3). Training 1..4 (0x00483e80..0x00483f70)
+and the dev levels 7 and 8 (40073, 40074) use a pilot named "Default Player", with a space; the levels put the
+default mech (+0x198) in the lab game's slot. 40112 (0x004840c0) is the lab itself with mech 3, through 0x0047ff60.
+40113 and 40115 are Start, then the network flag on (0x0047fc40) or Instant Action reopened (0x0047fc20). Ghidra
+made no function of these or of several Options handlers; they are hand-listed for the audit in
+tools/analysis/port_audit_extra.tsv.
+
+**Select Mech** (156, 0x00432c60; debug command 0x84 and 40037): a list of the 19 mechs' names (0x00432d30, a null
+name skipped, each row's data its number), the first selected; DoModal (0x00432df0, between the GDI flip 0x00577340
+and the keys' reset 0x0051a300); OK gives the row's number (0x00432da0), Cancel -1. The current mech's number is
+passed in and never read.
+
+**Vehicle Select** (143, 0x004a3550; debug command 0x8a): a combo of zEntity's mechs (0x004af000: vt+0x2c a vehicle,
+vt+0x40 a mech), each by its entity's name, the second selected. The row selected when the window closes is kept
+(0x004aefb0) and taken on any DoModal result but 0, so Cancel switches too; the caller then runs the entity's
+vt+0x108. With fewer than two mechs nothing is selected and the exe calls through an unset pointer (fixes.md).
+
+**Camera Properties** (106, 0x0040bb00, over the view's camera mode +0x58; debug command 0x8f): the distance, the
+offset (+0x18), its rotation (+0x08) as three angles in degrees (0x00525740 then 0x00523bc0), the catch-up, vary and
+factor rates. OK writes them back, the offset normalised when its box is ticked (0x004020d0), and the rotation rebuilt
+from the angles (0x00525340, given the first two the other way round, which is that function's order: OK with no
+change keeps the rotation; checked through the probe, 2026-11-14).
 
 ## The entry and the exit
 
@@ -132,7 +187,7 @@ the menu's first (none in the main menu); the panel's layer updated
 (0x00403140); 0x9c held calls the empty trace; then, up or not, the net
 editor's frame 0x00404290 (nothing without a net editor).
 
-### The pointer (ours, 2026-11-11; Owen's playtest: "there's no cursor")
+### The pointer (ours, 2026-11-11; the playtest: "there's no cursor")
 
 The exe draws no pointer in the editor: the lit row is the pointer. The
 mouse is held as in any mission and its counts move the game's mouse
@@ -211,7 +266,7 @@ object's records in memory (0x004bef80 -> 0x004dc2b0; deleted nodes through
 0x004da7e0 (slot +0x14; 0x004db8d0, a node), but nothing found calls them.
 They need a FILE*, the exe has no `_fdopen`, and every `fopen` for writing
 is something else: the controls (0x00411e60), location.zrd (0x004a37a0),
-stdout (0x00575b00, `freopen`), a zbd save (0x004fe8e0, debug path 0x592423,
+stdout and stderr (0x00575b00, `freopen` to mech3.out / mech3.err at every start; screenshots.md), a zbd save (0x004fe8e0, debug path 0x592423,
 not traced further). Pirate's Moon is the same
 (0x004c4160, stub 0x0051a4d0), and its writer 0x004ecaa0 adds `via` and
 `static_mfb`. So by this reading an edit in the release lasts until the file object goes;
@@ -438,7 +493,14 @@ AI net's nodes answer in `game_editor_net`), so it is engine code, not AI.
   start and 1.75 radii back from the end, pointing to the end) for every
   link, and against (0x0058dfd0, the same from the other end) for both-way
   ones. A head is a chevron of three points (0x0058d9a0) that the line draw
-  closes into a triangle when its node shows.
+  closes into a triangle when its node shows. The mouse hits a head inside
+  its triangle: the against pair by 0x0058d6b0, the along pair by 0x0058d3c0
+  (the same test facing the other way, its first head by the start's radius).
+  The along arrow's constructor gives it the base hit (vtable 0x005cf1d0),
+  but the link's set-up (0x0058c276), the cursor's line (0x0058e4fb) and the
+  links' copy (0x0058f49c) give it 0x005cf050, so every live link's along
+  heads can be pressed. Ported 2026-11-14 (S7a); until then the port's along
+  arrows kept the base hit and their heads could not be pressed.
 - **Colours** (0x00579370, each view sets them): circles red, green under
   the mouse, yellow picked; a link's line green under the mouse, yellow
   pressed, else blue when its ends see each other (the world's segment query
@@ -477,6 +539,12 @@ AI net's nodes answer in `game_editor_net`), so it is engine code, not AI.
   point through the world from the camera's near plane to its far one, the
   nearest crossing (0x004eece0), or the far end when nothing is crossed,
   kept on the stealth's overlay (the image's +0xbc) for vt+0xf8.
+- **A mech's vt+0xf8** (0x0041cee0; S21, `Engine::view_pick`, preserved, unwired): when the mech is the one the
+  player's view is on ([0x005f4c8c] +0x64), its pilot HUD's (0x00430aa0 on its +0x684) pick point, the HUD's
+  +0x1d48: copied into the caller's three floats (that pointer returned) or the HUD's own address; 0 otherwise. So
+  the editor's frame and New Node would have taken the crosshair's ground point when the view was on a mech; the
+  port's editor runs with the view on the stealth object only. `test_s21_preserve.py`: 600 picks (the viewed mech or
+  another, no HUD, out given or not) identical.
 - **Not yet** (at 3b; the record cache came with 4a, below): a moved or
   linked node was not in the save; the frame's pixel-doubled branch (0x0040d4b0: the
   projection on the half window) is not the port's (no doubling).
@@ -484,8 +552,8 @@ AI net's nodes answer in `game_editor_net`), so it is engine code, not AI.
 Tests: test_net_view.py (a link between two marks against the exe on
 random cameras, clips and ends in front, behind, past the far plane and off
 screen, all nine pairs of end states: the marks' steps, the cuts, the
-direction, both arrow pairs, the circles' place and hits, the back arrows'
-hits; bit for bit at 24 bits; at 53 the floats a few ulps apart and 6 of
+direction, both arrow pairs, the circles' place and hits, the back and
+ahead arrows' hits; bit for bit at 24 bits; at 53 the floats a few ulps apart and 6 of
 the 600 cases' drawn points a pixel off, none of their states, flags or
 hits); `net_view_links_and_picks` (the links' kinds and makers, the window,
 press, release with and without shift, the hand-over, shift-click);
@@ -632,7 +700,7 @@ editor not stepped, Open opening nothing.
 In the release Node Params (0x00403710 -> the node's vt+0x90, 0x004c7190 ->
 0x004c7840) opens template 180, "Node Parameters", modeless, with OK and
 Cancel and nothing else, and never hands it the node: 0x004c7820 calls
-0x004bf620, an empty function. Owen's call (2026-11-09): build it as it was
+0x004bf620, an empty function. Decided (2026-11-09): build it as it was
 meant to work, as ours (`upgrades/editor/node_params`).
 
 The first pick's record is a form (S7b: drawn by ImGui; until then the
@@ -665,7 +733,7 @@ N selected nodes" as Move Node says), yaw 0, a Team ID and Friend, Foe or
 Other. On OK it builds an aiv record (0x004df6a0) and hands it to 0x004e0540
 -> 0x004671d0, which returns 0, so the "Entry for %s on net %d is %s" path,
 the reader's reload and the vehicle's making (0x004e0680, 0x0049fce0) never
-run: nothing is made or written. Owen's call (2026-11-09): as it was meant
+run: nothing is made or written. Decided (2026-11-09): as it was meant
 to work, as ours (`upgrades/editor/add_vehicle`).
 
 A mission makes a vehicle at its start for every aiv.zrd record but the
@@ -700,6 +768,48 @@ test_aiv_add_mech3ax.py (in every MW3 reader archive with an aiv.zrd, a
 record of each type its records have added as Add vehicle adds it: 240 in 48
 archives read by mech3ax's unzbd exactly as written, after every shipped
 record, every other member the same). Breaks: the tags dropped, a wrong team.
+
+**The release's, ported** (S10, 2026-11-14; `mech3/node_vehicle_dlg`, test_node_vehicle.py: 2,498 cases against
+the exe, 7 breaks; node_vehicle_types_are_the_mechs_then_vehicle_zrd_records). Unwired: the editor runs ours.
+- The list (0x0049d350) is made once per run: the 19 mechs' names, then vehicle.zrd's record names; the combo puts
+  "None" first (0x0049d710), whose data is null, and starts on it.
+- A team is the packed number of team_number_of (5 bits a team): 0x0049d810 turns it into a mask and back, and the
+  side is Friend when the player's mech's friend mask (+0xc4) has it, Foe when its foe mask (+0xc8) does, else
+  Other. The Friend, Foe and Other buttons (0x0049d8d0, 0x0049d920, 0x0049d970) set the team to the lowest one of
+  that side (Other: the lowest in neither), -1 with none; typing a team (0x0049d9e0) sets the side again.
+- Closing (0x0049d7b0) keeps the chosen row's data and turns the yaw into radians.
+- 0x00403820 goes on for any DoModal result but 0 with a type chosen, Cancel too: the net is the editor's compiled
+  one, or built again (0x004bd340, 0x004be670), else "Could not locate the net"; the record (0x004e0540 ->
+  0x004df6a0: the net's id, x, y, z, yaw, team over the defaults) goes to 0x004671d0, which returns 0, so nothing
+  after it runs.
+
+## Conform (template 152, never opened; S10, 2026-11-14)
+
+Template 152 has a Conform button (control 1051) whose handler 0x0049d140 runs 0x00404090 on the dialog's edit
+(+0x64): each element of the edit's list, the last first, through 0x00403ec0, which asks the ground under the
+element (0x004edab0 down from FLT_MAX at its x, z) and takes the nearest surface at or below its height and the
+nearest at or above. It goes 0.5 over the one below (halfway between when the one above is nearer than 1), or, with
+none below, 0.5 over the one above; it moves (vt+0x2c, then vt+0x38, and the edit marked changed at +0x138) only
+when that is more than 0.1 off. Nothing constructs template 152, so it never runs. Ported for preservation,
+unwired (`mech3/editor_conform`, in test_node_vehicle.py: 400 random nets, 3 breaks).
+
+## The node dialog (template 154, its class gone; S11, 2026-11-14)
+
+Template 154 ("Dialog") shows one element of an AI net: Net (1014, a znet object's id), Node (1015) "of" (1109,
+the net's count), Position (1011..1013, read only), two list boxes, "To" (1108) and "From" (1110), OK and Update
+(1051). Its class is not in the release: no constructor, vtable or GetMessageMap is left, only its message map
+(0x005cd368, over CDialog's: one entry, 1051 -> 0x004d9f30) and what that handler calls. Update reads the edits
+(UpdateData), finds the net by its id (0x0058b160) and its element Node (0x0058b060; a number past the end gives
+element 0's miss, the null step in a compiled net), and when both are there (0x004d9ed0): the position is the
+element's way point (vt+0x1c) and the count the net's (0x004d9d80); the list at +0xa4 (shown as To) gets the number
+in the net of each element it links to (vt+0x04, vt+0x58; links to nothing in the net are left out), the list at
++0x64 (From) the number of each element of the net that has a link to it (vt+0x0c) (0x004d9dc0); then the fields
+are shown (UpdateData(FALSE)). Which list is which control is inferred: the data exchange that tied them is gone.
+The elements an AI net holds are a compiled net's steps, a net file's nodes, a region's edges (no links, its
+point) or a 105 net's nodes; the port asks each its own way (`mech3/net_node_dlg`, unwired). FIX (A): an element
+number that finds nothing, or an empty slot in the From walk, is skipped, where the exe reads through null; FIX
+(bug): a 105 node's position is its place, where the exe's way point asks a bare `ret` (0x00409fc0) and reads the
+vtable still in the register. In test_net_links.py against the exe (2,000 updates).
 
 ## The tree view (S5 sitting 4, 2026-11-09)
 
@@ -764,7 +874,7 @@ mod's copy:
 - *The archive* (`archive_with_entry`): the entries in their order, each
   other one's bytes, name, comment and file time as they were, the table and
   version 1 after them.
-- *Where* (Owen's rule through the lead, 2026-11-09; `editor_mod`,
+- *Where* (the rule through the lead, 2026-11-09; `editor_mod`,
   `save_archive_edit`): never a folder the editor did not make. The archive
   is the one the game finds (a mod's copy first); its edits go into an editor
   mod of their own, `mods/<source mod's name> edits` (`editor edits` for the
@@ -796,7 +906,7 @@ every node's place and links the same; c1m1's edits as saved). Breaks: a
 property dropped, a table comment lost, a foreign folder reused, no .bak, the
 mod placed last, and (mech3ax) a re-encoded archive given as unedited.
 
-## The way in (Owen, 2026-11-09)
+## The way in (2026-11-09)
 
 The editor is reached only through the MODS screen:
 - **MODS -> EDITOR:** a mod's or custom campaign's mission, opened with the
@@ -826,7 +936,7 @@ The editor is reached only through the MODS screen:
     menu's CAMPAIGN, editor_reachable is false and Shift+F12's command opens
     nothing.
 
-## The way in from MODS (Owen, 2026-11-09; built 2026-11-09)
+## The way in from MODS (2026-11-09; built 2026-11-09)
 
 How a modder reaches the editor (`upgrades/editor/mods_edit`, the MODS
 screen's `edit` and `edit_start`, the program's start in app_engine.cpp).
@@ -834,7 +944,7 @@ screen's `edit` and `edit_start`, the program's start in app_engine.cpp).
 - **The MODS page offers no way in to edit the original campaign**: no row
   for it there. That is the whole rule: nothing stops anyone changing the
   originals who sets out to (no tamper traps, no read-only marks, no refusing
-  an edited install; Owen, 2026-11-09). Shift+F12 in play stays as the
+  an edited install; 2026-11-09). Shift+F12 in play stays as the
   developers left it (`--debug-camera`), its save still going to "editor
   edits" (The save, below), and editing files by hand stays open.
 - **New maps are zStudio's job.** Modders bring them in by ADD MOD or by
@@ -855,9 +965,9 @@ screen's `edit` and `edit_start`, the program's start in app_engine.cpp).
   editor came from it (not to the mission). Replaced 2026-11-11: the exit
   goes on with the mission in play (The switch, below).
 
-### The switch (Owen, 2026-11-11, playtest W2)
+### The switch (2026-11-11, playtest W2)
 
-Owen pressed the pause's EDITOR with the editor up: it closed the editor,
+Pressing the pause's EDITOR with the editor up: it closed the editor,
 which then left the mission for MODS, and that MODS screen took no clicks
 on his PC (not reproduced on the Mac: the hidden program on the same path
 comes back to a MODS screen that takes real mouse events). His decision:
@@ -909,16 +1019,16 @@ net_01 moved and saved into `mods\ed\zbd\c1\readerm1.zbd`, the old file as
 the pause's QUIT back on MODS with the original pilot). Breaks: the save into the side folder, no editor on the
 first frame, MODS not opened again.
 
-## Our modding dialogs (planned; a sketch for Owen, 2026-11-09)
+## Our modding dialogs (planned; a sketch, 2026-11-09)
 
-Owen's direction: modders never have to edit a file. Each major modding
+The direction: modders never have to edit a file. Each major modding
 feature gets a basic dialog in the Battlesport editor (a form drawn by
 ImGui, as the net editor's dialogs are since S7b), marked ours, in
 `src/upgrades/editor/`. Each writes the same files a modder would write by
 hand (mod.txt rows, reader entries, per-def animation JSON, mech3ax JSON)
 into the mod being edited, so a file-edited mod and a dialog-made one are
 the same thing, and the original reads whatever it would read of either.
-Nothing here is built; it is for Owen to look over first.
+Nothing here is built; it is for a decision: look over first.
 
 **Where they live.** On the MODS screen, EDIT on a mod lists, above its
 missions, a few rows of ours: NEW WEAPON, NEW MECH VARIANT, EFFECTS AND
@@ -961,7 +1071,7 @@ does not offer them: they write into a mod, and only MODS's EDIT names one.
 
 ### 1a. New Weapon on EDIT WEAPONS (built 2026-11-10: main fields, then effects and sounds)
 
-Owen's calls (2026-11-09): it opens only from MODS → EDITOR, not by
+Decided (2026-11-09): it opens only from MODS → EDITOR, not by
 Shift+F12; the main fields come first, the effects and sounds in a second
 sitting. Built in `upgrades/editor/new_weapon` with its tips in
 `help_weapons.cpp`.
@@ -1115,7 +1225,7 @@ On dev 1's per-def design (modding.md, Animations a def at a time):
   a checksum list inside (modding.md, the planned step 8), the same archive
   ADD MOD takes back in.
 
-**Order, if Owen agrees**: 1 (new weapon), then 4 (campaign list, small),
+**Order, once agreed**: 1 (new weapon), then 4 (campaign list, small),
 then 2 (mech variant), then 5 (pack), then 3 (effects, the largest, waiting
 on the per-def loader).
 
@@ -1563,7 +1673,8 @@ editor's +0x3f8, found by 0x004d93d0). With none, it shows the editor's own
 spare entry (+0x3fc), which nothing else reads (0x004bb360).
 
 **The valve list** (1176, sorted, typed into):
-- **Its items** are every valve by name (0x004bb300 over [0x0060b504]).
+- **Its items** are every valve by name (0x004bb300 over [0x0060b504], each through the functor 0x004bb2e0 holding the
+  combo; a valve without a name goes in as "", FIX (A): the exe hands the combo null).
 - **A pick** is CBN_SELCHANGE (0x004b9f80): the page gathered, then
   0x004bb470, then the page shown again. CBN_SELENDOK (0x004b9fa0 ->
   0x004bb390) does the same unless the item is the valve already shown.
@@ -1578,7 +1689,8 @@ spare entry (+0x3fc), which nothing else reads (0x004bb360).
   the list's pick; Win32's own matching while typing is not modelled.
 
 **The region list** (1177, sorted, typed into):
-- **Its items** are every region (0x004bb620 over [0x0060b3f4]).
+- **Its items** are every region (0x004bb620 over [0x0060b3f4], each through 0x004bb5f0: its vt+0x1c name).
+  Both fills in test_vehicle_lists.py against the exe (487 fills of random names, case-equal ones among them; 2 breaks).
 - **Read back** (0x004bb680, after the fields): the picked item's region by
   name (0x004c5d20). Else a typed name other than "0" finds the region or
   reads it from its file (0x004c5c00) and fills the list again. Else none.
@@ -1666,7 +1778,7 @@ The exe keeps Apply only in aiv.zrd's record cache and in the running brain
 
 ## Mission settings (2026-11-11)
 
-Ours (`upgrades/editor/mission_settings`; Owen: "salvage can be a mission-level setting"): the main menu's one
+Ours (`upgrades/editor/mission_settings`; "salvage can be a mission-level setting"): the main menu's one
 blank row is MISSION SETTINGS, a form for the mission that is open, reached as New Weapon is (only in a mission
 opened from MODS; elsewhere the line under the menu says so). One setting for now, "salvage chance": how many
 times in 100 a kill's salvage is offered in this mission (modding.md, The salvage chance), empty for none of its
@@ -1760,7 +1872,7 @@ Tests:
 
 ## The editor's help (ours, 2026-11-09)
 
-Owen asked (through the lead) for help in the game and on GitHub, from one
+Asked for: help in the game and on GitHub, from one
 source so the two cannot drift.
 - **The tables** (`upgrades/editor/help.h`) sit beside the forms' models:
   help_menus.cpp (both menus' rows, Teleport, Save as's box), help_weapons.cpp
@@ -1801,7 +1913,7 @@ source so the two cannot drift.
 
 ## Dear ImGui for the editor's dialogs (lead, 2026-11-09)
 
-Owen: the editor's dialogs need not imitate MFC. The lead's call is Dear
+The editor's dialogs need not imitate MFC. The lead's call is Dear
 ImGui (MIT, source only, with an SDL3 platform backend and an SDL_GPU
 renderer backend). It is used for the Battlesport editor's dialogs and for
 our modding dialogs. The game's own menus stay zTwoD.
@@ -2012,7 +2124,7 @@ reversing); the speed step 0x004a2b10 (ported); the move on the horizontal
 plane; then the four platform points' ground (0x004a2190), the highest plus
 +0x88 of the motion block, pitch and roll 0: a level sled above the ground.
 
-## The port, in sittings (agreed 2026-10-31; scope set by Owen 2026-11-01)
+## The port, in sittings (agreed 2026-10-31; scope set 2026-11-01)
 
 About 140 unported functions for S1..S6 and about 200 (5,500 lines of
 pseudocode) for the vehicle editor.
@@ -2068,7 +2180,7 @@ pseudocode) for the vehicle editor.
    ported: the first is read only by the editors (S5 on), the second writes
    into the debug lines, which the release never shows.
 
-**After Pirate's Moon is finished (Owen, 2026-11-05):** MW3's version on `main`,
+**After Pirate's Moon is finished (2026-11-05):** MW3's version on `main`,
 PM's differences on `pm` (its zainetedit.cpp changed: 35 changed functions, 85
 new):
 

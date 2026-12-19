@@ -36,7 +36,8 @@
               "motion",
               "effect",
               "voice",
-              "icon"
+              "icon",
+              "cockpit"
             ]
           },
           "slot": {
@@ -133,6 +134,18 @@
                   "green",
                   "yellow",
                   "grey"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "cockpit"
+              },
+              "slot": {
+                "enum": [
+                  "hud"
                 ]
               }
             }

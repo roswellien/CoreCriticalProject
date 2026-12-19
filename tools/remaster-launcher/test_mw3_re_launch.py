@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import PureWindowsPath
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class Mw3ReLaunchPlanTests(unittest.TestCase):
@@ -1304,6 +1304,100 @@ class NativePreviewPlanTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--cc-mech-headlights") + 1:][:2],
                          [str(resources / "stock-headlights.bin"), str(bindings)])
         self.assertEqual(result["skipped_packs"], [])
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_replacement_headlights_use_the_winning_verified_close_mesh(self):
+        import hashlib
+        from pathlib import Path
+        from build_stock_headlights import DEFAULT_PLACEMENTS, build_catalog
+
+        environment = self.lighting_environment_pack()
+        runtime = Path(self.root, "runtime")
+        stock = runtime / "resources" / "stock-headlights.bin"
+        stock.parent.mkdir(parents=True)
+        stock_bytes = build_catalog()
+        stock.write_bytes(stock_bytes)
+        bindings = Path(self.root, "headlights.txt")
+        bindings.write_text("CC_MW3_HEADLIGHTS_V1\n42 -1\n", encoding="ascii")
+        original = json.loads(DEFAULT_PLACEMENTS.read_bytes())["orion"]["original"]["lamps"][0]
+        lamp = dict(original, space="mesh_batch", attachment="0", range=64)
+        model = {"id": "orion", "backend": "native", "status": "runtime-ready",
+                 "environment": {"MW34_ORION_MESH": "payload/mesh0.bin",
+                                 "MW34_ORION_TEXTURES": "payload/tex0.bin"}}
+        stock_pack = self.model_pack("stock-first", [model])
+        with_mounts = dict(model, replacement_headlights={
+            "mesh_sha256": hashlib.sha256(b"x").hexdigest(), "lamps": [lamp]})
+        lamp_pack = Path(self.model_pack("with-mounts", [with_mounts]))
+        registry = lamp_pack / "models/models.json"
+        pin = lambda data: dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        manifest_file = lamp_pack / "pack.json"
+        manifest = json.loads(manifest_file.read_bytes())
+        manifest["native_payload"]["required_capabilities"] = {"mech-headlights": 2}
+        manifest["files"] = {"models/models.json": pin(registry.read_bytes()),
+                             "payload/mesh0.bin": pin(b"x")}
+        manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+        request = self.request(model_packs=[str(lamp_pack)], environment_packs=[environment],
+                               dynamic_lighting=True, headlights=True, replacement_headlights=True,
+                               headlight_bindings=str(bindings), stock_headlight_catalog=str(stock))
+        request["runtime_root"] = str(runtime)
+        request["executable"] = str(runtime / "bin" / "mw3.exe")
+        output = self.plan(request)
+        self.assertTrue(output["ok"], output)
+        argv = output["argv"]
+        catalog = Path(argv[argv.index("--cc-mech-headlights") + 1]).read_bytes()
+        self.assertEqual(catalog[:12], b"MWHDLT2\0" + (19).to_bytes(4, "little"))
+        self.assertEqual(catalog[12:len(stock_bytes)], stock_bytes[12:])
+        self.assertEqual(stock.read_bytes(), stock_bytes)
+
+        with Path(argv[argv.index("--cc-mech-headlights") + 1]).open("rb") as reader:
+            returned_argv = self.plan(request)["argv"]
+            self.assertEqual(returned_argv, argv)
+            self.assertEqual(reader.read(), catalog)
+
+        with self.subTest("truncated stock catalog"):
+            stock.write_bytes(stock_bytes[:12])
+            broken = self.plan(request)
+            self.assertNotIn("--cc-mech-headlights", broken["argv"])
+            self.assertIn("mech_headlights", {item["feature"] for item in broken["skipped_packs"]})
+
+        stock.write_bytes(stock_bytes)
+        with self.subTest("catalog write failure"):
+            original = tempfile.NamedTemporaryFile
+            paths = []
+
+            def fail_write(*args, **kwargs):
+                stream = original(*args, **kwargs)
+                paths.append(Path(stream.name))
+                stream.write = Mock(side_effect=OSError(28, "disk full"))
+                return stream
+
+            with patch("tempfile.NamedTemporaryFile", side_effect=fail_write):
+                with self.assertRaises(OSError) as failure:
+                    self.plan(request)
+                self.assertEqual(failure.exception.errno, 28)
+                self.assertEqual(len(paths), 1)
+                self.assertFalse(paths[0].exists())
+
+        second = stock_bytes.index(b"".join(n.to_bytes(4, "little") for n in (1, 0, 64)), 12)
+        stock.write_bytes(stock_bytes[:8] + (1).to_bytes(4, "little") + stock_bytes[12:second])
+        partial = self.plan(request)
+        args = partial["argv"]
+        self.assertEqual(args[args.index("--cc-mech-headlights") + 1], str(stock))
+        self.assertIn("replacement_headlights", {item["feature"] for item in partial["skipped_packs"]})
+        stock.write_bytes(stock_bytes)
+
+        for supports_replacement, packs in ((False, [str(lamp_pack)]),
+                                             (True, [stock_pack, str(lamp_pack)])):
+            request["preview"].update(replacement_headlights=supports_replacement, model_packs=packs)
+            output = self.plan(request)
+            self.assertTrue(output["ok"], output)
+            argv = output["argv"]
+            self.assertEqual(argv[argv.index("--cc-mech-headlights") + 1], str(stock))
+
+        request["preview"]["model_packs"] = [str(lamp_pack)]
+        (lamp_pack / "payload/mesh0.bin").write_bytes(b"y")
+        with self.assertRaisesRegex(ValueError, "fails integrity check"):
+            self.plan(request)
 
     @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
     def test_missing_catalogs_are_reported_and_optional_lights_stay_off(self):

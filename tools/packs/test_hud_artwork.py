@@ -125,6 +125,18 @@ class HudArtwork(unittest.TestCase):
         with patch.object(check_pack, "_schema_problems", side_effect=RecursionError("too deep")):
             self.assertEqual(self.codes(), ["manifest-invalid"])
 
+    def test_registry_too_deep_for_the_schema_walk_is_reported_not_raised(self) -> None:
+        # Stands in for a registry that parses but exhausts the stack in the schema walk.
+        walk = check_pack.json_schema_subset.find_violations
+
+        def deep_registry_walk(value, schema):
+            if schema.get("$id") == "hud-artwork-v1.schema.json":
+                raise RecursionError("too deep")
+            return walk(value, schema)
+
+        with patch.object(check_pack.json_schema_subset, "find_violations", deep_registry_walk):
+            self.assertEqual(self.codes(), ["hud-registry-invalid"])
+
     def test_unreadable_manifest_is_reported_not_raised(self) -> None:
         with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
             self.assertEqual(self.codes(), ["manifest-invalid"])

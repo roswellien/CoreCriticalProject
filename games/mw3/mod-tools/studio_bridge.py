@@ -5,10 +5,15 @@ prints exactly one JSON object on standard output and exits 0 only when `"ok": t
 Errors print `{"ok": false, "context": ..., "message": ...}` and exit non-zero; any
 argparse exit (`-h`/`--help` included) prints the same shape with context `"arguments"`.
 
-Commands (PR 1):
+Commands:
 - `version`: report bridge, Python and Pillow versions.
 - `inspect-source`: extract one LOD's normalized scene JSON to `--geometry-out` and
   return object summaries (name, material, triangle count) on standard output.
+- `convert`: run the converter's convert() on a project into a fresh `--output`
+  directory and return `{ok, output, report}`; a failure reports the innermost
+  field/object context instead of convert()'s wrapper text.
+- `build-pack`: build a complete source with native admission and return its archive.
+- `check-pack`: check an archive against the runtime and stock installation.
 
 Inputs stay read-only; Blender runs offline with scene auto-execution disabled.
 """
@@ -16,6 +21,8 @@ Inputs stay read-only; Blender runs offline with scene auto-execution disabled.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import platform
@@ -62,7 +69,7 @@ def _configure_import_paths() -> None:
 _configure_import_paths()
 
 try:
-    from mech_model_converter import ConversionError, core  # noqa: E402
+    from mech_model_converter import ConversionError, convert, core  # noqa: E402
     from mech_model_converter.data import (  # noqa: E402
         Budget, fields, matrix, read_json, require)
     from mech_model_converter.glb import Glb  # noqa: E402
@@ -115,6 +122,39 @@ def split_error_message(text: str, default_context: str = "bridge") -> tuple[str
         if context:
             return context, message
     return default_context, text
+
+
+# convert()'s per-LOD handler wraps inner failures as "LOD <n> (<source>): ...";
+# only that wrapper carries the LOD number in parentheses.
+LOD_WRAPPER_PREFIX = re.compile(r"^LOD (\d+) \(")
+LOD_CONTEXT_PREFIX = re.compile(r"^LOD \d+")
+
+
+def _innermost_conversion_error(error: ConversionError) -> ConversionError:
+    """Walk the __cause__ chain down to the innermost ConversionError."""
+    innermost = error
+    while isinstance(innermost.__cause__, ConversionError):
+        innermost = innermost.__cause__
+    return innermost
+
+
+def unwrap_convert_error(error: ConversionError) -> ConversionError:
+    """Unwrap convert()'s wrapper so Mod Studio sees the context the error names.
+
+    convert() re-wraps every inner error as "project <file>: ..." or
+    "LOD <n> (<source>): ...", keeping the original as __cause__. Mod Studio routes
+    an error by the field or object its context names, so use the innermost
+    ConversionError's text. When that text has no "LOD <n>" prefix but the wrapper
+    was the per-LOD one, keep the wrapper's LOD number as a "LOD <n>, " prefix,
+    giving "LOD <n>, object X, primitive i: ..." or, for a bare GLB node label,
+    "LOD <n>, <label>: ...".
+    """
+    innermost = _innermost_conversion_error(error)
+    text = str(innermost)
+    wrapper = LOD_WRAPPER_PREFIX.match(str(error))
+    if wrapper is not None and LOD_CONTEXT_PREFIX.match(text) is None:
+        text = f"LOD {wrapper.group(1)}, {text}"
+    return ConversionError(text)
 
 
 def _pillow_version() -> str | None:
@@ -430,6 +470,71 @@ def inspect_source(
     }
 
 
+def convert_project(
+    project_path: Path,
+    output: Path,
+    *,
+    blender: Path | None = None,
+) -> dict[str, Any]:
+    """Convert both LODs with the converter's convert() into a fresh output directory.
+
+    The converter owns validation and publication; the bridge only unwraps its
+    error contexts (see unwrap_convert_error) and reports the published paths.
+    """
+    try:
+        convert(project_path, output, blender=blender)
+    except ConversionError as error:
+        raise unwrap_convert_error(error) from None
+    # Report the path as Mod Studio passed it (absolute, links not expanded): the client
+    # compares it with the path it asked for, as inspect-source does.
+    output_directory = Path(output).absolute()
+    return {
+        "ok": True,
+        "output": str(output_directory),
+        "report": str(output_directory / "report.json"),
+    }
+
+
+def build_pack(source: Path, output: Path, runtime: Path, install: Path) -> dict[str, Any]:
+    """Build a complete mech while keeping tool diagnostics off bridge stdout."""
+    diagnostics = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
+            import complete_mech_builder
+
+            archive = complete_mech_builder.build_complete_mech(
+                source, output, native_runtime=runtime, stock_root=install
+            )
+    except Exception as error:
+        if diagnostics.getvalue():
+            raise RuntimeError(f"{error}\n{diagnostics.getvalue()}") from error
+        raise
+    return {"ok": True, "archive": str(Path(archive).absolute())}
+
+
+def check_pack(pack: Path, runtime: Path, install: Path) -> dict[str, Any]:
+    """Check one pack; argparse exits and diagnostics still obey the JSON transport."""
+    diagnostics = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
+            import pack_checker
+
+            try:
+                exit_code = pack_checker.main(
+                    ["--runtime", str(runtime), "--install", str(install), "--", str(pack)]
+                )
+            except SystemExit as error:
+                exit_code = 0 if error.code is None else error.code
+    except Exception as error:
+        if diagnostics.getvalue():
+            raise RuntimeError(f"{error}\n{diagnostics.getvalue()}") from error
+        raise
+    checker_output = diagnostics.getvalue()
+    if exit_code != 0:
+        raise RuntimeError(checker_output or f"pack checker exited with code {exit_code}")
+    return {"ok": True, "pack": str(Path(pack).absolute()), "message": checker_output}
+
+
 def build_parser() -> _BridgeParser:
     """Create the CLI argument parser for bridge commands."""
     parser = _BridgeParser(prog="studio_bridge.py", description=__doc__.splitlines()[0])
@@ -445,6 +550,25 @@ def build_parser() -> _BridgeParser:
     inspect_parser.add_argument("--lod", type=int, required=True)
     inspect_parser.add_argument("--blender", type=Path, default=None)
     inspect_parser.add_argument("--geometry-out", type=Path, required=True)
+
+    convert_parser = subparsers.add_parser(
+        "convert",
+        help="convert both LODs of a project into a fresh output directory",
+    )
+    convert_parser.add_argument("--project", type=Path, required=True)
+    convert_parser.add_argument("--output", type=Path, required=True)
+    convert_parser.add_argument("--blender", type=Path, default=None)
+
+    build_pack_parser = subparsers.add_parser("build-pack", help="build a complete mech pack")
+    build_pack_parser.add_argument("--source", type=Path, required=True)
+    build_pack_parser.add_argument("--output", type=Path, required=True)
+    build_pack_parser.add_argument("--runtime", type=Path, required=True)
+    build_pack_parser.add_argument("--install", type=Path, required=True)
+
+    check_pack_parser = subparsers.add_parser("check-pack", help="check a complete mech pack")
+    check_pack_parser.add_argument("--pack", type=Path, required=True)
+    check_pack_parser.add_argument("--runtime", type=Path, required=True)
+    check_pack_parser.add_argument("--install", type=Path, required=True)
     return parser
 
 
@@ -465,6 +589,12 @@ def main(arguments: list[str] | None = None) -> int:
                 args.geometry_out,
                 blender=args.blender,
             )
+        elif args.command == "convert":
+            payload = convert_project(args.project, args.output, blender=args.blender)
+        elif args.command == "build-pack":
+            payload = build_pack(args.source, args.output, args.runtime, args.install)
+        elif args.command == "check-pack":
+            payload = check_pack(args.pack, args.runtime, args.install)
         else:
             raise _BridgeArgumentError(f"unknown command: {args.command}")
     except _BridgeArgumentError as error:

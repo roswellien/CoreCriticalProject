@@ -262,10 +262,13 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
             "Captured normal pixels mismatch");
     require(captured->ranges()[0].height_binding != nullptr &&
                 captured->ranges()[0].height_binding->image != nullptr &&
-                captured->ranges()[0].surface_parameters[0] == 0.65f &&
+                captured->ranges()[0].height_binding->material.roughness == 0.65f &&
+                captured->ranges()[0].surface_parameters[3] == 0.0f &&
                 captured->ranges()[2].height_binding != nullptr &&
-                captured->ranges()[2].surface_parameters[0] == 0.8f,
-            "Captured height binding or surface parameters missing");
+                captured->ranges()[2].height_binding->image != nullptr &&
+                captured->ranges()[2].height_binding->material.roughness == 0.8f &&
+                captured->ranges()[2].surface_parameters[3] == 0.0f,
+            "Captured height binding missing or changed baseline lighting");
     require(Hook::validate_captured_original_rigid(*renderer, *captured),
             "Fresh capture failed producer validation");
     require(!Hook::validate_captured_original_rigid(*other_renderer, *captured),
@@ -461,7 +464,8 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
         (void)cc_mw3_re::admit_native_ground_height(base_target, input, budget);
       } catch (const std::runtime_error &error) {
         selected_identity_rejected = std::string_view(error.what()) ==
-                                     "Native ground source identity/epoch mismatch";
+                                     (rig.node.source_asset ? "Native ground source identity/epoch mismatch"
+                                                            : "Native ground source owner mismatch");
       }
       const auto scene_after = renderer->scene_binding_statistics();
       require(selected_identity_rejected && !rig.model.render_geometry &&
@@ -507,12 +511,12 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
           r.node.source_asset = std::make_shared<zcls::SourceAsset>(*r.source_asset);
         },
         "Node/model source_asset owner mismatch did not reject");
-    expect_capture_throws(
-        [](RigFixture &r, ::platform::prepared::MaterialTarget &) {
+    expect_known_unselected(
+        [](RigFixture &r) {
           r.node.source_asset.reset();
           r.model.world_source_asset.reset();
         },
-        "Missing source owner for selected raw model slot did not reject");
+        "Unproven raw slot collision did not retain ordinary capture without height");
     expect_capture_throws(
         [](RigFixture &, ::platform::prepared::MaterialTarget &t) {
           t.polygon_materials[2] = "wrong_name";

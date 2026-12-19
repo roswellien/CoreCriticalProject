@@ -12,10 +12,12 @@
 #include <cfenv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/menu_sprites.h"
@@ -70,8 +72,30 @@ bool SdlWindow::init(bool hidden_for_good, SDL_Window* adopt, RendererBackend ba
 #if defined(MW3_HAVE_SPIRV)
   formats |= SDL_GPU_SHADERFORMAT_SPIRV;
 #endif
-  device_ = SDL_CreateGPUDevice(formats, false, nullptr);
+  // MW3_GPU_DEBUG=1 (ours): the backend's validation (the D3D12 debug layer, Vulkan's validation layers, Metal's
+  // checks) where the system has it, its findings in the log; for players' graphics reports, never on by default.
+  const char* debug_env = std::getenv("MW3_GPU_DEBUG");
+  const bool debug = debug_env && *debug_env && std::strcmp(debug_env, "0") != 0;
+  device_ = SDL_CreateGPUDevice(formats, debug, nullptr);
+  if (!device_ && debug) {
+    std::printf("mw3: GPU: no device with validation (%s); without it\n", SDL_GetError());
+    device_ = SDL_CreateGPUDevice(formats, false, nullptr);
+  }
   if (!device_) return std::fprintf(stderr, "mw3: SDL_CreateGPUDevice: %s\n", SDL_GetError()), false;
+  // Which card and driver (ours, issues #2, #5, #17): a player's log says what the game draws with.
+  const SDL_PropertiesID gp = SDL_GetGPUDeviceProperties(device_);
+  auto prop = [gp](const char* name) {
+    const char* v = gp ? SDL_GetStringProperty(gp, name, nullptr) : nullptr;
+    return std::string(v && *v ? v : "?");
+  };
+  // Named apart from the function's own backend (Core Critical's renderer choice).
+  const char* sdl_driver = SDL_GetGPUDeviceDriver(device_);
+  std::string driver;  // Vulkan and D3D12 say; Metal does not
+  for (const char* k : {SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING,
+                        SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING})
+    if (const std::string v = prop(k); v != "?") driver += " " + v;
+  std::printf("mw3: GPU: %s; driver%s; SDL GPU %s%s\n", prop(SDL_PROP_GPU_DEVICE_NAME_STRING).c_str(),
+              driver.empty() ? " not given" : driver.c_str(), sdl_driver ? sdl_driver : "?", debug ? ", validation asked for (where its layer is installed)" : "");
   window_ = adopt ? adopt : SDL_CreateWindow("MechWarrior 3", 1280, 960, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
   if (adopt) std::printf("mw3: the game took the launcher's window\n");
   if (!window_) return std::fprintf(stderr, "mw3: SDL_CreateWindow: %s\n", SDL_GetError()), false;
@@ -147,20 +171,102 @@ void SdlWindow::frame_size(int width, int height, int canvas_w, int canvas_h) {
   shape_.frame_w = width, shape_.frame_h = height;
   shape_.canvas_w = canvas_w, shape_.canvas_h = canvas_h;
   shape_.fit = zfix::options().any_resolution;
-  if (!window_ || !shape_.fit || !auto_size_ || fullscreen_) return;
   int w = 0, h = 0;
-  default_window(shape_, &w, &h);
-  if (!hidden_) inside_usable(&w, &h);  // a desktop-sized frame (a first start) in a window
+  if (!compute_auto_window_size(shape_, &w, &h)) return;
+  int cur_w = 0, cur_h = 0;
+  if (SDL_GetWindowSize(window_, &cur_w, &cur_h) && cur_w == w && cur_h == h) return;
   SDL_SetWindowSize(window_, w, h);
   SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
   SDL_SyncWindow(window_);
 }
+bool SdlWindow::compute_auto_window_size(const FrameShape& shape, int* w, int* h) const {
+  if (!window_) return false;
+  int usable_w = 0, usable_h = 0;
+  if (!hidden_) {
+    SDL_Rect usable{};
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+    if (SDL_GetDisplayUsableBounds(display ? display : SDL_GetPrimaryDisplay(), &usable) &&
+        usable.w > 0 && usable.h > 0) {
+      usable_w = usable.w;
+      usable_h = usable.h;
+    }
+  }
+  return prospective_auto_window_size(shape, auto_size_, fullscreen_, hidden_, usable_w, usable_h, w, h);
+}
 void SdlWindow::inside_usable(int* w, int* h) const {
   SDL_Rect usable{};
-  if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &usable) && usable.w > 0 && usable.h > 0) {
-    const float k = std::fmin(1.0f, std::fmin(usable.w * 0.9f / *w, usable.h * 0.9f / *h));  // room for the title bar
-    *w = static_cast<int>(*w * k), *h = static_cast<int>(*h * k);
+  const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+  if (SDL_GetDisplayUsableBounds(display ? display : SDL_GetPrimaryDisplay(), &usable) &&
+      usable.w > 0 && usable.h > 0) {
+    clamp_to_usable_bounds(usable.w, usable.h, w, h);
   }
+}
+bool SdlWindow::drawable_size(int* width, int* height) const {
+  if (!window_) return false;
+  int w = 0, h = 0;
+  if (!SDL_GetWindowSizeInPixels(window_, &w, &h) || w <= 0 || h <= 0) return false;
+  if (width) *width = w;
+  if (height) *height = h;
+  return true;
+}
+bool SdlWindow::prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                          int* drawable_w, int* drawable_h) const {
+  if (!window_) return false;
+  FrameShape prospective = shape_;
+  prospective.frame_w = frame_w;
+  prospective.frame_h = frame_h;
+  prospective.canvas_w = canvas_w;
+  prospective.canvas_h = canvas_h;
+  prospective.fit = zfix::options().any_resolution;
+  prospective.menu = false;
+  int point_w = 0, point_h = 0;
+  if (compute_auto_window_size(prospective, &point_w, &point_h)) {
+    float density = SDL_GetWindowPixelDensity(window_);
+    if (!(density > 0.0f) || !std::isfinite(density)) {
+      int cur_w = 0, cur_h = 0, cur_pw = 0, cur_ph = 0;
+      if (SDL_GetWindowSize(window_, &cur_w, &cur_h) &&
+          SDL_GetWindowSizeInPixels(window_, &cur_pw, &cur_ph) &&
+          cur_w > 0 && cur_pw > 0) {
+        density = static_cast<float>(cur_pw) / static_cast<float>(cur_w);
+      } else {
+        density = 1.0f;
+      }
+    }
+    scale_window_points_to_pixels(point_w, point_h, density, drawable_w, drawable_h);
+    return (!drawable_w || *drawable_w > 0) && (!drawable_h || *drawable_h > 0);
+  }
+  return drawable_size(drawable_w, drawable_h);
+}
+platform::Window::FrameState SdlWindow::save_frame_state() const {
+  FrameState state{};
+  state.frame_w = shape_.frame_w;
+  state.frame_h = shape_.frame_h;
+  state.canvas_w = shape_.canvas_w;
+  state.canvas_h = shape_.canvas_h;
+  state.fit = shape_.fit;
+  if (window_) {
+    SDL_GetWindowSize(window_, &state.window_w, &state.window_h);
+    SDL_GetWindowPosition(window_, &state.window_x, &state.window_y);
+  }
+  state.valid = true;
+  return state;
+}
+void SdlWindow::restore_frame_state(const FrameState& state) {
+  if (!state.valid) return;
+  if (render_) render_->drain();
+  shape_.frame_w = state.frame_w;
+  shape_.frame_h = state.frame_h;
+  shape_.canvas_w = state.canvas_w;
+  shape_.canvas_h = state.canvas_h;
+  shape_.fit = state.fit;
+  if (!window_ || fullscreen_ || state.window_w <= 0 || state.window_h <= 0) return;
+  int cur_w = 0, cur_h = 0;
+  if (SDL_GetWindowSize(window_, &cur_w, &cur_h) &&
+      cur_w == state.window_w && cur_h == state.window_h)
+    return;
+  SDL_SetWindowSize(window_, state.window_w, state.window_h);
+  SDL_SetWindowPosition(window_, state.window_x, state.window_y);
+  SDL_SyncWindow(window_);
 }
 // FIX (B): a first start (no InGameVMode saved) plays at the desktop's size,
 // in points as the frame is (resolution.md, the first start).
@@ -257,7 +363,7 @@ void SdlScreen2D::upload(const uint16_t* pixels, int width, int height, int pitc
   if (texture_ < 0 || tw_ != width || th_ != height) {
     if (texture_ >= 0) render_->release_texture(texture_);
     texture_ = -1;
-    texture_ = render_->create_texture(width, height, rgba_.data(), 1);
+    texture_ = render_->create_screen_texture(width, height, rgba_.data());
     tw_ = width, th_ = height;
   } else {
     render_->update_texture(texture_, width, height, rgba_.data());
@@ -325,16 +431,28 @@ void draw_menu_quad(FrameRenderer& renderer, const platform::MenuBackgroundLayer
 // repeating background extends beyond it to cover the window.
 class MenuCanvasScope {
  public:
-  MenuCanvasScope(FrameRenderer& renderer, const FrameShape* previous, bool cover)
-      : renderer_(renderer), previous_(previous), cover_(cover) {
+  MenuCanvasScope(FrameRenderer& renderer, const FrameShape* previous, bool cover,
+                  bool frontend_canvas = true)
+      : renderer_(renderer), previous_(previous), cover_(cover),
+        frontend_canvas_(&renderer_, frontend_canvas) {
     if (cover_) renderer_.set_shape(&shape_);
   }
-  ~MenuCanvasScope() { if (cover_) renderer_.set_shape(previous_); }
+  void finish() {
+    if (cover_) {
+      cover_ = false;
+      renderer_.set_shape(previous_);
+    }
+    frontend_canvas_.restore();
+  }
+  ~MenuCanvasScope() {
+    if (cover_) renderer_.set_shape(previous_);
+  }
  private:
   FrameRenderer& renderer_;
   const FrameShape* previous_;
   bool cover_;
   FrameShape shape_;
+  platform::FrontendCanvasScope frontend_canvas_;
 };
 
 // Runtime escape hatch for live GPU menu presentation. The HD menu is the default (owner
@@ -635,6 +753,7 @@ bool SdlScreen2D::present_frame_rgba(const uint8_t* rgba, int width, int height,
     draw_menu_quad(*render_, {fit.x, fit.y, fit.w, fit.h}, uv, state);
     render_->end_scene();
     render_->present();
+    canvas.finish();
   }
   render_->set_viewport(vx, vy, vw, vh);
   ++frames;
@@ -827,14 +946,15 @@ void SdlScreen2D::present_16(const uint16_t* pixels, int width, int height, int 
   // FIX (B), playtest W22: the 3D's viewport back after the layer. On a canvas
   // (16:9 past mode 10) the menus' 853x480 left on it made the mission after
   // the pause draw the frame's top-left corner over the whole window.
-  int vx, vy, vw, vh;
+  int vx = 0, vy = 0, vw = 640, vh = 480;  // unknown: the frame's
   render_->viewport(&vx, &vy, &vw, &vh);
   render_->flush();
   const bool use_menu_layout = menu_layout_active_ && live_menu_gpu_enabled();
   set_menu_layout_active(use_menu_layout);
   const bool use_explicit_menu_canvas =
       menu_background_shown || live_replay_shown || use_menu_layout;
-  MenuCanvasScope canvas(*render_, hud_shape_, use_explicit_menu_canvas);
+  const bool frontend_menu_canvas = !(in_mission && in_mission());
+  MenuCanvasScope canvas(*render_, hud_shape_, use_explicit_menu_canvas, frontend_menu_canvas);
   render_->set_viewport(0, 0, width, height);
   render_->clear(true, 0, 0, 0);
   auto cover = platform::menu_background_cover_rect(width, height, window_width, window_height);
@@ -904,6 +1024,7 @@ void SdlScreen2D::present_16(const uint16_t* pixels, int width, int height, int 
   }
   render_->present();
   render_->set_viewport(vx, vy, vw, vh);
+  canvas.finish();
 }
 
 // Ours (#552): constructors can run before the new menu becomes the app's current state.
@@ -1146,7 +1267,7 @@ void SdlScreen2D::overlay_16(const uint16_t* pixels, int width, int height, int 
   // upload and draw of the whole layer are skipped.
   if (layer_empty(pixels, width, height, pitch, key)) return;
   upload(pixels, width, height, pitch, rgb565, true, key, alpha, colour);
-  int vx, vy, vw, vh;
+  int vx = 0, vy = 0, vw = 640, vh = 480;  // unknown: the frame's
   render_->viewport(&vx, &vy, &vw, &vh);
   render_->set_viewport(0, 0, width, height);
   draw_layer(width, height, true);
@@ -1231,7 +1352,7 @@ void SdlPump::handle(const SDL_Event& e) {
       break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
       if (focus_changed) focus_changed(true);
-      if (app_ && !app_->active()) app_->on_window_activate(1);  // WA_ACTIVE
+      if (app_ && !app_->active() && !(hold_inactive && hold_inactive())) app_->on_window_activate(1);  // WA_ACTIVE
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       if (focus_changed) focus_changed(false);
