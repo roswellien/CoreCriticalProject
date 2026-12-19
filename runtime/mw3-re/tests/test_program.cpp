@@ -14854,6 +14854,20 @@ TEST(world_rain_streaks_stateless_and_fixed_in_the_world) {
   EXPECT(!falls.empty() && falls[falls.size() / 2] > 0.85f && falls[falls.size() / 2] < 1.05f);
 }
 
+TEST(world_rain_table_and_queue_limits) {
+  mech3::WorldWeather stock = test_rain(0.85f);
+  stock.wind_x = 3.0f;
+  const auto wet = mech3::rain_for_mission(stock, 0.55f);
+  EXPECT(wet.intensity == 0.55f && wet.wind_x == 3.0f);
+
+  EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, -0.1f).intensity == 0.0f);
+  EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, 0.0f).intensity == 0.0f);
+
+  EXPECT(mech3::rain_fan_fits(1, 4, 4));
+  EXPECT(!mech3::rain_fan_fits(0, 4, 4));
+  EXPECT(!mech3::rain_fan_fits(1, 3, 4));
+}
+
 TEST(world_rain_strength_and_kind) {
   const float eye[3] = {0.0f, 20.0f, 0.0f};
   std::vector<mech3::RainStreak> full, half, none;

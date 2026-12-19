@@ -319,9 +319,9 @@ class Render3D {
   // see the original rain.
   virtual bool wants_world_rain() const { return false; }
   // The rain strength (0..1) the renderer's campaign table gives the mission
-  // now loaded; the game draws the stronger of it and the mission's own rain.
+  // now loaded; a positive value overrides the mission's own rain strength.
   virtual float campaign_rain_intensity() const { return 0.0f; }
-  // The rain falling now (0..1, the stronger of the mission's and the table's)
+  // The rain falling now (0..1)
   // at the game's scaled clock in seconds, once per world render while the
   // world rain is wanted; the renderer lets surfaces wet and dry from it.
   virtual void world_rain_frame(float /*intensity*/, float /*seconds*/) {}

@@ -206,21 +206,26 @@ class PreserveFloat {
   std::fenv_t saved_;
 };
 
-// The strength this frame: the mission's own rain, raised to the renderer's
-// campaign table where that has more. None unless the renderer wants it.
 WorldWeather effective_weather(const platform::Render3D& renderer) {
-  WorldWeather weather = g_weather;
-  const float campaign = renderer.campaign_rain_intensity();
-  if (campaign > weather.intensity) {
+  return rain_for_mission(g_weather, renderer.campaign_rain_intensity());
+}
+
+}  // namespace
+
+WorldWeather rain_for_mission(WorldWeather weather, float campaign) {
+  if (campaign > 0.0f) {
     weather.intensity = campaign;
     weather.precipitation = Precipitation::Rain;
+  } else if (weather.precipitation != Precipitation::Rain) {
+    weather.intensity = 0.0f;
   }
-  if (weather.precipitation != Precipitation::Rain) weather.intensity = 0;
   weather.intensity = std::clamp(weather.intensity, 0.0f, 1.0f);
   return weather;
 }
 
-}  // namespace
+bool rain_fan_fits(std::size_t free_polygons, std::size_t free_vertices, std::size_t vertices) {
+  return free_polygons > 0 && vertices > 0 && free_vertices >= vertices;
+}
 
 WorldWeather& mission_weather() { return g_weather; }
 
@@ -1039,7 +1044,10 @@ void draw_world_rain() {
   constexpr int32_t kFan = 6;  // D3DPT_TRIANGLEFAN
   FlameFan fan;
   auto queue_fan = [&]() {
-    if (budget == 0) return false;
+    if (budget == 0 || !rain_fan_fits(zvid::TransparentQueue::kMaxPolys - queue.count,
+                                      zvid::TransparentQueue::kMaxVerts - queue.vertex_count, fan.count)) {
+      return false;
+    }
     zvid::TLVertex* dst = zvid::queue_transparent(kFan, fan.count, nullptr);
     if (!dst) return false;
     std::memcpy(dst, fan.v, sizeof(platform::TLVertex) * fan.count);

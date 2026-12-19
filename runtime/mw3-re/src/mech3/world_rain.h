@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -16,7 +17,7 @@
 namespace mech3 {
 
 // What falls and how hard. The game side fills it from the mission's world
-// parameters; the renderer may raise the strength from its campaign table.
+// parameters; a positive campaign strength takes precedence.
 // Precipitation names the kind so that later weather (snow, sand) can share it.
 enum class Precipitation : uint8_t { None, Rain };
 struct WorldWeather {
@@ -30,6 +31,10 @@ struct WorldWeather {
 // none between missions.
 WorldWeather& mission_weather();
 void reset_mission_weather();
+
+WorldWeather rain_for_mission(WorldWeather weather, float campaign);
+// Screen passes can consume reserved slots before the glass pass.
+bool rain_fan_fits(std::size_t free_polygons, std::size_t free_vertices, std::size_t vertices);
 
 // A stock RAIN block's strength from its particle count: the c4 missions'
 // 100 particles are heavy rain (0.85), training's 60 a steady shower (0.51).
