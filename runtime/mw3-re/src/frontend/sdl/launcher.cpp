@@ -3893,7 +3893,12 @@ void Launcher::activate(int id) {
     return look_at(c.path);  // "Use these game files?", then copied in as any find
   }
   sounds_.play(Sounds::kSelect);
-  static const SDL_DialogFileFilter kZip[] = {{"The 1.2 patch (.zip, .exe)", "zip;exe"}, {"All files", "*"}};
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  static const SDL_DialogFileFilter kPatchFiles[] = {{"Official MechWarrior 3 1.2 patch (.exe)", "exe"}};
+#else
+  static const SDL_DialogFileFilter kPatchFiles[] = {{"The 1.2 patch (.zip, .exe)", "zip;exe"}, {"All files", "*"}};
+#endif
+  constexpr int kPatchFileCount = sizeof(kPatchFiles) / sizeof(kPatchFiles[0]);
   switch (id) {
     case kMw3:
       files_pm_ = false;
@@ -4108,7 +4113,7 @@ void Launcher::activate(int id) {
       }
       break;
     }
-    case kPatch: ask_file(kPatch, kZip, 2); break;  // unreachable: no plate (the patch is built in)
+    case kPatch: ask_file(kPatch, kPatchFiles, kPatchFileCount); break;
     case kInstallTo:  // CHANGE FOLDER: the game's folder, picked (picked: game_folder_in)
       status_ = "Pick where the game goes. A folder that holds other files gets a folder of the game's own inside it.", status_good_ = true;
       ask_folder(kInstallTo);
@@ -4131,7 +4136,7 @@ void Launcher::activate(int id) {
     case kGo: {
 #if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW) && defined(MW3_GAME_FIND_SCREEN)
         if (retail_patch_.empty())
-            return ask_file(kPatch, kZip, 2);
+            return ask_file(kPatch, kPatchFiles, kPatchFileCount);
         if (!found_ || found_->kind != mech3::source::Found::kDisc || o_.write_dir.empty())
             return;
         work_ = std::make_unique<Work>();
