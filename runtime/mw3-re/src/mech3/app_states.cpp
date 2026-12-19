@@ -32,6 +32,8 @@
 #include "gamez/zinput/zinput.h"
 #include "gamez/ztwod/twod_weather.h"
 #include "platform/frame_trace.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
+#include "mech3/app_view.h"
 
 namespace mech3 {
 
@@ -544,6 +546,7 @@ void CoreState::run_fixed_steps() {
 // Ours (#485): no time built up carries over a mission start or a return
 // from the pause menu; the steps' clock starts from the timer's.
 void CoreState::restart_fixed_step(bool resuming) {
+  if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
   mission_fixed_step().reset();
   zcls::interp::clear(resuming);
   ztwod::weather_tint_step_begin();  // ours (#950): no held tint carries over
@@ -567,6 +570,7 @@ bool CoreState::frame() {
     // Ours (#781): frozen and resume-transition frames bypass all simulation,
     // input, action lists, sound updates and HUD/message-box updates.
     if (photo_mode.state() != PhotoMode::State::kInactive) {
+        if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
         frame_ev.set_aux(kTraceFramePhotoBypass, static_cast<std::uint32_t>(photo_mode.state()));
         world_tick_in_draw_ = false;
         return draw_photo_frame();
@@ -637,6 +641,22 @@ bool CoreState::frame() {
     };
     if (blend) zcls::interp::apply(alpha);
     BlendedDrawScope blended_draw{blend ? &en : nullptr};  // from here, even if hud_draw_begin throws
+    // The history clock belongs to this drawn frame, not to native scenes.
+    // Each world walk copies its effective camera into this scope's sidecar.
+    struct CameraFrameScope {
+      platform::Render3D* renderer;
+      bool completed = false;
+      ~CameraFrameScope() {
+        if (renderer && !completed) {
+          try { renderer->end_drawn_frame(false); } catch (...) {}
+        }
+      }
+    } camera_frame{zvid::render3d()};
+    if (camera_frame.renderer)
+      camera_frame.renderer->begin_drawn_frame(
+          reinterpret_cast<std::uintptr_t>(program_view_target()),
+          (std::uint32_t(program_view_mode_id()) & 0xffffU) |
+              (std::uint32_t(program_view_look_state()) << 16));
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
     {
       ft::ScopedEvent draw_ev(ft::EventKind::DrawPrep, false,
@@ -649,6 +669,8 @@ bool CoreState::frame() {
         default: break;  // the original calls through a null object here
       }
     }
+    if (camera_frame.renderer) camera_frame.renderer->end_drawn_frame();
+    camera_frame.completed = true;
   }
   if (stop) {
     if (en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}) != 3) return true;
@@ -1012,6 +1034,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
 
 // Mech3.exe 1.2 @ 0x00481fc0
 void CoreState::leave() {
+  if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
   photo_mode.teardown();  // Ours (#781): release borrowed sound before mission resources retire.
   Engine& en = e();
   en.mouse_set_accel(1.3f, 1.3f);
@@ -1047,6 +1070,7 @@ void interp_console_toggle(Engine& en) {
 
 // Mech3.exe 1.2 @ 0x00481250
 void CoreState::suspend(uint32_t) {
+  if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
   Engine& en = e();
   en.mouse_set_accel(1.3f, 1.3f);
   if (Handle dv = globals().debug_view) {

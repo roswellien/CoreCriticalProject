@@ -20,6 +20,10 @@
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "mech3/app.h"
+#include "mech3/app_states.h"
+#include "mech3/fixed_step.h"
+#include "gamez/zutil/ztimer.h"
 
 // #485 (docs/fixed-step.md): frames drawn between simulation steps blend each
 // moved node, and the simulation only ever sees the exact transforms.
@@ -1117,6 +1121,142 @@ zcls::Node *make_camera(zcls::Node *world_node) {
     return camera_node;
 }
 }  // namespace
+
+// The receiver only records the real native producer's values. It never
+// supplies a camera or projection for the production capture code to read.
+TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
+  struct Receiver : platform::Render3D {
+    std::vector<platform::DrawnCamera> cameras;
+    zcls::Node* watched{};
+    unsigned begins{}, finishes{}, resets{};
+    bool last_drawn = true;
+    float begin_x{}, finish_x{};
+    void begin_drawn_frame(std::uintptr_t, std::uint32_t) override {
+      ++begins; begin_x = camera_x(watched);
+    }
+    void end_drawn_frame(bool drawn = true) override {
+      ++finishes; finish_x = camera_x(watched); last_drawn = drawn;
+    }
+    void reset_drawn_camera_history() override { ++resets; }
+    bool wants_drawn_camera() const override { return true; }
+    void capture_drawn_camera(const platform::DrawnCamera& camera) override { cameras.push_back(camera); }
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return -1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void begin_scene() override {}
+    void end_scene() override {}
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {
+      throw std::runtime_error("Unexpected geometry in empty camera fixture");
+    }
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+  } receiver;
+  auto* previous_receiver = zvid::render3d();
+  const auto previous_view = zmth::view();
+  const auto previous_projection = zmth::projection();
+  const auto previous_walk = zcls::scene_walk();
+  const auto previous_stack = zmth::matrix_stack();
+  zcls::interp::clear();
+  zcls::Node* world = make_world_node();
+  zcls::world_set_origin(world, -50.f, 50.f);
+  zcls::world_set_size(world, 100.f, -100.f);
+  zcls::world_make_grid(world, 100.f, -100.f);
+  zcls::Node* camera = make_camera(world);
+  zcls::Node* window = zcls::window_create();
+  zcls::camera_set_window(camera, window);
+  zcls::window_set_size(window, 32, 32);
+  zcls::camera_set_clip(camera, 1.f, 100.f);
+  zcls::camera_set_fov_angles(camera, 1.0471976f, .7853982f);
+  zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
+  zcls::interp::record();
+  zcls::camera_set_position(camera, 3.f, 2.f, 3.f);
+  zcls::interp::record();
+  zcls::Camera exact = *static_cast<zcls::Camera*>(camera->data);
+  zvid::set_render3d(&receiver);
+  zcls::interp::apply(.25f);
+  for (auto purpose : {platform::ProducerPurpose::MainWorld, platform::ProducerPurpose::WorldZoom}) {
+    zvid::ProducerPurposeScope scope(purpose);
+    EXPECT(zcls::render_world(camera, 0) == 0);
+  }
+  EXPECT(receiver.cameras.size() == 2);
+  if (receiver.cameras.size() == 2) {
+    EXPECT(receiver.cameras[0].view.purpose == platform::ProducerPurpose::MainWorld);
+    EXPECT(receiver.cameras[1].view.purpose == platform::ProducerPurpose::WorldZoom);
+    EXPECT(near(receiver.cameras[0].view.camera[9], 1.5f));
+    EXPECT(receiver.cameras[0].node == reinterpret_cast<std::uintptr_t>(camera));
+    EXPECT(receiver.cameras[0].view.projection.near_z == 1.f);
+    EXPECT(receiver.cameras[0].view.camera_rect.width == 32);
+    EXPECT(std::memcmp(receiver.cameras[1].inverse.data(), zmth::view().view.m, 48) == 0);
+  }
+  zcls::interp::restore();
+  EXPECT(std::memcmp(static_cast<zcls::Camera*>(camera->data)->raw, exact.raw, sizeof exact.raw) == 0);
+  if (!receiver.cameras.empty()) EXPECT(near(receiver.cameras[0].view.camera[9], 1.5f));
+
+  // Exercise CoreState itself: its begin/end must both see the blend, while
+  // the caller sees the restored exact pose. The mock engine emits no world.
+  struct Engine : mech3::Engine {
+    bool fail_hud = false;
+    void hud_draw_begin(float) override {
+      if (fail_hud) throw std::runtime_error("authored missing draw");
+    }
+    uint32_t unported(const char*, std::initializer_list<zgame::Arg>) override { return 0; }
+  } engine;
+  auto* previous_app = mech3::app_if_any();
+  const auto previous_timer = ztimer::state();
+  const bool previous_fixed = mech3::fixed_step_enabled();
+  const auto previous_step = mech3::mission_fixed_step();
+  {
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    mech3::set_fixed_step_enabled(true);
+    mech3::mission_fixed_step().reset();
+    (void)mech3::mission_fixed_step().feed(mech3::FixedStep::kStepSeconds * .25);
+    ztimer::state().dt = 0;
+    receiver.watched = camera;
+    mech3::CoreState core;
+    (void)core.frame();
+    EXPECT(receiver.begins == 1 && receiver.finishes == 1);
+    EXPECT(near(receiver.begin_x, 1.5f) && near(receiver.finish_x, 1.5f));
+    EXPECT(camera_x(camera) == 3.f);
+    engine.fail_hud = true;
+    bool aborted = false;
+    try { (void)core.frame(); } catch (const std::runtime_error&) { aborted = true; }
+    EXPECT(aborted && receiver.begins == 2 && receiver.finishes == 2 && !receiver.last_drawn);
+    EXPECT(camera_x(camera) == 3.f);
+    core.suspend(0);
+    EXPECT(receiver.resets == 1);
+    core.resume(0);
+    EXPECT(receiver.resets == 2);
+    core.leave();
+    EXPECT(receiver.resets == 3);
+  }
+  mech3::set_app(previous_app);
+  mech3::set_fixed_step_enabled(previous_fixed);
+  mech3::mission_fixed_step() = previous_step;
+  ztimer::state() = previous_timer;
+
+  zcls::interp::clear();
+  zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
+  zcls::interp::record();
+  zcls::camera_set_position(camera, 100.f, 2.f, 3.f);
+  zcls::interp::record();
+  const auto before_cut = zcls::interp::camera_history_epoch(camera);
+  zcls::interp::apply(.5f);
+  EXPECT(zcls::interp::camera_history_epoch(camera) > before_cut);
+  zcls::interp::restore();
+  zvid::set_render3d(previous_receiver);
+  zcls::interp::clear();
+  zmod::retire_world_lights(static_cast<zcls::World*>(world->data));
+  zcls::node_delete(camera);
+  zcls::node_delete(window);
+  zcls::node_delete(world);
+  zmth::view() = previous_view;
+  zmth::projection() = previous_projection;
+  zcls::scene_walk() = previous_walk;
+  zmth::matrix_stack() = previous_stack;
+}
 
 // The HUD's zoom window camera has no horizon of its own, but its walk of the
 // world still draws the player camera's `horizon` dome. That dome must reach

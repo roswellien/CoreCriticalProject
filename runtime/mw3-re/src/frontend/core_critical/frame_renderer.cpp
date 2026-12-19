@@ -977,6 +977,45 @@ public:
     renderer_->producer_view_observer = observer;
     return true;
   }
+  bool wants_drawn_camera() const override {
+    return bridge_config_.temporal_inputs && drawn_camera_frame_.active() &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_;
+  }
+  void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
+    if (!bridge_config_.temporal_inputs) return;
+    drawn_camera_frame_.begin(controller, mode);
+  }
+  void capture_drawn_camera(const ::platform::DrawnCamera& camera) override {
+    if (wants_drawn_camera()) drawn_camera_frame_.observe(camera);
+  }
+  void end_drawn_frame(bool drawn = true) override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    // Finish packets before the completion job, including locally staged light
+    // packets. The worker closure owns copies, never a live camera or callback.
+    if (drawn) {
+      flush();
+      complete_local_light_packets();
+    }
+    auto packet = drawn_camera_frame_.finish(drawn);
+    temporal_frame_since_present_ = true;
+    submit_renderer_step([this, packet = std::move(packet)] {
+      VisualFloatScope preserve;
+      renderer_->complete_drawn_camera_frame(packet);
+    });
+  }
+  void reset_drawn_camera_history() override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+    submit_renderer_step([this] {
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    });
+  }
+  mw34::temporal::History camera_history_state() override {
+    if (worker_) worker_->drain();
+    return renderer_->camera_history;
+  }
   ::platform::ProducerViewRestoreToken exchange_producer_view(
       const ::platform::ProducerView& view) override {
     require_producer_live();
@@ -1638,6 +1677,7 @@ public:
       }
     }
     frontend_canvas_scope_ = active;
+    if (active) reset_drawn_camera_history();
     scene_.frontend_canvas = active;
     if (scene_.order.empty()) {
       scene_.width = 0;
@@ -2100,6 +2140,7 @@ public:
     if (lab_preview_lighting_ == on)
       return;
     lab_preview_lighting_ = on;
+    reset_drawn_camera_history();
     if (!renderer_)
       return;
     // Queued draws were recorded under the previous lighting; submit them first,
@@ -3026,6 +3067,7 @@ private:
     renderer_->reset_gameplay_world();
   }
   void clear_producer_work(bool failed) noexcept {
+    try { reset_drawn_camera_history(); } catch (...) {}
     const auto previous_view = producer_view_;
     scene_ = {};
     pending_local_packets_.clear();
@@ -5008,6 +5050,8 @@ private:
   unsigned texture_limit_{}, resident_width_{}, resident_height_{};
   bool resident_frontend_{false}, resident_mission_targets_{false};
   bool frontend_canvas_scope_{false};
+  mw34::temporal::DrawnFrame drawn_camera_frame_;
+  bool temporal_frame_since_present_{};
   struct FailedResizeExtent {
     unsigned width{0};
     unsigned height{0};
@@ -5157,7 +5201,11 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
   if (assets.benchmark_run && config.world_scale_percent != 100)
     throw std::runtime_error("Benchmark requires --cc-world-scale 100");
+#ifdef MW3_PACKAGE_BUILD
   config.temporal_inputs = false;
+#else
+  if (assets.benchmark_run) config.temporal_inputs = false;
+#endif
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
   config.render_thread = assets.render_thread;

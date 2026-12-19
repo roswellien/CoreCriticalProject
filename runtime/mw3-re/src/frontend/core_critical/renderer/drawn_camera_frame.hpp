@@ -1,0 +1,108 @@
+#pragma once
+#include "camera_history.hpp"
+#include "platform/drawn_camera.h"
+#include <limits>
+#include <optional>
+#include <utility>
+
+namespace mw34::temporal {
+// Collection is tied to CoreState's blended draw scope. Neither a packet nor
+// an EndScene owns this clock, and a sealed packet owns all of its values.
+class DrawnFrame {
+public:
+  struct Packet {
+    std::uint64_t frame{};
+    std::array<std::optional<platform::DrawnCamera>, 2> views;
+    std::uintptr_t controller{};
+    std::uint32_t mode{};
+    Reset reset{Reset::none};
+  };
+  void begin(std::uintptr_t controller, std::uint32_t mode) {
+    if (active_ || frame_ == std::numeric_limits<std::uint64_t>::max())
+      throw std::runtime_error("Invalid drawn camera frame sequence");
+    packet_ = {};
+    packet_.frame = ++frame_;
+    packet_.controller = controller;
+    packet_.mode = mode;
+    packet_.reset = std::exchange(deferred_reset_, Reset::none);
+    active_ = true;
+  }
+  void observe(const platform::DrawnCamera& camera) {
+    if (!active_ || packet_.reset != Reset::none)
+      return;
+    const auto purpose = camera.view.purpose;
+    if (!camera.view.present ||
+        (purpose != platform::ProducerPurpose::MainWorld &&
+         purpose != platform::ProducerPurpose::WorldZoom))
+      return;
+    const unsigned role = purpose == platform::ProducerPurpose::MainWorld ? 0 : 1;
+    // Only the first world walk for each view is admitted. Auxiliary walks
+    // cannot replace it, even when they happen to reuse the same camera.
+    if (!packet_.views[role])
+      packet_.views[role] = camera;
+  }
+  void invalidate(Reset reason) {
+    auto& reset = active_ ? packet_.reset : deferred_reset_;
+    if (reset == Reset::none)
+      reset = reason;
+    if (active_)
+      packet_.views = {};
+  }
+  Packet finish(bool drawn = true) {
+    if (!active_)
+      throw std::runtime_error("Drawn camera frame completed twice");
+    if (!drawn)
+      invalidate(Reset::missing);
+    active_ = false;
+    return std::exchange(packet_, Packet{});
+  }
+  bool active() const { return active_; }
+
+private:
+  Packet packet_;
+  std::uint64_t frame_{};
+  Reset deferred_reset_{Reset::none};
+  bool active_{};
+};
+
+inline Snapshot snapshot(const platform::DrawnCamera& camera,
+                         const DrawnFrame::Packet& frame, unsigned role) {
+  Snapshot result;
+  result.view = {camera.context, camera.node, camera.data, role};
+  result.frame = frame.frame;
+  result.load_epoch = camera.view.mission_epoch;
+  result.camera_epoch = camera.cut_epoch;
+  result.viewport = camera.window;
+  result.controller = frame.controller;
+  result.mode = frame.mode;
+  std::memcpy(result.camera.data(), camera.view.camera, sizeof(camera.view.camera));
+  result.inverse = camera.inverse;
+  const auto& projection = camera.view.projection;
+  result.projection = {projection.near_z, projection.fx, projection.fy,
+                       projection.cx, projection.cy, projection.far_z};
+  result.far_clip = projection.far_z;
+  const auto& rectangle = camera.view.camera_rect;
+  if (camera.view.camera_rect_available && rectangle.x >= 0 && rectangle.y >= 0 &&
+      rectangle.width > 0 && rectangle.height > 0)
+    result.viewport_rect = {unsigned(rectangle.x), unsigned(rectangle.y),
+                            unsigned(rectangle.width), unsigned(rectangle.height)};
+  return result;
+}
+
+inline void observe_packet(History& history, const DrawnFrame::Packet& packet,
+                            std::uintptr_t target, std::uintptr_t attachment,
+                            const std::array<unsigned, 6>& sizes) {
+  if (packet.reset != Reset::none)
+    history.invalidate(packet.reset);
+  else if (!packet.views[0])
+    history.invalidate(Reset::missing);
+  for (unsigned role = 0; role < packet.views.size(); ++role) {
+    if (!packet.views[role]) continue;
+    auto current = snapshot(*packet.views[role], packet, role);
+    current.target = target;
+    current.attachment = attachment;
+    current.sizes = sizes;
+    history.observe(std::make_shared<const Snapshot>(std::move(current)));
+  }
+}
+}  // namespace mw34::temporal

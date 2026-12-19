@@ -19,6 +19,9 @@
 namespace mw34::vkscene {
 struct Scene;
 }
+namespace mw34::temporal {
+class History;
+}
 
 namespace cc_mw3_re {
 
@@ -63,6 +66,7 @@ public:
   virtual cc::geometry::Statistics geometry_statistics() const = 0;
   virtual SceneBindingStatistics scene_binding_statistics() { return {}; }
   virtual bool observe_producer_views(testing::ProducerViewObserver*) { return false; }
+  virtual mw34::temporal::History camera_history_state() = 0;
 };
 
 RendererBridgeConfig configure_bridge(

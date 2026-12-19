@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <cstdint>
 
 // Ours (#485, runtime/mw3-re/docs/fixed-step.md): drawing between simulation
 // steps. With the fixed 1/30 s step a fast monitor draws several frames per
@@ -18,6 +19,8 @@ namespace zcls {
 struct Node;
 
 namespace interp {
+// Observes interpolation provenance without deriving or changing guest FP state.
+std::uint64_t camera_history_epoch(const Node* node);
 
 // The farthest a node may move in one step and still be blended, in meters.
 // The fastest campaign objects (missiles) move well under this in 1/30 s.

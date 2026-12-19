@@ -11,6 +11,7 @@
 #include <utility>
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
+#include "platform/drawn_camera.h"
 
 namespace cc::geometry {
 class DetailSlot;  // ours (#1003): renderer/geometry/terrain_detail.hpp
@@ -281,6 +282,12 @@ class Render3D {
   virtual void reset_producer_work() noexcept {}
   virtual void begin_gameplay_world() {}
   virtual void end_gameplay_world() {}
+  // Development-only camera sidecars; all original rendering stays synchronous.
+  virtual bool wants_drawn_camera() const { return false; }
+  virtual void begin_drawn_frame(std::uintptr_t, std::uint32_t) {}
+  virtual void capture_drawn_camera(const DrawnCamera&) {}
+  virtual void end_drawn_frame(bool = true) {}
+  virtual void reset_drawn_camera_history() {}
   virtual void capture_zoom_flare_depth(bool /*before_zoom*/, const ProducerRect&) {}
   virtual bool enhanced_campaign_lighting() const noexcept { return false; }
   // Typed mission-change callback from the native missions object. The

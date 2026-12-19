@@ -1,4 +1,6 @@
 void present() override {
+  if (bridge_config_.temporal_inputs && !std::exchange(temporal_frame_since_present_, false))
+    reset_drawn_camera_history();  // menus, cinematics and Lab never own mission history
   frame_trace::ScopedEvent present_trace(frame_trace::EventKind::Scope, false,
                                          frame_trace::active_recorder(),
                                          frame_trace::kScopePresent, 0u);

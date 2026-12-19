@@ -56,7 +56,8 @@ inline const char *name(Reset reason) {
   throw std::runtime_error("Unknown camera history reset");
 }
 struct View {
-  std::uint32_t context{}, node{}, data{}, role{};
+  std::uintptr_t context{}, node{}, data{};
+  std::uint32_t role{};
   auto operator<=>(const View &) const = default;
 };
 // Values only: no retained guest-memory reads or callbacks. Projection is in
@@ -64,7 +65,8 @@ struct View {
 struct Snapshot {
   View view;
   std::uint64_t frame{}, load_epoch{}, reset_epoch{}, camera_epoch{};
-  std::uint32_t target{}, attachment{}, viewport{}, controller{}, mode{};
+  std::uintptr_t target{}, attachment{}, viewport{}, controller{};
+  std::uint32_t mode{};
   std::array<std::uint32_t, 12> camera{}, inverse{};
   std::array<float, 6> projection{};
   float far_clip{};
@@ -81,17 +83,27 @@ struct Snapshot {
     for (auto word : inverse)
       if (!std::isfinite(std::bit_cast<float>(word)))
         return false;
+    // A missing matrix full of zeroes is finite but cannot describe a camera.
+    for (const auto* matrix : {&camera, &inverse}) {
+      const auto value = [&](unsigned i) { return std::bit_cast<float>((*matrix)[i]); };
+      const double determinant =
+          double(value(0)) * (double(value(4)) * value(8) - double(value(5)) * value(7)) -
+          double(value(1)) * (double(value(3)) * value(8) - double(value(5)) * value(6)) +
+          double(value(2)) * (double(value(3)) * value(7) - double(value(4)) * value(6));
+      if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8)
+        return false;
+    }
     for (float value : projection)
       if (!std::isfinite(value))
         return false;
-    if (!std::isfinite(far_clip) || far_clip <= projection[5])
+    if (!std::isfinite(far_clip) || far_clip <= projection[0])
       return false;
     if (require_sizes)
       for (unsigned size : sizes)
         if (!size)
           return false;
     return projection[0] > 0 && projection[1] != 0 && projection[2] != 0 &&
-           projection[5] > 0 && viewport_rect[2] && viewport_rect[3];
+           projection[5] > projection[0] && viewport_rect[2] && viewport_rect[3];
   }
   bool compatible(const Snapshot &previous) const {
     // Camera pose is deliberately absent: continuous movement needs the
@@ -104,6 +116,21 @@ struct Snapshot {
            projection == previous.projection &&
            viewport_rect == previous.viewport_rect &&
            far_clip == previous.far_clip && sizes == previous.sizes;
+  }
+  bool cut_from(const Snapshot& previous) const {
+    // The fixed-step producer also supplies a cut epoch. This conservative
+    // fallback covers unblended/replay cameras without interpolation records,
+    // using the same 50 m / quarter-turn limits as native camera blending.
+    double distance_squared = 0, rotation_trace = 0;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      const double delta = double(std::bit_cast<float>(camera[9 + axis])) -
+                           std::bit_cast<float>(previous.camera[9 + axis]);
+      distance_squared += delta * delta;
+    }
+    for (unsigned element = 0; element < 9; ++element)
+      rotation_trace += double(std::bit_cast<float>(camera[element])) *
+                        std::bit_cast<float>(previous.camera[element]);
+    return distance_squared > 2500 || rotation_trace <= 1;
   }
 };
 struct Pair {
@@ -169,7 +196,7 @@ public:
     }
     pending_.emplace(snapshot->view, std::move(snapshot));
   }
-  void complete(std::uint64_t frame, std::uint32_t flipped_target) {
+  void complete(std::uint64_t frame, std::uintptr_t flipped_target) {
     // Reject a duplicate without replacing an already completed pair.
     if (frame <= last_frame_)
       throw std::runtime_error(
@@ -196,7 +223,7 @@ public:
         const auto previous = completed_.find(view);
         if (previous != completed_.end()) {
           if (previous->second->frame + 1 == frame &&
-              snapshot->compatible(*previous->second)) {
+              snapshot->compatible(*previous->second) && !snapshot->cut_from(*previous->second)) {
             pair.previous = previous->second;
             pair.reset = Reset::none;
           } else

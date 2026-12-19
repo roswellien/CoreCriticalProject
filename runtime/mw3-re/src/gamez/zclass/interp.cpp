@@ -111,6 +111,9 @@ struct CameraPose {
   float angles[3];
 };
 struct CameraRecord {
+  // Host-only provenance: skipped blends are cuts even if several monitor
+  // frames are drawn before the next simulation record.
+  std::uint64_t history_epoch = 1;
   CameraPose previous;
   CameraPose current;
   CameraPose applied;  // what apply set; restore puts back only what still holds it
@@ -168,6 +171,7 @@ void apply_camera(Node* node, float alpha) {
   CameraPose now;
   if (!r.has_previous || !read_camera(node, &now)) return;
   if (!same_pose(now, r.current)) {  // moved outside a step: drawn as it is
+    ++r.history_epoch;
     r.has_previous = false;
     return;
   }
@@ -175,11 +179,11 @@ void apply_camera(Node* node, float alpha) {
   const float* a = r.previous.position;
   const float* b = r.current.position;
   const float moved = std::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
-  if (moved > kSnapDistance) return;
+  if (moved > kSnapDistance) { ++r.history_epoch; return; }
   CameraPose blend;
   for (int i = 0; i < 3; ++i) {
     const float turn = angle_step(r.previous.angles[i], r.current.angles[i]);
-    if (std::fabs(turn) > kCameraSnapAngle) return;
+    if (std::fabs(turn) > kCameraSnapAngle) { ++r.history_epoch; return; }
     blend.angles[i] = r.previous.angles[i] + turn * alpha;
     blend.position[i] = a[i] + (b[i] - a[i]) * alpha;
   }
@@ -483,6 +487,11 @@ void settle_world_caches() {
 }
 
 void set_step_camera(StepCamera step_camera) { g_step_camera = step_camera; }
+
+std::uint64_t camera_history_epoch(const Node* node) {
+  const auto found = g_cameras.find(node);
+  return found == g_cameras.end() ? 0 : found->second.history_epoch;
+}
 
 void prepare_cameras() {
   Node* const steps_place = step_camera();
