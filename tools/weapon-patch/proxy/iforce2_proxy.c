@@ -1,12 +1,13 @@
 // A stand-in for IFORCE2.dll that adds rows to the mech lab's weapon table in memory, reads a turret's
 // LIMITS / PITCH in aiTurrets.zrd, hides an ECM mech from its enemies' sensors beyond ECM_HIDE metres, reads a
-// decimal FLYOUT_HEALTH as a decimal, and keeps a shooter's shots off its own shootable ones (all three in
-// weapon-patch-settings.txt), and fixes the crash on a critical hit after an arm with hand weapons is lost, leaving
-// Mech3.exe untouched on disk. Its exports forward to the renamed original (iforce2_proxy.def). See ../README.md.
+// decimal FLYOUT_HEALTH as a decimal, keeps a shooter's shots off its own shootable ones, and gives the AI, Instant
+// Action and the lobby more than 8 skins (all four in weapon-patch-settings.txt), and fixes the crash on a critical
+// hit after an arm with hand weapons is lost, leaving Mech3.exe untouched on disk. Its exports forward to the renamed
+// original (iforce2_proxy.def). See ../README.md.
 //
 // It runs before the game's entry point. Whatever goes wrong, it changes nothing, writes why to
-// weapon-patch.log beside it (a line each for the weapons, the turrets, ECM, FLYOUT_HEALTH, FLYOUT_IGNORE_OWN and
-// critical hits), and lets the game run as it is: it never fails the load.
+// weapon-patch.log beside it (a line each for the weapons, the turrets, ECM, FLYOUT_HEALTH, FLYOUT_IGNORE_OWN,
+// MORE_SKINS and critical hits), and lets the game run as it is: it never fails the load.
 #include <windows.h>
 
 #define IMAGE 0x400000u
@@ -293,8 +294,13 @@ static DWORD res_entry(DWORD dir, DWORD id, int* ok) {
   return 0;
 }
 
-// Whether the DLL has each row's message: 1 yes, 0 a row's is missing (its index in *missing), -1 can't read it.
-static int check_messages(const Row* rows, DWORD count, DWORD* missing) {
+typedef DWORD (*IdOf)(const void* what, DWORD i);
+
+static DWORD row_id(const void* rows, DWORD i) { return ((const Row*)rows)[i].label; }
+
+// Whether the DLL has the message of each of count ids, id(what, i): 1 yes, 0 one is missing (its index in *missing),
+// -1 can't read it.
+static int check_messages(IdOf id, const void* what, DWORD count, DWORD* missing) {
   int ok = 1;
   DWORD pe = msg32(0x3c, &ok), sections = msg16(pe + 6, &ok), table = pe + 24 + msg16(pe + 20, &ok);
   DWORD i, rva = 0, raw = 0, e, leaf, data, blocks, r;
@@ -321,7 +327,7 @@ static int check_messages(const Row* rows, DWORD count, DWORD* missing) {
     int found = 0;
     for (i = 0; i < blocks && !found; i++) {
       DWORD lo = msg32(data + 4 + i * 12, &ok), hi = msg32(data + 8 + i * 12, &ok);
-      found = rows[r].label >= lo && rows[r].label <= hi;
+      found = id(what, r) >= lo && id(what, r) <= hi;
     }
     if (!ok) return -1;
     if (!found) {
@@ -424,7 +430,7 @@ static void apply_weapons(void) {
   }
   g_msg = msg;
   g_msg_size = msg_size;
-  found = check_messages(rows, count, &missing);
+  found = check_messages(row_id, rows, count, &missing);
   if (found < 0) {
     log_line("no changes: can't read Mech3Msg.dll's message table", 0, NULL);
     goto done;
@@ -588,9 +594,14 @@ static void* __thiscall contact_make(BYTE* record, BYTE* seen, void* offset, DWO
   return ((ContactFn)CONTACT_MAKE)(record, seen, offset, d2, in_sight);
 }
 
-// The settings: ECM_HIDE <metres>, FLYOUT_HEALTH_DECIMALS and FLYOUT_IGNORE_OWN from the text, split in place; NULL
-// is good, *metres, *decimals and *own 0 when their lines are absent.
-static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* decimals, DWORD* own, DWORD* line) {
+#define MIN_SKINS 9u
+#define MAX_SKINS 26u      // a new team's letter stops at Z (0x49c4a4), and team bits stay below 32
+#define SKIN9_DEFAULT 4087u
+
+// The settings: ECM_HIDE <metres>, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN and MORE_SKINS <count> [<id>] from the
+// text, split in place; NULL is good, *metres, *decimals, *own and *skins 0 when their lines are absent.
+static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* decimals, DWORD* own, DWORD* skins,
+                                  DWORD* skin9, DWORD* line) {
   char* p = text;
   char* end = text + size;
   DWORD i;
@@ -601,9 +612,11 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
   *metres = 0;
   *decimals = 0;
   *own = 0;
+  *skins = 0;
+  *skin9 = SKIN9_DEFAULT;
   *line = 0;
   while (p < end) {
-    char* words[2];
+    char* words[3];
     char* stop = p;
     DWORD n;
     (*line)++;
@@ -614,9 +627,17 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
         p[i] = 0;
         break;
       }
-    n = split(p, words, 2);
+    n = split(p, words, 3);
     p = stop + 1;
     if (!n) continue;
+    if (same(words[0], "MORE_SKINS")) {
+      if (n < 2 || n > 3) return "wants MORE_SKINS, a number of skins and maybe a message id";
+      if (*skins) return "MORE_SKINS is there twice";
+      if (!number(words[1], 0, skins) || *skins < MIN_SKINS || *skins > MAX_SKINS) return "MORE_SKINS is not 9 to 26 skins";
+      if (n == 3 && (!number(words[2], 0, skin9) || !*skin9 || *skin9 + (*skins - MIN_SKINS) > 0xffffu))
+        return "MORE_SKINS's message id of skin 9's name is not 1 to 65535";
+      continue;
+    }
     if (same(words[0], "FLYOUT_HEALTH_DECIMALS")) {
       if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";
       if (*decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";
@@ -630,7 +651,7 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
       continue;
     }
     if (!same(words[0], "ECM_HIDE"))
-      return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN)";
+      return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN, MORE_SKINS)";
     if (n != 2) return "wants ECM_HIDE and a number of metres";
     if (*metres) return "ECM_HIDE is there twice";
     if (!number(words[1], 0, metres) || !*metres || *metres > MAX_ECM_HIDE) return "ECM_HIDE is not 1 to 50000 metres";
@@ -642,18 +663,18 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
 typedef struct {
   int readable;
   const char* bad;
-  DWORD line, metres, decimals, own;
+  DWORD line, metres, decimals, own, skins, skin9;
 } Settings;
 
 static void read_settings(Settings* st) {
   char path[MAX_PATH];
   BYTE* text;
   DWORD size = 0;
-  st->readable = 0, st->bad = NULL, st->line = st->metres = st->decimals = st->own = 0;
+  st->readable = 0, st->bad = NULL, st->line = st->metres = st->decimals = st->own = st->skins = st->skin9 = 0;
   if (!beside("weapon-patch-settings.txt", path, sizeof path) || !(text = read_file(path, MAX_SETTINGS_FILE, &size)))
     return;
   st->readable = 1;
-  st->bad = parse_settings((char*)text, size, &st->metres, &st->decimals, &st->own, &st->line);
+  st->bad = parse_settings((char*)text, size, &st->metres, &st->decimals, &st->own, &st->skins, &st->skin9, &st->line);
   VirtualFree(text, 0, MEM_RELEASE);
 }
 
@@ -901,6 +922,106 @@ static void apply_own(const Settings* st) {
   log_line("FLYOUT_IGNORE_OWN: a shooter's shots don't hit its own shootable shots", 0, NULL);
 }
 
+// ---- MORE_SKINS in weapon-patch-settings.txt: more than 8 skins for the AI, Instant Action and the lobby ----
+
+// The exe stops at 8 where the mech lab takes every skin of the mech's file: an aiv skin (0x49fb1c), Instant Action's
+// paint (0x49df0b), and the lobby's colours (0x49c3f1), each named by message 0xdd6 + N (README, more skins).
+#define SKIN_NAME 0x576040u   // ECX a message id: its text, or NULL when the DLL has none
+#define SKIN_FIRST_ID 0xdd7u  // skin 1's name; 2..8 follow
+
+// Code the hook relies on, as Mech3.exe 1.2 has it.
+static const struct { DWORD at, n; BYTE bytes[11]; } SKIN_SITES[] = {
+    {0x49fb1c, 5, {0x83, 0xf8, 0x08, 0x73, 0x6e}},                                     // cmp eax, 8; jae
+    {0x49df0b, 3, {0x83, 0xf8, 0x07}},                                                 // cmp eax, 7
+    {0x49df13, 7, {0xc7, 0x45, 0xd0, 0x07, 0x00, 0x00, 0x00}},                         // mov [ebp-0x30], 7
+    {0x49c3f1, 5, {0x83, 0xff, 0x08, 0x7c, 0xc6}},                                     // cmp edi, 8; jl
+    {0x498851, 11, {0x81, 0xc1, 0xd6, 0x0d, 0x00, 0x00, 0xe8, 0xe4, 0xd7, 0x0d, 0x00}},  // add ecx, 0xdd6; call
+    {0x498e18, 6, {0x8d, 0x8e, 0xd6, 0x0d, 0x00, 0x00}},                               // lea ecx, [esi+0xdd6]
+    {0x498e26, 5, {0xe8, 0x15, 0xd2, 0x0d, 0x00}},                                     // call
+    {0x49c3d2, 11, {0x8d, 0x8e, 0xd6, 0x0d, 0x00, 0x00, 0xe8, 0x63, 0x9c, 0x0d, 0x00}},  // lea ecx, [esi+0xdd6]; call
+};
+#define SKIN_SITE_COUNT (sizeof SKIN_SITES / sizeof SKIN_SITES[0])
+static const DWORD SKIN_CALLS[] = {0x498857u, 0x498e26u, 0x49c3d8u};  // each call SKIN_NAME with skin N's id
+#define SKIN_CALL_COUNT (sizeof SKIN_CALLS / sizeof SKIN_CALLS[0])
+
+static DWORD g_skin_shift __attribute__((used));  // added to the id of skin 9 and on
+
+// ECX 0xdd6 + N: N 9 and on moved to the line's ids, then the game's.
+__attribute__((naked)) static void skin_name(void) {
+  __asm__(
+      "cmpl $0xddf, %ecx\n\t"
+      "jb 1f\n\t"
+      "addl _g_skin_shift, %ecx\n"
+      "1:\n\t"
+      "pushl $0x576040\n\t"
+      "ret");
+}
+
+static int skin_sites(void) {
+  DWORD i, j;
+  for (i = 0; i < SKIN_SITE_COUNT; i++)
+    for (j = 0; j < SKIN_SITES[i].n; j++)
+      if (at8(SKIN_SITES[i].at + j) != SKIN_SITES[i].bytes[j]) return 0;
+  return 1;
+}
+
+// Skin i + 1's name: the game's eight, then the line's.
+static DWORD skin_id(const void* skin9, DWORD i) { return i < 8 ? SKIN_FIRST_ID + i : *(const DWORD*)skin9 + i - 8; }
+
+static void apply_skins(const Settings* st) {
+  char path[MAX_PATH];
+  BYTE* msg;
+  DWORD msg_size = 0, missing = 0, i, at[4 + SKIN_CALL_COUNT], value[4 + SKIN_CALL_COUNT];
+  BYTE sizes[4 + SKIN_CALL_COUNT] = {1, 1, 4, 1};
+  int found;
+  if (!st->readable) {
+    log_line("MORE_SKINS: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
+    return;
+  }
+  if (st->bad) {
+    log_line("MORE_SKINS: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+    return;
+  }
+  if (!st->skins) {
+    log_line("MORE_SKINS: as in the original: no MORE_SKINS line", 0, NULL);
+    return;
+  }
+  if (!skin_sites()) {
+    log_line("MORE_SKINS: no changes: the skin code differs from Mech3.exe 1.2's", 0, NULL);
+    return;
+  }
+  if (!beside("Mech3Msg.dll", path, sizeof path) || !(msg = read_file(path, MAX_MSG_FILE, &msg_size))) {
+    log_line("MORE_SKINS: no changes: can't read Mech3Msg.dll to check the skins' names", 0, NULL);
+    return;
+  }
+  g_msg = msg;
+  g_msg_size = msg_size;
+  found = check_messages(skin_id, &st->skin9, st->skins, &missing);
+  VirtualFree(msg, 0, MEM_RELEASE);
+  g_msg = NULL;
+  if (found < 0) {
+    log_line("MORE_SKINS: no changes: can't read Mech3Msg.dll's message table", 0, NULL);
+    return;
+  }
+  if (found == 0) {
+    log_line("MORE_SKINS: no changes: Mech3Msg.dll has no name for skin", missing + 1, NULL);
+    return;
+  }
+  g_skin_shift = st->skin9 - (SKIN_FIRST_ID + 8);
+  at[0] = 0x49fb1e, value[0] = st->skins;
+  at[1] = 0x49df0d, value[1] = st->skins - 1;
+  at[2] = 0x49df16, value[2] = st->skins - 1;
+  at[3] = 0x49c3f3, value[3] = st->skins;
+  for (i = 0; i < SKIN_CALL_COUNT; i++)
+    at[4 + i] = SKIN_CALLS[i] + 1, value[4 + i] = (DWORD)(ULONG_PTR)skin_name - (SKIN_CALLS[i] + 5), sizes[4 + i] = 4;
+  if (!write_sites(at, value, sizes, 4 + SKIN_CALL_COUNT)) {
+    log_line("MORE_SKINS: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("MORE_SKINS: skins for the AI, Instant Action and the lobby:", st->skins, NULL);
+}
+
 // ---- the critical-hit crash: Weapons::CriticalPick (0x4b0de0), always on ----
 
 // Arm::destroy (0x466c50) frees the hand while the hand's weapons keep it at +0x24, and the part loop reads that
@@ -969,6 +1090,7 @@ static void apply(void) {
     apply_ecm(&st);
     apply_flyout(&st);
     apply_own(&st);
+    apply_skins(&st);
   } else {
     log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2's)", 0, NULL);
   }
