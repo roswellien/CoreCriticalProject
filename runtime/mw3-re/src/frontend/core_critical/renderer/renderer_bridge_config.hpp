@@ -186,12 +186,14 @@ struct RendererBridgeConfig {
       if (end != v && !*end)
         cfg.detail_fixed_time = val;
     }
+#ifndef MW3_PACKAGE_BUILD
     if (const char *v = std::getenv("MW34_TEMPORAL_INPUTS")) {
       if (std::strcmp(v, "1") == 0)
         cfg.temporal_inputs = true;
       else if (std::strcmp(v, "0") == 0)
         cfg.temporal_inputs = false;
     }
+#endif
     if (const char *v = std::getenv("MW34_BUFFER_RESERVE")) {
       if (std::strcmp(v, "0") == 0)
         cfg.buffer_reserve = false;
