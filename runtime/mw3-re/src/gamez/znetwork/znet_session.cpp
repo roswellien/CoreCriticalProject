@@ -19,21 +19,48 @@ void initialise(Transport* t) {
   s.transport = t;
   s.initialised = t != nullptr;
   s.async = t && t->async_sends();
+  s.mode = SessionMode::kLegacyPeerHost;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
   if (t) wire_players();  // 0x00586bfc's registration of 0xd, the translation
 }
 
 bool host_session(const SessionDesc& desc, const char* name) {
   Session& s = session();
-  if (!s.initialised || s.open || !s.transport->host(desc)) return false;
+  if (!s.initialised || s.open || !s.transport) return false;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
+  if (!s.transport->host(desc)) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return false;
+  }
   s.open = true, s.desc = desc;
-  return create_player(name) != 0;
+  s.mode = s.transport->session_mode();
+  if (create_player(name) == 0) {
+    close_session();
+    return false;
+  }
+  return true;
 }
 
 bool join_session(const std::string& address, const char* name) {
   Session& s = session();
-  if (!s.initialised || s.open || !s.transport->join(address)) return false;
+  if (!s.initialised || s.open || !s.transport) return false;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
+  if (!s.transport->join(address)) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return false;
+  }
   s.open = true, s.desc = s.transport->session_desc();  // 0x00587580's copy of the joined one
-  return create_player(name) != 0;
+  s.mode = s.transport->session_mode();
+  if (create_player(name) == 0) {
+    close_session();
+    return false;
+  }
+  return true;
 }
 
 // Mech3.exe 1.2 @ 0x005881f0
@@ -97,11 +124,18 @@ bool refresh_session() {
 int32_t open_host(const GameInfo& info) {
   Session& s = session();
   if (!s.initialised || s.open || !s.transport) return kErrGeneric;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
   SessionDesc d;
   d.name = info.name, d.max_players = info.max_players;
   for (int i = 0; i < 4; ++i) d.user[i] = info.user[i];
-  if (!s.transport->host(d)) return kErrGeneric;
+  if (!s.transport->host(d)) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return kErrGeneric;
+  }
   s.open = true, s.desc = d;
+  s.mode = s.transport->session_mode();
   return kOk;
 }
 
@@ -110,16 +144,28 @@ int32_t open_join(const GameInfo& info) {
   Session& s = session();
   if (!s.initialised || s.open || !s.transport) return kErrGeneric;
   if (info.index < 0 || static_cast<size_t>(info.index) >= s.games.size()) return kErrGeneric;
-  if (!s.transport->join(s.games[static_cast<size_t>(info.index)].address)) return kErrGeneric;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
+  if (!s.transport->join(s.games[static_cast<size_t>(info.index)].address)) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return kErrGeneric;
+  }
   s.open = true, s.desc = s.transport->session_desc();
+  s.mode = s.transport->session_mode();
   return kOk;
 }
 
 void close_session() {
   Session& s = session();
-  if (!s.open) return;
-  if (s.transport) s.transport->close();
+  // Capture refusal before transport->close() clears it, so callers can report it after cleanup.
+  if (s.transport && s.last_refusal == RefusalReason::kNone) {
+    s.last_refusal = s.transport->last_refusal();
+  }
+  if (s.open && s.transport) s.transport->close();
   s.open = false, s.desc = SessionDesc{}, s.host_id = 0;
+  s.mode = SessionMode::kLegacyPeerHost;
+  s.session_lost = false;
   s.local.reset();
   clear_lists();
 }
@@ -139,8 +185,17 @@ uint32_t local_id() {
 // Mech3.exe 1.2 @ 0x00586d20
 bool is_host() {
   const Session& s = session();
-  return s.local && s.host_id == local_id();
+  return s.mode != SessionMode::kDedicatedServer && s.local && s.host_id == local_id();
 }
+
+SessionMode session_mode() { return session().mode; }
+
+bool is_dedicated_session() {
+  const Session& s = session();
+  return s.open && s.mode == SessionMode::kDedicatedServer;
+}
+
+RefusalReason last_refusal() { return session().last_refusal; }
 
 // Mech3.exe 1.2 @ 0x005888a0: SendEx from the local player, DPSEND_GUARANTEED
 // when asked, DPSEND_ASYNC when the provider allows ([0x00730765]); a failure
@@ -241,6 +296,9 @@ void shutdown() {
   s.lobby = 0;
   s.async = false;
   s.host_id = 0;
+  s.mode = SessionMode::kLegacyPeerHost;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
   s.local.reset();
   s.games.clear();
   s.address.clear();

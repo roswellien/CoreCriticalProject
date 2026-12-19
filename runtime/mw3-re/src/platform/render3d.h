@@ -12,6 +12,10 @@
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
 
+namespace cc::geometry {
+class DetailSlot;  // ours (#1003): renderer/geometry/terrain_detail.hpp
+}
+
 // What the rebuilt Direct3D layer (zvid_ddd3d.c, docs/render.md section 4)
 // needs from the machine: stands in for IDirect3DDevice3 and the DirectDraw
 // surfaces behind it. The game keeps its own transform, cull, clip and
@@ -107,6 +111,10 @@ struct ModelDrawContext {
   bool ordinary = false, morphing = false, overlay = false;
   uint32_t source_vertices = 0, source_polygons = 0;
   bool second_pass = false;
+  // Ours (#1003, prototype): the carved walls of a draw-only refined terrain
+  // model. Only drawn, never read by the simulation, so the GPU path may take
+  // them even when the original models stay on the CPU path (legacy mode).
+  bool draw_only_detail = false;
 };
 
 // Ours (#971): one native texture of the live cockpit, copied by value from
@@ -219,6 +227,11 @@ struct ProducerViewRestoreToken {
   bool active = false;
 };
 
+enum class MissionAdmission : uint8_t {
+  kReady,
+  kOutOfVideoMemory,
+};
+
 class Render3D {
  public:
   virtual ~Render3D() = default;
@@ -250,6 +263,16 @@ class Render3D {
     return cc::geometry::Submission::unsupported;
   }
   virtual void note_cpu_model_geometry() {}
+  // Ours (#1003, prototype): the refined, draw-only terrain model matching a
+  // game model (cc::geometry::TerrainDetail), or nullptr to draw the model as
+  // it is. The slot's mesh may still be loading (#1011): the model draws as
+  // authored until it is there. `positions` is the model's own vertex array
+  // (x, y, z each), read only to recognise the model; it is not kept.
+  virtual std::shared_ptr<const cc::geometry::DetailSlot> detailed_model_slot(
+      const char* /*node_name*/, const float* /*positions*/, uint32_t /*position_count*/,
+      uint32_t /*polygon_count*/, std::uintptr_t /*node_id*/) const {
+    return {};
+  }
   virtual bool wants_model_context() const { return false; }
   // Neutral consumers may ignore transport. Core supplies its owned value and
   // CPU-packet cleanup in the consumer step; these defaults claim no such work.
@@ -261,12 +284,49 @@ class Render3D {
   virtual void begin_gameplay_world() {}
   virtual void end_gameplay_world() {}
   virtual void capture_zoom_flare_depth(bool /*before_zoom*/, const ProducerRect&) {}
+  virtual bool enhanced_campaign_lighting() const noexcept { return false; }
   // Typed mission-change callback from the native missions object. The
   // default is a no-op so renderers that do not care are unaffected.
   virtual void mission_changed(const MissionIdentity &) {}
   // Multiplayer and IA loads have a world even without a campaign identity.
   virtual void mission_scene_changed(const MissionIdentity& identity, bool) {
     mission_changed(identity);
+  }
+  // Prepares renderer state and required gameplay targets at the resolved
+  // gameplay dimensions before CoreState switches modes. Other backends inherit
+  // mission_scene_changed and admit the mission unchanged.
+  virtual MissionAdmission prepare_mission_scene(const MissionIdentity& identity,
+                                                 bool world_loaded,
+                                                 uint32_t gameplay_width,
+                                                 uint32_t gameplay_height) {
+    (void)gameplay_width;
+    (void)gameplay_height;
+    mission_scene_changed(identity, world_loaded);
+    return MissionAdmission::kReady;
+  }
+  // Prepares renderer state and required gameplay targets for a prospective or
+  // actual drawable pixel size. Zero drawable dimensions fall back to the
+  // renderer's current drawable. Default delegates to prepare_mission_scene().
+  virtual MissionAdmission prepare_mission_scene_for_drawable(
+      const MissionIdentity& identity, bool world_loaded,
+      uint32_t gameplay_width, uint32_t gameplay_height,
+      uint32_t drawable_width, uint32_t drawable_height) {
+    (void)drawable_width;
+    (void)drawable_height;
+    return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+  }
+  // Discards any tentative/speculative mission target set staged for an
+  // uncommitted resize while preserving the last active or parked working set.
+  virtual void discard_pending_mission_targets() {}
+  // True when mandatory mission targets could not be reserved or rebuilt after
+  // a device/target-generation invalidation, leaving no valid mission targets
+  // until the engine unwinds cleanly at a safe frame boundary.
+  virtual bool mission_targets_unusable() const noexcept { return false; }
+  // Signals whether subsequent producer clear/canvas work belongs to a frontend
+  // menu/movie canvas rather than mission gameplay, returning the prior state.
+  virtual bool set_frontend_canvas(bool active) {
+    (void)active;
+    return false;
   }
   // The Mech Lab preview: a briefing loads its mission before the Lab opens, but the
   // chassis on the turntable is not part of that mission's scene. While this is on, a
@@ -319,9 +379,9 @@ class Render3D {
   // see the original rain.
   virtual bool wants_world_rain() const { return false; }
   // The rain strength (0..1) the renderer's campaign table gives the mission
-  // now loaded; the game draws the stronger of it and the mission's own rain.
+  // now loaded; a positive value overrides the mission's own rain strength.
   virtual float campaign_rain_intensity() const { return 0.0f; }
-  // The rain falling now (0..1, the stronger of the mission's and the table's)
+  // The rain falling now (0..1)
   // at the game's scaled clock in seconds, once per world render while the
   // world rain is wanted; the renderer lets surfaces wet and dry from it.
   virtual void world_rain_frame(float /*intensity*/, float /*seconds*/) {}
@@ -443,6 +503,39 @@ class Render3D {
   virtual bool hold_frame() { return false; }
   virtual bool restore_frame() { return false; }
   virtual void drop_frame() {}
+};
+
+// Scopes non-gameplay frontend canvas work (menus, movies, non-gameplay mode
+// transition clears). Call restore() on normal exit so flush/worker errors
+// propagate; unwinding restores the prior scope without throwing.
+class FrontendCanvasScope {
+ public:
+  FrontendCanvasScope(Render3D* render, bool active)
+      : render_(active ? render : nullptr) {
+    if (render_) previous_ = render_->set_frontend_canvas(true);
+  }
+  void restore() {
+    if (Render3D* render = std::exchange(render_, nullptr)) {
+      try {
+        render->set_frontend_canvas(previous_);
+      } catch (...) {
+        render->abandon_producer_work();
+        throw;
+      }
+    }
+  }
+  ~FrontendCanvasScope() noexcept {
+    try {
+      restore();
+    } catch (...) {
+    }
+  }
+  FrontendCanvasScope(const FrontendCanvasScope&) = delete;
+  FrontendCanvasScope& operator=(const FrontendCanvasScope&) = delete;
+
+ private:
+  Render3D* render_ = nullptr;
+  bool previous_ = false;
 };
 
 // Ours (#507): an AI arena match's chosen time of day, as the campaign mission

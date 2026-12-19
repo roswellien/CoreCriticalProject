@@ -16,8 +16,9 @@ Code: `src/mech3/world_rain.{h,cpp}` (the game side), the renderer's
   particle count: 0.85 x particles / 100 (c4's 100 give 0.85, training's 60
   give 0.51); the block's wind and colour are used as well.
 - The campaign table's rainy outdoor missions (`campaign_lighting.hpp`,
-  `rain_intensity`): c1m2 0.35, c1m3 0.95, t1m3 0.7, c4m2 0.55. Where both
-  give a strength the stronger one is used. The table's rain needs the
+  `rain_intensity`): c1m2 0.35, c1m3 0.95, t1m3 0.7, c4m2 0.55,
+  c3m6 0.55. Where both sources specify a strength, the campaign
+  value takes precedence. The table's rain needs the
   mission's campaign lighting profile (any lighting but `--cc-lighting off`).
 - Benchmark arenas with `weather: rain`, as before.
 - Not while the player view hides the mission's weather under cover (the

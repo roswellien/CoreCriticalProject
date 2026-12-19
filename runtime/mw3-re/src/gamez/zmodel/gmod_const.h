@@ -5,7 +5,7 @@
 #include <vector>
 #include <memory>
 
-namespace cc::geometry { struct Resource; }
+namespace cc::geometry { struct Resource; class DetailSlot; }
 namespace zcls { struct SourceAsset; struct ZbdReadContext; }
 
 #include "gamez/zmodel/gmod_matl.h"
@@ -34,6 +34,8 @@ struct Polygon {                 // 0x24 bytes
   uint32_t material_index = 0;
 };
 
+struct DetailDraw;  // ours (#1003): gmod_detail.cpp
+
 struct Model {                   // 0x60-byte slot
   uint8_t header[0x5c];          // as read; counts at +0x0c..+0x20
   uint32_t link;                 // +0x5c  free link, or the data's file offset
@@ -51,10 +53,21 @@ struct Model {                   // 0x60-byte slot
   // Lazily allocated only for authenticated retained fixture sources. Weak
   // consumers detect mutation/destruction without retaining a Model*.
   mutable std::shared_ptr<const int> fixture_revision;
+  // Ours (#1003): the carved, draw-only terrain walls (gmod_detail.h),
+  // whether they have been looked up, and (#1011) the sidecar model matched,
+  // whose mesh may still be loading. Host fields like the above.
+  std::shared_ptr<DetailDraw> detail_draw;
+  bool detail_looked_up = false;
+  std::shared_ptr<const cc::geometry::DetailSlot> detail_slot;
   void invalidate_render_geometry() noexcept {
     fixture_revision.reset();
     render_geometry.reset();
     render_materials.clear();
+    // Look the carved walls up again: a changed model (a crater) no longer
+    // matches them, and a reused slot may hold a different model.
+    detail_draw.reset();
+    detail_looked_up = false;
+    detail_slot.reset();
   }
   uint32_t count(int off) const;
 };

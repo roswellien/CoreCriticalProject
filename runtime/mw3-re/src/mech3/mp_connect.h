@@ -5,6 +5,7 @@
 
 #include "mech3/controls_menu.h"
 #include "mech3/menu_widgets.h"
+#include "mech3/mp_version.h"
 
 // The multiplayer connection screen (docs/multiplayer-port.md, piece 9b):
 // MULTIPLAYER_DIALOG of the main menu's dialog.zrd, the Multiplayer State's
@@ -25,10 +26,6 @@ struct MultiplayerSetup {
 MultiplayerSetup& multiplayer_setup();
 // Ours, for the checks (--click-sessions): how many games the connection screen's list shows now.
 int32_t connect_sessions_listed();
-
-// The game's version in a session's second word ([0x005e55e8]): a join to a
-// host with another one is refused (0xfdd, 0xfde).
-constexpr uint32_t kGameVersion = 0x28;
 
 // Ours: the versions the two games' sessions carry, by name, so a join to the
 // other game's host says which game it is (MW3 1.2's constant 0x28; Pirate's
