@@ -12,6 +12,7 @@ namespace zcls { struct Node; }
 namespace zimg { struct Texture; }
 namespace ztwod { class Object2D; class Dialog; }
 namespace zrdr { struct Node; }
+namespace platform { class Render3D; }
 
 // What the game's app and states call in code not ported yet (docs/game-loop.md).
 // One method per original function, its address in the key; by default each
@@ -443,7 +444,36 @@ class Engine : public zgame::AppHooks {
   // the mode it is in after, the old one when zVideo refuses), ported on the
   // hooks below; Shift+V 0x004ab910, the next in the device's range.
   virtual int32_t set_screen_mode(int32_t mode);
+  // Distinguish gameplay screen-mode transitions from menu transitions even when
+  // the numeric mode equals menu_vmode() (e.g. mode 5).
+  bool set_gameplay_screen_mode(int32_t mode, bool mandatory_entry = false);
+  bool screen_mode_gameplay_intent() const { return screen_mode_gameplay_intent_; }
+  bool screen_mode_mandatory_entry() const { return screen_mode_mandatory_entry_; }
+  bool vmode_is_gameplay() const { return vmode_is_gameplay_; }
+  virtual platform::Render3D* render3d() { return nullptr; }
   virtual void vmode_toggle();
+  // Unified gameplay resolution admission check (#1077): returns false when
+  // the renderer refuses the mode, before set_screen_mode / set_in_game_vmode
+  // / note_player_screen_choice can persist it.
+  virtual bool admit_in_game_vmode(int32_t mode) {
+    (void)mode;
+    return true;
+  }
+  // Deferred pause resolution choice (#1077): during a live mission with
+  // any_resolution enabled, GfxAudioScreen::apply stages the prospectively
+  // approved mode without mutating in_game_vmode or calling
+  // note_player_screen_choice(); PauseState::resume verifies actual drawable
+  // admission before committing and persisting it once.
+  virtual bool defer_in_game_vmode_changes() { return false; }
+  virtual int32_t displayed_in_game_vmode() { return in_game_vmode(); }
+  virtual void stage_pending_in_game_vmode(int32_t mode) { (void)mode; }
+  virtual void note_pending_in_game_vmode_persist() {}
+  virtual void clear_pending_in_game_vmode() {}
+  virtual void resume_pause_screen_mode() { set_gameplay_screen_mode(in_game_vmode()); }
+  bool screen_mode_gameplay_intent_ = false;
+  bool screen_mode_mandatory_entry_ = false;
+  bool vmode_is_gameplay_ = false;
+  bool last_screen_mode_failed_ = false;
   // zVideo's mode (0x00576c80, ECX the mode: its sizes, the surfaces and the
   // device made again; non-zero when that fails).
   virtual int32_t video_set_mode(int32_t mode) { return static_cast<int32_t>(unported("0x00576c80", {mode})); }
@@ -1051,6 +1081,15 @@ class Engine : public zgame::AppHooks {
   // The missions object [0x006098d0]: loaded (0x00490930), the launch
   // (0x00491150, true with the player's mech), the cleanup (0x00491780).
   virtual bool missions_loaded() { return unported("0x00490930", {}) != 0; }
+  // Renderer mission admission (#1077): tracked separately from mission file failure.
+  virtual bool mission_renderer_refused() { return false; }
+  virtual bool mission_retry_renderer_admission() { return true; }
+  virtual void mission_notify_renderer_refusal() {}
+  virtual bool mission_targets_unusable() { return false; }
+  virtual bool restoring_mission_loadout() { return false; }
+  virtual void clear_gameplay_mode_oom() {}
+  virtual bool last_gameplay_mode_oom() const { return false; }
+  virtual bool recover_failed_gameplay_mode_entry() { return false; }
   virtual bool mission_launch() { return unported("0x00491150", {}) != 0; }
   virtual void mission_cleanup(int32_t unload) { unported("0x00491780", {unload}); }
   // The mission ended now as a failure (0x0048fa80; not in multiplayer).

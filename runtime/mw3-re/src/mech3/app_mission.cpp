@@ -15,6 +15,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gamez/zmodel/gmod_const.h"
@@ -2645,10 +2646,329 @@ void wire_mission_hooks(GameEngine* e) {
   });
 }
 
+void GameEngine::resolve_vmode_target_size(int32_t mode, uint32_t* width, uint32_t* height) {
+  int32_t frame_w = 0, frame_h = 0;
+  vmode_size(mode, &frame_w, &frame_h);
+  int32_t canvas_w = 0, canvas_h = 0;
+  vmode_canvas(mode, &canvas_w, &canvas_h);
+  int32_t w = frame_w > 0 && frame_h > 0 ? frame_w : canvas_w;
+  int32_t h = frame_w > 0 && frame_h > 0 ? frame_h : canvas_h;
+  if (w <= 0 || h <= 0) {
+    w = 640;
+    h = 480;
+  }
+  if (width) *width = static_cast<uint32_t>(w);
+  if (height) *height = static_cast<uint32_t>(h);
+}
+
+void GameEngine::resolve_vmode_prospective_drawable(int32_t mode, uint32_t* drawable_w,
+                                                    uint32_t* drawable_h) {
+  uint32_t out_w = 0, out_h = 0;
+  if (auto* window = platform_parts().window) {
+    int32_t frame_w = 0, frame_h = 0, canvas_w = 0, canvas_h = 0;
+    if (vmode_size(mode, &frame_w, &frame_h) && vmode_canvas(mode, &canvas_w, &canvas_h)) {
+      const int32_t eff_fw = frame_w > 0 ? frame_w : canvas_w;
+      const int32_t eff_fh = frame_h > 0 ? frame_h : canvas_h;
+      int pw = 0, ph = 0;
+      if (window->prospective_drawable_size(eff_fw, eff_fh, canvas_w, canvas_h, &pw, &ph) &&
+          pw > 0 && ph > 0) {
+        out_w = static_cast<uint32_t>(pw);
+        out_h = static_cast<uint32_t>(ph);
+      }
+    }
+  }
+  if (drawable_w) *drawable_w = out_w;
+  if (drawable_h) *drawable_h = out_h;
+}
+
+void GameEngine::resolve_mission_target_size(uint32_t* width, uint32_t* height) {
+  resolve_vmode_target_size(in_game_vmode(), width, height);
+}
+
+void GameEngine::clear_mission_admission(bool notify_renderer) {
+  ++mission_generation_;
+  clear_pending_in_game_vmode_state();
+  vmode_is_gameplay_ = false;
+  mission_identity_type_ = 0;
+  mission_identity_index_ = 0;
+  mission_identity_number_ = 0;
+  mission_admitted_vmode_ = -1;
+  mission_last_live_vmode_ = -1;
+  mission_last_live_drawable_w_ = 0;
+  mission_last_live_drawable_h_ = 0;
+  mission_admitted_drawable_w_ = 0;
+  mission_admitted_drawable_h_ = 0;
+  mission_world_loaded_ = false;
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  mission_launch_refused_exit_ = false;
+  restoring_mission_loadout_ = false;
+  mission_targets_unusable_ = false;
+  mission_drawable_unavailable_ = false;
+  last_vmode_admission_oom_ = false;
+  if (notify_renderer) {
+    const platform::MissionIdentity empty{};
+    zvid::producer_mission_changed(empty);
+    if (auto* render = platform_parts().render) {
+      render->prepare_mission_scene_for_drawable(empty, false, 0, 0, 0, 0);
+    }
+  }
+}
+
+bool GameEngine::mission_renderer_refused() { return mission_renderer_refused_; }
+
+void GameEngine::mission_notify_renderer_refusal() {
+  if (!mission_renderer_refused_ || !mission_renderer_warning_pending_) return;
+  mission_renderer_warning_pending_ = false;
+  if (may_ask || on_message_box)
+    message_box_plain(0, 0x1e0, kMissionVramWarning);
+}
+
+bool GameEngine::admit_in_game_vmode(int32_t mode) {
+  last_vmode_admission_oom_ = false;
+  if (!mission_world_loaded_ || missions().failed) return true;
+  uint32_t target_w = 0, target_h = 0;
+  uint32_t drawable_w = 0, drawable_h = 0;
+  resolve_vmode_target_size(mode, &target_w, &target_h);
+  resolve_vmode_prospective_drawable(mode, &drawable_w, &drawable_h);
+  if (mode == in_game_vmode() && !mission_renderer_refused_ &&
+      mission_admitted_vmode_ == mode &&
+      drawable_w == mission_admitted_drawable_w_ &&
+      drawable_h == mission_admitted_drawable_h_)
+    return true;
+  const uint64_t generation = mission_generation_;
+  const platform::MissionIdentity identity = platform::make_mission_identity(
+      mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
+  if (auto* render = platform_parts().render) {
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, true, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
+    return false;
+  if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    last_vmode_admission_oom_ = true;
+    restore_last_live_mission_admission();
+    if (!screen_mode_mandatory_entry()) {
+      std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
+      const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+      if (!suppress_box && (may_ask || on_message_box))
+        message_box_plain(0, 0x1e0, kResizeVramWarning);
+    }
+    return false;
+  }
+  mission_admitted_vmode_ = mode;
+  mission_admitted_drawable_w_ = drawable_w;
+  mission_admitted_drawable_h_ = drawable_h;
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  return true;
+}
+
+bool GameEngine::admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w,
+                                               uint32_t drawable_h) {
+  last_vmode_admission_oom_ = false;
+  if (!mission_world_loaded_ || missions().failed) return true;
+  uint32_t target_w = 0, target_h = 0;
+  resolve_vmode_target_size(mode, &target_w, &target_h);
+  const uint64_t generation = mission_generation_;
+  const platform::MissionIdentity identity = platform::make_mission_identity(
+      mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
+  if (auto* render = platform_parts().render) {
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, true, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
+    return false;
+  if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    last_vmode_admission_oom_ = true;
+    restore_last_live_mission_admission();
+    if (!screen_mode_mandatory_entry()) {
+      std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
+      const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+      if (!suppress_box && (may_ask || on_message_box))
+        message_box_plain(0, 0x1e0, kResizeVramWarning);
+    }
+    return false;
+  }
+  mission_admitted_vmode_ = mode;
+  mission_admitted_drawable_w_ = drawable_w;
+  mission_admitted_drawable_h_ = drawable_h;
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  return true;
+}
+
+bool GameEngine::defer_in_game_vmode_changes() {
+  return zfix::options().any_resolution && mission_world_loaded_ && !missions().failed;
+}
+
+int32_t GameEngine::displayed_in_game_vmode() {
+  if (pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_) {
+    return *pending_in_game_vmode_;
+  }
+  return in_game_vmode();
+}
+
+void GameEngine::stage_pending_in_game_vmode(int32_t mode) {
+  if (!defer_in_game_vmode_changes()) {
+    clear_pending_in_game_vmode();
+    return;
+  }
+  pending_in_game_vmode_ = mode;
+  pending_in_game_vmode_generation_ = mission_generation_;
+  pending_in_game_vmode_persist_ = false;
+}
+
+void GameEngine::note_pending_in_game_vmode_persist() {
+  if (pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_) {
+    pending_in_game_vmode_persist_ = true;
+  }
+}
+
+void GameEngine::clear_pending_in_game_vmode_state() {
+  pending_in_game_vmode_.reset();
+  pending_in_game_vmode_generation_ = 0;
+  pending_in_game_vmode_persist_ = false;
+}
+
+void GameEngine::restore_last_live_mission_admission() {
+  if (auto* render = platform_parts().render) {
+    render->discard_pending_mission_targets();
+  }
+  mission_admitted_vmode_ = mission_last_live_vmode_;
+  mission_admitted_drawable_w_ = mission_last_live_drawable_w_;
+  mission_admitted_drawable_h_ = mission_last_live_drawable_h_;
+}
+
+void GameEngine::clear_pending_in_game_vmode() {
+  clear_pending_in_game_vmode_state();
+  if (mission_world_loaded_ && !missions().failed) {
+    restore_last_live_mission_admission();
+  }
+}
+
+void GameEngine::resume_pause_screen_mode() {
+  // Pause can draw its menu frame while the gameplay drawable is unavailable.
+  // Keep actual renderer failures intact for Core to handle on resume.
+  const auto restore_pause_frame = [&] {
+    mission_drawable_unavailable_ = false;
+    set_screen_mode(menu_vmode());
+  };
+  const bool has_pending =
+      pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_;
+  const std::optional<int32_t> pending = has_pending ? pending_in_game_vmode_ : std::nullopt;
+  const bool persist = has_pending && pending_in_game_vmode_persist_;
+  clear_pending_in_game_vmode_state();
+  if (!pending.has_value()) {
+    if (!set_gameplay_screen_mode(in_game_vmode(), /*mandatory_entry=*/true)) {
+      restore_last_live_mission_admission();
+      restore_pause_frame();
+    }
+    return;
+  }
+  const int32_t candidate = *pending;
+  const int32_t prior = in_game_vmode();
+  if (set_gameplay_screen_mode(candidate)) {
+    set_in_game_vmode(candidate);
+    if (persist) settings_write();
+    return;
+  }
+  restore_last_live_mission_admission();
+  if (!set_gameplay_screen_mode(prior, /*mandatory_entry=*/true)) {
+    restore_pause_frame();
+  }
+}
+
+void GameEngine::note_mission_targets_unusable() {
+  if (!mission_world_loaded_) return;
+  mission_targets_unusable_ = true;
+  mission_admitted_vmode_ = -1;
+  mission_last_live_vmode_ = -1;
+  mission_last_live_drawable_w_ = 0;
+  mission_last_live_drawable_h_ = 0;
+  mission_admitted_drawable_w_ = 0;
+  mission_admitted_drawable_h_ = 0;
+}
+
+bool GameEngine::mission_targets_unusable() {
+  if (mission_drawable_unavailable_) return true;
+  if (mission_world_loaded_ && !mission_targets_unusable_) {
+    if (auto* render = platform_parts().render; render && render->mission_targets_unusable()) {
+      note_mission_targets_unusable();
+    }
+  }
+  return mission_targets_unusable_;
+}
+
+bool GameEngine::recover_failed_gameplay_mode_entry() {
+  const bool unusable = mission_targets_unusable();
+  const bool oom = std::exchange(last_vmode_admission_oom_, false);
+  if (!unusable && !oom && !mission_renderer_refused_) return false;
+  const char* warning = mission_drawable_unavailable_
+                            ? "Cannot verify the game window size. Restore the window and try again."
+                            : kMissionVramWarning;
+  const bool noninteractive = mission_launch_refused_exit_ || (!may_ask && (launch_.auto_launch || !on_message_box));
+  mission_targets_unusable_ = false;
+  launch_.auto_launch = false;
+  suppress_next_load_autolaunch_ = true;
+  mission_cleanup(1);
+  set_screen_mode(menu_vmode());
+  if (noninteractive) {
+    mission_launch_refused_exit_ = true;
+  }
+  std::fprintf(stderr, "mw3: %s\n", warning);
+  if (!noninteractive && (may_ask || on_message_box))
+    message_box_plain(0, 0x1e0, warning);
+  return noninteractive;
+}
+
+bool GameEngine::mission_retry_renderer_admission() {
+  if (!mission_renderer_refused_) return true;
+  if (!mission_world_loaded_ || missions().failed) return false;
+  const uint64_t generation = mission_generation_;
+  const platform::MissionIdentity identity = platform::make_mission_identity(
+      mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
+  uint32_t target_w = 0, target_h = 0;
+  uint32_t drawable_w = 0, drawable_h = 0;
+  resolve_mission_target_size(&target_w, &target_h);
+  resolve_vmode_prospective_drawable(in_game_vmode(), &drawable_w, &drawable_h);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
+  if (auto* render = platform_parts().render) {
+    platform::loading::Phase phase("renderer-mission-preparation");
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, true, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
+    return false;
+  if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    mission_renderer_refused_ = true;
+    mission_renderer_warning_pending_ = true;
+    std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+    return false;
+  }
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  mission_admitted_vmode_ = in_game_vmode();
+  mission_last_live_vmode_ = in_game_vmode();
+  mission_last_live_drawable_w_ = drawable_w;
+  mission_last_live_drawable_h_ = drawable_h;
+  mission_admitted_drawable_w_ = drawable_w;
+  mission_admitted_drawable_h_ = drawable_h;
+  return true;
+}
+
 // 0x00490880 on the missions object: the load, then (a debug launch, our
 // addition standing in for the briefing's Launch button) the Core state.
 void GameEngine::missions_start(uint32_t list) {
   if (list != 0x6098d0) return Engine::missions_start(list);
+  const bool suppress_autolaunch = std::exchange(suppress_next_load_autolaunch_, false);
+  clear_mission_admission(mission_world_loaded_);
+  const uint64_t generation = mission_generation_;
   if (ReplayHooks* replay = replay_hooks()) replay->scene_load_enter();
   platform::loading::Session loading("mission-load", "Loading mission");
   Missions& m = missions();
@@ -2677,16 +2997,57 @@ void GameEngine::missions_start(uint32_t list) {
       launch_.type, static_cast<int32_t>(launch_.index),
       static_cast<int32_t>(launch_.number), !m.failed);
   zvid::producer_mission_changed(identity);
+  uint32_t target_w = 0, target_h = 0;
+  uint32_t drawable_w = 0, drawable_h = 0;
+  if (!m.failed) {
+    resolve_mission_target_size(&target_w, &target_h);
+    resolve_vmode_prospective_drawable(in_game_vmode(), &drawable_w, &drawable_h);
+  }
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
   if (auto *render = platform_parts().render) {
     platform::loading::Phase phase("renderer-mission-preparation");
-    render->mission_scene_changed(identity, !m.failed);
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, !m.failed, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (!m.failed && generation == mission_generation_) {
+    mission_identity_type_ = launch_.type;
+    mission_identity_index_ = static_cast<int32_t>(launch_.index);
+    mission_identity_number_ = static_cast<int32_t>(launch_.number);
+    mission_world_loaded_ = true;
+    mission_renderer_refused_ = (admission == platform::MissionAdmission::kOutOfVideoMemory);
+    mission_renderer_warning_pending_ = mission_renderer_refused_;
+    if (!mission_renderer_refused_) {
+      mission_admitted_vmode_ = in_game_vmode();
+      mission_last_live_vmode_ = in_game_vmode();
+      mission_last_live_drawable_w_ = drawable_w;
+      mission_last_live_drawable_h_ = drawable_h;
+      mission_admitted_drawable_w_ = drawable_w;
+      mission_admitted_drawable_h_ = drawable_h;
+    }
+    restoring_mission_loadout_ = suppress_autolaunch;
+    if (suppress_autolaunch) {
+      launch_.auto_launch = false;
+      if (!mission_renderer_refused_ && game_kind() == kMultiplayer) {
+        // Keep multiplayer in BriefingScreen until the player manually retries or aborts.
+        mission_renderer_refused_ = true;
+        mission_renderer_warning_pending_ = false;
+      }
+    }
+    if (mission_renderer_refused_ && admission == platform::MissionAdmission::kOutOfVideoMemory) {
+      std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+      const bool noninteractive = !may_ask && (launch_.auto_launch || !on_message_box);
+      if (noninteractive) {
+        mission_renderer_warning_pending_ = false;
+        mission_launch_refused_exit_ = true;
+      }
+    }
   }
   zcls::Node* cam = mission_node(*this, camera_);
   if (launch_.active && launch_.have_pos && cam) {  // as the debug viewer places it (render.md section 0)
     zcls::camera_set_rotation(cam, -launch_.pitch, launch_.yaw + 3.14159265f, 0.0f);
     zcls::camera_set_position(cam, launch_.eye[0], launch_.eye[1], launch_.eye[2]);
   }
-  if (launch_.active && launch_.auto_launch && !m.failed) {
+  if (launch_.active && launch_.auto_launch && !m.failed && !mission_renderer_refused_) {
     // The briefing's MAP pick (0x00405160 -> 0x004582a0), which a debug start
     // has none of (our addition): the campaign briefings' MAP is the
     // mission's name, c1m1 and so on.
@@ -2804,7 +3165,10 @@ void GameEngine::missions_reset(uint32_t list) {
   // Ours: the last mission's world is freed by now in the port (its cleanup's
   // world_clear); the waynets built here see none, as the exe's do before
   // the world parameters are read again.
-  if (list == 0x6098d0) world_hooks().world = nullptr, world_hooks().camera = nullptr;
+  if (list == 0x6098d0) {
+    clear_mission_admission(false);
+    world_hooks().world = nullptr, world_hooks().camera = nullptr;
+  }
   if (list != 0x6098d0 || !pilot_) return void(Engine::missions_reset(list));  // the exe reads the pilot's game
   missions().number = launch_.number;
   missions().open_readers(mission_dir(launch_.index));  // 0x00490630
@@ -2992,6 +3356,7 @@ uint32_t GameEngine::vcall(Handle obj, uint32_t slot, std::initializer_list<Arg>
     return 0;
   }
   if (obj && obj == view_ && slot == 0x04) {
+    if (mission_targets_unusable()) return 0;
     if (zcls::Node* cam = mission_node(*this, camera_)) {
       const zvid::ProducerPurposeScope producer_view(platform::ProducerPurpose::MainWorld);
       // Ours (#287): a hidden arena match draws nothing (arena.h, set_arena_headless).
