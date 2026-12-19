@@ -18,11 +18,12 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import tempfile
 import time
+
+from staging_paths import _unlinked, _regular, _directory, _identity
 
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_CLOSURE_BYTES = 4 * 1024**3
@@ -124,42 +125,6 @@ def _relative(value):
     return value
 
 
-def _unlinked(path):
-    path = Path(os.path.abspath(path))
-    volume_root = re.match(r"\\\\\?\\Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}(?=\\|$)",
-                           str(path), re.IGNORECASE)
-    for ancestor in (path, *path.parents):
-        is_volume_root = volume_root and str(ancestor).rstrip("\\").casefold() == volume_root[0].casefold()
-        try:
-            # A GUID volume without its trailing slash names the device, not its root directory.
-            attributes = (os.stat(volume_root[0] + "\\", follow_symlinks=False)
-                          if is_volume_root else ancestor.lstat())
-        except FileNotFoundError:
-            attributes = None
-        if attributes is not None and (stat.S_ISLNK(attributes.st_mode)
-                or getattr(attributes, "st_file_attributes", 0) & 0x400):
-            raise ValueError("Staging input/output contains a link")
-        # Python 3.11 lists the invalid namespace-only \\?\ parent above a GUID volume.
-        # Check the real volume root itself, then stop before that non-filesystem parent.
-        if is_volume_root:
-            break
-    return path
-
-
-def _regular(path):
-    path = _unlinked(path)
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise ValueError("Staging requires a regular file")
-    return path
-
-
-def _directory(path):
-    path = _unlinked(path)
-    if not path.is_dir():
-        raise ValueError("Staging requires an existing directory")
-    return path
-
-
 def _physical_location(path):
     """Resolve an existing ancestor by handle before appending any uncreated descendants."""
     from ctypes import wintypes as wt
@@ -215,11 +180,6 @@ def _paths_overlap(first, second):
     second_path, second_identity = _physical_location(second)
     same_object = first_identity is not None and first_identity == second_identity
     return same_object or first_path.is_relative_to(second_path) or second_path.is_relative_to(first_path)
-
-
-def _identity(path):
-    observed = _regular(path).stat()
-    return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns
 
 
 def file_hash(path):
@@ -639,6 +599,12 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(planner, br'BWMESH7\0')):
         caps.extend((("prepared-mechs", (1,)), ("mesh-payload", tuple(range(1, 8))),
                      ("normal-map", (1, 2, 3)), ("surface-materials", (1,))))
+    headlight_renderer = source / "runtime/mw3-re/src/frontend/core_critical/renderer"
+    if (_file_contains_bytes(headlight_renderer / "headlight_catalog.hpp", br'MWHDLT2\0')
+            and _file_contains_bytes(headlight_renderer / "local_light_runtime.inc",
+                                     b"prepared_.batch_headlight_socket(context, batch, ancestry)")
+            and _file_contains_bytes(binding, b"PreparedModels::batch_headlight_socket(")):
+        caps.append(("mech-headlights", (2,)))
     environment_reader = source / "runtime/mw3-re/src/platform/prepared_environment.inc"
     if (_file_contains_bytes(environment_reader, b"MW34-c1-height-stream-v1")
             and _file_contains_bytes(renderer_source, b"void select_terrain_cell(")):

@@ -38,6 +38,7 @@ struct FlameView {
   // The factor folded into depth (inv_near), so a caller can get back true
   // view-space distances: x / fx_near, y / fy_near, z / z_scale (#939).
   float z_scale = 1;
+  float inv_near = 1;  // the folding of z (ours, #997: world rain's depth offsets)
 };
 
 // One flame polygon as screen vertices for a triangle fan: a quad cut by the

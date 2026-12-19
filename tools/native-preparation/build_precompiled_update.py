@@ -339,8 +339,8 @@ def package(runtime, preparer, game, output, version, sequence, signing_key, key
     signing_key = Path(signing_key)
     stage_plan_tool = Path(stage_plan_tool) if stage_plan_tool is not None else None
 
-    if not _is_int(sequence) or sequence < 1:
-        raise ValueError('Use a fresh output directory and positive sequence')
+    if not _is_int(sequence) or sequence < 1 or sequence > (1 << 63) - 1:
+        raise ValueError('Sequence must be a positive signed 64-bit integer')
     _unlinked(output)
     if output.exists():
         raise ValueError('Use a fresh output directory and positive sequence')
@@ -382,11 +382,20 @@ def package(runtime, preparer, game, output, version, sequence, signing_key, key
     if len(observed) + 1 > MAX_FILES:
         raise ValueError('Update file count exceeds launcher limit')
 
+    signing_key = _regular(signing_key)
+    if _paths_overlap(runtime, signing_key) or signing_key.samefile(preparer):
+        raise ValueError('Private signing key overlaps an archive input')
+    for name in observed:
+        if signing_key.samefile(runtime / name):
+            raise ValueError('Private signing key overlaps an archive input')
+
     files = {'InstallPrecompiledRuntime.exe': pin(preparer)}
     sources = {'InstallPrecompiledRuntime.exe': preparer}
     runtime_bytes = 0
     for name in sorted(observed):
-        _safe_relative(name)
+        relative_name = _safe_relative(name)
+        if len(('Runtime/' + relative_name).encode('utf-16-le')) // 2 > 240:
+            raise ValueError('Update member too long')
         source = _regular(runtime / name)
         actual = pin(source)
         if name != 'runtime.json':

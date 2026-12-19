@@ -80,6 +80,7 @@
 #include "gamez/zweapon/zwep_init.h"
 #include "mech3/missile_exhaust.h"
 #include "mech3/blast.h"
+#include "mech3/world_rain.h"
 #include "frontend/core_critical/renderer/blast_tracker.hpp"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
@@ -4510,6 +4511,7 @@ TEST(mission_c4m2_sun_flare_drawn_and_blocked_headless) {
 // state is kept.
 struct WeatherSeen {
   int quads = 0, quads_at_3 = -1, count = 0, shown = 0, thick = 0, outside = 0;
+  std::vector<float> places_at_3;  // the particles' places (both buffers) at frame 3
   bool made = false, camera = false, rect_is_managers = false, gone_after = false;
   float gravity = 0, wind = 0, alpha_tail = 0, alpha_head = -1;
   bool start_covered = false, open_hidden = true, found_cover = false, under_hidden = false, back_hidden = true;
@@ -4540,7 +4542,8 @@ bool find_cover(void* world, const float at[3], float out[3]) {
   return false;
 }
 template <class Kind>
-WeatherSeen run_weather_mission(int32_t index, int32_t number, const char* write_dir) {
+WeatherSeen run_weather_mission(int32_t index, int32_t number, const char* write_dir,
+                                platform::Render3D* render = nullptr) {
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
   zutl::mount(MW3_GAME_DIR);
@@ -4559,6 +4562,7 @@ WeatherSeen run_weather_mission(int32_t index, int32_t number, const char* write
   mech3::MountFiles files;
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  p.render = render;
   static WeatherSeen seen;
   seen = WeatherSeen{};
   const ztwod::WeatherHooks keep_hooks = ztwod::weather_hooks();
@@ -4596,6 +4600,7 @@ WeatherSeen run_weather_mission(int32_t index, int32_t number, const char* write
         seen.camera = w->camera != nullptr;
         seen.rect_is_managers = w->rect && w->rect == m.rects[0];
         for (const ztwod::WeatherStreak& s : w->streaks) seen.shown += s.shown > 0, seen.thick += s.shown > 1;
+        for (const std::vector<float>& buffer : w->pos) seen.places_at_3.insert(seen.places_at_3.end(), buffer.begin(), buffer.end());
       }
       seen.open_hidden = (*mech3::program_weather_flags() & ztwod::kHidden) != 0;
     };
@@ -4654,6 +4659,89 @@ TEST(mission_c4m2_rain_made_and_drawn_headless) {
   EXPECT(seen.camera && seen.rect_is_managers);
   EXPECT(seen.quads_at_3 > 0 && seen.quads > seen.quads_at_3 && seen.outside == 0);
   EXPECT(seen.gone_after);
+}
+
+// Ours (#997): with a renderer that wants the world rain, c4 mission 2 queues
+// rain polygons and the original streaks are not drawn; the original rain
+// still updates, so its particles (made with the CRT's random numbers) are
+// where they would have been. Without it, the original rain is drawn as before.
+TEST(mission_c4m2_world_rain_replaces_streaks_headless) {
+  if (!have_game()) return;
+  struct Gpu : platform::Render3D {
+    bool wants = false;
+    int rain_draws = 0, rain_kinds[9] = {};
+    int rain_frames = 0;
+    float rain_intensity = 0;
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void begin_scene() override {}
+    void end_scene() override {}
+    void draw(platform::Primitive, const platform::TLVertex* v, int n, const platform::DrawState& s) override {
+      if (s.effect_sprite.kind != platform::EffectSpriteKind::Rain || n < 1) return;
+      ++rain_draws;
+      // u says which shape: 0 streak, 2 splash, 4 cluster, 6 patch, 12 the
+      // cockpit glass, 100 and up the wet screen pass (counted as 7), 200 and
+      // up the effects reflection pass (8).
+      ++rain_kinds[v[0].tu >= 150.0f ? 8 : v[0].tu >= 50.0f ? 7 : std::clamp(static_cast<int>(v[0].tu) / 2, 0, 6)];
+    }
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+    bool wants_world_rain() const override { return wants; }
+    bool glass = false;
+    bool wants_canopy_drops() const override { return glass; }
+    void world_rain_frame(float intensity, float) override { ++rain_frames, rain_intensity = intensity; }
+    int canopy_fields = 0;
+    void canopy_field(const uint8_t*, int width, int height) override { canopy_fields += width == 768 * 2 && height > 0; }
+  };
+  Gpu on_gpu, off_gpu, no_glass_gpu;
+  on_gpu.wants = true, on_gpu.glass = true;
+  no_glass_gpu.wants = true;
+  const WeatherSeen on = run_weather_mission<ztwod::Rain>(3, 2, "mission_world_rain_on", &on_gpu);
+  run_weather_mission<ztwod::Rain>(3, 2, "mission_world_rain_no_glass", &no_glass_gpu);
+  const WeatherSeen off = run_weather_mission<ztwod::Rain>(3, 2, "mission_world_rain_off", &off_gpu);
+  std::printf("  world rain: %d draws (streaks %d, splashes %d, clusters %d, patches %d, glass %d), "
+              "original quads %d; off: %d draws, %d quads; %d wetness frames at %.2f\n",
+              on_gpu.rain_draws, on_gpu.rain_kinds[0], on_gpu.rain_kinds[1], on_gpu.rain_kinds[2],
+              on_gpu.rain_kinds[3], on_gpu.rain_kinds[6], on.quads, off_gpu.rain_draws, off.quads,
+              on_gpu.rain_frames, on_gpu.rain_intensity);
+  // The renderer hears the rain's strength each frame (c4's 100 particles: 0.85), only when it wants it.
+  EXPECT(on_gpu.rain_frames > 0 && std::fabs(on_gpu.rain_intensity - 0.85f) < 1e-6f);
+  EXPECT(off_gpu.rain_frames == 0);
+  EXPECT(on.made && on.count == 100);
+  EXPECT(on_gpu.rain_draws > 0 && on_gpu.rain_kinds[0] > 0 && on_gpu.rain_kinds[2] > 0);
+  EXPECT(on_gpu.rain_kinds[6] > 0 && on_gpu.canopy_fields > 0);  // the glass: the mission starts in the cockpit
+  // The glass drops are shelved behind their own flag: without it the world
+  // rain still falls, but no glass field is uploaded and no glass is drawn.
+  EXPECT(no_glass_gpu.rain_draws > 0 && no_glass_gpu.rain_kinds[6] == 0 && no_glass_gpu.canopy_fields == 0);
+  // The wet screen pass is queued once per world render with the world rain on.
+  EXPECT(on_gpu.rain_kinds[7] > 0 && no_glass_gpu.rain_kinds[7] > 0);
+  EXPECT(on_gpu.rain_kinds[8] == on_gpu.rain_kinds[7]);  // one effects pass per wet pass
+  EXPECT(on.quads == 0);
+  EXPECT(off_gpu.rain_draws == 0 && off.quads > 0);
+  EXPECT(!on.places_at_3.empty() && on.places_at_3 == off.places_at_3);
+  EXPECT(on.gone_after && off.gone_after);
+}
+
+TEST(campaign_rain_uses_private_random_state) {
+  const ztwod::WeatherHooks keep_hooks = ztwod::weather_hooks();
+  ztwod::weather_hooks() = ztwod::WeatherHooks{};
+  {
+    crt::PhotoFrameRandom guard;
+    const uint32_t sim_before = crt::msvc_rand_state();
+    const uint32_t drawn_before = crt::msvc_drawn_rand_state();
+    ztwod::Rain private_rain(16, 947u);
+    private_rain.reset(0);
+    EXPECT(crt::msvc_rand_state() == sim_before);
+    EXPECT(crt::msvc_drawn_rand_state() == drawn_before);
+    ztwod::Rain legacy_rain(16);
+    legacy_rain.reset(0);
+    EXPECT(crt::msvc_rand_state() == sim_before);
+    EXPECT(crt::msvc_drawn_rand_state() != drawn_before);
+  }
+  ztwod::weather_hooks() = keep_hooks;
 }
 
 // c4b mission 4's snow (0x005a5ad0, 0x005a5b40): 100 flakes, gravity 0.2,
@@ -6821,12 +6909,38 @@ TEST(mission_with_its_files_gone_fails_with_a_box_headless) {
   for (const char* gone : {"zbd/c1/gamez.zbd", "zbd/interp.zbd"}) {
     SavedMounts keep;
     const std::string copy = temp_dir("mission_files_gone"), wd = temp_dir("mission_files_gone_write");
+    const fs::path dst_root(copy);
     std::error_code ec;
     for (const auto& e : fs::recursive_directory_iterator(MW3_GAME_DIR)) {
-      const std::string rel = fs::relative(e.path(), MW3_GAME_DIR).generic_string();
+      const fs::path rel_path = e.path().lexically_relative(MW3_GAME_DIR);
+      bool safe_rel = !rel_path.empty() && !rel_path.has_root_path() && !rel_path.is_absolute();
+      for (const fs::path& part : rel_path) {
+        if (part == ".." || part == ".") {
+          safe_rel = false;
+          break;
+        }
+      }
+      EXPECT(safe_rel);
+      if (!safe_rel) return;
+      const std::string rel = rel_path.generic_string();
       if (rel == gone) continue;
-      if (e.is_directory()) fs::create_directories(fs::path(copy) / rel, ec);
-      else fs::create_symlink(e.path(), fs::path(copy) / rel, ec);
+      const fs::file_status sym_status = e.symlink_status(ec);
+      EXPECT(!ec);
+      if (ec) return;
+      const bool is_dir = fs::is_directory(sym_status);
+      const bool is_reg = fs::is_regular_file(sym_status);
+      EXPECT(!fs::is_symlink(sym_status) && (is_dir || is_reg));
+      if (fs::is_symlink(sym_status) || (!is_dir && !is_reg)) return;
+      const fs::path dst = dst_root / rel_path;
+      if (is_dir) {
+        fs::create_directories(dst, ec);
+        EXPECT(!ec);
+        if (ec) return;
+      } else {
+        const bool copied = mirror_fixture_entry(e.path(), dst, ec);
+        EXPECT(copied);
+        if (!copied) return;
+      }
     }
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(copy);
@@ -7408,6 +7522,316 @@ TEST(net_lobby_screen_headless) {
     app.exit_instance();
     mech3::set_app(nullptr);
   }
+  znet::session() = znet::Session{};
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
+  if (!have_game()) return;
+  struct FakeDedicatedTransport : znet::Transport {
+    znet::FoundGame advertised;
+    znet::SessionDesc actual_desc;
+    std::vector<Member> roster;
+    std::vector<znet::Packet> inbox;
+    bool opened = false;
+    bool join_ok = true;
+    bool create_ok = true;
+    znet::RefusalReason join_refusal = znet::RefusalReason::kNone;
+    znet::RefusalReason create_refusal = znet::RefusalReason::kNone;
+    znet::SessionMode mode = znet::SessionMode::kLegacyPeerHost;
+    znet::RefusalReason refusal = znet::RefusalReason::kNone;
+    uint32_t next_id = 2;
+    uint32_t local_id = 0;
+    int send_calls = 0;
+    int set_data_calls = 0;
+    int create_group_calls = 0;
+    int set_session_desc_calls = 0;
+
+    void push_event(const znet::SystemEvent& e) {
+      znet::Packet p;
+      p.sys = e;
+      const uint32_t about = e.kind == znet::kSysSendComplete ? e.msg_id : e.id;
+      p.data.resize(8);
+      std::memcpy(p.data.data(), &e.kind, 4);
+      std::memcpy(p.data.data() + 4, &about, 4);
+      inbox.push_back(std::move(p));
+    }
+    void simulate_server_loss() {
+      roster.clear();
+      opened = false;
+      local_id = 0;
+      mode = znet::SessionMode::kLegacyPeerHost;
+      refusal = znet::RefusalReason::kDisconnected;
+      znet::SystemEvent e;
+      e.kind = znet::kSysSessionLost;
+      push_event(e);
+    }
+
+    bool host(const znet::SessionDesc&) override { return false; }
+    bool join(const std::string&) override {
+      if (opened || !join_ok) {
+        refusal = join_refusal;
+        mode = znet::SessionMode::kLegacyPeerHost;
+        return false;
+      }
+      opened = true;
+      mode = znet::SessionMode::kDedicatedServer;
+      refusal = znet::RefusalReason::kNone;
+      return true;
+    }
+    uint32_t create_player(const std::string& short_name, const std::string& long_name) override {
+      if (!opened || !create_ok) {
+        refusal = create_refusal;
+        opened = false;
+        mode = znet::SessionMode::kLegacyPeerHost;
+        return 0;
+      }
+      local_id = next_id++;
+      roster.push_back(Member{local_id, short_name, long_name});
+      return local_id;
+    }
+    znet::SessionDesc session_desc() const override { return actual_desc; }
+    bool set_session_desc(const znet::SessionDesc&) override {
+      ++set_session_desc_calls;
+      return false;
+    }
+    void close() override {
+      opened = false;
+      local_id = 0;
+      mode = znet::SessionMode::kLegacyPeerHost;
+      refusal = znet::RefusalReason::kNone;
+      inbox.clear();
+    }
+    bool send(uint32_t, const void*, size_t, bool, uint32_t*) override {
+      ++send_calls;
+      return false;
+    }
+    bool receive(znet::Packet* out) override {
+      if (inbox.empty()) return false;
+      *out = std::move(inbox.front());
+      inbox.erase(inbox.begin());
+      return true;
+    }
+    bool is_host(uint32_t) const override { return false; }
+    znet::SessionMode session_mode() const override { return mode; }
+    znet::RefusalReason last_refusal() const override { return refusal; }
+    uint32_t create_group(const std::string&) override {
+      ++create_group_calls;
+      return 0;
+    }
+    bool players(std::vector<Member>* out) override {
+      *out = roster;
+      return opened;
+    }
+    bool set_data(bool, uint32_t, const void*, uint32_t) override {
+      ++set_data_calls;
+      return false;
+    }
+    int32_t find_sessions(const std::string&, std::vector<znet::FoundGame>* out) override {
+      out->clear();
+      out->push_back(advertised);
+      return znet::kOk;
+    }
+  };
+
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("net_lobby_dedicated_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(),
+  p.screen = &screen, p.sound = &sound, p.files = &files;
+
+  FakeDedicatedTransport fake;
+  fake.advertised.desc.name = "Ded Room";
+  fake.advertised.desc.max_players = 4;
+  fake.advertised.desc.user[1] = mech3::kGameVersion;
+  fake.advertised.players = 1;
+  fake.advertised.address = "127.0.0.1:27930";
+  fake.actual_desc = fake.advertised.desc;
+  fake.roster = {{1, "Alpha", "Alpha"}};
+
+  std::unique_ptr<znet::Hub> legacy_hub;
+  bool use_legacy_hub = false;
+  p.network_open = [&]() -> znet::Transport* {
+    if (use_legacy_hub) return legacy_hub->endpoint();
+    return &fake;
+  };
+  znet::session() = znet::Session{};
+  const auto exercise = [&]() {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    std::vector<int32_t> boxes;
+    engine.on_message_box = [&boxes](int32_t, int32_t, int32_t text) {
+      boxes.push_back(text);
+      return 1u;
+    };
+    const mech3::Handle st = engine.construct(0x49c900, {});
+    auto* g = dynamic_cast<mech3::GameMenuState*>(engine.menu_state_of(st));
+    auto* c = g ? dynamic_cast<mech3::ConnectScreen*>(engine.screen_of(g->screens[0])) : nullptr;
+    auto* l = g ? dynamic_cast<mech3::LobbyScreen*>(engine.screen_of(g->screens[1])) : nullptr;
+    EXPECT(g && c && l);
+    if (!g || !c || !l) {
+      app.exit_instance();
+      mech3::set_app(nullptr);
+      return;
+    }
+
+    engine.network_set(1);
+    c->take_pilot(1, "Beta");
+    g->want = 1, g->x19 = 0;
+    c->update(1.0f);
+    EXPECT(c->sessions.item_count() == 1);
+
+    // 1. Full refusal on open_join: single visible error, stays ready to retry.
+    fake.join_ok = false;
+    fake.join_refusal = znet::RefusalReason::kFull;
+    c->sessions.select(0);
+    c->join();
+    EXPECT(boxes.size() == 1 && engine.last_box_text == "This session is full.");
+    EXPECT(!znet::session().open && znet::session().initialised);
+
+    // 2. Actual dedicated session version mismatch (even when discovery advertised kGameVersion).
+    boxes.clear();
+    fake.join_ok = true;
+    fake.actual_desc.user[1] = mech3::kGameVersion + 1;
+    c->join();
+    EXPECT(boxes.size() == 1 && boxes[0] == 0xfde);
+    EXPECT(!znet::session().open && znet::session().initialised);
+
+    // 3. Server-side duplicate name refusal during create_player: cleaned up for retry.
+    boxes.clear();
+    fake.actual_desc.user[1] = mech3::kGameVersion;
+    fake.create_ok = false;
+    fake.create_refusal = znet::RefusalReason::kDuplicateName;
+    c->join();
+    EXPECT(boxes.size() == 1 && boxes[0] == 0x2a9);
+    EXPECT(!znet::session().open && znet::local_id() == 0 && znet::session().initialised);
+
+    // 4. Immediate retry succeeds into dedicated roster-only lobby.
+    boxes.clear();
+    fake.create_ok = true;
+    c->join();
+    EXPECT(boxes.empty() && znet::is_dedicated_session() && znet::local_id() == 2);
+    EXPECT(g->want == 2 && g->x19 == 1);
+
+    mech3::MultiplayerGame game(nullptr);
+    l->take_pilot(1, &game);
+    l->enter();
+    l->update(0.1f);
+    EXPECT(l->mods_checked == 0);
+    EXPECT(l->players_list.item_count() == 2 && l->teams_list.item_count() == 0);
+    if (l->players_list.item_count() == 2) {
+      EXPECT(std::string(l->players_list.items[0]->text) == "Alpha");
+      EXPECT(std::string(l->players_list.items[1]->text) == "Beta");
+    }
+    EXPECT(fake.send_calls == 0 && fake.set_data_calls == 0 && fake.set_session_desc_calls == 0);
+    EXPECT(l->cancel_btn.enabled != 0);
+    EXPECT(l->start_btn.enabled == 0 && l->mechlab_btn.enabled == 0 && l->lock_btn.enabled == 0 &&
+           l->ready_box.enabled == 0 && l->chat_edit.enabled == 0 && l->new_team_btn.enabled == 0);
+
+    // 5. Arrival and departure update the roster cleanly.
+    fake.roster.push_back({3, "Charlie", "Charlie"});
+    znet::SystemEvent arrive;
+    arrive.kind = znet::kSysCreatePlayerOrGroup;
+    arrive.player_type = 1;
+    arrive.id = 3;
+    arrive.short_name = arrive.long_name = "Charlie";
+    fake.push_event(arrive);
+    znet::poll(-1);
+    l->update(0.1f);
+    EXPECT(l->players_list.item_count() == 3);
+    if (l->players_list.item_count() == 3) {
+      EXPECT(std::string(l->players_list.items[2]->text) == "Charlie");
+    }
+
+    fake.roster.erase(fake.roster.begin());  // Alpha leaves
+    znet::SystemEvent depart;
+    depart.kind = znet::kSysDestroyPlayerOrGroup;
+    depart.player_type = 1;
+    depart.id = 1;
+    fake.push_event(depart);
+    znet::poll(-1);
+    l->update(0.1f);
+    EXPECT(l->players_list.item_count() == 2);
+    if (l->players_list.item_count() == 2) {
+      EXPECT(std::string(l->players_list.items[0]->text) == "Beta");
+      EXPECT(std::string(l->players_list.items[1]->text) == "Charlie");
+    }
+
+    // 6. All non-exit actions (UI, keyboard, inbound messages) are disabled.
+    for (int32_t btn : {0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xb, 0xc, 0xd, 0x15, 0x16, 0x17}) {
+      l->on_button(btn, 0, 0);
+    }
+    l->chat_edit.set_text("ignored");
+    l->chat_edit.on_return();
+    const uint8_t msg_host[4] = {0x0d, 0, 4, 0};
+    const uint8_t msg_rules[0x10] = {0x20, 0, 0x10, 0, 0x20, 0, 0, 0, 0, 1, 5, 0, 10, 0, 90, 0};
+    const uint8_t msg_start[0x24] = {0x1e, 0, 0x24, 0, 2, 0, 0, 0};
+    const uint8_t msg_chat[12] = {0x1f, 0, 12, 0, 0, 0, 0, 0, 'h', 'i', 0, 0};
+    znet::dispatch(3, msg_host, sizeof msg_host);
+    znet::dispatch(3, msg_rules, sizeof msg_rules);
+    znet::dispatch(3, msg_start, sizeof msg_start);
+    znet::dispatch(3, msg_chat, sizeof msg_chat);
+    l->update(0.1f);
+    EXPECT(fake.send_calls == 0 && fake.set_data_calls == 0 && fake.create_group_calls == 0 &&
+           fake.set_session_desc_calls == 0);
+    EXPECT(l->start_pending == 0 && l->locked == 0 && l->chat_log.history.size() == 1);
+    EXPECT(!znet::is_host() && znet::session().host_id == 0);
+
+    // 7. Server loss: marked during poll, handled once in update, returns to page 1 with working transport.
+    boxes.clear();
+    fake.simulate_server_loss();
+    znet::poll(-1);
+    EXPECT(znet::session().session_lost && boxes.empty());
+    l->update(0.1f);
+    EXPECT(boxes.size() == 1 && !znet::session().open && !znet::session().session_lost);
+    EXPECT(znet::session().initialised && g->want == 1 && g->x19 == 1 && game.lobby_players.empty());
+    l->update(0.1f);  // second update must not re-fire the disconnect box
+    EXPECT(boxes.size() == 1);
+
+    // 8. Rejoin on the same transport, then exit via CANCEL and verify ordinary legacy hosting works.
+    boxes.clear();
+    fake.roster = {{1, "Alpha", "Alpha"}};
+    c->take_pilot(1, "Beta");
+    c->update(1.0f);
+    c->sessions.select(0);
+    c->join();
+    EXPECT(boxes.empty() && znet::is_dedicated_session() && g->want == 2);
+    l->enter();
+    l->on_button(1, 0, 0);  // CANCEL exits cleanly
+    EXPECT(!znet::session().initialised);
+
+    use_legacy_hub = true;
+    legacy_hub = std::make_unique<znet::Hub>();
+    engine.network_set(1);
+    c->take_pilot(1, "Ann");
+    c->session_name.set_text("Ordinary Host");
+    c->host();
+    EXPECT(znet::session().open && znet::is_host() && !znet::is_dedicated_session());
+    l->enter();
+    l->update(0.1f);
+    EXPECT(l->lock_btn.enabled == 1 && l->chat_edit.enabled != 0);
+
+    engine.network_set(0);
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  };
+  exercise();
   znet::session() = znet::Session{};
   mech3::reset_states();
   reset_process_state();
@@ -14779,6 +15203,365 @@ TEST(modern_blast_sheets) {
   EXPECT(sheets_of(mech3::BlastType::MechBlast, 9.5f).empty());
   EXPECT(screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 6.0f), BlastSheet::ReactorMushroom) >
          screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 1.0f), BlastSheet::ReactorMushroom));
+}
+
+// Ours (#997): the world rain's drops are worked out from the time alone, fixed
+// in the world while the camera moves, and kept clear of the cockpit.
+namespace {
+mech3::WorldWeather test_rain(float intensity) {
+  mech3::WorldWeather w;
+  w.precipitation = mech3::Precipitation::Rain;
+  w.intensity = intensity;
+  return w;
+}
+}  // namespace
+
+TEST(world_rain_exhausted_drop_leaves_no_new_beads) {
+  mech3::CanopyField field;
+  field.set_aspect(1.0f);
+  field.add_drop(384.0f, 600.0f, 3.0f);
+  // A camera jump can exhaust the drop in a single update.
+  mech3::CanopyField::Motion jump;
+  jump.forward = 22000.0f;
+  field.step(0.1f, 0.0f, jump);
+  EXPECT(field.drop_count() == 0);
+}
+
+TEST(world_rain_streaks_stateless_and_fixed_in_the_world) {
+  const float eye[3] = {100.0f, 10.0f, 200.0f};
+  std::vector<mech3::RainStreak> a, b, moved;
+  mech3::rain_streaks(test_rain(1.0f), eye, 5.0f, a);
+  mech3::rain_streaks(test_rain(1.0f), eye, 5.0f, b);
+  EXPECT(!a.empty() && a.size() <= static_cast<std::size_t>(mech3::kMaxDrops));
+  EXPECT(std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const mech3::RainStreak& x, const mech3::RainStreak& y) {
+    return std::equal(x.head, x.head + 3, y.head) && std::equal(x.tail, x.tail + 3, y.tail) && x.alpha == y.alpha &&
+           x.cluster == y.cluster && x.seed == y.seed;
+  }));
+  int clusters = 0;
+  for (const mech3::RainStreak& s : a) {
+    const float dx = s.head[0] - eye[0], dy = s.head[1] - eye[1], dz = s.head[2] - eye[2];
+    EXPECT(std::fabs(dx) <= 45.0f && std::fabs(dz) <= 45.0f && dy >= -16.0f && dy <= 30.0f);
+    EXPECT(s.alpha > 0.0f && s.alpha <= 0.8f);
+    EXPECT(std::sqrt(dx * dx + dy * dy + dz * dz) > 2.0f);  // never inside the canopy
+    EXPECT(s.tail[1] > s.head[1]);                          // the tail is where it fell from
+    clusters += s.cluster;
+  }
+  EXPECT(clusters > 0 && clusters < static_cast<int>(a.size()));
+  // Half a metre of walking leaves nearly every drop where it was in the world.
+  const float step[3] = {eye[0] + 0.5f, eye[1], eye[2]};
+  mech3::rain_streaks(test_rain(1.0f), step, 5.0f, moved);
+  std::set<std::tuple<int, int, int>> places;
+  for (const mech3::RainStreak& s : a)
+    places.insert({int(std::lround(s.head[0] * 100)), int(std::lround(s.head[1] * 100)), int(std::lround(s.head[2] * 100))});
+  int kept = 0;
+  for (const mech3::RainStreak& s : moved)
+    kept += places.count({int(std::lround(s.head[0] * 100)), int(std::lround(s.head[1] * 100)), int(std::lround(s.head[2] * 100))});
+  std::printf("  rain: %zu drops, %d clusters, %d of %zu kept after a step\n", a.size(), clusters, kept, moved.size());
+  EXPECT(kept > static_cast<int>(moved.size() * 9 / 10));
+  // A tenth of a second later the drops have fallen about a metre. Without
+  // wind a drop keeps its x and z, which pair the two lists up.
+  std::vector<mech3::RainStreak> later;
+  mech3::rain_streaks(test_rain(1.0f), eye, 5.1f, later);
+  std::map<std::pair<int, int>, float> heights;
+  for (const mech3::RainStreak& s : later)
+    heights[{int(std::lround(s.head[0] * 1000)), int(std::lround(s.head[2] * 1000))}] = s.head[1];
+  std::vector<float> falls;
+  for (const mech3::RainStreak& s : a) {
+    const auto found = heights.find({int(std::lround(s.head[0] * 1000)), int(std::lround(s.head[2] * 1000))});
+    if (found == heights.end()) continue;
+    const float fall = s.head[1] - found->second;
+    if (fall > 0.0f && fall < 2.0f) falls.push_back(fall);
+  }
+  std::sort(falls.begin(), falls.end());
+  EXPECT(falls.size() > a.size() / 2);
+  EXPECT(!falls.empty() && falls[falls.size() / 2] > 0.85f && falls[falls.size() / 2] < 1.05f);
+}
+
+TEST(world_rain_turn_to_screen_right) {
+  float start = mech3::canopy_heading(0.0f, 1.0f);
+  float end = mech3::canopy_heading(-1.0f, 0.0f);
+  EXPECT(std::remainder(end - start, 6.283185307179586f) > 0.0f);
+  start = mech3::canopy_heading(-1.0f, 0.0f);
+  end = mech3::canopy_heading(0.0f, 1.0f);
+  EXPECT(std::remainder(end - start, 6.283185307179586f) < 0.0f);
+}
+
+TEST(world_rain_table_and_queue_limits) {
+  mech3::WorldWeather stock = test_rain(0.85f);
+  stock.wind_x = 3.0f;
+  const auto wet = mech3::rain_for_mission(stock, 0.55f);
+  EXPECT(wet.intensity == 0.55f && wet.wind_x == 3.0f);
+
+  EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, -0.1f).intensity == 0.0f);
+  EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, 0.0f).intensity == 0.0f);
+
+  EXPECT(mech3::rain_fan_fits(1, 4, 4));
+  EXPECT(!mech3::rain_fan_fits(0, 4, 4));
+  EXPECT(!mech3::rain_fan_fits(1, 3, 4));
+}
+
+TEST(world_rain_strength_and_kind) {
+  const float eye[3] = {0.0f, 20.0f, 0.0f};
+  std::vector<mech3::RainStreak> full, half, none;
+  mech3::rain_streaks(test_rain(1.0f), eye, 3.0f, full);
+  mech3::rain_streaks(test_rain(0.5f), eye, 3.0f, half);
+  EXPECT(half.size() > full.size() * 4 / 10 && half.size() < full.size() * 6 / 10);
+  mech3::rain_streaks(test_rain(0.0f), eye, 3.0f, none);
+  EXPECT(none.empty());
+  mech3::WorldWeather dry = test_rain(1.0f);
+  dry.precipitation = mech3::Precipitation::None;
+  mech3::rain_streaks(dry, eye, 3.0f, none);
+  EXPECT(none.empty());
+  // The stock blocks: c4's 100 particles and training's 60.
+  EXPECT(std::fabs(mech3::rain_intensity_from_particles(100) - 0.85f) < 1e-6f);
+  EXPECT(std::fabs(mech3::rain_intensity_from_particles(60) - 0.51f) < 1e-6f);
+  EXPECT(mech3::rain_intensity_from_particles(0) == 0.0f);
+  EXPECT(mech3::rain_intensity_from_particles(1000) == 1.0f);
+  float wx = 0, wz = 0;
+  mech3::rain_wind_from_stock(0.0f, 0.2f, wx, wz);
+  EXPECT(std::fabs(wx) < 1e-6f && std::fabs(wz - 3.0f) < 1e-5f);
+}
+
+TEST(world_rain_splashes_and_patches_fixed_for_a_life) {
+  const float eye[3] = {50.0f, 12.0f, -30.0f};
+  std::vector<mech3::RainSplash> a, moved;
+  mech3::rain_splashes(test_rain(1.0f), eye, 3.0f, 7.0f, a);
+  EXPECT(!a.empty() && a.size() <= static_cast<std::size_t>(mech3::kMaxSplashes));
+  // A metre's move of the camera leaves the splashes landing where they were.
+  const float step[3] = {eye[0] + 1.0f, eye[1], eye[2] - 1.0f};
+  mech3::rain_splashes(test_rain(1.0f), step, 3.0f, 7.0f, moved);
+  std::set<std::pair<int, int>> spots;
+  for (const mech3::RainSplash& s : a) spots.insert({int(std::lround(s.base[0] * 100)), int(std::lround(s.base[2] * 100))});
+  int kept = 0;
+  for (const mech3::RainSplash& s : moved) kept += spots.count({int(std::lround(s.base[0] * 100)), int(std::lround(s.base[2] * 100))});
+  EXPECT(kept > static_cast<int>(moved.size() * 9 / 10));
+  for (const mech3::RainSplash& s : a) EXPECT(s.phase >= 0.0f && s.phase < 1.0f && s.size > 0.3f && s.alpha > 0.0f);
+  std::vector<mech3::RainPatch> patches;
+  mech3::rain_patches(test_rain(1.0f), eye, 3.0f, 7.0f, patches);
+  EXPECT(!patches.empty() && patches.size() <= static_cast<std::size_t>(mech3::kMaxPatches));
+  // Farther patches are seen at a flatter slant, so they allow more depth.
+  const mech3::RainPatch* nearest = nullptr;
+  const mech3::RainPatch* farthest = nullptr;
+  auto flat_distance = [&](const mech3::RainPatch& p) { return std::hypot(p.centre[0] - eye[0], p.centre[2] - eye[2]); };
+  for (const mech3::RainPatch& p : patches) {
+    if (p.centre[1] > eye[1] - 2.0f) continue;  // only ground well below the eye
+    if (!nearest || flat_distance(p) < flat_distance(*nearest)) nearest = &p;
+    if (!farthest || flat_distance(p) > flat_distance(*farthest)) farthest = &p;
+  }
+  EXPECT(nearest && farthest && farthest->tolerance > nearest->tolerance);
+  // The impacts' clock: the lives passed ride in the patch's v, so the shader
+  // can move each impact every life; a life later the cycle has moved on.
+  std::vector<mech3::RainPatch> later;
+  mech3::rain_patches(test_rain(1.0f), eye, 3.0f, 7.0f + mech3::kSplashLife, later);
+  EXPECT(!later.empty() && later[0].cycle == (patches[0].cycle + 1) % mech3::kPatchCycles);
+  mech3::FlameView view;
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f, view.near_plane = 1.0f;
+  mech3::RainPatch flat;
+  flat.centre[0] = 0.0f, flat.centre[1] = -5.0f, flat.centre[2] = 30.0f;
+  flat.size = 3.0f, flat.alpha = 1.0f, flat.cycle = 17;
+  mech3::FlameFan fan;
+  EXPECT(mech3::patch_fan(flat, view, 0xffffffffU, fan) && fan.v[0].tv == 17.0f && fan.v[2].tv == 18.0f);
+}
+
+TEST(world_rain_screen_polygons) {
+  mech3::FlameView view;  // the camera at the origin looking down +z
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f, view.near_plane = 1.0f;
+  view.inv_near = 1.0f;
+  mech3::FlameFan fan;
+  mech3::RainStreak streak;
+  streak.head[0] = 0.0f, streak.head[1] = 0.0f, streak.head[2] = 10.0f;
+  streak.tail[0] = 0.0f, streak.tail[1] = 0.5f, streak.tail[2] = 10.0f;
+  streak.alpha = 0.5f;
+  EXPECT(mech3::streak_fan(streak, view, 0xff8080acU, fan) && fan.count == 4);
+  EXPECT(fan.v[0].tu == 0.0f && fan.v[1].tu == 1.0f && fan.v[0].tv == 0.0f && fan.v[2].tv == 1.0f);
+  EXPECT(std::fabs(fan.v[0].sz - 0.1f) < 1e-6f && (fan.v[0].diffuse & 0x00ffffffU) == 0x8080acU);
+  EXPECT((fan.v[0].specular >> 24) == 0xffU);  // no fog
+  streak.cluster = true, streak.seed = 0x5a;
+  EXPECT(mech3::streak_fan(streak, view, 0xff8080acU, fan));
+  EXPECT(fan.v[0].tu == mech3::kClusterU && ((fan.v[0].specular >> 8) & 0xffU) == 0x5aU);
+  EXPECT((fan.v[0].specular & 0xffU) > 0 && (fan.v[0].specular & 0xffU) < 0xffU);  // the streaks' share
+  // Behind the camera: nothing.
+  streak.head[2] = streak.tail[2] = -5.0f;
+  EXPECT(!mech3::streak_fan(streak, view, 0xff8080acU, fan));
+  // A splash stands on its impact point, which sits at kSplashBaseV.
+  mech3::RainSplash splash;
+  splash.base[0] = 1.0f, splash.base[1] = 0.0f, splash.base[2] = 20.0f;
+  splash.size = 0.5f, splash.phase = 0.5f, splash.alpha = 1.0f;
+  EXPECT(mech3::splash_fan(splash, view, 0xffffffffU, fan) && fan.count == 4);
+  const float base_y = 240.0f;  // the base projects to the centre line
+  const float top = fan.v[0].sy, bottom = fan.v[2].sy;
+  EXPECT(std::fabs(top + (bottom - top) * mech3::kSplashBaseV - base_y) < 1e-3f);
+  EXPECT(std::fabs((fan.v[0].sx + fan.v[1].sx) * 0.5f - (320.0f + 100.0f * 1.0f / 20.0f)) < 1e-3f);
+  EXPECT(((fan.v[0].specular >> 16) & 0xffU) == 128U);  // the phase
+  EXPECT(fan.v[0].sz > 1.0f / 20.0f);                    // drawn a little nearer
+}
+
+// Ours (#997): a long downpour, standing and then running: the drop count
+// levels off and no update runs away (MW3_GLASS_PROFILE=1 prints the timeline).
+// Ours (#997): the wet screen pass and the effects reflection pass cover the
+// screen with the view ray in their UVs; the wet pass lies far behind
+// everything and the effects pass just past the near plane, so the
+// transparent sort (nearest last) draws the wet pass first and the effects
+// pass after every effect.
+TEST(world_rain_screen_passes) {
+  mech3::FlameView view;
+  view.cx = 1720.0f, view.cy = 720.0f, view.fx_near = 1500.0f, view.fy_near = 1500.0f;
+  view.near_plane = 1.0f, view.inv_near = 1.0f;
+  mech3::FlameFan wet, effects;
+  EXPECT(mech3::wet_screen_fan(view, 0.85f, 0xff8080acU, wet) && wet.count == 4);
+  EXPECT(mech3::effects_reflection_fan(view, 0.85f, 0xff8080acU, effects) && effects.count == 4);
+  // The ray at the right edge: x / z = cx * inv_near / fx_near.
+  EXPECT(std::fabs(wet.v[1].tu - (mech3::kWetScreenU + 1720.0f / 1500.0f)) < 1e-4f);
+  EXPECT(std::fabs(effects.v[1].tu - (mech3::kEffectsReflectionU + 1720.0f / 1500.0f)) < 1e-4f);
+  EXPECT(effects.v[0].tu >= 150.0f && wet.v[0].tu >= 50.0f && wet.v[3].tu < 150.0f);
+  // Nearer means a larger sz: the effects pass sorts after the wet pass and after
+  // anything farther than the near plane.
+  EXPECT(effects.v[0].sz > wet.v[0].sz && effects.v[0].sz > 0.99f / view.near_plane);
+  // The rain's strength rides in the colour's alpha.
+  EXPECT((wet.v[0].diffuse >> 24) == 217U && (effects.v[0].diffuse >> 24) == 217U);
+}
+
+TEST(world_rain_canopy_field_long_downpour) {
+  mech3::CanopyField field;
+  field.set_aspect(3440.0f / 1440.0f);
+  mech3::CanopyField::Motion still, run;
+  run.forward = 20.0f, run.turn = 0.5f;
+  double worst = 0;
+  for (int second = 0; second < 240; ++second) {
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 30; ++i) {
+      field.step(1.0f / 30.0f, 1.0f, second < 180 ? still : run);
+      field.render();
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 30.0;
+    worst = std::max(worst, ms);
+    if (std::getenv("MW3_GLASS_PROFILE") || second % 60 == 59)
+      std::printf("  %3d s: %4d drops, %2d running, %.2f ms per update\n", second + 1, field.drop_count(),
+                  field.running_count(), ms);
+  }
+  // A loose guard against runaway cost only: the look comes first and the
+  // glass is tuned for speed once it is right.
+  EXPECT(worst < 40.0);
+}
+
+// Ours (#997): the water on the cockpit glass builds up in rain, merges into
+// drops that grow until some run down leaving trails, is pushed by the mech's
+// motion and dries when the rain stops.
+TEST(world_rain_canopy_field) {
+  mech3::CanopyField field;
+  field.set_aspect(3440.0f / 1440.0f);
+  EXPECT(field.width() == 768 && field.height() == 321);
+  const mech3::CanopyField::Motion still;
+  for (int i = 0; i < 30 * 30; ++i) field.step(1.0f / 30.0f, 1.0f, still);  // half a minute of downpour
+  std::printf("  glass after 30 s: %d drops, %d running, largest %.2f px, film %.0f\n", field.drop_count(),
+              field.running_count(), field.largest_radius(), field.film_total());
+  EXPECT(field.drop_count() > 50 && field.drop_count() <= 4000);
+  EXPECT(field.largest_radius() > 4.0f);  // drops grew by merging
+  EXPECT(field.film_total() > 100.0f);    // mist and trails
+  int ran = 0, running_frames = 0;
+  for (int i = 0; i < 30 * 10; ++i) {
+    field.step(1.0f / 30.0f, 1.0f, still);
+    ran = std::max(ran, field.running_count());
+    running_frames += field.running_count();
+  }
+  std::printf("  in a downpour: on average %.1f drops running, at most %d\n", running_frames / 300.0, ran);
+  EXPECT(running_frames / 300.0 > 3.0);  // runners are a common sight in heavy rain
+  // How long a frame's step and render take with a full glass (printed only).
+  const auto timer = std::chrono::steady_clock::now();
+  for (int i = 0; i < 100; ++i) {
+    field.step(1.0f / 60.0f, 1.0f, still);
+    field.render();
+  }
+  std::printf("  glass step + render: %.3f ms per frame\n",
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - timer).count() / 100.0);
+  const std::vector<uint8_t>& rgba = field.render();
+  EXPECT(field.render_width() == 1536 && field.render_height() == 642);
+  EXPECT(rgba.size() == std::size_t(1536) * 642 * 4);
+  // Bead texels carry their place in the bead (the centre reads 128, 128)
+  // and the bead's radius; film texels carry only the film.
+  int bead_texels = 0, centres = 0, filmed = 0;
+  for (std::size_t i = 0; i < rgba.size(); i += 4) {
+    bead_texels += rgba[i + 3] > 0;
+    centres += rgba[i + 3] > 0 && std::abs(rgba[i] - 128) <= 8 && std::abs(rgba[i + 1] - 128) <= 8;
+    filmed += rgba[i + 2] > 10;
+  }
+  EXPECT(centres > 50 && bead_texels > centres && bead_texels < 1536 * 642 / 2);
+  EXPECT(filmed > 1000);
+  // One large drop on dry glass, no rain, standing still: it runs straight
+  // down (no snaking), leaves a trail of beads, and never vanishes mid-glass:
+  // it either leaves at the bottom or stops as a bead that stays.
+  {
+    mech3::CanopyField one;
+    one.set_aspect(2.4f);
+    one.add_drop(384.0f, 60.0f, 8.0f);
+    float lowest_x = 384.0f, highest_x = 384.0f, last_y = 60.0f, last_r = 8.0f;
+    bool was_running = false;
+    for (int i = 0; i < 30 * 10; ++i) {
+      one.step(1.0f / 30.0f, 0.0f, still);
+      const mech3::CanopyField::Drop* runner = nullptr;
+      for (const auto& d : one.drops())
+        if (d.running && (!runner || d.r > runner->r)) runner = &d;
+      if (!runner) {
+        if (was_running) break;  // it left the glass, or stopped as a bead
+        continue;
+      }
+      was_running = true;
+      lowest_x = std::min(lowest_x, runner->x), highest_x = std::max(highest_x, runner->x);
+      last_y = runner->y, last_r = runner->r;
+    }
+    // Where it ended: off the bottom edge, or a resting bead still on the glass.
+    bool rests_as_bead = false;
+    for (const auto& d : one.drops())
+      rests_as_bead = rests_as_bead || (d.r >= 1.5f && std::fabs(d.y - last_y) < 6.0f && !d.running);
+    const bool left_at_bottom = last_y > one.height() - 2.0f * last_r - 4.0f;
+    std::printf("  one drop: path x %.1f..%.1f, last seen running at y %.0f of %d (r %.1f), %s; %d trail beads\n",
+                lowest_x, highest_x, last_y, one.height(), last_r,
+                left_at_bottom ? "left at the bottom" : rests_as_bead ? "rests as a bead" : "VANISHED",
+                one.drop_count());
+    EXPECT(was_running);
+    EXPECT(highest_x - lowest_x < 8.0f);  // straight down, small kinks at most
+    EXPECT(left_at_bottom || rests_as_bead);  // never vanishes mid-glass
+    EXPECT(one.drop_count() > 10);        // its trail broke into beads that stay
+  }
+  // The mech's motion moves the water only gently. The same rain on three
+  // glasses (the field's own numbers start the same): standing still, walking
+  // at 5 m/s and turning at a radian a second leave the drops where they would
+  // be anyway; running at 25 m/s creeps them up the glass, slowly.
+  auto glass_after = [](const mech3::CanopyField::Motion& motion) {
+    mech3::CanopyField g;
+    g.set_aspect(2.4f);
+    for (int i = 0; i < 30 * 20; ++i) g.step(1.0f / 30.0f, 1.0f, motion);
+    return g;
+  };
+  mech3::CanopyField::Motion walk, turn, run;
+  walk.forward = 5.0f;
+  turn.turn = 1.0f;
+  run.forward = 25.0f;
+  const mech3::CanopyField still_glass = glass_after(still), walking = glass_after(walk),
+                             turning = glass_after(turn), running = glass_after(run);
+  std::printf("  mean drop height share: still %.3f, walking %.3f, running %.3f; mean x: still %.3f, turning %.3f\n",
+              still_glass.mean_y_share(), walking.mean_y_share(), running.mean_y_share(),
+              still_glass.mean_x_share(), turning.mean_x_share());
+  EXPECT(std::fabs(walking.mean_y_share() - still_glass.mean_y_share()) < 1e-6f);
+  EXPECT(std::fabs(turning.mean_x_share() - still_glass.mean_x_share()) < 0.02f);
+  EXPECT(running.mean_y_share() < still_glass.mean_y_share());
+  EXPECT(running.mean_y_share() > still_glass.mean_y_share() - 0.2f);  // a creep, not a sweep
+  // With no rain the glass dries: the film fades and the drops shrink away.
+  for (int i = 0; i < 30 * 120; ++i) field.step(1.0f / 30.0f, 0.0f, still);
+  EXPECT(field.film_total() < 1.0f && field.drop_count() < 20);
+  // A paused clock changes nothing.
+  const int before = field.drop_count();
+  field.step(0.0f, 1.0f, still);
+  EXPECT(field.drop_count() == before);
+  // The glass polygon covers the screen with the field's UVs.
+  mech3::FlameView view;
+  view.cx = 1720.0f, view.cy = 720.0f, view.near_plane = 1.0f, view.inv_near = 10.0f;
+  mech3::FlameFan fan;
+  EXPECT(mech3::canopy_glass_fan(view, 3.5f, 0xff8080acU, fan) && fan.count == 4);
+  EXPECT(fan.v[0].sx == 0.0f && fan.v[0].sy == 0.0f && fan.v[2].sx == 3440.0f && fan.v[2].sy == 1440.0f);
+  EXPECT(fan.v[0].tu == mech3::kCanopyFieldU && fan.v[2].tu == mech3::kCanopyFieldU + 1 && fan.v[2].tv == 1.0f);
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

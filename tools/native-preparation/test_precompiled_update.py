@@ -16,6 +16,7 @@ class PrecompiledUpdateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='mw34-precompiled-package-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        (self.root / 'private.pem').write_bytes(b'authored signing fixture')
         self.runtime = self.root / 'runtime'; self.runtime.mkdir()
         host = self.runtime / 'host.exe'; host.write_bytes(b'authored host; never executed')
         (self.runtime / 'runtime.json').write_text(json.dumps(dict(
@@ -74,6 +75,22 @@ class PrecompiledUpdateTests(unittest.TestCase):
     def build(self, output=None):
         return package(self.runtime, self.preparer, self.game, output or self.root / 'update',
                        '1.2.3', 1, self.root / 'private.pem', 'fixture')
+
+    def test_signing_key_cannot_be_packaged(self):
+        alias = self.root / 'alias.pem'
+        alias.hardlink_to(self.runtime / 'host.exe')
+        with patch('build_precompiled_update.subprocess.run') as sign:
+            for key in (self.runtime / 'host.exe', self.preparer, alias):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'Private signing key overlaps an archive input'):
+                    package(self.runtime, self.preparer, self.game, self.root / 'update', '1.2.3', 1, key, 'fixture')
+            sign.assert_not_called()
+        self.assertFalse((self.root / 'update').exists())
+
+    def test_excessive_sequence(self):
+        with patch('build_precompiled_update.subprocess.run') as sign:
+            with self.assertRaisesRegex(ValueError, 'Sequence must be a positive signed 64-bit integer'):
+                package(self.runtime, self.preparer, self.game, self.root / 'update', '1.2.3', 1 << 63, self.root / 'private.pem', 'fixture')
+            sign.assert_not_called()
 
     def test_complete_precompiled_archive_uses_existing_protocol(self):
         with patch('build_precompiled_update.subprocess.run') as sign:

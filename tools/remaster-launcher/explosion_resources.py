@@ -10,11 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import math
-import os
 from pathlib import Path
-import re
-import stat
 import struct
+
+from staging_paths import _unlinked, _regular, _directory, _identity
 
 BLAST_SHEET_DIR = "blast-sheets"
 EFFECT_LIGHT_CATALOG = "stock-effect-lights.bin"
@@ -28,6 +27,7 @@ _MW3H_MAX_DIMENSION = 8192
 _MWFX1_MAGIC = b"MWFX1\0\0\0"
 _MWFX1_HEADER = struct.Struct("<8sI")
 _MWFX1_RECORD = struct.Struct("<4IQ6f")
+_MWFX1_MIN_LIFETIME = struct.unpack("<f", struct.pack("<f", 0.01))[0]
 _MWFX1_MAX_ENTRIES = 8192
 _MWFX1_FIRE_KIND = 6
 _MWFX1_BURNING_FIRE_MAX_RADIUS = 36.0
@@ -120,55 +120,6 @@ EXPECTED_PINS: tuple[ResourcePin, ...] = (
 STAGED_PATHS: frozenset[str] = frozenset(pin.staged_relative for pin in EXPECTED_PINS)
 
 
-def _unlinked(path: Path) -> Path:
-    path = Path(os.path.abspath(path))
-    volume_root = re.match(
-        r"\\\\\?\\Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}(?=\\|$)",
-        str(path),
-        re.IGNORECASE,
-    )
-    for ancestor in (path, *path.parents):
-        is_volume_root = (
-            volume_root is not None
-            and str(ancestor).rstrip("\\").casefold() == volume_root[0].casefold()
-        )
-        try:
-            attributes = (
-                os.stat(volume_root[0] + "\\", follow_symlinks=False)
-                if is_volume_root
-                else ancestor.lstat()
-            )
-        except FileNotFoundError:
-            attributes = None
-        if attributes is not None and (
-            stat.S_ISLNK(attributes.st_mode)
-            or getattr(attributes, "st_file_attributes", 0) & 0x400
-        ):
-            raise ValueError("Explosion resource path contains a link")
-        if is_volume_root:
-            break
-    return path
-
-
-def _directory(path: Path) -> Path:
-    path = _unlinked(path)
-    if not path.is_dir():
-        raise ValueError("Explosion resource root must be an existing directory")
-    return path
-
-
-def _regular(path: Path) -> Path:
-    path = _unlinked(path)
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise ValueError("Explosion resource must be a regular file")
-    return path
-
-
-def _identity(path: Path) -> tuple[int, int, int, int]:
-    observed = _regular(path).stat()
-    return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns
-
-
 def validate_mw3h(data: bytes, expected_width: int, expected_height: int, expected_rows: int) -> None:
     """Verify the MW3H-v1 header, grid shape, UVs and exact RGBA payload byte count."""
     if len(data) < _MW3H_HEADER.size:
@@ -213,7 +164,7 @@ def validate_mwfx1(data: bytes) -> None:
         if (
             not (math.isfinite(radius) and 0.25 <= radius <= 128.0)
             or not (math.isfinite(intensity) and 0.0 <= intensity <= 8.0)
-            or not (math.isfinite(lifetime) and 0.01 <= lifetime <= 1.0)
+            or not (math.isfinite(lifetime) and _MWFX1_MIN_LIFETIME <= lifetime <= 1.0)
             or any(not (math.isfinite(channel) and 0.0 <= channel <= 4.0) for channel in (r, g, b))
             or max(r, g, b) <= 0.0
         ):

@@ -208,14 +208,17 @@ public static class PackStorage
         {
             if (manifest.NativePayload != null) RuntimeContentCapabilities.ValidateRequirements(manifest.NativePayload);
             var environment = manifest.NativePayload?.Profile == "prepared-environment-v1";
+            var scenery = manifest.NativePayload?.Profile == "prepared-scenery-v1";
             var music = manifest.NativePayload?.Profile == MusicPack.Profile;
             var ui = manifest.NativePayload?.Profile == UiPack.Profile;
             var cinematic = manifest.NativePayload?.Profile == CinematicPack.Profile;
             var skins = manifest.NativePayload?.Profile == SkinPack.Profile;
             var chassis = manifest.NativePayload?.Profile == ChassisPack.Profile;
-            var registry = chassis ? ChassisPack.Registry : skins ? SkinPack.Registry : cinematic ? CinematicPack.Registry : ui ? UiPack.Registry : music ? MusicPack.Registry : environment ? "environment/environment.json" : "models/models.json";
-            if ((manifest.NativePayload?.Profile != "prepared-native-v1" && !environment && !music && !ui && !cinematic && !skins && !chassis) || manifest.NativePayload!.PathBase != "pack-root" ||
-                manifest.NativePayload.Registry != registry || manifest.Files == null || manifest.Files.Count > 10000)
+            var registry = chassis ? ChassisPack.Registry : skins ? SkinPack.Registry : cinematic ? CinematicPack.Registry : ui ? UiPack.Registry : music ? MusicPack.Registry : environment ? "environment/environment.json" :
+                scenery ? "scenery/scenery.json" : "models/models.json";
+            if ((manifest.NativePayload?.Profile != "prepared-native-v1" && !environment && !music && !ui && !cinematic && !skins && !chassis && !scenery) || manifest.NativePayload!.PathBase != "pack-root" ||
+                manifest.NativePayload.Registry != registry || manifest.Files == null ||
+                manifest.Files.Count > (scenery ? 256 : 10000))
                 throw new InvalidDataException("Unsupported prepared-native pack contract.");
             var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "pack.json" };
             long total = 0;
@@ -231,6 +234,45 @@ public static class PackStorage
                 throw new InvalidDataException("Missing registry or excessive pack size.");
         }
         return manifest;
+    }
+
+    private static void ValidateSceneryRegistry(JsonElement registry, Dictionary<string, PackFile> files)
+    {
+        if (!Bounded(registry, "version", 1, 1) ||
+            !registry.TryGetProperty("archive", out var archive) ||
+            archive.ValueKind != JsonValueKind.Object ||
+            !archive.TryGetProperty("member", out var member) || member.ValueKind != JsonValueKind.String ||
+            member.GetString() != "zbd/c1/gamez.zbd" ||
+            !Bounded(archive, "bytes", 1, 512 * 1024 * 1024) ||
+            !archive.TryGetProperty("sha256", out var digest) || digest.ValueKind != JsonValueKind.String ||
+            !Regex.IsMatch(digest.GetString()!, @"\A[0-9a-f]{64}\z") ||
+            !registry.TryGetProperty("resources", out var resources) ||
+            resources.ValueKind != JsonValueKind.Array || resources.GetArrayLength() > 77 ||
+            !registry.TryGetProperty("placements", out var placements) ||
+            placements.ValueKind != JsonValueKind.Array || placements.GetArrayLength() > 32)
+            throw new InvalidDataException("Unsupported scenery registry.");
+        foreach (var resource in resources.EnumerateArray())
+        {
+            if (resource.ValueKind != JsonValueKind.Object ||
+                !HasDeclaredFile(resource, "mesh") || !HasDeclaredFile(resource, "textures"))
+                throw new InvalidDataException("Undeclared or invalid scenery resource.");
+        }
+        // Native admission diagnoses malformed placements and keeps other trees eligible.
+
+        static bool Bounded(JsonElement obj, string key, int min, int max) =>
+            obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var value) &&
+            value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number) &&
+            number >= min && number <= max;
+
+        bool HasDeclaredFile(JsonElement resource, string role)
+        {
+            if (!resource.TryGetProperty(role, out var value) || value.ValueKind != JsonValueKind.String)
+                return false;
+            var path = value.GetString()!;
+            return path.Length <= 160 && files.TryGetValue(path, out var file) &&
+                file.Bytes <= 4 * 1024 * 1024 &&
+                path.Split('/').All(part => Regex.IsMatch(part, @"\A[a-z0-9_.-]+\z") && !part.EndsWith('.'));
+        }
     }
 
     internal static void ValidateUniqueProperties(JsonElement value)
@@ -498,14 +540,18 @@ public static class PackStorage
             {
                 foreach (var path in manifest.Files!.Keys)
                     if (!File.Exists(Resolve(stage, path))) throw new InvalidDataException("Missing declared pack member: " + path);
-                var registry = Resolve(stage, manifest.NativePayload!.Registry);
-                if (new FileInfo(registry).Length > MaxJsonBytes) throw new InvalidDataException("Model registry is too large.");
+                var scenery = manifest.NativePayload!.Profile == "prepared-scenery-v1";
+                var registry = Resolve(stage, manifest.NativePayload.Registry);
+                if (new FileInfo(registry).Length > (scenery ? 256 * 1024 : MaxJsonBytes))
+                    throw new InvalidDataException("Pack registry is too large.");
                 using var document = JsonDocument.Parse(File.ReadAllText(registry));
                 ValidateUniqueProperties(document.RootElement);
-                if (document.RootElement.GetProperty("schema_version").GetInt32() != 2 ||
-                    document.RootElement.GetProperty("payload_profile").GetString() != manifest.NativePayload.Profile)
+                if (!scenery && (document.RootElement.GetProperty("schema_version").GetInt32() != 2 ||
+                    document.RootElement.GetProperty("payload_profile").GetString() != manifest.NativePayload.Profile))
                     throw new InvalidDataException("Unsupported model registry.");
-                if (manifest.NativePayload.Profile == SkinPack.Profile)
+                if (scenery)
+                    ValidateSceneryRegistry(document.RootElement, manifest.Files);
+                else if (manifest.NativePayload.Profile == SkinPack.Profile)
                     SkinPack.Read(stage, manifest);
                 else if (manifest.NativePayload.Profile == ChassisPack.Profile)
                     ChassisPack.Read(stage, manifest);

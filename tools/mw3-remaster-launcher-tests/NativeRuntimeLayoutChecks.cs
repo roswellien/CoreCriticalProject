@@ -23,6 +23,33 @@ static class NativeRuntimeLayoutChecks
         Directory.CreateDirectory(app);
         try
         {
+            // Studio shares this refusal with the runner's extra-argument path. Invoke the
+            // existing pre-launch method so the check creates no session or real game process.
+            var refusalStock = Path.Combine(app, "refusal-stock");
+            Directory.CreateDirectory(refusalStock);
+            File.WriteAllText(Path.Combine(refusalStock, "Mech3.exe"), "authored validation fixture");
+            var refusalSettings = new LauncherSettings
+            {
+                GamePath = refusalStock, ModularContentProfile = "authored-profile"
+            };
+            var startMethod = typeof(NativeGameRunner).GetMethod("Start",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            try
+            {
+                startMethod.Invoke(new NativeGameRunner(app, Path.Combine(app, "refusal-data")),
+                    new object[] { refusalSettings, Array.Empty<string>(), (Action<string>)(_ => { }),
+                        app, null, new[] { "--open-ia" } });
+                throw new Exception("Modular profile accepted extra launch arguments.");
+            }
+            catch (TargetInvocationException error) when (error.InnerException is InvalidOperationException)
+            {
+                const string expected = "Turn off the MW3-RE modular content profile before running an AI Arena match or replay.";
+                if (error.InnerException.Message != expected
+                    || NativeGameRunner.ModularExtraArgumentsRefusal != expected)
+                    throw new Exception("The shared modular extra-argument refusal changed.");
+            }
+            if (Directory.Exists(Path.Combine(app, "refusal-data")))
+                throw new Exception("Modular profile argument refusal created launcher storage.");
             var executable = Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe");
             NativeRuntimeLayout.ValidateLaunchExecutable(executable);
             var libraryBytes = File.ReadAllBytes(executable);

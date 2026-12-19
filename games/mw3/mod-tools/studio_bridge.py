@@ -12,6 +12,8 @@ Commands:
 - `convert`: run the converter's convert() on a project into a fresh `--output`
   directory and return `{ok, output, report}`; a failure reports the innermost
   field/object context instead of convert()'s wrapper text.
+- `build-pack`: build a complete source with native admission and return its archive.
+- `check-pack`: check an archive against the runtime and stock installation.
 
 Inputs stay read-only; Blender runs offline with scene auto-execution disabled.
 """
@@ -19,6 +21,8 @@ Inputs stay read-only; Blender runs offline with scene auto-execution disabled.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import platform
@@ -491,6 +495,46 @@ def convert_project(
     }
 
 
+def build_pack(source: Path, output: Path, runtime: Path, install: Path) -> dict[str, Any]:
+    """Build a complete mech while keeping tool diagnostics off bridge stdout."""
+    diagnostics = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
+            import complete_mech_builder
+
+            archive = complete_mech_builder.build_complete_mech(
+                source, output, native_runtime=runtime, stock_root=install
+            )
+    except Exception as error:
+        if diagnostics.getvalue():
+            raise RuntimeError(f"{error}\n{diagnostics.getvalue()}") from error
+        raise
+    return {"ok": True, "archive": str(Path(archive).absolute())}
+
+
+def check_pack(pack: Path, runtime: Path, install: Path) -> dict[str, Any]:
+    """Check one pack; argparse exits and diagnostics still obey the JSON transport."""
+    diagnostics = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
+            import pack_checker
+
+            try:
+                exit_code = pack_checker.main(
+                    ["--runtime", str(runtime), "--install", str(install), "--", str(pack)]
+                )
+            except SystemExit as error:
+                exit_code = 0 if error.code is None else error.code
+    except Exception as error:
+        if diagnostics.getvalue():
+            raise RuntimeError(f"{error}\n{diagnostics.getvalue()}") from error
+        raise
+    checker_output = diagnostics.getvalue()
+    if exit_code != 0:
+        raise RuntimeError(checker_output or f"pack checker exited with code {exit_code}")
+    return {"ok": True, "pack": str(Path(pack).absolute()), "message": checker_output}
+
+
 def build_parser() -> _BridgeParser:
     """Create the CLI argument parser for bridge commands."""
     parser = _BridgeParser(prog="studio_bridge.py", description=__doc__.splitlines()[0])
@@ -514,6 +558,17 @@ def build_parser() -> _BridgeParser:
     convert_parser.add_argument("--project", type=Path, required=True)
     convert_parser.add_argument("--output", type=Path, required=True)
     convert_parser.add_argument("--blender", type=Path, default=None)
+
+    build_pack_parser = subparsers.add_parser("build-pack", help="build a complete mech pack")
+    build_pack_parser.add_argument("--source", type=Path, required=True)
+    build_pack_parser.add_argument("--output", type=Path, required=True)
+    build_pack_parser.add_argument("--runtime", type=Path, required=True)
+    build_pack_parser.add_argument("--install", type=Path, required=True)
+
+    check_pack_parser = subparsers.add_parser("check-pack", help="check a complete mech pack")
+    check_pack_parser.add_argument("--pack", type=Path, required=True)
+    check_pack_parser.add_argument("--runtime", type=Path, required=True)
+    check_pack_parser.add_argument("--install", type=Path, required=True)
     return parser
 
 
@@ -536,6 +591,10 @@ def main(arguments: list[str] | None = None) -> int:
             )
         elif args.command == "convert":
             payload = convert_project(args.project, args.output, blender=args.blender)
+        elif args.command == "build-pack":
+            payload = build_pack(args.source, args.output, args.runtime, args.install)
+        elif args.command == "check-pack":
+            payload = check_pack(args.pack, args.runtime, args.install)
         else:
             raise _BridgeArgumentError(f"unknown command: {args.command}")
     except _BridgeArgumentError as error:

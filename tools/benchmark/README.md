@@ -98,6 +98,10 @@ The player picks one of two modes; `run.py` takes the same choice as `--mode`:
   and sun glare and lamp glows are off with dynamic lighting. The night scene (c4mp2) gets no forced headlights
   in this mode, so it is dark.
 
+If Current selects scenery packs, stage the exact benchmark executable in the
+runtime passed to `--launcher-runtime`. Its descriptor must pin the SHA-256 of
+`--exe` and advertise scenery replacements version 1.
+
 Both modes replay the same frozen logs.
 
 The reference logs come from the player's original install and never ship. On the first

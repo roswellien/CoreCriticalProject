@@ -8,6 +8,7 @@ import math
 import struct
 import sys
 import unittest
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -88,28 +89,37 @@ def read_sidecar(data):
         offset += 32
         source_vertices, source_polygons = struct.unpack_from("<II", data, offset)
         offset += 8 + 12 * source_vertices
-        (position_count,) = struct.unpack_from("<I", data, offset)
-        offset += 4
-        positions = [
-            struct.unpack_from("<3f", data, offset + 12 * index) for index in range(position_count)
-        ]
-        offset += 12 * position_count
-        (normal_count,) = struct.unpack_from("<I", data, offset)
-        offset += 4 + 12 * normal_count
-        triangles = []
-        flags = []
-        for _ in range(source_polygons):
-            triangle_count, polygon_flags = struct.unpack_from("<II", data, offset)
-            flags.append(polygon_flags)
-            offset += 8
-            for _ in range(triangle_count):
-                corners = [struct.unpack_from("<II5f", data, offset + 28 * k) for k in range(3)]
-                triangles.append([corner[0] for corner in corners])
-                offset += 84
-        models[name] = (positions, triangles)
-        carved_flags[name] = flags
+        packed_size, mesh_size = struct.unpack_from("<II", data, offset)
+        offset += 8
+        mesh = zlib.decompress(data[offset : offset + packed_size])
+        offset += packed_size
+        assert len(mesh) == mesh_size
+        models[name], carved_flags[name] = read_mesh(mesh, source_polygons)
     assert offset == len(data)
     return models
+
+
+def read_mesh(mesh, source_polygons):
+    """(positions, triangles) and the polygon flags of one inflated mesh."""
+    at = 0
+    (position_count,) = struct.unpack_from("<I", mesh, at)
+    at += 4
+    positions = [struct.unpack_from("<3f", mesh, at + 12 * index) for index in range(position_count)]
+    at += 12 * position_count
+    (normal_count,) = struct.unpack_from("<I", mesh, at)
+    at += 4 + 12 * normal_count
+    triangles = []
+    flags = []
+    for _ in range(source_polygons):
+        triangle_count, polygon_flags = struct.unpack_from("<II", mesh, at)
+        flags.append(polygon_flags)
+        at += 8
+        for _ in range(triangle_count):
+            corners = [struct.unpack_from("<II5f", mesh, at + 28 * k) for k in range(3)]
+            triangles.append([corner[0] for corner in corners])
+            at += 84
+    assert at == len(mesh)
+    return (positions, triangles), flags
 
 
 def build(out_depth=0.4, in_depth=0.8, target_edge=2.0, fields=None):
@@ -252,6 +262,57 @@ class TerrainCarvingTests(unittest.TestCase):
     def test_height_field_wraps_like_a_repeating_texture(self):
         field = ridged_field()
         self.assertAlmostEqual(field.sample(0.3, 0.7), field.sample(1.3, -0.3), places=9)
+
+
+
+class OperationTextureTests(unittest.TestCase):
+    """Each operation world carves its own natural rock and nothing built."""
+
+    def write_masters(self, directory, stems):
+        from PIL import Image
+
+        for stem in stems:
+            Image.new("L", (8, 8), 128).save(Path(directory) / f"{stem}-height-master.png")
+
+    def test_each_operation_world_has_a_rock_list(self):
+        self.assertEqual(
+            sorted(terrain_detail.OPERATION_TEXTURES), ["c1", "c2", "c3", "c4", "c4b"]
+        )
+        self.assertIn("txtrim01", terrain_detail.carved_texture_patterns("c1"))
+        self.assertIn("txwall*", terrain_detail.carved_texture_patterns("c1"))
+        self.assertIn("wallface01", terrain_detail.carved_texture_patterns("c3"))
+
+    def test_explicit_textures_replace_the_operation_list(self):
+        self.assertEqual(terrain_detail.carved_texture_patterns("c2", ["gwall*"]), ("gwall*",))
+
+    def test_unknown_operation_is_refused(self):
+        with self.assertRaises(ValueError):
+            terrain_detail.carved_texture_patterns("c9")
+
+    def test_only_the_operation_rock_gets_a_height_field(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            # c1's trims and cliffs carve; a concrete wall with a master stays flat.
+            self.write_masters(directory, ["txtrim02", "txwall03", "c1conc01"])
+            fields = terrain_detail.load_height_fields(
+                directory,
+                ["txtrim02.tif", "txwall03.tif", "c1conc01.tif", "cave01.tif"],
+                patterns=terrain_detail.carved_texture_patterns("c1"),
+            )
+            self.assertEqual(sorted(fields), ["txtrim02.tif", "txwall03.tif"])
+
+    def test_operation_option_selects_the_list(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_masters(directory, ["cave01", "txwall01"])
+            fields = terrain_detail.load_height_fields(
+                directory,
+                ["cave01.tif", "txwall01.tif"],
+                patterns=terrain_detail.carved_texture_patterns("c2"),
+            )
+            self.assertEqual(sorted(fields), ["cave01.tif"])
 
 
 if __name__ == "__main__":

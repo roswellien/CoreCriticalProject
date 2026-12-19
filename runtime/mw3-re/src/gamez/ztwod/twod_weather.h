@@ -5,6 +5,7 @@
 // Direct3D frame through weather_tick. Original file unknown: between
 // zTwoD\twod_wintext.cpp and zEntity\zent_init.cpp (0x005a5310..0x005a6860).
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "gamez/ztwod/twod.h"
@@ -52,7 +53,7 @@ class ScreenTint : public ManagerObject {
 // The base (vtable 0x005d0528, 0x98 bytes).
 class Weather : public ManagerObject {
  public:
-  explicit Weather(int32_t particles);  // 0x005a5470
+  explicit Weather(int32_t particles, std::optional<uint32_t> private_seed = std::nullopt);  // 0x005a5470
   ~Weather() override;                  // 0x005a5640
   void draw_in_rect() override;         // +0x7c  0x005a57d0: the particles
   void reset(int32_t i);                // 0x005a56e0: a fresh random place, both buffers
@@ -83,13 +84,26 @@ class Weather : public ManagerObject {
 
   std::vector<uint16_t> ramp_pixels;     // the image's planes (FIX (A): zeroed)
   std::vector<uint8_t> ramp_alpha;
+
+ protected:
+  bool has_private_seed() const noexcept { return private_rand_.has_value(); }
+
+ private:
+  int32_t rnd();
+  std::optional<uint32_t> private_rand_;
 };
 
 // Rain (vtable 0x005d0660): 0x005a60a0.
 class Rain : public Weather {
  public:
-  explicit Rain(int32_t particles);  // 0x005a60a0
+  explicit Rain(int32_t particles, std::optional<uint32_t> private_seed = std::nullopt);  // 0x005a60a0
   void update(float dt) override;    // +0x24  0x005a6110
+  // Ours (#997): nothing drawn while WeatherHooks::rain_replaced says the
+  // world rain stands in; the update (and its CRT rand calls) runs as before.
+  void draw_in_rect() override;
+
+ private:
+  WeatherClock private_clock_;
 };
 
 // Snow (vtable 0x005d05e0): 0x005a5ad0.
@@ -144,6 +158,9 @@ struct WeatherHooks {
   void (*draw)(int32_t count, const zvid::D3DTexture*, int32_t priority, float opacity, int32_t overlay) = nullptr;
   void (*reload)(zvid::D3DTexture*, const zimg::Texture*) = nullptr;
   void (*flush)() = nullptr;
+  // Ours (#997): true while the renderer draws the world rain instead
+  // (mech3/world_rain). Unset: the original streaks are drawn.
+  bool (*rain_replaced)() = nullptr;
 };
 WeatherHooks& weather_hooks();
 struct WeatherState {

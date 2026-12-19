@@ -44,7 +44,7 @@ public sealed class BridgeClient
         if (lod is < 0 or > 1) throw new ArgumentOutOfRangeException(nameof(lod));
         var arguments = new List<string>
         {
-            "-I", bridgePath, "inspect-source", "--project", Path.GetFullPath(projectPath),
+            "-I", "-B", bridgePath, "inspect-source", "--project", Path.GetFullPath(projectPath),
             "--lod", lod.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "--geometry-out", Path.GetFullPath(geometryPath)
         };
@@ -63,6 +63,7 @@ public sealed class BridgeClient
         var geometry = result["geometry"]?.GetValue<string>();
         if (actualLod != lod || result["objects"] is not JsonArray objects
             || string.IsNullOrWhiteSpace(geometry)
+            || !Path.IsPathFullyQualified(geometry)
             || !Path.GetFullPath(geometry).Equals(Path.GetFullPath(geometryPath),
                 StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException(
@@ -94,7 +95,7 @@ public sealed class BridgeClient
 
         var arguments = new List<string>
         {
-            "-I", bridgePath, "convert", "--project", fullProject, "--output", expectedOutput
+            "-I", "-B", bridgePath, "convert", "--project", fullProject, "--output", expectedOutput
         };
         if (!string.IsNullOrWhiteSpace(blender)) arguments.AddRange(["--blender", blender]);
 
@@ -149,6 +150,85 @@ public sealed class BridgeClient
 
         return new BridgeConversion(normalizedOutput, normalizedReport);
     }
+
+    public static readonly TimeSpan BuildTimeout = TimeSpan.FromMinutes(12);
+    public static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(6);
+
+    public async Task<string> BuildPackAsync(string source, string output, string runtime,
+        string stock, CancellationToken cancellation = default)
+    {
+        var expectedOutput = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output));
+        var arguments = new[]
+        {
+            "-I", "-B", bridgePath, "build-pack", "--source", Path.GetFullPath(source),
+            "--output", expectedOutput, "--runtime", Path.GetFullPath(runtime),
+            "--install", Path.GetFullPath(stock)
+        };
+        var result = await SendPackAsync(arguments, BuildTimeout, cancellation);
+        var archive = ResponsePath(result, "archive");
+        var prefix = Path.EndsInDirectorySeparator(expectedOutput)
+            ? expectedOutput : expectedOutput + Path.DirectorySeparatorChar;
+        if (!archive.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            || !Path.GetExtension(archive).Equals(".mw3pack", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The bridge returned an archive outside the owned output directory.");
+        return archive;
+    }
+
+    public async Task<string> CheckPackAsync(string pack, string runtime, string stock,
+        CancellationToken cancellation = default)
+    {
+        var expectedPack = Path.GetFullPath(pack);
+        var arguments = new[]
+        {
+            "-I", "-B", bridgePath, "check-pack", "--pack", expectedPack,
+            "--runtime", Path.GetFullPath(runtime), "--install", Path.GetFullPath(stock)
+        };
+        var result = await SendPackAsync(arguments, CheckTimeout, cancellation);
+        if (!ResponsePath(result, "pack").Equals(expectedPack, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The bridge checked an unexpected pack path.");
+        if (result["message"] is not JsonValue messageValue
+            || !messageValue.TryGetValue<string>(out var message) || message is null)
+            throw new InvalidDataException("The bridge returned a malformed checker message.");
+        return message;
+    }
+
+    private async Task<JsonObject> SendPackAsync(IReadOnlyList<string> arguments,
+        TimeSpan timeout, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        JsonObject result;
+        try
+        {
+            result = await run(arguments, timeout, cancellation);
+        }
+        catch (ContentToolException error)
+        {
+            throw BridgeException.FromResult(error.Result, error);
+        }
+        catch (OperationCanceledException error) when (!cancellation.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{arguments[3]} exceeded its {timeout.TotalMinutes}-minute deadline.", error);
+        }
+        cancellation.ThrowIfCancellationRequested();
+        if (result["ok"] is not JsonValue okValue || !okValue.TryGetValue<bool>(out var ok))
+            throw new InvalidDataException("The bridge returned a malformed pack response.");
+        if (!ok) throw BridgeException.FromResult(result);
+        return result;
+    }
+
+    private static string ResponsePath(JsonObject result, string field)
+    {
+        if (result[field] is not JsonValue value || !value.TryGetValue<string>(out var path)
+            || string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+            throw new InvalidDataException($"The bridge returned a malformed or non-absolute {field} path.");
+        try { return Path.GetFullPath(path); }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException
+            or PathTooLongException)
+        {
+            throw new InvalidDataException($"The bridge returned an invalid {field} path.", error);
+        }
+    }
+
 }
 
 public sealed class BridgeException : IOException

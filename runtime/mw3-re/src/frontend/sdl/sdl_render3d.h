@@ -95,6 +95,10 @@ struct CoreCriticalAssets {
   unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
   bool geometry_debug_normals = false;
+  // Ours (#1003, #1011, prototype): refined terrain sidecars (terrain_detail.py),
+  // one per operation world, drawn in place of the matching stock terrain
+  // models; the simulation keeps theirs.
+  std::vector<std::string> terrain_detail;
   std::string textures;
   std::vector<PreparedModelBinding> models;
   std::vector<PreparedNormalBinding> normals;
@@ -153,6 +157,7 @@ struct CoreCriticalAssets {
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
+           terrain_detail.empty() &&
            !lens_flare_explicit && mech_normals == "light" &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && cockpits.empty() && skin_catalog.empty() &&
@@ -199,6 +204,10 @@ class FrameRenderer : public platform::Render3D {
   virtual void prepare_menu_ripple() {}
   virtual void apply_menu_ripple(const MenuRipplePass &) {}
   virtual void prepare_canvas_textures(const std::vector<int32_t> &) {}
+  virtual void prepare_hud_textures(const std::vector<int32_t> &handles) {
+    prepare_canvas_textures(handles);
+  }
+
   // Every frame renderer knows its viewport, so it always returns true.
   bool viewport(int* x, int* y, int* w, int* h) const override = 0;
   virtual void set_shape(const FrameShape* shape) = 0;
