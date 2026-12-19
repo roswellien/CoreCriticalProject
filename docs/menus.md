@@ -230,8 +230,9 @@ frame says what off means, or, for a joiner in a network game, that the five
 are the host's (greyed, not saved). The frame holds seven switches
 (BT-154, 2026-12-18): with nine since PRECISE MOUSE, MOUSE VECTOR and LAB
 DRAG, the switches scroll inside it a row at a time, by SWITCH_UP and
-SWITCH_DOWN (the arrows at the frame's right edge, where SMALL FIXES' arrows
-were; those now sit right of its text) and by the wheel over the frame. The
+SWITCH_DOWN (the arrows inside the frame's right edge, between the buttons
+and its line; SMALL FIXES' own arrows now sit right of its text) and by the
+wheel over the frame. The
 seven rows' places are fixed (`row_y`, as bound); a row scrolled in moves to
 its place with its name, a row scrolled out is hidden with its arrows and
 name, and the boxes stay seven. WATER's third label is the page's title and
