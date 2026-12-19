@@ -18,8 +18,8 @@ sys.path.insert(0, str(TOOLS))
 import proxy_install as pi  # noqa: E402
 
 # The DLL every real run has used. A different hash means a new DLL, whose testing starts again.
-DLL_SHA256 = '619d1cab094755a87d21ebc67a7e074776d6ad1103c055333e28e85f89b525e8'
-DLL_SIZE = 16896
+DLL_SHA256 = '40a83d5e01406e9ea9b374960d3837318c3f61506ebad602acdd4dbdeeac66b9'
+DLL_SIZE = 18432
 
 
 def crlf(data):

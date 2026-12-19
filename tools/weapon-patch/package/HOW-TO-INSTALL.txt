@@ -13,4 +13,6 @@ Your weapons are in weapon-rows.txt in the game folder. The patch's settings, su
 from radar beyond a range), FLYOUT_HEALTH_DECIMALS (a decimal FLYOUT_HEALTH such as 0.1 works, so pulse lasers
 can shoot missiles down) and FLYOUT_IGNORE_OWN (a salvo's missiles don't run into each other), are in
 weapon-patch-settings.txt there, all off until you turn them on: the file says how.
+The patch also fixes the original game's crash on a critical hit after a mech has lost an arm with weapons in its
+hand. That fix is always on, needs no setting, and changes nothing else.
 README.md has the rest, including the warnings.

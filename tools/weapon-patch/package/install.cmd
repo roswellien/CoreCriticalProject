@@ -193,10 +193,10 @@ pause
 exit /b 1
 
 :is_standin
-rem STANDIN=1 when IFORCE2.dll is a stand-in that a release of this patch shipped, by its sha256: 1.0.0 and 1.0.1, 1.1.0, 1.2.0, 1.3.0, then 1.4.0.
+rem STANDIN=1 when IFORCE2.dll is a stand-in that a release of this patch shipped, by its sha256: 1.0.0 and 1.0.1, 1.1.0, 1.2.0, 1.3.0, 1.4.0, then 1.5.0.
 rem Windows 7 and 8 print the hash with spaces. make_zip.py checks that the zip's own stand-in is listed.
 set "STANDIN="
-"%CERTUTIL%" -hashfile "%GAME%\IFORCE2.dll" SHA256 2>nul | "%FINDSTR%" /i /c:"126ddb4eeca0fe1a0c42ef3b6a8d5cc987f238ea95a3b89abc9796cf5ab022d1" /c:"12 6d db 4e ec a0 fe 1a 0c 42 ef 3b 6a 8d 5c c9 87 f2 38 ea 95 a3 b8 9a bc 97 96 cf 5a b0 22 d1" /c:"7f3533be9b9cd9c8b17d9250b0dc0d4ba05f98e19990e753b83f62ffb6a8253a" /c:"7f 35 33 be 9b 9c d9 c8 b1 7d 92 50 b0 dc 0d 4b a0 5f 98 e1 99 90 e7 53 b8 3f 62 ff b6 a8 25 3a" /c:"7a1969899868c9c76fdbb7e723b10fec3563b268b0cd49f3dbb03fc6c7ea7d52" /c:"7a 19 69 89 98 68 c9 c7 6f db b7 e7 23 b1 0f ec 35 63 b2 68 b0 cd 49 f3 db b0 3f c6 c7 ea 7d 52" /c:"1a3ac000fc8beeb0097d3408bdb14cabd72b7b754c4a0320b66d977c3f352d9c" /c:"1a 3a c0 00 fc 8b ee b0 09 7d 34 08 bd b1 4c ab d7 2b 7b 75 4c 4a 03 20 b6 6d 97 7c 3f 35 2d 9c" /c:"619d1cab094755a87d21ebc67a7e074776d6ad1103c055333e28e85f89b525e8" /c:"61 9d 1c ab 09 47 55 a8 7d 21 eb c6 7a 7e 07 47 76 d6 ad 11 03 c0 55 33 3e 28 e8 5f 89 b5 25 e8" >nul 2>&1
+"%CERTUTIL%" -hashfile "%GAME%\IFORCE2.dll" SHA256 2>nul | "%FINDSTR%" /i /c:"126ddb4eeca0fe1a0c42ef3b6a8d5cc987f238ea95a3b89abc9796cf5ab022d1" /c:"12 6d db 4e ec a0 fe 1a 0c 42 ef 3b 6a 8d 5c c9 87 f2 38 ea 95 a3 b8 9a bc 97 96 cf 5a b0 22 d1" /c:"7f3533be9b9cd9c8b17d9250b0dc0d4ba05f98e19990e753b83f62ffb6a8253a" /c:"7f 35 33 be 9b 9c d9 c8 b1 7d 92 50 b0 dc 0d 4b a0 5f 98 e1 99 90 e7 53 b8 3f 62 ff b6 a8 25 3a" /c:"7a1969899868c9c76fdbb7e723b10fec3563b268b0cd49f3dbb03fc6c7ea7d52" /c:"7a 19 69 89 98 68 c9 c7 6f db b7 e7 23 b1 0f ec 35 63 b2 68 b0 cd 49 f3 db b0 3f c6 c7 ea 7d 52" /c:"1a3ac000fc8beeb0097d3408bdb14cabd72b7b754c4a0320b66d977c3f352d9c" /c:"1a 3a c0 00 fc 8b ee b0 09 7d 34 08 bd b1 4c ab d7 2b 7b 75 4c 4a 03 20 b6 6d 97 7c 3f 35 2d 9c" /c:"619d1cab094755a87d21ebc67a7e074776d6ad1103c055333e28e85f89b525e8" /c:"61 9d 1c ab 09 47 55 a8 7d 21 eb c6 7a 7e 07 47 76 d6 ad 11 03 c0 55 33 3e 28 e8 5f 89 b5 25 e8" /c:"40a83d5e01406e9ea9b374960d3837318c3f61506ebad602acdd4dbdeeac66b9" /c:"40 a8 3d 5e 01 40 6e 9e a9 b3 74 96 0d 38 37 31 8c 3f 61 50 6e ba d6 02 ac dd 4d bd ee ac 66 b9" >nul 2>&1
 if not errorlevel 1 set "STANDIN=1"
 exit /b 0
 

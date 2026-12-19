@@ -25,6 +25,7 @@ Made with AI assistance, by Claude.
 | Antivirus | **may be flagged** | less likely |
 | A turret's `PITCH` | read | ignored |
 | A decimal `FLYOUT_HEALTH` (`FLYOUT_HEALTH_DECIMALS`) | read | read as a whole number, as the original |
+| The crash on a critical hit after an arm with hand weapons is lost | fixed | as in the original |
 
 Use the stand-in unless you have a reason not to. Use the patched copy if your antivirus objects, or you want one file
 you can start beside the original.
@@ -47,8 +48,8 @@ start: restore it (below) or take it out of quarantine.
 
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
-To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes five lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
-`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
+To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes six lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
+`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is, then whether the critical-hit crash fix is in. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
 
 ### A turret's up and down limits (PITCH)
 
@@ -169,6 +170,27 @@ shots in flight are walked, and the game has a slot for each shot that can be in
 its range over its speed over its time between shots, 0x583880): 164 in the stock 1.2 game. Only with the line set are the calls changed.
 It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs,
 its log says so and shots hit as in the original. The patched copy doesn't read it.
+
+### The crash on a critical hit after an arm is lost (always on)
+
+The original game can crash under heavy fire, after a mech has lost an arm that carried weapons in its hand. When an arm
+is destroyed, the game destroys its weapons and frees the hand, but the hand's weapons still point at it. A later
+critical hit on a weapon of that mech reads the freed hand, and once Windows has reused that memory the game stops
+with an access violation at `Mech3.exe+0xb0f6f`. 14 of the 19 stock mechs carry weapons in their hands.
+
+From v1.5.0 the stand-in fixes it, always, with no setting: the critical hit passes over a destroyed weapon before it
+reads that weapon's part. The original passes over destroyed weapons a few instructions later anyway, so which weapon
+a critical hit takes is unchanged; only the crash is gone. It changes nothing on disk.
+
+How: Weapons::CriticalPick (0x4b0de0), picking a weapon on one part (the call from 0x460fcb), reads each weapon's part
+(+0x24), its node (+8) and the node's id (+0x28) before its destroyed test (0x4b3010, damage +0x70 against 1.0 at
+0x5c8ff4). The stand-in replaces the 31 bytes from 0x4b0f5e with the same test first, then the same lookup:
+`mov ecx,[esi]; cmp ebx,-1; je 0x4b0f7d; cmp dword [ecx+0x70],0x3f800000; je 0x4b0fe0; mov eax,[ecx+0x24];
+mov eax,[eax+8]; test eax,eax; je 0x4b0fe0; cmp [eax+0x28],ebx; jne 0x4b0fe0`. It does so on any exe at 0x400000 whose
+31 bytes and the code they lead to are as 1.2 has them, even one it adds no rows to; otherwise its log says so and the
+code is as in the original. The exe's self-check (0x4854c0) covers only the mech roster and structure tables, not
+this code. Not covered: a weapon not yet destroyed on a hand whose arm is gone, which happens only if a mech's file
+lists a hand weapon under a part other than its arm or hand (no stock mech does). The patched copy doesn't have it.
 
 ### Building it yourself
 
@@ -603,6 +625,14 @@ As of 2026-11-05:
   relied-on byte that differs leaves the frame as in the original. 28 deliberate breaks were all caught. In the
   rebuild, before the fix, a Mad Cat's LRM20s ran into their own salvo 0.7 to 8 m out of the launcher. Seen in a real
   game on 2026-12-14 by the player who reported it: the fix confirmed.
+- **The critical-hit crash fix (2026-12-19), in the emulator with the built DLL:** the 31 bytes at 0x4b0f5e become
+  the new ones, nothing else in the exe changes, and the code pages go back to read-and-execute. CriticalPick's part
+  loop, run from 0x4b0f5e on made-up weapons for parts 2, 3, 9, 7, 0 and any part, takes on the same weapons as the
+  unpatched exe's; with destroyed weapons whose part is freed (nothing mapped there), the unpatched exe crashes and the
+  fixed one passes them over. Any one of the 31 bytes, or of the 23 it relies on past them, that differs leaves the
+  code as in the original, with the weapons still added; on an exe whose weapon table differs the fix is in all the
+  same; on a small image, an exe loaded elsewhere and Pirate's Moon's, it is not. 12 deliberate breaks were all caught,
+  the four that change the new bytes by the loop runs too. Not yet run on a real game.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
 - **On a real game, the stand-in with the plain PPC:** on the same two exes, 38 weapons, and the PPC fits, saves, reloads and fires. A bad row leaves the game running as usual with a clear
