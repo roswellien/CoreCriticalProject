@@ -359,11 +359,14 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     // off level water looks as far above the horizon as the eye looks below
     // it, so this is mostly the bright sky and land near the horizon, not the
     // dark clouds overhead. Off the top of the screen: the top edge there.
-    vec3 skyColour = wetSkyColour(screen, wetEffects ? vec3(0.0) : min(rainColour.rgb, vec3(1.0)) * 0.45);
-    if (R.z > 0.05) {
-        vec2 towards = clamp(wetPixelOf(R.xy / R.z), vec2(0.5), screen - 0.5);
-        if (wetSceneZ(towards) <= 0.0 || wetSceneZ(towards) > 150.0)
-            skyColour = wetSample(towards / screen);
+    vec3 skyColour = vec3(0.0);
+    if (water > 0.0) {
+        skyColour = wetSkyColour(screen, wetEffects ? vec3(0.0) : min(rainColour.rgb, vec3(1.0)) * 0.45);
+        if (R.z > 0.05) {
+            vec2 towards = clamp(wetPixelOf(R.xy / R.z), vec2(0.5), screen - 0.5);
+            if (wetSceneZ(towards) <= 0.0 || wetSceneZ(towards) > 150.0)
+                skyColour = wetSample(towards / screen);
+        }
     }
     float NoV = clamp(dot(nReflect, -V), 0.0, 1.0);
     float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
@@ -376,7 +379,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         // wide is not stepped over; the brightest light found is reflected.
         // Ripples bend the rays, so a beam shows as a streak in the water.
         vec3 along = vec3(0.0);
-        {
+        if (water > 0.0) {
             vec3 A = P + R * 0.4, B = P + R * traceEnd;
             if (A.z >= 1.0 && B.z >= 1.0) {
                 vec2 a = wetPixelOf(A.xy / A.z), b = wetPixelOf(B.xy / B.z);

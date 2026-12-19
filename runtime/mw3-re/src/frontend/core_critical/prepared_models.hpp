@@ -12,7 +12,79 @@
 #include <optional>
 #include <string_view>
 
+#include <cfenv>
+#include <cstring>
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 namespace cc_mw3_re {
+
+// Producer-only. One entry per immutable model, invalidated at scene start.
+template <typename Inputs = std::map<std::string, std::array<double, 16>>,
+          typename World = std::vector<std::array<double, 16>>>
+class PoseReuse {
+public:
+    PoseReuse() noexcept = default;
+
+    void reset() noexcept {
+        valid = false;
+        cached_inputs.clear();
+        cached_world.clear();
+    }
+
+    template <class Solve>
+    const World& resolve(const Inputs& live, Solve solve) {
+        const int round = std::fegetround();
+        unsigned mxcsr = 0;
+        bool new_cacheable = false;
+#if defined(__SSE__) || defined(_M_X64)
+        mxcsr = _mm_getcsr() & ~0x3fu;
+        new_cacheable = live.size() <= 4096 && round >= 0;
+#endif
+        if (!valid || !new_cacheable || cached_mxcsr != mxcsr ||
+            cached_round != round || !inputs_match(live)) {
+            valid = false;
+            cached_world = solve();
+            if (new_cacheable) {
+                cached_inputs = live;
+                cached_mxcsr = mxcsr;
+                cached_round = round;
+                valid = true;
+            }
+        }
+
+        return cached_world;
+    }
+
+private:
+    Inputs cached_inputs;
+    World cached_world;
+    bool valid = false;
+    unsigned int cached_mxcsr = 0;
+    int cached_round = 0;
+
+    bool inputs_match(const Inputs& live) const {
+        if (live.size() != cached_inputs.size()) {
+            return false;
+        }
+
+        auto live_it = live.begin();
+        auto cached_it = cached_inputs.begin();
+
+        while (live_it != live.end()) {
+            if (live_it->first != cached_it->first ||
+                std::memcmp(live_it->second.data(), cached_it->second.data(), 16 * sizeof(double)) != 0) {
+                return false;
+            }
+            ++live_it;
+            ++cached_it;
+        }
+
+        return true;
+    }
+};
+
 
 std::optional<::platform::prepared::Matrix>
 original_headlight_socket(const ::platform::ModelDrawContext &context,
@@ -108,6 +180,7 @@ class PreparedModels {
     const CpuStatistics &cpu_statistics() const { return cpu_statistics_; }
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
+    void reset_poses() const { for (const auto &model : models_) model.pose.reset(); }
     bool empty() const { return models_.empty() && cockpits_.empty(); }
     struct LoadedAssets {
         std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{}, cockpits{};
@@ -157,6 +230,7 @@ class PreparedModels {
         std::string source_asset, pack, mesh_sha256;
         bool distance_lod{};
         mutable bool disabled{};
+        mutable PoseReuse<> pose;
         mutable bool warned_cross_lod_fallback{};
         mutable bool logged_guard_clearance{};
         mutable bool warned_skin_fallback{};
