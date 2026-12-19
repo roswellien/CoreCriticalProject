@@ -343,6 +343,54 @@ void check_environment_packs() {
     }
   } cleanup{folder};
   {
+    EnvironmentFixture stream(folder / "streamed-heights", "operation1");
+    constexpr auto index_name = "environment/stream.json";
+    constexpr auto image_name = "environment/height.r8";
+    stream.put(image_name, "x", "MW34-height-r8-v1");
+    auto &payload = stream.manifest["native_payload"];
+    payload["required_capabilities"] = {{"surface-materials", 1}};
+    payload["required_formats"].push_back("MW34-c1-height-stream-v1");
+    payload["required_formats"].push_back("MW34-height-r8-v1");
+    stream.registry["streamed_height_materials"] = index_name;
+    const EnvJson document = {
+        {"schema_version", 1},
+        {"images", {{{"member", image_name}, {"width", 1}, {"height", 1}}}},
+        {"subsets", {{{"world", 0}, {"x", 13}, {"z", 16}, {"images", {0}}}}},
+        {"targets", {{{"asset_id", "c1:cliff"},
+                      {"source", {{"kind", "gamez-zbd-v27"}, {"member", "zbd/c1/gamez.zbd"},
+                                  {"sha256", env_test_digest("terrain")},
+                                  {"bytes", 7}, {"model_slot", 9}}},
+                      {"mesh_uv_hash", "0000000000000009"},
+                      {"polygon_materials", {"txwall01"}},
+                      {"surface_keys", {{{"width", 1}, {"height", 1}, {"format", 1},
+                                         {"hash", "0000000000000049"}}}},
+                      {"height_bindings", {{{"image", 0}, {"amplitude", 0.8}}}}}}}};
+    const auto save = [&](const EnvJson &value) {
+      stream.put(index_name, value.dump(), "MW34-c1-height-stream-v1");
+      stream.save();
+    };
+    save(document);
+    const auto loaded = load_environment_packs({stream.path()});
+    const auto &cliff = loaded.material_targets.at("operation1").front();
+    require(loaded.streamed_heights && loaded.surface_budget->used() == 0 && !cliff.pack &&
+                cliff.streamed_bindings.at(0)->amplitude == 0.8f,
+            "C1 stream must admit verified metadata without decoding R8 payloads");
+    for (unsigned fault = 0; fault != 6; ++fault) {
+      auto bad = document;
+      switch (fault) {
+      case 0: bad["images"][0]["member"] = "../height.r8"; break;
+      case 1: bad["images"][0]["width"] = 2; break;
+      case 2: bad["subsets"][0]["images"].push_back(0); break;
+      case 3: bad["targets"][0]["source"]["member"] = "zbd/t1/gamez.zbd"; break;
+      case 4: bad["targets"][0]["height_bindings"][0]["amplitude"] = 0.75; break;
+      case 5: bad["targets"][0]["surface_keys"][0]["width"] = 2; break;
+      }
+      save(bad);
+      env_test_reject([&] { load_environment_packs({stream.path()}); },
+                      "Invalid C1 streamed height index was admitted");
+    }
+  }
+  {
     EnvironmentFixture targets(folder / "material-targets");
     targets.put("environment/height.bin", build_bwsfm1(9, .05f, .05f), "BWSFM1");
     targets.manifest["native_payload"]["required_capabilities"] = {{"surface-materials", 1}};
@@ -579,7 +627,23 @@ void check_environment_packs() {
               training_only.mission_sky_glow.empty() &&
               training_only.mission_horizon.empty() &&
               training_only.resources.at("training").count(EnvironmentRole::lighting) == 1,
-          "Training lighting admitted mission ambient overrides");
+          "Legacy Training map presets must still load without mission overrides");
+  {
+    EnvironmentFixture repackaged(folder / "repackaged-training");
+    repackaged.put(
+        "environment/lighting.json",
+        R"({"schema_version":1,"missions":{"t1m1":{"ambient_color":[1,1,1],"ambient_strength":0.4},"t1m2":{"ambient_color":[1,1,1],"ambient_strength":0.5},"t1m3":{"ambient_color":[1,1,1],"ambient_strength":0.6},"t1m4":{"ambient_color":[1,1,1],"ambient_strength":0.7}}})",
+        "MW34-lighting-v1");
+    repackaged.registry["lighting"] = "environment/lighting.json";
+    repackaged.save();
+    const auto selection = load_environment_packs({repackaged.path()});
+    require(selection.mission_ambient.size() == 4 &&
+                selection.mission_ambient.at("t1m1").strength == 0.4f &&
+                selection.mission_ambient.at("t1m2").strength == 0.5f &&
+                selection.mission_ambient.at("t1m3").strength == 0.6f &&
+                selection.mission_ambient.at("t1m4").strength == 0.7f,
+            "Training mission lighting overrides must load");
+  }
   const auto combined = load_environment_packs(
       {training.path(), shared.path(), operation.path()});
   require(combined.regions == std::vector<std::string>(
@@ -698,15 +762,18 @@ void check_environment_packs() {
       env_test_reject([&] { load_environment_packs({bad_lighting.path()}); },
                       "Malformed or out-of-region lighting ambient accepted");
     }
-    EnvironmentFixture bad_training_lighting(folder / "bad-training-lighting");
-    bad_training_lighting.put(
-        "environment/lighting.json",
-        R"({"schema_version":1,"missions":{"t1m1":{}}})", "MW34-lighting-v1");
-    bad_training_lighting.registry["lighting"] = "environment/lighting.json";
-    bad_training_lighting.save();
-    env_test_reject(
-        [&] { load_environment_packs({bad_training_lighting.path()}); },
-        "Training mission lighting override accepted");
+    for (const std::string key : {"t1m5", "t2m1", "c1m1"}) {
+      EnvironmentFixture bad_training_lighting(folder / ("bad-training-" + key));
+      bad_training_lighting.put(
+          "environment/lighting.json",
+          R"({"schema_version":1,"missions":{")" + key + R"(":{}}})",
+          "MW34-lighting-v1");
+      bad_training_lighting.registry["lighting"] = "environment/lighting.json";
+      bad_training_lighting.save();
+      env_test_reject(
+          [&] { load_environment_packs({bad_training_lighting.path()}); },
+          "Invalid Training mission key accepted");
+    }
     EnvironmentFixture bad_op1_lighting(folder / "bad-op1-lighting",
                                         "operation1");
     bad_op1_lighting.put(

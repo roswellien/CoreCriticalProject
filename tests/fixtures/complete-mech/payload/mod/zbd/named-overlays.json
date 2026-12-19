@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "sounds": [
+    {
+      "name": "mech_bastion",
+      "set": "mech",
+      "file": "audio/voice.wav",
+      "voice": true
+    },
+    {
+      "name": "bastiondefault",
+      "set": "mech",
+      "file": "audio/step.wav"
+    }
+  ],
+  "images": [
+    {
+      "name": "icon_bastion_red",
+      "file": "icons/red.zimg"
+    },
+    {
+      "name": "icon_bastion_green",
+      "file": "icons/green.zimg"
+    },
+    {
+      "name": "icon_bastion_yellow",
+      "file": "icons/yellow.zimg"
+    },
+    {
+      "name": "icon_bastion_grey",
+      "file": "icons/grey.zimg"
+    },
+    {
+      "name": "bastion_g0",
+      "file": "images/bastion_g0.zimg"
+    },
+    {
+      "name": "bastion_ck",
+      "file": "images/bastion_ck.zimg"
+    },
+    {
+      "name": "bastion_dg",
+      "file": "images/bastion_dg.zimg"
+    },
+    {
+      "name": "bastion_s0",
+      "file": "images/bastion_s0.zimg"
+    }
+  ]
+}

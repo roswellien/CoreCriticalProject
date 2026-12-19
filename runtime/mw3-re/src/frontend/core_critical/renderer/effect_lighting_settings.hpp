@@ -8,7 +8,7 @@ struct Settings {
   bool enabled{}, fixtures{true}, fixture_shadows{};
   unsigned fixture_shadow_size{256};
   float fixture_retain_distance{160}, fixture_fade_distance{32};
-  unsigned limit{64}, weapon_reserve{16};
+  unsigned limit{capacity}, weapon_reserve{kWeaponReserve};
   float strength{1}, night_gain{1}, fixture_range_scale{1};
 };
 
@@ -23,9 +23,9 @@ inline Settings settings(const cc_mw3_re::RendererBridgeConfig &cfg,
   if (v.enabled && cfg.effect_light_catalog.empty())
     throw std::runtime_error("Effect lights require a material catalog");
   v.fixture_shadows = cfg.fixture_shadows;
-  v.limit = 64;
+  v.limit = capacity;
   v.strength = 1;
-  v.weapon_reserve = 16;
+  v.weapon_reserve = kWeaponReserve;
   v.fixture_range_scale = 1;
   v.fixture_shadow_size = 256;
   v.fixture_retain_distance = 160;

@@ -20,6 +20,16 @@ revision and target triple with translated IR. Do not automatically track a
 lifter's default branch. clang-format/clang-tidy are optional developer tools;
 agree on a formatting major version before enforcing it for release builds.
 
+## Studio test dependencies
+
+The muzzle marker studio already uses NumPy for affine transforms. Its authored
+CTest fixtures use NumPy 2.2.6 (BSD-3-Clause) on CI's Python 3.11, with all release
+SHA-256 digests pinned in
+`games/mw3/mod-tools/muzzle-marker-studio/tests/requirements.txt` from the
+[PyPI release metadata](https://pypi.org/pypi/numpy/2.2.6/json). No build flags or
+game inputs are required. The studio browser fixtures also use Node.js at the
+existing version below. These dependencies are not part of the native runtime.
+
 ## Style checkers (developer tools)
 
 Used only by `tools/style/check_style.py` and the CI `style` job, never by builds or the
@@ -38,6 +48,23 @@ the version CI's Ubuntu 24.04 image ships and `format-check` already uses.
 | Node.js | 22.23.3 | MIT | installed by `actions/setup-node` | Runs Prettier in CI |
 | `actions/setup-node` | v7.0.0 / `820762786026740c76f36085b0efc47a31fe5020` | MIT | commit SHA | Installs the pinned Node.js |
 | `actions/setup-dotnet` | v6.0.0 / `a98b56852c35b8e3190ac28c8c2271da59106c68` | MIT | commit SHA | Installs the pinned .NET SDK |
+
+## Native Vulkan host
+
+The Core Critical Vulkan host (`runtime/mw3-re`, `MW3_CORE_CRITICAL_VULKAN=ON`)
+compiles against the Khronos Vulkan C headers only. No loader is linked or shipped:
+the game loads the player's system `vulkan-1.dll` at run time. Pass the headers'
+include directory as `MW3_VULKAN_HEADERS`.
+
+| Dependency | Pin | License | Local path |
+| --- | --- | --- | --- |
+| Khronos Vulkan-Headers | v1.4.357 / `e3b1eec08173d6b825cd3ac88c885a63b621504a` (`VK_HEADER_VERSION 357`) | Apache-2.0 or MIT | ignored `local/tools/vulkan-headers-v1.4.357/include` |
+
+Newer headers don't change what the renderer requests (`VK_API_VERSION_1_1`) or
+which features it enables. See the
+[Vulkan version audit](vulkan-version-audit-2026-12-05.md). The m4 host, the
+FidelityFX probe and the Vulkan probe/viewer tools keep their own recorded 1.4.321
+pins as evidence.
 
 ## Opt-in arithmetic experiment
 

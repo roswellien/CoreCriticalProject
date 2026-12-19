@@ -20,6 +20,7 @@ std::shared_ptr<const Resource> register_resource(const float *positions,
     } while (
         !next_identity.compare_exchange_weak(identity, identity + 1, std::memory_order_relaxed));
     resource->identity = identity;
+    resource->polygon_spans.reserve(polygons.size());
     bool uncertain_bounds = false;
     for (std::size_t polygon_index = 0; polygon_index < polygons.size(); ++polygon_index) {
         const auto &source = polygons[polygon_index];
@@ -83,6 +84,8 @@ std::shared_ptr<const Resource> register_resource(const float *positions,
             }
         }
         range.count = std::uint32_t(resource->indices.size()) - range.first;
+        resource->polygon_spans.push_back(
+            {std::uint32_t(resource->indices.size()), source.strip && (source.count & 1U) == 0});
         if (!source.normals) {
             std::array<float, 3> flat{};
             for (std::uint32_t index = range.first; index < range.first + range.count; index += 3) {

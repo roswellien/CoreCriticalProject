@@ -2,9 +2,12 @@
 
 #include <cstdio>
 #include <cstdlib>
+
+#include "gamez/zclass/interp.h"
 #include <cstring>
 #include <new>
 
+#include "gamez/zclass/camera.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/cls_mechlib.h"
@@ -30,7 +33,6 @@ platform::Alert* g_alert = nullptr;
 
 NodePool& nodes() { return g_pool; }
 Frames& frames() { return g_frames; }
-
 
 namespace {
 std::uint64_t g_fixture_next_life = 1, g_fixture_pool = 1, g_fixture_load = 1;
@@ -176,6 +178,13 @@ void fixture_observe_world(const Node* node, const float* world) {
   vehicle.world_valid = true;
 }
 
+// Mech3.exe 1.2 @ 0x004f8f20
+int32_t frames_reset() {
+  g_frames.update_frame = 1;
+  g_frames.frozen = 0;
+  return 0;
+}
+
 void set_alert(platform::Alert* alert) { g_alert = alert; }
 
 // Mech3.exe 1.2 @ 0x004eada0. FIX (A): the message box goes through the
@@ -229,6 +238,7 @@ Node* node_alloc() {
 // Mech3.exe 1.2 @ 0x004f8de0. The slot keeps its contents and lists.
 void node_slot_free(Node* node) {
   fixture_source_retire(node);
+  interp::forget(node);  // ours (#485): a node made in this slot starts its own records
   NodePool& p = g_pool;
   int32_t index = -1;
   for (size_t b = 0; b < p.blocks.size(); ++b) {
@@ -330,22 +340,50 @@ int node_link(Node* parent, Node* child) {
   return 0;
 }
 
-// Mech3.exe 1.2 @ 0x004eb9b0. By the parent's class; the classes whose own
-// add-child is not ported yet stop the game rather than guess.
+namespace {
+// Mech3.exe 1.2 @ 0x004fd8c0. Animate.c's add-child: null checks, then linked.
+int animate_add_child(Node* parent, Node* child) {
+  const char* file = "C:\\zipper\\GameZMech3\\zClass\\Animate.c";
+  if (!parent) return zerr::report(0x400, file, 0x8d, "Null node pointer."), 5;
+  if (!child) return zerr::report(0x400, file, 0x8e, "Null node pointer."), 5;
+  return node_link(parent, child);
+}
+
+// Mech3.exe 1.2 @ 0x004fd1e0. Switch.c's: the same, and the class data set.
+int switch_add_child(Node* parent, Node* child) {
+  const char* file = "C:\\zipper\\GameZMech3\\zClass\\Switch.c";
+  if (!parent) return zerr::report(0x400, file, 0x80, "Null node pointer."), 5;
+  if (!child) return zerr::report(0x400, file, 0x81, "Null node pointer."), 5;
+  if (!parent->data) return zerr::report(0x400, file, 0x82, "Null class data pointer"), 5;
+  return node_link(parent, child);
+}
+}  // namespace
+
+// Mech3.exe 1.2 @ 0x004eb9b0. By the parent's class. A sequence (7) or an
+// unknown class is reported (0x0050da70) and refused, as the removal does.
 int node_add_child(Node* parent, Node* child) {
   if (!child) return zerr::report(0x400, kClassFile, 0x78f, "Null node pointer."), 5;
   if (!parent) return zerr::report(0x400, kClassFile, 0x790, "Null node pointer."), 5;
   if (parent == child) return 1;
+  const char* fmt;
+  int line;
   switch (parent->cls()) {
+    case 1: return camera_add_child(parent, child);
     case 2: return world_add_child(parent, child);
     case 3: case 4: case 9: case 10: return node_link(parent, child);
     case 5: return object3d_add_child(parent, child);
-    default: {
-      char msg[80];
-      std::snprintf(msg, sizeof msg, "node_add_child: class %d is not ported yet", parent->cls());
-      gamez_abort(msg);
-    }
+    case 6: return node_link(parent, child);  // the LoD's 0x004fe0a0, a jump to it
+    case 7:
+      fmt = "%s: Line %d: ERROR: Please use dedicated function gwSequenceAddChild() for node: %s\n", line = 0x7b3;
+      break;
+    case 8: return animate_add_child(parent, child);
+    case 11: return switch_add_child(parent, child);
+    default: fmt = "%s: Line %d: ERROR: Unrecognized node class type for node: %s\n", line = 0x7cb; break;
   }
+  char msg[160];
+  std::snprintf(msg, sizeof msg, fmt, kClassFile, line, parent->name());
+  zerr::report(1, "C:\\zipper\\GameZMech3\\zError\\zerr_old.c", 0x23, msg);
+  return 1;
 }
 
 // Mech3.exe 1.2 @ 0x004ed960
@@ -819,6 +857,15 @@ int check_class(const Node* node, int cls, const char* file, int line) {
     std::snprintf(msg, sizeof msg, "Bad Class Found.\n Wanted (%d)\n Found (%d)", node->cls(), cls);
     return zerr::report(0x400, file, line + 2, msg), 3;
   }
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f9e50 (ECX node, EDX on): the node's model's and every descendant's lighting bit (0x00539cf0).
+// The script command NodeSetLighting's (ported for preservation; the engine's entry is null). The exe returns
+// whatever EAX held; 0 here.
+int node_set_lighting(Node* node, int32_t on) {
+  if (node->model) zmod::model_set_lighting(node->model, static_cast<uint32_t>(on));
+  for (int32_t i = 0; i < node->child_count(); ++i) node_set_lighting(node->children[i], on);
   return 0;
 }
 

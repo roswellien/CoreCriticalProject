@@ -259,7 +259,7 @@ uint32_t salvo_spread(WeaponDef* def, const zwep::HitRecord*, zwep::Projectile* 
 
 // Mech3.exe 1.2 @ 0x004afed0: TAG's strike, four missiles from 1500 back along
 // the beam and 400 up, 50 apart, homing on the point. FIX (bug): on the unit
-// the beam marked, so a moving one is hit too (Owen 2026-10-20; zfix small_fixes).
+// the beam marked, so a moving one is hit too (2026-10-20; zfix small_fixes).
 void WeaponType::strike(zwep::Handle owner_node, const zwep::Vec3f3& dir, const zwep::Vec3f3& at,
                         zwep::Handle hit_node) {
   strike_point = at;
@@ -442,13 +442,20 @@ void WeaponGroup::prev() {
   current_weapon = at(static_cast<uint32_t>(current));
 }
 
-// Mech3.exe 1.2 @ 0x004b20b0
+// Mech3.exe 1.2 @ 0x004b20b0. FIX (bug), behind small_fixes (MW1's FIXES 107: a machine gun sounded to the
+// mission's end): outside group fire the exe lets go of the current weapon alone. The fire mode can change while
+// the trigger is held (the mode key: group fire to chain fire, the group selected again, which releases under the
+// new mode), so the group's other weapons the volley fired were never let go: a looped sound (U_LOOPED, the
+// machine gun's) played on. Here each other weapon still sounding or firing is let go too.
 void WeaponGroup::release() {
   if (!current_weapon) return;
   if (manager->mode == 2) {
     for (uint32_t i = 0; i < count; ++i) weapons[i]->release();
   } else {
     current_weapon->release();
+    if (zfix::options().small_fixes)
+      for (uint32_t i = 0; i < count; ++i)
+        if (Weapon* w = weapons[i]; w && w != current_weapon && (w->loop_sound || w->is_firing())) w->release();
   }
 }
 
@@ -650,6 +657,10 @@ bool WeaponManager::prev_group() {
 
 // Mech3.exe 1.2 @ 0x004b0730
 bool WeaponManager::select_group(int32_t g) {
+  // Ours (FIX, bug): a group past the five (0..4), or none, read past `groups`
+  // into the next member, an address whose "count" differed from run to run
+  // (the reticle test's group 5, #485). No game key asks for one.
+  if (g < 0 || g >= 5 || !groups[g]) return false;
   if (groups[g]->count < 1) return false;
   release();
   group = g;

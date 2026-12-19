@@ -3,7 +3,7 @@
   "source_commit": "7539ae8b6568ad29ed78a753404351daf3b5cca7",
   "archive_url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/archive/refs/tags/v2.4.0.zip",
   "archive_sha256": "27120e3bbe0d0b30213825ad40f19077563f04f04572e252109a392d5fb522cb",
-  "scope": "diagnostic upscaler context probe only; not a production host dependency",
+  "scope": "diagnostic upscaler context probes only (this standalone probe and mw3ccvulkan_checks --fsr-probe); not a production runtime dependency",
   "sdk_files": {
     "api/include/ffx_api.h": "4d9dcf243ef5efbf03340a02f16b51a22053243a22e8a9a0b3ce91c26982b4bf",
     "api/include/ffx_api_types.h": "53f07c113a9ba493f297656e4481b6539aed0afc9f3cc8da682aa477d270c46c",

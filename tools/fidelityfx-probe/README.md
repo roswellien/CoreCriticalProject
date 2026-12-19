@@ -39,6 +39,27 @@ An unavailable SDK, invalid GPU or failed API call exits nonzero. A successful r
 queries each compatible upscaler, its required resources and memory usage, and
 creates/destroys its real context at 1280x720 input / 1920x1080 output.
 
+## The runtime probe uses the same pins
+
+The MW3-RE adapter checks have their own probe, which creates the contexts on the
+Vulkan device the game's renderer creates
+([results](../../docs/fidelityfx-feasibility-mw3re.md)). It is built only when
+CMake is given the local SDK, and it reads this directory's `dependencies.json`:
+
+```powershell
+cmake -S runtime/mw3-re -B <build> ... -DMW3_FIDELITYFX_SDK_DIR=C:/Dev/FSR/Kits/FidelityFX
+<build>/src/frontend/core_critical/mw3ccvulkan_checks.exe --fsr-probe `
+  C:/Dev/FSR/Kits/FidelityFX tools/fidelityfx-probe/dependencies.json
+```
+
+It checks every `sdk_files` pin and both DLL signatures before loading anything,
+and ignores `vulkan_files`, which pin this standalone probe's headers. Without
+`MW3_FIDELITYFX_SDK_DIR` the option only reports that the SDK was not configured.
+
+Give the probe the same SDK folder that CMake was configured with. The pins are
+checked in the folder named on the command line; the headers compiled into the
+probe come from `MW3_FIDELITYFX_SDK_DIR`.
+
 ## Scope of results
 
 The probe requests Vulkan 1.3, a compute queue and all supported core 1.1/1.2/1.3

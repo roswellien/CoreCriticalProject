@@ -2,7 +2,7 @@
 #include <string>
 #include <vector>
 
-// Ours (docs/mods-campaigns-plan.md, Pilots; Owen 2026-11-10): inside a
+// Ours (docs/mods-campaigns-plan.md, Pilots; 2026-11-10): inside a
 // campaign entry the pilot screen lists the entry's own pilots and, after
 // them, the main menu's pilots the entry does not have (a name the entry has,
 // in any letter case, is the entry's). Picking one of those brings it across
@@ -16,9 +16,15 @@
 namespace mech3 {
 
 class Pilot;
+class Engine;
 
 // The run is inside an entry (entry_run.h) with a write dir to list from.
 bool entry_pilots_on();
+// Switch IA/MP pilot and loadout storage after reusing identical mounts.
+// Saves old pilots and cached loadouts before changing folders; clears every
+// pilot screen's pointer and the engine's chosen handle. Called at the main
+// menu, with no game or lab open.
+void launcher_select_pilots(Engine& engine, const std::string& entry);
 // The main menu's pilot names the entry lacks, sorted; empty outside an entry.
 std::vector<std::string> entry_main_pilots();
 bool entry_is_main_pilot(const std::string& name);  // one of those, in any letter case

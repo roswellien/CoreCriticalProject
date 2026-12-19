@@ -27,6 +27,12 @@ public partial class ControlsWindow : Window
     private CaptureMode captureMode = CaptureMode.None;
     private string? captureAction;
     private int nativeVirtualKey, nativeScan;
+    // #693: whether the bundled MW3-RE runtime reads the lancemate select keys (input bindings v2).
+    // Read off the UI thread when the window opens (it hashes the whole runtime); until then the rows
+    // carry no "needs a newer runtime" note.
+    private bool runtimeReadsLancemateKeys = true;
+    private bool runtimeReadsPhotoHotkeys = true;
+    private bool runtimeRowsStale, closed;
     private enum JoystickChoiceKind { Automatic, None, Device, Unavailable }
     private sealed record JoystickChoiceItem(string Label, string InstanceGuid, string ProductName,
         JoystickChoiceKind Kind);
@@ -44,7 +50,9 @@ public partial class ControlsWindow : Window
         Profiles.ItemsSource = document.Profiles;
         UpdateActive(); initializing = false;
         Profiles.SelectedItem = document.Profiles.FirstOrDefault(p => p.Id == document.ActiveId) ?? document.Profiles.FirstOrDefault();
+        _ = ReadRuntimeSupportAsync();
         Closing += (_, _) => CancelCapture();
+        Closed += (_, _) => closed = true;
         Deactivated += (_, _) => { if (captureMode != CaptureMode.None) { CancelCapture(); Status.Text = "Assignment canceled."; } };
         PreviewGotKeyboardFocus += (_, e) => { if (captureMode == CaptureMode.MouseBinding) { CancelCapture(); Status.Text = "Assignment canceled."; } };
     }
@@ -52,6 +60,13 @@ public partial class ControlsWindow : Window
     {
         captureMode = CaptureMode.None;
         captureAction = null;
+        // Rows the runtime check changed while a key was being assigned: redrawn once it's over (redrawing
+        // the grid during it would cancel the assignment).
+        if (runtimeRowsStale && !closed)
+        {
+            runtimeRowsStale = false;
+            Dispatcher.BeginInvoke(() => { if (!closed && captureMode == CaptureMode.None) RefreshRows(); });
+        }
     }
     private void OpenHeadlightBindings(object sender, RoutedEventArgs e)
     {
@@ -300,6 +315,8 @@ public partial class ControlsWindow : Window
     private void Edit(ControlProfile p, string? id)
     {
         CancelCapture(); working = ControlProfiles.Clone(p, p.Name); working.Id = id ?? p.Id; savedId = id;
+        ControlProfiles.EnsureLancemateBindings(working);
+        working.PhotoHotkeys ??= new();
         ProfileEditor.IsEnabled = true; SaveButton.IsEnabled = UseButton.IsEnabled = true;
         initializing = true; ProfileName.Text = p.Name; Search.Text = ""; Mw2JumpJets.IsChecked = working.Mw2JumpJets; initializing = false;
         dirty = id == null; RefreshRows();
@@ -338,20 +355,50 @@ public partial class ControlsWindow : Window
         if (combos.Count == 1) return ComboEditorWindow.FormatCombo(combos[0]);
         return combos.Count + " combos: " + string.Join(", ", combos.Select(ComboEditorWindow.FormatCombo));
     }
+    private async Task ReadRuntimeSupportAsync()
+    {
+        var reads = await Task.Run(BundledRuntimeSupport); // resumes on the UI thread
+        if (closed || (reads.Lancemates == runtimeReadsLancemateKeys && reads.Photo == runtimeReadsPhotoHotkeys)) return;
+        runtimeReadsLancemateKeys = reads.Lancemates;
+        runtimeReadsPhotoHotkeys = reads.Photo;
+        if (captureMode != CaptureMode.None) runtimeRowsStale = true;
+        else RefreshRows();
+    }
+    private static (bool Lancemates, bool Photo) BundledRuntimeSupport()
+    {
+        try
+        {
+            var root = new NativeGameRunner(AppContext.BaseDirectory).FindRuntimeRoot();
+            var contract = root == null ? null : Mw3ReRuntimeContract.ReadStructure(root);
+            return (contract?.SupportsInputKeyRows == true, contract?.SupportsPhotoHotkeys == true);
+        }
+        catch (Exception) { return (false, false); } // an unreadable runtime is reported at launch
+    }
+    // A lancemate row has no combos: the column shows its joystick button (copied from the throttle preset)
+    // and whether the runtime reads its keys.
+    private string LancemateExtras(ControlBinding b)
+    {
+        var joystick = b.Joystick > 0 ? $"Joystick button {b.Joystick}" : "None";
+        return runtimeReadsLancemateKeys ? joystick : joystick + " (needs a newer MW3-RE runtime)";
+    }
     private void RefreshRows()
     {
         if (working == null) return;
         var selected = (Bindings.SelectedItem as BindingRow)?.Action;
         var filter = Search.Text.Trim();
-        var rows = ControlProfiles.Actions.Select(a => {
-            var b = working.Bindings[a.Name];
-            return new BindingRow(a.Name, a.Label, a.Group, ControlKeys.Label(b.Primary), ControlKeys.Label(b.Secondary), ControlKeys.MouseLabel(b.Mouse), FormatCombos(b));
-        }).Where(r => filter.Length == 0 || (r.Label + " " + r.Group).Contains(filter, StringComparison.CurrentCultureIgnoreCase)).OrderBy(r => r.Group).ThenBy(r => r.Label).ToArray();
+        var rows = ControlProfiles.AllBindings(working).Select(item => {
+            var (a, b) = item;
+            var extras = ControlProfiles.IsLancemate(a) ? LancemateExtras(b) : FormatCombos(b);
+            return new BindingRow(a.Name, a.Label, a.Group, ControlKeys.Label(b.Primary), ControlKeys.Label(b.Secondary), ControlKeys.MouseLabel(b.Mouse), extras);
+        }).Concat(PhotoHotkeys.Actions.Select(action => new BindingRow(action.Name, action.Label, "Photo mode",
+            ControlKeys.Label(working.PhotoHotkeys!.Get(action.Name)), "", "",
+            runtimeReadsPhotoHotkeys ? "Keyboard only" : "Needs a newer MW3-RE runtime")))
+            .Where(r => filter.Length == 0 || (r.Label + " " + r.Group).Contains(filter, StringComparison.CurrentCultureIgnoreCase)).OrderBy(r => r.Group).ThenBy(r => r.Label).ToArray();
         var view = new ListCollectionView(rows);
         view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(BindingRow.Group)));
         Bindings.ItemsSource = view; Bindings.SelectedItem = rows.FirstOrDefault(r => r.Action == selected);
         var conflicts = ControlProfiles.Conflicts(working);
-        ConflictSummary.Text = conflicts.Count == 0 ? "F9–F11 are reserved for capture, replay and photo mode. Joystick bindings are retained; axis settings are not edited here." :
+        ConflictSummary.Text = conflicts.Count == 0 ? "Photo keys are configurable. F10 is reserved for later replay clips. Joystick bindings are retained." :
             $"{conflicts.Count} existing shared input(s). New assignments cannot add conflicts. " + string.Join(" • ", conflicts.Take(2));
     }
     private void NameChanged(object sender, TextChangedEventArgs e) { if (!initializing && working != null) { working.Name = ProfileName.Text; dirty = true; } }
@@ -368,7 +415,14 @@ public partial class ControlsWindow : Window
             _ => "Jump jets follow the game setting for this layout. Save the layout to keep it."
         };
     }
-    private void BindingChanged(object sender, SelectionChangedEventArgs e) { CancelCapture(); BindingButtons.IsEnabled = Bindings.SelectedItem is BindingRow; }
+    private void BindingChanged(object sender, SelectionChangedEventArgs e)
+    {
+        CancelCapture();
+        BindingButtons.IsEnabled = Bindings.SelectedItem is BindingRow;
+        var photo = Bindings.SelectedItem is BindingRow row && PhotoHotkeys.IsAction(row.Action);
+        foreach (var button in BindingButtons.Children.OfType<Button>())
+            button.IsEnabled = !photo || Equals(button.Content, "Set primary");
+    }
     private void ResetOriginal(object sender, RoutedEventArgs e)
     {
         if (working == null) { Status.Text = "Select a saved layout or copy your current controls first."; return; }
@@ -377,8 +431,7 @@ public partial class ControlsWindow : Window
             RequireClosedForImport();
             var original = store.ImportOriginal(RegistryCandidates());
             if (MessageBox.Show(this, "Reset this layout's bindings to your original game controls? Save afterward to keep the reset.", "Reset layout", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-            working.Bindings = original.Bindings; working.Description = ""; LayoutDescription.Text = "";
-            working.Mw2JumpJets = original.Mw2JumpJets;
+            ControlProfiles.ResetToOriginal(working, original); LayoutDescription.Text = "";
             initializing = true; Mw2JumpJets.IsChecked = working.Mw2JumpJets; initializing = false;
             dirty = true; RefreshRows(); Status.Text = "Original bindings copied into this layout. Save to keep the reset.";
         }
@@ -387,9 +440,11 @@ public partial class ControlsWindow : Window
     private void BeginCapture(bool secondary)
     {
         if (Bindings.SelectedItem is not BindingRow row) return;
+        if (secondary && PhotoHotkeys.IsAction(row.Action)) return;
         captureMode = secondary ? CaptureMode.KeyboardSecondary : CaptureMode.KeyboardPrimary;
         captureAction = row.Action;
-        Status.Text = $"Press the {(secondary ? "secondary" : "primary")} key for {row.Label}. Escape cancels; use Clear to remove a binding.";
+        Status.Text = PhotoHotkeys.IsAction(row.Action) ? $"Press a key for {row.Label}. Escape cancels." :
+            $"Press the {(secondary ? "secondary" : "primary")} key for {row.Label}. Escape cancels; use Clear to remove a binding.";
         Focus();
     }
     private void SetPrimary(object sender, RoutedEventArgs e) => BeginCapture(false);
@@ -399,9 +454,23 @@ public partial class ControlsWindow : Window
     private void ChangeKey(bool secondary, int key)
     {
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
-        var conflict = working.Bindings.FirstOrDefault(x => x.Key != row.Action && key != 0 && (x.Value.Primary == key || x.Value.Secondary == key));
-        if (conflict.Key != null) throw new InvalidOperationException(ControlKeys.Label(key) + " is already assigned to " + ControlProfiles.Actions.First(a => a.Name == conflict.Key).Label + ". Clear that assignment first.");
-        var b = working.Bindings[row.Action];
+        if (PhotoHotkeys.IsAction(row.Action) && (secondary || key == 0)) return;
+        // A lancemate key may share a throttle preset's or weapon group's (the lance panel ignores those).
+        var conflict = ControlProfiles.KeyConflict(working, row.Action, key);
+        if (conflict != null) throw new InvalidOperationException(ControlKeys.Label(key) + " is already assigned to " + conflict + ". Change that assignment first.");
+        if (PhotoHotkeys.IsAction(row.Action))
+        {
+            var hotkeys = working.PhotoHotkeys!.Clone();
+            hotkeys.Set(row.Action, key);
+            hotkeys.Validate();
+            working.PhotoHotkeys = hotkeys;
+            dirty = true; CancelCapture(); RefreshRows();
+            Status.Text = runtimeReadsPhotoHotkeys ? "Photo key changed. Save to keep it." : "Photo key changed. Save to keep it; applying it needs a newer MW3-RE runtime.";
+            return;
+        }
+        if (key != 0 && ControlProfiles.LancemateActions.Any(a => a.Name == row.Action) && ControlKeys.IsReservedScan(key & 255))
+            throw new InvalidOperationException(ControlKeys.Label(key) + " is reserved for later replay clips.");
+        var b = ControlProfiles.BindingOf(working, row.Action);
         if (key != 0 && (secondary ? b.Primary : b.Secondary) == key) throw new InvalidOperationException("That key is already assigned to this action.");
         if (secondary) b.Secondary = key; else b.Primary = key;
         dirty = true; CancelCapture(); RefreshRows(); Status.Text = "Binding changed. Save the layout to keep it.";
@@ -428,6 +497,7 @@ public partial class ControlsWindow : Window
     private void BeginMouseCapture(object sender, RoutedEventArgs e)
     {
         if (Bindings.SelectedItem is not BindingRow row) return;
+        if (PhotoHotkeys.IsAction(row.Action)) return;
         Focus(); // focus first so the focus call does not hit PreviewGotKeyboardFocus while the capture is armed
         captureMode = CaptureMode.MouseBinding; captureAction = row.Action;
         Status.Text = $"Click a mouse button or scroll the wheel for {row.Label}. Escape cancels.";
@@ -435,12 +505,18 @@ public partial class ControlsWindow : Window
     private bool TryAssignMouse(string actionName, int value)
     {
         if (working == null) return false;
-        if (value != 0 && working.Bindings.Any(b => b.Key != actionName && b.Value.Mouse == value))
+        if (PhotoHotkeys.IsAction(actionName)) return false;
+        if (value is >= 1 and <= 3 && ControlProfiles.LancemateActions.Any(a => a.Name == actionName))
+        {
+            Status.Text = "A lancemate can use mouse buttons 4 and 5 or the wheel; the binding was left unchanged.";
+            return false;
+        }
+        if (ControlProfiles.MouseClash(working, actionName, value) != null)
         {
             Status.Text = ControlKeys.MouseLabel(value) + " is already assigned to another action. Clear it there first; the binding was left unchanged.";
             return false;
         }
-        working.Bindings[actionName].Mouse = value;
+        ControlProfiles.BindingOf(working, actionName).Mouse = value;
         dirty = true; RefreshRows();
         Status.Text = "Mouse binding changed. Save the layout to keep it.";
         return true;
@@ -455,9 +531,12 @@ public partial class ControlsWindow : Window
     {
         CancelCapture();
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
+        if (PhotoHotkeys.IsAction(row.Action)) return;
         var menu = new ContextMenu();
+        var lancemate = ControlProfiles.LancemateActions.Any(a => a.Name == row.Action);
         for (var n = 0; n <= 7; n++)
         {
+            if (lancemate && n is >= 1 and <= 3) continue; // the runtime reads buttons 4-7 for a lancemate
             int value = n;
             var item = new MenuItem { Header = ControlKeys.MouseLabel(value) };
             item.Click += (_, _) => TryAssignMouse(row.Action, value);
@@ -469,17 +548,38 @@ public partial class ControlsWindow : Window
     {
         CancelCapture();
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
-        working.Bindings[row.Action].Mouse = 0; dirty = true; RefreshRows();
+        if (PhotoHotkeys.IsAction(row.Action)) return;
+        ControlProfiles.BindingOf(working, row.Action).Mouse = 0; dirty = true; RefreshRows();
         Status.Text = "Mouse binding cleared. Save the layout to keep it.";
     }
     private void EditCombos(object sender, RoutedEventArgs e)
     {
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
+        if (PhotoHotkeys.IsAction(row.Action)) return;
         CancelCapture();
+        if (ControlProfiles.LancemateActions.Any(a => a.Name == row.Action))
+        {
+            // No combos for a lancemate; its joystick button (copied from the throttle preset) can be cleared here.
+            var lancemate = ControlProfiles.BindingOf(working, row.Action);
+            if (lancemate.Joystick == 0) { Status.Text = "Lancemate select keys take no combos."; return; }
+            if (MessageBox.Show(this, $"Clear joystick button {lancemate.Joystick} from {row.Label}?", "Lancemate joystick button",
+                    MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+            lancemate.Joystick = 0; dirty = true; RefreshRows();
+            Status.Text = "Joystick button cleared. Save the layout to keep it.";
+            return;
+        }
         var editor = new ComboEditorWindow(working, row.Action) { Owner = this };
         var before = System.Text.Json.JsonSerializer.Serialize(working.Bindings[row.Action].Combos);
         if (editor.ShowDialog() == true && System.Text.Json.JsonSerializer.Serialize(working.Bindings[row.Action].Combos) != before)
         {
+            var conflict = (working.Bindings[row.Action].Combos ?? []).Select(combo => ControlProfiles.PhotoComboConflict(working, combo))
+                .FirstOrDefault(label => label != null);
+            if (conflict != null)
+            {
+                working.Bindings[row.Action].Combos = System.Text.Json.JsonSerializer.Deserialize<List<ControlCombo>>(before);
+                RefreshRows(); Status.Text = "Combo uses the " + conflict + " key. Change that key first.";
+                return;
+            }
             dirty = true; RefreshRows();
             Status.Text = "Combos changed. Save the layout to keep them.";
         }

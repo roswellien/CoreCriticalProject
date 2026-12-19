@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "visual-duplicate-binding-hud",
+  "name": "Broken example: visual-duplicate-binding-hud",
+  "version": "1.0.0",
+  "author": "Core Critical examples",
+  "description": "Authored 2 by 2 color tiles. Contract fixture only; no named HUD runtime support yet.",
+  "visuals": [
+    {
+      "target": "game:mw3",
+      "kind": "ui",
+      "files": {
+        "registry": "ui/ui.json"
+      }
+    },
+    {
+      "target": "game:mw3",
+      "kind": "ui",
+      "files": {
+        "registry": "ui/hud.json"
+      },
+      "options": {
+        "hud_profile": "modular-hud-v1"
+      }
+    },
+    {
+      "target": "game:mw3",
+      "kind": "ui",
+      "files": {
+        "registry": "ui/other-hud.json"
+      },
+      "options": {
+        "hud_profile": "modular-hud-v1"
+      }
+    }
+  ],
+  "files": {
+    "ui/compass-frame.rgba": {
+      "sha256": "e6236aa0e52af6798569540c480e9c6889041bb1ac6fc2b9312f80542938d535",
+      "bytes": 44,
+      "format": "MW3H-v1"
+    },
+    "ui/heat-meter.rgba": {
+      "sha256": "336ebf8a2dbbf6dd6d5f84c37e3c6fd6824e2a57941e57186bccd99a1a9c035a",
+      "bytes": 44,
+      "format": "MW3H-v1"
+    },
+    "ui/hud.json": {
+      "sha256": "1e5e59bdc7ed276590ff085c2e506428b6172966d50890210b314a92b86bbb77",
+      "bytes": 236
+    },
+    "ui/other-hud.json": {
+      "sha256": "1e5e59bdc7ed276590ff085c2e506428b6172966d50890210b314a92b86bbb77",
+      "bytes": 236
+    },
+    "ui/sprites/3ef3aac7c18e8f06.rgba": {
+      "sha256": "e6236aa0e52af6798569540c480e9c6889041bb1ac6fc2b9312f80542938d535",
+      "bytes": 44,
+      "format": "MW3H-v1"
+    },
+    "ui/ui.json": {
+      "sha256": "c43f488cdd8722d03e70defb21c0993a2ad074010e0c27ec181fac470cefa480",
+      "bytes": 184
+    }
+  }
+}

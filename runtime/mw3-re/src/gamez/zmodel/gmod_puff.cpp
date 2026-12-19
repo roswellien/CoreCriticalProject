@@ -2,10 +2,12 @@
 
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 #include "crt/msvc_math.h"
 #include "crt/msvc_rand.h"
 #include "gamez/zclass/class.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zerror/zerr.h"
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zmath/zmth_matrix.h"
@@ -14,6 +16,7 @@
 #include "gamez/zrender/zrndr_draw.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/ztimer.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 
 // The original rounds every step to float (the x87 at 24 bits in play).
 #pragma STDC FP_CONTRACT OFF
@@ -257,13 +260,39 @@ void puffer_update(Puffer& p, float dt) {
         q.colors = p.colors;
         q.growth = p.growth;
         q.texture_at = q.color_at = q.growth_at = 0;
+        q.presentation_tag = p.presentation_tag;
         g_state.particles.push_back(std::move(q));
       }
     }
     p.accum = p.accum - static_cast<float>(n) * p.interval;
   }
+  if (!p.has_prev) {
+    // Ours (#895): switched on since the last update; tag it for the renderer.
+    const PuffHooks& h = puff_hooks();
+    p.presentation_tag = h.classify ? h.classify(h.ctx, &p) : kPuffTagNone;
+  }
   p.has_prev = true;
   copy3(p.prev, cur);
+}
+
+// Mech3.exe 1.2 @ 0x00548840
+void wind_step(float dt) {
+  Wind& w = g_state.wind;
+  w.angle = (rand_unit() * 2.0f - 1.0f) * dt * w.angular_velocity + w.angle;
+  if (!(w.angle >= 0.0f))
+    w.angle = w.angle - -kTwoPi;
+  else if (w.angle >= kTwoPi)
+    w.angle = w.angle - kTwoPi;
+  w.speed = (rand_unit() * 2.0f - 1.0f) * w.accel + w.speed;
+  if (!(w.speed >= 0.0f)) {
+    w.angle = w.angle - -kPi;
+    w.speed = -w.speed;
+  }
+  if (w.speed > w.max_speed) w.speed = w.max_speed;
+  const auto c = static_cast<float>(std::cos(double{w.angle})), sn = static_cast<float>(std::sin(double{w.angle}));
+  w.current[0] = c * w.speed + w.base[0];
+  w.current[1] = w.base[1];
+  w.current[2] = sn * w.speed + w.base[2];
 }
 
 // Mech3.exe 1.2 @ 0x005490e0. The wind wanders: its direction by up to
@@ -322,6 +351,25 @@ void puff_tick() {
 // colour keys (else 1 - life fraction) times the distance fade; the sprite
 // is skipped when culled, faded out or under a pixel (docs/puffers.md).
 void particle_draw(Particle& p, const float m[12], float near_z, float fx_near) {
+    // Ours (#781): preserve frozen particle key cursors across photo-mode draws.
+    // Constructed only while photo_drawing() is active so ordinary draws do no work.
+    struct CursorGuard {
+        Particle *particle;
+        size_t growth_at;
+        size_t color_at;
+        size_t texture_at;
+        explicit CursorGuard(Particle &target)
+            : particle(&target), growth_at(target.growth_at), color_at(target.color_at),
+              texture_at(target.texture_at) {}
+        ~CursorGuard() {
+            particle->growth_at = growth_at;
+            particle->color_at = color_at;
+            particle->texture_at = texture_at;
+        }
+    };
+    std::optional<CursorGuard> cursor_guard;
+    if (zcls::interp::photo_drawing())
+        cursor_guard.emplace(p);
   const float t = life_fraction(p);
   float growth = 1.0f;
   if (!p.growth.empty()) {
@@ -377,6 +425,15 @@ void particle_draw(Particle& p, const float m[12], float near_z, float fx_near) 
     alpha = c[3] * fade;
   }
   advance(p.textures, p.texture_at, t2);
+  // Ours (#895): a missile trail puff is labelled for the Core Critical
+  // renderer's shading; every other puff draws exactly as before.
+  std::optional<zvid::EffectSpriteScope> effect_scope;
+  if (p.presentation_tag == kPuffTagMissileTrail) {
+    platform::EffectSprite effect;
+    effect.kind = platform::EffectSpriteKind::MissileTrail;
+    effect.life_fraction = t2;
+    effect_scope.emplace(effect);
+  }
   zrndr::draw_sprite(screen, p.textures[p.texture_at].texture, size * growth, alpha, !p.colors.empty());
 }
 

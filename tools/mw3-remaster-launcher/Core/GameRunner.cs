@@ -159,7 +159,7 @@ namespace MW3RemasterLauncher.Core
                 }
             }
             ApplyContentSelection(profile, activeModDirs, settings.LocalCdAudio, runDir, validation.GameDirectory);
-            // Photo mode writes screenshots, replays and videos beneath the player's selected game installation.
+            // Legacy-backend capture routing; MW3-RE uses its resolved --write-dir instead (#781).
             profile["native"]!["runtime_environment"]!["MW34_PHOTO_REPLAY_DIR"] =
                 Path.GetFullPath(validation.GameDirectory);
             profile["native"]!["launch_session_directory"] = Path.GetFullPath(runDir);
@@ -227,17 +227,21 @@ namespace MW3RemasterLauncher.Core
             // Empty is deliberate: disable all optional replacements without loading the development registry.
             var roots = new JsonArray();
             var environmentRoots = new JsonArray();
+            var sceneryRoots = new JsonArray();
             foreach (var directory in activeModDirs)
             {
                 var manifest = PackStorage.ReadManifest(Path.Combine(directory, "pack.json"));
                 if (manifest.NativePayload?.Profile is MusicPack.Profile or UiPack.Profile or CinematicPack.Profile) continue;
                 if (manifest.SchemaVersion == 2 && manifest.NativePayload?.Profile == "prepared-environment-v1")
                     environmentRoots.Add(Path.GetFullPath(directory));
+                else if (manifest.SchemaVersion == 2 && manifest.NativePayload?.Profile == "prepared-scenery-v1")
+                    sceneryRoots.Add(Path.GetFullPath(directory));
                 else if (manifest.SchemaVersion == 2) roots.Add(Path.GetFullPath(directory));
                 else if (manifest.Provides?.Mechs?.Count > 0)
                     throw new InvalidDataException("This mech pack needs conversion to prepared-native-v1: " + manifest.Name);
             }
             profile["native"]!["prepared_pack_roots"] = roots;
+            profile["native"]!["prepared_scenery_pack_roots"] = sceneryRoots;
             profile["native"]!["runtime_environment"] ??= new JsonObject();
             var skinEnvironment = profile["native"]!["runtime_environment"]!.AsObject();
             skinEnvironment.Remove("MW34_ADDITIONAL_SKINS");

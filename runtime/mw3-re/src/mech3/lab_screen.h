@@ -85,11 +85,11 @@ class LabEditBar : public ShellEditBar {
   uint8_t x390 = 0;                  // +0x390  renaming (1) or naming SAVE's copy (0)
 };
 
-// SKIN_LIST (vtable 0x005c1448): the player's (slot 0's) skin, whichever
-// slot is shown.
+// SKIN_LIST (vtable 0x005c1448): the displayed slot's skin.
 class LabSkinList : public CycleButton {
  public:
   explicit LabSkinList(Engine& e) : CycleButton(e, -1) {}
+  void preview(int32_t i);
   void select(int32_t i) override;   // +0xa0  0x0044b1c0
 };
 

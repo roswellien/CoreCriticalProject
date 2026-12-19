@@ -5,7 +5,8 @@ using System.Text.Json;
 namespace MW3RemasterLauncher.Core;
 
 public sealed record AssetPackRelease(string Id, string GameId, string Version,
-    string MinimumRuntimeVersion, ReleaseArtifact Archive, string[] InstalledManifestSha256s);
+    string MinimumRuntimeVersion, ReleaseArtifact Archive, string[] InstalledManifestSha256s,
+    Dictionary<string, int>? BundledRuntimeCapabilities = null);
 
 public sealed record AssetPackCatalogDocument(int SchemaVersion, string Type, string Channel,
     long Sequence, DateTimeOffset IssuedUtc, DateTimeOffset ExpiresUtc, AssetPackRelease[] Packs);
@@ -20,6 +21,29 @@ public static class AssetPackUpdateCatalog
     public const int MaximumMetadataBytes = ReleaseCatalog.MaximumMetadataBytes;
     public const long MaximumArchiveBytes = PackStorage.MaxExpandedBytes;
 
+    // This capability says the launcher can install the store pack container. The launcher
+    // declares it, not the runtime's runtime.json, because the runtime never opens pack
+    // archives. The name and version are part of the signed catalog contract in
+    // docs/packs/contracts.md, so do not change them without changing published catalogs.
+    public const string StoreContainerCapability = "pack-store-container";
+    public const int StoreContainerCapabilityVersion = 1;
+
+    // Returns the runtime's capabilities plus the ones this launcher declares itself, for
+    // the bundled path of Plan, which compares capabilities only. Launchers before issue
+    // 990 pass only the runtime's capabilities, so an entry that requires a launcher
+    // capability is never offered by them. This does nothing for the legacy path, which
+    // compares minimum_runtime_version only.
+    public static IReadOnlyDictionary<string, IReadOnlyList<int>> WithLauncherCapabilities(
+        IReadOnlyDictionary<string, IReadOnlyList<int>> runtimeCapabilities)
+    {
+        var merged = new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal);
+        foreach (var (name, versions) in runtimeCapabilities)
+            merged[name] = versions;
+        // The launcher's own entry replaces any runtime entry of the same name.
+        merged[StoreContainerCapability] = new[] { StoreContainerCapabilityVersion };
+        return merged;
+    }
+
     public static VerifiedAssetPackCatalog Verify(byte[] envelope, RuntimeUpdateTrust trust,
         OnlineUpdateConfiguration config, DateTimeOffset now, long highestSequence = 0,
         string? previousHash = null)
@@ -30,6 +54,7 @@ public static class AssetPackUpdateCatalog
 
         using var doc = JsonDocument.Parse(envelope);
         var root = doc.RootElement;
+        PackStorage.ValidateUniqueProperties(root);
         if (!root.TryGetProperty("key_id", out var keyIdProp) ||
             !trust.PublicKeys.TryGetValue(keyIdProp.GetString() ?? "", out var pem))
             throw new InvalidDataException("Untrusted asset pack catalog signing key.");
@@ -46,7 +71,9 @@ public static class AssetPackUpdateCatalog
         if (rsa.KeySize < 3072 || !rsa.VerifyData(payload, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pss))
             throw new InvalidDataException("Asset pack catalog signature verification failed.");
 
-        var catalog = JsonSerializer.Deserialize<AssetPackCatalogDocument>(payload, RuntimeUpdates.Json)
+        using var payloadDocument = JsonDocument.Parse(payload);
+        PackStorage.ValidateUniqueProperties(payloadDocument.RootElement);
+        var catalog = payloadDocument.RootElement.Deserialize<AssetPackCatalogDocument>(RuntimeUpdates.Json)
             ?? throw new InvalidDataException("Empty asset pack catalog.");
 
         if (catalog.SchemaVersion != 1 || catalog.Type != "corecritical-asset-pack-catalog-v1" ||
@@ -85,6 +112,17 @@ public static class AssetPackUpdateCatalog
             throw new InvalidDataException("Invalid game identity in asset pack catalog.");
         PackStorage.ParseOnlineVersion(pack.Version);
         PackStorage.ParseOnlineVersion(pack.MinimumRuntimeVersion);
+        if (pack.BundledRuntimeCapabilities is { } capabilities)
+        {
+            if (capabilities.Count is < 1 or > 16)
+                throw new InvalidDataException("Invalid bundled runtime capability requirements.");
+            foreach (var (name, version) in capabilities)
+            {
+                PackStorage.ValidateId(name);
+                if (version < 1)
+                    throw new InvalidDataException("Invalid bundled runtime capability version.");
+            }
+        }
 
         ValidateArchive(pack.Archive, game.PackExtension, config);
 
@@ -123,7 +161,8 @@ public static class AssetPackUpdateCatalog
     }
 
     public static IReadOnlyList<AssetPackRelease> Plan(VerifiedAssetPackCatalog catalog,
-        IReadOnlyList<InstalledAssetPack> installed, string gameId, Version runtimeVersion)
+        IReadOnlyList<InstalledAssetPack> installed, string gameId, Version? runtimeVersion,
+        IReadOnlyDictionary<string, IReadOnlyList<int>>? bundledCapabilities = null)
     {
         var result = new List<AssetPackRelease>();
         foreach (var release in catalog.Document.Packs)
@@ -155,9 +194,23 @@ public static class AssetPackUpdateCatalog
                 !release.InstalledManifestSha256s.Contains(current.ManifestSha256, StringComparer.OrdinalIgnoreCase))
                 continue;
 
-            var minimumRuntime = PackStorage.ParseOnlineVersion(release.MinimumRuntimeVersion);
-            if (new Version(runtimeVersion.Major, runtimeVersion.Minor, Math.Max(0, runtimeVersion.Build), Math.Max(0, runtimeVersion.Revision)) < minimumRuntime)
-                continue;
+            if (bundledCapabilities != null)
+            {
+                if (release.BundledRuntimeCapabilities is not { } required ||
+                    !required.All(capability => bundledCapabilities.TryGetValue(capability.Key, out var versions) &&
+                                               versions.Contains(capability.Value)))
+                    continue;
+            }
+            else
+            {
+                if (runtimeVersion == null)
+                    continue;
+                var minimumRuntime = PackStorage.ParseOnlineVersion(release.MinimumRuntimeVersion);
+                var installedRuntime = new Version(runtimeVersion.Major, runtimeVersion.Minor,
+                    Math.Max(0, runtimeVersion.Build), Math.Max(0, runtimeVersion.Revision));
+                if (installedRuntime < minimumRuntime)
+                    continue;
+            }
 
             result.Add(release);
         }

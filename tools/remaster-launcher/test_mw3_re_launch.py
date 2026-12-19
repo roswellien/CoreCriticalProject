@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import PureWindowsPath
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class Mw3ReLaunchPlanTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "executable": "C:/Runtime/bin/mw3.exe", "game_dir": "D:/Original MW3",
             "write_dir": "E:/Data/mw3-re/profiles/default", "renderer": "vulkan-wsi",
             "width": 1280, "height": 720, "aa": "2", "af": 8, "window_mode": "windowed",
-            "render_thread": True, "lighting": "normal", "flare_style": "modern",
+            "render_thread": True, "lighting": "normal",
             "assets": ["F:/Mods Pack/alpha", "F:/Mods/é"],
         }
 
@@ -38,8 +38,6 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
         plan = self.planner()
         valid = self.request()
         for key in valid:
-            if key == "flare_style":
-                continue
             missing = dict(valid)
             del missing[key]
             with self.subTest(missing=key), self.assertRaises(ValueError):
@@ -50,7 +48,6 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             ("height", 479), ("height", 4321), ("af", True), ("af", 3), ("af", 32),
             ("render_thread", 1), ("aa", 2), ("aa", "msaa4"), ("window_mode", "maximized"),
             ("lighting", "unknown"), ("assets", ()), ("assets", [True]), ("assets", ["F:/a"] * 129),
-            ("flare_style", "smooth"), ("flare_style", True),
             ("extra", "no-silent-verbosity-option"),
         ]:
             request = dict(valid, **{key: value})
@@ -110,13 +107,17 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
         self.assertTrue(verified["ok"])
         index = verified["argv"].index("--indeo-codec")
         self.assertEqual(verified["argv"][index + 1], "D:\\Original MW3\\native-inputs\\Ir50_32.dll")
-        self.assertEqual(verified["skipped_features"], [])
+        self.assertEqual(verified["skipped_features"], [{
+            "feature": "vsync",
+            "reason": "The selected MW3-RE runtime does not advertise support for VSync.",
+        }])
 
         missing = plan(self.request())
         self.assertNotIn("--indeo-codec", missing["argv"])
-        self.assertEqual(len(missing["skipped_features"]), 1)
-        self.assertEqual(missing["skipped_features"][0]["feature"], "Indeo movies")
-        self.assertIn("imported-file fallback", missing["skipped_features"][0]["reason"])
+        self.assertEqual(len(missing["skipped_features"]), 2)
+        self.assertEqual(missing["skipped_features"][0]["feature"], "vsync")
+        self.assertEqual(missing["skipped_features"][1]["feature"], "Indeo movies")
+        self.assertIn("imported-file fallback", missing["skipped_features"][1]["reason"])
         with self.assertRaisesRegex(ValueError, "path component"):
             plan(dict(self.request(), indeo_codec="D:/Original MW3/../Ir50_32.dll"))
 
@@ -140,6 +141,27 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
         index = without_pom.index("--cc-pom")
         del without_pom[index:index + 2]
         self.assertEqual(without_pom, baseline["argv"])
+
+        for quality in ("low", "high"):
+            q_req = dict(self.request(), schema_version=3,
+                         visuals={"pom": True, "pom_quality": quality})
+            q_plan = plan(q_req)
+            self.assertTrue(q_plan["ok"])
+            q_args = q_plan["argv"]
+            self.assertEqual(q_args.count("--cc-pom"), 1)
+            self.assertEqual(q_args[q_args.index("--cc-pom") + 1], quality)
+        off_plan = plan(dict(self.request(), schema_version=3,
+                             visuals={"pom": False, "pom_quality": "off"}))
+        self.assertEqual(off_plan["argv"], baseline["argv"])
+        for bad_visuals in (
+            {"pom": True, "pom_quality": "off"},
+            {"pom": False, "pom_quality": "high"},
+            {"pom": False, "pom_quality": "low"},
+            {"pom_quality": "ultra"},
+            {"pom_quality": 2},
+        ):
+            with self.subTest(bad_visuals=bad_visuals), self.assertRaises(ValueError):
+                plan(dict(self.request(), schema_version=3, visuals=bad_visuals))
         self.assertEqual(request, before)
         for lighting in ("off", "flat"):
             with self.subTest(lighting=lighting), self.assertRaises(ValueError):
@@ -205,19 +227,26 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
                     self.assertEqual(args[args.index("--cc-render-thread") + 1], "0")
                     self.assertNotIn("--nosound", args)
 
-    def test_flare_style_is_validated_and_defaults_to_modern(self):
+    def test_retired_flare_preferences_are_ignored(self):
         plan = self.planner()
-        for style in ("modern", "original"):
-            request = dict(self.request(), flare_style=style)
-            args = plan(request)["argv"]
-            self.assertEqual(args[args.index("--cc-flare-style") + 1], style)
-        for invalid in ("smooth", "", True, None):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                plan(dict(self.request(), flare_style=invalid))
-        legacy_wire = self.request()
-        del legacy_wire["flare_style"]
-        args = plan(legacy_wire)["argv"]
-        self.assertEqual(args[args.index("--cc-flare-style") + 1], "modern")
+        for schema in (2, 3, 4):
+            request = dict(self.request(), schema_version=schema)
+            if schema == 4:
+                request["preview"] = {}
+            expected = plan(request)
+            self.assertTrue(expected["ok"])
+            self.assertNotIn("--cc-lens-flare", expected["argv"])
+            self.assertNotIn("--cc-flare-style", expected["argv"])
+            for field, value in (("flare_style", "original"), ("lens_flare", True)):
+                with self.subTest(schema=schema, field=field):
+                    self.assertEqual(plan({**request, field: value}), expected)
+            for style in ("modern", "original", None):
+                for value in (True, False, "on", 0, None):
+                    legacy = dict(request, flare_style=style, lens_flare=value)
+                    before = copy.deepcopy(legacy)
+                    with self.subTest(schema=schema, style=style, value=value):
+                        self.assertEqual(plan(legacy), expected)
+                        self.assertEqual(legacy, before)
 
     def test_all_path_components_precede_normalization(self):
         plan = self.planner()
@@ -278,10 +307,13 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "argv": ["C:/Runtime/bin/mw3.exe", "--install", "D:/Original MW3", "--write-dir",
                      "E:/Data/mw3-re/profiles/default", "--cc-vulkan-wsi", "--window", "1280x720",
                      "--windowed", "--cc-aa", "ssaa2", "--cc-af", "8", "--cc-render-thread", "1",
-                     "--cc-lighting", "normal", "--cc-flare-style", "modern",
+                     "--cc-lighting", "normal",
                      "--assets", "F:/Mods Pack/alpha", "--assets", "F:/Mods/é"],
             "working_directory": "C:\\Runtime\\bin",
             "skipped_features": [{
+                "feature": "vsync",
+                "reason": "The selected MW3-RE runtime does not advertise support for VSync.",
+            }, {
                 "feature": "Indeo movies",
                 "reason": "No original Ir50_32.dll passed the launcher's identity check; movie playback will use the existing imported-file fallback.",
             }],
@@ -289,6 +321,49 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
         })
         self.assertEqual(request, before)
         self.assertEqual(dict(os.environ), environment)
+
+    def test_vsync_support_and_strict_wire_types(self):
+        plan = self.planner()
+        for schema in (2, 3, 4):
+            base = dict(self.request(), schema_version=schema)
+            if schema == 4:
+                base["preview"] = {}
+            # Default (both omitted): no --cc-vsync emitted, skipped feature recorded
+            res_default = plan(base)
+            self.assertNotIn("--cc-vsync", res_default["argv"])
+            vsync_skipped = [f for f in res_default["skipped_features"] if f["feature"] == "vsync"]
+            self.assertEqual(len(vsync_skipped), 1)
+            self.assertIn("runtime does not advertise support", vsync_skipped[0]["reason"])
+
+            # Unsupported runtime asked for vsync on: it already presents with vsync, nothing skipped
+            res_unsupported = plan(dict(base, supports_vsync=False, vsync=True))
+            self.assertNotIn("--cc-vsync", res_unsupported["argv"])
+            self.assertFalse(any(f["feature"] == "vsync" for f in res_unsupported["skipped_features"]))
+
+            # Supported runtime: vsync omitted -> emits 0, no vsync skipped feature
+            res_omitted = plan(dict(base, supports_vsync=True))
+            idx = res_omitted["argv"].index("--cc-vsync")
+            self.assertEqual(res_omitted["argv"][idx + 1], "0")
+            self.assertFalse(any(f["feature"] == "vsync" for f in res_omitted["skipped_features"]))
+
+            # Supported runtime: vsync=False -> emits 0
+            res_off = plan(dict(base, supports_vsync=True, vsync=False))
+            idx = res_off["argv"].index("--cc-vsync")
+            self.assertEqual(res_off["argv"][idx + 1], "0")
+            self.assertFalse(any(f["feature"] == "vsync" for f in res_off["skipped_features"]))
+
+            # Supported runtime: vsync=True -> emits 1
+            res_on = plan(dict(base, supports_vsync=True, vsync=True))
+            idx = res_on["argv"].index("--cc-vsync")
+            self.assertEqual(res_on["argv"][idx + 1], "1")
+            self.assertFalse(any(f["feature"] == "vsync" for f in res_on["skipped_features"]))
+
+            # Strict boolean validation
+            for invalid in (1, 0, "true", "false", None, 1.0, [], {}):
+                with self.subTest(schema=schema, vsync=invalid), self.assertRaisesRegex(ValueError, "vsync must be a boolean"):
+                    plan(dict(base, vsync=invalid))
+                with self.subTest(schema=schema, supports_vsync=invalid), self.assertRaisesRegex(ValueError, "supports_vsync must be a boolean"):
+                    plan(dict(base, supports_vsync=invalid))
 
 class NativePreviewPlanTests(unittest.TestCase):
     """Schema 4: the labelled Native preview reads small pack manifests and emits pack arguments."""
@@ -484,6 +559,76 @@ class NativePreviewPlanTests(unittest.TestCase):
             "preview": preview,
         }
 
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_scenery_pack_requires_native_support_and_registry_integrity(self):
+        registry = "scenery/scenery.json"
+        roles = [{"node": 6048 + index, "slot": 605 + index, "resource": 0} for index in range(11)]
+        roles[1]["slot"] = 680  # A well-formed wrong role claim must still reach native fallback.
+        malformed_roles = [dict(role) for role in roles]
+        del malformed_roles[0]["slot"]
+        data = json.dumps({
+            "version": 1,
+            "archive": {"member": "zbd/c1/gamez.zbd", "bytes": 11412064,
+                        "sha256": "552fd635bb6ee506c4d0aa85299bb672c3e4aa79e1cdb3f0b0a0d7f6f98fd64f"},
+            "resources": [{"mesh": "scenery/tree.bin", "textures": "scenery/tree.bin"}],
+            "placements": [
+                {"root": 6045, "roles": roles},
+                {"root": 6079, "roles": malformed_roles},
+            ],
+        }).encode("utf-8")
+        self.write(f"trees/{registry}", data)
+        manifest = {
+            "id": "fixture.trees", "schema_version": 2, "game_id": "mw3",
+            "native_payload": {"profile": "prepared-scenery-v1", "path_base": "pack-root",
+                               "registry": registry},
+            "files": {registry: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest().upper()},
+                      "scenery/tree.bin": {"bytes": 1, "sha256": hashlib.sha256(b"x").hexdigest()}},
+        }
+        self.write("trees/pack.json", manifest)
+        root = os.path.join(self.root, "trees")
+        runtime = os.path.join(self.root, "runtime")
+        request = self.request(scenery_packs=[root])
+        request.update(runtime_root=runtime, executable=os.path.join(runtime, "bin", "mw3.exe"))
+        self.write("runtime/runtime.json", {"capabilities": {}})
+        unsupported = self.plan(request)
+        self.assertTrue(unsupported["ok"])
+        self.assertNotIn("--cc-scenery-pack", unsupported["argv"])
+        self.assertIn("scenery-replacements version 1", unsupported["skipped_packs"][0]["reason"])
+
+        self.write("runtime/runtime.json", {"capabilities": {"scenery-replacements": [1]}})
+        supported = self.plan(request)
+        self.assertTrue(supported["ok"])
+        argv = supported["argv"]
+        self.assertEqual(argv[argv.index("--cc-scenery-pack") + 1], root)
+        self.assertEqual(supported["skipped_packs"], [])
+
+        changed = data.replace(b'"version": 1', b'"version": 2')
+        self.write(f"trees/{registry}", changed)
+        corrupt = self.plan(request)
+        self.assertNotIn("--cc-scenery-pack", corrupt["argv"])
+        self.assertIn("digest mismatch", corrupt["skipped_packs"][0]["reason"])
+
+        invalid = b'{"version":1}'
+        self.write(f"trees/{registry}", invalid)
+        manifest["files"][registry] = {"bytes": len(invalid), "sha256": hashlib.sha256(invalid).hexdigest()}
+        self.write("trees/pack.json", manifest)
+        missing_structure = self.plan(request)
+        self.assertNotIn("--cc-scenery-pack", missing_structure["argv"])
+        self.assertIn("Invalid scenery registry", missing_structure["skipped_packs"][0]["reason"])
+
+        self.write(f"trees/{registry}", data)
+        manifest["files"][registry] = None
+        self.write("trees/pack.json", manifest)
+        malformed = self.plan(request)
+        self.assertTrue(malformed["ok"])
+        self.assertNotIn("--cc-scenery-pack", malformed["argv"])
+        self.assertIn("registry size", malformed["skipped_packs"][0]["reason"])
+
+        request["preview"]["scenery_packs"] = []
+        disabled = self.plan(request)
+        self.assertNotIn("--cc-scenery-pack", disabled["argv"])
+        self.assertEqual(disabled["skipped_packs"], [])
+
     def skin_bindings(self, result):
         path = result["argv"][result["argv"].index("--cc-skin-bindings") + 1]
         blob = Path(path).read_bytes()
@@ -517,7 +662,7 @@ class NativePreviewPlanTests(unittest.TestCase):
         argv = result["argv"]
         tail_start = argv.index("--cc-dynamic-lighting")
         self.assertEqual(argv[argv.index("--cc-lighting") + 2:tail_start],
-                         ["--cc-flare-style", "modern"])
+                         [])
         self.assertEqual(argv[tail_start:], [
             "--cc-dynamic-lighting", "0", "--cc-sun-shadows", "0", "--cc-water-detail", "0",
             "--cc-cloud-detail", "0", "--cc-pom", "1", "--cc-environment-packs-explicit",
@@ -1016,6 +1161,54 @@ class NativePreviewPlanTests(unittest.TestCase):
                     parsed = module.read_surface_materials_file(path)
                     self.assertEqual(parsed["version"], version)
 
+    @staticmethod
+    def image_only_surface_sidecar(version, image_sizes):
+        """Build a minimal BWSFM1 sidecar holding only unreferenced images of the given sizes."""
+        no_material = 0xFFFFFFFF
+        stored_bytes_per_texel = 4 if version == 1 else 1
+        sidecar = bytearray(b"BWSFM1\0\0")
+        sidecar += struct.pack("<IIIIQ", version, 1, 0, len(image_sizes), 0)
+        sidecar += struct.pack("<I", no_material)
+        for image_index, (width, height) in enumerate(image_sizes):
+            name = f"image_{image_index:03d}".encode("ascii")
+            pixels = bytes(width * height * stored_bytes_per_texel)
+            pixel_hash = 0xCBF29CE484222325
+            for byte in pixels:
+                pixel_hash = ((pixel_hash ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+            sidecar += struct.pack("<I", len(name)) + name
+            sidecar += struct.pack("<IIIQ", 1, width, height, pixel_hash)
+            sidecar += pixels
+        return bytes(sidecar)
+
+    def test_surface_material_decoded_budget_counts_one_byte_per_texel_for_v1_and_v2(self):
+        # The shared 512 MiB file cap hides the per-texel accounting: any v1 file whose RGBA
+        # bytes exceed the budget already fails the size gate. Lowering only the decoded
+        # budget exposes it while the file-size gate stays at its default.
+        module = importlib.import_module("mw3_re_launch")
+        decoded_budget = 64
+        within_budget = {
+            "one image filling the budget": [(8, 8)],
+            "two images summing to the budget": [(8, 4), (4, 8)],
+        }
+        over_budget = {
+            "one image over the budget": [(13, 5)],
+            "cumulative total over the budget": [(8, 4), (4, 8), (1, 1)],
+        }
+        budget_patch = patch.object(module, "_MAX_SURFACE_DECODED_BYTES", decoded_budget)
+        with tempfile.TemporaryDirectory() as temporary, budget_patch:
+            path = Path(temporary) / "height.bwsfm1"
+            for version in (1, 2):
+                for label, sizes in within_budget.items():
+                    with self.subTest(version=version, case=label):
+                        path.write_bytes(self.image_only_surface_sidecar(version, sizes))
+                        parsed = module.read_surface_materials_file(path)
+                        self.assertEqual(parsed["version"], version)
+                for label, sizes in over_budget.items():
+                    with self.subTest(version=version, case=label):
+                        path.write_bytes(self.image_only_surface_sidecar(version, sizes))
+                        with self.assertRaisesRegex(ValueError, "decoded images exceed budget"):
+                            module.read_surface_materials_file(path)
+
     def test_invalid_choices_are_refused(self):
         for preview in ({"draw_distance": 1000}, {"draw_distance": "1200"}, {"hud": "neon"},
                         {"hud_text": True}, {"hud": "original", "hud_text": True}, {"geometry": "gpu"},
@@ -1113,6 +1306,100 @@ class NativePreviewPlanTests(unittest.TestCase):
         self.assertEqual(result["skipped_packs"], [])
 
     @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_replacement_headlights_use_the_winning_verified_close_mesh(self):
+        import hashlib
+        from pathlib import Path
+        from build_stock_headlights import DEFAULT_PLACEMENTS, build_catalog
+
+        environment = self.lighting_environment_pack()
+        runtime = Path(self.root, "runtime")
+        stock = runtime / "resources" / "stock-headlights.bin"
+        stock.parent.mkdir(parents=True)
+        stock_bytes = build_catalog()
+        stock.write_bytes(stock_bytes)
+        bindings = Path(self.root, "headlights.txt")
+        bindings.write_text("CC_MW3_HEADLIGHTS_V1\n42 -1\n", encoding="ascii")
+        original = json.loads(DEFAULT_PLACEMENTS.read_bytes())["orion"]["original"]["lamps"][0]
+        lamp = dict(original, space="mesh_batch", attachment="0", range=64)
+        model = {"id": "orion", "backend": "native", "status": "runtime-ready",
+                 "environment": {"MW34_ORION_MESH": "payload/mesh0.bin",
+                                 "MW34_ORION_TEXTURES": "payload/tex0.bin"}}
+        stock_pack = self.model_pack("stock-first", [model])
+        with_mounts = dict(model, replacement_headlights={
+            "mesh_sha256": hashlib.sha256(b"x").hexdigest(), "lamps": [lamp]})
+        lamp_pack = Path(self.model_pack("with-mounts", [with_mounts]))
+        registry = lamp_pack / "models/models.json"
+        pin = lambda data: dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        manifest_file = lamp_pack / "pack.json"
+        manifest = json.loads(manifest_file.read_bytes())
+        manifest["native_payload"]["required_capabilities"] = {"mech-headlights": 2}
+        manifest["files"] = {"models/models.json": pin(registry.read_bytes()),
+                             "payload/mesh0.bin": pin(b"x")}
+        manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+        request = self.request(model_packs=[str(lamp_pack)], environment_packs=[environment],
+                               dynamic_lighting=True, headlights=True, replacement_headlights=True,
+                               headlight_bindings=str(bindings), stock_headlight_catalog=str(stock))
+        request["runtime_root"] = str(runtime)
+        request["executable"] = str(runtime / "bin" / "mw3.exe")
+        output = self.plan(request)
+        self.assertTrue(output["ok"], output)
+        argv = output["argv"]
+        catalog = Path(argv[argv.index("--cc-mech-headlights") + 1]).read_bytes()
+        self.assertEqual(catalog[:12], b"MWHDLT2\0" + (19).to_bytes(4, "little"))
+        self.assertEqual(catalog[12:len(stock_bytes)], stock_bytes[12:])
+        self.assertEqual(stock.read_bytes(), stock_bytes)
+
+        with Path(argv[argv.index("--cc-mech-headlights") + 1]).open("rb") as reader:
+            returned_argv = self.plan(request)["argv"]
+            self.assertEqual(returned_argv, argv)
+            self.assertEqual(reader.read(), catalog)
+
+        with self.subTest("truncated stock catalog"):
+            stock.write_bytes(stock_bytes[:12])
+            broken = self.plan(request)
+            self.assertNotIn("--cc-mech-headlights", broken["argv"])
+            self.assertIn("mech_headlights", {item["feature"] for item in broken["skipped_packs"]})
+
+        stock.write_bytes(stock_bytes)
+        with self.subTest("catalog write failure"):
+            original = tempfile.NamedTemporaryFile
+            paths = []
+
+            def fail_write(*args, **kwargs):
+                stream = original(*args, **kwargs)
+                paths.append(Path(stream.name))
+                stream.write = Mock(side_effect=OSError(28, "disk full"))
+                return stream
+
+            with patch("tempfile.NamedTemporaryFile", side_effect=fail_write):
+                with self.assertRaises(OSError) as failure:
+                    self.plan(request)
+                self.assertEqual(failure.exception.errno, 28)
+                self.assertEqual(len(paths), 1)
+                self.assertFalse(paths[0].exists())
+
+        second = stock_bytes.index(b"".join(n.to_bytes(4, "little") for n in (1, 0, 64)), 12)
+        stock.write_bytes(stock_bytes[:8] + (1).to_bytes(4, "little") + stock_bytes[12:second])
+        partial = self.plan(request)
+        args = partial["argv"]
+        self.assertEqual(args[args.index("--cc-mech-headlights") + 1], str(stock))
+        self.assertIn("replacement_headlights", {item["feature"] for item in partial["skipped_packs"]})
+        stock.write_bytes(stock_bytes)
+
+        for supports_replacement, packs in ((False, [str(lamp_pack)]),
+                                             (True, [stock_pack, str(lamp_pack)])):
+            request["preview"].update(replacement_headlights=supports_replacement, model_packs=packs)
+            output = self.plan(request)
+            self.assertTrue(output["ok"], output)
+            argv = output["argv"]
+            self.assertEqual(argv[argv.index("--cc-mech-headlights") + 1], str(stock))
+
+        request["preview"]["model_packs"] = [str(lamp_pack)]
+        (lamp_pack / "payload/mesh0.bin").write_bytes(b"y")
+        with self.assertRaisesRegex(ValueError, "fails integrity check"):
+            self.plan(request)
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
     def test_missing_catalogs_are_reported_and_optional_lights_stay_off(self):
         request = self.request(dynamic_lighting=True, headlights=True,
                                headlight_bindings="C:/Data/headlights.txt")
@@ -1178,6 +1465,38 @@ class NativePreviewPlanTests(unittest.TestCase):
         for field, value in (("water_detail", 1), ("cloud_detail", "true")):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "must be Boolean"):
                 self.plan(self.request(**{field: value}))
+
+    def test_mech_normal_maps_level_reaches_the_runtime_under_normal_lighting(self):
+        # #771: each saved level becomes --cc-mech-normals; no field means no flag.
+        for level in ("off", "light", "normal", "strong", "ultra"):
+            with self.subTest(level=level):
+                argv = self.plan(self.request(mech_normal_maps=level))["argv"]
+                self.assertEqual(argv[argv.index("--cc-mech-normals") + 1], level)
+        self.assertNotIn("--cc-mech-normals", self.plan(self.request())["argv"])
+        for bad in ("12x", "Light", 1):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "mech normal maps must be"):
+                self.plan(self.request(mech_normal_maps=bad))
+        for lighting in ("off", "flat"):
+            with self.subTest(lighting=lighting):
+                result = self.plan(dict(self.request(mech_normal_maps="ultra"),
+                                        lighting=lighting, visuals={"pom": False}))
+                self.assertNotIn("--cc-mech-normals", result["argv"])
+                skipped = [item for item in result["skipped_packs"]
+                           if item.get("feature") == "mech_normal_maps"]
+                self.assertEqual(len(skipped), 1)
+                self.assertIn("requires normal lighting", skipped[0]["reason"])
+
+    def test_missile_exhaust_choice_reaches_the_runtime_only_when_sent(self):
+        # #895: True/False become --cc-missile-exhaust 1/0; no field (an older runtime) means no
+        # flag, so the runtime keeps its own default.
+        for chosen, expected in ((True, "1"), (False, "0")):
+            with self.subTest(chosen=chosen):
+                argv = self.plan(self.request(missile_exhaust=chosen))["argv"]
+                self.assertEqual(argv[argv.index("--cc-missile-exhaust") + 1], expected)
+        self.assertNotIn("--cc-missile-exhaust", self.plan(self.request())["argv"])
+        for bad in (1, "true"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "must be Boolean"):
+                self.plan(self.request(missile_exhaust=bad))
 
     def test_surface_detail_does_not_relax_the_pom_lighting_requirement(self):
         request = self.request(water_detail=True)

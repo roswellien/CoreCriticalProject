@@ -3,19 +3,24 @@
 #include "gamez/zclass/window.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zimage/zimg_library.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 #include "mech3/app_engine.h"
+#include "gamez/ztwod/twod_lines.h"
+#include "mech3/dev_text.h"
 #include "upgrades/game_boxes.h"
 #include "mech3/game_editor.h"
 #include "mech3/mods.h"
 #include "mech3/force_feedback.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <execinfo.h>
 #endif
 #include "gamez/zfmv/fmv_script.h"
 #include "mech3/mission_map.h"
 #include "mech3/patch12.h"
 #include "mech3/app.h"
+#include "mech3/app_states.h"
+#include "mech3/fixed_step.h"
 #include "mech3/hud.h"
 #include "mech3/message_panel.h"
 #include "mech3/sensors.h"
@@ -29,6 +34,7 @@
 #include "mech3/app_mech.h"
 #include "mech3/pilot.h"
 #include "mech3/app_hud.h"
+#include "mech3/mech_hud.h"
 #include "mech3/controls_cfg.h"
 #include "mech3/options.h"
 #include "mech3/mods_menu.h"
@@ -57,6 +63,7 @@
 #include "gamez/zrender/zrndr_span.h"
 #include "gamez/zrender/zrndr_flare.h"
 #include "gamez/ztwod/twod.h"
+#include "gamez/ztwod/twod_weather.h"
 #include "platform/platform.h"
 #include "gamez/zrender/zrndr_blit.h"
 #include "gamez/zsound/zsnd.h"
@@ -77,6 +84,7 @@
 #include "mech3/player.h"
 #include "mech3/quit_box.h"
 #include "mech3/replay_hooks.h"
+#include "mech3/spectator_camera_hooks.h"
 #include "platform/platform.h"
 #include "platform/render3d.h"
 #include "platform/sound_output.h"
@@ -213,6 +221,12 @@ GameEngine::GameEngine(const Platform& p, std::string command_line)
   g_engine = this;
   ztimer::set_clock(p_.clock);
   zsnd_cd::set_backend(p_.files, p_.music, "music");
+  if (present_per_step) {
+    steps_present_ = true;
+    after_each_step() = [this] {
+      if (on_present) on_present(frames_presented);
+    };
+  }
   set_options_hooks(&g_options_hooks);
   wire_mission_hooks(this);
   wire_pilot_hooks(this);
@@ -275,12 +289,20 @@ GameEngine::GameEngine(const Platform& p, std::string command_line)
 }
 
 GameEngine::~GameEngine() {
+  if (photo_mode_) photo_mode_->teardown();  // Ours (#781): the engine may retire before its mission state.
+  if (steps_present_) after_each_step() = nullptr;
   if (p_.screen) p_.screen->cancel_menu_observation();
   game_box() = nullptr;  // ours (upgrades/game_boxes.h): the game's box is gone with the engine
   if (force_) program_force_feedback(nullptr), force_.reset();  // an engine gone without the app's stop: its calls off
   delete_screens();
+  // Core Critical: a mission's load hands zVideo this engine's renderer (zvid::set_render3d), and nothing took it
+  // back, so the next engine's mission start (zvid::producer_mission_changed) called into a renderer already gone
+  // (heap damage when tests start one engine after another). The renderer goes with the engine that gave it.
+  if (p_.render && zvid::render3d() == p_.render) zvid::set_render3d(nullptr);
   if (g_engine == this) {
     g_engine = nullptr;
+    ztimer::set_clock(nullptr);  // the platform's clock and music go with the engine that installed them
+    zsnd_cd::set_backend(nullptr, nullptr, "music");
     set_options_hooks(nullptr);
     wire_mission_hooks(nullptr);
     wire_pilot_hooks(nullptr);
@@ -365,7 +387,7 @@ uint32_t GameEngine::unported(const char* key, std::initializer_list<Arg> args) 
   }
   // Ours, for finding a hook's caller: MW3_TRACE_UNPORTED=<key> prints where
   // each of its first eight reaches comes from.
-#if !defined(_WIN32)  // execinfo is POSIX
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)  // execinfo is POSIX; the browser has none
   static const char* trace = std::getenv("MW3_TRACE_UNPORTED");
   if (trace && std::strcmp(trace, key) == 0 && n <= 8) {
     void* frames[16];
@@ -673,15 +695,44 @@ void GameEngine::force_feedback_spring(Handle, int32_t on) {
   if (force_) force_->spring(on != 0);
 }
 void GameEngine::input_set_mode(uint32_t mode) { zin::set_mode(mode); }
-void GameEngine::input_poll(uint8_t callbacks) { zin::poll(callbacks != 0); }
+void GameEngine::input_poll(uint8_t callbacks) {
+  zin::poll(callbacks != 0);
+  for (int32_t key = 0; key < 0x100; ++key)
+    // A press this poll: 1, or 5 when let go again before it (a quick tap).
+    if ((zin::key_state(key) & zin::kPressed) != 0) fresh_keys_[key] = true;
+  if (zin::joy_take_arrival()) stick_arrived(*this);  // FIX (B): a stick plugged in later
+}
+// Only the plain keys (DIK codes below 0x100) are kept; a key with Alt, Ctrl
+// or Shift (0x100 and up) is never fresh here.
+bool GameEngine::key_pressed_this_frame(int32_t key) {
+  if (key < 0 || key >= 0x100) return false;
+  return fresh_keys_[key];
+}
+void GameEngine::frame_keys_begin() {
+  for (bool& fresh : fresh_keys_) fresh = false;
+  zin::frame_input_begin();
+}
 
 bool GameEngine::replay_on() { return replay_hooks() != nullptr; }
+bool GameEngine::replay_strict() {
+  const ReplayHooks* replay = replay_hooks();
+  return replay && replay->strict();
+}
+bool GameEngine::replay_advance_lists() {
+  const ReplayHooks* replay = replay_hooks();
+  return !replay || replay->advance_lists();
+}
 void GameEngine::replay_start() {
   if (ReplayHooks* replay = replay_hooks()) replay->start();
 }
-void GameEngine::replay_before_lists() {
-  if (ReplayHooks* replay = replay_hooks()) replay->before_lists(quit_box_ && quit_box_->active);
+bool GameEngine::replay_before_lists() {
+  ReplayHooks* replay = replay_hooks();
+  return !replay || replay->before_lists(quit_box_ && quit_box_->active);
 }
+void GameEngine::replay_after_frame() {
+  if (ReplayHooks* replay = replay_hooks()) replay->after_frame();
+}
+
 void GameEngine::replay_after_lists() {
   if (ReplayHooks* replay = replay_hooks()) replay->after_lists();
 }
@@ -691,6 +742,11 @@ void GameEngine::replay_camera() {
   replay->place_camera(static_cast<zcls::Node*>(object_of(camera_)));
   program_view_follow_ground();
 }
+void GameEngine::spectator_camera() {
+  SpectatorCameraHooks* spectator = spectator_camera_hooks();
+  if (!spectator || !camera_) return;
+  spectator->place_camera(static_cast<zcls::Node*>(object_of(camera_)));
+}
 void GameEngine::replay_draw() {
   if (ReplayHooks* replay = replay_hooks()) replay->draw_overlay();
 }
@@ -698,7 +754,13 @@ uint32_t GameEngine::key_state(int32_t key) { return zin::key_state(key); }
 void GameEngine::input_clear() { zin::kbd_reset(); }
 void GameEngine::input_reset() { zin::reset(); }
 void GameEngine::model_purge(int32_t models, int32_t materials) { zmod::models_purge(models != 0, materials != 0); }
-void GameEngine::scene_begin_3d() { zrndr::flares_clear(); }
+void GameEngine::scene_begin_3d() {
+  zrndr::flares_clear();
+  if (auto* renderer = zvid::render3d()) renderer->begin_gameplay_world();
+}
+void GameEngine::end_gameplay_world() {
+  if (auto* renderer = zvid::render3d()) renderer->end_gameplay_world();
+}
 Handle GameEngine::scene_begin() { return static_cast<Handle>(zrndr::flare_count()); }
 void GameEngine::input_capture() { zin::mouse_use(); }
 void GameEngine::input_release() { zin::mouse_unuse(); }
@@ -832,9 +894,16 @@ void GameEngine::video_clear(Handle) {
   if (p_.screen)
     p_.screen->begin_menu_observation(buffer_.data(), width_, height_, width_ * 2);
 }
-// 0x00576ea0: the back buffer to the screen.
+// 0x00576ea0: the back buffer to the screen, and zClass's frame counted
+// ([0x0072f338], PM's [0x008c4b60]; `inc` after the flip, every flip, menus
+// too; the exe skips both while the app is suspended, which the port never is).
 // A frame whose 3D scene was drawn (the Core state's) shows that instead.
 void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
+  ++zcls::frames().frame;
+  // Ours (#559): an HD movie playing shows its own frame instead of the
+  // 16-bit buffer (the stand-in's black picture), before any menu
+  // observation is armed: no menu draws during a movie.
+  if (hd_movie_active_ && present_hd_movie(true)) return;
   struct MenuFrameBoundary {
     GameEngine* engine;
     ~MenuFrameBoundary() {
@@ -862,11 +931,14 @@ void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
     p_.screen->overlay_16(buffer_.data(), width_, height_, width_ * 2, true, kLayerKey, nullptr, nullptr);
     p_.render->present();
     ++frames_presented;
-    if (on_present) on_present(frames_presented);
+    call_on_present();
     return;
   }
   if (held_) drop_held();
-  if ((scene_drawn_ || layer_drawn_) && p_.render) p_.render->present();
+  if ((scene_drawn_ || layer_drawn_) && p_.render) {
+    if (photo_pre_present) photo_pre_present();  // Ours (#781): capture omits frontend text.
+    p_.render->present();
+  }
   else if (p_.screen) {
     p_.screen->finish_menu_observation();
     p_.screen->present_16(buffer_.data(), width_, height_, width_ * 2, true);
@@ -878,7 +950,16 @@ void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
   scene_drawn_ = layer_drawn_ = false;
   layer_blank_ = true;
   ++frames_presented;
-  if (on_present) on_present(frames_presented);
+  call_on_present();
+}
+
+void GameEngine::call_on_present() {
+  if (!on_present) return;
+  // A mission's steps call it themselves (the constructor's after_each_step).
+  const Mech3App* running = app_if_any();
+  const bool in_stepped_mission = fixed_step_enabled() && running && running->current() == &states().core;
+  if (steps_present_ && in_stepped_mission) return;
+  on_present(frames_presented);
 }
 // 0x004f7d80: the zClass action lists, each followed by the frame update
 // (docs/action-lists.md): the player's tick (2), weapon_tick (3), the
@@ -1037,20 +1118,34 @@ void GameEngine::camera_update() {
   if (MessagePanel* p = message_panel()) p->slide(frame_dt());
   program_hud_data(frame_dt());
 }
-// Mech3.exe 1.2 @ 0x0040fac0. Between the view target's frame and the
-// pocket commander the exe also runs the developer lines (0x0040fb50(2) and
-// their layer 0x005fc338), the frame-rate text (0x0040f1f0 on 0x005fc378)
-// and the debug text's layer 0x005fc838, and after it the interp console's
-// layer 0x00731ac0: none reachable in the release (hud.md section 20).
+// Mech3.exe 1.2 @ 0x0040fac0. The developers' pieces run as in the exe but show nothing in the release: the
+// readout's mode 2 acts only once 0x83 armed it, the layers only while active, the frame rate hidden (hud.md 20).
 void GameEngine::hud_update() {
   const float dt = frame_dt();
   program_hud_update(dt);                                // [[0x005f4c8c]+0x64] vt+0xe0
+  dev_readout(2);                                        // 0x0040fb50
+  dev_layer().ztwod::Layer::update(dt);                  // 0x0059fd20 on 0x005fc338
+  fps_text().FpsText::update(dt);                        // 0x0040f1f0 on 0x005fc378
+  dev_lines().ztwod::Layer::update(dt);                  // 0x0059fd20 on 0x005fc838
   if (MessagePanel* p = message_panel()) p->update(dt);  // [0x00603d7c] vt+0x24: its text
   pocket_draw(dt);                                       // 0x0046a410
+  ztwod::line_log().ztwod::Layer::update(dt);            // 0x0059fd20 on 0x00731ac0
 }
+void GameEngine::hud_in_steps(bool in_steps) { set_hud_in_steps(in_steps); }
+void GameEngine::hud_step() { program_hud_step(frame_dt()); }
+void GameEngine::hud_draw_begin(float alpha) { program_hud_draw_begin(alpha); }
+void GameEngine::hud_draw_end() { program_hud_draw_end(); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();
+}
+// Ours (#781): frozen photo-frame draw entry points (no simulation, editor or motion updates).
+void GameEngine::hud_draw_photo() { program_hud_draw_photo(); }
+void GameEngine::hud_draw3d_photo() { program_hud_draw3d_photo(); }
+void GameEngine::hud_zoom_photo() { program_hud_zoom_photo(); }
+void GameEngine::weather_draw_photo() { ztwod::weather_draw_photo(); }
+zcls::Node *GameEngine::photo_camera_node() {
+    return static_cast<zcls::Node *>(object_of(camera_));
 }
 Handle GameEngine::pilot_hud(Handle data) { return handle_of(program_pilot_hud(object_of(data))); }
 void GameEngine::hud_static(Handle hud, float dt) { program_hud_static(object_of(hud), dt); }
@@ -1163,7 +1258,10 @@ void* GameEngine::object_of(Handle h) const {
   return objects_[h - 0x00100001u];
 }
 
-void GameEngine::sound_update(int32_t a, int32_t b) { zsnd::frame(a, b); }
+void GameEngine::sound_update(int32_t a, int32_t b) {
+  if (photo_mode_ && photo_mode_->frozen()) return;  // Ours (#781): stopped mission voices stay stopped.
+  zsnd::frame(a, b);
+}
 Handle GameEngine::sound_find(const char* name) { return handle_of(zsnd::find(name)); }
 void GameEngine::sound_play(Handle s, float v) {
   if (auto* o = static_cast<zsnd::Object*>(object_of(s))) zsnd::play(o, v);

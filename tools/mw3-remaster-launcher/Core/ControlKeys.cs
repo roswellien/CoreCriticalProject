@@ -30,7 +30,7 @@ public static class ControlKeys
         if (key is Key.LeftShift or Key.RightShift or Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or
             Key.LWin or Key.RWin or Key.None or Key.System || (modifiers & ModifierKeys.Windows) != 0)
             throw new InvalidOperationException("Press a regular key, optionally with Shift, Ctrl or Alt.");
-        if (key is Key.F9 or Key.F10 or Key.F11 || (physicalScan is int suppliedScan && IsReservedScan(suppliedScan))) throw new InvalidOperationException("F9–F11 are used for screenshots, replay and photo mode. Choose another key.");
+        if (key == Key.F10 || (physicalScan is int suppliedScan && IsReservedScan(suppliedScan))) throw new InvalidOperationException("F10 is reserved for later replay clips. Choose another key.");
         if (((modifiers & ModifierKeys.Alt) != 0 && key is Key.F4 or Key.Tab or Key.Escape or Key.Space) ||
             ((modifiers & ModifierKeys.Control) != 0 && key == Key.Escape) ||
             ((modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == (ModifierKeys.Control | ModifierKeys.Alt) && key == Key.Delete))
@@ -47,8 +47,8 @@ public static class ControlKeys
     {
         if (key is Key.LWin or Key.RWin or Key.None or Key.System)
             throw new InvalidOperationException("Press a physical keyboard key.");
-        if (key is Key.F9 or Key.F10 or Key.F11 || (physicalScan is int suppliedScan && IsReservedScan(suppliedScan)))
-            throw new InvalidOperationException("F9–F11 are used for screenshots, replay and photo mode. Choose another key.");
+        if (key == Key.F10 || (physicalScan is int suppliedScan && IsReservedScan(suppliedScan)))
+            throw new InvalidOperationException("F10 is reserved for later replay clips. Choose another key.");
 
         return key switch
         {
@@ -75,7 +75,7 @@ public static class ControlKeys
         _ => throw new ArgumentOutOfRangeException(nameof(mouse))
     };
 
-    internal static bool IsReservedScan(int scan) => scan is 0x43 or 0x44 or 0x57;
+    internal static bool IsReservedScan(int scan) => scan == 0x44;
 
     public static string Label(int value)
     {

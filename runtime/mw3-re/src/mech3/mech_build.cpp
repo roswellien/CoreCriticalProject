@@ -10,6 +10,8 @@
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zinput/zinput.h"
+#include "gamez/zutil/zfix.h"
+#include "gamez/zweapon/zweapon.h"
 #include "mech3/mech_anim.h"
 #include "mech3/mech_config.h"
 #include "mech3/mech_control.h"
@@ -189,6 +191,9 @@ void mech_rebuild(Mech& m, int32_t roster, const char* name) {
   char nm[64] = {}, skin[64] = {};
   if (name) std::snprintf(nm, sizeof nm, "%s", name);
   if (const auto* old = static_cast<const Skin*>(m.decals); old && old->name) std::snprintf(skin, sizeof skin, "%s", old->name);
+  // Saved before the release below: the stable identity keeps same-name skins apart.
+  std::string skin_id;
+  if (const auto* old = static_cast<const Skin*>(m.decals)) skin_id = old->selection_id;
   if (!cfg) cfg = mech_data_config(*data, 0);  // 0x00432950
   if (ctl && cfg) {
     m.release();
@@ -197,7 +202,13 @@ void mech_rebuild(Mech& m, int32_t roster, const char* name) {
     mech_construct(m, data, ctl, cfg, nm);
   }
   const MechDfn* dfn = g_hooks->dfn(m.pilot ? m.pilot->roster : roster);  // 0x004846a0
-  mech_set_skin(m, dfn && dfn->skins ? dfn->skins->named(skin) : nullptr);  // 0x00475b00, 0x00414390
+  Skin* pick = nullptr;
+  if (dfn && dfn->skins) {
+    if (m.pilot && m.pilot->roster != own) pick = dfn->skins->resolve_selection({});
+    else if (!skin_id.empty()) pick = dfn->skins->resolve_selection(skin_id);
+    else pick = dfn->skins->named(skin);  // legacy: an old skin with no identity, 0x00475b00
+  }
+  mech_set_skin(m, pick);  // 0x00414390
   m.hud_fall = &m == world().mission_player ? 0 : 1;  // 0x0041ca30(0)
 }
 
@@ -217,6 +228,9 @@ void mech_delete(Mech* m) {
 // the node and its models, zEntity's entry, and the shadow.
 void Mech::release() {
   FreeCalls& f = free_calls();
+  // FIX (A): the shots locked on this mech forget it (the exe left them pointing into it; Pirate's Moon's
+  // destructor does this first, 0x005a35f0). docs/fixes.md.
+  if (zfix::options().fixed) zwep::forget_lock(this);
   if (this == world().mission_player && f.player_object_free) f.player_object_free(*this);  // 0x0041e580
   for (Handle d : x6d0)  // 0x00413db0
     if (d && f.debris_free) f.debris_free(d);

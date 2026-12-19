@@ -1,6 +1,7 @@
 #pragma once
 
-#include "frontend/core_critical/renderer/surface_materials.hpp"
+#include "frontend/core_critical/renderer/streamed_height_cache.hpp"
+#include "platform/orion_guard_fit.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace mw34::donor {
+struct Rig;
+}
 
 // Project-authored prepared visual payloads. These readers contain no assets
 // and operate independently of SDL, Vulkan, game memory and the original file
@@ -33,10 +38,14 @@ struct Reference {
 };
 struct Rig {
     bool ground_reference = false;
+    bool hinge_axes = false;
+    bool shoulder_limits = false;
     double hip_drop = 0;
     std::array<double, 2> walk_x{}, walk_z{};
     std::vector<Bone> bones;
     std::vector<Reference> references;
+    bool source_joint_pose = false;
+    bool authored_arm_rest = false;
 };
 struct Batch {
     std::string owner, visibility, placement_frame, joint_frame, anchor_control;
@@ -45,11 +54,13 @@ struct Batch {
     uint32_t donor_bone = 0xffffffff;
     std::vector<Vertex> vertices;
     std::vector<uint32_t> donor_indices;
+    uint32_t guard_side = 0;
 };
 struct Mesh {
     unsigned version = 0;
     Rig rig;
     std::vector<Batch> batches;
+    std::optional<mw34::orion_guard::Fit> guard_fit;
 };
 struct Image {
     std::string name;
@@ -78,6 +89,9 @@ Mesh read_mesh(std::istream &input);
 Textures read_textures(std::istream &input);
 Normals read_normals(std::istream &input, const Textures &textures);
 void validate_bindings(const Mesh &mesh, const Textures &textures);
+// BWMESH4's native mech solver contract, shared by load and authoring admission.
+void validate_mech_rig(const Mesh &mesh);
+mw34::donor::Rig rig_for(const Rig &source);
 mw34::materials::SurfaceMaterialPack
 validate_surface_materials(std::istream &input, const std::string &expected_asset_id,
                            uint64_t expected_mesh_uv_hash,
@@ -121,8 +135,18 @@ struct MaterialTargetSource {
            std::tie(other.kind, other.member, other.sha256, other.bytes, other.model_slot);
   }
 };
+struct StreamedHeightBinding {
+  std::uint32_t image{};
+  float amplitude{};
+};
+struct StreamedHeightIndex {
+  std::vector<mw34::materials::StreamedHeightPin> images;
+  std::map<std::tuple<std::uint32_t, std::int32_t, std::int32_t>,
+           std::vector<std::uint32_t>> subsets;
+};
 struct MaterialTarget {
   std::string asset_id, sidecar_path, sidecar_sha256;
+  std::vector<std::optional<StreamedHeightBinding>> streamed_bindings;
   MaterialTargetSource source;
   std::uint64_t mesh_uv_hash{};
   std::vector<std::string> polygon_materials;
@@ -139,10 +163,12 @@ inline bool require_material_target_source(const MaterialTarget &target,
   return true;
 }
 struct EnvironmentSelection {
+  std::shared_ptr<const StreamedHeightIndex> streamed_heights;
   std::shared_ptr<mw34::materials::SurfaceDecodedBudget> surface_budget;
   std::map<std::string, std::string> banks;
   std::map<std::string, std::map<EnvironmentRole, std::string>> resources;
   std::map<EnvironmentRole, std::string> detail_digests;
+  std::map<std::string, std::string> surface_material_digests;
   std::map<std::string, MissionAmbientOverride> mission_ambient;
   std::map<std::string, MissionSkyOverride> mission_sky;
   std::map<std::string, MissionSkyGlowOverride> mission_sky_glow;

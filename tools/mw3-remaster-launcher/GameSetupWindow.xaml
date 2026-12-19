@@ -54,6 +54,9 @@
             <Grid x:Name="PacksStep" Visibility="Collapsed">
                 <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="14">
             <StackPanel x:Name="PackPanel" Margin="0,16,0,12">
+                <TextBlock Text="Pack folder" FontSize="15" Margin="0,0,0,8" />
+                <DockPanel><Button x:Name="ChangePackFolderButton" Content="Change Folder..." DockPanel.Dock="Right" Click="BrowsePackFolder" Padding="12,5" Margin="8,0,0,0"/><TextBox x:Name="PackFolderPath" Padding="6" /></DockPanel>
+                <TextBlock x:Name="PackFolderNote" Text="Packs you install are kept in this folder." TextWrapping="Wrap" Foreground="#B5BDB5" Margin="0,6,0,20" />
                 <TextBlock Text="Optional content packs" FontSize="15" Margin="0,0,0,8" />
                 <TextBlock Text="Choose soundtrack, mech or environment .mw3pack files to install after the original game is verified. Keep this empty to start with stock content. Packs can also be added later in Mods &amp; Packs." TextWrapping="Wrap" />
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,8">

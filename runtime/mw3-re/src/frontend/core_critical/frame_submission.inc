@@ -14,6 +14,12 @@ void flush() override {
         invalidate_scene_bindings();
         return;
     }
+    frame_trace::ScopedEvent flush_trace(
+        frame_trace::EventKind::DrawPrep, false, frame_trace::active_recorder(),
+        local_active_ ? frame_trace::kDrawPrepFlushLocalStage
+                      : (scene_.hud ? frame_trace::kDrawPrepFlushHud
+                                    : frame_trace::kDrawPrepFlushWorld),
+        static_cast<std::uint32_t>(scene_.draws.size()));
     if (!local_active_)
       local_lights_attach(scene_);
     CpuInterval interval(cpu_profile_ ? &render_ticks_ : nullptr);
@@ -43,7 +49,7 @@ void flush() override {
         staging_first_flush_pending_ = false;
         staging_first_flush_bytes_ = pending_local_bytes_;
         staging_first_flush_packets_ = pending_local_packets_.size();
-        std::fprintf(stderr,
+        MW3_LOG(I,
                      "Local light staging first flush after mission change: pending packets=%zu "
                      "pending_bytes=%zu recycled_scenes=%zu; first packet total=%zu scene=%zu "
                      "vertices=%zu color_depth=%zu draws=%zu order=%zu textures=%zu "
@@ -74,7 +80,7 @@ void flush() override {
         if (!staging_early_logged_) {
           staging_early_logged_ = true;
           ++staging_early_log_lines_;
-          std::fprintf(stderr,
+          MW3_LOG(I,
                        "Local light staging: early completion packets=%zu pending_bytes=%zu "
                        "next_packet_bytes=%zu budget=%zu (earlier packets use the lights "
                        "known so far); next packet terms: scene=%zu vertices=%zu "
@@ -129,7 +135,7 @@ void flush() override {
         if (!staging_oversized_logged_) {
           staging_oversized_logged_ = true;
           ++staging_oversized_log_lines_;
-          std::fprintf(stderr,
+          MW3_LOG(W,
                        "Local light staging: warning: one packet of %zu bytes exceeds the "
                        "budget of %zu; staged alone instead of failing (logged once per "
                        "mission); terms: scene=%zu vertices=%zu color_depth=%zu draws=%zu "
@@ -150,9 +156,11 @@ void flush() override {
         scene_ = std::move(recycled_scenes_.back());
         recycled_scenes_.pop_back();
       }
+      scene_.frontend_canvas = frontend_canvas_scope_;
       invalidate_scene_bindings();
       return;
     }
+    hemisphere_scene_submitted_ |= !scene_.draws.empty();
     if (worker_) {
         for (const auto &draw : scene_.draws)
             if (draw.shadow_valid)
@@ -178,10 +186,14 @@ void flush() override {
             recycled_scenes_.pop_back();
         }
     } else {
+        frame_trace::ScopedEvent inline_trace(frame_trace::EventKind::Scope, false,
+                                              frame_trace::active_recorder(),
+                                              frame_trace::kScopeInlineRender, 0u);
         observe_worker_packet(scene_, packet_id);
         renderer_->render(scene_, initialize, false);
         recycle_scene(scene_);
     }
+    scene_.frontend_canvas = frontend_canvas_scope_;
     invalidate_scene_bindings();
 }
 
@@ -224,11 +236,17 @@ private:
     auto packets = std::move(pending_local_packets_);
     pending_local_packets_.clear();
     pending_local_bytes_ = 0;
+    frame_trace::ScopedEvent local_submit_trace(
+        frame_trace::EventKind::DrawPrep, false,
+        packets.empty() ? nullptr : frame_trace::active_recorder(),
+        frame_trace::kDrawPrepLocalPacketSubmit,
+        static_cast<std::uint32_t>(packets.size()));
     for (const auto &pending : packets) {
       auto packet = pending.packet;
       const bool initialize = pending.initialize;
       const auto packet_id = pending.producer_packet_id;
       local_lights_attach(*packet);
+      hemisphere_scene_submitted_ |= !packet->draws.empty();
       if (worker_) {
         worker_->post(
             [this, packet, initialize, packet_id] {
@@ -244,6 +262,9 @@ private:
             },
             pending.bytes);
       } else {
+        frame_trace::ScopedEvent inline_trace(frame_trace::EventKind::Scope, false,
+                                              frame_trace::active_recorder(),
+                                              frame_trace::kScopeInlineRender, 1u);
         observe_worker_packet(*packet, packet_id);
         renderer_->render(*packet, initialize, false);
         recycle_scene(*packet);
@@ -307,13 +328,20 @@ static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
                             texture.pixels32.capacity() * sizeof(uint32_t);
   // A model drawn thousands of times shares one geometry (and one lit-normal array): charge each
   // distinct allocation once per packet, not once per draw.
-  std::unordered_set<const void *> counted_geometry, counted_lit_normals, counted_raw_fog;
+  std::unordered_set<const void *> counted_geometry, counted_lit_normals, counted_raw_fog,
+      counted_palettes;
   for (const auto &draw : scene.draws) {
     if (draw.model && draw.model->geometry) {
       const auto &geometry = *draw.model->geometry;
       if (counted_geometry.insert(&geometry).second)
         terms.geometry += geometry.vertices.capacity() * sizeof(vk::ModelVertex) +
-                          geometry.indices.capacity() * sizeof(uint32_t);
+                          (geometry.indices.capacity() + geometry.bone_indices.capacity()) *
+                              sizeof(uint32_t);
+    }
+    if (draw.model && draw.model->skin && counted_palettes.insert(draw.model->skin.get()).second) {
+      const auto &palette = *draw.model->skin;
+      terms.geometry += sizeof(palette) +
+          (palette.current.capacity() + palette.previous.capacity()) * sizeof(mw34::skinning::Bone);
     }
     if (draw.lit_normals && counted_lit_normals.insert(draw.lit_normals.get()).second)
       terms.lit_normals += draw.lit_normals->capacity() * sizeof(std::array<float, 3>);

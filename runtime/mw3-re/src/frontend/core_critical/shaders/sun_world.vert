@@ -28,6 +28,7 @@ layout(set=1,binding=0,std140) uniform SunLighting {
  uvec4 tiledLights;
  vec4 pomParams; vec4 pomUV; vec4 pomAtlas;
  uvec4 pomPolicy;
+ vec4 hemisphere;
 } sun;
 
 layout(location=0) out vec2 uvPerspective;

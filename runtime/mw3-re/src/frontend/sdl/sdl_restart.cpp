@@ -34,10 +34,11 @@ bool g_asked = false;
 
 // 0 not ours, 1 a flag of ours alone, 2 one with its value.
 int ours(const std::string& s) {
+  if (s == "--launcher-stock" || s == "--open-campaign" || s == "--open-training") return 1;
   if (s == "--entry-test" || s == "--entry-edit" || s == "--entry-mission") return 3;
   if (s == "--entry" || s == "--mod" || s == "--entry-pilot" || s == "--mods-entry") return 2;
   if (s == "--click-at" || s == "--tap" || s == "--mouse-at") return 2;  // a check's script is for the run it was given to
-  if (s == "--entry-play" || s == "--entry-ia" || s == "--open-mods" || s == "--open-ia" || s == "--entry-mp" || s == "--open-mp" || s == "--restarted" || s == "--no-mods" || s == "--edit") return 1;
+  if (s == "--entry-play" || s == "--entry-ia" || s == "--open-mods" || s == "--open-ia" || s == "--entry-mp" || s == "--open-mp" || s == "--restarted" || s == "--no-mods" || s == "--edit" || s == "--choose-files") return 1;
   return 0;
 }
 }  // namespace
@@ -76,8 +77,14 @@ std::vector<std::string> restart_args(const std::vector<std::string>& args, cons
     out.push_back("--open-ia");
   } else if (to.open_mp) {
     out.push_back("--open-mp");
+  } else if (to.open_campaign) {
+    out.push_back("--open-campaign");
+  } else if (to.open_training) {
+    out.push_back("--open-training");
   }
+  if (to.launcher_stock) out.push_back("--launcher-stock");
   if (!to.pilot.empty() && (to.open_ia || to.open_mp || to.screen == RestartTo::kInstantAction || to.screen == RestartTo::kMultiplayer)) out.push_back("--entry-pilot"), out.push_back(to.pilot);
+  if (to.choose_files) out.push_back("--choose-files");
   out.push_back("--restarted");
   return out;
 }
@@ -151,7 +158,8 @@ std::string restart_handle_name(int) { return {}; }
 // ends. The arguments are quoted as its own splitting reads them
 // (win_cmdline.h); the working directory and the environment are this
 // process's; no handle is inherited. The log, <write dir>/mw3.log, is this
-// run's stdout and stderr when there is no console (log_to_file), and the
+// run's stdout and stderr when there is no console (RunLog reopens them onto
+// it as the run ends), and the
 // new start renames it to mw3.old.log and opens a new one, which fails while
 // anything holds the old file. Two things would hold it. This process: so
 // the new one is made suspended, and stdout and stderr are closed here

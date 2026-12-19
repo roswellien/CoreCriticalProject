@@ -1,12 +1,15 @@
 #pragma once
 #include <cstdarg>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
 
 #include "gamez/zgame/unported.h"
 
 namespace zimg { struct Texture; }
 namespace platform { struct HudImage; }
+namespace zfmv { class Stream; }
 
 // What zTwoD (docs/twod.md) calls outside itself: zImage's image cache and the
 // named fonts of fonts.zrd, zVideo's 2D blit and screen grabs, zSound, the
@@ -54,11 +57,27 @@ struct TextMetrics {
 
 class Host : public zgame::Unported {
  public:
+  Host();
+  Host(const Host& other);
+  Host& operator=(const Host&) = default;
+  ~Host() override;
   // Optional output-density text artwork. An empty result uses the native image.
   virtual std::shared_ptr<const platform::HudImage> hud_text_image(const zimg::Texture*, float, uint16_t) { return {}; }
   // True when the image holds text the host drew (DrawTextA into an image DC).
   // The HD menu path samples such images sharply when it cannot re-rasterise them.
   virtual bool is_text_image(const zimg::Texture*) { return false; }
+  // Ours (named HUD artwork seam): a host-owned side table from a live texture
+  // pointer to the name it was image_get'd under. The pointer only indexes a
+  // lifetime record; its numeric address is never a public identity, and no
+  // Texture or HUD layout changes. Generated images (HudPanel::set_size,
+  // FontText, Object2D/cursor buffers) never pass image_get, so they never
+  // acquire a name; text or generated writes into an image clear any name it
+  // had, and every free path (image_release, free_image, texture_free, raw
+  // zimg frees) clears it, so a reused address starts unnamed.
+  const std::string* image_name(const zimg::Texture* image) const;
+  void remember_image_name(const zimg::Texture* image, const char* name);
+  void forget_image_name(const zimg::Texture* image);
+  static void forget_image_name_in_all_hosts(const zimg::Texture* image);
   // zImage.
   virtual zimg::Texture* image_get(const char* name);                 // 0x005179d0: cached, by name
   virtual zimg::Texture* image_release(zimg::Texture* image);         // 0x00517b10: returns 0
@@ -81,6 +100,8 @@ class Host : public zgame::Unported {
   // 0x0055b1f0: ECX image, EDX x; y, the colour key, the source rectangle
   // (null: all). Ported: zrndr::blit16 into zrndr::target2d().
   virtual void blit(zimg::Texture* image, int32_t x, int32_t y, int32_t flags, const Rect* src);
+  // 0x0059aaf0 (ECX stream): a dialog movie's frame decoded into its image (zfmv::Stream::frame).
+  virtual int32_t movie_frame(zfmv::Stream* stream, int32_t frame);
   // [0x0072f394] / [0x0072f398]: a DC on the text image's pixels.
   virtual Handle image_dc(zimg::Texture* image);
   virtual void image_dc_release(zimg::Texture* image, Handle dc);
@@ -160,6 +181,9 @@ class Host : public zgame::Unported {
   virtual void SetBkColor(Handle dc, uint32_t color);
   virtual void SetBkMode(Handle dc, int32_t mode);
   virtual uint32_t GetLastError();
+
+ private:
+  std::map<const zimg::Texture*, std::string> image_names_;
 };
 
 Host& host();

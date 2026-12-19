@@ -21,6 +21,7 @@ PROJECT_ROOT = TOOLS_ROOT.parents[2]
 
 sys.path.insert(0, str(TOOLS_ROOT))
 from editor.config import tool_directory
+from editor.core.mech_emission import EMISSION_MODULES
 
 # Python 3.11 official embeddable release for Windows x64
 PYTHON_EMBED_URL = "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip"
@@ -178,6 +179,10 @@ def package_studio(mode: str = "standalone", version: str = "1.0.0", output_dir:
 
     # 2. Copy editor/ package (core, ui, web, config.py)
     clean_copytree(TOOLS_ROOT / "editor", staging_dir / "editor")
+    emission_dir = staging_dir / "emission-tools"
+    emission_dir.mkdir()
+    for name in EMISSION_MODULES:
+        shutil.copy2(PROJECT_ROOT / "tools/remaster-launcher" / name, emission_dir / name)
 
     # 2b. Bundle default map packs (e.g. iron_ridge_outpost) into the distribution
     mods_src = PROJECT_ROOT / "mods/map-packs"

@@ -48,6 +48,7 @@ struct Mounts {
   // so once it is set up a name that is absolute, holds a ':' or has a ".."
   // part finds and writes nothing (docs/assets-layer.md). Tools and tests
   // leave it off and pass host paths.
+  bool stock_only = false;  // admitted stock roots only, never cwd fallback
   bool confined = false;
 };
 Mounts& mounts();
@@ -64,6 +65,10 @@ std::string find_in_mods(const std::string& host_path);
 // Mod `i`'s copy (Mounts::mods' order), "" if none; the same refusals.
 std::string find_in_mod(size_t i, const std::string& host_path);
 void set_write_dir(const std::string& dir);
+// FIX (A), ours: a file just found (any_case, find), called before it is opened; the
+// browser build fetches it from the player's folder then (docs/web-trial.md). Unset elsewhere.
+using FoundHook = void (*)(const std::string& host_path);
+FoundHook& on_found();
 // FIX (A): the original's names meet Windows, where case does not matter; an
 // install on a case-sensitive disk may be in any case (a tool's lower case, a
 // disc's upper). `rel` ('/' between its parts) under `root`, a file or folder,
@@ -85,6 +90,8 @@ std::string find(const char* path);          // the host path in the first mount
 std::vector<std::string> find_all(const char* path);
 bool exists(const char* path);
 std::FILE* open(const char* path, const char* mode);  // reads search the mounts; writes go to the write dir
+// Already-resolved UTF-8 host paths only; no logical-name lookup or confinement check.
+std::FILE* open_host_file(const std::string& path, const char* mode);
 std::string write_path(const char* path);    // the host path a write of `path` goes to
 // FIX (A) for FindFirstFileA / FindNextFileA: the files (not folders) a game
 // pattern ("keys\\*.zrd"; * and ? in the last part, any case) matches in the

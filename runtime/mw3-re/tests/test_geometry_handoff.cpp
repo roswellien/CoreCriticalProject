@@ -1313,6 +1313,7 @@ int main() try {
                 sizeof(cc::geometry::Resource) +
                 reg_empty.resource->vertices.size() * sizeof(cc::geometry::Vertex) +
                 reg_empty.resource->indices.size() * sizeof(std::uint32_t) +
+                reg_empty.resource->polygon_spans.size() * sizeof(cc::geometry::PolygonSpan) +
                 poly_count * (sizeof(cc::geometry::Range) + sizeof(cc::geometry::Material) +
                               sizeof(const zmod::Material *));
             require(preflight_bytes == expected_logical_bytes,

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "profile": "modular-hud-v1",
+  "artwork": [
+    {
+      "name": "compass/unknown",
+      "image": "ui/compass-frame.rgba"
+    },
+    {
+      "name": "heat/meter",
+      "image": "ui/heat-meter.rgba"
+    }
+  ]
+}

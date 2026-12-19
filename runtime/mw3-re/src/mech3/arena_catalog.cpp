@@ -22,6 +22,7 @@
 #include "mech3/mech_reader.h"
 #include "mech3/replay_terrain.h"
 #include "mech3/zrdraiv.h"
+#include "platform/rgb565.hpp"
 
 namespace mech3 {
 // From mission.h, which can't be included beside mech_data.h: the two define
@@ -211,10 +212,12 @@ bool write_mech_picture(const std::string& mech, const std::filesystem::path& di
   for (int i = 0; i < w * h; ++i) {
     const uint16_t p = t->palette_count ? t->palette[static_cast<const uint8_t*>(t->pixels)[i]]
                                         : static_cast<const uint16_t*>(t->pixels)[i];
-    const int r = (p >> 11) * 255 / 31, g = ((p >> 5) & 63) * 255 / 63, b = (p & 31) * 255 / 31;
+    const auto color = ::platform::rgb565::widen(p);
     const int a = t->alpha ? t->alpha[i] : 255;
     const auto mix = [a](int c) { return static_cast<uint8_t>((c * a + kBackdrop * (255 - a)) / 255); };
-    rgb[i * 3] = mix(r), rgb[i * 3 + 1] = mix(g), rgb[i * 3 + 2] = mix(b);
+    rgb[i * 3] = mix(int(color.red));
+    rgb[i * 3 + 1] = mix(int(color.green));
+    rgb[i * 3 + 2] = mix(int(color.blue));
   }
   zimg::free_texture(t);
   return write_ppm(dir / (mech + ".ppm"), w, h, rgb);
@@ -291,6 +294,9 @@ Json catalog_presets() {
           }
           if (item.type != zrdr::String || !item.s || i + 1 >= count || list->list[i + 1].type != zrdr::List) continue;
           if (tree.find(item.s) != &list->list[i + 1]) continue;  // a name used twice: the first is the record
+          // A record holds at least its kind, position and yaw (AivRecord::parse reads them unchecked, as the exe
+          // does); a shorter named list is something else, and parsing it read past the list's end.
+          if (list->list[i + 1].list[0].i < 4) continue;
           ai::AivRecord record;
           record.parse(&list->list[i + 1], item.s);
           if (record.team() != 2 || record.mech() < 0) continue;  // enemies in mechs only
@@ -310,6 +316,13 @@ Json catalog_presets() {
 }  // namespace
 
 namespace {
+// Ours (#507): the setup's time_of_day values, in kTimesOfDay's order.
+Json catalog_times_of_day() {
+  Json names = Json::array();
+  for (const TimeOfDay& t : kTimesOfDay) names.push_back(t.name);
+  return names;
+}
+
 bool write_files(const std::string& dir, std::string* error) {
   const std::filesystem::path root(dir), terrain = root / "terrain", pictures = root / "mechs";
   std::error_code ec;
@@ -324,7 +337,8 @@ bool write_files(const std::string& dir, std::string* error) {
   const Json catalog = {{"version", kCatalogVersion},
                         {"maps", maps},
                         {"mechs", catalog_mechs(pictures)},
-                        {"presets", catalog_presets()}};
+                        {"presets", catalog_presets()},
+                        {"times_of_day", catalog_times_of_day()}};
   std::ofstream f(root / "catalog.json");
   f << catalog.dump(1);
   if (!f) {

@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "example-hud-legacy",
+  "name": "Example: legacy hash HUD artwork",
+  "version": "1.0.0",
+  "author": "Core Critical examples",
+  "description": "Authored 2 by 2 color tiles. Contract fixture only; no named HUD runtime support yet.",
+  "visuals": [
+    {
+      "target": "game:mw3",
+      "kind": "ui",
+      "files": {
+        "registry": "ui/ui.json"
+      }
+    }
+  ],
+  "files": {
+    "ui/sprites/3ef3aac7c18e8f06.rgba": {
+      "sha256": "e6236aa0e52af6798569540c480e9c6889041bb1ac6fc2b9312f80542938d535",
+      "bytes": 44,
+      "format": "MW3H-v1"
+    },
+    "ui/ui.json": {
+      "sha256": "26b0d65426f1586ca3cfbe24d30328feff3f25367cbdd3334beec4ca8848b4bb",
+      "bytes": 183
+    }
+  }
+}

@@ -108,6 +108,10 @@ PilotCopy entry_copy_pilot(const std::string& write_dir, const std::string& name
     if (fs::is_regular_file(rows, ec) && !fs::is_symlink(rows, ec)) jobs.emplace_back(rows, fs::path(b.string() + ".rows"));
   };
   with_rows(from / file, to / file);
+  // The pilot bytes are copied unchanged, so its paint fingerprint stays valid.
+  const fs::path skins = from / (file + ".skins");
+  if (fs::is_regular_file(skins, ec) && !fs::is_symlink(skins, ec))
+    jobs.emplace_back(skins, to / (file + ".skins"));
   for (const std::string& f : files_of(from / "games"))
     if (saves && game_of(f, stem)) with_rows(from / "games" / f, to / "games" / f);
   if (!configs_dir.empty()) {

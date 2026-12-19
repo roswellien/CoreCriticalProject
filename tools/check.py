@@ -2,7 +2,8 @@
 
 Usage, from the repository root:
     python tools/check.py --setup          install the pinned tools the checks need
-    python tools/check.py                  build, CTest, C++ format check and style check
+    python tools/check.py                  build, CTest, C++ format check, style check and
+                                           content pack contracts check
     python tools/check.py --only style     run only the named checks (repeatable)
     python tools/check.py --area launcher  add an area's own checks to the run
 
@@ -129,12 +130,15 @@ def configure_command(clang_format: str | None) -> list[str]:
     """The cmake configure CI uses on this OS.
 
     MW34_CLANG_FORMAT is passed on every configure, because find_program in CMakeLists.txt
-    keeps whatever an earlier configure cached.
+    keeps whatever an earlier configure cached. Python3_EXECUTABLE likewise pins the
+    interpreter for CTest's Python suites (firepoint_studio imports NumPy), so they run
+    with the interpreter that has the pinned packages, not another Python CMake finds first.
     """
     command = ["cmake", "--preset", "default"]
     command += ["-A", "x64"] if is_windows() else ["-DCMAKE_CXX_COMPILER=clang++"]
     if clang_format:
         command.append(f"-DMW34_CLANG_FORMAT={clang_format}")
+    command.append(f"-DPython3_EXECUTABLE={sys.executable}")
     return command
 
 
@@ -175,6 +179,9 @@ def check_build(earlier: EarlierResults) -> Result:
 
 
 def check_ctest(earlier: EarlierResults) -> Result:
+    # CTest includes the firepoint studio's Python/Node fixtures, just like the
+    # other Mod Tools suites; its Python interpreter needs the studio's NumPy
+    # and the converter/skin builder's existing Pillow dependency.
     build = earlier.get("build")
     # After a failed build, CTest would run the binaries of an older build.
     if build is not None and build.status == FAIL:
@@ -227,6 +234,22 @@ def check_launcher_dispatch(earlier: EarlierResults) -> Result:
     return pass_or_fail("launcher-dispatch", run_command(command))
 
 
+def check_mod_studio(earlier: EarlierResults) -> Result:
+    if find_on_path("dotnet") is None:
+        return Result("mod-studio", NOT_RUN, missing("dotnet"))
+    command = ["dotnet", "run", "--project", "tools/core-critical-mod-studio-tests"]
+    command += ["-c", "Release", "--artifacts-path", str(REPO_ROOT / "local/mod-studio-artifacts")]
+    return pass_or_fail("mod-studio", run_command(command))
+
+
+def check_pack_contracts(earlier: EarlierResults) -> Result:
+    # The example packs in tests/fixtures/packs against docs/packs/contracts.md.
+    # Standard library only, so it needs no setup step.
+    command = [sys.executable, "-m", "unittest", "discover", "-s", "tools/packs"]
+    command += ["-p", "test_*.py"]
+    return pass_or_fail("pack-contracts", run_command(command))
+
+
 @dataclass(frozen=True)
 class Check:
     name: str
@@ -241,11 +264,13 @@ CHECKS = (
     Check("ctest", check_ctest),
     Check("format-check", check_format, needs=("venv",)),
     Check("style", check_style, needs=("venv", "npm", "psscriptanalyzer")),
+    Check("pack-contracts", check_pack_contracts),
     Check("launcher-wpf", check_launcher_wpf, needs=("sdl3",), windows_only=True),
     Check("launcher-dispatch", check_launcher_dispatch),
+    Check("mod-studio", check_mod_studio, windows_only=True),
 )
-DEFAULT_CHECKS = ("build", "ctest", "format-check", "style")
-AREAS = {"launcher": ("launcher-wpf", "launcher-dispatch")}
+DEFAULT_CHECKS = ("build", "ctest", "format-check", "style", "pack-contracts")
+AREAS = {"launcher": ("launcher-wpf", "launcher-dispatch", "mod-studio")}
 
 
 def selected_checks(only: list[str] | None, areas: list[str] | None) -> list[Check]:

@@ -751,8 +751,10 @@ Result export_bulk(const std::string &input) {
         std::set<std::string> names;
         for (std::uint32_t i = 0; !reason && i < model->count(0x10); ++i) {
             const auto *material = model->polygons[i].material;
-            if (!material)
-                continue;
+            if (!material) {
+                reason = "unsupported_material";
+                break;
+            }
             if (material->alpha != 255 || (material->flags & 6)) {
                 reason = "unsupported_material";
             } else if (material->flags & 1) {

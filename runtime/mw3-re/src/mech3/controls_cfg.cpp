@@ -8,6 +8,7 @@
 #include "crt/msvc_string.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/zreader/zreader.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_msg.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/options.h"
@@ -309,6 +310,10 @@ void controls_load(const char* path) {
       zrdr::Node* e = &keys->list[i];
       const char* name = entry_name(e);
       if (!name) continue;
+      // FIX (bug): a name the game doesn't know was added as command 0, whose
+      // binding took its keys from the commands that had them (a launcher's
+      // CMD_LANCE_SELECT1 stripped 1 from THROTTLE1). Skipped (docs/fixes.md).
+      if (zfix::options().fixed && g_setup.names.find(name) == g_setup.names.end()) continue;
       const int32_t cmd = controls_command(name);
       const uint32_t keya = controls_read_binding(e, "keya");
       const uint32_t keyb = controls_read_binding(e, "keyb");
@@ -418,7 +423,7 @@ bool controls_repair_mouse_fire(const platform::Input* di) {  // after the table
 // Ours, FIX (bug), playtest W40: the map is the settings' own block, so the
 // original saved whatever it held at exit, a quit box's unbind too. The map
 // saved is the one the load and the controls menus left (input.md, section 3).
-// The same for the mouse's MouseAccelX/Y (Owen, 2026-11-02): kept at the load
+// The same for the mouse's MouseAccelX/Y (2026-11-02): kept at the load
 // and at the options' ACCEPT, so a value set for a moment (the menus' 1.3 is
 // zInput's working copy, 0x00481fc0) never reaches the disk.
 namespace {

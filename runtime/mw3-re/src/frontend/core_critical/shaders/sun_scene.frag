@@ -4,6 +4,7 @@
 // flat or Gouraud colour, perspective or affine texture coordinates, specular add, vertex fog (specular
 // alpha) and alpha test. Unmodelled states are refused on the host before a draw reaches this shader.
 #include "radial_visibility.glsl"
+#include "soft_sprite_edges.glsl"
 layout(location=11) in vec4 radialEye;
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
@@ -31,14 +32,20 @@ layout(set=1,binding=0,std140) uniform SunLighting {
  uvec4 tiledLights;
  vec4 pomParams; vec4 pomUV; vec4 pomAtlas;
  uvec4 pomPolicy;
+ vec4 hemisphere;
+ // Declared for the layout only (the vertex stages' skinning).
+ uvec4 skin;
+ // World rain (#997): wetness, porosity, unused, w = 1 when on for this draw.
+ vec4 wet;
 } sun;
 #ifdef MW34_EFFECT_LIGHTING
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
 layout(set=1,binding=2,std140) uniform EffectLighting {
  vec4 params;
- EffectLight lights[64];
- vec4 shadowMeta[64];
- vec4 cones[64];
+ // 192: mw34::effects::capacity (effect_lighting.hpp, #913).
+ EffectLight lights[192];
+ vec4 shadowMeta[192];
+ vec4 cones[192];
 } effects;
 layout(set = 1, binding = 4, std430) readonly buffer TileLists { uint words[]; }
 tiles;
@@ -60,7 +67,8 @@ float fixtureVisibility(int index,vec3 p,vec3 n){
  float nearPlane=meta.y,farPlane=meta.z;
  if(facePosition.z<=nearPlane||facePosition.z>=farPlane)return 1.0;
  float reference=farPlane/(farPlane-nearPlane)-farPlane*nearPlane/((farPlane-nearPlane)*facePosition.z)-0.00005;
- int tile=index*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
+ // shadowMeta.x is the light's atlas slot + 1 (fixture_shadow.hpp, #913).
+ int tile=(int(meta.x+0.5)-1)*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
  vec2 size=vec2(atlas)/vec2(16,24),origin=vec2(tile%16,tile/16)*size;
  vec2 local=(facePosition.xy/facePosition.z*.5+.5)*size;
  float visibility=0.0;
@@ -77,13 +85,13 @@ vec3 effectIllumination(vec3 p,vec3 n){
    return illumination;
  bool allLights = sun.tiledLights.w == 2u;
  uint base = 0u;
- uint count = uint(clamp(effects.params.x, 0.0, 64.0));
+ uint count = uint(clamp(effects.params.x, 0.0, 192.0));
  if (!allLights) {
    uvec2 tile = uvec2(gl_FragCoord.xy) / 16u;
    if (any(greaterThanEqual(tile, sun.tiledLights.xy)))
      return illumination;
-   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 65u;
-   count = min(tiles.words[base], 64u);
+   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 193u;  // capacity + 1
+   count = min(tiles.words[base], 192u);
  }
  for (uint at = 0u; at < count; ++at) {
    int i;
@@ -91,7 +99,7 @@ vec3 effectIllumination(vec3 p,vec3 n){
      i = int(at);
    else
      i = int(tiles.words[base + 1u + at]);
-   if (i < 0 || i >= min(int(effects.params.x), 64))
+   if (i < 0 || i >= min(int(effects.params.x), 192))
      continue;
    EffectLight l = effects.lights[i];
    vec3 delta;
@@ -122,10 +130,145 @@ vec3 effectIllumination(vec3 p,vec3 n){
  }
  return illumination;
 }
+
+bool clipHeadlightQuadratic(float a, float b, float c, inout float lower, inout float upper) {
+    if (abs(a) < 1e-6) {
+        if (abs(b) < 1e-6) {
+            return c <= 0.0;
+        }
+        if (b > 0.0) {
+            upper = min(upper, -c / (2.0 * b));
+        } else {
+            lower = max(lower, -c / (2.0 * b));
+        }
+        return upper > lower;
+    }
+
+    float d = b * b - a * c;
+    if (d <= 0.0) {
+        return a < 0.0;
+    }
+
+    float root = sqrt(d);
+    float q = -b - (b >= 0.0 ? root : -root);
+    float r0 = q / a;
+    float r1 = c / q;
+    float left = min(r0, r1);
+    float right = max(r0, r1);
+
+    if (a > 0.0) {
+        lower = max(lower, left);
+        upper = min(upper, right);
+    } else {
+        // Inside the axial slab the cone is convex, so only one side can remain.
+        if (min(upper, left) > lower) {
+            upper = min(upper, left);
+        } else {
+            lower = max(lower, right);
+        }
+    }
+
+    return upper > lower;
+}
+
+bool clipHeadlightBeam(vec3 eyeOffset, vec3 rayAxis, vec3 beamAxis, float lengthLimit,
+                       float baseRadius, float slope, inout float first, inout float last) {
+    float z0 = dot(eyeOffset, beamAxis);
+    float dz = dot(rayAxis, beamAxis);
+
+    if (abs(dz) < 1e-6) {
+        if (z0 < 0.0 || z0 > lengthLimit)
+            return false;
+    } else {
+        float t0 = -z0 / dz;
+        float t1 = (lengthLimit - z0) / dz;
+        first = max(first, min(t0, t1));
+        last = min(last, max(t0, t1));
+    }
+
+    if (last <= first) {
+        return false;
+    }
+
+    float lower = 0.0;
+    float upper = last - first;
+    vec3 baseOffset = eyeOffset + rayAxis * first;
+    float along = dot(baseOffset, beamAxis);
+    float radius = baseRadius + slope * along;
+    vec3 perp = baseOffset - along * beamAxis;
+    vec3 velocity = rayAxis - dz * beamAxis;
+    float growth = slope * dz;
+    float a = dot(velocity, velocity) - growth * growth;
+    float b = dot(perp, velocity) - radius * growth;
+    float c = dot(perp, perp) - radius * radius;
+
+    if (!clipHeadlightQuadratic(a, b, c, lower, upper)) {
+        return false;
+    }
+
+    last = first + upper;
+    first += lower;
+
+    return last > first;
+}
+
+// Integrate only the portion of each short haze cone in front of this surface.
+// The receiver bounds the view ray, so the contribution cannot pass through it.
+vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
+    vec3 ray = receiver - eye;
+    float rayLength = length(ray);
+    if (rayLength <= 1e-4)
+        return vec3(0.0);
+    vec3 rayAxis = ray / rayLength;
+    vec3 scatter = vec3(0.0);
+    const float beamLength = 28.0;
+    const float coneSlope = 0.30;
+    for (int i = int(effects.params.y); i < int(effects.params.w); ++i) {
+        if (effects.cones[i].w <= 0.5)
+            continue;
+        EffectLight lamp = effects.lights[i];
+        bool surfacePoint = effects.cones[i].w > 1.5;
+        float baseRadius = surfacePoint ? 0.24 : 0.16;
+        float boundRadius = surfacePoint ? 16.5 : 16.45;
+        vec3 startToEye = eye - lamp.start.xyz;
+        vec3 centerToEye = startToEye - lamp.end.xyz * (0.5 * beamLength);
+        float projection = dot(centerToEye, rayAxis);
+        float discriminant = projection * projection - dot(centerToEye, centerToEye) + boundRadius * boundRadius;
+        if (discriminant <= 0.0)
+            continue;
+        float halfChord = sqrt(discriminant);
+        float first = max(0.0, -projection - halfChord);
+        float last = min(rayLength, -projection + halfChord);
+        if (last <= first)
+            continue;
+        // A large bounding chord can skip the narrow cone at the lamp face.
+        if (surfacePoint && !clipHeadlightBeam(startToEye, rayAxis, lamp.end.xyz,
+                                              beamLength, baseRadius, coneSlope, first, last))
+            continue;
+        int sampleCount = surfacePoint ? 8 : 20;
+        float stride = (last - first) / float(sampleCount);
+        float density = 0.0;
+        for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
+            vec3 offset = startToEye + rayAxis * (first + (float(sampleIndex) + 0.5) * stride);
+            float along = dot(offset, lamp.end.xyz);
+            if (along < 0.0 || along >= beamLength)
+                continue;
+            float radius = baseRadius + along * coneSlope;
+            float radial = length(offset - lamp.end.xyz * along);
+            float edge = 1.0 - smoothstep(radius * 0.3, radius, radial);
+            float nearMount = surfacePoint ? 1.0 + 0.7 * (1.0 - smoothstep(0.0, 4.0, along)) : 1.0;
+            density += nearMount * edge * (1.0 - smoothstep(8.0, beamLength, along));
+        }
+        scatter += lamp.color.rgb * lamp.color.w * min(density * stride * 0.08, 0.22);
+    }
+    return min(scatter, vec3(0.24));
+}
 #endif
 
 layout(set=0,binding=0) uniform sampler2D image;
 layout(set=1,binding=1) uniform sampler2DShadow shadowMap;
+// The scene depth copied before effect sprites (#892), at the render size.
+layout(set=1,binding=5) uniform sampler2D softEdgeDepth;
 layout(set=2,binding=0) uniform sampler2D normalMap;
 layout(set=2,binding=1) uniform sampler2D heightMap;
 layout(location=0) out vec4 result;
@@ -134,7 +277,13 @@ layout(location=0) out vec4 result;
 // Normally mode.y/z hold colour/alpha operations. With tint, mode.y packs RGB8
 // and mode.z stores the float weight; bit 512 retains textured alpha selection.
 // mode.w alpha function | reference << 8.
-layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
+// TL draws push radialProjection and softEdge after mode (vk_scene TlPush);
+// model draws push other data there and never set the soft-edge flags.
+// softEdge: x the camera's near plane, y the fade distance, z the fireball
+// brightness (#892, soft_sprite_edges.hpp).
+layout(push_constant) uniform Push {
+    vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; vec4 softEdge;
+} draw;
 vec4 diffuse, specular, texel;
 #include "parallax_material.glsl"
 vec4 argument(uint a) {
@@ -170,6 +319,35 @@ vec4 operation(uint word) {
 // geometric normal, then take nine bilinear depth comparisons (a 4x4 texel
 // footprint). The edge of the sun-space region fades back to full light.
 float sunShadow(vec3 N) {
+    if(sun.sunColor.w>0.0){
+        // Approximate penumbra width at a fixed 12 m caster-to-receiver reference
+        // distance (world units / shadowParams.y world units per texel); shadows
+        // therefore do not sharpen near contact points.
+        const float referenceDistanceMeters=12.0;
+        const float normalOffsetSlope=0.25;
+        const float normalOffsetMaxScale=2.0;
+        float filterRadius=clamp(
+            tan(sun.sunColor.w)*referenceDistanceMeters/max(sun.shadowParams.y,1e-6),
+            1.0,6.0);
+        float ndl=clamp(dot(N,sun.direction.xyz),0.0,1.0);
+        // Scale the receiver normal offset gently instead of by full filterRadius so
+        // wider test discs do not erase mech contact shadows.
+        float offsetScale=min(1.0+normalOffsetSlope*(filterRadius-1.0),normalOffsetMaxScale);
+        vec4 q=vec4(shadowPosition+N*(sun.shadowParams.y*(1.5+2.0*(1.0-ndl))*offsetScale),1.0);
+        vec3 s=vec3(dot(sun.shadow0,q),dot(sun.shadow1,q),dot(sun.shadow2,q));
+        vec2 uv=s.xy*0.5+0.5;
+        float edge=min(min(uv.x,uv.y),min(1.0-uv.x,1.0-uv.y));
+        if(edge<=0.0||s.z>=1.0)return 1.0;
+        vec2 texel=1.0/vec2(textureSize(shadowMap,0));
+        float ref=s.z-sun.shadowParams.z,visible=0.0;
+        const vec2 offsets[16]=vec2[16](
+            vec2(0.333333,0.0),vec2(0.0,0.333333),vec2(-0.333333,0.0),vec2(0.0,-0.333333),
+            vec2(1.0,0.0),vec2(0.866025,0.5),vec2(0.5,0.866025),vec2(0.0,1.0),
+            vec2(-0.5,0.866025),vec2(-0.866025,0.5),vec2(-1.0,0.0),vec2(-0.866025,-0.5),
+            vec2(-0.5,-0.866025),vec2(0.0,-1.0),vec2(0.5,-0.866025),vec2(0.866025,-0.5));
+        for(int i=0;i<16;++i)visible+=texture(shadowMap,vec3(uv+offsets[i]*(filterRadius*texel),ref));
+        return mix(1.0,visible/16.0,sun.shadowParams.w*smoothstep(0.0,0.05,edge));
+    }
     float ndl=clamp(dot(N,sun.direction.xyz),0.0,1.0);
     vec4 q=vec4(shadowPosition+N*(sun.shadowParams.y*(1.5+2.0*(1.0-ndl))),1.0);
     vec3 s=vec3(dot(sun.shadow0,q),dot(sun.shadow1,q),dot(sun.shadow2,q));
@@ -198,6 +376,53 @@ float skySide(vec3 v) {
 float skyGlowAmount(vec3 v,float side) {
     float angle=acos(clamp(dot(v,sun.direction.xyz),-1.0,1.0));
     return sun.skyGlow.a*(exp(-angle*sun.skyGrade.w)+0.35*side*side*side*exp(-max(v.y,0.0)*4.0));
+}
+float skyDiscCoverage(vec3 ray) {
+    // sun.sunColor.w carries the opt-in light disc angular radius in radians.
+    float radius=sun.sunColor.w;
+    if(radius<=0.0)return 0.0;
+    float angle=acos(clamp(dot(ray,sun.direction.xyz),-1.0,1.0));
+    float edge=max(radius*0.10,1e-6);
+    return clamp(1.0-smoothstep(radius-edge,radius+edge,angle),0.0,1.0);
+}
+vec3 skyDiscColor(vec3 ray,float visibility) {
+    float coverage=skyDiscCoverage(ray);
+    // Normalize the light colour to full peak brightness so a weak moon still reads
+    // as a bright disc and strength tuning does not alter the disc's brightness.
+    vec3 discHue=sun.sunColor.rgb/max(max(sun.sunColor.r,sun.sunColor.g),max(sun.sunColor.b,1e-4));
+    return discHue*(coverage*visibility);
+}
+float skyDiscVisibility(vec3 ray,bool texturedDome) {
+    if(sun.skyTint.w>1.5)return 1.0;
+
+    // The untextured band has no cloud UVs. Share the overcast transmission
+    // through the entire overlap, then ease into the dome's painted clouds.
+    const float overcastTransmission=0.25;
+    if(!texturedDome)return overcastTransmission;
+    float overlapTop=sun.skyBlend.y;
+    float transitionWidth=max(overlapTop-sun.skyBlend.x,1e-6);
+    float textureWeight=smoothstep(overlapTop,overlapTop+transitionWidth,ray.y);
+
+    // Cloud relief alpha scales relief strength, so use the raw colour luma.
+    float brightness=dot(texel.rgb,vec3(0.2126,0.7152,0.0722));
+    float cover=smoothstep(0.70,1.00,brightness);
+    float sampledTransmission=mix(1.0,overcastTransmission,cover);
+    return mix(overcastTransmission,sampledTransmission,textureWeight);
+}
+float cloudHash(vec2 p) {
+    return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);
+}
+float cloudNoise(vec2 p) {
+    vec2 i=floor(p),f=fract(p);
+    vec2 u=f*f*(3.0-2.0*f);
+    return mix(mix(cloudHash(i),cloudHash(i+vec2(1.0,0.0)),u.x),
+               mix(cloudHash(i+vec2(0.0,1.0)),cloudHash(i+vec2(1.0,1.0)),u.x),u.y);
+}
+float cloudyNightCover(vec3 ray) {
+    vec2 p=ray.xz/(max(ray.y,0.0)+0.35);
+    float n=cloudNoise(p*2.6)*0.55+cloudNoise(p*5.4+vec2(7.3,2.9))*0.30+
+            cloudNoise(p*11.0+vec2(13.1,19.7))*0.15;
+    return smoothstep(0.28,0.78,n);
 }
 // The scene target may be RGB565: dither smooth sky/haze gradients by about
 // one 5-bit step so they do not band into visible contours.
@@ -250,6 +475,12 @@ vec3 waterNormal(vec3 N,float mask) {
     float footprint=max(length(dFdx(p)),length(dFdy(p)))*float(textureSize(normalMap,0).x);
     float fade=1.0-smoothstep(2.0,10.0,footprint);
     return normalize(N+vec3(slope.x,0,slope.y)*(sun.detail.y*mask*fade));
+}
+// World rain (#997): smooth value noise for the wet layer's patches and streams.
+float wetHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float wetNoise(vec2 p){
+    vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);
+    return mix(mix(wetHash(i),wetHash(i+vec2(1,0)),f.x),mix(wetHash(i+vec2(0,1)),wetHash(i+vec2(1,1)),f.x),f.y);
 }
 vec3 surfaceBrdf(vec3 albedo, vec3 N, vec3 V, vec3 L, vec3 parameters) {
     float roughness = clamp(parameters.x, 0.045, 1.0);
@@ -317,9 +548,26 @@ void shadeScene() {
             result=vec4(0.0,0.0,0.0,operation(alphaOperation).a);return;
         }
         vec3 v=skyRay();float side=skySide(v);vec3 haze=hazeColor(v),c=haze;
-        if(sun.extra.w<2.5){
+        // The original sky is a textured cloud ring plus untextured far polygons, and one
+        // of those covers the zenith (seen with MW34_SKY_DEBUG=1 on c1m1). The host routes
+        // every untextured far polygon here as the "horizon band". Procedural sources
+        // (skyTint.w 2..7) depend only on the view ray, not on cloud artwork, so the band
+        // takes the dome's formula too. Otherwise the zenith polygon stays flat haze and
+        // meets the dome's gradient at a hard polygon edge. Below horizon_low both equal
+        // the haze, so the low horizon band is unchanged.
+        bool proceduralSky=sun.skyTint.w>1.5;
+        if(sun.extra.w<2.5||proceduralSky){
+            bool cloudyNight=sun.skyTint.w>6.5;
+            float cloudCover=0.0;
             vec3 base;
-            if(sun.skyTint.w>5.5){
+            if(cloudyNight){
+                float height=pow(clamp(v.y,0.0,1.0),0.45);
+                base=mix(vec3(0.12,0.16,0.26),vec3(0.015,0.025,0.055),height);
+                base*=sun.skyTint.rgb*sun.skyGrade.x*mix(sun.skyGrade.y,1.0,pow(side,1.5));
+                cloudCover=cloudyNightCover(v);
+                vec3 cloudTint=mix(vec3(0.045,0.058,0.085),vec3(0.022,0.030,0.048),height);
+                base=mix(base,cloudTint,cloudCover*0.78);
+            }else if(sun.skyTint.w>5.5){
                 // An opaque particulate canopy, not water-bearing storm clouds.
                 float height=pow(clamp(v.y,0.0,1.0),0.45);
                 base=mix(haze, sun.skyTint.rgb*sun.skyGrade.x*0.55, height);
@@ -338,13 +586,25 @@ void shadeScene() {
                 base=legacy;
             }
             float l=dot(base,vec3(0.2126,0.7152,0.0722));
-            base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*skyGlowAmount(v,side);
+            float glowAtten=cloudyNight?mix(1.0,0.6,cloudCover):1.0;
+            base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*(skyGlowAmount(v,side)*glowAtten);
+            if(sun.sunColor.w>0.0){
+                float discVisibility=skyDiscVisibility(v,true);
+                if(cloudyNight)discVisibility*=mix(0.85,0.35,cloudCover);
+                base+=skyDiscColor(v,discVisibility);
+            }
             // Elevation-only blend into the haze. Below horizon_low the dome equals the haze exactly,
             // matching the horizon band it overlaps at the same far depth.
             float f=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);
             c=mix(haze,base,f);
             if(sun.skyBlend.w>1.99&&sun.skyBlend.w<2.99)c=vec3(clamp(v.y*2.0,0.0,1.0),side,f); // Debug 2: R view height, G sun side, B dome blend.
-        }else if(sun.skyBlend.w>1.99&&sun.skyBlend.w<2.99)c=vec3(clamp(v.y*2.0,0.0,1.0),side,0.0);
+        }else{
+            if(sun.sunColor.w>0.0){
+                float horizonFade=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);
+                c+=skyDiscColor(v,skyDiscVisibility(v,false))*horizonFade;
+            }
+            if(sun.skyBlend.w>1.99&&sun.skyBlend.w<2.99)c=vec3(clamp(v.y*2.0,0.0,1.0),side,0.0);
+        }
         result=vec4(skyDither(min(c,vec3(1.0))),operation(alphaOperation).a);return;
     }
     vec3 N;
@@ -411,7 +671,14 @@ void shadeScene() {
     }
     float direct=max(dot(n,sun.direction.xyz),0.0);
     if(sun.shadowParams.x>0.5&&direct>0.0)direct*=sunShadow(N);
-    vec3 illumination=sun.ambient.rgb+sun.sunColor.rgb*sun.direction.w*direct;
+    // World Y is up; use the mapped normal so the fill follows surface detail.
+    vec3 illumination;
+    if(sun.hemisphere.w>0.5){
+        vec3 fill=mix(sun.hemisphere.rgb,sun.ambient.rgb,0.5+0.5*n.y);
+        illumination=fill+sun.sunColor.rgb*sun.direction.w*direct;
+    }else{
+        illumination=sun.ambient.rgb+sun.sunColor.rgb*sun.direction.w*direct;
+    }
 #ifdef MW34_EFFECT_LIGHTING
     // Original blended sprites retain their emission. Local lights use true
     // world positions, distinct from inverse-transpose normal coordinates.
@@ -430,6 +697,37 @@ void shadeScene() {
             bulb=mask*smoothstep(0.20,0.70,max(texel.r,max(texel.g,texel.b)));
         }
         rgb += texel.rgb * (fixtureEmissive * bulb);
+    }
+    if(sun.emissionParams.x <= 0.5 && sun.emissionParams.z > 0.5 && sun.extra.w <= 3.5){
+        int lensCount = min(int(sun.emissionParams.z + 0.5), 8);
+        for(int i = 0; i < lensCount; ++i){
+            vec4 posRad = sun.emissionRegions[i * 3];
+            vec4 dirTol = sun.emissionRegions[i * 3 + 1];
+            vec4 colFade = sun.emissionRegions[i * 3 + 2];
+            if(posRad.w <= 0.0 || dirTol.w <= 0.0 || colFade.w <= 0.0)
+                continue;
+            vec3 delta = shadowPosition - posRad.xyz;
+            float axial = dot(delta, dirTol.xyz);
+            float absAxial = abs(axial);
+            vec3 radialVec = delta - dirTol.xyz * axial;
+            float radialDist = length(radialVec);
+            float facing = dot(N, dirTol.xyz);
+            float facingWeight = smoothstep(0.2, 0.65, facing);
+            float radialFalloff = 1.0 - smoothstep(posRad.w * 0.45, posRad.w, radialDist);
+            float axialFalloff = 1.0 - smoothstep(dirTol.w * 0.5, dirTol.w, absAxial);
+            float distanceToMount = length(delta);
+            bool surfacePoint = sun.emissionParams.w > 0.5;
+            // A picked point can glow on an angled panel even if the beam aims past it.
+            float lensWeight = surfacePoint
+                ? 1.0 - smoothstep(posRad.w * 0.45, posRad.w, distanceToMount)
+                : radialFalloff * axialFalloff;
+            float spillWeight = 1.0 - smoothstep(0.35, 1.35, distanceToMount);
+            float armorSpill = 0.43 * max(0.0, spillWeight - lensWeight);
+            float lensFacing = surfacePoint ? 1.0 : facingWeight;
+            float spillFacing = surfacePoint ? mix(0.55, 1.0, facingWeight) : facingWeight;
+            vec3 surfaceEmission = vec3(lensWeight * lensFacing) + texel.rgb * (armorSpill * spillFacing);
+            rgb += colFade.rgb * colFade.w * surfaceEmission;
+        }
     }
 #else
     vec3 rgb = operation(colorOperation).rgb*(sun.extra.w>3.5?vec3(1.0):illumination);
@@ -460,6 +758,84 @@ void shadeScene() {
         vec3 V=normalize(eye-worldPosition),H=normalize(V+sun.direction.xyz);
         float wetGlint=pow(max(dot(n,H),0.0),28.0)*max(dot(n,sun.direction.xyz),0.0);
         rgb+=sun.sunColor.rgb*sun.direction.w*(wetGlint*0.32*wetness);
+    }
+    // World rain (#997, renderer/world_rain.hpp): an added layer, on only while
+    // the optional world rain is on and the world is wet. Water darkens a
+    // surface by filling its pores (porous ground much, painted metal little)
+    // and lays a film on top that is smoother than the surface under it: it
+    // fills the fine relief first (the low texels of a POM height map), is
+    // thicker where the surface faces up (water runs off walls), and on steep
+    // faces gathers into thin streams running down. The film reflects the sky
+    // with a Fresnel slant and the sun sharply. wet.z is the rain clock
+    // (seconds, wrapped) for the streams.
+    if(sun.wet.w>0.5&&sun.wet.x>0.001&&!waterDetail&&sun.extra.w<=3.5){
+        vec3 eye=vec3(sun.normal0.w,sun.normal1.w,sun.normal2.w);
+        vec3 toEye=eye-worldPosition;
+        float eyeDistance=length(toEye);
+        // The cockpit's own inside (within a few metres of the eye) is under
+        // the canopy and stays dry.
+        float exposed=smoothstep(3.0,5.0,eyeDistance);
+        float wet=clamp(sun.wet.x,0.0,1.0)*exposed,porosity=clamp(sun.wet.y,0.0,1.0);
+        // While the world soaks, some patches are a little behind others.
+        float patchy=wetNoise(worldPosition.xz*0.11)*0.6+wetNoise(worldPosition.xz*0.37)*0.4;
+        wet*=clamp(1.15-0.5*patchy*(1.0-wet),0.0,1.0);
+        float up=smoothstep(0.0,0.85,N.y);
+        // Relief: the low texels of a POM height map hold water first.
+        float relief=1.0;
+        if(sun.pomParams.x>0.5){
+            float height=textureGrad(heightMap,uv,duv1,duv2).r;
+            relief=mix(1.25,0.7,smoothstep(0.25,0.75,height));
+        }
+        float soak=wet*mix(0.25,1.0,porosity);
+        // Wet porous colour is darker and a little more saturated.
+        vec3 dry=rgb;
+        float lum=dot(dry,vec3(0.2126,0.7152,0.0722));
+        float minCh=min(dry.r,min(dry.g,dry.b));
+        float delta=lum-minCh;
+        float extra=delta>1e-6?min(0.25*soak,max(minCh,0.0)/delta):0.0;
+        rgb=mix(vec3(lum),dry,1.0+extra)*mix(1.0,0.42,soak);
+        rgb=max(rgb,vec3(0.0));
+        float film=clamp(wet*mix(0.3,1.0,up)*mix(1.0,0.55,porosity)*relief,0.0,1.0);
+        // Streams on steep faces: thin vertical lines that crawl down.
+        float steep=1.0-up;
+        float streams=0.0;
+        // Not on mechs (wet.w 2): they move, and world-fixed streams would
+        // slide over them.
+        if(steep>0.05&&wet>0.2&&sun.wet.w<1.5){
+            vec2 across=vec2(dot(worldPosition.xz,vec2(0.8,0.6)),dot(worldPosition.xz,vec2(-0.6,0.8)));
+            float column=across.x*3.1+across.y*1.7;
+            float lane=wetNoise(vec2(column,0.5));
+            float flow=fract(worldPosition.y*0.35+sun.wet.z*(0.4+0.5*lane)+lane*7.0);
+            float line=smoothstep(0.55,0.95,lane)*smoothstep(0.0,0.15,flow)*(1.0-smoothstep(0.35,1.0,flow));
+            float footprint=max(length(dp1),length(dp2));
+            streams=line*steep*wet*(1.0-smoothstep(0.08,0.4,footprint));
+            rgb*=1.0-0.25*streams;
+            film=max(film,streams);
+        }
+        if(film>0.0&&eyeDistance>1e-6){
+            vec3 V=toEye/eyeDistance;
+            // Water fills the fine relief, so the film follows the smoother shape.
+            vec3 NfRaw=mix(n,N,clamp(0.85*film,0.0,1.0));
+            float NfLen2=dot(NfRaw,NfRaw);
+            vec3 Nf=NfLen2>1e-12?NfRaw*inversesqrt(NfLen2):N;
+            float NoV=clamp(dot(Nf,V),0.0,1.0);
+            float fresnel=0.02+0.98*pow(1.0-NoV,5.0);
+            // A thin film never turns the land into a mirror: capped, and a
+            // porous surface holds less on top.
+            fresnel=min(fresnel,mix(0.35,0.75,film));
+            vec3 R=reflect(-V,Nf);
+            vec3 skyReflection=hazeColor(normalize(vec3(R.x,abs(R.y)+0.05,R.z)));
+            // The reflection replaces part of what is under it (energy kept).
+            float reflectAmount=fresnel*film*(1.0-0.45*porosity);
+            rgb=mix(rgb,skyReflection,reflectAmount);
+            vec3 Hsum=V+sun.direction.xyz;
+            float Hlen2=dot(Hsum,Hsum);
+            if(Hlen2>1e-12){
+                vec3 H=Hsum*inversesqrt(Hlen2);
+                float glint=pow(max(dot(Nf,H),0.0),mix(80.0,400.0,film))*max(dot(Nf,sun.direction.xyz),0.0);
+                rgb+=sun.sunColor.rgb*sun.direction.w*glint*film*1.2;
+            }
+        }
     }
     float shimmer=max(sun.weather.y,0.0);
     if(shimmer>0.01&&sun.extra.w<=3.5){
@@ -512,6 +888,15 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+#ifdef MW34_EFFECT_LIGHTING
+    if (effects.params.w > effects.params.y && alpha >= 0.99 && sun.extra.w < 1.5 && sun.skyEye.w > 0.5 &&
+        sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
+        rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition);
+    }
+#endif
+    // Effect sprites routed here by campaign haze (#892): the same fade and
+    // fireball brightness as d3d_scene.frag's MW34_SOFT_EDGES variant.
+    applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
     result = vec4(rgb, alpha);
 }
 

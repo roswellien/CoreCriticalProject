@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <vector>
 #include "gamez/zclass/visual_distance.h"
 
 #include "gamez/zclass/cls_node.h"
@@ -12,9 +13,14 @@
 namespace zcls {
 
 struct Camera;
+class WalkSkyScope;
 
 Node* camera_create();                                             // 0x004f32e0
 int camera_set_world(Node* node, Node* world);                     // 0x004f3560  data +0
+// [0x005ea53c], which nothing reads (0 at load); its setter 0x004f3540 the lab view calls with HWCardFlag (the
+// engine's camera_set_5ea53c hook, left unwired: no effect). Ported for preservation.
+int32_t& camera_unread_word();
+void camera_set_unread_word(int32_t v);                            // 0x004f3540
 // The camera's zone list (+0x1e4) from `zone` (count, then up to three ids),
 // +0x1e0 set: only when it has a count and no 0xff ("all"); else as it was.
 int camera_set_zone(Node* node, const uint8_t zone[4]);            // 0x004f6c80
@@ -38,6 +44,15 @@ int camera_set_listener(Node* node, int32_t on);                   // 0x004f3430
 int camera_set_flag8(Node* node, bool on);                         // 0x004f34c0
 int camera_set_horizon(Node* node, Node* horizon);                 // 0x004f4090  EDX horizon
 int camera_set_horizon_xz(Node* node, Node* horizon);              // 0x004f4100
+// The script commands' (ported for preservation; the engine's entries are null): CameraSetDynamicLOD,
+// CameraSetObjectHSETest, CameraGetTranslate, CameraGetClip, and the two getters under the camera commands.
+void camera_set_dynamic_lod(int32_t on, float distance);          // 0x004f32a0  ECX on
+int camera_set_object_hse_test(int32_t on);                        // 0x004f3550  ECX on
+int camera_get_translate(Node* node, float* x, float* y, float* z);  // 0x004f39d0
+int camera_get_clip(Node* node, float* near_clip, float* far_clip);  // 0x004f3b00
+int camera_get_fov(Node* node, float* h, float* v);                // 0x004f3d00
+int camera_get_lod_scale(Node* node, float* f);                    // 0x004f3f70
+int camera_walk_zone(uint32_t* out);                               // 0x004f6c70: the walk's zone, as drawn
 
 // The camera's world matrix, position, view direction and euler angles, the
 // view matrix (0x00520b00), its planes and frustum points. `offset` moves it
@@ -71,6 +86,7 @@ struct SceneWalk {
   void reset();
 
   Camera* camera = nullptr;        // 0x0060bb9c  the camera being drawn
+  const WalkSkyScope* sky_scope = nullptr;
   uint32_t zone = 0;               // 0x0060bb98  its zone list, as drawn
   int32_t lod_dynamic = 0;         // 0x005ea51c  CameraSetDynamicLOD
   float lod_target = 0.04f;        // 0x005ea520  frame time to hold
@@ -136,6 +152,10 @@ int pick_cells_virtual(Node* world, Camera* camera);  // 0x004f61b0
 int render_cells(Node* world, Node* camera_node, Camera* camera);  // 0x004f6720
 int render_world_children(Node* world);            // 0x004f6c00
 int render_scene(Node* world, Node* camera_node, Camera* camera);  // 0x004f6c50
+// Marks a node's whole subtree so its world caches and culling bounds are
+// rebuilt on the next walk. Photo mode uses it when it borrows a camera
+// follower's pose without queuing the usual changed-node updates.
+void mark_subtree_stale(Node* node);
 void horizon_follow();                             // 0x004f6d40
 // 0x004f73f0 (ECX camera node, EDX node; hw): one subtree through the camera,
 // in a scene of its own (the cockpit and the arms over the world). The
@@ -149,5 +169,20 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
 // its light (first hit, kind 0x40000 left out) meets something.
 int camera_draw_flares(Camera* camera, int32_t from);
 int render_world(Node* camera_node, int32_t after);  // 0x004f7030 ECX camera node, EDX
+
+// Ours (#485, docs/fixed-step.md): the part of render_world's set-up that the
+// simulation reads afterward, without drawing: the camera's matrices and world
+// position (camera_update), the horizon moved to it, and the zone list the
+// weapons' casts start from. Run after each fixed step for the cameras the
+// last draw drew, from their exact places, as the original's draw after each
+// of its frames did; the draws themselves, from blended places, are undone.
+void camera_prepare(Node* camera_node);
+// The cameras render_world drew since this was last emptied, in the order
+// first drawn (interp's apply empties it at each draw).
+std::vector<Node*>& rendered_cameras();
+// A camera render_world would draw: a camera with a world and a window that
+// has area (skip_camera_with_empty_window's check, quiet, and stricter: a
+// camera without a window or a world, which a draw would fault on, is no).
+bool camera_would_draw(Node* camera_node);
 
 }  // namespace zcls

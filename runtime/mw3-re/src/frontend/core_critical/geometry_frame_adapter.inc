@@ -8,6 +8,91 @@ cc::geometry::Statistics geometry_statistics() const override {
 void note_cpu_model_geometry() override {
   ++geometry_statistics_.unsupported_models;
 }
+std::shared_ptr<const cc::geometry::DetailSlot>
+detailed_model_slot(const char *node_name, const float *positions, uint32_t position_count,
+                    uint32_t polygon_count, std::uintptr_t node_id) const override {
+  if (terrain_detail_.empty())
+    return {};
+  auto slot = terrain_detail_.find(node_name, positions, position_count, polygon_count, node_id);
+  if (slot)
+    ++terrain_detail_models_;
+  return slot;
+}
+
+void measure_native_terrain(const cc::geometry::Resource &source,
+                            float near_plane, float far_plane,
+                            const std::vector<cc::geometry::Material> &materials,
+                            const ::platform::prepared::Matrix &camera,
+                            const ::platform::prepared::Matrix &world) {
+  for (std::size_t range_index = 0; range_index < source.ranges.size(); ++range_index) {
+    const int handle = materials[range_index].texture;
+    if (handle < 0)
+      continue;
+    const auto &texture = textures_.at(handle);
+    if (texture.group_load_epoch != group_load_epoch_ || texture.surface_key.hash == 0)
+      continue;
+    const auto &range = source.ranges[range_index];
+    std::size_t polygon_index = range.polygon;
+    for (auto index = range.first; index < range.first + range.count; index += 3) {
+      if (polygon_index < source.polygon_spans.size() &&
+          index == source.polygon_spans[polygon_index].end_index)
+        ++polygon_index;
+      // Reversed GameZ corners flip fans and odd strips. The alternating
+      // triangle order cancels that flip for an even strip.
+      const bool even_strip = polygon_index < source.polygon_spans.size() &&
+                              source.polygon_spans[polygon_index].even_strip;
+      const std::array triangle{source.indices[index],
+                                source.indices[index + (even_strip ? 1 : 2)],
+                                source.indices[index + (even_strip ? 2 : 1)]};
+      // Clip in model space using camera depth. The clipped positions can
+      // then be transformed directly with the same world matrix as the draw.
+      struct SampleVertex {
+        mw34::donor::Vec position{};
+        double depth{};
+      };
+      // Each of the two parallel depth planes can add at most one corner.
+      std::array<SampleVertex, 5> polygon{};
+      std::size_t count = triangle.size();
+      for (std::size_t corner = 0; corner < count; ++corner) {
+        const auto &vertex = source.vertices[triangle[corner]];
+        const mw34::donor::Vec position{vertex.x, vertex.y, vertex.z};
+        polygon[corner] = {position, mw34::donor::point(camera, position)[2]};
+      }
+      const auto clip = [&](float plane, bool near) {
+        if (count == 0)
+          return;
+        std::array<SampleVertex, 5> clipped{};
+        std::size_t clipped_count = 0;
+        auto previous = polygon[count - 1];
+        for (std::size_t corner = 0; corner < count; ++corner) {
+          const auto &current = polygon[corner];
+          const bool previous_inside = near ? previous.depth >= plane : previous.depth <= plane;
+          const bool current_inside = near ? current.depth >= plane : current.depth <= plane;
+          if (previous_inside != current_inside) {
+            const double fraction = (plane - previous.depth) / (current.depth - previous.depth);
+            const auto edge = mw34::donor::sub(current.position, previous.position);
+            clipped[clipped_count++] = {
+                mw34::donor::add(previous.position, mw34::donor::scale(edge, fraction)), plane};
+          }
+          if (current_inside)
+            clipped[clipped_count++] = current;
+          previous = current;
+        }
+        polygon = clipped;
+        count = clipped_count;
+      };
+      clip(near_plane, true);
+      clip(far_plane, false);
+      const auto world_position = [&](std::size_t corner) {
+        const auto position = mw34::donor::point(world, polygon[corner].position);
+        return std::array{float(position[0]), float(position[1]), float(position[2])};
+      };
+      for (std::size_t corner = 2; corner < count; ++corner)
+        terrain_albedo_.add_triangle(handle, texture.version, world_position(0),
+                                     world_position(corner - 1), world_position(corner));
+    }
+  }
+}
 
 cc::geometry::Submission
 submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
@@ -16,7 +101,9 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                       const cc::geometry::Fog &fog) override {
   VisualFloatScope preserve;
   validate_damage_tint(context);
-  if (geometry_mode_ == cc::geometry::Mode::legacy)
+  const bool detail_on_gpu_models =
+      context.draw_only_detail && renderer_ && renderer_->gpu_models();
+  if (geometry_mode_ == cc::geometry::Mode::legacy && !detail_on_gpu_models)
     return cc::geometry::Submission::unsupported;
   // Prepared replacements must retain their selected visual until their
   // deformation path joins this same early boundary in the next slice.
@@ -45,8 +132,15 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   };
   const auto camera = matrix(context.model_to_camera),
              world = matrix(context.model_to_world);
+  // Both modern emitters bypass append_draw, so sample the owned native
+  // triangles at their common handoff. Fallback draws still measure via TL.
+  if (lighting_.enabled && measuring_terrain_albedo())
+    measure_native_terrain(*source, std::max(context.near_z, context.clip_near),
+                           context.far_z, materials, camera, world);
+  const auto headlight_lenses = capture_headlight_lenses(context);
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
-    emit_reference_geometry(*source, materials, context, camera, world, fog, admissions);
+    emit_reference_geometry(*source, materials, context, camera, world, fog, admissions, true,
+                            headlight_lenses);
     ++geometry_statistics_.submitted_models;
     return cc::geometry::Submission::submitted;
   }
@@ -121,6 +215,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     draw.push.mode[3] = 0x80000000U; // Modern two-sided normal orientation.
     draw.scissor = producer_scissor();
     apply_fixture_observation(draw, capture_fixture_range(*source, context, range, material.texture));
+    if ((material.color >> 24) == 255)
+      apply_headlight_lens_payload(draw, headlight_lenses);
     scene_.order.push_back({false, unsigned(scene_.draws.size())});
     scene_.draws.push_back(std::move(draw));
   }

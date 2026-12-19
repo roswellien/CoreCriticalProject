@@ -5,6 +5,7 @@
 // Direct3D frame through weather_tick. Original file unknown: between
 // zTwoD\twod_wintext.cpp and zEntity\zent_init.cpp (0x005a5310..0x005a6860).
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "gamez/ztwod/twod.h"
@@ -39,17 +40,6 @@ struct WeatherStreak {
   int32_t shown = 0;                       // +0x1c  1 once set (the draw's 1-pixel offset)
 };
 
-// What the weather manager's objects share (ours; the exe shares the code):
-// a draw 0x005a5360 that calls +0x7c once for each of the manager's rects,
-// with +0x34 pointing at that rect.
-class ManagerObject : public Object2D {
- public:
-  using Object2D::Object2D;
-  void draw() override;                 // +0x04  0x005a5360
-  virtual void draw_in_rect() = 0;      // +0x7c
-  const Rect* rect = nullptr;           // +0x34  the rect drawn into (the manager's)
-};
-
 // The screen tint (vtable 0x005d0290, 0x48 bytes): the manager's +0x28,
 // hidden; the animations' event 36 shows it for a frame (0x005a6620).
 class ScreenTint : public ManagerObject {
@@ -63,7 +53,7 @@ class ScreenTint : public ManagerObject {
 // The base (vtable 0x005d0528, 0x98 bytes).
 class Weather : public ManagerObject {
  public:
-  explicit Weather(int32_t particles);  // 0x005a5470
+  explicit Weather(int32_t particles, std::optional<uint32_t> private_seed = std::nullopt);  // 0x005a5470
   ~Weather() override;                  // 0x005a5640
   void draw_in_rect() override;         // +0x7c  0x005a57d0: the particles
   void reset(int32_t i);                // 0x005a56e0: a fresh random place, both buffers
@@ -94,13 +84,23 @@ class Weather : public ManagerObject {
 
   std::vector<uint16_t> ramp_pixels;     // the image's planes (FIX (A): zeroed)
   std::vector<uint8_t> ramp_alpha;
+
+ protected:
+  bool has_private_seed() const noexcept { return private_rand_.has_value(); }
+
+ private:
+  int32_t rnd();
+  std::optional<uint32_t> private_rand_;
 };
 
 // Rain (vtable 0x005d0660): 0x005a60a0.
 class Rain : public Weather {
  public:
-  explicit Rain(int32_t particles);  // 0x005a60a0
+  explicit Rain(int32_t particles, std::optional<uint32_t> private_seed = std::nullopt);  // 0x005a60a0
   void update(float dt) override;    // +0x24  0x005a6110
+
+ private:
+  WeatherClock private_clock_;
 };
 
 // Snow (vtable 0x005d05e0): 0x005a5ad0.
@@ -112,16 +112,35 @@ class Snow : public Weather {
 
 // The weather manager [0x00736328]: a Layer with two rects (+0x10, +0x14),
 // set each frame (0x005a6790), the 2D text target (+0x18, zvid's) and the
-// screen tint (+0x28). Its five texts (+0x70) are not ported.
+// screen tint (+0x28) and five screen waves (+0x70, Ripples placed by the
+// animations' event 37 and shown for a frame).
 struct WeatherLayer : Layer {
   WeatherLayer();  // 0x005a4590, at static init
   const Rect* rects[2] = {};
   ScreenTint tint;
+  Ripple waves[5];
+  int32_t wave_count = 0;  // +0x1ec  this frame's, cleared by the update
 };
 WeatherLayer& weather_layer();
 void weather_tint(uint16_t colour, double alpha);  // 0x005a6730 -> 0x005a6620
+// 0x005a6760 -> 0x005a6650: the next wave placed and shown for this frame;
+// past the fifth, the fifth again.
+void weather_wave(int32_t x, int32_t y, int32_t inner, int32_t outer, int32_t amplitude, float wavelength, float phase);
+// Ours (#950, docs/fixed-step.md): with the fixed simulation step the
+// animations set the tint once a 1/30 s step, but the layer updates once a
+// drawn frame and the original hides the tint after one update, so only the
+// first frame drawn after each step showed it (a 30 Hz strobe). Held, the tint
+// stays shown until the next step begins (weather_tint_step_begin), so every
+// frame drawn between two steps shows the step's tint. Not held, it is the
+// original's one update.
+void weather_hold_tint_until_step(bool hold);
+// The start of a fixed step: a held tint the last step set is hidden, so the
+// step's animations decide again whether it shows.
+void weather_tint_step_begin();
 void weather_rect(int32_t i, const Rect* r);  // 0x005a6790 -> 0x005a66b0: i < 2 only
 void weather_tick(float dt);                  // 0x005a67c0 -> 0x005a6600: the layer's update
+// Ours (#781): draw frozen weather streaks without motion, resets, swaps or clock mutation.
+void weather_draw_photo();
 
 // What the update asks of the engine. Unset: zClass's (the camera node's
 // world place and angles, 0x004ed530 / 0x004ed5d0) and the display's rect

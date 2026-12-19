@@ -5,6 +5,7 @@
 
 #include "mech3/controls_menu.h"
 #include "mech3/menu_widgets.h"
+#include "mech3/mp_version.h"
 
 // The multiplayer connection screen (docs/multiplayer-port.md, piece 9b):
 // MULTIPLAYER_DIALOG of the main menu's dialog.zrd, the Multiplayer State's
@@ -25,10 +26,6 @@ struct MultiplayerSetup {
 MultiplayerSetup& multiplayer_setup();
 // Ours, for the checks (--click-sessions): how many games the connection screen's list shows now.
 int32_t connect_sessions_listed();
-
-// The game's version in a session's second word ([0x005e55e8]): a join to a
-// host with another one is refused (0xfdd, 0xfde).
-constexpr uint32_t kGameVersion = 0x28;
 
 // Ours: the versions the two games' sessions carry, by name, so a join to the
 // other game's host says which game it is (MW3 1.2's constant 0x28; Pirate's
@@ -120,10 +117,10 @@ class ConnectScreen : public MenuScreen {
   void chosen();                     // 0x00495410: a game chosen, JOIN for a joinable one
   void take_pilot(Handle pilot, const char* name);  // 0x00494920: its name, the lists, the reset
   void forget_kind();                // 0x004949d0
-  // Ours (Owen): the one connection connected and the LAN searched when the
+  // Ours: the one connection connected and the LAN searched when the
   // screen opens, no CONNECT or FIND needed.
   void search_lan();
-  // Ours (piece 9c, Owen's "level 1": plain addresses, a copy button, the
+  // Ours (piece 9c, "level 1": plain addresses, a copy button, the
   // forward line): the host's addresses under the host setup, from the
   // platform's UPnP, refreshed each half second.
   void show_reach();
@@ -133,7 +130,7 @@ class ConnectScreen : public MenuScreen {
     explicit ModsTab(Engine& e) : btn(e, 9) {}
     ShellButton btn;
     ztwod::Text line;
-    // The tab's hover line (Owen, 2026-11-11: every button says what a press does), two rows under the addresses.
+    // The tab's hover line (2026-11-11: every button says what a press does), two rows under the addresses.
     ztwod::Text hint, hint2;
     bool hinted = false;
   };

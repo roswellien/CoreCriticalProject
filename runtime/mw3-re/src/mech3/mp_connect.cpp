@@ -8,6 +8,7 @@
 #include "gamez/znetwork/znet_session.h"
 #include "gamez/zutil/zutl_msgdll.h"
 #include "upgrades/mods/ia_mods_menu.h"
+#include "upgrades/mods/entry_run.h"
 #include "upgrades/mods/screen_fit.h"
 
 namespace mech3 {
@@ -38,6 +39,47 @@ void set_labels(ztwod::Control& c, const char* text) {
 void set_enabled(ztwod::Control& c, int32_t on) {
   c.enabled = on;
   c.refresh();  // +0x80
+}
+
+void show_join_refusal(Engine& e, znet::RefusalReason reason) {
+  if (reason == znet::RefusalReason::kDuplicateName) {
+    e.message_box(0x30, 0x2a8, 0x2a9);  // "Your name is already in use."
+    return;
+  }
+  const char* text = "Could not join the session.";
+  switch (reason) {
+    case znet::RefusalReason::kIncompatibleProtocol:
+      text = "This server uses an incompatible network protocol.";
+      break;
+    case znet::RefusalReason::kFull:
+      text = "This session is full.";
+      break;
+    case znet::RefusalReason::kLocked:
+      text = "This session is locked.";
+      break;
+    case znet::RefusalReason::kInvalidName:
+      text = "Your pilot name is invalid.";
+      break;
+    case znet::RefusalReason::kAlreadyRegistered:
+      text = "You are already registered in this session.";
+      break;
+    case znet::RefusalReason::kInvalidState:
+      text = "The server rejected the join request.";
+      break;
+    case znet::RefusalReason::kTimeout:
+      text = "Timed out while joining the session.";
+      break;
+    case znet::RefusalReason::kDisconnected:
+      text = "Disconnected from the server while joining.";
+      break;
+    case znet::RefusalReason::kRejected:
+      text = "The server refused the join request.";
+      break;
+    case znet::RefusalReason::kNone:
+    case znet::RefusalReason::kDuplicateName:
+      break;
+  }
+  e.message_box_plain(0x30, 0x2a8, text);
 }
 }  // namespace
 
@@ -138,7 +180,8 @@ ConnectScreen::ConnectScreen(Engine& e, Handle s)
   const Handle a = e.video_back_buffer();
   e.render_set_target2(e.video_target(), e.video_buffer_d90(), e.video_buffer_da0(), a);
   const bool moving = !e.fast_menu();
-  if (load_from(e.main_menu_definition(), "MULTIPLAYER_DIALOG", moving)) {
+  const bool bake_menu = bake_fast_menu();  // ours (#552): live layers only for ready HD presentation
+  if (load_from(e.main_menu_definition(), "MULTIPLAYER_DIALOG", moving || !bake_menu)) {
     zimg::Texture* img = nullptr;
     uint8_t bg_moving = 0;
     e.main_menu_background(&img, &bg_moving);
@@ -152,7 +195,7 @@ ConnectScreen::ConnectScreen(Engine& e, Handle s)
     bind_primitive(&lines1, "LINES1");
     bind_primitive(&lines2, "LINES2");
     bind_button(&cancel_btn, "CANCEL_BUTTON");
-    if (!moving) {
+    if (bake_menu) {
       bake();
       remove(&background);
       remove(&lines1);
@@ -234,7 +277,10 @@ void ConnectScreen::update(float dt) {
   const bool over = cursor && !(t.btn.flags & ztwod::kHidden) && t.btn.hit(cursor->get_x(), cursor->get_y());
   if (over == t.hinted) return;
   t.hinted = over;
-  const auto lines = over ? mods_note_lines("Play multiplayer with mods. The game starts again to load them. Everyone needs the same mods.",
+  const char* note = launcher_run().enabled && !launcher_run().mounted.empty()
+      ? "Play multiplayer with mods. These mods are on now. Everyone needs the same mods."
+      : "Play multiplayer with mods. The game starts again to load them. Everyone needs the same mods.";
+  const auto lines = over ? mods_note_lines(note,
                                             [&](const std::string& s) { return mods_text_fits(s, &t.hint, 420, 90); })
                           : std::pair<std::string, std::string>{};
   mods_text_say(t.hint, lines.first);
@@ -354,27 +400,44 @@ void ConnectScreen::join() {
   focus(0);
   znet::GameInfo g;
   const int32_t sel = sessions.selected;
-  znet::game_info(sel, &g);
+  if (!znet::game_info(sel, &g)) return;
   if (g.user[3] == 3) return;  // locked
   name = trimmed(player_name.get_text());
   g.index = sel;
   if (znet::open_join(g) < 0) {
+    const znet::RefusalReason reason = znet::last_refusal();
+    znet::close_session();
     timer = 0;
+    show_join_refusal(e, reason);
     return;
   }
-  if (g.user[1] != kGameVersion) {
+  znet::GameInfo joined;
+  const bool have_joined = znet::game_info(-1, &joined);
+  const bool dedicated = znet::is_dedicated_session();
+  if (dedicated && have_joined && joined.user[3] == 3) {
+    znet::close_session();
+    timer = 0;
+    show_join_refusal(e, znet::RefusalReason::kLocked);
+    return;
+  }
+  const uint32_t session_version = (dedicated && have_joined) ? joined.user[1] : g.user[1];
+  if (session_version != kGameVersion) {
+    if (dedicated) {
+      znet::close_session();
+      timer = 0;
+    }
     // Ours: the other game's host named, where the exe says older or newer.
-    if (const char* other = game_of_version(g.user[1])) {
+    if (const char* other = game_of_version(session_version)) {
       std::printf("mw3: join refused: the host's game is %s\n", other);
       e.message_box_plain(0x30, 0x2a8, std::string("This game is ") + other + ". It can't be joined from here.");
+    } else {
+      std::printf("mw3: join refused: the host's version %#x, ours %#x\n", session_version, kGameVersion);
+      e.message_box(0x30, 0x2a8, session_version < kGameVersion ? 0xfdd : 0xfde);
+    }
+    if (!dedicated) {
       e.pop_state(1);
       e.network_set(0);
-      return;
     }
-    std::printf("mw3: join refused: the host's version %#x, ours %#x\n", g.user[1], kGameVersion);
-    e.message_box(0x30, 0x2a8, g.user[1] < kGameVersion ? 0xfdd : 0xfde);
-    e.pop_state(1);
-    e.network_set(0);
     return;
   }
   znet::enum_players();  // 0x005885c0: the session's players
@@ -384,13 +447,19 @@ void ConnectScreen::join() {
       e.message_box(0x30, 0x2a8, 0x2a9);  // "Your name is already in use."
       return;
     }
-  if (znet::create_player(name.c_str())) {
-    connect(false);
-    multiplayer_setup().team_play = 0;
-    team = 0;
-    multiplayer_setup().max_players = static_cast<int32_t>(g.max_players);
-    e.multiplayer_page(state, 2, 1);  // 0x0049cb00: the lobby
+  if (!znet::create_player(name.c_str())) {
+    const znet::RefusalReason reason = znet::last_refusal();
+    znet::close_session();
+    timer = 0;
+    show_join_refusal(e, reason);
+    return;
   }
+  connect(false);
+  multiplayer_setup().team_play = 0;
+  team = 0;
+  multiplayer_setup().max_players =
+      static_cast<int32_t>((dedicated && have_joined) ? joined.max_players : g.max_players);
+  e.multiplayer_page(state, 2, 1);  // 0x0049cb00: the lobby
 }
 
 // Mech3.exe 1.2 @ 0x00495600: a game named NEW_SESSION_NAME (none: 0x2aa),
@@ -421,13 +490,15 @@ void ConnectScreen::host() {
     e.network_hosting(true);  // ours (piece 9c): the port opened on the router
     connect(false);
     e.multiplayer_page(state, 2, 1);  // 0x0049cb00: the lobby
+  } else if (znet::session().open) {
+    znet::close_session();
   }
 }
 
 // Mech3.exe 1.2 @ 0x004957c0 (TCP/IP's branch): FIND GAME searches at the
 // address (blank: the LAN) and becomes Stop Search, which ends the search
 // and the connection (the screen reset). FIX (bug): no connection, nothing
-// (the exe read it unchecked). Ours (Owen's join by address while the LAN is
+// (the exe read it unchecked). Ours (the join by address while the LAN is
 // searched): Stop Search with another address searches there instead.
 void ConnectScreen::find() {
   if (!conn || conn->kind != 2) return;
@@ -462,6 +533,12 @@ void ConnectScreen::chosen() {
 // Mech3.exe 1.2 @ 0x00494920: the pilot's name, "<name>'s Game" (0x29b),
 // the providers and the limits; the reset. Ours: then the LAN searched.
 void ConnectScreen::take_pilot(Handle p, const char* pilot_name) {
+  // The main menu constructs this screen before a launcher run chooses MP.
+  if (mods_tab) {
+    const std::string line = mp_mods_line(mods_menu_write_dir());
+    mods_text_say(mods_tab->line, line);
+    std::printf("mw3: multiplayer open, %s\n", line.c_str());
+  }
   pilot = p;
   connections.fill();
   if (p && pilot_name) {

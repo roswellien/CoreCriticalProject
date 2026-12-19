@@ -327,8 +327,8 @@ Distribution status: <what is permitted to share; local-only inputs excluded>
 ```
 
 Keep original media, generated game code and local donor-derived experiments
-out of Git and public pack delivery. A conversion does not change distribution
-eligibility; follow the project's [distribution policy](legal.md).
+out of Git. Finished packs may include original or derived assets and may be
+shared publicly; see the project's [distribution policy](legal.md).
 
 ## Original and upgraded appearances (development contract)
 

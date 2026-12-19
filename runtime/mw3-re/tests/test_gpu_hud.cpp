@@ -7,8 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -16,13 +19,17 @@
 #include <unistd.h>
 #endif
 
+#include "crt/msvc_rand.h"
 #include "frontend/sdl/gpu_hud.h"
+#include "platform/rgb565.hpp"
+#include "frontend/sdl/hud_selection_adapter.h"
 #include "frontend/sdl/sdl_input.h"
-#include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_twod_host.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zrender/zrndr_blur.h"
+#include "gamez/zrender/zrndr_prim2d.h"
 #include "gamez/zrender/zrndr_ripple.h"
 #include "gamez/zrender/zrndr_span.h"
 #include "gamez/zrender/zrndr_tint.h"
@@ -31,7 +38,9 @@
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "gamez/zvideo/zvid_format.h"
 #include "mech3/app_engine.h"
+#include "mech3/hud.h"
 #include "platform/prepared_hud.h"
+#include "upgrades/hud/hud_records.h"
 
 namespace {
 int random_calls = 0;
@@ -142,11 +151,12 @@ class Recorder : public sdlfe::FrameRenderer {
   void prepare_canvas_textures(const std::vector<int32_t>&) override {
     if (preflight_throws) throw std::runtime_error("Synthetic HUD preflight failure");
   }
-  void viewport(int* a, int* b, int* c, int* d) const override {
+  bool viewport(int* a, int* b, int* c, int* d) const override {
     *a = x;
     *b = y;
     *c = w;
     *d = h;
+    return true;
   }
   void set_viewport(int a, int b, int c, int d) override {
     require(flushed, "HUD changed viewport before flushing world draws");
@@ -178,6 +188,782 @@ class Recorder : public sdlfe::FrameRenderer {
   void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
   void present() override {}
 };
+class GeometryObserver : public zrndr::DrawObserver {
+  public:
+    bool accept = true;
+    unsigned pixels = 0, lines = 0, circles = 0;
+    bool saw_dash = false;
+    void image(const zimg::Texture *, int32_t, int32_t, uint16_t,
+               const zrndr::BlitRect *) override {}
+    void pixel(const uint16_t *, uint16_t) override { ++pixels; }
+    void span(const uint16_t *, uint32_t, uint16_t) override {}
+    void framebuffer_write(const void *, const char *) override {}
+    bool line(int32_t, int32_t, int32_t, int32_t, uint16_t, const int32_t *,
+              int32_t dash) override {
+        ++lines;
+        saw_dash = saw_dash || dash == 37;
+        return accept;
+    }
+    bool circle(int32_t, int32_t, int32_t, uint16_t, const int32_t *) override {
+        ++circles;
+        return accept;
+    }
+};
+// The geometry checks point the process-wide render target, coverage plane and draw observer at
+// local buffers and change the FP rounding mode. A failing require() throws, so restore all of it
+// on unwind too; otherwise later checks would run against freed buffers and fail for the wrong
+// reason.
+class RenderStateGuard {
+  public:
+    RenderStateGuard()
+        : target_(zrndr::target2d()), cover_(zrndr::layer_cover()),
+          observer_(zrndr::draw_observer()), rounding_(std::fegetround()) {}
+    ~RenderStateGuard() {
+        zrndr::set_draw_observer(observer_);
+        zrndr::target2d() = target_;
+        zrndr::layer_cover() = cover_;
+        std::fesetround(rounding_);
+    }
+    RenderStateGuard(const RenderStateGuard &) = delete;
+    RenderStateGuard &operator=(const RenderStateGuard &) = delete;
+
+  private:
+    zrndr::Target2D target_;
+    std::remove_reference_t<decltype(zrndr::layer_cover())> cover_;
+    zrndr::DrawObserver *observer_;
+    int rounding_;
+};
+void geometry_canvas_checks() {
+    const RenderStateGuard render_state;
+    crt::PhotoFrameRandom random_scope;
+    constexpr int width = 640, height = 480, pitch_pixels = 648;
+    const size_t count = pitch_pixels * height;
+    const auto saved_target = zrndr::target2d();
+    const auto saved_cover = zrndr::layer_cover();
+    const int32_t clip[4]{30, 25, 400, 350};
+    const int32_t points[]{10, 20, 200, 130, 500, 410, 60, 70};
+    auto paint = [&] {
+        zrndr::line16(10, 15, 180, 42, 0xffff);
+        zrndr::line16(600, 400, -20, 7, 0x07e0);
+        zrndr::line16(91, 91, 91, 91, 0xf800);
+        zrndr::line16_dashed(10, 100, 550, 250, 0x001f, 37);
+        zrndr::line16_dashed(510, 470, 400, 3, 0xffe0, 7);
+        zrndr::line16_clipped(clip, -40, 10, 500, 250, 0xffff);
+        zrndr::line16_clipped(clip, -20, 10, -10, 300, 0x07e0);
+        zrndr::line16_list(points, 3, clip, 0x7bef);
+        zrndr::circle16(320, 240, 98, 0x07ff, nullptr);
+        zrndr::circle16(29, 30, 43, 0xf81f, clip);
+        zrndr::circle16(10, 10, 0, 0xffff, nullptr);
+    };
+    for (bool coverage : {false, true}) {
+        std::vector<uint16_t> initial(count), initial_colours(count);
+        std::vector<uint8_t> initial_alpha(count);
+        for (size_t i = 0; i < count; ++i) {
+            initial[i] = uint16_t(i * 17 + 0x1234);
+            initial_colours[i] = uint16_t(i * 31);
+            initial_alpha[i] = uint8_t(i % 254 + 1);
+        }
+        auto baseline = initial, baseline_colours = initial_colours;
+        auto baseline_alpha = initial_alpha;
+        auto target = [&](auto &pixels, auto &alpha, auto &colours) {
+            zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), width, height,
+                                 pitch_pixels * 2, 6};
+            zrndr::layer_cover() = {coverage ? alpha.data() : nullptr, colours.data(), 0xf81f};
+        };
+        target(baseline, baseline_alpha, baseline_colours);
+        paint();
+        for (bool accept : {false, true}) {
+            auto observed = initial, observed_colours = initial_colours;
+            auto observed_alpha = initial_alpha;
+            target(observed, observed_alpha, observed_colours);
+            GeometryObserver observer;
+            observer.accept = accept;
+            zrndr::set_draw_observer(&observer);
+            paint();
+            zrndr::set_draw_observer(nullptr);
+            require(std::memcmp(baseline.data(), observed.data(), count * sizeof(uint16_t)) == 0 &&
+                        baseline_alpha == observed_alpha && baseline_colours == observed_colours,
+                    "Geometry observation changed CPU canvas, pitch padding or layer coverage");
+            require(observer.lines > 0 && observer.circles == 2 && observer.saw_dash &&
+                        (accept ? observer.pixels == 0 : observer.pixels > 0),
+                    "Geometry hooks lost primitives, dash parameter or pixel suppression");
+            zrndr::set_draw_observer(&observer);
+            const auto pixels_before = observer.pixels;
+            zrndr::pixel16(2, 2, 0xffff);
+            zrndr::set_draw_observer(nullptr);
+            require(observer.pixels == pixels_before + 1,
+                    "Geometry scope leaked pixel suppression");
+        }
+        // Final escaped/collapsed native line16_clipped endpoints must decline geometry without
+        // suppressing native pixel notifications, and c0 & c1 rejects must never reach the hook.
+        const int32_t edge_clip[4]{20, 20, 80, 70};
+        auto edge_paint = [&] {
+            zrndr::line16_clipped(edge_clip, 19, 25, 19, 65, 0xffff);
+            zrndr::line16_clipped(edge_clip, 0, 19, 400, 24, 0x07e0);
+            zrndr::line16_clipped(edge_clip, 15, 25, 25, 15, 0xf800);
+        };
+        auto edge_baseline = initial, edge_baseline_colours = initial_colours;
+        auto edge_baseline_alpha = initial_alpha;
+        target(edge_baseline, edge_baseline_alpha, edge_baseline_colours);
+        edge_paint();
+        auto edge_observed = initial, edge_observed_colours = initial_colours;
+        auto edge_observed_alpha = initial_alpha;
+        target(edge_observed, edge_observed_alpha, edge_observed_colours);
+        GeometryObserver edge_observer;
+        edge_observer.accept = true;
+        zrndr::set_draw_observer(&edge_observer);
+        edge_paint();
+        zrndr::set_draw_observer(nullptr);
+        require(std::memcmp(edge_baseline.data(), edge_observed.data(), count * sizeof(uint16_t)) ==
+                        0 &&
+                    edge_baseline_alpha == edge_observed_alpha &&
+                    edge_baseline_colours == edge_observed_colours,
+                "Escaped/collapsed line16_clipped changed CPU canvas or layer coverage");
+        require(edge_observer.lines == 0 && edge_observer.pixels == 22,
+                "Rejected, escaped or collapsed line16_clipped reached hook or suppressed pixels");
+    }
+    // Noisy interference must retain both its pixel notifications and its RNG consumption.
+    std::vector<uint16_t> baseline(count), observed(count);
+    auto noisy = [&](auto &pixels, zrndr::DrawObserver *observer) {
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), width, height,
+                             pitch_pixels * 2, 6};
+        zrndr::layer_cover() = {};
+        zrndr::set_draw_observer(observer);
+        crt::msvc_srand(0x926);
+        zrndr::line16_noisy(10, 30, 200, 150, 0xffff, .3f, clip);
+        zrndr::circle16_noisy(320, 240, 35, 0x07e0, .3f, nullptr);
+        zrndr::set_draw_observer(nullptr);
+        return crt::msvc_rand_state();
+    };
+    GeometryObserver observer;
+    const auto expected_random = noisy(baseline, nullptr);
+    require(noisy(observed, &observer) == expected_random && baseline == observed &&
+                observer.pixels > 0 && observer.lines == 0 && observer.circles == 0,
+            "Noisy primitives entered geometry hooks or changed native pixels/RNG");
+    zrndr::target2d() = saved_target;
+    zrndr::layer_cover() = saved_cover;
+}
+void geometry_drawing_checks() {
+    const RenderStateGuard render_state;
+    constexpr int width = 120, height = 100;
+    std::vector<uint16_t> canvas(width * height, 0xf81f);
+    const auto saved_target = zrndr::target2d();
+    Recorder recorder;
+    sdlfe::HudOptions options;
+    options.mode = "core-critical";
+    options.text = false;
+    sdlfe::GpuHud hud(recorder, options);
+    auto begin = [&] {
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, width * 2,
+                             6};
+        hud.begin(canvas.data(), width, height, width * 2, 300);
+    };
+    const int32_t clip[4]{20, 20, 80, 70};
+    begin();
+    zrndr::line16_clipped(clip, 10, 35, 75, 60, 0xffff);
+    zrndr::circle16(75, 50, 20, 0x07e0, clip);
+    require(hud.frame_stats().lines == 1 && hud.frame_stats().circles == 1 &&
+                hud.frame_stats().points == 0 && hud.finish(),
+            "Line/circle hooks did not replace point quads");
+    bool transparent = false, opaque = false, fractional = false, saw_fan = false;
+    for (const auto &draw : recorder.draws) {
+        require((draw.primitive == platform::Primitive::kStrip ||
+                 draw.primitive == platform::Primitive::kFan) &&
+                    draw.state.texture == -1 && draw.state.blend,
+                "Geometry did not use blended untextured strips or fans");
+        saw_fan = saw_fan || draw.primitive == platform::Primitive::kFan;
+        require(draw.vertices.size() >= 3, "Geometry emitted a degenerate draw");
+        for (const auto &vertex : draw.vertices) {
+            require(vertex.sx >= 20 && vertex.sx <= 81 && vertex.sy >= 20 && vertex.sy <= 71,
+                    "Geometry escaped the inclusive clip");
+            const auto alpha = vertex.diffuse >> 24;
+            transparent = transparent || alpha == 0;
+            opaque = opaque || alpha == 255;
+            fractional = fractional || (alpha > 0 && alpha < 255);
+        }
+    }
+    require(transparent && opaque && fractional && saw_fan,
+            "Core/feather alpha, clipping interpolation or fan emission lost");
+
+    // Standalone unclipped circle: exact 3 rings, 64 segments (130 vertices per ring),
+    // radial distances, alpha and exact cardinal bbox.
+    recorder.draws.clear();
+    begin();
+    zrndr::circle16(50, 50, 12, 0x07e0, nullptr);
+    require(hud.frame_stats().circles == 1 && hud.frame_stats().lines == 0 &&
+                hud.frame_stats().points == 0 && hud.finish() && recorder.draws.size() == 3,
+            "Standalone unclipped circle did not emit three rings");
+    {
+        constexpr int expected_segments = 64;
+        constexpr size_t expected_vertices = size_t(expected_segments + 1) * 2;
+        const float feather = 1.f / 3.f;
+        const float inner = 11.5f, outer = 12.5f, feather_outer = outer + feather;
+        const float expected_inner[3]{inner, inner - feather, outer};
+        const float expected_outer[3]{outer, inner, feather_outer};
+        const uint32_t expected_alpha_in[3]{255u, 0u, 255u};
+        const uint32_t expected_alpha_out[3]{255u, 255u, 0u};
+        float min_x = 120.f, max_x = 0.f, min_y = 100.f, max_y = 0.f;
+        for (size_t ring = 0; ring < 3; ++ring) {
+            const auto &draw = recorder.draws[ring];
+            require(draw.primitive == platform::Primitive::kStrip &&
+                        draw.vertices.size() == expected_vertices,
+                    "Unclipped circle ring primitive or vertex count changed");
+            for (size_t i = 0; i < draw.vertices.size(); ++i) {
+                const auto &v = draw.vertices[i];
+                const float dist = std::hypot(v.sx - 50.5f, v.sy - 50.5f);
+                const float target_r = (i & 1) ? expected_outer[ring] : expected_inner[ring];
+                const uint32_t target_a = (i & 1) ? expected_alpha_out[ring] : expected_alpha_in[ring];
+                require(std::abs(dist - target_r) < .001f && (v.diffuse >> 24) == target_a &&
+                            (v.diffuse & 0xffffffu) == 0x0000ff00u,
+                        "Unclipped circle ring radius, alpha or green channel changed");
+                min_x = std::min(min_x, v.sx);
+                max_x = std::max(max_x, v.sx);
+                min_y = std::min(min_y, v.sy);
+                max_y = std::max(max_y, v.sy);
+            }
+        }
+        require(std::abs(min_x - (50.5f - feather_outer)) < .001f &&
+                    std::abs(max_x - (50.5f + feather_outer)) < .001f &&
+                    std::abs(min_y - (50.5f - feather_outer)) < .001f &&
+                    std::abs(max_y - (50.5f + feather_outer)) < .001f,
+                "Unclipped circle exact cardinal bounding box changed");
+    }
+    // Radius-1 circle at 1x density exercises the inner feather clamp at 0 and exact 16-segment
+    // (34 vertices/ring) cardinal bbox 48..53 around 50.5 +/- 2.5.
+    recorder.draws.clear();
+    zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, width * 2, 6};
+    hud.begin(canvas.data(), width, height, width * 2, height);
+    zrndr::circle16(50, 50, 1, 0x07e0, nullptr);
+    require(hud.frame_stats().circles == 1 && hud.frame_stats().points == 0 && hud.finish() &&
+                recorder.draws.size() == 3,
+            "Radius-1 circle did not emit three rings");
+    {
+        constexpr size_t r1_expected_vertices = size_t(16 + 1) * 2;
+        float r1_min_x = 120.f, r1_max_x = 0.f, r1_min_y = 100.f, r1_max_y = 0.f;
+        for (size_t ring = 0; ring < 3; ++ring) {
+            const auto &draw = recorder.draws[ring];
+            require(draw.primitive == platform::Primitive::kStrip &&
+                        draw.vertices.size() == r1_expected_vertices,
+                    "Radius-1 circle ring primitive or vertex count changed");
+            for (const auto &v : draw.vertices) {
+                r1_min_x = std::min(r1_min_x, v.sx);
+                r1_max_x = std::max(r1_max_x, v.sx);
+                r1_min_y = std::min(r1_min_y, v.sy);
+                r1_max_y = std::max(r1_max_y, v.sy);
+            }
+        }
+        require(std::abs(r1_min_x - 48.f) < .001f && std::abs(r1_max_x - 53.f) < .001f &&
+                    std::abs(r1_min_y - 48.f) < .001f && std::abs(r1_max_y - 53.f) < .001f,
+                "Radius-1 circle exact cardinal bounding box changed");
+        for (size_t i = 0; i < recorder.draws[1].vertices.size(); i += 2) {
+            const auto &v = recorder.draws[1].vertices[i];
+            require(std::abs(v.sx - 50.5f) < .001f && std::abs(v.sy - 50.5f) < .001f &&
+                        (v.diffuse >> 24) == 0u,
+                    "Radius-1 inner feather did not clamp cleanly to center");
+        }
+    }
+
+    // Red (0xf800) and blue (0x001f) diffuse RGB channel checks.
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(10, 20, 40, 20, 0xf800);
+    require(hud.finish() && recorder.draws.size() == 2, "Red line did not submit");
+    for (const auto &draw : recorder.draws)
+        for (const auto &v : draw.vertices)
+            require((v.diffuse & 0xffffffu) == 0x00ff0000u, "Red line RGB channels swapped");
+    recorder.draws.clear();
+    begin();
+    zrndr::circle16(50, 50, 8, 0x001f, nullptr);
+    require(hud.finish() && recorder.draws.size() == 3, "Blue circle did not submit");
+    for (const auto &draw : recorder.draws)
+        for (const auto &v : draw.vertices)
+            require((v.diffuse & 0xffffffu) == 0x000000ffu, "Blue circle RGB channels swapped");
+
+    begin();
+    require(hud.line(10, 10, 30, 10, 0xffff, nullptr, 0), "Horizontal line was rejected");
+    require(hud.finish(), "Horizontal line did not submit");
+    float top = 100, bottom = 0, left = 120, right = 0;
+    // Only this frame's last two commands: opaque core then its perimeter feather.
+    for (size_t i = recorder.draws.size() - 2; i < recorder.draws.size(); ++i)
+        for (const auto &vertex : recorder.draws[i].vertices) {
+            top = std::min(top, vertex.sy);
+            bottom = std::max(bottom, vertex.sy);
+            left = std::min(left, vertex.sx);
+            right = std::max(right, vertex.sx);
+        }
+    require(std::abs(top - (10.f - 1.f / 3)) < .0001f &&
+                std::abs(bottom - (11.f + 1.f / 3)) < .0001f &&
+                std::abs(left - (10.f - 1.f / 3)) < .0001f &&
+                std::abs(right - (31.f + 1.f / 3)) < .0001f,
+            "Line width, pixel-centre endpoints or physical feather width changed");
+
+    // Tiny/minimized output heights must clamp output_pixel_width_ to <= 1 logical pixel.
+    for (int small_output : {50, 1}) {
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, width * 2,
+                             6};
+        hud.begin(canvas.data(), width, height, width * 2, small_output);
+        require(hud.line(10, 10, 30, 10, 0xffff, nullptr, 0) && hud.finish(),
+                "Small-output line failed");
+        float s_top = 100, s_bottom = 0, s_left = 120, s_right = 0;
+        for (const auto &draw : recorder.draws)
+            for (const auto &v : draw.vertices) {
+                s_top = std::min(s_top, v.sy);
+                s_bottom = std::max(s_bottom, v.sy);
+                s_left = std::min(s_left, v.sx);
+                s_right = std::max(s_right, v.sx);
+            }
+        require(std::abs(s_top - 9.f) < .0001f && std::abs(s_bottom - 12.f) < .0001f &&
+                    std::abs(s_left - 9.f) < .0001f && std::abs(s_right - 32.f) < .0001f,
+                "Small output_height inflated stroke feather past 1 logical pixel");
+    }
+
+    // End-to-end fallback checks through zrndr::line16/circle16 + hud.finish().
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(10, 10, 30, 10, 0xf81f);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().lines == 0 &&
+                recorder.draws.empty(),
+            "Layer-erase line16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::circle16(50, 50, 8, 0xf81f, nullptr);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().circles == 0 &&
+                recorder.draws.empty(),
+            "Layer-erase circle16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::target2d().format = 5;
+    zrndr::line16(10, 10, 30, 10, 0xffff);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().lines == 0 &&
+                recorder.draws.empty(),
+            "RGB555 line16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::target2d().format = 5;
+    zrndr::circle16(50, 50, 8, 0x07e0, nullptr);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().circles == 0 &&
+                recorder.draws.empty(),
+            "RGB555 circle16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(30, 30, 30, 30, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 1 && hud.finish() &&
+                recorder.draws.size() == 1 && recorder.draws[0].vertices.size() == 4,
+            "Zero-length line16 did not emit a single point quad");
+    // Accepted strokes followed by a later framebuffer_write discard GPU draws while keeping CPU
+    // canvas and layer coverage byte-identical to no observer.
+    {
+        const auto saved_cover = zrndr::layer_cover();
+        std::vector<uint16_t> init_px(width * height, 0x1234), init_col(width * height, 0x5678);
+        std::vector<uint8_t> init_alpha(width * height, 0x40);
+        auto base_px = init_px, base_col = init_col;
+        auto base_alpha = init_alpha;
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::layer_cover() = {base_alpha.data(), base_col.data(), 0xf81f};
+        zrndr::line16(10, 10, 60, 40, 0xffff);
+        zrndr::circle16(50, 50, 12, 0x07e0, nullptr);
+        auto obs_px = init_px, obs_col = init_col;
+        auto obs_alpha = init_alpha;
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        zrndr::layer_cover() = {obs_alpha.data(), obs_col.data(), 0xf81f};
+        recorder.draws.clear();
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16(10, 10, 60, 40, 0xffff);
+        zrndr::circle16(50, 50, 12, 0x07e0, nullptr);
+        zrndr::observe_framebuffer_write(obs_px.data(), "late write after stroke");
+        require(!hud.finish() && hud.frame_stats().fallback && recorder.draws.empty() &&
+                    obs_px == base_px && obs_alpha == base_alpha && obs_col == base_col,
+                "Late framebuffer_write after accepted stroke did not discard draws cleanly");
+        zrndr::layer_cover() = saved_cover;
+    }
+
+    // FP state preservation around circle16 and clipped line16_clipped (exact arithmetic clip).
+    {
+        const int saved_round = std::fegetround();
+        auto run_fp_fixture = [&](bool observe) {
+            std::feclearexcept(FE_ALL_EXCEPT);
+            std::fesetround(FE_DOWNWARD);
+            std::feraiseexcept(FE_INVALID);
+            if (observe)
+                begin();
+            else
+                zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height,
+                                     width * 2, 6};
+            zrndr::line16_clipped(clip, 10, 40, 90, 40, 0xffff);
+            zrndr::circle16(75, 50, 20, 0x07e0, clip);
+            zrndr::circle16(50, 50, 10, 0x07e0, nullptr);
+            if (observe)
+                require(hud.finish(), "FP fixture did not submit");
+            const std::array<int, 2> state{std::fegetround(), std::fetestexcept(FE_ALL_EXCEPT)};
+            std::feclearexcept(FE_ALL_EXCEPT);
+            std::fesetround(saved_round);
+            return state;
+        };
+        const auto native_fp = run_fp_fixture(false);
+        const auto gpu_fp = run_fp_fixture(true);
+        require(native_fp[0] == FE_DOWNWARD && (native_fp[1] & FE_INVALID) != 0 &&
+                    gpu_fp == native_fp,
+                "circle16 or clipped line16_clipped polluted native FP state");
+    }
+
+    // line16_clipped native fidelity: double-clip, escape, collapse, full reject, large coords.
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 1, 18, 101, 23, 0xffff);
+    require(hud.frame_stats().lines == 1 && hud.frame_stats().points == 0 && hud.finish() &&
+                !recorder.draws.empty(),
+            "Double-clipped line16_clipped was not accepted");
+    {
+        float core_min_x = 120.f, core_max_x = 0.f;
+        for (const auto &draw : recorder.draws)
+            for (const auto &v : draw.vertices)
+                if ((v.diffuse >> 24) == 255u) {
+                    core_min_x = std::min(core_min_x, v.sx);
+                    core_max_x = std::max(core_max_x, v.sx);
+                }
+        require(core_min_x >= 59.5f && core_min_x <= 60.5f && core_max_x >= 80.5f &&
+                    core_max_x <= 81.f,
+                "Double-clipped line16_clipped diverged from native (60,20)->(80,22)");
+    }
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 0, 19, 400, 24, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 21 && hud.finish(),
+            "Escaped line16_clipped (100,20)->(80,20) did not decline to native pixels");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 15, 25, 25, 15, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 1 && hud.finish(),
+            "Collapsed line16_clipped (20,20) did not decline to a native pixel quad");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 19, 25, 19, 65, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 0 && !hud.finish() &&
+                recorder.draws.empty(),
+            "Rejected c0 & c1 line16_clipped emitted geometry or counters");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, -100000, 40, 100000, 40, 0xffff);
+    require(hud.frame_stats().lines == 1 && hud.frame_stats().points == 0 && hud.finish(),
+            "Very large line16_clipped endpoints did not clip into valid geometry");
+
+    // Off-clip, off-target and core-empty corner misses must emit no meshes/feathers/counters.
+    // line16(-3, 1, 1, -3) has centreline x + y = -1 after +0.5 offsets; its 0.5-width core
+    // reaches x + y = -1 + 0.5*sqrt(2) < 0 (missing the target) while its 1/3 feather reaches > 0.
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(-1, 10, -1, 100, 0xffff);
+    zrndr::circle16(100, 50, 19, 0x07e0, clip);
+    zrndr::line16(-3, 1, 1, -3, 0xffff);
+    zrndr::circle16(12, 12, 10, 0x07e0, clip);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().circles == 0 &&
+                hud.frame_stats().points == 0 && !hud.finish() && recorder.draws.empty(),
+            "Off-clip or core-empty corner-miss shapes emitted ghost feathers or counters");
+
+    // Rejection matrix including width, height and pitch target mismatches.
+    const int32_t valid_list[]{10, 10, 30, 10, 30, 30};
+    for (int rejection = 0; rejection < 12; ++rejection) {
+        begin();
+        uint16_t colour = 0xffff;
+        if (rejection == 0)
+            colour = 0xf81f;
+        if (rejection == 1)
+            zrndr::observe_framebuffer_write(canvas.data(), "geometry fixture");
+        if (rejection == 2)
+            zrndr::target2d().format = 5;
+        if (rejection == 3)
+            zrndr::target2d().base += 2;
+        if (rejection == 4) {
+            hud.cancel();
+            require(hud.begin_observation(canvas.data(), width, height, width * 2, 300),
+                    "Geometry observation fixture failed");
+        }
+        if (rejection == 5) {
+            hud.cancel();
+            require(hud.begin_menu(canvas.data(), width, height, width * 2, 300),
+                    "Geometry menu fixture failed");
+        }
+        int end = 30, radius = 10;
+        if (rejection == 6) {
+            end = 10;
+            radius = 0;
+        }
+        if (rejection == 7) {
+            end = INT32_MAX;
+            radius = INT32_MAX;
+        }
+        const int32_t empty_clip[4]{50, 50, 49, 49};
+        const int32_t full_clip[4]{0, 0, width - 1, height - 1};
+        const auto *bounds = rejection == 8 ? empty_clip : nullptr;
+        if (rejection == 9)
+            zrndr::target2d().width -= 1;
+        if (rejection == 10)
+            zrndr::target2d().height -= 1;
+        if (rejection == 11)
+            zrndr::target2d().pitch += 2;
+        require(!hud.line(10, 10, end, rejection == 6 ? 10 : 30, colour, bounds, 0) &&
+                    !hud.circle(20, 20, radius, colour, bounds),
+                "Geometry accepted a fallback mode, other target or invalid input");
+        if (rejection != 6 && rejection != 7) {
+            require(!hud.line_list(valid_list, 2, rejection == 8 ? empty_clip : full_clip, colour),
+                    "Polyline accepted a fallback mode, mismatched target or invalid clip");
+        }
+        hud.cancel();
+    }
+    begin();
+    zrndr::line16_dashed(10, 10, 80, 30, 0xffff, 7);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points > 0 && hud.finish(),
+            "Dashed-line fallback did not retain its pixel path");
+
+    // Mixing accepted strokes (both strip and clipped fan) with pixel16 and line16_dashed in one
+    // frame must preserve draw ordering, valid ranges and CPU shadow identity.
+    for (bool clipped_stroke : {false, true}) {
+        std::vector<uint16_t> base_px(width * height, 0xf81f), obs_px(width * height, 0xf81f);
+        auto mix_paint = [&] {
+            if (clipped_stroke)
+                zrndr::circle16(75, 50, 20, 0x07e0, clip);
+            else
+                zrndr::line16(10, 10, 40, 10, 0xffff);
+            zrndr::pixel16(5, 5, 0xf800);
+            zrndr::line16_dashed(10, 80, 50, 80, 0x001f, 5);
+        };
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        mix_paint();
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        mix_paint();
+        require((clipped_stroke ? hud.frame_stats().circles == 1 : hud.frame_stats().lines == 1) &&
+                    hud.frame_stats().points > 1 && hud.finish() && obs_px == base_px,
+                "Mixed stroke + pixel/dashed frame lost stats or changed CPU canvas");
+        require(!recorder.draws.empty() &&
+                    recorder.draws.back().primitive == platform::Primitive::kStrip,
+                "Trailing pixel/dashed draws lost ordering after stroke");
+        if (clipped_stroke) {
+            require(recorder.draws.front().primitive == platform::Primitive::kFan,
+                    "Clipped circle did not precede trailing pixel strip");
+        }
+        for (const auto &draw : recorder.draws)
+            require(draw.vertices.size() >= 3, "Mixed frame emitted empty/degenerate vertex range");
+    }
+
+    // line16_list through GpuHud: joined polyline with shared miter vertices, plus atomic
+    // per-segment fallback when any segment clips or has an acute turn.
+    {
+        const int32_t bracket[]{30, 30, 50, 30, 50, 50, 30, 50};
+        std::vector<uint16_t> base_px(width * height, 0xf81f), obs_px(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(bracket, 3, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(bracket, 3, clip, 0xffff);
+        require(hud.frame_stats().lines == 3 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() == 2,
+                "Unclipped line16_list did not emit a single joined polyline");
+        const auto &core = recorder.draws[0];
+        const auto &feather = recorder.draws[1];
+        require(core.primitive == platform::Primitive::kStrip && core.vertices.size() == 8 &&
+                    feather.primitive == platform::Primitive::kStrip &&
+                    feather.vertices.size() == 18,
+                "Polyline core/feather vertex counts changed");
+        // Verify exact miter join at (50, 30) and (50, 50) (shared edge, no cap overlap).
+        require(std::abs(core.vertices[2].sx - 50.f) < .001f &&
+                    std::abs(core.vertices[2].sy - 31.f) < .001f &&
+                    std::abs(core.vertices[3].sx - 51.f) < .001f &&
+                    std::abs(core.vertices[3].sy - 30.f) < .001f &&
+                    std::abs(core.vertices[4].sx - 50.f) < .001f &&
+                    std::abs(core.vertices[4].sy - 50.f) < .001f &&
+                    std::abs(core.vertices[5].sx - 51.f) < .001f &&
+                    std::abs(core.vertices[5].sy - 51.f) < .001f,
+                "Polyline joint vertices did not share mitered corners");
+
+        // Straight collinear open polyline keeps 2 commands and shares the middle joint.
+        const int32_t collinear[]{30, 40, 45, 40, 60, 40};
+        base_px.assign(width * height, 0xf81f);
+        obs_px.assign(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(collinear, 2, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(collinear, 2, clip, 0xffff);
+        require(hud.frame_stats().lines == 2 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() == 2 &&
+                    recorder.draws[0].primitive == platform::Primitive::kStrip &&
+                    recorder.draws[0].vertices.size() == 6 &&
+                    recorder.draws[1].primitive == platform::Primitive::kStrip &&
+                    recorder.draws[1].vertices.size() == 14 &&
+                    std::abs(recorder.draws[0].vertices[2].sx - 45.5f) < .001f &&
+                    std::abs(recorder.draws[0].vertices[2].sy - 41.f) < .001f &&
+                    std::abs(recorder.draws[0].vertices[3].sx - 45.5f) < .001f &&
+                    std::abs(recorder.draws[0].vertices[3].sy - 40.f) < .001f,
+                "Collinear open line16_list did not emit a 2-command joined strip");
+
+        // Closed square polyline: 3 commands (closed core + pos/neg closed feather strips, 10
+        // vertices each), shared seam vertices, no end-cap overlaps, CPU/coverage byte identity.
+        {
+            const auto saved_cover = zrndr::layer_cover();
+            const int32_t square[]{30, 30, 50, 30, 50, 50, 30, 50, 30, 30};
+            std::vector<uint16_t> sq_base_px(width * height, 0x1234),
+                sq_obs_px(width * height, 0x1234);
+            std::vector<uint16_t> sq_base_col(width * height, 0x5678),
+                sq_obs_col(width * height, 0x5678);
+            std::vector<uint8_t> sq_base_alpha(width * height, 0x40),
+                sq_obs_alpha(width * height, 0x40);
+            zrndr::target2d() = {reinterpret_cast<uint8_t *>(sq_base_px.data()), width, height,
+                                 width * 2, 6};
+            zrndr::layer_cover() = {sq_base_alpha.data(), sq_base_col.data(), 0xf81f};
+            zrndr::line16_list(square, 4, clip, 0xffff);
+            recorder.draws.clear();
+            zrndr::target2d() = {reinterpret_cast<uint8_t *>(sq_obs_px.data()), width, height,
+                                 width * 2, 6};
+            zrndr::layer_cover() = {sq_obs_alpha.data(), sq_obs_col.data(), 0xf81f};
+            hud.begin(sq_obs_px.data(), width, height, width * 2, 300);
+            zrndr::line16_list(square, 4, clip, 0xffff);
+            const bool submitted = hud.finish();
+            zrndr::layer_cover() = saved_cover;
+            require(submitted && hud.frame_stats().lines == 4 && hud.frame_stats().points == 0 &&
+                        sq_obs_px == sq_base_px && sq_obs_alpha == sq_base_alpha &&
+                        sq_obs_col == sq_base_col && recorder.draws.size() == 3,
+                    "Closed square line16_list did not emit 3 commands or changed CPU/coverage");
+            for (size_t d = 0; d < 3; ++d) {
+                const auto &draw = recorder.draws[d];
+                require(draw.primitive == platform::Primitive::kStrip &&
+                            draw.vertices.size() == 10,
+                        "Closed square strip primitive or vertex count changed");
+                // Exact seam closure: final vertex pair reuses first vertex pair identically.
+                require(draw.vertices[0].sx == draw.vertices[8].sx &&
+                            draw.vertices[0].sy == draw.vertices[8].sy &&
+                            draw.vertices[0].diffuse == draw.vertices[8].diffuse &&
+                            draw.vertices[1].sx == draw.vertices[9].sx &&
+                            draw.vertices[1].sy == draw.vertices[9].sy &&
+                            draw.vertices[1].diffuse == draw.vertices[9].diffuse,
+                        "Closed square strip did not reuse identical seam vertices at closure");
+            }
+            const auto &sq_core = recorder.draws[0];
+            const auto &sq_pos_feather = recorder.draws[1];
+            const auto &sq_neg_feather = recorder.draws[2];
+            // Mitered corners at all 4 joints (no end-cap extension past [30, 51]).
+            require(std::abs(sq_core.vertices[0].sx - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[0].sy - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[1].sx - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[1].sy - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[2].sx - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[2].sy - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[3].sx - 51.f) < .001f &&
+                        std::abs(sq_core.vertices[3].sy - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[4].sx - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[4].sy - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[5].sx - 51.f) < .001f &&
+                        std::abs(sq_core.vertices[5].sy - 51.f) < .001f &&
+                        std::abs(sq_core.vertices[6].sx - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[6].sy - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[7].sx - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[7].sy - 51.f) < .001f,
+                    "Closed square core corners were not cleanly mitered");
+            // Positive-side feather stays inside [31, 50]; negative-side feather stays on the
+            // exterior with alternating opaque/transparent alpha and no cap overlaps.
+            for (size_t i = 0; i < 10; ++i) {
+                const uint32_t expected_alpha = (i & 1) ? 0u : 255u;
+                require((sq_core.vertices[i].diffuse >> 24) == 255u &&
+                            (sq_pos_feather.vertices[i].diffuse >> 24) == expected_alpha &&
+                            (sq_neg_feather.vertices[i].diffuse >> 24) == expected_alpha,
+                        "Closed square core/feather alpha layout changed");
+                require(sq_pos_feather.vertices[i].sx >= 31.f - .001f &&
+                            sq_pos_feather.vertices[i].sx <= 50.f + .001f &&
+                            sq_pos_feather.vertices[i].sy >= 31.f - .001f &&
+                            sq_pos_feather.vertices[i].sy <= 50.f + .001f,
+                        "Closed square inner feather escaped interior ring");
+                require(sq_neg_feather.vertices[i].sx >= 30.f - 1.f / 3.f - .001f &&
+                            sq_neg_feather.vertices[i].sx <= 51.f + 1.f / 3.f + .001f &&
+                            sq_neg_feather.vertices[i].sy >= 30.f - 1.f / 3.f - .001f &&
+                            sq_neg_feather.vertices[i].sy <= 51.f + 1.f / 3.f + .001f,
+                        "Closed square outer feather escaped exterior ring");
+            }
+        }
+
+        // Clipped segment in list declines whole polyline atomically and falls back per-segment.
+        const int32_t clipped_list[]{30, 30, 50, 30, 95, 30, 95, 50};
+        base_px.assign(width * height, 0xf81f);
+        obs_px.assign(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(clipped_list, 3, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(clipped_list, 3, clip, 0xffff);
+        require(hud.frame_stats().lines == 2 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() >= 4,
+                "Clipped line16_list did not fall back atomically to per-segment hooks");
+
+        // Acute hairpin turn declines whole polyline atomically and falls back per-segment.
+        const int32_t hairpin[]{30, 30, 60, 30, 35, 35};
+        base_px.assign(width * height, 0xf81f);
+        obs_px.assign(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(hairpin, 2, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(hairpin, 2, clip, 0xffff);
+        require(hud.frame_stats().lines == 2 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() == 4,
+                "Acute hairpin line16_list did not fall back atomically to per-segment hooks");
+    }
+
+    // Frame stroke vertex budget decline and reset across begin/cancel.
+    {
+        recorder.draws.clear();
+        begin();
+        uint64_t accepted = 0;
+        for (int i = 0; i < 200; ++i) {
+            zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+            if (hud.frame_stats().points > 0)
+                break;
+            ++accepted;
+            require(hud.frame_stats().circles == accepted,
+                    "Accepted circle count drifted before budget exhaustion");
+        }
+        require(accepted > 0 && accepted < 200 && hud.frame_stats().circles == accepted &&
+                    hud.frame_stats().points > 0 && hud.finish(),
+                "Frame stroke vertex budget did not decline atomically to native pixels");
+        // Next frame resets budget.
+        recorder.draws.clear();
+        begin();
+        zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+        require(hud.frame_stats().circles == 1 && hud.frame_stats().points == 0 && hud.finish(),
+                "Frame stroke budget did not reset on begin");
+        // Cancel also resets budget.
+        begin();
+        for (int i = 0; i < int(accepted) + 1; ++i)
+            zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+        require(hud.frame_stats().points > 0, "Cancel budget fixture did not exhaust budget");
+        hud.cancel();
+        recorder.draws.clear();
+        begin();
+        zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+        require(hud.frame_stats().circles == 1 && hud.frame_stats().points == 0 && hud.finish(),
+                "Frame stroke budget did not reset on cancel");
+    }
+
+    hud.cancel();
+    zrndr::target2d() = saved_target;
+}
+
 void menu_ripple_checks() {
     constexpr int width = 120, height = 100, pitch_pixels = 128;
     sdlfe::HudOptions options;
@@ -197,8 +983,8 @@ void menu_ripple_checks() {
             const auto *rect = clipped ? clip : nullptr;
             const int x = clipped ? 2 : 65, y = clipped ? 2 : 50;
             auto run = [&](std::vector<uint16_t> &pixels) {
-                zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), width, height,
-                                     pitch_pixels * 2, 6};
+                zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), uint32_t(width),
+                                     uint32_t(height), uint32_t(pitch_pixels * 2), 6};
                 zrndr::set_finish_target(pixels.data(), width, height, pitch_pixels * 2);
                 zrndr::ripple_state().scratch.assign(width * height, 0x7bef);
                 zrndr::ripple(x, y, 5, 40, 3, 4.f, .5f, rect, zrndr::X87::k24);
@@ -267,8 +1053,8 @@ void menu_ripple_checks() {
     sdlfe::GpuHud hud(recorder, options);
     auto shadow = initial;
     auto begin = [&] {
-        zrndr::target2d() = {reinterpret_cast<uint8_t *>(shadow.data()), width, height,
-                             pitch_pixels * 2, 6};
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(shadow.data()), uint32_t(width),
+                             uint32_t(height), uint32_t(pitch_pixels * 2), 6};
         require(hud.begin_menu(shadow.data(), width, height, pitch_pixels * 2, height),
                 "Ripple fallback begin failed");
     };
@@ -450,9 +1236,10 @@ void drawing_checks() {
     std::feclearexcept(FE_ALL_EXCEPT);
     std::fesetround(previous);
     require(shadow == baseline, "Observing draws changed the native CPU shadow");
-    require(recorder.draws.size() == 3 && recorder.draws[0].state.sharp &&
+    require(recorder.draws.size() == 4 && recorder.draws[0].state.sharp &&
                 recorder.draws[1].primitive == platform::Primitive::kStrip &&
-                recorder.draws[1].vertices.size() == 22,
+                recorder.draws[1].vertices.size() == 4 && hud.frame_stats().lines == 1 &&
+                hud.frame_stats().points == 0,
             "GPU HUD lost draw ordering or logical pixel coverage");
     const auto& vertices = recorder.draws[0].vertices;
     require(vertices[0].sx == 0 && vertices[0].sy == 2 && vertices[0].tu == .5f &&
@@ -506,9 +1293,207 @@ void drawing_checks() {
     zrndr::set_finish_target(shadow.data(), 8, 6, 16);
     random_calls = 0;
     zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
-    require(
-        !hud.finish() && shadow == baseline && random_calls == baseline_calls,
-        "Damage static changed native pixels/random calls or discarded compatibility composition");
+    // #957: supported static is drawn as an overlay, so the frame keeps its GPU list (the line
+    // above stays HD) instead of falling back; native pixels and random calls are unchanged.
+    require(hud.frame_stats().static_overlays == 1 && hud.finish() &&
+                !hud.frame_stats().fallback && shadow == baseline &&
+                random_calls == baseline_calls,
+            "Damage static changed native pixels/random calls or was not drawn as an overlay");
+    {
+      // A sparse mask: pixels the static did not paint are transparent in the overlay, and
+      // painted ones carry the target's own colour.
+      auto& table = zrndr::noise_table();
+      for (size_t i = 0; i < table.size(); ++i) table[i] = (i % 2) ? 0 : 255;
+      target(shadow);
+      const auto before_static = shadow;
+      const size_t images_before = recorder.images.size();
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 0.5, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(hud.finish() && !hud.frame_stats().fallback &&
+                  recorder.images.size() == images_before + 1,
+              "Sparse damage static was not uploaded as one overlay image");
+      const auto& overlay = recorder.images.back();
+      size_t transparent = 0, opaque = 0;
+      bool colours_match = true;
+      // static_fill(nullptr) covers [0, width-1) x [0, height-1): a 7 x 5 overlay.
+      for (int row = 0; row < 5; ++row)
+        for (int col = 0; col < 7; ++col) {
+          const uint32_t pixel = overlay[size_t(row) * 7 + col];
+          const uint16_t now = shadow[size_t(row) * 8 + col];
+          if (pixel == 0) {
+            ++transparent;
+            colours_match = colours_match && now == before_static[size_t(row) * 8 + col];
+          } else {
+            ++opaque;
+            colours_match = colours_match && pixel == platform::rgb565::to_rgba8(now);
+          }
+        }
+      require(transparent > 0 && opaque > 0 && colours_match,
+              "Static overlay mask or colours did not match what static_fill painted");
+      table.assign(0x6401, 32);
+    }
+    {
+      // Missions draw the HUD with a coverage plane, and the overlay applies its rule per painted
+      // pixel. Table byte 32 < 0x55, so every painted pixel is lo (0x001f).
+      // - column 0 still holds the colour a blend recorded there: the GPU list already shows that
+      //   blend, so the overlay leaves it transparent rather than blending it twice;
+      // - column 1 has a recorded alpha but another colour: the new colour is opaque;
+      // - columns without a recorded alpha are opaque.
+      std::vector<uint8_t> alpha(8 * 6, 0);
+      std::vector<uint16_t> colours(8 * 6, 0);
+      for (int row = 0; row < 6; ++row) {
+        alpha[size_t(row) * 8] = alpha[size_t(row) * 8 + 1] = 128;
+        colours[size_t(row) * 8] = 0x001f;
+        colours[size_t(row) * 8 + 1] = 0x07e0;
+      }
+      const auto saved_cover = zrndr::layer_cover();
+      const size_t images_before = recorder.images.size();
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::layer_cover() = {alpha.data(), colours.data(), 0xf81f};
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      zrndr::layer_cover() = saved_cover;
+      const uint32_t lo_opaque = platform::rgb565::to_rgba8(0x001f);
+      require(hud.finish() && !hud.frame_stats().fallback &&
+                  recorder.images.size() == images_before + 1 && recorder.images.back()[0] == 0 &&
+                  recorder.images.back()[1] == lo_opaque && recorder.images.back()[2] == lo_opaque,
+              "Static overlay did not apply the coverage plane's rule");
+    }
+    {
+      // A painted pixel that is the layer key would be erased to the world by the canvas, which
+      // an overlay drawn on top cannot do: the static declines and falls back, with or without a
+      // coverage plane.
+      std::vector<uint8_t> alpha(8 * 6, 0);
+      std::vector<uint16_t> colours(8 * 6, 0);
+      const auto saved_cover = zrndr::layer_cover();
+      for (const bool with_plane : {false, true}) {
+        target(shadow);
+        hud.begin(shadow.data(), 8, 6, 16, 18);
+        if (with_plane) zrndr::layer_cover() = {alpha.data(), colours.data(), 0xf81f};
+        zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+        zrndr::static_fill(nullptr, 1, 0xf81f, 0xf81f, 0xf81f, fixed_random);
+        zrndr::layer_cover() = saved_cover;
+        require(!hud.finish() && hud.frame_stats().static_overlays == 0 &&
+                    hud.frame_stats().shadow_reasons.count("damage static") == 1,
+                "Static painting the layer key did not fall back");
+      }
+    }
+    {
+      // A panel rectangle away from the origin on a padded target (pitch 24 bytes for 8 pixels):
+      // the overlay is the rectangle's size, carries the pixels at that offset and is drawn there,
+      // nearest-sampled, after the frame's earlier draws.
+      std::vector<uint16_t> padded(12 * 6, 0x1234);
+      const int32_t panel[4] = {2, 1, 6, 4};
+      const size_t images_before = recorder.images.size();
+      const auto saved_target = zrndr::target2d();
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(padded.data()), 8, 6, 24, 6};
+      hud.begin(padded.data(), 8, 6, 24, 18);
+      zrndr::set_finish_target(padded.data(), 8, 6, 24);
+      zrndr::line16(0, 5, 7, 5, 0xffff);
+      zrndr::static_fill(panel, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      recorder.draws.clear();
+      const bool finished = hud.finish();
+      zrndr::target2d() = saved_target;
+      bool pixels_match = recorder.images.size() == images_before + 1 &&
+                          recorder.image_records.back().width == 4 &&
+                          recorder.image_records.back().height == 3;
+      for (int row = 0; pixels_match && row < 3; ++row)
+        for (int col = 0; col < 4; ++col)
+          pixels_match = pixels_match &&
+                         recorder.images.back()[size_t(row) * 4 + col] ==
+                             platform::rgb565::to_rgba8(padded[size_t(row + 1) * 12 + col + 2]);
+      const Recorder::Draw* overlay_draw = nullptr;
+      size_t overlay_index = 0;
+      for (size_t i = 0; i < recorder.draws.size(); ++i)
+        if (recorder.draws[i].state.texture >= 0 &&
+            recorder.draws[i].state.filter == platform::TextureFilter::kNearest)
+          overlay_draw = &recorder.draws[i], overlay_index = i;
+      float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+      if (overlay_draw)
+        for (const auto& vertex : overlay_draw->vertices) {
+          min_x = std::min(min_x, vertex.sx), max_x = std::max(max_x, vertex.sx);
+          min_y = std::min(min_y, vertex.sy), max_y = std::max(max_y, vertex.sy);
+        }
+      // The recorder sees native 640x480-style coordinates: the panel rectangle itself.
+      const bool placed = overlay_draw && overlay_index > 0 && std::abs(min_x - 2) < .01f &&
+                          std::abs(min_y - 1) < .01f && std::abs(max_x - 6) < .01f &&
+                          std::abs(max_y - 4) < .01f;
+      if (!placed && overlay_draw)
+        std::fprintf(stderr, "static overlay drawn at %g,%g - %g,%g (draw %zu)\n", min_x, min_y,
+                     max_x, max_y, overlay_index);
+      require(finished && !hud.frame_stats().fallback && pixels_match && placed,
+              "Offset static overlay had the wrong size, pixels, placement or order");
+    }
+    {
+      // A rectangle not wholly inside the target keeps the per-pixel notification, so the frame
+      // falls back exactly as before and the native pixels match an unobserved run.
+      // Start on row one so x = -1 lands in the preceding row within the backing array.
+      const int32_t outside[4] = {-1, 1, 4, 4};
+      auto unobserved = shadow;
+      target(unobserved);
+      zrndr::set_finish_target(unobserved.data(), 8, 6, 16);
+      zrndr::static_fill(outside, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(outside, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(!hud.finish() && hud.frame_stats().static_overlays == 0 &&
+                  hud.frame_stats().shadow_reasons.count("damage static") == 1 &&
+                  shadow == unobserved,
+              "Static outside the target did not keep the per-pixel fallback");
+    }
+    {
+      // A failed static overlay texture allocation falls back without counting the overlay as
+      // drawn or resolved.
+      Recorder failing;
+      failing.allocation_fails = true;
+      sdlfe::GpuHud failed_hud(failing, options);
+      target(shadow);
+      failed_hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(!failed_hud.finish(),
+              "Static overlay frame did not fall back after texture allocation failure");
+      require(failed_hud.frame_stats().fallback,
+              "Static overlay allocation failure did not mark frame as fallback");
+      require(failed_hud.frame_stats().shadow_reasons.count(
+                  "static overlay texture allocation failed") == 1,
+              "Static overlay allocation failure did not record the expected shadow reason");
+      require(failed_hud.frame_stats().static_overlays == 0,
+              "Failed static overlay still incremented frame static_overlays");
+      require(failed_hud.frame_stats().resolved_regions == 0,
+              "Failed static overlay still incremented frame resolved_regions");
+      require(failing.draws.empty(), "Failed static overlay still emitted draws");
+    }
+    {
+      // Each static texture is used for one frame: it is released when the next frame begins,
+      // instead of staying in the long-lived artwork cache.
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(hud.finish(), "Static overlay frame fell back");
+      const size_t released_before = recorder.released.size();
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      require(recorder.released.size() == released_before + 1,
+              "Last frame's static overlay texture was not released");
+      hud.cancel();
+    }
+    {
+      // An RGB555 target is one the overlay cannot reproduce: it declines and the frame falls
+      // back exactly as before, with the old reason.
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::target2d().format = 5;
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      zrndr::target2d().format = 6;
+      require(!hud.finish() && hud.frame_stats().fallback &&
+                  hud.frame_stats().shadow_reasons.count("damage static") == 1,
+              "Declined static overlay did not fall back with its reason");
+    }
     hud.begin(shadow.data(), 8, 6, 16, 18);
     source_pixels[0] = 0xf81f;
     source.flags = zimg::kTwoBytes;
@@ -1411,7 +2396,9 @@ void stage_b_primitive_checks(const std::filesystem::path& directory) {
     const int32_t tint_scalar_rect[4] = {2, 5, 7, 7};  // count = 5 -> scalar tints (5>>1)+1 = 3 pairs = 6 px
 
     auto run_effects = [&](std::vector<uint16_t>& buf) {
-      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), width, height, pitch_bytes, 6};
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width),
+                           uint32_t(height),
+                           uint32_t(pitch_bytes), 6};
       zrndr::set_finish_target(buf.data(), width, height, pitch_bytes);
       zrndr::ripple_state().scratch.assign(size_t(width) * height, 0x7befu);
       // Interior ripple
@@ -1474,7 +2461,9 @@ void stage_b_primitive_checks(const std::filesystem::path& directory) {
 
     auto run_cursor_sequence = [&](std::vector<uint16_t>& buf, sdlfe::GpuHud* hud,
                                    int output_height) {
-      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), width, height, pitch_bytes, 6};
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width),
+                           uint32_t(height),
+                           uint32_t(pitch_bytes), 6};
       if (hud) hud->begin(buf.data(), width, height, pitch_bytes, output_height);
       ztwod::Cursor cursor(nullptr, 1);
       cursor.center = 1;  // hotspot at center (3/2 = 1, 1)
@@ -1845,6 +2834,105 @@ void text_checks(const char* fonts) {
   static_cast<uint16_t*>(image->pixels)[0] = 0;
   require(!host.hud_text_image(image, 3, 0xf81f),
           "Stale text replaced externally changed native pixels");
+  {
+    // #962: a shadowed font draws its shadow one native pixel off (here red), then the text
+    // (green). At density 3 the HD shadow must sit one output pixel from the text, not three, and
+    // the text itself must not move.
+    struct Extent {
+      int left = 1 << 20, top = 1 << 20, right = -1, bottom = -1;
+    };
+    struct Call {
+      ztwod::Rect rect;
+      uint32_t colour;
+      const char* text;
+    };
+    // Draws the calls into a fresh image and measures where each colour is the stronger one.
+    auto draw = [&](std::initializer_list<Call> calls, int height, Extent& red, Extent& green) {
+      auto* image = host.image_new(64, height);
+      image->flags |= zimg::kAlpha;
+      std::fill_n(static_cast<uint16_t*>(image->pixels), 64 * height, uint16_t(0xf81f));
+      const auto image_dc = host.image_dc(image);
+      host.SelectObject(image_dc, font);
+      host.SetBkMode(image_dc, 1);
+      for (Call call : calls) {
+        host.SetTextColor(image_dc, call.colour);
+        host.DrawTextA(image_dc, call.text, -1, &call.rect, 0);
+      }
+      const auto hd = host.hud_text_image(image, 3, 0xf81f);
+      require(hd && hd->width == 192 && int(hd->height) == height * 3,
+              "Shadowed HUD text was not rasterized");
+      for (int y = 0; y < height * 3; ++y)
+        for (int x = 0; x < 192; ++x) {
+          const uint32_t pixel = hd->pixels[size_t(y) * 192 + x];
+          const unsigned r = pixel & 255, g = (pixel >> 8) & 255, alpha = pixel >> 24;
+          if (alpha < 128 || r == g) continue;
+          Extent& extent = r > g ? red : green;
+          extent.left = std::min(extent.left, x);
+          extent.top = std::min(extent.top, y);
+          extent.right = std::max(extent.right, x);
+          extent.bottom = std::max(extent.bottom, y);
+        }
+      host.DeleteDC(image_dc);
+      host.texture_free(image);
+    };
+    auto report = [](const char* name, const Extent& red, const Extent& green) {
+      std::fprintf(stderr, "%s: shadow %d,%d-%d,%d text %d,%d-%d,%d\n", name, red.left, red.top,
+                   red.right, red.bottom, green.left, green.top, green.right, green.bottom);
+    };
+    const uint32_t shadow_red = 0x0000ff, text_green = 0x00ff00;
+    Extent alone_red, alone;
+    draw({{{4, 4, 40, 24}, text_green, "MW3"}}, 32, alone_red, alone);
+    // Down and right (gauge_shadow): the text stays where it was drawn alone.
+    Extent red, green;
+    draw({{{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"}},
+         32, red, green);
+    bool ok = red.right - green.right == 1 && red.bottom - green.bottom == 1 &&
+              green.right == alone.right && green.bottom == alone.bottom &&
+              green.left == alone.left && green.top == alone.top;
+    if (!ok) report("down-right", red, green);
+    require(ok, "HD text shadow was not drawn one output pixel from its text");
+    // Up and left (FontText's default -1, -1 moves the text rect instead).
+    red = green = {};
+    draw({{{4, 4, 40, 24}, shadow_red, "MW3"},
+          {{5, 5, 41, 25}, text_green, "MW3"}},
+         32, red, green);
+    ok = green.left - red.left == 1 && green.top - red.top == 1;
+    if (!ok) report("up-left", red, green);
+    require(ok, "Up-left HD text shadow was not drawn one output pixel from its text");
+    // A clip tight against the glyphs: the shadow's clip moves with it, so it still shows one
+    // output pixel past the clipped text.
+    red = green = {};
+    draw({{{5, 5, 23, 25}, shadow_red, "MW3"},
+          {{4, 4, 22, 24}, text_green, "MW3"}},
+         32, red, green);
+    ok = green.right == 22 * 3 - 1 && red.right == 22 * 3;
+    if (!ok) report("tight clip", red, green);
+    require(ok, "Clipped HD text shadow did not keep its clip one output pixel from the text");
+    // Two lines: all shadow lines are drawn first, then the text lines.
+    red = green = {};
+    draw({{{5, 5, 61, 45}, shadow_red, "MW3\nMW3"}, {{4, 4, 60, 44}, text_green, "MW3\nMW3"}}, 48,
+         red, green);
+    ok = red.right - green.right == 1 && red.bottom - green.bottom == 1 &&
+         green.top - red.top == -1;
+    if (!ok) report("two lines", red, green);
+    require(ok, "Multi-line HD text shadow was not paired line by line");
+    // Repainted without clearing (shadow, text, shadow, text): a text line is never taken for
+    // the shadow of the next shadow line, so no text shows past the shadow.
+    red = green = {};
+    draw({{{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"},
+          {{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"}},
+         32, red, green);
+    // Drawing each glyph twice strengthens its faint anti-aliased edge pixels, so the extents can
+    // grow by a pixel; the defect this guards against drew a text line two output pixels past
+    // where it was drawn alone. The text must never reach past that, and the shadow still shows.
+    ok = green.right <= alone.right && green.bottom <= alone.bottom &&
+         red.right > alone.right && red.bottom > alone.bottom;
+    if (!ok) report("repaint", red, green);
+    require(ok, "Repainted HD text shadow paired a text line as a shadow");
+  }
   host.DeleteDC(dc);
   host.DeleteObject(font);
   host.texture_free(image);
@@ -1986,7 +3074,9 @@ void part1_live_menu_checks(const std::filesystem::path& directory) {
     const int32_t tint_rect[4] = {1, 8, 9, 11};
 
     auto run_primitive_case = [&](int kind, std::vector<uint16_t>& buf) {
-      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), width, height, pitch_bytes, 6};
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width),
+                           uint32_t(height),
+                           uint32_t(pitch_bytes), 6};
       zrndr::set_finish_target(buf.data(), width, height, pitch_bytes);
       // Quadrant background blits covering the 16x12 canvas.
       zrndr::BlitRect q0{0, 0, 8, 6}, q1{8, 0, 16, 6}, q2{0, 6, 8, 12}, q3{8, 6, 16, 12};
@@ -2913,30 +4003,1378 @@ void part1_live_menu_checks(const std::filesystem::path& directory) {
     }
   }
 }
-}  // namespace
-int main(int argc, char** argv) {
-  const auto directory =
-      std::filesystem::temp_directory_path() /
-      std::filesystem::path("mw3-hud-check-" + std::to_string(SDL_GetPerformanceCounter()));
-  try {
-    artwork_checks(directory);
-    drawing_checks();
-    menu_ripple_checks();
-    menu_background_checks(directory);
-    observation_checks();
-    stage_b_primitive_checks(directory);
-    part1_live_menu_checks(directory);
-    if (argc == 3 && std::string(argv[1]) == "--fonts")
-      text_checks(argv[2]);
-    else
-      require(argc == 1, "usage: mw3hud_checks [--fonts DIR]");
-    std::filesystem::remove_all(directory);
-    std::puts(
-        "HUD payload, identity, ordering, ownership, clipping, native shadow and FP checks passed");
-    return 0;
-  } catch (const std::exception& error) {
-    std::filesystem::remove_all(directory);
-    std::fprintf(stderr, "HUD check failed: %s\n", error.what());
-    return 1;
+
+// ---------------------------------------------------------------------------
+// Issue 732 named HUD artwork: the 98-name catalogue, the pack lookup wiring,
+// the host name-table lifetime and the shared decode budget. Synthetic MW3H
+// files only; no game assets or fonts.
+
+void write_mw3h(const std::filesystem::path& file, uint32_t width, uint32_t height, float u0,
+                float v0, float u1, float v1, const std::vector<uint8_t>& rgba) {
+  require(rgba.size() == size_t(width) * height * 4, "Synthetic MW3H pixel count mismatch");
+  std::array<uint8_t, 28> header{};
+  std::memcpy(header.data(), "MW3H", 4);
+  std::memcpy(header.data() + 4, &width, 4);
+  std::memcpy(header.data() + 8, &height, 4);
+  std::memcpy(header.data() + 12, &u0, 4);
+  std::memcpy(header.data() + 16, &v0, 4);
+  std::memcpy(header.data() + 20, &u1, 4);
+  std::memcpy(header.data() + 24, &v1, 4);
+  std::ofstream out(file, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(header.data()), sizeof header);
+  out.write(reinterpret_cast<const char*>(rgba.data()), rgba.size());
+  require(bool(out), "Cannot write synthetic MW3H file");
+}
+
+std::string hex16(uint64_t value) {
+  char buffer[17];
+  std::snprintf(buffer, sizeof buffer, "%016llx", static_cast<unsigned long long>(value));
+  return buffer;
+}
+
+// A 2x1 native source with no alpha plane, so blit16 reports it as one image.
+struct NamedSource {
+  std::array<uint16_t, 2> pixels{0xf800, 0x07e0};
+  zimg::Texture tex{};
+  NamedSource() {
+    tex.width = tex.width_again = 2;
+    tex.height = 1;
+    tex.pixels = pixels.data();
+    tex.flags = zimg::kTwoBytes;
   }
+  uint64_t identity() const { return platform::hud_identity(2, 1, pixels.data(), pixels.size()); }
+};
+
+struct ScopedHost {
+  ztwod::Host* saved;
+  explicit ScopedHost(ztwod::Host* host) : saved(&ztwod::host()) { ztwod::set_host(host); }
+  ~ScopedHost() { ztwod::set_host(saved); }
+};
+
+void startup_selection_checks(const std::filesystem::path& directory) {
+  namespace fs = std::filesystem;
+  std::vector<mech3::PackManifest> manifests(2);
+  std::vector<mech3::HudInstalledPackRef> installed;
+  for (size_t index = 0; index < manifests.size(); ++index) {
+    auto& manifest = manifests[index];
+    manifest.id = index == 0 ? "compass" : "heat";
+    const std::string key = index == 0 ? "compass/frame" : "heat/meter";
+    const auto folder = directory / manifest.id;
+    fs::create_directories(folder);
+    write_mw3h(folder / "image.rgba", 1, 1, 0, 0, 1, 1, {255, 0, 0, 255});
+    const std::string registry =
+        "{\"schema_version\":1,\"profile\":\"modular-hud-v1\",\"artwork\":[{\"name\":\"" +
+        key + "\",\"image\":\"image.rgba\"}]}";
+    std::ofstream(folder / "hud.json", std::ios::binary) << registry;
+    manifest.file_bytes = {{"hud.json", registry.size()}, {"image.rgba", 32}};
+    manifest.file_formats["image.rgba"] = "MW3H-v1";
+    mech3::PackVisual visual;
+    visual.kind = "ui";
+    visual.target = "game:mw3";
+    visual.files["registry"] = "hud.json";
+    std::string why;
+    require(zutl_json::parse("{\"hud_profile\":\"modular-hud-v1\"}", &visual.options, &why),
+            "Cannot author startup fixture options");
+    manifest.visuals.push_back(visual);
+    mech3::HudInstalledPackRef ref;
+    ref.folder = folder.generic_string();
+    ref.installed_folder = manifest.id;
+    ref.manifest = &manifest;
+    installed.push_back(ref);
+  }
+  // A legacy sprite remains an identity lookup, carried after this pack's named records.
+  const auto compass_folder = directory / "compass";
+  write_mw3h(compass_folder / "legacy.rgba", 1, 1, 0, 0, 1, 1, {0, 255, 0, 255});
+  const std::string legacy_registry =
+      "{\"schema_version\":2,\"payload_profile\":\"prepared-ui-v1\",\"kind\":\"hud\","
+      "\"sprites\":{\"0000000000000001\":\"legacy.rgba\"},\"background\":null}";
+  std::ofstream(compass_folder / "legacy.json", std::ios::binary) << legacy_registry;
+  manifests[0].file_bytes["legacy.json"] = legacy_registry.size();
+  manifests[0].file_bytes["legacy.rgba"] = 32;
+  manifests[0].file_formats["legacy.rgba"] = "MW3H-v1";
+  mech3::PackVisual legacy;
+  legacy.kind = "ui";
+  legacy.target = "game:mw3";
+  legacy.files["registry"] = "legacy.json";
+  manifests[0].visuals.push_back(legacy);
+
+  mech3::PackVisualsSelection selected;
+  selected.present = true;
+  selected.ids = {"heat", "compass"};
+  const auto evaluate = [&](mech3::HudMode mode) {
+    return mech3::evaluate_hud_packs(installed, selected, true, mode, "mw3", "single", {},
+                                    mode == mech3::HudMode::core_critical,
+                                    mode == mech3::HudMode::core_critical);
+  };
+  const auto startup = evaluate(mech3::HudMode::core_critical);
+  auto selection = sdlfe::build_hud_artwork_selection(startup);
+  require(selection.packs.size() == 2 && selection.packs[0].source == "heat" &&
+              selection.packs[1].source == "compass",
+          "SDL startup selection changed visuals.txt order");
+  require(selection.packs[0].named.size() == 1 &&
+              selection.packs[0].named[0].key == "heat/meter" &&
+              fs::u8path(selection.packs[0].named[0].path).is_absolute(),
+          "SDL startup selection lost the named image or its absolute open path");
+  require(selection.packs[1].legacy.size() == 1 &&
+              selection.packs[1].legacy[0].binding == 1 &&
+              selection.packs[1].legacy[0].files.size() == 1 &&
+              selection.packs[1].legacy[0].files[0].image_path == "legacy.rgba",
+          "SDL startup selection lost the pending legacy binding");
+  sdlfe::HudOptions options;
+  options.mode = "core-critical";
+  options.text = false;
+  Recorder recorder;
+  sdlfe::GpuHud hud(recorder, options, selection);
+  require(hud.decoded_bytes() == 12, "Deferred legacy file was not decoded with named images");
+  selection.decoded_limit_bytes = 8;
+  sdlfe::GpuHud limited(recorder, options, selection);
+  require(limited.decoded_bytes() == 8, "Deferred legacy file exceeded the combined budget");
+  require(sdlfe::build_hud_artwork_selection(evaluate(mech3::HudMode::original)).packs.empty(),
+          "Original mode constructed a pack artwork selection");
+  selected.present = false;
+  require(sdlfe::build_hud_artwork_selection(evaluate(mech3::HudMode::core_critical)).packs.empty(),
+          "Missing visuals.txt constructed a pack artwork selection");
+}
+
+void named_artwork_checks(const std::filesystem::path& directory) {
+  std::filesystem::create_directories(directory);
+  zrndr::set_menu_background_source(nullptr);
+  constexpr int kW = 8, kH = 6, kPitch = 20;  // padded pitch: no full-unkeyed blit fast path
+  const std::vector<uint8_t> kRed{255, 0, 0, 255}, kGreen{0, 255, 0, 255}, kBlue{0, 0, 255, 255},
+      kWhite{255, 255, 255, 255}, kBlack{0, 0, 0, 255}, kYellow{255, 255, 0, 255};
+  // Premultiplied (alpha 255) RGBA8 as the loader produces: R | G<<8 | B<<16 | A<<24.
+  const uint32_t kPxRed = 0xff0000ffu, kPxGreen = 0xff00ff00u, kPxBlue = 0xffff0000u,
+                 kPxWhite = 0xffffffffu, kPxBlack = 0xff000000u, kPxYellow = 0xff00ffffu;
+
+  // Catalogue coverage: 98 public names, each mapped exactly once, native names
+  // unique, the known archive-spelling quirks intact.
+  {
+    const auto& catalogue = mech3::hud_artwork_catalogue();
+    const auto& native = mech3::hud_artwork_native_names();
+    require(catalogue.size() == 98, "Named artwork catalogue size changed");
+    require(native.size() == 98, "Native lookup name table size changed");
+    std::set<std::string> keys(catalogue.begin(), catalogue.end());
+    require(keys.size() == catalogue.size(), "Catalogue names are not unique");
+    for (const auto& key : catalogue)
+      require(native.count(key) == 1, "A catalogue key is not mapped exactly once");
+    std::set<std::string> natives;
+    for (const auto& [public_name, native_name] : native) {
+      require(keys.count(public_name) == 1, "Native table names a key outside the catalogue");
+      natives.insert(native_name);
+    }
+    require(natives.size() == native.size(), "Native lookup names are not unique");
+    const std::map<std::string, std::string> expected_native_names{
+        {"compass/tape", "hud_compass"},
+        {"compass/frame", "hud_compass_frame"},
+        {"speed/frame", "hud_speed_frame"},
+        {"coolant/frame", "hud_coolant_frame"},
+        {"jump-fuel/frame", "hud_fuel_frame"},
+        {"heat/bar", "hud_heat_bar"},
+        {"heat/meter", "hud_heat_meter"},
+        {"heat/arrow", "lab_toggler_green"},
+        {"reticle/on", "ret_on"},
+        {"reticle/off", "ret_off"},
+        {"reticle/over", "ret_over"},
+        {"reticle/cant", "ret_cant"},
+        {"zoom/off", "hud_zoomoff"},
+        {"zoom/on", "hud_zoomon"},
+        {"zoom/over", "hud_zoomover"},
+        {"zoom/cant", "hud_zoomcant"},
+        {"status/light/green", "hud_light_green"},
+        {"status/light/yellow", "hud_light_yellow"},
+        {"status/light/red", "hud_light_red"},
+        {"weapons/select", "hud_weapon_select"},
+        {"weapons/chain", "hud_weapon_chain"},
+        {"damage/background/blue", "dmg_bg_blue"},
+        {"damage/background/red", "dmg_bg_red"},
+        {"damage/background/green", "dmg_bg_grn"},
+        {"damage/head/blue", "dmg_head_blue"},
+        {"damage/head/green", "dmg_head_grn"},
+        {"damage/head/yellow", "dmg_head_yel"},
+        {"damage/head/red", "dmg_head_red"},
+        {"damage/head/black", "dmg_head_blk"},
+        {"damage/ltorso/blue", "dmg_ltorso_blue"},
+        {"damage/ltorso/green", "dmg_ltorso_grn"},
+        {"damage/ltorso/yellow", "dmg_ltorso_yel"},
+        {"damage/ltorso/red", "dmg_ltorso_red"},
+        {"damage/ltorso/black", "dmg_ltorso_blk"},
+        {"damage/rtorso/blue", "dmg_rtorso_blue"},
+        {"damage/rtorso/green", "dmg_rtorso_grn"},
+        {"damage/rtorso/yellow", "dmg_rtorso_yel"},
+        {"damage/rtorso/red", "dmg_rtorso_red"},
+        {"damage/rtorso/black", "dmg_rtorso_blk"},
+        {"damage/ctorso/blue", "dmg_ctorso_blue"},
+        {"damage/ctorso/green", "dmg_ctorso_grn"},
+        {"damage/ctorso/yellow", "dmg_ctorso_yel"},
+        {"damage/ctorso/red", "dmg_ctorso_red"},
+        {"damage/ctorso/black", "dmg_ctorso_blk"},
+        {"damage/larm/blue", "dmg_larm_blue"},
+        {"damage/larm/green", "dmg_larm_grn"},
+        {"damage/larm/yellow", "dmg_larm_yel"},
+        {"damage/larm/red", "dmg_larm_red"},
+        {"damage/larm/black", "dmg_larm_blk"},
+        {"damage/rarm/blue", "dmg_rarm_blue"},
+        {"damage/rarm/green", "dmg_rarm_grn"},
+        {"damage/rarm/yellow", "dmg_rarm_yel"},
+        {"damage/rarm/red", "dmg_rarm_red"},
+        {"damage/rarm/black", "dmg_rarm_blk"},
+        {"damage/lleg/blue", "dmg_lleg_blue"},
+        {"damage/lleg/green", "dmg_lleg_grn"},
+        {"damage/lleg/yellow", "dmg_lleg_yel"},
+        {"damage/lleg/red", "dmg_lleg_red"},
+        {"damage/lleg/black", "dmg_lleg_blk"},
+        {"damage/rleg/blue", "dmg_rleg_blue"},
+        {"damage/rleg/green", "dmg_rleg_grn"},
+        {"damage/rleg/yellow", "dmg_rleg_yel"},
+        {"damage/rleg/red", "dmg_rleg_red"},
+        {"damage/rleg/black", "dmg_rleg_blk"},
+        {"target/arrow/ally/left", "hud_allyarrow_left"},
+        {"target/arrow/ally/right", "hud_allyarrow_right"},
+        {"target/arrow/ally/up", "hud_allyarrow_up"},
+        {"target/arrow/ally/down", "hud_allyarrow_down"},
+        {"target/arrow/enemy/left", "hud_enarrow_left"},
+        {"target/arrow/enemy/right", "hud_enarrow_right"},
+        {"target/arrow/enemy/up", "hud_enarrow_up"},
+        {"target/arrow/enemy/down", "hud_enarrow_down"},
+        {"target/arrow/other/left", "hud_othererrow_left"},
+        {"target/arrow/other/right", "hud_othererrow_right"},
+        {"target/arrow/other/up", "hud_othererrow_up"},
+        {"target/arrow/other/down", "hud_othererrow_down"},
+        {"radar/blip/mech/ally", "hud_mech_ally_sm"},
+        {"radar/blip/mech/enemy", "hud_mech_enemy_sm"},
+        {"radar/blip/mech/other", "hud_mech_other_sm"},
+        {"radar/blip/vehicle/ally", "hud_veh_ally_sm"},
+        {"radar/blip/vehicle/enemy", "hud_veh_enemy_sm"},
+        {"radar/blip/vehicle/other", "hud_veh_other_sm"},
+        {"radar/blip/turret/ally", "hud_turret_ally_sm"},
+        {"radar/blip/turret/enemy", "hud_turret_enemy_sm"},
+        {"radar/blip/turret/other", "hud_turret_other_sm"},
+        {"radar/blip/target/ally", "hud_target_ally_sm"},
+        {"radar/blip/target/enemy", "hud_target_enemy_sm"},
+        {"radar/blip/target/other", "hud_target_other_sm"},
+        {"waypoint/icon", "hud_waypoint_icon"},
+        {"waypoint/dock-icon", "hud_mfbwaypoint_icon"},
+        {"waypoint/arrow/left", "hud_navarrow_left"},
+        {"waypoint/arrow/right", "hud_navarrow_right"},
+        {"waypoint/arrow/up", "hud_navarrow_up"},
+        {"waypoint/arrow/down", "hud_navarrow_down"},
+        {"waypoint/dock-arrow/left", "hud_mfbarrow_left"},
+        {"waypoint/dock-arrow/right", "hud_mfbarrow_right"},
+        {"waypoint/dock-arrow/up", "hud_mfbarrow_up"},
+        {"waypoint/dock-arrow/down", "hud_mfbarrow_down"},
+    };
+    require(native == expected_native_names, "Native lookup pairs differ from contract 4");
+  }
+
+  sdlfe::SdlTwodHost host(nullptr, nullptr, nullptr);
+  ScopedHost host_guard(&host);
+  sdlfe::HudOptions options;
+  options.mode = "core-critical";
+  options.text = false;
+
+  const auto pack_dir = directory / "packA";
+  std::filesystem::create_directories(pack_dir);
+  // Padded replacement for reticle/on: 4x2 with the UV rectangle 0.25..0.75 x 0..1.
+  write_mw3h(pack_dir / "ret_on.rgba", 4, 2, 0.25f, 0.f, 0.75f, 1.f,
+             {kRed[0], kRed[1], kRed[2], kRed[3], kGreen[0], kGreen[1], kGreen[2], kGreen[3],
+              kRed[0], kRed[1], kRed[2], kRed[3], kGreen[0], kGreen[1], kGreen[2], kGreen[3],
+              kBlue[0], kBlue[1], kBlue[2], kBlue[3], kYellow[0], kYellow[1], kYellow[2],
+              kYellow[3], kBlue[0], kBlue[1], kBlue[2], kBlue[3], kYellow[0], kYellow[1],
+              kYellow[2], kYellow[3]});
+  const std::vector<uint32_t> kRetOn = {kPxRed, kPxGreen, kPxRed, kPxGreen,
+                                        kPxBlue, kPxYellow, kPxBlue, kPxYellow};
+
+  auto add_named = [](sdlfe::HudSelectedPackInput& pack, const char* key, const std::string& path,
+                      size_t binding, bool valid) {
+    sdlfe::HudNamedCandidate candidate;
+    candidate.key = key;
+    candidate.path = path;
+    candidate.image_path = std::filesystem::path(path).filename().generic_string();
+    candidate.binding = binding;
+    candidate.valid = valid;
+    pack.named.push_back(std::move(candidate));
+  };
+  auto legacy_image = [](uint32_t a, uint32_t b) {
+    auto image = std::make_shared<platform::HudImage>();
+    image->width = 2;
+    image->height = 1;
+    image->u0 = 0;
+    image->v0 = 0;
+    image->u1 = 1;
+    image->v1 = 1;
+    image->pixels = {a, b};  // already-decoded values are premultiplied (caller contract)
+    return image;
+  };
+
+  std::vector<uint16_t> shadow(size_t(kPitch / 2) * kH, 0x1234);
+  auto begin_mission = [&](sdlfe::GpuHud& hud) {
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(shadow.data()), uint32_t(kW), uint32_t(kH),
+                         uint32_t(kPitch), 6};
+    hud.begin(shadow.data(), kW, kH, kPitch, kH);
+  };
+  auto drawn_pixels = [&](const Recorder& recorder, size_t draw_index) {
+    const int handle = recorder.draws.at(draw_index).state.texture;
+    require(handle >= 0, "Named artwork draw had no texture");
+    return recorder.image_records.at(size_t(handle)).pixels;
+  };
+
+  // --- Name replacement: padded UVs, crop, changed pixels, twice in one frame,
+  //     the name from the host side table (not from pixels).
+  {
+    sdlfe::HudArtworkSelection selection;
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "packA";
+    add_named(pack, "reticle/on", (pack_dir / "ret_on.rgba").string(), 0, true);
+    selection.packs.push_back(pack);
+
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 32, "Named record was not charged once (4x2x4 bytes)");
+
+    NamedSource src;
+    host.remember_image_name(&src.tex, "ret_on");
+    require(host.image_name(&src.tex) && *host.image_name(&src.tex) == "ret_on",
+            "Host side table did not record the image name");
+
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 1, 2, 0, nullptr);
+    src.pixels[0] = 0x001f;  // changed base pixels must not break the name lookup
+    zrndr::blit16(&src.tex, 4, 2, 0, nullptr);
+    require(hud.finish(), "Named artwork mission frame fell back");
+    require(recorder.draws.size() == 2, "Named artwork drew the wrong quad count");
+    require(recorder.draws[0].state.texture == recorder.draws[1].state.texture,
+            "Repeated draws of one named source did not share the replacement texture");
+    require(drawn_pixels(recorder, 0) == kRetOn,
+            "Named replacement pixels were not uploaded from the pack file");
+    const auto& v = recorder.draws[0].vertices;
+    require(v[0].sx == 1.f && v[0].sy == 2.f && v[2].sx == 3.f && v[2].sy == 3.f,
+            "Named replacement changed the logical quad position/size");
+    require(v[0].tu == 0.25f && v[0].tv == 0.f && v[2].tu == 0.75f && v[2].tv == 1.f,
+            "Named replacement lost the padded UV rectangle");
+
+    begin_mission(hud);
+    const zrndr::BlitRect crop{1, 0, 2, 1};
+    zrndr::blit16(&src.tex, 0, 0, 0, &crop);
+    require(hud.finish(), "Cropped named artwork frame fell back");
+    const auto& cv = recorder.draws.back().vertices;
+    require(cv[0].sx == 0.f && cv[0].sy == 0.f && cv[2].sx == 1.f && cv[2].sy == 1.f,
+            "Cropped named replacement changed the logical quad");
+    require(cv[0].tu == 0.5f && cv[2].tu == 0.75f && cv[0].tv == 0.f && cv[2].tv == 1.f,
+            "Cropped named replacement lost the crop's UV window");
+    host.forget_image_name(&src.tex);  // the stack source goes away; clear its name
+  }
+
+  // --- Lifetime: made() clears a stale name; every free path clears the record.
+  {
+    NamedSource src;
+    host.remember_image_name(&src.tex, "ret_on");
+    require(host.image_name(&src.tex) != nullptr, "remember_image_name did not record");
+    host.made(&src.tex);
+    require(host.image_name(&src.tex) == nullptr,
+            "made() did not clear a stale name at a reused address");
+    host.remember_image_name(&src.tex, "hud_compass");
+    require(host.image_name(&src.tex) && *host.image_name(&src.tex) == "hud_compass",
+            "A deterministic reused address did not acquire its different lookup name");
+    host.forget_image_name(&src.tex);
+
+    auto* grabbed = host.image_new(2, 1);
+    host.remember_image_name(grabbed, "ret_on");
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(shadow.data()), uint32_t(kW), uint32_t(kH),
+                         uint32_t(kPitch), 6};
+    ztwod::Rect grab_rect{0, 0, 2, 1};
+    require(host.screen_grab_rect(0, &grab_rect, grabbed) == grabbed,
+            "screen_grab_rect did not reuse the supplied named image");
+    require(host.image_name(grabbed) == nullptr,
+            "screen_grab_rect into a named image did not clear its name");
+    host.free_image(grabbed);
+
+    zimg::Texture* made_tex = host.image_new(2, 2);
+    require(made_tex && host.image_name(made_tex) == nullptr, "image_new acquired a stale name");
+    host.remember_image_name(made_tex, "ret_on");
+    host.free_image(made_tex);
+    require(host.image_name(made_tex) == nullptr, "free_image did not clear the name record");
+
+    zimg::Texture* freed_direct = host.image_new(2, 2);
+    host.remember_image_name(freed_direct, "ret_on");
+    host.texture_free(freed_direct);
+    require(host.image_name(freed_direct) == nullptr, "texture_free did not clear the name record");
+
+    zimg::Texture* raw_freed = host.image_new(1, 1);
+    host.remember_image_name(raw_freed, "ret_on");
+    zimg::free_texture(raw_freed);
+    require(host.image_name(raw_freed) == nullptr,
+            "raw zimg::free_texture did not clear the name record");
+    // All of the above are metadata queries only; no freed pointer is dereferenced.
+  }
+
+  // The owner of a name table must clear it even when another host is active.
+  {
+    ztwod::Host inactive_host;
+    zimg::Texture* texture = host.image_new(1, 1);
+    inactive_host.remember_image_name(texture, "ret_on");
+    inactive_host.texture_free(texture);
+    require(inactive_host.image_name(texture) == nullptr,
+            "Base texture_free left a name in the non-active owning host");
+    texture = host.image_new(1, 1);
+    inactive_host.remember_image_name(texture, "ret_on");
+    host.remember_image_name(texture, "hud_compass");
+    ztwod::Host copied_host(inactive_host);
+    zimg::free_texture(texture);
+    require(inactive_host.image_name(texture) == nullptr &&
+                copied_host.image_name(texture) == nullptr && host.image_name(texture) == nullptr,
+            "Raw free left a name in a live inactive or copied host");
+  }
+
+  // --- An authored tiny zbd (no game assets): image_get remembers, the cached
+  //     get keeps the name, refcounted release clears only the last free, and a
+  //     direct texture_free drops the cache entry so a later get cannot alias.
+  {
+    const auto zbd_dir = directory / "zbd";
+    std::filesystem::create_directories(zbd_dir);
+    constexpr uint32_t texture_count = 2;
+    std::vector<uint8_t> zbd(0x18 + texture_count * 0x28, 0);
+    const uint32_t has_entries = 1;
+    std::memcpy(zbd.data() + 4, &has_entries, 4);
+    std::memcpy(zbd.data() + 12, &texture_count, 4);
+    for (uint32_t index = 0; index < texture_count; ++index) {
+      const char* entry_name = index == 0 ? "ret_on" : "hud_compass";
+      const size_t entry = 0x18 + index * 0x28;
+      std::memcpy(zbd.data() + entry, entry_name, std::strlen(entry_name));
+      const uint32_t offset = uint32_t(zbd.size()), no_palette = 0xffffffffu;
+      std::memcpy(zbd.data() + entry + 32, &offset, 4);
+      std::memcpy(zbd.data() + entry + 36, &no_palette, 4);
+      const uint16_t w = 2, h = 1;
+      const uint16_t pixels[2] = {0xf800, 0x07e0};
+      zbd.resize(offset + 16 + sizeof pixels, 0);
+      zbd[offset] = zimg::kTwoBytes;
+      std::memcpy(zbd.data() + offset + 4, &w, 2);
+      std::memcpy(zbd.data() + offset + 6, &h, 2);
+      std::memcpy(zbd.data() + offset + 16, pixels, sizeof pixels);
+    }
+    {
+      std::ofstream out(zbd_dir / "rtestimg.zbd", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(zbd.data()), zbd.size());
+      require(bool(out), "Cannot write synthetic zbd");
+    }
+    const std::string dir_string = zbd_dir.string() + "/";
+    const char* saved_dir = zimg::state().dir;
+    zimg::state().dir = dir_string.c_str();
+    zimg::new_library("testimg", 0, true);
+    zimg::open_all(0);
+
+    zimg::Texture* first = host.image_get("ret_on");
+    require(first != nullptr, "image_get did not load the authored zbd texture");
+    require(host.image_name(first) && *host.image_name(first) == "ret_on",
+            "First image_get did not remember the lookup name");
+    zimg::Texture* second = host.image_get("ret_on");
+    require(second == first, "Cached image_get reloaded the texture");
+    require(host.image_name(second) && *host.image_name(second) == "ret_on",
+            "Cached image_get lost the name");
+    host.image_release(second);  // refs 2 -> 1: the name stays while refs remain
+    require(host.image_name(first) && *host.image_name(first) == "ret_on",
+            "image_release cleared the name while references remain");
+    const zimg::Texture* last = first;
+    host.image_release(first);  // refs 0: freed, name cleared
+    require(host.image_name(last) == nullptr, "Last image_release did not clear the name");
+
+    // The allocator may reuse the released address; neither outcome may retain
+    // ret_on. made() above also tests reuse at one guaranteed identical address.
+    zimg::Texture* different = host.image_get("hud_compass");
+    const bool different_name_correct = different && host.image_name(different) &&
+                                        *host.image_name(different) == "hud_compass";
+    host.image_release(different);
+
+    zimg::Texture* reloaded = host.image_get("ret_on");
+    require(reloaded != nullptr && host.image_name(reloaded) &&
+                *host.image_name(reloaded) == "ret_on",
+            "image_get after the last release did not reload and remember");
+    host.texture_free(reloaded);  // direct free: the cache entry and the name must go
+    require(host.image_name(reloaded) == nullptr, "texture_free did not clear a cached name");
+    zimg::Texture* after_free = host.image_get("ret_on");
+    require(after_free != nullptr && after_free->pixels != nullptr,
+            "image_get after a direct texture_free returned no live texture");
+    require(host.image_name(after_free) && *host.image_name(after_free) == "ret_on",
+            "image_get after a direct texture_free aliased the freed cache entry");
+    host.image_release(after_free);
+
+    zimg::free_all(0);
+    zimg::state().dir = saved_dir;
+    // Close the archive before this intentional-failure regression can throw;
+    // Windows cannot remove an open fixture during the outer failure cleanup.
+    require(different_name_correct,
+            "A different name loaded after release retained the prior name");
+  }
+
+  // --- Retagging: a different known name uses its key; no name uses native.
+  {
+    write_mw3h(pack_dir / "compass.rgba", 2, 2, 0.f, 0.f, 1.f, 1.f,
+               {kBlue[0], kBlue[1], kBlue[2], kBlue[3], kBlue[0], kBlue[1], kBlue[2], kBlue[3],
+                kYellow[0], kYellow[1], kYellow[2], kYellow[3], kYellow[0], kYellow[1],
+                kYellow[2], kYellow[3]});
+    sdlfe::HudArtworkSelection selection;
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "packA";
+    add_named(pack, "reticle/on", (pack_dir / "ret_on.rgba").string(), 0, true);
+    add_named(pack, "compass/tape", (pack_dir / "compass.rgba").string(), 1, true);
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+
+    NamedSource src;
+    host.remember_image_name(&src.tex, "hud_compass");  // maps to compass/tape
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish(), "Retagged named artwork frame fell back");
+    require(drawn_pixels(recorder, 0) ==
+                std::vector<uint32_t>({kPxBlue, kPxBlue, kPxYellow, kPxYellow}),
+            "Draw did not use the retagged name's key (compass/tape)");
+
+    host.forget_image_name(&src.tex);  // no name: native pixels, no replacement
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish(), "Unnamed source frame fell back");
+    require(drawn_pixels(recorder, recorder.draws.size() - 1) ==
+                std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "Unnamed source did not draw the native image");
+  }
+
+  // --- Pack order: first of two packs wins; an invalid first falls through; a
+  //     corrupt/truncated first falls through to the second.
+  {
+    const auto dir_b = directory / "packB";
+    std::filesystem::create_directories(dir_b);
+    write_mw3h(dir_b / "ret_on.rgba", 2, 2, 0.f, 0.f, 1.f, 1.f,
+               {kBlue[0], kBlue[1], kBlue[2], kBlue[3], kBlue[0], kBlue[1], kBlue[2], kBlue[3],
+                kBlue[0], kBlue[1], kBlue[2], kBlue[3], kBlue[0], kBlue[1], kBlue[2], kBlue[3]});
+    const std::vector<uint32_t> kPackB = {kPxBlue, kPxBlue, kPxBlue, kPxBlue};
+    // A truncated file: valid 28-byte header, pixel payload missing.
+    {
+      std::array<uint8_t, 28> header{};
+      std::memcpy(header.data(), "MW3H", 4);
+      const uint32_t w = 2, h = 2;
+      std::memcpy(header.data() + 4, &w, 4);
+      std::memcpy(header.data() + 8, &h, 4);
+      const float uv[4] = {0.f, 0.f, 1.f, 1.f};
+      std::memcpy(header.data() + 12, uv, sizeof uv);
+      std::ofstream out(dir_b / "corrupt.rgba", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(header.data()), sizeof header);
+      out.write("xx", 2);  // far short of 16 pixel bytes
+      require(bool(out), "Cannot write truncated MW3H file");
+    }
+
+    auto named_pixels = [&](sdlfe::HudArtworkSelection& selection, const char* tag) {
+      Recorder recorder;
+      sdlfe::GpuHud hud(recorder, options, selection);
+      NamedSource src;
+      host.remember_image_name(&src.tex, tag);
+      begin_mission(hud);
+      zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+      require(hud.finish(), "Pack-order frame fell back");
+      const auto pixels = drawn_pixels(recorder, 0);
+      host.forget_image_name(&src.tex);
+      return pixels;
+    };
+
+    {
+      sdlfe::HudArtworkSelection selection;
+      sdlfe::HudSelectedPackInput pack_a;
+      pack_a.source = "packA";
+      add_named(pack_a, "reticle/on", (pack_dir / "ret_on.rgba").string(), 0, true);
+      sdlfe::HudSelectedPackInput pack_b;
+      pack_b.source = "packB";
+      add_named(pack_b, "reticle/on", (dir_b / "ret_on.rgba").string(), 0, true);
+      selection.packs = {pack_a, pack_b};
+      require(named_pixels(selection, "ret_on") == kRetOn,
+              "The first of two packs did not win the named key");
+    }
+    {
+      sdlfe::HudArtworkSelection selection;
+      sdlfe::HudSelectedPackInput invalid_first;
+      invalid_first.source = "packInvalid";
+      add_named(invalid_first, "reticle/on", (dir_b / "ret_on.rgba").string(), 0, false);
+      sdlfe::HudSelectedPackInput valid_second;
+      valid_second.source = "packB";
+      add_named(valid_second, "reticle/on", (dir_b / "ret_on.rgba").string(), 0, true);
+      selection.packs = {invalid_first, valid_second};
+      require(named_pixels(selection, "ret_on") == kPackB,
+              "An invalid first candidate did not fall through to the second pack");
+    }
+    {
+      sdlfe::HudArtworkSelection selection;
+      sdlfe::HudSelectedPackInput corrupt_first;
+      corrupt_first.source = "packCorrupt";
+      add_named(corrupt_first, "reticle/on", (dir_b / "corrupt.rgba").string(), 0, true);
+      sdlfe::HudSelectedPackInput valid_second;
+      valid_second.source = "packB";
+      add_named(valid_second, "reticle/on", (dir_b / "ret_on.rgba").string(), 0, true);
+      selection.packs = {corrupt_first, valid_second};
+      require(named_pixels(selection, "ret_on") == kPackB,
+              "A corrupt first candidate did not fall through to the second pack");
+    }
+  }
+
+  // --- Two distinct keys sharing one path decode once (and charge once).
+  {
+    const auto shared = pack_dir / "shared.rgba";
+    write_mw3h(shared, 1, 2, 0.f, 0.f, 1.f, 1.f,
+               {kRed[0], kRed[1], kRed[2], kRed[3], kGreen[0], kGreen[1], kGreen[2], kGreen[3]});
+    const std::vector<uint32_t> kShared = {kPxRed, kPxGreen};
+    sdlfe::HudArtworkSelection selection;
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "packA";
+    add_named(pack, "reticle/on", shared.string(), 0, true);
+    add_named(pack, "reticle/off", shared.string(), 1, true);
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 8, "Two keys sharing one path were charged twice");
+    // Overwrite the payload after construction: a second decode would show it.
+    write_mw3h(shared, 1, 2, 0.f, 0.f, 1.f, 1.f,
+               {kBlue[0], kBlue[1], kBlue[2], kBlue[3], kBlue[0], kBlue[1], kBlue[2], kBlue[3]});
+    NamedSource on, off;
+    host.remember_image_name(&on.tex, "ret_on");
+    host.remember_image_name(&off.tex, "ret_off");
+    begin_mission(hud);
+    zrndr::blit16(&on.tex, 0, 0, 0, nullptr);
+    zrndr::blit16(&off.tex, 3, 0, 0, nullptr);
+    require(hud.finish(), "Shared-path frame fell back");
+    require(drawn_pixels(recorder, 0) == kShared && drawn_pixels(recorder, 1) == kShared,
+            "A shared path was decoded twice (payload changed after construction)");
+    host.forget_image_name(&on.tex);
+    host.forget_image_name(&off.tex);
+  }
+
+  // --- Standalone root hash match beats every pack; earlier pack legacy beats
+  //     later named; same-pack named over legacy records hud-redundant once;
+  //     unknown native name still matches legacy by hash; unmatched unnamed
+  //     source draws native.
+  {
+    NamedSource src;
+    const uint64_t identity = src.identity();
+    const auto standalone_dir = directory / "standalone";
+    std::filesystem::create_directories(standalone_dir);
+    write_mw3h(standalone_dir / (hex16(identity) + ".rgba"), 2, 1, 0.f, 0.f, 1.f, 1.f,
+               {kWhite[0], kWhite[1], kWhite[2], kWhite[3], kBlack[0], kBlack[1], kBlack[2],
+                kBlack[3]});
+    const std::vector<uint32_t> kStandalone = {kPxWhite, kPxBlack};
+    const std::vector<uint32_t> kLegacy = {kPxGreen, kPxBlue};
+
+    sdlfe::HudOptions standalone_options = options;
+    standalone_options.artwork = {standalone_dir.string()};
+    sdlfe::HudArtworkSelection selection;
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "packA";
+    add_named(pack, "reticle/on", (pack_dir / "ret_on.rgba").string(), 0, true);
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, standalone_options, selection);
+    host.remember_image_name(&src.tex, "ret_on");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish(), "Standalone-vs-pack frame fell back");
+    require(drawn_pixels(recorder, 0) == kStandalone,
+            "A standalone root hash match did not beat every pack");
+
+    // Earlier pack legacy beats a later pack's named record.
+    sdlfe::HudArtworkSelection legacy_first;
+    sdlfe::HudSelectedPackInput pack1;
+    pack1.source = "pack1";
+    sdlfe::HudLegacyBindingInput legacy1;
+    legacy1.binding = 3;
+    legacy1.artwork.emplace(identity, legacy_image(kLegacy[0], kLegacy[1]));
+    legacy1.image_paths.emplace(identity, "legacy/a.rgba");
+    pack1.legacy.push_back(legacy1);
+    sdlfe::HudSelectedPackInput pack2;
+    pack2.source = "pack2";
+    add_named(pack2, "reticle/on", (pack_dir / "ret_on.rgba").string(), 0, true);
+    legacy_first.packs = {pack1, pack2};
+    {
+      Recorder recorder2;
+      sdlfe::GpuHud hud2(recorder2, options, legacy_first);
+      begin_mission(hud2);
+      zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+      require(hud2.finish(), "Legacy-vs-named frame fell back");
+      require(drawn_pixels(recorder2, 0) == kLegacy,
+              "An earlier pack's legacy match did not beat a later pack's named record");
+      require(hud2.redundant_named_wins().empty(),
+              "Cross-pack legacy/named produced same-pack redundant evidence");
+    }
+
+    // Same pack: named over legacy records the redundant win once, even after
+    // repeated use; an unknown native name still matches legacy by hash.
+    sdlfe::HudArtworkSelection same_pack;
+    sdlfe::HudSelectedPackInput pack3;
+    pack3.source = "packSame";
+    add_named(pack3, "reticle/on", (pack_dir / "ret_on.rgba").string(), 0, true);
+    sdlfe::HudLegacyBindingInput legacy3;
+    legacy3.binding = 5;
+    legacy3.artwork.emplace(identity, legacy_image(kLegacy[0], kLegacy[1]));
+    legacy3.image_paths.emplace(identity, "legacy/b.rgba");
+    pack3.legacy.push_back(legacy3);
+    same_pack.packs.push_back(pack3);
+    Recorder recorder3;
+    sdlfe::GpuHud hud3(recorder3, options, same_pack);
+    begin_mission(hud3);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    zrndr::blit16(&src.tex, 2, 2, 0, nullptr);
+    require(hud3.finish(), "Same-pack named/legacy frame fell back");
+    require(drawn_pixels(recorder3, 0) == kRetOn,
+            "Same-pack named record did not win over the matching legacy record");
+    const auto& wins = hud3.redundant_named_wins();
+    require(wins.size() == 1 && wins[0].key == "reticle/on" && wins[0].source == "packSame" &&
+                wins[0].binding == 0 && wins[0].legacy_binding == 5,
+            "hud-redundant evidence missing, wrong, or duplicated after repeated use");
+
+    host.remember_image_name(&src.tex, "not_a_catalogue_name");
+    begin_mission(hud3);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud3.finish(), "Unknown-name legacy frame fell back");
+    require(drawn_pixels(recorder3, recorder3.draws.size() - 1) == kLegacy,
+            "An unknown native name did not match the legacy record by hash");
+    host.forget_image_name(&src.tex);
+
+    NamedSource other;
+    other.pixels = {0x1234, 0x5678};
+    begin_mission(hud3);
+    zrndr::blit16(&other.tex, 0, 0, 0, nullptr);
+    require(hud3.finish(), "Unmatched unnamed frame fell back");
+    require(drawn_pixels(recorder3, recorder3.draws.size() - 1) ==
+                std::vector<uint32_t>({expand_565(0x1234), expand_565(0x5678)}),
+            "An unmatched unnamed source did not draw native (hash match unchanged)");
+  }
+
+  // --- Menu frames ignore pack replacements; a null native blit emits nothing
+  //     even when the selected key has a valid named record.
+  {
+    sdlfe::HudArtworkSelection selection;
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "packA";
+    add_named(pack, "reticle/on", (pack_dir / "ret_on.rgba").string(), 0, true);
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    NamedSource src;
+    host.remember_image_name(&src.tex, "ret_on");
+
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(shadow.data()), uint32_t(kW), uint32_t(kH),
+                         uint32_t(kPitch), 6};
+    require(hud.begin_menu(shadow.data(), kW, kH, kPitch, kH), "Menu begin failed");
+    zrndr::blit16(&src.tex, 1, 1, 0, nullptr);
+    require(hud.finish(), "Menu frame with a selected named key fell back");
+    require(drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "A menu frame applied a pack replacement");
+
+    begin_mission(hud);
+    ztwod::host().blit(nullptr, 0, 0, 0, nullptr);
+    require(!hud.finish() && hud.frame_stats().images == 0 && recorder.draws.size() == 1,
+            "host.blit(nullptr) emitted an image for a selected named key");
+    host.forget_image_name(&src.tex);
+  }
+
+  // --- Original mode rejects before reading any invalid standalone/named path.
+  {
+    sdlfe::HudOptions bad_options;
+    bad_options.mode = "original";
+    bad_options.artwork = {(directory / "missing-root").string()};
+    sdlfe::HudArtworkSelection bad_selection;
+    sdlfe::HudSelectedPackInput bad_pack;
+    bad_pack.source = "packBad";
+    add_named(bad_pack, "reticle/on", (directory / "missing.rgba").string(), 0, true);
+    bad_selection.packs.push_back(bad_pack);
+    Recorder recorder;
+    bool rejected = false;
+    try {
+      sdlfe::GpuHud hud(recorder, bad_options, bad_selection);
+    } catch (const std::runtime_error& error) {
+      rejected = true;
+      require(std::string(error.what()) == "GPU HUD requires core-critical mode",
+              "Original mode rejection message changed");
+    }
+    require(rejected, "Original mode with invalid artwork/selection inputs was accepted");
+    require(recorder.images.empty(), "Original mode rejection uploaded textures");
+  }
+
+  // Decoded legacy values obey the same MW3H dimensions as file-loaded values.
+  for (bool too_wide : {true, false}) {
+    NamedSource src;
+    host.made(&src.tex);
+    auto image = std::make_shared<platform::HudImage>();
+    image->width = too_wide ? 8193 : 1;
+    image->height = too_wide ? 1 : 8193;
+    image->pixels.assign(8193, kPxRed);
+    sdlfe::HudLegacyBindingInput binding;
+    binding.artwork.emplace(src.identity(), image);
+    binding.image_paths.emplace(src.identity(), "oversized.rgba");
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "oversized-legacy";
+    pack.legacy.push_back(binding);
+    sdlfe::HudArtworkSelection selection;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 0, "An oversized decoded legacy image was admitted");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() && drawn_pixels(recorder, 0).size() == 2,
+            "An invalid legacy value did not fall through to native artwork");
+  }
+
+  // --- A candidate key outside the catalogue is never decoded.
+  {
+    sdlfe::HudArtworkSelection selection;
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "packA";
+    add_named(pack, "not/in/catalogue", (pack_dir / "ret_on.rgba").string(), 0, true);
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 0, "A key outside the catalogue was decoded");
+  }
+
+  // An earlier installed entry can charge a path before a later named decode.
+  // The installed folder is an opening location, never part of charge identity.
+  {
+    const auto other_folder = directory / "other-install";
+    std::filesystem::create_directories(other_folder);
+    write_mw3h(other_folder / "shared.rgba", 2, 1, 0, 0, 1, 1,
+               {0, 0, 255, 255, 255, 255, 0, 255});
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity() + 1, legacy_image(kPxBlue, kPxYellow));
+    legacy.image_paths.emplace(src.identity() + 1, "ui/shared.rgba");
+    sdlfe::HudSelectedPackInput earlier, later;
+    earlier.source = later.source = "shared-pack";
+    earlier.legacy.push_back(legacy);
+    add_named(later, "reticle/on", (other_folder / "shared.rgba").string(), 0, true);
+    later.named.back().image_path = "ui/shared.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 8;
+    selection.packs = {earlier, later};
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 8, "Earlier legacy and later named path charged twice");
+    host.remember_image_name(&src.tex, "ret_on");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxBlue, kPxYellow}),
+            "An already charged legacy path did not decode as a later named record");
+    host.forget_image_name(&src.tex);
+  }
+
+  // Two installed entries share a pack id and relative path but open different
+  // files. The decode cache must not reuse the first file's result (a failure
+  // or other pixels) for the second; the charge is still shared.
+  for (bool first_missing : {true, false}) {
+    const auto folder_a = directory / "install-a";
+    const auto folder_b = directory / "install-b";
+    std::filesystem::create_directories(folder_a);
+    std::filesystem::create_directories(folder_b);
+    std::filesystem::remove(folder_a / "shared.rgba");
+    if (!first_missing)
+      write_mw3h(folder_a / "shared.rgba", 2, 1, 0, 0, 1, 1, {255, 0, 0, 255, 255, 0, 0, 255});
+    write_mw3h(folder_b / "shared.rgba", 2, 1, 0, 0, 1, 1, {0, 0, 255, 255, 0, 0, 255, 255});
+    sdlfe::HudSelectedPackInput first, second;
+    first.source = second.source = "same-id";
+    add_named(first, "compass/tape", (folder_a / "shared.rgba").string(), 0, true);
+    first.named.back().image_path = "ui/shared.rgba";
+    add_named(second, "reticle/on", (folder_b / "shared.rgba").string(), 0, true);
+    second.named.back().image_path = "ui/shared.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 8;
+    selection.packs = {first, second};
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    NamedSource src;
+    host.remember_image_name(&src.tex, "ret_on");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() && drawn_pixels(recorder, 0) == std::vector<uint32_t>(2, kPxBlue),
+            first_missing ? "A failed decode in one folder hid another folder's file"
+                          : "A decode in one folder was reused for another folder's file");
+    require(hud.decoded_bytes() == 8, "Two folders under one pack id were charged twice");
+    host.forget_image_name(&src.tex);
+  }
+
+  // An already charged path opened from another folder is still capped by the
+  // selection's limit, not by the global ceiling.
+  {
+    const auto big_folder = directory / "install-big";
+    std::filesystem::create_directories(big_folder);
+    write_mw3h(big_folder / "shared.rgba", 2, 2, 0, 0, 1, 1,
+               {0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255});
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity() + 1, legacy_image(kPxBlue, kPxYellow));
+    legacy.image_paths.emplace(src.identity() + 1, "ui/shared.rgba");
+    sdlfe::HudSelectedPackInput earlier, later;
+    earlier.source = later.source = "capped-pack";
+    earlier.legacy.push_back(legacy);
+    add_named(later, "reticle/on", (big_folder / "shared.rgba").string(), 0, true);
+    later.named.back().image_path = "ui/shared.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 8;
+    selection.packs = {earlier, later};
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    host.remember_image_name(&src.tex, "ret_on");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "An already charged path decoded a file above the selection limit");
+    host.forget_image_name(&src.tex);
+  }
+
+  // Legacy images without a path label are rejected, not merged into one charge.
+  {
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity(), legacy_image(kPxBlue, kPxWhite));
+    legacy.image_paths.emplace(src.identity(), "");
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "unlabeled";
+    pack.legacy.push_back(legacy);
+    sdlfe::HudArtworkSelection selection;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 0, "An unlabeled legacy image was charged");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "An unlabeled legacy image won a draw");
+  }
+
+  // Admission follows public-name order even when the caller supplies the reverse.
+  {
+    write_mw3h(pack_dir / "order.rgba", 2, 2, 0, 0, 1, 1,
+               {0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255});
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "named-order";
+    add_named(pack, "reticle/on", (pack_dir / "order.rgba").string(), 0, true);
+    pack.named.back().image_path = "ui/reticle.rgba";
+    add_named(pack, "compass/tape", (pack_dir / "order.rgba").string(), 1, true);
+    pack.named.back().image_path = "ui/compass.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 16;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    NamedSource src;
+    host.remember_image_name(&src.tex, "hud_compass");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() && drawn_pixels(recorder, 0) == std::vector<uint32_t>(4, kPxBlue),
+            "Named admission did not sort by public name");
+    require(hud.decoded_bytes() == 16, "Named ordering bypassed the limit");
+    host.forget_image_name(&src.tex);
+  }
+
+  // Reverse manifest order tests charging with one image fitting, and lookup
+  // precedence independently when both same-pack bindings fit the budget.
+  for (uint64_t limit : {8ULL, 16ULL}) {
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput high, low;
+    high.binding = 5;
+    low.binding = 2;
+    high.artwork.emplace(src.identity(), legacy_image(kPxRed, kPxRed));
+    low.artwork.emplace(src.identity(), legacy_image(kPxBlue, kPxWhite));
+    high.image_paths.emplace(src.identity(), "ui/high.rgba");
+    low.image_paths.emplace(src.identity(), "ui/low.rgba");
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "legacy-order";
+    pack.legacy = {high, low};
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = limit;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == limit, "Legacy binding charges bypassed the limit");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxBlue, kPxWhite}),
+            limit == 8 ? "Legacy admission did not sort by binding index"
+                       : "Legacy lookup did not preserve first-binding precedence");
+  }
+
+  // Each malformed value has ample budget, so only validation can exclude it.
+  for (int fault = 0; fault < 5; ++fault) {
+    NamedSource src;
+    auto bad = legacy_image(kPxBlue, kPxWhite);
+    if (fault == 0) bad->pixels.pop_back();
+    if (fault == 1) bad->u0 = bad->u1;
+    if (fault == 2) bad->u0 = std::numeric_limits<float>::quiet_NaN();
+    if (fault == 3) bad->u0 = -0.1f;
+    if (fault == 4) bad->u1 = 1.1f;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity(), bad);
+    legacy.image_paths.emplace(src.identity(), "ui/malformed.rgba");
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "malformed-with-headroom";
+    pack.legacy.push_back(legacy);
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 64;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 0, "Malformed legacy value consumed budget with headroom");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "Malformed legacy value won a draw with budget headroom");
+  }
+
+  // Exclusions emit one useful line, with the relative label rather than an
+  // installed filesystem location, for both exhausted budgets and bad files.
+  for (bool missing : {false, true}) {
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "diagnostics";
+    const auto file = pack_dir / (missing ? "missing.rgba" : "ret_on.rgba");
+    add_named(pack, "reticle/on", file.string(), 0, true);
+    pack.named.back().image_path = "ui/excluded.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = missing ? 64 : 0;
+    selection.packs.push_back(pack);
+    StderrCapture capture(directory / "named-exclusion.log");
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    const auto log = capture.text();
+    require(std::count(log.begin(), log.end(), '\n') == 1 &&
+                log.find("GPU HUD: image ui/excluded.rgba from diagnostics") == 0 &&
+                log.find("excluded") != std::string::npos &&
+                log.find(file.string()) == std::string::npos,
+            "Named exclusion did not emit one relative-path diagnostic");
+    require(hud.decoded_bytes() == 0, "An excluded named record consumed budget");
+  }
+
+  // --- Shared decode budget: oversized first excluded, later smaller fits;
+  //     shadowed records charged; a failed file charges zero; the same
+  //     pack+path named/legacy charges once; legacy same identity from
+  //     different paths is charged per path and capped.
+  {
+    const auto dir_c = directory / "packC";
+    std::filesystem::create_directories(dir_c);
+    write_mw3h(dir_c / "big.rgba", 2, 2, 0.f, 0.f, 1.f, 1.f,
+               {kRed[0], kRed[1], kRed[2], kRed[3], kRed[0], kRed[1], kRed[2], kRed[3],
+                kRed[0], kRed[1], kRed[2], kRed[3], kRed[0], kRed[1], kRed[2], kRed[3]});  // 16 B
+    write_mw3h(dir_c / "mid.rgba", 1, 2, 0.f, 0.f, 1.f, 1.f,
+               {kRed[0], kRed[1], kRed[2], kRed[3], kGreen[0], kGreen[1], kGreen[2],
+                kGreen[3]});  // 8 B
+    write_mw3h(dir_c / "small.rgba", 1, 1, 0.f, 0.f, 1.f, 1.f,
+               {kBlue[0], kBlue[1], kBlue[2], kBlue[3]});  // 4 B
+    const std::vector<uint32_t> kMid = {kPxRed, kPxGreen};
+
+    {
+      sdlfe::HudArtworkSelection selection;
+      selection.decoded_limit_bytes = 12;
+      sdlfe::HudSelectedPackInput pack;
+      pack.source = "packC";
+      add_named(pack, "reticle/on", (dir_c / "big.rgba").string(), 0, true);    // 16 > 12: excluded
+      add_named(pack, "reticle/off", (dir_c / "mid.rgba").string(), 1, true);   // 8: fits
+      add_named(pack, "reticle/over", (dir_c / "small.rgba").string(), 2, true);  // 4: fits
+      selection.packs.push_back(pack);
+      Recorder recorder;
+      sdlfe::GpuHud hud(recorder, options, selection);
+      require(hud.decoded_bytes() == 12,
+              "The combined limit charged the wrong total (oversized first must be excluded)");
+      NamedSource on, off, over;
+      host.remember_image_name(&on.tex, "ret_on");
+      host.remember_image_name(&off.tex, "ret_off");
+      host.remember_image_name(&over.tex, "ret_over");
+      begin_mission(hud);
+      zrndr::blit16(&on.tex, 0, 0, 0, nullptr);
+      zrndr::blit16(&off.tex, 3, 0, 0, nullptr);
+      zrndr::blit16(&over.tex, 5, 0, 0, nullptr);
+      require(hud.finish(), "Budget-limited frame fell back");
+      require(drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+              "An oversized first record did not fall through to native");
+      require(drawn_pixels(recorder, 1) == kMid, "The later smaller record did not fit and draw");
+      require(drawn_pixels(recorder, 2) == std::vector<uint32_t>({kPxBlue}),
+              "The last fitting record was not drawn");
+      host.forget_image_name(&on.tex);
+      host.forget_image_name(&off.tex);
+      host.forget_image_name(&over.tex);
+    }
+    {
+      // Shadowed images are charged too: both packs decode, the first wins.
+      sdlfe::HudArtworkSelection selection;
+      sdlfe::HudSelectedPackInput pack1;
+      pack1.source = "pack1";
+      add_named(pack1, "reticle/on", (dir_c / "mid.rgba").string(), 0, true);
+      sdlfe::HudSelectedPackInput pack2;
+      pack2.source = "pack2";
+      add_named(pack2, "reticle/on", (dir_c / "small.rgba").string(), 0, true);
+      selection.packs = {pack1, pack2};
+      Recorder recorder;
+      sdlfe::GpuHud hud(recorder, options, selection);
+      require(hud.decoded_bytes() == 12, "A shadowed record was not charged");
+      NamedSource src;
+      host.remember_image_name(&src.tex, "ret_on");
+      begin_mission(hud);
+      zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+      require(hud.finish(), "Shadowed frame fell back");
+      require(drawn_pixels(recorder, 0) == kMid, "The shadowing pack did not win");
+      host.forget_image_name(&src.tex);
+    }
+    {
+      // A failed file charges zero and falls through to native.
+      sdlfe::HudArtworkSelection selection;
+      sdlfe::HudSelectedPackInput pack;
+      pack.source = "packCorrupt";
+      add_named(pack, "reticle/on", (directory / "packB" / "corrupt.rgba").string(), 0, true);
+      selection.packs.push_back(pack);
+      Recorder recorder;
+      sdlfe::GpuHud hud(recorder, options, selection);
+      require(hud.decoded_bytes() == 0, "A failed file was charged");
+      NamedSource src;
+      host.remember_image_name(&src.tex, "ret_on");
+      begin_mission(hud);
+      zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+      require(hud.finish(), "Failed-file frame fell back");
+      require(drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+              "A failed file did not fall through to native");
+      host.forget_image_name(&src.tex);
+    }
+    {
+      // Same pack+path named/legacy charged once; named wins, redundant recorded.
+      NamedSource src;
+      const uint64_t identity = src.identity();
+      sdlfe::HudArtworkSelection selection;
+      sdlfe::HudSelectedPackInput pack;
+      pack.source = "packC";
+      add_named(pack, "reticle/on", (dir_c / "mid.rgba").string(), 0, true);
+      sdlfe::HudLegacyBindingInput legacy;
+      legacy.binding = 7;
+      legacy.artwork.emplace(identity, legacy_image(kPxYellow, kPxWhite));
+      legacy.image_paths.emplace(identity, "mid.rgba");
+      pack.legacy.push_back(legacy);
+      selection.packs.push_back(pack);
+      Recorder recorder;
+      sdlfe::GpuHud hud(recorder, options, selection);
+      require(hud.decoded_bytes() == 8, "A pack+path shared by named and legacy was charged twice");
+      host.remember_image_name(&src.tex, "ret_on");
+      begin_mission(hud);
+      zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+      require(hud.finish(), "Shared-path named/legacy frame fell back");
+      require(drawn_pixels(recorder, 0) == kMid, "Named did not win the shared path");
+      require(hud.redundant_named_wins().size() == 1 &&
+                  hud.redundant_named_wins()[0].legacy_binding == 7,
+              "Shared-path named-over-legacy evidence missing");
+      host.forget_image_name(&src.tex);
+    }
+    {
+      // Same identity from different paths is charged per path, and the cap
+      // excludes the second binding; a malformed supplied value is rejected.
+      NamedSource src;
+      const uint64_t identity = src.identity();
+      sdlfe::HudArtworkSelection selection;
+      selection.decoded_limit_bytes = 8;
+      sdlfe::HudSelectedPackInput pack;
+      pack.source = "packC";
+      sdlfe::HudLegacyBindingInput first;
+      first.binding = 0;
+      first.artwork.emplace(identity, legacy_image(kPxGreen, kPxBlue));
+      first.image_paths.emplace(identity, "legacy/a.rgba");
+      pack.legacy.push_back(first);
+      sdlfe::HudLegacyBindingInput second;
+      second.binding = 1;
+      second.artwork.emplace(identity, legacy_image(kPxRed, kPxRed));
+      second.image_paths.emplace(identity, "legacy/b.rgba");
+      pack.legacy.push_back(second);
+      sdlfe::HudLegacyBindingInput malformed;
+      malformed.binding = 2;
+      auto bad = std::make_shared<platform::HudImage>();
+      bad->width = 2;
+      bad->height = 2;
+      bad->pixels = {kPxRed, kPxRed};  // pixel count does not match w*h
+      malformed.artwork.emplace(identity, bad);
+      malformed.image_paths.emplace(identity, "legacy/c.rgba");
+      auto null_image = std::shared_ptr<platform::HudImage>();
+      malformed.artwork.emplace(identity + 1, null_image);
+      malformed.image_paths.emplace(identity + 1, "legacy/d.rgba");
+      pack.legacy.push_back(malformed);
+      selection.packs.push_back(pack);
+      Recorder recorder;
+      sdlfe::GpuHud hud(recorder, options, selection);
+      require(hud.decoded_bytes() == 8,
+              "Legacy records were not charged per path or the cap was bypassed");
+      begin_mission(hud);  // src is unnamed here: legacy matches by identity
+      zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+      require(hud.finish(), "Legacy-budget frame fell back");
+      require(drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxGreen, kPxBlue}),
+              "The first fitting legacy binding did not win");
+    }
+  }
+
+  // --- Standalone loader combined ceiling: per-file skips with a diagnostic,
+  //     smaller later files still load, all-excluded is an empty map (not an
+  //     error), a truly empty input still throws, and the legacy default is
+  //     unchanged. The selection limit only tightens the 512 MiB ceiling.
+  {
+    const auto root = directory / "budget-root";
+    std::filesystem::create_directories(root);
+    write_mw3h(root / "0000000000000001.rgba", 2, 2, 0.f, 0.f, 1.f, 1.f,
+               {kRed[0], kRed[1], kRed[2], kRed[3], kRed[0], kRed[1], kRed[2], kRed[3],
+                kRed[0], kRed[1], kRed[2], kRed[3], kRed[0], kRed[1], kRed[2], kRed[3]});  // 16 B
+    write_mw3h(root / "0000000000000002.rgba", 1, 1, 0.f, 0.f, 1.f, 1.f,
+               {kBlue[0], kBlue[1], kBlue[2], kBlue[3]});  // 4 B
+
+    uint64_t bytes = 0;
+    const auto all_excluded = platform::load_hud_artwork(root, &bytes, 2);
+    require(all_excluded.empty() && bytes == 0,
+            "A directory whose records exceed the combined budget did not return an empty map");
+    bytes = 0;
+    const auto fits_later = platform::load_hud_artwork(root, &bytes, 8);
+    require(fits_later.size() == 1 && fits_later.count(2) == 1 && bytes == 4,
+            "An oversized record was not skipped and the smaller later file did not load");
+    const auto legacy_default = platform::load_hud_artwork(root);
+    require(legacy_default.size() == 2, "The legacy load_hud_artwork default behavior changed");
+    const auto empty_root = directory / "empty-root";
+    std::filesystem::create_directories(empty_root);
+    bytes = 0;
+    rejects([&] { platform::load_hud_artwork(empty_root, &bytes, 8); });
+    rejects([&] { platform::load_hud_artwork(empty_root); });
+
+    sdlfe::HudOptions budget_options = options;
+    budget_options.artwork = {root.string()};
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 8;
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, budget_options, selection);
+    require(hud.decoded_bytes() == 4,
+            "GpuHud did not charge the standalone root against its limit");
+
+    bytes = platform::kHudDecodeLimitBytes - 4;
+    const auto clamped = platform::load_hud_artwork(root, &bytes,
+                                                    platform::kHudDecodeLimitBytes * 2);
+    require(clamped.size() == 1 && clamped.count(2) == 1 &&
+                bytes == platform::kHudDecodeLimitBytes,
+            "Standalone loader did not clamp the combined ceiling at 512 MiB");
+  }
+
+  // Reuse one allocation for two distinct legacy charge paths. Only 256 MiB
+  // of pixels is allocated, but their charges fill the actual 512 MiB ceiling.
+  // This exercises the GpuHud clamp independently of the standalone loader.
+  {
+    auto large = std::make_shared<platform::HudImage>();
+    large->width = large->height = 8192;
+    large->pixels.resize(size_t(8192) * 8192);
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork = {{1, large}, {2, large}, {3, legacy_image(kPxRed, kPxGreen)}};
+    legacy.image_paths = {{1, "ui/large-a.rgba"}, {2, "ui/large-b.rgba"},
+                          {3, "ui/overflow.rgba"}};
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "clamp";
+    pack.legacy.push_back(legacy);
+    sdlfe::HudArtworkSelection selection;
+    selection.packs.push_back(pack);
+    selection.decoded_limit_bytes = platform::kHudDecodeLimitBytes * 2;
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == platform::kHudDecodeLimitBytes,
+            "GpuHud did not clamp the combined ceiling at 512 MiB");
+  }
+
+  // A directory can contain records which fit individually but not together.
+  // Reserving only after decode would let a later record abort the whole HUD.
+  {
+    const auto root = directory / "standalone-cumulative";
+    std::filesystem::create_directories(root);
+    write_mw3h(root / "0000000000000001.rgba", 1, 1, 0, 0, 1, 1, kRed);
+    write_mw3h(root / "0000000000000002.rgba", 1, 1, 0, 0, 1, 1, kGreen);
+    uint64_t bytes = 0;
+    const auto loaded = platform::load_hud_artwork(root, &bytes, 4);
+    require(loaded.size() == 1 && loaded.count(1) == 1 && bytes == 4,
+            "Standalone cumulative budget did not exclude the later record");
+  }
+
+  // Header-only admission must still enforce the legacy per-directory limit
+  // when the combined budget is zero. These files need no pixel allocations
+  // or reads: only their headers and declared lengths participate.
+  {
+    const auto root = directory / "standalone-input-limit";
+    std::filesystem::create_directories(root);
+    for (uint64_t identity : {1ULL, 2ULL}) {
+      const auto path = root / (hex16(identity) + ".rgba");
+      std::array<uint8_t, 28> header{};
+      std::memcpy(header.data(), "MW3H", 4);
+      const uint32_t dimension = 8192;
+      const float end = 1;
+      std::memcpy(header.data() + 4, &dimension, 4);
+      std::memcpy(header.data() + 8, &dimension, 4);
+      std::memcpy(header.data() + 20, &end, 4);
+      std::memcpy(header.data() + 24, &end, 4);
+      {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(header.data()), header.size());
+        require(bool(out), "Cannot write limit-test header");
+      }
+      std::filesystem::resize_file(path, 28 + uint64_t(dimension) * dimension * 4);
+    }
+    write_mw3h(root / "0000000000000003.rgba", 1, 1, 0, 0, 1, 1, kRed);
+    uint64_t bytes = 0;
+    rejects([&] { platform::load_hud_artwork(root, &bytes, 0); });
+    require(bytes == 0, "An excluded input decoded pixels or changed the byte charge");
+  }
+
+  // --- Generated images stay unnamed; the native HudPanel layout is unchanged.
+  {
+    mech3::HudPanel panel;
+    panel.set_size(4, 3);
+    require(panel.image != nullptr, "HudPanel::set_size made no image");
+    require(host.image_name(panel.image) == nullptr, "A fresh HudPanel image acquired a name");
+    panel.set_size(6, 5);
+    require(panel.image->width == 6 && panel.image->height == 5,
+            "HudPanel::set_size resize changed the image size");
+    require(host.image_name(panel.image) == nullptr, "A resized HudPanel image acquired a name");
+  }
+
+  zrndr::target2d() = {};
+}
+}  // namespace
+int main(int argc, char **argv) {
+    const auto directory =
+        std::filesystem::temp_directory_path() /
+        std::filesystem::path("mw3-hud-check-" + std::to_string(SDL_GetPerformanceCounter()));
+    try {
+        const bool geometry_only = argc == 2 && std::string(argv[1]) == "--geometry-only";
+        if (geometry_only) {
+            geometry_canvas_checks();
+            geometry_drawing_checks();
+        } else {
+            startup_selection_checks(directory / "startup-selection");
+            const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
+            if (named_only) {
+                named_artwork_checks(directory);
+            } else {
+                named_artwork_checks(directory);
+                artwork_checks(directory);
+                drawing_checks();
+                geometry_canvas_checks();
+                geometry_drawing_checks();
+                menu_ripple_checks();
+                menu_background_checks(directory);
+                observation_checks();
+                stage_b_primitive_checks(directory);
+                part1_live_menu_checks(directory);
+                if (argc == 3 && std::string(argv[1]) == "--fonts")
+                    text_checks(argv[2]);
+                else
+                    require(argc == 1,
+                            "usage: mw3hud_checks [--geometry-only] [--named-only] [--fonts DIR]");
+            }
+        }
+        std::filesystem::remove_all(directory);
+        std::puts("HUD payload, identity, ordering, ownership, clipping, native shadow and FP "
+                  "checks passed");
+        return 0;
+    } catch (const std::exception &error) {
+        std::filesystem::remove_all(directory);
+        std::fprintf(stderr, "HUD check failed: %s\n", error.what());
+        return 1;
+    }
 }

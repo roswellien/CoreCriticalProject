@@ -119,12 +119,65 @@ inline float menu_mickey_scale(float win_w, float win_h, const FrameShape& s, in
   return mickey_scale(win_w, win_h, menu_frame_shape(s, canvas_w, canvas_h));
 }
 
+// Ours (#559, docs/fmv.md section 9): where an HD movie's frame goes in the
+// window. The same rule GameEngine::fmv_stretch (app_fmv.cpp) gives the
+// 16-bit movies on a wide buffer, here on the window's pixels: on a window
+// wider than 4:3, the movie's rows `src_top`..`src_bottom` (its letterboxed
+// picture, movie_shape.h) fill the width, capped at the window's height;
+// otherwise, or with no rows (-1), the whole frame in the largest centred
+// 4:3 rectangle.
+inline FitRect movie_frame_fit(float win_w, float win_h, int clip_w, int clip_h, int src_top, int src_bottom) {
+  if (win_w <= 0 || win_h <= 0 || clip_w <= 0 || clip_h <= 0) return {0, 0, win_w, win_h};
+  const bool wider_than_4_3 = win_w * 3 > win_h * 4;
+  const bool has_rows = src_top >= 0 && src_bottom >= src_top && src_bottom < clip_h;
+  float w = 0, h = 0;
+  if (wider_than_4_3 && has_rows) {
+    const float rows = static_cast<float>(src_bottom - src_top + 1);
+    w = win_w, h = win_w * rows / clip_w;
+    if (h > win_h) h = win_h, w = win_h * clip_w / rows;
+  } else {
+    w = std::fmin(win_w, win_h * 4.0f / 3.0f), h = w * 3.0f / 4.0f;
+  }
+  return {(win_w - w) / 2.0f, (win_h - h) / 2.0f, w, h};
+}
+
 // The window a frame asks for when --window is not given: the frame itself,
 // doubled while it is under 1280 wide (640x480 opens at 1280x960, as before).
 inline void default_window(const FrameShape& s, int* w, int* h) {
   int k = 1;
   while (s.frame_w * k < 1280) ++k;
   *w = s.frame_w * k, *h = s.frame_h * k;
+}
+
+// Shrinks (w, h) uniformly to fit within 90% of usable display bounds (leaving
+// room for the title bar), matching SdlWindow::inside_usable.
+inline void clamp_to_usable_bounds(int usable_w, int usable_h, int* w, int* h) {
+  if (!w || !h || *w <= 0 || *h <= 0 || usable_w <= 0 || usable_h <= 0) return;
+  const float k = std::fmin(1.0f, std::fmin(usable_w * 0.9f / *w, usable_h * 0.9f / *h));
+  *w = static_cast<int>(*w * k);
+  *h = static_cast<int>(*h * k);
+}
+
+// Prospective auto-sized window size in points for `s` when windowed
+// any_resolution auto-sizing applies. False for fixed --window, fullscreen,
+// or !s.fit.
+inline bool prospective_auto_window_size(const FrameShape& s, bool auto_size, bool fullscreen,
+                                         bool hidden, int usable_w, int usable_h, int* w, int* h) {
+  if (!w || !h || !s.fit || !auto_size || fullscreen || s.frame_w <= 0 || s.frame_h <= 0) return false;
+  default_window(s, w, h);
+  if (!hidden) clamp_to_usable_bounds(usable_w, usable_h, w, h);
+  return *w > 0 && *h > 0;
+}
+
+// Converts window points to physical drawable pixels using the window's DPI
+// pixel density.
+inline void scale_window_points_to_pixels(int point_w, int point_h, float pixel_density,
+                                          int* pixel_w, int* pixel_h) {
+  const float scale = (pixel_density > 0.0f && std::isfinite(pixel_density)) ? pixel_density : 1.0f;
+  const int pw = point_w > 0 ? static_cast<int>(std::lround(point_w * scale)) : 0;
+  const int ph = point_h > 0 ? static_cast<int>(std::lround(point_h * scale)) : 0;
+  if (pixel_w) *pixel_w = point_w > 0 ? (pw > 0 ? pw : 1) : 0;
+  if (pixel_h) *pixel_h = point_h > 0 ? (ph > 0 ? ph : 1) : 0;
 }
 
 }  // namespace sdlfe

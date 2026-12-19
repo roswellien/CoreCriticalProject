@@ -1,11 +1,131 @@
 # Mods
 
-Ours (Owen, 2026-11-01: "players and hobbyists can add their own game data
+Ours (2026-11-01: "players and hobbyists can add their own game data
 without any change to the exe later"; small, "nothing big and dramatic").
 A start of the game mounts no mod: the main menu plays the original. Mods are
 ticked per campaign (and for Instant Action) and mounted when that campaign
 is played from the MODS screen (Mods by campaign: how it works, below).
 Nothing is ever written into the install or into a mod someone else made.
+
+## Runtime content report
+
+Launchers and editors can ask the runtime what is installed:
+
+```text
+mw3 --content-report --install <game folder> --write-dir <player folder> --pack-library <pack library>
+```
+
+This prints one JSON document to standard output and exits before SDL, the log,
+or the game starts. It creates no folders, changes no ticks, and mounts nothing.
+All three folder arguments are required. A missing or unreadable library is a
+nonzero exit with a plain error on standard error. Broken packs stay in the
+document with problems; they do not stop other sources being listed.
+
+The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
+`docs/packs/schemas/content-report-v1.schema.json` at the repository root.
+`sources` includes pack and player-mod identities, gameplay additions, visual
+bindings, the entries whose `mods.txt` names each source, and problems. It reads
+gameplay through the runtime's mod, row and campaign readers, never through the
+manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`,
+campaign text files and entry tick files. For payloads it checks directory metadata: every
+declared file exists, is a regular file rather than a link, and has its stated
+size; every file on disk is declared. A size difference is `file-hash-mismatch`.
+It never opens payload contents, including model/definition archive tables.
+The launcher verifies SHA-256 at install before moving a pack into place;
+rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
+Same-size payload corruption therefore remains an install/load-time concern.
+This inventory does not prove that an asset will decode or a mission will play.
+
+In `adds.campaigns`, `name` is the runtime campaign entry id, exactly as its tick
+folder under `campaigns/` is named. A listed campaign file yields
+`<source id>~<campaign id>`; a whole-mod campaign or player copy yields the source
+id alone. `title` is the name the game displays for that entry. The report uses
+the runtime's entry builder for both fields. Entries appear even without ticks;
+an entry with a campaign-file load error remains listed with `used: false` and
+its problem, using the id and displayed name supplied by that builder.
+
+In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
+row. It identifies the mission itself, independently of the campaign entry id;
+the campaign entry prefix is not part of this name. Several entries can use the
+same mission, so matching mission items are deduplicated within a source. The
+report does not add a separate campaign-to-mission association field.
+
+Each pack's directory walk inspects at most 65,536 entries, counting directories
+as well as files (including `pack.json`). A larger tree is reported as unreadable
+with `manifest-invalid` and the source is excluded. This bounds the work even
+for an enormous tree of empty directories.
+
+The same 65,536-entry ceiling applies to each player mod's recursive walk and
+to each root-directory or case-insensitive lookup enumeration. Player mods
+containing links or junctions are refused without entering them. Their source
+gets `mod-unreadable` on a link, an enumeration failure or an excessive tree.
+
+For this command, `mod.txt` (pack or player), each campaign file and each entry's
+`mods.txt` have a **1 MiB byte limit**; `pack.json` retains its 4 MiB limit. A
+bounded stream also detects growth after the initial size check. Oversized mod
+text excludes the source with `mod-text-unreadable`; oversized campaign text
+leaves its entry unused with `mod-campaign-invalid`. An unreadable/oversized
+tick file is `mod-ticks-unreadable`: it excludes its owning source when there is
+one, or is a top-level problem for an official or orphan entry. No partial tick
+list is accepted. Normal game startup keeps its existing reader behavior.
+
+Per-file bounds alone would still allow repeated rows to multiply the work. The
+report therefore also applies these totals to **each source**:
+
+| Work | Limit |
+| --- | --- |
+| `campaign=`, `world=`, `ia_world=`, `mech=`, `weapon=` rows | 1,024 of each kind, counting repeats |
+| `needs=` and `conflicts=` rows | 1,024 of each kind, counting repeats |
+| Report items | 4,096 of each kind |
+| Campaign mission rows across distinct files | 16,384 |
+| Text read, including the manifest, mod, campaigns and owned tick files | 16 MiB |
+| Metadata steps across walks and target lookups | 131,072 |
+
+A metadata step is a directory entry inspected, a declared payload size checked,
+or a target lookup/component checked. Lookup results are cached. Repeated rows
+are removed before building items; each distinct campaign file is loaded once
+per source and reused by the runtime entry builder and the inventory. Successful
+and failed campaign loads are both cached. Official and orphan tick files share
+a separate 16 MiB text budget because they have no owning source.
+
+Exceeding an aggregate limit leaves the **whole source** unused, clears its
+additions, and reports one `mod-report-limit` problem naming the limit. Partial
+inventories could otherwise look complete to the launcher. Literal ticks remain
+literal ticks. These limits and caches are used only by the report; the shared
+campaign reader and entry builder keep their ordinary startup defaults.
+
+`pack.json` must be a regular file, not a pipe, device or link, before it is
+opened. JSON nesting beyond 64 levels and repeated object keys are refused with
+distinct messages. A UTF-8 byte order mark is refused with `manifest-invalid`,
+matching `tools/packs/check_pack.py`, whose UTF-8 reader does not strip a BOM.
+
+Native paths are converted through UTF-8, independently of the Windows active
+code page. The Windows executable requests UTF-8 through its application
+manifest. A path the runtime cannot represent, including malformed native
+filenames, becomes a source problem rather than stopping the whole report.
+
+The command has no selected entry. Target and dependency checks use gameplay
+ticked in any listed entry or owning a playable campaign entry. A campaign's
+own mod is mounted for its entry even without a `mod=` line, including whole-mod
+campaigns and player copies. `ticked_for` still records only literal tick lines;
+ownership does not add a synthetic tick. Visual-only packs are available because
+contract 2 specifies no runtime file for their whole-pack toggle. A visual with
+`needs_gameplay` is left unused when its own pack is neither ticked nor an entry
+owner. Visual-only dependency cycles remain accepted. These
+checks do not choose a renderer override or resolve competing visual bindings.
+Mission targets accept the same regular archive files as the game:
+`zbd/<world>/readerm<number>.zbd`, `.zbd.entries`, or `.zip`.
+`used` on a source means no error excludes the whole source; it does not mean
+that the player ticked it for every entry. Problems never include absolute paths
+in their messages; the source's `location` holds its folder.
+
+`src/upgrades/mods/pack_manifest.h` exposes the manifest identity, dependencies,
+gameplay root, visual files/options and validation problems for other runtime
+code to reuse. Other callers can explicitly set
+`PackManifestReadOptions::verify_payload_hashes` to request SHA-256 checks;
+the report explicitly disables them. Callers can lower the directory-entry
+limit but cannot raise it above 65,536. Neither reader nor report writes to the
+pack library.
 
 Every key each file a mod can change takes, with its type, default and
 limits: `docs/modding-reference.md`, generated from `src/upgrades/reference/`
@@ -33,8 +153,8 @@ registry lists is a key wherever it stands.
 ## A mod (M1, 2026-11-01)
 
 A folder in the settings folder's `mods\` (the write dir: on Windows
-`%APPDATA%\MicroProse\MechWarrior 3\mods`, on the Mac `~/Library/Application
-Support/MicroProse/MechWarrior 3/mods`), laid out like the install
+`%APPDATA%\BattleTech\MechWarrior 3\mods`, on the Mac `~/Library/Application
+Support/BattleTech/MechWarrior 3/mods`), laid out like the install
 (`zbd\...`, `video\...`), with a `mod.txt`:
 
 ```
@@ -48,7 +168,7 @@ description=Rain on every world.
 `name` is required; `for`, when given, must have `mw3` as its first word, a
 version after it if any (a Pirate's Moon mod, `for=mw3pm`, is left out of MW3). Other keys are ignored, `#` starts a comment.
 
-**Which game a mod is for, at IMPORT** (playtest W15, Owen, 2026-11-12). A mod with no mod.txt is told by
+**Which game a mod is for, at IMPORT** (playtest W15, 2026-11-12). A mod with no mod.txt is told by
 the names only one game ships (`mod_game_of`: MW3's c4b and t1 worlds and its own mission readers, PM's
 readersa and readeria4), and when every name is one both games ship (a `reader.zbd`, the worlds'
 textures, as Freako's "PM 1.2 Mod - Beta") by its `zbd/reader.zbd`'s records (`mod_game_of_records`:
@@ -61,7 +181,9 @@ check and install, as its IMPORT would (`mods_take_incoming`); started alone, it
 the game's own box says what was done. An installer or a modded game folder of the other game goes the
 same way (it was refused before).
 
-**Enabling.** Since mods by campaign (below, step 2b) a plain start mounts no
+**Enabling.** Launcher PLAY loads the packs ticked for Instant Action and
+multiplayer before they are played; no in-game ACCEPT is needed. The stock
+campaign and Training stay stock. A direct start without `--launcher-ticks` still mounts no
 mods: a mod is ticked for a campaign entry (`campaigns\<id>\mods.txt`, the
 same lines) and mounted when that entry is played from MODS; `--mod NAME`
 still mounts one for a single run. Before that, and still the lines' form:
@@ -78,6 +200,26 @@ mod=newmaps
 At start the log names each enabled mod and every file it replaces or adds;
 a name that is no usable mod (no folder, no `mod.txt`, no `name`, another
 game) is said and left out.
+
+**Installed packs.** `--pack-library DIR` also lists each schema 3 pack's
+gameplay folder as a mod, marked `[pack]` in `--mods` and on the MODS screen.
+Use the pack's `id` in an entry's `mods.txt`, for example
+`mod=example-gameplay`. A ticked pack follows the same order as other mods;
+the write directory still wins. Nothing is copied into your `mods` folder.
+Without this argument only your own mods are listed. Visual-only packs and
+schema 1 and 2 packs are ignored here.
+
+If a pack ID is also a folder in your `mods` directory, your folder wins and
+the pack is left out with `pack-id-clash` in the log. Broken packs are named
+and skipped. Pack files are read only: DELETE directs you to uninstall the
+pack in the launcher.
+
+Install each pack under its manifest ID: `DIR/<id>/pack.json`. A different
+folder name is refused. UTF-8 manifests may have a byte order mark. To keep
+repeated scans bounded, `pack.json` is limited to 4 MiB and `mod.txt` to
+1 MiB. An existing but unusable `mod.txt` stays listed with its error, like
+a player's unusable mod. INFO, EXPORT and OPEN FOLDER use the payload's real
+location; exports must go outside the pack library.
 
 **Where it sits.** The settings folder's own files first (what the game
 saved: a player's files always win), then the enabled mods in order, then
@@ -117,15 +259,46 @@ images, sounds, music and movies do not count, so a translation or a
 texture pack never blocks a game; with none on either side nothing changes.
 The block's layout: multiplayer-port.md, the mods check.
 
-**Mods in multiplayer (Owen, 2026-11-11: "make mods only work if they both
+**Adding named voices and icons without copying shared banks.** A mounted mod
+may hold `zbd/named-overlays.json`, with the closed version-1 format and bounds in
+[the pack contract](../../../docs/packs/contracts.md#additive-named-sounds-and-images).
+This is an additive alternative to replacing all of `sounds.zrd` or `rimage.zbd`.
+Each enabled mod contributes only its named records; first enabled mod wins per
+name, then normal stock lookup. A new mech supplies `mech_<model>` in sound set
+`mech` and four `icon_<roster>_{red,green,yellow,grey}` images. Resource paths are
+relative to that mod's root and cannot escape it or search another mount.
+Image requests use stock case-insensitive lookup; registry names and precedence
+keys remain lowercase. Sound requests remain case-sensitive. Conflict reporting
+compares individual sound/image names rather than the registry as a whole.
+
+Sound records attach to existing sets and share their lazy load/unload lifecycle;
+version 1 adds no sets or groups. Image records use bounded native `.zimg`
+records with owned inline palettes, not bank-global palettes. Sound shutdown
+and image-library retirement release metadata. Already returned images retain
+their owned buffers until freed by their consumer. Reordering uses the existing
+restart/remount boundary. Direct lookup decodes a fresh caller-owned texture,
+just like a stock bank lookup; `cache_fetch` shares textures by the exact request
+spelling and `cache_release` frees them after the last reference. Invalid
+registry/media input is refused with a log line;
+a failed winning lazy resource cannot silently reveal a lower-priority copy.
+
+The pack builder validates registry shape, duplicate names, confinement, declared
+resources and bounded media. Runtime checks these again, including after a file
+changes before lazy load. The exception to the cosmetic hash rule above is the
+new **sound definitions**: their canonical records count in both saved and mounted
+gameplay hashes. Icon entries/pixels and WAV samples do not; changing only those
+cannot cause a multiplayer mismatch. This format is separate from named HD HUD
+artwork, which replaces artwork at existing native slots.
+
+**Mods in multiplayer (2026-11-11: "make mods only work if they both
 have the same mods").** The multiplayer screen has a MODS button (ours, beside
 the session list; the line under it says "MODS: off" or "MODS: 2 on"). Its
 screen is Instant Action's: tick the mods, ACCEPT, and the game starts again
 inside multiplayer's own entry (`mp`, `--entry mp --entry-mp`) with those
 mods mounted and the same pilot, on the multiplayer screen again. ALL OFF and
 ACCEPT starts it again plain. The ticks are remembered
-(`campaigns/mp/mods.txt`); MULTIPLAYER on the main menu of a plain start
-still mounts nothing. The host hosts with what it has on; a joiner needs the
+(`campaigns/mp/mods.txt`). Launcher PLAY uses these ticks automatically. A
+direct start without the launcher policy still mounts nothing. The host hosts with what it has on; a joiner needs the
 same mods with the same files and is otherwise turned back to the multiplayer
 screen with what differs, mod by mod (`upgrades/mods/mp_mods.h`): "You do not
 have: X.", "Your copy of Y differs from the host's.", "The host does not
@@ -143,7 +316,7 @@ who imported a mod and one who laid its whole archives into a mod folder by
 hand match. A whole archive that lacks one of the game's entries does not
 match the imported one (it hides the entry; the imported one keeps the
 game's). Which version of the original a player's files are does not count
-(Owen, 2026-11-11: "they shouldn't need the same version of the original
+(2026-11-11: "they shouldn't need the same version of the original
 game. Ours is built on patch 1.2."): the base is the game as played. On
 1.0's files (by size and CRC, data_version.h) a mod's entry is compared, read
 as a tree, with the install's entry after the 1.2 layer's edits, or with the
@@ -227,7 +400,7 @@ an id left out, nothing without mods) and `mod_world_plays_in_instant_action_hea
 
 ### A world the game does not have, found at IMPORT (Z2, 2026-11-11)
 
-Owen (2026-11-11): making things is zStudio's ([Vorta/zStudio](https://github.com/Vorta/zStudio)), which
+2026-11-11: making things is zStudio's ([Vorta/zStudio](https://github.com/Vorta/zStudio)), which
 exports ordinary game files for MechWarrior 3 1.2; the rebuild imports them and plays them. A zStudio export
 of a new world is the world's folder under `zbd\` (its `gamez.zbd`, `anim.zbd`, `reader.zbd` with
 `world.zrd`, `readerm<n>.zbd` for each mission, `readeria<n>`/`readermp<n>` for the maps, `rtexture.zbd`)
@@ -280,7 +453,7 @@ animations); its missions, world records and textures are its own." The script i
 mod's root (the text fallback); neither, and INFO says "nothing on it can load".
 
 **At the mount**, so neither of the last two rows can happen from a mod: a campaign is left out, said in
-the log and on MODS, when a line's world is a mod's whose build script is nowhere the load looks (the
+The log and on MODS, when a line's world is a mod's whose build script is nowhere the load looks (the
 first `zbd\interp.zbd` in the mounts, which the game reads first, else `<world>.gs` in any mod, the patch or
 the install), or when a line's mission has no `zbd\<world>\readerm<n>.zbd` (or our `.zbd.entries` or zip
 form) anywhere; an `ia_world=` entry on a world with no script is left out the same way. The game's own
@@ -345,9 +518,30 @@ The test world meets all three (its archives are c1's, whose `reader.zbd` has `a
 outside `interp.zbd`. A world made by zStudio and exported by us carries zStudio's `reader.zbd` and is refused
 as zStudio's own export is; a mod world without its own `anim.zbd` (which the game plays, taking the
 scenery's) is refused too ("needs each campaign's original world and animation package"). Whether
-Initialize accepts the unpacked folder in fact needs a run of zStudio on Owen's PC.
+Initialize accepts the unpacked folder in fact needs a run of zStudio on the reference PC.
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
+
+Complete-mech validation is not part of the generic schema 3 pack check. Gaits
+can explicitly name another motion with `anim`; one-shot motions, model-derived
+effects and voice, and roster icons can use the separate version-1
+`zbd/mech-stock-shares.json` registry documented in the
+[stock sharing contract](../../../docs/packs/contracts.md#explicit-mech-stock-sharing).
+The native `--check-stock-shares MOD --install STOCK` validates exact targets
+without startup writes. The pack checker and builder require `--native-runtime`
+and `--stock-root` for these packs. Own resources precede declared stock-only
+shares; undeclared slots retain their existing fallback. Invalid declarations
+refuse the owning root's added mechs. Mappings count in the gameplay hash.
+The [complete-mech source v1 builder](../../../docs/packs/complete-mech-source.md)
+adds a build-only `mech-source.json` beside a schema 3 `payload/`. Its dedicated
+native `--check-mech-source SOURCE --install STOCK` path validates the definition,
+native constructor subtrees, both-LOD controls/firepoints, motions, effects,
+soils, sound/icons and prepared visual bindings. It preserves the conventional
+Muzzle Marker Studio FLT paths and the generic builder's existing scope. The MIT
+Bastion source fixture authors its own rig, definition, gaits, media and visuals;
+seven one-shots and 33 death/limb/landing effects explicitly share Thor. Individual
+authored effects use the compiled-definition merge described under "Animations a
+def at a time" below; no copied whole-world bank is required.
 
 **A new mech.** `mech=` in mod.txt, one line a mech:
 
@@ -377,9 +571,8 @@ waiting mech hold, so it is never a mod's. A name
 already a mech (any case, the exe's or an earlier mod's), an unknown key, a
 value out of range, or files the game would not find (`dfn_<name>.zrd` in the
 first `reader.zbd` of the enabled mods, the patch and the install, or loose
-beside it; `mech_<model>.flt` in the first `mechlib.zbd`: a mod's archive is
-the whole archive, so its own hides a later mod's) is said in the log and the
-row left out, so no list offers it; `--check-mod` says the same (the files
+beside it; `mech_<model>.flt` in any readable mounted `mechlib.zbd`) is said
+in the log and the row left out, so no list offers it; `--check-mod` says the same (the files
 against the mod and the install given). A row whose files fail anyway
 reaches the launch's error box, "Failed to create player[ <name> ]" (0xf30;
 the build's boxes, 0xf25 and 0xf30, are shown now, where they were only
@@ -429,7 +622,7 @@ is 38 and the rows once there are rows; 37 itself then still reads as no
 weapon with the fixes off). A name taken (the PPC's too) is refused. The
 rows are gameplay data in the hash as the mechs' are (name, ammo, tech).
 
-**Both ways (Owen, 2026-11-09).** Mods must load in ours as they are, and a
+**Both ways (2026-11-09).** Mods must load in ours as they are, and a
 mod made for ours must not break the original where it ships files the
 original reads too. A mech or weapon row adds only entries the original never
 asks for, read by name into tables sized from the data:
@@ -560,7 +753,7 @@ first old one's place, every other line kept; since mods by campaign nothing
 in play reads those lines, and a campaign's ticks are its own `mods.txt`.) Test:
 `mods_list_for_the_launcher`.
 
-## Mods by campaign: how it works (Owen, 2026-11-10)
+## Mods by campaign: how it works (2026-11-10)
 
 The design is `docs/mods-campaigns-plan.md`; this is what was built. The
 sections after this one go through it part by part, each with its tests.
@@ -624,7 +817,7 @@ Ours, `upgrades/mods/campaign_entries`: the model and its storage.
   a world's files (`zbd\c1\` .. `zbd\t1\`), the main `reader.zbd`, new
   worlds (`world=`). It is ticked for whichever campaigns it should change,
   the game's own (both of Pirate's Moon's), an imported one, a copy, and for
-  Instant Action (Owen, 2026-11-10, after a real mod that changes the
+  Instant Action (2026-11-10, after a real mod that changes the
   campaign's missions, the Pirate Missions and Instant Action at once: as one
   campaign row its other changes could not be reached). `kind=campaign`
   still makes it a row of its own, the game's campaign over its files. A
@@ -700,11 +893,22 @@ Tests: `sdl_restart_args_are_the_starts_own`,
 `sdl_program_restarts_into_and_out_of_an_entry` (one process: into Instant
 Action's entry, CANCEL, MODS), `campaign_entry_keeps_its_own_saved_loadouts`.
 
-### A plain start is the original (step 2b)
+### Direct starts and launcher starts
 
-- **The flip** (mw3_main.cpp): a start without `--entry` mounts no mods,
+- **Direct starts** (mw3_main.cpp): without the launcher policy, a start without `--entry` mounts no mods,
   whatever mw3.cfg's `mod=` lines say (they were moved to the entries once,
   `entries_migrate`). `--mod NAME` still mounts for one run (checks, modders).
+- **Launcher PLAY** passes `--launcher-ticks`. It mounts IA's saved ticks at
+  startup, or MP's if IA is empty, and opens the normal main menu. No ticks means
+  a plain start. IA and MP keep separate pilot and loadout folders even when
+  their equal ordered mounts share one process. Different mounts switch with a
+  quiet restart on mode selection. Main-menu campaign and Training use no
+  gameplay mods: `--launcher-stock` skips automatic startup mounts in the new
+  process, and `--open-campaign` or `--open-training` opens the chosen screen.
+  Leaving either returns to a plain main menu; selecting IA or MP there loads
+  its ticks when needed. These internal destinations are removed on the next
+  restart, while `--launcher-ticks` is retained. Explicit campaigns from MODS
+  keep their existing entry behavior.
 - **The run's entry** (`current_entry`, campaign_entries.h): `--entry`'s,
   else the game's own campaign. Everything that used to turn a mod on through
   mw3.cfg writes that entry's ticks instead (`entry_mods_on`,
@@ -876,7 +1080,7 @@ folders, the copy, the box), `mods_screen_edit_opens_the_editor_and_saves_into_t
 
 ### DELETE and RESET (step 4c)
 
-Owen, 2026-11-10 (docs/mods-campaigns-plan.md, Deleting and resetting).
+2026-11-10 (docs/mods-campaigns-plan.md, Deleting and resetting).
 `upgrades/mods/mods_delete`; one tab on MODS under REPORT, which reads
 DELETE or RESET by the row chosen and is not shown when there is nothing of
 ours to remove (`ModsScreen::show_delete_tab`). Every one asks in the game's
@@ -938,7 +1142,7 @@ Tests: `mods_screen_import_from_a_modded_game_folder_headless`,
 
 ### Instant Action's own MODS
 
-Owen, 2026-11-10 (docs/mods-campaigns-plan.md, Instant Action): Instant
+2026-11-10 (docs/mods-campaigns-plan.md, Instant Action): Instant
 Action takes mods from its own screen, not from MODS's list.
 
 - **The tab** (`ActionScreen` 0x00488bc0, button 5; our record `IAMODS`
@@ -964,10 +1168,11 @@ Action takes mods from its own screen, not from MODS's list.
   left starts again plain on Instant Action (`--open-ia`: the main menu
   presses INSTANT ACTION at once, the app's reopen flag). ALL OFF is ALL OFF
   then ACCEPT.
-- **Leaving** modded Instant Action by its pilot screen's CANCEL starts again
+- **Leaving a direct entry start's** modded Instant Action by its pilot screen's CANCEL starts again
   on the main menu of a plain run (no `--open-mods`: the player came from the
   main menu).
-- **A plain start is unmodded** (Owen, 2026-11-11, playtest W9: "mods
+  In a launcher start, CANCEL returns to the same main menu with mounts intact.
+- **A plain start is unmodded** (2026-11-11, playtest W9: "mods
   should be disabled when you open the game, and you should enable them if
   you want to play modded"). INSTANT ACTION on the main menu of a plain run
   opens the original at once, "MODS: off", whatever the last session
@@ -979,9 +1184,25 @@ Action takes mods from its own screen, not from MODS's list.
   the original and goes back. A ticked mod gone: the list shows which
   (`ia_mods_missing`), and ACCEPT refuses until it is turned off or
   imported again.
+- **Launcher starts load the ticks** (owner decision, 2026-12-01, issue 761).
+  PLAY opens the normal main menu with the selected gameplay packs mounted.
+  Open INSTANT ACTION or MULTIPLAYER to use their mechs immediately. There is no
+  MODS -> ACCEPT step. The two modes keep their own ordered ticks; a different
+  list switches automatically on entering that mode. Equal lists reuse the
+  mounts. Choosing the stock campaign or Training starts a plain process
+  when needed, so installed gameplay packs cannot change them. Leaving them
+  returns to a plain main menu.
+  The earlier W9 rule (2026-11-11) applies only to direct starts without the
+  launcher policy: ticks are remembered but must be accepted there. The in-game
+  MODS screens still edit the same tick files as the launcher. Unchanged ticks
+  already mounted need no restart; changed ticks may require one. A missing mod
+  opens that mode plain (restarting plain if necessary), so its own MODS screen
+  remains reachable. The missing mod stays listed and must be unticked or installed again.
 - **The tab's hover line** (`ActionScreen::update`, ours): with the mouse
   over MODS, two rows under the mission's box say "Play Instant Action with
-  mods. The game starts again to load them."
+  mods. The game starts again to load them." In a launcher run with mods already
+  mounted, it says "Play Instant Action with mods. These mods are on now."
+  Multiplayer's tab follows the same rule and adds "Everyone needs the same mods."
 - **No mods at all** (playtest W6): ALL OFF is not shown (it was a second
   way out of the screen) and the note says "No mods yet. Get one on the
   main menu: MODS, then IMPORT."
@@ -1010,7 +1231,7 @@ again with the pilot), `ia_mods_accept_steps_and_line`, `ia_mods_straight_in_and
 
 ### Pilots inside an entry
 
-Owen, 2026-11-10 (docs/mods-campaigns-plan.md, Pilots). Storage is as built:
+2026-11-10 (docs/mods-campaigns-plan.md, Pilots). Storage is as built:
 each entry has its own pilots, saves and saved mechs, and the main menu's are
 never written from inside one.
 
@@ -1148,12 +1369,12 @@ one ends:
 - `CreateProcessW` with no inherited handles, the same working directory and
   environment, made suspended;
 - the log: with no console stdout and stderr are `<write dir>\mw3.log`
-  (`log_to_file`), and the next start renames that file and opens a new one.
+  (`RunLog`, which reopens them onto that file when the run ends), and the next start renames that file and opens a new one.
   So this process writes its last line ("starting again as process N: ..."),
   closes stdout and stderr, and only then lets the new process run
   (`ResumeThread`); the new one cannot reach the log while the old one holds
   it. `AllowSetForegroundWindow` lets its window come to the front. Then
-  `ExitProcess(0)`;
+  `ExitProcess(kStartedAgainExit)` (exit code 93);
 - the new process's own standard handles: without `STARTF_USESTDHANDLES`
   Windows gives a console program copies of its parent's standard handles
   even when no handles are inherited, so the new process started out holding
@@ -1165,13 +1386,15 @@ one ends:
   program with nothing open. When they are a console or a pipe (a
   developer's run, a test reading the output) they are left, so the output
   still shows; neither holds a log;
-- the new start's side (`log_to_file`, `frontend/sdl/log_start`): with that
+- the new start's side (`RunLog::open`, `frontend/sdl/log_start`): with that
   fix the move still went through only at the second try on the PC (50 ms
   later), so something holds the old log for a moment after the new process
   runs. The new start is therefore safe against it, whatever it is: it is
   told the old process's id (`MW3_RESTARTED_FROM` in its environment, set by
   `restart_into`; not an argument, so the start's arguments are untouched),
-  waits for that process to end (2 s at most), then tries the move up to 20
+  waits for that process to end (2 s at most) and closes it if it is still
+  there (`restart_parent.h`; issue 854: a playtester had two games running
+  after a MODS restart), then tries the move up to 20
   times 50 ms apart (a first start 5 times: a quick quit and start meets the
   same). The PC's finding (`restart_check`, 2026-11-10, three runs alike):
   with the first process already ended the move still went through only at
@@ -1183,7 +1406,10 @@ one ends:
   it"). Until now the move's result was not looked at and the log opened
   with "w", so a held log was overwritten. A restarted run's log says "mw3:
   started again from process N (waited for its end, M ms); the last log
-  moved at try T".
+  moved at try T"; instead of "waited for its end" it may say "already
+  gone", "still running after the wait: closed", "the id is now another
+  program's: left alone", or why the old process could not be opened or
+  closed.
 
 Nothing waits on the old process: the launcher ends at the game's first
 frame on Windows (`Launcher::watch_game`; it stays, waiting on the process,
@@ -1326,7 +1552,7 @@ the briefing, a won mission, the debriefing, the next briefing, the ending).
 
 ### The MODS screen (begun 2026-11-09)
 
-**The screen since 2026-11-11 (Owen's playtest, W5: "too many buttons ...
+**The screen since 2026-11-11 (the playtest, W5: "too many buttons ...
 stupid simple, idiot proof, intuitive").** What follows this block describes
 how the pieces work; the buttons and their names are these now.
 
@@ -1403,14 +1629,14 @@ Ours, from the game's own pieces (`mods_menu`, `mods_tables.h`): a MODS
 button on the main menu and its screen, both our records in dialog.zrd
 (`patch12::apply_ours`, as the options' UPGRADES): the button after QUIT in
 the original's look (`circlebtn_small`, a red label, OPTIONS' line), placed
-for Owen to choose (at the bottom continuing the left column, or on the
+for a decision: choose (at the bottom continuing the left column, or on the
 right under the circle); the screen, MODSDIALOG, on the pilot screen's art
 and widgets, with the pilot screen's groups at 16:9. Bound only where the
 program turns it on (`mods_menu_page`), so the probes see the original's
 menu. The screen is made when MODS is pressed and reads dialog.zrd itself
 (the main menu's tree is not the file's by then).
 
-- CAMPAIGNS (Owen, 2026-11-09: a plain list as MODS, not the pilots' six
+- CAMPAIGNS (2026-11-09: a plain list as MODS, not the pilots' six
   bars): the games' list in a copy of the games' box at the left, lined up
   with MODS (`campaign_lines`: the pilot screen's lines, the six bars' box
   taken out, the same size and place so 16:9 stretches it the same); a row
@@ -1459,7 +1685,7 @@ the conflict to the other mod, ON/OFF and the save) and
 campaign's folder, the first mission, the pause's options and QUIT, the main
 menu, MODS, BACK: the stack at each step, nothing under the mission, the
 pilots kept until the main menu). The button's place: the bottom left, as
-shown (Owen, 2026-11-09). Left: a live remount.
+shown (2026-11-09). Left: a live remount.
 
 ### Plain errors on the MODS screen (modder step 3, 2026-11-10)
 
@@ -1496,7 +1722,7 @@ MODS FOLDER on it).
 
 ### What a faulty file does to a mod (dev 3, 2026-11-11)
 
-Owen's rule: a mod's maker edits these files by hand, so a fault in one
+The rule: a mod's maker edits these files by hand, so a fault in one
 file is accommodated, never a reason to refuse the mod. `mod_check` sorts
 what it finds into two kinds.
 
@@ -1744,7 +1970,7 @@ answers the picker for scripted runs and shots.
   (pilots, configs, saves) are left out. All the same: nothing to add.
 - An archive holding only a program (a mod shipped as its own installer):
   refused, saying to run it and add the folder it makes.
-- **A modded game folder** (Owen, 2026-11-10; `upgrades/mods/import_folder`,
+- **A modded game folder** (2026-11-10; `upgrades/mods/import_folder`,
   `import_folder_run`): a mod that ships as an installer writes over a game
   folder, so what the player has of it is a whole install, often too big to
   copy whole. A picked folder with the game's exe and `zbd\` in it is compared
@@ -1775,7 +2001,7 @@ answers the picker for scripted runs and shots.
   `import_folder_refusals`, `import_folder_other_picks_and_links`;
   `MW3_IMPORT_FOLDER=<folder> MW3_TEST=import_folder_real build/mw3tests` runs a
   real one (game/mw3-1.0 against 1.2: 14 files taken, 96 the same, under 2 s).
-- **The mod's installer program itself** (Owen, 2026-11-10: one step, nothing
+- **The mod's installer program itself** (2026-11-10: one step, nothing
   run; `upgrades/mods/installer_read`, `import_installer_prepare`;
   docs/installer-format.md has the format). The mods we know of ship as
   installers made with Clickteam Install Creator. IMPORT given such a program
@@ -1893,6 +2119,80 @@ dlls: 1.2's over 1.0's is 42 lines, 38 of them names, and gives exactly
 (its made dll is no table: the warning and the left-out record, 3 programs
 where it counted 4, five files unpacked where four). Breaks caught: every
 text taken, the dll kept in the mod, the names not given.
+
+### Mech model libraries across mods
+
+A model library is merged when the write directory or an enabled mod supplies
+`zbd/mechlib.zbd`, `zbd/mechlib.zip`, or model-library JSON. The write directory
+wins first, then enabled mods in tick-file order (player mods and packs have
+equal rank), then the patch and install mounts. A missing entry leaves later
+sources visible. Names match without regard to case. A repeated name within
+one archive uses its first occurrence and is reported as a repeated entry.
+Cross-source collisions name the winner and loser once; mission reloads do
+not repeat identical diagnostics.
+
+**Materials follow the model's source.** The lowest-ranked readable materials
+table (normally the game's) starts the combined table, with all its indices
+unchanged, including any duplicate slots. Other sources' materials are added
+only when their content is not already present. The texture-name presence
+pointer is compared as a marker, not as an address. Each source gets its own
+index map. Models supplied with their own readable table are relocated through
+that map before entering the merged library.
+
+`upgrades/mods/model_library_data.h` walks the same node, Object3d, model,
+polygon and optional-array layouts as `cls_mechlib.cpp` and its JSON writer.
+It checks the complete tree before changing any byte. An unparseable tree,
+unsupported lights or trailing data, or an index outside its applicable
+materials table leaves that model out with its source and entry named; a
+valid lower source can still provide the entry. A source with **no materials
+entry of its own inherits the base table**, preserving the existing model-only
+mod feature. Its model bytes are not rewritten. Every index must fit the
+original base table, including its duplicate slots; materials appended by
+other mods do not enlarge that allowed range. A source whose own materials
+entry exists but is unreadable supplies no models. A rejected materials JSON
+entry is still present for this distinction, even if it produced no bytes.
+Other valid sources remain available.
+The original model fingerprint is retained for renderer source matching even
+when material indices have been relocated.
+
+Within a source, a JSON folder entry wins over a zip entry, which wins over
+its binary archive entry. JSON materials and models participate in the same
+material mapping and tick order as binary sources; an earlier archive only
+wins names it actually supplies. Bad JSON is named and its binary entry, if
+present, remains available. As before, a refused JSON model does not fall
+through to a later mod's JSON copy. A model-only JSON folder or zip may omit
+materials and use the base table; an explicit readable binary or JSON table
+instead supplies that source's index map.
+
+An unreadable archive is named and skipped before it can win entries. The
+sum of entry lengths must not exceed the archive's actual data area, so
+repeated/overlapping ranges cannot multiply payload allocations beyond that
+size. Name lookups for the roster and conflict list read only the table.
+JSON is limited to 16 MiB per input entry and 64 MiB of input and decoded
+output per source. Decoded size is checked before conversion, including a
+model referenced by more than one node. Oversized entries are named and left
+out.
+
+`upgrades/mods/entry_archives` builds an ordinary temporary archive for the
+existing bounded model reader. It lives until the library closes and never
+changes the installed game, mod or pack. Reopening replaces the old stream
+and material state safely. A plain start with no write-directory or mod
+model-library content uses the original opener without a temporary stream.
+Host-path tools also retain the original opener. No other archive kind gains
+whole-archive entry merging.
+
+The MODS list reports shared binary model entries instead of claiming that
+one whole `mechlib.zbd` hides another. Multiplayer hashing still reads the
+original source file bytes; the temporary library and its relocated indices
+are not hashed in place of those files.
+
+Asset-free `model_library_*` tests in
+`src/upgrades/mods/tests/test_pack_library.cpp` build authored archives with
+triangles, child nodes, optional arrays and distinct materials. They inspect
+the loaded polygons' resolved materials and exercise invalid inputs, stream
+ownership, JSON/zip ordering, source fingerprints, conflict reporting and
+hash stability. This is archive/reader evidence, not a live gameplay or
+rendering playtest.
 
 ### Archives by their changed entries (2026-11-11)
 
@@ -2015,9 +2315,9 @@ either order, c1 mission 1 launches the mech and the weapon fires),
 `patch12_acts_on_10s_entries_under_a_mods_changed_entries`,
 `editor_save_as_over_a_campaign_kept_as_changed_entries`.
 
-### The salvage chance (Owen, 2026-11-11)
+### The salvage chance (2026-11-11)
 
-Owen: "tweaking salvage would mean ... you can increase the amount of salvage taken from each mission"; "the
+"Tweaking salvage would mean ... you can increase the amount of salvage taken from each mission"; "the
 coin flip, maybe we can allow the user to change that value in a mod/editor"; "salvage can be a mission-level
 setting. or it can be a mod you activate like the weapons mod, that applies to everything." The room stays the
 original's (a field base's 300 t and 2 mechs); the guaranteed lists are data already (objectives.zrd's salvage
@@ -2101,7 +2401,7 @@ export into another's write dir, twice, a folder of two, two bad files, the
 lab reading all four, one imported again after its `.done`). Break: a file
 of that name written over.
 
-### IMPORT and EXPORT (Owen, 2026-11-09; modder step 8 brought forward)
+### IMPORT and EXPORT (2026-11-09; modder step 8 brought forward)
 
 IMPORT is ADD MOD renamed. EXPORT packs the selected mod (a MODS row, or a
 campaign's row: its mod) into one .zip that IMPORT takes back as the same
@@ -2175,7 +2475,7 @@ reads, writes and deletes nothing, and the log says so
 **The reader archives' entries, bounded.** Every `reader*.zbd` entry (a
 mission's objectives, a mech's definition, the worlds' settings) is read
 through `zrdr::load` inside the archive's own data (up to its table), and
-hand-edited ones are made to work where they can (Owen, 2026-11-11: mods'
+hand-edited ones are made to work where they can (2026-11-11: mods'
 makers edit these files by hand, some in a hex editor).
 
 - A list that says more items than its entry holds takes the entries after
@@ -2255,9 +2555,11 @@ missing from every copy is not refused: the exe ran with it null, as the
 shipped Elemental does (there is no `elemental_limp`; 2026-11-02, the first
 rule refused it and the campaign's Elementals with it). A mech without its
 gaits can no longer crash (`pose_jump`, `load_animations`).
-Tests: `bounded_motion_falls_back_to_the_next_copy` (madcat_walk cut short
-in a mod: the install's frames, refused with no other copy, the mod's other
-motions its own) and `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
+Tests: `bounded_motion_falls_back_to_the_next_copy` uses authored motions,
+with and without gameplay path confinement: a broken or absent motion reads
+the later mount's frames, no later copy means refusal, and the mod's other motions
+stay its own. Absolute and escaping content paths remain refused. It needs no
+game install. `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
 (Instant Action in a Mad Cat: it plays on the install's walk; with an install
 of links lacking motion.zbd it is refused, no player mech, no crash; without
 the check the refusal case segfaults).
@@ -2647,10 +2949,12 @@ order, the refusals, the own-archive stop),
 **mech3ax's mechlib JSON (built 2026-11-09).** A mod may hold mechlib's
 entries as unzbd writes them: `zbd\mechlib\mech_thor.flt.json` (a model's
 node tree) and `zbd\mechlib\materials.json` (the shared materials), or
-unzbd's `zbd\mechlib.zip` itself. `mechlib_load` and the materials' read ask
-the enabled mods first to last, the folder then the zip, stopping at a mod
-with its own `zbd\mechlib.zbd`; a model the archive lacks is served too, so a
-new mech's model needs no repacked mechlib.zbd, and a `mech=` row finds its
+unzbd's `zbd\mechlib.zip` itself. The mount now selects entries first to last,
+the folder then the zip then that source's binary entries; an earlier archive
+does not block a later source's other models. The source must also supply a
+materials table only when its models need materials outside the base table;
+model-only JSON retains base-table inheritance, as described in "Mech model
+libraries across mods" above. A new mech's model needs no repacked mechlib.zbd, and a `mech=` row finds its
 `dfn_<name>.zrd` and `mech_<model>.flt` as JSON (a folder's or a zip's) as it
 finds them in an archive. The JSON (`zcls::mechlib_model_from_json`,
 `mechlib_materials_from_json`, `cls_mechlib_json.cpp`) becomes the entry's
@@ -2697,7 +3001,7 @@ sequence a blob of events), read through a `ScratchFile` by the anim reader
 *Names past their NUL.* The shipped files keep, after many names' NULs, what
 the original tools' buffers held. mech3ax restores those bytes from tables of
 its own built from the shipped files (its anim-names crate); we keep no
-game-derived tables (Owen's rule), so our names are zero after their NUL.
+game-derived tables (the rule), so our names are zero after their NUL.
 Those bytes are never read: the reader and the runtime take names to their
 NUL. Our file therefore differs from the shipped one only past names' NULs.
 Where unzbd keeps a name's trailing bytes in the JSON (the source list's
@@ -2853,7 +3157,7 @@ object list).
 
 So a node file holding object3d trees in mechlib's model form is enough for
 any effect. A def naming a camera can name the world's. The four names with
-no def in any world are in fixes.md, Candidates for Owen.
+no def in any world are in fixes.md, Candidates.
 
 **Built (step 4, 2026-11-10): the node files.**
 - A node file is `<node>.flt.json` beside the def files (`zbd\<world>\anim\`
@@ -2894,7 +3198,7 @@ Breaks caught: no node files read (the def then left out); no node check
 (the read stops at the bad def, -1, later defs unbound).
 
 
-Owen's ask: animations moddable, and easy, with every old mod working
+The aim: animations moddable, and easy, with every old mod working
 exactly as before. Today a mod replaces a world's whole anim.zbd (or its
 whole JSON, above). Adding one weapon effect, say a heavy gauss rifle's
 `hgaus_fire` with its trail, muzzle flash and flyby loops, means editing all
@@ -3049,7 +3353,7 @@ ours. Without it a whole file wins as in point 4, and old mods are unchanged.
 The `original\` folder is the modder's to copy over an original install.
 Ours would ignore it, added to what `mod_own_file` skips as mod.txt is.
 
-Order of work, when Owen agrees, one sitting each:
+Order of work, once agreed, one sitting each:
 1. the merge and the def files, with a test that adding and replacing defs on
    all six worlds leaves every other def's bytes as shipped, plus the save's
    name check;
@@ -3107,12 +3411,20 @@ animations come from point 2 of "Animations a def at a time".
 - M3 (v1.0), the rest: bounded readers for mechlib, motion and anim
   (above), each with `--check-mod` looking inside.
 - After v1.0: a custom campaign, new mechs and weapons (done: New mechs and
-  weapons, above), loose `.zan` motions, the launcher's MODS list (built, then
-  removed 2026-11-10: the games' MODS screens).
-- Existing data mods load (Owen, 2026-11-07): a file the old engine loaded isn't
+  weapons, above), loose `.zan` motions (done 2026-11-14, below), the
+  launcher's MODS list (built, then removed 2026-11-10: the games' MODS
+  screens).
+- Loose `.zan` motions (done 2026-11-14, the original's own path; motion.md,
+  The text side): a motion that motion.zbd lacks is read from a text file
+  `<name>.zan` found on the search path, so a mod adds one by putting
+  `<name>.zan` in its top folder (the game folder works too), e.g.
+  `elemental_limp.zan` for the Elemental's limp the shipped data lacks. A
+  motion the archive has always comes from the archive; to replace one, a mod
+  ships its own motion.zbd.
+- Existing data mods load (2026-11-07): a file the old engine loaded isn't
   refused by a check stricter than it was. An exe patch can't apply; what it
   changed is rebuilt as data. Tested on real mods, kept out of the repo.
-- Whole campaigns (Owen, 2026-11-07): the goal is fully moddable, including a
+- Whole campaigns (2026-11-07): the goal is fully moddable, including a
   rewritten campaign with more enemies. Every fixed limit a mission can reach
   (units, AI, objects, scripts) found, then raised, or refused with a message
   naming it, where the original crashed.
@@ -3122,7 +3434,7 @@ animations come from point 2 of "Animations a def at a time".
      "GameZ model resource failure: restarting your game usually solves
      this." (`model_alloc`, 0x00538fe0). Found by item 4's mechlib four times
      over (3,080 models); to be sized from the mods' rows.
-- After Pirate's Moon (Owen, 2026-11-07), in one list: custom weapons with their own
+- After Pirate's Moon (2026-11-07), in one list: custom weapons with their own
   effects and animations, custom mechs, custom maps and campaigns, all as data;
   existing data mods (mech3ax and zStudio output) loading as they are; quicksand as a
   part a mod can use, the pits the engine already makes plus, behind a mod's own
@@ -3134,9 +3446,9 @@ animations come from point 2 of "Animations a def at a time".
   on, off and reorder, with their conflicts shown. A mod made by overwriting an
   install is taken as the files that differ from the player's own install. Nothing is
   ever written into the install.
-- The in-game MODS screen and custom campaigns (Owen, 2026-11-08): mods are turned on
+- The in-game MODS screen and custom campaigns (2026-11-08): mods are turned on
   and off, and custom campaigns entered, from the game itself, so a mod never replaces
-  the original campaign. Owen: "i just want people to be able to enable/disable mods at
+  the original campaign. "i just want people to be able to enable/disable mods at
   will, and to enter custom campaigns/games". In order:
   1. **Campaigns as data.** A mod names a campaign in mod.txt (`campaign=<file>`), a
      text file listing its operations and missions in order: each mission's world (the
@@ -3147,7 +3459,7 @@ animations come from point 2 of "Animations a def at a time".
      own, beside the original's.
   2. **A MODS button on the main menu**, set apart from the others (there is little room
      under CAMPAIGN: at the bottom or on the right side, placed per game, MW3's and PM's
-     menus each their own; a shot of each choice for Owen first), in each game's own style
+     menus each their own; a shot of each choice first), in each game's own style
      (its menu art, fonts, list boxes and buttons; zTwoD's widgets, as the other
      screens). It opens a screen with two tables: CUSTOM CAMPAIGNS (each installed
      campaign or mission, its author and version, an entry point that starts it or
@@ -3166,7 +3478,7 @@ animations come from point 2 of "Animations a def at a time".
      button beside it.
   Both games: main first, pm by the crossing (PM's own campaign format where it
   differs). Each step with its tests and a section here.
-- Modder-friendly, after the MODS screen and custom campaigns (Owen, 2026-11-08), in
+- Modder-friendly, after the MODS screen and custom campaigns (2026-11-08), in
   this order:
   1. **Readable files read directly**: a mod's loose `.zrd` as text and mech3ax's JSON
      (models, motions, animations, worlds) taken as they are, ahead of the archives, so
@@ -3189,7 +3501,7 @@ animations come from point 2 of "Animations a def at a time".
      (above, Requirements in mod.txt).
   8. **A pack button**: a mod folder to a shareable zip with its mod.txt and checksums.
      Built 2026-11-10 as EXPORT's check and mod.txt (above, IMPORT and EXPORT, The pack).
-- The Battlesport editor as the mission editor (Owen, 2026-11-08, the after-PM order's
+- The Battlesport editor as the mission editor (2026-11-08, the after-PM order's
   step 4): the original developers' in-game editor (editor.md: the AI net and vehicle
   editors behind its menu, the stealth object's view) ported whole and wired up so
   modders make missions with it as Zipper did, saved as a mod. It is the "game editor"
@@ -3199,13 +3511,13 @@ animations come from point 2 of "Animations a def at a time".
   the editor is built, then wired to it. The editor's dialogs and screens are built out
   to work exactly as the original's; what the exe doesn't carry but the editor needs is
   made by hand, said as ours. After pm-v1.0.0, in the after-PM order; not to be dropped
-  (Owen: "i want to do all of this so lets not forget about it").
+  ("i want to do all of this so lets not forget about it").
 - Quicksand's art (2026-11-07): every MW3 world's `declient.zrd` asks for seven frames,
   `qsnd01` to `qsnd07`, that no MW3 texture file has; Recoil ships them under those names.
-  Ours will be new art in MW3's style (Owen: made with the local image generator), one
+  Ours will be new art in MW3's style (made with the local image generator), one
   seamless texture turned into the seven looping frames by a scripted drift, so the loop
   stays smooth; in the rebuild's own assets with its licence, never Recoil's.
-- Making missions (Owen, 2026-11-07): worlds are zStudio's, missions are ours.
+- Making missions (2026-11-07): worlds are zStudio's, missions are ours.
   [zStudio](https://github.com/Vorta/zStudio) (Vorta, MIT, Windows) rebuilds Zipper's own
   source tree from the game files and compiles worlds back to `gamez.zbd`; the rebuild
   loads what it exports, and we don't duplicate it (what we learn goes back as pull
@@ -3216,7 +3528,7 @@ animations come from point 2 of "Animations a def at a time".
   it when installed on Windows) and starts the editor on a game and mission. A guide,
   `docs/making-missions.md`, written once those exist: a world in zStudio, a mission in
   the editor, packed and installed as a mod.
-- Our additions in their own folder (Owen, 2026-11-07): whole features that aren't the
+- Our additions in their own folder (2026-11-07): whole features that aren't the
   original's (the mission designer, the mod installer, Recoil-style quicksand, and the
   load watch, hit log and font search now beside ported code) go in `src/rebuild/`, so
   `src/gamez` and `src/mech3` stay the original with its marked fixes, and

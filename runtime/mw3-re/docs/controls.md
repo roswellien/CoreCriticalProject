@@ -165,12 +165,17 @@ flipped, or at 0 the flag toggled; 0x004274d0); the stick's own value goes
 into the target straight (+0x3c) and never touches it. So the defaults' 0..1
 lever drives 0..-1 after Backspace. The axis popup's OK (0x0042e5b0) takes
 the lever's place at OK as 0: pressed with the lever centred, its lower half
-is reverse; at an end, stop to full only. Ours (W56, fixes.md): with bugs the
+is reverse; at an end, stop to full only (the popup's words: "Set the axis to the
+desired zero-point then press OK"). Ours (W56, fixes.md): with bugs the
 lever covers reverse itself (`lever_throttle`), and the flag no longer flips it:
 a tapped throttle-down key with the lever behind stop, or Backspace or button 10
 with it ahead, left up meaning reverse until the mission's end, while Backspace
 with it behind stop did nothing. The keys' throttle keeps the flag. A lever that
 reads high at its top runs backwards until Invert is unticked in Assign Axis.
+A gamepad keeps the exe's zero point at OK, the lever map
+not being its (issue #10 item 6): a pad's stick bound at rest stops at rest, full
+ahead one way and reverse the other. Its defaults are the exe's: Z, the triggers on
+one centred axis, x -0.5 + 0.5, half at rest (input.md section 7).
 Open: a Thrustmaster player (model unknown, a Reddit comment, no log) said the
 reversed option changed nothing. Not reproduced: Invert flips the lever through
 the screens, saved and restarted, on Z and a slider, reading either way. The
@@ -412,6 +417,39 @@ floats keep the six decimals `%f` gives.
   map keeps a copy.
 - A file named like one of reader.zbd's (`keys\detail.zrd`) loads the
   archive's file instead: nothing in it is KEYS or AXES, so nothing changes.
+- **A command name the game doesn't know** (a newer launcher's
+  `CMD_LANCE_SELECT1`) is added to the name map as command 0, and its keys
+  are bound to command 0, taking them from the commands that had them. FIX
+  (bug, #693): with fixes on the row is skipped and the name not added.
+
+### The lancemate select commands (ours, #693)
+
+Four commands past the original's 167, ids 167 to 170, "Select lancemate
+1" to "4" (`CMD_LANCE_SELECT1..4` in the launcher). In the lance command
+panel (the lance order 2, F11) each picks its lancemate. With fixes on, the
+throttle presets (0x1b..0x23) and the weapon groups (0x2c..0x30) do nothing
+there; the original picked with the presets 0x1b..0x1e, so moving them lost
+the picks. Outside the panel the four do nothing.
+
+They have no slot in the saved command map, which stays 167 commands (668
+bytes, shared with the launcher and the original exe), and no row on the
+game's own controls screen or in its `.zrd` files: their keys come only from
+the launcher's input bindings file (`--cc-input`) as `KEY <cmd> <mods>
+K:<scan>` (up to two), `KEY <cmd> NONE`, `JOY <cmd> <button>` and `MOUSE
+<cmd> <4-7>` rows, and are set on the launcher's controls screen. A command
+with no KEY row keeps its default key, 1 to 4, so they work with no file.
+The keys are read whenever the window has keyboard focus, the mouse captured
+or not, with their modifiers matched exactly. A chord that suppresses its
+inputs holds a lancemate key or mouse button in it, as it does an original
+command's. One key, joystick button or mouse button picks one lancemate; the
+file is refused otherwise. With a controller profile on, the launcher writes
+no `JOY` row for them: the profile owns the buttons.
+
+Two limits: the panel still numbers its lancemate rows 1 to 4, as the
+original does, whatever keys pick them; and the launcher's controls screen
+copies a joystick button from the throttle presets and can clear it, but
+can't assign one (mouse buttons 1 to 3 aren't offered either: the retail map
+shares them).
 
 - **A saved stick axis with no stick walks the mech.** With no stick, 0x00480570
   sets `ready` only for a file exactly like the defaults (`t.stock`), which lets

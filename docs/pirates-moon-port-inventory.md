@@ -180,7 +180,8 @@ announcements are absent: logical-name-to-file mapping and playback remain open.
 Existing PM [native startup evidence](archive/pirates-moon-native-startup.md)
 is separate from importing PM content into MW3. Neither that menu result nor
 these offline decodes prove any of the six mechs works in native MW3. Original
-assets and derived packs remain local under the [distribution policy](legal.md).
+assets stay out of Git; derived packs may be shared under the
+[distribution policy](legal.md).
 
 ## Evidence and reproducibility
 

@@ -61,6 +61,8 @@ class Engine : public zgame::AppHooks {
   // picked in the menus applies to them at the next start.
   int32_t menu_vmode();
   int32_t menu_vmode_ = -1;
+  // Ours: the narrowest canvas the wide menus take; a game sets it at start (MW1: 853).
+  static int32_t& wide_menus_min_width();
   // Ours: an ACCEPT that may change the menus' mode (GRAPHICS' resolution,
   // UPGRADES' wide menus). From the main menu the menus are made again in the
   // new shape at once: the screens above the main menu's are popped and its
@@ -92,7 +94,9 @@ class Engine : public zgame::AppHooks {
   virtual void set_use_joystick(int32_t on);           // 0x0040d070
   virtual void set_fast_menu(int32_t on);              // 0x0040ce90
   virtual int32_t fast_menu();                         // 0x0040cec0
+  virtual bool hd_menu_background_ready() const { return false; }  // ours (#552): native hosts still bake
   virtual void widen_before_bake(MenuScreen*) {}       // ours: the wide layout ahead of a FastMenu bake (app_menus.cpp)
+  virtual void menu_screen_backdrop(Handle, bool) {}  // ours: an option page's backdrop as the menu background (app_menus.cpp)
   virtual int32_t display_width();                     // 0x0040d760
   virtual int32_t display_height();                    // 0x0040d770
   virtual void options_apply_all();                    // 0x0040cb30
@@ -421,6 +425,13 @@ class Engine : public zgame::AppHooks {
   // Input (zInput).
   virtual void input_poll(uint8_t a) { unported("0x0051b360", {a}); }
   virtual uint32_t key_state(int32_t key) { return unported("0x0051a9b0", {key}); }  // a DIK code's state, zin::key_state
+  // Ours (#485, docs/fixed-step.md): a plain key (a DIK code below 0x100)
+  // pressed afresh (state 1) at any input poll since the mission frame began
+  // (frame_keys_begin). A mission polls once per 1/30 s step, so a drawn frame
+  // follows none, one or several polls; the drawn frame's one-shot checks (the
+  // quit box) see each press once. Here, key_state's own 1.
+  virtual bool key_pressed_this_frame(int32_t key) { return key_state(key) == 1; }
+  virtual void frame_keys_begin() {}
   virtual void input_clear() { unported("0x0051a300", {}); }
   virtual void input_reset() { unported("0x0051b1c0", {}); }
   virtual void input_capture() { unported("0x0051b310", {}); }
@@ -445,6 +456,11 @@ class Engine : public zgame::AppHooks {
   // has its cockpit refitted (0x0041cdc0). The program keeps its own list.
   virtual void screen_mode_cockpits();
   virtual void cockpit_refit(Handle mech);   // 0x0041cdc0, ported
+  // Mech3.exe 1.2 @ 0x0041cee0: a mech's vt+0xf8, the view's pick (the crosshair's ground point, the pilot HUD's
+  // +0x1d48) when it is the viewed mech: copied into `out` (returned) when given, else the HUD's own; 0 for any
+  // other mech or no HUD. Asked only by the AI net editor's commands 0x00402d60 / 0x00403160 through the viewed
+  // vehicle; the port's editor answers for the stealth object only (app_vehicle.cpp). Preserved, unwired.
+  virtual Handle view_pick(Handle mech, Handle out);
   virtual void hud_setup(Handle hud, Handle mech) { unported("0x0043bb80", {hud, mech}); }
   // What the controls screen calls (docs/menus.md, The controls screen): zInput's
   // key and button capture and its command map (the current map's 0x0051d2xx
@@ -599,6 +615,8 @@ class Engine : public zgame::AppHooks {
   virtual void lab_start(Handle cfg, int32_t a) { unported("0x005a2ba0", {cfg, a}); }
   virtual void mech_apply_config(Handle mech, uint32_t cfg) { unported("0x00414430", {mech, cfg}); }
   virtual void mech_set_mode_a(Handle mech, int32_t a) { unported("0x0041ca30", {mech, a}); }
+  // Ours (the pause's Escape FIX): the pause screen's RESUME sounds given back (PauseScreen::restore_sounds).
+  virtual void pause_restore_sounds(Handle screen) { (void)screen; }
   virtual void mech_set_mode_b(Handle mech, int32_t a) { unported("0x0041cc30", {mech, a}); }
   virtual void mech_draw_cockpit(Handle mech) { unported("0x0041ab90", {mech}); }
   // The draw paths' HUD calls after the HUD frame: the pilot's HUD (MechData
@@ -620,6 +638,8 @@ class Engine : public zgame::AppHooks {
   // objects' update and draw, the rain and snow (0x005a67c0).
   virtual void weather_rect(int32_t i, Handle rect) { unported("0x005a6790", {i, rect}); }
   virtual void weather_tick(float dt) { unported("0x005a67c0", {zgame::bits(dt)}); }
+  // Ours (#781): draw-only weather entry point over frozen streak buffers.
+  virtual void weather_draw_photo() {}
   virtual void lists_update() { unported("0x004f7d80", {}); }
   virtual void view_reset(Handle view) { unported("0x0040ad90", {view}); }
   virtual void view_draw_node(Handle cam, Handle node, Handle world) { unported("0x004f73f0", {cam, node, world}); }
@@ -644,6 +664,7 @@ class Engine : public zgame::AppHooks {
   virtual void model_set_global_light(int32_t on) { unported("0x00526a70", {on}); }
   virtual Handle scene_begin() { return unported("0x005674d0", {}); }
   virtual void scene_begin_3d() { unported("0x00567570", {}); }
+  virtual void end_gameplay_world() {}
   virtual void scene_draw(Handle s) { unported("0x00567580", {s}); }
   virtual void scene_end(Handle s) { unported("0x005675e0", {s}); }
   virtual void scene_set_scale(int32_t a, float v) { unported("0x005674e0", {a, zgame::bits(v)}); }
@@ -672,7 +693,24 @@ class Engine : public zgame::AppHooks {
     return nullptr;
   }
   virtual void hud_update() { unported("0x0040fac0", {}); }
+  // Ours (#485, docs/fixed-step.md): with the fixed step, the part of the
+  // HUD's frame that is simulation, the viewed mech's missile lock and its
+  // arms aimed at the reticle's point (0x0041cd40), runs once a step
+  // (hud_step) instead of in hud_update. `in_steps` false puts it back there.
+  virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
+  virtual void hud_step() {}
+  // The GameZ Interpreter console on the script object (operator new 0x71c, 0x005960a0; debug command 0xa3).
+  virtual Handle interp_console_new(Handle script) { return unported("0x005960a0", {script}); }
+  // Ours (#715): around a frame drawn between fixed steps, the zoom window at
+  // the blend of its last two step sizes (alpha 0..1), then back as the step left it.
+  virtual void hud_draw_begin(float alpha) { (void)alpha; }
+  virtual void hud_draw_end() {}
   virtual void hud_draw() { unported("0x0040e4b0", {}); }
+  // Ours (#781): draw-only HUD entry points and mission camera node for frozen photo frames.
+  virtual void hud_draw_photo() {}
+  virtual void hud_draw3d_photo() {}
+  virtual void hud_zoom_photo() {}
+  virtual zcls::Node *photo_camera_node() { return nullptr; }
   virtual void shadows_reset() { unported("0x004e6900", {}); }
   virtual void ai_on() { unported("0x004ea740", {}); }  // the AI switch on (ai::ai_switch_on)
   virtual void reader_close_archives(int32_t all) { unported("0x005573d0", {all}); }
@@ -683,9 +721,15 @@ class Engine : public zgame::AppHooks {
   virtual void arena_tick() {}    // ours (#287): an arena match's end, each Core frame (nothing outside one)
   // Ours (#289, replay_hooks.h): a 3D replay's frame. Off outside one.
   virtual bool replay_on() { return false; }
+  virtual bool replay_strict() { return false; }
+  virtual bool replay_advance_lists() { return true; }
   virtual void replay_start() {}
-  virtual void replay_before_lists() {}
+  virtual bool replay_before_lists() { return true; }
   virtual void replay_after_lists() {}
+  // Ours (#529): after the view's frame placed the camera, a watched arena
+  // match's spectator camera wins (spectator_camera_hooks.h).
+  virtual void spectator_camera() {}
+  virtual void replay_after_frame() {}
   virtual void replay_camera() {}  // after the view's frame placed the camera: the replay's camera wins
   virtual void replay_draw() {}    // over the HUD, under the quit box: the replay's overlays and bar
   virtual uint32_t network_lobby_active() { return unported("0x00586ce0", {}) & 0xff; }

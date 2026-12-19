@@ -79,6 +79,33 @@ class Window {
     (void)width, (void)height;
     return false;
   }
+  // Current drawable pixel size of the window. False when unknown (default
+  // preserves source compatibility for hosts without drawable-size reporting).
+  virtual bool drawable_size(int* width, int* height) const {
+    (void)width, (void)height;
+    return false;
+  }
+  // Prospective drawable pixel size that `frame_size(frame_w, frame_h, canvas_w, canvas_h)`
+  // would produce (including windowed auto-size, usable display bounds, DPI,
+  // fullscreen and hidden state). False when the host does not predict one.
+  virtual bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
+                                         int* drawable_w, int* drawable_h) const {
+    (void)frame_w, (void)frame_h, (void)canvas_w, (void)canvas_h;
+    (void)drawable_w, (void)drawable_h;
+    return false;
+  }
+  // Snapshot/restore of window geometry and frame shape around a tentative
+  // frame_size() when actual-drawable validation refuses a mode change.
+  struct FrameState {
+    int frame_w = 0, frame_h = 0;
+    int canvas_w = 0, canvas_h = 0;
+    int window_w = 0, window_h = 0;
+    int window_x = 0, window_y = 0;
+    bool fit = false;
+    bool valid = false;
+  };
+  virtual FrameState save_frame_state() const { return {}; }
+  virtual void restore_frame_state(const FrameState& state) { (void)state; }
 };
 
 // Stands in for the DirectDraw primary surface the menus' 16-bit back buffer
@@ -92,6 +119,9 @@ class Screen2D {
   virtual void begin_menu_observation(const uint16_t*, int, int, int) {}
   virtual void cancel_menu_observation() noexcept {}
   virtual void finish_menu_observation() noexcept {}
+  // Ours (#552): only a ready HD presenter may ask FastMenu to retain separate live layers.
+  // Native hosts keep the original bake; frame source/coverage validation still happens at present.
+  virtual bool hd_menu_background_ready() const { return false; }
   virtual void present_16(const uint16_t* pixels, int width, int height, int pitch, bool rgb565) = 0;
   // FIX (A): the back buffer locked over a Direct3D frame (0x00576d00 /
   // 0x00576d60): what the 2D code drew into the 16-bit layer goes over the
@@ -102,6 +132,20 @@ class Screen2D {
                           const uint8_t* alpha = nullptr, const uint16_t* colour = nullptr) {
     (void)pixels, (void)width, (void)height, (void)pitch, (void)rgb565, (void)key, (void)alpha, (void)colour;
   }
+  // Ours (#559, docs/fmv.md section 9): an HD movie's frame (32-bit RGBA,
+  // `pitch` bytes a row) shown over the whole window and presented, rows
+  // `src_top`..`src_bottom` of it (-1: all) kept in their shape as the 16-bit
+  // movies are on a wide screen (GameEngine::fmv_stretch). `serial` changes
+  // when the pixels do, so an unchanged frame isn't uploaded again. Rows
+  // must be packed (`pitch` == `width` * 4): the renderer uploads the
+  // buffer as it is, with no copy to strip padding. False when this screen
+  // can't show one, padded rows included (the movie's 16-bit buffer is shown).
+  virtual bool present_frame_rgba(const uint8_t* rgba, int width, int height, int pitch, uint64_t serial,
+                                  int src_top, int src_bottom) {
+    (void)rgba, (void)width, (void)height, (void)pitch, (void)serial, (void)src_top, (void)src_bottom;
+    return false;
+  }
+  virtual void release_frame_rgba() {}  // the frame's texture let go (the movie ended)
 };
 
 // Stands in for DirectInput as zInput uses it (DINPUT.dll's DirectInputCreateA,
@@ -146,6 +190,9 @@ class Input {
   // first, removed; *count becomes the number given.
   virtual int32_t keyboard_data(KeyEvent* out, uint32_t* count) = 0;
   virtual int32_t mouse_state(MouseState* out) = 0;    // GetDeviceState(0x10)
+  // Ours (PRECISE MOUSE, zfix precise_mouse): the last mouse_state's motion with its fractions, which its whole counts
+  // round off and carry; false when the host has none (the original's path).
+  virtual bool mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
   virtual int32_t joystick_state(JoyState* out) = 0;   // Poll, then GetDeviceState(0x110)
   // Additional profile buttons/triggers share the command state queried by
   // keyboard and joystick bindings. Most input backends have no overlay.
@@ -172,6 +219,15 @@ class Input {
   virtual int32_t joystick_caps(uint32_t* flags, uint32_t* axes) { *flags = *axes = 0; return 0; }
   // Ours: the joystick is a gamepad read in DirectInput's XInput layout (W56).
   virtual bool joystick_gamepad() const { return false; }
+  // Ours, FIX (B): a gamepad's d-pad and triggers are buttons 11..16 too (up,
+  // right, down, left, left trigger, right trigger); bit b set when button b
+  // is bound to a command, which takes that direction off the hat and that
+  // trigger off the Z axis (zin::joy_read gives it before each read).
+  static constexpr int kPadDpadUp = 11, kPadLeftTrigger = 15, kPadRightTrigger = 16;
+  virtual void joystick_bound(uint32_t) {}
+  // Ours, FIX (B): true once when a stick was plugged in while none was open
+  // (zInput then opens it: zin::poll).
+  virtual bool joystick_arrived() { return false; }
   virtual int32_t joystick_object_name(uint32_t, char* name, uint32_t) { name[0] = 0; return kObjectNotFound; }
   virtual int32_t joystick_set_range(uint32_t, int32_t, int32_t) { return kUnsupported; }
   virtual int32_t joystick_get_range(uint32_t, int32_t* min, int32_t* max) { *min = kAxisMin, *max = kAxisMax; return 0; }

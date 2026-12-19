@@ -1,0 +1,53 @@
+{
+  "name": "bastion_print.flt",
+  "anim_name": "bastionGrass",
+  "anim_root_name": "bastion_print.flt",
+  "has_callbacks": false,
+  "auto_reset_node_states": false,
+  "local_nodes_only": false,
+  "proximity_damage": false,
+  "active": true,
+  "low_priority": false,
+  "activation": "OnCall",
+  "execution": "None",
+  "network_log": null,
+  "save_log": null,
+  "reset_time": null,
+  "health": 0.0,
+  "activ_prereq_min_to_satisfy": 0,
+  "objects": null,
+  "nodes": [
+    {
+      "name": "bastion_print.flt",
+      "ptr": 1
+    }
+  ],
+  "lights": null,
+  "puffers": null,
+  "dynamic_sounds": null,
+  "static_sounds": null,
+  "effects": null,
+  "activ_prereqs": null,
+  "anim_refs": null,
+  "reset_state": null,
+  "ptrs": null,
+  "sequences": [
+    {
+      "name": "print",
+      "seq_state": "Initial",
+      "reset_state": "Initial",
+      "pointer": 1,
+      "events": [
+        {
+          "start": null,
+          "data": {
+            "ObjectActiveState": {
+              "node": "bastion_print.flt",
+              "state": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

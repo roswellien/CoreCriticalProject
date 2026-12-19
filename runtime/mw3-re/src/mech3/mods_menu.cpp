@@ -49,7 +49,9 @@ std::vector<ModsCampaignRow> mods_entry_rows(const std::string& write_dir) {
       std::getline(marker, line);
       const size_t q = line.find('"', 1);
       if (line.size() > 2 && line[0] == '"' && q != std::string::npos && q > 1) r.name = line.substr(1, q - 1);
-      r.error = "its mod is not in the mods folder any more (its pilots and saves are kept: import it again)";
+      r.error = mods_pack_library().empty()
+                    ? "its mod is not in the mods folder any more (its pilots and saves are kept: import it again)"
+                    : "its mod is no longer installed in the mods folder or pack library (its pilots and saves are kept: reinstall it)";
     }
     else if (!e.error.empty()) {
       r.error = e.error;
@@ -66,7 +68,7 @@ std::vector<ModsCampaignRow> mods_entry_rows(const std::string& write_dir) {
 std::string mods_row_text(const ModsListEntry& m) {
   const std::string& name = m.info.name.empty() ? m.info.folder : m.info.name;
   const bool flagged = !m.info.error.empty() || !m.conflicts_with.empty() || (m.on && !m.needs.empty());
-  return std::string(m.on ? "[x] " : "[ ] ") + name + (flagged ? " !" : "");
+  return std::string(m.on ? "[x] " : "[ ] ") + (m.info.from_pack ? "[pack] " : "") + name + (flagged ? " !" : "");
 }
 
 std::string mods_row_note(const ModsListEntry& m, const std::vector<ModsListEntry>& all) {
@@ -289,7 +291,7 @@ void target_buffers(Engine& e) {
   const Handle r = e.video_buffer_d90();
   e.render_set_target2(e.video_target(), r, b, a);
 }
-// Ours (Owen, 2026-11-09): the pilot screen's lines (pilot_bg_lines, 619x445)
+// Ours (2026-11-09): the pilot screen's lines (pilot_bg_lines, 619x445)
 // with the pilots' box of six bars (24,113 to 256,437) taken out and a copy
 // of its right box (the games' plain one, 378,33, 241x210) put in its place,
 // the CAMPAIGNS list's box lined up with MODS'. The same size and place, so
@@ -375,8 +377,9 @@ ModsScreen::ModsScreen(Engine& e, Handle s)
       enabled(ticks.ticks) {
   target_buffers(e);
   const bool moving = !e.fast_menu();
+  const bool bake_menu = bake_fast_menu();  // ours (#552): live layers only for ready HD presentation
   // Made when MODS is pressed, past the main menu's read: dialog.zrd read again.
-  if (load("dialog.zrd", "MODSDIALOG", moving)) {
+  if (load("dialog.zrd", "MODSDIALOG", moving || !bake_menu)) {
     zimg::Texture* img = nullptr;
     uint8_t bg_moving = 0;
     e.main_menu_background(&img, &bg_moving);
@@ -392,7 +395,7 @@ ModsScreen::ModsScreen(Engine& e, Handle s)
     if ((own_lines = campaign_lines(lines2.image))) lines2.set_image(own_lines);
     bind_button(&enter, "ENTER");
     bind_button(&back, "BACK");
-    if (!moving) {
+    if (bake_menu) {
       bake();
       remove(&background);
       remove(&lines);
@@ -591,14 +594,18 @@ void ModsScreen::on_button(int32_t id, int32_t a, int32_t) {
         tell(reporting ? "The game's own campaign has nothing to export." : "Choose a mod or a campaign to export.");
         return;
       }
-      if (!mods_menu_platform().save) {
-        tell("Exporting is not possible here: zip the mod's folder in the mods folder.");
-        return;
-      }
       ModInfo info;
       info.folder = folder;
       for (const ModInfo& i : mods_found(dir))
         if (i.folder == folder) info = i;
+      if (info.path.empty()) {
+        tell("Not exported: the mod is not there any more.");
+        return;
+      }
+      if (!mods_menu_platform().save) {
+        tell("Exporting is not possible here: zip " + info.path + ".");
+        return;
+      }
       tell("Choose where to save " + (info.name.empty() ? folder : info.name) + ".");
       export_folder = folder;
       mods_menu_platform().save(mod_export_file_name(info));
@@ -612,6 +619,18 @@ void ModsScreen::on_button(int32_t id, int32_t a, int32_t) {
         if (!mods_menu_platform().open_folder || !mods_menu_platform().open_folder(r)) tell("The reports folder: " + r);
         return;
       }
+      std::string folder = reporting ? report_mod : std::string();
+      if (!reporting && focus == kMods) {
+        if (const ModsListEntry* mod = chosen_mod()) folder = mod->info.folder;
+      } else if (!reporting) {
+        if (const ModsCampaignRow* campaign = chosen_row()) folder = campaign->mod;
+      }
+      for (const ModInfo& mod : mods_found(dir))
+        if (mod.folder == folder && mod.from_pack) {
+          if (!mods_menu_platform().open_folder || !mods_menu_platform().open_folder(mod.path))
+            tell("The pack mod folder: " + mod.path);
+          return;
+        }
       const std::filesystem::path m = std::filesystem::path(dir) / "mods";
       std::filesystem::create_directories(m, ec);
       if (!mods_menu_platform().open_folder || !mods_menu_platform().open_folder(m.generic_string()))
@@ -879,7 +898,12 @@ void ModsScreen::report() {
       campaign_list.selected < static_cast<int32_t>(tables.campaigns.size())) {
     const ModsCampaignRow& c = tables.campaigns[static_cast<size_t>(campaign_list.selected)];
     folder = c.mod, name = c.name;
-    about.push_back(c.mod.empty() ? name + " is the game's own campaign."
+    bool from_pack = false;
+    std::string location;
+    for (const ModInfo& mod : mods_found(mods_menu_write_dir()))
+      if (mod.folder == c.mod) from_pack = mod.from_pack, location = mod.path;
+    about.push_back(from_pack ? name + " is a campaign a pack adds (" + location + ")."
+                    : c.mod.empty() ? name + " is the game's own campaign."
                     : !c.copy_of.empty() ? name + " is your copy of " + c.copy_of + ", kept in mods\\" + c.mod + "."
                     : name + " is a campaign a mod adds (mods\\" + c.mod + ").");
     std::string on;
@@ -944,7 +968,7 @@ void ModsScreen::report() {
   std::printf("mw3: mods: report on %s: %zu lines\n", folder.c_str(), lines.size());
 }
 
-// MISSIONS (ours, Owen 2026-11-11; modding.md, The MODS screen): the chosen campaign's missions in the left
+// MISSIONS (ours, 2026-11-11; modding.md, The MODS screen): the chosen campaign's missions in the left
 // box (a mod's own first, then the campaign's, then the game's); PLAY starts the one chosen in play, where
 // the pause's switch or Shift+F12 opens the editor (it replaces TEST and EDITOR). BACK: the tables again.
 void ModsScreen::missions() {
@@ -1136,7 +1160,7 @@ void ModsScreen::add_mod(const std::string& path) {
   // A whole modded game folder: what differs from the player's install becomes the mod (upgrades/mods/import_folder.h).
   std::string took;
   // A file inside a folder mod stands for the folder (import_folder.h, import_pick_root).
-  // "Which game is it for?" when nothing in the mod says: the game's own box (W16, Owen, 2026-11-12: no
+  // "Which game is it for?" when nothing in the mod says: the game's own box (W16, 2026-11-12: no
   // system dialogs outside the editor): YES MechWarrior 3, NO Pirate's Moon, CANCEL not added.
   std::function<int(const std::string&)> ask = mods_menu_platform().ask_game;
   if (!ask)
@@ -1147,7 +1171,7 @@ void ModsScreen::add_mod(const std::string& path) {
       return r == 6 ? 1 : r == 7 ? 2 : 0;
     };
   const ModAddDone d = import_folder_run(mods_menu_write_dir(), import_pick_root(path), mods_menu_install(), ask, nullptr, &took);
-  if (d.other_game) {  // W15 (Owen, 2026-11-12): the other game's mod, put in its mods (or not), said in the game's own box
+  if (d.other_game) {  // W15 (2026-11-12): the other game's mod, put in its mods (or not), said in the game's own box
     std::printf("mw3: mods: %s\n", d.message.c_str());
     engine().message_box_words(0, "Add a mod", d.message);
     tell(d.ok ? "Added to the other game's mods." : "Not added.");
@@ -1187,8 +1211,12 @@ void ModsScreen::add_mod(const std::string& path) {
 void ModsScreen::export_mod(const std::string& zip) {
   std::string folder;
   folder.swap(export_folder);
-  const std::filesystem::path dir = std::filesystem::path(mods_menu_write_dir()) / "mods" / folder;
-  tell(mod_export(dir.string(), zip, mods_menu_install(), true).message);  // checked first (modder step 8)
+  for (const ModInfo& mod : mods_found(mods_menu_write_dir()))
+    if (mod.folder == folder) {
+      tell(mod_export(mod.path, zip, mods_menu_install(), true).message);
+      return;
+    }
+  tell("Not exported: the mod is not there any more.");
 }
 
 bool ModsState::enter() {

@@ -51,6 +51,12 @@ struct Node {                      // 0xd4-byte pool slot
   std::shared_ptr<const SourceAsset> source_asset;
   bool source_asset_root = false;
   std::string source_asset_root_name; // Original name survives a death rename.
+  // Ours (#971): set by mech3::hud_model on the cockpit tree it returns, the
+  // mech's own _hud.flt or a borrowed stock cockpit. Only such a root can be
+  // replaced by a pack's HD cockpit; a distance-LOD mech tree hung under the
+  // mech root looks the same by asset and parent, so the flag tells them apart.
+  // Never copied by copy_node_base: a clone is not the loaded cockpit.
+  bool loaded_as_cockpit = false;
   uint32_t source_model_vertices = 0;
   int32_t prepared_skin_index = 0; // Host-only per-instance visual selection.
   std::uint64_t fixture_life = 0; // Never serialized or copied by copy_node_base.
@@ -130,8 +136,18 @@ struct Frames {
   uint32_t expiry = 0;             // 0x0073f3a8
   uint32_t update_frame = 1;       // 0x005e9e2c
   int32_t frozen = 0;              // 0x0060b94c
+  // Ours (#485, docs/fixed-step.md): the simulation steps run so far. The exe
+  // drew one frame per step, so its simulation's once-a-frame checks read
+  // `frame`; with several steps to a drawn frame they read this instead, and
+  // `frame` stays the drawn frames' count for the drawing's own checks. The
+  // node stamps of `expiry` (node +0xc4: changed until then) count steps too:
+  // the shots' static hits read them, so a node is static once unchanged for
+  // 160 steps (5.3 s, as at the exe's 30 fps) at any frame rate.
+  uint32_t step = 0;
 };
 Frames& frames();
+// The frame counter reset to 1 and the stamps unfrozen; 0. Nothing calls it (ported for preservation).
+int32_t frames_reset();            // 0x004f8f20
 
 Node* node_alloc();                // 0x004eacd0
 int node_pool_grow();              // 0x004f8c80, 0 ok, 1 out of memory
@@ -155,6 +171,7 @@ void node_tree_unbind(Node* node, void* owner, uint32_t kind, uint32_t flags);
 int node_set_name(Node* node, const char* name);  // 0x004eb300
 void node_touch_frame();                        // 0x004ed960
 Node* node_find_in_tree(Node* node, const char* name);  // 0x004f9d60
+int node_set_lighting(Node* node, int32_t on);          // 0x004f9e50: its model's and its tree's
 Node* node_find(Node* node, const char* name);          // 0x004eb0d0: itself, then the children first to last
 int node_add_child(Node* parent, Node* child);  // 0x004eb9b0
 int node_unlink(Node* parent, Node* child);     // 0x004ebc30, 1 when not its child

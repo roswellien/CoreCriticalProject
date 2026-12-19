@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <map>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -20,6 +21,11 @@ namespace zcls { struct Node; }
 // world (its anim.zbd or JSON), else the install's; def files of the mods
 // listed after the base's mod only add, never replace its defs.
 namespace mech3::anim_defs {
+
+// Exact stock bytes used by admission and by the live world merge.
+std::map<std::string, std::vector<uint8_t>> stock_share_defs(const char* world_path);
+std::vector<uint8_t> with_stock_shares(const char* world_path, const std::vector<uint8_t>& base,
+                                     std::map<std::string, std::string>* names);
 
 struct DefSpan {
   size_t at = 0, size = 0;  // the def's bytes in the file

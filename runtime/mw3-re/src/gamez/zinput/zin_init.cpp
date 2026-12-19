@@ -10,11 +10,62 @@ namespace {
 State g_state;
 Host g_default_host;
 platform::Input* g_di = nullptr;
+
+// Ours (#485): the drawn frame's input (DrawnFrameInput). The presses (1) and
+// releases (4) each of the frame's polls left, by key, by mouse button (left,
+// right, middle) and by joystick button (1..16, every button joy_button can read
+// with FIX (B); the original reads 1..10, joy_last_button).
+constexpr int kMouseButtons = 3;
+constexpr int kFrameJoyButtons = kJoyButtons - 1;
+constexpr uint32_t kEdges = kPressed | kReleased;
+struct FrameEdges {
+  int polls = 0;
+  uint8_t keys[kKeys] = {};
+  uint8_t mouse[kMouseButtons] = {};
+  uint8_t joy[kFrameJoyButtons] = {};
+};
+FrameEdges g_frame;
+// The polled states a DrawnFrameInput replaced, and the views it wrote.
+struct SavedInput {
+  uint32_t keys[kKeys] = {}, key_views[kKeys] = {};
+  uint32_t mouse[kMouseButtons] = {}, mouse_views[kMouseButtons] = {};
+  uint8_t joy_now[kFrameJoyButtons] = {}, joy_before[kFrameJoyButtons] = {};
+  uint8_t joy_now_view[kFrameJoyButtons] = {}, joy_before_view[kFrameJoyButtons] = {};
+};
+SavedInput g_saved;
+
+uint32_t* mouse_slot(State& s, int i) {
+  if (i == 0) return &s.mouse.left;
+  if (i == 1) return &s.mouse.right;
+  return &s.mouse.middle;
+}
+
+uint8_t edges_of(uint32_t state) { return static_cast<uint8_t>(state & kEdges); }
+
+void keep_frame_edges() {
+  State& s = g_state;
+  ++g_frame.polls;
+  for (int k = 0; k < kKeys; ++k) g_frame.keys[k] |= edges_of(s.keys[k].state);
+  for (int i = 0; i < kMouseButtons; ++i) g_frame.mouse[i] |= edges_of(*mouse_slot(s, i));
+  for (int i = 0; i < kFrameJoyButtons; ++i) g_frame.joy[i] |= edges_of(joy_button(i + 1));
+}
+
+// One button's state as a single poll for the whole frame would leave it: the
+// last poll's with every edge of the frame's polls added; with no poll, the
+// last poll's aged as the next would age it (a release gone, a press held).
+uint32_t frame_view(uint32_t polled, uint8_t edges) {
+  if (g_frame.polls > 0) return polled | edges;
+  if (polled & kReleased) return 0;
+  return (polled & (kPressed | kHeld)) ? kHeld : 0;
+}
 }  // namespace
 
 Host* g_host = &g_default_host;
 
 State& state() { return g_state; }
+
+// Mech3.exe 1.2 @ 0x0051af90
+void saved_maps_free() { g_state.stack.clear(); }
 
 void reset_state() {
   g_state.~State();
@@ -32,6 +83,7 @@ int32_t start(uint32_t window, uint32_t) {
   s.window = 0;
   s.kbd_flags = s.joy_flags = s.mouse_flags = 0;
   s.kbd_users = s.joy_users = s.mouse_users = 0;
+  s.joy_wanted = 0, s.joy_arrived = false;  // ours (FIX (B), poll)
   s.di = g_di;
   if (!s.di) {
     report(static_cast<int32_t>(0x80004005), "C:\\zipper\\GameZMech3\\zInput\\zin_init.cpp", 0x96);
@@ -115,12 +167,15 @@ uint32_t joy_use() {
   if (s.joy_flags & 1) {
     if (s.joy_users == 0) joy_reset();
     ++s.joy_users;
+  } else if (zfix::options().fixed) {
+    ++s.joy_wanted;  // FIX (B): its user once a stick is plugged in (poll)
   }
   return s.joy_users;
 }
 
 // Mech3.exe 1.2 @ 0x0051b2f0
 uint32_t joy_unuse() {
+  if (!(g_state.joy_flags & 1) && g_state.joy_wanted != 0) --g_state.joy_wanted;  // FIX (B)
   if (g_state.joy_users != 0) --g_state.joy_users;
   return g_state.joy_users;
 }
@@ -141,10 +196,25 @@ uint32_t mouse_unuse() {
   return g_state.mouse_users;
 }
 
+bool joy_take_arrival() {
+  const bool a = g_state.joy_arrived;
+  g_state.joy_arrived = false;
+  return a;
+}
+
 // Mech3.exe 1.2 @ 0x0051b360
 // A device is read when present, not suspended (flags exactly 1) and used.
 void poll(bool callbacks) {
   State& s = g_state;
+  // FIX (B): the original opens the stick only in start(); one plugged in
+  // later is opened here, with the users it would have had (input.md section 4).
+  if (zfix::options().fixed && s.started && !(s.joy_flags & 1) && s.di && s.di->joystick_arrived() &&
+      joy_init(s.window) != 0) {
+    s.joy_flags |= 1;
+    s.joy_users = s.joy_wanted, s.joy_wanted = 0;
+    joy_reset();
+    s.joy_arrived = true;
+  }
   CmdMap* poll_map = s.map;
   const bool commands_enabled = poll_map && poll_map->enabled;
   const bool text_entry = s.char_callback != nullptr;
@@ -152,13 +222,57 @@ void poll(bool callbacks) {
   if (s.mouse_flags == 1 && s.mouse_users != 0) mouse_poll(callbacks);
   if (s.joy_flags == 1 && s.joy_users != 0) joy_read(callbacks);
   if (s.kbd_flags == 1 && s.kbd_users != 0) kbd_read(callbacks);
+  keep_frame_edges();  // ours (#485)
   // An input callback can close a map or open text entry. Remaining edges
   // belong to the context in which the snapshot was taken.
   if (!callbacks || !commands_enabled || text_entry) return;
-  for (int32_t cmd = 0; s.map == poll_map && cmd < s.map->count; ++cmd) {
+  // A device callback above may have popped and freed poll_map.
+  if (s.map != poll_map) return;
+  // The extra commands past the saved map (zinput.h, #693) are read here too.
+  const auto all_commands = static_cast<int32_t>(poll_map->callbacks.size());
+  for (int32_t cmd = 0; s.map == poll_map && cmd < all_commands; ++cmd) {
     if (!s.di || !s.map->enabled || s.char_callback) break;
     const auto callback = s.map->callbacks[cmd];
     if (callback && s.di->extended_command_pressed(cmd)) callback(cmd);
+  }
+}
+
+void frame_input_begin() { g_frame = FrameEdges{}; }
+
+DrawnFrameInput::DrawnFrameInput() {
+  State& s = g_state;
+  SavedInput& v = g_saved;
+  for (int k = 0; k < kKeys; ++k) {
+    v.keys[k] = s.keys[k].state;
+    s.keys[k].state = v.key_views[k] = frame_view(v.keys[k], g_frame.keys[k]);
+  }
+  for (int i = 0; i < kMouseButtons; ++i) {
+    v.mouse[i] = *mouse_slot(s, i);
+    *mouse_slot(s, i) = v.mouse_views[i] = frame_view(v.mouse[i], g_frame.mouse[i]);
+  }
+  // A joystick button's state is worked out from this read and the one before
+  // (joy_button), so the view is set as the pair that gives it.
+  for (int i = 0; i < kFrameJoyButtons; ++i) {
+    v.joy_now[i] = s.joy.buttons[i];
+    v.joy_before[i] = s.joy_prev.buttons[i];
+    const uint32_t view = frame_view(joy_button(i + 1), g_frame.joy[i]);
+    const bool now = (view & kPressed) || (!(view & kReleased) && (view & kHeld));
+    const bool before = !(view & kPressed) && (view & (kHeld | kReleased));
+    s.joy.buttons[i] = v.joy_now_view[i] = now ? 0x80 : 0;
+    s.joy_prev.buttons[i] = v.joy_before_view[i] = before ? 0x80 : 0;
+  }
+}
+
+DrawnFrameInput::~DrawnFrameInput() {
+  State& s = g_state;
+  const SavedInput& v = g_saved;
+  for (int k = 0; k < kKeys; ++k)
+    if (s.keys[k].state == v.key_views[k]) s.keys[k].state = v.keys[k];
+  for (int i = 0; i < kMouseButtons; ++i)
+    if (*mouse_slot(s, i) == v.mouse_views[i]) *mouse_slot(s, i) = v.mouse[i];
+  for (int i = 0; i < kFrameJoyButtons; ++i) {
+    if (s.joy.buttons[i] == v.joy_now_view[i]) s.joy.buttons[i] = v.joy_now[i];
+    if (s.joy_prev.buttons[i] == v.joy_before_view[i]) s.joy_prev.buttons[i] = v.joy_before[i];
   }
 }
 

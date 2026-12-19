@@ -7,6 +7,7 @@
 
 #include "mech3/armor_display.h"
 #include "mech3/menu_widgets.h"
+#include "upgrades/sounds/menu_sounds.h"
 
 // The debriefing screen (docs/campaign.md section 3): the Win State's
 // (new(0x13bf4), 0x0047b430, its press 0x0047d030), dlgWin.zrd's WINMENU.
@@ -27,9 +28,11 @@ class MechButton : public HelpButton {
   // 0x0044a890 (lab_screen.cpp): a mech's icons (none for -1), then chosen
   // or not with the glow (0x0044af90).
   void set_mech(int32_t mech, bool selected, ztwod::Image* glow);
+  int32_t hit(int32_t x, int32_t y) override;
 
   int32_t mech = 0x13;               // +0x17c  0x13: none
   ztwod::Text name;                  // +0x180
+  bool slot_label_fallback = false;
 };
 
 // A lance member's card (0x0047af70, vtable 0x005c39b0), 0x6a0 bytes: its
@@ -95,6 +98,7 @@ class DebriefScreen : public MenuScreen {
   int32_t lance_scores[4] = {};      // +0x13be4  each pilot's mechs destroyed in the campaign (into +0xb4)
   uint8_t clean = 0;                 // no cheat ([0x00609994] clear; a local of 0x0047b430)
   bool lance_scored[4] = {};         // (ours) the record line written: lance_scores[i] is real
+  upgrades::MenuSounds menu_sounds;  // ours (issue #19)
 };
 
 // [0x00608bf8]: the lance's count the last results found (cards used).

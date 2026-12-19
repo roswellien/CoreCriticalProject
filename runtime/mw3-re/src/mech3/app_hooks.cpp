@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "crt/msvc_rand.h"
+#include "frontend/sdl/log.h"
 #include "mech3/mech_config.h"
 #include "mech3/mech_reader.h"
 #include "mech3/mech_salvage.h"
@@ -171,10 +172,18 @@ int32_t Engine::menu_vmode() {
   // Owner decision: menu screens keep a 640x480 (4:3, mode 5) logical layout
   // by default while the GPU background covers the full window. MW3_MENU_WIDE=1
   // restores the legacy wide-menu canvas when wide_menus is enabled.
+  // Wide means a shape wider than 4:3, not a bigger canvas: the original's
+  // modes up to 10 (1600x1200) draw the 2D at full size, still 4:3.
   const bool wide = wide_menus_enabled_by_env() && zfix::options().any_resolution &&
                     zfix::options().wide_menus && mech3::vmode_canvas(m, &w, &h) &&
-                    w > 640 && w * 3 > h * 4;
+                    w > 640 && w * 3 > h * 4 && w >= wide_menus_min_width();
   return menu_vmode_ = wide ? m : 5;
+}
+// 641 by default: any canvas wider than 4:3 (16:10's 768 too). A game whose own wide layouts are fixed at 16:9 sets
+// 853, and its menus stay 4:3 on a narrower shape.
+int32_t& Engine::wide_menus_min_width() {
+  static int32_t w = 641;
+  return w;
 }
 void Engine::menu_mode_picked() {
   const int32_t old = menu_vmode_;
@@ -362,6 +371,14 @@ void Engine::cockpit_refit(Handle mech) {
   if (hud) hud_setup(hud, mech);
 }
 
+Handle Engine::view_pick(Handle mech, Handle out) {
+  const Handle hud = mech == field32(player_view(), 0x64) ? pilot_hud(field32(mech, 0x684)) : 0;
+  if (!hud) return 0;
+  if (!out) return hud + 0x1d48;
+  for (uint32_t k = 0; k < 3; ++k) set_field32(out, 4 * k, field32(hud, 0x1d48 + 4 * k));
+  return out;
+}
+
 // Mech3.exe 1.2 @ 0x004ab910: Shift+V, the next mode in the device's range
 // (3 to 5, 5 to 6, 6 to 7, the rest to its lowest; past its highest, the
 // lowest), saved as InGameVMode. FIX (B): with any_resolution 7..15 step on
@@ -434,7 +451,10 @@ uint8_t Engine::mission_running() { return states().core.active_; }
 void Engine::options_save() { mech3::save_options(); }
 void Engine::settings_free() { zreg::shutdown(); }
 
-void Engine::exit_process(uint32_t code) { std::exit(static_cast<int>(code)); }
+void Engine::exit_process(uint32_t code) {
+  sdlfe::log::drain();  // std::exit skips the log's own end: the last lines into mw3.log first (log.h)
+  std::exit(static_cast<int>(code));
+}
 void Engine::cursor_pos(int32_t* x, int32_t* y) {
   unported("GetCursorPos", {});
   *x = 0;

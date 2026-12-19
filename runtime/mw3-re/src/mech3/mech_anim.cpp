@@ -1,4 +1,5 @@
 #include "mech3/mech_anim.h"
+#include "upgrades/mods/mech_stock_shares.h"
 
 #include <cmath>
 #include <cstdio>
@@ -132,6 +133,17 @@ bool motion_from_mod(zsis::Script& s, const char* name) {
 }
 }  // namespace
 
+// 0x005a9ad0's end, when the archive has no such motion (or none is open): the
+// developers' loose "<base>.zan" found on the search path (0x005762b0), else the
+// name as given, read as text (0x005a98d0; docs/motion.md, The text side).
+static bool loose_motion(zsis::Script& s, const char* name) {
+  const std::string zan = std::string(s.name) + ".zan";
+  const std::string found = zutl::find(zan.c_str());
+  if (!found.empty() && zsis::read_loose(s, found.c_str())) return true;
+  const std::string direct = zutl::find(name);  // FIX (A): the exe's fopen beside the exe, here through the mounts
+  return !direct.empty() && zsis::read_loose(s, direct.c_str());
+}
+
 // Mech3.exe 1.2 @ 0x005a9ad0. The base name goes to the script's name.
 bool load_motion(zsis::Script& s, const char* name) {
   const char* base = name;
@@ -141,7 +153,7 @@ bool load_motion(zsis::Script& s, const char* name) {
   while (base[n] && base[n] != '.' && n + 1 < sizeof s.name) ++n;
   std::memcpy(s.name, base, n);
   s.name[n] = 0;
-  if (!g_motions) return false;
+  if (!g_motions) return loose_motion(s, name);
   if (motion_from_mod(s, name)) return true;
   bool broken = false;
   if (read_from(*g_motions, s, name, &broken)) return true;
@@ -155,7 +167,11 @@ bool load_motion(zsis::Script& s, const char* name) {
     zutl_zar::Archive a;
     zutl_zar::init(a);
     bool other_broken = false;
-    const bool ok = zutl_zar::open(a, host.c_str()) && read_from(a, s, name, &other_broken);
+    // find_all has already resolved this logical game path within the mounts.
+    // Passing its absolute host path back through zutl::open rejects it when
+    // gameplay confinement is on. Open only this resolved copy directly; keep
+    // confinement on for every name supplied by game data.
+    const bool ok = zutl_zar::open_resolved(a, host) && read_from(a, s, name, &other_broken);
     zutl_zar::destroy(a);
     broken = broken || other_broken;
     if (ok) {
@@ -169,7 +185,7 @@ bool load_motion(zsis::Script& s, const char* name) {
                 first.empty() ? "motion.zbd" : first.c_str(), name);
     g_broken.insert(name);
   }
-  return false;
+  return loose_motion(s, name);
 }
 
 bool motion_broken(const char* name) { return name && g_broken.count(name) != 0; }
@@ -636,6 +652,27 @@ bool MechAction::started() const { return reversed || t > 0.0f; }
 void MechAction::stop() {
   reversed = true;
   done = false;
+}
+
+// Shares read the admitted stock archive directly, independent of the open
+// mounted bank and loose motions. Returned scripts retain normal ownership.
+MechAction* load_stock_action(const char* name, uint32_t frames) {
+  StockReadScope scope;
+  zutl_zar::Archive archive;
+  zutl_zar::init(archive);
+  auto* action = new MechAction;
+  bool broken = false;
+  const std::string path = stock_file("zbd/motion.zbd");
+  action->wraps = true;
+  action->active = !path.empty() && zutl_zar::open_resolved(archive, path) && read_from(archive, *action, name, &broken);
+  zutl_zar::destroy(archive);
+  std::snprintf(action->name, sizeof action->name, "%s", name);
+  action->bind_parts(name);
+  action->bind_leg_parts();
+  if (!action->active || !action->calves[0] || !action->calves[1] || !action->thighs[0] || !action->thighs[1]) { delete action; return nullptr; }
+  action->set_fps(15.0f);
+  action->init(0.0f, frames);
+  return action;
 }
 
 // Mech3.exe 1.2 @ 0x00420d00 (0x00420df0): 15 frames a second.

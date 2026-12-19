@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
+#include <string>
 
 // C:\zipper\GameZMech3\zUtil\zutl_zar.cpp: the .zbd archive. A plain
 // concatenation of files with the table of contents at the end:
@@ -36,6 +37,9 @@ struct Archive {
 void init(Archive& a);                         // 0x005764e0
 void destroy(Archive& a);                      // 0x00576500
 bool open(Archive& a, const char* path);       // 0x00576520
+// Ours: a UTF-8 host path already resolved by find_all, without a second lookup.
+// As with open, the caller must destroy the archive even if reading its table fails.
+bool open_resolved(Archive& a, const std::string& host_path);
 bool read_table(Archive& a);                   // 0x005767b0
 int64_t data_end(const Archive& a);            // ours: where the entries' data ends (the table's start)
 void reserve(Archive& a, int count);           // 0x00576690

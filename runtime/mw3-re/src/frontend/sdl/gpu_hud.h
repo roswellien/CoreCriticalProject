@@ -1,7 +1,9 @@
 #pragma once
+#include <cstdint>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gamez/zrender/zrndr_blit.h"
@@ -28,27 +30,78 @@ struct HudOptions {
   // HD menu stage D (menu_sprites.h). Also off when MW3_HD_MENU_SPRITES=0.
   bool menu_sprites = true;
 };
+// Named-artwork selection input (issue 732 task 5 seam), populated at startup
+// from mech3::HudStartupResult via sdlfe::build_hud_artwork_selection.
+struct HudNamedCandidate {
+  std::string key;     // public catalogue name (contract 4's catalogue)
+  std::string path;    // filesystem path, used only to open the image
+  std::string image_path;  // pack-relative path, shared with legacy charge labels
+  size_t binding = 0;  // the binding's manifest visual index
+  bool valid = false;  // registry-level validation already passed
+};
+struct HudLegacyFileCandidate {
+  uint64_t identity = 0;   // 64-bit FNV-1a sprite identity
+  std::string path;        // filesystem path, used only to open the image
+  std::string image_path;  // pack-relative path, shared with named charge labels
+};
+struct HudLegacyBindingInput {
+  size_t binding = 0;  // the binding's manifest visual index
+  // Already-decoded legacy artwork (the value seam), each with its image path
+  // label in `image_paths` (required when artwork is nonempty): the pack's
+  // source plus that path is the shared charge/cache key across named and
+  // legacy records. First identity wins within the pack's ordered bindings.
+  platform::HudArtwork artwork;
+  std::map<uint64_t, std::string> image_paths;
+  // Validated legacy file candidates (ascending identity) decoded by GpuHud in
+  // combined standalone -> pack (named then legacy) budget order, avoiding
+  // early overbudget allocations.
+  std::vector<HudLegacyFileCandidate> files;
+};
+struct HudSelectedPackInput {
+  std::string source;  // pack id / source identity
+  std::vector<HudNamedCandidate> named;       // named candidates (charged by public name)
+  std::vector<HudLegacyBindingInput> legacy;  // legacy bindings (ascending binding index)
+};
+struct HudArtworkSelection {
+  std::vector<HudSelectedPackInput> packs;  // selected packs, in order
+  // Optional tightening of the combined decoded-image ceiling (contract 4),
+  // clamped to platform::kHudDecodeLimitBytes; the default is that ceiling.
+  uint64_t decoded_limit_bytes = platform::kHudDecodeLimitBytes;
+};
 // An instance-owned HUD draw list. The original canvas remains a CPU shadow
 // for native reads; display uses owned GPU images and ordered primitives.
 class GpuHud final : public zrndr::DrawObserver {
  public:
   static constexpr uint64_t kMaxFrameResolvedBytes = 32ULL * 1024 * 1024;
   static constexpr uint64_t kMaxFrameResolvedRegions = 4096;
+  static constexpr uint64_t kMaxFrameStrokeVertices = 65536;
+  static constexpr uint64_t kMaxFrameStrokeCommands = 16384;
   static constexpr size_t kDefaultMaxCachedResources = kMaxFrameResolvedRegions + 512;
   static constexpr uint64_t kDefaultMaxCachedResourceBytes = 256ULL * 1024 * 1024;
   static constexpr size_t kMaxReasonKeys = 32;
 
   struct FrameStats {
     uint64_t images{};
+    uint64_t points{};
+    uint64_t spans{};
+    uint64_t lines{};
+    uint64_t circles{};
     uint64_t text_hits{};
     uint64_t resolved_regions{};
+    // Panel static drawn as an overlay (#957); also counted in resolved_regions.
+    uint64_t static_overlays{};
     // HD menu stage D: images drawn from a registered high-resolution artwork pack.
     uint64_t artwork_hits{};
     bool fallback{};
     std::map<std::string, uint64_t> shadow_reasons;
   };
 
-  GpuHud(FrameRenderer& renderer, const HudOptions& options);
+  // `selection` is the ordered named-artwork value input (task 5 seam). The
+  // default is empty: no pack artwork, only the standalone HudOptions::artwork
+  // roots. The mode check runs before any decode, so original mode never
+  // decodes anything.
+  GpuHud(FrameRenderer& renderer, const HudOptions& options,
+         const HudArtworkSelection& selection = {});
   ~GpuHud() override;
   void begin(const uint16_t* target, int width, int height, int pitch, int output_height);
   // Records menu coverage without uploading textures or submitting GPU draws.
@@ -77,9 +130,19 @@ class GpuHud final : public zrndr::DrawObserver {
   void image(const zimg::Texture*, int32_t x, int32_t y, uint16_t key,
              const zrndr::BlitRect*) override;
   void pixel(const uint16_t* destination, uint16_t colour) override;
+  bool line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour, const int32_t *clip,
+            int32_t dash) override;
+  bool line_list(const int32_t *points, int32_t count, const int32_t *clip,
+                 uint16_t colour) override;
+  bool circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour,
+              const int32_t *clip) override;
   void span(const uint16_t* destination, uint32_t count, uint16_t colour) override;
   void resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                        uint32_t pitch_bytes, const char* operation) override;
+  // HUD panel static (#957): the painted noise pixels as one nearest-sampled overlay over the
+  // HD panel, transparent elsewhere; false (the caller falls back) in resolved_region's refusals.
+  bool static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                      uint32_t pitch_bytes, const uint8_t* painted) override;
   bool ripple(const void *target, int32_t x, int32_t y, int32_t inner, int32_t outer,
               int32_t amplitude, float wavelength, float phase, const int32_t *clip_rect) override;
   void framebuffer_write(const void* target, const char* operation) override;
@@ -100,6 +163,20 @@ class GpuHud final : public zrndr::DrawObserver {
   // are rebuilt rather than kept after artwork availability changed.
   void register_menu_artwork(uint64_t identity,
                              std::shared_ptr<const platform::HudImage> image);
+
+  // hud-redundant evidence for task 6: a named record that won a draw over a
+  // matching legacy record in the same pack, with the actual key, source and
+  // binding indices.
+  struct HudRedundantWin {
+    std::string key;
+    std::string source;
+    size_t binding = 0;
+    size_t legacy_binding = 0;
+  };
+  const std::vector<HudRedundantWin>& redundant_named_wins() const { return redundant_wins_; }
+  // Bytes charged so far against the combined decoded-image ceiling
+  // (standalone roots, named records and legacy bindings together).
+  uint64_t decoded_bytes() const { return decoded_bytes_; }
 
  private:
   // HD menu stage D state for the current frame; begin_frame resets it.
@@ -130,6 +207,38 @@ class GpuHud final : public zrndr::DrawObserver {
     uint64_t hash;
     std::shared_ptr<const platform::HudImage> image;
   };
+  // The processed selection input: named candidates with their decoded image
+  // (null: invalid or undecodable, falls through) and budget-filtered legacy
+  // bindings, sorted by public name and binding index respectively.
+  struct NamedReady {
+    std::string key;
+    size_t binding = 0;
+    std::shared_ptr<const platform::HudImage> image;
+  };
+  struct LegacyReady {
+    std::string source;
+    size_t binding = 0;
+    platform::HudArtwork artwork;
+  };
+  struct PackReady {
+    std::string source;
+    std::vector<NamedReady> named;
+    std::vector<LegacyReady> legacy;
+  };
+  std::vector<PackReady> packs_ready_;
+  using ImageKey = std::pair<std::string, std::string>;
+  // Charge key plus the filesystem path actually opened.
+  using NamedCacheKey = std::pair<ImageKey, std::string>;
+  std::map<NamedCacheKey, std::shared_ptr<const platform::HudImage>> named_cache_;
+  bool has_pack_legacy_ = false;
+  // Pack/source + image path accepted into the combined byte charge, shared
+  // by named and legacy records (one charge per distinct path, losers too),
+  // with the decoded bytes that charge covered.
+  std::map<ImageKey, uint64_t> charged_paths_;
+  std::map<std::string, std::string> native_to_key_;
+  uint64_t decoded_bytes_ = 0;
+  uint64_t decode_limit_ = platform::kHudDecodeLimitBytes;
+  std::vector<HudRedundantWin> redundant_wins_;
   struct Command {
     int texture;
     unsigned first, count;
@@ -141,9 +250,55 @@ class GpuHud final : public zrndr::DrawObserver {
   void begin_frame(const uint16_t* target, int width, int height, int pitch, int output_height,
                    bool observation_only, bool menu_mode = false,
                    bool skip_background_source = false);
+  // Named-artwork seam: a resolved named candidate or legacy image for one
+  // mission draw, in pack order (named for the native name, then that pack's
+  // matching legacy bindings). Null when nothing in any pack matches.
+  std::shared_ptr<const platform::HudImage> lookup_pack_artwork(const zimg::Texture* source,
+                                                                 uint64_t identity);
+  // Decodes one pack/source+image path once (failures cached too) against the
+  // remaining combined decode budget.
+  std::shared_ptr<const platform::HudImage> decode_pack_image(const std::string& source,
+                                                              const std::string& image_path,
+                                                              const std::string& path);
+  std::shared_ptr<const platform::HudImage> decode_named(const std::string& source,
+                                                         const HudNamedCandidate& candidate);
+  // Charges one already-decoded image against the combined budget, keyed by
+  // pack/source + image path and shared with the named records: an already
+  // charged path is accepted without charging again, a malformed value is
+  // never accepted, and an overbudget value is excluded (never inserted, so
+  // it cannot be accepted later — the budget only shrinks).
+  bool charge_image_path(const std::string& source, const std::string& path,
+                         const std::shared_ptr<const platform::HudImage>& image);
+  void record_redundant(const std::string& key, const std::string& source, size_t binding,
+                        size_t legacy_binding);
   void evict_old_resources();
+  void release_transient_resources();
   void remove_resolved_cache_entry(const platform::HudImage* image);
+  struct StrokeVertex {
+    float x, y, alpha;
+  };
+  struct StrokeClip {
+    float left, top, right, bottom;
+  };
+  struct StrokeCommand {
+    platform::Primitive primitive;
+    unsigned first;
+    unsigned count;
+  };
+  struct StrokeBatch {
+    std::vector<platform::TLVertex> vertices;
+    std::vector<StrokeCommand> commands;
+    uint64_t expanded_vertices{};
+    uint64_t vertex_budget{};
+    uint64_t command_budget{};
+  };
+  static bool clip_stroke_strip(const std::vector<StrokeVertex> &strip, const StrokeClip &clip,
+                                uint32_t argb, StrokeBatch &batch);
+  StrokeBatch make_stroke_batch() const;
+  void commit_stroke_batch(const StrokeBatch &batch);
   bool position(const uint16_t* pointer, int& x, int& y) const;
+  bool geometry_bounds(uint16_t colour, const int32_t *clip, int64_t pixel_bounds[4],
+                       float bounds[4]) const;
   int texture(const std::shared_ptr<const platform::HudImage>& image);
   void rectangle(float x0, float y0, float x1, float y1, uint32_t colour, int texture = -1,
                  float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1,
@@ -157,6 +312,8 @@ class GpuHud final : public zrndr::DrawObserver {
   std::map<uint64_t, std::string> artwork_roots_;
   std::map<const platform::HudImage*, Resource> resources_;
   std::map<uint64_t, std::vector<std::shared_ptr<const platform::HudImage>>> resolved_cache_;
+  // Per-frame static overlay images; their textures are released when the next frame begins.
+  std::vector<const platform::HudImage*> transient_resources_;
   std::map<const zimg::Texture*, Source> sources_;
   std::vector<platform::TLVertex> vertices_;
   std::vector<Command> commands_;
@@ -164,6 +321,8 @@ class GpuHud final : public zrndr::DrawObserver {
   const uint16_t* target_{};
   int width_{}, height_{}, pitch_{};
   float density_{1};
+  float output_pixel_width_{1};
+  uint64_t lines_{}, circles_{}, static_overlays_{};
   uint64_t frame_{}, layers_{}, images_{}, hits_{}, text_hits_{}, points_{}, spans_{},
       resolved_regions_{};
   size_t max_cached_resources_{kDefaultMaxCachedResources};
@@ -171,6 +330,8 @@ class GpuHud final : public zrndr::DrawObserver {
   uint64_t resource_bytes_{};
   uint64_t frame_resolved_bytes_{};
   uint64_t frame_resolved_regions_{};
+  uint64_t frame_stroke_vertices_{};
+  uint64_t frame_stroke_commands_{};
   bool shadow_layer_{};
   bool observation_only_{};
   bool menu_mode_{};

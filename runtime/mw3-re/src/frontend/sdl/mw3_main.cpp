@@ -37,32 +37,51 @@
 //                        campaign_chain.h): N missions won, shots in --write-dir
 //   --frame-ms N         each frame shown is N ms on the game's clock, however
 //                        fast it is drawn (ours: scripted runs keep their timing);
-//                        with the network on, no faster than the wall clock
+//                        with the network on, no faster than the wall clock; a
+//                        mission still runs its fixed 1/30 s steps underneath (#485)
+//   --variable-step      one simulation step per frame drawn with the frame's own
+//                        time, as before the fixed step (ours, #485, docs/fixed-step.md)
+//   --step-log FILE      one line set per simulation step: a hash of every object's
+//                        transform and each vehicle's place (ours, #485)
 //   --seed N             rand seeded with N where the game seeds it from the clock (ours)
 //   --window WxH         window size (default 1280x960; with any_resolution the
 //                        frame's shape, and a given size pillarboxes the frame)
-//   --nosound            no audio device (a silent DirectSound stand-in)
+//   --nosound            no audio device (a silent DirectSound stand-in; the music silent too)
+//   --hd-movie NAME PATH an HD MP4 played in place of the movie NAME (intro, ...),
+//                        repeatable; the original plays if it can't stand in
+//                        (ours, #559, docs/fmv.md section 9; Windows' decoder only)
 //   --hidden             keep the window hidden
 //   --windowed           a window, not fullscreen (also --window, or windowed=1 in mw3.cfg)
 //   --cc-vulkan          experimental Windows Vulkan/DXGI backend
 //   --cc-vulkan-wsi      experimental Vulkan swapchain on an SDL surface
 //   --cc-aa MODE         off, fxaa, ssaa2 or ssaa4 on the Core Critical backend
 //   --cc-af LEVEL        1, 2, 4, 8 or 16 on the Core Critical backend
+//   --cc-world-scale N   development diagnostic: world resolution per dimension, 50..100 percent
 //   --pick PATH          the MODS screen's IMPORT picker answered with PATH, no dialog (ours)
 //   --save-pick PATH     the MODS screen's EXPORT save box answered with PATH, no dialog (ours)
 //   --reference FILE     the modding reference (docs/modding-reference.md) written to FILE (ours)
 //   --editor-guide FILE  the editor's guide (docs/editor-guide.md) written to FILE, from its tooltips (ours)
 //   --verbose            list every unported function reached at exit
+#include "upgrades/mods/mech_stock_shares.h"
+#include "upgrades/mods/mech_source.h"
 #include "crt/msvc_rand.h"
+#include "upgrades/mods/content_report.h"
+#include "upgrades/mods/pack_visuals_selection.h"
+#include "upgrades/hud/hud_startup.h"
+#include "frontend/sdl/hud_selection_adapter.h"
 #include "light_invariance.h"
 #include "platform/prepared_visuals.h"
 #include "platform/prepared_skins.h"
+#include "platform/prepared_pack_visuals.h"
 #include "platform/derived_cache.hpp"
 #include "platform/loading.hpp"
 #include "frontend/sdl/sdl_loading.h"
+#include <set>
+#include <charconv>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -79,8 +98,13 @@
 #include <exception>
 #include <typeinfo>
 
+#include "frontend/sdl/system_pickers.h"
+#include "frontend/sdl/vulkan_check.h"
+#include "frontend/sdl/core_critical_updates.h"  // ours: upstream's updates off in Core Critical builds
 #include "frontend/sdl/campaign_chain.h"
 #include "frontend/sdl/editor_imgui.h"
+#include "rekit/sdl/game_menu.h"
+#include "upgrades/settings/reset.h"
 #include "frontend/sdl/modes_chain.h"
 #include "frontend/sdl/debug_states.h"
 #include "frontend/sdl/first_run_import.h"
@@ -90,14 +114,30 @@
 #include "frontend/sdl/run_log.h"
 #include "frontend/sdl/sdl_restart.h"
 #include "upgrades/mods/entry_run.h"
+#include "upgrades/mods/entry_pilots.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "upgrades/mods/save_mods.h"
+#include "upgrades/settings/rumble.h"
 #include "upgrades/valve_map/valve_map.h"
 #include "frontend/sdl/sdl_child.h"
+#include "frontend/sdl/game_health.h"
 #include "frontend/sdl/sdl_focus.h"
 #include "frontend/sdl/launcher.h"
 #include "frontend/sdl/watch_launch.h"
+#include "frontend/sdl/held_keys.h"
+#include "frontend/sdl/sdl_games.h"
 #include "frontend/sdl/sdl_install.h"
+#include "frontend/sdl/movie_import.h"
+#include "frontend/sdl/mw3_old_installs.h"
+#include "frontend/sdl/mw3_recipe.h"
+#include "rekit/sdl/setup_serve.h"
+#include "rekit/update.h"  // note_first_setup
+#include "rekit/status.h"
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include "upgrades/editor/help.h"
 #include "upgrades/mods/anim_defs.h"
 #include "upgrades/mods/campaign_entries.h"
@@ -108,19 +148,31 @@
 #include "upgrades/settings/upgrades.h"
 #include "mech3/game_editor.h"
 #include "mech3/mp_connect.h"
+#include "mech3/options.h"
+#include "mech3/pause_menu.h"
 #include "mech3/options_menu.h"
+#include "mech3/fixed_step.h"
+#include "mech3/step_log.h"
+#include "gamez/zutil/ztimer.h"
+#include "frontend/sdl/sdl_update.h"
 #include "mech3/game_setup.h"
+#include "mech3/source_map.h"
 #include "frontend/sdl/sdl_force.h"
+#include "frontend/sdl/sdl_rawmouse.h"
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_music.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/draw_distance_option.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "frontend/sdl/sdl_sound.h"
 #include "frontend/sdl/sdl_twod_host.h"
 #include "frontend/sdl/sdl_vfw.h"
 #include "frontend/sdl/indeo_codec_path.h"
 #include "frontend/sdl/net_enet.h"
 #include "frontend/sdl/net_upnp.h"
+#include "frontend/core_critical/render_worker.hpp"
+#include "frontend/sdl/frame_trace_output.h"
+#include "platform/frame_trace.h"
 
 #ifndef MW3_VERSION
 #define MW3_VERSION "unknown"
@@ -146,6 +198,8 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "mech3/app_engine.h"
 #include "mech3/app_hud.h"
 #include "mech3/arena.h"
+#include "frontend/sdl/photo_mode_view.h"
+#include "platform/render3d.h"
 #include "mech3/options.h"
 #include "mech3/app_keys.h"
 #include "mech3/pilot.h"
@@ -162,7 +216,9 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "mech3/mission.h"
 #include "mech3/app_sensors.h"
 #include "mech3/turret.h"
+#include "platform/pointer_hands_off.h"
 #include "platform/reg_file.h"
+#include "platform/render_record.h"
 #include "platform/silent_sound.h"
 
 namespace {
@@ -176,9 +232,10 @@ void log_loop_exception(std::exception_ptr failure) noexcept {
   try {
     std::rethrow_exception(failure);
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mw3: game loop exception (%s): %s\n", typeid(error).name(), error.what());
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: game loop exception (%s): %s\n", typeid(error).name(),
+                     error.what());
   } catch (...) {
-    std::fprintf(stderr, "mw3: game loop exception (non-standard C++ exception)\n");
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: game loop exception (non-standard C++ exception)\n");
   }
   std::fflush(stderr);
 }
@@ -210,18 +267,25 @@ struct Args {
   sdlfe::CoreCriticalAssets cc_assets;
   SDL_Window* launcher_window = nullptr;  // the launcher's, for the game to take (one window; ours)
   std::string install, indeo_codec, write_dir, mission, variant, dialog_file, dialog_name, shot, movie;
+  bool write_dir_explicit = false;
   std::string cfg_install;  // mw3.cfg's install= (the command line's wins)
+  std::string start_note;   // ours: the menu corner's one-time words (the settle step's leftovers, old installs)
   std::string cfg_mw1_game;  // mw3.cfg's mw1_game= (ours: the launcher's MechWarrior 1989 folder)
   std::string cfg_joystick, cfg_joystick_axes;  // mw3.cfg's joystick=, joystick_axes= (ours, W54: sdl_input.h)
   std::string controller_profile;  // --cc-controller FILE (launcher-exported CC_MW3_CONTROLLER_V1)
   std::string input_bindings;
   bool cfg_joystick_disabled = false;
+  int raw_mouse = -1, cfg_raw_mouse = -1;   // --raw-mouse / --no-raw-mouse, mw3.cfg's rawmouse= (rawmouse_mac= on the Mac; ours, issue #15)
+  bool send_counts = true;  // mw3.cfg's send_counts= (ours): the install and update counts (docs/in-game-menu.md, Counts)
   int wide_menus = -1, cfg_wide_menus = -1;  // --wide-menus / --no-wide-menus, mw3.cfg's widemenus= (ours)
+  int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
+  int cfg_rumble = -1;  // mw3.cfg's rumble= (ours, issue #22: upgrades/settings/rumble.h)
   bool debug_camera = false;  // --debug-camera (ours, docs/editor.md S4): the game editor anywhere; developers only
   std::vector<std::string> assets;
   // Mods (ours, docs/modding.md): --mod NAME (repeatable, this run's list),
   // else mw3.cfg's mod= lines, in order; --no-mods none; --mods lists them.
   std::vector<std::string> mods, cfg_mods;
+  std::string pack_library;  // launcher-owned gameplay payloads, read as mods; its visuals.txt selects pack visuals
   bool mods_given = false, no_mods = false, list_mods = false;
   // --entry ID (ours, upgrades/mods/campaign_entries.h): a MODS campaign entry's mods and pilots for this run.
   std::string entry;
@@ -233,6 +297,9 @@ struct Args {
   // Its screen opened at once (upgrades/mods/entry_run.h), a plain start with MODS open, and a start made by
   // the program itself (sdl_restart.h): no intro movies.
   bool entry_play = false, entry_ia = false, entry_mp = false, open_mods = false, open_ia = false, open_mp = false, restarted = false;
+  bool launcher_ticks = false, launcher_stock = false, open_campaign = false, open_training = false;
+  std::string check_stock_shares;
+  std::string check_mech_source;
   std::string check_mod;  // --check-mod DIR
   std::string valve_map;  // --valve-map DIR with --mission (ours, upgrades/valve_map): the mission's valve map as DIR/<mission>.md
   std::string mod_report;  // --mod-report DIR (ours, upgrades/mods/mod_report.h): the check as sentences
@@ -249,6 +316,7 @@ struct Args {
   // --original turns all five off for the run whatever it says.
   bool play_original = false;
   sdlfe::HudOptions hud;
+  sdlfe::HudArtworkSelection hud_selection;
   bool hud_mode_given = false, hud_artwork_given = false, hud_text_given = false;
   bool cfg_hud_mode = false;  // mw3.cfg named cc_hud=
   upgrades::Config cfg_upgrades;
@@ -269,16 +337,24 @@ struct Args {
   int click = 0, click_up = 0, shot_series = 0;
   bool no_import = false, force_import = false;  // --no-import, --import (ours: first_run_import.h)
   bool no_launcher = false;   // --no-launcher (ours: launcher.h): no find screen, the old dialog if there is no install
+  bool status = false, setup = false;  // --status, --setup (ours: the launcher contract, rekit/status.h)
+  std::vector<std::string> setup_ask;  // --setup --look X ...: an ask the kit serves (rekit/sdl/setup_serve.h), no screen
+  std::string launcher_shot, launcher_screen = "main";  // --launcher-shot F [--launcher-screen S]: the find screen's (checks)
   std::string ready_file;     // --ready-file F (ours, sdl_child.h): written at the first frame shown, for mw3launcher
   std::string other_write_dir, other_install;  // --other-write-dir, --other-install (ours, W15): the other game's, from mw3launcher
   std::string vfw_helper;     // --vfw-helper EXE (ours, sdl_vfw.h): the movies' Video for Windows helper; "-" none
+  std::map<std::string, std::string> hd_movies;  // --hd-movie NAME PATH (ours, #559): name (lower case) to MP4
   std::string patch;          // --patch PATH (ours, patch_import.h): the official 1.2 patch into the write dir's overlay
   std::string install_from, install_to;  // --install-from PATH, --install-to DIR (ours, disc_install.h)
   bool windowed = false;      // --windowed (or windowed=1 in mw3.cfg): not fullscreen
+  bool window_valid = false, seed_valid = false;
+  bool choose_files = false;  // --choose-files (ours): the find screen first, then the game (the in-game menu's CHANGE)
   bool window_given = false;  // --window: kept, the frame pillarboxed in it (else the frame's shape)
   std::string chain;          // --campaign-chain new:N / resume:N (ours, campaign_chain.h)
   std::string modes;          // --action-chain all / c2 / c2:4 (ours, modes_chain.h)
+  bool arena_record_every_update = false;
   int frame_ms = 0;           // --frame-ms N: each frame shown N ms on the game's clock (ours)
+  std::string step_log;       // --step-log FILE: one record per simulation step (ours, #485, step_log.h)
   int64_t seed = -1;          // --seed N: rand seeded with N wherever the game seeds it from the clock (ours)
   int win = 0;  // --win N (ours): the mission won N frames in, by its Exit Mission
   int lose = 0;  // --lose N (ours): the mission aborted N frames in, a failure
@@ -343,27 +419,44 @@ void usage() {
       "    [--cc-environment-pack DIR]... [--cc-environment-packs-explicit]\n"
       "    [--cc-model-materials CHASSIS LOD BWSFM1]...\n"
       "    [--cc-model-normals CHASSIS LOD BWNRM2]... [--cc-lighting off|flat|normal] [--cc-sun AZIMUTH ELEVATION]\n"
+      "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (every outdoor mission; strength 0..4, ambient 0..1, disc 0 or 0.01..10)]\n"
+      "    [--cc-hemisphere on|off] [--cc-hemisphere-gains SKY GROUND (each 0..8)]\n"
+#ifdef MW3_GAME_DIR
+      "    [--cc-display-mode hdr|sdr|auto (lighting capture diagnostic)]\n"
+      "    [--cc-world-scale N (development diagnostic; integer 50..100, default 100)]\n"
+#endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
-      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
+      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1]\n"
+      "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
       "    [--cc-hud original|core-critical] [--cc-hud-artwork PACK-ROOT]... [--cc-hud-text 0|1]\n"
       "    [--cc-menu-background FILE] [--cc-menu-background-renderer cpu|gpu (default gpu)]\n"
       "    [--cc-menu-observe]\n"
       "    [--cc-geometry legacy|partial|gpu|cpu-reference] [--cc-geometry-debug normals]\n"
-      "    [--cc-render-thread 0|1] [--cc-pom 0|1 (default 0; requires Core Critical Vulkan and --cc-lighting normal)]\n"
+      "    [--cc-terrain-detail FILE (prototype; refined draw-only terrain; repeat once per operation world)]\n"
+      "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
-      "    [--cc-flare-style modern|original (default modern)]\n"
+      "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
+      "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
+      "    [--cc-mech-normals off|light|normal|strong|ultra (default light)]\n"
+      "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
-      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
-      "    [--arena SETUP.json --seed N --frame-ms N] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
+      "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
+      "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
+      "    [--content-report --install DIR --write-dir DIR --pack-library DIR [--cc-hud original|core-critical] [--entry ID] [--game-mode single|network] [--cc-hud-artwork DIR]...] (JSON inventory, then exit)\n"
+      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--status] [--setup] [--launcher-shot F [--launcher-screen S]] [--debug-camera] [--wide-menus | --no-wide-menus] [--raw-mouse | --no-raw-mouse] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
+      "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
+      "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
+      "    [--arena SETUP.json --seed N --frame-ms N [--arena-record-every-update]] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
       "    [-nofmv] [-seasick] [-cdN]\n"
       "See docs/program.md.\n");
 }
 
 bool parse(int argc, char** argv, Args& a) {
   bool later = false;
+  bool deprecated_flare_style = false;
   for (int i = 1; i < argc; ++i) {
     const std::string s = argv[i];
     auto next = [&](int n) { return i + n < argc; };
@@ -372,6 +465,7 @@ bool parse(int argc, char** argv, Args& a) {
     // the next restart (sdl_restart.h keeps it and drops what stood before).
     if (s == "--then") { later = true; continue; }
     if (later && (s == "--click-at" || s == "--tap" || s == "--mouse-at") && next(1)) { ++i; continue; }
+    bool parsed_common_option = true;
     if (s == "--version") {  // ours: the build, and (on Windows) that every DLL it needs loaded
       std::printf("mw3 (MechWarrior 3 rebuild) %s\n", mw3_version_tag + 20);
       std::exit(0);
@@ -379,7 +473,15 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--install" && next(1)) a.install = argv[++i];
     else if (s == "--indeo-codec" && next(1)) a.indeo_codec = argv[++i];
     else if (s == "--assets" && next(1)) a.assets.emplace_back(argv[++i]);
-    else if (s == "--write-dir" && next(1)) a.write_dir = argv[++i];
+    else if (s == "--write-dir" && next(1))
+      cc_mw3_re::frame_trace::apply_explicit_write_dir(a.write_dir, a.write_dir_explicit, argv[++i]);
+    else if (s == "--pack-library") {
+      if (!next(1) || !argv[i + 1][0] || std::string(argv[i + 1]).rfind("--", 0) == 0) {
+        MW3_LOG(E, "mw3: --pack-library requires a folder\n");
+        return false;
+      }
+      a.pack_library = argv[++i];
+    }
     else if (s == "--mod" && next(1)) a.mods.emplace_back(argv[++i]), a.mods_given = true;
     else if (s == "--no-mods") a.no_mods = true;
     else if (s == "--entry" && next(1)) a.entry = argv[++i];
@@ -396,7 +498,13 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--open-mods") a.open_mods = true;
     else if (s == "--open-ia") a.open_ia = true;
     else if (s == "--restarted") a.restarted = true;
+    else if (s == "--launcher-ticks") a.launcher_ticks = true;
+    else if (s == "--launcher-stock") a.launcher_stock = true;
+    else if (s == "--open-campaign") a.open_campaign = true;
+    else if (s == "--open-training") a.open_training = true;
     else if (s == "--mods") a.list_mods = true;
+    else if (s == "--check-stock-shares" && next(1)) a.check_stock_shares = argv[++i];
+    else if (s == "--check-mech-source" && next(1)) a.check_mech_source = argv[++i];
     else if (s == "--check-mod" && next(1)) a.check_mod = argv[++i];
     else if (s == "--valve-map" && next(1)) a.valve_map = argv[++i];
     else if (s == "--mod-report" && next(1)) a.mod_report = argv[++i];
@@ -438,6 +546,10 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--net-walk" && next(1)) std::sscanf(argv[++i], "%d,%d", &a.net_walk[0], &a.net_walk[1]);
     else if (s == "--net-drive" && next(1)) a.net_drive = std::strtoll(argv[++i], nullptr, 10);
     else if (s == "--net-soak") a.net_soak = true;
+    else parsed_common_option = false;
+    // Split at the arena options to stay below MSVC's else-if nesting limit.
+    if (parsed_common_option) continue;
+    if (s == "--arena-record-every-update") a.arena_record_every_update = true;
     else if (sdlfe::parse_watch_option(a.watch, argc, argv, &i)) continue;
     else if (s == "--net-staged" && next(1)) a.net_staged = std::atoi(argv[++i]) != 0;
     else if (s == "--net-ahead" && next(1)) a.net_ahead = std::strtof(argv[++i], nullptr);
@@ -452,8 +564,26 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--campaign-chain" && next(1)) a.chain = argv[++i];
     else if (s == "--action-chain" && next(1)) a.modes = argv[++i];
     else if (s == "--frame-ms" && next(1)) a.frame_ms = std::atoi(argv[++i]);
-    else if (s == "--seed" && next(1)) a.seed = std::strtoll(argv[++i], nullptr, 10);
-    else if (s == "--window" && next(1)) std::sscanf(argv[++i], "%dx%d", &a.win_w, &a.win_h), a.window_given = true;
+    else if (s == "--step-log" && next(1)) a.step_log = argv[++i];
+    else if (s == "--variable-step") mech3::set_fixed_step_enabled(false);
+    else if (s == "--seed" && next(1)) {
+      const char* value = argv[++i];
+      char* end = nullptr;
+      a.seed = std::strtoll(value, &end, 10);
+      a.seed_valid = end != value && !*end;
+    } else if (s == "--window" && next(1)) {
+      const std::string_view value = argv[++i];
+      const auto* end = value.data() + value.size();
+      const auto [separator, width_error] = std::from_chars(value.data(), end, a.win_w);
+      if (width_error == std::errc{} && separator != end && *separator == 'x') {
+        const auto [height_end, height_error] = std::from_chars(separator + 1, end, a.win_h);
+        a.window_valid = height_error == std::errc{} && height_end == end &&
+                         a.win_w > 0 && a.win_h > 0;
+      } else {
+        a.window_valid = false;
+      }
+      a.window_given = true;
+    }
     else if (s == "--nosound") a.nosound = true;
     else if (s == "--walk") a.walk = true;
     else if (s == "--briefing" && next(1)) a.briefing = argv[++i];
@@ -539,10 +669,32 @@ bool parse(int argc, char** argv, Args& a) {
     }
     else if (s == "--cc-aa" && next(1)) a.quality.antialiasing = argv[++i];
     else if (s == "--cc-af" && next(1)) a.quality.anisotropy = argv[++i];
-    else if (s == "--cc-flare-style" && next(1)) {
-      a.cc_assets.flare_style = argv[++i];
-      if (a.cc_assets.flare_style != "modern" && a.cc_assets.flare_style != "original") {
-        std::fprintf(stderr, "--cc-flare-style supports modern or original\n");
+    else if (s == "--cc-lens-flare") {
+      if (!next(1) || (std::string_view(argv[i + 1]) != "0" && std::string_view(argv[i + 1]) != "1")) {
+        std::fprintf(stderr, "--cc-lens-flare supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.lens_flare_explicit = true;
+      a.cc_assets.lens_flare = std::string_view(argv[++i]) == "1";
+    }
+    else if (s == "--cc-flare-style") {
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "mw3: --cc-flare-style requires a value\n");
+        return false;
+      }
+      ++i;
+      if (!deprecated_flare_style) {
+        std::fprintf(stderr, "mw3: --cc-flare-style is deprecated and ignored\n");
+        deprecated_flare_style = true;
+      }
+    }
+    else if (s == "--cc-mech-normals" && next(1)) {
+      a.cc_assets.mech_normals = argv[++i];
+      const auto &level = a.cc_assets.mech_normals;
+      const bool known_level = level == "off" || level == "light" || level == "normal" ||
+                               level == "strong" || level == "ultra";
+      if (!known_level) {
+        std::fprintf(stderr, "--cc-mech-normals supports off, light, normal, strong or ultra\n");
         return false;
       }
     }
@@ -560,15 +712,33 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--cc-lighting" && next(1)) a.cc_assets.lighting = argv[++i];
     else if (s == "--cc-pom") {
       if (!next(1)) {
-        std::fprintf(stderr, "--cc-pom requires 0 or 1\n");
+        std::fprintf(stderr, "--cc-pom requires off, low, high, 0, or 1\n");
         return false;
       }
       const std::string value = argv[++i];
-      if (value != "0" && value != "1") {
-        std::fprintf(stderr, "--cc-pom supports 0 or 1\n");
+      if (value == "0" || value == "off") {
+        a.cc_assets.pom = false;
+        a.cc_assets.pom_quality = 0;
+      } else if (value == "low") {
+        a.cc_assets.pom = true;
+        a.cc_assets.pom_quality = 1;
+      } else if (value == "1" || value == "high") {
+        a.cc_assets.pom = true;
+        a.cc_assets.pom_quality = 2;
+      } else {
+        std::fprintf(stderr, "--cc-pom supports off, low, high, 0, or 1\n");
         return false;
       }
-      a.cc_assets.pom = value == "1";
+    }
+    else if (s == "--cc-fog-distance" && next(1)) {
+      const std::string_view value = argv[++i];
+      const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
+                                          a.quality.fog_distance);
+      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+          a.quality.fog_distance > 3200) {
+        std::fprintf(stderr, "mw3: --cc-fog-distance expects 0..3200\n");
+        return false;
+      }
     }
     else if (s == "--cc-render-thread" && next(1)) {
       const std::string value = argv[++i];
@@ -579,6 +749,8 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.render_thread = value == "1";
     } else if (s == "--cc-geometry" && next(1))
       a.cc_assets.geometry = argv[++i];
+    else if (s == "--cc-terrain-detail" && next(1))
+      a.cc_assets.terrain_detail.push_back(argv[++i]);
     else if (s == "--cc-geometry-debug" && next(1)) {
       if (std::string(argv[++i]) != "normals") {
         std::fprintf(stderr,"--cc-geometry-debug supports normals\n");
@@ -589,6 +761,77 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--cc-sun" && next(2)) {
       a.cc_assets.sun_explicit = true;
       a.cc_assets.sun_azimuth = argv[++i], a.cc_assets.sun_elevation = argv[++i];
+    } else if (s == "--cc-sun-test") {
+      if (!next(3) || !sdlfe::parse_sun_test_values({argv[i + 1], argv[i + 2], argv[i + 3]})) {
+        std::fprintf(stderr, "mw3: %s\n", sdlfe::sun_test_usage);
+        return false;
+      }
+      a.cc_assets.sun_test_explicit = true;
+      a.cc_assets.sun_test_strength = argv[++i];
+      a.cc_assets.sun_test_ambient = argv[++i];
+      a.cc_assets.sun_test_disc_degrees = argv[++i];
+    } else if (s == "--cc-display-mode") {
+#ifdef MW3_GAME_DIR
+      const std::string_view value = next(1) ? argv[++i] : "";
+      if (value == "hdr") a.cc_assets.display_mode = sdlfe::DisplayMode::hdr;
+      else if (value == "sdr") a.cc_assets.display_mode = sdlfe::DisplayMode::sdr;
+      else if (value == "auto") a.cc_assets.display_mode = sdlfe::DisplayMode::automatic;
+      else {
+        std::fprintf(stderr, "--cc-display-mode supports hdr, sdr or auto\n");
+        return false;
+      }
+#else
+      std::fprintf(stderr, "--cc-display-mode requires a development build\n");
+      return false;
+#endif
+    } else if (s == "--cc-world-scale") {
+#ifdef MW3_GAME_DIR
+      const std::string_view value = next(1) ? argv[++i] : "";
+      unsigned world_scale_percent = 100;
+      const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
+                                          world_scale_percent);
+      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+          world_scale_percent < 50 || world_scale_percent > 100) {
+        std::fprintf(stderr, "--cc-world-scale supports an integer from 50 to 100\n");
+        return false;
+      }
+      a.cc_assets.world_scale_percent = world_scale_percent;
+#else
+      std::fprintf(stderr, "--cc-world-scale requires a development build\n");
+      return false;
+#endif
+    } else if (s == "--cc-hemisphere") {
+      if (!next(1)) {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      const std::string value = argv[++i];
+      if (value != "on" && value != "off") {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      a.cc_assets.hemisphere_explicit = true;
+      a.cc_assets.hemisphere = value == "on";
+    } else if (s == "--cc-hemisphere-gains") {
+      if (!next(2)) {
+        std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+        return false;
+      }
+      float gains[2]{};
+      for (float &gain : gains) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const double parsed = std::strtod(value, &end);
+        if (end == value || *end != '\0' || !std::isfinite(parsed) ||
+            parsed < 0.0 || parsed > 8.0) {
+          std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+          return false;
+        }
+        gain = static_cast<float>(parsed);
+      }
+      a.cc_assets.hemisphere_gains_explicit = true;
+      a.cc_assets.hemisphere_sky_gain = gains[0];
+      a.cc_assets.hemisphere_ground_gain = gains[1];
     } else if (s == "--cc-dynamic-lighting" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
@@ -605,6 +848,14 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.sun_shadows_explicit = true;
       a.cc_assets.sun_shadows = value == "1";
+    } else if (s == "--cc-vsync" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-vsync supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.vsync_explicit = true;
+      a.cc_assets.vsync = value == "1";
     } else if (s == "--cc-water-detail" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
@@ -613,6 +864,26 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.water_detail_explicit = true;
       a.cc_assets.water_detail = value == "1";
+    } else if (s == "--cc-missile-exhaust" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-missile-exhaust supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.missile_exhaust_explicit = true;
+      a.cc_assets.missile_exhaust = value == "1";
+    } else if (s == "--cc-enhanced-explosions") {
+      if (!a.cc_assets.enhanced_explosions_catalog.empty()) {
+        std::fprintf(stderr, "--cc-enhanced-explosions may only be specified once\n");
+        return false;
+      }
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "--cc-enhanced-explosions requires a catalog path\n");
+        return false;
+      }
+      a.cc_assets.enhanced_explosions_catalog = argv[++i];
+    } else if (s == "--cc-blast-sheets" && next(1)) {
+      a.cc_assets.blast_sheets = argv[++i];
     } else if (s == "--cc-cloud-detail" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
@@ -659,14 +930,21 @@ bool parse(int argc, char** argv, Args& a) {
       const bool index_is_digits =
           !index.empty() && index.size() <= 3 && index.find_first_not_of("0123456789") == std::string::npos;
       if (!index_is_digits) {
-        std::fprintf(stderr, "Invalid --cc-model-skin index\n");
+        std::fprintf(stderr, "Invalid --cc-model-skin index: expected an integer from 1 to 7 "
+                             "(retail B-H)\n");
         return false;
       }
       binding.index = std::atoi(index.c_str());
-      // 1-7 are retail B-H; catalog skins follow. Index 0 is the primary set already
-      // given by --cc-model, so it is never a separate binding.
-      if (binding.index < 1 || binding.index > 135 || (binding.lod != "0" && binding.lod != "1")) {
-        std::fprintf(stderr, "Invalid --cc-model-skin index/LOD\n");
+      // Explicit bindings cover retail B-H (1-7), as in the compact binding index.
+      // The primary set (0) comes from --cc-model; catalogue identities are negative
+      // and come from --cc-skin-catalog, independently of the original skin rows.
+      if (binding.index < 1 || binding.index > 7) {
+        std::fprintf(stderr, "Invalid --cc-model-skin index: expected 1-7 (retail B-H); "
+                             "use --cc-skin-catalog for catalogue skins\n");
+        return false;
+      }
+      if (binding.lod != "0" && binding.lod != "1") {
+        std::fprintf(stderr, "Invalid --cc-model-skin LOD: expected 0 or 1\n");
         return false;
       }
       binding.path = argv[++i];
@@ -687,12 +965,35 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.models.push_back(std::move(binding));
     } else if (s == "--no-launcher")
       a.no_launcher = true;
+    else if (s == "--choose-files") a.choose_files = true;
+    else if (s == "--launcher-shot" && next(1)) a.launcher_shot = argv[++i];
+    else if (s == "--launcher-screen" && next(1)) a.launcher_screen = argv[++i];
+    else if (s == "--status") a.status = true;
+    else if (s == "--setup") {
+      a.setup = true;
+      // A launcher's ask (2026-11-25): its verb, its argument, and a --folder with its folder.
+      const std::string verb = next(1) ? argv[i + 1] : "";
+      const int with = verb == "--describe" || verb == "--search" || verb == "--copies" ? 1
+                       : verb == "--look" || verb == "--install" || verb == "--add" || verb == "--first-run" ? 2 : 0;
+      if (with && next(with)) {
+        for (int k = 1; k <= with; ++k) a.setup_ask.push_back(argv[i + k]);
+        i += with;
+        if (next(2) && std::strcmp(argv[i + 1], "--folder") == 0) a.setup_ask.push_back(argv[i + 1]), a.setup_ask.push_back(argv[i + 2]), i += 2;
+      }
+      // Any other first word the kit takes for a verb (a newer launcher's, e.g. --shared) is the kit's to refuse
+      // ("not a setup this game answers"), never this game's find screen opening (2026-11-28).
+      else if (!with && rekit::sdl::serves_setup({verb})) a.setup_ask.push_back(verb), ++i;
+    }
     else if (s == "--ready-file" && next(1)) a.ready_file = argv[++i];
     else if (s == "--other-write-dir" && next(1)) a.other_write_dir = argv[++i];
     else if (s == "--other-install" && next(1)) a.other_install = argv[++i];
     else if (s == "--wide-menus") a.wide_menus = 1;
+    else if (s == "--precise-mouse") a.precise_mouse = 1;
+    else if (s == "--no-precise-mouse") a.precise_mouse = 0;
     else if (s == "--debug-camera") a.debug_camera = true;
     else if (s == "--no-wide-menus") a.wide_menus = 0;
+    else if (s == "--raw-mouse") a.raw_mouse = 1;
+    else if (s == "--no-raw-mouse") a.raw_mouse = 0;
     else if (s == "--original") a.play_original = true;
     else if (s == "--import") a.force_import = true;
     else if (s == "--patch" && next(1)) a.patch = argv[++i];
@@ -700,6 +1001,12 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--install-to" && next(1)) a.install_to = argv[++i];
     else if (s == "--vfw-helper" && next(1)) a.vfw_helper = argv[++i];
     else if (s == "--no-vfw-helper") a.vfw_helper = "-";
+    else if (s == "--hd-movie" && next(2)) {
+      std::string name = argv[++i];
+      std::transform(name.begin(), name.end(), name.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      a.hd_movies[name] = argv[++i];
+    }
     else if (s == "--verbose") a.verbose = true;
     else if (s == "--pos" && next(3)) {
       for (float& v : a.pos) v = std::strtof(argv[++i], nullptr);
@@ -733,7 +1040,12 @@ bool parse(int argc, char** argv, Args& a) {
   replay.net_upnp = !a.net_upnp.empty(), replay.mission = !a.mission.empty(), replay.fly = a.fly;
   replay.replay = !a.watch.replay_path.empty(), replay.replay3d = !a.watch.replay3d_path.empty();
   replay.play_original = a.play_original;
+  if (a.arena_record_every_update && a.watch.arena_path.empty()) {
+    std::fprintf(stderr, "mw3: --arena-record-every-update requires --arena\n");
+    return false;
+  }
   mech3::arena::Flags arena;
+  arena.record_every_update = a.arena_record_every_update;
   arena.host = a.net_host, arena.join = !a.net_join.empty(), arena.net_upnp = !a.net_upnp.empty();
   arena.original = a.play_original, arena.mission = !a.mission.empty();
   arena.net_minutes = a.net_minutes > 0, arena.net_soak = a.net_soak, arena.net_drive = a.net_drive >= 0;
@@ -775,8 +1087,14 @@ void read_config(const std::string& dir, Args& a) {
     }
     else if (line == "widemenus=0") a.cfg_wide_menus = 0;
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
+    else if (line == "precisemouse=0") a.cfg_precise_mouse = 0;
+    else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
+    else if (zfix::raw_mouse_of_line(line) >= 0) a.cfg_raw_mouse = zfix::raw_mouse_of_line(line);  // the Mac's own key
+    else if (upgrades::rumble::of_line(line) >= 0) a.cfg_rumble = upgrades::rumble::of_line(line);
     else if (line == "throttle_reverse=0") a.cfg_throttle_reverse = 0;
     else if (line == "throttle_reverse=1") a.cfg_throttle_reverse = 1;
+    else if (line == "send_counts=0") a.send_counts = false;
+    else if (line == "send_counts=1") a.send_counts = true;
   }
 }
 
@@ -802,16 +1120,33 @@ std::unique_ptr<platform::loading::Session> startup_loading;
 std::function<void()> g_net_pass;
 void net_log(uint32_t from, const uint8_t* m, size_t size) {
   const uint16_t type = static_cast<uint16_t>(m[0] | m[1] << 8);
+  // Peers choose names and chat text; a line break in either would start a log line with
+  // no "mw3: network:" prefix, which report redaction (PlaytestDiagnostics) can't see.
+  const auto one_line = [](const char* text, size_t length) {
+    std::string out(text, length);
+    for (char& c : out)
+      if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+    return out;
+  };
   const char* name = znet::player_name(from);
-  const std::string who = std::to_string(from) + (name ? std::string(" (") + name + ")" : std::string());
+  const std::string who =
+      std::to_string(from) + (name ? std::string(" (") + one_line(name, std::strlen(name)) + ")" : std::string());
   switch (type) {
     case 0x3: std::printf("mw3: network: player %s joined\n", who.c_str()); break;
     case 0x6: std::printf("mw3: network: player %s left\n", who.c_str()); break;
     case 0x7: std::printf("mw3: network: we were kicked out\n"); break;
     case 0xd: std::printf("mw3: network: player %s is the host\n", who.c_str()); break;
-    case 0xc: std::printf("mw3: network: error: %.*s\n", static_cast<int>(size > 4 ? size - 5 : 0), m + 4); break;
+    case 0xc: {
+      const std::string error = one_line(reinterpret_cast<const char*>(m + 4), size > 4 ? size - 5 : 0);
+      std::printf("mw3: network: error: %s\n", error.c_str());
+      break;
+    }
     case 0x1f:
-      if (size > 8) std::printf("mw3: network: player %s says \"%.*s\"\n", who.c_str(), static_cast<int>(strnlen(reinterpret_cast<const char*>(m + 8), size - 8)), m + 8);
+      if (size > 8) {
+        const char* chat = reinterpret_cast<const char*>(m + 8);
+        const std::string said = one_line(chat, strnlen(chat, size - 8));
+        std::printf("mw3: network: player %s says \"%s\"\n", who.c_str(), said.c_str());
+      }
       break;
     default: break;
   }
@@ -830,11 +1165,40 @@ void net_say(const std::string& text) {
   znet::send(m.data(), size, false, 0);
 }
 
+// The game's folder L marked and the user folder's install/ moved into it once (ours, 2026-11-28: mw3_recipe.h), on a
+// start that names no --install; mw3.cfg's install= follows the move.
+void settle_game_folder(Args& a) {
+  if (a.write_dir.empty() || !a.install.empty()) return;
+  const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(a.write_dir, a.cfg_install);
+  for (const std::string& line : g.log) std::printf("mw3: %s\n", line.c_str());
+  if (!g.install.empty()) a.cfg_install = g.install;
+  a.start_note = sdlfe::mw3_settle_note(a.write_dir, g.waiting);
+}
+
+#if defined(MW3_PACKAGE_BUILD)
+// Old installs no uninstaller points to (ours, 2026-11-29; mw3_old_installs.h), after the settle step has taken an
+// earlier folder's install/: a player's package build only. What stayed or waits joins the corner's words, after the
+// settle step's.
+void clear_old_installs(Args& a) {
+  if (a.write_dir.empty() || a.hidden) return;
+  rekit::OldInstallGame game;
+  std::string why;
+  if (!sdlfe::mw3_old_install_game(sdlfe::mw3_old_install_places(), a.write_dir, &game, &why)) {
+    std::printf("mw3: old installs: the known-files table refused (%s): none looked for\n", why.c_str());
+    return;
+  }
+  const char* base = SDL_GetBasePath();
+  const sdlfe::OldInstallsStart r = sdlfe::mw3_clear_old_installs(game, base ? base : "", a.write_dir);
+  for (const std::string& line : r.log) std::printf("mw3: %s\n", line.c_str());
+  if (!r.note.empty()) a.start_note += (a.start_note.empty() ? "" : " ") + r.note;
+}
+#endif
+
 // --install-from (ours, disc_install.h): the disc's files into a folder of
 // our own, no Windows installer run, the patch with it when given (then not
 // the overlay), the folder saved as mw3.cfg's install=. False: reported.
 bool install_from_disc(Args& a) {
-  const std::string out = !a.install_to.empty() ? a.install_to : a.write_dir.empty() ? std::string() : a.write_dir + "/install";
+  const std::string out = !a.install_to.empty() ? a.install_to : sdlfe::mw3_default_out(a.write_dir);  // L/install
   mech3::setup::Result r;
   if (out.empty()) {
     r.summary = "There is no settings folder: give --install-to DIR.";
@@ -866,18 +1230,54 @@ bool install_from_disc(Args& a) {
   return true;
 }
 
-// No install named on the command line: mw3.cfg's, else the search and the
-// dialog (sdl_install.h; ours, FIX (A)); one found by search is saved to
-// mw3.cfg. Checks and shots never ask. False: quit (cancelled, or none found
-// with no dialog allowed, reported).
+// The places the status and the served asks look (ours): mw3.cfg's install= (read_config), the development copy, the
+// user folder's install/, and the launcher's games folder for MW3 (its card's INSTALL), a line it keeps in the same mw3.cfg.
+sdlfe::RecipePlaces recipe_places(const Args& a) {
+  sdlfe::RecipePlaces at;
+  at.write_dir = a.write_dir, at.cfg_install = a.cfg_install;
+#ifdef MW3_GAME_DIR
+  if (!std::getenv("MW3_FIND_INSTALL")) at.more.push_back(MW3_GAME_DIR);
+#endif
+  if (!a.write_dir.empty()) {
+    at.more.push_back(a.write_dir + "/install");
+    std::ifstream f(std::filesystem::path(a.write_dir) / "mw3.cfg");
+    for (std::string line; std::getline(f, line);) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.rfind("games_mw3=", 0) == 0) at.games_place = zutl::path_from_config(line.substr(10));
+    }
+  }
+  return at;
+}
+// The same folder, as written (mw3.cfg's) or as found.
+bool same_folder(const std::string& x, const std::string& y) {
+  std::error_code ec;
+  return !x.empty() && !y.empty() && (x == y || std::filesystem::equivalent(x, y, ec));
+}
+
+// No install named on the command line: the copy the launcher's panel shows (the status's order, mw3_status_find:
+// the game's own folders, mw3.cfg's, the user folder's, the installer's places, the development copy; launcher split
+// b6, decided 2026-11-26), so a plain start and PLAY take the same one; an incomplete one too (the game's own box then
+// says what is missing, as the original's). None: the dialog (sdl_install.h; ours, FIX (A)). One not mw3.cfg's (nor
+// the development copy) is saved to mw3.cfg. Checks and shots never ask. False: quit (cancelled, or none found with no
+// dialog allowed, reported).
 bool find_install(Args& a) {
   const bool may_ask = !a.hidden && a.frames == 0 && a.shot.empty() && a.chain.empty() && a.modes.empty();
-  std::vector<std::string> dev;
+  std::string dev;
 #ifdef MW3_GAME_DIR
-  if (!std::getenv("MW3_FIND_INSTALL")) dev.push_back(MW3_GAME_DIR);  // a development build's copy (not with MW3_FIND_INSTALL=1)
+  if (!std::getenv("MW3_FIND_INSTALL")) dev = MW3_GAME_DIR;  // a development build's copy (not with MW3_FIND_INSTALL=1)
 #endif
+  const sdlfe::StatusFind f = sdlfe::mw3_status_find(recipe_places(a));
   bool searched = false;
-  a.install = sdlfe::find_install(a.cfg_install, dev, may_ask, &searched);
+  if (!f.dir.empty()) {
+    a.install = f.dir;
+    searched = !same_folder(f.dir, a.cfg_install);
+    if (f.own) {  // issue #10: where the player put the game first, ahead of an older place mw3.cfg remembers
+      if (searched) std::printf("mw3: the game folder's own files %s, not mw3.cfg's %s\n", f.dir.c_str(), a.cfg_install.c_str());
+      return true;
+    }
+  } else {
+    a.install = may_ask ? sdlfe::find_install("", {}, true, &searched) : std::string();  // the dialog
+  }
   a.first_start = searched;
   if (a.install.empty()) {
     if (may_ask) std::printf("mw3: no install chosen\n");
@@ -885,7 +1285,7 @@ bool find_install(Args& a) {
                                 "values and folders). Start mw3 with the folder: mw3 \"DIR\" (README.txt).\n");
     return false;
   }
-  if (searched && (dev.empty() || a.install != dev[0]) && sdlfe::save_install(a.write_dir, a.install))
+  if (searched && !same_folder(a.install, dev) && sdlfe::save_install(a.write_dir, a.install))
     std::printf("mw3: install %s saved to mw3.cfg\n", a.install.c_str());
   return true;
 }
@@ -950,19 +1350,343 @@ std::string flat(const std::string& s) {
   return out;
 }
 
+void prepare_benchmark(Args& a, std::optional<double> process_epoch) {
+  auto& watch = a.watch;
+  if (watch.benchmark_strict_capture && !watch.benchmark_strict)
+    throw std::runtime_error("--benchmark-strict-capture requires --benchmark-strict");
+  if (watch.benchmark_path.empty() && watch.benchmark_scene.empty() && watch.benchmark_output.empty() &&
+      !watch.benchmark_strict)
+    return;
+  if (watch.benchmark_path.empty() || watch.benchmark_scene.empty() || watch.benchmark_output.empty())
+    throw std::runtime_error("--benchmark, --benchmark-scene and --benchmark-out are required together");
+  if (a.backend != sdlfe::RendererBackend::core_critical_wsi || !a.cc_assets.render_thread ||
+      (a.window_given && !a.window_valid) || a.hidden || a.frames || a.frame_ms || a.frame_times ||
+      !a.shot.empty() || a.shot_series || a.shot_any || std::getenv("MW3_BENCHMARK_TIMESTAMPS"))
+    throw std::runtime_error("benchmark requires visible --cc-vulkan-wsi --cc-render-thread 1 "
+                             "with no fixed step, frame limit or capture");
+  {
+    cc_mw3_re::frame_trace::TraceAdmissionInput trace_in{};
+    trace_in.env_value = std::getenv("MW3_CC_FRAME_TRACE");
+    trace_in.benchmark_run = true;
+    const auto trace_decision = cc_mw3_re::frame_trace::evaluate_trace_admission(trace_in);
+    if (trace_decision.action == cc_mw3_re::frame_trace::TraceAdmissionAction::RejectBenchmark)
+      throw std::runtime_error(trace_decision.reason);
+  }
+  if (!watch.replay3d_path.empty() || !watch.replay_path.empty() || !watch.replay_script.empty() ||
+      !watch.arena_path.empty() || !watch.catalog_dir.empty() || !a.mission.empty() ||
+      a.net_host || !a.net_join.empty() || !a.net_upnp.empty() || a.fly || a.play_original ||
+      !a.entry.empty() || !a.chain.empty() || !a.modes.empty() ||
+      !a.dialog_file.empty() || !a.movie.empty() || !a.briefing.empty() ||
+      a.open_mods || a.open_ia || a.open_mp || a.debug_camera || a.fire || a.win || a.lose ||
+      a.net_drive >= 0 || a.net_ahead || a.net_soak || a.net_minutes || a.net_wait ||
+      a.walk || !a.taps.empty() || !a.clicks_at.empty() || !a.mouse_at.empty() ||
+      !a.install_from.empty() || !a.check_stock_shares.empty() || !a.check_mech_source.empty() || !a.check_mod.empty() || !a.mod_report.empty() ||
+      !a.build_anim.empty() || !a.reference.empty() || !a.editor_guide.empty() ||
+      !a.make_starter.empty() || a.list_mods)
+    throw std::runtime_error("benchmark must be the only launch mode");
+
+  if (!platform::derived_cache::is_disk_cache_disabled_by_env())
+    throw std::runtime_error("benchmark requires MW3_DISK_CACHE=0");
+  if (a.no_mods)
+    throw std::runtime_error("benchmark uses Play's active packs");
+  const auto size = sdlfe::benchmark::parse_resolution(watch.benchmark_resolution);
+  sdlfe::benchmark::require_window_mode(watch.benchmark_window_mode, a.windowed || a.window_given,
+                                       a.window_given, size, {a.win_w, a.win_h});
+  a.win_w = size.width;
+  a.win_h = size.height;
+  auto definition = sdlfe::benchmark::load_definition(watch.benchmark_path);
+  const auto scene = std::find_if(definition.scenes.begin(), definition.scenes.end(),
+                                  [&](const auto& item) { return item.id == watch.benchmark_scene; });
+  if (scene == definition.scenes.end()) throw std::runtime_error("unknown benchmark scene");
+  if (!a.seed_valid || a.seed != scene->seed)
+    throw std::runtime_error("--seed must match the benchmark definition");
+
+  sdlfe::benchmark::require_empty_output(watch.benchmark_output);
+  watch.replay3d_path = scene->log.string();
+  watch.replay3d = std::make_shared<mech3::replay::ReplayRun>();
+  std::string error;
+  if (!watch.replay3d->load_log(watch.replay3d_path, &error)) throw std::runtime_error(error);
+  const auto& log = watch.replay3d->log();
+  if (log.map() != scene->map) throw std::runtime_error("benchmark log map mismatch");
+  const auto first_state = log.first_state_time();
+  const double start = scene->start_seconds.value_or(first_state.value_or(0));
+  if (!first_state || !log.covers(start, start + scene->end()))
+    throw std::runtime_error("benchmark log needs a terminal end record and ordered states "
+                             "covering the selected warm-up and measurement");
+  for (const auto& shot : scene->shots)
+    if (!log.mech_alive_during(shot.mech, start + shot.start, start + shot.start + shot.duration))
+      throw std::runtime_error("benchmark camera subject missing or destroyed during shot: " +
+                               std::to_string(shot.mech));
+  // The scene's look, set before the mission loads (platform/render3d.h). Every
+  // field is written, so a scene without one never inherits an earlier value, and
+  // the scope puts the old values back when the run's watch arguments are destroyed.
+  std::string lighting;
+  if (!scene->time_of_day.empty()) {
+    const char* borrowed = mech3::arena::time_of_day_lighting(scene->time_of_day);
+    if (!borrowed) throw std::runtime_error("unknown benchmark time_of_day");
+    lighting = borrowed;
+  }
+  watch.benchmark_look =
+      std::make_shared<platform::ArenaLookScope>(lighting, scene->weather, scene->headlights);
+
+  watch.benchmark_run = std::make_shared<sdlfe::benchmark::Run>(
+      std::move(*scene), start, size.width, size.height, watch.benchmark_output,
+      process_epoch);
+  if (watch.benchmark_strict)
+    watch.benchmark_run->enable_strict(log.state_times(start, start + watch.benchmark_run->scene.end()),
+                                       watch.benchmark_strict_capture);
+  a.cc_assets.benchmark_run = watch.benchmark_run.get();
+  a.nosound = a.no_import = a.no_launcher = true;
+  a.original += " -nofmv";
+  a.force_import = false;
+  watch.benchmark_run->settings["fog_distance"] = std::to_string(a.quality.fog_distance);
+  watch.benchmark_run->settings["window_mode_requested"] = watch.benchmark_window_mode;
+  a.hud.text = false;
+  a.hud_text_given = true;
+  if (a.write_dir.empty()) {
+    auto output = std::filesystem::absolute(watch.benchmark_output).lexically_normal();
+    if (output.filename().empty()) output = output.parent_path();
+    a.write_dir = output.string() + "-profile";
+  }
+  crt::rand_fixed_seed() = static_cast<uint32_t>(a.seed);
+  crt::msvc_srand(static_cast<uint32_t>(a.seed));
+}
+
 // A watched arena match (ours, #516): one with a window. It runs on the wall
 // clock; a hidden one steps by --frame-ms so its log repeats.
 bool watched_arena(const Args& a) { return !a.watch.arena_path.empty() && !a.hidden; }
+
+class FrameTraceSession {
+ public:
+  explicit FrameTraceSession(const Args& a) noexcept {
+    namespace ft = cc_mw3_re::frame_trace;
+    ft::TraceAdmissionInput in{};
+    in.env_value = std::getenv("MW3_CC_FRAME_TRACE");
+    in.benchmark_run = static_cast<bool>(a.watch.benchmark_run);
+    in.diagnostic_vulkan_wsi = a.backend == sdlfe::RendererBackend::core_critical_wsi;
+    in.write_dir_explicit = a.write_dir_explicit;
+    in.write_dir = a.write_dir.c_str();
+#ifdef _WIN32
+    if (in.write_dir_explicit && ft::is_local_windows_drive_path(in.write_dir)) {
+      const wchar_t root[4] = {
+          static_cast<wchar_t>(static_cast<unsigned char>(in.write_dir[0])), L':', L'\\', L'\0'};
+      const UINT drive_type = GetDriveTypeW(root);
+      in.local_drive_verified = (drive_type == DRIVE_FIXED || drive_type == DRIVE_RAMDISK ||
+                                 drive_type == DRIVE_REMOVABLE);
+    }
+#endif
+    const auto decision = ft::evaluate_trace_admission(in);
+    if (decision.action == ft::TraceAdmissionAction::Disabled) return;
+    if (decision.action == ft::TraceAdmissionAction::RejectBenchmark) {
+      std::fprintf(stderr, "mw3: frame trace refused: %s\n", decision.reason);
+      return;
+    }
+    if (decision.action == ft::TraceAdmissionAction::WarnAndDisable) {
+      std::fprintf(stderr, "mw3: frame trace warning: %s\n", decision.reason);
+      return;
+    }
+#ifdef _WIN32
+    const auto preflight = output_.preflight_utf8(a.write_dir.c_str());
+    if (!preflight.ok) {
+      std::fprintf(stderr, "mw3: frame trace warning: %s; running without frame trace\n",
+                   preflight.diagnostic);
+      return;
+    }
+    recorder_.reset(new (std::nothrow) ft::Recorder(
+        ft::kMaxRecordCapacity, ft::make_windows_clock_source(),
+        ft::to_mask(ft::CoverageFlags::CpuOnly)));
+    if (!recorder_ || recorder_->is_invalid()) {
+      std::fprintf(stderr,
+                   "mw3: frame trace warning: recorder allocation failed; running without frame trace\n");
+      recorder_.reset();
+      output_.close();
+      return;
+    }
+    published_ = ft::publish_active_recorder(recorder_.get());
+    if (!published_) {
+      recorder_.reset();
+      output_.close();
+      return;
+    }
+    main_role_.emplace(ft::ThreadRole::Main);
+    ft::record_clock_calibration(recorder_.get(), SDL_GetPerformanceCounter(),
+                                 SDL_GetPerformanceFrequency());
+#endif
+  }
+
+  ~FrameTraceSession() noexcept {
+    namespace ft = cc_mw3_re::frame_trace;
+#ifdef _WIN32
+    if (published_ && recorder_) {
+      ft::record_clock_calibration(recorder_.get(), SDL_GetPerformanceCounter(),
+                                   SDL_GetPerformanceFrequency());
+      ft::unpublish_active_recorder(recorder_.get());
+      published_ = false;
+      main_role_.reset();
+      recorder_->finalize();
+      const auto completeness = ft::inspect_trace_completeness(*recorder_);
+      if (completeness.is_incomplete()) {
+        std::fprintf(stderr,
+                     "mw3: frame trace warning: incomplete trace coverage ("
+                     "clock_unavailable=%u, missing_gpu_timestamps=%u, "
+                     "gpu_timestamp_unavailable=%u, calibration_missing=%u, "
+                     "coverage_gap=%u)\n",
+                     completeness.clock_unavailable ? 1u : 0u,
+                     completeness.missing_gpu_timestamps ? 1u : 0u,
+                     completeness.gpu_timestamp_unavailable ? 1u : 0u,
+                     completeness.calibration_missing ? 1u : 0u,
+                     completeness.coverage_gap ? 1u : 0u);
+      }
+      const auto res = output_.write_and_close(*recorder_);
+      if (!res.ok) std::fprintf(stderr, "mw3: frame trace warning: %s\n", res.diagnostic);
+    } else {
+      output_.close();
+    }
+#endif
+  }
+
+  FrameTraceSession(const FrameTraceSession&) = delete;
+  FrameTraceSession& operator=(const FrameTraceSession&) = delete;
+
+ private:
+#ifdef _WIN32
+  cc_mw3_re::frame_trace::TraceOutputFile output_;
+  std::unique_ptr<cc_mw3_re::frame_trace::Recorder> recorder_;
+  std::optional<cc_mw3_re::frame_trace::ScopedThreadRole> main_role_;
+  bool published_ = false;
+#endif
+};
 
 }  // namespace
 
 namespace {
 int program(int argc, char** argv);
+
+// The display facts the launcher puts in a report's header (#521). Read once
+// the window is shown, which applies fullscreen (before that it's a hidden
+// 1280x960 window); a hidden run reports itself as hidden.
+void print_display_header(const sdlfe::SdlWindow& window, bool hidden) {
+  int width = 0, height = 0;
+  SDL_GetWindowSizeInPixels(window.sdl(), &width, &height);
+  const char* mode = hidden ? "hidden" : window.fullscreen() ? "borderless" : "windowed";
+  const SDL_DisplayMode* display = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.sdl()));
+  const int refresh_hz = display ? int(display->refresh_rate + 0.5f) : 0;
+  // The same window property the renderer reads for its own HDR choice.
+  const bool hdr = SDL_GetBooleanProperty(SDL_GetWindowProperties(window.sdl()), SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
+                                          false);
+  sdlfe::print_lines(stdout, sdlfe::display_header_lines(width, height, mode, refresh_hz, hdr));
+}
 }
 
 // Ours (sdl_restart.h): the run, then, when it asked, the program again into
 // a MODS campaign entry or back out of one, once everything of the run (its
 // log, SDL, its helpers) is gone.
+
+// --status (ours: the launcher contract, re-setup-kit's DESIGN.md): what this
+// game has, as one JSON line on stdout, exit 0; no window, no log, nothing
+// asked or saved. The search is the launcher's (mw3_status_find: the game's own
+// folder first; a find it would offer, not take, noted); anything it prints goes
+// to stderr. The start check's notes come first, notes_once of them.
+int print_status(Args& a) {
+  std::fflush(stdout);
+#if defined(_WIN32)
+  const int out = _dup(1);
+  _dup2(2, 1);
+#else
+  const int out = dup(1);
+  dup2(2, 1);
+#endif
+  rekit::Status st;
+  st.game = "mech3", st.version = MW3_VERSION, st.setup = rekit::kServedSetup;
+  if (a.write_dir.empty() && !sdlfe::data_folder_at_start(&a.write_dir, false)) st.note = "the data folder cannot be used";
+  if (!a.write_dir.empty()) read_config(a.write_dir, a);
+  // The copy: --install's, else the launcher's order (sdlfe::mw3_status_find; docs/launcher-split.md, b2).
+  sdlfe::StatusFind f;
+  if (!a.install.empty()) {
+    const mech3::setup::Result r = mech3::setup::check_install(a.install, a.write_dir);
+    f.ok = r.ok, f.dir = r.install_dir.empty() ? a.install : r.install_dir, f.version = r.version, f.summary = r.summary;
+  } else {
+    f = sdlfe::mw3_status_find(recipe_places(a));
+  }
+  if (!f.dir.empty()) {
+    st.where = f.dir;
+    if (f.ok) {
+      st.state = rekit::Status::kReady;
+      if (f.version != "unknown") st.data = f.version;
+      if (f.offered) st.note = "found by the search, not set up yet";  // the kit games' words: offered to be copied in
+      if (!a.write_dir.empty()) st.notes = sdlfe::mw3_notes(st.where, f.version, a.write_dir, &st.notes_once);
+      st.lacks = sdlfe::mw3_lacks(st.where, f.version, a.write_dir);
+#if !defined(_WIN32)
+      // Pending as the launcher counted them (b4): the copy's movies and those ADD FROM MY DISC put in the media
+      // folder's video\ (the first-run step converts both), and only with the importer beside this program.
+      if (!a.no_import && !sdlfe::importer_path().empty()) {
+        const std::string md = sdlfe::media_dir(st.where, a.write_dir);
+        std::error_code ec;
+        const bool same = std::filesystem::equivalent(st.where, md, ec);
+        if (sdlfe::movies_missing(st.where, md) + (same ? 0 : sdlfe::movies_missing(md, md)) > 0) st.pending.push_back("movies");
+      }
+#endif
+    } else {
+      st.state = rekit::Status::kIncomplete;
+      st.missing.push_back(f.summary);
+    }
+  } else if (a.install.empty()) {
+    // No copy where it looks: this game's disc in a drive (2026-11-27; its DATA1.HDR's list, a few KB), offered as the
+    // search's finds are, never taken; looked at no further (its version and movies are the setup's look). So the
+    // launcher fetches nothing a disc in the drive has.
+    for (const mech3::setup::DiscSource& d : mech3::setup::find_discs())
+      if (mech3::source::disc_game(d.path) == mech3::source::Found::kMw3) {
+        st.state = rekit::Status::kReady, st.where = d.path, st.note = "found by the search, not set up yet";
+        break;
+      }
+  }
+  // mw3.cfg's copy uninstalled or moved since (2026-11-28): said, for the launcher's panel.
+  if (a.install.empty() && st.state != rekit::Status::kReady)
+    if (const std::string g = sdlfe::mw3_install_gone(a.cfg_install, a.write_dir); !g.empty()) st.note = g;
+  st.user = a.write_dir;
+  st.play = rekit::kPlayOptions;  // --windowed, --window, --nosound, --hidden, --write-dir, --ready-file: mw3's own
+  std::fflush(stdout);
+#if defined(_WIN32)
+  _dup2(out, 1);
+  _close(out);
+#else
+  dup2(out, 1);
+  close(out);
+#endif
+  std::printf("%s\n", rekit::status_json(st).c_str());
+  return 0;
+}
+
+// --setup with an ask (ours: the launcher contract, rekit/sdl/setup_serve.h; 2026-11-25): MechWarrior 3's recipe
+// (mw3_recipe.h) answers it as JSON lines on stdout, no window. The user folder is the start's; the copy a look finds
+// in place, or an install puts there, is saved as mw3.cfg's install=. Exit as the setup screen's.
+int serve_setup_ask(Args& a) {
+  // Ours (2026-11-29): a data folder that comes back empty (the system names none: XDG_DATA_HOME set but empty on
+  // Linux) is refused too; served, the install went to ".new" in the working folder and failed at its end.
+  if ((a.write_dir.empty() && !sdlfe::data_folder_at_start(&a.write_dir, false)) || a.write_dir.empty()) {
+    rekit::SetupMessage m;
+    m.done = true, m.summary = "The data folder cannot be used.";
+    std::printf("%s\n", rekit::setup_message_json(m).c_str());
+    return rekit::kSetupFailed;
+  }
+  while (a.write_dir.size() > 1 && a.write_dir.back() == '/') a.write_dir.pop_back();
+  read_config(a.write_dir, a);
+  settle_game_folder(a);
+  rekit::sdl::SetupOptions o;
+  o.user_folder = a.write_dir, o.default_out = sdlfe::mw3_default_out(a.write_dir);  // L/install (DESIGN.md, Where a game lives)
+  o.in_use = a.cfg_install;
+  o.program_dir = sdlfe::program_dir();  // as the in-game menu's: the AppImage's $APPDIR, where setup-kit-settings.json is
+  o.log_prefix = "mw3: setup: ";
+  o.log = [](const std::string& line) { std::fprintf(stderr, "mw3: setup: %s\n", line.c_str()); };
+  const rekit::sdl::SetupResult r = rekit::sdl::serve_setup(sdlfe::mw3_recipe(recipe_places(a)), o, a.setup_ask);
+  if (!r.install_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(a.write_dir, ec);
+    if (sdlfe::save_install(a.write_dir, r.install_dir)) std::fprintf(stderr, "mw3: install %s saved to mw3.cfg\n", r.install_dir.c_str());
+  }
+  return r.exit;
+}
+
 int main(int argc, char** argv) {
   const int result = program(argc, argv);
   sdlfe::RestartTo to;
@@ -977,8 +1701,18 @@ int main(int argc, char** argv) {
 }
 
 namespace {
+std::vector<std::string> g_start_args;  // this start's arguments (ours): an update's restart takes them (menu_hooks)
+
 int program(int argc, char** argv) {
+  // A report must bypass every startup side effect, including log files and SDL.
+  const int report_status = mech3::content_report_command(argc, argv, MW3_VERSION);
+  if (report_status >= 0) return report_status;
+  const auto process_epoch = sdlfe::benchmark::process_creation_epoch();
+  sdlfe::process_seconds();  // fixes the origin of every health line's t= (#521)
+  g_start_args.assign(argv + 1, argv + argc);
   if (sdlfe::crash_box_main(argc, argv)) return 0;
+  sdlfe::raise_open_file_limit();
+  sdlfe::portable_at_start();  // first: every folder and family lookup follows it (rekit/portable.h)
   // In order with the log on stderr. Windows' CRT has no line buffering (and takes size 0 as
   // an invalid argument): unbuffered there.
 #if defined(_WIN32)
@@ -987,7 +1721,30 @@ int program(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
 #endif
   Args a;
-  if (!parse(argc, argv, a)) return 2;
+  try {
+    if (!parse(argc, argv, a)) return 2;
+    prepare_benchmark(a, process_epoch);
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "mw3: benchmark: %s\n", error.what());
+    return 2;
+  }
+  if (!a.check_mech_source.empty()) {
+    if (a.install.empty()) {
+      std::fprintf(stderr, "mech-source-v1: --install STOCK is required\n");
+      return 1;
+    }
+    std::vector<std::string> notes;
+    const auto why = mech3::check_mech_source(std::filesystem::u8path(a.check_mech_source), {a.install}, &notes);
+    for (const auto& note : notes) std::printf("closure: %s\n", note.c_str());
+    std::printf("mech-source-v1: %s\n", why.empty() ? "valid" : why.c_str());
+    return why.empty() ? 0 : 1;
+  }
+  if (!a.check_stock_shares.empty()) {
+    const auto why = mech3::check_stock_shares(std::filesystem::u8path(a.check_stock_shares), {a.install});
+    std::printf("stock-shares-v1: %s\n", why.empty() ? "valid" : why.c_str());
+    return why.empty() ? 0 : 1;
+  }
+  mech3::mods_pack_library() = a.pack_library;
   if (a.cc_assets.skin_catalog.empty())
     if (const char* catalog = std::getenv("MW34_ADDITIONAL_SKINS"))
       a.cc_assets.skin_catalog = catalog;
@@ -1014,16 +1771,24 @@ int program(int argc, char** argv) {
     for (const std::string& line : mech3::mod_report(a.mod_report, a.install, "", &refused)) std::printf("%s\n", line.c_str());
     return refused ? 1 : 0;
   }
-  if (!a.shot.empty()) a.hidden = true;
+  if (a.status) return print_status(a);
+  if (!a.setup_ask.empty()) return serve_setup_ask(a);
+  if (!a.shot.empty() || !a.launcher_shot.empty()) a.hidden = true;
+  // Ours (MW1's FIXES 30): a run no player is at never holds or moves the system's pointer (pointer_hands_off.h).
+  if (a.hidden || a.frames > 0 || !a.chain.empty() || !a.modes.empty()) platform::set_pointer_hands_off(true);
   mech3::mods_program_version() = MW3_VERSION;  // game_version= in mod.txt (upgrades/mods/mod_needs.h)
   // Ours (#287): a hidden arena run has no player, so it opens no controllers.
   // DirectInput's start with a force feedback wheel's driver attached (a
   // Logitech G920) deadlocked one hidden run in seven while starting up.
   const bool hidden_arena = a.hidden && !a.watch.arena_path.empty();
-  const SDL_InitFlags controllers = hidden_arena ? 0 : SDL_INIT_JOYSTICK;
+  const SDL_InitFlags controllers = hidden_arena || a.watch.benchmark_run ? 0 : SDL_INIT_JOYSTICK;
+  // Ours (MW1 lead, 2026-11-23): on the Mac a run no player is at stays a background process: SDL's start makes
+  // every process a foreground app, which took the keyboard from the app in front at each start and exit.
+  if (platform::pointer_hands_off()) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | controllers)) {
     sdlfe::fatal_box(std::string("MechWarrior 3 cannot start: ") + SDL_GetError(), a.hidden);
-    return 1;
+    if (a.setup) std::printf("{\"error\": \"SDL could not start\"}\n");
+    return a.setup ? rekit::kSetupFailed : 1;
   }
   platform::loading::observer = [](const auto& progress) {
     sdlfe::pump_loading_events();
@@ -1053,13 +1818,11 @@ int program(int argc, char** argv) {
     if (ec) std::fprintf(stderr, "mw3: cannot make the write dir %s: %s\n", a.write_dir.c_str(), ec.message().c_str());
   }
   // Everything printed from here also goes to <write dir>/mw3.log, the last
-  // start's kept as mw3.old.log (ours): with no console (the Windows package
-  // build) stdout and stderr go to the file (log_to_file), else they are
-  // copied to it (run_log.h).
+  // start's kept as mw3.old.log (ours), each line stamped with its time and
+  // level, problems also in mw3-problems.log (run_log.h). With no console (the
+  // launcher's runs) the files are the only output.
   sdlfe::RunLog run_log;
-  if (sdlfe::log_to_file(a.write_dir))
-    std::printf("mw3 (MechWarrior 3 rebuild) %s: %s\n", MW3_VERSION, argc > 1 ? "started with arguments" : "started");
-  else if (!a.write_dir.empty() && run_log.open(a.write_dir))
+  if (!a.write_dir.empty() && run_log.open(a.write_dir))
     std::printf("mw3 (MechWarrior 3 rebuild) %s, log %s\n", MW3_VERSION, run_log.path().c_str());
   std::printf("mw3: timing log-open at %lld ms since process start\n",
               platform::loading::since_process_start_ms());
@@ -1085,15 +1848,52 @@ int program(int argc, char** argv) {
           static_cast<unsigned long long>(platform::derived_cache::default_cache().cap() >> 20));
     } else {
       std::printf("mw3: disk cache disabled by MW3_DISK_CACHE\n");
+      // Pack digests only (derived_cache.hpp, digest_cache): no decoded asset is reused.
+      const auto digests = platform::derived_cache::digest_cache_dir_from_env();
+      if (!digests.empty()) {
+        platform::derived_cache::digest_cache().reconfigure(digests, 64ull << 20, true);
+        std::printf("mw3: pack digest cache at %s\n", digests.u8string().c_str());
+      }
     }
   } catch (const std::exception& error) {
     platform::derived_cache::default_cache().reconfigure({}, 0, false);
+    platform::derived_cache::digest_cache().reconfigure({}, 0, false);
     std::fprintf(stderr, "mw3: disk cache unavailable: %s; decoding normally\n", error.what());
   }
   zutl::repair_old_names(a.write_dir);
   if (!a.hidden && !a.write_dir.empty()) sdlfe::crash_report_install("mw3", a.write_dir + "/mw3.log", true);
+  // Ours (docs/launcher.md, Copies installed without the launcher): where this program is, for the launcher.
+  if (!a.hidden) sdlfe::games::record_self(a.write_dir, upgrades::update::Game::kMw3, MW3_VERSION);
   if (!a.write_dir.empty()) read_config(a.write_dir, a);
-  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, &a.hud);  // --replay3d (ours, #289)
+  if (auto& benchmark = a.watch.benchmark_run) {
+    benchmark->settings["sound"] = "off";
+    benchmark->settings["disk_cache"] =
+        platform::derived_cache::default_cache().is_enabled() ? "enabled" : "disabled";
+    benchmark->source_sha = MW3_SOURCE_SHA;
+    try {
+      benchmark->executable_sha256 =
+          platform::integrity::sha256_file(std::filesystem::u8path(sdlfe::restart_own_path()));
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "mw3: benchmark identity: %s\n", error.what());
+      SDL_Quit();
+      return 2;
+    }
+  }
+  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, a.pack_library, &a.hud);  // --replay3d (ours, #289)
+  // A Mac app dragged straight into Applications (every Mac install before 1.8.3): moved into BattleTech/MechWarrior 3
+  // and started again from there (the kit's move_loose_mac_app_at_start). Only a player's plain start: the restart
+  // through `open` takes no arguments, and a run no player is at never moves anything.
+  if (argc == 1 && !a.hidden && !platform::pointer_hands_off() &&
+      rekit::sdl::move_loose_mac_app_at_start("mw3", "MechWarrior 3", [](const std::string& line) { std::printf("mw3: %s\n", line.c_str()); })) {
+    SDL_Quit();
+    return 0;  // started again from its game folder
+  }
+  settle_game_folder(a);
+#if defined(MW3_PACKAGE_BUILD)
+  clear_old_installs(a);
+#endif
+  if (const std::string& n = sdlfe::portable_start_note(); !n.empty() && !write_dir_given)  // portable: once, in the corner
+    std::printf("mw3: portable: %s\n", n.c_str()), a.start_note += (a.start_note.empty() ? "" : " ") + n;
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).
@@ -1128,10 +1928,14 @@ int program(int argc, char** argv) {
   }
   if (a.list_mods) {
     const std::vector<mech3::ModInfo> found = mech3::mods_found(a.write_dir);
-    std::printf("mw3: mods in %s/mods: %zu\n", a.write_dir.c_str(), found.size());
+    if (a.pack_library.empty())
+      std::printf("mw3: mods in %s/mods: %zu\n", a.write_dir.c_str(), found.size());
+    else
+      std::printf("mw3: mods in %s/mods and pack library %s: %zu\n", a.write_dir.c_str(), a.pack_library.c_str(), found.size());
     for (const mech3::ModInfo& m : found) {
       const auto at = std::find(a.mods.begin(), a.mods.end(), m.folder);
-      std::printf("  %s: %s%s%s\n", m.folder.c_str(), m.error.empty() ? (m.name + " " + m.version).c_str() : m.error.c_str(),
+      std::printf("  %s: %s%s%s%s\n", m.folder.c_str(), m.error.empty() ? (m.name + " " + m.version).c_str() : m.error.c_str(),
+                  m.from_pack ? " [pack]" : "",
                   at == a.mods.end() ? "" : ", enabled #", at == a.mods.end() ? "" : std::to_string(at - a.mods.begin() + 1).c_str());
     }
     SDL_Quit();
@@ -1143,6 +1947,11 @@ int program(int argc, char** argv) {
   // or cannot be played: the plain start, said.
   if (!a.write_dir.empty())
     for (const std::string& line : mech3::entries_migrate(a.write_dir)) std::printf("mw3: %s\n", line.c_str());
+  mech3::launcher_run().enabled = a.launcher_ticks && !a.entry_play && a.entry_test_world.empty() &&
+      (a.entry.empty() || a.entry == mech3::kIaEntry || a.entry == mech3::kMpEntry);
+  if (mech3::launcher_run().enabled && a.entry.empty() && !a.launcher_stock &&
+      !a.no_mods && !a.mods_given)
+    a.entry = mech3::launcher_start_entry(a.write_dir);
   if (!a.entry.empty()) {
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
     const mech3::CampaignEntry* e = mech3::find_entry(all, a.entry);
@@ -1161,10 +1970,16 @@ int program(int argc, char** argv) {
       mech3::set_pilots_folder(mech3::entry_pilots_folder(e->id));
       mech3::set_configs_folder(mech3::entry_configs_folder(e->id));
       std::printf("mw3: entry %s (%s): %zu mods\n", e->id.c_str(), e->name.c_str(), a.mods.size());
+      if (mech3::launcher_run().enabled) {
+        mech3::entry_run().id = e->id;
+        a.open_ia = a.open_ia || a.entry_ia;
+        a.open_mp = a.open_mp || a.entry_mp;
+        std::printf("mw3: launcher ticks mounted for %s; normal main menu\n", e->id.c_str());
+      }
       // Its screen alone (--entry-play, --entry-ia): the main menu opens it and its BACK leaves.
       const bool test = !a.entry_test_world.empty();
       const bool mp = a.entry_mp || e->kind == mech3::CampaignEntry::kMultiplayer;
-      if (a.entry_play || a.entry_ia || mp || test) {
+      if (!mech3::launcher_run().enabled && (a.entry_play || a.entry_ia || mp || test)) {
         mech3::EntryRun& run = mech3::entry_run();
         const bool ia = a.entry_ia || e->kind == mech3::CampaignEntry::kInstantAction;
         run.screen = test ? (a.entry_edit ? mech3::EntryRun::kEdit : mech3::EntryRun::kTest) : ia ? mech3::EntryRun::kInstantAction : mp ? mech3::EntryRun::kMultiplayer : mech3::EntryRun::kPlay;
@@ -1197,8 +2012,14 @@ int program(int argc, char** argv) {
   // The menus' 16:9 (a display choice, kept by --original): the command
   // line's, else mw3.cfg's widemenus=, else on.
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
+  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precisemouse=, else off.
+  zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0 : a.cfg_precise_mouse == 1;
+  zfix::options().raw_mouse = a.raw_mouse >= 0 ? a.raw_mouse != 0
+                             : a.cfg_raw_mouse >= 0 ? a.cfg_raw_mouse != 0
+                                                    : zfix::kRawMouseDefault;  // the same (issue #15)
+  upgrades::rumble::set(a.cfg_rumble >= 0 ? a.cfg_rumble != 0 : upgrades::rumble::kDefault);  // RUMBLE (issue #22), kept by --original
   zfix::options().throttle_reverse = a.cfg_throttle_reverse != 0;  // with fixed (lever_reverse_on)
-  // The options' UPGRADES page saves its switches here, beside the rest of mw3.cfg (ours).
+  // The options' UPGRADES page saves its switches here, beside the rest of mw3.cfg, and the game options RAW MOUSE (ours).
   // --original's five stay off for the run only: nothing of them saved.
   mech3::options_upgrades_saver() = [wd = a.write_dir, original = a.play_original](const char* key, bool on) {
     if (original && std::strncmp(key, "upgrade_", 8) == 0) return;
@@ -1216,38 +2037,69 @@ int program(int argc, char** argv) {
                             a.mission.empty() && !a.fly && a.dialog_file.empty() && a.movie.empty() &&
                             a.watch.replay_path.empty() && a.watch.replay3d_path.empty() && a.install.empty() &&
                             a.install_from.empty() && a.patch.empty() && a.original.find("-nofmv") == std::string::npos;
-  bool setup_only = false;
+  // --setup (the launcher contract): the find screen alone, whatever is found.
+  bool setup_only = a.setup || !a.launcher_shot.empty();  // a shot of the find screen: drawn once, then quit
+  std::string look_first;  // a find to copy in (below)
+  bool offer_download = false;  // no install found at a player's start: the find screen may offer the download
+  std::string gone;             // with it: mw3.cfg's copy gone or no longer whole (mw3_install_gone)
   mech3::mods_other_game() = {a.other_write_dir, a.other_install};  // W15: a mod for the other game goes there
-  if (player_start && !a.no_launcher) {
-    std::vector<std::string> more;
-#ifdef MW3_GAME_DIR
-    if (!std::getenv("MW3_FIND_INSTALL")) more.push_back(MW3_GAME_DIR);
-#endif
-    if (!a.write_dir.empty()) more.push_back(a.write_dir + "/install");  // SETUP's own
-    bool searched = false;
-    const std::string found = sdlfe::find_install(a.cfg_install, more, false, &searched);
-    if (!found.empty()) {
-      a.install = found, a.first_start = searched;
-      if (searched && !a.write_dir.empty() && sdlfe::save_install(a.write_dir, found))
-        std::printf("mw3: install %s saved to mw3.cfg\n", found.c_str());
+  // Shift held at the start (ours, 2026-11-21): the find screen, to choose other game files without a terminal.
+  const bool choose_again = !a.no_launcher && !a.setup && (a.choose_files || (player_start && sdlfe::shift_held_now()));
+  if (choose_again) {
+    setup_only = true;
+    std::printf("mw3: %s: the find screen, to choose the game files\n",
+                a.choose_files ? "the setup menu's CHANGE (--choose-files)" : "Shift held at the start");
+  }
+  if (player_start && !a.no_launcher && !a.setup && !choose_again) {
+    // The copy the launcher's panel shows (mw3_status_find, as find_install). Offered by the status (an older
+    // rebuild's copy found while the game's own folder is set, issue #10): the find screen offers to copy it in.
+    // Others, a player's installed copy among them, go straight in where they are (2026-11-28).
+    const sdlfe::StatusFind f = sdlfe::mw3_status_find(recipe_places(a));
+    // mw3.cfg's copy, a player's read in place, uninstalled or moved since (2026-11-28): said in plain words on the
+    // find screen, never a missing file mid-load; another whole copy (the game's own folder's) is taken instead.
+    if (const std::string g = sdlfe::mw3_install_gone(a.cfg_install, a.write_dir);
+        !g.empty() && (!f.ok || same_folder(f.dir, a.cfg_install))) {
+      setup_only = offer_download = true, gone = g;
+      std::printf("mw3: %s The find screen.\n", g.c_str());
+    } else if (f.ok && f.offered) {
+      setup_only = true, look_first = f.dir;
+      std::printf("mw3: found %s: the find screen offers to copy it in\n", f.dir.c_str());
+    } else if (!f.dir.empty()) {
+      find_install(a);  // the same find: taken, saved as find_install does
+      // A first start's copy, taken at once: a fresh setup, counted once by the start check (docs/in-game-menu.md, Counts).
+      if (a.cfg_install.empty() && !a.install.empty()) rekit::note_first_setup(a.write_dir);
     } else {
-      setup_only = true;
+      setup_only = offer_download = true;
       std::printf("mw3: no install found: the find screen\n");
     }
   }
   if (setup_only) {
     sdlfe::LauncherOptions lo;
     lo.setup_only = setup_only;
+    lo.shot = a.launcher_shot, lo.screen = a.launcher_screen;
+    lo.look_first = look_first;
+    lo.offer_download = offer_download, lo.gone = gone, lo.game_folder = sdlfe::mw3_game_location().folder;
+    lo.choose_again = choose_again;
     lo.write_dir_fixed = write_dir_given;
     lo.write_dir = a.write_dir, lo.cfg_install = a.cfg_install, lo.cfg_mw1_game = a.cfg_mw1_game;
 #ifdef MW3_GAME_DIR
     if (!std::getenv("MW3_FIND_INSTALL")) lo.more_installs.push_back(MW3_GAME_DIR);
 #endif
-    lo.fullscreen = !a.windowed && !a.window_given;
+    lo.fullscreen = false;  // the launcher's screen windowed, as mw3launcher (launcher_main.cpp); the game goes fullscreen
     lo.sound = !a.nosound;
     lo.no_import = a.no_import;
     lo.window_from(a.window_given, a.win_w, a.win_h);
     const sdlfe::LauncherChoice c = sdlfe::run_launcher(lo);
+    // The find screen ended with game files where mw3.cfg named none: a fresh setup (docs/in-game-menu.md, Counts).
+    if (c.kind == sdlfe::LauncherChoice::kPlay && !c.install.empty() && a.cfg_install.empty() && !choose_again)
+      rekit::note_first_setup(a.write_dir);
+    if (a.setup) {  // ready (the install chosen, saved) or cancelled; nothing played
+      const bool ready = c.kind == sdlfe::LauncherChoice::kPlay && !c.install.empty();
+      if (ready && !a.write_dir.empty()) sdlfe::save_install(a.write_dir, c.install);
+      std::printf("mw3: --setup: %s\n", ready ? c.install.c_str() : "cancelled");
+      SDL_Quit();
+      return ready ? rekit::kSetupReady : rekit::kSetupCancelled;
+    }
     if (c.kind != sdlfe::LauncherChoice::kPlay) {
       SDL_Quit();
       return 0;
@@ -1277,12 +2129,49 @@ int program(int argc, char** argv) {
   if (!a.mods.empty())
     for (const std::string& line : mech3::mods_mount(a.write_dir, a.mods, {patch_dir, a.install}))
       std::printf("mw3: %s\n", line.c_str());
+  // Ours (#682, #710): populate existing prepared options before definitions
+  // load. The library's visuals.txt, read once here, selects the packs, first
+  // listed wins; registration still waits for actual mod mounts, as
+  // needs_gameplay compares mounted roots, not requested ticks.
+  std::vector<std::string> visual_log;
+  mech3::PackVisualsSelection selection;
+  if (!a.pack_library.empty()) {
+    selection = mech3::read_pack_visuals_selection(a.pack_library);
+    for (const auto& problem : selection.problems) {
+      std::string where = problem.file;
+      if (problem.line > 0)
+        where += ":" + std::to_string(problem.line);
+      visual_log.push_back(problem.code + ": Pack visuals: " + problem.message +
+                           (where.empty() ? std::string() : " (" + where + ")"));
+    }
+  }
+  platform::prepared::register_pack_visuals(a.pack_library, selection.ids,
+                                          zutl::mounts().mods, a.cc_assets, visual_log,
+                                          a.backend != sdlfe::RendererBackend::sdl,
+                                          selection.first_lines);
+  if (!a.pack_library.empty() && selection.present) {
+    mech3::HudStartupInput hud_input;
+    hud_input.pack_library = a.pack_library;
+    hud_input.write_dir = a.write_dir;
+    hud_input.selection = selection;
+    hud_input.mode =
+        a.hud.mode == "core-critical" ? mech3::HudMode::core_critical : mech3::HudMode::original;
+    hud_input.mounted_mod_roots = zutl::mounts().mods;
+    hud_input.entry = a.entry.empty() ? "mw3" : a.entry;
+    hud_input.game_mode = (a.net_host || !a.net_join.empty() || a.entry_mp) ? "network" : "single";
+    hud_input.standalone_legacy_inputs = a.hud.artwork;
+    const auto hud_startup = mech3::prepare_hud_startup(hud_input);
+    visual_log.insert(visual_log.end(), hud_startup.log_lines.begin(), hud_startup.log_lines.end());
+    a.hud_selection = sdlfe::build_hud_artwork_selection(hud_startup);
+  }
+  platform::prepared::log_pack_visuals(visual_log);
   if (!a.entry.empty()) {  // a saved game records its entry, bases and ticks (upgrades/mods/save_mods.h)
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
     if (const mech3::CampaignEntry* e = mech3::find_entry(all, a.entry)) mech3::save_entry_set(a.write_dir, *e);
   }
   mech3::mods_menu_write_dir() = a.write_dir;  // the MODS screen's (ours)
   mech3::mods_menu_mounted() = a.mods;
+  mech3::launcher_run().mounted = a.mods;
   if (!a.patch.empty()) {
     const mech3::setup::Result r = mech3::setup::apply_patch(a.patch, a.write_dir, nullptr);
     if (a.verbose) std::printf("%s", r.detail.c_str());
@@ -1297,6 +2186,9 @@ int program(int argc, char** argv) {
   std::error_code patch_ec;
   if (!patch_dir.empty() && std::filesystem::is_directory(patch_dir, patch_ec)) zutl::mount(patch_dir);
   zutl::mount(a.install);
+  // Ours (2026-11-22): a game's own folder, picked, holds its music and converted movies beside its game
+  // files; searched after them (the user folder's as before, for an install without one).
+  if (const std::string media = sdlfe::media_dir(a.install, a.write_dir); media != a.write_dir) zutl::mount(media);
   zutl::set_write_dir(a.write_dir);
   zutl::mounts().confined = true;  // ours: names from data and the network stay inside these folders
   std::error_code ec;
@@ -1328,8 +2220,17 @@ int program(int argc, char** argv) {
   // 5 codec in the 32-bit helper (ours, FIX (A): sdl_vfw.h); the importer's
   // files only when it is missing or fails.
   std::unique_ptr<sdlfe::SdlVfwHelper> vfw;
+  // The codec through safe_codec (2026-11-28): a private copy, and an unknown build never from a folder every user writes.
+  // Ours: --indeo-codec, the launcher's copy already checked against the original DLL's pinned identity
+  // (indeo_codec_path.h), wins when it is there.
   const std::string helper = vfw_helper_path(a.vfw_helper);
-  const std::string codec = sdlfe::indeo_codec_path(a.install, a.indeo_codec);
+  std::string codec_why;
+  std::string codec;
+  if (!helper.empty()) {
+    codec = sdlfe::indeo_codec_path({}, a.indeo_codec);  // the given file only: no install to search
+    if (codec.empty()) codec = sdlfe::safe_codec(a.install, a.write_dir, sdlfe::shared_family_roots(), &codec_why);
+  }
+  if (!codec_why.empty()) std::printf("mw3: movies: %s\n", codec_why.c_str());
   if (!helper.empty() && !codec.empty()) {
     vfw = std::make_unique<sdlfe::SdlVfwHelper>(helper, codec);
     const bool up = vfw->ready();
@@ -1338,14 +2239,14 @@ int program(int argc, char** argv) {
   }
   // What a player may want to do about the data and the music: in the log
   // each start, in a box on the first (ours).
-  const std::vector<std::string> notes = start_notes(data, a.write_dir);
+  const std::vector<std::string> notes = start_notes(data, sdlfe::media_dir(a.install, a.write_dir));
   for (const std::string& n : notes) std::printf("mw3: note: %s\n", flat(n).c_str());
   if (plain && a.first_start && !notes.empty()) {
     std::string text;
     for (const std::string& n : notes) text += (text.empty() ? "" : "\n\n") + n;
     mech3::first_start_notes() = text;  // W16: in the game's box at the main menu, not a system box before the window
   }
-  if (a.force_import || (plain && !a.no_import && !vfw)) sdlfe::first_run_import(a.install, a.write_dir, a.force_import);
+  if (a.force_import || (plain && !a.no_import && !vfw)) sdlfe::first_run_import(a.install, sdlfe::media_dir(a.install, a.write_dir), a.force_import);
 
   // The network's session, before the game (ours, piece 4).
   std::unique_ptr<sdlfe::EnetTransport> net;
@@ -1400,10 +2301,110 @@ int program(int argc, char** argv) {
   }
   int result = 1;
   try {
+    if (auto& benchmark = a.watch.benchmark_run) {
+      const auto fingerprint = [&](const std::string& name, const std::string& path) {
+        if (!path.empty())
+          benchmark->settings[name] =
+              sdlfe::benchmark::content_sha256(std::filesystem::u8path(path));
+      };
+      benchmark->settings["game_dir"] = a.install;
+      fingerprint("base_assets_sha256", a.install);
+      const auto ordered = [&](const std::string& name, const std::vector<std::string>& paths) {
+        for (size_t index = 0; index < paths.size(); ++index)
+          fingerprint(name + "." + std::to_string(index), paths[index]);
+      };
+      const auto& mounts = zutl::mounts();
+      std::vector<std::string> overrides;
+      for (const auto& path : mounts.read)
+        if (path != a.install) overrides.push_back(path);
+      ordered("override_sha256", overrides);
+      const auto is_in_pack = [](const std::string& asset, const std::filesystem::path& pack) {
+        const auto path = std::filesystem::u8path(asset).lexically_normal();
+        const auto relative = path.lexically_relative(pack);
+        return !relative.empty() && *relative.begin() != "..";
+      };
+      std::set<std::string> pack_ids;
+      std::vector<std::string> environment_packs;
+      for (const auto& directory : a.watch.benchmark_packs) {
+        const auto root = std::filesystem::u8path(directory).lexically_normal();
+        auto pack = sdlfe::benchmark::read_pack(root);
+        if (!pack_ids.insert(pack.id).second)
+          throw std::runtime_error("duplicate benchmark pack ID: " + pack.id);
+        std::set<std::string> chassis;
+        for (const auto& model : a.cc_assets.models)
+          if (is_in_pack(model.mesh, root) && is_in_pack(model.textures, root))
+            chassis.insert(model.chassis);
+        pack.model_chassis = chassis.size();
+        if (pack.profile == "prepared-environment-v1")
+          environment_packs.push_back(directory);
+        benchmark->packs.push_back(std::move(pack));
+      }
+      for (const auto& pack : benchmark->packs) {
+        const bool installed_model = pack.id == "com.mw3remaster.mw5-mechs" ||
+                                     pack.id == "com.mw3remaster.updated-mw3-mechs";
+        if (installed_model && !pack.model_chassis)
+          throw std::runtime_error("active benchmark model pack has no bindings: " + pack.id);
+      }
+      benchmark->expected_model_lods = a.cc_assets.models.size();
+      // The pack digests above already cover the selected environment files.
+      auto available_environment = environment_packs.begin();
+      for (const auto& active : a.cc_assets.environment_packs) {
+        available_environment = std::find(available_environment, environment_packs.end(), active);
+        if (available_environment == environment_packs.end())
+          throw std::runtime_error("benchmark environment pack order differs from Play plan");
+        ++available_environment;
+      }
+      benchmark->settings["hud"] = a.hud.mode;
+      benchmark->settings["hud_text"] = std::to_string(a.hud.text);
+      ordered("hud_artwork_sha256", a.hud.artwork);
+      fingerprint("menu_background_sha256", a.hud.menu_background);
+      fingerprint("effects_catalog_sha256", a.cc_assets.effect_light_catalog);
+      fingerprint("headlight_catalog_sha256", a.cc_assets.stock_headlights);
+      fingerprint("headlight_bindings_sha256", a.cc_assets.headlight_bindings);
+      fingerprint("prepared_textures_sha256", a.cc_assets.textures);
+      fingerprint("skin_catalog_sha256", a.cc_assets.skin_catalog);
+      for (size_t index = 0; index < a.cc_assets.models.size(); ++index) {
+        const auto& model = a.cc_assets.models[index];
+        const auto key = "prepared_model." + std::to_string(index);
+        benchmark->settings[key + ".binding"] = model.chassis + "/" + model.lod;
+        fingerprint(key + ".mesh", model.mesh);
+        fingerprint(key + ".textures", model.textures);
+      }
+      for (size_t index = 0; index < a.cc_assets.materials.size(); ++index) {
+        const auto& material = a.cc_assets.materials[index];
+        const auto key = "prepared_material." + std::to_string(index);
+        benchmark->settings[key + ".binding"] = material.chassis + "/" + material.lod;
+        fingerprint(key + ".content", material.path);
+      }
+      for (size_t index = 0; index < a.cc_assets.normals.size(); ++index) {
+        const auto& normal = a.cc_assets.normals[index];
+        const auto key = "prepared_normal." + std::to_string(index);
+        benchmark->settings[key + ".binding"] = normal.chassis + "/" + normal.lod;
+        fingerprint(key + ".content", normal.path);
+      }
+      for (size_t index = 0; index < a.cc_assets.skins.size(); ++index) {
+        const auto& skin = a.cc_assets.skins[index];
+        const auto key = "prepared_skin." + std::to_string(index);
+        benchmark->settings[key + ".binding"] =
+            skin.chassis + "/" + skin.lod + "/" + std::to_string(skin.index);
+        fingerprint(key + ".content", skin.path);
+      }
+    }
+    FrameTraceSession frame_trace_session(a);
     result = run(a, vfw.get());
     std::printf("mw3: closed, result %d\n", result);
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mw3: rendering failed: %s\n", error.what());
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: rendering failed: %s\n", error.what());
+    if (a.watch.benchmark_run) a.watch.benchmark_run->invalidate({}, error.what());
+  }
+  if (auto& benchmark = a.watch.benchmark_run) {
+    if (result != 0) benchmark->invalidate({}, "game exited with an error");
+    try {
+      if (!benchmark->write_results()) result = 1;
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "mw3: benchmark output failed: %s\n", error.what());
+      result = 1;
+    }
   }
   sdlfe::close_watch(a.watch);  // the arena's hooks off and its session shut, before SDL goes
   g_net_pass = nullptr;
@@ -1415,11 +2416,311 @@ int program(int argc, char** argv) {
 
 namespace {
 
+// --- The setup menu inside the game (ours; rekit/sdl/game_menu.h, docs/in-game-menu.md) ---
+
+// Its pause: the original's own, the frame window's deactivation (0x00590c00), as when the window loses the focus
+// (the game editor's Pause box is its half, 0x0058fa80): no state updates, so nothing moves and nothing catches up;
+// the game's sounds silent as when the window is away. Held while the menu is up (the focus coming back does not
+// wake it); the menu's closing gives back what the focus then says.
+struct MenuPause {
+  rekit::sdl::GameMenu* menu = nullptr;
+  bool held = false, was_active = false;
+  uint32_t idle_ms = 100;
+  uint64_t last_present_ms = 0;
+  int game_frames = 0;           // presents the game made (none while held, but in a network game)
+  int upgrades_step = 0;  // UPGRADES in a mission, as a player goes: 1 the pause screen up, 2 its OPTIONS pressed, then the page
+  // Checks: MW3_MENU_AT=N[:keys] opens it at the game's Nth frame and presses `keys` (d u l r: the arrows, e: Enter);
+  // MW3_MENU_AT=notice[:keys] presses the menu's own keys once the kit says its update notice (opening the prompt);
+  // MW3_MENU_KEYS=keys@F[;keys@F] presses keys at the menu's Fth frame however it opened (the update prompt);
+  // MW3_MENU_SHOT=PATH[@F][;PATH@F] captures at the menu's Fth frame (MW3_MENU_SHOT_AFTER, 10, without @F);
+  // MW3_MENU_CLOSE=1 closes it after the last. The clock is said at both ends.
+  int open_at = 0, menu_frames = 0;
+  bool at_notice = false, notice_said = false;  // MW3_MENU_AT=notice; the kit logged "menu: the update notice:"
+  bool in_mission = false;  // MW3_MENU_IN_MISSION=1: N counts the frames of a campaign mission (the core state), not the run's
+  int mission_frames = 0;
+  bool say_next_dt = false;  // the first frame after the menu: its step said (the time away is not caught up)
+  std::string keys;
+  struct Timed {
+    int frame;
+    std::string what;
+    bool done = false;
+  };
+  std::vector<Timed> timed_keys, shots;
+  bool close_after = false;
+  int frames_at_open = 0;
+  float mission_time_at_open = 0, scaled_at_open = 0;
+};
+
+rekit::sdl::Theme menu_theme() {
+  rekit::sdl::Theme t;
+  t.header = "MECHWARRIOR 3";
+  // The game's badge beside the header (2026-11-28: every game's menu its launcher medallion), shipped in program_dir
+  // as setup-kit-settings.json is; without it the kit draws the header alone.
+  const std::filesystem::path badge = std::filesystem::path(sdlfe::program_dir()) / "badge_mw3.png";
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(badge, ec)) t.badge = badge.string();
+  std::printf("mw3: menu: badge %s\n", t.badge.empty() ? "missing (badge_mw3.png not beside the program)" : "badge_mw3.png");
+  return t;
+}
+
+// UPGRADES: MechWarrior 3's own Upgrades page (the options' UPGRADES, options_menu.h). In the menus it is pushed
+// over the screen there; in a mission the way a player reaches it, the pause screen's OPTIONS then UPGRADES (the
+// page is made there), so its BACK returns to the options and then the pause screen's RESUME.
+// Where UPGRADES can open: a mission (through its pause screen) or wherever the options' Upgrades page exists with no
+// state change pending (the main menu's screens); not while the game is still starting or changing screens. The menu
+// dims the entry elsewhere.
+bool upgrades_reachable(mech3::Mech3App& app) {
+  return app.current() == &mech3::states().core || (mech3::options_upgrades_state() && app.pending() == 0);
+}
+
+void open_upgrades(MenuPause& mp, mech3::Mech3App& app, mech3::GameEngine& engine) {
+  zgame::State* cur = app.current();
+  if (cur == &mech3::states().core) {
+    mp.upgrades_step = 1;
+    app.push(app.state(3), 0);
+    std::printf("mw3: menu: UPGRADES: the pause screen, then its Upgrades page\n");
+    return;
+  }
+  if (const zgame::Handle u = mech3::options_upgrades_state(); u && app.pending() == 0) {
+    engine.push_state(u, 0);
+    std::printf("mw3: menu: UPGRADES: the Upgrades page\n");
+    return;
+  }
+  int at = -1;
+  for (int i = 0; i <= 10; ++i)
+    if (app.state(i) == cur) at = i;
+  std::printf("mw3: menu: UPGRADES: not here (state %d, %d pending; the main menu's options or a mission's pause have it)\n",
+              at, app.pending());
+}
+
+rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::GameEngine& engine, sdlfe::SdlWindow& window,
+                                 sdlfe::SdlInput& input, platform::SoundOutput* sound, sdlfe::SdlPump& pump,
+                                 MenuPause& mp) {
+  rekit::sdl::MenuHooks h;
+  h.window = window.sdl();
+  // Ours: the menu's layer is the SDL GPU renderer's (SdlRender3D::set_layer); Core Critical's Vulkan renderer has none yet.
+  h.draw = [&window](const rekit::sdl::MenuImage& im) {
+    if (auto* r = dynamic_cast<sdlfe::SdlRender3D*>(window.render())) r->set_layer(im.pixels, im.w, im.h, im.pitch, im.serial);
+  };
+  // Ours: the editor's ImGui sees each event before the menu (pump.overlay_event), so the menu hands the game's to zInput.
+  h.deliver = [&input](const SDL_Event& e) { input.on_event(e); };
+  auto* out = dynamic_cast<sdlfe::SdlSoundOutput*>(sound);
+  h.pause = [&mp, &app, &input, &engine, out] {
+    mp.held = true, mp.was_active = app.active();
+    if (mp.was_active) app.on_window_activate(0);
+    if (out) out->set_focused(false);
+    mp.idle_ms = app.idle_wait_ms_, app.idle_wait_ms_ = 16;
+    mp.frames_at_open = mp.game_frames, mp.mission_time_at_open = engine.mission_time();
+    mp.scaled_at_open = ztimer::state().total_scaled;
+    input.refresh();
+  };
+  h.resume = [&mp, &app, &input, &engine, &pump, out] {
+    mp.held = false, app.idle_wait_ms_ = mp.idle_ms, mp.say_next_dt = true;
+    const bool focus = input.focused() || pump.stays_active;
+    if (mp.was_active && focus) app.on_window_activate(1);
+    if (out) out->set_focused(focus);
+    std::printf("mw3: menu: the game resumed: %d game frames and %.3f s of mission time while it was up (mission time "
+                "%.3f s; the timer's total %.3f s on)\n", mp.game_frames - mp.frames_at_open,
+                engine.mission_time() - mp.mission_time_at_open, engine.mission_time(),
+                ztimer::state().total_scaled - mp.scaled_at_open);
+    input.refresh();
+  };
+  h.title = "MechWarrior 3", h.version = MW3_VERSION;
+  h.user_folder = a.write_dir;
+  h.log_file = a.write_dir.empty() ? std::string() : (std::filesystem::path(a.write_dir) / "mw3.log").string();
+  {
+    std::error_code ec;
+    h.files_in_use = a.install.empty() ? std::string() : std::filesystem::absolute(a.install, ec).lexically_normal().string();
+  }
+  // A fallback only: assets/setup-kit-settings.json, shipped beside the program (program_dir), names the report page
+  // and the catalogs, and wins, as do the signed catalog's live values and a player's copy in the write dir
+  // (rekit/settings.h; docs/in-game-menu.md, The kit's settings file). The keys stay compiled in, below.
+  h.report_url = "https://github.com/telltaleatheist/mech3-re/issues";
+  h.install = sdlfe::install_kind();
+  h.program_dir = sdlfe::program_dir();
+  // MechWarrior 3's install is read only: everything it writes goes to the write dir (zutl::open), so no file of
+  // the install is rewritten (MenuHooks::rewritten stays empty).
+  h.check_game_files = [install = h.files_in_use, wd = a.write_dir] { return mech3::setup::own_check(install, wd); };
+  h.restart_for_setup = [&pump] {
+    sdlfe::RestartTo to;
+    to.choose_files = true;
+    sdlfe::restart_ask(to);
+    pump.post_quit();  // closed as the window's close button does, then started again on the find screen
+  };
+  if (!a.write_dir.empty()) {
+    const std::filesystem::path wd(a.write_dir);
+    h.settings = {(wd / "settings.reg").string(), (wd / "mw3.cfg").string(), (wd / "keys").string()};
+    h.reset_settings = [&engine, wd = a.write_dir] {
+      std::string why;
+      const bool ok = upgrades::reset::options_and_controls(engine, &why);
+      for (const std::string& k : upgrades::reset::config_keys()) sdlfe::remove_config_value(wd, k);
+      upgrades::reset::config_defaults();
+      std::printf("mw3: menu: settings reset to their defaults%s%s\n", ok ? "" : ": ", why.c_str());
+      return ok;
+    };
+  }
+  // UPDATES (the kit's engine, rekit/sdl/update.h; docs/in-game-menu.md): MechWarrior 3's own releases on the homes
+  // the signed catalog lists (GitHub, then the mirror), the catalog asked where the launcher asks it (the hub's
+  // assets/launcher/sources.json) and checked against the same key; an update installed in place of this copy, the
+  // player's pilots and settings backed up first, then this start's arguments again. Started by the launcher, the
+  // game never prompts (the launcher updates it). MW3_UPDATE_WORLD=DIR (checks): a stand-in world of file:/// addresses
+  // (DIR/catalog.json, signed by MW3_UPDATE_KEY), and only DIR/install replaced.
+  // A development build (no package) has no update source: it cannot be updated, so it never checks or prompts.
+  const char* world = SDL_getenv("MW3_UPDATE_WORLD");
+  if (h.install != rekit::InstallKind::kDevelopment || (world && *world))
+    h.update.recipe = {"mw3", "mech3-re", "v", MW3_VERSION, sdlfe::update_file(h.install), h.install};
+  // The family folder (kit DESIGN.md, Where a game lives): a Setup copy in the old default folder moves into
+  // <family root>\MechWarrior 3 at its update; any other folder is the player's pick and stays.
+  h.update.game_name = "MechWarrior 3", h.update.old_defaults = {"MechWarrior 3 Rebuild"};
+  // The catalogs: a fallback too, for a copy without the settings file (it wins; never with MW3_UPDATE_WORLD's file://).
+  h.update.catalogs = {"https://reverse-engineered.com/launcher/catalog.json",
+                       "https://raw.githubusercontent.com/telltaleatheist/mw3-re/main/catalog/games.json",
+                       "https://git.owenmorgan.com/telltaleatheist/mw3-re/raw/branch/main/catalog/games.json"};
+  h.update.keys = {"4e2d26a76ab9f92876ca86aa915b9d61de1ed93b854610be07c70179136bfced"};
+  // Counts (the kit's docs/counts.md): an install and an update, once each, to the signed catalog's "counts" (this
+  // address when the start's check read none); mw3.cfg's send_counts=0 sends nothing.
+  h.update.counts_url = "https://reverse-engineered.com/launcher/hit";
+  h.update.counts_on = [on = a.send_counts] { return on; };
+  if (!a.write_dir.empty())
+    for (const char* p : {"pilots", "settings.reg", "mw3.cfg", "keys", "configs"})  // configs: saved controls
+      h.update.keep.push_back((std::filesystem::path(a.write_dir) / p).string());
+  h.update.restart_args = sdlfe::restart_args(g_start_args, sdlfe::RestartTo{});
+  if (world && *world) {
+    const std::filesystem::path w(world);
+    // file:/// with a drive path too (file:///E:/...): the kit's fetch takes only file:/// (2026-11-28).
+    const std::string cat = (w / "catalog.json").generic_string();
+    h.update.catalogs = {"file://" + std::string(cat.rfind('/', 0) == 0 ? "" : "/") + cat};
+    const char* key = SDL_getenv("MW3_UPDATE_KEY");
+    h.update.keys = {key ? key : ""};
+    h.update.temp = (w / "temp").string();
+    h.update.target = (w / "install").string(), h.update.marker = "mw3";
+    h.update.allow_file = true, h.update.no_restart = true;
+    // A stand-in world never counts at the site: MW3_COUNTS_TO (a stand-in server) or no address.
+    const char* counts_to = SDL_getenv("MW3_COUNTS_TO");
+    h.update.counts_url = counts_to ? counts_to : "";
+  }
+  // Core Critical (core_critical_updates.h): no upstream update source. An empty source is not usable(), so the kit
+  // never starts its update check, never sends a count and shows no update in the menu. Cleared here, after
+  // upstream's block, so that block stays as upstream wrote it for the weekly merges.
+  if constexpr (!sdlfe::kUpstreamUpdates) h.update = rekit::sdl::UpdateSource{};
+  h.quit = [&pump] { pump.post_quit(); };  // as the window's close button: the game's own way out
+  h.start_note = a.start_note;  // ours: said once in the corner, before the SETUP hint
+  // Checks (RE_KIT_TEST) open no page or folder in the player's browser or file manager: the address is logged only.
+  h.open_url = [](const std::string& url) {
+    if (SDL_getenv("RE_KIT_TEST")) {
+      std::printf("mw3: menu: (a check) not opened: %s\n", url.c_str());
+      return true;
+    }
+    return SDL_OpenURL(url.c_str());
+  };
+  h.runs_on = [&engine] { return engine.run_while_inactive(); };  // a network game runs on under the menu (W45)
+  h.entries.push_back({"UPGRADES", [&mp, &app, &engine] { open_upgrades(mp, app, engine); },
+                       [&app] { return upgrades_reachable(app); }, "In the main menu or a mission"});
+  h.log = [&mp](const std::string& line) {
+    std::printf("mw3: %s\n", line.c_str());
+    if (line.rfind("menu: the update notice:", 0) == 0) mp.notice_said = true;  // MW3_MENU_AT=notice
+  };
+  return h;
+}
+
+// The checks' keys into the menu, as a player presses them (d u l r: the arrows, e: Enter).
+void menu_keys(rekit::sdl::GameMenu& menu, const std::string& keys) {
+  for (const char k : keys) {
+    const SDL_Scancode sc = k == 'd' ? SDL_SCANCODE_DOWN : k == 'u' ? SDL_SCANCODE_UP : k == 'l' ? SDL_SCANCODE_LEFT
+                            : k == 'r' ? SDL_SCANCODE_RIGHT : SDL_SCANCODE_RETURN;
+    for (const bool down : {true, false}) {
+      SDL_Event ev{};
+      ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+      ev.key.scancode = sc, ev.key.key = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false), ev.key.down = down;
+      menu.event(ev);
+    }
+  }
+}
+
+// "a@3;b@7" as (3, "a"), (7, "b"); a part without @ at `plain`.
+std::vector<MenuPause::Timed> timed_list(const char* v, int plain) {
+  std::vector<MenuPause::Timed> out;
+  std::string all = v ? v : "";
+  for (size_t at = 0; at <= all.size() && !all.empty();) {
+    const size_t end = std::min(all.find(';', at), all.size());
+    const std::string part = all.substr(at, end - at);
+    const size_t m = part.rfind('@');
+    if (!part.empty()) out.push_back({m == std::string::npos ? plain : std::max(1, std::atoi(part.c_str() + m + 1)), part.substr(0, m)});
+    at = end + 1;
+  }
+  return out;
+}
+
+// Each pass of the app's loop: the checks' opening, the pause screen's Upgrades page once it is up, and the frame
+// shown again under the menu while the game is held (the game draws none then).
+void menu_pass(MenuPause& mp, rekit::sdl::GameMenu& menu, mech3::Mech3App& app, mech3::GameEngine& engine,
+               sdlfe::SdlRender3D* r) {
+  if (mp.upgrades_step && app.pending() == 0) {
+    mech3::PauseState& pause = mech3::states().pause;
+    if (mp.upgrades_step == 1 && app.current() == &pause) {
+      auto* p = dynamic_cast<mech3::PauseScreen*>(engine.screen_of(pause.screen_));
+      if (p) p->on_button(mech3::PauseScreen::kOptions, 0, 0), mp.upgrades_step = 2;
+    } else if (mp.upgrades_step == 2 && app.current() != &pause) {
+      mp.upgrades_step = 0;
+      if (const zgame::Handle u = mech3::options_upgrades_state()) engine.push_state(u, 0);
+    } else if (app.current() != &pause && app.current() != &mech3::states().core) {
+      mp.upgrades_step = 0;  // the mission left meanwhile
+    }
+  }
+  const int counted = mp.in_mission ? mp.mission_frames : mp.game_frames;
+  if (mp.open_at > 0 && counted >= mp.open_at && !menu.is_open()) {
+    mp.open_at = 0;
+    menu.show();
+    std::printf("mw3: menu: opened at game frame %d (MW3_MENU_AT)\n", mp.game_frames);
+    menu_keys(menu, mp.keys);
+  }
+  if (mp.at_notice && mp.notice_said && !menu.is_open()) {
+    mp.at_notice = false;
+    std::printf("mw3: menu: its keys pressed at the update notice (MW3_MENU_AT)\n");  // before: the prompt says itself
+    for (const bool down : {true, false}) {  // the menu's keys, as a player presses them: the waiting prompt opens
+      SDL_Event ev{};
+      ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+      ev.key.scancode = SDL_SCANCODE_F1, ev.key.key = SDLK_F1, ev.key.mod = rekit::sdl::GameMenu::keys(), ev.key.down = down;
+      menu.event(ev);
+    }
+    menu_keys(menu, mp.keys);
+  }
+  if (!r || !mp.held || engine.run_while_inactive()) return;
+  if (SDL_GetTicks() - mp.last_present_ms < 16) return;
+  ++mp.menu_frames;
+  for (MenuPause::Timed& k : mp.timed_keys)
+    if (!k.done && mp.menu_frames >= k.frame) {
+      k.done = true;
+      std::printf("mw3: menu: keys %s at its frame %d (MW3_MENU_KEYS)\n", k.what.c_str(), mp.menu_frames);
+      menu_keys(menu, k.what);
+    }
+  bool shots_left = false;
+  for (MenuPause::Timed& t : mp.shots) {
+    if (!t.done && mp.menu_frames >= t.frame && !shots_left) {
+      t.done = true;
+      r->capture_next(t.what.c_str());
+      std::printf("mw3: menu: wrote %s\n", t.what.c_str());
+    }
+    shots_left = shots_left || !t.done;
+  }
+  r->present();
+  if (mp.close_after && !mp.shots.empty() && !shots_left) {
+    mp.close_after = false;
+    menu.hide();
+  }
+}
+
 int run(const Args& a, platform::VideoForWindows* vfw) {
   sdlfe::SdlWindow window;
+  if (a.watch.benchmark_run &&
+      !window.open_benchmark(a.win_w, a.win_h, a.watch.benchmark_window_mode != "windowed"))
+    throw std::runtime_error(std::string("could not open benchmark window: ") + SDL_GetError());
   if (a.backend == sdlfe::RendererBackend::sdl &&
       (a.quality.antialiasing != "off" || a.quality.anisotropy != "1" || !a.cc_assets.empty()))
     return std::fprintf(stderr, "mw3: Core Critical options require a Core Critical Vulkan backend\n"), 1;
+  if (a.watch.benchmark_run)
+    std::printf("mw3: benchmark window shown at %lld ms since process start\n",
+                platform::loading::since_process_start_ms());
   auto environment_phase = std::make_unique<platform::loading::Phase>("environment-pack-registration");
   auto selected_assets = a.cc_assets;
   if (!selected_assets.environment_packs.empty())
@@ -1458,17 +2759,36 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   auto renderer_phase = std::make_unique<platform::loading::Phase>("window-renderer-init");
   if (!window.init(a.hidden, a.launcher_window, a.backend, a.quality,
                    selected_assets)) {
+    if (a.watch.benchmark_run)
+      throw std::runtime_error("could not initialize the benchmark window or Vulkan renderer");
     // The reason is in the line before this (SdlWindow::init).
-    sdlfe::fatal_box(std::string("MechWarrior 3 could not open its window or graphics (Vulkan on Linux): ") + SDL_GetError(), a.hidden);
+    // Ours (docs/linux.md, Vulkan): SDL's words, then what to install when Vulkan is what is missing.
+    const std::string why = SDL_GetError();
+    const std::string help = sdlfe::vulkan_help(sdlfe::vulkan_check());
+    sdlfe::fatal_box(std::string("MechWarrior 3 could not open its window or graphics (Vulkan on Linux): ") + why +
+                         (help.empty() ? "" : "\n\n" + help),
+                     a.hidden);
     return 1;
   }
   renderer_phase.reset();
   if (auto* r = window.render()) input.set_headlight_wheel(r->headlight_wheel_mask());
   sdlfe::LoadingDisplay loading_display(window.sdl(), &input, a.hidden);
   sdlfe::SdlForceDevice force([&input] { return input.joystick(); });  // FIX (A): IFORCE2 as rumble (sdl_force.h)
+  // Ours (issue #22): RUMBLE switched on the game options plays again what is playing, or stops it.
+  upgrades::rumble::changed() = [&force] { force.refresh(); };
+  struct RumbleUnhook {
+    ~RumbleUnhook() { upgrades::rumble::changed() = nullptr; }
+  } rumble_unhook;
   input.window = window.sdl();
   int focus_at = 0, focus_passes = 0;  // MW3_FOCUS_AT (checks)
   input.shape = &window.shape();       // any_resolution: the frame's rect, not 640 (sdl_fit.h)
+  // Ours (issue #15): RAW MOUSE, the game options' (zfix raw_mouse); on the
+  // Mac its counts from GCMouse (sdl_rawmouse.h), not in a hidden run, whose
+  // motion is the checks' own SDL events.
+  input.raw_mouse = [] { return zfix::options().raw_mouse; };
+#if defined(__APPLE__)
+  if (!a.hidden && sdlfe::raw_mouse_start()) input.raw_counts = sdlfe::raw_mouse_take;
+#endif
   // The MODS screen's ADD MOD (ours, mods_menu.h): SDL's pickers, their
   // answer handed to the screen (it may come on another thread); the mods
   // folder in the system's file browser; which game, when a mod cannot tell.
@@ -1483,8 +2803,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       if (!scripted.empty()) return mech3::mods_menu_picked(scripted);
       auto done = [](void*, const char* const* list, int) { mech3::mods_menu_picked(list && list[0] ? list[0] : ""); };
       static const SDL_DialogFileFilter filters[] = {{"Mods (.zip, .7z, .rar), mech loadouts (.m3c)", "zip;7z;rar;m3c"}};
-      if (folder) SDL_ShowOpenFolderDialog(done, nullptr, parent, nullptr, false);
-      else SDL_ShowOpenFileDialog(done, nullptr, parent, filters, 1, nullptr, false);
+      sdlfe::open_picker({folder ? sdlfe::PickerKind::kOpenFolder : sdlfe::PickerKind::kOpenFile, done, nullptr, parent, filters, 1});
     };
     // EXPORT: the system's save box in the player's documents, the mod's
     // "<name> <version>.zip" offered.
@@ -1497,7 +2816,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       const char* docs = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
       static std::string start;
       start = docs ? (std::filesystem::path(docs) / file_name).string() : file_name;
-      SDL_ShowSaveFileDialog(done, nullptr, parent, filters, 1, start.c_str());
+      sdlfe::open_picker({sdlfe::PickerKind::kSaveFile, done, nullptr, parent, filters, 1, start.c_str()});
     };
     mp.open_folder = [](const std::string& dir) { return sdlfe::open_folder(dir); };
     // --pick: no box, this game; else unset, and MODS asks in the game's own box (W16).
@@ -1506,7 +2825,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   window.set_auto_size(!a.window_given);
   // Fullscreen by default (ours): the desktop's size, the frame fitted in it
   // (sdl_fit.h). Checks and shots stay in a window.
-  window.set_fullscreen(!a.windowed && !a.window_given && !a.hidden && a.frames == 0 && a.chain.empty() && a.modes.empty());
+  window.set_fullscreen(a.watch.benchmark_run
+      ? a.watch.benchmark_window_mode != "windowed"
+      : !a.windowed && !a.window_given && !a.hidden && a.frames == 0 && a.chain.empty() && a.modes.empty());
   // FIX (B): a first start's mission at the desktop's size; checks and shots keep 640x480.
   // MW3_FIRST_START=1 keeps it on in a check (sdl_first_start_takes_the_desktop).
   const bool play_run_size = (!a.hidden && a.frames == 0 && a.chain.empty() && a.modes.empty()) ||
@@ -1517,7 +2838,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   window.set_first_start_desktop(play_run_size || replay3d);
   // FIX (B): the launcher passes its resolution as --window WxH; a play run's frame (the menus'
   // canvas and the mission) follows it rather than a saved or desktop size (resolution.md).
-  if (play_run_size && a.window_given && a.win_w > 0 && a.win_h > 0)
+  if ((a.watch.benchmark_run || (play_run_size && a.window_given)) && a.win_w > 0 && a.win_h > 0)
     window.set_launch_size(a.win_w, a.win_h);
   sdlfe::SdlZinHost zin_host(&input);
   sdlfe::FrontendInputLifetime input_lifetime(zin_host);
@@ -1531,6 +2852,10 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   // A network run's frames keep the wall clock too: the peers' packets come in
   // real time, and a build that draws fast ran its game clock far ahead of them.
   clock.paced = clock.frame_ms > 0 && (a.net_host || !a.net_join.empty() || a.net_port >= 0 || !a.net_lan.empty() || a.net_soak);
+  if (!a.step_log.empty() && !mech3::step_log_open(a.step_log)) {
+    std::fprintf(stderr, "mw3: --step-log: cannot write %s\n", a.step_log.c_str());
+    return 1;
+  }
   // --seed: every srand(time()) takes N instead (with --frame-ms a run repeats).
   if (a.seed >= 0) {
     crt::rand_fixed_seed() = static_cast<uint32_t>(a.seed);
@@ -1549,7 +2874,22 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   sound_clock.c = &movie_clock;
   const bool stepped = !a.movie.empty() && a.nosound;
   sdlfe::SdlAlert alert(window.sdl(), a.hidden);
-  sdlfe::SdlScreen2D screen(window.render(), a.hud, window.sdl(), &window.shape());
+  // MW3_R3D_RECORD=<file>:<from>:<to> (ours, checks): presents [from, to) of what the game hands the renderer,
+  // written for replay into another (platform/render_record.h; the browser's renderer compared, docs/web-trial.md).
+  std::unique_ptr<platform::RecordingRender3D> r3d_record;
+  if (const char* rec = std::getenv("MW3_R3D_RECORD")) {
+    const std::string spec = rec;
+    const size_t c1 = spec.rfind(':', spec.rfind(':') - 1), c2 = spec.rfind(':');
+    if (c1 != std::string::npos && c2 != std::string::npos && c1 < c2) {
+      r3d_record = std::make_unique<platform::RecordingRender3D>(window.render(), spec.substr(0, c1),
+                                                                 std::atoi(spec.c_str() + c1 + 1), std::atoi(spec.c_str() + c2 + 1));
+      std::printf("mw3: recording the renderer's calls to %s\n", spec.substr(0, c1).c_str());
+    }
+  }
+  platform::Render3D* const render3d = r3d_record ? static_cast<platform::Render3D*>(r3d_record.get()) : window.render();
+  // Ours: the screen takes the frame renderer itself (Core Critical's HUD, menu background and editor calls), so the
+  // recording holds the game's calls, not the screen's present.
+  sdlfe::SdlScreen2D screen(window.render(), a.hud, window.sdl(), &window.shape(), a.hud_selection);
   std::unique_ptr<platform::SoundOutput> sound;
   if (a.nosound) {
     auto silent = std::make_unique<platform::SilentSoundOutput>();
@@ -1557,13 +2897,16 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     sound = std::move(silent);
   }
   else sound = std::make_unique<sdlfe::SdlSoundOutput>();
-  sdlfe::SdlMusicOutput music;
+  // Ours: --nosound means no audio device for the music too, as for the sounds; so does a run no player is at
+  // (pointer_hands_off.h). Its requests are kept (platform::SilentMusicOutput); a player's run is unchanged.
+  const std::unique_ptr<platform::MusicOutput> music = sdlfe::music_output_for(a.nosound, platform::pointer_hands_off());
   mech3::MountFiles files;
 
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.input = &input, p.force = &force, p.vfw = vfw, p.sound = sound.get();
+  p.hd_movies = a.hd_movies;
   if (stepped) p.movie_clock = &movie_clock;
-  p.music = &music, p.files = &files, p.render = window.render(), p.screen = &screen;
+  p.music = music.get(), p.files = &files, p.render = render3d, p.screen = &screen;
   p.window_width = a.win_w, p.window_height = a.win_h;
   // The registry's keys as a file in the write dir (docs/settings.md).
   platform::RegFile settings(a.write_dir.empty() ? std::string() : a.write_dir + "/settings.reg");
@@ -1578,6 +2921,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     o.bind = a.net_bind;
     o.port = static_cast<uint16_t>(a.net_port >= 0 ? a.net_port : sdlfe::kDefaultPort);
     o.discovery_port = a.net_discovery;
+    o.dedicated_client = true;
     menu_net = std::make_unique<sdlfe::EnetTransport>(o);
     if (!menu_net->ok()) {
       o.port = 0;
@@ -1652,7 +2996,8 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     screen.in_mission = [&input] { return input.in_mission && input.in_mission(); };
     // Ours (#289): the 3D replay's mouse is the viewer's (clicks pick mechs,
     // the seek bar), never the mission's, so it is left free as the editor's.
-    input.pointer_free = [replay = !a.watch.replay3d_path.empty()] {
+    // Ours (#529): a watched arena match's too, for its spectator camera.
+    input.pointer_free = [replay = !a.watch.replay3d_path.empty() || watched_arena(a)] {
       return replay || mech3::editor_state().active != 0;
     };
     // FIX (A), playtest W4 (sdl_focus.h): a shown window's real focus; the mouse is held only when it is ours.
@@ -1688,13 +3033,41 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
                   (unsigned long long)SDL_GetPerformanceFrequency());
       std::fflush(stdout);
     }
+    // #521: the minute health line and health events for playtest reports,
+    // always on. Per frame it is one clock read and a ring write; a line is
+    // printed once a minute of play, never per frame.
+    // Test switch (spec section 4): one stall of this many ms, 30 s into the first mission.
+    const int test_stall_ms = [] {
+      const char* v = std::getenv("MW3_TEST_STALL_MS");
+      return v ? std::max(0, std::atoi(v)) : 0;
+    }();
+    if (test_stall_ms) std::printf("mw3: test switch MW3_TEST_STALL_MS=%d\n", test_stall_ms);
+    sdlfe::HealthHooks health_hooks;
+    health_hooks.now = [] { return sdlfe::process_seconds(); };
+    health_hooks.in_mission = [&input] { return input.in_mission && input.in_mission(); };
+    health_hooks.window_ready = [&window, hidden = a.hidden] {
+      return hidden || !(SDL_GetWindowFlags(window.sdl()) & SDL_WINDOW_HIDDEN);
+    };
+    health_hooks.print_display_header = [&window, hidden = a.hidden] { print_display_header(window, hidden); };
+    health_hooks.renderer = [&window](sdlfe::HealthSnapshot& s) {
+      return window.render() && window.render()->health(s);
+    };
+    health_hooks.ram_mib = [] { return uint64_t(sdlfe::resident_kb() / 1024); };
+    health_hooks.stall = [](int ms) { SDL_Delay(Uint32(ms)); };
+    health_hooks.print = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
+    health_hooks.flush = [] { std::fflush(stdout); };
+    sdlfe::HealthReporter health(std::move(health_hooks), test_stall_ms);
+    auto report_health = [&health](bool drew_scene) { health.frame(drew_scene); };
     uint64_t frame_last = 0;
     auto record_frame_time = [&](int frame) {
-      if (a.frame_times <= 0 || frame < a.frame_times) return;
+      if (a.frame_times <= 0 || frame < a.frame_times) return false;
       const uint64_t now = SDL_GetPerformanceCounter();
       if (benchmark_timestamps) frame_timestamps.push_back({frame,now});
       if (frame_last) frame_ms.push_back(static_cast<double>(now - frame_last) * 1000.0 / SDL_GetPerformanceFrequency());
       frame_last = now;
+      if (auto* rec = cc_mw3_re::frame_trace::active_recorder())
+        cc_mw3_re::frame_trace::record_clock_calibration(rec, now, SDL_GetPerformanceFrequency());
+      return true;
     };
     sdlfe::LightSimulationTrace light_trace(
         a.frames, !a.mission.empty() && !a.fly && !a.shot_any);
@@ -1774,14 +3147,18 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           return zin::command(cmd) | (s_fire && cmd == 0x3d ? 1u : 0u);
         };
       // --net-drive SEED (ours, the soak test's): the pilot's commands a pattern
-      // from the first Core frame on (app_mech.h).
+      // from the first Core frame on (app_mech.h), timed by the mission's clock
+      // (2026-11-29: by the wall's, a loaded machine fired fewer game seconds).
       static double s_drive_from = -1;
+      static float s_drive_clock = 0;
       static uint32_t s_drive_seed = 0;
       if (a.net_drive >= 0) {
         s_drive_seed = static_cast<uint32_t>(a.net_drive);
         mech3::controls_calls().command = [](int cmd) {
           if (s_drive_from < 0) return zin::command(cmd);
-          return zin::command(cmd) | mech3::program_net_drive(cmd, SDL_GetTicks() / 1000.0 - s_drive_from, s_drive_seed);
+          const float c = mech3::missions().clock;
+          return zin::command(cmd) |
+                 mech3::program_net_drive(cmd, mech3::missions().clock_down ? s_drive_clock - c : c - s_drive_clock, s_drive_seed);
         };
       }
       bool net_core = false, net_over = false;
@@ -1795,6 +3172,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           net_core = true;
           s_drive_from = SDL_GetTicks() / 1000.0;
           sdlfe::start_watch_clock(a.watch, a.net_minutes);  // --net-minutes, or --arena's (ours, #287)
+          s_drive_clock = mech3::missions().clock;
         }
         // --net-drive: a kill staged on the pilot every two minutes, from a
         // minute in, staggered by the seed (the scores' traffic, the respawn).
@@ -1855,9 +3233,26 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         }
         // Counted from the first frame with the scene: then every frame shown
         // (the pause and end screens draw none, and --frames must still end the run).
-        if (!a.shot_any && !engine.drew_scene() && shots == 0) return;
+        report_health(engine.drew_scene());
+        if (!a.shot_any && !engine.drew_scene() && shots == 0) {
+          if (auto* rec = cc_mw3_re::frame_trace::active_recorder()) {
+            rec->record_instant(cc_mw3_re::frame_trace::EventKind::Marker,
+                                cc_mw3_re::frame_trace::EventStatus::Skipped,
+                                cc_mw3_re::frame_trace::kPresentLaunchPath, 0u);
+          }
+          return;
+        }
         ++shots;
-        record_frame_time(shots);
+        const bool sampled_frame_time = record_frame_time(shots);
+        if (auto* rec = cc_mw3_re::frame_trace::active_recorder()) {
+          const std::uint32_t kind_bits =
+              cc_mw3_re::frame_trace::kPresentLaunchPath |
+              (app.current() == &mech3::states().core ? cc_mw3_re::frame_trace::kPresentCoreBit : 0u) |
+              (sampled_frame_time ? cc_mw3_re::frame_trace::kPresentFrameTimeBit : 0u);
+          rec->record_instant(cc_mw3_re::frame_trace::EventKind::Marker,
+                              cc_mw3_re::frame_trace::EventStatus::Ok, kind_bits,
+                              static_cast<std::uint32_t>(shots));
+        }
         // --vehicle-ahead (ours, for checking a vehicle up close: its shadow, its model, its weapons).
         static void* held = nullptr;
         static float held_at[3];
@@ -2077,8 +3472,18 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     if (!debug && !launch)
       engine.on_present = [&](int) {
         ++menu_frames;
+        report_health(engine.drew_scene());
         if (app.current() == &mech3::states().main) sdlfe::mark_menu_ready();
-        record_frame_time(menu_frames);
+        const bool sampled_frame_time = record_frame_time(menu_frames);
+        if (auto* rec = cc_mw3_re::frame_trace::active_recorder()) {
+          const std::uint32_t kind_bits =
+              cc_mw3_re::frame_trace::kPresentMenuPath |
+              (app.current() == &mech3::states().core ? cc_mw3_re::frame_trace::kPresentCoreBit : 0u) |
+              (sampled_frame_time ? cc_mw3_re::frame_trace::kPresentFrameTimeBit : 0u);
+          rec->record_instant(cc_mw3_re::frame_trace::EventKind::Marker,
+                              cc_mw3_re::frame_trace::EventStatus::Ok, kind_bits,
+                              static_cast<std::uint32_t>(menu_frames));
+        }
         if (chain) chain->frame();
         if (modes) modes->frame();
         auto key = [&](int dik, bool down) {
@@ -2362,6 +3767,43 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         return true;
       };
       if (a.restarted) app.lobby_flow_ = 1;  // ours (sdl_restart.h): the program's own start again, no intro movies
+      if (mech3::launcher_run().enabled) {
+        mech3::launcher_run().select = [&app, wd = a.write_dir](mech3::LauncherRun::Mode mode) {
+          const bool ia = mode == mech3::LauncherRun::kInstantAction;
+          const bool mp = mode == mech3::LauncherRun::kMultiplayer;
+          const std::string id = ia ? mech3::kIaEntry : mp ? mech3::kMpEntry : "";
+          std::vector<std::string> wanted;
+          if (!id.empty()) {
+            std::string why;
+            wanted = mech3::launcher_mode_mounts(wd, id, why);
+            if (!why.empty())
+              std::printf("mw3: launcher mode %s: %s; opening plain instead\n", id.c_str(), why.c_str());
+          }
+          if (!mech3::launcher_mode_restart(mech3::launcher_run().mounted, wanted)) {
+            // Empty ticks use the main game's pilots, just as a plain start does.
+            mech3::launcher_select_pilots(app.engine(), wanted.empty() ? "" : id);
+            return false;
+          }
+          sdlfe::RestartTo to;
+          to.launcher_stock = wanted.empty();
+          if (wanted.empty()) {
+            to.open_ia = ia;
+            to.open_mp = mp;
+          } else {
+            to.entry = id;
+            to.screen = ia ? sdlfe::RestartTo::kInstantAction : sdlfe::RestartTo::kMultiplayer;
+          }
+          to.open_campaign = mode == mech3::LauncherRun::kCampaign;
+          to.open_training = mode == mech3::LauncherRun::kTraining;
+          std::printf("mw3: launcher mode %s: starting again with %zu mods\n",
+                      id.empty() ? "stock" : id.c_str(), wanted.size());
+          sdlfe::restart_ask(to);
+          app.replace(app.state(4), 0);
+          return true;
+        };
+      }
+      if (a.open_training) app.set_reopen_training(1);
+      mech3::launcher_run().open_campaign = a.open_campaign;
       // Ours (upgrades/mods/entry_run.h): the entry left: the game closed as QUIT closes it, then started again on MODS.
       if (mech3::entry_run().screen != mech3::EntryRun::kNone)
         mech3::entry_run().leave = [&app] {
@@ -2387,6 +3829,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::printf("mw3: Instant Action's MODS: starting again %s%s%s\n", into_entry ? "into entry ia" : "plain, on Instant Action",
                     pilot.empty() ? "" : ", pilot ", pilot.c_str());
         sdlfe::RestartTo to;
+        to.launcher_stock = mech3::launcher_run().enabled && !into_entry;
         to.pilot = pilot;
         if (into_entry) to.entry = mech3::kIaEntry, to.screen = sdlfe::RestartTo::kInstantAction;
         else to.open_ia = true;
@@ -2399,6 +3842,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::printf("mw3: multiplayer's MODS: starting again %s%s%s\n", into_entry ? "into entry mp" : "plain, on multiplayer",
                     pilot.empty() ? "" : ", pilot ", pilot.c_str());
         sdlfe::RestartTo to;
+        to.launcher_stock = mech3::launcher_run().enabled && !into_entry;
         to.pilot = pilot;
         if (into_entry) to.entry = mech3::kMpEntry, to.screen = sdlfe::RestartTo::kMultiplayer;
         else to.open_mp = true;
@@ -2480,32 +3924,78 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           try {
             r->detach_editor();
           } catch (...) {
-            std::fprintf(stderr, "mw3: editor detach failed; terminating before CPU owner destruction\n");
-            std::fflush(stderr);
+            sdlfe::log::line(sdlfe::log::Level::error,
+                             "mw3: editor detach failed; terminating before CPU owner destruction\n");
+            sdlfe::log::drain();  // into mw3.log before _Exit (log.h)
             std::_Exit(3);
           }
         }
-      } overlay_off{window.render()};
-      if (window.render()) window.render()->attach_editor(&editor_source);
+      } overlay_off{a.watch.benchmark_run ? nullptr : window.render()};
+      if (overlay_off.r) overlay_off.r->attach_editor(&editor_source);
       sdlfe::SdlPump pump(&input, &app);
+      // Ours: the setup menu inside the game (rekit/sdl/game_menu.h; docs/in-game-menu.md), over every screen.
+      // It sees each event first and hands the game's on (the editor's ImGui, then zInput).
+      MenuPause menu_pause;
+      rekit::sdl::GameMenu game_menu(menu_hooks(a, app, engine, window, input, sound.get(), pump, menu_pause),
+                                     menu_theme());
+      menu_pause.menu = &game_menu;
+      // Core Critical: the menu draws only through the SDL GPU renderer's layer (SdlRender3D::set_layer and
+      // before_present). Core Critical's Vulkan renderer has no such layer yet, so there the menu would pause the
+      // game with nothing on screen. Until it can draw there, the menu stays off: its keys and the checks' MW3_MENU_*
+      // switches reach the game as before. Issue #847 tracks drawing it on Vulkan.
+      const bool menu_can_draw = dynamic_cast<sdlfe::SdlRender3D*>(window.render()) != nullptr;
+      if (const char* at = menu_can_draw ? SDL_getenv("MW3_MENU_AT") : nullptr) {  // checks (MenuPause)
+        menu_pause.open_at = std::atoi(at);
+        menu_pause.at_notice = std::strncmp(at, "notice", 6) == 0;
+        if (const char* c = std::strchr(at, ':')) menu_pause.keys = c + 1;
+        const char* in = SDL_getenv("MW3_MENU_IN_MISSION");
+        menu_pause.in_mission = in && std::strcmp(in, "1") == 0;
+      }
+      {
+        const char* after = SDL_getenv("MW3_MENU_SHOT_AFTER");
+        menu_pause.shots = timed_list(SDL_getenv("MW3_MENU_SHOT"), after ? std::max(1, std::atoi(after)) : 10);
+        menu_pause.timed_keys = timed_list(SDL_getenv("MW3_MENU_KEYS"), 1);
+        const char* close = SDL_getenv("MW3_MENU_CLOSE");
+        menu_pause.close_after = close && std::strcmp(close, "1") == 0;
+      }
+      // The editor first (ours; not in a benchmark, which has none attached), then the menu.
       pump.overlay_event = [&](const SDL_Event& e) {
-        if (auto* editor = editor_source.acquire_if_active()) return editor->event(e);
-        return false;
+        if (!a.watch.benchmark_run)
+          if (auto* editor = editor_source.acquire_if_active(); editor && editor->event(e)) return true;
+        if (!menu_can_draw) return false;  // the pump hands the event to the game
+        game_menu.event(e);
+        return true;  // the menu delivered the game's (menu_hooks' deliver)
       };
+      pump.hold_inactive = [&] { return menu_pause.held; };
+      input.menu_up = [&] { return game_menu.is_open(); };
+      if (auto* r = dynamic_cast<sdlfe::SdlRender3D*>(window.render()))
+        r->before_present = [&, r] {
+          r->clear_layer();
+          menu_pause.last_present_ms = SDL_GetTicks();
+          if (!menu_pause.held || engine.run_while_inactive()) {
+            ++menu_pause.game_frames;
+            if (menu_pause.say_next_dt && !game_menu.is_open()) {
+              menu_pause.say_next_dt = false;
+              std::printf("mw3: menu: the first frame after it: a step of %.3f s\n", ztimer::state().dt);
+            }
+            if (app.current() == &mech3::states().core) ++menu_pause.mission_frames;
+          }
+          game_menu.frame();  // the menu or its hint into the layer (hooks.draw)
+        };
       if (clock.frame_ms || g_net_pass)
         pump.each_pass = [&] {
           if (clock.frame_ms) clock.frame();
           if (g_net_pass) g_net_pass();
         };
       // Ours: Alt+Enter, and the game's sounds silent while the window is away.
-      pump.toggle_fullscreen = [&] { window.switch_fullscreen(!window.fullscreen()); };
+      if (!a.watch.benchmark_run) pump.toggle_fullscreen = [&] { window.switch_fullscreen(!window.fullscreen()); };
       if (auto* s = dynamic_cast<sdlfe::SdlSoundOutput*>(sound.get())) pump.focus_changed = [s](bool on) { s->set_focused(on); };
       if (!debug && !launch && (a.frames > 0 || !a.shot.empty()))
         pump.should_quit = [&] { return (a.frames > 0 && menu_frames >= a.frames) || (!a.shot.empty() && menu_frames > a.shot_frame); };
       if (launch) pump.should_quit = [&] { return launch_done; };
       if (chain) pump.should_quit = [&] { return chain->done(); };
       if (modes) pump.should_quit = [&] { return modes->done(); };
-      pump.stays_active = a.frames > 0 || !a.shot.empty() || chain || modes;  // a check: no pause for focus
+      pump.stays_active = a.watch.benchmark_run || a.frames > 0 || !a.shot.empty() || chain || modes;  // a check: no pause for focus
       // MW3_FOCUS_LOST_AT=N (checks): the window's focus lost at the pump's
       // Nth pass, as when another app is in front.
       if (focus_at > 0) {
@@ -2543,30 +4033,94 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           std::printf("mw3: editor up (MW3_EDITOR_AT)\n");
         };
       }
+      // The setup menu over a paused game: the game draws nothing then, so the frame it last showed is shown again
+      // with the menu over it, about 60 times a second (the app's idle wait shortened while it is up). In a network
+      // game the game runs on (run_while_inactive) and draws its own frames.
+      {
+        auto before = pump.each_pass;
+        pump.each_pass = [&, before] {
+          if (before) before();
+          menu_pass(menu_pause, game_menu, app, engine, dynamic_cast<sdlfe::SdlRender3D*>(window.render()));
+        };
+      }
       // A quit outside the Exit state returns through ExitInstance, as the exe's WM_QUIT does,
       // and leaves the world to the process's end: stop_game after zSound's shutdown freed
       // the sounds the world's nodes still held (the exit's SIGTRAP, docs/program.md).
-      if (!sdlfe::watch_attach(a.watch, pump, window.render())) return 2;  // --replay3d's view (ours, #289)
+      if (!sdlfe::watch_attach(a.watch, pump, window.render(), window.sdl(), a.hidden)) return 2;  // --replay3d's view (ours, #289), the arena's camera (#529)
+      struct WatchDetach {
+        sdlfe::SdlPump& pump;
+        ~WatchDetach() { sdlfe::watch_detach(pump); }
+      } watch_detach{pump};
+      // Ours (#781): excluded launch modes retain their existing interceptors and clocks.
+      std::unique_ptr<sdlfe::PhotoModeView> photo_view;
+      if (sdlfe::photo_launch_allowed(a.watch, a.net_host, a.net_join)) {
+        photo_view = std::make_unique<sdlfe::PhotoModeView>(engine, input, *window.render(), a.write_dir);
+        pump.intercept = [&](const SDL_Event& event) { return photo_view->handle(event); };
+        pump.photo_idle = [&] { photo_view->update(); };
+        engine.photo_pre_present = [&] { photo_view->pre_present(); };
+      }
+      // The interceptor above refers to photo_view, which is destroyed right after this
+      // guard; clear it here too so no late event can reach a destroyed controller.
+      struct PhotoDetach {
+        mech3::GameEngine& engine;
+        sdlfe::SdlPump& pump;
+        bool attached;
+        ~PhotoDetach() {
+          engine.photo_pre_present = {};
+          pump.photo_idle = {};
+          if (attached) pump.intercept = nullptr;
+        }
+      } photo_detach{engine, pump, photo_view != nullptr};
+      auto* strict_run = a.watch.benchmark_run && a.watch.benchmark_run->strict()
+          ? a.watch.benchmark_run.get() : nullptr;
+      const auto wait_for_strict_shutdown = [&] {
+        if (!strict_run) return;
+        const auto frame = strict_run->next_frame(0);
+        try {
+          if (window.render()->wait_benchmark_idle()) return;
+          strict_run->invalidate(frame, "timed out draining strict worker on exit");
+        } catch (const std::exception& error) {
+          strict_run->invalidate(frame, error.what());
+        } catch (...) {
+          strict_run->invalidate(frame, "strict worker threw a non-standard exception on exit");
+        }
+        try {
+          strict_run->write_results();
+        } catch (const std::exception& error) {
+          std::fprintf(stderr, "mw3: benchmark output failed: %s\n", error.what());
+        }
+        // Cleanup could join a stuck worker or rethrow its stored failure.
+        // Leave renderer resources to process teardown.
+        std::fflush(stdout);
+        std::fflush(stderr);
+        sdlfe::log::drain();  // the last lines into mw3.log before _Exit (log.h)
+        std::_Exit(1);
+      };
       try {
         result = app.run(pump);
       } catch (...) {
         // Report before OverlayOff and the renderer owners unwind. Their
         // cleanup may encounter the same stored worker failure.
         log_loop_exception(std::current_exception());
+        wait_for_strict_shutdown();
         throw;
       }
       // An arena match that could not start exits 1 (arena.h, Result::failed).
       if (result == 0 && !a.watch.arena_path.empty() && mech3::arena::arena_result().failed) result = 1;
-      sdlfe::watch_detach(pump);
-      window.render()->drain();
+      if (strict_run) wait_for_strict_shutdown();
+      else window.render()->drain();
+      if (a.watch.benchmark_run) window.render()->benchmark_finish();
+      // The menu's hook goes before the menu it calls (upstream's reset after the run).
+      if (auto* r = dynamic_cast<sdlfe::SdlRender3D*>(window.render())) r->before_present = nullptr, r->clear_layer();
       if (!frame_ms.empty()) {  // --frame-times: the frames' wall times
         std::vector<double> s = frame_ms;
         std::sort(s.begin(), s.end());
         double sum = 0;
         for (double v : s) sum += v;
-        auto at = [&](double q) { return s[std::min(s.size() - 1, static_cast<size_t>(q * s.size()))]; };
+        // The one percentile rule the arena benchmark and the health line use (#521).
+        auto at = [&](std::size_t percent) { return sdlfe::nearest_rank(s, percent); };
         std::printf("mw3: frame times over %zu frames: mean %.4f ms, median %.4f, p95 %.4f, p99 %.4f, max %.4f\n",
-                    s.size(), sum / s.size(), at(0.5), at(0.95), at(0.99), s.back());
+                    s.size(), sum / s.size(), at(50), at(95), at(99), s.back());
       }
     }
     light_trace.finish();

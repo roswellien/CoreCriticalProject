@@ -4,6 +4,7 @@
 #include "mech3/mission.h"
 #include "mech3/mods.h"
 
+#include <algorithm>
 #include <cctype>
 #include <iterator>
 #include <cstdio>
@@ -33,6 +34,7 @@ uint8_t g_lobby_back = 0;   // [0x006099c8]
 namespace {
 constexpr uint32_t kModsMark = 0x53444f4d;  // "MODS": our block in a player's lobby data (the mods check)
 constexpr uint32_t kUpgradesMark = 0x52475055;  // "UPGR": after it, the Upgrades page's five as bits (1.1.0 on)
+constexpr uint32_t kSkinSelectionMark = 0x314e4b53u;  // SKN1, per-mech appearance
 LobbyScreen* g_lobby = nullptr;  // [0x006099d4]
 int32_t g_order_next = 1;        // [0x005e7920]
 
@@ -43,6 +45,74 @@ void set_labels(ztwod::Control& c, const char* text) {  // 0x00495240
 void set_enabled(ztwod::Control& c, int32_t on) {
   c.enabled = on;
   c.refresh();  // +0x80
+}
+
+bool dedicated_lobby() { return znet::is_dedicated_session(); }
+
+void add_dedicated_player(uint32_t id, uint32_t, bool, const char* name, void*) {
+  MultiplayerGame* g = g_lobby ? g_lobby->game : nullptr;
+  if (!g) return;
+  auto p = std::make_unique<LobbyPlayer>();
+  p->id = id, p->team = 0, p->host = 0, p->name = name ? name : "";
+  p->skin = 0, p->state = 0;
+  if (!g_lobby->keep_order) p->order = g_order_next++;
+  auto line = std::make_unique<ScoreLine>();
+  line->kind = 1;
+  p->score = line.get();
+  g->score_lines.push_back(std::move(line));
+  g->lobby_players.push_back(std::move(p));
+}
+
+void restore_lobby_controls(LobbyScreen& lobby) {
+  set_enabled(lobby.cancel_btn, 1);
+  set_enabled(lobby.chat_edit, 1);
+  set_enabled(lobby.chat_team, 1);
+  for (CycleButton* c : {static_cast<CycleButton*>(&lobby.worlds), &lobby.kills_list,
+                         &lobby.time_list, &lobby.weight_list}) {
+    set_enabled(*c, 1);
+  }
+}
+
+void apply_dedicated_controls(LobbyScreen& lobby) {
+  for (CycleButton* c : {static_cast<CycleButton*>(&lobby.worlds), &lobby.kills_list,
+                         &lobby.time_list, &lobby.weight_list}) {
+    c->set_arrows(0, 0);
+    set_enabled(*c, 0);
+  }
+  for (ztwod::Control* c : std::initializer_list<ztwod::Control*>{
+           &lobby.regen_box, &lobby.mobile_box, &lobby.stock_box, &lobby.ammo_box,
+           &lobby.select_box, &lobby.lock_btn, &lobby.join_team_btn, &lobby.remove_team_btn,
+           &lobby.kick_btn, &lobby.new_team_btn, &lobby.pick_skin_btn, &lobby.kick2_btn,
+           &lobby.mechlab_btn, &lobby.start_btn, &lobby.ready_box, &lobby.chat_edit,
+           &lobby.chat_team}) {
+    set_enabled(*c, 0);
+  }
+  lobby.ready_box.set_checked(0);
+  lobby.chat_team.set_checked(0);
+  lobby.chat_team.hide();
+  lobby.chat_edit.set_focus(0);
+  set_enabled(lobby.cancel_btn, 1);
+}
+
+void handle_session_lost(LobbyScreen& lobby) {
+  Engine& e = lobby.engine();
+  const bool was_dedicated = dedicated_lobby();
+  lobby.handlers(false);
+  lobby.start_pending = 0;
+  lobby.locked = 0;
+  g_lobby_dirty = 0;
+  g_lobby_back = 0;
+  if (lobby.game) lobby.game->clear_lobby();
+  lobby.players_list.empty();
+  lobby.teams_list.empty();
+  lobby.chat_edit.set_focus(0);
+  restore_lobby_controls(lobby);
+  znet::close_session();
+  lobby.cursor_obj.erase();
+  e.message_box_plain(0x30, 0x2a8,
+                      was_dedicated ? "Connection to the dedicated server was lost."
+                                    : "Connection to the multiplayer session was lost.");
+  if (lobby.state) e.multiplayer_page(lobby.state, 1, 1);
 }
 std::string lower(std::string s) {  // CString::MakeLower
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -152,7 +222,7 @@ bool LobbyScreen::upgrades_of(const std::vector<uint32_t>& d, uint32_t* bits) {
   return true;
 }
 
-bool LobbyScreen::mod_hashes_of(const std::vector<uint32_t>& d, std::vector<uint64_t>* hashes) {
+bool LobbyScreen::mod_hashes_of(const std::vector<uint32_t>& d, std::vector<uint64_t>* hashes, size_t* end) {
   hashes->clear();
   uint32_t bits = 0;
   if (!upgrades_of(d, &bits)) return false;
@@ -164,7 +234,13 @@ bool LobbyScreen::mod_hashes_of(const std::vector<uint32_t>& d, std::vector<uint
     const uint32_t len = std::min<uint32_t>(d[at++], 64);
     at += (len + 3) / 4;
   }
-  return mp_mods_each_get(d, at + 2, hashes);  // past the upgrades block's two words
+  at += 2;  // past the upgrades block's two words
+  if (!mp_mods_each_get(d, at, hashes)) return false;
+  if (end) {
+    if (d[at + 1] != hashes->size()) return false;
+    *end = at + 2 + 2 * hashes->size();
+  }
+  return true;
 }
 
 std::string LobbyScreen::mods_text(const std::vector<std::string>& names) {
@@ -180,6 +256,7 @@ LobbyScreen* lobby_screen() { return g_lobby; }
 
 // Mech3.exe 1.2 @ 0x00496880
 void WorldCycle::step(int32_t by) {
+  if (dedicated_lobby()) return;
   CycleButton::step(by);
   if (count() > 1 && index == 0) CycleButton::step(by);
 }
@@ -216,7 +293,8 @@ LobbyScreen::LobbyScreen(Engine& e, Handle s)
   for (InvertCheck* c : {&regen_box, &mobile_box, &stock_box, &ammo_box, &select_box}) c->id = id++;
   ready_box.id = 0x15;
   const bool moving = !e.fast_menu();
-  if (load_from(e.main_menu_definition(), "MULTIPLAYER_HOST_DIALOG", moving)) {
+  const bool bake_menu = bake_fast_menu();  // ours (#552): live layers only for ready HD presentation
+  if (load_from(e.main_menu_definition(), "MULTIPLAYER_HOST_DIALOG", moving || !bake_menu)) {
     zimg::Texture* img = nullptr;
     uint8_t bg_moving = 0;
     e.main_menu_background(&img, &bg_moving);
@@ -228,7 +306,7 @@ LobbyScreen::LobbyScreen(Engine& e, Handle s)
     }
     add(&background);
     bind_primitive(&lines1, "LINES1");
-    if (!moving) {
+    if (bake_menu) {
       bake();
       remove(&background);
       remove(&lines1);
@@ -254,7 +332,7 @@ LobbyScreen::LobbyScreen(Engine& e, Handle s)
     bind_button(&remove_team_btn, "REMOVE_TEAM_BUTTON");
     bind_button(&kick_btn, "KICK_PLAYER_BUTTON");
     bind_button(&new_team_btn, "NEW_TEAM_BUTTON");
-    bind_button(&pick_skin_btn, "PICK_SKIN_BUTTON");
+    if (bind_button(&pick_skin_btn, "PICK_SKIN_BUTTON")) pick_skin_btn.hide();
     bind_button(&kick2_btn, "KICK_PLAYER2_BUTTON");
     bind_button(&scores_list, "SCORES_LIST");
     bind_button(&teams_list, "TP_LIST");
@@ -299,11 +377,31 @@ void LobbyScreen::take_pilot(Handle p, MultiplayerGame* g) {
 void LobbyScreen::enter() {
   Engine& e = engine();
   if (!game) return;
+  restore_lobby_controls(*this);
   const uint32_t me = znet::local_id();
   const char* my_name = znet::player_name(me);
   set_labels(player_name, my_name && *my_name ? my_name : "Unknown");  // [0x005e56f0]
   const std::string& game_name = znet::session().desc.name;
   set_labels(session_name, game_name.empty() ? "Some Game" : game_name.c_str());  // [0x005e7c30]
+  if (dedicated_lobby()) {
+    game->clear_lobby();
+    scores(false);
+    keep_order = 0;
+    mods_checked = 0;
+    locked = 0, all_ready = 0, start_pending = 0;
+    teams_list.empty();
+    players_list.empty();
+    chat_log.clear_log();
+    chat_edit.set_text("");
+    apply_dedicated_controls(*this);
+    g_lobby_dirty = 1;
+    g_lobby_back = 0;
+    handlers(true);
+    znet::enum_players();
+    refresh_lists();
+    refresh_buttons();
+    return;
+  }
   scores(true);
   std::vector<uint32_t> data(5, 0);  // 0x0046dd90(1, 0x14)
   data[0] = 1;
@@ -377,6 +475,7 @@ void LobbyScreen::enter() {
     data.push_back(upgrades::bits());
     // Ours (mods in multiplayer): each of those mods' own hash, so a refusal names the mod.
     mp_mods_each_put(data, mods.hashes);
+    data.push_back(kSkinSelectionMark);
   }
   mods_checked = 0;
   znet::set_player_data(me, data.data(), static_cast<uint32_t>(data.size() * 4));
@@ -442,9 +541,28 @@ void LobbyScreen::enter() {
 
 // Mech3.exe 1.2 @ 0x004984e0. Ours: the host's addresses each half second.
 void LobbyScreen::update(float dt) {
+  if (znet::session().session_lost) {
+    handle_session_lost(*this);
+    return;
+  }
   if (g_lobby_back) {
     on_button(1, 0, 0);
     g_lobby_back = 0;
+    return;
+  }
+  if (dedicated_lobby()) {
+    start_pending = 0;
+    if (g_lobby_dirty) {
+      refresh_lists();
+      refresh_buttons();
+      g_lobby_dirty = 0;
+    }
+    if ((reach_timer -= dt) <= 0.0f) {
+      show_reach();
+      reach_timer = 0.5f;
+    }
+    Window::update(dt);
+    return;
   }
   if (g_lobby_dirty) {
     send_rules();
@@ -496,8 +614,10 @@ void LobbyScreen::update(float dt) {
 void LobbyScreen::on_button(int32_t id, int32_t a, int32_t b) {
   (void)a, (void)b;
   Engine& e = engine();
+  if (id != 1 && dedicated_lobby()) return;
   switch (id) {
     case 1:  // CANCEL: the handlers off, back, the network off, the records gone
+      restore_lobby_controls(*this);
       handlers(false);
       e.pop_state(1);
       e.network_set(0);
@@ -567,6 +687,17 @@ void LobbyScreen::scores(bool report) {
 void LobbyScreen::refresh_lists() {
   Engine& e = engine();
   if (!game) return;
+  if (dedicated_lobby()) {
+    game->clear_lobby();
+    all_ready = 0;
+    g_order_next = 1;
+    znet::enum_players();
+    znet::each_player(add_dedicated_player, nullptr);
+    teams_list.empty();
+    players_list.empty();
+    for (auto& p : game->lobby_players) players_list.add(p->name, p.get());
+    return;
+  }
   game->clear_lobby();
   all_ready = 1;
   g_order_next = 1;
@@ -611,7 +742,6 @@ void LobbyScreen::refresh_lists() {
     }
     players_list.add(s, p.get());
   }
-  game->slot_at(0)->skin = game->net_skin(znet::local_id()) - 1;  // 0x005a2b90
   znet::GameInfo info;
   if (znet::game_info(-1, &info) && game->lobby_players.size() != info.players) {
     znet::refresh_session();  // 0x00586e10
@@ -620,16 +750,19 @@ void LobbyScreen::refresh_lists() {
 }
 
 // Mech3.exe 1.2 @ 0x004993f0: once the options are locked, READY for a
-// player with a skin (a team in team play), MECHLAB until ready; START for
+// player placed in the match, MECHLAB until ready; START for
 // the host when everyone is; ready, the lists' choices and their buttons
 // off; NEW_TEAM for the host while there are under 8 teams.
 void LobbyScreen::refresh_buttons() {
+  if (dedicated_lobby()) {
+    apply_dedicated_controls(*this);
+    return;
+  }
   const uint32_t me = znet::local_id();
   const bool team = multiplayer_team_play();
-  const bool placed = locked && (team ? game->lobby_team_id(me) != 0 : game->lobby_skin(me) != 0);
+  const bool placed = locked && (!team || game->lobby_team_id(me) != 0);
   set_enabled(ready_box, placed ? 1 : 0);
-  const bool in = team ? locked && game->lobby_team_id(me) != 0 : locked != 0;
-  set_enabled(mechlab_btn, in && !ready_box.checked ? 1 : 0);
+  set_enabled(mechlab_btn, placed && !ready_box.checked ? 1 : 0);
   set_enabled(start_btn, znet::is_host() && all_ready ? 1 : 0);
   if (ready_box.checked) {
     teams_list.select_index(-1);
@@ -647,6 +780,10 @@ void LobbyScreen::refresh_buttons() {
 // chosen becomes BEACHHEAD; a world without MOBILE (an add-on of folder 4)
 // clears and disables it.
 void LobbyScreen::host_controls() {
+  if (dedicated_lobby()) {
+    apply_dedicated_controls(*this);
+    return;
+  }
   const bool on = znet::is_host() && !locked;
   for (CycleButton* c : {static_cast<CycleButton*>(&worlds), &kills_list, &time_list, &weight_list})
     c->set_arrows(on, on);
@@ -703,6 +840,7 @@ void LobbyScreen::on_kicked(uint32_t, const uint8_t*, size_t) {
 
 // Mech3.exe 1.2 @ 0x0049a200: a new host takes the rules.
 void LobbyScreen::on_host(uint32_t, const uint8_t*, size_t) {
+  if (dedicated_lobby()) return;
   if (g_lobby && znet::is_host()) g_lobby->host_controls();
   g_lobby_dirty = 1;
 }
@@ -710,6 +848,7 @@ void LobbyScreen::on_host(uint32_t, const uint8_t*, size_t) {
 // Mech3.exe 1.2 @ 0x0049a150, 0x0049a7a0: the chosen player out of the game;
 // not ourselves (0x2c1).
 void LobbyScreen::kick(LobbyList& from) {
+  if (dedicated_lobby()) return;
   LobbyEntry* en = from.chosen();
   if (!en || en->kind() != 1) return;
   if (en->id == znet::local_id()) {
@@ -725,6 +864,10 @@ void LobbyScreen::kick(LobbyList& from) {
 // for an empty one; a player chosen KICK to the host (not ourselves). Ready,
 // nothing is chosen.
 void LobbyScreen::team_chosen() {
+  if (dedicated_lobby()) {
+    teams_list.select_index(-1);
+    return;
+  }
   LobbyEntry* en = teams_list.chosen();
   if (!en) return;
   if (ready_box.checked) {
@@ -747,6 +890,10 @@ void LobbyScreen::team_chosen() {
 // Mech3.exe 1.2 @ 0x0049a6a0: KICK2 to the host for another player, PICK_SKIN
 // for ourselves outside team play.
 void LobbyScreen::player_chosen() {
+  if (dedicated_lobby()) {
+    players_list.select_index(-1);
+    return;
+  }
   LobbyEntry* en = players_list.chosen();
   if (!en) return;
   if (ready_box.checked) {
@@ -792,7 +939,7 @@ bool no_mobile(int32_t world) { return (world & 0xff) == 4 && (world >> 8) > 2; 
 // Mech3.exe 1.2 @ 0x00499b10: the host's, to every player, guaranteed (the
 // screen's vt+0x10 before it is empty here).
 void LobbyScreen::send_rules() {
-  if (!znet::is_host()) return;
+  if (dedicated_lobby() || !znet::is_host()) return;
   uint8_t m[0x10] = {0x20, 0, 0x10, 0};
   const uint32_t flags = box_flags(*this);
   const int16_t v[4] = {static_cast<int16_t>(worlds.selected_value()), static_cast<int16_t>(kills_list.selected_value()),
@@ -832,6 +979,7 @@ void LobbyScreen::keep_rules(bool seeded) {
 // from the host, and whole (the exe took any sender's, and read what the
 // message lacked).
 void LobbyScreen::on_rules(uint32_t from, const uint8_t* msg, size_t size) {
+  if (dedicated_lobby()) return;
   LobbyScreen* l = g_lobby;
   if (!l || !l->game || size < 0x10 || from != znet::session().host_id || znet::is_host()) return;
   uint32_t flags;
@@ -865,6 +1013,7 @@ void LobbyScreen::on_rules(uint32_t from, const uint8_t* msg, size_t size) {
 // Mech3.exe 1.2 @ 0x00497410 case 0xc: a world without MOBILE (an add-on of
 // folder 4) clears and disables it.
 void LobbyScreen::world_changed() {
+  if (dedicated_lobby()) return;
   const bool ok = !no_mobile(worlds.selected_value());
   if (!ok) mobile_box.set_checked(0);
   set_enabled(mobile_box, ok ? 1 : 0);
@@ -878,6 +1027,7 @@ void LobbyScreen::world_changed() {
 // 3), the host's controls off, the rules sent, our mech fitted, the block
 // kept.
 void LobbyScreen::lock() {
+  if (dedicated_lobby()) return;
   Engine& e = engine();
   cursor_obj.erase();
   // Ours (the mods check): every player's gameplay mods the host's, as the
@@ -978,6 +1128,8 @@ void LobbyScreen::lock_mech() {
   };
   if (slot.mech == -1 || max_mass(slot.mech) > tons) {
     slot.mech = best;
+    slot.skin = 0;
+    slot.skin_choice.clear();
     slot.set_config(first(best));
     return;
   }
@@ -1068,15 +1220,31 @@ NetLobbyAccess net_lobby_access() {
 // network game's lobby calls on this game (the debug start's stand-ins
 // otherwise).
 void LobbyScreen::start() {
+  if (dedicated_lobby()) {
+    start_pending = 0;
+    return;
+  }
   Engine& e = engine();
   start_pending = 0;
   if (!game) return;
   if (znet::is_host()) {
-    uint8_t m[0x24] = {0x1e, 0, 0x24, 0};
+    znet::GameInfo info;
+    const bool listed = znet::game_info(-1, &info) && info.players == game->lobby_players.size();
+    game->net_skin_selection = listed && !game->lobby_players.empty() &&
+        std::all_of(game->lobby_players.begin(), game->lobby_players.end(), [&](const auto& player) {
+          const auto data = player_data(player->id);
+          std::vector<uint64_t> hashes;
+          size_t end = 0;
+          return mod_hashes_of(data, &hashes, &end) && end + 1 == data.size() && data[end] == kSkinSelectionMark;
+        });
+    uint8_t m[0x28] = {0x1e, 0, 0x24, 0};
     for (auto& p : game->lobby_players)
       if (p->order > 0 && p->order < 9) std::memcpy(m + 4 * p->order, &p->id, 4);
-    znet::send(m, sizeof m, true, 0);
-    znet::GameInfo info;
+    if (game->net_skin_selection) {
+      m[2] = 0x28;
+      std::memcpy(m + 0x24, &kSkinSelectionMark, 4);
+    }
+    znet::send(m, m[2], true, 0);
     if (znet::game_info(-1, &info)) {
       info.user[3] = 2;  // in progress
       znet::set_game_info(info);
@@ -1118,8 +1286,12 @@ void LobbyScreen::start() {
 // Mech3.exe 1.2 @ 0x0049bcb0: the host's places for its players; then our
 // start. FIX (A): only the host's, whole (the exe took any player's).
 void LobbyScreen::on_start(uint32_t from, const uint8_t* msg, size_t size) {
+  if (dedicated_lobby()) return;
   LobbyScreen* l = g_lobby;
   if (!l || !l->game || size < 0x24 || from != znet::session().host_id || znet::is_host()) return;
+  uint32_t extension = 0;
+  if (size == 0x28) std::memcpy(&extension, msg + 0x24, 4);
+  l->game->net_skin_selection = extension == kSkinSelectionMark;
   for (int32_t i = 0; i < 8; ++i) {
     uint32_t id;
     std::memcpy(&id, msg + 4 + 4 * i, 4);
@@ -1134,6 +1306,7 @@ void LobbyScreen::on_start(uint32_t from, const uint8_t* msg, size_t size) {
 // kills and suicides; the lines again. FIX (A): read only as far as the
 // message goes.
 void LobbyScreen::on_scores(uint32_t, const uint8_t* msg, size_t size) {
+  if (dedicated_lobby()) return;
   LobbyScreen* l = g_lobby;
   if (!l || !l->game || size < 6) return;
   int16_t n;
@@ -1152,6 +1325,10 @@ void LobbyScreen::on_scores(uint32_t, const uint8_t* msg, size_t size) {
 // 3 ready or 2 not. Its check of another team with our skin (0x0049bd10
 // with the skin as the exception, which never answers one) is dead.
 void LobbyScreen::ready() {
+  if (dedicated_lobby()) {
+    ready_box.set_checked(0);
+    return;
+  }
   if (!game) return;
   const LobbyPlayer* me = game->lobby_player(znet::local_id());
   if (ready_box.checked && me && free_skin(me->skin, me->skin) != 0) {
@@ -1167,7 +1344,7 @@ void LobbyScreen::ready() {
 // Mech3.exe 1.2 @ 0x0049b500: our state kept, then "In MechLab" (1); the
 // lab on the game's store, stock mechs only with STOCK.
 void LobbyScreen::mech_lab() {
-  if (!game) return;
+  if (dedicated_lobby() || !game) return;
   std::vector<uint32_t> d;
   if (!my_data(&d)) return;
   saved_state = static_cast<int32_t>(d[2]);
@@ -1180,6 +1357,10 @@ void LobbyScreen::mech_lab() {
 // Mech3.exe 1.2 @ 0x0049b660: back from the lab, our state as it was; the
 // chat's bar given the keyboard again.
 void LobbyScreen::resume() {
+  if (dedicated_lobby()) {
+    chat_edit.set_focus(0);
+    return;
+  }
   std::vector<uint32_t> d;
   if (my_data(&d)) {
     d[2] = static_cast<uint32_t>(saved_state);
@@ -1192,7 +1373,7 @@ void LobbyScreen::resume() {
 // Mech3.exe 1.2 @ 0x0049a220: a player into a team (the network's, then the
 // record); a team's first player its owner (its data's first word).
 bool LobbyScreen::add_to_team(uint32_t team, uint32_t player) {
-  if (!game) return false;
+  if (dedicated_lobby() || !game) return false;
   LobbyTeam* t = game->lobby_team(team);
   LobbyPlayer* p = t ? game->lobby_player(player) : nullptr;
   if (!p || !znet::add_to_team(team, player)) return false;
@@ -1210,7 +1391,7 @@ bool LobbyScreen::add_to_team(uint32_t team, uint32_t player) {
 // Mech3.exe 1.2 @ 0x0049a300: a team made with its skin (its data {0,
 // skin}) and its record; with `join` we leave ours for it.
 void LobbyScreen::new_team(const char* name, int32_t skin, bool join) {
-  if (!game) return;
+  if (dedicated_lobby() || !game) return;
   const uint32_t id = znet::create_team(name);
   if (!id) return;
   const uint32_t data[2] = {0, static_cast<uint32_t>(skin)};
@@ -1226,7 +1407,7 @@ void LobbyScreen::new_team(const char* name, int32_t skin, bool join) {
 // Mech3.exe 1.2 @ 0x0049a850: our skin, outside team play in our data (its
 // second word), in team play our team's (its data's second word).
 void LobbyScreen::set_skin(int32_t skin) {
-  if (!game) return;
+  if (dedicated_lobby() || !game) return;
   const uint32_t me = znet::local_id();
   if (!multiplayer_team_play()) {
     std::vector<uint32_t> d = player_data(me);
@@ -1244,7 +1425,7 @@ void LobbyScreen::set_skin(int32_t skin) {
 
 // Mech3.exe 1.2 @ 0x0049a550: into the chosen team (out of ours first).
 void LobbyScreen::join_team() {
-  if (!game) return;
+  if (dedicated_lobby() || !game) return;
   const uint32_t me = znet::local_id();
   LobbyPlayer* p = game->lobby_player(me);
   if (!p) return;
@@ -1259,6 +1440,7 @@ void LobbyScreen::join_team() {
 // Mech3.exe 1.2 @ 0x0049a630: the chosen team, when empty, gone; the list's
 // first chosen.
 void LobbyScreen::remove_team() {
+  if (dedicated_lobby()) return;
   LobbyEntry* en = teams_list.chosen();
   if (!en || en->kind() != 2 || static_cast<LobbyTeam*>(en)->count != 0) return;
   znet::destroy_team(en->id);
@@ -1321,7 +1503,7 @@ void ChatScroll::on_left_up() { up ? log->scroll_up() : log->scroll_down(); }
 
 // Mech3.exe 1.2 @ 0x00499880
 void ChatBar::on_return() {
-  if (!screen) return;
+  if (!screen || dedicated_lobby()) return;
   if (multiplayer_team_play() && screen->chat_team.checked) screen->on_button(3, 0, 0);
   else screen->on_button(2, 0, 0);
 }
@@ -1331,6 +1513,7 @@ void ChatBar::on_return() {
 // sent unguaranteed to the team (or all), shown here as it is to the others,
 // the bar emptied.
 void LobbyScreen::chat_send(uint32_t team) {
+  if (dedicated_lobby()) return;
   std::string text = chat_edit.get_text() ? chat_edit.get_text() : "";
   const size_t a = text.find_first_not_of(" \t\r\n");
   if (a == std::string::npos) return;
@@ -1352,6 +1535,7 @@ void LobbyScreen::chat_send(uint32_t team) {
 // characters are '?'; neither the text nor the name is a format (the
 // message's %1 is filled once, zutl::format_message).
 void LobbyScreen::on_chat(uint32_t from, const uint8_t* msg, size_t size) {
+  if (dedicated_lobby()) return;
   LobbyScreen* l = g_lobby;
   if (!l || size < 9) return;
   const char* who = znet::player_name(from);
@@ -1370,7 +1554,7 @@ void LobbyScreen::on_chat(uint32_t from, const uint8_t* msg, size_t size) {
 // Mech3.exe 1.2 @ 0x0049a2b0: a new team, its name and skin, JOIN checked;
 // the chat's bar without the keyboard, TP_LIST's choice off; page 3.
 void LobbyScreen::open_new_team() {
-  if (!state) return;
+  if (dedicated_lobby() || !state) return;
   team_join = team_new = team_skin = 1;
   chat_edit.set_focus(0);
   teams_list.select_index(-1);
@@ -1379,6 +1563,7 @@ void LobbyScreen::open_new_team() {
 
 // Mech3.exe 1.2 @ 0x0049a820: our skin alone; page 3.
 void LobbyScreen::open_pick_skin() {
+  if (dedicated_lobby()) return;
   team_skin = 1;
   team_join = team_new = 0;
   if (state) engine().multiplayer_page(state, 3, 1);

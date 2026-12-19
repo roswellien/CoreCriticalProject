@@ -1,0 +1,6 @@
+{
+  "Body": {"file": "maps/Body_normal_opengl.png", "strength": 10.2},
+  "Variant": {"file": "maps/Variant_normal_opengl.png", "strength": 10.2},
+  "Weapons": {"file": "maps/Weapons_normal_opengl.png", "strength": 10.2},
+  "Window": null
+}

@@ -1,4 +1,5 @@
 #include "mech3/veh_basic_object.h"
+#include "mech3/blast.h"
 
 #include <algorithm>
 #include <cmath>
@@ -52,7 +53,9 @@ void VehBasicHooks::segments(float* segs, int32_t points, zcls::SegmentHits* out
 }
 void VehBasicHooks::node_set_intersect(Handle node, int32_t on) { zcls::node_set_intersect(static_cast<zcls::Node*>(node), on); }
 Handle VehBasicHooks::hit_object(Handle node) { return node_entity(node); }
-uint32_t VehBasicHooks::frame() { return zcls::frames().frame; }
+// [0x0072f338], the exe's frame count; ours (#485): the step count, as this is
+// the simulation's (docs/fixed-step.md).
+uint32_t VehBasicHooks::frame() { return zcls::frames().step; }
 void VehBasicHooks::node_set_active(Handle node, int32_t on) { zcls::node_set_active(static_cast<zcls::Node*>(node), on); }
 void VehBasicHooks::node_set_rotation(Handle node, float x, float y, float z) {
   zcls::object3d_set_rotation(static_cast<zcls::Node*>(node), x, y, z);
@@ -101,6 +104,7 @@ bool VehBasicHooks::reader_string_value(zrdr::Node* node, const char* key, const
 
 // vt+0x70 and vt+0x160 by the class.
 void VehBasicHooks::die(BasicVehicle& v) {
+  blast_object_died(v.field_base ? BlastType::Structure : BlastType::Vehicle, v.node);  // ours (#939)
   if (v.field_base) return field_base_die(static_cast<FieldBase&>(v));
   vehicle_die(v);
 }
@@ -247,7 +251,7 @@ void vehicle_construct(BasicVehicle& v, Handle ctl, Handle node) {
   } else {
     h.controls_set_owner(v.controls, v);
   }
-  v.xe0 = 0;
+  v.xe0 = nullptr;
   h.cameras_once();
   if (node) {
     h.entity_set_node(v, node);

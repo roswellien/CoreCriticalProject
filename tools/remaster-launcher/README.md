@@ -11,6 +11,13 @@ environment resources, visible startup stages and a first-start warning. See
 [startup caching evidence](../../docs/archive/launcher-startup-cache-2026-10-22.md).
 New or changed packs still require preparation; native builds are unaffected.
 
+The Windows launcher's **Dynamic Lighting** setting controls sun glare and
+lamp glows along with the other dynamic lighting features. There is no separate
+flare setting or flare argument in launcher plans. Saved `FlareStyle` and
+`LensFlare` settings and older request fields `flare_style` and `lens_flare`
+are tolerated and ignored. The runtime retains `--cc-lens-flare 0|1` as an
+explicit development override and accepts and ignores `--cc-flare-style`.
+
 ## Maintainer entry points
 
 Run stage_mw3_re_runtime.py --help for the required, explicit recipe-v1 inputs
@@ -42,6 +49,9 @@ normal-map transport, its full-pixel format keys and explicit disabled bindings.
 The WPF launcher's soundtrack pack contract and first-run pack selection are
 documented in [soundtrack setup](../../docs/archive/soundtrack-pack-setup-2026-10-21.md).
 `build_music_pack.py` creates a local `.mw3pack` from two supplied audio sources.
+`build_environment_packs.py` writes zip archives by default, and `--container store`
+writes the smaller layout that stores each texture once (see
+[pack contracts](../../docs/packs/contracts.md)).
 The updated GUI selects the first enabled soundtrack pack; absent/disabled packs
 leave music off instead of reading the private development music configuration.
 

@@ -408,6 +408,7 @@ def plan(backend=None, original_models=False, *, config_path=None, registry_path
         asset_output=asset_output,
         prepared_profile=prepared_profile,
         environment_packs=environment_packs,
+        scenery_packs=config.get("native", {}).get("prepared_scenery_pack_roots", ()),
         chassis_records=chassis_records,
         appearance_coverage=[dict(chassis=row['registration']['id'], **row['appearance'])
                              for row in chassis_records if 'appearance' in row],
@@ -567,6 +568,8 @@ def main():
             print('Mech appearance: ' + json.dumps(appearance))
         for limitation in p["limitations"]:
             print(limitation)
+        for root in p.get("scenery_packs", ()):
+            print(f"Skipped scenery pack {Path(root).name}: this native host does not support scenery replacements.")
         if not p["supported"]:
             raise RuntimeError(
                 " ".join(p["limitations"]) + " No settings were silently disabled and no backend fallback was used."

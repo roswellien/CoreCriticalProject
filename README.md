@@ -98,9 +98,9 @@ have a separate download/setup path from the Game / Launcher.
   Pirate's Moon route and its remaining compatibility work.
 
 Editing or exporting a project does not establish that its custom mission plays
-correctly. Original preview geometry is extracted locally; it is not bundled.
-Exported archives may contain original-derived material and are not automatically
-shareable community packs. See [setup](docs/setup-mod-tools.md) and the
+correctly. Original preview geometry is extracted locally; it is not bundled with the tool.
+Exported archives may contain original-derived material; they may be shared under
+the distribution policy. See [setup](docs/setup-mod-tools.md) and the
 [distribution policy](docs/legal.md).
 
 ![Visual Map Studio prototype with the local demo scene, asset palette and environment inspector](docs/media/mod-tools-studio.jpg)
@@ -168,6 +168,6 @@ retains the upstream license and third-party notices.
 Project-authored contributions use the [MIT license](LICENSE). Third-party tools,
 fonts and libraries retain their own licenses. MechWarrior and original game
 content belong to their respective rights holders; no affiliation or endorsement
-is implied. This project supplies no game installation, media, music, generated
-game code or derived replacement pack. Read [the distribution policy](docs/legal.md)
-before contributing or preparing a release.
+is implied. Players supply their own game installation. Content packs may carry
+original or derived game assets and may be shared publicly; read
+[the distribution policy](docs/legal.md) before contributing or preparing a release.

@@ -49,6 +49,13 @@ exact byte size, dimensions, finite ordered UVs, file count and aggregate size.
 The loader premultiplies once into owned storage. Logical crops map into the
 authored UV rectangle, including padding. Invalid requested artwork fails visibly.
 
+Named pack artwork (contract 4's catalogue) is a separate seam: the runtime can
+read and resolve named HUD records, and this GPU HUD can look up and draw a named
+replacement for a mission blit when it is given the resolved winners (the
+`HudArtworkSelection` input). Nothing selects packs or supplies that value at
+startup yet, so no pack artwork is drawn at start, and the contextual report is
+pending.
+
 Text recipes copy font/style, UTF-8 text, native line metrics, color, background
 and clip. SDL_ttf rasterizes at output density; glyph advances fit the widths
 the native game measured. The cache detects changed pixels and preserves ordered

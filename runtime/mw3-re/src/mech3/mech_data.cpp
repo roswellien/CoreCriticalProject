@@ -1,4 +1,6 @@
 #include "mech3/mech_data.h"
+#include "upgrades/mods/mech_stock_shares.h"
+#include "gamez/zeffect/zeff_anim_init.h"
 #include "mech3/mech_anim.h"
 #include "mech3/mech_skin.h"
 
@@ -175,7 +177,11 @@ void load_sounds(MechData& p) {
   for (int k : kSoundOrder) p.sounds[k] = g_hooks->sound_find(kSounds[k]);
   char name[64];
   std::snprintf(name, sizeof name, "mech_%s", p.name);
-  p.sounds[24] = g_hooks->sound_find(name);
+  bool refused = false;
+  p.sounds[24] = resolve_mech_resource(p.roster, "voice", "model", name,
+      [](const char* resource) { return g_hooks->sound_find(resource); },
+      [](const char* resource) { return static_cast<Handle>(zsnd::find_stock(resource)); }, &refused);
+  if (refused) p.x20 = 0;
 }
 
 // Mech3.exe 1.2 @ 0x004320b0. Instant action and multiplayer use their own
@@ -185,7 +191,13 @@ void load_effects(MechData& p) {
   char name[96];
   auto find = [&](const char* fmt) {
     std::snprintf(name, sizeof name, fmt, p.name);
-    return g_hooks->anim_find(name);
+    if (std::string(fmt).rfind("%s_", 0) != 0) return g_hooks->anim_find(name);
+    bool refused = false;
+    Handle result = resolve_mech_resource(p.roster, "effect", std::string(fmt).substr(3), name,
+        [](const char* resource) { return g_hooks->anim_find(resource); },
+        [](const char* resource) { return static_cast<Handle>(zeff::anim_find_stock(resource)); }, &refused);
+    if (refused) p.x20 = 0;
+    return result;
   };
   const char* const death[2][4] = {{"%s_disable", "%s_destroy", "%s_fwd_disable", "%s_back_disable"},
                                    {"%s_mdisable", "%s_mdestroy", "%s_fwd_mdisable", "%s_back_mdisable"}};
@@ -456,11 +468,17 @@ bool load_action_motion(MechData& p, int i) {
   float fps = 20.0f;
   char name[128];
   std::snprintf(name, sizeof name, "%s_%s", p.name, action_name(i == 7 ? 8 : i));
-  p.actions[i] = load_action(name, kActionFrames);
+  bool refused = false;
+  const auto load = [&](const char* slot, const char* own) {
+    return resolve_mech_resource(p.roster, "motion", slot, own,
+        [](const char* resource) { return load_action(resource, kActionFrames); },
+        [](const char* resource) { return load_stock_action(resource, kActionFrames); }, &refused);
+  };
+  p.actions[i] = load(action_name(i == 7 ? 8 : i), name);
   if (i == 7 || i == 8) {
-    if (!p.actions[i]) {
+    if (!p.actions[i] && !refused) {
       std::snprintf(name, sizeof name, "%s_fallb", p.name);
-      p.actions[i] = load_action(name, kActionFrames);
+      p.actions[i] = load("fallb", name);
     } else {
       fps = 15.0f;
     }
@@ -469,6 +487,7 @@ bool load_action_motion(MechData& p, int i) {
     p.actions[i]->set_fps(fps);
     if (i == 7) p.actions[7]->mirror_init(0.0f, p.actions[7]->frame_count);
   }
+  if (refused) { p.x20 = 0; p.motion_refused = 1; }
   return p.x20 != 0;
 }
 

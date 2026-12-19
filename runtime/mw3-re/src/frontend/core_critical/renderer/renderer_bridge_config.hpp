@@ -15,6 +15,8 @@ struct RendererBridgeConfig {
   bool dxgi_present{true};
   std::string window_mode{"windowed"};
   bool vsync{true};
+  bool require_immediate_present{false};
+  bool strict_swapchain_readback{false};
   std::string present_mode;
 
   // Output / Resolution
@@ -29,6 +31,7 @@ struct RendererBridgeConfig {
   unsigned samples_x{1};
   unsigned samples_y{1};
   bool fxaa{false};
+  bool lens_flare{false};
   unsigned af_level{1};
 
   // Geometry / Model / Threading
@@ -37,8 +40,9 @@ struct RendererBridgeConfig {
   bool geometry_debug_normals{false};
   bool gpu_models{false};
   bool normal_maps_enabled{false};
-  // Transport is opt-in for internal qualification; no CLI/capability claim.
+  // Opt-in parallax occlusion mapping: 0 = off, 1 = low, 2 = high.
   bool parallax_materials{false};
+  unsigned parallax_quality{0};
   bool prepared_cache{true};
 
   // Lighting / Sun
@@ -76,6 +80,20 @@ struct RendererBridgeConfig {
   std::optional<double> detail_fixed_time{std::nullopt};
   bool water_detail{false}, cloud_detail{false};
 
+  // Missile exhaust (#895): on unless the launch turned it off.
+  bool missile_exhaust{true};
+  // World rain (#997): an optional layer, off unless the launch turns it on
+  // (the effects pack); off, the original rain is drawn exactly as before.
+  bool world_rain{false};
+  // Drops on the cockpit glass (#997): only with the world rain and only when
+  // the launch asks (--cc-canopy-drops 1).
+  bool canopy_drops{false};
+
+  // Enhanced explosions (#1049): nonempty catalog path is the sole opt-in.
+  std::string enhanced_explosions_catalog;
+  // Explosion flipbook sheets (#939): the folder they are read from, or empty.
+  std::string blast_sheets;
+
   // Temporal
   bool temporal_inputs{false};
 
@@ -87,9 +105,14 @@ struct RendererBridgeConfig {
   bool buffer_reserve{true};
   bool buffer_growth_trace{false};
   bool tl_combine{true};
-  std::string texture_staging;
   std::string sky_debug;
   std::string sun_shadow_audit;
+
+  // Playtest report test switches (#521); 0 is off. Each prints a
+  // "mw3: test switch" line so a report made with one can't pass for real.
+  unsigned test_vram_budget_mb{0};  // MW3_TEST_VRAM_BUDGET_MB: the health budget for device-local heaps
+  unsigned test_fail_alloc{0};      // MW3_TEST_FAIL_ALLOC: failed play texture allocations to inject
+  bool test_device_lost{false};     // MW3_TEST_DEVICE_LOST: hang the GPU 30 s into the first mission
 
   static RendererBridgeConfig from_diagnostic_env(bool include_local_lights = true,
                                                    bool include_sun_shadows = true) {
@@ -144,23 +167,18 @@ struct RendererBridgeConfig {
     if (const char *v = std::getenv("MW3_CC_CPU_PROFILE")) {
       cfg.cpu_profile = (std::strcmp(v, "1") == 0);
     }
+    auto read_env_count = [](const char *name) {
+      const char *value = std::getenv(name);
+      return value ? unsigned(std::strtoul(value, nullptr, 10)) : 0u;
+    };
+    cfg.test_vram_budget_mb = read_env_count("MW3_TEST_VRAM_BUDGET_MB");
+    cfg.test_fail_alloc = read_env_count("MW3_TEST_FAIL_ALLOC");
+    cfg.test_device_lost = read_env_count("MW3_TEST_DEVICE_LOST") != 0;
     if (const char *v = std::getenv("MW3_CC_PREPARED_CACHE")) {
       if (std::strcmp(v, "0") == 0)
         cfg.prepared_cache = false;
       else if (std::strcmp(v, "1") == 0)
         cfg.prepared_cache = true;
-    }
-    if (const char *v = std::getenv("MW34_WORLD_SCALE_PERCENT")) {
-      if (*v) {
-        unsigned res = 0;
-        for (const char *c = v; *c; ++c) {
-          if (*c < '0' || *c > '9' || res > 100)
-            break;
-          res = res * 10 + unsigned(*c - '0');
-        }
-        if (res >= 50 && res <= 100)
-          cfg.world_scale_percent = res;
-      }
     }
     if (const char *v = std::getenv("MW34_DETAIL_FIXED_TIME")) {
       char *end = nullptr;
@@ -188,9 +206,6 @@ struct RendererBridgeConfig {
         cfg.tl_combine = false;
       else if (std::strcmp(v, "1") == 0)
         cfg.tl_combine = true;
-    }
-    if (const char *v = std::getenv("MW34_TEXTURE_STAGING")) {
-      cfg.texture_staging = v;
     }
     if (const char *v = std::getenv("MW34_SKY_DEBUG")) {
       cfg.sky_debug = v;

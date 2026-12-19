@@ -11,13 +11,16 @@ import json
 import math
 import re
 import struct
+import tempfile
 
 
 _FIELDS = frozenset({
     "schema_version", "engine", "runtime_root", "executable", "game_dir", "write_dir", "renderer",
     "width", "height", "aa", "af", "window_mode", "render_thread", "lighting", "assets",
 })
-_OPTIONAL_FIELDS = frozenset({"indeo_codec", "flare_style", "disk_cache"})
+_OPTIONAL_FIELDS = frozenset({"indeo_codec", "disk_cache", "vsync", "supports_vsync"})
+# Retired request fields from older launchers are accepted but never interpreted.
+_RETIRED_FIELDS = frozenset({"flare_style", "lens_flare"})
 _AA = {"off": "off", "1": "off", "fxaa": "fxaa", "2": "ssaa2", "4": "ssaa4"}
 _MAX_JSON_BYTES = 2 * 1024 * 1024
 _MAX_JSON_DEPTH = 64
@@ -26,11 +29,13 @@ _MAX_JSON_DEPTH = 64
 _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 _MAX_PREVIEW_PACKS = 64
 _MAX_REGISTRY_MODELS = 256
-_PREVIEW_FIELDS = frozenset({"draw_distance", "hud", "hud_text", "geometry", "model_packs",
-                             "environment_packs", "ui_packs", "skin_packs", "dynamic_lighting", "shadows",
-                             "headlights", "water_detail", "cloud_detail",
-                             "headlight_bindings", "stock_effect_catalog",
-                             "stock_headlight_catalog"})
+_PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text", "geometry", "model_packs",
+                             "environment_packs", "ui_packs", "skin_packs", "scenery_packs", "dynamic_lighting", "shadows",
+                             "headlights", "water_detail", "cloud_detail", "mech_normal_maps",
+                             "missile_exhaust", "headlight_bindings", "stock_effect_catalog",
+                             "stock_headlight_catalog", "replacement_headlights"})
+# The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
+_PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
 _PREVIEW_DRAW_DISTANCES = (800, 1200, 1600, 2400, 3200)
 _PREVIEW_HUDS = ("original", "core-critical")
@@ -50,6 +55,10 @@ _MAX_SURFACE_RECORDS = 4096
 _MAX_SURFACE_IMAGES = 512
 _MAX_SURFACE_DIMENSION = 4096
 MAX_SIDECAR_BYTES = 512 * 1024 * 1024
+# Decoded scalar-image budget per sidecar. The contract counts one retained byte per texel for
+# both v1 (RGBA, red channel kept) and v2 (grayscale). It equals the file cap today, but stays a
+# separate name so tests can lower it without the file-size gate hiding the per-texel accounting.
+_MAX_SURFACE_DECODED_BYTES = MAX_SIDECAR_BYTES
 _NO_SURFACE_MATERIAL = 0xFFFFFFFF
 _NO_SURFACE_IMAGE = 0xFFFFFFFF
 _ROLE_HEIGHT = 1
@@ -95,16 +104,23 @@ def _mesh_uv_identity_file(path):
             return chunk
 
         magic = take(8)
+        guard = magic == b"BWMESH7\0"
         donor = magic == b"BWMESH4\0"
         anchored = magic == b"BWMESH6\0"
         layered = anchored or magic == b"BWMESH5\0"
         placement = layered or magic == b"BWMESH3\0"
-        visibility = donor or placement or magic == b"BWMESH2\0"
+        visibility = guard or donor or placement or magic == b"BWMESH2\0"
         if not visibility and magic != b"BWMESH1\0":
             raise ValueError("Unsupported mesh payload format for UV identity")
         count = struct.unpack("<I", take(4))[0]
         if not 1 <= count <= _MAX_MESH_BATCHES:
             raise ValueError("Invalid mesh batch count for UV identity")
+        if guard:
+            samples = struct.unpack("<I", take(4))[0]
+            if not 4 <= samples <= 4096:
+                raise ValueError("Invalid Orion guard fit sample count")
+            # Clearance moves the rigid batch at draw time; it does not alter UV identity.
+            take(24 + 104 * samples)
         if donor:
             bones, refs, flags = struct.unpack("<III", take(12))
             if not 1 <= bones <= 256 or not 1 <= refs <= 128 or flags > 3:
@@ -122,6 +138,8 @@ def _mesh_uv_identity_file(path):
             take(32)
             if visibility:
                 take(32)
+            if guard and struct.unpack("<I", take(4))[0] > 2:
+                raise ValueError("Invalid Orion guard side")
             if placement:
                 take(32 + 12)
             if layered:
@@ -315,11 +333,15 @@ def read_surface_materials_file(path, *, expected_asset_id=None, expected_mesh_u
                 not 1 <= width <= _MAX_SURFACE_DIMENSION or
                 not 1 <= height <= _MAX_SURFACE_DIMENSION):
             raise ValueError("Invalid surface material image header")
-        byte_count = width * height * (4 if version == 1 else 1)
-        if decoded_total + byte_count > max_bytes:
+        pixel_count = width * height
+        # v1 stores RGBA but only the red scalar is retained, so both versions decode to one
+        # byte per texel; the stored bytes are still read and hashed in full below.
+        stored_byte_count = pixel_count * (4 if version == 1 else 1)
+        decoded_budget = min(max_bytes, _MAX_SURFACE_DECODED_BYTES)
+        if decoded_total + pixel_count > decoded_budget:
             raise ValueError("Surface material decoded images exceed budget")
-        decoded_total += byte_count
-        pixels = take(byte_count)
+        decoded_total += pixel_count
+        pixels = take(stored_byte_count)
         actual_hash = 0xCBF29CE484222325
         for byte in pixels:
             actual_hash = ((actual_hash ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
@@ -428,14 +450,25 @@ def _check_depth(text, limit=_MAX_JSON_DEPTH):
             depth -= 1
 
 
-def _read_pack_json(path):
+def _read_pack_json(path, pin=None):
     """Read one small pack manifest/registry, rejecting duplicates and non-finite numbers."""
     path = Path(path)
     if not path.is_file():
         raise ValueError(f"Pack file is missing: {path}")
     if path.stat().st_size > _MAX_MANIFEST_BYTES:
         raise ValueError(f"Pack file is too large: {path}")
-    text = path.read_text(encoding="utf-8-sig")
+    with path.open("rb") as stream:
+        data = stream.read(_MAX_MANIFEST_BYTES + 1)
+    if len(data) > _MAX_MANIFEST_BYTES:
+        raise ValueError(f"Pack file is too large: {path}")
+    if pin is not None and (type(pin) is not dict or type(pin.get("bytes")) is not int
+                            or pin["bytes"] != len(data)
+                            or pin.get("sha256") != hashlib.sha256(data).hexdigest()):
+        raise ValueError(f"Pack registry fails integrity check: {path}")
+    return _decode_pack_json(data.decode("utf-8-sig"), path)
+
+
+def _decode_pack_json(text, path):
     _check_depth(text)
 
     def unique_object(pairs):
@@ -480,7 +513,89 @@ def _pack_payload(root, profile):
     return manifest, payload
 
 
-def _model_pack_arguments(root, taken=None):
+def verify_scenery_pack(root, host):
+    """Admit the manifest and registry; native admission verifies each resource."""
+    from content_capabilities import require
+
+    manifest, payload = _pack_payload(root, "prepared-scenery-v1")
+    ident = manifest.get("id", str(root))
+    require(host, payload, ident)
+    registry = "scenery/scenery.json"
+    if (manifest.get("schema_version") != 2 or manifest.get("game_id") != "mw3"
+            or payload.get("registry") != registry or payload.get("path_base") != "pack-root"):
+        raise ValueError(f"Invalid scenery pack contract: {ident}")
+    path = Path(_pack_member(root, registry))
+    files = manifest.get("files")
+    pin = files.get(registry) if isinstance(files, dict) and len(files) <= 256 else None
+    length = path.stat().st_size
+    if (not isinstance(pin, dict) or length > 256 * 1024
+            or type(pin.get("bytes")) is not int or pin["bytes"] != length):
+        raise ValueError(f"Invalid scenery registry size: {ident}")
+    with path.open("rb") as stream:
+        data = stream.read(256 * 1024 + 1)
+    digest = pin.get("sha256")
+    if len(data) != length or not isinstance(digest, str) or hashlib.sha256(data).hexdigest() != digest.lower():
+        raise ValueError(f"Scenery registry digest mismatch: {ident}")
+    _validate_scenery_registry(_decode_pack_json(data.decode("utf-8-sig"), path), files, ident)
+
+
+def _validate_scenery_registry(registry, files, ident):
+    def integer(value, maximum):
+        return type(value) is int and 0 <= value <= maximum
+
+    def member(value):
+        if (not isinstance(value, str) or len(value) > 160 or
+                not all(re.fullmatch(r"[a-z0-9_.-]+", part) and not part.endswith(".")
+                        for part in value.split("/"))):
+            return False
+        pin = files.get(value)
+        return (isinstance(pin, dict) and integer(pin.get("bytes"), 4 * 1024 * 1024) and
+                isinstance(pin.get("sha256"), str) and re.fullmatch(r"[0-9a-fA-F]{64}", pin["sha256"]))
+
+    if (not isinstance(registry, dict) or type(registry.get("version")) is not int
+            or registry["version"] != 1):
+        raise ValueError(f"Unsupported scenery registry version: {ident}")
+    archive, resources, placements = (registry.get(key) for key in ("archive", "resources", "placements"))
+    if (not isinstance(archive, dict) or archive.get("member") != "zbd/c1/gamez.zbd"
+            or not integer(archive.get("bytes"), 512 * 1024 * 1024) or not archive["bytes"]
+            or not isinstance(archive.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"])
+            or not isinstance(resources, list) or len(resources) > 77
+            or not isinstance(placements, list) or len(placements) > 32):
+        raise ValueError(f"Invalid scenery registry: {ident}")
+    for resource in resources:
+        if not isinstance(resource, dict) or not all(member(resource.get(key)) for key in ("mesh", "textures")):
+            raise ValueError(f"Undeclared or invalid scenery resource: {ident}")
+    # Native admission diagnoses malformed placements and keeps other trees eligible.
+
+
+def _pack_replacement_profile(manifest, payload, model, mesh_member, mesh_path):
+    if "replacement_headlights" not in model:
+        return None
+    mounts = model["replacement_headlights"]
+    if type(mounts) is not dict or set(mounts) != {"mesh_sha256", "lamps"}:
+        raise ValueError("Invalid replacement headlight fields")
+    digest, lamps = mounts["mesh_sha256"], mounts["lamps"]
+    if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid replacement headlight mesh hash")
+    if type(lamps) is not list or not 1 <= len(lamps) <= 8:
+        raise ValueError("Invalid replacement headlight count")
+    capabilities = payload.get("required_capabilities")
+    version = capabilities.get("mech-headlights") if type(capabilities) is dict else None
+    if type(version) is not int or version != 2:
+        raise ValueError("Replacement headlights require mech-headlights version 2")
+    files = manifest.get("files")
+    pin = files.get(mesh_member) if type(files) is dict else None
+    size = pin.get("bytes") if type(pin) is dict else None
+    if (type(size) is not int or not 0 < size <= _NATIVE_FILE_LIMIT
+            or pin.get("sha256") != digest or Path(mesh_path).stat().st_size != size):
+        raise ValueError("Replacement headlight mesh does not match the pack declaration")
+    with Path(mesh_path).open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("Replacement headlight mesh fails integrity check")
+    return {"chassis": model["id"], "mesh_sha256": digest, "lamps": lamps}
+
+
+def _model_pack_arguments(root, taken=None, replacement_profiles=None):
     """Turn a prepared-native-v1 mech pack into prepared-model CLI arguments.
 
     `taken` maps each chassis already supplied by an earlier enabled pack to that pack's root. Such a
@@ -494,10 +609,20 @@ def _model_pack_arguments(root, taken=None):
     Optional BWSFM1 sidecars use MW34_<ID>[_LOD1]_SURFACE_MATERIALS keys.
     Alternative liveries preserve the retail B-H indices at both levels of detail.
     """
-    _, payload = _pack_payload(root, "prepared-native-v1")
+    manifest, payload = _pack_payload(root, "prepared-native-v1")
     if payload.get("path_base") != "pack-root":
         raise ValueError(f"Mech pack paths must be relative to the pack root: {root}")
-    registry = _read_pack_json(_pack_member(root, payload.get("registry")))
+    registry_name = payload.get("registry")
+    registry_path = _pack_member(root, registry_name)
+    registry = _read_pack_json(registry_path)
+    if replacement_profiles is not None and isinstance(registry, dict):
+        declarations = registry.get("models")
+        if isinstance(declarations, list) and any(
+            isinstance(row, dict) and "replacement_headlights" in row for row in declarations
+        ):
+            pins = manifest.get("files")
+            pin = pins.get(registry_name, {}) if isinstance(pins, dict) else {}
+            registry = _read_pack_json(registry_path, pin)
     models = registry.get("models") if type(registry) is dict else None
     if type(models) is not list or len(models) > _MAX_REGISTRY_MODELS:
         raise ValueError(f"Invalid mech pack registry: {root}")
@@ -534,8 +659,12 @@ def _model_pack_arguments(root, taken=None):
                         "reason": "surface-material sidecar requires its matching mesh and textures",
                     })
                 continue
-            arguments += ["--cc-model", chassis, str(level), _pack_member(root, mesh),
-                          _pack_member(root, textures)]
+            mesh_path = _pack_member(root, mesh)
+            arguments += ["--cc-model", chassis, str(level), mesh_path, _pack_member(root, textures)]
+            if level == 0 and replacement_profiles is not None:
+                profile = _pack_replacement_profile(manifest, payload, model, mesh, mesh_path)
+                if profile is not None:
+                    replacement_profiles.append(profile)
             for index, letter in enumerate("BCDEFGH", 1):
                 skin_member = files.get(prefix + f"SKIN_{letter}_TEXTURES")
                 if skin_member is None:
@@ -754,17 +883,52 @@ def _stock_headlight_catalog_available(path):
     return header[:8] == b"MWHDLT1\0" and 0 < count <= 18
 
 
+def _replacement_headlight_catalog(stock_catalog, profiles, write_directory):
+    from build_stock_headlights import append_replacement_profiles
+
+    with stock_catalog.open("rb") as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("Stock headlight catalog exceeds its size limit")
+    if len(data) >= 12 and data[:8] == b"MWHDLT1\0" and 0 < int.from_bytes(data[8:12], "little") < 18:
+        return None
+    blob = append_replacement_profiles(data, profiles)
+    directory = Path(write_directory) / "prepared-headlights"
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / (hashlib.sha256(blob).hexdigest() + ".bin")
+    # Launches can share a write directory, so give each writer its own temporary file.
+    stream = tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(blob)
+        try:
+            # On Windows, rename leaves an existing catalog in place for its readers.
+            temporary.rename(output)
+        except (FileExistsError, PermissionError):
+            if output.is_symlink() or not output.is_file():
+                raise
+            with output.open("rb") as existing:
+                if existing.read(len(blob) + 1) != blob:
+                    raise
+    finally:
+        temporary.unlink(missing_ok=True)
+    return output
+
+
 def _preview_choices(preview):
     """Validate the schema-4 preview object and return its choices with defaults."""
     if type(preview) is not dict or not set(preview).issubset(_PREVIEW_FIELDS):
         raise ValueError("Invalid native preview fields")
     choices = {
         "draw_distance": 800,
+        "fog_distance": None,
         "hud": None,
         "hud_text": None,
         "geometry": None,
         "model_packs": [],
         "environment_packs": [],
+        "scenery_packs": [],
         "ui_packs": [],
         "skin_packs": [],
         "dynamic_lighting": False,
@@ -772,14 +936,22 @@ def _preview_choices(preview):
         "headlights": False,
         "water_detail": False,
         "cloud_detail": False,
+        # None sends no flag, so the runtime keeps its own default (Light).
+        "mech_normal_maps": None,
+        # None sends no flag, so the runtime keeps its own default (exhaust on, #895).
+        "missile_exhaust": None,
         "headlight_bindings": None,
         "stock_effect_catalog": None,
         "stock_headlight_catalog": None,
+        "replacement_headlights": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
     if type(distance) is not int or distance not in _PREVIEW_DRAW_DISTANCES:
         raise ValueError("Native preview scenery distance must be 800, 1200, 1600, 2400 or 3200")
+    fog = choices["fog_distance"]
+    if fog is not None and (type(fog) is not int or not 0 <= fog <= 3200):
+        raise ValueError("Native fog distance must be between 0 and 3200")
     if choices["hud"] is not None and choices["hud"] not in _PREVIEW_HUDS:
         raise ValueError("Unknown native preview HUD")
     if choices["hud_text"] is not None:
@@ -789,15 +961,22 @@ def _preview_choices(preview):
             raise ValueError("Native preview HUD text needs the core-critical HUD")
     if choices["geometry"] is not None and choices["geometry"] not in _PREVIEW_GEOMETRY:
         raise ValueError("Unknown native preview geometry mode")
-    for field in ("model_packs", "environment_packs", "ui_packs", "skin_packs"):
+    for field in ("model_packs", "environment_packs", "ui_packs", "skin_packs", "scenery_packs"):
         packs = choices[field]
         if type(packs) is not list or len(packs) > _MAX_PREVIEW_PACKS:
             raise ValueError(f"Invalid native preview {field}")
-    for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail"):
+    for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail",
+                  "replacement_headlights"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
         raise ValueError("Native headlights require dynamic lighting")
+    mech_normals = choices["mech_normal_maps"]
+    if mech_normals is not None and mech_normals not in _PREVIEW_MECH_NORMAL_MAPS:
+        raise ValueError("Native mech normal maps must be off, light, normal, strong or ultra")
+    missile_exhaust = choices["missile_exhaust"]
+    if missile_exhaust is not None and type(missile_exhaust) is not bool:
+        raise ValueError("Native preview missile_exhaust selection must be Boolean")
     for field in ("headlight_bindings", "stock_effect_catalog", "stock_headlight_catalog"):
         if choices[field] is not None:
             _windows_path(choices[field], directory=False)
@@ -822,23 +1001,41 @@ def plan_launch(request):
     disk_cache = request.get("disk_cache", True)
     if type(disk_cache) is not bool:
         raise ValueError("disk_cache must be a boolean")
+    vsync = request.get("vsync", False)
+    if type(vsync) is not bool:
+        raise ValueError("vsync must be a boolean")
+    supports_vsync = request.get("supports_vsync", False)
+    if type(supports_vsync) is not bool:
+        raise ValueError("supports_vsync must be a boolean")
     schema = request.get("schema_version")
     if type(schema) is not int or schema not in (2, 3, 4):
         raise ValueError("Unsupported native request schema")
     allowed = {2: _FIELDS | _OPTIONAL_FIELDS,
                3: _FIELDS | _OPTIONAL_FIELDS | {"visuals"},
                4: _FIELDS | _OPTIONAL_FIELDS | {"visuals", "preview"}}[schema]
-    if not _FIELDS.issubset(request) or not set(request).issubset(allowed):
+    if not _FIELDS.issubset(request) or not set(request).issubset(allowed | _RETIRED_FIELDS):
         raise ValueError("Missing or unknown native request fields")
     pom = False
+    pom_quality = None
     if schema >= 3 and "visuals" in request:
         visuals = request["visuals"]
-        if type(visuals) is not dict or not set(visuals).issubset({"pom"}):
+        if type(visuals) is not dict or not set(visuals).issubset({"pom", "pom_quality"}):
             raise ValueError("Invalid native visuals fields")
         if "pom" in visuals:
             if type(visuals["pom"]) is not bool:
                 raise ValueError("Native POM selection must be Boolean")
             pom = visuals["pom"]
+        if "pom_quality" in visuals:
+            quality = visuals["pom_quality"]
+            if type(quality) is not str or quality not in ("off", "low", "high"):
+                raise ValueError("Native POM quality must be off, low, or high")
+            if (quality == "off" and pom) or (
+                quality != "off" and "pom" in visuals and not pom
+            ):
+                raise ValueError("Conflicting native POM selection")
+            if quality != "off":
+                pom = True
+                pom_quality = quality
     if pom and request["lighting"] != "normal":
         raise ValueError("Native POM requires normal lighting")
     preview = _preview_choices(request.get("preview", {})) if schema == 4 else None
@@ -850,9 +1047,6 @@ def plan_launch(request):
                 disabled_detail.append(choice)
     if request["engine"] != "mw3-re" or request["renderer"] != "vulkan-wsi":
         raise ValueError("Unsupported native engine or renderer")
-    flare_style = request.get("flare_style", "modern")
-    if flare_style not in ("modern", "original"):
-        raise ValueError("Native flare style must be modern or original")
     for field, minimum, maximum in (("width", 640, 7680), ("height", 480, 4320)):
         if type(request[field]) is not int or not minimum <= request[field] <= maximum:
             raise ValueError("Unsupported native window dimensions")
@@ -888,7 +1082,7 @@ def plan_launch(request):
         if write.is_relative_to(protected) or protected.is_relative_to(write):
             raise ValueError("Native write root overlaps a read-only input root")
     if preview is not None:
-        for pack in preview["model_packs"] + preview["environment_packs"]:
+        for pack in preview["model_packs"] + preview["environment_packs"] + preview["scenery_packs"]:
             root = Path(str(_windows_path(pack)))
             if write.is_relative_to(root) or root.is_relative_to(write):
                 raise ValueError("Native write root overlaps a preview pack")
@@ -903,9 +1097,16 @@ def plan_launch(request):
         *_window_arguments(request["window_mode"], request["width"], request["height"]),
         "--cc-aa", _AA[request["aa"]], "--cc-af", str(request["af"]),
         "--cc-render-thread", "1" if request["render_thread"] else "0", "--cc-lighting", request["lighting"],
-        "--cc-flare-style", flare_style,
     ]
     skipped_features = []
+    if supports_vsync:
+        argv.extend(("--cc-vsync", "1" if vsync else "0"))
+    elif not vsync:
+        # Older runtimes always present with vsync, so only a request to turn it off goes unmet.
+        skipped_features.append({
+            "feature": "vsync",
+            "reason": "The selected MW3-RE runtime does not advertise support for VSync.",
+        })
     if codec is None:
         skipped_features.append({
             "feature": "Indeo movies",
@@ -924,8 +1125,19 @@ def plan_launch(request):
         argv.extend(("--cc-water-detail", "1" if preview["water_detail"] else "0"))
         detail_flag_indices["cloud_detail"] = len(argv) + 1
         argv.extend(("--cc-cloud-detail", "1" if preview["cloud_detail"] else "0"))
+    # Mech normal maps exist only under normal lighting; elsewhere the choice is reported as skipped.
+    mech_normals_skipped = False
+    if preview is not None and preview["mech_normal_maps"] is not None:
+        if request["lighting"] == "normal":
+            argv.extend(("--cc-mech-normals", preview["mech_normal_maps"]))
+        else:
+            mech_normals_skipped = True
+    # Passed through unchanged: only the exhaust's orange ground glow needs dynamic lighting, and
+    # the runtime leaves that part out by itself, so the planner has no dependency to apply.
+    if preview is not None and preview["missile_exhaust"] is not None:
+        argv.extend(("--cc-missile-exhaust", "1" if preview["missile_exhaust"] else "0"))
     if pom:
-        argv.extend(("--cc-pom", "1"))
+        argv.extend(("--cc-pom", pom_quality if pom_quality is not None else "1"))
     skipped = []
     for choice in disabled_detail:
         skipped.append({
@@ -933,6 +1145,9 @@ def plan_launch(request):
             "feature": choice,
             "reason": f"{choice.replace('_', ' ')} requires normal lighting",
         })
+    if mech_normals_skipped:
+        skipped.append({"root": str(runtime), "feature": "mech_normal_maps",
+                        "reason": "mech normal maps requires normal lighting"})
     overridden_models = []
     if preview is not None:
         # Schema 4 is the launcher's explicit selection boundary, even when no
@@ -948,6 +1163,8 @@ def plan_launch(request):
         # 800 is the original range, so it adds no argument and older runtimes stay compatible.
         if preview["draw_distance"] != 800:
             argv.extend(("--cc-draw-distance", str(preview["draw_distance"])))
+        if preview["fog_distance"] is not None:
+            argv.extend(("--cc-fog-distance", str(preview["fog_distance"])))
         if preview["hud"] is not None:
             argv.extend(("--cc-hud", preview["hud"]))
         if preview["hud_text"] is not None:
@@ -1052,15 +1269,27 @@ def plan_launch(request):
         if preview["geometry"] is not None:
             argv.extend(("--cc-geometry", preview["geometry"]))
         supplied_chassis = {}
+        replacement_profiles = [] if preview["headlights"] and preview["replacement_headlights"] else None
         for pack in preview["model_packs"]:
             arguments, overridden, skipped_materials = _model_pack_arguments(
-                pack, supplied_chassis)
+                pack, supplied_chassis, replacement_profiles)
             argv.extend(arguments)
             overridden_models.extend({"root": pack, **item} for item in overridden)
             skipped.extend({"root": pack, "feature": "skin_textures" if "skin" in item else "surface_materials", **item}
                            for item in skipped_materials)
         argv = _compact_skin_arguments(argv, write, skipped)
         argv.extend(_skin_pack_arguments(preview["skin_packs"], argv, write, skipped))
+        for pack in preview["scenery_packs"]:
+            try:
+                descriptor = _read_pack_json(Path(str(runtime)) / "runtime.json")
+                if not isinstance(descriptor, dict):
+                    raise ValueError("Invalid native runtime descriptor")
+                verify_scenery_pack(pack, {"content_capabilities": descriptor.get("capabilities", {})})
+                if argv.count("--cc-scenery-pack") >= 8:
+                    raise ValueError("at most eight scenery packs may be enabled")
+                argv.extend(("--cc-scenery-pack", pack))
+            except (OSError, ValueError, KeyError, TypeError) as problem:
+                skipped.append({"root": pack, "feature": "scenery", "reason": str(problem)})
         effect_catalog = None
         effect_catalog_problem = None
         detail_catalogs = {"water": None, "surf": None, "cloud": None}
@@ -1124,7 +1353,26 @@ def plan_launch(request):
                         "reason": "headlight toggle binding is missing",
                     })
                 else:
-                    argv.extend(("--cc-mech-headlights", str(stock_headlights), binding_path))
+                    from build_stock_headlights import InvalidStockCatalog
+
+                    try:
+                        catalog = (_replacement_headlight_catalog(stock_headlights, replacement_profiles, write)
+                                   if replacement_profiles else stock_headlights)
+                    except InvalidStockCatalog as error:
+                        skipped.append({
+                            "root": str(stock_headlights),
+                            "feature": "mech_headlights",
+                            "reason": str(error)
+                        })
+                    else:
+                        if catalog is None:
+                            catalog = stock_headlights
+                            skipped.append({
+                                "root": str(stock_headlights),
+                                "feature": "replacement_headlights",
+                                "reason": "replacement headlights require all 18 stock profiles"
+                            })
+                        argv.extend(("--cc-mech-headlights", str(catalog), binding_path))
     for asset in request["assets"]:
         argv.extend(("--assets", asset))
     result = {"ok": True, "argv": argv, "working_directory": str(executable.parent),

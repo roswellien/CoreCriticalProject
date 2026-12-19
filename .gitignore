@@ -25,6 +25,10 @@
 *.msi
 *.img
 *.wav
+# mech3-re's own launcher menu sounds (generated for that project, not MW3 media;
+# see runtime/mw3-re/assets/launcher/README.md). Pending the maintainer's OK in issue 766's PR.
+!runtime/mw3-re/assets/launcher/click.wav
+!runtime/mw3-re/assets/launcher/hover.wav
 *.mp3
 *.avi
 *.mpg
@@ -83,3 +87,11 @@ compile_commands.json
 /tools/m4-crt-heap-carry/mfc_entries.inc
 /tools/m4-crt-heap-carry/mfc_routers.inc
 /tools/m4-crt-heap-carry/mfc_objects.txt
+
+# Exact MIT complete-mech fixture inputs, authored by make_bastion_fixture.py.
+!/tests/fixtures/complete-mech/payload/mod/zbd/dfn_bastion.zrd
+!/tests/fixtures/complete-mech/payload/mod/audio/voice.wav
+!/tests/fixtures/complete-mech/payload/mod/audio/step.wav
+
+# Exact authored Hatamoto gameplay recipe; no donor/media data.
+!/games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/zbd/dfn_hatamoto.zrd

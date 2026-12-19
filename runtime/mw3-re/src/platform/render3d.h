@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -7,8 +8,13 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <utility>
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
+
+namespace cc::geometry {
+class DetailSlot;  // ours (#1003): renderer/geometry/terrain_detail.hpp
+}
 
 // What the rebuilt Direct3D layer (zvid_ddd3d.c, docs/render.md section 4)
 // needs from the machine: stands in for IDirect3DDevice3 and the DirectDraw
@@ -37,6 +43,22 @@ enum class TextureFilter : uint8_t { kDefault, kNearest, kLinear };
 struct FlareSpriteDiagnostic {
   int32_t slot = -1;
   float half_size_pixels = 0;  // before clipping, in the producer's screen pixels
+};
+
+// Ours (#895): what an effect sprite is, for the Core Critical renderer's
+// missile exhaust. None for every other draw. BlastFire and BlastSmoke (#939)
+// are the modern big blast's particles: fire adds light, smoke is blended.
+// BlastSheet (#939): a frame of an explosion flipbook sheet, blended over the scene.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet };
+struct EffectSprite {
+  EffectSpriteKind kind = EffectSpriteKind::None;
+  float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
+  uint8_t sheet = 0;        // BlastSheet: which sheet (platform/blast_sheets.h)
+};
+// The host-only labels a queued polygon keeps until its queue is flushed.
+struct SpriteLabels {
+  FlareSpriteDiagnostic flare{};
+  EffectSprite effect{};
 };
 
 // The render and texture-stage states the draw functions set (section 4).
@@ -68,6 +90,7 @@ struct DrawState {
   // kDefault preserves every existing world/HUD sampling policy.
   TextureFilter filter = TextureFilter::kDefault;
   FlareSpriteDiagnostic flare_diagnostic{};
+  EffectSprite effect_sprite{};  // ours (#895)
   DrawQueue queue = DrawQueue::Immediate;
 };
 
@@ -85,6 +108,28 @@ struct ModelDrawContext {
   float damage_tint_weight = 0;
   bool ordinary = false, morphing = false, overlay = false;
   uint32_t source_vertices = 0, source_polygons = 0;
+  bool second_pass = false;
+  // Ours (#1003, prototype): the carved walls of a draw-only refined terrain
+  // model. Only drawn, never read by the simulation, so the GPU path may take
+  // them even when the original models stay on the CPU path (legacy mode).
+  bool draw_only_detail = false;
+};
+
+// Ours (#971): one native texture of the live cockpit, copied by value from
+// zvid::D3DTexture (zvid_ddd3d.h): its renderer handle and D3DTADDRESS
+// addressing. handle -1 means none.
+struct CockpitNativeTexture {
+  int32_t handle = -1;
+  uint8_t address_u = 1, address_v = 1;  // 1 wrap, 3 clamp
+};
+// Ours (#971): the native cockpit subtree's live state for one HD cockpit draw.
+// Plain values only; no native pointer reaches the renderer.
+struct CockpitLiveState {
+  std::array<bool, 3> cracks{}, dings{};  // crack01..03, ding01..03 active
+  std::array<bool, 3> hcracks{};          // hcrack01..03 (shown until their crack is)
+  std::array<CockpitNativeTexture, 3> crack_textures{}, ding_textures{};
+  // Screen slot 0/1/2 = the current frame of cpit_ania/b/c.
+  std::array<CockpitNativeTexture, 3> screen_textures{};
 };
 
 // Borrowed native material scope. Valid only inside the synchronous model
@@ -109,6 +154,26 @@ struct PlayerHeadlightTick {
   float dt = 0;
   bool shutdown = true;
   uint64_t generation = 0;
+};
+
+// Ours (#895): one rocket body in flight, for the Core Critical missile
+// exhaust. World units; `axis` is a unit vector from the nozzle backwards
+// (the way the flame points). `id` stays the same while that body flies.
+struct MissileExhaust {
+  uint64_t id = 0;
+  float nozzle[3] = {};
+  float axis[3] = {};
+  float length = 0;  // the body's length along its axis
+  float radius = 0;  // the body's largest distance from its axis
+};
+
+// Ours (#939): a big blast the renderer saw start, for the game side's modern
+// explosion. The position is in world units (+Y up), the radius is the
+// original blast sprite's half width there.
+struct Blast {
+  uint64_t id = 0;
+  float position[3] = {};
+  float radius = 0;
 };
 
 struct HeadlightBinding {
@@ -160,6 +225,11 @@ struct ProducerViewRestoreToken {
   bool active = false;
 };
 
+enum class MissionAdmission : uint8_t {
+  kReady,
+  kOutOfVideoMemory,
+};
+
 class Render3D {
  public:
   virtual ~Render3D() = default;
@@ -169,9 +239,21 @@ class Render3D {
   // outside this 3D eye radius before it can write color or depth.
   virtual unsigned opaque_world_range() const { return 0; }
   virtual cc::geometry::Mode geometry_mode() const { return cc::geometry::Mode::legacy; }
+  // Dedicated admission for a rigid replacement of a stock scenery facade.
+  virtual bool wants_scenery_facade(const ModelDrawContext&) const { return false; }
   virtual cc::geometry::Submission submit_prepared_geometry(const ModelDrawContext&,
                                                             const cc::geometry::Fog&) {
     return cc::geometry::Submission::unsupported;
+  }
+  // Ours (#971): a pack's HD cockpit for this native cockpit root (a borrowed
+  // zcls::Node). True only when the renderer will draw it in place of the
+  // root's whole native subtree; every other renderer answers false.
+  virtual bool wants_prepared_cockpit(const void* /*root*/) const { return false; }
+  // Draws the HD cockpit at context.node's pose. False when nothing was drawn,
+  // and the caller then draws the native subtree in the same frame.
+  virtual bool submit_prepared_cockpit(const ModelDrawContext&, const cc::geometry::Fog&,
+                                       const CockpitLiveState&) {
+    return false;
   }
   virtual cc::geometry::Submission submit_model_geometry(
       std::shared_ptr<const cc::geometry::Resource>, const ModelDrawContext&,
@@ -179,6 +261,16 @@ class Render3D {
     return cc::geometry::Submission::unsupported;
   }
   virtual void note_cpu_model_geometry() {}
+  // Ours (#1003, prototype): the refined, draw-only terrain model matching a
+  // game model (cc::geometry::TerrainDetail), or nullptr to draw the model as
+  // it is. The slot's mesh may still be loading (#1011): the model draws as
+  // authored until it is there. `positions` is the model's own vertex array
+  // (x, y, z each), read only to recognise the model; it is not kept.
+  virtual std::shared_ptr<const cc::geometry::DetailSlot> detailed_model_slot(
+      const char* /*node_name*/, const float* /*positions*/, uint32_t /*position_count*/,
+      uint32_t /*polygon_count*/, std::uintptr_t /*node_id*/) const {
+    return {};
+  }
   virtual bool wants_model_context() const { return false; }
   // Neutral consumers may ignore transport. Core supplies its owned value and
   // CPU-packet cleanup in the consumer step; these defaults claim no such work.
@@ -187,9 +279,53 @@ class Render3D {
   virtual void restore_producer_view(const ProducerViewRestoreToken&) noexcept {}
   virtual void abandon_producer_work() noexcept {}
   virtual void reset_producer_work() noexcept {}
+  virtual void begin_gameplay_world() {}
+  virtual void end_gameplay_world() {}
+  virtual void capture_zoom_flare_depth(bool /*before_zoom*/, const ProducerRect&) {}
+  virtual bool enhanced_campaign_lighting() const noexcept { return false; }
   // Typed mission-change callback from the native missions object. The
   // default is a no-op so renderers that do not care are unaffected.
   virtual void mission_changed(const MissionIdentity &) {}
+  // Multiplayer and IA loads have a world even without a campaign identity.
+  virtual void mission_scene_changed(const MissionIdentity& identity, bool) {
+    mission_changed(identity);
+  }
+  // Prepares renderer state and required gameplay targets at the resolved
+  // gameplay dimensions before CoreState switches modes. Other backends inherit
+  // mission_scene_changed and admit the mission unchanged.
+  virtual MissionAdmission prepare_mission_scene(const MissionIdentity& identity,
+                                                 bool world_loaded,
+                                                 uint32_t gameplay_width,
+                                                 uint32_t gameplay_height) {
+    (void)gameplay_width;
+    (void)gameplay_height;
+    mission_scene_changed(identity, world_loaded);
+    return MissionAdmission::kReady;
+  }
+  // Prepares renderer state and required gameplay targets for a prospective or
+  // actual drawable pixel size. Zero drawable dimensions fall back to the
+  // renderer's current drawable. Default delegates to prepare_mission_scene().
+  virtual MissionAdmission prepare_mission_scene_for_drawable(
+      const MissionIdentity& identity, bool world_loaded,
+      uint32_t gameplay_width, uint32_t gameplay_height,
+      uint32_t drawable_width, uint32_t drawable_height) {
+    (void)drawable_width;
+    (void)drawable_height;
+    return prepare_mission_scene(identity, world_loaded, gameplay_width, gameplay_height);
+  }
+  // Discards any tentative/speculative mission target set staged for an
+  // uncommitted resize while preserving the last active or parked working set.
+  virtual void discard_pending_mission_targets() {}
+  // True when mandatory mission targets could not be reserved or rebuilt after
+  // a device/target-generation invalidation, leaving no valid mission targets
+  // until the engine unwinds cleanly at a safe frame boundary.
+  virtual bool mission_targets_unusable() const noexcept { return false; }
+  // Signals whether subsequent producer clear/canvas work belongs to a frontend
+  // menu/movie canvas rather than mission gameplay, returning the prior state.
+  virtual bool set_frontend_canvas(bool active) {
+    (void)active;
+    return false;
+  }
   // The Mech Lab preview: a briefing loads its mission before the Lab opens, but the
   // chassis on the turntable is not part of that mission's scene. While this is on, a
   // renderer lights it with its configured stock lighting instead of the mission's
@@ -198,7 +334,44 @@ class Render3D {
   virtual uint32_t headlight_wheel_mask() const { return 0; }
   virtual bool wants_player_headlight_ticks() const { return false; }
   virtual void player_headlight_tick(const PlayerHeadlightTick&) {}
+  // Ours (benchmark scenes, arena_headlights): these mech nodes' stock headlights
+  // lit at full strength this frame, replacing the last call's. Replay only: a
+  // replay has no player mech, so player_headlight_tick never runs.
+  virtual void replay_headlights(const void* const* /*nodes*/, std::size_t /*count*/) {}
   virtual void retire_headlight_node(std::uintptr_t /*node*/) {}
+  // Ours (#895): whether the game should draw missile exhaust flames and
+  // hand over the rocket bodies in flight. Off by default: other renderers
+  // see the original missiles.
+  virtual bool wants_missile_exhaust() const { return false; }
+  // The rocket bodies flying in the view being drawn, replacing the last
+  // call's for that view (one call per world render, so the zoom view too).
+  virtual void missile_exhausts(const MissileExhaust* /*bodies*/, std::size_t /*count*/) {}
+  // Ours (#939): whether the game should draw modern big blasts in place of the
+  // original blast sprite. Off by default: other renderers keep the sprite.
+  virtual bool wants_modern_blasts() const { return false; }
+  // The big blasts that started since the last call, up to `capacity`; the
+  // rest wait for the next call. Returns how many were written.
+  virtual std::size_t take_blasts(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The fires burning now (#939): each burning wreck's original fire sprite
+  // the renderer hid, as one place (its height the ground under it) and size, up to `capacity`. Asked every
+  // frame; a fire is listed for as long as the game keeps drawing it. The
+  // game side draws modern flames there. Only while blast_sheets_ready().
+  virtual std::size_t burning_fires(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // The burning wrecks the game side draws flames for (#939), each as a place
+  // and, as its radius, how far across the ground its fire reaches; replaces
+  // the last call's. Only a fire sprite inside one is hidden and listed by
+  // burning_fires: elsewhere (a weapon's hit on a living mech) it is drawn.
+  virtual void wreck_fire_areas(const Blast* /*areas*/, std::size_t /*count*/) {}
+  // An effect script the game started (its name), counted for the exit log so
+  // the scripts behind each death can be matched to a blast type (#939).
+  virtual void note_effect_script(const char* /*name*/) {}
+  // One line about a modern blast starting or being merged into another, for
+  // the run log (#939): what reported it, its type, place and size.
+  virtual void note_blast(const char* /*line*/) {}
+  // Whether every explosion flipbook sheet (platform/blast_sheets.h) is loaded
+  // and ready to draw as BlastSheet sprites (#939). Without them the modern
+  // blast draws its own procedural puffs.
+  virtual bool blast_sheets_ready() { return false; }
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {
@@ -214,6 +387,7 @@ class Render3D {
 
   virtual void begin_material_draw(const MaterialDrawContext &) {}
   virtual void end_material_draw() noexcept {}
+  virtual void select_terrain_cell(int32_t, int32_t, int32_t) {}
   virtual void begin_model_draw(const ModelDrawContext&) {}
   virtual void end_model_draw() noexcept {}
   virtual bool replaces_model_geometry() const { return false; }
@@ -223,9 +397,21 @@ class Render3D {
   virtual int32_t create_named_texture(const char*, int width, int height, const uint8_t* rgba,
                                        uint8_t type) { return create_texture(width, height, rgba, type); }
   virtual void release_texture(int32_t handle) = 0;
+  // Ours: a screen image (the 2D layer's frame), a texel a pixel, so one level; else as create_texture, whose
+  // textures carry mip levels on a GPU (platform/mipmaps.h).
+  virtual int32_t create_screen_texture(int width, int height, const uint8_t* rgba) {
+    return create_texture(width, height, rgba, 1);
+  }
+  // Ours: the textures' level bias (Pirate's Moon's common.gw MipBias; 0 for MW3), negative the sharper.
+  virtual void set_mip_bias(float bias) { (void)bias; }
   // 0x0057baa0's reload: new pixels for a texture create_texture made, same size.
   virtual void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) = 0;
   virtual void set_viewport(int x, int y, int width, int height) = 0;  // Viewport3::SetViewport2
+  // Ours: the viewport set_viewport last set, so a caller that changes it can put it back. False when unknown.
+  virtual bool viewport(int* x, int* y, int* width, int* height) const {
+    (void)x, (void)y, (void)width, (void)height;
+    return false;
+  }
   // The frame clear (0x005777f0): colour when asked, depth always to 0 (reversed).
   virtual void clear(bool color, uint8_t r, uint8_t g, uint8_t b) = 0;
   // The depth inside a rect (left, top, right, bottom: pixels, exclusive)
@@ -268,6 +454,9 @@ class Render3D {
   // Complete queued host rendering and surface asynchronous failures before a
   // window mutation, readback, world teardown or final timing report.
   virtual void drain() {}
+  // Ours: the draws so far sent on (a 2D layer laid over them); for the front ends' Screen2D, which draws
+  // through any renderer.
+  virtual void flush() {}
   virtual void present() = 0;      // Flip, or the windowed Blt (0x0057a850 / 0x00577130)
   // FIX (A): the back buffer read back (DirectDraw's Lock read it in the exe;
   // a GPU frame has to be downloaded): 0xAARRGGBB, top row first, at the
@@ -281,6 +470,89 @@ class Render3D {
   virtual bool hold_frame() { return false; }
   virtual bool restore_frame() { return false; }
   virtual void drop_frame() {}
+};
+
+// Scopes non-gameplay frontend canvas work (menus, movies, non-gameplay mode
+// transition clears). Call restore() on normal exit so flush/worker errors
+// propagate; unwinding restores the prior scope without throwing.
+class FrontendCanvasScope {
+ public:
+  FrontendCanvasScope(Render3D* render, bool active)
+      : render_(active ? render : nullptr) {
+    if (render_) previous_ = render_->set_frontend_canvas(true);
+  }
+  void restore() {
+    if (Render3D* render = std::exchange(render_, nullptr)) {
+      try {
+        render->set_frontend_canvas(previous_);
+      } catch (...) {
+        render->abandon_producer_work();
+        throw;
+      }
+    }
+  }
+  ~FrontendCanvasScope() noexcept {
+    try {
+      restore();
+    } catch (...) {
+    }
+  }
+  FrontendCanvasScope(const FrontendCanvasScope&) = delete;
+  FrontendCanvasScope& operator=(const FrontendCanvasScope&) = delete;
+
+ private:
+  Render3D* render_ = nullptr;
+  bool previous_ = false;
+};
+
+// Ours (#507): an AI arena match's chosen time of day, as the campaign mission
+// whose lighting profile it borrows ("t1m1" for dawn ...); empty for the map's
+// own lighting. Set by the arena before its mission loads and read by a
+// renderer when the mission changes. Purely visual: nothing in the simulation
+// reads it, so AI sight and the match log are the same at every time of day.
+inline std::string& arena_lighting_mission() {
+  static std::string id;
+  return id;
+}
+
+// Ours (benchmark scenes): weather added to a watched arena map that has none
+// of its own. "rain" or empty. Visual only, like arena_lighting_mission: set
+// before the mission loads and read where the mission's world params are.
+inline std::string& arena_weather() {
+  static std::string kind;
+  return kind;
+}
+
+// Ours (benchmark scenes): every replayed mech's stock headlights lit, not only
+// a player's. Set before the replay starts; read by the replay viewer.
+inline bool& arena_headlights() {
+  static bool on = false;
+  return on;
+}
+
+// Ours (benchmark scenes): sets the three arena look globals above for one scene
+// and puts back what was there when it is destroyed, also when the scene fails or
+// exits early by an exception, so nothing later in the process inherits them.
+class ArenaLookScope {
+ public:
+  ArenaLookScope(std::string lighting_mission, std::string weather, bool headlights)
+      : lighting_(arena_lighting_mission()), weather_(arena_weather()),
+        headlights_(arena_headlights()) {
+    arena_lighting_mission() = std::move(lighting_mission);
+    arena_weather() = std::move(weather);
+    arena_headlights() = headlights;
+  }
+  ~ArenaLookScope() {
+    arena_lighting_mission() = std::move(lighting_);
+    arena_weather() = std::move(weather_);
+    arena_headlights() = headlights_;
+  }
+  ArenaLookScope(const ArenaLookScope&) = delete;
+  ArenaLookScope& operator=(const ArenaLookScope&) = delete;
+
+ private:
+  std::string lighting_, weather_;
+  bool headlights_;
 };
 
 }  // namespace platform

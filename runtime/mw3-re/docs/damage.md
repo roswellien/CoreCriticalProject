@@ -558,6 +558,57 @@ kind): 1 armor, 2 armorff, 3 fcs (voice 7), 4 bap (2), 5 case (3), 6 c3 (4),
 1 ams, 2 bap, 3 case, 4 c3, 5 ecm, 6 engine, 7 fcs, 8 gyro, 9 masc, 10 sink,
 11 dsink, 12 jjets, 13 sensor, 14 tag, 15 tc (`snd_equip_*`).
 
+### Which part a weapon belongs to
+
+A firepoint names two parts, and the game reads both (part ids: `mech_names.cpp`
+part_id; every node under a part carries the part's id, 0x460050):
+
+- the **mech lab's**: the dfn's `part` (firepoint +0x0c, read by 0x46ba40);
+- the **model's**: the part that owns the firepoint's node in the mechlib tree
+  (firepoint +0x10, 0x46cb80). The weapon's own part (+0x24) is looked up from
+  it every update (0x4b2c20 → 0x41d510).
+
+| What | Reads | Where |
+| --- | --- | --- |
+| A part lost (shot off, or the hand, calf and foot with their arm or leg) destroys its weapons | the lab's | 0x4b1040 compares firepoint +0x0c with the lost part's id (0x461a30, 0x41b5f0) |
+| A weapon critical picks among the part's weapons | the model's | 0x4b0de0 compares weapon +0x24 → node +0x28 with the hit part's id |
+| An ammo critical picks among the part's bins | the lab's (the ammo item's `part`) | 0x4b0de0 with ammo, config item +0x0c |
+| The muzzle and the 27-degree cone off the centre torso | the model's | 0x4b36e0 |
+| Side views and free look fire one arm's weapons | the lab's (2 or 3) | 0x4b2da0 → 0x4b2f90 |
+
+Hands and the hip have no criticals of their own: a hit on a hand is its
+arm's (0x467440) and a hit on the hip is the torso's (0x462560), so the
+critical asks for id 2, 3 or 1. Weapons whose node sits under a hand (ids 9,
+10) or the hip (15) never match, and neither do weapons listed in the head
+when the model puts them under the torso.
+
+In the stock mechs (1.2's `reader.zbd` and `mechlib.zbd`) the two often differ:
+
+- Arm weapons sit under the hand on 14 of the 19 mechs (all but the
+  Cauldron-Born, Owens and Strider, the Shadowcat's right arm and the
+  Champion). On those arms a weapon critical finds nothing, and since a
+  critical replaces the hit, the hit does nothing.
+- No stock mech has a firepoint under the head. Every head-listed weapon
+  sits under the torso in the model, so torso weapon criticals can take it,
+  and head weapon criticals never find one.
+- Under the hip: the Champion's firepoint09/10 (lab: torso), the Firefly's
+  firepoint03/04 (lab: side torsos) and the Thor's firepoint09 (lab: head).
+  No weapon critical reaches them.
+- The Champion's firepoint05/06 are side-torso weapons in the lab but sit
+  under the arms. Losing the arm doesn't destroy them (side torsos are hollow,
+  below), and an arm critical can. After the arm flies off, the part keeps a
+  stub node in the arm's place (0x461d80), so they go on firing from where the
+  arm's muzzle was.
+- A weapon the lab puts elsewhere but the model puts under a hand outlives
+  the arm too, but can't fire again: the arm deletes its hand (0x466c50), the
+  weapon's part (0x41d510 for 9 or 10) is then none, and the muzzle lookup
+  (0x4ed650 on no node) fails, so the aim (0x4b36e0) refuses every shot. No
+  stock mech has one; the checker's note says so for mods.
+
+The mod checker (`tools/weapon-patch`, rule L8) notes each firepoint whose two
+parts are on different limbs (an arm, a leg, the body); a hand under its own
+arm, or the head's weapons under the torso, are the stock pattern and pass.
+
 ### Leg hits: limp and fall (0x463b40)
 
 After the normal leg hit, if the mech is not already limping (+0x5ac is -1,
@@ -596,6 +647,11 @@ them, `hit_globals_init` is 0x413e60's part, and the damage scale is
   crit, a hit on an arm's "special"). About 2 % of eligible hits are free.
 - **Lasers never cause criticals.** The roll requires the weapon not to be a
   BEAM, and every laser is one.
+- **Weapon criticals go by the model, part loss by the mech lab** (section 3,
+  Which part a weapon belongs to). On 14 of the 19 stock mechs an arm's
+  weapon critical finds nothing (the weapons sit under the hands) and the hit
+  is lost; head weapons are only reachable from the torso; hip-mounted ones
+  never; the Champion's side-torso weapons on its arms outlive the arm.
 - **A part cannot be destroyed while it has armor.** Internal structure is
   floored at the armor fraction (torso: at the weaker of its front and rear
   armor). Internal structure is damaged from the first hit (0.124 x D points

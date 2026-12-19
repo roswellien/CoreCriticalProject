@@ -41,6 +41,21 @@ class DrawObserver {
   virtual ~DrawObserver() = default;
   virtual void image(const zimg::Texture*, int32_t x, int32_t y, uint16_t key, const BlitRect*) = 0;
   virtual void pixel(const uint16_t* destination, uint16_t colour) = 0;
+  virtual bool line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour,
+                    const int32_t *clip, int32_t dash) {
+      (void)x0, (void)y0, (void)x1, (void)y1, (void)colour, (void)clip, (void)dash;
+      return false;
+  }
+  virtual bool line_list(const int32_t *points, int32_t count, const int32_t *clip,
+                         uint16_t colour) {
+      (void)points, (void)count, (void)clip, (void)colour;
+      return false;
+  }
+  virtual bool circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour,
+                      const int32_t *clip) {
+      (void)cx, (void)cy, (void)radius, (void)colour, (void)clip;
+      return false;
+  }
   virtual void span(const uint16_t* destination, uint32_t count, uint16_t colour) = 0;
   virtual void resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                                uint32_t pitch_bytes, const char* operation) {
@@ -48,6 +63,15 @@ class DrawObserver {
     framebuffer_write(destination, operation);
   }
   virtual void framebuffer_write(const void* target, const char* operation) = 0;
+  // HUD panel static (#957): `origin` is a rectangle's top-left pixel in the target and
+  // `painted` a width x height mask, 1 where static_fill has just written a noise colour.
+  // True when the observer draws those pixels itself (the rest of the rectangle untouched);
+  // false keeps the old meaning, an unknown CPU write.
+  virtual bool static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                              uint32_t pitch_bytes, const uint8_t* painted) {
+    (void)origin, (void)width, (void)height, (void)pitch_bytes, (void)painted;
+    return false;
+  }
   // HD menu stage D: true when the observer draws alpha-plane images itself
   // from their source pixels (with blit16's thresholds), so blit16 hands it the
   // image instead of reporting each blended run as a resolved region.
@@ -62,10 +86,27 @@ class DrawObserver {
 bool observe_ripple(const void *target, int32_t x, int32_t y, int32_t inner, int32_t outer,
                     int32_t amplitude, float wavelength, float phase, const int32_t *clip_rect);
 DrawObserver* draw_observer();
+bool observe_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour,
+                  const int32_t *clip, int32_t dash);
+bool observe_line_list(const int32_t *points, int32_t count, const int32_t *clip, uint16_t colour);
+bool observe_circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, const int32_t *clip);
+// An accepted recipe replaces only GPU pixel notifications; native writes and coverage still run.
+class GeometryScope {
+  public:
+    explicit GeometryScope(bool accepted);
+    ~GeometryScope();
+    GeometryScope(const GeometryScope &) = delete;
+    GeometryScope &operator=(const GeometryScope &) = delete;
+
+  private:
+    bool saved_;
+};
 void set_draw_observer(DrawObserver*);
 void observe_framebuffer_write(const void* target, const char* operation);
 void observe_resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                              uint32_t pitch_bytes, const char* operation);
+bool observe_static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                            uint32_t pitch_bytes, const uint8_t* painted);
 
 // HD menu presentation policy (owner decisions, 2026-11-19). The original
 // menus were authored for a 4:3 screen, so their controls, text and cursor

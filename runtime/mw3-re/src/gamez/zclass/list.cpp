@@ -92,8 +92,8 @@ int list_count(int list) {
 
 // Mech3.exe 1.2 @ 0x004f8080
 int push_front(int list, Node* node) {
-  if (list == kChanged && node->get<uint32_t>(0xc4) <= frames().frame) {
-    frames().expiry = frames().frame + 0xa0;
+  if (list == kChanged && node->get<uint32_t>(0xc4) <= frames().step) {  // ours (#485): steps (cls_node.h)
+    frames().expiry = frames().step + 0xa0;
     set_expiry(node);
   }
   ListItem* item = item_alloc();
@@ -187,12 +187,17 @@ int purge_lists() {
   static const int kOrder[] = {6, 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 13, 14, 15, 11, 12};
   for (int list : kOrder)
     if (g_lists.list[list].needs_purge) list_purge(list);
-  while (ListItem* item = g_lists.deferred) {  // 0x004f81e0
+  deferred_flush();
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f81e0: the deferred deletes done.
+void deferred_flush() {
+  while (ListItem* item = g_lists.deferred) {
     g_lists.deferred = item->next;
     if (item->node) node_free(item->node);
     item_free(item);
   }
-  return 0;
 }
 
 // Mech3.exe 1.2 @ 0x004f8050
@@ -479,12 +484,60 @@ int animates_update() {
   });
 }
 
+namespace {
+bool g_drawing_between_steps = false;
+}  // namespace
+
+void set_drawing_between_steps(bool on) { g_drawing_between_steps = on; }
+
 // Mech3.exe 1.2 @ 0x004f7f70: after each action list, and where a frame
 // needs the scene current (the mission start, the camera's move).
 void frame_update() {
-  sequences_update();
-  animates_update();
+  // Ours (#485, docs/fixed-step.md): a frame drawn between fixed steps (the
+  // horizon's move in render_world) brings only the changed nodes current for
+  // drawing. The sequences and animates advance by the timer's dt, the drawn
+  // frame's there, and are simulation: they run in the steps, the draw's share
+  // of them once a step in interp::prepare_cameras, as the exe's one draw a frame.
+  if (!g_drawing_between_steps) {
+    sequences_update();
+    animates_update();
+  }
   update_changed();
 }
+
+// The script engine's list commands (docs/interp.md, The commands the shipped scripts never use): ported for
+// preservation, the engine's entries left null.
+
+// Mech3.exe 1.2 @ 0x004f7fa0 (ECX list): each live node's index (removed items counted too) and name, by printf.
+void list_print(int list, void (*out)(const char* line)) {
+  int32_t i = 0;
+  for (ListItem* it = g_lists.list[list].head; it; it = it->next, ++i) {
+    if (!it->node) continue;
+    char line[0x100];
+    std::snprintf(line, sizeof line, "Node %d desc: %s\n", i, it->node->name());
+    if (out) out(line);
+    else std::fputs(line, stdout);
+  }
+}
+
+namespace {
+bool prefix_matches(Node* node) {  // 0x004f8bb0
+  return std::strncmp(node->name(), static_cast<const char*>(g_walk.key), g_walk.prefix_len) == 0;
+}
+}  // namespace
+
+// Mech3.exe 1.2 @ 0x004f8b80 (ECX name, EDX list): as list_walk_by_name, by the name's first characters; a name
+// starts the walk (its length kept), none steps on.
+Node* list_walk_prefix(const char* name, int list) {
+  if (name) g_walk.prefix_len = std::strlen(name);
+  return list_walk_next(name, list, prefix_matches);
+}
+
+int32_t& classes_save_hooked() {
+  static int32_t hooked = 1;  // 0x005ea82c
+  return hooked;
+}
+// Mech3.exe 1.2 @ 0x004f8f60
+void set_classes_save_hooked(int32_t on) { classes_save_hooked() = on; }
 
 }  // namespace zcls
