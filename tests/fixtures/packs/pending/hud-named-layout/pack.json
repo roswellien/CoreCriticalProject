@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "example-hud-layout",
+  "name": "Example: HUD piece layout",
+  "version": "1.0.0",
+  "author": "Core Critical examples",
+  "description": "Moves, scales and re-anchors the heat gauge, tints the compass and hides the timer. Contract fixture only; no release reads registry version 2 yet.",
+  "visuals": [
+    {
+      "target": "game:mw3",
+      "kind": "ui",
+      "files": {
+        "registry": "ui/hud.json"
+      },
+      "options": {
+        "hud_profile": "modular-hud-v1"
+      }
+    }
+  ],
+  "files": {
+    "ui/hud.json": {
+      "sha256": "e609a2d9e03adcd3258cde3f74e2657fbf1f3a15669200840a3a571b246a4964",
+      "bytes": 325
+    }
+  }
+}

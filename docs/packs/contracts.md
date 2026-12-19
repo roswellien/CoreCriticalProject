@@ -11,8 +11,8 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.5 | What the runtime says it found | Launcher, Mod Studio |
-| [4. Visual binding rules](#4-visual-binding-rules) | 1.5 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
+| [3. Runtime content report](#3-runtime-content-report) | 1.6 | What the runtime says it found | Launcher, Mod Studio |
+| [4. Visual binding rules](#4-visual-binding-rules) | 1.6 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
 A version of 1.x means the contract is fixed enough to build against. It does not mean
@@ -24,7 +24,8 @@ registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime
 ordered `HudArtworkSelection` through `SdlScreen2D` to `GpuHud` in `core-critical` mode,
 and emits the contextual `hud` section and UI binding fields in `--content-report`.
 A native c1m1 run drew two packs' `compass/frame` and `heat/meter` this way (issue 899).
-Layout and data-only elements are not built.
+Piece layout is defined by contract 4 version 1.6 (registry version 2) and report 1.6,
+but nothing reads, checks, reports or draws it yet. Data-only elements are not defined.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.4. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
@@ -94,6 +95,11 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `hud-slot-unavailable` | Native image is absent; draw nothing | warning | Draw lookup, later |
 | `hud-mode-original` | Selected HUD records are inactive in original mode | warning | Resolver, later |
 | `hud-state-bands-indistinct` | Shared status light artwork obscures state bands | error | Author review |
+| `hud-piece-unknown` | A piece name is outside the catalogue or reserved | error | Pack check |
+| `hud-piece-duplicate` | A pack lays out one piece more than once | error | Pack check |
+| `hud-piece-shadowed` | An earlier valid piece record wins this piece | warning | Resolver, later |
+| `hud-piece-unsupported` | This release cannot transform the piece; it draws natively | warning | Resolver, later |
+| `hud-state-colors-indistinct` | A piece tint makes two state colours look alike | error | Author review |
 
 A new pack check rule gets a new code here, a broken example pack named for it, and a
 line in the examples' `expected.json`. The HUD byte limits use temporary unit-test packs
@@ -589,6 +595,9 @@ there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 wi
 and the contextual pre-draw `hud` object. Reader behavior and the remaining reader
 work are stated in the status above.
 
+Report 1.6 adds the optional `hud.pieces` rows for piece layout. Nothing emits them
+yet; report 1.0 to 1.4 documents remain valid without them.
+
 Contract 3 version 1.5 clarifies the legacy asset boundary without changing the report document
 version. The library may contain schema 1 and 2 asset packs beside schema 3 packs.
 A well-formed JSON manifest that explicitly declares integer `schema_version: 1` or
@@ -755,6 +764,36 @@ Do not invent keys for legacy draws outside this catalogue. Each row has:
   `legacy_input_winner` to its zero-based index in `context.legacy_inputs` and omit
   `winner`. The row's state is `legacy`. These two winner fields are mutually exclusive.
   Omit both for native fallback or native absence.
+
+**Piece layout rows.** From version 1.6, `hud` may also have `pieces`: the catalogue
+piece names found in named version 2 records, sorted by name, at most 8. A report
+with no version 2 record omits `pieces`. Each row has:
+
+- `key`: the piece name; `name`: `hud/piece/<key>`.
+- `state`: `inventory`, `original`, `selected`, `unsupported` or `native`. `inventory` is a row
+  without context. `original` is a row in original mode. `selected` means a winner is
+  chosen and the release transforms the piece. `unsupported` means a winner is chosen
+  but the release does not transform that piece (`hud-piece-unsupported`); the piece
+  draws natively. `native` means no candidate can win, because none is both
+  selected and valid; the piece draws natively.
+- `candidates`: as for artwork rows, with the same fields, order and `reason`
+  precedence. `shadowed` means an earlier valid selected record wins this piece.
+- `winner`: `pack_id` and `binding` of the winning record, one of the row's candidates.
+  A piece record has no images, so the winner is known before any draw. Rows in
+  `selected` and `unsupported` state must have it; rows in `inventory`, `original` and
+  `native` state must omit it.
+
+The report producer must group candidates from all packs into one row per key and emit
+rows in strictly increasing key order. The schema subset checks the row shape, that only
+`selected` and `unsupported` rows carry a `winner`, and that a row with a `winner` has
+at least one candidate. Typed report validators must also reject duplicate keys even
+when candidates differ, out-of-order rows, any name other than `hud/piece/<key>` for
+that row, a `selected` or `unsupported` row without a `winner`, and a `winner` that is
+not one of the row's candidates. For example,
+a row with key `heat` and name `hud/piece/compass` is invalid.
+
+Emit `hud-piece-shadowed` for each shadowed record and `hud-piece-unsupported` for an
+unsupported winner.
 
 If `needs_gameplay: true` and this pack's gameplay payload would not be mounted for
 `context.entry` (the pack is not ticked for that entry and does not own it as a
@@ -1096,8 +1135,8 @@ There are only 98 distinct names in this version. A name must occur at most once
 pack, even if records point to different images. Array order does not set priority.
 
 Reject repeated JSON keys and non-JSON numbers, as for the manifest. Unknown fields
-are errors at every level. `pieces` and `elements` are reserved and rejected, even
-when empty. They are not usable features. Duplicate names, registry byte limits and
+are errors at every level. In version 1, `pieces` and `elements` are reserved and
+rejected, even when empty. They are not usable features. Duplicate names, registry byte limits and
 resource checks are required of the typed checker; JSON Schema does not check them all.
 The image pattern rejects absolute paths, empty or dot path parts, trailing dots/spaces,
 Windows device names, backslashes, forbidden punctuation, ASCII controls and DEL. The filename
@@ -1297,6 +1336,120 @@ metres-per-pixel calibration must stay together, beyond this named HUD artwork c
 | `waypoint/dock-arrow/right` | `hud_mfbarrow_right` |
 | `waypoint/dock-arrow/up` | `hud_mfbarrow_up` |
 | `waypoint/dock-arrow/down` | `hud_mfbarrow_down` |
+
+### Named HUD layout (registry version 2)
+
+Registry version 2 adds piece layout to named artwork. It follows
+[hud-registry-v2.schema.json](schemas/hud-registry-v2.schema.json). The binding,
+profile name, byte limit, JSON rules and file-table rules of the
+[Named HUD registry](#named-hud-registry) are unchanged. Only these differ:
+
+- `schema_version` is `2`. `profile` stays `modular-hud-v1`.
+- `artwork` is optional. When present it has 1 to 98 records with exactly the
+  version 1 meaning and checks.
+- `pieces` is optional. When present it has 1 to 8 records, one per piece from the
+  [piece catalogue](#hud-piece-catalogue).
+- At least one of `artwork` and `pieces` is present.
+- `elements` stays reserved and rejected, even when empty.
+
+A version 2 reader keeps reading version 1 registries with their artwork-only
+meaning. A version 1 reader rejects a version 2 registry with
+`hud-registry-unsupported`, so the whole registry, artwork included, is left out on an
+older release. A pack that uses `pieces` must therefore set `min_engine_version` to the
+first release that reads version 2. That release number is not assigned here.
+
+Each piece record has `name` and at least one of the layout fields below. Unknown
+fields are `hud-registry-invalid`. So are a record with only `name`, a record with
+`hide` and another layout field, a `scale` that is not a whole number of sixteenths,
+and a registry with neither `artwork` nor `pieces`. JSON Schema cannot express these
+four rules in the subset the pack check reads, so the typed checker must enforce them,
+with the duplicate-name rules.
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `name` | A catalogue piece name | The piece the record lays out. |
+| `hide` | `true` | Draw nothing for the piece. A record with `hide` has no other layout field. |
+| `offset` | `[x, y]`, integers from -640 to 640 | Move the piece by this many native HUD pixels. |
+| `anchor_x` | `left`, `center` or `right` | The screen edge the piece keeps its distance from on a wider screen. |
+| `anchor_y` | `top` or `bottom` | The same, vertically. |
+| `scale` | A number from 0.5 to 2, a whole number of sixteenths | Uniform size about the piece's pivot. |
+| `tint` | `#rrggbb`, lowercase hex | Multiply the colour of everything the piece draws. `#ffffff` changes nothing. |
+
+**Units and order.** Native HUD pixels are the units of `hud.zrd`. On a screen wider
+or taller than 640x480 the native any-resolution layout shifts each position by its
+anchor: by the extra width for `right`, half of it for `center`, by the extra height
+for `bottom`, and not at all for `left` and `top` (`hud_anchor`). Every key a catalogue
+piece reads has one native anchor, listed in the catalogue.
+
+The runtime starts from the piece's effective native layout, including an enabled
+mod's `hud.zrd`, as the 640x480 reference positions before any anchor shift. It then
+applies, in this order: the scale about the pivot, the offset, and the anchor shift of
+`anchor_x` and `anchor_y`. Omitted fields keep the native value: scale 1, no offset,
+and the piece's native anchor. At exactly 640x480 every anchor gives the same place.
+
+**What a transform covers.** Everything the piece draws moves, scales, tints and hides
+together: its artwork, text, bars, boxes, lines and clips. Labels and bars that the
+native code places relative to a frame stay where the native code puts them relative
+to that frame. Text is drawn at the output density after scaling, not stretched.
+
+**What a transform never changes.** Layout is presentation only. It is applied to the
+piece's drawing after the native HUD has updated, and is never fed back into native
+positions, layout relationships, hit tests, timers or any game state. A hidden piece
+keeps updating: its timers run, its sounds play and its state changes exactly as when
+it is drawn. Native draw order between pieces is unchanged. A pack cannot change
+which data a piece shows, its colour states or when it appears; for example
+`jump-fuel` still draws only for a mech with jump jets. Drawing that falls outside the
+screen after a transform is clipped. The runtime does not reject an offset because it
+moves a piece off screen; keeping the piece visible is the author's check.
+
+**Tint and state colours.** Several pieces show state by colour, for example weapon
+rows. A tint multiplies those colours too, so a strong tint can make two states look
+alike. Keeping every state distinguishable is an author and reviewer check,
+`hud-state-colors-indistinct`, like the status light rule. A tool cannot judge it.
+Per-role colours are not part of this version.
+
+**Combining packs.** Resolve each piece name separately, in the selected pack order
+of [Combining named and legacy artwork](#combining-named-and-legacy-artwork). The first
+selected, eligible, valid record for a piece wins the whole record; a later pack's
+record for the same piece is `hud-piece-shadowed` and is not merged field by field. A
+pack defines a piece at most once (`hud-piece-duplicate`). Standalone legacy inputs
+have no pieces. Layout and artwork resolve independently: one pack's layout for
+`heat` can apply to another pack's `heat/meter` artwork.
+
+**Original mode** applies no layout. Selected valid records are inactive with
+`hud-mode-original`, as for artwork.
+
+**Release support.** A release transforms a piece only when every path that draws
+the piece can be transformed, including damage static, power down and death. A
+release that reads version 2 but cannot yet transform a catalogue piece ignores that
+piece's winning record with `hud-piece-unsupported` and draws the piece natively. It
+still uses the rest of the registry. The release's runtime descriptor names the
+pieces it transforms; that descriptor field is defined by the task that first
+implements layout.
+
+### HUD piece catalogue
+
+Only these piece names are usable in version 2. Names are case sensitive. The pivot is
+the top-left corner of the named native layout position, which the native code reads
+from the named `hud.zrd` block and key.
+
+| Piece | Draws | Pivot (`hud.zrd` block and key) | Native anchor |
+| --- | --- | --- | --- |
+| `compass` | Heading tape and frame | `COMPASS`, `frame` | center, top |
+| `speed` | Speed frame, throttle bar and speed text | `GAUGES`, `speed_frame` | right, top |
+| `heat` | Heat bar, meter, forecast arrow and label | `GAUGES`, `heat_bar` | left, top |
+| `coolant` | Coolant frame, bar and label | `GAUGES`, `coolant_frame` | left, top |
+| `jump-fuel` | Jump fuel frame and bar | `GAUGES`, `fuel_frame` | right, top |
+| `timer` | Mission time text | `TIMER`, `position` | right, top |
+| `weapons` | Weapon rows, recycle, ammo, lights and group bracket | `WEAPONS`, `position` | right, top |
+| `equipment` | Equipment names, lights and AMS ammo | `EQUIPMENT`, `position` | right, top |
+
+These names are reserved for later versions and rejected now with `hud-piece-unknown`:
+`radar`, `reticle`, `zoom`, `mfd`, `target`, `target-markers`, `objectives`,
+`messages`, `waypoint-markers`, `command-panel` and `chat`. When a later version admits
+them, it follows the owner's 2026-12-13 decisions in [hud-design.md](hud-design.md): the
+reticle, zoom window and markers keep their native point and may only be sized, tinted
+and hidden, and the radar transforms only as its complete drawing.
 
 ## 5. Feed format
 
