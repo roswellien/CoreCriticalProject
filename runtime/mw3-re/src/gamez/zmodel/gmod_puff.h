@@ -84,6 +84,7 @@ struct Particle {
   std::vector<PuffGrowthKey> growth;     // +0x7c
   size_t growth_at;                // +0x8c
   uint8_t presentation_tag = 0;    // ours (#895): its puffer's tag when it was emitted
+  float last[3] = {};              // ours (BT-49): its position a step before, for the fixed clock's drawing
 };
 
 // Ours (#895): presentation tags. Only the Core Critical renderer reads them;

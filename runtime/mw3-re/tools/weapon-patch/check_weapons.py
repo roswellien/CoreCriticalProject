@@ -410,11 +410,48 @@ def direct_pairs(block):
     return [(v[i], v[i + 1]) for i in range(0, len(v) - 1, 2) if v[i].kind == 'str' and v[i + 1].kind == 'list']
 
 
+def plain_values(values):
+    """A field's values as a modder wrote them: sparkpuffs, or 0.1, 0.2."""
+    return ', '.join(f'[{plain_values(x)}]' if x.kind == 'list' else str(x.value) for x in values.value)
+
+
+def unread_copy(who, where, key, values, above, out):
+    """A field a block above reads (with the reader's find), here but not the first one there: which one the game
+    uses instead, and how to get this one. False when no block above reads a field of this name."""
+    name = key.value
+    owner = next(((t, b, c) for t, b, c in reversed(above) if name in t), None)
+    if owner is None:
+        return False
+    table, block, ctx = owner
+    found = game_find(block, name)
+    label = {'top': 'the file', 'weapon': who}.get(ctx, ctx)
+    holder = next((k for k, v in direct_pairs(block) if (game_find(v, name) or (None,))[0] is found[0]), None)
+    if holder is None:
+        place, scope = f'the one at {label}\'s own level (line {found[0].line})', ''
+    elif ctx == 'IMPACT' and holder.value not in table:
+        place, scope = f'the one in "{holder.value}" (line {found[0].line})', f', not just on "{holder.value}" ground'
+    else:
+        place, scope = f'the one inside {holder.value} (line {found[0].line})', f', not just in {holder.value}'
+    use, mine = plain_values(found[1]) if found[1] is not None else '', plain_values(values)
+    plays = 'plays' if table[name].get('v', [None])[:1] == ['anim'] else 'uses'
+    if use == mine:
+        then = '; it says the same, so nothing is lost.'
+    else:
+        then = (f', so the game {plays} {use}, not {mine}. To get {mine}, change the {name} at line {found[0].line} '
+                f'to it, or put one {name} at {label}\'s own level, above '
+                + ('the ground-type blocks' if ctx == 'IMPACT' else 'the blocks in it') + ', and remove the others.')
+    problem(out, 'F6', 'weapons.json', key.line, who,  # rule:F6
+            f'{where}: the game reads only the first {name} in {label}, {place}, and uses it '
+            + ('for every hit, on anything' if ctx == 'IMPACT' else 'for all of it') + f'{scope}. This one is never '
+            f'read{then}', severity='note' if use == mine else 'error')
+    return True
+
+
 def check_block(who, ctx, where, block, out, names, above=()):
-    """Every field of one block (`where` names it in the text; `above`, the blocks holding it as (table, block)):
-    whether the game reads it, which copy it finds, its values and the names in it."""
+    """Every field of one block (`where` names it in the text; `above`, the blocks holding it as (table, block,
+    context)): whether the game reads it, which copy it finds, its values and the names in it."""
     table = FIELDS['contexts'][ctx]
-    inside = above + ((table, block),)
+    inside = above + ((table, block, ctx),)
     pairs = direct_pairs(block)
     direct = {id(k) for k, _ in pairs}
     here = {k.value for k, _ in pairs}
@@ -433,8 +470,10 @@ def check_block(who, ctx, where, block, out, names, above=()):
             right = FIELDS['misnamed'].get(ctx, {}).get(name)
             if right and all(x.kind == 'num' and float(x.value) == 0 for x in values.value):
                 continue  # the shipped beams' BOUNCE 0: never read, and off either way
-            if any(name in t and game_find(b, name)[0] is key for t, b in above):
+            if any(name in t and game_find(b, name)[0] is key for t, b, _ in above):
                 continue  # read from a block above: its F5
+            if unread_copy(who, where, key, values, above, out):
+                continue
             if not name.startswith('off') and (ctx != 'top' or who is not None):
                 problem(out, 'F3', 'weapons.json', key.line, who,  # rule:F3
                         f'{where}: the game never reads a field called {name} here, so it does nothing.'
@@ -475,12 +514,18 @@ def check_block(who, ctx, where, block, out, names, above=()):
         inner = 'effect' if ctx == 'IMPACT' and outer[0].value not in table else \
             table.get(outer[0].value, {}).get('block')
         own = inner is not None and name in FIELDS['contexts'][inner]
-        block_name = f'"{outer[0].value}"' if ctx == 'IMPACT' and outer[0].value not in table else outer[0].value
-        problem(out, 'F5', 'weapons.json', found[0].line, who,  # rule:F5
-                f'{where} has no {name} of its own, so the game takes the {name} inside {block_name} (line '
-                f'{found[0].line}) as its own'
-                + (f', as well as {block_name}\'s. Give it its own {name}, above {block_name}.' if own else
-                   f': it counts everywhere, not only in {block_name}.'),
+        soil = ctx == 'IMPACT' and outer[0].value not in table
+        block_name = f'"{outer[0].value}"' if soil else outer[0].value
+        if soil:  # a ground type's block: the first one anywhere in IMPACT is the weapon's
+            text = (f'{where} has no {name} of its own, so the game uses the {name} in {block_name} (line '
+                    f'{found[0].line}), the first one in {ctx}, for every hit, on anything, not just on {block_name} '
+                    'ground.')
+        else:
+            text = (f'{where} has no {name} of its own, so the game takes the {name} inside {block_name} (line '
+                    f'{found[0].line}) as its own'
+                    + (f', as well as {block_name}\'s. Give it its own {name}, above {block_name}.' if own else
+                       f': it counts everywhere, not only in {block_name}.'))
+        problem(out, 'F5', 'weapons.json', found[0].line, who, text,  # rule:F5
                 severity='error' if own else 'note')
     if ctx == 'effect':
         effect, model = game_find(block, 'EFFECT'), game_find(block, 'MODEL')

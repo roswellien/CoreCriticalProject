@@ -34,7 +34,7 @@ using CharCallback = void (*)(int32_t ch, int32_t key, uintptr_t ctx);  // EDX t
 using CommandCallback = void (*)(int32_t command);                 // ECX = the command
 
 constexpr int kKeys = 0x7de;           // key codes: DIK code | 0x100 Alt | 0x200 Ctrl | 0x400 Shift
-constexpr int kJoyButtons = 17;        // 0 (none) and 1..16; the original's 1..10 (joy_last_button)
+constexpr int kJoyButtons = 129;       // 0 (none) and 1..128; the original's 1..10 (joy_last_button)
 constexpr uint32_t kAlt = 0x100, kCtrl = 0x200, kShift = 0x400;
 // Key, button and command states: 1 pressed this poll, 2 held, 3 pressed
 // again while held, | 4 released this poll (docs/input.md, 1).
@@ -72,7 +72,7 @@ struct CmdMap {
   uint8_t owned = 0;                   // +0x00 a pushed copy, deleted when popped
   int32_t count = 0;                   // +0x04 commands (0xa7 in MW3; 0 is none)
   uint32_t* bindings = nullptr;        // +0x08 per command: key1 bits 0-10, key2 11-21, joystick button 22-25, mouse button 26-27
-                                       // (FIX (B): bit 28 the joystick button's fifth bit, joy_field)
+                                       // (FIX (B): bits 28-31 the joystick button's high four, joy_field)
   std::vector<uint32_t> own_bindings;  // +0x0c a copy's, or the map's own while the store is not ported
   std::vector<CommandCallback> callbacks;  // +0x10, count + kExtraCommands entries (ours)
   std::vector<std::string> names;      // +0x14 0x50 bytes each
@@ -81,11 +81,11 @@ struct CmdMap {
   // block, as in the original, so a key code past 0x7dd lands where it did.
   int32_t table[kKeys * 2 + 16 + 4] = {};
   uint8_t enabled = 1;                 // +0x3f58
-  int32_t joy_high[kJoyButtons - 16] = {};  // FIX (B): buttons 16.., past the original's block
+  int32_t joy_high[kJoyButtons - 16] = {};  // FIX (B): buttons 16..128, past the original's block
 
   int32_t& key1_cmd(uint32_t k) { return table[k]; }
   int32_t& key2_cmd(uint32_t k) { return table[kKeys + k]; }
-  // Past 15 the original's slots run into the mouse's; with FIX (B) 16 has its own (b <= 16: joy_field).
+  // Past 15 the original's slots run into the mouse's; with FIX (B) 16..128 have their own (joy_field).
   int32_t& joy_cmd(uint32_t b) {
     return b < 16 || !zfix::options().fixed ? table[2 * kKeys + b] : joy_high[b - 16];
   }
@@ -158,7 +158,7 @@ struct State {
   std::unique_ptr<CmdMap> base;        // the first map, made by 0x0051c630
   std::string key_names[0xde];         // 0x0063cdd4 by DIK code; empty: none
   bool key_named[0xde] = {};
-  std::string joy_names[kJoyButtons];  // 0x0063d14c (1..10; 1..16 with FIX (B), joy_last_button)
+  std::string joy_names[kJoyButtons];  // 0x0063d14c (1..10; 1..128 with FIX (B), joy_last_button)
   bool joy_named[kJoyButtons] = {};
   std::string mouse_names[4];          // 0x0063d18c (1..3)
   bool mouse_named[4] = {};
@@ -240,6 +240,9 @@ MouseInfo* mouse_info();               // 0x0051b7b0
 void mouse_poll(bool callbacks);       // 0x0051b7c0
 int32_t mouse_read(bool callbacks);    // 0x0051b7d0
 void mouse_integrate();                // 0x0051b910
+// Ours (BT-50, docs/fixed-clock.md): the mouse as the next read would leave it (its place, its scaled motion), from
+// the host's motion so far (platform::Input::mouse_pending), nothing read or changed. False: none.
+bool mouse_preview(MouseInfo* out);
 int32_t mouse_copy(MouseInfo* out);    // 0x0051ba60: the last read's result
 void mouse_reset();                    // 0x0051ba80
 uint32_t set_mode(uint32_t mode);      // 0x0051bae0: the old one
@@ -299,12 +302,13 @@ bool joy_gamepad();                    // ours: the platform's joystick_gamepad 
 platform::JoyState* joy_read(bool callbacks);  // 0x0051dc20: null when nothing was read
 platform::JoyState* joy_state();       // 0x0051dce0
 uint32_t joy_button(int32_t b);        // 0x0051dcf0 (1..joy_last_button())
-// FIX (B): the original reads buttons 1..10, so a modern pad's 11..16 (its
-// d-pad and triggers, SdlInput) do nothing; the binding word held 15, and
-// bit 28 makes a fifth bit (input.md section 4). The probes get 10.
+// FIX (B): the original reads buttons 1..10, so a pad's 11..16 (its d-pad
+// and triggers, SdlInput) and a HOTAS's higher buttons do nothing; the
+// binding word held 15, and bits 28-31 make the field eight bits, 1..128
+// (input.md section 4). The probes get 10.
 inline int32_t joy_last_button() { return zfix::options().fixed ? kJoyButtons - 1 : 10; }
 inline uint32_t joy_field(uint32_t word) {
-  return (word >> 22 & 0xf) | (zfix::options().fixed ? word >> 24 & 0x10 : 0);
+  return (word >> 22 & 0xf) | (zfix::options().fixed ? word >> 24 & 0xf0 : 0);
 }
 int32_t joy_wait_button(bool wait);    // 0x0051dd20
 void joy_reset();                      // 0x0051dd60

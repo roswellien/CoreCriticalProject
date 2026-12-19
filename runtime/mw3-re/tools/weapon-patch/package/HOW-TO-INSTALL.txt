@@ -3,4 +3,14 @@
 3. Start the game the way you always do, and look for the plain PPC in the mech lab's weapon list.
 4. If it isn't there, send weapon-patch.log from your game folder. restore.cmd undoes it all the same way.
 
-Your weapons are in weapon-rows.txt in the game folder. README.md has the rest, including the warnings.
+To update from an older version of the patch, do the same: drop your game folder onto this version's install.cmd.
+It replaces only the patch's IFORCE2.dll, and keeps IFORCE2o.dll, your weapon-rows.txt and your
+weapon-patch-settings.txt (it adds that file if you don't have it yet). A setting your file doesn't have yet is
+added at its end, off; nothing already in it is changed. A setting your file names anywhere, even behind a #,
+counts as there.
+
+Your weapons are in weapon-rows.txt in the game folder. The patch's settings, such as ECM_HIDE (ECM hides a mech
+from radar beyond a range), FLYOUT_HEALTH_DECIMALS (a decimal FLYOUT_HEALTH such as 0.1 works, so pulse lasers
+can shoot missiles down) and FLYOUT_IGNORE_OWN (a salvo's missiles don't run into each other), are in
+weapon-patch-settings.txt there, all off until you turn them on: the file says how.
+README.md has the rest, including the warnings.

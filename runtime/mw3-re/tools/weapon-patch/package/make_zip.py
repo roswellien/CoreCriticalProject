@@ -6,6 +6,7 @@ on real games, under a name a paste can't put over the game's own DLL.
 """
 import argparse
 import hashlib
+import re
 import sys
 import tempfile
 import zipfile
@@ -17,12 +18,44 @@ sys.path.insert(0, str(TOOLS))
 import proxy_install as pi  # noqa: E402
 
 # The DLL every real run has used. A different hash means a new DLL, whose testing starts again.
-DLL_SHA256 = '126ddb4eeca0fe1a0c42ef3b6a8d5cc987f238ea95a3b89abc9796cf5ab022d1'
-DLL_SIZE = 10752
+DLL_SHA256 = '619d1cab094755a87d21ebc67a7e074776d6ad1103c055333e28e85f89b525e8'
+DLL_SIZE = 16896
 
 
 def crlf(data):
     return data.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+
+
+def settings_sections(text):
+    """The shipped settings file's sections, {word: its lines}: from '# WORD: ...' to the setting's own line, '# WORD'
+    or '# WORD <value>'. install.cmd adds each to a kept file that lacks its word. The words must be the ones the
+    stand-in knows, and none may hold another (install.cmd looks for each with findstr)."""
+    lines = text.replace('\r\n', '\n').split('\n')
+    sections, i = {}, 0
+    while i < len(lines):
+        start = re.fullmatch(r'# ([A-Z_]+): .*', lines[i])
+        if not start:
+            i += 1
+            continue
+        word = start.group(1)
+        for j in range(i + 1, len(lines)):
+            if re.fullmatch(rf'# {word}( .*)?', lines[j]):
+                break
+        else:
+            raise SystemExit(f'weapon-patch-settings.txt: the {word} section has no "# {word}" line')
+        if word in sections:
+            raise SystemExit(f'weapon-patch-settings.txt: {word} is there twice')
+        sections[word] = lines[i:j + 1]
+        i = j + 1
+    known = re.search(r'not a setting it knows \(([A-Z_, ]+)\)', (TOOLS / 'proxy' / 'iforce2_proxy.c').read_text())
+    if not known or sorted(sections) != sorted(known.group(1).split(', ')):
+        raise SystemExit(f'weapon-patch-settings.txt has sections for {sorted(sections)}, '
+                         f'the stand-in knows {known and known.group(1)}')
+    for a in sections:
+        for b in sections:
+            if a != b and a in b:
+                raise SystemExit(f'{a} is part of {b}, so install.cmd would take one for the other')
+    return sections
 
 
 def make(version, out_dir):
@@ -33,11 +66,16 @@ def make(version, out_dir):
     digest = hashlib.sha256(dll).hexdigest()
     if digest != DLL_SHA256 or len(dll) != DLL_SIZE:
         raise SystemExit(f'the built DLL is {len(dll)} bytes, sha256 {digest}: not the tested one, {DLL_SHA256}')
+    if digest not in (HERE / 'install.cmd').read_text():  # so the next release's install.cmd updates this one
+        raise SystemExit(f'install.cmd does not list {digest} among the released stand-ins')
     files = {'HOW-TO-INSTALL.txt': crlf((HERE / 'HOW-TO-INSTALL.txt').read_bytes()),
              'install.cmd': crlf((HERE / 'install.cmd').read_bytes()),
              'restore.cmd': crlf((HERE / 'restore.cmd').read_bytes()),
              'install-files/IFORCE2-standin.dll': dll,
              'install-files/weapon-rows.txt': crlf((TOOLS / 'rows-plain-ppc.txt').read_bytes()),
+             'install-files/weapon-patch-settings.txt': crlf((HERE / 'weapon-patch-settings.txt').read_bytes()),
+             **{f'install-files/settings/{word}.txt': '\r\n'.join(lines + ['']).encode('ascii')
+                for word, lines in settings_sections((HERE / 'weapon-patch-settings.txt').read_text()).items()},
              'README.md': (TOOLS / 'README.md').read_bytes(),
              'WRITEUP.md': (TOOLS / 'WRITEUP.md').read_bytes(),
              'tools/proxy_install.py': (TOOLS / 'proxy_install.py').read_bytes(),

@@ -49,6 +49,15 @@ void set_step_camera(StepCamera step_camera);
 void record();
 void apply(float alpha);
 void restore();
+// Ours (#766, from upstream's BT-50 blend_hold): a node the drawing changes
+// beyond the blend, the aim preview's torso and cockpit camera. Between apply
+// and restore only. `hold` gives the node's own place to change: an object3d's
+// local 3x4, or a copy of a posed camera's position and angles (six floats).
+// `held` takes the change as part of the drawing (a camera's copy set through
+// its setters), so restore puts the step's own transform back. Null from
+// `hold`: nothing to change (not kept by apply, or a camera given a matrix).
+float* hold(Node* node);
+void held(Node* node);
 // A node's slot is being freed: its records go, so a node made in the same
 // slot starts fresh (node_slot_free).
 void forget(const Node* node);

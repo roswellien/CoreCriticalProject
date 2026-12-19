@@ -12,6 +12,7 @@
 #include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/list.h"
+#include "gamez/zclass/object3d.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_cull.h"
@@ -633,6 +634,52 @@ void restore() {
   restore_cameras();
   g_followers.clear();
   set_drawing_between_steps(false);
+}
+
+namespace {
+// hold's copies of a camera's place and angles, written back by held.
+std::unordered_map<const Node*, CameraPose> g_held_cameras;
+}  // namespace
+
+float* hold(Node* node) {
+  if (!node) return nullptr;
+  if (is_live_object3d(node)) {
+    for (const BeforeDraw& b : g_before_draw)
+      if (b.node == node) return object_data(node)->floats(kLocalOffset);
+    return nullptr;  // not kept by apply, so restore could not put it back
+  }
+  if (!is_live_camera(node)) return nullptr;
+  for (const CameraBefore& c : g_cameras_before) {
+    if (c.node != node || !c.posed) continue;
+    CameraPose& pose = g_held_cameras[node];
+    if (!read_camera(node, &pose)) return nullptr;
+    return pose.position;  // position then angles, six floats in a row
+  }
+  return nullptr;
+}
+
+void held(Node* node) {
+  if (!node) return;
+  if (is_live_object3d(node)) {
+    for (BeforeDraw& b : g_before_draw) {
+      if (b.node != node) continue;
+      // What apply left is now the held turn, so restore sees no move by the
+      // draw and puts the step's transform, cache and flags back.
+      Object3d* data = object_data(node);
+      std::memcpy(b.applied_local, data->floats(kLocalOffset), kMatrixBytes);
+      b.blended = true;
+      data->put<uint32_t>(kFlagsOffset, data->get<uint32_t>(kFlagsOffset) | kWorldStale);
+      mark_sphere_stale(node);
+      node_mark_unk25(node);  // its subtree's world matrices made again from it (restore puts the marks back)
+    }
+    return;
+  }
+  auto found = g_held_cameras.find(node);
+  if (found == g_held_cameras.end() || !is_live_camera(node)) return;
+  set_camera(node, found->second);  // through its setters, as apply_camera sets a blend
+  for (CameraBefore& c : g_cameras_before)
+    if (c.node == node) c.posed = read_camera(node, &c.left);  // so restore puts the step's pose back
+  g_held_cameras.erase(found);
 }
 
 void forget(const Node* node) {

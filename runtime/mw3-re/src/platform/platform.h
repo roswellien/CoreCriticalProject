@@ -15,6 +15,9 @@ class Clock {
   virtual ~Clock() = default;
   virtual uint32_t ticks_ms() = 0;
   virtual void sleep(uint32_t ms) { (void)ms; }  // Sleep()
+  // Ours (BT-47): the same clock in nanoseconds, for the fixed clock's steps; 0 for none (ztimer then takes
+  // ticks_ms's, so a clock is read once a frame).
+  virtual uint64_t ticks_ns() { return 0; }
 };
 
 // Stands in for the CD drive behind MCI "cdaudio". Plays one audio file at a time
@@ -185,6 +188,11 @@ class Input {
   virtual bool open(Device d) = 0;         // CreateDevice + SetDataFormat + SetCooperativeLevel; false: none
   virtual void close(Device d) = 0;        // Unacquire + Release
   virtual int32_t acquire(Device d) = 0;   // IDirectInputDevice::Acquire
+  // Ours (BT-50): what the next mouse_state will give, without taking it: its motion unrounded (as mouse_exact
+  // then gives) and in whole counts. False: none to give.
+  virtual bool mouse_pending(float* x, float* y, int32_t* whole_x, int32_t* whole_y) {
+    return *x = *y = 0.0f, *whole_x = *whole_y = 0, false;
+  }
   virtual int32_t unacquire(Device d) = 0;
   // GetDeviceData(sizeof(KeyEvent), out, count, 0): up to *count events, oldest
   // first, removed; *count becomes the number given.

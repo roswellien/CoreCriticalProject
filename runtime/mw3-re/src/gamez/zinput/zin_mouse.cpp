@@ -188,6 +188,41 @@ int32_t mouse_read(bool callbacks) {
   return hr;
 }
 
+// Ours (BT-50, docs/fixed-clock.md): mouse_integrate's arithmetic on the motion the host holds so far.
+bool mouse_preview(MouseInfo* out) {
+  State& s = state();
+  float ux = 0, uy = 0;
+  int32_t wx = 0, wy = 0;
+  if (!s.mouse_open || !s.di || !s.di->mouse_pending(&ux, &uy, &wx, &wy)) return false;
+  MouseInfo m = s.mouse;
+  m.dx = static_cast<int32_t>(static_cast<float>(wx) * s.accel_x + s.frac_x);
+  m.dy = static_cast<int32_t>(static_cast<float>(wy) * s.accel_y + s.frac_y);
+  const bool exact = zfix::precise_mouse_on();
+  const float ex = ux * s.accel_x, ey = uy * s.accel_y;
+  float nx = static_cast<float>(m.x) + s.pos_frac_x + ex, ny = static_cast<float>(m.y) + s.pos_frac_y + ey;
+  m.x += m.dx;
+  m.y += m.dy;
+  if (exact) {
+    if (s.no_clamp == 0) {
+      nx = std::clamp(nx, 0.0f, static_cast<float>(s.width - 1));
+      ny = std::clamp(ny, 0.0f, static_cast<float>(s.height - 1));
+    }
+    m.x = static_cast<int32_t>(std::floor(nx)), m.y = static_cast<int32_t>(std::floor(ny));
+  }
+  if (s.no_clamp == 0) m.x = std::clamp(m.x, 0, s.width - 1), m.y = std::clamp(m.y, 0, s.height - 1);
+  m.fx = static_cast<float>(m.x - s.centre_x) * s.scale_x;
+  m.fy = static_cast<float>(m.y - s.centre_y) * s.scale_y;
+  m.fdx = static_cast<float>(m.dx) * s.scale_x;
+  m.fdy = static_cast<float>(m.dy) * s.scale_y;
+  if (exact) {
+    m.fdx = ex * s.scale_x, m.fdy = ey * s.scale_y;
+    m.fx = (nx - static_cast<float>(s.centre_x)) * s.scale_x;
+    m.fy = (ny - static_cast<float>(s.centre_y)) * s.scale_y;
+  }
+  *out = m;
+  return true;
+}
+
 // Mech3.exe 1.2 @ 0x0051b910
 // The read's counts times the acceleration (cut toward zero) moved onto the
 // position, kept on the screen; the wheel unscaled and unclamped.

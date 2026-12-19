@@ -98,7 +98,10 @@ int main() {
   // The setup kit's test mode (RE_KIT_TEST=1) and SDL's dummy audio driver for every test and every program a test
   // starts, unless already set: no update check goes online and no prompt holds the game, the menu's hint and keys
   // are off, and nothing plays through the speakers. A test that wants the kit's own behavior unsets it for its run.
-  for (const auto& [k, v] : {std::pair<const char*, const char*>{"RE_KIT_TEST", "1"}, {"SDL_AUDIO_DRIVER", "dummy"}})
+  // MW3_CLOCK_DEFAULT=0: the fixed game clock off unless a test names it (--fixed-clock, mw3.cfg's fixedclock=), so
+  // the tests written before it went on by default (BT-50) keep the path they were written for.
+  for (const auto& [k, v] : {std::pair<const char*, const char*>{"RE_KIT_TEST", "1"}, {"SDL_AUDIO_DRIVER", "dummy"},
+                             {"MW3_CLOCK_DEFAULT", "0"}})
     if (!std::getenv(k)) {
 #if defined(_WIN32)
       _putenv_s(k, v);

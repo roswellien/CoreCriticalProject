@@ -86,6 +86,7 @@
 #include "mech3/replay_hooks.h"
 #include "mech3/spectator_camera_hooks.h"
 #include "platform/platform.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "platform/render3d.h"
 #include "platform/sound_output.h"
 
@@ -899,7 +900,8 @@ void GameEngine::video_clear(Handle) {
 // too; the exe skips both while the app is suspended, which the port never is).
 // A frame whose 3D scene was drawn (the Core state's) shows that instead.
 void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
-  ++zcls::frames().frame;
+  ++zcls::frames().drawn;  // ours (BT-47): under the fixed clock `frame` counts its steps (fclock::end_step)
+  if (!fclock::state().frame) ++zcls::frames().frame;
   // Ours (#559): an HD movie playing shows its own frame instead of the
   // 16-bit buffer (the stand-in's black picture), before any menu
   // observation is armed: no menu draws during a movie.
@@ -1135,6 +1137,14 @@ void GameEngine::hud_in_steps(bool in_steps) { set_hud_in_steps(in_steps); }
 void GameEngine::hud_step() { program_hud_step(frame_dt()); }
 void GameEngine::hud_draw_begin(float alpha) { program_hud_draw_begin(alpha); }
 void GameEngine::hud_draw_end() { program_hud_draw_end(); }
+// Upstream's fixed clock (forced off while Core Critical's fixed step runs, #766).
+void GameEngine::step_sync() { sync_frame_step(ztimer::state().dt, ztimer::state().total_scaled); }
+void GameEngine::hud_step(float dt) { program_hud_step(dt); }
+void GameEngine::view_settle() { program_view_settle(); }
+void GameEngine::aim_preview() { program_aim_preview(); }
+void GameEngine::aim_step() { program_aim_step(); }
+void GameEngine::aim_preview_end() { program_aim_preview_end(); }
+void GameEngine::aim_preview_blend(float alpha) { program_aim_preview_blend(alpha); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();

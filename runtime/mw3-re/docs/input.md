@@ -205,8 +205,9 @@ the probes (`zfix fixed`):
 
 - Buttons 11..15. The binding word's joystick field (bits 22..25) and the
   map's 16 slots hold 15, but the reads, the callbacks, `command()` and the
-  names stop at 10. `zin::joy_last_button()` gives 15 (10 in the probes);
-  the reset clears through it, keeping the quirk's shape.
+  names stop at 10. `zin::joy_last_button()` gives 15 (10 in the probes;
+  16, then 63, then 128, below); the reset clears through it, keeping the
+  quirk's shape (but not past the 128th byte).
 - A pad's d-pad and triggers (mw3-re #14, 2026-12-01). DirectInput gives
   an XInput pad's d-pad as the hat and its triggers as one Z axis (left
   less right); the game reads the hat as the free look and Z as the
@@ -221,6 +222,39 @@ the probes (`zfix fixed`):
   so a controls file's `joybtn(0x10)` reads as no button in the original
   and in older rebuilds. `joy_button_name` names 11..16 on a pad. All of it
   `zfix fixed` (off in the probes).
+- Buttons 17..63 (2026-12-03, a player's HOTAS with more than 16). The
+  field is six bits: bits 22..25 the low four as before, bits 28..29 the
+  high two (`pack`, `joy_field`; nothing else in the word uses 28..31, the
+  original's `pack` leaves them 0). `kJoyButtons` is 64, `joy_high` holds
+  16..63, and `joy_last_button()` gives 63, so the reads, the callbacks,
+  `command()`, the controls screen's wait and the names (`Button N`, the
+  `MSG_JBTN_N` fallback) reach them; SdlInput already copies a raw stick's
+  first 128 buttons. A controls file keeps the number (`joybtn(0x3f)`);
+  the original and older rebuilds keep its low four bits (17 reads as 1,
+  32 as none). Past 63 it wrapped the same way (until 128, below).
+- Buttons 64..128 (2026-12-04, BT-41: a stick with add-on modules has more
+  than 63). The field is eight bits: bits 28..31 the high four (`pack`,
+  `joy_field`, `bind_joy`'s mask), 1..128 with 0 none; 128, DirectInput's
+  ceiling (DIJOYSTATE2's `rgbButtons[128]`), is where SDL's DirectInput
+  backend stops too (its RawInput, IOKit and evdev backends report every
+  button). `kJoyButtons` is 129, `joy_high` holds 16..128 and
+  `joy_last_button()` gives 128. `pack` makes a number past 128 none
+  (eight bits would hold 255, past the tables). The reset's byte past each
+  button stops at the array's end, so 128 clears no byte outside it. A
+  controls file keeps the number (`joybtn(0x80)`); the 63 rebuild keeps
+  its low six bits (0x80 reads as none), the original and older rebuilds
+  its low four. A pad's raw buttons reach 128 too (below).
+- A pad's raw buttons as 17..128 (2026-12-03; 63 until 2026-12-04).
+  SdlInput reads a device SDL maps as a gamepad through the mapping
+  (1..10, 11..16 above), and a stick or HOTAS SDL maps that way lost
+  every button its mapping doesn't name.
+  The gamepad path now also copies the device's raw buttons
+  (`SDL_GetGamepadJoystick`): raw button i is button 17+i, for i < 112. A
+  mapped button reads as both its 1..16 number and its 17+i; `joy_wait_button`
+  scans from 1, so the controls screen binds the 1..16 number and an
+  ordinary pad binds as before. The hat, the trigger axes and
+  `joystick_bound` (bits 11..16) are as they were. In the probes
+  `joy_last_button()` is 10, so none of it reaches the original's path.
 - A stick plugged in after the start. The original opens a stick only in
   `start()`; with none, `joy_flags` stays 0 and `joy_use` counts no user,
   and the app's start (0x00480570) turns UseJoystick off and the axes to
@@ -750,6 +784,10 @@ of the five switches the network host sends) takes both away:
   easing. A held twist or pitch key, a stick, and view 2 (the pointer) are
   eased as before. Zoom's 0.3x turn (mech_part_update's slow_turn) and the
   per-view factors (-0.26, -0.16, 1.5 in view 1) stay.
+- Under the fixed clock (fixed-clock.md, BT-50) the motion since the last
+  step is drawn before the step takes it: the reticle in view 2 always, the
+  torso and the cockpit camera in views 0 and 3 only with PRECISE MOUSE (the
+  eased torso the blend draws smooth).
 
 Tests: `sdl_issue10_precise_mouse_slow_diagonal` (SdlInput to zInput, 400
 reads of 0.3 by 0.1 px on a 1280-wide window: on, every read along the
@@ -850,6 +888,25 @@ game use. Photo keys are not reserved in menus or excluded launch modes.
 Screenshots go to `screenshots/` beneath the resolved writable profile
 (`--write-dir`, or the runtime preference folder), independently of the original
 installation and the legacy backend's `MW34_PHOTO_REPLAY_DIR` setting.
+
+## 17. MOUSE VECTOR (issue #24, BT-61)
+
+Ours: the Upgrades page's eighth row, off by default; mw3.cfg `mousevector=0/1`, `--mouse-vector`,
+`--no-mouse-vector`; `zfix::options().mouse_vector`, read through `zfix::mouse_vector_on()` (never with `fixed` off,
+so never on the probes' path; local like PRECISE MOUSE, not one of the five the network host sends).
+
+The controls ease twist, pitch and the free look toward the rates read_axes makes (PlayerControls::update, 0x00427d60),
+at 6/s with the value snapped to its target within 0.05, each axis on its own. A small diagonal, one axis already
+within 0.05 and the other not, snaps the near axis while the far one still eases: the aim leans toward the long axis.
+
+With the switch on, the pair (twist, pitch) and the pair of the free look are eased as one vector
+(`approach_vector`): the same 6/s step on each, but the snap only when the remaining length is within 0.05, so the pair
+keeps the target's direction all the way. Only while the mouse drives both axes and no twist or pitch key is held;
+PRECISE MOUSE (which does not ease) takes precedence in its views; a stick and a held key are eased per axis as before.
+
+Test: `fix_mouse_vector_keeps_a_small_diagonals_direction` (a target of about -0.03 twist and -0.2 pitch after one
+frame: on, both at a fifth of their targets; off, the twist snapped to its target and the pitch eased; the probes' path
+as off; the free look the same; a stick the same on and off). Break: the vector snap taken per axis again.
 
 ## Open
 

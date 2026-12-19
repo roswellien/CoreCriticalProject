@@ -250,6 +250,7 @@ void puffer_update(Puffer& p, float dt) {
           q.textures.push_back({0.0f, t});
         }
         copy3(q.accel, p.accel);
+        copy3(q.last, q.pos);
         q.age = age;
         q.life = life;
         q.inv_life = 1.0f / life;
@@ -309,7 +310,7 @@ void puff_tick() {
   else if (w.angle >= kTwoPi)
     w.angle = w.angle - kTwoPi;
   // FIX (B): the exe steps the speed by up to accel a frame; per 1/30 s here (puffers.md).
-  const float step = zfix::options().per_second ? w.accel * dt * zfix::kReferenceFps : w.accel;
+  const float step = zfix::step_fixes() ? w.accel * dt * zfix::kReferenceFps : w.accel;
   w.speed = (rand_unit() * 2.0f - 1.0f) * step + w.speed;
   if (!(w.speed >= 0.0f)) {
     w.angle = w.angle - -kPi;  // turned round, not wrapped again
@@ -327,13 +328,14 @@ void puff_tick() {
   for (auto it = s.particles.begin(); it != s.particles.end();) {
     Particle& q = *it;
     q.age = dt + q.age;
+    copy3(q.last, q.pos);  // ours (BT-49)
     for (int c = 0; c < 3; ++c) q.pos[c] = dt * q.vel[c] + q.pos[c];
     for (int c = 0; c < 3; ++c) q.vel[c] = q.accel[c] * dt + q.vel[c];
     if (q.friction < 0.0f || q.friction > 0.0f) {
       // FIX (B): the exe's table truncates to steps of 1/51, so no drag at all
       // above ~51 fps for friction 1; e^-x computed here (puffers.md).
       const float x = ztimer::state().dt * q.friction;
-      const float f = zfix::options().per_second ? (x > 5.0f ? 0.0f : x < 0.0f ? 1.0f : std::exp(-x))
+      const float f = zfix::step_fixes() ? (x > 5.0f ? 0.0f : x < 0.0f ? 1.0f : std::exp(-x))
                                                  : zmth::exp_neg(x);
       for (int c = 0; c < 3; ++c) {
         const float target = w.current[c] * q.wind_factor;
@@ -449,7 +451,19 @@ void puff_draw() {
     m[3 * r + 1] = view[3 * r + 1] * pr.fy_near;
     m[3 * r + 2] = view[3 * r + 2] * pr.inv_near;
   }
-  for (Particle& p : g_state.particles) particle_draw(p, m, pr.near_z, pr.fx_near);
+  // Ours (BT-49, docs/fixed-clock.md): under the fixed clock each drawn where it was between its last two steps.
+  const float a = ztimer::state().blend;
+  for (Particle& p : g_state.particles) {
+    if (a < 0.0f) {
+      particle_draw(p, m, pr.near_z, pr.fx_near);
+      continue;
+    }
+    float at[3];
+    copy3(at, p.pos);
+    for (int c = 0; c < 3; ++c) p.pos[c] = (at[c] - p.last[c]) * a + p.last[c];
+    particle_draw(p, m, pr.near_z, pr.fx_near);
+    copy3(p.pos, at);
+  }
 }
 
 }  // namespace zmod

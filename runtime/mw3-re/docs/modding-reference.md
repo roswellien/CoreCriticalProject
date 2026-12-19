@@ -125,7 +125,7 @@ A reader file: `KEY value` pairs and `( ... )` lists. Keys match exactly, case i
 | `FREEZE` | IMPACT | list: six floats | none | six values | Cools what it hits. |
 | `DESIGNATE` | IMPACT | list: six floats | none | six values | Marks a point (the sixth is the detonation distance). |
 | `KILL_ANIMATION` | IMPACT | an animation | none | - | Played when it kills. |
-| `DAMAGE_ANIMATION` | IMPACT | an animation | none | - | Played when it damages. |
+| `DAMAGE_ANIMATION` | IMPACT | an animation | none | - | Played on every hit that damages, on anything. Read once per weapon, from the first place it appears in IMPACT, a ground type's block included. |
 | `DAMAGE_ANIM_ON_HEALTH` | IMPACT | list of (health animation) | none | 4 at most; hardware rendering only | Animations by the target's health left. |
 | `HEAT` | a weapon, IMPACT | list (a weapon: two floats; IMPACT: six) | 0 | IMPACT: six values | A weapon: the heat it makes firing. In IMPACT: heats what it hits. |
 | `EFFECT` | FIRE, FLYOUT, IMPACT's soils | an effect's name | none | - | A particle effect. |
@@ -466,8 +466,9 @@ One block per mission (`m1`, `m2`, ...). Each group holds `type (arguments)` pai
 | `IS_IDLE` | TURRET/<turret> | flag | unset | - | Starts idle. |
 | `SOUNDS` | TURRET/<turret> | a block | none | - | Its sounds: `FIRE`. |
 | `FIRE` | TURRET/<turret>/SOUNDS | a sound | none | - | Played as it fires. |
-| `LIMITS` | TURRET/<turret> | a block | none | - | How far it turns: `YAW`. |
+| `LIMITS` | TURRET/<turret> | a block | none | - | How far it turns: `YAW`, and `PITCH`. |
 | `YAW` | TURRET/<turret>/LIMITS | list: min max (deg) | -360 360 | - | Its yaw range. |
+| `PITCH` | TURRET/<turret>/LIMITS | list: low high (deg) | -90 90 | -90 to 90, the lower first | Ours (BT-67): how far it aims down and up. Read with TURRET PITCH on (`turretpitch=1` in mw3.cfg, off by default), and in the original only through the weapons patch's stand-in IFORCE2.dll. |
 | `BBOX` | TURRET/<turret> | int | 1 | - | Hit by its box (1) or its polygons. |
 | `WEAPON` | TURRET/<turret> | a block | none | - | Its weapon: the keys below. |
 | `NAME` | TURRET/<turret>/WEAPON | a weapons.zrd name | none | - | The weapon. |

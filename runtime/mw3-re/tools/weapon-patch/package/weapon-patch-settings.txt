@@ -1,0 +1,32 @@
+# The weapon patch's settings. A line that starts with # does nothing.
+#
+# ECM_HIDE: a mech carrying ECM can't be seen on its enemies' radar, or picked
+# by their targeting keys, while it is farther away than this many metres. It
+# works both ways: your ECM hides you from the AI too. Closer than that, ECM
+# works as in the original game.
+# To turn it on, delete the # at the start of the ECM_HIDE line below and put
+# in the number of metres you want (1 to 50000). With the # there, ECM works
+# as in the original game.
+#
+# ECM_HIDE 400
+#
+# FLYOUT_HEALTH_DECIMALS: the game reads a weapon's FLYOUT_HEALTH (how much
+# damage brings one of its shots down) as a whole number, so a decimal such as
+# 0.5 or 1.0 comes out as about a billion and the shot can't be shot down.
+# With this line, a decimal is read as a decimal: FLYOUT_HEALTH [0.1] is a
+# tenth of a point, and a pulse laser swept across the shot brings it down.
+# Whole numbers read the same either way. It also makes the game's own
+# missile turret missiles (LRM_BG, FLYOUT_HEALTH [1.0]) shootable, as their
+# file meant.
+# To turn it on, delete the # at the start of the line below.
+#
+# FLYOUT_HEALTH_DECIMALS
+#
+# FLYOUT_IGNORE_OWN: with FLYOUT_HEALTH on a weapon, its shots can be hit,
+# and a salvo fires its missiles one after another from the same launcher, so
+# each one runs into the one before it and the volley blows up as it leaves
+# the mech. With this line, a mech's missiles and bullets never hit its own
+# shootable shots. Everyone else's fire, and its own lasers, still do.
+# To turn it on, delete the # at the start of the line below.
+#
+# FLYOUT_IGNORE_OWN

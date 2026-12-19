@@ -105,6 +105,8 @@
 #include "frontend/sdl/editor_imgui.h"
 #include "rekit/sdl/game_menu.h"
 #include "upgrades/settings/reset.h"
+#include "upgrades/clock/clock_check.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "frontend/sdl/modes_chain.h"
 #include "frontend/sdl/debug_states.h"
 #include "frontend/sdl/first_run_import.h"
@@ -153,6 +155,7 @@
 #include "mech3/options_menu.h"
 #include "mech3/fixed_step.h"
 #include "mech3/step_log.h"
+#include "gamez/zclass/cls_node.h"
 #include "gamez/zutil/ztimer.h"
 #include "frontend/sdl/sdl_update.h"
 #include "mech3/game_setup.h"
@@ -205,6 +208,7 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "mech3/pilot.h"
 #include "mech3/app_mech.h"
 #include "mech3/app_vehicle.h"
+#include "mech3/app_view.h"
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
 #include "mech3/mech_config.h"
@@ -238,6 +242,96 @@ void log_loop_exception(std::exception_ptr failure) noexcept {
     sdlfe::log::line(sdlfe::log::Level::error, "mw3: game loop exception (non-standard C++ exception)\n");
   }
   std::fflush(stderr);
+}
+
+// --step-state N (ours, BT-47's test, docs/fixed-clock.md): the player's controls held by step number, so every
+// frame rate gives the same input on the same step; after step N the state digest, then the run ends at the pass's
+// end (the run log's thread still to write it). Without the fixed clock (the test's break) the steps are the
+// mission clock's 1/30 s.
+int g_step_state = 0;
+uint64_t g_step = 0;
+bool g_step_done = false;
+sdlfe::SdlInput* g_step_input = nullptr;
+// The mouse moved at the end of these steps (counts), so the drawings before the next step have motion to show
+// (the aim preview, BT-50) and that step reads it: the pointer (view 2) to step 360, then the torso's rates (view 0,
+// as TOGGLE_TMODE sets it).
+void step_mouse(uint64_t s) {
+  if (s == 360) mech3::program_controls_view(0);
+  if (g_step_input && s >= 340 && s < 400)
+    g_step_input->add_motion(s < 360 ? 7.0f : s < 380 ? -25.0f : 10.0f, s % 3 == 0 ? 2.0f : -1.0f);
+}
+bool step_scripted(int cmd, uint64_t s) {
+  struct Hold {
+    int cmd;
+    uint64_t from, to;
+  };
+  // Throttle up, turn left, the jump jets, fire, twist right, turn right, throttle down.
+  static const Hold kScript[] = {{0x18, 1, 90},    {2, 120, 160},   {0xc, 200, 215}, {0x3d, 260, 300},
+                                 {9, 320, 350},    {3, 400, 430},   {0x19, 450, 480}};
+  for (const Hold& h : kScript)
+    if (h.cmd == cmd && s >= h.from && s <= h.to) return true;
+  return false;
+}
+// Ours (#766): the mission clock --step-state and --fight-report read. On Core Critical's fixed
+// step the Core state's elapsed_ (+0x14) runs on drawn frames, so at a given step it is wherever
+// the last frame landed; nothing in the simulation reads it. Upstream's clock added one step's
+// time to it per step from the mission's start, so the same sum is taken here from the steps run.
+// (The timer's total, which the turrets and AMS read, starts from the time loading took on both
+// clocks; --pin-start pins it.) The variable step has no steps and keeps elapsed_.
+// The sum runs on from its last call (--fight-report reads it every step), and starts again when
+// the step count does (a new mission).
+float hooks_mission_clock() {
+  if (!mech3::fixed_step_enabled()) return mech3::states().core.elapsed_;
+  static uint64_t summed_steps = 0;
+  static float clock = 0.0f;
+  const uint64_t steps = fclock::state().steps;
+  if (steps < summed_steps) summed_steps = 0, clock = 0.0f;
+  const float step_seconds = static_cast<float>(mech3::FixedStep::kStepSeconds);
+  for (; summed_steps < steps; ++summed_steps) clock += step_seconds;
+  return clock;
+}
+void step_state_at(uint64_t s) {
+  g_step = s;
+  if (g_step_done || s <= static_cast<uint64_t>(g_step_state)) return;
+  g_step_done = true;
+  std::printf("mw3: aim previews %llu\n", static_cast<unsigned long long>(fclock::state().previewed));
+  std::printf("mw3: state after %d steps\n%s", g_step_state, fclock::state_digest(hooks_mission_clock()).c_str());
+  std::fflush(stdout);
+}
+// --fight-report S (ours, BT-48, docs/fixed-clock.md, The AI): the fight measured at each game update (a step under
+// the clock, a frame without it); after S seconds of the mission's clock, or the player's death, its totals, and the
+// run ends as --step-state's.
+float g_fight_secs = 0;
+bool g_fight_done = false;
+void fight_at() {
+  const float t = hooks_mission_clock();
+  fclock::fight_sample(t);
+  if (g_fight_done || (t < g_fight_secs && !fclock::fight_player_dead())) return;
+  g_fight_done = true;
+  std::printf("mw3: %s", fclock::fight_report(t).c_str());
+  std::fflush(stdout);
+}
+// --pin-start (ours, BT-51, docs/fixed-clock.md, What a mission starts from): at each mission's start the frame
+// counter and ztimer's totals set alike, so runs at two frame rates start the same whatever the menus ran.
+void pin_start() {
+  zcls::frames().frame = 1000000;
+  zcls::frames().step = 1000000;  // ours (#766): Core Critical's simulation counts steps here (#485)
+  ztimer::state().total_scaled = ztimer::state().total_raw = 1000.0f;
+}
+// Ours (#766): whether Core Critical's fixed step (#485, off with
+// --variable-step) runs the mission and calls the step hooks above itself;
+// upstream's clock never runs here. Without it, --step-state and
+// --fight-report fall back to the drawn frame's mission clock.
+bool steps_call_hooks() { return mech3::fixed_step_enabled(); }
+void step_end(uint64_t s) {
+  if (g_step_state > 0) step_mouse(s);
+  if (g_fight_secs > 0) fight_at();
+}
+void step_state_start(int n) {
+  g_step_state = n;
+  mech3::controls_calls().command = [](int cmd) { return zin::command(cmd) | (step_scripted(cmd, g_step) ? 2u : 0u); };
+  fclock::step_hook() = step_state_at;
+  fclock::step_end_hook() = step_end;
 }
 
 // What the player's game holds (--verbose): its mission, the store and the
@@ -278,7 +372,14 @@ struct Args {
   int raw_mouse = -1, cfg_raw_mouse = -1;   // --raw-mouse / --no-raw-mouse, mw3.cfg's rawmouse= (rawmouse_mac= on the Mac; ours, issue #15)
   bool send_counts = true;  // mw3.cfg's send_counts= (ours): the install and update counts (docs/in-game-menu.md, Counts)
   int wide_menus = -1, cfg_wide_menus = -1;  // --wide-menus / --no-wide-menus, mw3.cfg's widemenus= (ours)
+  int lab_drag = -1, cfg_lab_drag = -1;  // --lab-drag / --no-lab-drag, mw3.cfg's labdrag= (ours)
+  int turret_pitch = -1, cfg_turret_pitch = -1;  // --turret-pitch / --no-turret-pitch, mw3.cfg's turretpitch= (ours, BT-67)
+  int mouse_vector = -1, cfg_mouse_vector = -1;  // --mouse-vector / --no-mouse-vector, mw3.cfg's mousevector= (ours)
   int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
+  int fixed_clock = -1, cfg_fixed_clock = -1;  // --fixed-clock / --no-fixed-clock, mw3.cfg's fixedclock= (ours, BT-47)
+  float fight_report = 0;  // --fight-report S (ours, BT-48): the fight's totals after S mission seconds
+  bool pin_start = false;  // --pin-start (ours, BT-51): the frame counter and the clock's total set at each mission's start
+  int step_state = 0;  // --step-state N (ours, BT-47's test): scripted controls by step, the state after N steps, quit
   int cfg_rumble = -1;  // mw3.cfg's rumble= (ours, issue #22: upgrades/settings/rumble.h)
   bool debug_camera = false;  // --debug-camera (ours, docs/editor.md S4): the game editor anywhere; developers only
   std::vector<std::string> assets;
@@ -990,6 +1091,20 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--wide-menus") a.wide_menus = 1;
     else if (s == "--precise-mouse") a.precise_mouse = 1;
     else if (s == "--no-precise-mouse") a.precise_mouse = 0;
+    else if (s == "--mouse-vector") a.mouse_vector = 1;
+    else if (s == "--no-mouse-vector") a.mouse_vector = 0;
+    else if (s == "--lab-drag") a.lab_drag = 1;
+    else if (s == "--no-lab-drag") a.lab_drag = 0;
+    else if (s == "--turret-pitch") a.turret_pitch = 1;
+    else if (s == "--no-turret-pitch") a.turret_pitch = 0;
+    else if (s == "--fixed-clock") a.fixed_clock = 1;
+    else if (s == "--no-fixed-clock") a.fixed_clock = 0;
+    else if (s == "--no-blend") fclock::state().blend = false;
+    else if (s == "--no-aim-preview") fclock::state().preview = false;  // ours (BT-50)  // ours (BT-49): the fixed clock's steps drawn as they are
+    else if (s == "--blend-at" && next(1)) fclock::state().blend_at = static_cast<float>(std::atof(argv[++i]));
+    else if (s == "--step-state" && next(1)) a.step_state = std::atoi(argv[++i]);
+    else if (s == "--fight-report" && next(1)) a.fight_report = static_cast<float>(std::atof(argv[++i]));
+    else if (s == "--pin-start") a.pin_start = true;
     else if (s == "--debug-camera") a.debug_camera = true;
     else if (s == "--no-wide-menus") a.wide_menus = 0;
     else if (s == "--raw-mouse") a.raw_mouse = 1;
@@ -1089,6 +1204,14 @@ void read_config(const std::string& dir, Args& a) {
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
     else if (line == "precisemouse=0") a.cfg_precise_mouse = 0;
     else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
+    else if (line == "mousevector=0") a.cfg_mouse_vector = 0;
+    else if (line == "mousevector=1") a.cfg_mouse_vector = 1;
+    else if (line == "labdrag=0") a.cfg_lab_drag = 0;
+    else if (line == "labdrag=1") a.cfg_lab_drag = 1;
+    else if (line == "turretpitch=0") a.cfg_turret_pitch = 0;
+    else if (line == "turretpitch=1") a.cfg_turret_pitch = 1;
+    else if (line == "fixedclock=0") a.cfg_fixed_clock = 0;
+    else if (line == "fixedclock=1") a.cfg_fixed_clock = 1;
     else if (zfix::raw_mouse_of_line(line) >= 0) a.cfg_raw_mouse = zfix::raw_mouse_of_line(line);  // the Mac's own key
     else if (upgrades::rumble::of_line(line) >= 0) a.cfg_rumble = upgrades::rumble::of_line(line);
     else if (line == "throttle_reverse=0") a.cfg_throttle_reverse = 0;
@@ -2014,6 +2137,23 @@ int program(int argc, char** argv) {
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
   // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precisemouse=, else off.
   zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0 : a.cfg_precise_mouse == 1;
+  // MOUSE VECTOR (BT-61): the command line's, else mw3.cfg's mousevector=, else off.
+  zfix::options().mouse_vector = a.mouse_vector >= 0 ? a.mouse_vector != 0 : a.cfg_mouse_vector == 1;
+  // LAB DRAG (BT-60): the command line's, else mw3.cfg's labdrag=, else off.
+  zfix::options().lab_drag = a.lab_drag >= 0 ? a.lab_drag != 0 : a.cfg_lab_drag == 1;
+  // TURRET PITCH (BT-67): the command line's, else mw3.cfg's turretpitch=, else off.
+  zfix::options().turret_pitch = a.turret_pitch >= 0 ? a.turret_pitch != 0 : a.cfg_turret_pitch == 1;
+  // The fixed game clock (BT-47, docs/fixed-clock.md): the command line's, else mw3.cfg's fixedclock=, else on
+  // (BT-50); MW3_CLOCK_DEFAULT=0 (the tests' main sets it) makes that last off.
+  const char* clock_default = std::getenv("MW3_CLOCK_DEFAULT");
+  const bool clock_on = !(clock_default && std::strcmp(clock_default, "0") == 0);
+  zfix::options().fixed_clock =
+      a.fixed_clock >= 0 ? a.fixed_clock != 0 : a.cfg_fixed_clock >= 0 ? a.cfg_fixed_clock != 0 : clock_on;
+  std::printf("mw3: game clock: %s (%s)\n", zfix::options().fixed_clock ? "fixed, 1/30 s steps" : "a step a frame",
+              a.fixed_clock >= 0 ? "command line" : a.cfg_fixed_clock >= 0 ? "mw3.cfg" : clock_default ? "MW3_CLOCK_DEFAULT" : "default");
+  if (a.fight_report > 0) g_fight_secs = a.fight_report, fclock::step_end_hook() = step_end;
+  if (a.pin_start) fclock::start_hook() = pin_start;
+  if (a.step_state > 0) step_state_start(a.step_state);
   zfix::options().raw_mouse = a.raw_mouse >= 0 ? a.raw_mouse != 0
                              : a.cfg_raw_mouse >= 0 ? a.cfg_raw_mouse != 0
                                                     : zfix::kRawMouseDefault;  // the same (issue #15)
@@ -2773,6 +2913,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   renderer_phase.reset();
   if (auto* r = window.render()) input.set_headlight_wheel(r->headlight_wheel_mask());
   sdlfe::LoadingDisplay loading_display(window.sdl(), &input, a.hidden);
+  g_step_input = &input;  // --step-state's mouse
   sdlfe::SdlForceDevice force([&input] { return input.joystick(); });  // FIX (A): IFORCE2 as rumble (sdl_force.h)
   // Ours (issue #22): RUMBLE switched on the game options plays again what is playing, or stops it.
   upgrades::rumble::changed() = [&force] { force.refresh(); };
@@ -3253,6 +3394,10 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
                               cc_mw3_re::frame_trace::EventStatus::Ok, kind_bits,
                               static_cast<std::uint32_t>(shots));
         }
+        if (a.step_state > 0 && !steps_call_hooks() && app.current() == &mech3::states().core)
+          step_state_at(static_cast<uint64_t>(mech3::states().core.elapsed_ * 30.0f) + 1);  // --step-state's break
+        if (g_fight_secs > 0 && !steps_call_hooks() && app.current() == &mech3::states().core) fight_at();
+        if (g_step_done || g_fight_done) launch_done = true;
         // --vehicle-ahead (ours, for checking a vehicle up close: its shadow, its model, its weapons).
         static void* held = nullptr;
         static float held_at[3];
@@ -3484,6 +3629,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
                               cc_mw3_re::frame_trace::EventStatus::Ok, kind_bits,
                               static_cast<std::uint32_t>(menu_frames));
         }
+        if (a.step_state > 0 && !steps_call_hooks() && app.current() == &mech3::states().core)  // as the launch's
+          step_state_at(static_cast<uint64_t>(mech3::states().core.elapsed_ * 30.0f) + 1);
+        if (g_fight_secs > 0 && !steps_call_hooks() && app.current() == &mech3::states().core) fight_at();
         if (chain) chain->frame();
         if (modes) modes->frame();
         auto key = [&](int dik, bool down) {
@@ -3990,8 +4138,11 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       // Ours: Alt+Enter, and the game's sounds silent while the window is away.
       if (!a.watch.benchmark_run) pump.toggle_fullscreen = [&] { window.switch_fullscreen(!window.fullscreen()); };
       if (auto* s = dynamic_cast<sdlfe::SdlSoundOutput*>(sound.get())) pump.focus_changed = [s](bool on) { s->set_focused(on); };
-      if (!debug && !launch && (a.frames > 0 || !a.shot.empty()))
-        pump.should_quit = [&] { return (a.frames > 0 && menu_frames >= a.frames) || (!a.shot.empty() && menu_frames > a.shot_frame); };
+      if (!debug && !launch && (a.frames > 0 || !a.shot.empty()))  // the Remake's battles come from its hub: no launch
+        pump.should_quit = [&] {
+          return (a.frames > 0 && menu_frames >= a.frames) || (!a.shot.empty() && menu_frames > a.shot_frame) || g_step_done ||
+                 g_fight_done;
+        };
       if (launch) pump.should_quit = [&] { return launch_done; };
       if (chain) pump.should_quit = [&] { return chain->done(); };
       if (modes) pump.should_quit = [&] { return modes->done(); };

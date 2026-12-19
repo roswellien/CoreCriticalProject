@@ -1169,7 +1169,7 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   if (interp::photo_drawing())
       return 0; // Ours (#781): keep sound listener history frozen.
   if (!(d->get<uint32_t>(0x10) & 1)) return 0;
-  if (frames().frame < g_walk.listener_frame) return 0;
+  if (draw_frame() < g_walk.listener_frame) return 0;  // ours (BT-47): the flips under the fixed clock
   float v[3] = {0, 0, 0};
   const float dt = ztimer::state().dt;
   const float* p = d->floats(0x68);
@@ -1183,7 +1183,7 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   }
   std::memcpy(g_walk.listener_last, p, 12);
   if (g_hooks.listener) g_hooks.listener(g_hooks.ctx, d->floats(0x44), v);
-  g_walk.listener_frame = frames().frame + 1;
+  g_walk.listener_frame = draw_frame() + 1;
   return 0;
 }
 
