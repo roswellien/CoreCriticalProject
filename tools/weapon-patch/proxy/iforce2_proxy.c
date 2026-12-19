@@ -934,6 +934,8 @@ static const struct { DWORD at, n; BYTE bytes[11]; } SKIN_SITES[] = {
     {0x49fb1c, 5, {0x83, 0xf8, 0x08, 0x73, 0x6e}},                                     // cmp eax, 8; jae
     {0x49df0b, 3, {0x83, 0xf8, 0x07}},                                                 // cmp eax, 7
     {0x49df13, 7, {0xc7, 0x45, 0xd0, 0x07, 0x00, 0x00, 0x00}},                         // mov [ebp-0x30], 7
+    {0x49df3e, 11, {0x83, 0xc0, 0x07, 0x8b, 0x4f, 0x7c, 0x99, 0x33, 0xc2, 0x2b, 0xc2}},  // the enemies' (p + 7) & 7
+    {0x49df49, 10, {0x83, 0xe0, 0x07, 0x33, 0xc2, 0x2b, 0xc2, 0x89, 0x45, 0x9c}},        // ...; mov [ebp-0x64], eax
     {0x49c3f1, 5, {0x83, 0xff, 0x08, 0x7c, 0xc6}},                                     // cmp edi, 8; jl
     {0x498851, 11, {0x81, 0xc1, 0xd6, 0x0d, 0x00, 0x00, 0xe8, 0xe4, 0xd7, 0x0d, 0x00}},  // add ecx, 0xdd6; call
     {0x498e18, 6, {0x8d, 0x8e, 0xd6, 0x0d, 0x00, 0x00}},                               // lea ecx, [esi+0xdd6]
@@ -943,6 +945,9 @@ static const struct { DWORD at, n; BYTE bytes[11]; } SKIN_SITES[] = {
 #define SKIN_SITE_COUNT (sizeof SKIN_SITES / sizeof SKIN_SITES[0])
 static const DWORD SKIN_CALLS[] = {0x498857u, 0x498e26u, 0x49c3d8u};  // each call SKIN_NAME with skin N's id
 #define SKIN_CALL_COUNT (sizeof SKIN_CALLS / sizeof SKIN_CALLS[0])
+#define ENEMY_SITE 0x49df3eu  // Instant Action's enemies: (p + count - 1) mod count for the clamped p, as (p + 7) & 7 at 8
+#define ENEMY_LEN 18u
+#define SKIN_WRITES (4 + SKIN_CALL_COUNT + 6)
 
 static DWORD g_skin_shift __attribute__((used));  // added to the id of skin 9 and on
 
@@ -971,8 +976,10 @@ static DWORD skin_id(const void* skin9, DWORD i) { return i < 8 ? SKIN_FIRST_ID 
 static void apply_skins(const Settings* st) {
   char path[MAX_PATH];
   BYTE* msg;
-  DWORD msg_size = 0, missing = 0, i, at[4 + SKIN_CALL_COUNT], value[4 + SKIN_CALL_COUNT];
-  BYTE sizes[4 + SKIN_CALL_COUNT] = {1, 1, 4, 1};
+  DWORD msg_size = 0, missing = 0, i, n, at[SKIN_WRITES], value[SKIN_WRITES];
+  BYTE sizes[SKIN_WRITES] = {1, 1, 4, 1};
+  // add eax, count - 1; mov ecx, [edi+0x7c]; cmp eax, count; jl +3; sub eax, count; cdq; nop x3
+  BYTE enemy[ENEMY_LEN] = {0x83, 0xc0, 0, 0x8b, 0x4f, 0x7c, 0x83, 0xf8, 0, 0x7c, 0x03, 0x83, 0xe8, 0, 0x99, 0x90, 0x90, 0x90};
   int found;
   if (!st->readable) {
     log_line("MORE_SKINS: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
@@ -1014,7 +1021,13 @@ static void apply_skins(const Settings* st) {
   at[3] = 0x49c3f3, value[3] = st->skins;
   for (i = 0; i < SKIN_CALL_COUNT; i++)
     at[4 + i] = SKIN_CALLS[i] + 1, value[4 + i] = (DWORD)(ULONG_PTR)skin_name - (SKIN_CALLS[i] + 5), sizes[4 + i] = 4;
-  if (!write_sites(at, value, sizes, 4 + SKIN_CALL_COUNT)) {
+  enemy[2] = (BYTE)(st->skins - 1);
+  enemy[8] = enemy[13] = (BYTE)st->skins;
+  n = 4 + SKIN_CALL_COUNT;
+  for (i = 0; i + 4 <= ENEMY_LEN; i += 4, n++)
+    at[n] = ENEMY_SITE + i, value[n] = *(const DWORD UNALIGNED*)(enemy + i), sizes[n] = 4;
+  for (; i < ENEMY_LEN; i++, n++) at[n] = ENEMY_SITE + i, value[n] = enemy[i], sizes[n] = 1;
+  if (!write_sites(at, value, sizes, n)) {
     log_line("MORE_SKINS: no changes: can't change the exe's page protection", 0, NULL);
     return;
   }

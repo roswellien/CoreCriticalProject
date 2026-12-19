@@ -1240,9 +1240,9 @@ def check_own(base_bytes, dll):
 SKINS_PREFIX = pi.MARKER + b': MORE_SKINS: '
 SKIN_IMM = {0x49fb1e: 'count', 0x49df0d: 'count - 1', 0x49df16: 'count - 1', 0x49c3f3: 'count'}
 SKIN_CALLS = (0x498857, 0x498e26, 0x49c3d8)
-SKIN_REL = frozenset({0x49fb1e, 0x49df0d, 0x49c3f3, *range(0x49df16, 0x49df1a),
+SKIN_REL = frozenset({0x49fb1e, 0x49df0d, 0x49c3f3, *range(0x49df16, 0x49df1a), *range(0x49df3e, 0x49df50),
                       *(c + i for c in SKIN_CALLS for i in range(1, 5))})
-SKIN_SITE_BYTES = (*range(0x49fb1c, 0x49fb21), *range(0x49df0b, 0x49df0e), *range(0x49df13, 0x49df1a),
+SKIN_SITE_BYTES = (*range(0x49fb1c, 0x49fb21), *range(0x49df0b, 0x49df0e), *range(0x49df13, 0x49df1a), *range(0x49df3e, 0x49df53),
                    *range(0x49c3f1, 0x49c3f6), *range(0x498851, 0x49885c), *range(0x498e18, 0x498e1e),
                    *range(0x498e26, 0x498e2b), *range(0x49c3d2, 0x49c3dd))
 STOCK_NAMES = list(range(0xdd7, 0xddf))  # skins 1..8: GUNMETAL .. SPECTRE
@@ -1360,6 +1360,21 @@ def ia_paint(m, p):
     return struct.unpack('<i', m.cpu.read(ebp - 0x30, 4))[0]
 
 
+def enemy_paint(m, p):
+    """Instant Action's enemies' paint (0x49df3e..0x49df53) for the player's clamped paint p, and whether ECX holds
+    the mission's mech count [edi+0x7c] and EDX 0 after it, as the original leaves them."""
+    ebp, edi = STACK_TOP - 0x1000, m.new(0x100)
+    m.cpu.u32(edi + 0x7c, 0x31)
+    m.cpu.u32(ebp - 0x64, 0xdeadbeef)
+    for r, v in ((UC_X86_REG_EAX, p), (UC_X86_REG_EBP, ebp), (UC_X86_REG_EDI, edi), (UC_X86_REG_EDX, 0x5555)):
+        m.cpu.uc.reg_write(r, v)
+    m.cpu.uc.emu_start(0x49df3e, 0x49df53, count=20)
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != 0x49df53:
+        return 'lost'
+    regs = (m.cpu.uc.reg_read(UC_X86_REG_ECX), m.cpu.uc.reg_read(UC_X86_REG_EDX))
+    return struct.unpack('<i', m.cpu.read(ebp - 0x64, 4))[0] if regs == (0x31, 0) else f'registers {regs}'
+
+
 def skin_list(m):
     """The colour list (0x49c3bc..0x49c3f6) with every skin free: [(its name's id, its value)]."""
     stub_names(m)
@@ -1432,12 +1447,15 @@ def check_skins(base_bytes, dll):
                        [True, True, True, True, False, False])
         out += t.fails(f'{what}: Instant Action', [ia_paint(m, p) for p in (0, 7, 8, count - 1, count, 99, -1)],
                        [0, 7, 8, count - 1, count - 1, count - 1, 0])
+        out += t.fails(f'{what}: Instant Action\'s enemies', [enemy_paint(m, p) for p in range(count)],
+                       [(p + count - 1) % count for p in range(count)])
         out += t.fails(f'{what}: the colour list', skin_list(m), [(ids[i], i + 1) for i in range(count)])
         out += t.fails(f'{what}: the lists\' names', list_names(m, range(1, count + 1)),
                        [x for i in ids for x in (i, i)])
     # As the original without the line: eight of each.
     out += t.fails('no line: the AI', [ai_takes(plain, v) for v in (7, 8)], [True, False])
     out += t.fails('no line: Instant Action', [ia_paint(plain, p) for p in (7, 8, -1)], [7, 7, 0])
+    out += t.fails('no line: Instant Action\'s enemies', [enemy_paint(plain, p) for p in range(8)], [7, 0, 1, 2, 3, 4, 5, 6])
     out += t.fails('no line: the colour list', skin_list(plain), [(STOCK_NAMES[i], i + 1) for i in range(8)])
     out += t.fails('no line: the lists\' names', list_names(plain, (1, 8, 9)), [0xdd7, 0xdd7, 0xdde, 0xdde, 0xddf, 0xddf])
     # Any one byte the hook relies on different: the skins left alone, the rest as usual.
@@ -1693,6 +1711,10 @@ BREAKS = COUNT_BREAKS + [
     ('SKINS: Instant Action past the last', 'value[1] = st->skins - 1;', 'value[1] = st->skins;'),
     ('SKINS: Instant Action\'s store left at 7', 'value[2] = st->skins - 1;', 'value[2] = 7;'),
     ('SKINS: the list left at 8', 'value[3] = st->skins;', 'value[3] = 8;'),
+    ('SKINS: enemies left at 8', 'enemy[2] = (BYTE)(st->skins - 1);', 'enemy[2] = 7;'),
+    ('SKINS: enemies not wrapped', 'enemy[8] = enemy[13] = (BYTE)st->skins;', 'enemy[8] = enemy[13] = 0x7f;'),
+    ('SKINS: enemy bytes unchecked', '    {0x49df49, 10, {0x83, 0xe0, 0x07, 0x33, 0xc2, 0x2b, 0xc2, 0x89, 0x45, 0x9c}},', ''),
+    ('SKINS: an enemy byte not written', 'for (; i < ENEMY_LEN; i++, n++)', 'for (; i < ENEMY_LEN - 1; i++, n++)'),
     ('SKINS: a name call missed', ', 0x49c3d8u};', '};'),
     ('SKINS: skin 9 not moved', '"cmpl $0xddf, %ecx\\n\\t"', '"cmpl $0xde0, %ecx\\n\\t"'),
     ('SKINS: the names one off', 'g_skin_shift = st->skin9 - (SKIN_FIRST_ID + 8);', 'g_skin_shift = st->skin9 - (SKIN_FIRST_ID + 7);'),

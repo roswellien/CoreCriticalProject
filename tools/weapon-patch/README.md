@@ -184,8 +184,9 @@ number of skins your mechs have, 9 to 26:
 
 Then an `aiv` skin number from 0 to 25 picks that skin, Instant Action keeps paints up to the 26th, and the lobby
 offers 26 colours (colour N is the mech's Nth skin, as before). A number past a mech's own skins still gives it its
-first skin, as in the original. Instant Action's enemies still take one of the first 8 skins, never the player's.
-Campaign lancemates already took the player's paint, whatever it was.
+first skin, as in the original. Instant Action's enemies take the skin before the player's (the last one when the
+player has the first), as the original does with 8, so they can wear any of them and never the player's. Campaign
+lancemates already took the player's paint, whatever it was.
 
 The lobby names its colours from `Mech3Msg.dll`: colours 1 to 8 with the game's own names (messages 3543 to 3550),
 colour 9 on with the messages from 4087 (4087 is colour 9's name, 4088 colour 10's, and so on). To use other
@@ -200,7 +201,9 @@ original. An update adds the line, behind a `#`, to a settings file that lacks i
 with an earlier zip, add it by hand).
 
 How: the `aiv` skin check (0x49fb1c, `cmp eax, 8`) and the lobby's colour list (0x49c3f1, `cmp edi, 8`) take the
-count, and Instant Action's clamp (0x49df0b `cmp eax, 7` and its store at 0x49df13) the count less one. The three
+count, and Instant Action's clamp (0x49df0b `cmp eax, 7` and its store at 0x49df13) the count less one. Instant Action's
+enemies' paint (0x49df3e, `(p + 7) & 7`) becomes `p + count - 1`, less the count when that reaches it: the same
+numbers as the original's at 8, in the same 18 bytes, leaving ECX and EDX as it did. The three
 calls that name a colour (the players list 0x498857, the teams list 0x498e26, the colour list 0x49c3d8, each asking
 message 0xdd6 + N) go to the stand-in, which moves N 9 and on to the line's ids and calls the game's own. The rest
 was read to be safe past 8: the colour travels the network as a whole 32-bit number (0x499030, 0x499280, the launch
@@ -675,11 +678,12 @@ As of 2026-11-05:
 - **MORE_SKINS (2026-12-19), in the emulator with the built DLL:** with the line and every name in a made-up
   `Mech3Msg.dll`, the four counts and the three calls change, and nothing else in the exe does. The exe's own code
   run: the `aiv` check takes skin numbers up to the count less one, Instant Action keeps paints up to the count less
-  one (more, put back to it; below 0, to 0), the colour list holds every colour with its name's id and number, and
+  one (more, put back to it; below 0, to 0) and gives its enemies the paint before the player's for every paint,
+  the colour list holds every colour with its name's id and number, and
   the two lists name colours 1 to 8 with the game's ids and 9 on with the line's, for 9, 12 (at 5000) and 26 skins.
   Without the line each stops at 8 as the original. A bad line, a missing name (skin 3, 17 or 26), the shipped
-  `Mech3Msg.dll`, and any of the 53 bytes it relies on that differs leave the skins as in the original, the weapons
-  still added. 20 deliberate breaks were all caught. With a copy of a modder's real message ids, `MORE_SKINS 26` is
+  `Mech3Msg.dll`, and any of the 74 bytes it relies on that differs leave the skins as in the original, the weapons
+  still added. 24 deliberate breaks were all caught. With a copy of a modder's real message ids, `MORE_SKINS 26` is
   in and names colours 9 to 26 from 4087 to 4104. Not yet run on a real game.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
