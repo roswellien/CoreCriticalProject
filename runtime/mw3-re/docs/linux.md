@@ -116,6 +116,27 @@ environment), and shows the box if the game ended by a signal. Checks must run
 the AppImage mounted, without `APPIMAGE_EXTRACT_AND_RUN`: unpacked, this never
 shows.
 
+### CoreCritical development packaging
+
+On Ubuntu 24.04 x86-64, from this directory after initializing the pinned
+`extern/re-setup-kit` submodule from the repository root:
+
+```sh
+bash tools/deps/build_deps.sh linux
+MW3_PKG_CORECRITICAL=1 sh tools/linux/make-appimage.sh build-deps/linux/prefix
+```
+
+This mode uses a separate build tree, `build-linux-corecritical-pkg`.
+It creates `dist/CoreCritical.AppImage` in that tree, with a source revision
+record and checksum. The image entry is `mw3`, not `mw3launcher`; `mw3import`
+is required. It uses the stock SDL renderer, disables upstream updates and does
+not offer upstream downloads of original media. The mode is selected by the
+build flag, not by the AppImage filename. This is a development package recipe,
+not a validated player installer: the native retail media and official 1.2
+patch setup path, Ubuntu smoke test and SteamOS gameplay still need validation.
+Run `python3 tests/test_linux_package.py` to check the staging rules with
+stubbed build tools; this does not test the real AppImage or its libraries.
+
 ## Checking
 
 - Under WSL2 (2026-10-31): `mw3tests` 262 tests, 0 failed; `mw3sdltests`

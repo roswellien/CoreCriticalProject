@@ -3497,6 +3497,9 @@ void Launcher::search() {
 // address's .sig checked against kOriginalKeys), so the search and the screen never wait on the network.
 // MW3_ORIGINAL_CATALOG (checks): that one address instead, file:/// allowed, signed by MW3_ORIGINAL_KEY; "" asks none.
 void Launcher::ask_catalog() {
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  return;
+#endif
   std::vector<std::string> catalogs = kOriginalCatalogs, keys = kOriginalKeys;
   if (const char* c = SDL_getenv("MW3_ORIGINAL_CATALOG")) {
     if (!*c) return (void)std::printf("mw3: launcher: original: not asked (MW3_ORIGINAL_CATALOG)\n");
