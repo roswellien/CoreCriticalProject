@@ -32,6 +32,8 @@ struct WorldWeather {
 WorldWeather& mission_weather();
 void reset_mission_weather();
 
+// Azimuth in radians, increasing toward screen right.
+float canopy_heading(float forward_x, float forward_z);
 WorldWeather rain_for_mission(WorldWeather weather, float campaign);
 // Screen passes can consume reserved slots before the glass pass.
 bool rain_fan_fits(std::size_t free_polygons, std::size_t free_vertices, std::size_t vertices);

@@ -212,6 +212,10 @@ WorldWeather effective_weather(const platform::Render3D& renderer) {
 
 }  // namespace
 
+float canopy_heading(float forward_x, float forward_z) {
+  return std::atan2(forward_z, forward_x);
+}
+
 WorldWeather rain_for_mission(WorldWeather weather, float campaign) {
   if (campaign > 0.0f) {
     weather.intensity = campaign;
@@ -1112,7 +1116,7 @@ void draw_world_rain() {
   // (from the eye's move and turn since the last cockpit frame), handed to
   // the renderer, and drawn as one polygon over the screen.
   auto& [field, last_time, last_eye, last_heading, have_last, pending, uploaded] = g_canopy;
-  const float heading = std::atan2(camera[2], camera[8]);  // the view's forward, in x and z
+  const float heading = canopy_heading(camera[2], camera[8]);  // the view's forward, in x and z
   CanopyField::Motion motion;
   const float seconds = have_last ? time - last_time : 0.0f;
   if (seconds > 0 && seconds < 0.5f) {
