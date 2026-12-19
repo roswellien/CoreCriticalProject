@@ -18,7 +18,7 @@ sys.path.insert(0, str(TOOLS))
 import proxy_install as pi  # noqa: E402
 
 # The DLL every real run has used. A different hash means a new DLL, whose testing starts again.
-DLL_SHA256 = 'e42bb5eeb61d5e5ece783ce68c6578e5e0612144fe1cbc8e0e8907d17c9da10d'
+DLL_SHA256 = 'ff9dd9ce5f81d73796c79b5d25bd69ebd8bfba9e7aaed7ade154df0c221577f5'
 DLL_SIZE = 20992
 
 
