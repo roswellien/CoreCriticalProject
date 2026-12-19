@@ -76,7 +76,6 @@
 #include "texture_staging.hpp"
 #include "tiled_light_stage.inc"
 #include "world_binding.hpp"
-#include "world_coverage_frag.h"
 #include "world_fast_binding.hpp"
 #include "world_scene_vert.h"
 #include "vk_frame_trace.hpp"
@@ -1567,8 +1566,7 @@ public:
     if (reduced_world_phase_ == ReducedWorldPhase::world) {
       // An early promotion can leave FXAA pending on the output pair.
       // Flare-on FXAA stays with the gameplay phase transition below.
-      if (!legacy_world_reconstruction_for_test_)
-        finish_world(WorldPromotionReason::world_phase);
+      finish_world(WorldPromotionReason::world_phase);
       reduced_world_phase_ = ReducedWorldPhase::after;
     }
     if (gameplay_phase_ != GameplayPhase::world)
@@ -2061,7 +2059,7 @@ public:
   // Failed DXGI/WSI presents and world-target destruction discard that pending work.
   std::uint64_t reduced_world_frames{};
   std::uint64_t reduced_world_scenes{}, world_promotions{}, world_phase_promotions{},
-      other_promotions{}, coverage_scenes{}, coverage_draws{};
+      other_promotions{};
   // Times a set of range backdrop images was destroyed, by a target resize or teardown.
   // It must not grow from frame to frame while the target sizes stay the same.
   std::uint64_t range_backdrop_releases{};
@@ -2453,8 +2451,6 @@ public:
         if (!initial_clear)
           camera_history.invalidate(mw34::temporal::Reset::external_write);
       }
-      // Observe only this original submission. Internal shading/coverage
-      // replays never pass through this entry point.
       for (const auto &draw : s.draws) {
         // P2 history belongs to admitted static scenery. Cockpit/effect
         // projections sharing a camera address are not that world view.
@@ -2483,10 +2479,7 @@ public:
     }
     apply_atmosphere(s, lighting_settings);
     capture_range_backdrops(s, upload_in, readback_out);
-    if (can_reconstruct_world(s, upload_in, readback_out))
-      render_reconstructed_world(s);
-    else
-      render_scene(s, upload_in, readback_out);
+    render_scene(s, upload_in, readback_out);
     // With MW3_CC_RESOURCE_TIMING=1, the texture memory line every 3 s of play (#518).
     if (texture_memory_report_gate_.should_report(gpu_resource_timing_.enabled,
                                                   std::chrono::steady_clock::now(),
@@ -2496,7 +2489,6 @@ public:
 
 private:
   bool frame_has_reduced_world{};
-  bool legacy_world_reconstruction_for_test_ = false;
   void count_reduced_world_frame() {
     if (frame_has_reduced_world) {
       ++reduced_world_frames;
@@ -2509,35 +2501,8 @@ private:
       init();
     if (needs_target_update(s.width, s.height, s.frontend_canvas))
       target(s.width, s.height, s.frontend_canvas);
-    const bool select_scene_target = !recording_backdrop && worldColor.image &&
-        reconstruction_stage == ReconstructionStage::normal;
-    if (select_scene_target && legacy_world_reconstruction_for_test_) {
-      // A depth-only frame may retain full-resolution HUD color. Reduce
-      // only when a full color clear replaces every retained pixel.
-      const auto cleared = leading_full_clear(s);
-      if (gameplay_phase_ == GameplayPhase::implicit &&
-          !s.hud && !reduced_world_active && !s.draws.empty() &&
-          fxaa_enabled() && !retained_color_warning) {
-        MW3_LOG(
-            I,
-            "World resolution: non-reconstructed submissions retain output "
-            "resolution; "
-            "world FXAA applies separately to reconstructed opaque batches\n");
-        retained_color_warning = true;
-      }
-      const bool restart = !s.hud && !s.frontend_canvas && (cleared & 1);
-      if (restart)
-        quality_world_dirty = false;
-      // An imported guest image can contain UI or software-rendered
-      // pixels. Preserve its full output resolution unless this same
-      // submission proves a complete color replacement with a clear.
-      if (s.hud || s.guest_surface_write || readback_out || s.frontend_canvas ||
-          (upload_in && !restart))
-        select_world_target(false, false, WorldPromotionReason::other);
-      else if (restart)
-        select_world_target(true, upload_in, WorldPromotionReason::other);
-      settle();
-    } else if (select_scene_target) {
+    const bool select_scene_target = !recording_backdrop && worldColor.image;
+    if (select_scene_target) {
       const bool inside_gameplay_world = reduced_world_phase_ == ReducedWorldPhase::world;
       const bool must_use_output_target =
           !inside_gameplay_world || s.guest_surface_write || readback_out || s.frontend_canvas;
@@ -2768,21 +2733,7 @@ private:
     const ShadowFrame *shadowFrame = &localShadowFrame;
     mw34::effects::Uniform localFixtureLights{};
     const mw34::effects::Uniform *fixtureLights = &localFixtureLights;
-    if (world_scene_prepared) {
-      if (!world_shadow_scene)
-        throw std::runtime_error(
-            "Reconstructed scene is missing its shadow source");
-      if (!world_shadow_inputs_ready) {
-        world_shadow_frame = prepare_shadow(*world_shadow_scene, environment);
-        // Batching owns the captured vertices and texture references while the
-        // source scene retains every draw needed to prepare shared shadow maps.
-        world_fixture_lights =
-            prepare_fixture_shadows(*world_shadow_scene, bound, s.textures, s.vertices);
-        world_shadow_inputs_ready = true;
-      }
-      shadowFrame = &world_shadow_frame;
-      fixtureLights = &world_fixture_lights;
-    } else if (!recording_backdrop) {
+    if (!recording_backdrop) {
       localShadowFrame = prepare_shadow(s, environment);
       localFixtureLights = prepare_fixture_shadows(s, bound, s.textures, s.vertices);
     }
@@ -3094,14 +3045,6 @@ private:
         w.dstBinding = 2;
         w.pImageInfo = &sky;
         f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
-        if (reconstruction_stage == ReconstructionStage::coverage) {
-          VkDescriptorImageInfo reconstructed{
-              sampler(3U | (3U << 4) | (3U << 8)), reconstructedColor.view,
-              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-          w.dstBinding = 1;
-          w.pImageInfo = &reconstructed;
-          f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
-        }
         it = sets.emplace(std::make_pair(t, d.sampler), set).first;
       }
       drawSets[i] = it->second;
@@ -3404,7 +3347,7 @@ private:
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
     const bool defer_reduced_world_fxaa =
-        !legacy_world_reconstruction_for_test_ && worldColor.image &&
+        worldColor.image &&
         reduced_world_phase_ == ReducedWorldPhase::world;
     // Guest writes need AA before adding full-resolution UI to a promoted
     // reduced world (a5cdd3428). After a discard, leave AA pending just as at
@@ -3417,12 +3360,10 @@ private:
       record_fxaa();
       scene_trace.on_inline_quality_end(cmd);
     }
-    if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
+    if (!recording_backdrop) {
       if (shadowFrame->active && !shadowFrame->reused)
         record_shadow(*shadowFrame);
       record_fixture_shadows(*fixtureLights);
-      if (world_scene_prepared)
-        world_shadow_recorded = true;
     }
     // Unlit draws always have the soft-edge depth copy bound, so it must be in
     // a readable layout even before its first copy (#892).
@@ -3462,7 +3403,7 @@ private:
     // Soft sprite edges (#892): only the ordinary full-resolution world pass
     // has a depth copy that matches what it draws.
     const bool soft_edges_possible = softDepthSet && !recording_backdrop &&
-        reconstruction_stage == ReconstructionStage::normal && s.has_depth && !s.hud &&
+        s.has_depth && !s.hud &&
         !s.frontend_canvas && !s.guest_surface_write;
     bool soft_depth_current = false; // the copy holds every depth written so far
     unsigned soft_depth_copies = 0;
@@ -3562,7 +3503,7 @@ private:
       effects_color_copied = true;
     };
     const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
-        reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
+        rgba && s.has_depth &&
         !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
     std::vector<FlareSkyDraw> flare_sky_draws;
     std::uint64_t flare_sky_generation = 0;
@@ -3676,10 +3617,7 @@ private:
       // Any depth this draw writes is missing from the copy until the next one.
       if (d.key.zenable && d.key.zwrite)
         soft_depth_current = false;
-      // Opaque reduced shading supplies surface RGB. Its full-resolution replay
-      // makes the single coverage/depth decision for each output sample.
-      const unsigned radial_far = reconstruction_stage != ReconstructionStage::shading &&
-          uses_world_range(s, d) ? bridge_config.draw_distance : 0;
+      const unsigned radial_far = uses_world_range(s, d) ? bridge_config.draw_distance : 0;
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
@@ -3840,9 +3778,7 @@ private:
         copy_after_wet_pass();
         wet_pass_drawn = true;
       }
-      if (reconstruction_stage == ReconstructionStage::coverage)
-        coverage_draws += logicalDraws;
-      else if (!recording_backdrop) {
+      if (!recording_backdrop) {
         draws += logicalDraws;
         ++submitted_draws;
         combined_draws += logicalDraws - 1;
@@ -3920,7 +3856,7 @@ private:
     }
     profile_queries_pending = profile_queries != VK_NULL_HANDLE;
     if (!recording_backdrop) fixture_atlas_submitted();
-    if (reconstruction_stage != ReconstructionStage::coverage && !recording_backdrop)
+    if (!recording_backdrop)
       ++scenes;
     if (readback_out) {
       check(vk_trace_.wait_fence(
@@ -4920,7 +4856,6 @@ private:
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
   // Palette bones uploaded by the last scene render, including the identity bone at index 0.
-  // A reconstructed world renders in batches; this holds the last batch's count.
   std::size_t frame_skin_bones_{};
 #include "fixture_shadow_stage.inc"
   Image colorImage, depthImage;
@@ -6302,12 +6237,6 @@ public:
     preload_batch_submissions_ = preload_peak_pending_ = 0;
     preload_peak_bytes_ = 0;
   }
-  // The reduced world target follows the gameplay boundary and the game cannot reach
-  // coverage replay (issue #925). Checks covering the old reconstruction path set this
-  // until that path is removed in a follow-up.
-  void set_legacy_world_reconstruction_for_test(bool enabled) {
-    legacy_world_reconstruction_for_test_ = enabled;
-  }
   void set_preload_batch_cap_for_test(VkDeviceSize bytes) {
     if (preload_active_ || preload_pending_count() || bytes < 4 || bytes > kPreloadBatchCap)
       throw std::runtime_error("Invalid test preload batch cap");
@@ -7175,6 +7104,8 @@ private:
     const VkDescriptorSetLayoutBinding bindings[scene_texture_bindings]{
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
          VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        // Unused since coverage replay was removed. Keep binding 1 so the set
+        // layout used by every 100% pipeline stays unchanged.
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
          VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -7291,9 +7222,6 @@ private:
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
     softFrag = module(soft_scene_frag_spv, sizeof(soft_scene_frag_spv));
-    if (world_scale_percent() < 100)
-      coverageFrag =
-          module(world_coverage_frag_spv, sizeof(world_coverage_frag_spv));
     if (gpu_models()) {
       modelVert = module(model_scene_vert_spv, sizeof(model_scene_vert_spv));
       worldVert = module(world_scene_vert_spv, sizeof(world_scene_vert_spv));
@@ -8018,8 +7946,6 @@ private:
     const std::uint64_t key =
         k.packed() | (model ? (1ULL << 57) : 0ULL) |
         (world ? (1ULL << 58) : 0ULL) | (lit ? (1ULL << 59) : 0ULL) |
-        (reconstruction_stage == ReconstructionStage::coverage ? (1ULL << 60)
-                                                               : 0ULL) |
         (native_geometry ? (1ULL << 61) : 0ULL) |
         (clockwise_front ? (1ULL << 62) : 0ULL);
     auto it = pipelines.find(key);
@@ -8038,8 +7964,6 @@ private:
                             : (model ? sunModelVert : sunTlVert)))
               : (i ? (model ? frag : softFrag)
                    : (world ? worldVert : (model ? modelVert : vert)));
-      if (i && reconstruction_stage == ReconstructionStage::coverage)
-        st[i].module = coverageFrag;
       if (!i && native_geometry)
         st[i].module = nativeGeometryVert;
       st[i].pName = "main";
@@ -8580,12 +8504,6 @@ private:
         trace::WaitKind::DeviceWaitIdleShutdown,
         [&] { return f.vkDeviceWaitIdle(device); });
     (void)shutdown_idle_result;
-    if (coverage_scenes)
-      MW3_LOG(
-          I,
-          "World reconstruction: %llu opaque scenes, %llu coverage draws\n",
-          (unsigned long long)coverage_scenes,
-          (unsigned long long)coverage_draws);
     collect_profile_queries();
     if (profile_queries) {
       MW3_LOG(I,
@@ -8621,8 +8539,6 @@ private:
       f.vkDestroyShaderModule(device, qualityVert, nullptr);
     if (qualityFrag)
       f.vkDestroyShaderModule(device, qualityFrag, nullptr);
-    if (coverageFrag)
-      f.vkDestroyShaderModule(device, coverageFrag, nullptr);
     for (auto &[key, b] : model_buffers)
       for (Buffer *p : {&b.local, &b.staging, &b.indices, &b.index_staging}) {
         if (p->buffer)
@@ -8679,17 +8595,15 @@ private:
         release_memory(device, b->memory, nullptr);
       }
     if (worldColor.image || reduced_world_frames || reduced_world_scenes ||
-        world_promotions || coverage_scenes) {
+        world_promotions) {
       MW3_LOG(I,
                    "World resolution: reduced frames %llu, reduced scenes %llu, "
-                   "promotions %llu, world-phase promotions %llu, other promotions %llu, "
-                   "coverage replays %llu\n",
+                   "promotions %llu, world-phase promotions %llu, other promotions %llu\n",
                    (unsigned long long)reduced_world_frames,
                    (unsigned long long)reduced_world_scenes,
                    (unsigned long long)world_promotions,
                    (unsigned long long)world_phase_promotions,
-                   (unsigned long long)other_promotions,
-                   (unsigned long long)coverage_scenes);
+                   (unsigned long long)other_promotions);
     }
     if (speculative_mission_targets_) {
       destroy_target_set(*speculative_mission_targets_);
@@ -8814,8 +8728,8 @@ private:
     Image colorImage{}, depthImage{}, softDepthImage{}, sceneColorImage{}, effectsColorImage{};
     Image colorLo{}, depthLo{}, qualitySource{}, menuRippleSource{};
     VkFramebuffer framebuffer{};
-    Image worldColor{}, worldDepth{}, reconstructedColor{};
-    VkFramebuffer worldFramebuffer{}, reconstructionFramebuffer{};
+    Image worldColor{}, worldDepth{};
+    VkFramebuffer worldFramebuffer{};
     std::array<RangeBackdropSet, 2> range_backdrop_sets{};
     std::array<FlareSkyTarget, 2> flare_sky_targets{};
     std::array<ZoomDepthSnapshot, 2> zoom_main_depths{}, zoom_pass_depths{};
@@ -8869,9 +8783,7 @@ private:
       framebuffer = std::exchange(other.framebuffer, VK_NULL_HANDLE);
       worldColor = std::exchange(other.worldColor, {});
       worldDepth = std::exchange(other.worldDepth, {});
-      reconstructedColor = std::exchange(other.reconstructedColor, {});
       worldFramebuffer = std::exchange(other.worldFramebuffer, VK_NULL_HANDLE);
-      reconstructionFramebuffer = std::exchange(other.reconstructionFramebuffer, VK_NULL_HANDLE);
       range_backdrop_sets = std::exchange(other.range_backdrop_sets, {});
       flare_sky_targets = std::exchange(other.flare_sky_targets, {});
       zoom_main_depths = std::exchange(other.zoom_main_depths, {});
@@ -8910,13 +8822,11 @@ private:
       destroy_range_image(snapshot.depth);
       snapshot.extent = {};
     }
-    if (set.reconstructionFramebuffer)
-      f.vkDestroyFramebuffer(device, set.reconstructionFramebuffer, nullptr);
     if (set.worldFramebuffer)
       f.vkDestroyFramebuffer(device, set.worldFramebuffer, nullptr);
     if (set.framebuffer)
       f.vkDestroyFramebuffer(device, set.framebuffer, nullptr);
-    for (Image *i : {&set.reconstructedColor, &set.worldColor, &set.worldDepth,
+    for (Image *i : {&set.worldColor, &set.worldDepth,
                      &set.colorImage, &set.depthImage, &set.softDepthImage,
                      &set.sceneColorImage, &set.effectsColorImage, &set.colorLo,
                      &set.depthLo, &set.qualitySource, &set.menuRippleSource})
@@ -8966,9 +8876,7 @@ private:
     std::swap(framebuffer, set.framebuffer);
     std::swap(worldColor, set.worldColor);
     std::swap(worldDepth, set.worldDepth);
-    std::swap(reconstructedColor, set.reconstructedColor);
     std::swap(worldFramebuffer, set.worldFramebuffer);
-    std::swap(reconstructionFramebuffer, set.reconstructionFramebuffer);
     std::swap(range_backdrop_sets, set.range_backdrop_sets);
     std::swap(flare_sky_targets_, set.flare_sky_targets);
     std::swap(zoom_main_depths_, set.zoom_main_depths);
@@ -9178,28 +9086,9 @@ private:
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
     }
-    if (config.world_scale_percent < 100 && !coverageFrag) {
-      VkShaderModuleCreateInfo mi{};
-      mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-      mi.codeSize = sizeof(world_coverage_frag_spv);
-      mi.pCode = world_coverage_frag_spv;
-      VkShaderModule module{};
-      try {
-        check_allocation(f.vkCreateShaderModule(device, &mi, nullptr, &module),
-                         "shader module");
-      } catch (const PreloadAllocationFailure &failure) {
-        last_target_failure_ = make_target_failure_snapshot(
-            TargetFaultKind::resize, "shader module", next_rw, next_rh,
-            false, 0, false, 0);
-        last_target_failure_.vk_result = failure.result;
-        throw;
-      }
-      coverageFrag = module;
-    }
     create_world_target_into(dst.worldColor, dst.worldDepth, dst.worldFramebuffer,
-                             dst.reconstructedColor, dst.reconstructionFramebuffer,
                              dst.alternate_width, dst.alternate_height,
-                             dst.depthImage.view, next_rw, next_rh, w, h, frontend,
+                             next_rw, next_rh, w, h, frontend,
                              config.world_scale_percent, config.samples_x,
                              config.samples_y, extra_depth_usage);
     try {
