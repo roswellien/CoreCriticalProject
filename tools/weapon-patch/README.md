@@ -25,6 +25,7 @@ Made with AI assistance, by Claude.
 | Antivirus | **may be flagged** | less likely |
 | A turret's `PITCH` | read | ignored |
 | A decimal `FLYOUT_HEALTH` (`FLYOUT_HEALTH_DECIMALS`) | read | read as a whole number, as the original |
+| More than 8 skins for the AI, Instant Action and the lobby (`MORE_SKINS`) | read | 8, as the original |
 | The crash on a critical hit after an arm with hand weapons is lost | fixed | as in the original |
 
 Use the stand-in unless you have a reason not to. Use the patched copy if your antivirus objects, or you want one file
@@ -48,8 +49,8 @@ start: restore it (below) or take it out of quarantine.
 
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
-To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes six lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
-`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is, then whether the critical-hit crash fix is in. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
+To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes seven lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
+`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is, then whether `MORE_SKINS` is, then whether the critical-hit crash fix is in. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
 
 ### A turret's up and down limits (PITCH)
 
@@ -170,6 +171,44 @@ shots in flight are walked, and the game has a slot for each shot that can be in
 its range over its speed over its time between shots, 0x583880): 164 in the stock 1.2 game. Only with the line set are the calls changed.
 It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs,
 its log says so and shots hit as in the original. The patched copy doesn't read it.
+
+### More than 8 skins (MORE_SKINS)
+
+A mech's file (`dfn_<mech>.zrd`) can list more than 8 skins, and the mech lab offers them all, but the rest of the
+game stops at 8: a mission's computer mech (its skin number in the mission's `aiv` file) gets the first skin if its
+number is 8 or more, Instant Action puts the player's paint back to the 8th if it's past it, and the multiplayer
+lobby offers 8 colours. With the stand-in installed, one line in `weapon-patch-settings.txt` raises all three to the
+number of skins your mechs have, 9 to 26:
+
+    MORE_SKINS 26
+
+Then an `aiv` skin number from 0 to 25 picks that skin, Instant Action keeps paints up to the 26th, and the lobby
+offers 26 colours (colour N is the mech's Nth skin, as before). A number past a mech's own skins still gives it its
+first skin, as in the original. Instant Action's enemies still take one of the first 8 skins, never the player's.
+Campaign lancemates already took the player's paint, whatever it was.
+
+The lobby names its colours from `Mech3Msg.dll`: colours 1 to 8 with the game's own names (messages 3543 to 3550),
+colour 9 on with the messages from 4087 (4087 is colour 9's name, 4088 colour 10's, and so on). To use other
+numbers for colour 9 on, put the first one after the count: `MORE_SKINS 26 5000`. Every name has to be there, or the
+stand-in changes nothing and its log names the first missing one (the original would crash on a missing name). The
+picture beside the list is colour N's `popup_boxN` in `rimage.zbd`; a missing one shows no picture. Up to 8 teams and
+8 players, as before; a new team is named by its colour's letter, A to Z. Everyone in a multiplayer game needs the
+same line, `Mech3Msg.dll` and mech files: nothing checks.
+
+Without the line (the file as installed has it behind a `#`), or without the file, everything stops at 8 as in the
+original. An update adds the line, behind a `#`, to a settings file that lacks it (from the release after v1.5.0;
+with an earlier zip, add it by hand).
+
+How: the `aiv` skin check (0x49fb1c, `cmp eax, 8`) and the lobby's colour list (0x49c3f1, `cmp edi, 8`) take the
+count, and Instant Action's clamp (0x49df0b `cmp eax, 7` and its store at 0x49df13) the count less one. The three
+calls that name a colour (the players list 0x498857, the teams list 0x498e26, the colour list 0x49c3d8, each asking
+message 0xdd6 + N) go to the stand-in, which moves N 9 and on to the line's ids and calls the game's own. The rest
+was read to be safe past 8: the colour travels the network as a whole 32-bit number (0x499030, 0x499280, the launch
+record), a mech's skin is checked against its file's count wherever it's used (0x49fb65, 0x414390, the network
+launch), a team's colour is its team number and so a bit of a 32-bit mask, and the first-free colour on joining
+(0x497824) only runs outside team play, where every colour is free, so it always takes 1. It works on the exes it
+adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs, its log says so and
+skins work as in the original. The patched copy doesn't read it.
 
 ### The crash on a critical hit after an arm is lost (always on)
 
@@ -633,6 +672,15 @@ As of 2026-11-05:
   code as in the original, with the weapons still added; on an exe whose weapon table differs the fix is in all the
   same; on a small image, an exe loaded elsewhere and Pirate's Moon's, it is not. 12 deliberate breaks were all caught,
   the four that change the new bytes by the loop runs too. Not yet run on a real game.
+- **MORE_SKINS (2026-12-19), in the emulator with the built DLL:** with the line and every name in a made-up
+  `Mech3Msg.dll`, the four counts and the three calls change, and nothing else in the exe does. The exe's own code
+  run: the `aiv` check takes skin numbers up to the count less one, Instant Action keeps paints up to the count less
+  one (more, put back to it; below 0, to 0), the colour list holds every colour with its name's id and number, and
+  the two lists name colours 1 to 8 with the game's ids and 9 on with the line's, for 9, 12 (at 5000) and 26 skins.
+  Without the line each stops at 8 as the original. A bad line, a missing name (skin 3, 17 or 26), the shipped
+  `Mech3Msg.dll`, and any of the 53 bytes it relies on that differs leave the skins as in the original, the weapons
+  still added. 20 deliberate breaks were all caught. With a copy of a modder's real message ids, `MORE_SKINS 26` is
+  in and names colours 9 to 26 from 4087 to 4104. Not yet run on a real game.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
 - **On a real game, the stand-in with the plain PPC:** on the same two exes, 38 weapons, and the PPC fits, saves, reloads and fires. A bad row leaves the game running as usual with a clear
