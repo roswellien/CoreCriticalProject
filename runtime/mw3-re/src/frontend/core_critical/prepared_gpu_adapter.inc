@@ -5,6 +5,17 @@ submit_prepared_geometry(const ::platform::ModelDrawContext &context,
   validate_damage_tint(context);
   if (geometry_mode_ == cc::geometry::Mode::legacy)
     return cc::geometry::Submission::unsupported;
+  if (scenery_pack_selected_ && scenery_context(context)) {
+    if (const auto draw = scenery_packs_.draw(context)) {
+      ensure_geometry_scene();
+      emit_gpu_prepared(draw->batch, context, fog);
+      scenery_packs_.note(*draw);
+      ++geometry_statistics_.submitted_models;
+      geometry_statistics_.skipped_vertices += context.source_vertices;
+      geometry_statistics_.skipped_polygons += context.source_polygons;
+      return cc::geometry::Submission::submitted;
+    }
+  }
   if (const auto binding = scenery_binding(context)) {
     ensure_geometry_scene();
     emit_gpu_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context, fog);

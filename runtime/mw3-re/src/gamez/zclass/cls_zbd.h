@@ -17,6 +17,7 @@ struct ZbdSourceRequest {
   std::string member, sha256;
   std::uint64_t bytes{};
   std::set<std::uint32_t> model_slots;
+  std::set<std::uint32_t> observed_nodes = {};
 };
 struct ZbdPartitionProof {
   std::uint32_t world_node{};
