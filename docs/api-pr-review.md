@@ -4,21 +4,20 @@ Issue20 connects OpenAI Responses and Mistral Chat Completions directly to PR
 review using their API allowances. This path does not request, use or require
 Copilot. The separate coding controller stays inactive.
 
-The configured models are `gpt-5.4-2026-03-05` and `mistral-large-4-0`, with one
-request per provider/PR head. There is no default dollar limit per request. The
-repository's per-request cap variables are unset; an explicitly configured
-positive cap remains optional for compatibility. Model and input/output price
-variables remain required. Standard uncached rates are
-$2.50/$15 per million for GPT-5.4 and $0.70/$2.10 for Large4. Input-byte and output-
-token limits bound the admission estimate; it is not a vendor reservation or an
-invoice. Authored input is bounded to128KiB and100 files, with full current-head
-reviews from both API providers required before an owner-authorized merge.
-Native credit availability and overages-off settings must be verified.
-No purchase, recharge, billing change or fallback is performed by this code.
-OpenAI can return8192 tokens within180 seconds; Mistral can return32768 tokens
-within480 seconds. The job has15 minutes for both reviews. The larger Mistral
-budget accommodates full-PR reasoning and final JSON without changing its model
-or reasoning settings. Cost estimates use each provider's actual output budget.
+Both providers review the complete PR head, normally in one request each.
+For larger reviews they each receive up to three packets of whole files.
+Each packet is limited to 128 KiB and sees only its part of the diff.
+The PR limit stays at 100 files. Both reviews must finish before merge.
+
+The repository caps each provider at $0.375 per PR head across all packets.
+The runner divides each output allowance across that provider's requests.
+OpenAI uses `gpt-5.4-2026-03-05` with 8,192 output tokens and Mistral uses
+`mistral-large-4-0` with 32,768. Batched reviews require both caps and use
+OpenAI's `/v1/responses/input_tokens` and a conservative Mistral byte estimate.
+If either total exceeds its cap, neither provider starts inference. Check
+remaining credits and disabled overages first. Estimates are not invoices.
+Request timeouts are 180 seconds for OpenAI and 480 seconds for Mistral.
+The entire job has 15 minutes, so a timeout can interrupt a batch.
 
 The automatic workflow runs trusted default-branch code after exact-head successful
 Bootstrap checks. It reads bounded authored patches as untrusted text. It never
@@ -26,7 +25,8 @@ checks out or executes candidate code with review secrets. Secrets exist only in
 the provider review step. GitHub authority is contents/actions read and PR write;
 reviews are COMMENTED, never approval, merge or branch updates.
 
-A durable bot review reservation precedes each inference. Completed reservations
+One durable reservation covers all requests per provider. The artifact tracks
+each attempt. Check every batch and both totals. Completed reservations
 are reused, and pending/conflicting reservations block replay. Provider output is
 strict JSON, limited to shown patch lines. Receipts retain model/request/token/cost
 evidence before publication; they exclude prompts, source and credentials. An
@@ -42,7 +42,7 @@ For an owner-invoked canary before default-branch activation, the existing build
 workflow can call the reusable reviewer from a reviewed topic revision:
 
 ```text
-gh workflow run build.yml --repo roswellien/MW3Recomp-Private --ref roswellien/ci/20-api-pr-reviews -f review_pr=254 -f review_head=b07997e68fc0fe7e3248ecac344f74cc9f0f293d
+gh workflow run build.yml --repo roswellien/CoreCriticalProject --ref REVIEWED_BRANCH -f review_pr=PR_NUMBER -f review_head=FULL_PR_HEAD_SHA
 ```
 
 Only an owner manual dispatch can review a draft; automatic runs exclude drafts
