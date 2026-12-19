@@ -128,6 +128,19 @@ class UpgradesScreen : public MenuScreen {
     explicit AcceptButton(Engine& e) : SlideButton(e, -1) {}
     void on_left_up() override;
   };
+  // Ours (BT-154): SWITCH_UP, SWITCH_DOWN
+  class SwitchArrow : public ShellButton {
+   public:
+    SwitchArrow(Engine& e, UpgradesScreen* s, int32_t step) : ShellButton(e, -1), screen(s), by(step) {}
+    void on_left_up() override;
+    void after_bind() override { flags &= ztwod::kHidden; }
+    UpgradesScreen* screen;
+    int32_t by;
+  };
+  // Ours (BT-154; docs/menus.md)
+  static constexpr int32_t kShown = 7;
+  void scroll_switches(int32_t by);
+  void update(float dt) override;
   // The list: read only, no row lit or picked.
   class ReadList : public FileList {
    public:
@@ -149,6 +162,13 @@ class UpgradesScreen : public MenuScreen {
                          ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}};  // BOX1..BOX9: each switch's box
   ztwod::Text note;                  // what off means, or that they are the host's
   OnOffCycle* five[5] = {&water, &mfb_regroup, &improved_ai, &artemis, &small_fixes};
+  OnOffCycle* rows[9] = {&water, &mfb_regroup, &improved_ai, &artemis, &small_fixes,
+                         &wide_menus, &precise_mouse, &mouse_vector, &lab_drag};  // the switches, top to bottom
+  SwitchArrow switch_up, switch_down;  // SWITCH_UP, SWITCH_DOWN
+  int32_t row_y[9] = {};               // each row's y as bound: the slots
+  int32_t top = 0;                     // the first switch shown
+  int32_t wheel_z = 0;                 // platform::list_wheel_notch's
+  bool wheel_read = false;
 };
 
 // MUSICSLIDER and SFXSLIDER (vtables 0x005bffb0, 0x005bff20), 0x18c bytes: a

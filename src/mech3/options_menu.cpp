@@ -6,8 +6,10 @@
 #include <string>
 
 #include "gamez/zreader/zreader.h"
+#include "gamez/zinput/zinput.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/ztwod/twod_host.h"
+#include "platform/list_wheel.h"
 #include "upgrades/settings/rumble.h"
 #include "upgrades/settings/upgrades.h"
 #include "mech3/options.h"
@@ -205,7 +207,8 @@ void UpgradesScreen::AcceptButton::on_left_up() {
 
 UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     : MenuScreen(e, s), accept(e), back(e), water(e), mfb_regroup(e), improved_ai(e), artemis(e), small_fixes(e),
-      wide_menus(e), precise_mouse(e), mouse_vector(e), lab_drag(e), small_list(e) {
+      wide_menus(e), precise_mouse(e), mouse_vector(e), lab_drag(e), small_list(e), switch_up(e, this, -1),
+      switch_down(e, this, 1) {
   target_buffers(e);
   const bool moving = !e.fast_menu();
   if (load("dlgOptions.zrd", "UPGRADES_DIALOG", moving)) {
@@ -214,6 +217,7 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     bind_primitive(&lines1, "LINES1");
     char name[8];
     for (int k = 0; k < 9; ++k) std::snprintf(name, sizeof(name), "BOX%d", k + 1), bind_primitive(&box[k], name);
+    for (int k = kShown; k < 9; ++k) remove(&box[k]);  // ours (BT-154; docs/menus.md)
     bind_button(&accept, "ACCEPT");
     bind_button(&back, "BACK");
     if (!moving) {
@@ -232,8 +236,12 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     bind_button(&mouse_vector, "MOUSE_VECTOR");
     bind_button(&lab_drag, "LAB_DRAG");
     bind_button(&small_list, "SMALL_LIST");
+    bind_button(&switch_up, "SWITCH_UP");
+    bind_button(&switch_down, "SWITCH_DOWN");
     unload();
   }
+  for (int k = 0; k < 9; ++k) row_y[k] = rows[k]->get_y();
+  scroll_switches(0);
   small_list.clear_items();
   for (const char* line : upgrades::small_fixes_list()) small_list.add_item(line, 0);
   small_list.layout();
@@ -247,6 +255,47 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
   set_active(1);
   if (hosts)
     for (OnOffCycle* c : five) c->enabled = 0, c->refresh();
+}
+
+// Ours (BT-154; docs/menus.md)
+void UpgradesScreen::scroll_switches(int32_t by) {
+  top = std::clamp(top + by, 0, 9 - kShown);
+  for (int32_t k = 0; k < 9; ++k) {
+    OnOffCycle& r = *rows[k];
+    const int32_t slot = k - top;
+    const bool shown = slot >= 0 && slot < kShown;
+    if (shown) {
+      const int32_t dy = row_y[slot] - r.get_y();
+      if (r.labels.size() > 1) r.labels[1]->set_pos(r.labels[1]->get_x(), r.labels[1]->get_y() + dy);
+      r.set_pos(r.get_x(), row_y[slot]);
+    }
+    ztwod::Object2D* parts[] = {&r, &r.prev, &r.next, r.labels.empty() ? nullptr : r.labels[0],
+                                r.labels.size() > 1 ? r.labels[1] : nullptr};
+    for (ztwod::Object2D* o : parts)
+      if (o && shown) o->ztwod::Object2D::show_for(-1.0f);
+      else if (o) o->ztwod::Object2D::hide();
+  }
+  switch_up.enabled = top > 0;
+  switch_down.enabled = top < 9 - kShown;
+  switch_up.refresh();
+  switch_down.refresh();
+}
+
+void UpgradesScreen::SwitchArrow::on_left_up() {
+  Control::on_left_up();
+  screen->scroll_switches(by);
+}
+
+// Ours (BT-154; docs/menus.md)
+void UpgradesScreen::update(float dt) {
+  MenuScreen::update(dt);
+  if (!list_wheel_on()) return;
+  const zin::MouseInfo* mi = zin::mouse_info();
+  if (!mi) return;
+  const int32_t n = platform::list_wheel_notch(mi->z, wheel_z, wheel_read);
+  SwitchArrow* a = n > 0 ? &switch_up : n < 0 ? &switch_down : nullptr;
+  if (a && a->enabled && m.x < switch_up.get_x() + 16 && m.y >= switch_up.get_y() && m.y < switch_down.get_y() + 16)
+    a->on_left_up();
 }
 
 // The switches take hold at once, and wide menus too (ACCEPT's

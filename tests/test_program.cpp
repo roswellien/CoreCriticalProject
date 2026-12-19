@@ -46,6 +46,7 @@
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zinput/zinput.h"
+#include "platform/list_wheel.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -21472,6 +21473,7 @@ TEST(options_mouse_sensitivity_slider_headless) {
   int stage = 0;
   bool bound = false, default_kept = false, set_both = false, invert_after = false, sens_after = false, click_moves = false;
   bool page = false, page_read = false, page_applied = false;
+  bool scroll_start = false, scroll_down = false, scroll_ends = false, scroll_wheel = false, scroll_back = false;
   bool raw_row = false, raw_read = false, raw_at_once = false, raw_back = false, page_left_raw = false;
   const bool raw_was = zfix::options().raw_mouse;
   bool rumble_row = false, rumble_read = false, rumble_at_once = false;
@@ -21569,6 +21571,44 @@ TEST(options_mouse_sensitivity_slider_headless) {
                     u->lab_drag.get_y() == u->mouse_vector.get_y() + 30 && u->box[8].get_y() == u->box[7].get_y() + 30 &&
                     u->small_list.item_count() == static_cast<int32_t>(upgrades::small_fixes_list().size());
         for (mech3::OnOffCycle* c : u->five) page_read = page_read && c->selected_value() == 0;
+        // BT-154: kShown rows in the frame's slots, the rest hidden with their names; the title (WATER's third
+        // label) stays; the arrows and the wheel scroll a row, stopping at the ends.
+        const auto hid = [](const ztwod::Object2D* o) { return (o->flags & ztwod::kHidden) != 0; };
+        const auto window_ok = [&](int32_t top) {
+          bool ok = u->top == top && !hid(u->water.labels[2]);
+          for (int32_t k = 0; k < 9; ++k) {
+            mech3::OnOffCycle& r = *u->rows[k];
+            const bool in = k >= top && k < top + mech3::UpgradesScreen::kShown;
+            const bool all = hid(&r) == !in && hid(&r.prev) == !in && hid(&r.next) == !in && hid(r.labels[0]) == !in &&
+                             hid(r.labels[1]) == !in;
+            ok = ok && all && (!in || (r.get_y() == u->row_y[k - top] && r.labels[1]->get_y() - r.get_y() == 5 &&
+                                       r.get_y() <= u->row_y[mech3::UpgradesScreen::kShown - 1]));
+          }
+          return ok && u->switch_up.enabled == (top > 0) && u->switch_down.enabled == (top < 2);
+        };
+        scroll_start = window_ok(0) && u->box[7].owner == nullptr && u->box[8].owner == nullptr;
+        u->switch_down.on_left_up();
+        u->switch_down.on_left_up();
+        scroll_down = window_ok(2);
+        u->switch_down.on_left_up();
+        scroll_ends = window_ok(2);
+        const bool wheel_was = platform::list_wheel();
+        platform::set_list_wheel(true);
+        zin::MouseInfo* mi = zin::mouse_info();
+        PointerHost over;  // the menus' mouse over the frame
+        over.e = host.e, ztwod::set_host(&over);
+        over.x = u->switch_up.get_x() - 100, over.y = u->switch_up.get_y() + 60;
+        u->update(0.0f);  // the wheel's first read
+        mi->z += 120, u->update(0.0f);
+        scroll_wheel = window_ok(1);
+        over.x = u->switch_up.get_x() + 200;  // right of the frame: the list's, not the switches'
+        mi->z += 120, u->update(0.0f);
+        scroll_wheel = scroll_wheel && window_ok(1);
+        ztwod::set_host(&host);
+        platform::set_list_wheel(wheel_was);
+        u->switch_up.on_left_up();
+        u->switch_up.on_left_up();
+        scroll_back = window_ok(0);
         u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1), u->mouse_vector.select(1), u->lab_drag.select(1);
         u->apply(1);
         const zfix::Options& o = zfix::options();
@@ -21620,6 +21660,9 @@ TEST(options_mouse_sensitivity_slider_headless) {
   EXPECT(zfix::raw_mouse_of_line("rawmouse_mac=1", true) == 1 && zfix::raw_mouse_of_line("rawmouse_mac=0", true) == 0);
   EXPECT(zfix::raw_mouse_of_line("rawmouse=2", false) == -1 && zfix::raw_mouse_of_line("rawmouse=10", false) == -1);
   EXPECT(page && page_read && page_applied);
+  std::printf("  switches scroll: start %d, down %d, stop at the end %d, wheel %d, back %d\n", scroll_start, scroll_down,
+              scroll_ends, scroll_wheel, scroll_back);
+  EXPECT(scroll_start && scroll_down && scroll_ends && scroll_wheel && scroll_back);
   EXPECT(saved == std::vector<std::string>({"upgrade_water=1", "upgrade_mfb_regroup=0", "upgrade_improved_ai=0", "upgrade_artemis=0",
                                             "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1"}));
   mech3::options_upgrades_saver() = nullptr;
