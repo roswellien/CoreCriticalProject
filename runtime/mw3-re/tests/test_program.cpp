@@ -14854,6 +14854,15 @@ TEST(world_rain_streaks_stateless_and_fixed_in_the_world) {
   EXPECT(!falls.empty() && falls[falls.size() / 2] > 0.85f && falls[falls.size() / 2] < 1.05f);
 }
 
+TEST(world_rain_turn_to_screen_right) {
+  float start = mech3::canopy_heading(0.0f, 1.0f);
+  float end = mech3::canopy_heading(-1.0f, 0.0f);
+  EXPECT(std::remainder(end - start, 6.283185307179586f) > 0.0f);
+  start = mech3::canopy_heading(-1.0f, 0.0f);
+  end = mech3::canopy_heading(0.0f, 1.0f);
+  EXPECT(std::remainder(end - start, 6.283185307179586f) < 0.0f);
+}
+
 TEST(world_rain_table_and_queue_limits) {
   mech3::WorldWeather stock = test_rain(0.85f);
   stock.wind_x = 3.0f;
