@@ -2929,6 +2929,7 @@ private:
   }
 
   void begin_scene_housekeeping() {
+    prepared_.reset_poses();
     if (!scene_.draws.empty())
       flush();
     // The scene is empty here, so releasing skin slots cannot split a draw.

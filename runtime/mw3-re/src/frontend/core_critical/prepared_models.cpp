@@ -826,7 +826,9 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         sdlfe::CpuInterval retarget(cpu_profile_ ? &cpu_statistics_.retarget_ticks : nullptr);
         frame_trace::ScopedModelAggregateSample trace_retarget(
             frame_trace::prepared_model_aggregators().retarget);
-        donor = donor_pose(platform::prepared::rig_for(selected->mesh.rig), live.poses);
+        donor.world = selected->pose.resolve(live.poses, [&] {
+            return donor_pose(platform::prepared::rig_for(selected->mesh.rig), live.poses).world;
+        });
     }
     std::array<float, 2> guard_weights{};
     const auto &guard_fit = selected->mesh.guard_fit;
