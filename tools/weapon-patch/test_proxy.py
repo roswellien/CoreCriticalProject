@@ -5,7 +5,8 @@ definitions through the game's own reader and turn limits, against the limits 0x
 the settings file, and the sensors' five contact calls run through the stand-in with made-up mechs. Then its
 refusals, the installer, and breaks of the source, rebuilt each. Then FLYOUT_HEALTH_DECIMALS: the weapon reader's
 FLYOUT_HEALTH load run on made-up values, with the line and without. Then FLYOUT_IGNORE_OWN: the shot frame's two
-redirected calls run on made-up definitions and shots.
+redirected calls run on made-up definitions and shots. Then the critical-hit crash fix: CriticalPick's part loop run on
+made-up weapons, against the unpatched exe's.
 
     python tools/weapon-patch/test_proxy.py [--base OTHER.exe] [--breaks WORD]
 
@@ -28,7 +29,7 @@ sys.path.insert(0, str(HERE))
 import proxy_install as pi  # noqa: E402
 import test_weapon_patch as t  # noqa: E402
 from original import STACK_TOP  # noqa: E402
-from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UcError  # noqa: E402
+from unicorn import UC_HOOK_CODE, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UcError  # noqa: E402
 from unicorn.x86_const import (UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX,  # noqa: E402
                                UC_X86_REG_EDI, UC_X86_REG_EDX, UC_X86_REG_EFLAGS, UC_X86_REG_EIP, UC_X86_REG_ESI,
                                UC_X86_REG_ESP)
@@ -78,6 +79,10 @@ class Proxied(t.Machine):
             self.prot[page] = RX
         self.before = cpu.read(TEXT[0], TEXT[1])
         self.load(dll)
+        # The critical-hit line, written last, is kept apart: check_crit and unchanged() check it and its range.
+        self.crit_log, cut = None, self.log.rfind(CRIT_PREFIX)
+        if cut >= 0 and self.log[cut - 2:cut] in (b'', b'\r\n'):
+            self.crit_log, self.log = self.log[cut:].removesuffix(b'\r\n'), self.log[:cut]
 
     def load(self, dll):
         cpu = self.cpu
@@ -175,17 +180,29 @@ class Proxied(t.Machine):
         return self.cpu.read(TEXT[0], TEXT[1])
 
     def changed(self):
-        return [i + TEXT[0] for i, (x, y) in enumerate(zip(self.before, self.after())) if x != y]
+        """Each changed code byte, outside the critical-hit range."""
+        return [i + TEXT[0] for i, (x, y) in enumerate(zip(self.before, self.after())) if x != y
+                and i + TEXT[0] not in CRIT_REL]
+
+    def crit_state(self):
+        """The critical-hit line and range: 'on', 'off', or what they hold."""
+        got = (self.crit_log, self.cpu.read(CRIT_SITE, CRIT_LEN))
+        if got == (CRIT_ON_LINE, CRIT_NEW):
+            return 'on'
+        old = self.before[CRIT_SITE - TEXT[0]:CRIT_SITE - TEXT[0] + CRIT_LEN]
+        return 'off' if got == (CRIT_OFF_LINE, old) else repr((got[0], got[1].hex()))
 
     def text_perms(self):
         return {(s, e, p) for s, e, p in self.cpu.uc.mem_regions() if s < TEXT[0] + TEXT[1] and e >= TEXT[0]
                 and not (s == t.IMAGE_BASE and e < TEXT[0])}
 
 
-def unchanged(m, what, want_log, turrets=False):
+def unchanged(m, what, want_log, turrets=False, crit=True):
     """No weapons added. turrets: the exe is one the stand-in knows, so the turret call is redirected all the same
-    and the log has the turrets' line after the weapons'; else nothing changes and the log is one line."""
+    and the log has the turrets' line after the weapons'; else nothing changes and the log is one line. crit: the
+    critical-hit fix is in all the same; else it says no changes."""
     out = t.fails(f'{what}: DllMain', m.main_result, 1)
+    out += t.fails(f'{what}: the critical-hit fix', m.crit_state(), 'on' if crit else 'off')
     changed = [a for a in m.changed() if not (turrets and a in TURRET_REL)]
     if changed:
         out.append(f'{what}: the exe changed at {changed[0]:#x}')
@@ -318,8 +335,8 @@ def check_refusals(base_bytes, dll):
     def small(cpu):
         pe = struct.unpack('<I', cpu.read(t.IMAGE_BASE + 0x3c, 4))[0]
         cpu.u32(t.IMAGE_BASE + pe + 80, 0x1000)
-    out += unchanged(Proxied(base_bytes, dll, [PPC], edit=small), 'a small image', 'not an exe')
-    out += unchanged(Proxied(base_bytes, dll, [PPC], base=0x500000), 'loaded elsewhere', 'not an exe')
+    out += unchanged(Proxied(base_bytes, dll, [PPC], edit=small), 'a small image', 'not an exe', crit=False)
+    out += unchanged(Proxied(base_bytes, dll, [PPC], base=0x500000), 'loaded elsewhere', 'not an exe', crit=False)
     return out
 
 
@@ -328,7 +345,7 @@ def check_exes(dll):
     out = unchanged(Proxied(pw.build(t.OFFICIAL, [PPC]), dll, [PPC]), 'an on-disk patched exe', 'not an exe')
     pm = ROOT / 'game' / 'pm' / 'Mech3.exe'
     if pm.is_file():
-        out += unchanged(Proxied(pm.read_bytes(), dll, [PPC], exe='pm'), "Pirate's Moon's exe", 'not an exe')
+        out += unchanged(Proxied(pm.read_bytes(), dll, [PPC], exe='pm'), "Pirate's Moon's exe", 'not an exe', crit=False)
     return out
 
 
@@ -1209,8 +1226,109 @@ def check_own(base_bytes, dll):
     return out
 
 
+# ---- the critical-hit crash (iforce2_proxy.c, critical hits; README, the crash fix) ----
+
+CRIT_SITE, CRIT_LEN = 0x4b0f5e, 31
+CRIT_OLD = bytes.fromhex('83fbff74188b0e8b41248b400885c074058b4028eb0383c8ff3bc375658b0e')
+CRIT_NEW = bytes.fromhex('8b0e83fbff7418817970000080 3f74728b41248b400885c074683958287563'.replace(' ', ''))
+CRIT_REL = frozenset(range(CRIT_SITE, CRIT_SITE + CRIT_LEN))
+# Each byte past the range the new bytes rely on: call 0x4b3010 and fcomp [1.0], the next weapon, 0x4b3010, 1.0.
+CRIT_SITES = (*range(0x4b0f7d, 0x4b0f88), *range(0x4b0fe0, 0x4b0fe4), *range(0x4b3010, 0x4b3014),
+              *range(0x5c8ff4, 0x5c8ff8))
+CRIT_PICKED, CRIT_NEXT, CRIT_DONE = 0x4b0f9c, 0x4b0fe0, 0x4b0ff1  # a weapon taken on; the next one; the loop's end
+CRIT_PREFIX = pi.MARKER + b': critical hits: '
+CRIT_ON_LINE = CRIT_PREFIX + b'a destroyed weapon is passed over before its part is read (the crash fix)'
+CRIT_OFF_LINE = CRIT_PREFIX + b"no changes: the code differs from Mech3.exe 1.2's"
+FREED = 0xdead0000  # a hand's part after Arm::destroy: nothing mapped there
+
+
+def crit_weapons(m, specs):
+    """A weapon list (+0x24 the count, +0x40 the weapons) of made-up weapons, each (part, destroyed): part a node
+    id, 'freed' (the part freed) or 'no node'."""
+    w = m.new(0x40 + 4 * len(specs))
+    m.cpu.u32(w + 0x24, len(specs))
+    for i, (part, destroyed) in enumerate(specs):
+        weapon = m.new(0x80)
+        m.cpu.u32(w + 0x40 + 4 * i, weapon)
+        m.cpu.u32(weapon + 0x70, f2u(1.0 if destroyed else 0.25))
+        if part == 'freed':
+            m.cpu.u32(weapon + 0x24, FREED)
+            continue
+        p = m.new(0x10)
+        m.cpu.u32(weapon + 0x24, p)
+        if part != 'no node':
+            node = m.new(0x30)
+            m.cpu.u32(p + 8, node)
+            m.cpu.u32(node + 0x28, part & 0xffffffff)
+    return w
+
+
+def run_part_loop(m, specs, part):
+    """CriticalPick's loop from 0x4b0f5e for one part id (-1: any): the indexes of the weapons it takes on, or
+    'crashed' when it reads memory that isn't there."""
+    w = crit_weapons(m, specs)
+    esp = STACK_TOP - 0x2000
+    m.cpu.u32(esp + 0x18, w)
+    for r, v in ((UC_X86_REG_ESP, esp), (UC_X86_REG_EBX, part & 0xffffffff), (UC_X86_REG_ESI, w + 0x40),
+                 (UC_X86_REG_EDI, 0), (UC_X86_REG_EBP, 0)):
+        m.cpu.uc.reg_write(r, v)
+    picked = []
+
+    def take(uc, address, size, user):
+        picked.append(uc.reg_read(UC_X86_REG_EDI))
+        uc.reg_write(UC_X86_REG_EIP, CRIT_NEXT)
+    hook = m.cpu.uc.hook_add(UC_HOOK_CODE, take, begin=CRIT_PICKED, end=CRIT_PICKED)
+    try:
+        m.cpu.uc.emu_start(CRIT_SITE, CRIT_DONE, count=100_000)
+    except UcError:
+        return 'crashed'
+    finally:
+        m.cpu.uc.hook_del(hook)
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != CRIT_DONE or m.cpu.uc.reg_read(UC_X86_REG_EDI) != len(specs):
+        return 'lost its way'
+    return picked
+
+
+ARM = [(2, False), (3, False), (2, True), ('no node', False), (9, False), (2, False)]  # no freed part
+GONE = [(2, False), ('freed', True), (3, False), ('freed', True), (2, False)]  # hand weapons of a lost arm
+
+
+def check_crit(base_bytes, dll):
+    out = []
+    m = Proxied(base_bytes, dll, [PPC])
+    out += t.fails('the critical-hit fix', m.crit_state(), 'on')
+    out += t.fails('the critical-hit line is the last', m.log.endswith(OWN_NONE_LINE + b'\r\n'), True)
+    out += protections(m, 'the critical-hit fix')
+    plain = t.Machine(base_bytes)
+    # As the original wherever it doesn't crash: every part id, any part, with and without a weapon destroyed.
+    for part in (2, 3, 9, 7, 0, -1):
+        out += t.fails(f'no freed part, part {part}', run_part_loop(m, ARM, part), run_part_loop(plain, ARM, part))
+    out += t.fails('a freed part, any part, as the original', run_part_loop(m, GONE, -1), run_part_loop(plain, GONE, -1))
+    out += t.fails('no freed part, part 2', run_part_loop(m, ARM, 2), [0, 5])
+    out += t.fails('no freed part, any part', run_part_loop(m, ARM, -1), [0, 1, 3, 4, 5])
+    # The crash: a part named, and a destroyed hand weapon's freed part read. The fix passes it over.
+    out += t.fails('the original with a freed part', run_part_loop(plain, GONE, 2), 'crashed')
+    out += t.fails('a freed part, part 2', run_part_loop(m, GONE, 2), [0, 4])
+    out += t.fails('a freed part, part 3', run_part_loop(m, GONE, 3), [2])
+    out += t.fails('a freed part, any part', run_part_loop(m, GONE, -1), [0, 2, 4])
+    # Any one byte it relies on different: the range left alone, the rest as usual.
+    for site in (*sorted(CRIT_REL), *CRIT_SITES):
+        def edit(cpu, site=site):
+            cpu.write(site, bytes([cpu.read(site, 1)[0] ^ 1]))
+        e = Proxied(base_bytes, dll, [PPC], edit=edit)
+        what = f'critical-hit site {site:#x} different'
+        out += t.fails(f'{what}: the fix', e.crit_state(), 'off')
+        out += t.fails(f'{what}: the weapons', e.log.split(b'\r\n')[0], pi.MARKER + b': weapons in the lab: 38')
+    # An exe the rest leaves alone, the weapon table differing: the fix is in all the same.
+    def table(cpu):
+        cpu.write(0x48490f, bytes([cpu.read(0x48490f, 1)[0] ^ 1]))
+    out += unchanged(Proxied(base_bytes, dll, [PPC], edit=table), 'the table different', 'not an exe')
+    return out
+
+
 def suite(base_bytes, dll):
     out = check_exports(dll)
+    out += check_crit(base_bytes, dll)
     out += check_turrets(base_bytes, dll)
     out += check_ecm(base_bytes, dll)
     out += check_flyout(base_bytes, dll)
@@ -1338,6 +1456,20 @@ BREAKS = COUNT_BREAKS + [
     ('OWN: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_IGNORE_OWN: no changes', '  if (0) {\n    log_line("FLYOUT_IGNORE_OWN: no changes'),
     ('OWN: the line lost', 'log_line("FLYOUT_IGNORE_OWN: a shooter\'s shots don\'t hit its own shootable shots", 0, NULL);', ''),
     ('OWN left out', '  apply_own(&st);\n', '\n'),
+    ('CRIT left out', '  apply_crit();\n', '\n'),
+    ('CRIT: only with an exe it knows', '    apply_own(&st);\n  } else {\n    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2\'s)", 0, NULL);\n  }\n  apply_crit();',
+     '    apply_own(&st);\n    apply_crit();\n  } else {\n    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2\'s)", 0, NULL);\n  }'),
+    ('CRIT: the bytes unchecked', 'if (!crit_sites()) {', 'if (0) {'),
+    ('CRIT: the last old byte unchecked', 'for (i = 0; i < CRIT_LEN; i++)\n    if (at8', 'for (i = 0; i + 1 < CRIT_LEN; i++)\n    if (at8'),
+    ('CRIT: 1.0 unchecked', '    {0x5c8ff4, 4, {0x00, 0x00, 0x80, 0x3f}},', ''),
+    ('CRIT: the image unchecked', 'if ((ULONG_PTR)dos != IMAGE || dos->e_magic != IMAGE_DOS_SIGNATURE || (DWORD)dos->e_lfanew > 0x1000) return 0;\n  nt = (const IMAGE_NT_HEADERS32*)((const BYTE*)dos + dos->e_lfanew);\n  if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage < CRIT_END - IMAGE) return 0;\n  for (i = 0; i < CRIT_LEN',
+     '(void)nt;\n  for (i = 0; i < CRIT_LEN'),
+    ('CRIT: the destroyed test left out', '0x80, 0x3f, 0x74, 0x72, 0x8b', '0x80, 0x3f, 0x90, 0x90, 0x8b'),
+    ('CRIT: a destroyed weapon taken', '0x80, 0x3f, 0x74, 0x72, 0x8b', '0x80, 0x3f, 0x74, 0x2e, 0x8b'),
+    ('CRIT: no node taken as a match', '0x85, 0xc0, 0x74, 0x68, 0x39', '0x85, 0xc0, 0x74, 0x05, 0x39'),
+    ('CRIT: any part taken', '0x39, 0x58, 0x28, 0x75, 0x63}', '0x39, 0x58, 0x28, 0x90, 0x90}'),
+    ('CRIT: the last byte not written', 'for (; i < CRIT_LEN; i++, n++)', 'for (; i + 1 < CRIT_LEN; i++, n++)'),
+    ('CRIT: the line lost', 'log_line("critical hits: a destroyed weapon is passed over before its part is read (the crash fix)", 0, NULL);', ''),
 ]
 
 

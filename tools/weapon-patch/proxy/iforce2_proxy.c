@@ -1,13 +1,12 @@
 // A stand-in for IFORCE2.dll that adds rows to the mech lab's weapon table in memory, reads a turret's
 // LIMITS / PITCH in aiTurrets.zrd, hides an ECM mech from its enemies' sensors beyond ECM_HIDE metres, reads a
 // decimal FLYOUT_HEALTH as a decimal, and keeps a shooter's shots off its own shootable ones (all three in
-// weapon-patch-settings.txt), leaving Mech3.exe untouched on disk. Its exports forward to the renamed original
-// (iforce2_proxy.def). See ../README.md.
+// weapon-patch-settings.txt), and fixes the crash on a critical hit after an arm with hand weapons is lost, leaving
+// Mech3.exe untouched on disk. Its exports forward to the renamed original (iforce2_proxy.def). See ../README.md.
 //
 // It runs before the game's entry point. Whatever goes wrong, it changes nothing, writes why to
-// weapon-patch.log beside it (a line each for the weapons, the turrets, ECM, FLYOUT_HEALTH and FLYOUT_IGNORE_OWN), and lets
-// the game run as it
-// is: it never fails the load.
+// weapon-patch.log beside it (a line each for the weapons, the turrets, ECM, FLYOUT_HEALTH, FLYOUT_IGNORE_OWN and
+// critical hits), and lets the game run as it is: it never fails the load.
 #include <windows.h>
 
 #define IMAGE 0x400000u
@@ -902,18 +901,78 @@ static void apply_own(const Settings* st) {
   log_line("FLYOUT_IGNORE_OWN: a shooter's shots don't hit its own shootable shots", 0, NULL);
 }
 
-static void apply(void) {
-  Settings st;
-  if (!known_exe()) {
-    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2's)", 0, NULL);
+// ---- the critical-hit crash: Weapons::CriticalPick (0x4b0de0), always on ----
+
+// Arm::destroy (0x466c50) frees the hand while the hand's weapons keep it at +0x24, and the part loop reads that
+// part's node before 0x4b0f7d's destroyed test. The new bytes make the same test first (README, the crash fix).
+#define CRIT_SITE 0x4b0f5eu
+#define CRIT_LEN 31u
+#define CRIT_END 0x5c8ff8u  // past the last byte it checks
+
+static const BYTE CRIT_OLD[CRIT_LEN] = {0x83, 0xfb, 0xff, 0x74, 0x18, 0x8b, 0x0e, 0x8b, 0x41, 0x24, 0x8b,
+                                        0x40, 0x08, 0x85, 0xc0, 0x74, 0x05, 0x8b, 0x40, 0x28, 0xeb, 0x03,
+                                        0x83, 0xc8, 0xff, 0x3b, 0xc3, 0x75, 0x65, 0x8b, 0x0e};
+// mov ecx,[esi]; cmp ebx,-1; je 0x4b0f7d; cmp [ecx+0x70],1.0; je 0x4b0fe0; mov eax,[ecx+0x24]; mov eax,[eax+8];
+// test eax,eax; je 0x4b0fe0; cmp [eax+0x28],ebx; jne 0x4b0fe0
+static const BYTE CRIT_NEW[CRIT_LEN] = {0x8b, 0x0e, 0x83, 0xfb, 0xff, 0x74, 0x18, 0x81, 0x79, 0x70, 0x00,
+                                        0x00, 0x80, 0x3f, 0x74, 0x72, 0x8b, 0x41, 0x24, 0x8b, 0x40, 0x08,
+                                        0x85, 0xc0, 0x74, 0x68, 0x39, 0x58, 0x28, 0x75, 0x63};
+
+// The code the new bytes jump to or stand in for, as Mech3.exe 1.2 has it.
+static const struct { DWORD at, n; BYTE bytes[12]; } CRIT_SITES[] = {
+    {0x4b0f7d, 11, {0xe8, 0x8e, 0x20, 0x00, 0x00, 0xd8, 0x1d, 0xf4, 0x8f, 0x5c, 0x00}},  // call 0x4b3010; fcomp [0x5c8ff4]
+    {0x4b0fe0, 4, {0x8b, 0x4c, 0x24, 0x18}},                                            // the next weapon
+    {0x4b3010, 4, {0xd9, 0x41, 0x70, 0xc3}},                                            // fld [ecx+0x70]; ret
+    {0x5c8ff4, 4, {0x00, 0x00, 0x80, 0x3f}},                                            // 1.0
+};
+#define CRIT_SITE_COUNT (sizeof CRIT_SITES / sizeof CRIT_SITES[0])
+
+static int crit_sites(void) {
+  const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)GetModuleHandleA(NULL);
+  const IMAGE_NT_HEADERS32* nt;
+  DWORD i, j;
+  if ((ULONG_PTR)dos != IMAGE || dos->e_magic != IMAGE_DOS_SIGNATURE || (DWORD)dos->e_lfanew > 0x1000) return 0;
+  nt = (const IMAGE_NT_HEADERS32*)((const BYTE*)dos + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage < CRIT_END - IMAGE) return 0;
+  for (i = 0; i < CRIT_LEN; i++)
+    if (at8(CRIT_SITE + i) != CRIT_OLD[i]) return 0;
+  for (i = 0; i < CRIT_SITE_COUNT; i++)
+    for (j = 0; j < CRIT_SITES[i].n; j++)
+      if (at8(CRIT_SITES[i].at + j) != CRIT_SITES[i].bytes[j]) return 0;
+  return 1;
+}
+
+static void apply_crit(void) {
+  DWORD at[CRIT_LEN], value[CRIT_LEN], i, n = 0;
+  BYTE sizes[CRIT_LEN];
+  if (!crit_sites()) {
+    log_line("critical hits: no changes: the code differs from Mech3.exe 1.2's", 0, NULL);
     return;
   }
-  apply_weapons();
-  apply_turrets();
-  read_settings(&st);
-  apply_ecm(&st);
-  apply_flyout(&st);
-  apply_own(&st);
+  for (i = 0; i + 4 <= CRIT_LEN; i += 4, n++)
+    at[n] = CRIT_SITE + i, value[n] = *(const DWORD UNALIGNED*)(CRIT_NEW + i), sizes[n] = 4;
+  for (; i < CRIT_LEN; i++, n++) at[n] = CRIT_SITE + i, value[n] = CRIT_NEW[i], sizes[n] = 1;
+  if (!write_sites(at, value, sizes, n)) {
+    log_line("critical hits: no changes: can't change the exe's page protection", 0, NULL);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+  log_line("critical hits: a destroyed weapon is passed over before its part is read (the crash fix)", 0, NULL);
+}
+
+static void apply(void) {
+  Settings st;
+  if (known_exe()) {
+    apply_weapons();
+    apply_turrets();
+    read_settings(&st);
+    apply_ecm(&st);
+    apply_flyout(&st);
+    apply_own(&st);
+  } else {
+    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2's)", 0, NULL);
+  }
+  apply_crit();
 }
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
