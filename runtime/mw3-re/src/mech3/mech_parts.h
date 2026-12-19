@@ -216,6 +216,51 @@ class Hand;
 class Calf;
 class Foot;
 
+// Ours (#751): the player torso's angle math as free functions, so the step
+// (Torso::update, node_changed) and the live view (live_view.h) run the same
+// float operations in the same order. Nothing here reads or writes a part.
+struct TorsoLimits {
+  float max_yaw = 0, max_pitch = 0, min_pitch = 0;  // radians; the yaw limit is used both ways
+};
+// The controls' inputs as the torso holds them: rates in the rate mode,
+// positions (-1..1 of the limits) in the absolute mode.
+struct TorsoInputs {
+  float twist = 0, pitch = 0, look_yaw = 0, look_pitch = 0;
+};
+struct TorsoAngles {
+  float yaw = 0, pitch = 0, look_yaw = 0, look_pitch = 0;  // radians
+};
+// One mode-1 update's settings, after the pitch lock's first levelling and
+// the centring turn (0x00464e80).
+// 0x005e4f30 / 0x005e4f50: the pitch lock's levelling and the absolute mode's
+// approach, per second.
+constexpr float kTorsoLevelRate = 1.75f;
+struct TorsoStep {
+  float dt = 0;
+  bool pitch_lock = false;
+  bool slow = false;           // the reticule zoomed in: the rate mode turns at 0.3
+  bool approach_mode = false;  // the absolute mode, or centring
+  float rate = 0;              // the approach mode's, per second
+  TorsoLimits torso, look;     // the definition's, and the cockpit camera's free look
+};
+void torso_yaw_pitch(float yaw, float pitch, float* out);  // a normalised quaternion, yaw then pitch
+void torso_approach(float* v, float target, float rate, float dt);  // snapped within 0.01
+// 0x00464ce0: the rate mode, true when clamped. The pitch lock levels `p` and zeroes `p_in`.
+bool torso_steer(float dt, bool pitch_lock, bool slow, const TorsoLimits& limits, float* y, float* p,
+                 float yaw_in, float* p_in);
+// 0x00464e80's angles: the rate mode's two steers (the torso, then the free
+// look) or the approach mode's four approaches. True when the torso clamped.
+// The pitch lock zeroes `in`'s pitch inputs, as the torso's members are.
+bool torso_player_angles(const TorsoStep& s, TorsoInputs* in, TorsoAngles* a);
+// 0x00464e80's first pitch-lock levelling (its own order of the product, not steer's).
+void torso_update_pitch_level(float dt, float* p);
+// 0x00465940: the turn, the arms' recoil twist, the jolt's spin and the shake
+// spring's position, as one normalised rotation.
+void torso_shake_q(const float turn[4], float kick_twist, const float jolt_rotation[4], const Vec3& jolt_offset,
+                   float out[4]);
+// 0x004659c0: the pose's rotation times the shake, as the node's local 3x3.
+void torso_rotation(const float pose[4], const float shake[4], float* rotation_out);
+
 // Torso, vtable 0x005c29e0, 0x1b4 bytes: also the side torsos, as sections
 // 0-2 front (centre, left, right) and 3-5 rear.
 class Torso : public MechPart {
@@ -274,7 +319,6 @@ class Torso : public MechPart {
   void update(float dt) override;                           // 0x00464e80
   void refresh_turn();  // ours (#289): turn_q and front from yaw/pitch, for a replay puppet
   void node_changed() override;                             // 0x004659c0
-  bool steer(float dt, float* yaw, float* pitch, const float* yaw_in, float* pitch_in);  // 0x00464ce0: true when clamped
   bool aim_angles(const Vec3& dir, float* pitch, float* yaw) const;  // 0x00465bc0: false when clamped
   bool aim_view(Vec3* dir, float* pitch, float* yaw);       // 0x00465d10: true when clamped (dir then the clamped one)
   bool face_angles(const Vec3& dir, float* pitch, float* yaw) const;  // 0x00465c70: aim_angles in the mech's frame

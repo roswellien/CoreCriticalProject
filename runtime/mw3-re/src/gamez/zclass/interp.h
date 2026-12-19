@@ -49,6 +49,14 @@ void set_step_camera(StepCamera step_camera);
 void record();
 void apply(float alpha);
 void restore();
+// Ours (#751, the live view test build): draw-only writes between apply and
+// restore, which restore puts back like apply's own blends. set_drawn_local
+// writes a node's local 3x4 and marks its and its subtree's world caches
+// stale so the draw follows it; set_drawn_camera places a posed camera. Both
+// return false and change nothing outside a draw or for a node apply didn't
+// keep. Neither sets a changed mark.
+bool set_drawn_local(Node* node, const float local[12]);
+bool set_drawn_camera(Node* node, const float position[3], const float angles[3]);
 // A node's slot is being freed: its records go, so a node made in the same
 // slot starts fresh (node_slot_free).
 void forget(const Node* node);
