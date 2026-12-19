@@ -132,10 +132,20 @@ record and checksum. The image entry is `mw3`, not `mw3launcher`; `mw3import`
 is required. It uses the stock SDL renderer, disables upstream updates and does
 not offer upstream downloads of original media. The mode is selected by the
 build flag, not by the AppImage filename. This is a development package recipe,
-not a validated player installer: the native retail media and official 1.2
-patch setup path, Ubuntu smoke test and SteamOS gameplay still need validation.
-Run `python3 tests/test_linux_package.py` to check the staging rules with
-stubbed build tools; this does not test the real AppImage or its libraries.
+not a qualified release. On a first start, choose a mounted U.S. retail disc,
+ISO or CUE, then **Select 1.2 Patch** and select the official patch `.exe`.
+CoreCritical reads the executable as data; it never runs it. It verifies the
+complete base and patch locally, then publishes a new `install-retail-12`
+folder in the user data directory without replacing an earlier copy. A verified
+retail 1.2 install can instead be selected and used in place. For a new
+command-line install, use `--install-from DISC_OR_ISO --patch PATCH_EXE`.
+This preview doesn't accept prepacked archive installs or apply patch overlays.
+
+Run `python3 tests/test_linux_package.py` to check the staging rules with stubbed
+build tools. Run `python3 tests/test_linux_retail.py` (C++17 and libarchive
+development headers) to exercise the real native installer against authored
+fixtures. Neither check qualifies the AppImage libraries, an actual retail
+disc/patch, Ubuntu WSL2 GUI startup, or SteamOS gameplay.
 
 ## Checking
 

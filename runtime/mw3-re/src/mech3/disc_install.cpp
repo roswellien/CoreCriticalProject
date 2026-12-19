@@ -12,6 +12,15 @@
 #include "mech3/patch_import.h"
 #include "platform/cue_audio.h"
 
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "mech3/linux_retail.h"
+#endif
+
 namespace mech3 {
 namespace fs = std::filesystem;
 namespace {
@@ -32,6 +41,7 @@ bool write_file(const fs::path& p, const uint8_t* data, size_t n) {
   return std::fclose(f) == 0 && ok;
 }
 
+#if !defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
 bool read_all(const fs::path& p, std::vector<uint8_t>* out) {
   std::FILE* f = std::fopen(p.string().c_str(), "rb");
   if (!f) return false;
@@ -42,6 +52,7 @@ bool read_all(const fs::path& p, std::vector<uint8_t>* out) {
   std::fclose(f);
   return true;
 }
+#endif
 
 }  // namespace
 
@@ -70,6 +81,14 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
   };
   Disc disc;
   std::string error;
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (pirates_moon || patch.empty())
+      return fail(DiscInstall::kPatch, "Select the official MW3 1.2 patch .exe.");
+  if (!step("Verifying the official 1.2 patch", patch))
+      return fail(DiscInstall::kCancelled, "cancelled");
+  if (!linux_retail::verify_patch_package(patch, &error))
+      return fail(DiscInstall::kPatch, error);
+#endif
   if (!step("Reading the disc", source)) return fail(DiscInstall::kCancelled, "cancelled");
   if (!disc.open(source, &error)) return fail(DiscInstall::kUnreadable, error);
   say(source + ": " + disc.kind() + ", " + std::to_string(disc.files().size()) + " files");
@@ -84,9 +103,20 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
   const std::string dir = fs::path(hdr->path).parent_path().generic_string();
   const Disc::File* cab = disc.find(dir.empty() ? "DATA1.CAB" : dir + "/DATA1.CAB");
   if (!cab) return fail(DiscInstall::kNotMw3, source + ": " + hdr->path + " without its DATA1.CAB");
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (hdr->size > 16 * 1024 * 1024)
+      return fail(DiscInstall::kNotMw3, "The retail disc header is too large.");
+#endif
   std::vector<uint8_t> hdr_bytes(static_cast<size_t>(hdr->size));
   if (!disc.read(*hdr, 0, hdr_bytes.size(), hdr_bytes.data()))
     return fail(DiscInstall::kUnreadable, source + ": cannot read " + hdr->path);
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (!linux_retail::verify_base(
+          hdr_bytes, cab->size,
+          [&](uint64_t at, size_t n, uint8_t *to) { return disc.read(*cab, at, n, to); },
+          [&] { return step("Verifying your retail disc", cab->path); }, &error))
+      return fail(r.cancelled ? DiscInstall::kCancelled : DiscInstall::kNotMw3, error);
+#endif
   std::vector<const Disc::File*> movies;
   for (const Disc::File& f : disc.files()) {
     const std::string p = lower(f.path);
@@ -99,11 +129,39 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
     for (const platform::CueTrack& t : tracks)
       if (t.audio) total += 10u << 20;  // about the share of a track; the copy reports its own fraction
 
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  std::error_code path_error;
+  const fs::path out = fs::absolute(out_dir, path_error).lexically_normal();
+  if (out_dir.empty() || path_error || out.filename().empty() || out == out.root_path())
+      return fail(DiscInstall::kCannotWrite, "Choose a new folder for the MW3 1.2 installation.");
+  const fs::path parent = fs::canonical(out.parent_path(), path_error);
+  if (path_error || !fs::is_directory(parent, path_error) || path_error)
+      return fail(DiscInstall::kCannotWrite,
+                  "The install destination's parent folder is unavailable.");
+  const fs::path destination = parent / out.filename();
+  if (fs::symlink_status(destination, path_error).type() != fs::file_type::not_found)
+      return fail(DiscInstall::kFolderInUse,
+                  "The install folder already exists. Choose a new folder to preserve it.");
+  std::string stage = (parent / ".corecritical-install-XXXXXX").string();
+  if (!mkdtemp(stage.data()))
+      return fail(DiscInstall::kCannotWrite, "Cannot create a private staging folder.");
+  const fs::path tmp(stage);
+  struct CleanupStage {
+      const fs::path &path;
+      ~CleanupStage() {
+          std::error_code ignored;
+          fs::remove_all(path, ignored);
+      }
+  } cleanup_stage{tmp};
+#else
   const fs::path out(out_dir), tmp(rekit::stage_folder(out_dir));  // inside an install folder that is there (rekit/files.h)
+#endif
   std::error_code ec;
+#if !defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
   if (fs::exists(out, ec) && !fs::exists(out / kMarker, ec) && !fs::is_empty(out, ec))
     return fail(DiscInstall::kFolderInUse, out_dir + " is not empty and not an earlier disc install: name another folder");
   fs::remove_all(tmp, ec);
+#endif
   auto abandon = [&](DiscInstall::Failure f, const std::string& why) {
     fs::remove_all(tmp, ec);
     return fail(r.cancelled ? DiscInstall::kCancelled : f, r.cancelled ? "cancelled" : why);
@@ -187,6 +245,18 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
   say("video: " + std::to_string(r.movies) + " files");
 
   if (!step("Checking the files", "")) return abandon(DiscInstall::kCancelled, "cancelled");
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (!step("Applying the official 1.2 patch", patch))
+      return abandon(DiscInstall::kCancelled, "cancelled");
+  if (!linux_retail::apply_patch(patch, tmp, &error)) {
+      r.patch_error = error;
+      return abandon(DiscInstall::kPatch, error);
+  }
+  if (!linux_retail::verify_install(tmp, &error,
+                                    [&] { return step("Verifying the MW3 1.2 install", ""); }))
+      return abandon(DiscInstall::kPatch, error);
+  r.version = "1.2";
+#else
   if (pirates_moon) {
     if (!fs::exists(tmp / "zbd" / "reader.zbd", ec) || !fs::exists(tmp / "zbd" / "c1" / "readersa1.zbd", ec))
       return abandon(DiscInstall::kNotMw3, source + ": the cabinet has no zbd\\reader.zbd and zbd\\c1\\readersa1.zbd "
@@ -242,9 +312,16 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
     say("the 1.2 patch: " + std::to_string(p.found) + " files");
   }
 
+#endif
+
   // A cue sheet's CD audio as the music (platform/cue_audio.h), into
   // music_dir.new first: a cancel there leaves the music as it was.
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  // Music from this disc is part of the new copy, not a replacement for anyone's saved tracks.
+  const std::string music_tmp = disc.cue.empty() ? std::string() : (tmp / "music").string();
+#else
   const std::string music_tmp = music_dir.empty() ? std::string() : rekit::stage_folder(music_dir);  // inside music\ when there
+#endif
   if (!disc.cue.empty() && !music_dir.empty()) {
     fs::remove_all(music_tmp, ec);
     std::string err;
@@ -274,6 +351,12 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
     fs::remove_all(music_tmp, ec);
     return abandon(DiscInstall::kCancelled, "cancelled");
   }
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, destination.c_str(),
+              RENAME_NOREPLACE) != 0)
+      return abandon(DiscInstall::kCannotWrite,
+                     "Could not publish the validated copy without replacing another folder.");
+#else
   if (!swap_in_folder(tmp.string(), out.string(), ec))
     return abandon(DiscInstall::kCannotWrite, "cannot rename " + tmp.string() + " to " + out_dir + ": " + ec.message());
   if (r.music) {  // the tracks over the music folder's (other files there kept)
@@ -286,6 +369,7 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
     fs::remove_all(music_tmp, ec);
     say("music: " + std::to_string(r.music) + " tracks into " + music_dir);
   }
+#endif
   done = total;
   step("Done", "");
   r.cancelled = false;  // past the point of no return: it is installed

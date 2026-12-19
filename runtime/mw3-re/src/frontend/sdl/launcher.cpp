@@ -32,6 +32,10 @@
 #include "frontend/sdl/launcher_mw3_setup.h"
 #include "frontend/sdl/sdl_install.h"
 #include "mech3/source_map.h"
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+#include "frontend/sdl/mw3_recipe.h"
+#include "mech3/linux_retail.h"
+#endif
 #endif
 #include "frontend/sdl/launcher_own.h"
 #include "frontend/sdl/sdl_update.h"
@@ -563,7 +567,12 @@ class Launcher {
   bool status_for(int i, const std::string& dir = {}) const;
   // GAME FILES' operations (b3): through the game's served setup when its program answers for its files (the
   // screens stay MechWarrior 3's and Pirate's Moon's own); else the older path, in this program (ends at b6).
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  std::string retail_patch_;
+  bool files_served() const { return false; }
+#else
   bool files_served() const { return status_for(files_pm_ ? 1 : 0); }
+#endif
   std::vector<std::string> served_args(std::vector<std::string> ask, int game = -1);
   void served_work(int kind, const std::string& title, std::vector<std::string> ask, int game = -1);
   bool movies_pending();  // b4: the movies to convert before the game (its status's pending step, or our count)
@@ -1380,9 +1389,16 @@ void Launcher::find_mw1() {
 }
 
 std::string Launcher::files_out() {
-  if (kit_files_ >= 0 && files_into_.empty()) return kit_found_ ? kit_found_->into : "";
-  const std::string into = !files_into_.empty() ? files_into_ : !files_pm_ && !o_.game_folder.empty() ? o_.game_folder : files_wd();
-  return (fs::path(into) / "install").make_preferred().string();
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW) && defined(MW3_GAME_FIND_SCREEN)
+    if (!files_pm_)
+        return sdlfe::mw3_default_out(o_.write_dir);
+#endif
+    if (kit_files_ >= 0 && files_into_.empty())
+        return kit_found_ ? kit_found_->into : "";
+    const std::string into = !files_into_.empty()                    ? files_into_
+                             : !files_pm_ && !o_.game_folder.empty() ? o_.game_folder
+                                                                     : files_wd();
+    return (fs::path(into) / "install").make_preferred().string();
 }
 
 // "Use these game files?": what was found, and where it goes (its own line, CHANGE FOLDER beside INSTALL).
@@ -2458,7 +2474,11 @@ void Launcher::layout() {
         add(kPickOther, "found", found_name_, found_sub_);
         // A disc, an image or a download goes into the game's own folder, L/install, with no CHANGE FOLDER; a copy
         // installed on this computer is read where it is and never comes here (2026-11-28, one location per game).
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+        add(kGo, "go", "SELECT 1.2 PATCH").kind = "amber";
+#else
         add(kGo, "go", "INSTALL").kind = "amber";
+#endif
         first_focus = static_cast<int>(buttons_.size()) - 1;
         add(kBack, "go", "BACK");
         break;
@@ -2839,11 +2859,18 @@ void Launcher::picked(int what, const std::string& path) {
   } else if (what == kAddDisc) {
     add_disc(pick_source(path, {"iso", "cue", "img", "zip", "7z", "rar", "tar", "gz", "tgz", "xz"}));
     return;
-  } else if (what == kPatch) {  // unreachable (kPatch has no plate since the patch is built in); kept
-    work_ = std::make_unique<Work>();
-    const std::string wd = o_.write_dir;
-    work_->start("APPLYING THE 1.2 PATCH", [path, wd](const own::ProgressFn& f) { return mw3setup::apply_patch(path, wd, f); });
-    screen_ = kWorking;
+  } else if (what == kPatch) {
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+      retail_patch_ = path;
+      return activate(kGo);
+#else
+      work_ = std::make_unique<Work>();
+      const std::string wd = o_.write_dir;
+      work_->start("APPLYING THE 1.2 PATCH", [path, wd](const own::ProgressFn &f) {
+          return mw3setup::apply_patch(path, wd, f);
+      });
+      screen_ = kWorking;
+#endif
   }
 #else
   if (what == kPoint) return look_at(path);  // b6: the game's --look takes any pick, as a kit game's does
@@ -3065,6 +3092,14 @@ void Launcher::show_vulkan() {
 // (a plain mw3 start, or no game_bin) the window handed on.
 void Launcher::play() {
   if (!mw3_ready()) return;
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW) && defined(MW3_GAME_FIND_SCREEN)
+  std::string error;
+  if (!mech3::linux_retail::verify_install(install_.dir, &error)) {
+      install_ = {};
+      status_ = error, status_good_ = false, screen_ = kSetupScreen;
+      return layout();
+  }
+#endif
   if (vulkan_ != Vulkan::kOk && (vulkan_ = vulkan_check()) != Vulkan::kOk) return show_vulkan();  // installed meanwhile: on
   // The movies converted here first, with the bar (a first start sat
   // 44 s on "Starting MechWarrior 3..." while mw3 did it); mw3's own import
@@ -3241,6 +3276,7 @@ void Launcher::use_install(const std::string& dir, const std::string& version, c
   install_ = {true, dir, version, summary};
   own::save_install(o_.write_dir, dir);
   status_ = summary, status_good_ = true;
+#if !defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
   // GAME FILES moved to a copy used where it is: the launcher's own earlier
   // copy (<write dir>/install) is no longer pointed at, so it goes (a disc
   // or archive install replaces it in place, setup::swap_in_folder).
@@ -3258,6 +3294,7 @@ void Launcher::use_install(const std::string& dir, const std::string& version, c
       fs::remove_all(own, ec);
     }
   }
+#endif
   notes_refresh();
   if (from_files_) {  // GAME FILES: back to the games, the new files in use
     from_files_ = false;
@@ -3285,8 +3322,12 @@ void Launcher::use_install(const std::string& dir, const std::string& version, c
 // What the player pointed at, looked into on the worker (an archive's look
 // can take seconds: the MW3 disc's installer header is 209 MB into its image).
 void Launcher::look_at(const std::string& path) {
-  pending_source_ = path;
-  if (files_served()) return served_work(Work::kLook, "LOOKING AT YOUR GAME", {"--look", path});
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+    retail_patch_.clear();
+#endif
+    pending_source_ = path;
+    if (files_served())
+        return served_work(Work::kLook, "LOOKING AT YOUR GAME", {"--look", path});
 #if !defined(MW3_GAME_FIND_SCREEN)
   older_game(files_pm_ ? 1 : 0);  // b6: only a game that serves its setup looks at a pick
 #else
@@ -3304,6 +3345,27 @@ void Launcher::look_at(const std::string& path) {
     own::Result r;
     r.ok = found->game == (pm ? Found::kPiratesMoon : Found::kMw3), r.cancelled = found->cancelled;
     r.summary = found->summary, r.detail = found->detail;
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+    if (r.ok && (pm || !found->on_disk)) {
+        r.ok = false;
+        r.summary =
+            "Pick a mounted U.S. retail MW3 disc, ISO, CUE, or an existing MW3 1.2 install.";
+    }
+    if (r.ok && found->kind == Found::kInstall) {
+        r.ok = mech3::linux_retail::verify_install(found->path, &r.summary, [&] {
+            if (f({"Checking the MW3 1.2 install", 0, name}))
+                return true;
+            r.cancelled = true;
+            return false;
+        });
+        if (r.ok) {
+            r.version = "1.2";
+            r.install_dir = found->path;
+            r.summary = "Verified the U.S. retail MechWarrior 3 1.2 installation.";
+        }
+    }
+    return r;
+#endif
     if (pm && found->game == Found::kMw3)
       r.summary = "This is MechWarrior 3, not Pirate's Moon: give it under MECHWARRIOR 3's GAME FILES. Pick Pirate's "
                   "Moon's own disc, image or folder here.";
@@ -3728,6 +3790,13 @@ void Launcher::finish_work() {
     if (f.cancelled || !r.ok) {
       status_ = r.summary, status_good_ = f.cancelled;
       screen_ = kSetupScreen;
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+    } else if (f.kind == mech3::source::Found::kInstall) {
+        return use_install(r.install_dir, r.version, r.summary);
+    } else {
+        return found_plate(f.path, "Select the official MechWarrior 3 1.2 patch .exe next.");
+    }
+#else
     } else if (std::error_code same; f.kind == mech3::source::Found::kInstall && f.on_disk &&
                                      (files_pm_ ? fs::equivalent(f.path, fs::path(files_wd()) / "install", same)  // its own copy
                                                 : sdlfe::read_in_place(f.path))) {  // MW3: an installed copy, where it is
@@ -3739,6 +3808,7 @@ void Launcher::finish_work() {
     } else {
       return found_plate(f.path, files_pm_ ? r.summary : f.summary);
     }
+#endif
     layout();
     return;
   }
@@ -3750,6 +3820,12 @@ void Launcher::finish_work() {
     screen_ = kSetupScreen, layout();
     return;
   }
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (kind == Work::kInstallIt && r.ok) {
+      o_.cfg_install = r.install_dir;
+      return use_install(r.install_dir, r.version, status_);
+  }
+#endif
   if (r.ok && !r.install_dir.empty())  // the new copy first in the search below, not the start's mw3.cfg
     own::save_install(o_.write_dir, r.install_dir), o_.cfg_install = r.install_dir;
   find_install();
@@ -4053,25 +4129,48 @@ void Launcher::activate(int id) {
       break;
     }
     case kGo: {
-      if (kit_files_ >= 0) {  // the game claims its folder itself
-        kit_install();
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW) && defined(MW3_GAME_FIND_SCREEN)
+        if (retail_patch_.empty())
+            return ask_file(kPatch, kZip, 2);
+        if (!found_ || found_->kind != mech3::source::Found::kDisc || o_.write_dir.empty())
+            return;
+        work_ = std::make_unique<Work>();
+        work_->kind = Work::kInstallIt;
+        const auto retail_source = found_;
+        const std::string retail_wd = o_.write_dir, retail_out = files_out();
+        const std::string retail_patch = std::exchange(retail_patch_, std::string{});
+        work_->start("INSTALLING MECHWARRIOR 3 1.2", [retail_source, retail_wd, retail_out,
+                                                      retail_patch](const own::ProgressFn &f) {
+            return mw3setup::install_from_source(*retail_source, retail_out, retail_patch,
+                                                 retail_wd, retail_wd, f);
+        });
+        screen_ = kWorking, layout();
         break;
-      }
-      if (!files_into_.empty()) {  // the game's own folder, made the game's before anything goes in
-        std::string error;
-        if (!sdlfe::games::claim_game_folder(files_into_, upgrades::update::game_at(files_pm_ ? 1 : 0), &error)) {
-          status_ = "Nothing was copied: " + error + ".", status_good_ = false;
-          std::printf("mw3: launcher: %s\n", status_.c_str());
-          layout();
-          break;
+#endif
+        if (kit_files_ >= 0) { // the game claims its folder itself
+            kit_install();
+            break;
         }
-      }
-      if (files_served()) {  // the game copies its files in (the folder claimed above, as it claims it too)
-        std::vector<std::string> ask{"--install", pending_source_};
-        if (!files_into_.empty()) ask.insert(ask.end(), {"--folder", files_into_});
-        served_work(Work::kInstallIt, files_pm_ ? "INSTALLING PIRATE'S MOON" : "INSTALLING MECHWARRIOR 3", ask);
-        break;
-      }
+        if (!files_into_
+                 .empty()) { // the game's own folder, made the game's before anything goes in
+            std::string error;
+            if (!sdlfe::games::claim_game_folder(
+                    files_into_, upgrades::update::game_at(files_pm_ ? 1 : 0), &error)) {
+                status_ = "Nothing was copied: " + error + ".", status_good_ = false;
+                std::printf("mw3: launcher: %s\n", status_.c_str());
+                layout();
+                break;
+            }
+        }
+        if (files_served()) { // the game copies its files in (the folder claimed above, as it
+                              // claims it too)
+            std::vector<std::string> ask{"--install", pending_source_};
+            if (!files_into_.empty())
+                ask.insert(ask.end(), {"--folder", files_into_});
+            served_work(Work::kInstallIt,
+                        files_pm_ ? "INSTALLING PIRATE'S MOON" : "INSTALLING MECHWARRIOR 3", ask);
+            break;
+        }
 #if defined(MW3_GAME_FIND_SCREEN)
       work_ = std::make_unique<Work>();
       work_->kind = Work::kInstallIt;
