@@ -3,12 +3,29 @@
 
 #include "platform/render3d.h"
 
+namespace zcls { struct Node; }
+namespace zeff { struct AnimDef; }
 namespace zmod { struct Puffer; }
 
 // Ours (#895): the Core Critical missile exhaust's game side. It reads the
 // rockets in flight (zWeapon's active lists) and never writes game state;
 // the renderer draws the flames and lights (docs/weapon-effects.md).
 namespace mech3 {
+
+// Ours (#948): non-owning render-producer view of a replay rocket round owned
+// by Replay3dView. While a replay source pointer is set on the producer thread
+// (even when empty), collect_missile_exhausts and classify_puffer read only it
+// and never fall back to zWeapon's live pool.
+struct ReplayRocket {
+  uint64_t shot_id = 0;
+  zcls::Node* node = nullptr;
+  const zeff::AnimDef* flyout_anim = nullptr;
+  const zeff::AnimDef* attached_anim = nullptr;
+  const zeff::AnimDef* model_anim = nullptr;
+};
+
+void set_replay_rockets(const std::vector<ReplayRocket>* rockets);
+void clear_replay_rockets(const std::vector<ReplayRocket>& owner);
 
 // The BALLISTICS keys of the rocket weapons: LRM5..20, SRM2..6, the Streak
 // SRMs, NARC, the TAG airstrike's missiles and the scripted background LRMs.
