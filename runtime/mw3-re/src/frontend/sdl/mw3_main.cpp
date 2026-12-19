@@ -426,7 +426,7 @@ void usage() {
       "    [--cc-world-scale N (development diagnostic; integer 50..100, default 100)]\n"
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
-      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1]\n"
+      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1] [--cc-world-rain 0|1] [--cc-canopy-drops 0|1]\n"
       "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
@@ -884,6 +884,21 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.enhanced_explosions_catalog = argv[++i];
     } else if (s == "--cc-blast-sheets" && next(1)) {
       a.cc_assets.blast_sheets = argv[++i];
+    } else if (s == "--cc-world-rain" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-world-rain supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.world_rain_explicit = true;
+      a.cc_assets.world_rain = value == "1";
+    } else if (s == "--cc-canopy-drops" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-canopy-drops supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.canopy_drops = value == "1";
     } else if (s == "--cc-cloud-detail" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
