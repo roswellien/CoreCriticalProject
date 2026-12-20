@@ -50,7 +50,15 @@ start: restore it (below) or take it out of quarantine.
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
 To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes seven lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
-`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is, then whether `MORE_SKINS` is, then whether the critical-hit crash fix is in. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
+`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is, then whether `MORE_SKINS` is, then whether the critical-hit crash fix is in.
+
+**A line in `weapon-patch-settings.txt` it doesn't know** (a setting from a newer version, or a misspelled one; the
+names are in capitals) is skipped, and the log says so before the `ECM_HIDE` line, with its line number:
+`weapon-patch-settings.txt line 13: not a setting this version knows, skipped: MORE_SKINS`. Every other setting still
+applies. A known setting with a bad value (`ECM_HIDE 0`, or a line twice) is off by itself, and its own log line says
+why; the others still apply. Only a file that isn't plain text turns every setting off. Versions before 1.6.1 turned
+off every setting for any line they didn't know or didn't like, so update the patch before adding a new setting's
+line. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
 
 ### A turret's up and down limits (PITCH)
 
@@ -675,6 +683,14 @@ As of 2026-11-05:
   code as in the original, with the weapons still added; on an exe whose weapon table differs the fix is in all the
   same; on a small image, an exe loaded elsewhere and Pirate's Moon's, it is not. 12 deliberate breaks were all caught,
   the four that change the new bytes by the loop runs too. Not yet run on a real game.
+- **The settings file's lines (2026-12-20, 1.6.1), in the emulator with the built DLL:** a modder's real file
+  (the ECM notes, then `ECM_HIDE 400`, `FLYOUT_HEALTH_DECIMALS`, `FLYOUT_IGNORE_OWN` and `MORE_SKINS 20`) turned
+  every setting off with 1.5.0's released DLL (its log: line 13 is not a setting it knows), and keeps all four on
+  with 1.6.0's and this one. With words it doesn't know before, between and after the settings, a long word, and
+  eleven of them, every setting is on, and the log names each skipped line (the first 8, then how many more). A bad
+  value of one setting (a bad `ECM_HIDE` before a good one, `ECM_HIDE` twice, `MORE_SKINS 30`, or one bad line of
+  each) turns off only that one, with its line and why; a NUL in the file still turns all off. 9 deliberate breaks
+  were all caught.
 - **MORE_SKINS (2026-12-19), in the emulator with the built DLL:** with the line and every name in a made-up
   `Mech3Msg.dll`, the four counts and the three calls change, and nothing else in the exe does. The exe's own code
   run: the `aiv` check takes skin numbers up to the count less one, Instant Action keeps paints up to the count less

@@ -85,6 +85,10 @@ class Proxied(t.Machine):
         self.crit_log, cut = None, self.log.rfind(CRIT_PREFIX)
         if cut >= 0 and self.log[cut - 2:cut] in (b'', b'\r\n'):
             self.crit_log, self.log = self.log[cut:].removesuffix(b'\r\n'), self.log[:cut]
+        # And the settings file's skipped lines, written before ECM's: check_settings checks them.
+        keep = self.log.split(b'\r\n')
+        self.skipped = [x for x in keep if x.startswith(SKIP_PREFIX)]
+        self.log = b'\r\n'.join(x for x in keep if not x.startswith(SKIP_PREFIX))
         # So is MORE_SKINS's, written just before it: check_skins checks it and its sites.
         self.skins_log, cut = None, self.log.rfind(SKINS_PREFIX)
         if cut >= 0 and self.log[cut - 2:cut] in (b'', b'\r\n'):
@@ -671,8 +675,7 @@ def check_ecm(base_bytes, dll):
     refusals = {
         'an empty file': (b'', 'as in the original: no ECM_HIDE line'),
         'only comments': (b'# ECM_HIDE 400\n\n  # nothing\n', 'as in the original: no ECM_HIDE line'),
-        'a word it doesn\'t know': (b'ECM_HIDE 400\nBAP_RANGE 10\n', 'no changes: weapon-patch-settings.txt line 2'),
-        'lower case': (b'ecm_hide 400\n', 'not a setting it knows'),
+        'lower case': (b'ecm_hide 400\n', 'as in the original: no ECM_HIDE line'),
         'no number': (b'ECM_HIDE\n', 'wants ECM_HIDE and a number'),
         'two numbers': (b'ECM_HIDE 400 500\n', 'wants ECM_HIDE and a number'),
         '0 metres': (b'ECM_HIDE 0\n', 'not 1 to 50000'),
@@ -825,9 +828,7 @@ def check_flyout(base_bytes, dll):
         'with a number': (b'FLYOUT_HEALTH_DECIMALS 1\n', 'no changes: weapon-patch-settings.txt line 1'),
         'with a word': (b'FLYOUT_HEALTH_DECIMALS on\n', 'wants FLYOUT_HEALTH_DECIMALS alone'),
         'twice': (b'FLYOUT_HEALTH_DECIMALS\nFLYOUT_HEALTH_DECIMALS\n', 'there twice'),
-        'lower case': (b'flyout_health_decimals\n', 'not a setting it knows'),
-        'a bad ECM_HIDE beside it': (b'FLYOUT_HEALTH_DECIMALS\nECM_HIDE 0\n', 'line 2'),
-        'a word it doesn\'t know': (b'FLYOUT_HEALTH_DECIMALS\nBAP_RANGE 10\n', 'not a setting it knows'),
+        'lower case': (b'flyout_health_decimals\n', 'as in the original: no FLYOUT_HEALTH_DECIMALS line'),
     }
     for what, (text, want) in refusals.items():
         m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
@@ -1158,9 +1159,7 @@ def check_own(base_bytes, dll):
         'with a number': (b'FLYOUT_IGNORE_OWN 1\n', 'no changes: weapon-patch-settings.txt line 1'),
         'with a word': (b'FLYOUT_IGNORE_OWN yes\n', 'wants FLYOUT_IGNORE_OWN alone'),
         'twice': (b'FLYOUT_IGNORE_OWN\nFLYOUT_IGNORE_OWN\n', 'there twice'),
-        'lower case': (b'flyout_ignore_own\n', 'not a setting it knows'),
-        'a bad ECM_HIDE beside it': (b'FLYOUT_IGNORE_OWN\nECM_HIDE 0\n', 'line 2'),
-        'a word it doesn\'t know': (b'FLYOUT_IGNORE_OWN\nBAP_RANGE 10\n', 'MORE_SKINS)'),
+        'lower case': (b'flyout_ignore_own\n', 'as in the original: no FLYOUT_IGNORE_OWN line'),
     }
     for what, (text, want) in refusals.items():
         m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
@@ -1413,8 +1412,7 @@ def check_skins(base_bytes, dll):
         'an id word': (b'MORE_SKINS 26 x\n', "skin 9's name is not 1 to 65535"),
         'four words': (b'MORE_SKINS 26 4087 1\n', 'wants MORE_SKINS'),
         'twice': (b'MORE_SKINS 26\nMORE_SKINS 26\n', 'there twice'),
-        'lower case': (b'more_skins 26\n', 'not a setting it knows'),
-        'a bad ECM_HIDE beside it': (b'MORE_SKINS 26\nECM_HIDE 0\n', 'line 2'),
+        'lower case': (b'more_skins 26\n', 'as in the original: no MORE_SKINS line'),
         'the shipped DLL': (b'MORE_SKINS 26\n', 'no changes: Mech3Msg.dll has no name for skin 9'),
     }
     for what, (text, want) in refusals.items():
@@ -1468,6 +1466,70 @@ def check_skins(base_bytes, dll):
         if [a for a in SKIN_REL if m.cpu.read(a, 1) != m.before[a - TEXT[0]:a - TEXT[0] + 1]]:
             out.append(f'{what}: a site changed')
         out += t.fails(f'{what}: the weapons', m.log.split(b'\r\n')[0], pi.MARKER + b': weapons in the lab: 38')
+    return out
+
+
+# ---- the settings file's lines (iforce2_proxy.c, parse_settings; README, the settings file) ----
+
+SKIP_PREFIX = pi.MARKER + b': weapon-patch-settings.txt'
+
+
+def skip_line(n, word):
+    return SKIP_PREFIX + f' line {n}: not a setting this version knows, skipped: {word}'.encode()
+
+
+def settings_state(m):
+    """Each setting's log line after its name, and whether its code is the stand-in's."""
+    lines = m.log.split(b'\r\n')
+    return {'ECM': (lines[2], ecm_hooked(m) == ['stand-in'] * 5), 'FLYOUT_HEALTH': (lines[3], flyout_hooked(m) == 'stand-in'),
+            'FLYOUT_IGNORE_OWN': (lines[4], own_hooked(m) == 'stand-in'), 'MORE_SKINS': (m.skins_log, ai_takes(m, 19) is True)}
+
+
+def check_settings(base_bytes, dll):
+    out = []
+    on = {'ECM': (ecm_line('a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres: 400'), True),
+          'FLYOUT_HEALTH': (FLYOUT_ON_LINE, True), 'FLYOUT_IGNORE_OWN': (own_line("a shooter's shots don't hit its own shootable shots"), True),
+          'MORE_SKINS': (skins_line('skins for the AI, Instant Action and the lobby: 20'), True)}
+    names = made_msg_dll(THEIRS)
+    # A modder's file as reported: the ECM notes, then the four settings, MORE_SKINS last.
+    shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes()
+    notes = shipped[:shipped.index(b'# ECM_HIDE 400')].replace(b'\n', b'\r\n')
+    cases = (
+        ('a modder\'s file', notes + b'ECM_HIDE 400\r\nFLYOUT_HEALTH_DECIMALS\r\nFLYOUT_IGNORE_OWN\r\nMORE_SKINS 20\r\n', on, []),
+        ('words it doesn\'t know between', b'ECM_HIDE 400\nBAP_RANGE 10\nFLYOUT_HEALTH_DECIMALS\n  more_skins 26 # mine\n'
+         b'FLYOUT_IGNORE_OWN\nMORE_SKINS 20\nSKINS_GALORE\n', on,
+         [skip_line(2, 'BAP_RANGE'), skip_line(4, 'more_skins'), skip_line(7, 'SKINS_GALORE')]),
+        ('a word it doesn\'t know first', b'NEW_SETTING 1 2 3\nECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20',
+         on, [skip_line(1, 'NEW_SETTING')]),
+        ('a long word', b'ECM_HIDE 400\n' + b'X' * 40 + b'\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n', on,
+         [skip_line(2, 'X' * 32 + '...')]),
+        ('a bad ECM_HIDE, then a good one', b'ECM_HIDE 0\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\nECM_HIDE 400\n',
+         {**on, 'ECM': (ecm_line('no changes: weapon-patch-settings.txt line 1: ECM_HIDE is not 1 to 50000 metres'), False)}, []),
+        ('ECM_HIDE twice', b'ECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nECM_HIDE 500\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n',
+         {**on, 'ECM': (ecm_line('no changes: weapon-patch-settings.txt line 3: ECM_HIDE is there twice'), False)}, []),
+        ('a bad MORE_SKINS beside the rest', b'ECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 30\n',
+         {**on, 'MORE_SKINS': (skins_line('no changes: weapon-patch-settings.txt line 4: MORE_SKINS is not 9 to 26 skins'), False)}, []),
+        ('a bad line of each', b'ECM_HIDE x\nFLYOUT_HEALTH_DECIMALS 1\nFLYOUT_IGNORE_OWN yes\nMORE_SKINS\nBAP_RANGE 10\n',
+         {'ECM': (ecm_line('no changes: weapon-patch-settings.txt line 1: ECM_HIDE is not 1 to 50000 metres'), False),
+          'FLYOUT_HEALTH': (flyout_line('no changes: weapon-patch-settings.txt line 2: wants FLYOUT_HEALTH_DECIMALS alone'), False),
+          'FLYOUT_IGNORE_OWN': (own_line('no changes: weapon-patch-settings.txt line 3: wants FLYOUT_IGNORE_OWN alone'), False),
+          'MORE_SKINS': (skins_line('no changes: weapon-patch-settings.txt line 4: wants MORE_SKINS, a number of skins and maybe a message id'), False)},
+         [skip_line(5, 'BAP_RANGE')]),
+        ('a NUL turns all off', b'ECM_HIDE 400\nBAP_RANGE 10\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n\0',
+         {k: (v[0].split(b': ')[0] + b': ' + v[0].split(b': ')[1] + b': no changes: weapon-patch-settings.txt line: a character that is not plain text', False)
+          for k, v in on.items()}, []),
+    )
+    for what, text, want, skipped in cases:
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text, 'Mech3Msg.dll': names})
+        out += t.fails(f'{what}: the weapons', m.log.split(b'\r\n')[0], pi.MARKER + b': weapons in the lab: 38')
+        out += t.fails(f'{what}: the settings', settings_state(m), want)
+        out += t.fails(f'{what}: the lines skipped', m.skipped, skipped)
+        out += t.fails(f'{what}: the log\'s length', len(m.log.split(b'\r\n')), 6)
+    many = b''.join(f'WORD_{i}\n'.encode() for i in range(11)) + b'ECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n'
+    m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: many, 'Mech3Msg.dll': names})
+    out += t.fails('eleven words: the settings', settings_state(m), on)
+    out += t.fails('eleven words: the lines skipped', m.skipped, [skip_line(i + 1, f'WORD_{i}') for i in range(8)]
+                   + [SKIP_PREFIX + b': more lines that are no setting skipped: 3'])
     return out
 
 
@@ -1574,6 +1636,7 @@ def check_crit(base_bytes, dll):
 def suite(base_bytes, dll):
     out = check_exports(dll)
     out += check_skins(base_bytes, dll)
+    out += check_settings(base_bytes, dll)
     out += check_crit(base_bytes, dll)
     out += check_turrets(base_bytes, dll)
     out += check_ecm(base_bytes, dll)
@@ -1652,9 +1715,17 @@ BREAKS = COUNT_BREAKS + [
     ('ECM: no team check', 'return team && (', 'return ('),
     ("ECM: the game's call not made", 'return ((ContactFn)CONTACT_MAKE)(record, seen, offset, d2, in_sight);', 'return NULL;'),
     ('ECM: an argument changed', '(record, seen, offset, d2, in_sight);', '(record, seen, offset, d2, in_sight & 0xff);'),
-    ('ECM: twice taken', 'if (*metres) return "ECM_HIDE is there twice";', ''),
-    ('ECM: the range unchecked', ' || *metres > MAX_ECM_HIDE', ''),
-    ('ECM: any word taken', 'if (!same(words[0], "ECM_HIDE"))\n      return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN, MORE_SKINS)";', ''),
+    ('ECM: twice taken', 'if (st->metres) return "ECM_HIDE is there twice";', ''),
+    ('ECM: the range unchecked', ' || v > MAX_ECM_HIDE', ''),
+    ('SETTINGS: an unknown word turns all off', '      skip_line(st, st->line, words[0]);\n      continue;', '      return "not a setting it knows";'),
+    ('SETTINGS: an unknown word not logged', 'if (++st->skipped <= MAX_SKIPPED_LOGGED)', 'if (++st->skipped > 1000)'),
+    ('SETTINGS: its line number lost', 'skip_line(st, st->line, words[0]);', 'skip_line(st, 0, words[0]);'),
+    ('SETTINGS: a long word not cut', 'word[i] && i < 32;', 'word[i] && i < 40;'),
+    ('SETTINGS: the rest not counted', '  if (st->skipped > MAX_SKIPPED_LOGGED)\n', '  if (0)\n'),
+    ('SETTINGS: a bad value turns all off', 'st->why[k] = why, st->why_line[k] = st->line;', 'return why;'),
+    ('SETTINGS: a refused setting taken later', '    if (st->why[k]) continue;\n', ''),
+    ('SETTINGS: a refused value kept', '      if (k == SET_ECM) st->metres = 0;\n', ''),
+    ('SETTINGS: case ignored', 'for (k = 0; k < SET_COUNT && !same(words[0], names[k]); k++) {', 'for (k = 0; k < SET_COUNT && !same_name(words[0], names[k]); k++) {'),
     ('ECM: the line lost', 'log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);', ''),
     ('ECM left out', '  apply_ecm(&st);\n', '\n'),
     ('FLYOUT: the hook not put in', 'if (!write_sites(at, value, sizes, 3)) {', 'if (0) {'),
@@ -1667,10 +1738,10 @@ BREAKS = COUNT_BREAKS + [
     ('FLYOUT: the model not loaded', '"movl 0x100(%ebx), %eax\\n\\t"', '"xorl %eax, %eax\\n\\t"'),
     ('FLYOUT: no nops after the call', 'value[2] = 0x90909090u;', 'value[2] = 0x9090900cu;'),
     ('FLYOUT: the call misaimed', '(FLYOUT_SITE + 5);', '(FLYOUT_SITE + 4);'),
-    ('FLYOUT: twice taken', 'if (*decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";', ''),
+    ('FLYOUT: twice taken', 'if (st->decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";', ''),
     ('FLYOUT: a value taken', 'if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";', ''),
     ('FLYOUT: on without the line', 'if (!st->decimals) {', 'if (0) {'),
-    ('FLYOUT: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_HEALTH: no changes', '  if (0) {\n    log_line("FLYOUT_HEALTH: no changes'),
+    ('FLYOUT: on with a bad file', '  if ((why = refused(st, SET_DECIMALS, &line))) {', '  if ((why = refused(st, SET_DECIMALS, &line)) && 0) {'),
     ('FLYOUT: the line lost', 'log_line("FLYOUT_HEALTH: a decimal is read as a decimal (FLYOUT_HEALTH_DECIMALS)", 0, NULL);', ''),
     ('FLYOUT left out', '  apply_flyout(&st);\n', '\n'),
     ('OWN: the hook not put in', 'if (!write_sites(at, value, sizes, 2)) {', 'if (0) {'),
@@ -1696,10 +1767,10 @@ BREAKS = COUNT_BREAKS + [
     ('OWN: no walk limit', 'if (++walked > MAX_WALK) return;', '++walked;'),
     ('OWN: past its room', 'if (g_hidden_n == MAX_HIDDEN) return 0;', 'if (g_hidden_n == MAX_HIDDEN + 8) return 0;'),
     ('OWN: no null node check', ' || !*(BYTE**)(q + 0xc)) continue;', ') continue;'),
-    ('OWN: twice taken', 'if (*own) return "FLYOUT_IGNORE_OWN is there twice";', ''),
+    ('OWN: twice taken', 'if (st->own) return "FLYOUT_IGNORE_OWN is there twice";', ''),
     ('OWN: a value taken', 'if (n != 1) return "wants FLYOUT_IGNORE_OWN alone";', ''),
     ('OWN: on without the line', 'if (!st->own) {', 'if (0) {'),
-    ('OWN: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_IGNORE_OWN: no changes', '  if (0) {\n    log_line("FLYOUT_IGNORE_OWN: no changes'),
+    ('OWN: on with a bad file', '  if ((why = refused(st, SET_OWN, &line))) {', '  if ((why = refused(st, SET_OWN, &line)) && 0) {'),
     ('OWN: the line lost', 'log_line("FLYOUT_IGNORE_OWN: a shooter\'s shots don\'t hit its own shootable shots", 0, NULL);', ''),
     ('OWN left out', '  apply_own(&st);\n', '\n'),
     ('SKINS left out', '    apply_skins(&st);\n', ''),
@@ -1719,12 +1790,12 @@ BREAKS = COUNT_BREAKS + [
     ('SKINS: skin 9 not moved', '"cmpl $0xddf, %ecx\\n\\t"', '"cmpl $0xde0, %ecx\\n\\t"'),
     ('SKINS: the names one off', 'g_skin_shift = st->skin9 - (SKIN_FIRST_ID + 8);', 'g_skin_shift = st->skin9 - (SKIN_FIRST_ID + 7);'),
     ('SKINS: 27 taken', '#define MAX_SKINS 26u', '#define MAX_SKINS 27u'),
-    ('SKINS: 8 taken', '*skins < MIN_SKINS', '*skins < 8'),
-    ('SKINS: on with a bad file', '  if (st->bad) {\n    log_line("MORE_SKINS: no changes', '  if (0) {\n    log_line("MORE_SKINS: no changes'),
+    ('SKINS: 8 taken', 'v < MIN_SKINS', 'v < 8'),
+    ('SKINS: on with a bad file', '  if ((why = refused(st, SET_SKINS, &line))) {', '  if ((why = refused(st, SET_SKINS, &line)) && 0) {'),
     ('SKINS: on without the line', 'if (!st->skins) {', 'if (0) {'),
-    ('SKINS: the id range unchecked', ' || *skin9 + (*skins - MIN_SKINS) > 0xffffu', ''),
+    ('SKINS: the id range unchecked', ' || id + (v - MIN_SKINS) > 0xffffu', ''),
     ('SKINS: four words taken', 'if (n < 2 || n > 3) return', 'if (n < 2) return'),
-    ('SKINS: twice taken', 'if (*skins) return "MORE_SKINS is there twice";', ''),
+    ('SKINS: twice taken', 'if (st->skins) return "MORE_SKINS is there twice";', ''),
     ('SKINS: the line lost', 'log_line("MORE_SKINS: skins for the AI, Instant Action and the lobby:", st->skins, NULL);', ''),
     ('CRIT left out', '  apply_crit();\n', '\n'),
     ('CRIT: only with an exe it knows', '    apply_skins(&st);\n  } else {\n    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2\'s)", 0, NULL);\n  }\n  apply_crit();',

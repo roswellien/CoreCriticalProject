@@ -598,28 +598,72 @@ static void* __thiscall contact_make(BYTE* record, BYTE* seen, void* offset, DWO
 #define MAX_SKINS 26u      // a new team's letter stops at Z (0x49c4a4), and team bits stay below 32
 #define SKIN9_DEFAULT 4087u
 
+// weapon-patch-settings.txt, read once for all: readable 0 when there is none it can read. bad, at line, turns every
+// setting off (the file is not plain text); why[k], at why_line[k], turns off only setting k.
+enum { SET_ECM, SET_DECIMALS, SET_OWN, SET_SKINS, SET_COUNT };
+#define MAX_SKIPPED_LOGGED 8u
+typedef struct {
+  int readable;
+  const char* bad;
+  const char* why[SET_COUNT];
+  DWORD line, why_line[SET_COUNT], skipped, metres, decimals, own, skins, skin9;
+} Settings;
+
+// A line whose first word is no setting: skipped, and logged (the first few).
+static void skip_line(Settings* st, DWORD line, const char* word) {
+  char detail[96];
+  char* p = put_str(detail, "not a setting this version knows, skipped: ");
+  DWORD i;
+  for (i = 0; word[i] && i < 32; i++) *p++ = word[i];
+  if (word[i]) p = put_str(p, "...");
+  *p = 0;
+  if (++st->skipped <= MAX_SKIPPED_LOGGED) log_line("weapon-patch-settings.txt line", line, detail);
+}
+
+// One known setting's line: NULL when it is good. A setting already refused stays refused.
+static const char* setting_line(Settings* st, DWORD k, char** words, DWORD n) {
+  DWORD v = 0, id = SKIN9_DEFAULT;
+  if (k == SET_SKINS) {
+    if (n < 2 || n > 3) return "wants MORE_SKINS, a number of skins and maybe a message id";
+    if (st->skins) return "MORE_SKINS is there twice";
+    if (!number(words[1], 0, &v) || v < MIN_SKINS || v > MAX_SKINS) return "MORE_SKINS is not 9 to 26 skins";
+    if (n == 3 && (!number(words[2], 0, &id) || !id || id + (v - MIN_SKINS) > 0xffffu))
+      return "MORE_SKINS's message id of skin 9's name is not 1 to 65535";
+    st->skins = v, st->skin9 = id;
+  } else if (k == SET_DECIMALS) {
+    if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";
+    if (st->decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";
+    st->decimals = 1;
+  } else if (k == SET_OWN) {
+    if (n != 1) return "wants FLYOUT_IGNORE_OWN alone";
+    if (st->own) return "FLYOUT_IGNORE_OWN is there twice";
+    st->own = 1;
+  } else {
+    if (n != 2) return "wants ECM_HIDE and a number of metres";
+    if (st->metres) return "ECM_HIDE is there twice";
+    if (!number(words[1], 0, &v) || !v || v > MAX_ECM_HIDE) return "ECM_HIDE is not 1 to 50000 metres";
+    st->metres = v;
+  }
+  return NULL;
+}
+
 // The settings: ECM_HIDE <metres>, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN and MORE_SKINS <count> [<id>] from the
-// text, split in place; NULL is good, *metres, *decimals, *own and *skins 0 when their lines are absent.
-static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* decimals, DWORD* own, DWORD* skins,
-                                  DWORD* skin9, DWORD* line) {
+// text, split in place; a setting is 0 when its line is absent or refused. Returns NULL, or why the whole file is.
+static const char* parse_settings(char* text, DWORD size, Settings* st) {
+  static const char* const names[SET_COUNT] = {"ECM_HIDE", "FLYOUT_HEALTH_DECIMALS", "FLYOUT_IGNORE_OWN", "MORE_SKINS"};
   char* p = text;
   char* end = text + size;
-  DWORD i;
+  DWORD i, k;
   for (i = 0; i < size; i++) {
     BYTE c = (BYTE)text[i];
     if (c >= 0x7f || (c < 0x20 && c != '\t' && c != '\r' && c != '\n')) return "a character that is not plain text";
   }
-  *metres = 0;
-  *decimals = 0;
-  *own = 0;
-  *skins = 0;
-  *skin9 = SKIN9_DEFAULT;
-  *line = 0;
   while (p < end) {
     char* words[3];
     char* stop = p;
+    const char* why;
     DWORD n;
-    (*line)++;
+    st->line++;
     while (stop < end && *stop != '\n') stop++;
     *stop = 0;  // the buffer has a byte past the file for this
     for (i = 0; p + i < stop; i++)
@@ -630,63 +674,58 @@ static const char* parse_settings(char* text, DWORD size, DWORD* metres, DWORD* 
     n = split(p, words, 3);
     p = stop + 1;
     if (!n) continue;
-    if (same(words[0], "MORE_SKINS")) {
-      if (n < 2 || n > 3) return "wants MORE_SKINS, a number of skins and maybe a message id";
-      if (*skins) return "MORE_SKINS is there twice";
-      if (!number(words[1], 0, skins) || *skins < MIN_SKINS || *skins > MAX_SKINS) return "MORE_SKINS is not 9 to 26 skins";
-      if (n == 3 && (!number(words[2], 0, skin9) || !*skin9 || *skin9 + (*skins - MIN_SKINS) > 0xffffu))
-        return "MORE_SKINS's message id of skin 9's name is not 1 to 65535";
+    for (k = 0; k < SET_COUNT && !same(words[0], names[k]); k++) {
+    }
+    if (k == SET_COUNT) {
+      skip_line(st, st->line, words[0]);
       continue;
     }
-    if (same(words[0], "FLYOUT_HEALTH_DECIMALS")) {
-      if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";
-      if (*decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";
-      *decimals = 1;
-      continue;
+    if (st->why[k]) continue;
+    if ((why = setting_line(st, k, words, n))) {
+      st->why[k] = why, st->why_line[k] = st->line;
+      if (k == SET_ECM) st->metres = 0;
+      if (k == SET_DECIMALS) st->decimals = 0;
+      if (k == SET_OWN) st->own = 0;
+      if (k == SET_SKINS) st->skins = 0, st->skin9 = SKIN9_DEFAULT;
     }
-    if (same(words[0], "FLYOUT_IGNORE_OWN")) {
-      if (n != 1) return "wants FLYOUT_IGNORE_OWN alone";
-      if (*own) return "FLYOUT_IGNORE_OWN is there twice";
-      *own = 1;
-      continue;
-    }
-    if (!same(words[0], "ECM_HIDE"))
-      return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN, MORE_SKINS)";
-    if (n != 2) return "wants ECM_HIDE and a number of metres";
-    if (*metres) return "ECM_HIDE is there twice";
-    if (!number(words[1], 0, metres) || !*metres || *metres > MAX_ECM_HIDE) return "ECM_HIDE is not 1 to 50000 metres";
   }
+  if (st->skipped > MAX_SKIPPED_LOGGED)
+    log_line("weapon-patch-settings.txt: more lines that are no setting skipped:", st->skipped - MAX_SKIPPED_LOGGED, NULL);
   return NULL;
 }
-
-// weapon-patch-settings.txt, read once for all three: readable 0 when there is none it can read.
-typedef struct {
-  int readable;
-  const char* bad;
-  DWORD line, metres, decimals, own, skins, skin9;
-} Settings;
 
 static void read_settings(Settings* st) {
   char path[MAX_PATH];
   BYTE* text;
-  DWORD size = 0;
-  st->readable = 0, st->bad = NULL, st->line = st->metres = st->decimals = st->own = st->skins = st->skin9 = 0;
+  DWORD size = 0, k;
+  st->readable = 0, st->bad = NULL, st->line = st->skipped = 0;
+  st->metres = st->decimals = st->own = st->skins = 0, st->skin9 = SKIN9_DEFAULT;
+  for (k = 0; k < SET_COUNT; k++) st->why[k] = NULL, st->why_line[k] = 0;
   if (!beside("weapon-patch-settings.txt", path, sizeof path) || !(text = read_file(path, MAX_SETTINGS_FILE, &size)))
     return;
   st->readable = 1;
-  st->bad = parse_settings((char*)text, size, &st->metres, &st->decimals, &st->own, &st->skins, &st->skin9, &st->line);
+  st->bad = parse_settings((char*)text, size, st);
+  if (st->bad) st->metres = st->decimals = st->own = st->skins = 0;
   VirtualFree(text, 0, MEM_RELEASE);
 }
 
+// Why setting k is off for a fault in the file (and the line), or NULL.
+static const char* refused(const Settings* st, DWORD k, DWORD* line) {
+  *line = st->bad ? st->line : st->why_line[k];
+  return st->bad ? st->bad : st->why[k];
+}
+
 static void apply_ecm(const Settings* st) {
+  const char* why;
+  DWORD line;
   DWORD metres = st->metres, i, at[CONTACT_CALL_COUNT], value[CONTACT_CALL_COUNT];
   BYTE sizes[CONTACT_CALL_COUNT];
   if (!st->readable) {
     log_line("ECM: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
     return;
   }
-  if (st->bad) {
-    log_line("ECM: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+  if ((why = refused(st, SET_ECM, &line))) {
+    log_line("ECM: no changes: weapon-patch-settings.txt line", line, why);
     return;
   }
   if (!metres) {
@@ -751,14 +790,16 @@ static int flyout_sites(void) {
 }
 
 static void apply_flyout(const Settings* st) {
+  const char* why;
+  DWORD line;
   DWORD at[3], value[3];
   BYTE sizes[3] = {1, 4, 4};
   if (!st->readable) {
     log_line("FLYOUT_HEALTH: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
     return;
   }
-  if (st->bad) {
-    log_line("FLYOUT_HEALTH: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+  if ((why = refused(st, SET_DECIMALS, &line))) {
+    log_line("FLYOUT_HEALTH: no changes: weapon-patch-settings.txt line", line, why);
     return;
   }
   if (!st->decimals) {
@@ -894,14 +935,16 @@ static void __fastcall own_show(BYTE* def, BYTE* shot) {
 }
 
 static void apply_own(const Settings* st) {
+  const char* why;
+  DWORD line;
   DWORD at[2], value[2];
   BYTE sizes[2] = {4, 4};
   if (!st->readable) {
     log_line("FLYOUT_IGNORE_OWN: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
     return;
   }
-  if (st->bad) {
-    log_line("FLYOUT_IGNORE_OWN: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+  if ((why = refused(st, SET_OWN, &line))) {
+    log_line("FLYOUT_IGNORE_OWN: no changes: weapon-patch-settings.txt line", line, why);
     return;
   }
   if (!st->own) {
@@ -974,6 +1017,8 @@ static int skin_sites(void) {
 static DWORD skin_id(const void* skin9, DWORD i) { return i < 8 ? SKIN_FIRST_ID + i : *(const DWORD*)skin9 + i - 8; }
 
 static void apply_skins(const Settings* st) {
+  const char* why;
+  DWORD line;
   char path[MAX_PATH];
   BYTE* msg;
   DWORD msg_size = 0, missing = 0, i, n, at[SKIN_WRITES], value[SKIN_WRITES];
@@ -985,8 +1030,8 @@ static void apply_skins(const Settings* st) {
     log_line("MORE_SKINS: as in the original: no weapon-patch-settings.txt it can read", 0, NULL);
     return;
   }
-  if (st->bad) {
-    log_line("MORE_SKINS: no changes: weapon-patch-settings.txt line", st->line, st->bad);
+  if ((why = refused(st, SET_SKINS, &line))) {
+    log_line("MORE_SKINS: no changes: weapon-patch-settings.txt line", line, why);
     return;
   }
   if (!st->skins) {
