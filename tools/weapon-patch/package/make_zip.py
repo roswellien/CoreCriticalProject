@@ -47,10 +47,10 @@ def settings_sections(text):
             raise SystemExit(f'weapon-patch-settings.txt: {word} is there twice')
         sections[word] = lines[i:j + 1]
         i = j + 1
-    known = re.search(r'not a setting it knows \(([A-Z_, ]+)\)', (TOOLS / 'proxy' / 'iforce2_proxy.c').read_text())
-    if not known or sorted(sections) != sorted(known.group(1).split(', ')):
-        raise SystemExit(f'weapon-patch-settings.txt has sections for {sorted(sections)}, '
-                         f'the stand-in knows {known and known.group(1)}')
+    known = re.search(r'names\[SET_COUNT\] = \{([A-Z_", ]+)\}', (TOOLS / 'proxy' / 'iforce2_proxy.c').read_text())
+    known = known and [w.strip(' "') for w in known.group(1).split(',')]
+    if not known or sorted(sections) != sorted(known):
+        raise SystemExit(f'weapon-patch-settings.txt has sections for {sorted(sections)}, the stand-in knows {known}')
     for a in sections:
         for b in sections:
             if a != b and a in b:
