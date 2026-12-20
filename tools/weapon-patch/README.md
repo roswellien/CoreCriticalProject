@@ -688,9 +688,9 @@ As of 2026-11-05:
   every setting off with 1.5.0's released DLL (its log: line 13 is not a setting it knows), and keeps all four on
   with 1.6.0's and this one. With words it doesn't know before, between and after the settings, a long word, and
   eleven of them, every setting is on, and the log names each skipped line (the first 8, then how many more). A bad
-  value of one setting (a bad `ECM_HIDE` before a good one, `ECM_HIDE` twice, `MORE_SKINS 30`, or one bad line of
-  each) turns off only that one, with its line and why; a NUL in the file still turns all off. 9 deliberate breaks
-  were all caught.
+  value of one setting (a bad `ECM_HIDE` before a good one or another bad one, `ECM_HIDE` twice, `MORE_SKINS 30`,
+  or one bad line of each) turns off only that one, with its first bad line and why; a NUL in the file still turns
+  all off. 8 deliberate breaks were all caught.
 - **MORE_SKINS (2026-12-19), in the emulator with the built DLL:** with the line and every name in a made-up
   `Mech3Msg.dll`, the four counts and the three calls change, and nothing else in the exe does. The exe's own code
   run: the `aiv` check takes skin numbers up to the count less one, Instant Action keeps paints up to the count less

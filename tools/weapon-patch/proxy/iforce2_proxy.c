@@ -648,7 +648,7 @@ static const char* setting_line(Settings* st, DWORD k, char** words, DWORD n) {
 }
 
 // The settings: ECM_HIDE <metres>, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN and MORE_SKINS <count> [<id>] from the
-// text, split in place; a setting is 0 when its line is absent or refused. Returns NULL, or why the whole file is.
+// text, split in place; a setting is 0 when its line is absent. Returns NULL, or why the whole file is refused.
 static const char* parse_settings(char* text, DWORD size, Settings* st) {
   static const char* const names[SET_COUNT] = {"ECM_HIDE", "FLYOUT_HEALTH_DECIMALS", "FLYOUT_IGNORE_OWN", "MORE_SKINS"};
   char* p = text;
@@ -681,13 +681,7 @@ static const char* parse_settings(char* text, DWORD size, Settings* st) {
       continue;
     }
     if (st->why[k]) continue;
-    if ((why = setting_line(st, k, words, n))) {
-      st->why[k] = why, st->why_line[k] = st->line;
-      if (k == SET_ECM) st->metres = 0;
-      if (k == SET_DECIMALS) st->decimals = 0;
-      if (k == SET_OWN) st->own = 0;
-      if (k == SET_SKINS) st->skins = 0, st->skin9 = SKIN9_DEFAULT;
-    }
+    if ((why = setting_line(st, k, words, n))) st->why[k] = why, st->why_line[k] = st->line;
   }
   if (st->skipped > MAX_SKIPPED_LOGGED)
     log_line("weapon-patch-settings.txt: more lines that are no setting skipped:", st->skipped - MAX_SKIPPED_LOGGED, NULL);
@@ -705,7 +699,6 @@ static void read_settings(Settings* st) {
     return;
   st->readable = 1;
   st->bad = parse_settings((char*)text, size, st);
-  if (st->bad) st->metres = st->decimals = st->own = st->skins = 0;
   VirtualFree(text, 0, MEM_RELEASE);
 }
 
