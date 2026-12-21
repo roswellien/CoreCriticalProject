@@ -18,11 +18,12 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import tempfile
 import time
+
+from staging_paths import _unlinked, _regular, _directory, _identity
 
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_CLOSURE_BYTES = 4 * 1024**3
@@ -32,8 +33,9 @@ _DEFAULT_CAPABILITIES = (("controller-profile", (1,)), ("input-bindings", (1,)),
 _TOOL_NAMES = {"git": "git.exe", "cmake": "cmake.exe", "ninja": "ninja.exe",
                "clang_cl": "clang-cl.exe", "glslang": "glslangValidator.exe",
                "dxc": "dxc.exe", "dumpbin": "dumpbin.exe"}
+# freetype: a static FreeType 2.14.3 install prefix, linked into mw3.exe through RmlUi (see _notice_inputs).
 _DIRECTORIES = ("source", "vs", "sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "crt_root",
-                "vulkan_headers", "ttf_notices")
+                "vulkan_headers", "ttf_notices", "freetype", "explosion_resources")
 _WINDOWS_KEYS = ("SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "ProgramFiles",
                  "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "OS",
                  "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
@@ -123,42 +125,6 @@ def _relative(value):
     return value
 
 
-def _unlinked(path):
-    path = Path(os.path.abspath(path))
-    volume_root = re.match(r"\\\\\?\\Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}(?=\\|$)",
-                           str(path), re.IGNORECASE)
-    for ancestor in (path, *path.parents):
-        is_volume_root = volume_root and str(ancestor).rstrip("\\").casefold() == volume_root[0].casefold()
-        try:
-            # A GUID volume without its trailing slash names the device, not its root directory.
-            attributes = (os.stat(volume_root[0] + "\\", follow_symlinks=False)
-                          if is_volume_root else ancestor.lstat())
-        except FileNotFoundError:
-            attributes = None
-        if attributes is not None and (stat.S_ISLNK(attributes.st_mode)
-                or getattr(attributes, "st_file_attributes", 0) & 0x400):
-            raise ValueError("Staging input/output contains a link")
-        # Python 3.11 lists the invalid namespace-only \\?\ parent above a GUID volume.
-        # Check the real volume root itself, then stop before that non-filesystem parent.
-        if is_volume_root:
-            break
-    return path
-
-
-def _regular(path):
-    path = _unlinked(path)
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise ValueError("Staging requires a regular file")
-    return path
-
-
-def _directory(path):
-    path = _unlinked(path)
-    if not path.is_dir():
-        raise ValueError("Staging requires an existing directory")
-    return path
-
-
 def _physical_location(path):
     """Resolve an existing ancestor by handle before appending any uncreated descendants."""
     from ctypes import wintypes as wt
@@ -214,11 +180,6 @@ def _paths_overlap(first, second):
     second_path, second_identity = _physical_location(second)
     same_object = first_identity is not None and first_identity == second_identity
     return same_object or first_path.is_relative_to(second_path) or second_path.is_relative_to(first_path)
-
-
-def _identity(path):
-    observed = _regular(path).stat()
-    return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns
 
 
 def file_hash(path):
@@ -576,7 +537,28 @@ def _file_contains_bytes(path, needle):
     return False
 
 
-def _source_capabilities(source):
+def _runtime_version(value):
+    if (not isinstance(value, str) or not value.isascii() or len(value) > 32
+            or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value)
+            or any(int(part) > 0x7FFFFFFF for part in value.split("."))):
+        raise ValueError("Recipe requires an ASCII numeric runtime version, for example 1.2.3")
+    return value
+
+
+def _executable_supports_enhanced_explosions(executable):
+    return (_file_contains_bytes(executable, b"--cc-enhanced-explosions")
+            and _file_contains_bytes(executable, b"--cc-blast-sheets"))
+
+
+def _executable_supports_world_rain(executable):
+    return _file_contains_bytes(executable, b"--cc-world-rain")
+
+
+def _executable_supports_canopy_drops(executable):
+    return _file_contains_bytes(executable, b"--cc-canopy-drops")
+
+
+def _source_capabilities(source, *, executable=None, generated_files=()):
     caps = [("controller-profile", (1,))]
     main_source = source / "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp"
     # The header, --cc-input and the V2 headlight magic alone do not install the
@@ -625,6 +607,12 @@ def _source_capabilities(source):
             and _file_contains_bytes(planner, br'BWMESH7\0')):
         caps.extend((("prepared-mechs", (1,)), ("mesh-payload", tuple(range(1, 8))),
                      ("normal-map", (1, 2, 3)), ("surface-materials", (1,))))
+    headlight_renderer = source / "runtime/mw3-re/src/frontend/core_critical/renderer"
+    if (_file_contains_bytes(headlight_renderer / "headlight_catalog.hpp", br'MWHDLT2\0')
+            and _file_contains_bytes(headlight_renderer / "local_light_runtime.inc",
+                                     b"prepared_.batch_headlight_socket(context, batch, ancestry)")
+            and _file_contains_bytes(binding, b"PreparedModels::batch_headlight_socket(")):
+        caps.append(("mech-headlights", (2,)))
     environment_reader = source / "runtime/mw3-re/src/platform/prepared_environment.inc"
     if (_file_contains_bytes(environment_reader, b"MW34-c1-height-stream-v1")
             and _file_contains_bytes(renderer_source, b"void select_terrain_cell(")):
@@ -663,6 +651,41 @@ def _source_capabilities(source):
             and _file_contains_bytes(platform_source,
                                      b"platform::load_menu_background(options.menu_background)")):
         caps.append(("ui-artwork", (1,)))
+    # Declare enhanced-explosions v1 only when the complete explosion bundle is
+    # staged and both the selected source and built executable carry the opt-in
+    # --cc-enhanced-explosions and --cc-blast-sheets support.
+    import explosion_resources
+    blast_images = source / "runtime/mw3-re/src/frontend/core_critical/renderer/blast_sheet_images.hpp"
+    blast_sheets = source / "runtime/mw3-re/src/platform/blast_sheets.h"
+    if (executable is not None
+            and explosion_resources.has_complete_bundle(generated_files)
+            and _file_contains_bytes(main_source, b'"--cc-enhanced-explosions"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.enhanced_explosions_catalog =")
+            and _file_contains_bytes(main_source, b'"--cc-blast-sheets"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.blast_sheets =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;")
+            and _file_contains_bytes(renderer_source, b"config.blast_sheets = assets.blast_sheets;")
+            and _file_contains_bytes(blast_images, b"load_blast_sheet_images(")
+            and _file_contains_bytes(blast_sheets, b"kBlastSheets[")
+            and _executable_supports_enhanced_explosions(executable)):
+        caps.append(("enhanced-explosions", (1,)))
+    # Declare world-rain and canopy-drops v1 independently only when the parser,
+    # renderer bridge wiring and built executable carry each option (#1039, #1049).
+    if (executable is not None
+            and _file_contains_bytes(main_source, b'"--cc-world-rain"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.world_rain =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.world_rain = assets.world_rain_explicit && assets.world_rain;")
+            and _executable_supports_world_rain(executable)):
+        caps.append(("world-rain", (1,)))
+    if (executable is not None
+            and _file_contains_bytes(main_source, b'"--cc-canopy-drops"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.canopy_drops =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.canopy_drops = config.world_rain && assets.canopy_drops;")
+            and _executable_supports_canopy_drops(executable)):
+        caps.append(("canopy-drops", (1,)))
     return tuple(caps)
 
 
@@ -677,7 +700,7 @@ def _descriptor(pins, source_commit, builder, build_id, *, capabilities=None):
 
 def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, components,
                    source_commit, builder, environment, observation=None, generated_files=(),
-                   additional_images=(), capabilities=None):
+                   additional_images=(), capabilities=None, extra_input_roots=()):
     """Plan a bounded closure from explicit selected inputs; do not create or copy payloads."""
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit) or not _ID.fullmatch(builder) or builder.endswith("."):
         raise ValueError("Invalid observational source or builder identity")
@@ -715,9 +738,13 @@ def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, com
     checked_generated = []
     for relative, data in generated_files:
         _relative(relative)
-        if (relative.casefold() in reserved or not isinstance(data, bytes) or not data):
+        folded = relative.casefold()
+        if (folded in reserved or not isinstance(data, bytes) or not data):
             raise ValueError("Invalid or duplicate generated staging file")
-        reserved.add(relative.casefold())
+        for existing in reserved:
+            if folded.startswith(existing + "/") or existing.startswith(folded + "/"):
+                raise ValueError("Staging member file/directory alias")
+        reserved.add(folded)
         checked_generated.append((relative, data))
     members = []
     def add(source, relative):
@@ -790,6 +817,10 @@ def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, com
     provisional_generated = (*generated, *checked_generated)
     _budget(members, provisional_generated)
     normalized_capabilities = _normalize_capabilities(capabilities)
+    if any(name == "enhanced-explosions" for name, _ in normalized_capabilities):
+        import explosion_resources
+        if not explosion_resources.has_complete_bundle(checked_generated):
+            raise ValueError("enhanced-explosions capability requires the complete explosion resource bundle")
     _descriptor(_pins(placeholder, provisional_generated), source_commit, builder, provisional_id,
                 capabilities=normalized_capabilities)
     pinned = []
@@ -802,8 +833,9 @@ def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, com
                                     observation, checked_generated)
     generated = (*generated, *checked_generated)
     _budget(pinned, generated)
-    return Inventory(tuple(pinned), generated, (*roots, crt_root), source_commit, builder, build_id,
-                     capabilities=normalized_capabilities)
+    checked_extra_roots = tuple(_directory(root) for root in extra_input_roots)
+    return Inventory(tuple(pinned), generated, (*roots, crt_root, *checked_extra_roots), source_commit,
+                     builder, build_id, capabilities=normalized_capabilities)
 
 
 def _copy_member(member, destination):
@@ -1189,7 +1221,7 @@ def build_indeo_helper(source, build, vs, environment):
                "/Fo" + str(obj), "/Fe:" + str(output), "/link", "/SUBSYSTEM:WINDOWS",
                "/ENTRY:mainCRTStartup", "/MANIFEST:EMBED", "/MANIFESTINPUT:" +
                str(source / "tools/windows/utf8.manifest"), "vfw32.lib", "msvfw32.lib",
-               "avifil32.lib", "psapi.lib", "user32.lib"]
+               "avifil32.lib", "psapi.lib", "user32.lib", "shell32.lib"]
     build_output = _run(command, helper_environment, build, timeout=180).decode("utf-8", errors="replace")
     version_match = re.search(
         r"Microsoft \(R\) C/C\+\+ Optimizing Compiler Version [^\r\n]+ for x86", build_output)
@@ -1277,6 +1309,7 @@ def _cli(argv=None):
         parser.add_argument("--" + name.replace("_", "-"), required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--jobs", required=True, type=int)
+    parser.add_argument("--runtime-version", required=True)
     return parser.parse_args(argv)
 
 
@@ -1317,6 +1350,44 @@ def _distribution_version(cmake_directory, name):
     if name == "SDL3_sound" and version != "3.2.0":
         raise ValueError("Selected SDL3_sound package is not the pinned 3.2.0 release")
     return version
+
+
+def _vendored_components(native):
+    """Code compiled into mw3.exe from the source tree, each as (name, version, {notice basename: path}).
+
+    runtime/mw3-re/third_party (RmlUi among them: mw3 links it for the game's own find screen), and the shared
+    setup kit (extern/re-setup-kit, a submodule) with its own third_party and the launcher font it embeds in
+    rekit_sdl. FreeType, which RmlUi draws with, comes from the --freetype prefix (_notice_inputs).
+    """
+    third_party = native / "third_party"
+    kit = native / "extern/re-setup-kit"
+    pl_mpeg_commit = "c871f2be022ece7ef4f64230b4fb8e1fb9eb6023"
+    components = (
+        ("pl_mpeg", pl_mpeg_commit, {"README.md": third_party / "pl_mpeg/README.md"}),
+        ("enet", "1.3.18", {"LICENSE": third_party / "enet/LICENSE"}),
+        ("miniupnpc", "2.2.8", {"LICENSE": third_party / "miniupnpc/LICENSE"}),
+        ("imgui", "1.93.0", {"LICENSE.txt": third_party / "imgui/LICENSE.txt"}),
+        ("rmlui", "6.3", {"LICENSE.txt": third_party / "rmlui/LICENSE.txt",
+                          "containers-LICENSE.txt": third_party / "rmlui/Include/RmlUi/Core/Containers/LICENSE.txt"}),
+        ("re-setup-kit", "observed-source", {"LICENSE": kit / "LICENSE"}),
+        ("miniz", "3.0.2", {"LICENSE": kit / "third_party/miniz/LICENSE"}),
+        ("monocypher", "4.0.2", {"LICENCE.md": kit / "third_party/monocypher/LICENCE.md"}),
+        ("stb", "stb_truetype 1.28, stb_image 2.34", {"LICENSE": kit / "third_party/stb/LICENSE"}),
+        ("saira-condensed", "google/fonts ofl/sairacondensed", {"OFL.txt": kit / "assets/OFL.txt"}))
+    enet_header = _small_text(third_party / "enet/include/enet/enet.h")
+    if (not all(re.search(r"ENET_VERSION_" + key + r"\s+" + value + r"\b", enet_header)
+                for key, value in (("MAJOR", "1"), ("MINOR", "3"), ("PATCH", "18")))
+            or _small_text(third_party / "miniupnpc/VERSION").strip() != "2.2.8"
+            or pl_mpeg_commit not in _small_text(third_party / "pl_mpeg/README.md")
+            or not _small_text(third_party / "imgui/VERSION.txt").startswith("Dear ImGui v1.93.0 ")
+            or not _small_text(third_party / "rmlui/VERSION.txt").startswith("RmlUi 6.3, ")
+            or "tag 3.0.2" not in _small_text(kit / "third_party/miniz/README.md")
+            # Monocypher's files carry no version; the kit's notice table names the one it copied.
+            or "| Monocypher 4.0.2 " not in _small_text(kit / "THIRD-PARTY.md")
+            or not _small_text(kit / "third_party/stb/stb_truetype.h").startswith("// stb_truetype.h - v1.28 ")
+            or not _small_text(kit / "third_party/stb/stb_image.h").startswith("/* stb_image - v2.34 ")):
+        raise ValueError("Unexpected vendored static component version")
+    return components
 
 
 def _notice_inputs(paths, source_commit):
@@ -1384,19 +1455,9 @@ def _notice_inputs(paths, source_commit):
         qualification_checks.append((notice, item.get("notice_sha256")))
         component(name, item["version"], item["source_repo"] + "@" + item["source_commit"],
                   {"licenses/" + relative: notice})
-    static = (("pl_mpeg", "c871f2be022ece7ef4f64230b4fb8e1fb9eb6023", "README.md"),
-              ("enet", "1.3.18", "LICENSE"), ("miniupnpc", "2.2.8", "LICENSE"),
-              ("miniz", "3.0.2", "LICENSE"))
-    enet_header = _small_text(native / "third_party/enet/include/enet/enet.h")
-    if (not all(re.search(r"ENET_VERSION_" + key + r"\s+" + value + r"\b", enet_header)
-                for key, value in (("MAJOR", "1"), ("MINOR", "3"), ("PATCH", "18")))
-            or _small_text(native / "third_party/miniupnpc/VERSION").strip() != "2.2.8"
-            or "tag 3.0.2" not in _small_text(native / "third_party/miniz/README.md")
-            or static[0][1] not in _small_text(native / "third_party/pl_mpeg/README.md")):
-        raise ValueError("Unexpected vendored static component version")
-    for name, version, basename in static:
+    for name, version, files in _vendored_components(native):
         component(name, version, "CoreCriticalProject:" + source_commit,
-                  {"licenses/" + name + "/" + basename: native / "third_party" / name / basename})
+                  {"licenses/" + name + "/" + basename: path for basename, path in files.items()})
     prefix = paths["archive_prefix"]
     headers = {"archive.h": r"ARCHIVE_VERSION_NUMBER\s+3007009",
                "zlib.h": r'ZLIB_VERSION\s+"1\.3\.1"',
@@ -1422,7 +1483,24 @@ def _notice_inputs(paths, source_commit):
             if stream.read(8) != b"!<arch>\n":
                 raise ValueError("Selected archive input is not a static COFF archive")
         inputs[key] = library
-    for key, directory in (("archive-include", prefix / "include"), ("vulkan", paths["vulkan_headers"])):
+    # FreeType 2.14.3, static in mw3.exe through RmlUi (the game's own find screen and launcher pages). A prefix
+    # as runtime/mw3-re/tools/windows/build_deps_ttf.cmd installs it. Its notices go apart from SDL3_ttf's
+    # licenses/freetype (the copy inside SDL3_ttf.dll, another version).
+    freetype = paths["freetype"]
+    freetype_header = _small_text(freetype / "include/freetype2/freetype/freetype.h")
+    if not all(re.search(r"#define FREETYPE_" + key + r"\s+" + value + r"\b", freetype_header)
+               for key, value in (("MAJOR", "2"), ("MINOR", "14"), ("PATCH", "3"))):
+        raise ValueError("Static FreeType prefix version mismatch")
+    freetype_lib = _regular(freetype / "lib/freetype.lib")
+    with freetype_lib.open("rb") as stream:
+        if stream.read(8) != b"!<arch>\n":
+            raise ValueError("Selected FreeType input is not a static COFF archive")
+    inputs["freetype_lib"] = freetype_lib
+    component("freetype-static", "2.14.3", "selected-static-prefix:freetype-2.14.3",
+              {"licenses/freetype-static/" + basename: freetype / "share/licenses/freetype-2.14.3" / basename
+               for basename in ("LICENSE.TXT", "FTL.TXT")})
+    for key, directory in (("archive-include", prefix / "include"), ("vulkan", paths["vulkan_headers"]),
+                           ("freetype-include", freetype / "include")):
         for path in _directory(directory).rglob("*"):
             _unlinked(path)
             if path.is_file():
@@ -1439,6 +1517,8 @@ def _notice_inputs(paths, source_commit):
         next(item for item in components if item["name"] == name)["source"] = "sha256:" + file_hash(distributions[name][2])
     for name, key in (("libarchive", "archive_lib"), ("zlib", "zlib_lib"), ("xz", "lzma_lib")):
         next(item for item in components if item["name"] == name)["source"] = "selected-static-input-sha256:" + file_hash(paths[key])
+    next(item for item in components if item["name"] == "freetype-static")["source"] = (
+        "selected-static-input-sha256:" + file_hash(freetype_lib))
     _json(components)
     return notices, components, inputs, distributions
 
@@ -1463,13 +1543,17 @@ def _observe_inputs(inputs):
 
 
 def _recipe_paths(args):
-    paths = {key: _path_argument(value) for key, value in vars(args).items() if key not in ("commit", "jobs")}
+    paths = {key: _path_argument(value) for key, value in vars(args).items()
+             if key not in ("commit", "jobs", "runtime_version")}
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise ValueError("Recipe requires a full lowercase observed integration commit")
     if not 1 <= args.jobs <= min(8, os.cpu_count() or 1):
         raise ValueError("Recipe jobs exceed the permitted CPU budget")
+    _runtime_version(args.runtime_version)
     for name in _DIRECTORIES:
         _directory(paths[name])
+    if _paths_overlap(paths["explosion_resources"], paths["source"]):
+        raise ValueError("Explosion resources must stay outside the source repository")
     for name in (*_TOOL_NAMES, "archive_lib", "zlib_lib", "lzma_lib"):
         _regular(paths[name])
     for name in _TOOL_NAMES:
@@ -1521,7 +1605,7 @@ def _native_cmake_options(paths):
                 MW3_VULKAN_HEADERS=paths["vulkan_headers"], GLSLANG=paths["glslang"], DXC=paths["dxc"],
                 LIBARCHIVE_INCLUDE=paths["archive_prefix"] / "include",
                 LIBARCHIVE_LIB=paths["archive_lib"], MW3_Z_LIB=paths["zlib_lib"],
-                MW3_LZMA_LIB=paths["lzma_lib"])
+                MW3_LZMA_LIB=paths["lzma_lib"], Freetype_ROOT=paths["freetype"])
 
 
 def _cache(path):
@@ -1604,7 +1688,7 @@ def _validate_edges(paths, environment, allowed_system, build, *, target="mw3"):
     if target != "mw3":
         allowed += (configured_source,)
     allowed += tuple(paths[name].parent for name in ("sdl3", "sdl3_ttf", "sdl3_sound") if name in paths)
-    allowed += tuple(paths[name] for name in ("archive_prefix", "vulkan_headers") if name in paths)
+    allowed += tuple(paths[name] for name in ("archive_prefix", "vulkan_headers", "freetype") if name in paths)
     library_search = (build, *( _directory(value) for value in environment["LIB"].split(";")))
     def path_allowed(path, *, directory=False):
         if directory and _unlinked(path).is_relative_to(build):
@@ -1782,6 +1866,7 @@ def produce(args):
     if os.name != "nt":
         raise ValueError("Owned native recipe requires Windows")
     paths = _recipe_paths(args)
+    runtime_version = _runtime_version(args.runtime_version)
     tools = {name: paths[name] for name in _TOOL_NAMES}
     bootstrap_profile, bootstrap_inputs = _native_bootstrap_inputs(paths["vs"])
     profile = next(item for item in _NATIVE_BOOTSTRAP_PROFILES if item["name"] == bootstrap_profile)
@@ -1792,10 +1877,13 @@ def produce(args):
     source_before = _source_identity(paths["source"], paths["git"], environment, args.commit)
     notices, components, inputs, distributions = _notice_inputs(paths, args.commit)
     from build_stock_headlights import build_catalog
+    import explosion_resources
     placement_json = paths["source"] / "games/mw3/headlights/original-mounts.json"
     binding_header = (paths["source"] /
         "runtime/mw3-re/src/frontend/core_critical/renderer/headlight_original_binding.hpp")
     stock_headlight_catalog = build_catalog(placement_json, binding_header)
+    explosion_inputs, explosion_generated = explosion_resources.collect_explosion_resources(
+        paths["explosion_resources"])
     if not 1 <= len(source_before["describe"]) <= 256:
         raise ValueError("Observed native version exceeds the bounded component index")
     components[0]["version"] = source_before["describe"]
@@ -1803,6 +1891,7 @@ def produce(args):
     inputs.update({"selected-bootstrap/" + name: path for name, path in bootstrap_inputs.items()})
     inputs["source/games/mw3/headlights/original-mounts.json"] = placement_json
     inputs["source/runtime/mw3-re/src/frontend/core_critical/renderer/headlight_original_binding.hpp"] = binding_header
+    inputs.update(explosion_inputs)
     inputs_before = _observe_inputs(inputs)
     with _producer_ownership():
         build = paths["build"]
@@ -1829,10 +1918,15 @@ def produce(args):
         source_after = _source_identity(paths["source"], paths["git"], environment, args.commit)
         tools_after = _tool_observations(tools, environment, build)
         inputs_after = _observe_inputs(inputs)
+        explosion_resources.verify_directory_layout(paths["explosion_resources"])
         if _native_bootstrap_inputs(paths["vs"])[0] != bootstrap_profile:
             raise ValueError("Native bootstrap profile changed across native build")
         if source_after != source_before or tools_after != tools_before or inputs_after != inputs_before:
             raise ValueError("Selected source/tool/dependency observations changed across native build")
+        for staged_relative, data in explosion_generated:
+            input_key = "explosion-resources/" + staged_relative.removeprefix(explosion_resources.STAGED_PREFIX)
+            if inputs_after[input_key] != dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()):
+                raise ValueError("Staged explosion resource bytes drifted from observed input")
         observation = dict(source=source_before, environment_policy=ENVIRONMENT_POLICY,
                            bootstrap_profile=bootstrap_profile,
                            toolchain_versions={name: environment[name] for name in
@@ -1845,6 +1939,11 @@ def produce(args):
                            inputs_pre=inputs_before, inputs_post=inputs_after, git_lookup=lookup,
                            indeo_helper=indeo_observation,
                            configured_dependencies=edges)
+        generated_files = (
+            ("resources/stock-headlights.bin", stock_headlight_catalog),
+            *explosion_generated,
+            ("metadata/runtime-version.txt", runtime_version.encode("ascii")),
+        )
         inventory = make_inventory(executable=executable,
             release_roots=[distributions["sdl3"][1], distributions["sdl3_ttf"][1],
                            distributions["sdl3_sound"][1]],
@@ -1852,8 +1951,10 @@ def produce(args):
             components=components, source_commit=args.commit, builder="mw3-re-recipe-v1",
             environment=environment, observation=observation,
             additional_images=((indeo_helper, "bin/mw3indeo.exe", "x86"),),
-            generated_files=(("resources/stock-headlights.bin", stock_headlight_catalog),),
-            capabilities=_source_capabilities(paths["source"]))
+            generated_files=generated_files,
+            capabilities=_source_capabilities(paths["source"], executable=executable,
+                                              generated_files=generated_files),
+            extra_input_roots=(paths["explosion_resources"],))
         for member in inventory.members:
             basename = Path(member.relative).name.lower()
             if member.relative.startswith("bin/") and basename not in (

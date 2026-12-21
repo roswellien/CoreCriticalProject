@@ -76,29 +76,34 @@ void ensure_range_backdrop(unsigned index, bool depth = true) {
     ensure_backdrop(set.backdrops.at(index), depth ? &set.depth : nullptr, 0);
 }
 
-void ensure_backdrop(RangeBackdrop &sky, Image *depth, VkImageUsageFlags depth_usage) {
+void ensure_backdrop_at(RangeBackdrop &sky, Image *depth, unsigned w, unsigned h,
+                        VkImageUsageFlags depth_usage,
+                        TargetFaultKind fault_kind = TargetFaultKind::backdrop) {
     if (!sky.color.image)
-        image(sky.color.image, sky.color.memory, sky.color.view, rw, rh, VK_FORMAT_R8G8B8A8_UNORM,
+        image(sky.color.image, sky.color.memory, sky.color.view, w, h, VK_FORMAT_R8G8B8A8_UNORM,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                   VK_IMAGE_USAGE_SAMPLED_BIT,
-              VK_IMAGE_ASPECT_COLOR_BIT);
+              VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, fault_kind);
     if (!depth || sky.framebuffer)
         return;
     if (!depth->image)
         image(depth->image, depth->memory, depth->view,
-              rw, rh, VK_FORMAT_D32_SFLOAT,
+              w, h, VK_FORMAT_D32_SFLOAT,
               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | depth_usage,
-              VK_IMAGE_ASPECT_DEPTH_BIT);
+              VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, fault_kind);
     const VkImageView views[]{sky.color.view, depth->view};
     VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     info.renderPass = renderPass;
     info.attachmentCount = 2;
     info.pAttachments = views;
-    info.width = rw;
-    info.height = rh;
+    info.width = w;
+    info.height = h;
     info.layers = 1;
-    check(f.vkCreateFramebuffer(device, &info, nullptr, &sky.framebuffer),
-          "range backdrop framebuffer");
+    create_target_framebuffer(info, sky.framebuffer, "range backdrop framebuffer");
+}
+
+void ensure_backdrop(RangeBackdrop &sky, Image *depth, VkImageUsageFlags depth_usage) {
+    ensure_backdrop_at(sky, depth, rw, rh, depth_usage, TargetFaultKind::backdrop);
 }
 
 unsigned range_backdrop(const Scene &scene, const Draw &draw) const {
@@ -150,7 +155,7 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
         return false;
     // The zoom window belongs to the same internal-resolution world image.
     // Promoting here would end the reduced phase before its scene is drawn.
-    const bool copy_reduced_world = !legacy_world_reconstruction_for_test_ &&
+    const bool copy_reduced_world =
         reduced_world_phase_ == ReducedWorldPhase::world && reduced_world_active;
     if (!copy_reduced_world)
         select_world_target(false, false);
@@ -167,7 +172,10 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
     check(f.vkResetCommandPool(device, commandPool, 0), "reset zoom backdrop pool");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxZoomBackdropCopy);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin zoom backdrop copy");
+    aux_trace.on_cmd_began(cmd);
     if (in_attachment_layout)
         barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -192,12 +200,16 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT);
-    check(f.vkEndCommandBuffer(cmd), "end zoom backdrop copy");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(aux_end_r);
+    check(aux_end_r, "end zoom backdrop copy");
     check(f.vkResetFences(device, 1, &fence), "reset zoom backdrop fence");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit zoom backdrop copy");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+          "submit zoom backdrop copy");
     scene_pending = true;
     sky.view = view;
     sky.resident = true;
@@ -262,7 +274,7 @@ void capture_range_backdrops(Scene &original, bool upload, bool readback) {
         return;
     // Capture the main sky at the size render_scene will use, so the world
     // and the zoom window that copies from it share one set of backdrops.
-    if (!legacy_world_reconstruction_for_test_ && worldColor.image &&
+    if (worldColor.image &&
         reduced_world_phase_ == ReducedWorldPhase::world && !readback &&
         (leading_full_clear(original) & 1)) {
         quality_world_dirty = false;

@@ -331,6 +331,24 @@ TEST(empty_camera_window_skips_drawing) {
   }
 }
 
+TEST(puffer_camera_restores_on_exception) {
+  CameraFixture fixture;
+  EXPECT(zcls::camera_set_fov_angles(&fixture.camera_node, 1.0f, 0.8f) == 0);
+  zcls::world_render_hooks().begin_scene = nullptr;
+  auto* before = zcls::puffer_step_camera();
+  zcls::world_render_hooks().puffers = [](void* ctx) {
+    EXPECT(zcls::puffer_step_camera() == &static_cast<CameraFixture*>(ctx)->camera_node);
+    throw 997;
+  };
+  try {
+    zcls::render_world(&fixture.camera_node, 0);
+    EXPECT(false);
+  } catch (int code) {
+    EXPECT(code == 997);
+    EXPECT(zcls::puffer_step_camera() == before);
+  }
+}
+
 TEST(default_visual_far_covers_only_full_viewport_fog) {
   CameraFixture fixture;
   VisualFarLogClockGuard clock_guard;

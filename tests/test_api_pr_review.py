@@ -309,15 +309,48 @@ class ApiPrReviewTests(unittest.TestCase):
                 self.assertIn(code, str(ctx.exception))
 
     def test_path_patch_ci(self):
-        self.assertEqual(validate_safe_path("src/a.py"), "src/a.py")
-        launcher_project = "tools/mw3-remaster-launcher/MW3RemasterLauncher.csproj"
-        self.assertEqual(validate_safe_path(launcher_project), launcher_project)
-        with self.assertRaises(domain.AutomationError):
-            validate_safe_path("src/Other.csproj")
+        for path in [
+            "src/a.py",
+            "tools/mw3-remaster-launcher/MW3RemasterLauncher.csproj",
+            "tools/mw3-remaster-launcher/installer.iss",
+            "tools/mw3-remaster-launcher-tests/LauncherChecks.csproj",
+            "website/wrangler.jsonc",
+            "services/mw3-directory/Server/DirectoryServer.csproj",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(validate_safe_path(path), path)
+
+        for path in [
+            "src/Other.csproj",
+            "DirectoryServer.csproj",
+            "services/Other/Server/DirectoryServer.csproj",
+            "services/mw3-directory/Server/Other.csproj",
+            "services/mw3-directory/Server/DirectoryServer.csprojx",
+            "services/mw3-directory/Tests/DirectoryChecks.csproj",
+            "services/mw3-directory/Server/DirectoryServer.csproj/../Other.csproj",
+            "services/mw3-directory/Server/DirectoryServer.csproj/Other.csproj",
+            "services/mw3-directory/Server/directoryServer.csproj",
+            "sub/services/mw3-directory/Server/DirectoryServer.csproj",
+            "services/mw3-directory/Server/../Server/DirectoryServer.csproj",
+            "wrangler.jsonc",
+            "other/wrangler.jsonc",
+            "sub/website/wrangler.jsonc",
+            "website/Wrangler.jsonc",
+            "website/other.jsonc",
+            "website/../website/wrangler.jsonc",
+            "src/installer.iss",
+            "src/LauncherChecks.csproj",
+            "tools/mw3-remaster-launcher/Other.iss",
+            "tools/mw3-remaster-launcher-tests/Other.csproj",
+            "/etc/passwd",
+            "a\\b.py",
+            "../x.py",
+            ".env",
+            "secret.key",
+        ]:
+            with self.subTest(path=path):
+                self.assertRaises(domain.AutomationError, validate_safe_path, path)
         self.assertEqual(parse_patch_lines(PATCH), frozenset({1, 2}))
-        for path in ["/etc/passwd", "a\\b.py", "../x.py", ".env", "secret.key"]:
-            with self.subTest(path=path), self.assertRaises(domain.AutomationError):
-                validate_safe_path(path)
 
         runs = [
             {
@@ -462,6 +495,35 @@ class ReviewLifecycleTests(unittest.TestCase):
             )
             for name in review.PROVIDERS
         }
+
+    def test_numbered_patch_lines(self):
+        patch = (
+            "@@ -1,2 +4,2 @@\n-deleted\n context\n+\n"
+            "@@ -9 +12 @@\n-old\n+42: text\n\\ No newline at end of file"
+        )
+        files = [{"filename": "src/a.py", "status": "modified", "patch": patch}]
+        packet, _, encoded, lines = review.build_review_packet(self.pull, files, 10)
+        self.assertEqual(
+            packet["changed_files"][0]["patch"],
+            "@@ -1,2 +4,2 @@\n-deleted\n4: context\n5:+\n"
+            "@@ -9 +12 @@\n-old\n12:+42: text\n\\ No newline at end of file",
+        )
+        self.assertEqual(lines["src/a.py"], frozenset({4, 5, 12}))
+        # A number embedded in source text must not authorize a citation.
+        finding = {**REVIEW["findings"][0], "line": 42}
+        with self.assertRaisesRegex(domain.AutomationError, "finding_line_not_in_patch"):
+            review.validate_review_output({**REVIEW, "findings": [finding]}, lines)
+        payload = encoded.decode()
+        self.assertEqual(review.build_openai_payload(MODEL, payload)["input"], payload)
+        mistral = review.build_mistral_payload(MODEL, payload)
+        self.assertEqual(mistral["messages"][1]["content"], payload)
+
+    def test_numbered_packet_overflow(self):
+        patch = "@@ -0,0 +1,20000 @@\n" + "\n".join(["+x"] * 20000)
+        files = [{"filename": "src/a.py", "status": "modified", "patch": patch}]
+        with self.assertRaisesRegex(domain.AutomationError, "review_packet_too_large"):
+            review.build_review_packet(self.pull, files, 10)
+        self.assertEqual(self.calls, [])
 
     def test_no_default_dollar_cap_and_bounded_large_packet(self):
         env = {}

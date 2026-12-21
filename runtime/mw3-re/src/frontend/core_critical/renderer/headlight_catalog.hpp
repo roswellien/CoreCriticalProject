@@ -15,6 +15,7 @@
 namespace mw34::headlights {
 
 inline constexpr unsigned stock_profile_limit = 18;
+inline constexpr unsigned replacement_profile_limit = 64;
 inline constexpr unsigned stock_id_limit = 19;
 inline constexpr unsigned elemental_stock_id = 7;
 
@@ -38,7 +39,8 @@ struct StockProfile {
 };
 
 template <typename Number, typename Text, typename Fail>
-inline std::vector<Lamp> read_lamps(Number number, Text text, Fail fail, bool donor) {
+inline std::vector<Lamp> read_lamps(Number number, Text text, Fail fail, bool donor,
+                                    bool replacement_catalog = false) {
     std::vector<Lamp> result;
     const unsigned count = number();
     if (count > 8) fail();
@@ -56,8 +58,14 @@ inline std::vector<Lamp> read_lamps(Number number, Text text, Fail fail, bool do
         for (unsigned char c : light.id)
             if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) fail();
         if (!light_ids.insert(light.id).second ||
-            (light.space != "guest_node" && light.space != "donor_bone") ||
-            (light.space == "donor_bone" && !donor)) fail();
+            (light.space != "guest_node" && light.space != "donor_bone" &&
+             light.space != "mesh_batch") ||
+            (light.space == "donor_bone" && !donor) ||
+            (light.space == "mesh_batch" && !(donor && replacement_catalog))) fail();
+        if (replacement_catalog && donor && light.space == "guest_node") fail();
+        if (light.space == "mesh_batch" &&
+            (light.attachment.size() > 3 ||
+             light.attachment.find_first_not_of("0123456789") != std::string::npos)) fail();
         for (unsigned char c : light.attachment)
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) fail();
@@ -103,26 +111,40 @@ inline std::vector<StockProfile> read_stock_catalog(std::istream &file) {
     };
     char magic[8];
     bytes(magic, 8);
-    if (std::memcmp(magic, "MWHDLT1\0", 8)) fail();
+    const bool replacement_catalog = std::memcmp(magic, "MWHDLT2\0", 8) == 0;
+    if (!replacement_catalog && std::memcmp(magic, "MWHDLT1\0", 8)) fail();
     const auto count = number();
-    if (count > stock_profile_limit) fail();
+    const auto limit = stock_profile_limit + (replacement_catalog ? replacement_profile_limit : 0);
+    if (count > limit) fail();
     std::vector<StockProfile> result;
+    std::set<std::pair<unsigned, std::string>> profile_keys;
+    unsigned replacement_count = 0;
     for (unsigned i = 0; i < count; ++i) {
         StockProfile profile;
         profile.stock_id = number();
         const unsigned kind = number();
         if (!is_valid_stock_id(profile.stock_id) || kind > 1 ||
-            (!result.empty() && profile.stock_id <= result.back().stock_id)) fail();
+            (!replacement_catalog && !result.empty() && profile.stock_id <= result.back().stock_id)) fail();
         profile.replacement = kind != 0;
+        if (profile.replacement && ++replacement_count > replacement_profile_limit) fail();
         profile.original_hash = required_text(64);
         if (profile.original_hash.size() != 64 || profile.original_hash.find_first_not_of("0123456789abcdef") != std::string::npos) fail();
         for (auto &mesh : profile.meshes) {
-            mesh = text(4096);
-            if (mesh.empty() == profile.replacement) fail();
+            mesh = text(replacement_catalog ? 64 : 4096);
+            if (!replacement_catalog && mesh.empty() == profile.replacement) fail();
+        }
+        if (replacement_catalog) {
+            const auto &mesh_hash = profile.meshes[0];
+            if (!profile.meshes[1].empty() ||
+                (profile.replacement &&
+                 (mesh_hash.size() != 64 || mesh_hash.find_first_not_of("0123456789abcdef") !=
+                                               std::string::npos)) ||
+                (!profile.replacement && !mesh_hash.empty()) ||
+                !profile_keys.emplace(profile.stock_id, mesh_hash).second) fail();
         }
         bytes(profile.identity.data(), unsigned(profile.identity.size()));
         if (std::all_of(profile.identity.begin(), profile.identity.end(), [](auto v) { return v == 0; })) fail();
-        profile.lamps = read_lamps(number, required_text, fail, profile.replacement);
+        profile.lamps = read_lamps(number, required_text, fail, profile.replacement, replacement_catalog);
         result.push_back(std::move(profile));
     }
     if (file.peek() != std::char_traits<char>::eof() || file.bad()) fail();

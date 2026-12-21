@@ -8,6 +8,16 @@ cc::geometry::Statistics geometry_statistics() const override {
 void note_cpu_model_geometry() override {
   ++geometry_statistics_.unsupported_models;
 }
+std::shared_ptr<const cc::geometry::DetailSlot>
+detailed_model_slot(const char *node_name, const float *positions, uint32_t position_count,
+                    uint32_t polygon_count, std::uintptr_t node_id) const override {
+  if (terrain_detail_.empty())
+    return {};
+  auto slot = terrain_detail_.find(node_name, positions, position_count, polygon_count, node_id);
+  if (slot)
+    ++terrain_detail_models_;
+  return slot;
+}
 
 void measure_native_terrain(const cc::geometry::Resource &source,
                             float near_plane, float far_plane,
@@ -91,7 +101,9 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                       const cc::geometry::Fog &fog) override {
   VisualFloatScope preserve;
   validate_damage_tint(context);
-  if (geometry_mode_ == cc::geometry::Mode::legacy)
+  const bool detail_on_gpu_models =
+      context.draw_only_detail && renderer_ && renderer_->gpu_models();
+  if (geometry_mode_ == cc::geometry::Mode::legacy && !detail_on_gpu_models)
     return cc::geometry::Submission::unsupported;
   // Prepared replacements must retain their selected visual until their
   // deformation path joins this same early boundary in the next slice.
@@ -125,8 +137,10 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   if (lighting_.enabled && measuring_terrain_albedo())
     measure_native_terrain(*source, std::max(context.near_z, context.clip_near),
                            context.far_z, materials, camera, world);
+  const auto headlight_lenses = capture_headlight_lenses(context);
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
-    emit_reference_geometry(*source, materials, context, camera, world, fog, admissions);
+    emit_reference_geometry(*source, materials, context, camera, world, fog, admissions, true,
+                            headlight_lenses);
     ++geometry_statistics_.submitted_models;
     return cc::geometry::Submission::submitted;
   }
@@ -201,6 +215,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     draw.push.mode[3] = 0x80000000U; // Modern two-sided normal orientation.
     draw.scissor = producer_scissor();
     apply_fixture_observation(draw, capture_fixture_range(*source, context, range, material.texture));
+    if ((material.color >> 24) == 255)
+      apply_headlight_lens_payload(draw, headlight_lenses);
     scene_.order.push_back({false, unsigned(scene_.draws.size())});
     scene_.draws.push_back(std::move(draw));
   }

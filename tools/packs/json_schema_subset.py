@@ -23,6 +23,7 @@ CHECKED_KEYWORDS = {
     "required",
     "properties",
     "additionalProperties",
+    "dependentSchemas",
     "items",
     "pattern",
     "minLength",
@@ -239,6 +240,10 @@ def _check_object(
     for name in schema.get("required", []):
         if name not in value:
             report("required", f"missing {name}")
+    dependent_schemas = schema.get("dependentSchemas", {})
+    for key, dependent_schema in dependent_schemas.items():
+        if key in value:
+            _check(value, dependent_schema, root_schema, path, violations)
     known_properties = schema.get("properties", {})
     additional = schema.get("additionalProperties", True)
     for name, member in value.items():

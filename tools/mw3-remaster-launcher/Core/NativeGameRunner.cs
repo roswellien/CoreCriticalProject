@@ -30,6 +30,9 @@ public sealed class NativeGameRunner
     public const string RuntimeFolder = "NativePreview";
     public const string PlannerFolder = "Planner";
 
+    public const string ModularExtraArgumentsRefusal =
+        "Turn off the MW3-RE modular content profile before running an AI Arena match or replay.";
+
     public static bool UsesBundledMw3Re(string applicationDirectory)
     {
         var marker = Path.Combine(applicationDirectory, "launcher-installation.json");
@@ -144,12 +147,8 @@ public sealed class NativeGameRunner
         _ => throw new InvalidOperationException("Choose a supported window mode.")
     };
 
-    /// <summary>The installed MW3-RE runtime folder, or null when this install has none.</summary>
-    public string? FindRuntimeRoot()
-    {
-        var root = Path.Combine(_basePath, RuntimeFolder);
-        return File.Exists(Path.Combine(root, "runtime.json")) ? root : null;
-    }
+    /// <summary>The active verified MW3-RE runtime folder, or the bundled one when no update is active.</summary>
+    public string? FindRuntimeRoot() => Mw3ReUpdateLayout.ResolveRuntimeRoot(_basePath, _dataRoot, gateHeld: false);
 
     public string FindPlannerPython()
     {
@@ -184,7 +183,11 @@ public sealed class NativeGameRunner
     }
 
     /// <summary>Split the enabled packs into the two kinds the native runtime reads.</summary>
-    public static (List<string> Models, List<string> Environments) SelectPreviewPacks(IEnumerable<string> activeModDirs)
+    public static (List<string> Models, List<string> Environments) SelectPreviewPacks(IEnumerable<string> activeModDirs) =>
+        SelectPreviewPacks(activeModDirs, null);
+
+    public static (List<string> Models, List<string> Environments) SelectPreviewPacks(
+        IEnumerable<string> activeModDirs, List<string>? scenery)
     {
         var models = new List<string>();
         var environments = new List<string>();
@@ -207,6 +210,7 @@ public sealed class NativeGameRunner
             if (manifest.SchemaVersion != 2) continue;
             if (manifest.NativePayload?.Profile == "prepared-native-v1") models.Add(root);
             else if (manifest.NativePayload?.Profile == "prepared-environment-v1") environments.Add(root);
+            else if (manifest.NativePayload?.Profile == "prepared-scenery-v1") scenery?.Add(root);
         }
         return (models, environments);
     }
@@ -371,7 +375,8 @@ public sealed class NativeGameRunner
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
         Mw3ReRuntimeContract contract, int drawDistance, IReadOnlyList<string> models,
         IReadOnlyList<string> environments, string? headlightBindings,
-        IReadOnlyList<string>? uiPacks = null, IReadOnlyList<string>? skinPacks = null)
+        IReadOnlyList<string>? uiPacks = null, IReadOnlyList<string>? skinPacks = null,
+        IReadOnlyList<string>? sceneryPacks = null)
     {
         var selectedUiPacks = uiPacks ?? Array.Empty<string>();
         if (settings.MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
@@ -401,6 +406,7 @@ public sealed class NativeGameRunner
                 ModelPacks = models,
                 SkinPacks = skinPacks ?? Array.Empty<string>(),
                 EnvironmentPacks = environments,
+                SceneryPacks = sceneryPacks ?? Array.Empty<string>(),
                 UiPacks = selectedUiPacks,
                 // The launcher has no HUD setting; UI artwork needs this HUD, otherwise the
                 // runtime profile's saved cc_hud and cc_hud_text settings must apply.
@@ -418,7 +424,14 @@ public sealed class NativeGameRunner
                 // An older runtime refuses the unknown flag, so send the level only when declared.
                 MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null,
                 // Same reason: an older runtime would refuse --cc-missile-exhaust.
-                MissileExhaust = contract.SupportsMissileExhaust ? settings.MissileExhaust : null
+                MissileExhaust = contract.SupportsMissileExhaust ? settings.MissileExhaust : null,
+                EnhancedExplosions = settings.EnhancedExplosions,
+                SupportsEnhancedExplosions = contract.SupportsEnhancedExplosions,
+                BlastSheets = contract.FindVerifiedBlastSheetsDirectory(),
+                WorldRain = settings.WorldRain,
+                SupportsWorldRain = contract.SupportsWorldRain,
+                CanopyDrops = settings.CanopyDrops,
+                SupportsCanopyDrops = contract.SupportsCanopyDrops
             }
         };
     }
@@ -554,8 +567,7 @@ public sealed class NativeGameRunner
             // fixed argument list and cannot accept arena or replay flags.
             if (extraArguments is { Count: > 0 })
             {
-                throw new InvalidOperationException(
-                    "Turn off the MW3-RE modular content profile before running an AI Arena match or replay.");
+                throw new InvalidOperationException(ModularExtraArgumentsRefusal);
             }
             LastRuntimeVersion = DescribeExternalRuntimeVersion(settings.ModularRuntimeExecutable);
             var profileProcess = ModProfiles.Launch(settings, validation.GameDirectory, _dataRoot, log,
@@ -564,19 +576,23 @@ public sealed class NativeGameRunner
         }
 
         log("Startup: Verifying native runtime...");
-        var root = RequireBundledMw3Re();
-        var contract = Mw3ReRuntimeContract.ReadStructure(root);
+        // Launch already holds GameUpdateGate; take one guarded selection snapshot without re-acquiring it.
+        var resolved = Mw3ReUpdateLayout.ResolveForLaunch(_basePath, _dataRoot);
+        var planner = Path.Combine(_basePath, PlannerFolder, "mw3_re_launch.py");
+        if (!File.Exists(planner))
+            throw new FileNotFoundException("The MW3-RE planner is missing. Repair the Core Critical installation.", planner);
+        var contract = resolved.Contract;
         LastRuntimeVersion = PlaytestDiagnostics.FormatRuntimeVersion(contract);
         var controllerProfile = new ControllerProfiles(_dataRoot).Load();
         if (controllerProfile.Enabled && !contract.SupportsControllerProfiles)
             throw new InvalidOperationException("The installed MW3-RE runtime does not support controller profiles.");
         var launchControls = ReadLaunchControls(contract, _dataRoot, settings);
-        var planner = Path.Combine(_basePath, PlannerFolder, "mw3_re_launch.py");
         var python = FindPlannerPython();
 
         var drawDistance = PreviewDrawDistance(settings.DrawDistance, out _);
         var activePacks = activeModDirs.ToList();
-        var (models, environments) = SelectPreviewPacks(activePacks);
+        var scenery = new List<string>();
+        var (models, environments) = SelectPreviewPacks(activePacks, scenery);
         var uiPacks = SelectUiPacks(activePacks, log);
         var skinPacks = SelectSkinPacks(activePacks, log);
         var writeDirectory = StandardWriteDirectory(_dataRoot);
@@ -584,7 +600,7 @@ public sealed class NativeGameRunner
         var (inputBindings, headlightBindings) = PrepareLaunchControls(launchControls, _dataRoot,
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
-            environments, headlightBindings, uiPacks, skinPacks);
+            environments, headlightBindings, uiPacks, skinPacks, scenery);
         if (!contract.SupportsMechNormalMaps)
             log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
         if (!contract.SupportsMissileExhaust)
@@ -673,6 +689,7 @@ public sealed class NativeGameRunner
             CreateNoWindow = true
         };
         ApplyCacheEnvironment(start, plan.RootElement);
+        if (scenery.Count > 0) start.Environment.Remove("MW34_SCENERY_PLACEHOLDER");
         // The launcher can show the captured crash and offer a report after the process exits.
         start.Environment["MW3_LAUNCHER_WATCHES"] = "1";
         if (extraArguments is { Count: > 0 })

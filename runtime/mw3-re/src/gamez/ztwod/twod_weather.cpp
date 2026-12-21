@@ -28,7 +28,6 @@ WeatherState g_state;
 bool g_hold_tint_until_step = false;
 // [0x0072f348]: a Direct3D device (the draw functions' own test).
 bool hardware() { return zrndr::device_fog().active != 0; }
-int32_t rnd() { return g_hooks.rand ? g_hooks.rand() : crt::msvc_rand(); }
 const Rect* screen_rect() {
   static Rect r;
   if (g_hooks.screen_rect) return g_hooks.screen_rect();
@@ -44,7 +43,8 @@ WeatherState& weather_state() { return g_state; }
 // 16-bit colours and an alpha plane (type 0xb, +9 |= 0x20), its record clamped
 // both ways. FIX (A): the planes are zeroed (malloc'd in the exe, and only the
 // first row is ever written, by the draw).
-Weather::Weather(int32_t particles) : ManagerObject(0, 0) {
+Weather::Weather(int32_t particles, std::optional<uint32_t> private_seed)
+    : ManagerObject(0, 0), private_rand_(private_seed) {
   capacity = count = particles;
   streaks.assign(static_cast<size_t>(particles > 0 ? particles : 0), WeatherStreak{});
   pos[0].assign(static_cast<size_t>(particles > 0 ? 3 * particles : 0), 0.0f);
@@ -73,6 +73,14 @@ Weather::~Weather() {
   }
   delete image;  // 0x00517b10
   image = nullptr;
+}
+
+int32_t Weather::rnd() {
+  if (private_rand_) {
+    *private_rand_ = *private_rand_ * 214013u + 2531011u;
+    return static_cast<int32_t>((*private_rand_ >> 16) & 0x7fffu);
+  }
+  return g_hooks.rand ? g_hooks.rand() : crt::msvc_rand();
 }
 
 // Mech3.exe 1.2 @ 0x005a56e0. Depth 0.5..1; x and y -1..0.5, either one below
@@ -136,6 +144,11 @@ bool inside(int32_t n, const Rect* r) {
 // (16 texels of the first row, alpha i x 255 / 16), then each streak as a
 // quad its second edge a pixel along x (wider than tall) or y, white-textured, priority 1;
 // those reaching outside the rect are skipped.
+void Rain::draw_in_rect() {
+  if (g_hooks.rain_replaced && g_hooks.rain_replaced()) return;
+  Weather::draw_in_rect();
+}
+
 void Weather::draw_in_rect() {
   if (!hardware()) return;
   const bool locked = zvid::surfaces().back.locked != 0;  // 0x00576d70
@@ -174,7 +187,7 @@ void Weather::draw_in_rect() {
 }
 
 // Mech3.exe 1.2 @ 0x005a60a0
-Rain::Rain(int32_t particles) : Weather(particles) {
+Rain::Rain(int32_t particles, std::optional<uint32_t> private_seed) : Weather(particles, private_seed) {
   x8c = 1;
   x90 = 20.0f;
   x94 = 400.0f;
@@ -271,7 +284,8 @@ void Weather::project(int32_t i, const WeatherMotion& m, float& k1) {
 void Rain::update(float dt) {
   if (flags & kHidden) return;
   WeatherMotion m;
-  if (!motion(dt, g_state.rain, m)) return;
+  WeatherClock& clock = has_private_seed() ? private_clock_ : g_state.rain;
+  if (!motion(dt, clock, m)) return;
   for (int32_t i = 0; i < count; ++i) {
     float k1;
     project(i, m, k1);
@@ -311,11 +325,16 @@ void Snow::update(float dt) {
   std::swap(cur, next);
 }
 
-// Mech3.exe 1.2 @ 0x005a4590: the tint added hidden (vt+0x64) and the
-// layer active. The five texts it adds after the tint are not ported.
+// Mech3.exe 1.2 @ 0x005a4590: the tint and the five waves added hidden
+// (vt+0x64) and the layer active.
 WeatherLayer::WeatherLayer() {
   add(&tint);
   tint.hide();
+  for (Ripple& w : waves) {
+    add(&w);
+    w.hide();
+  }
+  wave_count = 0;
   set_active(1);
 }
 
@@ -347,14 +366,25 @@ void weather_tint_step_begin() {
   if (g_hold_tint_until_step) g_layer.tint.hide();
 }
 
+// Mech3.exe 1.2 @ 0x005a6760 -> 0x005a6650
+void weather_wave(int32_t x, int32_t y, int32_t inner, int32_t outer, int32_t amplitude, float wavelength, float phase) {
+  Ripple& w = g_layer.waves[g_layer.wave_count];
+  if (g_layer.wave_count < 4) ++g_layer.wave_count;
+  w.place(x, y, inner, outer, amplitude, wavelength, phase);
+  w.show_for(0.0f);
+}
+
 // Mech3.exe 1.2 @ 0x005a6790 -> 0x005a66b0
 void weather_rect(int32_t i, const Rect* r) {
   if (i < 2) g_layer.rects[i] = r;
 }
 
-// Mech3.exe 1.2 @ 0x005a67c0 -> 0x005a6600: the layer's update (0x0059fd20);
-// its +0x1ec (the timed texts' count) cleared, not ported here.
-void weather_tick(float dt) { g_layer.update(dt); }
+// Mech3.exe 1.2 @ 0x005a67c0 -> 0x005a6600: the layer's update (0x0059fd20),
+// then this frame's waves counted from 0 again.
+void weather_tick(float dt) {
+  g_layer.update(dt);
+  g_layer.wave_count = 0;
+}
 
 // Ours (#781): draw visible weather objects over their existing frozen streak
 // buffers without advancing WeatherClock, calling motion()/reset()/swap(), or

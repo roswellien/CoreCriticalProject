@@ -25,6 +25,7 @@
 #include "gamez/zclass/object3d.h"
 #include "gamez/zerror/zerr.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmodel/gmod_cockpit.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
@@ -482,8 +483,14 @@ int32_t render_object3d(Node* node, int32_t mode) {
       visible = zmod::hidden_surface(nf(node, 0x64), *nf(node, 0x70));
     if (visible) {
       node->set_flags(node->flags() | kDrawn);
-      draw_model_of(node, mask);
-      draw_children(node, mask);
+      // Ours (#971): a pack's HD cockpit replaces the whole native cockpit
+      // subtree. The root's world matrix is on top of the stack here: pushed
+      // above, or the parent's when data flag 8 (identity local) pushed none,
+      // which is then the same matrix.
+      if (!zmod::draw_prepared_cockpit(*node)) {
+        draw_model_of(node, mask);
+        draw_children(node, mask);
+      }
     }
     if (caster) zmod::set_shadows(saved_shadows);
     if (overlay) g_walk.overlay = 0, zmod::set_overlay(0);
@@ -1739,6 +1746,8 @@ namespace {
 // The cameras render_world drew since rendered_cameras() was last emptied,
 // in the order first drawn (#485: camera_prepare's).
 std::vector<Node*> g_rendered_cameras;
+// Ours (#997): the camera whose puffer step is running (puffer_step_camera).
+Node* g_puffer_step_camera = nullptr;
 
 // Part of 0x004f7030: the zones the scene walk starts from. The camera's own
 // list (+0x1e4) while it has one set (+0x1e0, zone mode 1), else the ground's
@@ -1788,6 +1797,8 @@ void camera_prepare(Node* camera_node) {
 // Mech3.exe 1.2 @ 0x004f7030 (ECX camera node, EDX: after the flush, 0x005a67c0).
 // The Direct3D frame's 3D part: LoD scale, lights, camera, horizon,
 // viewport, zones, then the scene walk between BeginScene and EndScene.
+Node* puffer_step_camera() { return g_puffer_step_camera; }
+
 int render_world(Node* camera_node, int32_t after) {
   if (skip_camera_with_empty_window(camera_node)) return 0;
   // Ours (#781): a frozen photo frame does not add to the rendered-camera list.
@@ -1836,7 +1847,14 @@ int render_world(Node* camera_node, int32_t after) {
     const WalkSkyScope sky_scope(g_walk.camera);
     render_scene(world, camera_node, g_walk.camera);
   }
-  if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
+  if (g_hooks.puffers) {
+    struct RestoreCamera {
+      Node* previous;
+      ~RestoreCamera() { g_puffer_step_camera = previous; }
+    } restore_camera{g_puffer_step_camera};
+    g_puffer_step_camera = camera_node;
+    g_hooks.puffers(g_hooks.ctx);
+  }
   const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();
   zmth::pop();
@@ -1933,5 +1951,68 @@ void shadow_lod(Node* node) {
   shadow_model_morphed(node);
   shadow_children(node);
 }
+
+// The script engine's camera commands and getters (docs/interp.md, The commands the shipped scripts never use):
+// ported for preservation, the engine's entries left null.
+
+// Mech3.exe 1.2 @ 0x004f32a0 (ECX on, stack the distance): the walk's dynamic LoD and its frame time to hold, 1 over
+// the distance (0: 0.04).
+void camera_set_dynamic_lod(int32_t on, float distance) {
+  SceneWalk& w = scene_walk();
+  w.lod_target = distance == 0.0f ? 0.04f : 1.0f / distance;
+  w.lod_dynamic = on;
+}
+
+// Mech3.exe 1.2 @ 0x004f3550 (ECX on)
+int camera_set_object_hse_test(int32_t on) {
+  scene_walk().hidden_surface = on;
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f39d0: the place set (+0x14), or with +0x10 bit 1 the world one (+0xa4).
+int camera_get_translate(Node* node, float* x, float* y, float* z) {
+  if (int r = check_class(node, 1, kFile, 0x562)) return r;
+  Camera* c = cam_of(node);
+  const float* p = c->floats((c->get<uint32_t>(0x10) & 2) ? 0xa4 : 0x14);
+  *x = p[0], *y = p[1], *z = p[2];
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f3b00
+int camera_get_clip(Node* node, float* near_clip, float* far_clip) {
+  if (int r = check_class(node, 1, kFile, 0x5f0)) return r;
+  Camera* c = cam_of(node);
+  *near_clip = c->get<float>(0xb0), *far_clip = c->get<float>(0xb4);
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f3d00: camera_set_fov's two factors (+0xd8, +0xdc).
+int camera_get_fov(Node* node, float* h, float* v) {
+  if (int r = check_class(node, 1, kFile, 0x64f)) return r;
+  Camera* c = cam_of(node);
+  *h = c->get<float>(0xd8), *v = c->get<float>(0xdc);
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f3f70: camera_set_lod_scale's factor (+0xd0).
+int camera_get_lod_scale(Node* node, float* f) {
+  if (int r = check_class(node, 1, kFile, 0x6ca)) return r;
+  *f = cam_of(node)->get<float>(0xd0);
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f6c70 (ECX out): the walk's zone list as drawn (0x0060bb98) for the developer lines
+// (0x0040fb82's); ported for preservation.
+int camera_walk_zone(uint32_t* out) {
+  *out = scene_walk().zone;
+  return 0;
+}
+
+int32_t& camera_unread_word() {
+  static int32_t word = 0;  // 0x005ea53c
+  return word;
+}
+// Mech3.exe 1.2 @ 0x004f3540
+void camera_set_unread_word(int32_t v) { camera_unread_word() = v; }
 
 }  // namespace zcls

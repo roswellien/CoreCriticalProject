@@ -9,6 +9,10 @@ layer's rect and tick), the program's wiring in `src/mech3/app_mission.cpp`
 original file is unknown: the functions sit between `zTwoD\twod_wintext.cpp`
 and `zEntity\zent_init.cpp` (0x005a5310..0x005a6860).
 
+With the Core Critical Vulkan renderer and `--cc-world-rain 1` (an optional
+layer, off by default) the rain is drawn in the world instead, with splashes
+(world-rain.md); the original rain below still updates but is not drawn then.
+
 Shipped: RAIN in c4 (m2, m3, ia, mp; 100 particles, colour 128 128 172,
 gravity 3, wind 0 at 0.2, alpha_gradient 0.5 0), t1 m1..m4 (60, grey 165,
 gravity 0.8, wind 0.1) and c3 mp2 only; SNOW in c4b m4 and m6.
@@ -50,7 +54,7 @@ draw_software / draw_hardware / draw_doubled): after the world's tick,
 0x005a6790(0, rect) sets the layer's first rect (the render rect, or the
 window's in the hardware path; 0x005a66b0, slots 0 and 1 only), the 3D lock
 0x00576d00, then 0x005a67c0(dt), which ticks the layer (0x005a6600 ->
-Layer::update 0x0059fd20, then clears its timed texts' count +0x1ec).
+Layer::update 0x0059fd20, then clears this frame's screen wave count +0x1ec).
 
 The camera draw 0x004f7030 would tick the layer too after its flush when
 EDX is not 0 (`camera.h` after_scene), but its one caller (0x0044337c)
@@ -59,10 +63,12 @@ passes 0.
 The layer [0x00736328] is the render overlay (0x005a4590, built at static
 init by 0x005a6700): a Layer, active from the start, holding an object of
 its own at +0x28 (vtable 0x005d0290: the screen tint, anim-run.md) and five
-0x4c-byte texts at +0x70 (0x005a53e0), all hidden; its +0x18..+0x24 are the
-2D text target. The rects, the tick and the tint are ported (`WeatherLayer`,
-`ScreenTint`); the texts are not. The tint and the weather share the draw
-0x005a5360 (`ManagerObject`, ours), and the tint is first in the list.
+0x4c-byte screen waves at +0x70 (Ripples, vtable 0x005d04a8, 0x005a53e0, the
+main menu's ripple class; the animations' event 37, anim-run.md), all
+hidden; its +0x18..+0x24 are the 2D text target. The rects, the tick, the
+tint and the waves are ported (`WeatherLayer`, `ScreenTint`, `Ripple`).
+They all share the draw 0x005a5360 (`ManagerObject`, ours), and the tint is
+first in the list.
 
 The rain's update 0x005a6110, unless hidden:
 

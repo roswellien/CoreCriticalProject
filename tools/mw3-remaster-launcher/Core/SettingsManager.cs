@@ -43,6 +43,12 @@ namespace MW3RemasterLauncher.Core
         // Flames, nozzle glow and sun-shaded smoke trails on flying missiles (#895). On by
         // default, matching the runtime; settings saved before this option load as on.
         public bool MissileExhaust { get; set; } = true;
+        // Opt-in enhanced explosions with flipbook blast sheets (#1049, #1050). Default off.
+        public bool EnhancedExplosions { get; set; } = false;
+        // Opt-in world weather (rain, puddles and reflections) (#1039, #1049). Default off.
+        public bool WorldRain { get; set; } = false;
+        // Opt-in cockpit canopy raindrops when world weather is enabled (#1039, #1049). Default off.
+        public bool CanopyDrops { get; set; } = false;
         // Remembers full environment pack hashes under the profile's cache folder so the next
         // launch skips re-hashing unchanged packs. Off (or MW3_DISK_CACHE=0) hashes every start.
         public bool LoadCache { get; set; } = true;

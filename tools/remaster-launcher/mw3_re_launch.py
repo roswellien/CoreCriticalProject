@@ -11,6 +11,7 @@ import json
 import math
 import re
 import struct
+import tempfile
 
 
 _FIELDS = frozenset({
@@ -29,10 +30,24 @@ _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 _MAX_PREVIEW_PACKS = 64
 _MAX_REGISTRY_MODELS = 256
 _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text", "geometry", "model_packs",
-                             "environment_packs", "ui_packs", "skin_packs", "dynamic_lighting", "shadows",
+                             "environment_packs", "ui_packs", "skin_packs", "scenery_packs", "dynamic_lighting", "shadows",
                              "headlights", "water_detail", "cloud_detail", "mech_normal_maps",
                              "missile_exhaust", "headlight_bindings", "stock_effect_catalog",
-                             "stock_headlight_catalog"})
+                             "stock_headlight_catalog", "replacement_headlights",
+                             "enhanced_explosions", "supports_enhanced_explosions", "blast_sheets",
+                             "world_rain", "supports_world_rain",
+                             "canopy_drops", "supports_canopy_drops"})
+_BLAST_SHEET_FILES = (
+    "dust_burst.mw3h",
+    "fireball_dome.mw3h",
+    "fireball_radial.mw3h",
+    "flames_burning.mw3h",
+    "reactor_mushroom.mw3h",
+    "smoke_billow.mw3h",
+    "smoke_wisp.mw3h",
+)
+_MAX_BLAST_SHEETS_DECODED_BYTES = 256 * 1024 * 1024
+_MWFX1_MIN_LIFETIME = struct.unpack("<f", struct.pack("<f", 0.01))[0]
 # The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
 _PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
@@ -449,14 +464,25 @@ def _check_depth(text, limit=_MAX_JSON_DEPTH):
             depth -= 1
 
 
-def _read_pack_json(path):
+def _read_pack_json(path, pin=None):
     """Read one small pack manifest/registry, rejecting duplicates and non-finite numbers."""
     path = Path(path)
     if not path.is_file():
         raise ValueError(f"Pack file is missing: {path}")
     if path.stat().st_size > _MAX_MANIFEST_BYTES:
         raise ValueError(f"Pack file is too large: {path}")
-    text = path.read_text(encoding="utf-8-sig")
+    with path.open("rb") as stream:
+        data = stream.read(_MAX_MANIFEST_BYTES + 1)
+    if len(data) > _MAX_MANIFEST_BYTES:
+        raise ValueError(f"Pack file is too large: {path}")
+    if pin is not None and (type(pin) is not dict or type(pin.get("bytes")) is not int
+                            or pin["bytes"] != len(data)
+                            or pin.get("sha256") != hashlib.sha256(data).hexdigest()):
+        raise ValueError(f"Pack registry fails integrity check: {path}")
+    return _decode_pack_json(data.decode("utf-8-sig"), path)
+
+
+def _decode_pack_json(text, path):
     _check_depth(text)
 
     def unique_object(pairs):
@@ -501,7 +527,89 @@ def _pack_payload(root, profile):
     return manifest, payload
 
 
-def _model_pack_arguments(root, taken=None):
+def verify_scenery_pack(root, host):
+    """Admit the manifest and registry; native admission verifies each resource."""
+    from content_capabilities import require
+
+    manifest, payload = _pack_payload(root, "prepared-scenery-v1")
+    ident = manifest.get("id", str(root))
+    require(host, payload, ident)
+    registry = "scenery/scenery.json"
+    if (manifest.get("schema_version") != 2 or manifest.get("game_id") != "mw3"
+            or payload.get("registry") != registry or payload.get("path_base") != "pack-root"):
+        raise ValueError(f"Invalid scenery pack contract: {ident}")
+    path = Path(_pack_member(root, registry))
+    files = manifest.get("files")
+    pin = files.get(registry) if isinstance(files, dict) and len(files) <= 256 else None
+    length = path.stat().st_size
+    if (not isinstance(pin, dict) or length > 256 * 1024
+            or type(pin.get("bytes")) is not int or pin["bytes"] != length):
+        raise ValueError(f"Invalid scenery registry size: {ident}")
+    with path.open("rb") as stream:
+        data = stream.read(256 * 1024 + 1)
+    digest = pin.get("sha256")
+    if len(data) != length or not isinstance(digest, str) or hashlib.sha256(data).hexdigest() != digest.lower():
+        raise ValueError(f"Scenery registry digest mismatch: {ident}")
+    _validate_scenery_registry(_decode_pack_json(data.decode("utf-8-sig"), path), files, ident)
+
+
+def _validate_scenery_registry(registry, files, ident):
+    def integer(value, maximum):
+        return type(value) is int and 0 <= value <= maximum
+
+    def member(value):
+        if (not isinstance(value, str) or len(value) > 160 or
+                not all(re.fullmatch(r"[a-z0-9_.-]+", part) and not part.endswith(".")
+                        for part in value.split("/"))):
+            return False
+        pin = files.get(value)
+        return (isinstance(pin, dict) and integer(pin.get("bytes"), 4 * 1024 * 1024) and
+                isinstance(pin.get("sha256"), str) and re.fullmatch(r"[0-9a-fA-F]{64}", pin["sha256"]))
+
+    if (not isinstance(registry, dict) or type(registry.get("version")) is not int
+            or registry["version"] != 1):
+        raise ValueError(f"Unsupported scenery registry version: {ident}")
+    archive, resources, placements = (registry.get(key) for key in ("archive", "resources", "placements"))
+    if (not isinstance(archive, dict) or archive.get("member") != "zbd/c1/gamez.zbd"
+            or not integer(archive.get("bytes"), 512 * 1024 * 1024) or not archive["bytes"]
+            or not isinstance(archive.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"])
+            or not isinstance(resources, list) or len(resources) > 77
+            or not isinstance(placements, list) or len(placements) > 32):
+        raise ValueError(f"Invalid scenery registry: {ident}")
+    for resource in resources:
+        if not isinstance(resource, dict) or not all(member(resource.get(key)) for key in ("mesh", "textures")):
+            raise ValueError(f"Undeclared or invalid scenery resource: {ident}")
+    # Native admission diagnoses malformed placements and keeps other trees eligible.
+
+
+def _pack_replacement_profile(manifest, payload, model, mesh_member, mesh_path):
+    if "replacement_headlights" not in model:
+        return None
+    mounts = model["replacement_headlights"]
+    if type(mounts) is not dict or set(mounts) != {"mesh_sha256", "lamps"}:
+        raise ValueError("Invalid replacement headlight fields")
+    digest, lamps = mounts["mesh_sha256"], mounts["lamps"]
+    if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid replacement headlight mesh hash")
+    if type(lamps) is not list or not 1 <= len(lamps) <= 8:
+        raise ValueError("Invalid replacement headlight count")
+    capabilities = payload.get("required_capabilities")
+    version = capabilities.get("mech-headlights") if type(capabilities) is dict else None
+    if type(version) is not int or version != 2:
+        raise ValueError("Replacement headlights require mech-headlights version 2")
+    files = manifest.get("files")
+    pin = files.get(mesh_member) if type(files) is dict else None
+    size = pin.get("bytes") if type(pin) is dict else None
+    if (type(size) is not int or not 0 < size <= _NATIVE_FILE_LIMIT
+            or pin.get("sha256") != digest or Path(mesh_path).stat().st_size != size):
+        raise ValueError("Replacement headlight mesh does not match the pack declaration")
+    with Path(mesh_path).open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("Replacement headlight mesh fails integrity check")
+    return {"chassis": model["id"], "mesh_sha256": digest, "lamps": lamps}
+
+
+def _model_pack_arguments(root, taken=None, replacement_profiles=None):
     """Turn a prepared-native-v1 mech pack into prepared-model CLI arguments.
 
     `taken` maps each chassis already supplied by an earlier enabled pack to that pack's root. Such a
@@ -515,10 +623,20 @@ def _model_pack_arguments(root, taken=None):
     Optional BWSFM1 sidecars use MW34_<ID>[_LOD1]_SURFACE_MATERIALS keys.
     Alternative liveries preserve the retail B-H indices at both levels of detail.
     """
-    _, payload = _pack_payload(root, "prepared-native-v1")
+    manifest, payload = _pack_payload(root, "prepared-native-v1")
     if payload.get("path_base") != "pack-root":
         raise ValueError(f"Mech pack paths must be relative to the pack root: {root}")
-    registry = _read_pack_json(_pack_member(root, payload.get("registry")))
+    registry_name = payload.get("registry")
+    registry_path = _pack_member(root, registry_name)
+    registry = _read_pack_json(registry_path)
+    if replacement_profiles is not None and isinstance(registry, dict):
+        declarations = registry.get("models")
+        if isinstance(declarations, list) and any(
+            isinstance(row, dict) and "replacement_headlights" in row for row in declarations
+        ):
+            pins = manifest.get("files")
+            pin = pins.get(registry_name, {}) if isinstance(pins, dict) else {}
+            registry = _read_pack_json(registry_path, pin)
     models = registry.get("models") if type(registry) is dict else None
     if type(models) is not list or len(models) > _MAX_REGISTRY_MODELS:
         raise ValueError(f"Invalid mech pack registry: {root}")
@@ -555,8 +673,12 @@ def _model_pack_arguments(root, taken=None):
                         "reason": "surface-material sidecar requires its matching mesh and textures",
                     })
                 continue
-            arguments += ["--cc-model", chassis, str(level), _pack_member(root, mesh),
-                          _pack_member(root, textures)]
+            mesh_path = _pack_member(root, mesh)
+            arguments += ["--cc-model", chassis, str(level), mesh_path, _pack_member(root, textures)]
+            if level == 0 and replacement_profiles is not None:
+                profile = _pack_replacement_profile(manifest, payload, model, mesh, mesh_path)
+                if profile is not None:
+                    replacement_profiles.append(profile)
             for index, letter in enumerate("BCDEFGH", 1):
                 skin_member = files.get(prefix + f"SKIN_{letter}_TEXTURES")
                 if skin_member is None:
@@ -692,32 +814,127 @@ def _environment_pack_skip_reason(root):
     return None
 
 
-def _effect_catalog(root):
-    """Resolve and validate the prepared environment pack's optional MWFX1 catalog."""
-    manifest, payload = _pack_payload(root, "prepared-environment-v1")
+def _inspect_effect_catalog_file(path):
+    """Validate one MWFX1 catalog against effect_light_catalog.hpp and report blast capability."""
+    try:
+        catalog_path = Path(path)
+        size = catalog_path.stat().st_size
+        if size < 12 or size > 12 + 48 * 8192:
+            return False, "effect-light catalog has an invalid size"
+        with catalog_path.open("rb") as stream:
+            data = stream.read(size + 1)
+    except (OSError, ValueError) as error:
+        return False, f"effect-light catalog is unavailable: {error}"
+    if len(data) != size or data[:8] != b"MWFX1\0\0\0":
+        return False, "effect-light catalog has an invalid MWFX1 header"
+    count = int.from_bytes(data[8:12], "little")
+    if not 0 < count <= 8192 or size != 12 + 48 * count:
+        return False, "effect-light catalog has an invalid entry count or size"
+    seen_keys = set()
+    has_blasts = False
+    for index in range(count):
+        (width, height, fmt, kind, surface_hash, radius, intensity, lifetime,
+         red, green, blue) = struct.unpack_from("<IIIIQ6f", data, 12 + index * 48)
+        if (not 1 <= width <= 4096 or not 1 <= height <= 4096
+                or not 1 <= fmt <= 3 or not 1 <= kind <= 6):
+            return False, "effect-light catalog has an invalid MWFX1 record"
+        if (not (math.isfinite(radius) and 0.25 <= radius <= 128.0)
+                or not (math.isfinite(intensity) and 0.0 <= intensity <= 8.0)
+                or not (math.isfinite(lifetime) and _MWFX1_MIN_LIFETIME <= lifetime <= 1.0)):
+            return False, "effect-light catalog has an invalid MWFX1 record"
+        if (any(not (math.isfinite(c) and 0.0 <= c <= 4.0) for c in (red, green, blue))
+                or max(red, green, blue) <= 0.0):
+            return False, "effect-light catalog has an invalid MWFX1 record"
+        key = (width, height, fmt, surface_hash)
+        if key in seen_keys:
+            return False, "effect-light catalog has a duplicate surface key"
+        seen_keys.add(key)
+        # Matches blast_tracker.hpp is_blast(): kind 6 with radius != 28 (burning fire).
+        if kind == 6 and radius != 28.0:
+            has_blasts = True
+    return has_blasts, None
+
+
+def _inspect_pack_effect_catalog(root):
+    """Inspect a prepared environment pack's optional MWFX1 catalog.
+
+    Returns (status, path, has_blasts, reason) where status is 'none', 'valid' or 'malformed'.
+    """
+    try:
+        manifest, payload = _pack_payload(root, "prepared-environment-v1")
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        return "malformed", None, False, f"effect-light catalog is unavailable: {error}"
     if payload.get("registry") != "environment/environment.json":
-        return None, "environment pack has no supported lighting registry"
-    registry_path = _pack_member(root, payload["registry"])
-    registry = _read_pack_json(registry_path)
-    member = registry.get("effects") if type(registry) is dict else None
+        return "none", None, False, "environment pack has no supported lighting registry"
+    try:
+        registry_path = _pack_member(root, payload["registry"])
+        registry = _read_pack_json(registry_path)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        return "malformed", None, False, f"effect-light catalog is unavailable: {error}"
+    if type(registry) is not dict:
+        return "malformed", None, False, "effect-light catalog registry is invalid"
+    if "effects" not in registry or registry["effects"] is None:
+        return "none", None, False, "environment pack has no declared effect-light catalog"
+    member = registry["effects"]
     files = manifest.get("files")
-    if type(member) is not str or type(files) is not dict or member not in files:
-        return None, "environment pack has no declared effect-light catalog"
+    if type(member) is not str or not member or type(files) is not dict or member not in files:
+        return "malformed", None, False, "environment pack has an invalid effect-light catalog declaration"
     try:
         path = _pack_member(root, member)
-        size = Path(path).stat().st_size
-        if size < 12 or size > 12 + 48 * 8192:
-            return None, "effect-light catalog has an invalid size"
-        with open(path, "rb") as stream:
-            header = stream.read(12)
     except (OSError, ValueError) as error:
-        return None, f"effect-light catalog is unavailable: {error}"
-    if len(header) != 12 or header[:8] != b"MWFX1\0\0\0":
-        return None, "effect-light catalog has an invalid MWFX1 header"
-    count = int.from_bytes(header[8:12], "little")
-    if not 0 < count <= 8192 or size != 12 + 48 * count:
-        return None, "effect-light catalog has an invalid entry count or size"
-    return path, None
+        return "malformed", None, False, f"effect-light catalog is unavailable: {error}"
+    has_blasts, error_reason = _inspect_effect_catalog_file(path)
+    if error_reason is not None:
+        return "malformed", None, False, error_reason
+    return "valid", path, has_blasts, None
+
+
+def _effect_catalog(root):
+    """Resolve and validate the prepared environment pack's optional MWFX1 catalog."""
+    status, path, _has_blasts, reason = _inspect_pack_effect_catalog(root)
+    return (path, None) if status == "valid" else (None, reason)
+
+
+def _validate_blast_sheets_dir(blast_sheets_path, runtime_path):
+    """Verify the seven MW3H blast sheets inside the selected runtime's blast-sheets directory."""
+    if not blast_sheets_path:
+        return None, "enhanced explosion blast sheets are not installed"
+    try:
+        directory = Path(blast_sheets_path)
+        runtime_resolved = Path(str(runtime_path)).resolve()
+        if directory.is_symlink() or not directory.is_dir():
+            return None, "enhanced explosion blast sheets directory is missing"
+        directory_resolved = directory.resolve()
+        if directory_resolved == runtime_resolved or not directory_resolved.is_relative_to(runtime_resolved):
+            return None, "enhanced explosion blast sheets directory leaves the runtime root"
+        decoded_total = 0
+        for filename in _BLAST_SHEET_FILES:
+            sheet = directory / filename
+            if sheet.is_symlink() or not sheet.is_file():
+                return None, f"enhanced explosion blast sheet is missing: {filename}"
+            if not sheet.resolve().is_relative_to(directory_resolved):
+                return None, f"enhanced explosion blast sheet leaves its directory: {filename}"
+            size = sheet.stat().st_size
+            if size < 28:
+                return None, f"enhanced explosion blast sheet is truncated: {filename}"
+            with sheet.open("rb") as stream:
+                header = stream.read(28)
+            if len(header) != 28 or header[:4] != b"MW3H":
+                return None, f"enhanced explosion blast sheet has an invalid MW3H header: {filename}"
+            width, height, u0, v0, u1, v1 = struct.unpack("<IIffff", header[4:])
+            expected_rows = 4 if filename == "flames_burning.mw3h" else 8
+            decoded_bytes = width * height * 4
+            if (not 1 <= width <= 8192 or not 1 <= height <= 8192 or width % 8 != 0
+                    or height != (width // 8) * expected_rows
+                    or (u0, v0, u1, v1) != (0.0, 0.0, 1.0, 1.0)
+                    or size != 28 + decoded_bytes):
+                return None, f"enhanced explosion blast sheet dimensions or length are invalid: {filename}"
+            decoded_total += decoded_bytes
+            if decoded_total > _MAX_BLAST_SHEETS_DECODED_BYTES:
+                return None, "enhanced explosion blast sheets exceed decoded size budget"
+    except (OSError, ValueError) as error:
+        return None, f"enhanced explosion blast sheets are unavailable: {error}"
+    return str(directory), None
 
 
 def _detail_catalog_problem(root, role):
@@ -751,19 +968,18 @@ def _detail_catalog_problem(root, role):
         return f"{role} detail map is unavailable: {error}"
 
 
-def _stock_effect_catalog(path):
+def _stock_effect_catalog_info(path):
     if not path or not Path(path).is_file():
-        return None
-    path = Path(path)
-    size = path.stat().st_size
-    if size < 12 or size > 12 + 48 * 8192:
-        return None
-    with path.open("rb") as stream:
-        header = stream.read(12)
-    if header[:8] != b"MWFX1\0\0\0":
-        return None
-    count = int.from_bytes(header[8:12], "little")
-    return str(path) if 0 < count <= 8192 and size == 12 + 48 * count else None
+        return None, False, None
+    has_blasts, error = _inspect_effect_catalog_file(path)
+    if error is not None:
+        return None, False, error
+    return str(Path(path)), has_blasts, None
+
+
+def _stock_effect_catalog(path):
+    resolved, _has_blasts, _error = _stock_effect_catalog_info(path)
+    return resolved
 
 
 def _stock_headlight_catalog_available(path):
@@ -773,6 +989,39 @@ def _stock_headlight_catalog_available(path):
         header = stream.read(12)
     count = int.from_bytes(header[8:12], "little")
     return header[:8] == b"MWHDLT1\0" and 0 < count <= 18
+
+
+def _replacement_headlight_catalog(stock_catalog, profiles, write_directory):
+    from build_stock_headlights import append_replacement_profiles
+
+    with stock_catalog.open("rb") as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("Stock headlight catalog exceeds its size limit")
+    if len(data) >= 12 and data[:8] == b"MWHDLT1\0" and 0 < int.from_bytes(data[8:12], "little") < 18:
+        return None
+    blob = append_replacement_profiles(data, profiles)
+    directory = Path(write_directory) / "prepared-headlights"
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / (hashlib.sha256(blob).hexdigest() + ".bin")
+    # Launches can share a write directory, so give each writer its own temporary file.
+    stream = tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(blob)
+        try:
+            # On Windows, rename leaves an existing catalog in place for its readers.
+            temporary.rename(output)
+        except (FileExistsError, PermissionError):
+            if output.is_symlink() or not output.is_file():
+                raise
+            with output.open("rb") as existing:
+                if existing.read(len(blob) + 1) != blob:
+                    raise
+    finally:
+        temporary.unlink(missing_ok=True)
+    return output
 
 
 def _preview_choices(preview):
@@ -787,6 +1036,7 @@ def _preview_choices(preview):
         "geometry": None,
         "model_packs": [],
         "environment_packs": [],
+        "scenery_packs": [],
         "ui_packs": [],
         "skin_packs": [],
         "dynamic_lighting": False,
@@ -801,6 +1051,14 @@ def _preview_choices(preview):
         "headlight_bindings": None,
         "stock_effect_catalog": None,
         "stock_headlight_catalog": None,
+        "replacement_headlights": False,
+        "enhanced_explosions": False,
+        "supports_enhanced_explosions": False,
+        "blast_sheets": None,
+        "world_rain": False,
+        "supports_world_rain": False,
+        "canopy_drops": False,
+        "supports_canopy_drops": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
@@ -818,11 +1076,13 @@ def _preview_choices(preview):
             raise ValueError("Native preview HUD text needs the core-critical HUD")
     if choices["geometry"] is not None and choices["geometry"] not in _PREVIEW_GEOMETRY:
         raise ValueError("Unknown native preview geometry mode")
-    for field in ("model_packs", "environment_packs", "ui_packs", "skin_packs"):
+    for field in ("model_packs", "environment_packs", "ui_packs", "skin_packs", "scenery_packs"):
         packs = choices[field]
         if type(packs) is not list or len(packs) > _MAX_PREVIEW_PACKS:
             raise ValueError(f"Invalid native preview {field}")
-    for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail"):
+    for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail",
+                  "replacement_headlights", "enhanced_explosions", "supports_enhanced_explosions",
+                  "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
@@ -836,6 +1096,8 @@ def _preview_choices(preview):
     for field in ("headlight_bindings", "stock_effect_catalog", "stock_headlight_catalog"):
         if choices[field] is not None:
             _windows_path(choices[field], directory=False)
+    if choices["blast_sheets"] is not None:
+        _windows_path(choices["blast_sheets"], directory=True)
     return choices
 
 
@@ -934,11 +1196,15 @@ def plan_launch(request):
             if (resource is not None and
                     not _windows_path(resource, directory=False).is_relative_to(runtime)):
                 raise ValueError(f"Native preview {field} leaves the runtime root")
+        if preview["blast_sheets"] is not None:
+            blast_dir = _windows_path(preview["blast_sheets"], directory=True)
+            if blast_dir == runtime or not blast_dir.is_relative_to(runtime):
+                raise ValueError("Native preview blast_sheets leaves the runtime root")
     for protected in (runtime, game):
         if write.is_relative_to(protected) or protected.is_relative_to(write):
             raise ValueError("Native write root overlaps a read-only input root")
     if preview is not None:
-        for pack in preview["model_packs"] + preview["environment_packs"]:
+        for pack in preview["model_packs"] + preview["environment_packs"] + preview["scenery_packs"]:
             root = Path(str(_windows_path(pack)))
             if write.is_relative_to(root) or root.is_relative_to(write):
                 raise ValueError("Native write root overlaps a preview pack")
@@ -1125,36 +1391,93 @@ def plan_launch(request):
         if preview["geometry"] is not None:
             argv.extend(("--cc-geometry", preview["geometry"]))
         supplied_chassis = {}
+        replacement_profiles = [] if preview["headlights"] and preview["replacement_headlights"] else None
         for pack in preview["model_packs"]:
             arguments, overridden, skipped_materials = _model_pack_arguments(
-                pack, supplied_chassis)
+                pack, supplied_chassis, replacement_profiles)
             argv.extend(arguments)
             overridden_models.extend({"root": pack, **item} for item in overridden)
             skipped.extend({"root": pack, "feature": "skin_textures" if "skin" in item else "surface_materials", **item}
                            for item in skipped_materials)
         argv = _compact_skin_arguments(argv, write, skipped)
         argv.extend(_skin_pack_arguments(preview["skin_packs"], argv, write, skipped))
+        for pack in preview["scenery_packs"]:
+            try:
+                descriptor = _read_pack_json(Path(str(runtime)) / "runtime.json")
+                if not isinstance(descriptor, dict):
+                    raise ValueError("Invalid native runtime descriptor")
+                verify_scenery_pack(pack, {"content_capabilities": descriptor.get("capabilities", {})})
+                if argv.count("--cc-scenery-pack") >= 8:
+                    raise ValueError("at most eight scenery packs may be enabled")
+                argv.extend(("--cc-scenery-pack", pack))
+            except (OSError, ValueError, KeyError, TypeError) as problem:
+                skipped.append({"root": pack, "feature": "scenery", "reason": str(problem)})
         effect_catalog = None
         effect_catalog_problem = None
+        blast_catalog = None
+        blast_catalog_problem = None
+        wants_explosions = (
+            preview["enhanced_explosions"] and preview["supports_enhanced_explosions"]
+        )
+        needs_effect_catalog = preview["dynamic_lighting"] or wants_explosions
         detail_catalogs = {"water": None, "surf": None, "cloud": None}
         detail_problems = {role: [] for role in detail_catalogs}
         for pack in preview["environment_packs"]:
             reason = _environment_pack_skip_reason(pack)
-            if reason is None:
-                argv.extend(("--cc-environment-pack", pack))
-                if preview["dynamic_lighting"] and effect_catalog is None:
-                    effect_catalog, effect_reason = _effect_catalog(pack)
-                    if effect_reason and effect_catalog_problem is None:
-                        effect_catalog_problem = {"root": pack, "feature": "effect_lights",
-                                                  "reason": effect_reason}
-                for role in detail_catalogs:
-                    problem = _detail_catalog_problem(pack, role)
-                    if problem is None:
-                        detail_catalogs[role] = pack
-                    else:
-                        detail_problems[role].append((pack, problem))
-            else:
+            if reason is not None:
                 skipped.append({"root": pack, "reason": reason})
+                continue
+            pack_status = "none"
+            pack_catalog = None
+            pack_has_blasts = False
+            pack_effect_reason = None
+            if needs_effect_catalog:
+                pack_status, pack_catalog, pack_has_blasts, pack_effect_reason = (
+                    _inspect_pack_effect_catalog(pack)
+                )
+                # Native compose_effect_catalog() merges every admitted environment pack's declared
+                # effects file, so skip malformed declared packs when needed for explosions.
+                if wants_explosions and pack_status == "malformed":
+                    skipped.append({
+                        "root": pack,
+                        "reason": pack_effect_reason,
+                    })
+                    if preview["dynamic_lighting"] and effect_catalog_problem is None:
+                        effect_catalog_problem = {
+                            "root": pack, "feature": "effect_lights",
+                            "reason": pack_effect_reason,
+                        }
+                    if blast_catalog_problem is None:
+                        blast_catalog_problem = {
+                            "root": pack, "feature": "enhanced_explosions",
+                            "reason": pack_effect_reason,
+                        }
+                    continue
+            argv.extend(("--cc-environment-pack", pack))
+            if needs_effect_catalog:
+                if pack_status == "valid":
+                    if preview["dynamic_lighting"] and effect_catalog is None:
+                        effect_catalog = pack_catalog
+                    if wants_explosions and pack_has_blasts and blast_catalog is None:
+                        blast_catalog = pack_catalog
+                    elif wants_explosions and not pack_has_blasts and blast_catalog_problem is None:
+                        blast_catalog_problem = {
+                            "root": pack,
+                            "feature": "enhanced_explosions",
+                            "reason": "effect-light catalog has no blast entries",
+                        }
+                elif (preview["dynamic_lighting"] and effect_catalog is None
+                      and effect_catalog_problem is None):
+                    effect_catalog_problem = {
+                        "root": pack, "feature": "effect_lights",
+                        "reason": pack_effect_reason,
+                    }
+            for role in detail_catalogs:
+                problem = _detail_catalog_problem(pack, role)
+                if problem is None:
+                    detail_catalogs[role] = pack
+                else:
+                    detail_problems[role].append((pack, problem))
         for choice, roles, label in (("water_detail", ("water", "surf"), "water_detail"),
                                      ("cloud_detail", ("cloud",), "cloud_detail")):
             if preview[choice] and not all(detail_catalogs[role] for role in roles):
@@ -1165,9 +1488,33 @@ def plan_launch(request):
                     root, reason = str(runtime), f"no enabled environment pack provides the {missing_role} detail map"
                 skipped.append({"root": root, "feature": label, "reason": reason})
                 argv[detail_flag_indices[choice]] = "0"
+        stock_catalog = None
+        stock_has_blasts = False
+        stock_reason = None
+        if needs_effect_catalog and (
+            (preview["dynamic_lighting"] and effect_catalog is None)
+            or (wants_explosions and blast_catalog is None)
+        ):
+            stock_catalog, stock_has_blasts, stock_reason = _stock_effect_catalog_info(
+                preview["stock_effect_catalog"])
+        if preview["dynamic_lighting"] and effect_catalog is None and stock_catalog is not None:
+            effect_catalog = stock_catalog
+        if wants_explosions and blast_catalog is None:
+            if stock_catalog is not None and stock_has_blasts:
+                blast_catalog = stock_catalog
+            elif stock_catalog is not None and not stock_has_blasts and blast_catalog_problem is None:
+                blast_catalog_problem = {
+                    "root": stock_catalog,
+                    "feature": "enhanced_explosions",
+                    "reason": "stock effect-light catalog has no blast entries",
+                }
+            elif stock_reason and blast_catalog_problem is None:
+                blast_catalog_problem = {
+                    "root": preview["stock_effect_catalog"] or str(runtime),
+                    "feature": "enhanced_explosions",
+                    "reason": stock_reason,
+                }
         if preview["dynamic_lighting"]:
-            if effect_catalog is None:
-                effect_catalog = _stock_effect_catalog(preview["stock_effect_catalog"])
             if effect_catalog is not None:
                 argv.extend(("--cc-effect-lights", effect_catalog, "--cc-fixture-lights", "1"))
             else:
@@ -1197,7 +1544,72 @@ def plan_launch(request):
                         "reason": "headlight toggle binding is missing",
                     })
                 else:
-                    argv.extend(("--cc-mech-headlights", str(stock_headlights), binding_path))
+                    from build_stock_headlights import InvalidStockCatalog
+
+                    try:
+                        catalog = (_replacement_headlight_catalog(stock_headlights, replacement_profiles, write)
+                                   if replacement_profiles else stock_headlights)
+                    except InvalidStockCatalog as error:
+                        skipped.append({
+                            "root": str(stock_headlights),
+                            "feature": "mech_headlights",
+                            "reason": str(error)
+                        })
+                    else:
+                        if catalog is None:
+                            catalog = stock_headlights
+                            skipped.append({
+                                "root": str(stock_headlights),
+                                "feature": "replacement_headlights",
+                                "reason": "replacement headlights require all 18 stock profiles"
+                            })
+                        argv.extend(("--cc-mech-headlights", str(catalog), binding_path))
+        if preview["enhanced_explosions"]:
+            if not preview["supports_enhanced_explosions"]:
+                skipped_features.append({
+                    "feature": "enhanced_explosions",
+                    "reason": "The selected MW3-RE runtime does not advertise support for enhanced explosions.",
+                })
+            elif blast_catalog is None:
+                skipped.append({
+                    "root": blast_catalog_problem["root"] if blast_catalog_problem else str(runtime),
+                    "feature": "enhanced_explosions",
+                    "reason": (blast_catalog_problem["reason"] if blast_catalog_problem
+                               else "no valid blast-capable effect-light catalog is installed"),
+                })
+            else:
+                validated_sheets, sheets_reason = _validate_blast_sheets_dir(
+                    preview["blast_sheets"], runtime)
+                if validated_sheets is None:
+                    skipped.append({
+                        "root": preview["blast_sheets"] or str(runtime),
+                        "feature": "enhanced_explosions",
+                        "reason": sheets_reason,
+                    })
+                else:
+                    argv.extend(("--cc-enhanced-explosions", blast_catalog,
+                                 "--cc-blast-sheets", validated_sheets))
+        world_rain_active = preview["supports_world_rain"] and preview["world_rain"]
+        if preview["supports_world_rain"]:
+            argv.extend(("--cc-world-rain", "1" if preview["world_rain"] else "0"))
+        elif preview["world_rain"]:
+            skipped_features.append({
+                "feature": "world_rain",
+                "reason": "The selected MW3-RE runtime does not advertise support for world weather.",
+            })
+        if preview["supports_canopy_drops"]:
+            canopy_drops_active = preview["canopy_drops"] and world_rain_active
+            argv.extend(("--cc-canopy-drops", "1" if canopy_drops_active else "0"))
+            if preview["canopy_drops"] and not world_rain_active:
+                skipped_features.append({
+                    "feature": "canopy_drops",
+                    "reason": "Canopy raindrops require world weather to be enabled.",
+                })
+        elif preview["canopy_drops"]:
+            skipped_features.append({
+                "feature": "canopy_drops",
+                "reason": "The selected MW3-RE runtime does not advertise support for canopy raindrops.",
+            })
     for asset in request["assets"]:
         argv.extend(("--assets", asset))
     result = {"ok": True, "argv": argv, "working_directory": str(executable.parent),

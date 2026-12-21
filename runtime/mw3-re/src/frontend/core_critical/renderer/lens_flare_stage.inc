@@ -25,31 +25,48 @@ struct ZoomDepthSnapshot {
   Image depth;
   VkExtent2D extent{};
 };
-ZoomDepthSnapshot zoom_main_depth_, zoom_pass_depth_;
+// Index 0 matches the output extent, index 1 the reduced world extent.
+// Track main and zoom-pass snapshot indices separately so a mid-frame extent
+// promotion between captures still binds each snapshot's captured extent.
+std::array<ZoomDepthSnapshot, 2> zoom_main_depths_{}, zoom_pass_depths_{};
+unsigned zoom_main_depth_target_{}, zoom_pass_depth_target_{};
 std::array<float, 4> flare_zoom_bounds_{};
 bool flare_zoom_started_{}, flare_zoom_ready_{};
 
-bool copy_zoom_flare_depth(ZoomDepthSnapshot &snapshot) {
+void ensure_zoom_depth_snapshot(ZoomDepthSnapshot &snapshot, unsigned w, unsigned h,
+                                TargetFaultKind fault_kind) {
+  if (snapshot.depth.image && snapshot.extent.width == w && snapshot.extent.height == h)
+    return;
+  destroy_range_image(snapshot.depth);
+  snapshot.extent = {};
+  image(snapshot.depth.image, snapshot.depth.memory, snapshot.depth.view, w, h,
+        VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, fault_kind);
+  snapshot.extent = {w, h};
+}
+
+bool copy_zoom_flare_depth(std::array<ZoomDepthSnapshot, 2> &snapshots,
+                           unsigned &captured_target,
+                           TargetFaultKind fault_kind) {
   // There is no depth to snapshot before the output pair's first submission.
   if (!reduced_world_active && output_images_undefined)
     return false;
   // Keep the active raster and depth values that gameplay would use with
   // flares disabled. Visibility can map the copy to a later output raster.
   settle();
+  const unsigned target_index = reduced_world_active ? 1 : 0;
+  auto &snapshot = snapshots[target_index];
+  ensure_zoom_depth_snapshot(snapshot, rw, rh, fault_kind);
   auto &depth = snapshot.depth;
-  if (snapshot.extent.width != rw || snapshot.extent.height != rh)
-    destroy_range_image(depth);
-  if (!depth.image) {
-    image(depth.image, depth.memory, depth.view, rw, rh, VK_FORMAT_D32_SFLOAT,
-          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-              VK_IMAGE_USAGE_SAMPLED_BIT,
-          VK_IMAGE_ASPECT_DEPTH_BIT);
-    snapshot.extent = {rw, rh};
-  }
   check(f.vkResetCommandPool(device, commandPool, 0), "reset zoom depth pool");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  trace::VkFrameTrace::ScopedRecord aux_trace(
+      vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxZoomDepthCopy);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin zoom depth copy");
+  aux_trace.on_cmd_began(cmd);
 
   constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
   constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -71,13 +88,18 @@ bool copy_zoom_flare_depth(ZoomDepthSnapshot &snapshot) {
           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, transfer, all, aspect);
   barrier(depth.image, destination, sampled, VK_ACCESS_TRANSFER_WRITE_BIT,
           VK_ACCESS_SHADER_READ_BIT, transfer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, aspect);
-  check(f.vkEndCommandBuffer(cmd), "end zoom depth copy");
+  aux_trace.on_before_cmd_end(cmd);
+  const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+  aux_trace.on_cmd_ended(aux_end_r);
+  check(aux_end_r, "end zoom depth copy");
   check(f.vkResetFences(device, 1, &fence), "reset zoom depth fence");
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &cmd;
-  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit zoom depth copy");
+  check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+        "submit zoom depth copy");
   scene_pending = true;
+  captured_target = target_index;
   return true;
 }
 
@@ -93,7 +115,9 @@ void destroy_flare_sky_targets() {
   for (auto &target : flare_sky_targets_) {
     destroy_backdrop(target.backdrop);
     destroy_range_image(target.depth);
+    target.width = target.height = 0;
   }
+  flare_sky_target_ = 0;
   flare_sky_generation_ = 0;
 }
 
@@ -105,6 +129,11 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
   const unsigned target_index = reduced_world_active ? 1 : 0;
   auto &target = flare_sky_targets_[target_index];
   auto &sky = target.backdrop;
+  if (target.width != rw || target.height != rh) {
+    destroy_backdrop(target.backdrop);
+    destroy_range_image(target.depth);
+    target.width = target.height = 0;
+  }
   ensure_backdrop(sky, &target.depth, VK_IMAGE_USAGE_SAMPLED_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -330,8 +359,10 @@ void destroy_lens_flare() {
 void bind_lens_flare_inputs(VkImageView sky_view, bool has_zoom) {
   constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
   const auto nearest = sampler((3U << 4) | (3U << 8));
-  const auto main_view = has_zoom ? zoom_main_depth_.depth.view : depthImage.view;
-  const auto zoom_view = has_zoom ? zoom_pass_depth_.depth.view : depthImage.view;
+  const auto main_view =
+      has_zoom ? zoom_main_depths_[zoom_main_depth_target_].depth.view : depthImage.view;
+  const auto zoom_view =
+      has_zoom ? zoom_pass_depths_[zoom_pass_depth_target_].depth.view : depthImage.view;
   const VkDescriptorImageInfo images[] = {{nearest, depthImage.view, sampled},
                                          {nearest, sky_view, sampled},
                                          {nearest, main_view, sampled},
@@ -409,7 +440,10 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
   check(f.vkResetCommandPool(device, commandPool, 0), "reset lens flare pool");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  trace::VkFrameTrace::ScopedRecord aux_trace(
+      vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxLensFlare);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin lens flare");
+  aux_trace.on_cmd_began(cmd);
 
   constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
   constexpr auto attachment = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -461,12 +495,16 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
                            0, 1, &flare_set_, 0, nullptr);
   f.vkCmdDraw(cmd, 6, unsigned(sprites.size()), 0, 0);
   f.vkCmdEndRenderPass(cmd);
-  check(f.vkEndCommandBuffer(cmd), "end lens flare");
+  aux_trace.on_before_cmd_end(cmd);
+  const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+  aux_trace.on_cmd_ended(aux_end_r);
+  check(aux_end_r, "end lens flare");
   check(f.vkResetFences(device, 1, &fence), "reset lens flare fence");
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &cmd;
-  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit lens flare");
+  check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+        "submit lens flare");
   scene_pending = in_attachment_layout = true;
   flare_history_ready_ = true;
   if (gameplay_phase_ == GameplayPhase::world)

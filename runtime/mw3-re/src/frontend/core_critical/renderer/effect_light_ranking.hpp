@@ -178,9 +178,14 @@ inline Uniform rank_frame_lights(const std::vector<Candidate> &sources,
   // List order: the weapon prefix, then headlights, then lamps.
   write(weapons, weaponCount);
   write(headlights, headlightCount);
+  const auto headlightEnd = at;
+  const bool hasHaze = std::any_of(out.cones.begin() + weaponCount,
+                                   out.cones.begin() + headlightEnd,
+                                   [](const auto &cone) { return cone[3] > .5f; });
   write(fixtures, fixtureCount);
   out.params = {static_cast<float>(at), static_cast<float>(weaponCount),
-                static_cast<float>(headlightCount + fixtureCount), 0};
+                static_cast<float>(headlightCount + fixtureCount),
+                hasHaze ? static_cast<float>(headlightEnd) : 0.f};
   return out;
 }
 
