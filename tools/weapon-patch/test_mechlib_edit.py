@@ -260,6 +260,7 @@ def cases(stock):
     out = [
         ('knee', made(), 'lcalf', [0, -0.5, 0], None, False, {'low': ['moved by the same amount'],
                                                                'notes': ['hit moves with']}),
+        ('knee pivot', made(), 'rcalf', [0, 0.2, 0.1], None, True, {'low': ['moved by the same amount']}),
         ('elbow pivot', made(), 'lhand', [0, 0, -0.3], None, True, {'low': ['moved by the same amount'],
                                                                      'no_notes': ['hit moves with']}),
         ('firepoint to', made(), 'firepoint05', None, [fp[0] + 0.2, fp[1], fp[2] - 0.4], False,
