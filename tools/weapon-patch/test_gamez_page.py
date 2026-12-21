@@ -11,7 +11,11 @@ run. After "Start over" the page must be exactly as a fresh one, and the next do
 
 Then each step of "Start over" is switched off in turn and the runs must catch it.
 
-    python3 tools/weapon-patch/test_gamez_page.py [--game GAME] [--chrome PROGRAM] [--no-breaks]
+    python3 tools/weapon-patch/test_gamez_page.py [--game GAME] [--chrome PROGRAM] [--no-breaks] [--turrets]
+
+--turrets runs the turret edit instead (BT-165), on c1's gamez.zbd and the game's reader.zbd: rbunk's ready-made guns,
+rbunk01 with its slit table changed, and a refusal; both downloads must be the bytes the page's code gives straight in
+Node, and the refusal shown in words. Its breaks switch off the form's steps.
 
 GAME is the MW3 1.2 install (default: game/mw3-1.2 at the top of the repository); its zbd/t1/gamez.zbd is read, never
 changed. Needs Google Chrome or Chromium (run headless, with a profile of its own in a temporary folder) and Node 20.10
@@ -102,6 +106,33 @@ const base = 'http://127.0.0.1:' + port;
         sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', b))).map((x) => x.toString(16).padStart(2, '0')).join('') }))`);
     },
     async start_over() { await js(`${button('Start over')}.click()`); return 'started over'; },
+    async set(id, value) {  // a box or list given a value, as typed or picked (its change event)
+      await js(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)};
+        e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+      return 'set';
+    },
+    async press(label, nth = 0) {
+      await js(`Array.from(document.querySelectorAll('#gamez-edit button')).filter((b) => b.textContent === ${JSON.stringify(label)})[${nth}].click()`);
+      return 'pressed';
+    },
+    async slits(rows) {  // the slit table's boxes, row by row (Facing, Turns, Height, Out); the rows must be there
+      await js(`(() => { const t = document.querySelector('#gamez-edit .ge-slit-table'); const trs = t.querySelectorAll('tr');
+        ${JSON.stringify(rows)}.forEach((r, k) => { const b = trs[k + 1].querySelectorAll('input'); r.forEach((v, i) => { b[i].value = String(v); }); }); })()`);
+      return 'filled';
+    },
+    async go() {
+      await js(`${button('Make this edit')}.click()`);
+      return await js(`(document.querySelector('#gamez-edit .ge-refused') || {}).textContent || ''`);
+    },
+    async drop_reader(src) {  // reader.zbd on the guns' step: the page adds them and downloads it at once
+      const n = await js('window.__dl.length');
+      await js(`(async () => { const b = await (await fetch(${JSON.stringify(src)})).blob(); const dt = new DataTransfer();
+        dt.items.add(new File([b], 'reader.zbd'));
+        document.querySelector('#gamez-edit .ge-guns .wc-slot').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })); })()`);
+      await until(`window.__dl.length > ${n} && !window.__pending`, 'reader.zbd with the guns', 60);
+      return await js(`window.__dl[${n}].blob.arrayBuffer().then(async (b) => ({ name: window.__dl[${n}].name, size: b.byteLength,
+        sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', b))).map((x) => x.toString(16).padStart(2, '0')).join('') }))`);
+    },
     async snapshot() {
       return await js(`(() => ({ html: document.getElementById('gamez-edit').innerHTML,
         op: (document.getElementById('ge-op') || {}).value || null, input: document.getElementById('ge-files').value }))()`);
@@ -128,6 +159,71 @@ Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
   fs.writeFileSync(dst, z.pack(E.worldToFiles(w)));
 }).catch((e) => { console.error(e); process.exit(1); });
 '''
+
+
+# The turret runs' downloads as the page's code gives them (gamez-edit.js, the wasm, turret-edit.js), straight in Node.
+TURRET_WANT = r"""
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const [web, c1, reader, spec, slits] = process.argv.slice(1);
+const Z = require(path.join(web, 'gamez-zbd.js')), E = require(path.join(web, 'gamez-edit.js')), T = require(path.join(web, 'turret-edit.js'));
+Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
+  const w = E.worldFromFiles(z.unpack(new Uint8Array(fs.readFileSync(c1))));
+  const st = E.turretSettings(spec), given = JSON.parse(slits);
+  const r = E.makeTurrets(w, spec, st.shape, given || st.slits, null, null, null, 1, st.at);
+  const entries = r.turrets.map((t) => E.turretEntry(t, st.weapon, st.fire_rate, st.fire_limits, null));
+  const sum = (b) => ({ size: b.length, sha256: crypto.createHash('sha256').update(b).digest('hex') });
+  process.stdout.write(JSON.stringify({ gamez: sum(z.pack(E.worldToFiles(w))),
+    reader: sum(T.addToReader(new Uint8Array(fs.readFileSync(reader)), entries).bytes) }));
+}).catch((e) => { console.error(e); process.exit(1); });
+"""
+MY_SLITS = [[180, 30, 3.4, 11.35], [90, 20, 2.5, 12]]  # the first row kept, the second changed, the third removed
+
+
+def turret_runs(node, port, url, game):
+    """The turret edit on c1, as a modder does it: rbunk's ready-made guns, then rbunk01 with its slit table changed
+    (one row removed, one changed), then a building that isn't there. Each download must be the bytes the page's code
+    gives straight; the refusal must be shown in words, with "Nothing was changed"."""
+    c1, reader = game / 'zbd' / 'c1' / 'gamez.zbd', game / 'zbd' / 'reader.zbd'
+    preset = run(node, port, url, [['open'], ['drop', '/worlds/c1.zbd', 'gamez.zbd'], ['set', 'ge-op', 'turret'],
+                                   ['set', 'ge-node', 'rbunk'], ['go'], ['download'], ['drop_reader', '/worlds/reader.zbd']])
+    table = run(node, port, url, [['open'], ['drop', '/worlds/c1.zbd', 'gamez.zbd'], ['set', 'ge-op', 'turret'],
+                                  ['set', 'ge-node', 'rbunk01'], ['press', 'Remove', 2], ['slits', MY_SLITS], ['go'],
+                                  ['download'], ['drop_reader', '/worlds/reader.zbd']])
+    refused = run(node, port, url, [['open'], ['drop', '/worlds/c1.zbd', 'gamez.zbd'], ['set', 'ge-op', 'turret'],
+                                    ['set', 'ge-node', 'nothere'], ['go']])
+    bad = []
+    for name, got in (('rbunk', preset), ('rbunk01 with its table changed', table), ('a building not there', refused)):
+        errors = [g['error'] for g in got if isinstance(g, dict) and 'error' in g]
+        if errors:
+            bad.append(f'turrets, {name}: {errors[0]}')
+    if bad:
+        return bad
+    slits = [{'yaw': r[0], 'arc': r[1], 'height': r[2], 'out': r[3]} for r in MY_SLITS]
+    for name, got, spec, given in (('rbunk', preset, 'rbunk', None), ('rbunk01 with its table changed', table, 'rbunk01', slits)):
+        r = subprocess.run(['node', '-e', TURRET_WANT, str(WEB), str(c1), str(reader), spec, json.dumps(given)],
+                           capture_output=True, text=True, timeout=600)
+        if r.returncode:
+            bad.append(f'turrets, {name}: the code failed: {r.stderr.strip()[-300:]}')
+            continue
+        want = json.loads(r.stdout)
+        if got[-3] != '':
+            bad.append(f'turrets, {name}: refused: {got[-3]}')
+        if {k: got[-2][k] for k in ('size', 'sha256')} != want['gamez'] or got[-2]['name'] != 'c1gamez.zbd':
+            bad.append(f'turrets, {name}: the gamez.zbd download ({got[-2]}) isn\'t the code\'s ({want["gamez"]})')
+        if {k: got[-1][k] for k in ('size', 'sha256')} != want['reader'] or got[-1]['name'] != 'reader.zbd':
+            bad.append(f'turrets, {name}: the reader.zbd download ({got[-1]}) isn\'t the code\'s ({want["reader"]})')
+    said = refused[-1]
+    if 'none named "nothere" and a number' not in said or not said.endswith('Nothing was changed.'):
+        bad.append(f'turrets, a building not there: the page said {said!r}')
+    return bad
+
+
+TURRET_BREAKS = [
+    "      inp.node.addEventListener('change', fromBuilding);\n",
+    "          x.addEventListener('click', function () { inp.slits.splice(inp.slits.indexOf(row), 1); tr.remove(); });\n",
+    "      if (guns.length) turretStep(out);\n",
+    "      guns = guns.concat(report.turrets.map(function (t) { return turretEntry(t, weapon, rate, burst.length ? burst : null, null); }));\n",
+]
 
 
 def find_chrome(given):
@@ -237,11 +333,53 @@ BREAKS = [
 ]
 
 
+def turret_main(argv, game, chrome, node, tmp):
+    shutil.copyfile(game / 'zbd' / 'c1' / 'gamez.zbd', tmp / 'worlds' / 'c1.zbd')
+    shutil.copyfile(game / 'zbd' / 'reader.zbd', tmp / 'worlds' / 'reader.zbd')
+    server = serve(tmp)
+    proc, port = start_chrome(chrome, tmp / 'profile')
+    try:
+        def page(folder, src=None):
+            d = tmp / folder
+            d.mkdir()
+            for f in PAGE_FILES + ('reader-zbd.js', 'stock-diff.js', 'turret-edit.js'):
+                shutil.copyfile(WEB / f, d / f)
+            if src is not None:
+                (d / 'gamez-edit.js').write_text(src)
+            return f'http://127.0.0.1:{server.server_address[1]}/{folder}/index.html'
+
+        bad = turret_runs(node, port, page('web'), game)
+        for f in bad:
+            print('FAIL', f)
+        ok = 'rbunk, a changed slit table and a refusal: the downloads are the code\'s'
+        print(f'turrets: {ok if not bad else f"{len(bad)} failures"}')
+        if bad or '--no-breaks' in argv:
+            return 1 if bad else 0
+        missed, src = [], (WEB / 'gamez-edit.js').read_text()
+        for k, old in enumerate(TURRET_BREAKS):
+            assert src.count(old) == 1, old
+            caught = turret_runs(node, port, page(f'tbreak{k}', src.replace(old, '\n')), game)
+            print(f'break {old.strip()[:60]!r}: {"caught, " + str(len(caught)) + " failing" if caught else "MISSED"}')
+            if not caught:
+                missed.append(old.strip()[:60])
+        print(f'breaks: {"all caught" if not missed else "missed " + "; ".join(missed)}')
+        return 1 if missed else 0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        server.shutdown()
+
+
 def main(argv):
     def arg(name, default=None):
         return argv[argv.index(name) + 1] if name in argv else default
     game = Path(arg('--game', str(HERE.parents[1] / 'game' / 'mw3-1.2')))
     t1 = game / 'zbd' / 't1' / 'gamez.zbd'
+    if '--turrets' in argv:
+        t1 = game / 'zbd' / 'c1' / 'gamez.zbd'
     chrome, node = find_chrome(arg('--chrome')), find_node()
     for missing, what in ((not t1.is_file(), f'no {t1}'), (not chrome, 'no Chrome or Chromium'),
                           (not node, 'no Node with WebSocket (20.10 or later)')):
@@ -251,6 +389,8 @@ def main(argv):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / 'worlds').mkdir()
+        if '--turrets' in argv:
+            return turret_main(argv, game, chrome, node, tmp)
         shutil.copyfile(t1, tmp / 'worlds' / 't1.zbd')
         r = subprocess.run(['node', '-e', EDITED, str(WEB), str(t1), str(tmp / 'worlds' / 't1-bullets.zbd')],
                            capture_output=True, text=True, timeout=600)

@@ -192,6 +192,45 @@
     return said;
   }
 
+  // The gamez step's new guns (BT-165) added to the TURRET list: entries as gamez-edit.js's turretEntry makes them,
+  // [name, [key, value, ...]] with lists as arrays, numbers as 32-bit floats. The loader (0x4a76b0) gives each entry
+  // every node whose name starts with it, so a name that starts another, either way, is refused: one of them would
+  // take the other's guns. Returns the new tree; the one given is left as it was.
+  function addTurrets(tree, entries) {
+    var out = clone(tree), v = turretList(out);
+    if (!v) throw new Error('This aiTurrets.zrd has no TURRET list to add the guns to.');
+    var have = [];
+    for (var i = 0; i < v.items.length - 1; i += 2) if (v.items[i].t === R.STRING) have.push(v.items[i].s);
+    function node(x) {
+      if (Array.isArray(x)) return list(x.map(node));
+      if (typeof x === 'number') return flt(x);
+      return str(String(x));
+    }
+    entries.forEach(function (e) {
+      var name = e[0];
+      have.forEach(function (h) {
+        if (h === name) {
+          throw new Error('aiTurrets.zrd already has a turret named ' + name + ': these guns were added before. ' +
+            'Start again from the reader.zbd you had before adding them.');
+        }
+        if (name.indexOf(h) === 0 || h.indexOf(name) === 0) {
+          throw new Error('aiTurrets.zrd has a turret named ' + h + ', and the game gives a turret every part whose name ' +
+            'starts with its own, so ' + h + ' and ' + name + ' would take each other\'s parts. Nothing was added.');
+        }
+      });
+      have.push(name);
+      v.items.push(str(name), list(e[1].map(node)));
+    });
+    return out;
+  }
+
+  // reader.zbd's bytes with the guns added: { bytes, added } or an Error with a plain message.
+  function addToReader(bytes, entries) {
+    var opened = open(bytes), entriesOut = opened.archive.entries.slice(), was = entriesOut[opened.index];
+    entriesOut[opened.index] = { name: was.name, table: was.table, data: R.writeZrd(addTurrets(opened.tree, entries)) };
+    return { bytes: R.writeArchive({ entries: entriesOut, gap: opened.archive.gap }), added: entries.length };
+  }
+
   function aiTurrets(archive) {
     for (var i = 0; i < archive.entries.length; i++) {
       if (archive.entries[i].name.toLowerCase() === FILE.toLowerCase()) return i;
@@ -240,7 +279,8 @@
   function changed(a, b) { return FIELDS.some(function (c) { return (a.cells[c] || '').trim() !== (b.cells[c] || '').trim(); }); }
 
   var api = { open: open, save: save, rows: rows, apply: apply, review: review, boxErrors: boxErrors, show: show,
-              find: find, stockGroups: stockGroups, FIELDS: FIELDS };
+              find: find, stockGroups: stockGroups, FIELDS: FIELDS,
+              addTurrets: addTurrets, addToReader: addToReader };
   if (node) { module.exports = api; return; }
   root.TurretEdit = api;
   if (typeof document === 'undefined') return;

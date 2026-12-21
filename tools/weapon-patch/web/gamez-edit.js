@@ -28,6 +28,22 @@
     "t1": {"textures": 344, "first_textures": ["c5strt12.tif", "c5strt15.tif", "c5strt17.tif", "c5strt04.tif"],
            "nodes": 1869, "named_nodes": {"4": "display", "5": "dummy", "6": "jumpy.flt", "7": "ltoe01"}}
   }/*END*/;
+  // Ready-made turret settings for the game's own buildings (BT-165), by the start of their node names. The slits are
+  // read off the stock model: rbunk is a six-sided bunker, and the three faces textured bunkr02.tif have a slit painted
+  // 3.4 m up (the other three, bunkr01.tif, are sloped armor). "yaw" is the way a slit faces (0 is -z, -90 is +x), the
+  // gun turns "arc" degrees either side, and it sits "height" up and "out" from the middle (the wall is at 10.75).
+  // lastower's arm leans out over -z and ends 56 m up at (0, -8.3): "at" puts the gun there. edit_gamez.py reads this
+  // table.
+  var TURRETS = /*TURRETS*/{
+    "rbunk": {"world": "c1", "what": "c1's bunkers (Op 1, missions 1 and 2): a machine gun at each of the three slits",
+              "shape": "slits", "weapon": "MGUN", "fire_rate": 0.1, "fire_limits": [1.0, 3.0],
+              "slits": [{"yaw": 180, "arc": 30, "height": 3.4, "out": 11.35},
+                        {"yaw": -60, "arc": 30, "height": 3.4, "out": 11.35},
+                        {"yaw": 60, "arc": 30, "height": 3.4, "out": 11.35}]},
+    "lastower": {"world": "c1", "what": "c1m4's naval laser towers: one laser at the tip of the arm, turning all the way round",
+                 "shape": "circle", "at": [0.0, 56.0, -8.3], "weapon": "ERLaser_Large", "fire_rate": 0.125,
+                 "fire_limits": [0.125, 3.0]}
+  }/*END*/;
 
   function EditError(what, choices) { this.what = what; this.choices = choices || null; this.message = what; }
   EditError.prototype = Object.create(Error.prototype);
@@ -490,6 +506,279 @@
 
   // ---- which world it is ----
 
+  // ---- operation 5: make a building a turret (edit_gamez.py's make_turrets) ----
+
+  var DIAG = 0.7071067811865476, MUZZLE = 0.3;
+  function plain(v) { return v; }
+  function num(v) { return v === 0 ? '0' : String(v); }
+
+  function turretTargets(world, spec) {
+    var nodes = world.nodes;
+    if (isInt(spec)) return [resolveNode(world, spec, 'building')];
+    if (typeof spec !== 'string' || !spec.trim()) {
+      throw new EditError('Give the building\'s node name (rbunk01), its number, or the start of its name (rbunk).');
+    }
+    if (nodes.some(function (n) { return n.name === spec && clsOf(n) !== 'Empty'; })) return [resolveNode(world, spec, 'building')];
+    var pat = new RegExp('^' + spec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[0-9]+$');
+    var found = [];
+    nodes.forEach(function (n, i) { if (clsOf(n) !== 'Empty' && typeof n.name === 'string' && pat.test(n.name)) found.push(i); });
+    if (!found.length) throw new EditError('This world has no node named "' + spec + '", and none named "' + spec + '" and a number.');
+    return found;
+  }
+
+  function firstNamed(world, rootIdx, name) {  // the game's first-to-last search (0x4eb0d0)
+    var nodes = world.nodes;
+    if (nodes[rootIdx].name === name) return rootIdx;
+    var kids = nodes[rootIdx].child_indices;
+    for (var k = 0; k < kids.length; k++) {
+      if (kids[k] >= 0 && kids[k] < nodes.length) {
+        var hit = firstNamed(world, kids[k], name);
+        if (hit !== null) return hit;
+      }
+    }
+    return null;
+  }
+
+  function translateOf(n) {
+    var d = n.data !== null && typeof n.data === 'object' ? n.data.Object3d : null;
+    var t = d && typeof d === 'object' ? d.transform : null;
+    if (t !== null && typeof t === 'object' && t.RotateTranslateScale) {
+      var v = t.RotateTranslateScale.translate;
+      return [v.x, v.y, v.z];
+    }
+    return [0, 0, 0];
+  }
+
+  function wallAt(world, healthy, height) {
+    var nodes = world.nodes, models = world.models, pts = [];
+    function walk(i, off) {
+      var n = nodes[i], t = translateOf(n);
+      var o = [off[0] + t[0], off[1] + t[1], off[2] + t[2]];
+      var m = n.model_index;
+      if (isInt(m) && m >= 0 && m < models.length) {
+        models[m].vertices.forEach(function (v) {
+          var y = v.y + o[1];
+          if (height - 1.0 <= y && y <= height + 1.0) pts.push([v.x + o[0], v.z + o[2]]);
+        });
+      }
+      n.child_indices.forEach(function (c) { if (c >= 0 && c < nodes.length) walk(c, o); });
+    }
+    walk(healthy, [0, 0, 0]);
+    if (!pts.length) return null;
+    var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1], [DIAG, DIAG], [DIAG, -DIAG], [-DIAG, DIAG], [-DIAG, -DIAG]];
+    var reach = dirs.map(function (d) {
+      var best = -Infinity;
+      pts.forEach(function (p) { var r = p[0] * d[0] + p[1] * d[1]; if (r > best) best = r; });
+      return best;
+    });
+    return [Math.min.apply(null, reach), Math.max.apply(null, reach)];
+  }
+
+  function turretNode(world, name, parent, zone, at, children) {
+    var t = world.nodes[parent];
+    function zero() { return { a: { x: 0, y: 0, z: 0 }, b: { x: 0, y: 0, z: 0 } }; }
+    var n = { name: name,
+      flags: { active: true, altitude_surface: true, intersect_surface: true, intersect_bbox: false, proximity: false,
+               landmark: false, bbox_node: false, bbox_model: false, bbox_child: false, terrain: false,
+               can_modify: false, clip_to: false, tree_valid: true, override: false, id_zone_check: true,
+               unk25: true, unk28: false },
+      update_flags: 1, zone_id: zone, model_index: -1, area_partition: null, virtual_partition: null,
+      parent_indices: [parent], child_indices: (children || []).slice(), active_bbox: 'Node',
+      node_bbox: zero(), model_bbox: zero(), child_bbox: zero(),
+      field192: 0, field196: 160, field200: 0, field204: 0 };
+    if (at === null || at === undefined) {
+      n.data = { Object3d: { opacity: null, color: null, unk: 0, transform: 'Initial', signs: 128 } };
+    } else {
+      n.data = { Object3d: { opacity: null, color: null, unk: 0, transform: { RotateTranslateScale: {
+        rotate: { x: -0, y: 0, z: 0 }, translate: { x: at[0], y: at[1], z: at[2] },
+        scale: { x: 1, y: 1, z: 1 }, original: null } }, signs: 4108 } };
+    }
+    n.data_ptr = t.data_ptr || 1;
+    n.parent_array_ptr = t.parent_array_ptr || 1;
+    n.child_array_ptr = n.child_indices.length ? (t.child_array_ptr || 1) : 0;
+    n.index = 0;
+    return n;
+  }
+
+  function slitAt(s) {
+    if (s.at !== undefined && s.at !== null) return s.at.slice();
+    var r = s.yaw * Math.PI / 180;
+    function mm(v) { return Math.floor(v * 1000 + 0.5) / 1000 + 0; }
+    return [mm(-Math.sin(r) * s.out), s.height, mm(-Math.cos(r) * s.out)];
+  }
+
+  function defaultShape(world, target) {
+    var nodes = world.nodes, t = nodes[target];
+    var healthy = t.child_indices.filter(function (c) { return c >= 0 && c < nodes.length && nodes[c].name === 'healthy'; });
+    var box = t.node_bbox || {};
+    var top = box.b !== null && typeof box.b === 'object' ? box.b.y : null;
+    if (!healthy.length || typeof top !== 'number') return 'circle';
+    var w = wallAt(world, healthy[0], top);
+    return w === null || w[1] - w[0] + 0.5 <= 1.0 ? 'circle' : 'slits';
+  }
+
+  function turretPlan(world, target, shape, slits, height, fireHeight, reach, at) {
+    var nodes = world.nodes, t = nodes[target], tn = t.name;
+    if (clsOf(t) !== 'Object3d') {
+      throw new EditError(whereIs(world, target) + ' is a ' + clsOf(t) + ' node; only a building\'s own node (an Object3d, ' +
+        'like rbunk01) can be made a turret.');
+    }
+    var healthy = t.child_indices.filter(function (c) { return c >= 0 && c < nodes.length && nodes[c].name === 'healthy'; });
+    if (!healthy.length) {
+      throw new EditError(tn + ' has no part named "healthy" right under it. The game shuts the gun down when that ' +
+        'part is gone, so without it the gun would never stop. Pick the building\'s own node ' +
+        '(the one with healthy, destroyed or dbase under it).');
+    }
+    if (firstNamed(world, target, 'healthy') !== healthy[0]) {
+      throw new EditError('Another part named "healthy" is found under ' + tn + ' before its own, so the game would watch the ' +
+        'wrong one. This building can\'t be made a turret by the page.');
+    }
+    if (nodes.filter(function (n) { return n.name === tn && clsOf(n) !== 'Empty'; }).length > 1) {
+      throw new EditError('More than one node is named "' + tn + '", and the game finds the building by its name to know ' +
+        'when it is destroyed. This one can\'t be made a turret by the page.');
+    }
+    var box = t.node_bbox || {};
+    var top = box.b !== null && typeof box.b === 'object' ? box.b.y : null;
+    if (typeof top !== 'number') top = 0;
+    var plan = [], h, fy, r;
+    if (shape === 'circle') {
+      if (at !== null && at !== undefined) {
+        h = at[1];
+        fy = fireHeight === null || fireHeight === undefined ? h : fireHeight;
+        r = reach === null || reach === undefined ? MUZZLE : reach;
+        plan.push({ at: [at[0], at[1], at[2]], fire: [0, fy - h, -r], yaw: null });
+      } else {
+        h = height === null || height === undefined ? top : height;
+        fy = fireHeight === null || fireHeight === undefined ? h : fireHeight;
+        r = reach;
+        if (r === null || r === undefined) {
+          var w = wallAt(world, healthy[0], fy);
+          r = (w ? w[1] : 0) + 0.5;
+        }
+        plan.push({ at: [0, h, 0], fire: [0, fy - h, -r], yaw: null });
+      }
+    } else if (shape === 'slits') {
+      if (!slits || !slits.length) throw new EditError('Give at least one slit: which way it faces and where it is.');
+      slits.forEach(function (s) {
+        var arc = s.arc === undefined ? 30 : s.arc;
+        plan.push({ at: slitAt(s), fire: [0, 0, -MUZZLE], yaw: [s.yaw - arc, s.yaw + arc] });
+      });
+    } else throw new EditError('Pick a full circle or one gun per slit.');
+    if (plan.length > 9) {
+      throw new EditError(plan.length + ' guns on one building: the page makes 9 at most (and each one slows every turret ' +
+        'in the mission a little, since they take turns to aim).');
+    }
+    plan.forEach(function (g, k) {
+      g.name = tn + '_t' + (k + 1);
+      if (g.name.length > TABLE.node_name) {
+        throw new EditError('"' + g.name + '" is ' + g.name.length + ' letters, and the file keeps ' + TABLE.node_name + ': ' +
+          tn + '\'s name is too long for its guns\' names.');
+      }
+      var clash = [];
+      nodes.forEach(function (n, i) {
+        if (clsOf(n) !== 'Empty' && typeof n.name === 'string' && n.name.indexOf(g.name) === 0) clash.push(i);
+      });
+      if (clash.length) {
+        throw new EditError(whereIs(world, clash[0]) + ' already has a name starting "' + g.name + '": ' + tn + ' already has ' +
+          'guns from this page. Start again from the stock gamez.zbd (or the one before you added them).');
+      }
+    });
+    return plan;
+  }
+
+  function makeTurrets(world, spec, shape, slits, height, fireHeight, reach, firepoints, at) {
+    if (firepoints === undefined || firepoints === null) firepoints = 1;
+    if (firepoints !== 1 && firepoints !== 2) {
+      throw new EditError('A turret has one or two firepoints, and ' + firepoints + ' were asked for.');
+    }
+    var targets = turretTargets(world, spec);
+    var plans = targets.map(function (t) { return [t, turretPlan(world, t, shape, slits, height, fireHeight, reach, at)]; });
+    var nodes = world.nodes, oldNn = nodes.length, changes = [], made = [], turrets = [];
+    plans.forEach(function (tp) {
+      var t = tp[0], plan = tp[1], tn = nodes[t].name, zone = nodes[t].zone_id;
+      plan.forEach(function (g) {
+        var base = nodes.length;
+        var names = ['healthy', 'turret', 'gun'].concat(firepoints === 1 ? ['firepoint'] : ['firepoint1', 'firepoint2']);
+        var idx = [];
+        for (var k = 0; k <= names.length; k++) idx.push(base + k);
+        nodes.push(turretNode(world, g.name, t, zone, g.at, [idx[1]]));
+        nodes.push(turretNode(world, 'healthy', idx[0], zone, null, [idx[2]]));
+        nodes.push(turretNode(world, 'turret', idx[1], zone, null, [idx[3]]));
+        nodes.push(turretNode(world, 'gun', idx[2], zone, null, idx.slice(4)));
+        var f = g.fire;
+        if (firepoints === 1) nodes.push(turretNode(world, 'firepoint', idx[3], zone, f));
+        else {
+          nodes.push(turretNode(world, 'firepoint1', idx[3], zone, [f[0] - 0.5, f[1], f[2]]));
+          nodes.push(turretNode(world, 'firepoint2', idx[3], zone, [f[0] + 0.5, f[1], f[2]]));
+        }
+        nodes[t].child_indices.push(idx[0]);
+        idx.forEach(function (i) { made.push({ kind: 'node', name: nodes[i].name, index: i, from: null }); });
+        turrets.push({ name: g.name, building: tn, parts: names.slice(1), yaw: g.yaw });
+        var where = g.yaw === null ? 'all the way round' : 'from ' + num(g.yaw[0]) + ' to ' + num(g.yaw[1]) + ' degrees';
+        var a = g.at;
+        changes.push(ch('nodes.json', 'Added the gun ' + g.name + ' to ' + tn + ' (nodes ' + idx[0] + ' to ' + idx[idx.length - 1] + ')',
+          'An invisible gun that turns ' + where + ', ' + num(a[1]) + ' m up, at ' + num(a[0]) + ', ' + num(a[2]) + ' ' +
+          'from ' + tn + '\'s middle. It has no model, so nothing new is drawn or can be hit; it goes quiet when ' +
+          tn + '\'s healthy part goes, as its aiTurrets.zrd entry says.',
+          idx[0], 'name', undefined, g.name, '"name": "' + g.name + '"'));
+      });
+      changes.push(ch('nodes.json', 'Listed the new guns under ' + tn, tn + ' holds its guns as its last ' +
+        'children, after its own parts, so the game still finds its own healthy, target and centroid parts first.',
+        t, 'child_indices', undefined, undefined, '"name": "' + tn + '"'));
+    });
+    var newNn = nodes.length;
+    var c = applyChain(world, chainFix(world, oldNn));
+    if (c) changes.push(c);
+    c = sizeFix(world, 'node_array_size', newNn, 1);
+    if (c) changes.push(c);
+    var notes = [turrets.length + ' gun' + (turrets.length === 1 ? '' : 's') + ' made. Each needs its entry in aiTurrets.zrd: ' +
+      'add them with the turret table (the page does it), or paste them from turrets.txt.'];
+    return { changes: changes, made: made, notes: notes, turrets: turrets };
+  }
+
+  function turretEntry(t, weapon, fireRate, fireLimits, detectionRange) {
+    var body = ['PARTS', t.parts.slice()];
+    var w = ['NAME', [weapon], 'FIRE_RATE', [fireRate]];
+    if (fireLimits && fireLimits.length) w = w.concat(['FIRE_LIMITS', [fireLimits[0], fireLimits[1]]]);
+    if (detectionRange !== null && detectionRange !== undefined) w = w.concat(['DETECTION_RANGE', [detectionRange]]);
+    body = body.concat(['WEAPON', w]);
+    if (t.yaw !== null) body = body.concat(['LIMITS', ['YAW', [t.yaw[0], t.yaw[1]]]]);
+    body = body.concat(['DEACTIVATE', [t.building, 'healthy']]);
+    return [t.name, body];
+  }
+
+  function zrdText(v) {
+    if (Array.isArray(v)) return '(' + v.map(zrdText).join(' ') + ')';
+    if (typeof v === 'number') return num(v);
+    return String(v);
+  }
+
+  function presetFor(spec) {
+    if (typeof spec !== 'string') return null;
+    var keys = Object.keys(TURRETS);
+    for (var k = 0; k < keys.length; k++) {
+      if (spec === keys[k] || new RegExp('^' + keys[k] + '[0-9]+$').test(spec)) return TURRETS[keys[k]];
+    }
+    return null;
+  }
+
+  function turretSettings(spec, shape, slits, weapon, fireRate, fireLimits, at) {
+    var p = presetFor(spec) || {};
+    var given = shape;
+    shape = shape || p.shape || 'circle';
+    if (shape === 'slits' && (slits === null || slits === undefined)) slits = p.slits;
+    if (shape === 'circle' && (at === null || at === undefined) && !given) at = p.at;
+    var same = !weapon || weapon === p.weapon;
+    return { shape: shape, slits: slits === undefined ? null : slits, weapon: weapon || p.weapon || 'ERLaser_Large',
+             fire_rate: fireRate !== null && fireRate !== undefined ? fireRate : (same && p.fire_rate !== undefined ? p.fire_rate : 0.125),
+             fire_limits: fireLimits !== null && fireLimits !== undefined ? fireLimits : (same && p.fire_limits ? p.fire_limits : null),
+             at: at === undefined ? null : at };
+  }
+
+  function turretsText(entries) {
+    return entries.map(function (e) { return e[0] + ' ' + zrdText(e[1]); }).join('\n') + '\n';
+  }
+
   function nameAt(list, i) {
     var x = i < list.length ? list[i] : null;
     return x !== null && typeof x === 'object' && typeof x.name === 'string' ? x.name : null;
@@ -639,7 +928,10 @@
   var api = { EditError: EditError, ownTexture: ownTexture, copyNode: copyNode, biggerMgBullets: biggerMgBullets,
               weaponLook: weaponLook, flyoutModels: flyoutModels, worldFromFiles: worldFromFiles,
               worldToFiles: worldToFiles, makeZip: makeZip, locate: locate, reportText: reportText, changeText: changeText,
-              resolveNode: resolveNode, recognize: recognize, worldLine: worldLine, WORLDS: WORLDS, FILES: FILES };
+              resolveNode: resolveNode, recognize: recognize, worldLine: worldLine, WORLDS: WORLDS, FILES: FILES,
+              makeTurrets: makeTurrets, turretEntry: turretEntry, turretsText: turretsText, turretSettings: turretSettings,
+              presetFor: presetFor, wallAt: wallAt, TURRETS: TURRETS, defaultShape: defaultShape,
+              turretTargets: turretTargets, slitAt: slitAt };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
   root.GamezEdit = api;
   if (typeof document === 'undefined') return;
@@ -657,7 +949,8 @@
     ['look', 'Give a weapon its own look', 'Pick a weapon. Its flying model is copied under a new name and given a texture of its own, so only this weapon changes. Start here.'],
     ['texture', 'Give a model its own texture', 'For when you know the node. A new texture, a copy of its material and a copy of its model: the node you pick, and nothing else, uses them.'],
     ['copy', 'Copy a weapon model under a new name', 'A node and everything under it, copied under a name you choose (railgun.flt from hvy_gauss.flt), so weapons.json can name it.'],
-    ['bullets', 'Bigger machine-gun bullets', 'The machine gun\'s bullet is one point of light and can\'t be made bigger. This swaps it for a thin streak like the autocannon\'s.']
+    ['bullets', 'Bigger machine-gun bullets', 'The machine gun\'s bullet is one point of light and can\'t be made bigger. This swaps it for a thin streak like the autocannon\'s.'],
+    ['turret', 'Make a building shoot (a turret)', 'Invisible guns on a building: they fire while it stands and go quiet when it is destroyed. The gun itself can\'t be shot. Then add their entries to aiTurrets.zrd (below the result).']
   ];
 
   var SELF = document.currentScript ? document.currentScript.src : '';
@@ -688,6 +981,7 @@
 
   function start(box) {
     var entries = [], files = {}, world = null, known = null, weapons = null, changes = [], busy = 0, said = '', lastOp = 'look', fromZbd = false;
+    var guns = [];  // the aiTurrets.zrd entries of the guns made so far
     box.classList.add('wcheck');
     box.textContent = '';
     var input = el('input');
@@ -748,7 +1042,7 @@
 
     function reset() {  // parse the files again: the world as given, no edits
       files = Check.classify(entries);
-      world = null; known = null; weapons = null; changes = []; already = null; compared++;
+      world = null; known = null; weapons = null; changes = []; guns = []; already = null; compared++;
       if (!entries.length) fromZbd = false;
       var have = FILES.every(function (f) { return f in files; });
       if (have) {
@@ -870,11 +1164,181 @@
         } else if (which === 'copy') {
           inp.node = field(fields, 'Node name or number', 'ge-node', '', 'The node to copy, for example hvy_gauss.flt.', 'ge-nodes');
           inp.name = field(fields, 'Name for the copy', 'ge-newname', '', 'Up to ' + TABLE.node_name + ' letters; weapons.json names it.');
-        }
+        } else if (which === 'turret') turretFields(fields, inp);
       }
       opSel.addEventListener('change', function () { lastOp = opSel.value; fill(); });
       fill();
       go.addEventListener('click', function () { attempt(null); });
+    }
+
+    // ---- the turret form: the building, its shape, its slits (a table rows can be added to) and its gun ----
+
+    function turretFields(fields, inp) {
+      var bl = el('datalist');
+      bl.id = 'ge-buildings';
+      var seen = {};
+      Object.keys(TURRETS).forEach(function (k) { var o = el('option', '', TURRETS[k].what); o.value = k; bl.appendChild(o); seen[k] = 1; });
+      world.nodes.forEach(function (n) {
+        if (clsOf(n) !== 'Object3d' || seen[n.name] || bl.children.length > 300) return;
+        if (n.child_indices.some(function (c) { return c >= 0 && c < world.nodes.length && world.nodes[c].name === 'healthy'; })) {
+          var o = el('option'); o.value = n.name; bl.appendChild(o); seen[n.name] = 1;
+        }
+      });
+      fields.appendChild(bl);
+      inp.node = field(fields, 'Building', 'ge-node', '', 'Its node (rbunk01), or the start of the names to do them all (rbunk is rbunk01, rbunk02 and rbunk03). The list has the ready-made ones first.', 'ge-buildings');
+      var preset = el('p', 'wc-hint ge-preset');
+      fields.appendChild(preset);
+      var shape = el('select', 'wc-paste ge-input');
+      shape.id = 'ge-shape';
+      [['circle', 'One gun turning all the way round'], ['slits', 'One gun per slit (each turns only so far)']].forEach(function (o) {
+        var op = el('option', '', o[1]); op.value = o[0]; shape.appendChild(op);
+      });
+      var sr = el('label', 'ge-row');
+      sr.appendChild(el('span', 'ge-label', 'Guns'));
+      sr.appendChild(shape);
+      fields.appendChild(sr);
+      inp.shape = shape;
+      var slitBox = el('div', 'ge-slits');
+      fields.appendChild(slitBox);
+      inp.slits = [];
+      inp.weapon = field(fields, 'Weapon', 'ge-gunweapon', '', 'Its name as weapons.json has it, for example MGUN or ERLaser_Large.');
+      inp.rate = field(fields, 'Seconds between shots', 'ge-rate', '', 'FIRE_RATE: 0.1 is ten shots a second.');
+      inp.burst = field(fields, 'Burst and pause (optional)', 'ge-burst', '', 'FIRE_LIMITS: seconds of firing, then seconds of rest, for example 1 3. Empty: it fires without stopping.');
+      var at = null;
+
+      function slitTable(rows) {
+        slitBox.textContent = '';
+        inp.slits = [];
+        if (shape.value !== 'slits') return;
+        slitBox.appendChild(el('p', 'wc-hint', 'One row per slit. Facing: the way the slit looks, in degrees: 0 is the building\'s -z side, -90 its +x side, 90 its -x side, 180 its +z side (x and z as in nodes.json). Turns: how far the gun turns either side of that. Height and Out: where the gun sits, in meters up from the ground and out from the building\'s middle (just outside the wall, so it can see out). Each gun is a turret of its own, and the game aims one turret a frame, so many guns make every turret in the mission react a little slower.'));
+        var t = el('table', 'te-table ge-slit-table'), head = el('tr');
+        ['Facing', 'Turns', 'Height', 'Out', ''].forEach(function (h) { head.appendChild(el('th', '', h)); });
+        t.appendChild(head);
+        slitBox.appendChild(t);
+        function addRow(r) {
+          var tr = el('tr'), row = {};
+          ['yaw', 'arc', 'height', 'out'].forEach(function (k) {
+            var td = el('td'), b = el('input', 'te-box');
+            b.type = 'text'; b.inputMode = 'decimal'; b.value = r[k] === undefined ? '' : String(r[k]);
+            b.setAttribute('aria-label', 'Slit ' + (inp.slits.length + 1) + ' ' + k);
+            td.appendChild(b); tr.appendChild(td); row[k] = b;
+          });
+          var td = el('td'), x = el('button', 'wc-btn', 'Remove');
+          x.type = 'button';
+          x.addEventListener('click', function () { inp.slits.splice(inp.slits.indexOf(row), 1); tr.remove(); });
+          td.appendChild(x); tr.appendChild(td);
+          t.appendChild(tr);
+          inp.slits.push(row);
+        }
+        rows.forEach(addRow);
+        var add = el('button', 'wc-btn', 'Add a slit');
+        add.type = 'button';
+        add.addEventListener('click', function () { addRow({ arc: 30 }); });
+        slitBox.appendChild(add);
+      }
+
+      function fromBuilding() {  // the ready-made settings, or a guess from the building's shape
+        var spec = nodeSpec(value(inp.node)), p = presetFor(spec);
+        at = p && p.at ? p.at : null;
+        if (p) {
+          preset.textContent = 'Ready-made: ' + p.what + '. You can change any of it.';
+          shape.value = p.shape;
+          inp.weapon.value = p.weapon; inp.rate.value = String(p.fire_rate);
+          inp.burst.value = p.fire_limits ? p.fire_limits.join(' ') : '';
+          slitTable(p.slits || []);
+          return;
+        }
+        preset.textContent = '';
+        var t = null;
+        try { t = turretTargets(world, spec)[0]; } catch (e) { /* said when the edit is tried */ }
+        if (t !== null && t !== undefined) {
+          shape.value = defaultShape(world, t);
+          preset.textContent = shape.value === 'circle' ? 'No ready-made settings for this one. It is round enough for one gun at the middle of its top.' :
+            'No ready-made settings for this one. It isn\'t round, so a gun at its middle would fire from well inside or outside its walls: add a row for each slit.';
+        }
+        if (!inp.weapon.value) { inp.weapon.value = 'ERLaser_Large'; inp.rate.value = '0.125'; inp.burst.value = '0.125 3'; }
+        slitTable([]);
+      }
+      inp.node.addEventListener('change', fromBuilding);
+      shape.addEventListener('change', function () {
+        var p = presetFor(nodeSpec(value(inp.node)));
+        at = p && p.at && shape.value === p.shape ? p.at : null;
+        slitTable(p && p.slits ? p.slits : []);
+      });
+      inp.at = function () { return at; };
+    }
+
+    function numberIn(b, what) {
+      var v = b.value.trim();
+      if (!/^[+-]?(\d+\.?\d*|\.\d+)$/.test(v)) throw new EditError(what + ': "' + v + '" isn\'t a number.');
+      return Number(v);
+    }
+
+    function turretAttempt(inp) {
+      if (!value(inp.node)) throw new EditError('Give the building\'s node name, or the start of the names.');
+      var slits = null;
+      if (inp.shape.value === 'slits') {
+        slits = inp.slits.map(function (r, k) {
+          var n = 'Slit ' + (k + 1);
+          var s = { yaw: numberIn(r.yaw, n + ', Facing'), arc: numberIn(r.arc, n + ', Turns'),
+                    height: numberIn(r.height, n + ', Height'), out: numberIn(r.out, n + ', Out') };
+          if (!(s.arc > 0 && s.arc < 180)) throw new EditError(n + ': Turns must be more than 0 and less than 180 degrees.');
+          return s;
+        });
+      }
+      var weapon = value(inp.weapon);
+      if (!/^[A-Za-z0-9_]+$/.test(weapon)) throw new EditError('Give the weapon\'s name as weapons.json has it (letters, digits and _).');
+      var rate = numberIn(inp.rate, 'Seconds between shots');
+      if (!(rate > 0)) throw new EditError('Seconds between shots must be more than 0.');
+      var burst = value(inp.burst) ? value(inp.burst).split(/[\s,]+/) : [];
+      if (burst.length && burst.length !== 2) throw new EditError('Burst and pause: two numbers, seconds of firing and seconds of rest, or leave it empty.');
+      burst = burst.map(function (x) { return numberIn({ value: x }, 'Burst and pause'); });
+      var report = makeTurrets(world, nodeSpec(value(inp.node)), inp.shape.value, slits, null, null, null, 1, inp.at());
+      guns = guns.concat(report.turrets.map(function (t) { return turretEntry(t, weapon, rate, burst.length ? burst : null, null); }));
+      return report;
+    }
+
+    function turretStep(out) {  // after the result: the guns' aiTurrets.zrd entries, pasted or added to reader.zbd
+      var g = el('div', 'wc-group ge-guns');
+      g.appendChild(el('h3', 'display', 'Last step: the guns in aiTurrets.zrd'));
+      g.appendChild(el('p', 'wc-p', 'The game makes a gun only for a node named in aiTurrets.zrd, in the reader.zbd in the game\'s zbd folder. Drop that reader.zbd here and the page adds the ' +
+        guns.length + ' gun' + (guns.length === 1 ? '' : 's') + ' to it (nothing else in it changes); or download turrets.txt and add the lines to the TURRET list yourself.'));
+      var input = el('input');
+      input.type = 'file'; input.accept = '.zbd'; input.id = 'ge-reader'; input.className = 'wc-input';
+      var drop = el('label', 'wc-drop');
+      drop.htmlFor = input.id;
+      drop.appendChild(el('span', 'wc-name display', 'reader.zbd'));
+      drop.appendChild(el('span', 'wc-what', 'From the game\'s zbd folder itself (not a world\'s folder). Keep a copy of the original.'));
+      var st = el('span', 'wc-status', 'Drop it here, or click to choose');
+      drop.appendChild(st);
+      var card = el('div', 'wc-slot');
+      card.appendChild(input);
+      card.appendChild(drop);
+      g.appendChild(card);
+      function take(f) {
+        f.arrayBuffer().then(function (buf) {
+          try {
+            var r = root.TurretEdit.addToReader(new Uint8Array(buf), guns);
+            download('reader.zbd', r.bytes, 'application/octet-stream');
+            st.textContent = 'Added ' + r.added + ' gun' + (r.added === 1 ? '' : 's') + ' and saved as reader.zbd. Put it in the game\'s zbd folder in place of the old one (keep the original, renamed, to go back).';
+          } catch (e) { st.textContent = f.name + ': ' + (e.message || e) + (/Nothing was added/.test(e.message || '') ? '' : ' Nothing was added.'); }
+        }, function () { st.textContent = 'Couldn\'t read ' + f.name + '.'; });
+      }
+      input.addEventListener('change', function () { if (input.files.length) take(input.files[0]); input.value = ''; });
+      card.addEventListener('dragover', function (e) { e.preventDefault(); e.stopPropagation(); });
+      card.addEventListener('drop', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        var f = Array.prototype.filter.call(e.dataTransfer.files, function (x) { return /\.zbd$/i.test(x.name); })[0];
+        if (f) take(f);
+      });
+      if (!root.TurretEdit) { card.hidden = true; }
+      var b = el('button', 'wc-btn', 'Download turrets.txt');
+      b.type = 'button';
+      b.addEventListener('click', function () { download('turrets.txt', turretsText(guns), 'text/plain'); });
+      var bar = el('div', 'wc-bar');
+      bar.appendChild(b);
+      g.appendChild(bar);
+      out.appendChild(g);
     }
 
     function value(inp) { return inp.value.trim(); }
@@ -893,6 +1357,8 @@
         } else if (which === 'copy') {
           if (!value(inp.node)) throw new EditError('Give the node\'s name or number.');
           report = copyNode(world, nodeSpec(value(inp.node)), value(inp.name));
+        } else if (which === 'turret') {
+          report = turretAttempt(inp);
         } else report = biggerMgBullets(world);
       } catch (e) {
         if (!(e instanceof EditError)) throw e;
@@ -983,7 +1449,8 @@
         download('what-was-changed.txt', reportText(all), 'text/plain');
       });
       var dl = button('Download the edited JSON files (zip for rezbd)', function () {
-        download((known || '') + 'gamez-edited.zip', makeZip(FILES.map(function (f) { return [f, texts[f]]; }).concat([['what-was-changed.txt', reportText(all)]])), 'application/zip');
+        download((known || '') + 'gamez-edited.zip', makeZip(FILES.map(function (f) { return [f, texts[f]]; }).concat([['what-was-changed.txt', reportText(all)]])
+          .concat(guns.length ? [['turrets.txt', turretsText(guns)]] : [])), 'application/zip');
       });
       var again = el('button', 'wc-btn', 'Start over');
       again.type = 'button';
@@ -995,6 +1462,7 @@
       bar.appendChild(again);
       out.appendChild(bar);
       out.appendChild(note);
+      if (guns.length) turretStep(out);
       out.appendChild(el('p', 'wc-hint', 'Do this once for each world you give the edit to: each world has its own gamez.zbd, and the weapon model\'s name has to exist in every world a mission of yours plays in. The zip of JSON files is for people who use unzbd and rezbd (rezbd mw gamez ' + (known || '') + 'gamez-edited.zip gamez.zbd); it also holds what-was-changed.txt, the list above.'));
     }
 

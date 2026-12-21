@@ -27,6 +27,7 @@ chain of node slots is kept right when nodes are appended (docs/gamez.md, Adding
 import argparse
 import copy
 import json
+import math
 import re
 import sys
 import zipfile
@@ -501,6 +502,329 @@ def weapon_look(world, weapons, weapon, new_name=None, texture_name=None, only=N
             'notes': []}
 
 
+# ---- operation 5: make a building a turret ----
+
+def load_turret_presets():
+    """The ready-made turret settings for the game's own buildings, from the table between /*TURRETS*/ and /*END*/ in
+    web/gamez-edit.js."""
+    js = (HERE / 'web' / 'gamez-edit.js').read_text()
+    start = js.index('/*TURRETS*/') + len('/*TURRETS*/')
+    return json.loads(js[start:js.index('/*END*/', start)])
+
+
+TURRET_PRESETS = load_turret_presets()
+DIAG = 0.7071067811865476  # the four diagonal directions' x and z, for the wall's distance (no trigonometry: Python and
+                           # JavaScript give the same numbers)
+MUZZLE = 0.3  # a slit turret's firepoint, this far out in front of its gun
+
+
+def turret_targets(world, spec):
+    """The buildings `spec` names: a node (by number or name), or, when no node has that name, every node whose name
+    is the spec and then digits only (rbunk: rbunk01, rbunk02, rbunk03), in order."""
+    nodes = world['nodes']
+    if isinstance(spec, int) and not isinstance(spec, bool):
+        return [resolve_node(world, spec, 'building')]
+    if not isinstance(spec, str) or not spec.strip():
+        raise EditError('Give the building\'s node name (rbunk01), its number, or the start of its name (rbunk).')
+    if any(n.get('name') == spec and cls_of(n) != 'Empty' for n in nodes):
+        return [resolve_node(world, spec, 'building')]
+    pat = re.compile(re.escape(spec) + r'[0-9]+$')
+    found = [i for i, n in enumerate(nodes) if cls_of(n) != 'Empty' and isinstance(n.get('name'), str)
+             and pat.match(n['name'])]
+    if not found:
+        raise EditError(f'This world has no node named "{spec}", and none named "{spec}" and a number.')
+    return found
+
+
+def first_named(world, root, name):
+    """The first node named `name` at and under `root`, as the game's first-to-last search finds it (0x4eb0d0)."""
+    nodes = world['nodes']
+    if nodes[root]['name'] == name:
+        return root
+    for c in nodes[root]['child_indices']:
+        if 0 <= c < len(nodes):
+            hit = first_named(world, c, name)
+            if hit is not None:
+                return hit
+    return None
+
+
+def translate_of(n):
+    d = n['data'].get('Object3d') if isinstance(n.get('data'), dict) else None
+    t = d.get('transform') if isinstance(d, dict) else None
+    if isinstance(t, dict) and 'RotateTranslateScale' in t:
+        v = t['RotateTranslateScale']['translate']
+        return [v['x'], v['y'], v['z']]
+    return [0.0, 0.0, 0.0]
+
+
+def wall_at(world, healthy, height):
+    """How far the building's walls reach from its middle at `height` (within a meter), as (nearest, farthest): its
+    `healthy` models' points, in eight directions. None without any point there."""
+    nodes, models = world['nodes'], world['models']
+    pts = []
+
+    def walk(i, off):
+        n = nodes[i]
+        t = translate_of(n)
+        o = [off[0] + t[0], off[1] + t[1], off[2] + t[2]]
+        m = n.get('model_index', -1)
+        if isinstance(m, int) and 0 <= m < len(models):
+            for v in models[m]['vertices']:
+                y = v['y'] + o[1]
+                if height - 1.0 <= y <= height + 1.0:
+                    pts.append((v['x'] + o[0], v['z'] + o[2]))
+        for c in n['child_indices']:
+            if 0 <= c < len(nodes):
+                walk(c, o)
+    walk(healthy, [0.0, 0.0, 0.0])
+    if not pts:
+        return None
+    dirs = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (DIAG, DIAG), (DIAG, -DIAG), (-DIAG, DIAG),
+            (-DIAG, -DIAG)]
+    reach = [max(x * dx + z * dz for x, z in pts) for dx, dz in dirs]
+    return min(reach), max(reach)
+
+
+def plain(v):
+    """A number as the files hold it: a float."""
+    return float(v)
+
+
+def num(v):
+    """A number in words as the page writes it too: 56, 3.4, -8.3 (JavaScript's String of a number)."""
+    if v == 0:
+        return '0'
+    s = repr(float(v))
+    return s[:-2] if s.endswith('.0') else s
+
+
+def turret_node(world, name, parent, zone, at=None, children=None):
+    """A new node (an Object3d with no model), shaped as the game's own turret firepoints are."""
+    t = world['nodes'][parent]
+    n = {'name': name,
+         'flags': {'active': True, 'altitude_surface': True, 'intersect_surface': True, 'intersect_bbox': False,
+                   'proximity': False, 'landmark': False, 'bbox_node': False, 'bbox_model': False,
+                   'bbox_child': False, 'terrain': False, 'can_modify': False, 'clip_to': False, 'tree_valid': True,
+                   'override': False, 'id_zone_check': True, 'unk25': True, 'unk28': False},
+         'update_flags': 1, 'zone_id': zone, 'model_index': -1, 'area_partition': None, 'virtual_partition': None,
+         'parent_indices': [parent], 'child_indices': list(children or []), 'active_bbox': 'Node'}
+    zero = {'a': {'x': 0.0, 'y': 0.0, 'z': 0.0}, 'b': {'x': 0.0, 'y': 0.0, 'z': 0.0}}
+    n['node_bbox'], n['model_bbox'], n['child_bbox'] = copy.deepcopy(zero), copy.deepcopy(zero), copy.deepcopy(zero)
+    n['field192'], n['field196'], n['field200'], n['field204'] = 0, 160, 0, 0
+    if at is None:
+        n['data'] = {'Object3d': {'opacity': None, 'color': None, 'unk': 0.0, 'transform': 'Initial', 'signs': 128}}
+    else:
+        n['data'] = {'Object3d': {'opacity': None, 'color': None, 'unk': 0.0, 'transform': {'RotateTranslateScale': {
+            'rotate': {'x': -0.0, 'y': 0.0, 'z': 0.0}, 'translate': {'x': plain(at[0]), 'y': plain(at[1]),
+                                                                       'z': plain(at[2])},
+            'scale': {'x': 1.0, 'y': 1.0, 'z': 1.0}, 'original': None}}, 'signs': 4108}}
+    n['data_ptr'] = t.get('data_ptr') or 1
+    n['parent_array_ptr'] = t.get('parent_array_ptr') or 1
+    n['child_array_ptr'] = (t.get('child_array_ptr') or 1) if n['child_indices'] else 0
+    n['index'] = 0
+    return n
+
+
+def slit_at(s):
+    """Where a slit's gun goes in the building's frame: given as "at", or from its yaw, height and distance out, to
+    the millimeter (so Python and JavaScript agree)."""
+    if s.get('at') is not None:
+        return [plain(v) for v in s['at']]
+    r = math.radians(s['yaw'])
+
+    def mm(v):
+        return math.floor(v * 1000 + 0.5) / 1000 + 0.0
+    return [mm(-math.sin(r) * s['out']), plain(s['height']), mm(-math.cos(r) * s['out'])]
+
+
+def default_shape(world, target):
+    """For a building with no ready-made settings: a full circle when a gun at the middle of its top would fire from
+    within about a meter of the wall whichever way it faces (a round building), else one gun per slit."""
+    nodes = world['nodes']
+    t = nodes[target]
+    healthy = [c for c in t['child_indices'] if 0 <= c < len(nodes) and nodes[c]['name'] == 'healthy']
+    box = t.get('node_bbox') or {}
+    top = box.get('b', {}).get('y') if isinstance(box.get('b'), dict) else None
+    if not healthy or not isinstance(top, (int, float)):
+        return 'circle'
+    w = wall_at(world, healthy[0], top)
+    return 'circle' if w is None or w[1] - w[0] + 0.5 <= 1.0 else 'slits'
+
+
+def turret_plan(world, target, shape, slits, height, fire_height, reach, at=None):
+    """What one building gets: [{'name', 'at' (the turret node, in the building's own frame), 'fire' (the firepoint,
+    from the gun), 'yaw' ([low, high] or None)}], with every refusal checked first."""
+    nodes = world['nodes']
+    t = nodes[target]
+    tn = t['name']
+    if cls_of(t) != 'Object3d':
+        raise EditError(f'{where_is(world, target)} is a {cls_of(t)} node; only a building\'s own node (an Object3d, '
+                        'like rbunk01) can be made a turret.')
+    healthy = [c for c in t['child_indices'] if 0 <= c < len(nodes) and nodes[c]['name'] == 'healthy']
+    if not healthy:
+        raise EditError(f'{tn} has no part named "healthy" right under it. The game shuts the gun down when that '
+                        'part is gone, so without it the gun would never stop. Pick the building\'s own node '
+                        '(the one with healthy, destroyed or dbase under it).')
+    if first_named(world, target, 'healthy') != healthy[0]:
+        raise EditError(f'Another part named "healthy" is found under {tn} before its own, so the game would watch the '
+                        'wrong one. This building can\'t be made a turret by the page.')
+    if sum(1 for n in nodes if n.get('name') == tn and cls_of(n) != 'Empty') > 1:
+        raise EditError(f'More than one node is named "{tn}", and the game finds the building by its name to know '
+                        'when it is destroyed. This one can\'t be made a turret by the page.')
+    box = t.get('node_bbox') or {}
+    top = box.get('b', {}).get('y') if isinstance(box.get('b'), dict) else None
+    if not isinstance(top, (int, float)):
+        top = 0.0
+    plan = []
+    if shape == 'circle':
+        if at is not None:  # a gun at a given place (lastower's arm tip): the firepoint just in front of it
+            h = at[1]
+            fy = h if fire_height is None else fire_height
+            r = MUZZLE if reach is None else reach
+            plan.append({'at': [plain(at[0]), plain(at[1]), plain(at[2])], 'fire': [0.0, fy - h, -r], 'yaw': None})
+        else:
+            h = top if height is None else height
+            fy = h if fire_height is None else fire_height
+            r = reach
+            if r is None:
+                w = wall_at(world, healthy[0], fy)
+                r = (w[1] if w else 0.0) + 0.5
+            plan.append({'at': [0.0, h, 0.0], 'fire': [0.0, fy - h, -r], 'yaw': None})
+    elif shape == 'slits':
+        if not slits:
+            raise EditError('Give at least one slit: which way it faces and where it is.')
+        for s in slits:
+            plan.append({'at': slit_at(s), 'fire': [0.0, 0.0, -MUZZLE],
+                         'yaw': [s['yaw'] - s.get('arc', 30), s['yaw'] + s.get('arc', 30)]})
+    else:
+        raise EditError('Pick a full circle or one gun per slit.')
+    if len(plan) > 9:
+        raise EditError(f'{len(plan)} guns on one building: the page makes 9 at most (and each one slows every turret '
+                        'in the mission a little, since they take turns to aim).')
+    for k, g in enumerate(plan):
+        g['name'] = f'{tn}_t{k + 1}'
+        if len(g['name']) > TABLE['node_name']:
+            raise EditError(f'"{g["name"]}" is {len(g["name"])} letters, and the file keeps {TABLE["node_name"]}: '
+                            f'{tn}\'s name is too long for its guns\' names.')
+        clash = [i for i, n in enumerate(nodes) if cls_of(n) != 'Empty' and isinstance(n.get('name'), str)
+                 and n['name'].startswith(g['name'])]
+        if clash:
+            raise EditError(f'{where_is(world, clash[0])} already has a name starting "{g["name"]}": {tn} already has '
+                            'guns from this page. Start again from the stock gamez.zbd (or the one before you added '
+                            'them).')
+    return plan
+
+
+def make_turrets(world, spec, shape, slits=None, height=None, fire_height=None, reach=None, firepoints=1, at=None):
+    """Each building `spec` names gets invisible guns: under it, as its last child, a node per gun with healthy,
+    turret, gun and firepoint under it (docs/vehicles.md, Turrets on a building). Returns the report, with
+    'turrets': for each gun, its aiTurrets.zrd entry's parts (turret_entry makes the entry)."""
+    if firepoints not in (1, 2):
+        raise EditError(f'A turret has one or two firepoints, and {firepoints} were asked for.')
+    targets = turret_targets(world, spec)
+    plans = [(t, turret_plan(world, t, shape, slits, height, fire_height, reach, at)) for t in targets]
+    nodes = world['nodes']
+    old_nn = len(nodes)
+    changes, made, turrets = [], [], []
+    for t, plan in plans:
+        tn, zone = nodes[t]['name'], nodes[t]['zone_id']
+        for g in plan:
+            base = len(nodes)
+            names = ['healthy', 'turret', 'gun'] + (['firepoint'] if firepoints == 1 else ['firepoint1', 'firepoint2'])
+            idx = list(range(base, base + 1 + len(names)))
+            nodes.append(turret_node(world, g['name'], t, zone, g['at'], [idx[1]]))
+            nodes.append(turret_node(world, 'healthy', idx[0], zone, None, [idx[2]]))
+            nodes.append(turret_node(world, 'turret', idx[1], zone, None, [idx[3]]))
+            nodes.append(turret_node(world, 'gun', idx[2], zone, None, idx[4:]))
+            if firepoints == 1:
+                nodes.append(turret_node(world, 'firepoint', idx[3], zone, g['fire']))
+            else:
+                f = g['fire']
+                nodes.append(turret_node(world, 'firepoint1', idx[3], zone, [f[0] - 0.5, f[1], f[2]]))
+                nodes.append(turret_node(world, 'firepoint2', idx[3], zone, [f[0] + 0.5, f[1], f[2]]))
+            nodes[t]['child_indices'].append(idx[0])
+            made += [{'kind': 'node', 'name': nodes[i]['name'], 'index': i, 'from': None} for i in idx]
+            turrets.append({'name': g['name'], 'building': tn, 'parts': names[1:], 'yaw': g['yaw']})
+            where = 'all the way round' if g['yaw'] is None else \
+                f'from {num(g["yaw"][0])} to {num(g["yaw"][1])} degrees'
+            a = g['at']
+            changes.append(ch('nodes.json', f'Added the gun {g["name"]} to {tn} (nodes {idx[0]} to {idx[-1]})',
+                              f'An invisible gun that turns {where}, {num(a[1])} m up, at {num(a[0])}, {num(a[2])} '
+                              f'from {tn}\'s '
+                              'middle. It has no model, so nothing new is drawn or can be hit; it goes quiet when '
+                              f'{tn}\'s healthy part goes, as its aiTurrets.zrd entry says.',
+                              index=idx[0], field='name', new=g['name'], search=f'"name": "{g["name"]}"'))
+        changes.append(ch('nodes.json', f'Listed the new guns under {tn}', f'{tn} holds its guns as its last '
+                          'children, after its own parts, so the game still finds its own healthy, target and centroid '
+                          'parts first.', index=t, field='child_indices', search=f'"name": "{tn}"'))
+    new_nn = len(nodes)
+    t = apply_chain(world, chain_fix(world, old_nn))
+    if t:
+        changes.append(t)
+    t = size_fix(world, 'node_array_size', new_nn, 1)
+    if t:
+        changes.append(t)
+    notes = [f'{len(turrets)} gun{"" if len(turrets) == 1 else "s"} made. Each needs its entry in aiTurrets.zrd: '
+             'add them with the turret table (the page does it), or paste them from turrets.txt.']
+    return {'changes': changes, 'made': made, 'notes': notes, 'turrets': turrets}
+
+
+def turret_entry(t, weapon, fire_rate, fire_limits=None, detection_range=None):
+    """One gun's aiTurrets.zrd entry, as the parsed zrd (unzbd's JSON) holds it: [name, [keys and values]]."""
+    body = ['PARTS', list(t['parts'])]
+    w = ['NAME', [weapon], 'FIRE_RATE', [plain(fire_rate)]]
+    if fire_limits:
+        w += ['FIRE_LIMITS', [plain(fire_limits[0]), plain(fire_limits[1])]]
+    if detection_range is not None:
+        w += ['DETECTION_RANGE', [plain(detection_range)]]
+    body += ['WEAPON', w]
+    if t['yaw'] is not None:
+        body += ['LIMITS', ['YAW', [plain(t['yaw'][0]), plain(t['yaw'][1])]]]
+    body += ['DEACTIVATE', [t['building'], 'healthy']]
+    return [t['name'], body]
+
+
+def zrd_text(v):
+    """An entry in the zrd text form the game's own sources use: (lists in brackets)."""
+    if isinstance(v, list):
+        return '(' + ' '.join(zrd_text(x) for x in v) + ')'
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return num(v)
+    return str(v)
+
+
+def preset_for(spec):
+    """The ready-made settings whose name `spec` is, or starts with followed by digits (rbunk, rbunk02), or None."""
+    if not isinstance(spec, str):
+        return None
+    for k, v in TURRET_PRESETS.items():
+        if spec == k or re.fullmatch(re.escape(k) + r'[0-9]+', spec):
+            return v
+    return None
+
+
+def turret_settings(spec, shape=None, slits=None, weapon=None, fire_rate=None, fire_limits=None, at=None):
+    """The settings for `spec`: what is given, the rest from its preset (none: a full circle, an ER large laser)."""
+    p = preset_for(spec) or {}
+    given = shape
+    shape = shape or p.get('shape') or 'circle'
+    if shape == 'slits' and slits is None:
+        slits = p.get('slits')
+    if shape == 'circle' and at is None and given is None:
+        at = p.get('at')
+    same = weapon is None or weapon == p.get('weapon')
+    return {'shape': shape, 'slits': slits, 'weapon': weapon or p.get('weapon') or 'ERLaser_Large',
+            'fire_rate': fire_rate if fire_rate is not None else (p.get('fire_rate', 0.125) if same else 0.125),
+            'fire_limits': fire_limits if fire_limits is not None else (p.get('fire_limits') if same else None),
+            'at': at}
+
+
+def turrets_text(entries):
+    """The entries as the lines to paste into aiTurrets.zrd's TURRET list (in the game's own source form)."""
+    return '\n'.join(f'{e[0]} {zrd_text(e[1])}' for e in entries) + '\n'
+
+
 # ---- which world it is ----
 
 def name_at(items, i):
@@ -561,6 +885,21 @@ def main(argv=None):
     s.add_argument('node')
     s.add_argument('new_name')
     sub.add_parser('bullets')
+    s = sub.add_parser('turret')
+    s.add_argument('node', help='the building: rbunk01, its number, or the start of the names (rbunk)')
+    s.add_argument('--shape', choices=['circle', 'slits'])
+    s.add_argument('--slit', action='append', metavar='YAW,ARC,HEIGHT,OUT',
+                   help='a slit: the way it faces in degrees (0 is -z, -90 is +x), how far the gun turns either side, '
+                        'and how high and how far out from the middle its gun sits, in meters')
+    s.add_argument('--at', metavar='X,Y,Z', help='a full circle\'s gun at this place, from the building\'s middle')
+    s.add_argument('--height', type=float)
+    s.add_argument('--fire-height', type=float)
+    s.add_argument('--reach', type=float)
+    s.add_argument('--firepoints', type=int, default=1)
+    s.add_argument('--weapon')
+    s.add_argument('--fire-rate', type=float)
+    s.add_argument('--fire-limits', metavar='BURST,PAUSE')
+    s.add_argument('--detection-range', type=float)
     args = p.parse_args(argv)
 
     def node_arg(v):
@@ -577,6 +916,23 @@ def main(argv=None):
             report = own_texture(world, node_arg(args.node), args.texture, args.only)
         elif args.op == 'copy':
             report = copy_node(world, node_arg(args.node), args.new_name)
+        elif args.op == 'turret':
+            spec = node_arg(args.node)
+            slits = None
+            if args.slit:
+                slits = []
+                for x in args.slit:
+                    v = [float(y) for y in x.split(',')]
+                    if len(v) != 4:
+                        raise EditError(f'--slit {x}: give yaw, arc, height and distance out.')
+                    slits.append({'yaw': v[0], 'arc': v[1], 'height': v[2], 'out': v[3]})
+            fl = [float(y) for y in args.fire_limits.split(',')] if args.fire_limits else None
+            at = [float(y) for y in args.at.split(',')] if args.at else None
+            st = turret_settings(spec, args.shape, slits, args.weapon, args.fire_rate, fl, at)
+            report = make_turrets(world, spec, st['shape'], st['slits'], args.height, args.fire_height, args.reach,
+                                  args.firepoints, st['at'])
+            report['entries'] = [turret_entry(t, st['weapon'], st['fire_rate'], st['fire_limits'],
+                                              args.detection_range) for t in report['turrets']]
         else:
             report = bigger_mg_bullets(world)
     except EditError as e:
@@ -596,6 +952,8 @@ def main(argv=None):
         for name, text in out.items():
             z.writestr(name, text)
         z.writestr('what-was-changed.txt', report_text(report))
+        if report.get('entries'):
+            z.writestr('turrets.txt', turrets_text(report['entries']))
     print(report_text(report))
     problems, _ = check_gamez.check(out)
     for q in problems:

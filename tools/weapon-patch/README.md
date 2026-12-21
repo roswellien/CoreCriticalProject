@@ -371,6 +371,7 @@ changed, where and why (`what-was-changed.txt`, also in the zip):
     python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip texture laser_red.flt my_texture
     python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip copy hvy_gauss.flt railgun.flt
     python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip bullets
+    python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip turret rbunk
 
 - `look WEAPON`: a weapon's own look. Copies the node its FLYOUT MODEL names (with the nodes under it) under a new name and gives
   the copy's model a texture of its own; the list ends with the line to change in `weapons.json`. A flyout several weapons share
@@ -380,6 +381,7 @@ changed, where and why (`what-was-changed.txt`, also in the zip):
   `--only` takes the numbers to use.
 - `copy NODE NEW_NAME`: the node and everything under it, with no parent (like the weapon nodes the game finds by name).
 - `bullets`: the machine gun's tracer, one point of light, becomes the thin streak of the autocannon's (found by name).
+- `turret BUILDING`: invisible guns on a building, below (Making a building shoot).
 
 Each run first says which of the game's worlds (c1, c2, c3, c4, c4b, t1) the gamez is from, at the top of the list:
 "This is c4's gamez (stock or edited from it). Put the result back in the c4 folder." Every world has its own node and
@@ -413,6 +415,59 @@ page's wasm (`--extra FILE=WORLD` adds an edited one).
 `test_gamez_page.py` runs the page itself in a headless Chrome on t1, files dropped and chosen as a modder does: after
 "Start over" the page must be as a fresh one (no files, no edits) and the next download the bytes a fresh page gives,
 also when the world dropped before it already held an edit.
+The turrets: `test_gamez_edit.py` has made-up buildings (slits, a full circle, two firepoints, several buildings by the
+start of their names, each refusal; the building's own healthy, target and centroid still found first), and
+`--stock-turrets [GAME]` runs the ready-made settings on c1 with both twins, the check and a wasm round trip.
+`test_turret_edit.py --only-add` adds guns to a made-up and the game's `reader.zbd` (names that start each other
+refused). `test_gamez_page.py --turrets` makes the edits on the page and compares both downloads with the code's.
+`test_turret_load.py` has the rebuild load c1m1 with the bunkers' guns (`mission_c1_bunker_turrets_headless`): each gun a
+turret with its own parts, centroid and target, the free slots intact, and the guns of a destroyed bunker quiet.
+
+### Making a building shoot (turrets)
+
+The page can give a building guns that fire while it stands and go quiet when it is destroyed. It is made for c1's
+bunkers (`rbunk01` to `rbunk03`) and c1m4's naval laser towers (`lastower01` and `lastower02`), and works on other
+buildings too. Two files change: the world's `gamez.zbd` (the guns) and the game's `reader.zbd` (the list of turrets).
+Keep a copy of both before you start.
+
+1. In the world edit, drop the world's `gamez.zbd` (for the bunkers and towers, the one in the game's `zbd/c1` folder).
+2. Under "What to do", pick **Make a building shoot (a turret)**.
+3. In **Building**, type or pick the building. `rbunk` does all three bunkers; `rbunk01` only the first. The list shows
+   the ready-made ones first; picking one fills in everything below.
+4. Check the settings, change them if you like, and press **Make this edit**:
+   - **Guns:** *one gun turning all the way round* (the towers) or *one gun per slit* (the bunkers).
+   - **The slit table** (one gun per slit): a row per slit. *Facing* is the way the slit looks, in degrees: 0 is the
+     building's -z side, -90 its +x side, 90 its -x side, 180 its +z side (x and z as in `nodes.json`). *Turns* is how far
+     the gun turns either side of that. *Height* and *Out* say where the gun sits: meters up from the ground and out from
+     the building's middle, just outside the wall so it can see out. **Add a slit** adds a row; **Remove** takes one away.
+   - **Weapon**, **Seconds between shots** and **Burst and pause**: what it fires, as `weapons.json` names it, and how
+     often.
+5. Press **Download the edited gamez.zbd**, rename it to `gamez.zbd` and put it in the world's folder.
+6. Under **Last step: the guns in aiTurrets.zrd**, drop the game's `reader.zbd` (the one in the `zbd` folder itself, not
+   in `c1`). The page adds the guns to it and downloads it; put it in the `zbd` folder in place of the old one. Nothing
+   else in it changes. (Or download `turrets.txt` and add its lines to the `TURRET` list in `aiTurrets.zrd` yourself.)
+
+The ready-made settings:
+
+- **The bunkers:** a machine gun at each of the three slits, 3.4 m up, each turning 30 degrees either side. The bunker's
+  model has three slits painted on it (the faces with the dark band); the other three faces are sloped armor.
+- **The towers:** one ER large laser at the tip of the arm, 56 m up, turning all the way round.
+
+What to know:
+
+- **The gun can't be shot.** It has no model; you destroy the building, and its guns go quiet.
+- **Each gun is a turret of its own**, and the game aims one turret a frame, so many guns make every turret in the
+  mission react a little slower. The page makes at most 9 guns on one building.
+- **Do it once per building.** A building that already has guns from the page is refused: start again from the files
+  you kept.
+- The page refuses, changing nothing and saying why, a building with no `healthy` part right under it (the game shuts
+  the guns down when that part goes), a name used by more than one node, and a name too long for its guns' names.
+- The guns are built only from what the game's own turrets use (no new kind of part or setting), so the original game,
+  with or without the weapons patch, reads them as it reads its own.
+
+`edit_gamez.py turret` does the same: `--shape circle|slits`, `--slit YAW,ARC,HEIGHT,OUT` (once per slit), `--at X,Y,Z`,
+`--weapon`, `--fire-rate`, `--fire-limits BURST,PAUSE`, `--detection-range`, `--firepoints 2`. Its zip holds `turrets.txt`.
+How the guns are put together, and why that way: `docs/vehicles.md`, Turrets on a building.
 
 ### Checking a mech (dfn_<mech>.zrd)
 
@@ -735,7 +790,9 @@ As of 2026-11-05:
     python tools/weapon-patch/test_gamez_edit.py
     python tools/weapon-patch/test_gamez_zbd.py --game GAME --unzbd P --rezbd P --weapons weapons.zrd.json
     python tools/weapon-patch/test_gamez_page.py --game GAME
-    python tools/weapon-patch/test_turret_edit.py [--game GAME --unzbd P --rezbd P]
+    python tools/weapon-patch/test_turret_edit.py [--game GAME --unzbd P --rezbd P] [--only-add]
+    python tools/weapon-patch/test_gamez_page.py --game GAME --turrets
+    python tools/weapon-patch/test_turret_load.py --game GAME --build BUILD
     python tools/weapon-patch/test_mech_check.py
     python tools/weapon-patch/test_stock_diff.py
 
