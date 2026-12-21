@@ -1,8 +1,10 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gamez/zgame/unported.h"
@@ -354,6 +356,8 @@ struct LaunchedMech {
   bool powering_down = false;  // asked to power down (0x0041cc30), or down
   bool powered_down = false;   // +0xde
   float pos[3] = {};       // the node's translation
+  float thigh_len[2] = {}, calf_len[2] = {}, hip_x[2] = {};  // each leg's, from the model (0x004637b0)
+  std::vector<std::pair<std::string, std::array<float, 3>>> firepoints;  // each weapon's firepoint and its place (0x0046cb80)
   float yaw_sin = 0;       // the orientation's y (sin of half the yaw)
   float torso_yaw = 0, torso_max_yaw = 0, torso_twist_in = 0;  // the torso's twist, its limit, its input (issue #10)
   bool in_world = false;   // the node's parent is the world node

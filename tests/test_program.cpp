@@ -6465,6 +6465,88 @@ TEST(mech_build_launches_the_player_c1m1_headless) {
 }
 
 
+// BT-166: a mechlib.zbd from the weapons page's node mover (the Mad Cat's left
+// knee and foot and its firepoints moved), mounted in front of the game; the
+// leg's lengths and stance (0x004637b0) and each weapon's firepoint place
+// (0x0046cb80) must be the moved model's, as want.txt in the folder gives them.
+TEST(mech_build_moved_nodes_c1m1_headless) {
+  const char* mod = std::getenv("MW3_MECHLIB_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_MECHLIB_MOD not set: skipped (tools/weapon-patch/test_mechlib_load.py sets it)\n");
+    return;
+  }
+  std::ifstream want_file(std::string(mod) + "/want.txt");
+  float thigh = 0, calf = 0, hip_x = 0;
+  want_file >> thigh >> calf >> hip_x;
+  std::map<std::string, std::array<float, 3>> want_fp;
+  for (std::string name; want_file >> name;) {
+    std::array<float, 3> v{};
+    want_file >> v[0] >> v[1] >> v[2];
+    want_fp[name] = v;
+  }
+  EXPECT(thigh > 0 && !want_fp.empty());
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mech_moved_nodes_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1, mission 1, the Mad Cat
+    engine.set_launch(l);
+    engine.missions_start(0x6098d0);
+    EXPECT(!mech3::missions().failed);
+    mech3::LaunchedMech m;
+    EXPECT(mech3::launched_mech(&m));
+    std::printf("  left leg: thigh %.4f (want %.4f), calf %.4f (want %.4f), hip_x %.4f (want %.4f)\n", m.thigh_len[0], thigh,
+                m.calf_len[0], calf, m.hip_x[0], hip_x);
+    EXPECT(std::fabs(m.thigh_len[0] - thigh) < 1e-3f);
+    EXPECT(std::fabs(m.calf_len[0] - calf) < 1e-3f);
+    EXPECT(std::fabs(m.hip_x[0] - hip_x) < 1e-3f);
+    int checked = 0, right = 0;
+    for (const auto& [name, q] : m.firepoints) {
+      const auto it = want_fp.find(name);
+      if (it == want_fp.end()) continue;
+      ++checked;
+      const bool ok = std::fabs(q[0] - it->second[0]) < 1e-4f && std::fabs(q[1] - it->second[1]) < 1e-4f &&
+                      std::fabs(q[2] - it->second[2]) < 1e-4f;
+      right += ok;
+      if (!ok) std::printf("  %s at (%.4f, %.4f, %.4f), want (%.4f, %.4f, %.4f)\n", name.c_str(), q[0], q[1], q[2],
+                           it->second[0], it->second[1], it->second[2]);
+    }
+    std::printf("  weapons' firepoints at the moved places: %d of %d\n", right, checked);
+    EXPECT(checked > 0);
+    EXPECT(right == checked);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+}
+
 namespace {
 // A reader file's node tree (docs/zreader.md: int32 type then value; 1 int,
 // 2 float, 3 string with its length, 4 list counting itself), to edit a copy.

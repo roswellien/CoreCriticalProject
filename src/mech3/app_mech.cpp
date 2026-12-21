@@ -2093,6 +2093,12 @@ bool describe_mech(const void* mech, LaunchedMech* out) {
   s.debris_in_world = !m->x6d0.empty();
   for (Handle d : m->x6d0)
     if (!(zn(d)->parent_count() > 0 && zn(d)->parents[0] == world_hooks().world)) s.debris_in_world = false;
+  for (int i = 0; i < 2; ++i)
+    if (const Leg* l = m->legs[i]) s.thigh_len[i] = l->thigh_len, s.calf_len[i] = l->calf_len, s.hip_x[i] = l->hip_x;
+  if (const auto* wm = static_cast<const WeaponManager*>(m->ammo))
+    for (uint32_t i = 0; i < wm->count; ++i)
+      if (const Weapon* w = wm->weapons[i]; w && w->firepoint && w->firepoint->name)
+        s.firepoints.push_back({w->firepoint->name, {w->firepoint->position[0], w->firepoint->position[1], w->firepoint->position[2]}});
   s.sinks = m->heat_sinks.count;
   s.height = m->height;
   s.max_speed = m->max_speed;
