@@ -119,7 +119,7 @@ def check_mechlib(game, unzbd, rezbd, wasm, web, tmp):
         bad.append(f'mechlib: a model left out gave "{errors["missing"][:120]}"')
     if not errors['json'].startswith("mech_madcat.flt.json isn't what rezbd reads"):
         bad.append(f'mechlib: a model rezbd wouldn\'t read gave "{errors["json"][:120]}"')
-    if errors['garbage'] in ('no error', ''):
+    if errors['garbage'] in ('no error', '') or 'JSON' in errors['garbage']:  # mech3ax's message, not the loader's
         bad.append(f'mechlib: a file that isn\'t a mechlib.zbd gave "{errors["garbage"]}"')
     shutil.rmtree(out, ignore_errors=True)
     return bad
