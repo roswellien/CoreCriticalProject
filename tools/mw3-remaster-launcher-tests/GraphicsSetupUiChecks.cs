@@ -182,6 +182,7 @@ static class GraphicsSetupUiChecks
             Check(!master.IsEnabled && master.IsChecked == true && panel.Read().Headlights,
                 "Dynamic lighting off lost headlight choice");
             dynamicLighting.IsChecked = true;
+            CheckOptionalEffectsUi(panel, root);
             window.UpdateLayout();
             Capture(window, Path.Combine(root, "headlight-display.png"));
 
@@ -219,6 +220,298 @@ static class GraphicsSetupUiChecks
         }
         finally { window.Close(); }
         Console.WriteLine("Actual WPF Headlights switch, dependency preservation and binding dialog passed.");
+    }
+
+    private static void CheckOptionalEffectsUi(GraphicsPreferencesPanel panel, string root)
+    {
+        var supportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-supported"),
+            explosions: true, rain: true, canopy: true);
+        var unsupportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-unsupported"),
+            explosions: false, rain: false, canopy: false);
+        var rainOnlyRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-rain-only"),
+            explosions: false, rain: true, canopy: false);
+        var supported = Mw3ReRuntimeContract.ReadStructure(supportedRoot);
+        var unsupported = Mw3ReRuntimeContract.ReadStructure(unsupportedRoot);
+        var rainOnly = Mw3ReRuntimeContract.ReadStructure(rainOnlyRoot);
+
+        var chkExplosions = (CheckBox)panel.FindName("ChkEnhancedExplosions");
+        var chkRain = (CheckBox)panel.FindName("ChkWorldRain");
+        var chkCanopy = (CheckBox)panel.FindName("ChkCanopyDrops");
+        var txtExplosions = (TextBlock)panel.FindName("TxtEnhancedExplosionsStatus");
+        var txtRain = (TextBlock)panel.FindName("TxtWorldRainStatus");
+        var txtCanopy = (TextBlock)panel.FindName("TxtCanopyDropsStatus");
+
+        // Approved display names on checkboxes.
+        Check(Equals(chkExplosions.Content, "Enhanced Explosions"),
+              $"Expected 'Enhanced Explosions' label, got '{chkExplosions.Content}'.");
+        Check(Equals(chkRain.Content, "Enhanced Weather"),
+              $"Expected 'Enhanced Weather' label, got '{chkRain.Content}'.");
+        Check(Equals(chkCanopy.Content, "Cockpit Raindrops"),
+              $"Expected 'Cockpit Raindrops' label, got '{chkCanopy.Content}'.");
+
+        // Supported runtime: defaults off, canopy disabled while weather is off with explanation.
+        panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true }, supported);
+        Check(chkExplosions.IsEnabled && chkExplosions.IsChecked == false &&
+              txtExplosions.Visibility == Visibility.Collapsed,
+              "Enhanced Explosions should be enabled and default off on a supported runtime.");
+        Check(chkRain.IsEnabled && chkRain.IsChecked == false &&
+              txtRain.Visibility == Visibility.Collapsed,
+              "Enhanced Weather should be enabled and default off on a supported runtime.");
+        Check(!chkCanopy.IsEnabled && chkCanopy.IsChecked == false &&
+              txtCanopy.Visibility == Visibility.Visible && txtCanopy.Text.Contains("Enhanced Weather"),
+              "Cockpit Raindrops should be disabled with an explanation when Enhanced Weather is off.");
+
+        // Parent toggle cycle: enabling weather enables canopy; disabling weather preserves canopy choice.
+        chkExplosions.IsChecked = true;
+        chkRain.IsChecked = true;
+        Check(chkCanopy.IsEnabled && txtCanopy.Visibility == Visibility.Collapsed,
+              "Enabling Enhanced Weather did not enable Cockpit Raindrops.");
+        chkCanopy.IsChecked = true;
+        Check(panel.Read() is { EnhancedExplosions: true, WorldRain: true, CanopyDrops: true },
+              "Optional effects choices did not reach GraphicsPreferences.");
+        chkRain.IsChecked = false;
+        Check(!chkCanopy.IsEnabled && chkCanopy.IsChecked == true && panel.Read().CanopyDrops &&
+              txtCanopy.Visibility == Visibility.Visible,
+              "Turning Enhanced Weather off lost the saved Cockpit Raindrops choice or explanation.");
+        chkRain.IsChecked = true;
+        Check(chkCanopy.IsEnabled && chkCanopy.IsChecked == true && panel.Read().CanopyDrops,
+              "Re-enabling Enhanced Weather did not restore Cockpit Raindrops.");
+
+        // Switching to an unsupported runtime disables controls with visible explanations and keeps choices.
+        panel.SetRuntimeSupport(unsupported);
+        Check(!chkExplosions.IsEnabled && chkExplosions.IsChecked == true &&
+              txtExplosions.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(txtExplosions.Text),
+              "Unsupported runtime did not disable Enhanced Explosions with explanation while keeping choice.");
+        Check(!chkRain.IsEnabled && chkRain.IsChecked == true &&
+              txtRain.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(txtRain.Text),
+              "Unsupported runtime did not disable Enhanced Weather with explanation while keeping choice.");
+        Check(!chkCanopy.IsEnabled && chkCanopy.IsChecked == true &&
+              txtCanopy.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(txtCanopy.Text),
+              "Unsupported runtime did not disable Cockpit Raindrops with explanation while keeping choice.");
+        Check(panel.Read() is { EnhancedExplosions: true, WorldRain: true, CanopyDrops: true },
+              "Switching to an unsupported runtime discarded saved optional effect choices.");
+
+        // Switching to a partial runtime re-evaluates each control independently.
+        panel.SetRuntimeSupport(rainOnly);
+        Check(!chkExplosions.IsEnabled && chkRain.IsEnabled && !chkCanopy.IsEnabled &&
+              panel.Read() is { EnhancedExplosions: true, WorldRain: true, CanopyDrops: true },
+              "Partial runtime did not re-evaluate controls independently.");
+
+        // Switching back to a supported runtime re-enables all three controls.
+        panel.SetRuntimeSupport(supported);
+        Check(chkExplosions.IsEnabled && chkRain.IsEnabled && chkCanopy.IsEnabled,
+              "Switching back to a supported runtime did not re-enable optional effect controls.");
+
+        // Review summary formatting: approved names, unsupported saved selections, and parent-masked drops.
+        var allOn = new GraphicsPreferences(1920, 1080, "fullscreen_windowed", "fxaa", 16, 800,
+            true, false, true, true, true, true, false, "off", true, "light", true,
+            EnhancedExplosions: true, WorldRain: true, CanopyDrops: true);
+        var maskedDrops = new GraphicsPreferences(1920, 1080, "fullscreen_windowed", "fxaa", 16, 800,
+            true, false, true, true, true, true, false, "off", true, "light", true,
+            EnhancedExplosions: false, WorldRain: false, CanopyDrops: true);
+        var supportedSummary = GameSetupWindow.OptionalEffectsReviewText(allOn, true, true, true);
+        Check(supportedSummary == "Enhanced Explosions: On · Enhanced Weather: On · Cockpit Raindrops: On",
+              $"Unexpected supported review summary: {supportedSummary}");
+        var unsupportedSummary = GameSetupWindow.OptionalEffectsReviewText(allOn, false, false, false);
+        Check(unsupportedSummary.Contains("Enhanced Explosions: Saved (unavailable)") &&
+              unsupportedSummary.Contains("Enhanced Weather: Saved (unavailable)") &&
+              unsupportedSummary.Contains("Cockpit Raindrops: Saved (unavailable)") &&
+              !unsupportedSummary.Contains(": On"),
+              $"Unsupported review summary must report saved/unavailable, not active: {unsupportedSummary}");
+        var maskedSummary = GameSetupWindow.OptionalEffectsReviewText(maskedDrops, true, true, true);
+        Check(maskedSummary.Contains("Enhanced Weather: Off") &&
+              maskedSummary.Contains("Cockpit Raindrops: Saved (off while Enhanced Weather is off)"),
+              $"Parent-masked drops review summary did not reflect remembered state: {maskedSummary}");
+
+        // Automatic runtime discovery runs off the UI thread, coalesces bursts, ignores stale results,
+        // and never produces unobserved exceptions.
+        CheckAsyncRuntimeDiscovery(panel, root, supported, unsupported);
+
+        // Restore panel state for the rest of ExecuteHeadlights.
+        panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "normal" },
+            supported);
+    }
+
+    private static void CheckAsyncRuntimeDiscovery(GraphicsPreferencesPanel panel, string root,
+        Mw3ReRuntimeContract supported, Mw3ReRuntimeContract unsupported)
+    {
+        var readerField = typeof(GraphicsPreferencesPanel).GetField("_runtimeContractReader",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var inFlightField = typeof(GraphicsPreferencesPanel).GetField("_refreshInFlight",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var originalReader = readerField.GetValue(panel);
+        var chkExplosions = (CheckBox)panel.FindName("ChkEnhancedExplosions");
+        var uiThreadId = Environment.CurrentManagedThreadId;
+
+        void PumpUntilIdle()
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while ((bool)inFlightField.GetValue(panel)! && DateTime.UtcNow < deadline)
+            {
+                var frame = new DispatcherFrame();
+                panel.Dispatcher.BeginInvoke(DispatcherPriority.Background,
+                    new Action(() => frame.Continue = false));
+                Dispatcher.PushFrame(frame);
+                Thread.Sleep(5);
+            }
+            var drain = new DispatcherFrame();
+            panel.Dispatcher.BeginInvoke(DispatcherPriority.Background,
+                new Action(() => drain.Continue = false));
+            Dispatcher.PushFrame(drain);
+            Check(!(bool)inFlightField.GetValue(panel)!, "Background runtime discovery did not finish in time.");
+        }
+
+        try
+        {
+            PumpUntilIdle(); // Drain startup discovery before installing the controlled reader.
+            // 1. Off-UI-thread and bounded/coalesced burst.
+            using var started = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            var calls = 0;
+            var active = 0;
+            var maxConcurrent = 0;
+            var ranOnUiThread = false;
+            readerField.SetValue(panel, (Func<string, string?, Mw3ReRuntimeContract?>)((_, _) =>
+            {
+                if (Environment.CurrentManagedThreadId == uiThreadId)
+                    ranOnUiThread = true;
+                var now = Interlocked.Increment(ref active);
+                Interlocked.Exchange(ref maxConcurrent, Math.Max(maxConcurrent, now));
+                var n = Interlocked.Increment(ref calls);
+                if (n == 1)
+                {
+                    started.Set();
+                    release.Wait(TimeSpan.FromSeconds(5));
+                }
+                Interlocked.Decrement(ref active);
+                return supported;
+            }));
+            panel.SetRuntimeSupport(unsupported);
+            panel.SetRuntimeLocation(root, root);
+            Check(started.Wait(TimeSpan.FromSeconds(5)), "Async runtime discovery did not start off-thread.");
+            for (var i = 0; i < 4; i++)
+                panel.RefreshSelectedRuntimeSupport();
+            release.Set();
+            PumpUntilIdle();
+            Check(!ranOnUiThread, "Automatic runtime discovery ran on the UI thread.");
+            Check(maxConcurrent == 1, $"Runtime discovery ran concurrently ({maxConcurrent}).");
+            Check(calls == 2, $"Burst of 5 refreshes should coalesce to 2 runs, got {calls}.");
+            Check(chkExplosions.IsEnabled, "Async runtime discovery did not apply supported contract.");
+
+            // 2. Stale async result is ignored when explicit SetRuntimeSupport supersedes it.
+            started.Reset();
+            release.Reset();
+            calls = 0;
+            panel.SetRuntimeLocation(root, root);
+            Check(started.Wait(TimeSpan.FromSeconds(5)), "Second async discovery did not start.");
+            panel.SetRuntimeSupport(unsupported);
+            Check(!chkExplosions.IsEnabled, "Explicit SetRuntimeSupport must be synchronous.");
+            release.Set();
+            PumpUntilIdle();
+            Check(!chkExplosions.IsEnabled, "Stale async runtime result overwrote explicit SetRuntimeSupport.");
+
+            // 3. Unexpected reader failure is swallowed cleanly without unobserved exceptions.
+            readerField.SetValue(panel, (Func<string, string?, Mw3ReRuntimeContract?>)((_, _) =>
+                throw new InvalidOperationException("simulated reader failure")));
+            panel.SetRuntimeLocation(root, root);
+            PumpUntilIdle();
+            Check(!chkExplosions.IsEnabled, "Failed runtime discovery left Enhanced Explosions enabled.");
+        }
+        finally
+        {
+            readerField.SetValue(panel, originalReader);
+        }
+    }
+
+    private static string CreateEffectsRuntimeFixture(string runtimeRoot, bool explosions, bool rain, bool canopy)
+    {
+        Directory.CreateDirectory(Path.Combine(runtimeRoot, "bin"));
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"),
+            Path.Combine(runtimeRoot, "bin", "mw3.exe"), overwrite: true);
+        File.WriteAllText(Path.Combine(runtimeRoot, "profile.json"), "{\"authored\":true}");
+        var files = new System.Text.Json.Nodes.JsonObject();
+        var deps = new System.Text.Json.Nodes.JsonArray();
+        void Pin(string relative)
+        {
+            var bytes = File.ReadAllBytes(Path.Combine(runtimeRoot, relative.Replace('/', Path.DirectorySeparatorChar)));
+            files[relative] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["bytes"] = bytes.Length,
+                ["sha256"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))
+            };
+        }
+        Pin("bin/mw3.exe");
+        Pin("profile.json");
+        var capabilities = new System.Text.Json.Nodes.JsonObject
+        {
+            ["controller-profile"] = new System.Text.Json.Nodes.JsonArray(1)
+        };
+        if (explosions)
+        {
+            var sheetsDir = Path.Combine(runtimeRoot, "resources", "blast-sheets");
+            Directory.CreateDirectory(sheetsDir);
+            byte[] BuildSheet(uint width, uint height)
+            {
+                using var sheetStream = new MemoryStream();
+                using (var writer = new BinaryWriter(sheetStream, System.Text.Encoding.ASCII, leaveOpen: true))
+                {
+                    writer.Write("MW3H"u8);
+                    writer.Write(width); writer.Write(height);
+                    writer.Write(0.0f); writer.Write(0.0f); writer.Write(1.0f); writer.Write(1.0f);
+                    for (var i = 0; i < width * height; i++) writer.Write(0xFF302010u);
+                }
+                return sheetStream.ToArray();
+            }
+            var squareSheetBytes = BuildSheet(8u, 8u);
+            var flameSheetBytes = BuildSheet(8u, 4u);
+            foreach (var relative in Mw3ReRuntimeContract.RequiredBlastSheetFiles)
+            {
+                var bytes = relative.EndsWith("/flames_burning.mw3h", StringComparison.Ordinal)
+                    ? flameSheetBytes : squareSheetBytes;
+                File.WriteAllBytes(Path.Combine(runtimeRoot, relative.Replace('/', Path.DirectorySeparatorChar)),
+                    bytes);
+                deps.Add(relative);
+                Pin(relative);
+            }
+            using var catalogStream = new MemoryStream();
+            using (var writer = new BinaryWriter(catalogStream, System.Text.Encoding.ASCII, leaveOpen: true))
+            {
+                writer.Write("MWFX1\0\0\0"u8);
+                writer.Write(1u);
+                writer.Write(64u); writer.Write(64u); writer.Write(1u); writer.Write(6u);
+                writer.Write(0x1002ul);
+                writer.Write(45.0f); writer.Write(4.0f); writer.Write(0.5f);
+                writer.Write(1.0f); writer.Write(0.8f); writer.Write(0.3f);
+            }
+            File.WriteAllBytes(Path.Combine(runtimeRoot, "resources", "stock-effect-lights.bin"),
+                catalogStream.ToArray());
+            deps.Add(Mw3ReRuntimeContract.StockEffectCatalogRelativePath);
+            Pin(Mw3ReRuntimeContract.StockEffectCatalogRelativePath);
+            capabilities["enhanced-explosions"] = new System.Text.Json.Nodes.JsonArray(1);
+        }
+        if (rain) capabilities["world-rain"] = new System.Text.Json.Nodes.JsonArray(1);
+        if (canopy) capabilities["canopy-drops"] = new System.Text.Json.Nodes.JsonArray(1);
+        var descriptor = new System.Text.Json.Nodes.JsonObject
+        {
+            ["schema_version"] = 2,
+            ["engine"] = "mw3-re",
+            ["roles"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["executable"] = "bin/mw3.exe",
+                ["profile"] = "profile.json"
+            },
+            ["dependencies"] = deps,
+            ["files"] = files,
+            ["provenance"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["source_commit"] = new string('a', 40),
+                ["build_id"] = "ui-effects-fixture",
+                ["builder"] = "fixture"
+            },
+            ["capabilities"] = capabilities
+        };
+        File.WriteAllText(Path.Combine(runtimeRoot, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
+        return runtimeRoot;
     }
 
     private static void ExecuteControlsUi(App app, string root)
