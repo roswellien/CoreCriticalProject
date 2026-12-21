@@ -415,6 +415,7 @@
   // ---- the page ----
 
   var Z = root.GamezZbd;
+  var WASM = (document.currentScript ? document.currentScript.src : '').replace(/[^\/]*$/, '') + 'mech3ax-gamez.wasm';
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -436,7 +437,7 @@
   var wasm = null;
   function zbd() {
     if (!wasm) {
-      wasm = fetch('mech3ax-gamez.wasm').then(function (r) {
+      wasm = fetch(WASM).then(function (r) {
         if (!r.ok) throw new Error('mech3ax-gamez.wasm didn\'t load (' + r.status + ')');
         return r.arrayBuffer();
       }).then(function (b) { return Z.load(b); });

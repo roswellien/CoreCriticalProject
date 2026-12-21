@@ -469,6 +469,49 @@ What to know:
 `--weapon`, `--fire-rate`, `--fire-limits BURST,PAUSE`, `--detection-range`, `--firepoints 2`. Its zip holds `turrets.txt`.
 How the guns are put together, and why that way: `docs/vehicles.md`, Turrets on a building.
 
+### Moving a mech's joints and firepoints (mechlib)
+
+For a mech replacement, the page can move a node in a mech's model: an elbow, a knee, a shoulder, a foot's pivot, the
+torso's pivot or a firepoint, to where the new model needs it. Keep a copy of `mechlib.zbd` before you start.
+
+1. Under **Move a mech's joints and firepoints**, drop the game's `zbd/mechlib.zbd`.
+2. Choose the mech. Its model shows as a tree: each node's place in its parent's frame, in meters (+x the mech's right,
+   +y up, -z forward), and where it sits in the whole mech standing at rest.
+3. Click a node. A joint is the pivot of the part below it: the elbow is the hand's (`lhand`), the knee the calf's
+   (`lcalf`), the shoulder the arm's (`larm`).
+4. Give the move **by** an amount or **to the place**, and how:
+   - **with everything under it**: the node moves with its model and the nodes under it;
+   - **only the pivot**: the point it turns about moves, and its model and the nodes under it move back by the same
+     amount, so nothing is seen to move. This is the one for putting an elbow or knee where a new model bends.
+5. Press **Move**. Each move shows what changed, in the full model and the low-detail one. Make as many as you like,
+   then **Download mechlib.zbd** and put it in the `zbd` folder in place of the old one.
+
+What to know:
+
+- **The same move is made in the low-detail model** (`mech_<mech>_1`), which the game shows far off. It has no toes;
+  the page says what it skipped there.
+- **Knees bend where you put them.** The game measures the thigh and calf from the model when the mech is built and
+  bends the knee so the foot lands where the walk puts it. Legs much longer or shorter than before straighten or fold
+  deeper with the game's own walks; the page warns when a leg changes by more than a quarter.
+- **The walk places the hip and the feet**, so moving them changes the mech at rest. The foot's place still sets the
+  calf's length, and its sideways place (x) sets the stance width; the hip's height sets how deep the mech crouches
+  when its file gives no crouch height.
+- **Firepoints stay under their part.** The game reads them from the full model only, in their part's frame. The page
+  never moves a node to another parent.
+- **Shots hit what you see.** Where a mech can be hit moves with the models; a pivot-only move changes neither. The
+  line between front and rear torso hits is centred on the torso's pivot, so a pivot-only move of `torso` moves it;
+  moving `torso_polys` doesn't.
+- **Every player in a multiplayer game needs the same `mechlib.zbd`.** Nothing compares it, and each machine draws and
+  hits mechs with its own.
+- The page refuses, changing nothing and saying why: a node that isn't there or whose name is used twice, the model's
+  top, a move over 100 m, a thigh or calf shorter than 5 cm, a scaled node's pivot, and a firepoint that isn't directly
+  under a part.
+
+`edit_mechlib.py mechlib.zip tree MECH` lists the tree; `edit_mechlib.py mechlib.zip -o out.zip move MECH NODE --by
+X,Y,Z` (or `--to X,Y,Z`, `--pivot-only`, `--dfn dfn_<mech>.zrd.json` to check its firepoints too) does a move on
+`unzbd mw mechlib`'s zip, for `rezbd mw mechlib`. What the game does with a node's place, with its addresses:
+`docs/mechlib.md`, Moving a node.
+
 ### Checking a mech (dfn_<mech>.zrd)
 
 `check_mech.py` reads the `dfn_<mech>.zrd.json` files `unzbd` writes from `reader.zbd` (a mod's new mech too), and
@@ -790,6 +833,8 @@ As of 2026-11-05:
     python tools/weapon-patch/test_gamez_edit.py
     python tools/weapon-patch/test_gamez_zbd.py --game GAME --unzbd P --rezbd P --weapons weapons.zrd.json
     python tools/weapon-patch/test_gamez_zbd.py --mechlib --game GAME --unzbd P --rezbd P
+    python tools/weapon-patch/test_mechlib_edit.py [--page]
+    python tools/weapon-patch/test_mechlib_load.py
     python tools/weapon-patch/test_gamez_page.py --game GAME
     python tools/weapon-patch/test_turret_edit.py [--game GAME --unzbd P --rezbd P] [--only-add]
     python tools/weapon-patch/test_gamez_page.py --game GAME --turrets

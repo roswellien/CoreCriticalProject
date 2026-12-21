@@ -2090,6 +2090,21 @@ From the mech's constructor and the launch (mech-build.md).
   engine's copy of a 3D object skips them with "Function not yet
   implemented" messages still in the game: anything copied (mechs,
   wreckage, effects) carries only models, levels of detail and cameras.
+- **A mech's leg lengths come from its model, once.** When a mech is built
+  the game measures each thigh (hip to knee) and calf (knee to the foot's
+  resting place) from the full model, and from then on bends the knee so the
+  foot lands where the walk puts it. The low-detail model's legs are bent with
+  the full model's lengths. (docs/mechlib.md, Moving a node.)
+- **How deep a mech crouches comes from its hip.** Unless the mech's file sets
+  a crouch height, the crouch is 70% of the hip's height in the model.
+- **Only the full model's firepoints count.** A weapon fires from the full
+  model's firepoint, read once when the mech is built, in its part's frame;
+  the low-detail model's firepoints are never read.
+- **The line between front and rear torso hits is centred on the torso's
+  pivot.** Only the size of the `torso_polys` box enters, not where it sits.
+- **Nothing in multiplayer compares mechlib.zbd.** Each machine draws and hits
+  mechs with its own copy, and the mech's own machine decides its damage, so
+  players with different mech models see and hit different shapes.
 
 ## Mechs: the definition file and saved loadouts
 

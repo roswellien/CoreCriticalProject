@@ -3,7 +3,7 @@
  * Template Name: Weapons Check
  *
  * The MechWarrior 3 weapons.json, world (gamez) and mech checks, and the turret table: the tools are assets/js/weapon-check.js,
- * assets/js/gamez-check.js, assets/js/gamez-zbd.js (with mech3ax-gamez.wasm and mech3ax-LICENSE.txt beside gamez-edit.js), assets/js/gamez-edit.js, assets/js/mech-check.js, assets/js/reader-zbd.js, assets/js/stock-diff.js (with stock-worlds.json beside it), assets/js/turret-edit.js and assets/js/missile-edit.js with assets/css/weapon-check.css, enqueued for this template only (functions.php). It reads the files in the browser; nothing is uploaded or kept.
+ * assets/js/gamez-check.js, assets/js/gamez-zbd.js (with mech3ax-gamez.wasm and mech3ax-LICENSE.txt beside gamez-edit.js), assets/js/gamez-edit.js, assets/js/mech-check.js, assets/js/reader-zbd.js, assets/js/stock-diff.js (with stock-worlds.json beside it), assets/js/turret-edit.js, assets/js/missile-edit.js and assets/js/mechlib-edit.js with assets/css/weapon-check.css, enqueued for this template only (functions.php). It reads the files in the browser; nothing is uploaded or kept.
  * Source: mech3-re, tools/weapon-patch/web/. The weapon patch's download button at the top needs the theme's
  * re_latest_release with RE_WEAPON_PATCH_TAGS; without it the button goes to the GitHub releases.
  */
@@ -142,6 +142,31 @@ get_header();
       weapons patch's stand-in IFORCE2.dll, or this rebuild with turretpitch=1 in
       mw3.cfg. The file formats are the ones worked out by
       <a href="https://github.com/TerranMechworks/mech3ax">mech3ax</a> (European Union Public Licence 1.2).</p>
+  </details>
+  <h2 class="display" id="mechlib">Move a mech's joints and firepoints (mechlib.zbd)</h2>
+  <p>For a mech replacement: drop in the game's <code>zbd/mechlib.zbd</code>, choose a mech, and its model shows as a tree
+    of its nodes, each with its place. Click one (an elbow is the hand's pivot, a knee the calf's, a shoulder the arm's)
+    and move it by an amount or to a place. "With everything under it" moves the node with its model and children;
+    "only the pivot" moves the point it turns about and leaves everything you see where it was. The same move is made in
+    the low-detail model the game shows far off. Download gives <code>mechlib.zbd</code> back with only that mech's
+    models changed.</p>
+  <div id="mechlib-edit"><p>This tool needs JavaScript.</p></div>
+  <details class="ge-how">
+    <summary>What a move does in the game</summary>
+    <p>The walk and the other motions only turn the arms, hands, torso and head, so a moved elbow, shoulder, torso pivot
+      or firepoint is used as it is. A knee bends where you put it: the game measures the thigh and calf from the model
+      when the mech is built and solves the knee each step so the foot lands where the motion puts it. A leg much
+      longer or shorter than before may straighten or fold deeper; the page says so. The motions place the hip and the
+      feet while the mech moves, but the foot's place still sets the calf's length and, sideways, the stance width, and
+      the hip's height sets how deep the mech crouches when its definition gives no crouch height.</p>
+    <p>Firepoints are read from the full model when the mech is built, each in its part's frame, so they stay directly
+      under their part (the page never moves a node to another parent). Shots hit the models you see, as the part that
+      owns them, so where a mech can be hit moves with what you move; a pivot-only move changes neither. The line
+      between front and rear torso hits is centred on the torso's pivot.</p>
+    <p>Nothing in multiplayer compares <code>mechlib.zbd</code>: every player needs the same file, or mechs look and are
+      hit differently on each machine. Everything runs in your browser; the file is read and written with
+      <a href="https://github.com/TerranMechworks/mech3ax">mech3ax</a>'s own code (European Union Public Licence 1.2).
+      The details, with the game's addresses, are in <code>docs/mechlib.md</code>.</p>
   </details>
   <h2 class="display" id="mechs">Mechs, sounds and missions (dfn, sounds.zrd, mechlib, targets, aiv, detail, interp, aiTurrets)</h2>
   <p>Give it a mech's dfn_&lt;mech&gt;.zrd.json from reader.zbd and its models from
