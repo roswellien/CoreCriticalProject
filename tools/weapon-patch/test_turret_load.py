@@ -10,7 +10,11 @@ DEACTIVATE naming another part) and the test must fail on each. (The page's wasm
 head to the last free slot's link past the list, so the written file's head is put on the first gun, the gun's link
 on to the old head: the load's first new node takes the gun's slot.)
 
-    python3 tools/weapon-patch/test_turret_load.py [--game GAME] [--build BUILD] [--no-breaks]
+    python3 tools/weapon-patch/test_turret_load.py [--game GAME] [--build BUILD] [--no-breaks] [--tower]
+
+--tower does the same for c1m4's naval laser towers (lastower's ready-made lasers, mw3tests'
+mission_c1m4_tower_turrets_headless, MW3_TOWER_MOD), each with its gun and the gun's matrix set (the aim reads it with
+no null check in the exe); its break names a gun that isn't there.
 
 GAME defaults to game/mw3-1.2 at the top of the repository, BUILD to build. Runs mw3tests under run_capped.py with no
 sound, the right folder through the test ledger; every file it makes goes to a temporary folder. The game's files are read, never changed.
@@ -58,22 +62,25 @@ Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
 """
 
 
-def make_mod(game, tmp, label, wrong=None):
-    """The folder to mount: rbunk's ready-made guns, or with one thing made wrong."""
+def make_mod(game, tmp, label, wrong=None, spec='rbunk'):
+    """The folder to mount: `spec`'s ready-made guns, or with one thing made wrong."""
     stock = tmp / 'c1'
     if not stock.is_dir():
         subprocess.run(['node', '-e', UNPACK_RUN, str(HERE / 'web'), str(game / 'zbd' / 'c1' / 'gamez.zbd'),
                         str(stock)], check=True, timeout=600)
     w = edit_gamez.world_from_files(check_gamez.read_files(stock))
-    st = edit_gamez.turret_settings('rbunk')
+    st = edit_gamez.turret_settings(spec)
     old_nn = len(w['nodes'])
-    r = edit_gamez.make_turrets(w, 'rbunk', st['shape'], st['slits'], None, None, None, 1, st['at'])
+    r = edit_gamez.make_turrets(w, spec, st['shape'], st['slits'], None, None, None, 1, st['at'])
     if wrong == 'first':
         for n in w['nodes']:
             k = n['child_indices']
             if n['name'] in ('rbunk01', 'rbunk02', 'rbunk03'):
                 n['child_indices'] = k[-3:] + k[:-3]
     entries = [edit_gamez.turret_entry(t, st['weapon'], st['fire_rate'], st['fire_limits']) for t in r['turrets']]
+    if wrong == 'nogun':  # a gun PARTS names that isn't there, as in a hand-made tower's crash
+        for e in entries:
+            e[1][e[1].index('PARTS') + 1] = ['turret', 'nogun', 'firepoint']
     if wrong == 'deactivate':
         for e in entries:
             e[1][e[1].index('DEACTIVATE') + 1] = [e[1][e[1].index('DEACTIVATE') + 1][0], 'dbase']
@@ -96,19 +103,37 @@ def make_mod(game, tmp, label, wrong=None):
     return out
 
 
-def run_test(build, mod, brk):
+def run_test(build, mod, brk, test=TEST, var='MW3_TURRET_MOD'):
     """mw3tests' test on `mod`: (passed, output). The right folder goes through the test ledger; a break runs the
     binary straight (MW3_TEST selects the test), so its failure isn't logged against the code."""
-    env = dict(os.environ, MW3_TURRET_MOD=str(mod), SDL_AUDIO_DRIVER='dummy')
+    env = dict(os.environ, SDL_AUDIO_DRIVER='dummy')
+    env[var] = str(mod)
     cap = [sys.executable, str(TOP / 'tests' / 'differential' / 'run_capped.py'), '--mem-gb', '6', '--secs', '900', '--']
     if brk:
-        env['MW3_TEST'] = TEST
+        env['MW3_TEST'] = test
         cmd = cap + [str(build / 'mw3tests')]
     else:
         cmd = cap + [sys.executable, str(TOP / 'tools' / 'test_ledger.py'), 'run', str(build / 'mw3tests'),
-                     '--tests', TEST, '--programs', 'mw3']
+                     '--tests', test, '--programs', 'mw3']
     r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1000)
     return r.returncode == 0, r.stdout + r.stderr
+
+
+TOWER = 'mission_c1m4_tower_turrets_headless'
+
+
+def tower(game, build, tmp, argv):
+    """--tower: lastower's ready-made lasers in c1m4 (mw3tests' TOWER, MW3_TOWER_MOD); the break names a gun that
+    isn't there."""
+    ok, out = run_test(build, make_mod(game, tmp, 'tower', spec='lastower'), None, TOWER, 'MW3_TOWER_MOD')
+    print(out.strip()[-3000:])
+    print(f'the towers\' lasers as the rebuild loads them: {"pass" if ok else "FAILED"}')
+    if not ok or '--no-breaks' in argv:
+        return 0 if ok else 1
+    ok, out = run_test(build, make_mod(game, tmp, 'tower-nogun', 'nogun', 'lastower'), 'nogun', TOWER, 'MW3_TOWER_MOD')
+    fails = [x for x in out.splitlines() if 'FAIL' in x]
+    print(f'break nogun: {"MISSED" if ok else "caught: " + "; ".join(fails[:4])}')
+    return 1 if ok else 0
 
 
 def main(argv):
@@ -120,6 +145,8 @@ def main(argv):
         return 0
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
+        if '--tower' in argv:
+            return tower(game, build, tmp, argv)
         ok, out = run_test(build, make_mod(game, tmp, 'right'), None)
         print(out.strip()[-3000:])
         print(f'the ready-made guns as the rebuild loads them: {"pass" if ok else "FAILED"}')

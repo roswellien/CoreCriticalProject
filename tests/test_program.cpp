@@ -5831,6 +5831,167 @@ TEST(mission_c1_bunker_turrets_headless) {
   mech3::options() = mech3::Options{};
 }
 
+// The same for c1m4's naval laser towers (BT-165): each tower's ER large
+// laser at its arm's tip, found as a turret with its gun (the crash case of
+// a hand-made try: no gun, and the aim read through null).
+TEST(mission_c1m4_tower_turrets_headless) {
+  const char* mod = std::getenv("MW3_TOWER_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_TOWER_MOD not set: skipped (tools/weapon-patch/test_turret_load.py --tower sets it)\n");
+    return;
+  }
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mission_tower_turrets_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  int guns = 0, active = 0, parts_ok = 0, markers_ok = 0, off_ok = 0, own_ok = 0, buildings = 0, gun_ok = 0;
+  int quiet = 0, still = 0, aimed = 0, chain_live = -1, chain_len = 0, total_nodes = 0;
+  std::string first_bad;
+  auto bad = [&](const std::string& s) { if (first_bad.empty()) first_bad = s; };
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.number = 4;  // c1m4
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0;
+    std::vector<mech3::tur::Turret*> ours;
+    zcls::Node* gone = nullptr;  // lastower01's healthy, put out at frame 40
+    auto node = [&](mech3::tur::Handle h) { return static_cast<zcls::Node*>(engine.object_of(h)); };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        // The free slots from the head on: none of them a live node (ours put
+        // where the chain went, it would hand them out).
+        chain_live = 0;
+        const int32_t total = total_nodes = zcls::node_total();
+        for (int32_t i = zcls::nodes().free_head; i >= 0 && i < total && chain_len <= total; ++chain_len) {
+          const uint32_t link = zcls::node_at(i)->link;
+          chain_live += (link & zcls::kNodeLive) != 0;
+          i = static_cast<int32_t>(link << 8) >> 8;
+        }
+        std::vector<zcls::Node*> seen;
+        for (mech3::tur::Turret* t : mech3::tur::turret_list()) {
+          zcls::Node* n = node(t->node);
+          if (!n || std::strncmp(n->name(), "lastower0", 9) != 0) continue;
+          ours.push_back(t);
+          ++guns;
+          active += t->active != 0;
+          const std::string name = n->name(), building = name.substr(0, name.find("_t"));
+          zcls::Node* h = child_named(n, "healthy");
+          zcls::Node* tu = child_named(h, "turret");
+          zcls::Node* g = child_named(tu, "gun");
+          zcls::Node* f = child_named(g, "firepoint");
+          if (h && tu && g && f && n->parent_count() == 1 && n->child_count() == 3 && f->child_count() == 0) ++parts_ok;
+          else bad(name + ": its parts aren't healthy, turret, gun, firepoint (and the markers)");
+          // The gun and its matrix: without them the exe's aim reads through null (0x4a71cb).
+          if (t->gun && t->gun_matrix && node(t->gun) == g && t->firepoints == 1) ++gun_ok;
+          else bad(name + ": its gun or the gun's matrix isn't set");
+          zcls::Node* c = node(t->centroid_node);
+          zcls::Node* tg = node(t->target_node);
+          if (c && tg && c != n && tg != n && c != tg && std::strcmp(c->name(), "centroid") == 0 &&
+              std::strcmp(tg->name(), "target") == 0 && c->parent_count() == 1 && c->parents[0] == n &&
+              tg->parent_count() == 1 && tg->parents[0] == n && c != h && c != tu && c != g && c != f && tg != h &&
+              tg != tu && tg != g && tg != f)
+            ++markers_ok;
+          else bad(name + ": its centroid and target aren't new nodes under it");
+          zcls::Node* off = node(t->off_node);
+          if (off && n->parent_count() == 1 && off == child_named(n->parents[0], "healthy") &&
+              building == n->parents[0]->name())
+            ++off_ok;
+          else bad(name + ": DEACTIVATE isn't its bunker's healthy");
+          if (n->parent_count() == 1 && std::find(seen.begin(), seen.end(), n->parents[0]) == seen.end()) {
+            zcls::Node* b = n->parents[0];
+            seen.push_back(b);
+            ++buildings;
+            bool own = true;
+            for (const char* part : {"healthy", "target", "centroid"})
+              if (zcls::Node* mine = child_named(b, part)) own = own && first_named(b, part) == mine;
+            own_ok += own;
+            if (!own) bad(building + ": a search from it finds a gun's part before its own");
+            if (building == "lastower01") {
+              gone = child_named(b, "healthy");
+              float at[3];
+              zcls::node_world_position(b, at);
+              const float x = at[0], z = at[2] - 120.0f;  // under the arm's side
+              const float pos[3] = {x, ground_under(x, at[1] + 100.0f, z), z};
+              mech3::move_mech(engine.object_of(engine.field32(engine.pilot(), 0x14)), pos, 0.0f);
+            }
+          }
+        }
+      }
+      if (frames > 3 && frames < 40)
+        for (mech3::tur::Turret* t : ours) aimed += t->aimed != 0;
+      if (frames == 40 && gone) zcls::node_set_active(gone, 0);
+      if (frames == 50) {
+        for (mech3::tur::Turret* t : ours) {
+          zcls::Node* n = node(t->node);
+          const bool first = n && std::strncmp(n->name(), "lastower01_", 11) == 0;
+          if (first) quiet += t->active == 0;
+          else still += t->active != 0;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 52; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  std::printf("  %d guns on %d towers: %d active, %d with their parts, %d with a gun and its matrix, %d with their own "
+              "centroid and target, %d off with their tower; %d towers find their own parts first; lastower01 gone: %d "
+              "quiet, %d others still on; "
+              "aimed on %d gun-frames; %d free slots of %d, %d of them live%s%s\n",
+              guns, buildings, active, parts_ok, gun_ok, markers_ok, off_ok, own_ok, quiet, still, aimed, chain_len, total_nodes, chain_live,
+              first_bad.empty() ? "" : "; first problem: ", first_bad.c_str());
+  EXPECT(guns == 2 && buildings == 2);
+  EXPECT(active == guns && parts_ok == guns && gun_ok == guns && markers_ok == guns && off_ok == guns);
+  EXPECT(own_ok == buildings);
+  EXPECT(quiet == 1 && still == 1);
+  EXPECT(chain_live == 0 && chain_len > 0 && chain_len <= total_nodes);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+
 // TARGET and the MFD through every mode while their targets die (W1's
 // class: a view drawing an object as it goes; the sanitizer runs, 2026-10-30).
 // c1m3 by its hostiles in turn, each kind (mechs, vehicles, turrets,
