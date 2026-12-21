@@ -12,6 +12,12 @@
   4. breaks: parts of the operation switched off in turn, in both languages, and the judges must catch each.
 
     python3 tools/weapon-patch/test_mechlib_edit.py [--game GAME] [--no-breaks]
+    python3 tools/weapon-patch/test_mechlib_edit.py --page [--game GAME] [--chrome PROGRAM] [--no-breaks]
+
+--page runs the page instead (web/index.html's node mover in a headless Chrome, as test_gamez_page.py does): the
+game's mechlib.zbd dropped on it, the Mad Cat's knee moved, its right elbow's pivot moved, a refusal, and the download;
+the download must be the bytes the page's code gives straight in Node, and the refusal shown in words. Its breaks
+switch off the form's steps.
 
 GAME defaults to game/mw3-1.2 at the top of the repository (its zbd/mechlib.zbd is read, never changed). Needs Node
 18 or later. Every file it makes goes to a temporary folder.
@@ -406,12 +412,181 @@ def broken_js(old, new, tmp):
     return d
 
 
+PAGE_DRIVER = r'''
+const [port, url, zbd] = process.argv.slice(1);
+const base = 'http://127.0.0.1:' + port;
+(async () => {
+  const target = await (await fetch(base + '/json/new?about:blank', { method: 'PUT' })).json();
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+  let id = 0; const waiting = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); } };
+  const send = (method, params = {}) => new Promise((r) => { const i = ++id; waiting.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+  async function js(expr) {
+    const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.error || r.result.exceptionDetails) throw new Error(JSON.stringify(r.error || r.result.exceptionDetails).slice(0, 400));
+    return r.result.result.value;
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function until(expr, what, secs = 120) {
+    for (let t = 0; t < secs * 10; t++) { if (await js(expr)) return; await sleep(100); }
+    throw new Error('timed out waiting for ' + what);
+  }
+  const box = "document.getElementById('mechlib-edit')";
+  const button = (label) => `Array.from(${box}.querySelectorAll('button')).find((b) => b.textContent === ${JSON.stringify(label)})`;
+  const radio = (name, value) => `(() => { const r = ${box}.querySelector('input[name=${name}][value=${value}]'); r.checked = true; r.dispatchEvent(new Event('change')); })()`;
+  async function move(node, how, what, xyz) {
+    await js(`${button(node)}.click()`);
+    await js(radio('me-how', how));
+    await js(radio('me-what', what));
+    await js(`(() => { const v = ${JSON.stringify(xyz)}; ['x', 'y', 'z'].forEach((k, i) => { document.getElementById('me-' + k).value = String(v[i]); }); })()`);
+    const n = await js(`${box}.querySelectorAll('.me-report').length`);
+    await js(`document.getElementById('me-go').click()`);
+    await sleep(100);
+    return { reports: await js(`${box}.querySelectorAll('.me-report').length`) - n,
+      said: await js(`(${box}.querySelector('.me-form .wc-hint') || {}).textContent || ''`) };
+  }
+  const out = {};
+  try {
+    await send('Page.navigate', { url });
+    await until(`document.readyState === 'complete' && !!${box}.querySelector('.wc-drop')`, 'the page');
+    await js(`(() => { window.__dl = []; window.__pending = 0;
+      HTMLAnchorElement.prototype.click = function () {
+        if (!this.download) return;
+        const name = this.download; window.__pending++;
+        fetch(this.href).then((r) => r.arrayBuffer()).then((b) => { window.__dl.push({ name, blob: new Blob([b]) }); window.__pending--; });
+      }; })()`);
+    await js(`(async () => { const b = await (await fetch(${JSON.stringify(zbd)})).blob(); const dt = new DataTransfer();
+      dt.items.add(new File([b], 'mechlib.zbd'));
+      ${box}.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })); })()`);
+    await until(`!!document.getElementById('me-mech')`, 'mechlib.zbd to be read');
+    await js(`(() => { const s = document.getElementById('me-mech'); s.value = 'madcat'; s.dispatchEvent(new Event('change')); })()`);
+    out.knee = await move('lcalf', 'by', 'with', [0, -0.5, 0]);
+    out.elbow = await move('rhand', 'by', 'pivot', [0, 0.1, -0.2]);
+    out.refused = await move('lcalf', 'to', 'with', [0, 0, 0]);
+    await js(`${button('Download mechlib.zbd')}.click()`);
+    await until('window.__dl.length > 0 && !window.__pending', 'the download');
+    out.download = await js(`window.__dl[0].blob.arrayBuffer().then(async (b) => ({ name: window.__dl[0].name, size: b.byteLength,
+      sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', b))).map((x) => x.toString(16).padStart(2, '0')).join('') }))`);
+  } catch (e) { out.error = String(e.message || e); }
+  await fetch(base + '/json/close/' + target.id);
+  ws.close();
+  process.stdout.write(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+
+PAGE_WANT = r'''
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const [web, zbd] = process.argv.slice(1);
+const Z = require(path.join(web, 'gamez-zbd.js')), ME = require(path.join(web, 'mechlib-edit.js'));
+Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
+  const files = z.mechlibUnpack(new Uint8Array(fs.readFileSync(zbd))), models = {};
+  ME.modelNames('madcat').forEach((f) => { models[f] = JSON.parse(files[f]); });
+  ME.moveNode(models, 'madcat', 'lcalf', [0, -0.5, 0], null, false, null);
+  ME.moveNode(models, 'madcat', 'rhand', [0, 0.1, -0.2], null, true, null);
+  let refused = '';
+  try { ME.moveNode(models, 'madcat', 'lcalf', null, [0, 0, 0], false, null); } catch (e) { refused = e.message; }
+  Object.keys(models).forEach((f) => { files[f] = ME.toJson(models[f]); });
+  const b = z.mechlibPack(files);
+  process.stdout.write(JSON.stringify({ sha256: crypto.createHash('sha256').update(b).digest('hex'), refused }));
+}).catch((e) => { console.error(e); process.exit(1); });
+'''
+
+PAGE_BREAKS = [
+    "          modelNames(mech).forEach(function (f) { if (f in models) moved[f] = true; });\n",
+    "          var r = moveNode(models, mech, picked, by, to, whole[1].checked, null);\n",
+    "          msg.textContent = 'Not changed: ' + e.message;\n",
+    "          var by = modes[0].checked ? v : null, to = modes[1].checked ? v : null;\n",
+]
+PAGE_SWAPS = {  # a break's stand-in line, where taking the line out would only stop the page
+    PAGE_BREAKS[1]: "          var r = moveNode(models, mech, picked, by, to, false, null);\n",
+    PAGE_BREAKS[3]: "          var by = v, to = null;\n",
+}
+
+
+def page_runs(node, port, url, game, want):
+    import test_gamez_page as P
+    r = subprocess.run(node + ['-e', PAGE_DRIVER, port, url, '/game/mechlib.zbd'], capture_output=True, text=True,
+                       timeout=900)
+    if r.returncode:
+        return [f'the driver failed: {r.stderr.strip()[-300:]}']
+    got = json.loads(r.stdout)
+    if 'error' in got:
+        return [got['error']]
+    bad = []
+    if got['knee']['reports'] != 1 or got['elbow']['reports'] != 1:
+        bad.append(f'the two moves didn\'t each give a report: {got["knee"]}, {got["elbow"]}')
+    if got['refused']['reports'] != 0 or got['refused']['said'] != 'Not changed: ' + want['refused']:
+        bad.append(f'the refusal shows "{got["refused"]["said"][:120]}", not "Not changed: {want["refused"][:80]}"')
+    if got['download']['name'] != 'mechlib.zbd' or got['download']['sha256'] != want['sha256']:
+        bad.append(f'the download ({got["download"]}) isn\'t the code\'s (sha256 {want["sha256"][:16]})')
+    return bad
+
+
+def page_main(argv, game):
+    import shutil
+    import test_gamez_page as P
+    chrome, node = P.find_chrome(argv[argv.index('--chrome') + 1] if '--chrome' in argv else None), P.find_node()
+    if not chrome or not node:
+        print('no Chrome, or no Node with WebSocket: the page test was skipped')
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / 'game').mkdir()
+        shutil.copyfile(game / 'zbd' / 'mechlib.zbd', tmp / 'game' / 'mechlib.zbd')
+        r = subprocess.run(['node', '-e', PAGE_WANT, str(HERE / 'web'), str(game / 'zbd' / 'mechlib.zbd')],
+                           capture_output=True, text=True, timeout=600)
+        if r.returncode:
+            print(f'FAIL the code\'s own result couldn\'t be made: {r.stderr[-300:]}')
+            return 1
+        want = json.loads(r.stdout)
+        server = P.serve(tmp)
+        proc, port = P.start_chrome(chrome, tmp / 'profile')
+        try:
+            def page(folder, src=None):
+                d = tmp / folder
+                d.mkdir()
+                for f in P.PAGE_FILES + ('reader-zbd.js', 'stock-diff.js', 'turret-edit.js', 'missile-edit.js',
+                                         'mechlib-edit.js'):
+                    shutil.copyfile(HERE / 'web' / f, d / f)
+                if src is not None:
+                    (d / 'mechlib-edit.js').write_text(src)
+                return f'http://127.0.0.1:{server.server_address[1]}/{folder}/index.html'
+
+            bad = page_runs(node, port, page('web'), game, want)
+            for f in bad:
+                print('FAIL', f)
+            ok = 'a knee, an elbow\'s pivot and a refusal: the download is the code\'s, the refusal in words'
+            print(f'the page: {ok if not bad else f"{len(bad)} failures"}')
+            if bad or '--no-breaks' in argv:
+                return 1 if bad else 0
+            missed, src = [], (HERE / 'web' / 'mechlib-edit.js').read_text()
+            for k, old in enumerate(PAGE_BREAKS):
+                assert src.count(old) == 1, old
+                caught = page_runs(node, port, page(f'break{k}', src.replace(old, PAGE_SWAPS.get(old, '\n'))), game,
+                                   want)
+                print(f'break {old.strip()[:60]!r}: {"caught: " + caught[0][:100] if caught else "MISSED"}')
+                if not caught:
+                    missed.append(old.strip()[:60])
+            print(f'breaks: {"all caught" if not missed else "missed " + "; ".join(missed)}')
+            return 1 if missed else 0
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            server.shutdown()
+
+
 def main(argv):
     game = Path(argv[argv.index('--game') + 1]) if '--game' in argv else TOP / 'game' / 'mw3-1.2'
     zbd = game / 'zbd' / 'mechlib.zbd'
     if not zbd.is_file():
         print(f'no {zbd}: skipped')
         return 0
+    if '--page' in argv:
+        return page_main(argv, game)
     with tempfile.TemporaryDirectory() as tmp:
         texts = Path(tmp) / 'stock-files.json'
         subprocess.run(['node', '-e', UNPACK_RUN, str(HERE / 'web'), str(zbd), str(texts)], check=True, timeout=600)
