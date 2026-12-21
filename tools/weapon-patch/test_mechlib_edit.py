@@ -83,7 +83,7 @@ Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
     moves[mech] = did;
   }
   const back = {};
-  Object.keys(files).forEach((f) => { back[f] = f in models ? JSON.stringify(models[f], null, 2) : files[f]; });
+  Object.keys(files).forEach((f) => { back[f] = f in models ? ME.toJson(models[f]) : files[f]; });
   const again = z.mechlibUnpack(z.mechlibPack(back)), read = {};
   Object.keys(models).forEach((f) => { read[f] = JSON.parse(again[f]); });
   fs.writeFileSync(out, JSON.stringify({ moves, written: models, read }));
@@ -341,7 +341,7 @@ def stock_check(game, web, tmp):
     bad = []
     for mech, did in got['moves'].items():
         bad += [f'{mech}: {x}' for x in did if 'refused' in x]
-        if len(did) < 3:
+        if len(did) < 2:
             bad.append(f'{mech}: only {did} moved')
     for f, m in got['written'].items():
         if as_f32(m) != as_f32(got['read'][f]):

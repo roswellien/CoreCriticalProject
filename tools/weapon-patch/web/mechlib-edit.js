@@ -18,6 +18,21 @@
 
   var f32 = Math.fround;
 
+  // A deep copy of parsed JSON, and JSON text, that keep -0: unzbd's files hold -0.0 where the sign is a bit of the
+  // file rezbd writes (an object's `signs`), and JSON.stringify writes -0 as 0. As gamez-edit.js's.
+  function clone(v) {
+    if (Array.isArray(v)) return v.map(clone);
+    if (v !== null && typeof v === 'object') {
+      var o = {};
+      Object.keys(v).forEach(function (k) { o[k] = clone(v[k]); });
+      return o;
+    }
+    return v;
+  }
+  var NEG_ZERO = '\u0000-0.0';
+  function negZero(k, v) { return v === 0 && 1 / v === -Infinity ? NEG_ZERO : v; }
+  function toJson(v) { return JSON.stringify(v, negZero, 2).split('"\\u0000-0.0"').join('-0.0'); }
+
   function mm(v) {
     var s = (Math.floor(v * 1000 + 0.5) / 1000 + 0).toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
     return s === '-0' || s === '' ? '0' : s;
@@ -208,7 +223,7 @@
         var users = [];
         model.nodes.forEach(function (o, j) { if (o.model_index === n.model_index) users.push(j); });
         if (users.length > 1) {
-          var copy = JSON.parse(JSON.stringify(model.models[n.model_index]));
+          var copy = clone(model.models[n.model_index]);
           model.models[n.model_index].parent_count = Math.max(0, model.models[n.model_index].parent_count - 1);
           copy.parent_count = 1;
           model.models.push(copy);
@@ -259,7 +274,7 @@
 
   function problemsOf(files, dfn) {
     var texts = {};
-    Object.keys(files).forEach(function (f) { texts[f] = JSON.stringify(files[f]); });
+    Object.keys(files).forEach(function (f) { texts[f] = toJson(files[f]); });
     if (dfn) texts[dfn[0]] = dfn[1];
     return MC.check(texts).problems.filter(function (p) { return p.severity === 'error'; })
       .map(function (p) { return [p.code, p.where, p.text]; });
@@ -282,7 +297,7 @@
       throw new EditError(placeText(want) + ' is more than ' + mm(FAR) + ' m out; a mech is about 10 m tall.');
     }
     var work = {};
-    [full, low].forEach(function (f) { if (f in models) work[f] = JSON.parse(JSON.stringify(models[f])); });
+    [full, low].forEach(function (f) { if (f in models) work[f] = clone(models[f]); });
     var m = work[full], hits = named(m, name);
     if (!hits.length) throw new EditError(full + ' has no node named ' + name + '.');
     if (hits.length > 1) {
@@ -391,7 +406,7 @@
     return out.join('\n') + '\n';
   }
 
-  var api = { moveNode: moveNode, nodeTree: nodeTree, legLengths: legLengths, reportText: reportText, mechsIn: mechsIn,
+  var api = { moveNode: moveNode, toJson: toJson, nodeTree: nodeTree, legLengths: legLengths, reportText: reportText, mechsIn: mechsIn,
     modelNames: modelNames, placeText: placeText, mm: mm, EditError: EditError, PARTS: PARTS };
   if (node) { module.exports = api; return; }
   root.MechlibEdit = api;
@@ -506,7 +521,7 @@
         dl.addEventListener('click', function () {
           zbd().then(function (z) {
             var out = Object.assign({}, files);
-            Object.keys(moved).forEach(function (f) { out[f] = JSON.stringify(models[f], null, 2); });
+            Object.keys(moved).forEach(function (f) { out[f] = toJson(models[f]); });
             download('mechlib.zbd', z.mechlibPack(out));
             note.textContent = 'Saved as mechlib.zbd. Put it in the game\'s zbd folder in place of the old one (keep the ' +
               'original, renamed, to go back). Every player in a multiplayer game needs the same file.';
