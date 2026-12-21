@@ -496,6 +496,35 @@ class ReviewLifecycleTests(unittest.TestCase):
             for name in review.PROVIDERS
         }
 
+    def test_directory_deploy_exact_paths(self):
+        deploy = "services/mw3-directory/deploy"
+        allowed = [f"{deploy}/guard.nft", f"{deploy}/guard.service", f"{deploy}/lab.env.example"]
+        patch = "@@ -1 +1 @@\n-old\n+new"
+        files = [{"filename": path, "status": "modified", "patch": patch} for path in allowed]
+        packet, _, _, _ = review.build_review_packet(self.pull, files, 10)
+        self.assertEqual([item["path"] for item in packet["changed_files"]], allowed)
+        rejected = [
+            "guard.nft",
+            "guard.service",
+            "lab.env.example",
+            f"{deploy}/other.nft",
+            f"{deploy}/other.service",
+            f"{deploy}/other.env.example",
+            f"x/{deploy}/guard.nft",
+            f"{deploy}/prefix-guard.service",
+            f"{deploy}/Guard.nft",
+            f"{deploy}/GUARD.service",
+            f"{deploy}/Lab.env.example",
+            f"{deploy}/../deploy/guard.nft",
+            f"{deploy}/../../../.env",
+            f"{deploy}/.env",
+            f"{deploy}/lab.env",
+            f"{deploy}/guard.key",
+        ]
+        for path in rejected:
+            with self.subTest(path=path), self.assertRaises(domain.AutomationError):
+                review.validate_safe_path(path)
+
     def test_numbered_patch_lines(self):
         patch = (
             "@@ -1,2 +4,2 @@\n-deleted\n context\n+\n"
