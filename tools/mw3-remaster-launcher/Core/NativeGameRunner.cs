@@ -424,7 +424,14 @@ public sealed class NativeGameRunner
                 // An older runtime refuses the unknown flag, so send the level only when declared.
                 MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null,
                 // Same reason: an older runtime would refuse --cc-missile-exhaust.
-                MissileExhaust = contract.SupportsMissileExhaust ? settings.MissileExhaust : null
+                MissileExhaust = contract.SupportsMissileExhaust ? settings.MissileExhaust : null,
+                EnhancedExplosions = settings.EnhancedExplosions,
+                SupportsEnhancedExplosions = contract.SupportsEnhancedExplosions,
+                BlastSheets = contract.FindVerifiedBlastSheetsDirectory(),
+                WorldRain = settings.WorldRain,
+                SupportsWorldRain = contract.SupportsWorldRain,
+                CanopyDrops = settings.CanopyDrops,
+                SupportsCanopyDrops = contract.SupportsCanopyDrops
             }
         };
     }
