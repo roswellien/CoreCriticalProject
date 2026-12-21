@@ -1197,7 +1197,7 @@ def build_indeo_helper(source, build, vs, environment):
                "/Fo" + str(obj), "/Fe:" + str(output), "/link", "/SUBSYSTEM:WINDOWS",
                "/ENTRY:mainCRTStartup", "/MANIFEST:EMBED", "/MANIFESTINPUT:" +
                str(source / "tools/windows/utf8.manifest"), "vfw32.lib", "msvfw32.lib",
-               "avifil32.lib", "psapi.lib", "user32.lib"]
+               "avifil32.lib", "psapi.lib", "user32.lib", "shell32.lib"]
     build_output = _run(command, helper_environment, build, timeout=180).decode("utf-8", errors="replace")
     version_match = re.search(
         r"Microsoft \(R\) C/C\+\+ Optimizing Compiler Version [^\r\n]+ for x86", build_output)
