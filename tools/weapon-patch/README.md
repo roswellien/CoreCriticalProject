@@ -789,6 +789,7 @@ As of 2026-11-05:
     python tools/weapon-patch/test_gamez_check.py
     python tools/weapon-patch/test_gamez_edit.py
     python tools/weapon-patch/test_gamez_zbd.py --game GAME --unzbd P --rezbd P --weapons weapons.zrd.json
+    python tools/weapon-patch/test_gamez_zbd.py --mechlib --game GAME --unzbd P --rezbd P
     python tools/weapon-patch/test_gamez_page.py --game GAME
     python tools/weapon-patch/test_turret_edit.py [--game GAME --unzbd P --rezbd P] [--only-add]
     python tools/weapon-patch/test_gamez_page.py --game GAME --turrets

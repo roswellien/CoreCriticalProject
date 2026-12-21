@@ -9,8 +9,14 @@ game's own worlds, against the mech3ax programs the modders use:
   4. a file that isn't a gamez.zbd, and JSON rezbd wouldn't take, give a plain error and not a crash;
   5. each step of the loader is switched off in turn and the checks must catch it.
 
+--mechlib does the same for the mechs' models (mechlibUnpack, mechlibPack): each file the wasm gives for the game's
+mechlib.zbd is byte for byte unzbd's, packing them gives back the game's file byte for byte, a missing or unreadable
+model is a plain message, and its own breaks are caught.
+
     python3 tools/weapon-patch/test_gamez_zbd.py --game game/mw3-1.2 --unzbd PROGRAM --rezbd PROGRAM
                                                  --weapons weapons.zrd.json [--wasm FILE] [--no-breaks]
+    python3 tools/weapon-patch/test_gamez_zbd.py --mechlib --game game/mw3-1.2 --unzbd PROGRAM --rezbd PROGRAM
+                                                 [--wasm FILE] [--no-breaks]
 
 unzbd and rezbd are the programs built from the same mech3ax fork commit as the wasm. Needs the game's files (read only;
 nothing in them is changed), Python 3 and Node 18 or later. Every output goes to a temporary folder.
@@ -60,6 +66,94 @@ Z.load(fs.readFileSync(wasm)).then((z) => {
   fs.writeFileSync(path.join(outdir, 'errors.json'), JSON.stringify(errors));
 }).catch((e) => { console.error(e); process.exit(1); });
 '''
+
+MECHLIB_RUN = r'''
+const fs = require('fs'), path = require('path');
+const [web, wasm, zbd, outdir] = process.argv.slice(1);
+const Z = require(path.join(web, 'gamez-zbd.js'));
+Z.load(fs.readFileSync(wasm)).then((z) => {
+  const files = z.mechlibUnpack(new Uint8Array(fs.readFileSync(zbd)));
+  fs.mkdirSync(path.join(outdir, 'un'));
+  Object.keys(files).forEach((f) => fs.writeFileSync(path.join(outdir, 'un', f), files[f]));
+  fs.writeFileSync(path.join(outdir, 'roundtrip.zbd'), z.mechlibPack(files));
+  const errors = {};
+  const tryPack = (f) => { try { z.mechlibPack(f); return 'no error'; } catch (e) { return e.message; } };
+  const less = Object.assign({}, files); delete less['mech_madcat.flt.json'];
+  errors.missing = tryPack(less);
+  errors.json = tryPack(Object.assign({}, files, { 'mech_madcat.flt.json': '{"nodes": 5}' }));
+  try { z.mechlibUnpack(new Uint8Array([1, 2, 3, 4])); errors.garbage = 'no error'; } catch (e) { errors.garbage = e.message; }
+  fs.writeFileSync(path.join(outdir, 'errors.json'), JSON.stringify(errors));
+}).catch((e) => { console.error(e); process.exit(1); });
+'''
+
+
+def check_mechlib(game, unzbd, rezbd, wasm, web, tmp):
+    """The wasm's mechlib.zbd against unzbd and rezbd; a list of what disagreed."""
+    zbd = Path(game) / 'zbd' / 'mechlib.zbd'
+    out = Path(tempfile.mkdtemp(dir=tmp))
+    bad = []
+    r = run(['node', '-e', MECHLIB_RUN, str(web), str(wasm), str(zbd), str(out)], timeout=600)
+    if r.returncode:
+        return [f'mechlib: the page\'s loader failed: {r.stderr[-300:]}']
+    native = out / 'native.zip'
+    r = run([unzbd, 'mw', 'mechlib', str(zbd), str(native)])
+    if not native.exists():
+        return [f'mechlib: unzbd failed: {r.stderr[-200:]}']
+    with zipfile.ZipFile(native) as z:
+        want = set(z.namelist())
+        got = {f.name for f in (out / 'un').iterdir()}
+        if want != got:
+            bad.append(f'mechlib: the wasm gives {len(got)} files, unzbd {len(want)} '
+                       f'(only the wasm: {sorted(got - want)[:3]}, only unzbd: {sorted(want - got)[:3]})')
+        for f in sorted(want & got):
+            if z.read(f) != (out / 'un' / f).read_bytes():
+                bad.append(f'mechlib: the wasm\'s {f} isn\'t what unzbd writes')
+    back = out / 'native.zbd'
+    run([rezbd, 'mw', 'mechlib', str(native), str(back)])
+    if not back.exists() or back.read_bytes() != zbd.read_bytes():
+        bad.append('mechlib: unzbd then rezbd isn\'t the game\'s mechlib.zbd, byte for byte (so the comparison is void)')
+    if (out / 'roundtrip.zbd').read_bytes() != zbd.read_bytes():
+        bad.append('mechlib: the wasm\'s unpack then pack isn\'t the game\'s mechlib.zbd, byte for byte')
+    errors = json.loads((out / 'errors.json').read_text())
+    if errors['missing'] != "mech_madcat.flt.json wasn't given":
+        bad.append(f'mechlib: a model left out gave "{errors["missing"][:120]}"')
+    if not errors['json'].startswith("mech_madcat.flt.json isn't what rezbd reads"):
+        bad.append(f'mechlib: a model rezbd wouldn\'t read gave "{errors["json"][:120]}"')
+    if errors['garbage'] in ('no error', ''):
+        bad.append(f'mechlib: a file that isn\'t a mechlib.zbd gave "{errors["garbage"]}"')
+    shutil.rmtree(out, ignore_errors=True)
+    return bad
+
+
+MECHLIB_BREAKS = [
+    ("x.mechlib_unpack(p, bytes.length)", "x.mechlib_unpack(p, bytes.length - 1)"),
+    ("names.forEach(function (f, i) { files[f] = dec.decode(out(i + 1)); });",
+     "names.forEach(function (f, i) { files[f] = dec.decode(out(i)); });"),
+    ("try { r = x.mechlib_pack(table, names.length); }", "try { r = x.mechlib_pack(table, names.length - 1); }"),
+    ("if (r !== 0) throw new Error(message());\n          var names", "var names"),
+]
+
+
+def mechlib_main(game, unzbd, rezbd, wasm, argv):
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = check_mechlib(game, unzbd, rezbd, wasm, WEB, tmp)
+        ok = "unpack = unzbd, round trip = the game's file, errors plain"
+        print(f'mechlib: {ok if not bad else bad}')
+        if bad or '--no-breaks' in argv:
+            return 1 if bad else 0
+        missed = []
+        for old, new in MECHLIB_BREAKS:
+            src = (WEB / 'gamez-zbd.js').read_text()
+            assert src.count(old) == 1, old
+            d = Path(tmp) / f'break{abs(hash(old))}' / 'web'
+            d.mkdir(parents=True)
+            (d / 'gamez-zbd.js').write_text(src.replace(old, new))
+            caught = check_mechlib(game, unzbd, rezbd, wasm, d, tmp)
+            print(f'break {old[:60]!r}: {"caught: " + caught[0][:100] if caught else "MISSED"}')
+            if not caught:
+                missed.append(old[:60])
+        print(f'breaks: {"all caught" if not missed else "missed " + "; ".join(missed)}')
+        return 1 if missed else 0
 
 
 def run(cmd, **kw):
@@ -134,6 +228,8 @@ def main(argv):
         return argv[argv.index(name) + 1] if name in argv else default
     game, unzbd, rezbd, weapons = arg('--game'), arg('--unzbd'), arg('--rezbd'), arg('--weapons')
     wasm = arg('--wasm', str(WEB / 'mech3ax-gamez.wasm'))
+    if '--mechlib' in argv and game and unzbd and rezbd:
+        return mechlib_main(game, unzbd, rezbd, wasm, argv)
     if not (game and unzbd and rezbd and weapons):
         print(__doc__)
         return 2
