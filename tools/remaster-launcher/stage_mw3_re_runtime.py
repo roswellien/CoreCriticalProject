@@ -550,6 +550,14 @@ def _executable_supports_enhanced_explosions(executable):
             and _file_contains_bytes(executable, b"--cc-blast-sheets"))
 
 
+def _executable_supports_world_rain(executable):
+    return _file_contains_bytes(executable, b"--cc-world-rain")
+
+
+def _executable_supports_canopy_drops(executable):
+    return _file_contains_bytes(executable, b"--cc-canopy-drops")
+
+
 def _source_capabilities(source, *, executable=None, generated_files=()):
     caps = [("controller-profile", (1,))]
     main_source = source / "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp"
@@ -662,6 +670,22 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(blast_sheets, b"kBlastSheets[")
             and _executable_supports_enhanced_explosions(executable)):
         caps.append(("enhanced-explosions", (1,)))
+    # Declare world-rain and canopy-drops v1 independently only when the parser,
+    # renderer bridge wiring and built executable carry each option (#1039, #1049).
+    if (executable is not None
+            and _file_contains_bytes(main_source, b'"--cc-world-rain"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.world_rain =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.world_rain = assets.world_rain_explicit && assets.world_rain;")
+            and _executable_supports_world_rain(executable)):
+        caps.append(("world-rain", (1,)))
+    if (executable is not None
+            and _file_contains_bytes(main_source, b'"--cc-canopy-drops"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.canopy_drops =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.canopy_drops = config.world_rain && assets.canopy_drops;")
+            and _executable_supports_canopy_drops(executable)):
+        caps.append(("canopy-drops", (1,)))
     return tuple(caps)
 
 
