@@ -508,7 +508,8 @@ arms and the hands (0x417f1c..0x417fca: vt+0x28/+0x2c with the place argument 0)
 torso, thighs, calves, arms and hands). The jump pose is the gait's. So:
 - the arms, hands, torso, head, toes and firepoints keep the model's place, and the motions turn them about it;
 - the hip's height and the feet's places come from motion.zbd while the mech moves; their places in the model
-  matter only as below.
+  matter only as below. The hip's height in the model sets how deep the mech crouches (0.7 of it) when the
+  definition gives no crouch_height (0x462130 [Hip::setup]), and the thighs' spacing is read there too.
 
 **Knees.** The leg's lengths are read off the full model once, when the mech is built (0x4637b0 [Leg::setup]): the
 thigh's length is the calf node's place in y and z; the calf's runs from the knee to the foot's place, taken through
@@ -535,13 +536,19 @@ of the mech's tree.
 attaching a model elsewhere does (0x4eb370 -> 0x4ed220). The children's box is worked out again whenever a child's
 matrix changes (0x4ecf70, 0x4ecc00), which for a mech is every frame. A model also keeps a bounding sphere
 (`bbox_mid`, `bbox_diag`). So a move that shifts a model's vertices has to shift its model box and sphere as well;
-the others are rewritten up the chain to match.
+the others are rewritten up the chain to match. In every stock model the stored boxes are exactly these rules: a
+model's box is its vertices' extent and `bbox_mid` its middle; a node's children's box is the union of the children's
+own boxes (those not all zero) through their matrices; its own box the union of its model's and its children's (all
+1,127 nodes and 558 models of the 19 mechs, full and low). A foot's sole is put at its box's bottom when it is built
+(0x462590), so a foot's box decides how high it stands.
 
 **Where a mech is hit.** Shots test the models' polygons in their node's frame (0x54cad0), after a box test on the
 node's box (0x4ef570, 0x4f1470); mech nodes don't have INTERSECT_BBOX. The part hit is the part that owns the node
 (0x460050 marks each part's node and everything under it). So a moved node is hit where it is drawn, and as the part
-it belongs to; a pivot-only move, which shifts the vertices back, changes neither. The torso's front/rear split uses
-`torso_polys`' box (0x460350).
+it belongs to; a pivot-only move, which shifts the vertices back, changes neither. The torso's front/rear split
+(0x460350) is centred on the torso node's own origin; only the size of `torso_polys`' box enters (its half width and
+depth, 0x464290 [Torso::setup]). So moving `torso_polys` doesn't move the split, and a pivot-only move of the torso
+does.
 
 **Multiplayer.** Nothing compares mechlib.zbd between players: the only check is a CRC of the rules block
 (0x46fbd7). Each machine draws and hits mechs with its own mechlib, and the victim's machine decides its own damage
