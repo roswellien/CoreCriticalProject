@@ -731,6 +731,7 @@ TEST(sdl_input_virtual_pad_gyro_turns_by_its_own_clock) {
   float y = 0, p = 0;
   {
     sdlfe::SdlInput in;
+    in.joystick_want = "mw3 test gyro pad";  // this one, never a real pad plugged in beside it
     bool mission = true;
     in.in_mission = [&] { return mission; };
     EXPECT(in.open(platform::Input::kJoystick));
