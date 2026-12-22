@@ -421,7 +421,8 @@ start of their names, each refusal; the building's own healthy, target and centr
 `test_turret_edit.py --only-add` adds guns to a made-up and the game's `reader.zbd` (names that start each other
 refused). `test_gamez_page.py --turrets` makes the edits on the page and compares both downloads with the code's.
 `test_turret_load.py` has the rebuild load c1m1 with the bunkers' guns (`mission_c1_bunker_turrets_headless`): each gun a
-turret with its own parts, centroid and target, the free slots intact, and the guns of a destroyed bunker quiet.
+turret with its own parts, centroid and target, marker and centroid at the gun, the player's mech able to see it, the
+free slots intact, and the guns of a destroyed bunker quiet (`--tower`: the same for c1m4's laser towers).
 
 ### Making a building shoot (turrets)
 
@@ -442,6 +443,8 @@ Keep a copy of both before you start.
      the building's middle, just outside the wall so it can see out. **Add a slit** adds a row; **Remove** takes one away.
    - **Weapon**, **Seconds between shots** and **Burst and pause**: what it fires, as `weapons.json` names it, and how
      often.
+   - **Target marker height** (optional): where guided missiles home, in meters above the building's ground. Empty is
+     right for the ready-made buildings (below).
 5. Press **Download the edited gamez.zbd**, rename it to `gamez.zbd` and put it in the world's folder.
 6. Under **Last step: the guns in aiTurrets.zrd**, drop the game's `reader.zbd` (the one in the `zbd` folder itself, not
    in `c1`). The page adds the guns to it and downloads it; put it in the `zbd` folder in place of the old one. Nothing
@@ -452,6 +455,30 @@ The ready-made settings:
 - **The bunkers:** a machine gun at each of the three slits, 3.4 m up, each turning 30 degrees either side. The bunker's
   model has three slits painted on it (the faces with the dark band); the other three faces are sloped armor.
 - **The towers:** one ER large laser at the tip of the arm, 56 m up, turning all the way round.
+
+Where the target marker goes (missiles home on it; the gun's centroid, from which it looks out and by which others see
+it, sits a little lower):
+
+- **A slit's gun:** at the gun. Missiles hit the wall at the slit.
+- **A gun on an arm** (the towers, or `--at`): half a meter above the gun. Level with the top of the arm, nothing on the
+  ground could see the gun, or target it.
+- **A gun at the middle of a roof:** 5.2 m above it, as before; much lower and the roof hides the gun.
+- **Your own height:** the **Target marker height** field, or `--marker-height`. It can't be below the gun.
+
+A gun sees and is seen from its own height, so a hill between you and a slit now hides it where a marker above the roof
+did not.
+
+**If you added guns with an earlier version of this page** (missiles flew over the bunkers): do the world edit again on
+your stock `gamez.zbd` (step 1 to 5) and put the new file in. Your `reader.zbd` stays as it is, your own changes to
+its turrets included; skip step 6.
+
+Your guns' numbers in `aiTurrets.zrd`, if you tune them:
+
+- `FIRE_RATE` is the **seconds between shots**: smaller is faster. (In `weapons.zrd` it is the opposite, shots per
+  second.)
+- `FIRE_LIMITS` is two times in seconds: how long a burst lasts, then the pause after it.
+- The game gives one turret a turn each frame, and a turret fires only on its turn. With many turrets in a mission the
+  turns are far apart, and a `FIRE_RATE` shorter than that wait does nothing.
 
 What to know:
 
@@ -466,7 +493,8 @@ What to know:
   with or without the weapons patch, reads them as it reads its own.
 
 `edit_gamez.py turret` does the same: `--shape circle|slits`, `--slit YAW,ARC,HEIGHT,OUT` (once per slit), `--at X,Y,Z`,
-`--weapon`, `--fire-rate`, `--fire-limits BURST,PAUSE`, `--detection-range`, `--firepoints 2`. Its zip holds `turrets.txt`.
+`--weapon`, `--fire-rate`, `--fire-limits BURST,PAUSE`, `--detection-range`, `--firepoints 2`, `--marker-height M`. Its zip
+holds `turrets.txt`.
 How the guns are put together, and why that way: `docs/vehicles.md`, Turrets on a building.
 
 ### Moving a mech's joints and firepoints (mechlib)

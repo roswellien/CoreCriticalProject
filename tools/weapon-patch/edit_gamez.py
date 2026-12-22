@@ -516,6 +516,14 @@ TURRET_PRESETS = load_turret_presets()
 DIAG = 0.7071067811865476  # the four diagonal directions' x and z, for the wall's distance (no trigonometry: Python and
                            # JavaScript give the same numbers)
 MUZZLE = 0.3  # a slit turret's firepoint, this far out in front of its gun
+# The game (0x4a6b08) puts a turret's centroid 0.5 and its target marker 0.65 of its node box's height above the node
+# (no box: height 8, width 4), and its AiTarget height is the larger of the two x 1.15: the box's width keeps that 9.2.
+MARKER = 0.65
+BOX_WIDTH = 8.0
+NO_BOX_TALL = 8.0
+# A gun at a place given (lastower's arm tip) has its marker this far above it by default: a centroid level with the
+# arm's top is hidden from everyone on the ground, so nothing could sense or target the gun.
+AT_LIFT = 0.5
 
 
 def turret_targets(world, spec):
@@ -599,8 +607,15 @@ def num(v):
     return s[:-2] if s.endswith('.0') else s
 
 
-def turret_node(world, name, parent, zone, at=None, children=None):
-    """A new node (an Object3d with no model), shaped as the game's own turret firepoints are."""
+def mm(v):
+    """To the millimeter, the same in Python and JavaScript (and short enough to survive the file's floats)."""
+    return math.floor(v * 1000 + 0.5) / 1000 + 0.0
+
+
+def turret_node(world, name, parent, zone, at=None, children=None, tall=None):
+    """A new node (an Object3d with no model), shaped as the game's own turret firepoints are. With `tall`, a box that
+    high (docs/vehicles.md, Turrets on a building): bbox_model and model_bbox too, or the game's own box update
+    (0x4ecc00) takes the box off again as the node's markers are made."""
     t = world['nodes'][parent]
     n = {'name': name,
          'flags': {'active': True, 'altitude_surface': True, 'intersect_surface': True, 'intersect_bbox': False,
@@ -611,6 +626,10 @@ def turret_node(world, name, parent, zone, at=None, children=None):
          'parent_indices': [parent], 'child_indices': list(children or []), 'active_bbox': 'Node'}
     zero = {'a': {'x': 0.0, 'y': 0.0, 'z': 0.0}, 'b': {'x': 0.0, 'y': 0.0, 'z': 0.0}}
     n['node_bbox'], n['model_bbox'], n['child_bbox'] = copy.deepcopy(zero), copy.deepcopy(zero), copy.deepcopy(zero)
+    if tall is not None:
+        n['flags']['bbox_node'] = n['flags']['bbox_model'] = True
+        for key in ('node_bbox', 'model_bbox'):
+            n[key]['a']['x'], n[key]['b']['x'], n[key]['b']['y'] = -BOX_WIDTH / 2, BOX_WIDTH / 2, plain(tall)
     n['field192'], n['field196'], n['field200'], n['field204'] = 0, 160, 0, 0
     if at is None:
         n['data'] = {'Object3d': {'opacity': None, 'color': None, 'unk': 0.0, 'transform': 'Initial', 'signs': 128}}
@@ -632,9 +651,6 @@ def slit_at(s):
     if s.get('at') is not None:
         return [plain(v) for v in s['at']]
     r = math.radians(s['yaw'])
-
-    def mm(v):
-        return math.floor(v * 1000 + 0.5) / 1000 + 0.0
     return [mm(-math.sin(r) * s['out']), plain(s['height']), mm(-math.cos(r) * s['out'])]
 
 
@@ -652,9 +668,12 @@ def default_shape(world, target):
     return 'circle' if w is None or w[1] - w[0] + 0.5 <= 1.0 else 'slits'
 
 
-def turret_plan(world, target, shape, slits, height, fire_height, reach, at=None):
+def turret_plan(world, target, shape, slits, height, fire_height, reach, at=None, marker=None):
     """What one building gets: [{'name', 'at' (the turret node, in the building's own frame), 'fire' (the firepoint,
-    from the gun), 'yaw' ([low, high] or None)}], with every refusal checked first."""
+    from the gun), 'yaw' ([low, high] or None), 'tall' (its box's height, or None for no box)}], with every refusal
+    checked first. `marker` is the target marker's height above the building's ground; without it the marker is at
+    a slit's gun, AT_LIFT above a gun at a place given, and 5.2 m above a gun at the middle of the top (the game's own
+    place without a box): lower than these, the building hides the gun from everyone on the ground."""
     nodes = world['nodes']
     t = nodes[target]
     tn = t['name']
@@ -682,7 +701,8 @@ def turret_plan(world, target, shape, slits, height, fire_height, reach, at=None
             h = at[1]
             fy = h if fire_height is None else fire_height
             r = MUZZLE if reach is None else reach
-            plan.append({'at': [plain(at[0]), plain(at[1]), plain(at[2])], 'fire': [0.0, fy - h, -r], 'yaw': None})
+            plan.append({'at': [plain(at[0]), plain(at[1]), plain(at[2])], 'fire': [0.0, fy - h, -r], 'yaw': None,
+                         'tall': mm(AT_LIFT / MARKER)})
         else:
             h = top if height is None else height
             fy = h if fire_height is None else fire_height
@@ -690,18 +710,24 @@ def turret_plan(world, target, shape, slits, height, fire_height, reach, at=None
             if r is None:
                 w = wall_at(world, healthy[0], fy)
                 r = (w[1] if w else 0.0) + 0.5
-            plan.append({'at': [0.0, h, 0.0], 'fire': [0.0, fy - h, -r], 'yaw': None})
+            plan.append({'at': [0.0, h, 0.0], 'fire': [0.0, fy - h, -r], 'yaw': None, 'tall': None})
     elif shape == 'slits':
         if not slits:
             raise EditError('Give at least one slit: which way it faces and where it is.')
         for s in slits:
             plan.append({'at': slit_at(s), 'fire': [0.0, 0.0, -MUZZLE],
-                         'yaw': [s['yaw'] - s.get('arc', 30), s['yaw'] + s.get('arc', 30)]})
+                         'yaw': [s['yaw'] - s.get('arc', 30), s['yaw'] + s.get('arc', 30)], 'tall': 0.0})
     else:
         raise EditError('Pick a full circle or one gun per slit.')
     if len(plan) > 9:
         raise EditError(f'{len(plan)} guns on one building: the page makes 9 at most (and each one slows every turret '
                         'in the mission a little, since they take turns to aim).')
+    if marker is not None:
+        for g in plan:
+            if not marker >= g['at'][1] - 0.001:
+                raise EditError(f'The target marker can\'t go below its gun: {num(marker)} m up was asked for, and the '
+                                f'gun on {tn} is {num(g["at"][1])} m up.')
+            g['tall'] = max(mm((marker - g['at'][1]) / MARKER), 0.0)
     for k, g in enumerate(plan):
         g['name'] = f'{tn}_t{k + 1}'
         if len(g['name']) > TABLE['node_name']:
@@ -716,14 +742,15 @@ def turret_plan(world, target, shape, slits, height, fire_height, reach, at=None
     return plan
 
 
-def make_turrets(world, spec, shape, slits=None, height=None, fire_height=None, reach=None, firepoints=1, at=None):
+def make_turrets(world, spec, shape, slits=None, height=None, fire_height=None, reach=None, firepoints=1, at=None,
+                 marker=None):
     """Each building `spec` names gets invisible guns: under it, as its last child, a node per gun with healthy,
     turret, gun and firepoint under it (docs/vehicles.md, Turrets on a building). Returns the report, with
     'turrets': for each gun, its aiTurrets.zrd entry's parts (turret_entry makes the entry)."""
     if firepoints not in (1, 2):
         raise EditError(f'A turret has one or two firepoints, and {firepoints} were asked for.')
     targets = turret_targets(world, spec)
-    plans = [(t, turret_plan(world, t, shape, slits, height, fire_height, reach, at)) for t in targets]
+    plans = [(t, turret_plan(world, t, shape, slits, height, fire_height, reach, at, marker)) for t in targets]
     nodes = world['nodes']
     old_nn = len(nodes)
     changes, made, turrets = [], [], []
@@ -733,7 +760,7 @@ def make_turrets(world, spec, shape, slits=None, height=None, fire_height=None, 
             base = len(nodes)
             names = ['healthy', 'turret', 'gun'] + (['firepoint'] if firepoints == 1 else ['firepoint1', 'firepoint2'])
             idx = list(range(base, base + 1 + len(names)))
-            nodes.append(turret_node(world, g['name'], t, zone, g['at'], [idx[1]]))
+            nodes.append(turret_node(world, g['name'], t, zone, g['at'], [idx[1]], g['tall']))
             nodes.append(turret_node(world, 'healthy', idx[0], zone, None, [idx[2]]))
             nodes.append(turret_node(world, 'turret', idx[1], zone, None, [idx[3]]))
             nodes.append(turret_node(world, 'gun', idx[2], zone, None, idx[4:]))
@@ -749,11 +776,13 @@ def make_turrets(world, spec, shape, slits=None, height=None, fire_height=None, 
             where = 'all the way round' if g['yaw'] is None else \
                 f'from {num(g["yaw"][0])} to {num(g["yaw"][1])} degrees'
             a = g['at']
+            up = mm(a[1] + MARKER * (NO_BOX_TALL if g['tall'] is None else g['tall']))
             changes.append(ch('nodes.json', f'Added the gun {g["name"]} to {tn} (nodes {idx[0]} to {idx[-1]})',
                               f'An invisible gun that turns {where}, {num(a[1])} m up, at {num(a[0])}, {num(a[2])} '
                               f'from {tn}\'s '
                               'middle. It has no model, so nothing new is drawn or can be hit; it goes quiet when '
-                              f'{tn}\'s healthy part goes, as its aiTurrets.zrd entry says.',
+                              f'{tn}\'s healthy part goes, as its aiTurrets.zrd entry says. Its target marker (where missiles '
+                              f'home) is {num(up)} m up.',
                               index=idx[0], field='name', new=g['name'], search=f'"name": "{g["name"]}"'))
         changes.append(ch('nodes.json', f'Listed the new guns under {tn}', f'{tn} holds its guns as its last '
                           'children, after its own parts, so the game still finds its own healthy, target and centroid '
@@ -896,6 +925,9 @@ def main(argv=None):
     s.add_argument('--fire-height', type=float)
     s.add_argument('--reach', type=float)
     s.add_argument('--firepoints', type=int, default=1)
+    s.add_argument('--marker-height', type=float, help='how high above the building\'s ground the target marker (where '
+                   'missiles home) sits, in meters; without it: at a slit\'s gun, 0.5 m above a gun '
+                   'given by --at, 5.2 m above a gun at the middle of the top')
     s.add_argument('--weapon')
     s.add_argument('--fire-rate', type=float)
     s.add_argument('--fire-limits', metavar='BURST,PAUSE')
@@ -930,7 +962,7 @@ def main(argv=None):
             at = [float(y) for y in args.at.split(',')] if args.at else None
             st = turret_settings(spec, args.shape, slits, args.weapon, args.fire_rate, fl, at)
             report = make_turrets(world, spec, st['shape'], st['slits'], args.height, args.fire_height, args.reach,
-                                  args.firepoints, st['at'])
+                                  args.firepoints, st['at'], args.marker_height)
             report['entries'] = [turret_entry(t, st['weapon'], st['fire_rate'], st['fire_limits'],
                                               args.detection_range) for t in report['turrets']]
         else:

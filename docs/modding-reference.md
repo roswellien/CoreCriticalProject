@@ -474,8 +474,8 @@ One block per mission (`m1`, `m2`, ...). Each group holds `type (arguments)` pai
 | `NAME` | TURRET/<turret>/WEAPON | a weapons.zrd name | none | - | The weapon. |
 | `AMMO` | TURRET/<turret>/WEAPON | int | 0 (unlimited) | - | Its rounds. |
 | `DETECTION_RANGE` | TURRET/<turret>/WEAPON | float (m) | the weapon's range (200 without one) | - | How far it sees. |
-| `FIRE_LIMITS` | TURRET/<turret>/WEAPON | list: two floats | none | - | Its bursts' bounds. |
-| `FIRE_RATE` | TURRET/<turret>/WEAPON | float | the weapon's | - | How fast it fires. |
+| `FIRE_LIMITS` | TURRET/<turret>/WEAPON | list: two floats (s) | none | - | Bursts: how long a burst lasts, then the pause after it, in seconds. |
+| `FIRE_RATE` | TURRET/<turret>/WEAPON | float (s) | 1 | - | Seconds between shots (smaller is faster, the opposite of weapons.zrd's FIRE_RATE). One turret gets a turn each frame, so a time shorter than the wait for its next turn does nothing. |
 | `AMS_RANGE` | TURRET/<turret> | float (m) | no AMS | - | An anti-missile system with this range. |
 | `TURRET_HEIGHT` | TURRET/<turret> | float (m) | the model's | - | Its height. |
 

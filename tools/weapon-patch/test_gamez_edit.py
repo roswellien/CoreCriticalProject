@@ -282,16 +282,28 @@ def cases():
          {'nodes': 31, 'chain': 31, 'last_child': {'17': 26}, 'own_parts': [17],
           'guns': {'21': ['bunk01_t1', [0.0, 3.0, 10.5], [0.0, 0.0, -0.3]],
                    '26': ['bunk01_t2', [10.5, 3.0, 0.0], [0.0, 0.0, -0.3]]},
+          'marks': {'21': [3.0, 3.0], '26': [3.0, 3.0]},
           'entries': 'bunk01_t2 (PARTS (turret gun firepoint) WEAPON (NAME (MGUN) FIRE_RATE (0.1) FIRE_LIMITS (1 3)) '
                      'LIMITS (YAW (-135 -45)) DEACTIVATE (bunk01 healthy))'}),
         ('turret: a full circle reaches past the wall', building, ['turret', 17, 'circle'],
          {'nodes': 26, 'chain': 26, 'last_child': {'17': 21}, 'own_parts': [17],
           'guns': {'21': ['bunk01_t1', [0.0, 6.0, 0.0], [0.0, 0.0, -14.642135623730951]]},
+          'marks': {'21': [11.2, 10.0]},
           'entries': 'bunk01_t1 (PARTS (turret gun firepoint) WEAPON (NAME (MGUN) FIRE_RATE (0.1) FIRE_LIMITS (1 3)) '
                      'DEACTIVATE (bunk01 healthy))'}),
         ('turret: a full circle at a place given', building, ['turret', 'bunk01', 'circle', None, None, None, None, 1,
                                                               [1.0, 7.0, -2.0]],
-         {'nodes': 26, 'guns': {'21': ['bunk01_t1', [1.0, 7.0, -2.0], [0.0, 0.0, -0.3]]}}),
+         {'nodes': 26, 'guns': {'21': ['bunk01_t1', [1.0, 7.0, -2.0], [0.0, 0.0, -0.3]]},
+          'marks': {'21': [7.5, 7.385]}}),
+        ('turret: slits with the marker higher', building,
+         ['turret', 'bunk01', 'slits', SLITS, None, None, None, 1, None, 6.0],
+         {'marks': {'21': [6.0, 5.308], '26': [6.0, 5.308]}, 'said': 'is 6 m up'}),
+        ('turret: a middle gun with its marker given', building,
+         ['turret', 'bunk01', 'circle', None, None, None, None, 1, None, 8.0], {'marks': {'21': [8.0, 7.538]}}),
+        ('turret: the marker at the gun on a middle gun', building,
+         ['turret', 'bunk01', 'circle', None, None, None, None, 1, None, 6.0], {'marks': {'21': [6.0, 6.0]}}),
+        ('turret: the marker below the gun', building,
+         ['turret', 'bunk01', 'slits', SLITS, None, None, None, 1, None, 2.9], 'refuse: can\'t go below its gun'),
         ('turret: two firepoints', building, ['turret', 'bunk01', 'circle', None, None, None, None, 2],
          {'nodes': 27, 'chain': 27, 'own_parts': [17]}),
         ('turret: the start of the names does every building', two_buildings,
@@ -413,6 +425,33 @@ def run_js(path, all_cases):
     return json.loads(r.stdout)
 
 
+def marks(node):
+    """Where the game puts a turret node's target marker and centroid, above the building's ground, and the box's
+    width. Only a box with bbox_model (and model_bbox) stays: the game's box update (0x4ecc00) drops any other as the
+    markers are made, and then it is 8 high and 4 wide (0x4a6b08)."""
+    y = node['data']['Object3d']['transform']['RotateTranslateScale']['translate']['y']
+    tall, wide = 8.0, 4.0
+    if node['flags']['bbox_model']:
+        b = node['model_bbox']
+        tall, wide = b['b']['y'] - b['a']['y'], b['b']['x'] - b['a']['x']
+    return y + 0.65 * tall, y + 0.5 * tall, wide, tall
+
+
+def judge_marks(name, nodes, i, want):
+    marker, centroid, wide, tall = marks(nodes[i])
+    bad = []
+    if abs(marker - want[0]) > 0.002 or abs(centroid - want[1]) > 0.002:
+        bad.append(f'{name}: {nodes[i]["name"]}\'s marker and centroid are {marker:.3f} and {centroid:.3f} m up, wanted '
+                   f'{want[0]} and {want[1]}')
+    # The AiTarget's height (+0x68): the box's larger side x 1.15, 9.2 as without a box.
+    if nodes[i]['flags']['bbox_model'] and max(tall, wide) != 8.0:
+        bad.append(f'{name}: {nodes[i]["name"]}\'s box is {wide} wide and {tall} high: the AiTarget\'s height changes')
+    if nodes[i]['flags']['bbox_model'] and (not nodes[i]['flags']['bbox_node'] or
+                                            nodes[i]['node_bbox'] != nodes[i]['model_bbox']):
+        bad.append(f'{name}: {nodes[i]["name"]} has no node box like its model box')
+    return bad
+
+
 def judge_case(name, expect, got):
     """What is wrong with one result, as a list."""
     bad = []
@@ -486,6 +525,10 @@ def judge_case(name, expect, got):
             bad.append(f'{name}: node {i} is {gn["name"]} at {tr}, firepoint {fp}; wanted {nm} at {at}, {fire}')
         if sorted(f) != sorted(['firepoint', 'gun', 'healthy', 'turret', nm]) or gn['model_index'] != -1:
             bad.append(f'{name}: {nm}\'s parts are {sorted(f)}')
+    for i, want in expect.get('marks', {}).items():
+        bad += judge_marks(name, n, int(i), want)
+    if 'said' in expect and not any(expect['said'] in c['why'] for c in g['report']['changes']):
+        bad.append(f'{name}: no change says {expect["said"]!r}')
     if 'entries' in expect and expect['entries'] not in g_entries(got):
         bad.append(f'{name}: the aiTurrets lines lack {expect["entries"]!r}: {g_entries(got)!r}')
     if 'last_change_file' in expect and g['report']['changes'][-1]['file'] != expect['last_change_file']:
@@ -789,6 +832,16 @@ BREAKS = [
     (JS, "if (t.yaw !== null) body = body.concat(['LIMITS', ['YAW', [t.yaw[0], t.yaw[1]]]]);", ""),
     (PY, "                if height - 1.0 <= y <= height + 1.0:", "                if True:"),
     (JS, "          if (height - 1.0 <= y && y <= height + 1.0) pts.push", "          if (true) pts.push"),
+    (PY, "n['flags']['bbox_node'] = n['flags']['bbox_model'] = True", "n['flags']['bbox_node'] = True"),
+    (JS, "n.flags.bbox_node = n.flags.bbox_model = true;", "n.flags.bbox_node = true;"),
+    (PY, "BOX_WIDTH = 8.0", "BOX_WIDTH = 6.0"),
+    (JS, "BOX_WIDTH = 8,", "BOX_WIDTH = 6,"),
+    (PY, "'tall': mm(AT_LIFT / MARKER)})", "'tall': 0.0})"),
+    (JS, "tall: mm(AT_LIFT / MARKER) });", "tall: 0 });"),
+    (PY, "if not marker >= g['at'][1] - 0.001:", "if False:"),
+    (JS, "if (!(marker >= g.at[1] - 0.001)) {", "if (false) {"),
+    (PY, "g['tall'] = max(mm((marker - g['at'][1]) / MARKER), 0.0)", "g['tall'] = max(mm(marker - g['at'][1]), 0.0)"),
+    (JS, "g.tall = Math.max(mm((marker - g.at[1]) / MARKER), 0);", "g.tall = Math.max(mm(marker - g.at[1]), 0);"),
 ]
 
 
@@ -876,6 +929,9 @@ Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
 """
 
 
+STOCK_MARKS = {'rbunk': [3.4, 3.4], 'lastower': [56.5, 56.385]}  # marker and centroid above the building's ground
+
+
 def stock_turrets(game):
     """The ready-made turrets on the game's own c1 (rbunk's bunkers, c1m4's laser towers): both twins give the same
     files and lines, the gamez check is quiet, the game's healthy, target and centroid searches from each building
@@ -915,6 +971,10 @@ def stock_turrets(game):
                 bad.append(f'c1 {spec}: the gamez check isn\'t quiet: {problems[:2]}')
             n = w['nodes']
             for t in rep_['turrets']:
+                gun = next(i for i, x in enumerate(n) if x['name'] == t['name'])
+                bad += judge_marks(f'c1 {spec}', n, gun, STOCK_MARKS[spec])
+                print(f'c1 {t["name"]}: marker {marks(n[gun])[0]:.2f}, centroid {marks(n[gun])[1]:.2f} m above the '
+                      'building\'s ground')
                 b = next(i for i, x in enumerate(n) if x['name'] == t['building'])
                 for part in ('healthy', 'target', 'centroid'):
                     own = [c for c in n[b]['child_indices'] if n[c]['name'] == part]

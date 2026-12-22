@@ -164,15 +164,22 @@ Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
 # The turret runs' downloads as the page's code gives them (gamez-edit.js, the wasm, turret-edit.js), straight in Node.
 TURRET_WANT = r"""
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
-const [web, c1, reader, spec, slits] = process.argv.slice(1);
+const [web, c1, reader, spec, slits, marker] = process.argv.slice(1);
 const Z = require(path.join(web, 'gamez-zbd.js')), E = require(path.join(web, 'gamez-edit.js')), T = require(path.join(web, 'turret-edit.js'));
 Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
   const w = E.worldFromFiles(z.unpack(new Uint8Array(fs.readFileSync(c1))));
   const st = E.turretSettings(spec), given = JSON.parse(slits);
-  const r = E.makeTurrets(w, spec, st.shape, given || st.slits, null, null, null, 1, st.at);
+  const r = E.makeTurrets(w, spec, st.shape, given || st.slits, null, null, null, 1, st.at, JSON.parse(marker));
   const entries = r.turrets.map((t) => E.turretEntry(t, st.weapon, st.fire_rate, st.fire_limits, null));
   const sum = (b) => ({ size: b.length, sha256: crypto.createHash('sha256').update(b).digest('hex') });
-  process.stdout.write(JSON.stringify({ gamez: sum(z.pack(E.worldToFiles(w))),
+  // The heights as the game would read them from the packed file: 0.65 and 0.5 of the box's height over the gun.
+  const back = E.worldFromFiles(z.unpack(z.pack(E.worldToFiles(w))));
+  const heights = r.turrets.map((t) => {
+    const n = back.nodes.find((x) => x.name === t.name), y = n.data.Object3d.transform.RotateTranslateScale.translate.y;
+    const tall = n.flags.bbox_model ? n.model_bbox.b.y - n.model_bbox.a.y : 8;
+    return [y + 0.65 * tall, y + 0.5 * tall];
+  });
+  process.stdout.write(JSON.stringify({ heights, gamez: sum(z.pack(E.worldToFiles(w))),
     reader: sum(T.addToReader(new Uint8Array(fs.readFileSync(reader)), entries).bytes) }));
 }).catch((e) => { console.error(e); process.exit(1); });
 """
@@ -191,27 +198,45 @@ def turret_runs(node, port, url, game):
                                   ['download'], ['drop_reader', '/worlds/reader.zbd']])
     refused = run(node, port, url, [['open'], ['drop', '/worlds/c1.zbd', 'gamez.zbd'], ['set', 'ge-op', 'turret'],
                                     ['set', 'ge-node', 'nothere'], ['go']])
+    raised = run(node, port, url, [['open'], ['drop', '/worlds/c1.zbd', 'gamez.zbd'], ['set', 'ge-op', 'turret'],
+                                   ['set', 'ge-node', 'rbunk'], ['set', 'ge-marker', '6'], ['go'], ['download'],
+                                   ['drop_reader', '/worlds/reader.zbd']])
+    low = run(node, port, url, [['open'], ['drop', '/worlds/c1.zbd', 'gamez.zbd'], ['set', 'ge-op', 'turret'],
+                                ['set', 'ge-node', 'rbunk'], ['set', 'ge-marker', '1'], ['go']])
     bad = []
-    for name, got in (('rbunk', preset), ('rbunk01 with its table changed', table), ('a building not there', refused)):
+    for name, got in (('rbunk', preset), ('rbunk01 with its table changed', table), ('a building not there', refused),
+                      ('the marker raised', raised), ('the marker below the gun', low)):
         errors = [g['error'] for g in got if isinstance(g, dict) and 'error' in g]
         if errors:
             bad.append(f'turrets, {name}: {errors[0]}')
     if bad:
         return bad
     slits = [{'yaw': r[0], 'arc': r[1], 'height': r[2], 'out': r[3]} for r in MY_SLITS]
-    for name, got, spec, given in (('rbunk', preset, 'rbunk', None), ('rbunk01 with its table changed', table, 'rbunk01', slits)):
-        r = subprocess.run(['node', '-e', TURRET_WANT, str(WEB), str(c1), str(reader), spec, json.dumps(given)],
+    for name, got, spec, given, marker, up in (
+            ('rbunk', preset, 'rbunk', None, None, [3.4, 3.4]),
+            ('rbunk01 with its table changed', table, 'rbunk01', slits, None, None),
+            ('the marker raised', raised, 'rbunk', None, 6, [6.0, 5.4])):
+        r = subprocess.run(['node', '-e', TURRET_WANT, str(WEB), str(c1), str(reader), spec, json.dumps(given),
+                            json.dumps(marker)],
                            capture_output=True, text=True, timeout=600)
         if r.returncode:
             bad.append(f'turrets, {name}: the code failed: {r.stderr.strip()[-300:]}')
             continue
         want = json.loads(r.stdout)
+        wants = [up] * len(want['heights']) if up else [[r[2], r[2]] for r in MY_SLITS]
+        if len(wants) != len(want['heights']) or \
+                any(abs(a - b) > 0.002 for h, w in zip(want['heights'], wants) for a, b in zip(h, w)):
+            bad.append(f'turrets, {name}: the markers and centroids are {want["heights"]} m up, wanted {wants}')
+        else:
+            print(f'turrets, {name}: marker and centroid {want["heights"][0]} m up')
         if got[-3] != '':
             bad.append(f'turrets, {name}: refused: {got[-3]}')
         if {k: got[-2][k] for k in ('size', 'sha256')} != want['gamez'] or got[-2]['name'] != 'c1gamez.zbd':
             bad.append(f'turrets, {name}: the gamez.zbd download ({got[-2]}) isn\'t the code\'s ({want["gamez"]})')
         if {k: got[-1][k] for k in ('size', 'sha256')} != want['reader'] or got[-1]['name'] != 'reader.zbd':
             bad.append(f'turrets, {name}: the reader.zbd download ({got[-1]}) isn\'t the code\'s ({want["reader"]})')
+    if 'can\'t go below its gun' not in low[-1] or not low[-1].endswith('Nothing was changed.'):
+        bad.append(f'turrets, the marker below the gun: the page said {low[-1]!r}')
     said = refused[-1]
     if 'none named "nothere" and a number' not in said or not said.endswith('Nothing was changed.'):
         bad.append(f'turrets, a building not there: the page said {said!r}')
@@ -223,6 +248,9 @@ TURRET_BREAKS = [
     "          x.addEventListener('click', function () { inp.slits.splice(inp.slits.indexOf(row), 1); tr.remove(); });\n",
     "      if (guns.length) turretStep(out);\n",
     "      guns = guns.concat(report.turrets.map(function (t) { return turretEntry(t, weapon, rate, burst.length ? burst : null, null); }));\n",
+    # the page's marker field not read
+    ("      var marker = value(inp.marker) ? numberIn(inp.marker, 'Target marker height') : null;\n",
+     "      var marker = null;\n"),
 ]
 
 
@@ -351,14 +379,15 @@ def turret_main(argv, game, chrome, node, tmp):
         bad = turret_runs(node, port, page('web'), game)
         for f in bad:
             print('FAIL', f)
-        ok = 'rbunk, a changed slit table and a refusal: the downloads are the code\'s'
+        ok = 'rbunk, a changed slit table, a raised marker and two refusals: the downloads are the code\'s'
         print(f'turrets: {ok if not bad else f"{len(bad)} failures"}')
         if bad or '--no-breaks' in argv:
             return 1 if bad else 0
         missed, src = [], (WEB / 'gamez-edit.js').read_text()
         for k, old in enumerate(TURRET_BREAKS):
+            old, new = old if isinstance(old, tuple) else (old, '\n')
             assert src.count(old) == 1, old
-            caught = turret_runs(node, port, page(f'tbreak{k}', src.replace(old, '\n')), game)
+            caught = turret_runs(node, port, page(f'tbreak{k}', src.replace(old, new)), game)
             print(f'break {old.strip()[:60]!r}: {"caught, " + str(len(caught)) + " failing" if caught else "MISSED"}')
             if not caught:
                 missed.append(old.strip()[:60])
