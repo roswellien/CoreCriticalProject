@@ -617,6 +617,71 @@ def verify_bootstrap_checks(runs: list[dict], head_sha: str) -> int:
     return domain.integer(latest.get("id"), 1, 2**63 - 1)
 
 
+# Policy maintenance: deploy patch screening is fail-closed. Each protected deploy file lists the
+# exact safe literal lines (without the diff prefix, blank line included). Any change to a
+# protected file, including a new comment, value, or systemd command, needs an explicit edit
+# here. Do not add token regexes or other heuristics.
+DEPLOY_PATCH_NO_NEWLINE = "\\ No newline at end of file"
+DEPLOY_PATCH_HUNK = re.compile(r"@@ -[0-9]+(?:,[0-9]+)? \+[0-9]+(?:,[0-9]+)? @@", re.ASCII)
+DEPLOY_PATCH_SAFE_LINES: dict[str, frozenset[str]] = {
+    "services/mw3-directory/deploy/lab.env.example": frozenset(
+        {
+            "# Offline Compose validation only. This fixture contains no WARP daemon.",
+            (
+                "WARP_IMAGE=busybox@sha256:"
+                "aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a"
+            ),
+            "",
+        }
+    ),
+    "services/mw3-directory/deploy/guard.service": frozenset(
+        {
+            "[Unit]",
+            "Description=MW3 directory egress supervisor",
+            "After=docker.service",
+            "ConditionPathExists=/run/netns/mw3guard",
+            "ConditionPathExists=/run/mw3-guard",
+            "",
+            "[Service]",
+            "Type=simple",
+            "User=root",
+            "UMask=0027",
+            "ExecStart=/usr/bin/python3 -I -B /opt/mw3-guard/guard.py serve",
+            "ExecStop=/usr/bin/python3 -I -B /opt/mw3-guard/guard.py disarm",
+            "TimeoutStopSec=10s",
+            "Restart=no",
+            "KillMode=control-group",
+            "NoNewPrivileges=yes",
+            "ProtectHome=yes",
+            "ProtectSystem=strict",
+            "PrivateTmp=yes",
+            "ReadWritePaths=/run/mw3-guard /run/lock",
+            "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            "LockPersonality=yes",
+        }
+    ),
+}
+
+
+def _screen_deploy_patch(patch: object, names: tuple[str | None, ...]) -> None:
+    """Fail closed unless every raw patch line is an exact known safe literal."""
+    allowed_sets = [
+        DEPLOY_PATCH_SAFE_LINES[name] for name in names if name in DEPLOY_PATCH_SAFE_LINES
+    ]
+    if not allowed_sets:
+        return
+    check(type(patch) is str and bool(patch.strip()), "missing_file_patch")
+    allowed = frozenset.intersection(*allowed_sets)
+    for raw_line in domain.github_text(patch, MAX_PACKET_BYTES).split("\n"):
+        if raw_line.startswith("@@"):
+            safe = DEPLOY_PATCH_HUNK.fullmatch(raw_line) is not None
+        elif raw_line.startswith("\\"):
+            safe = raw_line == DEPLOY_PATCH_NO_NEWLINE
+        else:
+            safe = raw_line[:1] in (" ", "+", "-") and raw_line[1:] in allowed
+        check(safe, "unsafe_deploy_patch")
+
+
 def build_review_packet(
     pull: dict, files: list[dict], check_run_id: int
 ) -> tuple[dict, str, bytes, dict[str, frozenset[int]]]:
@@ -635,11 +700,13 @@ def build_review_packet(
         seen_paths.add(path)
         status = domain.text_value(row.get("status"), 32)
         check(status in ("added", "modified", "renamed", "removed"), "unsupported_file_status")
-        if status == "renamed":
-            validate_safe_path(row.get("previous_filename"))
+        previous_name = (
+            validate_safe_path(row.get("previous_filename")) if status == "renamed" else None
+        )
         patch = row.get("patch")
         if status == "removed" and patch is None:
             continue
+        _screen_deploy_patch(patch, (path, previous_name))
         numbered_patch, line_map[path] = _number_patch(patch)
         packet_files.append({"path": path, "status": status, "patch": numbered_patch})
     check(bool(packet_files), "no_reviewable_patches")
