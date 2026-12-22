@@ -266,14 +266,16 @@ Want read_want() {
   }
   return w;
 }
-int slots_differing(const Want& w, const char* kind, int32_t from = 0) {
+int slots_differing(const Want& w, const char* kind, bool joy = true) {
   int bad = 0;
-  for (int32_t c = from; c < mech3::kCommandCount; ++c) {
+  for (int32_t c = 0; c < mech3::kCommandCount; ++c) {
     char key[16];
     std::snprintf(key, sizeof key, "%s %x", kind, c);
     auto it = w.slots.find(key);
-    const std::vector<uint32_t> got = {zin::key1_of(c), zin::key2_of(c), zin::joy_of(c), zin::mouse_of(c)};
-    if (it == w.slots.end() || it->second != got) {
+    const std::vector<uint32_t> got = {zin::key1_of(c), zin::key2_of(c), joy ? zin::joy_of(c) : 0, zin::mouse_of(c)};
+    std::vector<uint32_t> want = it == w.slots.end() ? std::vector<uint32_t>{} : it->second;
+    if (!joy && want.size() == 4) want[2] = 0;
+    if (want != got) {
       if (++bad <= 4)
         std::printf("  %s: %x %x %x %x\n", key, got[0], got[1], got[2], got[3]);
     }
@@ -330,18 +332,22 @@ TEST(controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it) {
   EXPECT(at != std::string::npos && now.find("\t\t(CMD_HUD_TOGGLE") == at + line.size());
   if (at != std::string::npos) now.erase(at, line.size());
   EXPECT(now == before);
-  // Bound and saved, then read the original's way (fixes off): an unknown name, so its keys go to command 0 (none),
-  // and every other command reads as before.
+  // Bound and saved: read back, bound, the rest as before; read the original's way (fixes off), an unknown name, so
+  // its keys go to command 0 (none), and every other command reads as before.
   zin::bind(mech3::kGyroPause, nullptr, 0x15, 0, 11, 0);  // Y, the d-pad's up
   mech3::controls_save("keys\\bound.zrd");
   EXPECT(slurp(kDir + "/keys/bound.zrd").find("\t\t(CMD_GYRO_PAUSE\tkeya(0x15)\tjoybtn(0xb))\n") != std::string::npos);
-  zfix::options().fixed = false;
-  mech3::ControlsSetup& s = mech3::controls_setup();
-  s = mech3::ControlsSetup{};
   mech3::controls_set_defaults();
   mech3::controls_load("keys\\bound.zrd");
-  std::printf("  read as the original: CMD_GYRO_PAUSE -> %#x\n", mech3::controls_command("CMD_GYRO_PAUSE"));
-  EXPECT(mech3::controls_command("CMD_GYRO_PAUSE") == 0 && zin::key1_command(0x15) == 0 && slots_differing(w, "slot") == 0);
+  EXPECT(zin::key1_of(mech3::kGyroPause) == 0x15 && zin::joy_of(mech3::kGyroPause) == 11 && slots_differing(w, "slot") == 0);
+  // The original's buttons stop at 10 (FIX (B) past it), so its reading is compared on the keys and mouse.
+  zfix::options().fixed = false;
+  mech3::controls_setup() = mech3::ControlsSetup{};
+  mech3::controls_set_defaults();
+  mech3::controls_load("keys\\bound.zrd");
+  std::printf("  read as the original: CMD_GYRO_PAUSE -> %#x, Y runs %#x\n", mech3::controls_command("CMD_GYRO_PAUSE"),
+              zin::key1_command(0x15));
+  EXPECT(mech3::controls_command("CMD_GYRO_PAUSE") == 0 && zin::key1_command(0x15) == 0 && slots_differing(w, "slot", false) == 0);
   zfix::options().fixed = true;
 
   // The DefaultCmdMap block, read back by the settings store as the start does: the same size, every slot the same.
