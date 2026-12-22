@@ -11,7 +11,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.6 | What the runtime says it found | Launcher, Mod Studio |
+| [3. Runtime content report](#3-runtime-content-report) | 1.7 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.6 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
@@ -612,6 +612,12 @@ When an older runtime reports a schema 3 rejection for an installed legacy pack,
 launcher keeps this legacy presentation. Schema 3 packs and player mods still use the
 report's acceptance and problems.
 
+Contract 3 version 1.7 defines which missions a source lists, under
+[Missions](#missions). It adds no field and changes neither the schema nor
+`report_version`, so there is no report 1.7 document form. The runtime does not follow
+this rule yet: it lists campaign missions only, and does not check their scripts or
+mission files.
+
 ### What it holds
 
 - `report_version`, `game_id`, `runtime_version`.
@@ -639,6 +645,44 @@ report's acceptance and problems.
   - `ticked_for`: the entries it is on for;
   - `problems`.
 - `problems`: those that belong to no one source.
+
+#### Missions
+
+Each item in `adds.missions` is named `<world>/<n>`. A source's missions come from its
+campaigns or, when those supply none, from its own worlds.
+
+**Campaign missions.** A campaign is complete when its file loads, its id is not already
+taken in that source, and every one of its missions has all three of these, as a start
+requires:
+
+- its world: `zbd/<world>/gamez.zbd`, or another form of it the runtime accepts;
+- its world's build script: `<world>.gs` as a loose file, or a name in the first
+  `interp.zbd` a start would use. The game's own worlds need no check;
+- its mission file: `zbd/<world>/readerm<n>` as `.zbd`, `.zbd.entries` or `.zip`.
+
+These files may come from the game or any enabled source. A source that is not on is also
+checked against its own files.
+
+An incomplete campaign is left out whole, even when only one mission is missing something.
+The campaign and its missions are listed with `used: false`, and the source gets a
+`mod-campaign-invalid` error. For a missing world, script or mission file, its display-safe
+message names the first such mission and what it lacks, for example
+`Mission 2 of world my-map has no mission file.` The source's other complete campaigns stay
+in use. A mission that a complete campaign also names is listed once, with `used: true`.
+
+**Standalone missions.** Only when a source has no complete campaign, it also lists the
+missions of each valid world in its own `world=` rows, with `used: true`. For this list:
+
+- a world is valid when its name is allowed, is not one of the game's own and has its world
+  file in that source;
+- `<world>.gs` must be a loose regular file at the same gameplay root. A world scripted only
+  in `interp.zbd` can still play, but its missions are not listed;
+- each mission is a regular file `zbd/<world>/readerm<n>.zbd` in that source, matched whatever
+  its case, where `<n>` is 1 to 99 in ASCII digits with no leading zero.
+
+**Shared world names.** Two sources that declare the same new world both list it, and both
+list its missions. This report does not choose between them; a start keeps the first one
+mounted. A reader that offers such a mission must not assume whose copy will play.
 
 For report 1.3, every UI binding has a distinct item name `game:mw3/ui/<index>`.
 `index` is its zero-based position in the manifest's `visuals` array, from 0 to 511.
@@ -881,7 +925,9 @@ the native image.
   several gigabytes would make the report too slow to show each time the launcher
   asks. The file table check therefore does not find a change of content that keeps
   the file's size. The command does read `mod.txt` and campaign files, to list what a
-  source adds, and may find problems in them, but does not verify their hashes. It does not decode
+  source adds, and may find problems in them, but does not verify their hashes. From version
+  1.7 it may also read the list of names in `interp.zbd`, to find a campaign world's build
+  script, but not the scripts themselves. It does not decode
   meshes or textures. A file that fails to decode is found when it is first needed, falls
   back to the base model or texture, and is named in the log with the same problem form.
 
