@@ -822,6 +822,55 @@ Test: `fix_mouse_vector_keeps_a_small_diagonals_direction` (a target of about -0
 frame: on, both at a fifth of their targets; off, the twist snapped to its target and the pitch eased; the probes' path
 as off; the free look the same; a stick the same on and off). Break: the vector snap taken per axis again.
 
+## 17. GYRO AIM (BT-26, 2026-12-21)
+
+Ours: the Upgrades page's tenth and eleventh rows, GYRO AIM (off by default) and GYRO SPEED (0.25X to 4X, 1X to
+start); mw3.cfg `gyroaim=0/1` and `gyrospeed=` (a number, kept to 0.1..8), `--gyro-aim`, `--no-gyro-aim`,
+`--gyro-speed X`; `zfix::options().gyro_aim` and `gyro_speed`, read through `zfix::gyro_aim_on()` (never with `fixed`
+off, so never on the probes' path; local like PRECISE MOUSE, not one of the five the network host sends).
+
+Turning a pad that has a motion sensor (a Switch Pro Controller, a DualShock 4 or DualSense; SDL reports each one's
+gyro) turns the torso by the same angle, times GYRO SPEED: turn the pad 10 degrees left and the torso twists 10 degrees
+left. Tilting it up pitches the torso up. In view 1 (the free look) it moves the look instead; in view 2 (the pointer)
+it does nothing. It adds to whatever else turns the torso (a stick, the mouse, the keys), works in joystick and in
+mouse control alike, and only in a mission with the window focused and the mouse held.
+
+- **The sensor** (`SdlInput`): the pad's gyro and accelerometer are switched on only while GYRO AIM is on
+  (`gyro_sync`, from every `refresh`), and off again with it, when the pad is taken out or closed. Each
+  `SDL_EVENT_GAMEPAD_SENSOR_UPDATE` goes to the filter with the sensor's own timestamp, so all of a pad's samples count
+  (200 a second on a Switch Pro), not one a frame. Outside a mission, without the focus or with the mouse let go, the
+  samples are dropped; so is what was pending when the focus goes.
+- **The filter** (`upgrades/gyro/gyro.h`, no SDL): yaw is the gyro's Y axis (left +), pitch its X (up +), in SDL's
+  axes. A gap between samples counts at most 0.05 s. A bias is learned whenever the pad lies still for a second (each
+  sample within 1.7 degrees/s of the rest's mean, the accelerometer within 0.4 m/s^2 of the rest's first reading),
+  unless that mean is past 0.1 rad/s on any axis (a slow steady turn, not a bias). Rates under 0.7 degrees/s (hand
+  noise) are eased toward nothing (r x |r| / 0.7 degrees/s). These numbers come from the class of IMU the Switch Pro
+  carries (an LSM6DS3-type part, with SDL applying the pad's factory calibration), not from a recording: unchecked.
+- **The aim** (`PlayerControls::gyro_add`, after the 6/s easing): the angle since the last step over the step's dt,
+  times GYRO SPEED, added to twist and pitch (or the free look's pair). The torso turns by dt x that input
+  (Torso::steer 0x00464ce0), so the angle goes through one to one, and zoom's 0.3 applies as it does to the mouse.
+  `gyro_unadd` takes the gyro's part off before the next step's easing, so it is never eased and the eased inputs
+  never carry it; a value something else set meanwhile is left alone.
+- **The centre keys**: CENTER_TORSO (and CENTER_LEGS) set the torso centring, which any twist or pitch input cancels.
+  While it runs, a gyro turn slower than 20 degrees/s is dropped, so a hand's tremor does not cancel it; a deliberate
+  turn does, as the mouse does.
+
+Known limits: a single Joy-Con held sideways reports its gyro in its own axes, and nothing here turns them (not
+checked: yaw and pitch may come out swapped or reversed). A slow steady turn about gravity (under 5.7 degrees/s for more
+than a second) can be taken for a bias. Under the fixed clock the gyro's turn is drawn at the step's rate (not
+previewed as PRECISE MOUSE's is). Pausing the gyro while a button is held (ratcheting) is BT-167.
+
+Tests: `gyro_filter_integrates_by_its_clock_and_learns_the_bias` (the filter: a still pad's bias learned, a one-second
+turn of 0.5 and 0.2 rad/s given as 0.5 and 0.2 rad, a slow steady turn not taken for a bias, the noise ease, a stall
+counted as 0.05 s), `sdl_input_virtual_pad_gyro_turns_by_its_own_clock` (SDL's virtual pad with a gyro and an
+accelerometer at 200 Hz, every sample sent at once: the sensors told on and off, the bias learned, the turn given by
+the samples' own clock, nothing outside a mission or with the switch off),
+`gyro_aim_turns_the_torso_and_its_centre_key_brings_it_back_headless` (c1m1: 0.3 rad turned at 1X and 0.6 at 2X; the
+centre key brings the torso back to 0 through a 0.06 rad/s tremor; off and on the probes' path, not read),
+`options_mouse_sensitivity_slider_headless` (the two rows, off and 1X to start, saved as `gyroaim=1`, `gyrospeed=2`).
+Breaks, each caught: no bias learned; the event's clock for the sensor's; no centring gate; the gyro's part left for the
+easing; the switch not read; GYRO SPEED not saved.
+
 ## Open
 
 - The controls screen (0x0042be10 ..), which uses read_key and the wait
