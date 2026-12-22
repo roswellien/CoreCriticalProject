@@ -2,29 +2,33 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Core;
 
 /// <summary>Owns editable JSON while preserving untouched bytes across saves.</summary>
-public sealed class MechProject
+public sealed class MechProject : StudioProject
 {
     private readonly List<ProjectDocument> documents;
     private readonly ProjectDocument studioDocument;
+    private bool pendingDirty;
 
-    public string Folder { get; }
+    public override ProjectKind Kind => ProjectKind.Mech;
+    public override bool IsDirty
+    {
+        get => pendingDirty || HasUnsavedDocumentChanges();
+        set => pendingDirty = value;
+    }
+
     public JsonObject Project { get; }
     public JsonObject? MechSource { get; }
     public JsonObject? Pack { get; }
     public JsonObject Studio { get; }
 
-    private MechProject(string folder)
+    private MechProject(string folder) : base(folder)
     {
-        Folder = Path.GetFullPath(folder);
         documents = new List<ProjectDocument>();
         Project = Load("project.json", required: true)!;
-        if (Project["version"]?.GetValue<int>() != 1 || Project["lods"] is not JsonArray lods
-            || lods.Count != 2 || lods.Any(lod => lod is not JsonObject))
+        if (!IsMechProjectDocument(Project))
             throw new InvalidDataException(
                 "project.json must be a version 1 project with two LODs.");
         MechSource = Load(Path.Combine("source", "mech-source.json"));
@@ -48,47 +52,19 @@ public sealed class MechProject
         studioDocument = existingStudio;
     }
 
-    public static MechProject Open(string folder, string? installRoot = null)
+    public static new MechProject Open(string folder, string? installRoot = null)
     {
-        RequireOutsideInstall(folder, installRoot);
-        return new(folder);
+        var kind = Detect(folder, installRoot);
+        if (kind != ProjectKind.Mech)
+        {
+            throw new InvalidDataException(
+                $"Expected a mech project, but found a {kind.ToString().ToLowerInvariant()} "
+                + "project.");
+        }
+        return OpenDetected(folder);
     }
 
-    private static void RequireOutsideInstall(string folder, string? installRoot)
-    {
-        PackLibrary.RequireOrdinaryPath(folder);
-        if (installRoot is null)
-        {
-            var application = new DirectoryInfo(AppContext.BaseDirectory);
-            if (application.Name.Equals("ModStudio", StringComparison.OrdinalIgnoreCase))
-                installRoot = application.Parent!.FullName;
-            else
-            {
-                // The checkout is the source-mode install root, so project writes stay outside it.
-                for (var ancestor = application; ancestor is not null; ancestor = ancestor.Parent)
-                    if (File.Exists(Path.Combine(ancestor.FullName, "games", "mw3", "mod-tools",
-                        "studio_bridge.py")))
-                    {
-                        installRoot = ancestor.FullName;
-                        break;
-                    }
-                installRoot ??= application.FullName;
-            }
-        }
-        PackLibrary.RequireOrdinaryPath(installRoot);
-        var projectFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-        var applicationRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot));
-        PackLibrary.RequireOrdinaryPath(projectFolder);
-        PackLibrary.RequireOrdinaryPath(applicationRoot);
-        if (PackLibrary.IsAtOrInside(projectFolder, applicationRoot))
-            throw new IOException("Choose a project folder outside the launcher install.");
-        try { ExportSource.RequireUnlinkedPath(projectFolder, allowMissing: true); }
-        catch (IOException error)
-        {
-            throw new IOException(
-                "Choose a project folder outside the launcher install without linked folders.", error);
-        }
-    }
+    internal static MechProject OpenDetected(string folder) => new(folder);
 
     public static MechProject Create(string folder, string templateFolder, string? installRoot = null)
     {
@@ -118,7 +94,45 @@ public sealed class MechProject
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             File.Copy(file, target, overwrite: false);
         }
+        EnsureMechStudioType(folder);
         return Open(folder, installRoot);
+    }
+
+    private static void EnsureMechStudioType(string folder)
+    {
+        var studioPath = Path.Combine(folder, "studio.json");
+        ExportSource.RequireUnlinkedPath(studioPath, allowMissing: true);
+        if (!File.Exists(studioPath))
+        {
+            var studio = new JsonObject
+            {
+                ["type"] = "mech",
+                ["camera"] = new JsonObject(),
+                ["layout"] = new JsonObject()
+            };
+            var candidate = JsonFieldWriter.CreateNew(studio, "studio.json");
+            JsonDocumentStore.WriteAtomically(studioPath, candidate);
+            return;
+        }
+
+        var snapshot = JsonFieldWriter.Parse(File.ReadAllBytes(studioPath), "studio.json");
+        var editable = snapshot.CreateEditableModel();
+        if (editable.TryGetPropertyValue("type", out var existingTypeNode))
+        {
+            if (existingTypeNode is not JsonValue value
+                || !value.TryGetValue<string>(out var existingType)
+                || existingType != "mech")
+            {
+                throw new InvalidDataException(
+                    "The mech project template's studio.json declares a non-mech project type.");
+            }
+            return;
+        }
+
+        editable["type"] = "mech";
+        var updated = snapshot.Prepare(editable, "studio.json");
+        if (updated is not null)
+            JsonDocumentStore.WriteAtomically(studioPath, updated);
     }
 
     private static IEnumerable<string> TemplateFiles(string folder)
@@ -314,7 +328,7 @@ public sealed class MechProject
         return snapshot;
     }
 
-    public void Save()
+    public override void Save()
     {
         // Check every document on disk and prepare every candidate before writing any file,
         // so an external edit or unsupported structural change in a later document cannot
@@ -331,6 +345,8 @@ public sealed class MechProject
 
         foreach (var (document, candidate) in prepared)
             document.WritePrepared(candidate);
+
+        pendingDirty = false;
     }
 
     /// <summary>
@@ -345,9 +361,20 @@ public sealed class MechProject
             studioDocument.WritePrepared(candidate);
     }
 
+    private bool HasUnsavedDocumentChanges()
+    {
+        foreach (var document in documents)
+        {
+            if (!ReferenceEquals(document, studioDocument) && document.HasUnsavedChanges)
+                return true;
+        }
+        return false;
+    }
+
     private JsonObject? Load(string relative, bool required = false)
     {
         var path = Path.Combine(Folder, relative);
+        ExportSource.RequireUnlinkedPath(path, allowMissing: true);
         if (!File.Exists(path))
         {
             if (required)
@@ -372,14 +399,11 @@ public sealed class MechProject
         // studio.json is written for the first time.
         private JsonFieldWriter? savedSnapshot = snapshot;
 
-        public void CheckUnchangedOnDisk()
-        {
-            bool unchanged = savedSnapshot is null
-                ? !File.Exists(Path)
-                : File.Exists(Path) && savedSnapshot.Matches(File.ReadAllBytes(Path));
-            if (!unchanged)
-                throw new IOException($"{Path} changed on disk. Reopen the project before saving.");
-        }
+        public bool HasUnsavedChanges =>
+            savedSnapshot is not null && !JsonNode.DeepEquals(savedSnapshot.Model, model);
+
+        public void CheckUnchangedOnDisk() =>
+            JsonDocumentStore.RequireUnchangedOnDisk(Path, savedSnapshot);
 
         public JsonFieldWriter? PrepareSave()
         {
@@ -390,18 +414,8 @@ public sealed class MechProject
 
         public void WritePrepared(JsonFieldWriter candidate)
         {
-            var temporary = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                candidate.WriteTo(temporary);
-                if (File.Exists(Path)) File.Replace(temporary, Path, null);
-                else File.Move(temporary, Path);
-                savedSnapshot = candidate;
-            }
-            finally
-            {
-                if (File.Exists(temporary)) File.Delete(temporary);
-            }
+            JsonDocumentStore.WriteAtomically(Path, candidate);
+            savedSnapshot = candidate;
         }
     }
 }
