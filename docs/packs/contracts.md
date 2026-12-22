@@ -655,34 +655,45 @@ campaigns or, when those supply none, from its own worlds.
 taken in that source, and every one of its missions has all three of these, as a start
 requires:
 
-- its world: `zbd/<world>/gamez.zbd`, or another form of it the runtime accepts;
+- its world: one of the game's own, or one with a valid `world=` row, and with its world file
+  (`zbd/<world>/gamez.zbd`, or another form of it the runtime accepts). A `world=` row is
+  valid when its name is allowed, is not one of the game's own and has its world file in the
+  source that declares it. A world file alone, with no valid row, does not make a world;
 - its world's build script: `<world>.gs` as a loose file, or a name in the first
   `interp.zbd` a start would use. The game's own worlds need no check;
 - its mission file: `zbd/<world>/readerm<n>` as `.zbd`, `.zbd.entries` or `.zip`.
 
-These files may come from the game or any enabled source. A source that is not on is also
-checked against its own files.
+These rows and files may come from any enabled source, and the files also from the game. A
+source that is not on is also checked against its own rows and files.
 
 An incomplete campaign is left out whole, even when only one mission is missing something.
-The campaign and its missions are listed with `used: false`, and the source gets a
+It is listed with `used: false`, supplies no missions, and gives the source a
 `mod-campaign-invalid` error. For a missing world, script or mission file, its display-safe
 message names the first such mission and what it lacks, for example
 `Mission 2 of world my-map has no mission file.` The source's other complete campaigns stay
-in use. A mission that a complete campaign also names is listed once, with `used: true`.
+in use.
 
 **Standalone missions.** Only when a source has no complete campaign, it also lists the
-missions of each valid world in its own `world=` rows, with `used: true`. For this list:
+missions of each world with a valid `world=` row of its own. For this list:
 
-- a world is valid when its name is allowed, is not one of the game's own and has its world
-  file in that source;
 - `<world>.gs` must be a loose regular file at the same gameplay root. A world scripted only
   in `interp.zbd` can still play, but its missions are not listed;
 - each mission is a regular file `zbd/<world>/readerm<n>.zbd` in that source, matched whatever
   its case, where `<n>` is 1 to 99 in ASCII digits with no leading zero.
 
+**One item per mission.** A source lists each `<world>/<n>` once, however many campaigns or
+worlds name it. It has `used: true` when any complete campaign or the standalone list
+supplies it, and `used: false` when only incomplete campaigns name it. For example, a
+source's only campaign names `my-map/1` and `my-map/2`, and the second has no mission file.
+The campaign is left out, but if `my-map` qualifies for the standalone list, `my-map/1` has
+`used: true` and `my-map/2` has `used: false`. As for every item, `used` is false when the
+whole source is left out.
+
 **Shared world names.** Two sources that declare the same new world both list it, and both
 list its missions. This report does not choose between them; a start keeps the first one
 mounted. A reader that offers such a mission must not assume whose copy will play.
+
+#### Visual items
 
 For report 1.3, every UI binding has a distinct item name `game:mw3/ui/<index>`.
 `index` is its zero-based position in the manifest's `visuals` array, from 0 to 511.
