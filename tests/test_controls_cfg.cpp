@@ -266,9 +266,10 @@ Want read_want() {
   }
   return w;
 }
-int slots_differing(const Want& w, const char* kind, bool joy = true) {
+int slots_differing(const Want& w, const char* kind, bool joy = true, int32_t skip = -1) {
   int bad = 0;
   for (int32_t c = 0; c < mech3::kCommandCount; ++c) {
+    if (c == skip) continue;
     char key[16];
     std::snprintf(key, sizeof key, "%s %x", kind, c);
     auto it = w.slots.find(key);
@@ -339,7 +340,8 @@ TEST(controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it) {
   EXPECT(slurp(kDir + "/keys/bound.zrd").find("\t\t(CMD_GYRO_PAUSE\tkeya(0x15)\tjoybtn(0xb))\n") != std::string::npos);
   mech3::controls_set_defaults();
   mech3::controls_load("keys\\bound.zrd");
-  EXPECT(zin::key1_of(mech3::kGyroPause) == 0x15 && zin::joy_of(mech3::kGyroPause) == 11 && slots_differing(w, "slot") == 0);
+  EXPECT(zin::key1_of(mech3::kGyroPause) == 0x15 && zin::joy_of(mech3::kGyroPause) == 11 &&
+         slots_differing(w, "slot", true, mech3::kGyroPause) == 0);
   // The original's buttons stop at 10 (FIX (B) past it), so its reading is compared on the keys and mouse.
   zfix::options().fixed = false;
   mech3::controls_setup() = mech3::ControlsSetup{};
