@@ -147,6 +147,10 @@ class Input {
   // round off and carry; false when the host has none (the original's path).
   virtual bool mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
   virtual int32_t joystick_state(JoyState* out) = 0;   // Poll, then GetDeviceState(0x110)
+  // Ours (GYRO AIM, BT-26): the pad's gyro yaw (left +) and pitch (up +) in radians since the last take, taken;
+  // false with none. gyro_drop forgets what is pending.
+  virtual bool gyro_take(float* yaw, float* pitch) { return *yaw = *pitch = 0.0f, false; }
+  virtual void gyro_drop() {}
 
   // SetCooperativeLevel's DISCL_ flags (1 exclusive, 2 non-exclusive, 4
   // foreground, 8 background): the keyboard 10, the mouse the game's input

@@ -197,6 +197,36 @@ std::function<void(const char* key, bool on)>& options_upgrades_saver() {
 
 // ---- ours: the upgrades page ----
 
+const std::vector<float>& gyro_speeds() {
+  static const std::vector<float> k = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f};
+  return k;
+}
+
+int32_t gyro_speed_step(float speed) {
+  const std::vector<float>& k = gyro_speeds();
+  int32_t best = 0;
+  for (int32_t i = 1; i < static_cast<int32_t>(k.size()); ++i)
+    if (std::fabs(k[i] - speed) < std::fabs(k[best] - speed)) best = i;
+  return best;
+}
+
+std::string gyro_speed_text(float speed) {
+  char t[16];
+  std::snprintf(t, sizeof t, "%g", speed);
+  return t;
+}
+
+void GyroSpeedCycle::after_bind() {
+  CycleButton::after_bind();
+  const std::vector<float>& k = gyro_speeds();
+  for (size_t i = 0; i < k.size(); ++i) add_item((gyro_speed_text(k[i]) + "X").c_str(), static_cast<int32_t>(i));
+}
+
+std::function<void(const char* key, const std::string& value)>& options_text_saver() {
+  static std::function<void(const char*, const std::string&)> f;
+  return f;
+}
+
 void UpgradesScreen::AcceptButton::on_left_up() {
   auto* s = dynamic_cast<MenuScreen*>(owner);
   if (!s) return;
@@ -207,7 +237,7 @@ void UpgradesScreen::AcceptButton::on_left_up() {
 
 UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     : MenuScreen(e, s), accept(e), back(e), water(e), mfb_regroup(e), improved_ai(e), artemis(e), small_fixes(e),
-      wide_menus(e), precise_mouse(e), mouse_vector(e), lab_drag(e), small_list(e), switch_up(e, this, -1),
+      wide_menus(e), precise_mouse(e), mouse_vector(e), lab_drag(e), gyro_aim(e), gyro_speed(e), small_list(e), switch_up(e, this, -1),
       switch_down(e, this, 1) {
   target_buffers(e);
   const bool moving = !e.fast_menu();
@@ -235,12 +265,14 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     bind_button(&precise_mouse, "PRECISE_MOUSE");
     bind_button(&mouse_vector, "MOUSE_VECTOR");
     bind_button(&lab_drag, "LAB_DRAG");
+    bind_button(&gyro_aim, "GYRO_AIM");
+    bind_button(&gyro_speed, "GYRO_SPEED");
     bind_button(&small_list, "SMALL_LIST");
     bind_button(&switch_up, "SWITCH_UP");
     bind_button(&switch_down, "SWITCH_DOWN");
     unload();
   }
-  for (int k = 0; k < 9; ++k) row_y[k] = rows[k]->get_y();
+  for (int k = 0; k < kRows; ++k) row_y[k] = rows[k]->get_y();
   scroll_switches(0);
   small_list.clear_items();
   for (const char* line : upgrades::small_fixes_list()) small_list.add_item(line, 0);
@@ -259,9 +291,9 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
 
 // Ours (BT-154; docs/menus.md)
 void UpgradesScreen::scroll_switches(int32_t by) {
-  top = std::clamp(top + by, 0, 9 - kShown);
-  for (int32_t k = 0; k < 9; ++k) {
-    OnOffCycle& r = *rows[k];
+  top = std::clamp(top + by, 0, kRows - kShown);
+  for (int32_t k = 0; k < kRows; ++k) {
+    CycleButton& r = *rows[k];
     const int32_t slot = k - top;
     const bool shown = slot >= 0 && slot < kShown;
     if (shown) {
@@ -276,7 +308,7 @@ void UpgradesScreen::scroll_switches(int32_t by) {
       else if (o) o->ztwod::Object2D::hide();
   }
   switch_up.enabled = top > 0;
-  switch_down.enabled = top < 9 - kShown;
+  switch_down.enabled = top < kRows - kShown;
   switch_up.refresh();
   switch_down.refresh();
 }
@@ -310,6 +342,8 @@ void UpgradesScreen::apply(int32_t to_options) {
     precise_mouse.select(o.precise_mouse);
     mouse_vector.select(o.mouse_vector);
     lab_drag.select(o.lab_drag);
+    gyro_aim.select(o.gyro_aim);
+    gyro_speed.select(gyro_speed_step(o.gyro_speed));
     return;
   }
   const bool hosts = upgrades::hosts();
@@ -319,6 +353,8 @@ void UpgradesScreen::apply(int32_t to_options) {
   o.precise_mouse = precise_mouse.selected_value() != 0;  // a local preference, never the host's (input.md section 15)
   o.mouse_vector = mouse_vector.selected_value() != 0;
   o.lab_drag = lab_drag.selected_value() != 0;
+  o.gyro_aim = gyro_aim.selected_value() != 0;
+  o.gyro_speed = gyro_speeds()[std::clamp<size_t>(static_cast<size_t>(std::max(0, gyro_speed.selected_value())), 0, gyro_speeds().size() - 1)];
   if (auto& save = options_upgrades_saver()) {
     if (!hosts)
       for (size_t k = 0; k < sw.size(); ++k) save((std::string("upgrade_") + sw[k].key).c_str(), o.*sw[k].field);
@@ -326,7 +362,9 @@ void UpgradesScreen::apply(int32_t to_options) {
     save("precisemouse", o.precise_mouse);
     save("mousevector", o.mouse_vector);
     save("labdrag", o.lab_drag);
+    save("gyroaim", o.gyro_aim);
   }
+  if (auto& save = options_text_saver()) save("gyrospeed", gyro_speed_text(o.gyro_speed));
 }
 
 float sensitivity_of_slider(float v) {

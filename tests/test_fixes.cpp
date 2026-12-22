@@ -39,6 +39,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "mech3/hud.h"
+#include "upgrades/gyro/gyro.h"
 #include "upgrades/lab/lab_drag.h"
 #include "upgrades/lance/repair_wait.h"
 #include "upgrades/settings/upgrades.h"
@@ -2781,6 +2782,59 @@ TEST(fix_precise_mouse_aim_unsmoothed) {
   const PreciseAim key_on = precise_aim(true, true, false, 0);
   g_precise_key = false;
   EXPECT(std::fabs(key_on.twist - 1.5f * ease) < 1e-6f && std::fabs(key_on.pitch - p) < 1e-6f);
+}
+
+// GYRO AIM (BT-26; input.md section 17): the filter alone. Samples at 200 Hz integrated by their own clock; a pad lying
+// still learns its bias in a second; a slow steady turn is not taken for one; hand-sized noise eased toward nothing; a
+// stall counted as a short gap. Tuning unchecked against a real pad (the published IMU class).
+namespace {
+void gyro_feed(upgrades::gyro::Filter& f, uint64_t& t, int n, float gx, float gy, float gz, float jitter = 0.0f) {
+  const float g[3] = {0.0f, 9.81f, 0.0f};
+  for (int i = 0; i < n; ++i) {
+    const float j = (i % 2 ? jitter : -jitter);
+    const float r[3] = {gx + j, gy - j, gz + j};
+    f.accel(g);
+    f.gyro(t, r);
+    t += 5000000;  // 200 Hz
+  }
+}
+}  // namespace
+
+TEST(gyro_filter_integrates_by_its_clock_and_learns_the_bias) {
+  using upgrades::gyro::Filter;
+  float y = 0, p = 0;
+  // A pad on the table, its bias 0.01 / -0.02 rad/s with jitter: learned after a second.
+  Filter f;
+  uint64_t t = 1000000000ull;
+  gyro_feed(f, t, 260, -0.02f, 0.01f, 0.004f, 0.003f);
+  std::printf("  rest: calibrated %d, bias %.4f %.4f %.4f\n", f.calibrated(), f.bias()[0], f.bias()[1], f.bias()[2]);
+  EXPECT(f.calibrated() && std::fabs(f.bias()[1] - 0.01f) < 0.001f && std::fabs(f.bias()[0] + 0.02f) < 0.001f);
+  f.take(&y, &p);
+  // Then a turn left at 0.5 rad/s and up at 0.2 for one second: 0.5 and 0.2 rad, the bias taken off.
+  gyro_feed(f, t, 200, 0.2f - 0.02f, 0.5f + 0.01f, 0.004f);
+  EXPECT(f.take(&y, &p));
+  std::printf("  turn: yaw %.4f, pitch %.4f\n", y, p);
+  EXPECT(std::fabs(y - 0.5f) < 0.004f && std::fabs(p - 0.2f) < 0.004f);
+  // Taken: nothing left.
+  EXPECT(!f.take(&y, &p) && y == 0.0f && p == 0.0f);
+  // A slow steady turn (0.2 rad/s yaw, the accelerometer unchanged, as a turn about gravity) for two seconds: past
+  // max_bias, not learned; it all reaches the aim.
+  Filter slow;
+  uint64_t ts = 0;
+  gyro_feed(slow, ts, 400, 0.0f, 0.2f, 0.0f);
+  slow.take(&y, &p);
+  std::printf("  slow turn: calibrated %d, yaw %.4f\n", slow.calibrated(), y);
+  EXPECT(!slow.calibrated() && std::fabs(y - 0.4f) < 0.004f);
+  // Noise under 0.7 deg/s eased (r * |r| / noise): half the noise level gives half its rate.
+  EXPECT(std::fabs(upgrades::gyro::ease_noise(0.006f, 0.012f) - 0.003f) < 1e-6f);
+  EXPECT(upgrades::gyro::ease_noise(0.5f, 0.012f) == 0.5f && upgrades::gyro::ease_noise(-0.5f, 0.012f) == -0.5f);
+  // A stall: two samples two seconds apart at 0.5 rad/s count as 0.05 s, not 2.
+  Filter gap;
+  const float r[3] = {0.0f, 0.5f, 0.0f};
+  gap.gyro(0, r);
+  gap.gyro(2000000000ull, r);
+  gap.take(&y, &p);
+  EXPECT(std::fabs(y - 0.025f) < 1e-5f);
 }
 
 // MOUSE VECTOR (BT-61, issue #24; input.md section 16): a small diagonal, one axis nearly at its target. Eased per

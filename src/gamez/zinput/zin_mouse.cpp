@@ -188,6 +188,17 @@ int32_t mouse_read(bool callbacks) {
   return hr;
 }
 
+// Ours (GYRO AIM, BT-26; docs/input.md section 17)
+bool gyro_take(float* yaw, float* pitch) {
+  State& s = state();
+  *yaw = *pitch = 0.0f;
+  return s.di && s.di->gyro_take(yaw, pitch);
+}
+
+void gyro_drop() {
+  if (State& s = state(); s.di) s.di->gyro_drop();
+}
+
 // Ours (BT-50, docs/fixed-clock.md): mouse_integrate's arithmetic on the motion the host holds so far.
 bool mouse_preview(MouseInfo* out) {
   State& s = state();

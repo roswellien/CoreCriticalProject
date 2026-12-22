@@ -279,6 +279,8 @@ struct Args {
   int wide_menus = -1, cfg_wide_menus = -1;  // --wide-menus / --no-wide-menus, mw3.cfg's widemenus= (ours)
   int lab_drag = -1, cfg_lab_drag = -1;  // --lab-drag / --no-lab-drag, mw3.cfg's labdrag= (ours)
   int turret_pitch = -1, cfg_turret_pitch = -1;  // --turret-pitch / --no-turret-pitch, mw3.cfg's turretpitch= (ours, BT-67)
+  int gyro_aim = -1, cfg_gyro_aim = -1;  // --gyro-aim / --no-gyro-aim, mw3.cfg's gyroaim= (ours, BT-26)
+  float gyro_speed = 0, cfg_gyro_speed = 0;  // --gyro-speed X, mw3.cfg's gyrospeed= (ours, BT-26); 0: none given
   int mouse_vector = -1, cfg_mouse_vector = -1;  // --mouse-vector / --no-mouse-vector, mw3.cfg's mousevector= (ours)
   int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
   int fixed_clock = -1, cfg_fixed_clock = -1;  // --fixed-clock / --no-fixed-clock, mw3.cfg's fixedclock= (ours, BT-47)
@@ -583,6 +585,9 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--wide-menus") a.wide_menus = 1;
     else if (s == "--precise-mouse") a.precise_mouse = 1;
     else if (s == "--no-precise-mouse") a.precise_mouse = 0;
+    else if (s == "--gyro-aim") a.gyro_aim = 1;
+    else if (s == "--no-gyro-aim") a.gyro_aim = 0;
+    else if (s == "--gyro-speed" && next(1)) a.gyro_speed = static_cast<float>(std::atof(argv[++i]));
     else if (s == "--mouse-vector") a.mouse_vector = 1;
     else if (s == "--no-mouse-vector") a.mouse_vector = 0;
     else if (s == "--lab-drag") a.lab_drag = 1;
@@ -659,6 +664,9 @@ void read_config(const std::string& dir, Args& a) {
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
     else if (line == "precisemouse=0") a.cfg_precise_mouse = 0;
     else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
+    else if (line == "gyroaim=0") a.cfg_gyro_aim = 0;
+    else if (line == "gyroaim=1") a.cfg_gyro_aim = 1;
+    else if (line.rfind("gyrospeed=", 0) == 0) a.cfg_gyro_speed = static_cast<float>(std::atof(line.c_str() + 10));
     else if (line == "mousevector=0") a.cfg_mouse_vector = 0;
     else if (line == "mousevector=1") a.cfg_mouse_vector = 1;
     else if (line == "labdrag=0") a.cfg_lab_drag = 0;
@@ -1236,6 +1244,12 @@ int program(int argc, char** argv) {
   zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0 : a.cfg_precise_mouse == 1;
   // MOUSE VECTOR (BT-61): the command line's, else mw3.cfg's mousevector=, else off.
   zfix::options().mouse_vector = a.mouse_vector >= 0 ? a.mouse_vector != 0 : a.cfg_mouse_vector == 1;
+  // GYRO AIM (BT-26): the command line's, else mw3.cfg's gyroaim=, else off; its speed the same, else 1, kept to 0.1..8.
+  zfix::options().gyro_aim = a.gyro_aim >= 0 ? a.gyro_aim != 0 : a.cfg_gyro_aim == 1;
+  {
+    const float g = a.gyro_speed > 0 ? a.gyro_speed : a.cfg_gyro_speed > 0 ? a.cfg_gyro_speed : 1.0f;
+    zfix::options().gyro_speed = std::clamp(g, 0.1f, 8.0f);
+  }
   // LAB DRAG (BT-60): the command line's, else mw3.cfg's labdrag=, else off.
   zfix::options().lab_drag = a.lab_drag >= 0 ? a.lab_drag != 0 : a.cfg_lab_drag == 1;
   // TURRET PITCH (BT-67): the command line's, else mw3.cfg's turretpitch=, else off.
@@ -1261,6 +1275,9 @@ int program(int argc, char** argv) {
   mech3::options_upgrades_saver() = [wd = a.write_dir, original = a.play_original](const char* key, bool on) {
     if (original && std::strncmp(key, "upgrade_", 8) == 0) return;
     if (!wd.empty()) sdlfe::save_config_value(wd, key, on ? "1" : "0");
+  };
+  mech3::options_text_saver() = [wd = a.write_dir](const char* key, const std::string& value) {
+    if (!wd.empty()) sdlfe::save_config_value(wd, key, value);
   };
   mech3::app_key_calls().debug_camera = a.debug_camera;
   if (a.debug_camera) std::printf("mw3: --debug-camera: the game editor on Shift+F12 (docs/editor.md)\n");

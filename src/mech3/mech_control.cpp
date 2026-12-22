@@ -11,6 +11,7 @@
 #include "mech3/mech_parts.h"
 #include "mech3/player_view.h"
 #include "platform/platform.h"
+#include "upgrades/gyro/gyro.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -530,6 +531,7 @@ int PlayerControls::update(float dt) {
     if (!jump_held || jump_in < 0.0f || jump_in > 0.0f) set_jump(jump_in);
     // Ours (PRECISE MOUSE, issue #10; input.md section 15): the mouse's rates in views 0, 1 and 3 taken as they are,
     // not eased at 6/s, so the aim goes exactly as far as the mouse; a held key, a stick and the pointer still eased.
+    gyro_unadd();
     const AxisBinding* ax = axis_table().axes;
     const bool exact =
         zfix::precise_mouse_on() && ax[1].source >= 9 && ax[2].source >= 9 && (view == 0 || view == 1 || view == 3);
@@ -546,11 +548,38 @@ int PlayerControls::update(float dt) {
     if (exact) axis_2c = lp, axis_30 = ly;
     else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
     }
+    gyro_add(dt);
     jj_strafe = strafe;
     jj_forward = ahead;
   }
   MechControls::update(dt);
   return 1;
+}
+
+// Ours (GYRO AIM, BT-26; input.md section 17)
+void PlayerControls::gyro_unadd() {
+  float* v[4] = {&twist, &pitch, &axis_2c, &axis_30};
+  for (int i = 0; i < 4; ++i) {
+    if (*v[i] == gyro_out[i]) *v[i] -= gyro_in[i];  // unless something else set it since
+    gyro_in[i] = gyro_out[i] = 0.0f;
+  }
+}
+
+void PlayerControls::gyro_add(float dt) {
+  if (!zfix::gyro_aim_on() || !(dt > 0.0f)) return;
+  float y = 0.0f, p = 0.0f;
+  const bool got = g_calls.gyro_take ? g_calls.gyro_take(&y, &p) : zin::gyro_take(&y, &p);
+  if (!got || view == 2) return;
+  // While the torso centres (its own key), only a deliberate turn takes the aim back, as any twist did.
+  if (owner && owner->torso && owner->torso->centring != 0 &&
+      std::hypot(y, p) / dt < upgrades::gyro::Tuning{}.deliberate)
+    return;
+  const float k = zfix::options().gyro_speed / dt;
+  const int a = view == 1 ? 2 : 0;  // the free look's pitch and yaw in view 1, else the torso's
+  gyro_in[a] = view == 1 ? p * k : y * k;
+  gyro_in[a + 1] = view == 1 ? y * k : p * k;
+  float* v[4] = {&twist, &pitch, &axis_2c, &axis_30};
+  for (int i = 0; i < 4; ++i) *v[i] += gyro_in[i], gyro_out[i] = *v[i];
 }
 
 // Mech3.exe 1.2 @ 0x004265a0 (the base of every mech controls; its most

@@ -21898,6 +21898,7 @@ TEST(options_mouse_sensitivity_slider_headless) {
   const bool rumble_was = upgrades::rumble::on();
   std::vector<std::string> saved, raw_saved, rumble_saved;
   mech3::options_upgrades_saver() = [&](const char* key, bool on) { saved.push_back(std::string(key) + "=" + (on ? "1" : "0")); };
+  mech3::options_text_saver() = [&](const char* key, const std::string& v) { saved.push_back(std::string(key) + "=" + v); };
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -21987,6 +21988,11 @@ TEST(options_mouse_sensitivity_slider_headless) {
                     u->mouse_vector.get_y() == u->precise_mouse.get_y() + 30 && u->box[7].get_y() == u->box[6].get_y() + 30 &&
                     u->lab_drag.selected_value() == 0 && u->lab_drag.count() == 2 &&  // off by default
                     u->lab_drag.get_y() == u->mouse_vector.get_y() + 30 && u->box[8].get_y() == u->box[7].get_y() + 30 &&
+                    u->gyro_aim.selected_value() == 0 && u->gyro_aim.count() == 2 &&  // BT-26: off by default
+                    u->gyro_aim.get_y() == u->lab_drag.get_y() + 30 &&
+                    u->gyro_speed.count() == 9 && u->gyro_speed.selected_value() == 3 &&  // 1X
+                    std::string(u->gyro_speed.item(3)->text) == "1X" && std::string(u->gyro_speed.item(0)->text) == "0.25X" &&
+                    u->gyro_speed.get_y() == u->gyro_aim.get_y() + 30 &&
                     u->small_list.item_count() == static_cast<int32_t>(upgrades::small_fixes_list().size());
         for (mech3::OnOffCycle* c : u->five) page_read = page_read && c->selected_value() == 0;
         // BT-154: kShown rows in the frame's slots, the rest hidden with their names; the title (WATER's third
@@ -21994,22 +22000,23 @@ TEST(options_mouse_sensitivity_slider_headless) {
         const auto hid = [](const ztwod::Object2D* o) { return (o->flags & ztwod::kHidden) != 0; };
         const auto window_ok = [&](int32_t top) {
           bool ok = u->top == top && !hid(u->water.labels[2]);
-          for (int32_t k = 0; k < 9; ++k) {
-            mech3::OnOffCycle& r = *u->rows[k];
+          for (int32_t k = 0; k < mech3::UpgradesScreen::kRows; ++k) {
+            mech3::CycleButton& r = *u->rows[k];
             const bool in = k >= top && k < top + mech3::UpgradesScreen::kShown;
             const bool all = hid(&r) == !in && hid(&r.prev) == !in && hid(&r.next) == !in && hid(r.labels[0]) == !in &&
                              hid(r.labels[1]) == !in;
             ok = ok && all && (!in || (r.get_y() == u->row_y[k - top] && r.labels[1]->get_y() - r.get_y() == 5 &&
                                        r.get_y() <= u->row_y[mech3::UpgradesScreen::kShown - 1]));
           }
-          return ok && u->switch_up.enabled == (top > 0) && u->switch_down.enabled == (top < 2);
+          return ok && u->switch_up.enabled == (top > 0) &&
+                 u->switch_down.enabled == (top < mech3::UpgradesScreen::kRows - mech3::UpgradesScreen::kShown);
         };
         scroll_start = window_ok(0) && u->box[7].owner == nullptr && u->box[8].owner == nullptr;
         u->switch_down.on_left_up();
         u->switch_down.on_left_up();
         scroll_down = window_ok(2);
-        u->switch_down.on_left_up();
-        scroll_ends = window_ok(2);
+        for (int i = 0; i < 3; ++i) u->switch_down.on_left_up();
+        scroll_ends = window_ok(4);
         const bool wheel_was = platform::list_wheel();
         platform::set_list_wheel(true);
         zin::MouseInfo* mi = zin::mouse_info();
@@ -22018,21 +22025,22 @@ TEST(options_mouse_sensitivity_slider_headless) {
         over.x = u->switch_up.get_x() - 100, over.y = u->switch_up.get_y() + 60;
         u->update(0.0f);  // the wheel's first read
         mi->z += 120, u->update(0.0f);
-        scroll_wheel = window_ok(1);
+        scroll_wheel = window_ok(3);
         over.x = u->switch_up.get_x() + 200;  // right of the frame: the list's, not the switches'
         mi->z += 120, u->update(0.0f);
-        scroll_wheel = scroll_wheel && window_ok(1);
+        scroll_wheel = scroll_wheel && window_ok(3);
         ztwod::set_host(&host);
         platform::set_list_wheel(wheel_was);
-        u->switch_up.on_left_up();
-        u->switch_up.on_left_up();
+        for (int i = 0; i < 3; ++i) u->switch_up.on_left_up();
         scroll_back = window_ok(0);
         u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1), u->mouse_vector.select(1), u->lab_drag.select(1);
+        u->gyro_aim.select(1), u->gyro_speed.select(6);  // 2X
         u->apply(1);
         const zfix::Options& o = zfix::options();
         page_left_raw = o.raw_mouse == !raw_was;
         page_applied = o.water && o.small_fixes && !o.mfb_regroup && !o.improved_ai && !o.artemis && !o.wide_menus &&
-                       o.precise_mouse && o.mouse_vector && o.lab_drag && !o.fixed;  // the page never touches the always-on fixes
+                       o.precise_mouse && o.mouse_vector && o.lab_drag && o.gyro_aim && o.gyro_speed == 2.0f &&
+                       !o.fixed;  // the page never touches the always-on fixes
         stage = 3;
       }
     };
@@ -22082,8 +22090,10 @@ TEST(options_mouse_sensitivity_slider_headless) {
               scroll_ends, scroll_wheel, scroll_back);
   EXPECT(scroll_start && scroll_down && scroll_ends && scroll_wheel && scroll_back);
   EXPECT(saved == std::vector<std::string>({"upgrade_water=1", "upgrade_mfb_regroup=0", "upgrade_improved_ai=0", "upgrade_artemis=0",
-                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1"}));
+                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1",
+                                            "gyroaim=1", "gyrospeed=2"}));
   mech3::options_upgrades_saver() = nullptr;
+  mech3::options_text_saver() = nullptr;
   // The mission's step: zInput's read counts times the acceleration (cut toward zero).
   zin::State& st = zin::state();
   const zin::MouseInfo keep_mouse = st.mouse;
@@ -30092,6 +30102,61 @@ float issue10_twist(bool small) {
   return limit > 0.0f ? worst / limit : 0.0f;
 }
 }  // namespace
+// GYRO AIM (BT-26; input.md section 17): the pad's turn reaches the torso one to one (times GYRO SPEED), and the
+// torso's own centre key brings it back while the hand's tremor goes on. Off, and on the probes' path, nothing.
+namespace {
+int g_gyro_calls = 0, g_gyro_turns = 0;
+float g_gyro_tremor = 0.0f;
+bool gyro_scripted(float* yaw, float* pitch) {
+  ++g_gyro_calls;
+  *pitch = 0.0f;
+  *yaw = g_gyro_turns > 0 ? (--g_gyro_turns, 0.01f) : g_gyro_tremor;
+  return *yaw != 0.0f;
+}
+struct GyroRun {
+  float turned = 0.0f, centred = 1.0f;
+  int calls = 0;
+};
+GyroRun gyro_run(bool on, bool fixed, float speed) {
+  const zfix::Options was = zfix::options();
+  zfix::options().gyro_aim = on, zfix::options().gyro_speed = speed;
+  g_gyro_calls = g_gyro_turns = 0, g_gyro_tremor = 0.0f;
+  GyroRun r;
+  cheat_mission("gyro_write", 0, 1, 900, [&](int f, mech3::GameEngine&, CheatKeys&) {
+    if (f == 1) {
+      zfix::options().fixed = fixed;
+      if (auto* c = mech3::player_controls_instance()) c->view = 0;
+      mech3::controls_calls().gyro_take = gyro_scripted;
+    }
+    if (f == 5) g_gyro_turns = 30;  // 30 reads of 0.01 rad: 0.3 rad left
+    mech3::LaunchedMech x;
+    const bool got = mech3::describe_mech(mech3::mission_player_mech(), &x);
+    if (f == 60 && got) {
+      r.turned = x.torso_yaw;
+      g_gyro_tremor = 0.002f;  // a hand's tremor from here (0.06 rad/s at 30 a second)
+      mech3::mech_torso_centre(mech3::mission_player_mech(), 1);  // CENTER_TORSO (command 6)
+    }
+    if (f == 150 && got) r.centred = x.torso_yaw;
+    return f >= 150;
+  });
+  mech3::controls_calls().gyro_take = nullptr;
+  r.calls = g_gyro_calls;
+  zfix::options() = was;
+  std::printf("  gyro (on %d, fixed %d, speed %.1f): turned %.4f, after the centre key %.4f, %d reads\n", on, fixed,
+              speed, r.turned, r.centred, r.calls);
+  return r;
+}
+}  // namespace
+TEST(gyro_aim_turns_the_torso_and_its_centre_key_brings_it_back_headless) {
+  if (!have_game()) return;
+  const GyroRun one = gyro_run(true, true, 1.0f), two = gyro_run(true, true, 2.0f);
+  EXPECT(std::fabs(one.turned - 0.3f) < 0.01f);  // one to one
+  EXPECT(std::fabs(two.turned - 0.6f) < 0.02f);  // GYRO SPEED 2X
+  EXPECT(std::fabs(one.centred) < 0.01f && std::fabs(two.centred) < 0.01f);  // centred through the tremor
+  const GyroRun off = gyro_run(false, true, 1.0f), probe = gyro_run(true, false, 1.0f);
+  EXPECT(off.calls == 0 && std::fabs(off.turned) < 1e-4f);
+  EXPECT(probe.calls == 0 && std::fabs(probe.turned) < 1e-4f);  // never on the probes' path
+}
 TEST(issue10_auto_return_torso_keeps_its_limit_headless) {
   if (!have_game()) return;
   EXPECT(issue10_twist(true) <= 1.001f);

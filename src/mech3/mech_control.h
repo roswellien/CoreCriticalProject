@@ -144,6 +144,12 @@ struct PlayerControls : MechControls {
                  float* look_yaw);
   bool preview_turn(float* yaw, float* pitch) const;  // ours (BT-50): the next step's turn from the mouse so far
   bool preview_pointer(float* x, float* y) const;     // ours (BT-50): and the pointer's place
+  // Ours (GYRO AIM, BT-26; input.md section 17): the gyro's rates added over the eased inputs, and taken off them
+  // again before the next frame's easing, so the gyro's part is never eased.
+  float gyro_in[4] = {};   // what the gyro added: twist, pitch, the free look's pitch and yaw
+  float gyro_out[4] = {};  // those four as they were left
+  void gyro_unadd();
+  void gyro_add(float dt);
 };
 
 // The AI's controls (ctor 0x004d8750 over 0x004d8670, 0x320 bytes; docs/ai.md,
@@ -228,6 +234,7 @@ struct ControlsCalls {
   CameraMode* (*view_mode)() = nullptr;
   int (*ai_brain)(MechControls&, float dt) = nullptr;  // AI controls without a brain (the tests'); unset: the smoothing alone
   void (*joy_use)() = nullptr;                   // 0x0051b2c0; unset: zin::joy_use
+  bool (*gyro_take)(float* yaw, float* pitch) = nullptr;  // ours (GYRO AIM, BT-26); unset: zin::gyro_take
 };
 ControlsCalls& controls_calls();
 

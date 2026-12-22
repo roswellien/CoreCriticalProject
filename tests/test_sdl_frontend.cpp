@@ -692,6 +692,80 @@ TEST(sdl_input_virtual_gamepad_reads_as_directinput_xinput) {
   SDL_DetachVirtualJoystick(id);
 }
 
+// GYRO AIM (BT-26; input.md section 17): a virtual pad with a gyro and an accelerometer at 200 Hz. On, SdlInput turns
+// its sensors on, learns the bias from a second at rest, and gives a one-second turn (0.5 rad/s left, 0.2 up) as 0.5
+// and 0.2 rad, integrated by the samples' own clock (they all arrive at once here). Off, or outside a mission, nothing.
+namespace {
+bool g_gyro_sensors_on = false;
+bool gyro_sensors_enabled(void*, bool on) { return g_gyro_sensors_on = on, true; }
+void gyro_send(SDL_Joystick* v, sdlfe::SdlInput& in, uint64_t& t, int n, float gx, float gy) {
+  for (int i = 0; i < n; ++i, t += 5000000) {
+    const float g[3] = {gx, gy, 0.003f}, a[3] = {0.0f, 9.81f, 0.0f};
+    SDL_SendJoystickVirtualSensorData(v, SDL_SENSOR_ACCEL, t, a, 3);
+    SDL_SendJoystickVirtualSensorData(v, SDL_SENSOR_GYRO, t, g, 3);
+    if (i % 20 == 19) {  // a frame's worth at a time
+      SDL_UpdateJoysticks();
+      SDL_Event e;
+      while (SDL_PollEvent(&e)) in.on_event(e);
+    }
+  }
+}
+}  // namespace
+
+TEST(sdl_input_virtual_pad_gyro_turns_by_its_own_clock) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  const zfix::Options was = zfix::options();
+  zfix::options().fixed = true, zfix::options().gyro_aim = true;
+  const SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_GYRO, 200.0f}, {SDL_SENSOR_ACCEL, 200.0f}};
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.nsensors = 2, d.sensors = sensors, d.SetSensorsEnabled = gyro_sensors_enabled;
+  d.name = "mw3 test gyro pad";
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  EXPECT(id != 0 && SDL_IsGamepad(id));
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  SDL_Event e;
+  while (SDL_PollEvent(&e)) {
+  }
+  float y = 0, p = 0;
+  {
+    sdlfe::SdlInput in;
+    bool mission = true;
+    in.in_mission = [&] { return mission; };
+    EXPECT(in.open(platform::Input::kJoystick));
+    in.refresh();
+    std::printf("  gyro: on %d, sensors told %d\n", in.gyro_active(), g_gyro_sensors_on);
+    EXPECT(in.gyro_active() && g_gyro_sensors_on);
+    uint64_t t = 7000000000ull;
+    gyro_send(v, in, t, 240, -0.02f, 0.01f);  // 1.2 s at rest, the bias 0.01 yaw and -0.02 pitch
+    in.gyro_take(&y, &p);
+    EXPECT(in.gyro_filter().calibrated());
+    gyro_send(v, in, t, 200, 0.2f - 0.02f, 0.5f + 0.01f);  // the turn
+    const bool got = in.gyro_take(&y, &p);
+    std::printf("  gyro turn: yaw %.4f, pitch %.4f, %llu samples\n", y, p,
+                static_cast<unsigned long long>(in.gyro_filter().samples()));
+    EXPECT(got && std::fabs(y - 0.5f) < 0.005f && std::fabs(p - 0.2f) < 0.005f);
+    // Outside a mission: the samples dropped.
+    mission = false;
+    in.refresh();
+    gyro_send(v, in, t, 40, 0.0f, 0.5f);
+    EXPECT(!in.gyro_take(&y, &p) && y == 0.0f);
+    mission = true;
+    in.refresh();
+    // Off: the sensors told off and nothing taken.
+    zfix::options().gyro_aim = false;
+    in.refresh();
+    gyro_send(v, in, t, 40, 0.0f, 0.5f);
+    std::printf("  gyro off: on %d, sensors told %d\n", in.gyro_active(), g_gyro_sensors_on);
+    EXPECT(!in.gyro_active() && !g_gyro_sensors_on && !in.gyro_take(&y, &p));
+    in.close(platform::Input::kJoystick);
+  }
+  zfix::options() = was;
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
 // The same pad through zInput's own joystick (0x0051d520's setup, 0x0051dc20's
 // read) and the controls' axis table (0x0042fe10 on its default throttle,
 // Z x -0.5 + 0.5): at rest half (it counts only once moved), the right
