@@ -69,6 +69,11 @@ struct Options {
   // Ours (BT-60, issue #24; docs/mechlab.md, Dragging a number): the mech lab's armor numbers move by dragging sideways
   // and by the mouse wheel. Off by default; mw3.cfg's labdrag=1, --lab-drag. Read with `fixed` only.
   bool lab_drag = false;
+  // Ours (BT-26; input.md section 17): a pad's gyro turns the torso (and the free look) by the angle the pad turns,
+  // times gyro_speed. Off by default; mw3.cfg's gyroaim=1 and gyrospeed=, --gyro-aim. Read with `fixed` only.
+  // BT-167: 0 off, 1 on (GYRO PAUSE held drops it), 2 WHILE HELD (only while GYRO PAUSE is held); gyroaim=2.
+  uint8_t gyro_aim = 0;
+  float gyro_speed = 1.0f;
   // Ours (BT-67; docs/vehicles.md, The turrets): a turret's LIMITS / PITCH in aiTurrets.zrd sets its up and down
   // limits, as the weapons patch's stand-in IFORCE2.dll does for the original. Off by default (the original ignores
   // the key); mw3.cfg's turretpitch=1, --turret-pitch. Read with `fixed` only.
@@ -113,6 +118,9 @@ inline bool precise_mouse_on() { return options().fixed && options().precise_mou
 
 // MOUSE VECTOR in play: on, and never on the probes' original path.
 inline bool mouse_vector_on() { return options().fixed && options().mouse_vector; }
+
+// GYRO AIM in play: on, and never on the probes' original path.
+inline bool gyro_aim_on() { return options().fixed && options().gyro_aim != 0; }
 
 // LAB DRAG in play: on, and never on the probes' original path.
 inline bool lab_drag_on() { return options().fixed && options().lab_drag; }

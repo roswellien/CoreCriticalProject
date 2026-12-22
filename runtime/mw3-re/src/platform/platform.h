@@ -213,6 +213,10 @@ class Input {
   virtual bool mouse_input_down(int32_t /*mouse_id*/) const { return false; }
   virtual void set_headlight_wheel(uint32_t /*mask*/) {}
   virtual bool command_has_extended_binding(int32_t /*command*/) const { return false; }
+  // Ours (GYRO AIM, BT-26): the pad's gyro yaw (left +) and pitch (up +) in radians since the last take, taken;
+  // false with none. gyro_drop forgets what is pending.
+  virtual bool gyro_take(float* yaw, float* pitch) { return *yaw = *pitch = 0.0f, false; }
+  virtual void gyro_drop() {}
 
   // SetCooperativeLevel's DISCL_ flags (1 exclusive, 2 non-exclusive, 4
   // foreground, 8 background): the keyboard 10, the mouse the game's input

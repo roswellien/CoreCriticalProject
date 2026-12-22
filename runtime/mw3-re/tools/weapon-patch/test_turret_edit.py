@@ -17,7 +17,9 @@ reader.zbd out with only aiTurrets.zrd changed.
 Then the code is broken in turn at each place the cases above should notice, and each break must be caught.
 
     python3 tools/weapon-patch/test_turret_edit.py [--game GAME] [--unzbd PROGRAM] [--rezbd PROGRAM]
-                                                   [--chrome PROGRAM] [--no-breaks]
+                                                   [--chrome PROGRAM] [--no-breaks] [--only-add]
+
+--only-add runs only the guns' part (the gamez step's turrets added to aiTurrets.zrd) and its breaks.
 
 unzbd and rezbd are mech3ax's (0.7.0-rc3 or the fork the page's wasm is built from: their reader code is the same).
 Needs Python 3 and Node 18 or later; part 3 needs Chrome or Chromium and Node 20.10 or later, and is skipped (said so)
@@ -577,6 +579,76 @@ def run_driver(node, port, url, steps):
     return json.loads(r.stdout)
 
 
+# ---- the gamez step's guns added to aiTurrets.zrd (BT-165) ----
+
+ADD_RUN = r"""
+const fs = require('fs'), path = require('path');
+const [web, zbd, out] = process.argv.slice(1);
+const T = require(path.join(web, 'turret-edit.js'));
+const E = JSON.parse(fs.readFileSync(path.join(out, 'add.json'), 'utf8'));
+const bytes = new Uint8Array(fs.readFileSync(zbd)), got = {};
+Object.keys(E).forEach((k) => {
+  try {
+    const r = T.addToReader(bytes, E[k]);
+    fs.writeFileSync(path.join(out, 'add-' + k + '.zbd'), r.bytes);
+    got[k] = { added: r.added };
+  } catch (e) { got[k] = { refused: e.message }; }
+});
+const twice = T.addToReader(bytes, E.two).bytes;
+try { T.addToReader(twice, E.two); got.again = { added: 'yes' }; } catch (e) { got.again = { refused: e.message }; }
+fs.writeFileSync(path.join(out, 'add.json.out'), JSON.stringify(got));
+"""
+
+GUN = ['PARTS', ['turret', 'gun', 'firepoint'], 'WEAPON', ['NAME', ['MGUN'], 'FIRE_RATE', [0.1], 'FIRE_LIMITS', [1, 3]],
+       'LIMITS', ['YAW', [150, 210]], 'DEACTIVATE', ['bunk01', 'healthy']]
+
+
+def as_values(v):
+    """An entry as gamez-edit.js's turretEntry gives it, as this test's values: every number a 32-bit float."""
+    if isinstance(v, list):
+        return [as_values(x) for x in v]
+    return v if isinstance(v, str) else F(v)
+
+
+def check_add(web, tmp, label, zbd, taken):
+    """The guns added to `zbd`'s aiTurrets.zrd: the TURRET list as it was and then each new name and entry, every
+    other file and byte the same; a name already there, or one that starts another or is started by one (`taken` is
+    an existing name), refused with a plain message."""
+    out = tmp / f'add-{label}-{web.parent.name}'
+    out.mkdir()
+    adds = {'two': [['bunk01_t1', GUN], ['bunk01_t2', GUN[:6] + GUN[8:]]],
+            'same': [[taken, GUN]], 'longer': [[taken + '_x', GUN]], 'shorter': [[taken[:-1], GUN]],
+            'pair': [['g_a', GUN], ['g_a2', GUN]]}
+    (out / 'add.json').write_text(json.dumps(adds))
+    r = run(['node', '-e', ADD_RUN, str(web), str(zbd), str(out)], timeout=300)
+    if r.returncode:
+        return [f'{label} add: the page\'s code failed: {r.stderr.strip()[-300:]}']
+    got, bad = json.loads((out / 'add.json.out').read_text()), []
+    original = zbd.read_bytes()
+    if got['two'] != {'added': 2}:
+        return [f'{label} add: {got["two"]}']
+    files, gap = archive_files(original)
+    new_files, new_gap = archive_files((out / 'add-two.zbd').read_bytes())
+    if gap != new_gap or [(n, t) for n, _, t in files] != [(n, t) for n, _, t in new_files]:
+        bad.append(f'{label} add: the archive\'s table or gap changed')
+    for (n, d, _), (_, nd, _) in zip(files, new_files):
+        if n.lower() == 'aiturrets.zrd':
+            tree, new_tree = zrd_value(d), zrd_value(nd)
+            k = pair(tree[0], 'TURRET') + 1
+            want = tree[0][k] + ['bunk01_t1', as_values(GUN), 'bunk01_t2', as_values(GUN[:6] + GUN[8:])]
+            if new_tree[0][k] != want:
+                bad.append(f'{label} add: the TURRET list isn\'t the old one and the two guns: {new_tree[0][k][-4:]}')
+            if new_tree[0][:k] + new_tree[0][k + 1:] != tree[0][:k] + tree[0][k + 1:]:
+                bad.append(f'{label} add: something besides the TURRET list changed in aiTurrets.zrd')
+        elif d != nd:
+            bad.append(f'{label} add: {n} changed')
+    for k, want in (('same', 'already has a turret named ' + taken), ('longer', 'take each other'),
+                    ('shorter', 'take each other'), ('pair', 'take each other'), ('again', 'already has a turret named bunk01_t1')):
+        if want not in got[k].get('refused', ''):
+            bad.append(f'{label} add: {k} gave {got[k]}, wanted a refusal saying "{want}"')
+    return bad
+
+
 def copy_web(dst, replace=None):
     dst.mkdir(parents=True)
     for f in PAGE_FILES:
@@ -589,7 +661,12 @@ def copy_web(dst, replace=None):
     return dst
 
 
-BREAKS = [  # (file, old, new[, what it needs]): parts 1 and 2 must catch each
+BREAKS = [  # (file, old, new[, what it needs]): parts 1 and 2 must catch each ('add': the guns' part catches it)
+    ('turret-edit.js', "        if (h === name) {", "        if (false) {", 'add'),
+    ('turret-edit.js', "if (name.indexOf(h) === 0 || h.indexOf(name) === 0) {", "if (name.indexOf(h) === 0) {", 'add'),
+    ('turret-edit.js', "      have.push(name);\n", "\n", 'add'),
+    ('turret-edit.js', "      if (typeof x === 'number') return flt(x);", "      if (typeof x === 'number') return { t: R.INT, v: x | 0 };", 'add'),
+    ('turret-edit.js', "      v.items.push(str(name), list(e[1].map(node)));", "      v.items.push(str(name), list(e[1].slice(0, 4).map(node)));", 'add'),
     ('reader-zbd.js', 'view.setUint32(at + 4, e.data.length, true);', 'view.setUint32(at + 4, e.data.length + 1, true);'),
     ('reader-zbd.js', '      out.set(e.table, at);\n', '\n'),
     ('reader-zbd.js', 'out.set(archive.gap, at);', 'out.set(archive.gap.slice(1), at);'),
@@ -634,8 +711,16 @@ def main(argv):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
 
+        only_add = '--only-add' in argv
+        (tmp / 'made-add.zbd').write_bytes(made_bytes())
+
         def parts(web):
-            bad = check_made(web, tmp, unzbd)
+            bad = check_add(web, tmp, 'made-up', tmp / 'made-add.zbd', 't_plain')
+            if reader.is_file():
+                bad += check_add(web, tmp, 'game', reader, 'tur_srm')
+            if only_add:
+                return bad
+            bad += check_made(web, tmp, unzbd)
             if reader.is_file():
                 bad += check_game(web, tmp, reader, unzbd, rezbd)
             return bad
@@ -645,6 +730,8 @@ def main(argv):
         made_ok = not [f for f in failures if f.startswith('made')]
         game_ok = not [f for f in failures if f.startswith('game')]
         by_unzbd = ', the JSON and the edits as unzbd reads them' if unzbd else ''
+        add_ok = not [f for f in failures if ' add: ' in f]
+        print(f'guns added to aiTurrets.zrd: {"as wanted, refusals as wanted" if add_ok else "failures"}')
         print(f'made-up reader.zbd: {"round trip, edits, checks, errors as wanted" + by_unzbd if made_ok else "failures"}')
         if reader.is_file():
             what = 'round trip, 178 files, edits, checks' + by_unzbd + (', edits = rezbd\'s bytes' if rezbd else '')
@@ -652,7 +739,7 @@ def main(argv):
         else:
             print(f'no {reader}: the game part was skipped')
         page = None
-        if chrome and node:
+        if chrome and node and not only_add:
             server = page_kit.serve(tmp)
             (tmp / 'files').mkdir()
             (tmp / 'files' / 'made.zbd').write_bytes(made_bytes())
@@ -672,6 +759,8 @@ def main(argv):
                 return 1 if failures else 0
             missed = []
             for k, b in enumerate(BREAKS):
+                if only_add and b[3:] != ('add',):
+                    continue
                 if b[3:] == ('unzbd',) and not unzbd:
                     print(f'break {b[0]} {b[1].strip()[:60]!r}: not tried (only the JSON compared with unzbd\'s sees it)')
                     continue

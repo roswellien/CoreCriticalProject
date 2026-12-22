@@ -316,6 +316,8 @@ add_library(mw3core STATIC
   src/upgrades/clock/fixed_clock.cpp
   src/upgrades/lance/repair_wait.cpp
   src/upgrades/lab/lab_drag.cpp
+  src/upgrades/gyro/gyro.cpp
+  src/upgrades/messages/messages.cpp
   src/upgrades/lance/order_log.cpp
   src/upgrades/editor/ddx.cpp
   src/upgrades/editor/form.cpp
@@ -597,7 +599,7 @@ else()
   target_compile_definitions(mw3core PUBLIC MW3_HAVE_LIBARCHIVE=0)  # mod_export.cpp reads it as a value
   message(STATUS "libarchive not found: SETUP reads folders, drives, .iso and .cue only")
 endif()
-# The shared setup kit (extern/re-setup-kit, a submodule; DESIGN.md there): SETUP's archive reader, the cue
+# The shared setup kit (extern/re-kit, a submodule; DESIGN.md there): SETUP's archive reader, the cue
 # sheets' CD audio, InstallShield 5, ZIP and deflate (miniz's tinfl, its third_party/miniz), SHA-256 and MD5. It takes the libarchive found above.
 set(REKIT_LIBARCHIVE_INCLUDE "${LIBARCHIVE_INCLUDE}" CACHE PATH "" FORCE)
 set(REKIT_LIBARCHIVE_LIB "${LIBARCHIVE_LIB}" CACHE FILEPATH "" FORCE)
@@ -609,15 +611,18 @@ endif()
 if(MW3_LZMA_LIB)
   set(REKIT_LZMA_LIB "${MW3_LZMA_LIB}" CACHE FILEPATH "" FORCE)
 endif()
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/extern/re-setup-kit/CMakeLists.txt")
-  message(FATAL_ERROR "extern/re-setup-kit is empty: run git submodule update --init")
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/extern/re-kit/CMakeLists.txt")
+  message(FATAL_ERROR "extern/re-kit is empty: run git submodule update --init")
 endif()
-add_subdirectory(extern/re-setup-kit EXCLUDE_FROM_ALL)
+add_subdirectory(extern/re-kit EXCLUDE_FROM_ALL)
 if(WIN32 AND LIBARCHIVE_LIB MATCHES "\\.(a|lib)$")
-  # A static libarchive's BCryptGenRandom: on the kit's target, as mw3core has it, so the launcher (no mw3core) links.
+  # A static libarchive's BCryptGenRandom: on the kit's targets, as mw3core has it, so the launcher (no mw3core) links.
   target_link_libraries(rekit PUBLIC bcrypt)
+  target_link_libraries(rekit_core PUBLIC bcrypt)
 endif()
-target_link_libraries(mw3core PUBLIC rekit mw3update)
+# BT-124: the kit's core and only the modules MW3 reads: disc images (its disc), CD audio (a cue's tracks), cabinets
+# (patch_import's InstallShield 5). mw3_main and map_source call rekit::register_disc_images().
+target_link_libraries(mw3core PUBLIC rekit_core rekit_disc rekit_cdaudio rekit_cabinets mw3update)
 
 # The x87 never fuses a multiply and an add; clang does by default on arm64,
 # which rounds differently from the original (CLAUDE.md, FPU precision).
@@ -966,6 +971,7 @@ endif()
 target_link_libraries(mw3tests PRIVATE mw3core mw3ground_export Threads::Threads
                                        rekit_test_build)  # the kit's test build: never the real /Applications (rekit/test_build.h)
 target_include_directories(mw3tests PRIVATE third_party tests)  # nlohmann-json and the shared test runner
+target_include_directories(mw3tests PRIVATE extern/re-kit/tests)  # own_home.h, the main's watch (BT-119)
 # Tests that read the player's install skip themselves when it is not there.
 target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
@@ -1100,7 +1106,8 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
     src/frontend/sdl/log_start.cpp
     src/frontend/sdl/editor_imgui.cpp
   )
-  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 mw3net miniupnpc rekit_sdl)  # rekit_sdl: the setup kit's pickers and helpers
+  # Ours: mw3net (which links enet) in place of enet alone.
+  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 mw3net miniupnpc rekit_sdl_core)  # the setup kit's pickers and helpers, over rekit_core (BT-124)
   if(MSVC)
     target_compile_options(mw3sdl PRIVATE /EHsc)
   endif()
@@ -1412,7 +1419,7 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
       target_link_libraries(mw3sdltests PRIVATE ws2_32)  # the kit's count_server.h (the counts' stand-in server)
     endif()
     # The kit's test keys (signed catalogs in the original files' check; Monocypher is in rekit).
-    target_include_directories(mw3sdltests PRIVATE extern/re-setup-kit/tests extern/re-setup-kit/third_party)
+    target_include_directories(mw3sdltests PRIVATE extern/re-kit/tests extern/re-kit/third_party)
     add_executable(mw3frontend_lifetime_checks tests/test_frontend_lifetime.cpp)
     target_link_libraries(mw3frontend_lifetime_checks PRIVATE mw3text mw3sdl mw3core SDL3::SDL3)
     target_compile_definitions(mw3frontend_lifetime_checks PRIVATE
@@ -1450,7 +1457,7 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:mw3menu_sprite_checks> $<TARGET_FILE_DIR:mw3menu_sprite_checks>
         COMMAND_EXPAND_LISTS)
     endif()
-    target_compile_definitions(mw3sdltests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
+    target_compile_definitions(mw3sdltests PRIVATE MW3_SDL_TESTS=1 MW3_GAME_DIR="${MW3_GAME_DIR}"
                                                  MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                                  MW3_BIN="$<TARGET_FILE:mw3>"
                                                  MW3_LAUNCHER_BIN="$<TARGET_FILE:mw3launcher>"

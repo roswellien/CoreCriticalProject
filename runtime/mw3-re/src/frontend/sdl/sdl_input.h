@@ -13,6 +13,7 @@
 #include "frontend/sdl/input_bindings.h"
 #include "gamez/zinput/zinput.h"
 #include "platform/platform.h"
+#include "upgrades/gyro/gyro.h"
 
 // platform::Input on SDL3 (docs/program.md, Input): DirectInput's devices as
 // zInput opens them (0x0051b0a0). FIX (A): DirectInput does not exist on
@@ -60,6 +61,13 @@ class SdlInput : public platform::Input {
   void add_motion(float x, float y) { dx_ += x, dy_ += y; }  // ours: the tests' scripted mouse
   bool mouse_exact(float* x, float* y) override;  // ours: PRECISE MOUSE (platform.h)
   int32_t joystick_state(platform::JoyState* out) override;
+  // Ours (GYRO AIM, BT-26; input.md section 17): the pad's gyro, on while zfix's gyro_aim is (gyro_sync, from
+  // refresh), its samples counted only in a mission with the focus and the mouse held.
+  bool gyro_take(float* yaw, float* pitch) override;
+  void gyro_drop() override { gyro_.drop(); }
+  bool gyro_active() const { return gyro_on_; }
+  const upgrades::gyro::Filter& gyro_filter() const { return gyro_; }
+  void gyro_sync();
   void set_cooperative_level(Device d, uint32_t flags) override;
   // W54 (ours): mw3.cfg's joystick= (a part of the device's name, any case:
   // that one, else the best ranked) and joystick_axes= (the axis map, else
@@ -322,6 +330,9 @@ class SdlInput : public platform::Input {
   uint32_t bound_ = 0;      // ours, FIX (B): the pad's buttons 11..16 bound (joystick_bound)
   std::unique_ptr<ControllerProfileConfig> controller_config_;
   ControllerState controller_state_;
+  upgrades::gyro::Filter gyro_;  // ours (GYRO AIM, BT-26)
+  bool gyro_on_ = false;          // the pad's gyro and accelerometer turned on
+  bool gyro_counts() const { return mission_ && focused_ && !muted(); }
 };
 
 // The default hid_usages: the device's HID descriptor through SDL_hid, only

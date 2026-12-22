@@ -515,6 +515,11 @@ void log_where(const EXCEPTION_POINTERS* e) {
 }
 
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
+  // BT-53: SDL's last error, a lost graphics device's reason among them (docs/fixes.md).
+  // Ours (#766): SDL's error is per thread, so it is read here on the faulting thread;
+  // the rest of upstream's report (address, where, say_crash) is the crash worker's.
+  const char* sdl_error = SDL_GetError();
+  if (sdl_error && *sdl_error) crash_log("%s:   SDL's last error: %s\n", g_program, sdl_error);
   request_crash_report(e, CrashReportCause::exception);
   return EXCEPTION_EXECUTE_HANDLER;
 }

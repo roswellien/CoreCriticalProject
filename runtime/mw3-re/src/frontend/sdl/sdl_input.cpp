@@ -2,6 +2,7 @@
 
 #include "platform/pointer_hands_off.h"
 
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_reg.h"
 #include "platform/sha256.hpp"
 
@@ -546,7 +547,7 @@ void SdlInput::close(Device d) {
   if (d == kJoystick && controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
   if (d == kJoystick && pad_) SDL_CloseGamepad(pad_), pad_ = nullptr, joy_ = nullptr;
   if (d == kJoystick && joy_) SDL_CloseJoystick(joy_), joy_ = nullptr;
-  if (d == kJoystick) unplugged_ = false;
+  if (d == kJoystick) unplugged_ = false, gyro_on_ = false, gyro_.reset();
   if (d == kKeyboard) keys_.clear();
 }
 
@@ -734,6 +735,7 @@ float SdlInput::motion_scale() const {
 // in a window only in a mission and not let go (sdl_input.h).
 void SdlInput::refresh() {
   check_focus();
+  gyro_sync();
   if (captured_ && !motion_seen_ && !quiet_said_ && clock() - captured_ns_ >= kQuietNs) {  // W4: once, for the log
     quiet_said_ = true;
     std::printf("mw3: mouse: no motion in 3 s since it was taken%s\n", focus_report ? (" (" + focus_report() + ")").c_str() : "");
@@ -1139,6 +1141,7 @@ void SdlInput::focus_lost() {
   dz_ = 0;
   std::fill(std::begin(held_), std::end(held_), false);
   mouse_buttons = 0;
+  gyro_.drop();
   for (int d = 0; d < 3; ++d) {
     if (acquired_[d] && (coop_[d] & 5) == 5) {  // the system takes a foreground device away
       acquired_[d] = false;
@@ -1259,6 +1262,29 @@ void SdlInput::set_photo_quarantine(bool active) {
   photo_quarantine_ = active;
 }
 
+// Ours (GYRO AIM, BT-26; input.md section 17)
+void SdlInput::gyro_sync() {
+  const bool want = pad_ && zfix::gyro_aim_on() && SDL_GamepadHasSensor(pad_, SDL_SENSOR_GYRO);
+  if (want == gyro_on_) return;
+  if (pad_) {
+    SDL_SetGamepadSensorEnabled(pad_, SDL_SENSOR_GYRO, want);
+    if (SDL_GamepadHasSensor(pad_, SDL_SENSOR_ACCEL)) SDL_SetGamepadSensorEnabled(pad_, SDL_SENSOR_ACCEL, want);
+  }
+  gyro_on_ = want;
+  gyro_.reset();
+  if (want) {
+    const char* name = SDL_GetGamepadName(pad_);
+    std::printf("mw3: gyro aim on: \"%s\", %.0f Hz\n", name ? name : "", SDL_GetGamepadSensorDataRate(pad_, SDL_SENSOR_GYRO));
+  } else {
+    std::printf("mw3: gyro aim off\n");
+  }
+}
+
+bool SdlInput::gyro_take(float* yaw, float* pitch) {
+  if (!gyro_on_ || !gyro_counts()) return gyro_.drop(), *yaw = *pitch = 0.0f, false;
+  return gyro_.take(yaw, pitch);
+}
+
 void SdlInput::on_event(const SDL_Event& e) {
   // Ours (#781): lifecycle/device events continue through the existing handlers.
   if (photo_release_event_) { photo_release_event_ = false; return; }
@@ -1269,6 +1295,15 @@ void SdlInput::on_event(const SDL_Event& e) {
   if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
       (photo_blocked_buttons_ & SDL_BUTTON_MASK(e.button.button))) return;
   switch (e.type) {
+    case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+      if (gyro_on_ && pad_ && e.gsensor.which == id_) {
+        if (e.gsensor.sensor == SDL_SENSOR_ACCEL) gyro_.accel(e.gsensor.data);
+        else if (e.gsensor.sensor == SDL_SENSOR_GYRO) {
+          gyro_.gyro(e.gsensor.sensor_timestamp ? e.gsensor.sensor_timestamp : e.gsensor.timestamp, e.gsensor.data);
+          if (!gyro_counts()) gyro_.drop();
+        }
+      }
+      break;
     case SDL_EVENT_JOYSTICK_REMOVED:  // ours (W54): centred until it is back
       if (joy_ && e.jdevice.which == id_) {
         std::printf("mw3: joystick taken out: it reads centred until it is back\n");
@@ -1277,6 +1312,7 @@ void SdlInput::on_event(const SDL_Event& e) {
         pad_ = nullptr, joy_ = nullptr, unplugged_ = true;
         lancemate_joy_gate_.block_all();  // its last read is stale once it's back (#693)
         if (controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
+        gyro_on_ = false, gyro_.reset();
       }
       break;
     case SDL_EVENT_JOYSTICK_ADDED:  // the same device back: read again, its map kept

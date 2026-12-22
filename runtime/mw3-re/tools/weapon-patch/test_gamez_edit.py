@@ -7,12 +7,15 @@ result. Then each guarded step is switched off, in either file, and the cases mu
     python3 tools/weapon-patch/test_gamez_edit.py [--no-breaks]
     python3 tools/weapon-patch/test_gamez_edit.py --stock DIR [--rezbd PROGRAM]
     python3 tools/weapon-patch/test_gamez_edit.py --worlds [GAME] [--extra FILE=WORLD ...]
+    python3 tools/weapon-patch/test_gamez_edit.py --stock-turrets [GAME]
 
 --stock: DIR holds <world>-gamez.zip (unzbd's output for c1, c2, c3, c4, c4b) and weapons.zrd.json; each operation is
 run on each world by both twins and checked; with --rezbd each result is also written back by mech3ax's rezbd.
 --worlds: each world's gamez.zbd under GAME/zbd (default: game/mw3-1.2 at the top of the repository; skipped when it
 isn't there), unpacked by the page's wasm, must be named as that world by both twins with the same line; --extra adds
 another gamez.zbd and the world it must be named as (FILE= for "not recognized").
+--stock-turrets: c1's gamez.zbd under GAME/zbd (default as --worlds) gets the ready-made turrets (rbunk, lastower) from
+both twins, which must agree; the result is checked, searched as the game does, and packed by the page's wasm.
 Needs Python 3 and Node 18 or later. Without --stock or --worlds no game files: every world here is made up.
 """
 import copy
@@ -151,6 +154,63 @@ def shared_tracer():
     return w
 
 
+def building(names=('bunk01',), own=True):
+    """world() and, from 17, each building: its node (a box 6 high), then healthy (model 5, a square 24 across at
+    the ground and 20 at the top), target and centroid; the free slot points past them. own=False puts a part with a healthy of
+    its own first under the first building."""
+    w = world()
+    w['models'].append(model([poly(0)], verts=0, parents=len(names)))
+    w['models'][5]['vertices'] = [{'x': x * r, 'y': y, 'z': z * r} for y, r in ((0.0, 12.0), (6.0, 10.0))
+                                  for x, z in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0))]
+    for name in names:
+        b = len(w['nodes'])
+        kids = [b + 1, b + 2, b + 3]
+        w['nodes'].append(node(name, 'Object3d', [], kids, data={'unk': 0.0}))
+        w['nodes'][b]['node_bbox'] = {'a': {'x': -10.0, 'y': 0.0, 'z': -10.0}, 'b': {'x': 10.0, 'y': 6.0, 'z': 10.0}}
+        w['nodes'].append(node('healthy', 'Object3d', [b], [], model=5, data={'unk': 0.0}))
+        w['nodes'].append(node('target', 'Object3d', [b], [], data={'unk': 0.0}))
+        w['nodes'].append(node('centroid', 'Object3d', [b], [], data={'unk': 0.0}))
+    if not own:
+        b = len(w['nodes'])
+        w['nodes'].append(node('dbase', 'Object3d', [17], [b + 1], data={'unk': 0.0}))
+        w['nodes'].append(node('healthy', 'Object3d', [b], [], data={'unk': 0.0}))
+        w['nodes'][17]['child_indices'].insert(0, b)
+    w['nodes'][7]['parent_indices'] = [len(w['nodes'])]
+    return w
+
+
+def two_buildings():
+    return building(('bunk01', 'bunk02'))
+
+
+def nested_healthy():
+    return building(own=False)
+
+
+def twice_named():
+    return building(('bunk01', 'bunk01'))
+
+
+def long_named():
+    return building(('a_building_with_a_very_long_name_x',))
+
+
+def made_before():
+    w = building()
+    w['nodes'].append(node('bunk01_t1', 'Object3d', [], [], data={'unk': 0.0}))
+    w['nodes'][7]['parent_indices'] = [len(w['nodes'])]
+    return w
+
+
+def no_healthy():
+    w = building()
+    w['nodes'][18]['name'] = 'alive'
+    return w
+
+
+SLITS = [{'yaw': 180, 'arc': 30, 'height': 3.0, 'out': 10.5}, {'yaw': -90, 'arc': 45, 'height': 3.0, 'out': 10.5}]
+
+
 def texts(w):
     return {name + '.json': json.dumps(w[name], indent=2) + '\n' for name in ('metadata', 'textures', 'materials',
                                                                               'models', 'nodes')}
@@ -218,6 +278,39 @@ def cases():
         ('weapon look: no such weapon', world, ['weaponLook', 'Nothing'], 'refuse: no weapon'),
         ('weapon look: the flyout node is missing', world, ['weaponLook', 'Ghost'], 'refuse: no flyout named'),
         ('weapon look: a plain colored model', world, ['weaponLook', 'Plain'], 'refuse: no textured material'),
+        ('turret: two slits', building, ['turret', 'bunk01', 'slits', SLITS],
+         {'nodes': 31, 'chain': 31, 'last_child': {'17': 26}, 'own_parts': [17],
+          'guns': {'21': ['bunk01_t1', [0.0, 3.0, 10.5], [0.0, 0.0, -0.3]],
+                   '26': ['bunk01_t2', [10.5, 3.0, 0.0], [0.0, 0.0, -0.3]]},
+          'entries': 'bunk01_t2 (PARTS (turret gun firepoint) WEAPON (NAME (MGUN) FIRE_RATE (0.1) FIRE_LIMITS (1 3)) '
+                     'LIMITS (YAW (-135 -45)) DEACTIVATE (bunk01 healthy))'}),
+        ('turret: a full circle reaches past the wall', building, ['turret', 17, 'circle'],
+         {'nodes': 26, 'chain': 26, 'last_child': {'17': 21}, 'own_parts': [17],
+          'guns': {'21': ['bunk01_t1', [0.0, 6.0, 0.0], [0.0, 0.0, -14.642135623730951]]},
+          'entries': 'bunk01_t1 (PARTS (turret gun firepoint) WEAPON (NAME (MGUN) FIRE_RATE (0.1) FIRE_LIMITS (1 3)) '
+                     'DEACTIVATE (bunk01 healthy))'}),
+        ('turret: a full circle at a place given', building, ['turret', 'bunk01', 'circle', None, None, None, None, 1,
+                                                              [1.0, 7.0, -2.0]],
+         {'nodes': 26, 'guns': {'21': ['bunk01_t1', [1.0, 7.0, -2.0], [0.0, 0.0, -0.3]]}}),
+        ('turret: two firepoints', building, ['turret', 'bunk01', 'circle', None, None, None, None, 2],
+         {'nodes': 27, 'chain': 27, 'own_parts': [17]}),
+        ('turret: the start of the names does every building', two_buildings,
+         ['turret', 'bunk', 'slits', SLITS], {'nodes': 45, 'chain': 45, 'last_child': {'17': 30, '21': 40},
+                                               'own_parts': [17, 21]}),
+        ('turret: a building with no healthy part', no_healthy, ['turret', 'bunk01', 'circle'],
+         'refuse: no part named "healthy"'),
+        ('turret: another healthy is found first', nested_healthy, ['turret', 'bunk01', 'circle'],
+         'refuse: found under bunk01 before its own'),
+        ('turret: two buildings with the name', twice_named, ['turret', 21, 'circle'],
+         'refuse: More than one node is named'),
+        ('turret: the guns\' names would be too long', long_named, ['turret', 17, 'circle'], 'refuse: too long'),
+        ('turret: guns made before', made_before, ['turret', 'bunk01', 'circle'], 'refuse: already has guns'),
+        ('turret: not a building', building, ['turret', 'sunlight', 'circle'], 'refuse: only a building'),
+        ('turret: no such building', building, ['turret', 'shed', 'circle'], 'refuse: none named "shed" and a number'),
+        ('turret: slits without any', building, ['turret', 'bunk01', 'slits', []], 'refuse: at least one slit'),
+        ('turret: too many guns', building, ['turret', 'bunk01', 'slits', SLITS * 5], 'refuse: 9 at most'),
+        ('turret: three firepoints', building, ['turret', 'bunk01', 'circle', None, None, None, None, 3],
+         'refuse: one or two firepoints'),
     ]
 
 
@@ -240,10 +333,15 @@ def call_py(m, world_, weapons_, op):
             r = m.copy_node(world_, *args)
         elif op[0] == 'biggerMgBullets':
             r = m.bigger_mg_bullets(world_)
+        elif op[0] == 'turret':
+            r = m.make_turrets(world_, *args)
+            r['entries'] = m.turrets_text([m.turret_entry(t, 'MGUN', 0.1, [1.0, 3.0]) for t in r['turrets']])
         else:
             r = m.weapon_look(world_, weapons_, *args)
     except m.EditError as e:
         return 'refused', {'what': e.what, 'choices': e.choices}
+    except Exception as e:  # a break can make the code after a guard fail: a failing case, not a stopped run
+        return 'crashed', {'what': f'crashed: {e!r}', 'choices': None}
     r.pop('map', None)
     return 'ok', r
 
@@ -262,7 +360,7 @@ def run_py(path, all_cases):
             got = {'report': got, 'world': w, 'text': m.report_text(got), 'check': check_py(files),
                    'negzeros': sum(t.count('-0.0') for t in files.values())}
         else:
-            got = {'refused': got, 'unchanged': w == before}
+            got = {'refused': got, 'unchanged': w == before and kind == 'refused'}
         out.append(json.loads(json.dumps({'kind': kind, 'got': got})))
     return out
 
@@ -283,6 +381,10 @@ const out = cases.map((c) => {
     if (c.op[0] === 'own_texture') r = E.ownTexture(w, ...a);
     else if (c.op[0] === 'copy_node') r = E.copyNode(w, ...a);
     else if (c.op[0] === 'biggerMgBullets') r = E.biggerMgBullets(w);
+    else if (c.op[0] === 'turret') {
+      r = E.makeTurrets(w, ...a);
+      r.entries = E.turretsText(r.turrets.map((t) => E.turretEntry(t, 'MGUN', 0.1, [1, 3], null)));
+    }
     else r = E.weaponLook(w, c.weapons, ...a);
     delete r.map;
     r.world = E.worldLine(E.recognize(JSON.parse(before)));
@@ -292,7 +394,9 @@ const out = cases.map((c) => {
     const negzeros = Object.values(files).reduce((n, t) => n + t.split('-0.0').length - 1, 0);
     return { kind: 'ok', got: { report: r, world: w, text: E.reportText(r), check: problems, negzeros } };
   } catch (e) {
-    if (!(e instanceof E.EditError)) throw e;
+    if (!(e instanceof E.EditError)) {
+      return { kind: 'crashed', got: { refused: { what: 'crashed: ' + e, choices: null }, unchanged: false } };
+    }
     return { kind: 'refused', got: { refused: { what: e.what, choices: e.choices }, unchanged: JSON.stringify(w) === before } };
   }
 });
@@ -313,6 +417,8 @@ def judge_case(name, expect, got):
     """What is wrong with one result, as a list."""
     bad = []
     kind, g = got['kind'], got['got']
+    if kind == 'crashed':
+        return [f'{name}: {g["refused"]["what"]}']
     if isinstance(expect, str):
         want = expect.split(': ', 1)[1]
         if kind != 'refused':
@@ -362,6 +468,26 @@ def judge_case(name, expect, got):
         if len(m['vertices']) != 5 or len(m['polygons']) != 2 or m['lights'] or m['vertices'][1]['z'] != -1.6 or \
                 m['bbox_diag'] != 0.83:
             bad.append(f'{name}: the tracer model isn\'t the streak')
+    for t, k in expect.get('last_child', {}).items():
+        if n[int(t)]['child_indices'][-1] != k:
+            bad.append(f'{name}: node {t}\'s last child is {n[int(t)]["child_indices"][-1]}, wanted {k}')
+    for t in expect.get('own_parts', []):  # the game's first-to-last search (0x4eb0d0) from the building
+        for part in ('healthy', 'target', 'centroid'):
+            own = [c for c in n[t]['child_indices'] if n[c]['name'] == part]
+            if own and first_found(n, t, part) != own[-1]:
+                bad.append(f'{name}: the {part} search from node {t} finds {first_found(n, t, part)}, not its own')
+    for i, (nm, at, fire) in expect.get('guns', {}).items():
+        gn = n[int(i)]
+        tr = gn['data']['Object3d']['transform']['RotateTranslateScale']['translate']
+        f = subtree_names(n, int(i))
+        fp = n[f['firepoint']]['data']['Object3d']['transform']['RotateTranslateScale']['translate'] \
+            if 'firepoint' in f else None
+        if gn['name'] != nm or [tr['x'], tr['y'], tr['z']] != at or not fp or [fp['x'], fp['y'], fp['z']] != fire:
+            bad.append(f'{name}: node {i} is {gn["name"]} at {tr}, firepoint {fp}; wanted {nm} at {at}, {fire}')
+        if sorted(f) != sorted(['firepoint', 'gun', 'healthy', 'turret', nm]) or gn['model_index'] != -1:
+            bad.append(f'{name}: {nm}\'s parts are {sorted(f)}')
+    if 'entries' in expect and expect['entries'] not in g_entries(got):
+        bad.append(f'{name}: the aiTurrets lines lack {expect["entries"]!r}: {g_entries(got)!r}')
     if 'last_change_file' in expect and g['report']['changes'][-1]['file'] != expect['last_change_file']:
         bad.append(f'{name}: the list doesn\'t end with the weapons.json step')
     # the list: every change says what, where and why; searches are found
@@ -382,6 +508,29 @@ def judge_case(name, expect, got):
         if got_m != {k: v for k, v in m.items() if k != 'parent_count'} and not (expect.get('streak') and i == 2):
             bad.append(f'{name}: original model {i} was edited')
     return bad
+
+
+def first_found(nodes, root, name):
+    if nodes[root]['name'] == name:
+        return root
+    for c in nodes[root]['child_indices']:
+        hit = first_found(nodes, c, name)
+        if hit is not None:
+            return hit
+    return None
+
+
+def subtree_names(nodes, root):
+    out, stack = {}, [root]
+    while stack:
+        i = stack.pop()
+        out[nodes[i]['name']] = i
+        stack += nodes[i]['child_indices']
+    return out
+
+
+def g_entries(got):
+    return got['got']['report'].get('entries', '')
 
 
 def judge(all_cases, py, js):
@@ -616,6 +765,30 @@ BREAKS = [
     (JS, "&&\n        Object.keys(w.named_nodes).every(function (i) { return nameAt(world.nodes, parseInt(i, 10)) === w.named_nodes[i]; })", ""),
     (PY, "        parts += [report['world'], '']\n", "        pass\n"),
     (JS, "if (report.world) parts.push(report.world, '');", ""),
+    (PY, "nodes[t]['child_indices'].append(idx[0])", "nodes[t]['child_indices'].insert(0, idx[0])"),
+    (JS, "nodes[t].child_indices.push(idx[0]);", "nodes[t].child_indices.unshift(idx[0]);"),
+    (PY, "    if not healthy:\n        raise EditError(f'{tn} has no part", "    if False:\n        raise EditError(f'{tn} has no part"),
+    (JS, "    if (!healthy.length) {\n      throw new EditError(tn + ' has no part", "    if (false) {\n      throw new EditError(tn + ' has no part"),
+    (PY, "if first_named(world, target, 'healthy') != healthy[0]:", "if False:"),
+    (JS, "if (firstNamed(world, target, 'healthy') !== healthy[0]) {", "if (false) {"),
+    (PY, "if sum(1 for n in nodes if n.get('name') == tn and cls_of(n) != 'Empty') > 1:", "if False:"),
+    (JS, "if (nodes.filter(function (n) { return n.name === tn && clsOf(n) !== 'Empty'; }).length > 1) {", "if (false) {"),
+    (PY, "if len(g['name']) > TABLE['node_name']:", "if False:"),
+    (JS, "if (g.name.length > TABLE.node_name) {", "if (false) {"),
+    (PY, "        if clash:\n", "        if False:\n"),
+    (JS, "      if (clash.length) {", "      if (false) {"),
+    (PY, "    if len(plan) > 9:", "    if False:"),
+    (JS, "    if (plan.length > 9) {", "    if (false) {"),
+    (PY, "    if firepoints not in (1, 2):", "    if False:"),
+    (JS, "    if (firepoints !== 1 && firepoints !== 2) {", "    if (false) {"),
+    (PY, "                r = (w[1] if w else 0.0) + 0.5", "                r = (w[0] if w else 0.0) + 0.5"),
+    (JS, "          r = (w ? w[1] : 0) + 0.5;", "          r = (w ? w[0] : 0) + 0.5;"),
+    (PY, "return [mm(-math.sin(r) * s['out'])", "return [mm(math.sin(r) * s['out'])"),
+    (JS, "return [mm(-Math.sin(r) * s.out)", "return [mm(Math.sin(r) * s.out)"),
+    (PY, "        body += ['LIMITS', ['YAW', [plain(t['yaw'][0]), plain(t['yaw'][1])]]]", "        pass"),
+    (JS, "if (t.yaw !== null) body = body.concat(['LIMITS', ['YAW', [t.yaw[0], t.yaw[1]]]]);", ""),
+    (PY, "                if height - 1.0 <= y <= height + 1.0:", "                if True:"),
+    (JS, "          if (height - 1.0 <= y && y <= height + 1.0) pts.push", "          if (true) pts.push"),
 ]
 
 
@@ -685,6 +858,80 @@ def stock(folder, rezbd):
     return bad
 
 
+TURRET_RUN = r"""
+const fs = require('fs'), path = require('path');
+const [web, dir, spec] = process.argv.slice(1);
+const E = require(path.join(web, 'gamez-edit.js')), Z = require(path.join(web, 'gamez-zbd.js'));
+const files = {};
+E.FILES.forEach((f) => { files[f] = fs.readFileSync(path.join(dir, f), 'utf8'); });
+const w = E.worldFromFiles(files), st = E.turretSettings(spec);
+const r = E.makeTurrets(w, spec, st.shape, st.slits, null, null, null, 1, st.at);
+r.entries = E.turretsText(r.turrets.map((t) => E.turretEntry(t, st.weapon, st.fire_rate, st.fire_limits, null)));
+const out = E.worldToFiles(w);
+Z.load(fs.readFileSync(path.join(web, 'mech3ax-gamez.wasm'))).then((z) => {
+  const back = z.unpack(z.pack(out));
+  const same = E.FILES.every((f) => JSON.stringify(JSON.parse(back[f])) === JSON.stringify(JSON.parse(out[f])));
+  process.stdout.write(JSON.stringify({ report: r, files: out, packed_back: same }));
+}).catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def stock_turrets(game):
+    """The ready-made turrets on the game's own c1 (rbunk's bunkers, c1m4's laser towers): both twins give the same
+    files and lines, the gamez check is quiet, the game's healthy, target and centroid searches from each building
+    still find its own parts, the free chain stays a chain, and the page's wasm packs the result and reads it back the
+    same. Returns the failures."""
+    zbd = Path(game) / 'zbd' / 'c1' / 'gamez.zbd'
+    if not zbd.is_file():
+        print(f'no {zbd}: the stock turrets were skipped')
+        return []
+    m, bad = load_python(PY), []
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run(['node', '-e', UNPACK_RUN, str(HERE / 'web'), str(zbd), tmp], capture_output=True,
+                           text=True, timeout=300)
+        if r.returncode:
+            return [f'c1: unpacking failed: {r.stderr.strip()[:300]}']
+        for spec in ('rbunk', 'lastower'):
+            w = m.world_from_files(check_gamez.read_files(Path(tmp)))
+            old_nn, head = len(w['nodes']), w['metadata'].get('node_last_free')
+            st = m.turret_settings(spec)
+            rep_ = m.make_turrets(w, spec, st['shape'], st['slits'], None, None, None, 1, st['at'])
+            rep_['entries'] = m.turrets_text([m.turret_entry(t, st['weapon'], st['fire_rate'], st['fire_limits'])
+                                              for t in rep_['turrets']])
+            out = m.world_to_files(w)
+            js = subprocess.run(['node', '-e', TURRET_RUN, str(HERE / 'web'), tmp, spec], capture_output=True,
+                                text=True, timeout=300)
+            if js.returncode:
+                bad.append(f'c1 {spec}: node failed: {js.stderr.strip()[:300]}')
+                continue
+            j = json.loads(js.stdout)
+            if any(json.loads(out[k]) != json.loads(j['files'][k]) for k in out) or \
+                    json.loads(json.dumps(rep_)) != j['report']:
+                bad.append(f'c1 {spec}: python and the page differ')
+            if not j['packed_back']:
+                bad.append(f'c1 {spec}: the wasm doesn\'t read back what it packed')
+            problems = [p for p in check_gamez.check(out)[0] if p['severity'] != 'note']
+            if problems:
+                bad.append(f'c1 {spec}: the gamez check isn\'t quiet: {problems[:2]}')
+            n = w['nodes']
+            for t in rep_['turrets']:
+                b = next(i for i, x in enumerate(n) if x['name'] == t['building'])
+                for part in ('healthy', 'target', 'centroid'):
+                    own = [c for c in n[b]['child_indices'] if n[c]['name'] == part]
+                    if own and first_found(n, b, part) != own[0]:
+                        bad.append(f'c1 {spec}: the {part} search from {t["building"]} finds another part')
+            i, seen = w['metadata'].get('node_last_free'), set()
+            while 0 <= i < old_nn and i not in seen and m.cls_of(n[i]) == 'Empty':
+                seen.add(i)
+                i = n[i]['parent_indices'][0]
+            if i != len(n) and i < old_nn:
+                bad.append(f'c1 {spec}: the free chain ends at {i}, not past the new nodes ({len(n)})')
+            print(f'c1 {spec}: {len(rep_["turrets"])} guns, {len(n) - old_nn} nodes, chain from {head} '
+                  f'ends at {i}, {len(rep_["changes"])} changes')
+            print(rep_['entries'], end='')
+    return bad
+
+
 def main(argv):
     if '--worlds' in argv:
         k = argv.index('--worlds')
@@ -697,6 +944,14 @@ def main(argv):
         for f in bad:
             print('FAIL', f)
         print('real worlds:', 'all named, python and the page agree' if not bad else f'{len(bad)} failures')
+        return 1 if bad else 0
+    if '--stock-turrets' in argv:
+        k = argv.index('--stock-turrets')
+        game = argv[k + 1] if k + 1 < len(argv) and not argv[k + 1].startswith('--') else str(HERE.parents[1] / 'game' / 'mw3-1.2')
+        bad = stock_turrets(game)
+        for f in bad:
+            print('FAIL', f)
+        print('stock turrets:', 'all passed' if not bad else f'{len(bad)} failed')
         return 1 if bad else 0
     if '--stock' in argv:
         folder = argv[argv.index('--stock') + 1]

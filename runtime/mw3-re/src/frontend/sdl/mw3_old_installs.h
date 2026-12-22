@@ -1,5 +1,5 @@
 #pragma once
-// Old installs no uninstaller points to (ours, 2026-11-29; re-setup-kit docs/plan-old-installs.md): at a player's
+// Old installs no uninstaller points to (ours, 2026-11-29; re-kit docs/plan-old-installs.md): at a player's
 // start, after the settle step has taken an earlier folder's install/, an earlier Setup's folder of MechWarrior 3 that
 // no registration names is cleared of the files we shipped there, each only while its sum is ours (the kit's
 // clear_old_installs; the Setup's ClearOldInstall is the same rule). Only a Setup leaves one, so only Windows finds

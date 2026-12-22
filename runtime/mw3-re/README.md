@@ -48,6 +48,12 @@ Every release's full notes are on the [Releases](../../releases) page, and
 [CHANGES.md](CHANGES.md) lists everything the rebuild changes from the
 original.
 
+**1.13.0 (2026-12-18)** (the full notes are in
+[docs/release-notes-1.13.0.md](docs/release-notes-1.13.0.md)): a lost
+graphics device closes the game and says why, a TURRET PITCH option for
+modders (off by default), a short start screen with the setup keys, and
+finding the game looks in Downloads too.
+
 **1.12.0 (2026-12-09)** (the full notes are in
 [docs/release-notes-1.12.0.md](docs/release-notes-1.12.0.md)): linked fire
 steps past a switched-off weapon, a MOUSE VECTOR option and a LAB DRAG option

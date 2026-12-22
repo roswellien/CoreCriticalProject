@@ -52,6 +52,15 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include <vector>
 
 #include "check.h"
+#include "own_home.h"  // before the archive block's #undef far: its Windows headers use FAR (BT-119)
+// A test's own user folders (the kit's own_home.h, BT-119): refused, nothing written, unless the kit's resolve inside.
+#define OWN_HOME(var, path)                                                                                       \
+  const rekit_test::UserFolders var(path);                                                                        \
+  if (!var.ok()) {                                                                                                \
+    std::printf("  FAILED %s:%d: %s: nothing written\n", __FILE__, __LINE__, var.why().c_str());                 \
+    ++check::failures;                                                                                            \
+    return;                                                                                                       \
+  }
 #if MW3_HAVE_LIBARCHIVE
 #if defined(_WIN32)  // archive_entry.h brings in <windows.h>: none of its macros (max, near, small) past here
 #ifndef NOMINMAX
@@ -60,6 +69,8 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>  // count_server.h's, before <windows.h> and the #undef far below (BT-58)
+#include <ws2tcpip.h>
 #endif
 #include <archive.h>
 #include <archive_entry.h>
@@ -1232,6 +1243,172 @@ TEST(sdl_input_virtual_gamepad_reads_as_directinput_xinput) {
     EXPECT(st.pov[0] == 22500);  // down and left
     in.close(platform::Input::kJoystick);
   }
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
+// BT-26: the tests see SDL's virtual pads only (tests/main.cpp turns the real backends off), whatever is plugged in.
+TEST(sdl_tests_see_virtual_pads_only) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_UpdateJoysticks();
+  int n = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&n);
+  int real = 0;
+  for (int i = 0; i < n; ++i)
+    if (!SDL_IsJoystickVirtual(ids[i])) {
+      const char* name = SDL_GetJoystickNameForID(ids[i]);
+      std::printf("  a real device listed: \"%s\"\n", name ? name : "");
+      ++real;
+    }
+  SDL_free(ids);
+  std::printf("  %d device(s), %d real\n", n, real);
+  EXPECT(real == 0);
+}
+
+// GYRO AIM (BT-26; input.md section 17): a virtual pad with a gyro and an accelerometer at 200 Hz. On, SdlInput turns
+// its sensors on, learns the bias from a second at rest, and gives a one-second turn (0.5 rad/s left, 0.2 up) as 0.5
+// and 0.2 rad, integrated by the samples' own clock (they all arrive at once here). Off, or outside a mission, nothing.
+namespace {
+bool g_gyro_sensors_on = false;
+bool gyro_sensors_enabled(void*, bool on) { return g_gyro_sensors_on = on, true; }
+void gyro_send(SDL_Joystick* v, sdlfe::SdlInput& in, uint64_t& t, int n, float gx, float gy) {
+  for (int i = 0; i < n; ++i, t += 5000000) {
+    const float g[3] = {gx, gy, 0.003f}, a[3] = {0.0f, 9.81f, 0.0f};
+    SDL_SendJoystickVirtualSensorData(v, SDL_SENSOR_ACCEL, t, a, 3);
+    SDL_SendJoystickVirtualSensorData(v, SDL_SENSOR_GYRO, t, g, 3);
+    if (i % 20 == 19) {  // a frame's worth at a time
+      SDL_UpdateJoysticks();
+      SDL_Event e;
+      while (SDL_PollEvent(&e)) in.on_event(e);
+    }
+  }
+}
+}  // namespace
+
+TEST(sdl_input_virtual_pad_gyro_turns_by_its_own_clock) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  const zfix::Options was = zfix::options();
+  zfix::options().fixed = true, zfix::options().gyro_aim = 1;
+  const SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_GYRO, 200.0f}, {SDL_SENSOR_ACCEL, 200.0f}};
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.nsensors = 2, d.sensors = sensors, d.SetSensorsEnabled = gyro_sensors_enabled;
+  d.name = "mw3 test gyro pad";
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  EXPECT(id != 0 && SDL_IsGamepad(id));
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  SDL_Event e;
+  while (SDL_PollEvent(&e)) {
+  }
+  float y = 0, p = 0;
+  {
+    sdlfe::SdlInput in;
+    in.joystick_want = "mw3 test gyro pad";  // this one, never a real pad plugged in beside it
+    bool mission = true;
+    in.in_mission = [&] { return mission; };
+    EXPECT(in.open(platform::Input::kJoystick));
+    in.refresh();
+    std::printf("  gyro: on %d, sensors told %d\n", in.gyro_active(), g_gyro_sensors_on);
+    EXPECT(in.gyro_active() && g_gyro_sensors_on);
+    uint64_t t = 7000000000ull;
+    gyro_send(v, in, t, 240, -0.02f, 0.01f);  // 1.2 s at rest, the bias 0.01 yaw and -0.02 pitch
+    in.gyro_take(&y, &p);
+    EXPECT(in.gyro_filter().calibrated());
+    gyro_send(v, in, t, 200, 0.2f - 0.02f, 0.5f + 0.01f);  // the turn
+    const bool got = in.gyro_take(&y, &p);
+    std::printf("  gyro turn: yaw %.4f, pitch %.4f, %llu samples\n", y, p,
+                static_cast<unsigned long long>(in.gyro_filter().samples()));
+    EXPECT(got && std::fabs(y - 0.5f) < 0.005f && std::fabs(p - 0.2f) < 0.005f);
+    // Outside a mission: the samples dropped.
+    mission = false;
+    in.refresh();
+    gyro_send(v, in, t, 40, 0.0f, 0.5f);
+    EXPECT(!in.gyro_take(&y, &p) && y == 0.0f);
+    mission = true;
+    in.refresh();
+    // Off: the sensors told off and nothing taken.
+    zfix::options().gyro_aim = 0;
+    in.refresh();
+    gyro_send(v, in, t, 40, 0.0f, 0.5f);
+    std::printf("  gyro off: on %d, sensors told %d\n", in.gyro_active(), g_gyro_sensors_on);
+    EXPECT(!in.gyro_active() && !g_gyro_sensors_on && !in.gyro_take(&y, &p));
+    in.close(platform::Input::kJoystick);
+  }
+  zfix::options() = was;
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
+// GYRO PAUSE (BT-167; controls.md, "Ours: GYRO PAUSE"): the same pad, its d-pad up (button 11) bound to
+// CMD_GYRO_PAUSE in the controls setup. Held, the pad's turn adds nothing to the torso's twist; let go, the aim goes
+// on from there (what came in while held is gone). GYRO AIM WHILE HELD: the other way round.
+TEST(sdl_input_virtual_pad_gyro_pause_button_holds_the_aim) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  const zfix::Options was = zfix::options();
+  zfix::options().fixed = true, zfix::options().gyro_aim = 1;
+  const SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_GYRO, 200.0f}, {SDL_SENSOR_ACCEL, 200.0f}};
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.nsensors = 2, d.sensors = sensors, d.SetSensorsEnabled = gyro_sensors_enabled;
+  d.name = "mw3 test gyro pad";
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  SDL_Event e;
+  while (SDL_PollEvent(&e)) {
+  }
+  zin::init(mech3::kCommandCount, "DefaultCmdMap");
+  mech3::controls_setup() = mech3::ControlsSetup{};
+  mech3::controls_set_defaults();
+  const int32_t cmd = mech3::controls_command("CMD_GYRO_PAUSE");
+  float twist[7] = {};
+  {
+    sdlfe::SdlInput in;
+    in.joystick_want = "mw3 test gyro pad";
+    in.in_mission = [] { return true; };
+    platform::Input* di_was = zin::state().di;
+    zin::state().di = &in;
+    EXPECT(zin::joy_init(0) == 1);
+    in.refresh();
+    zin::bind_joy(11, cmd);
+    uint64_t t = 7000000000ull;
+    gyro_send(v, in, t, 240, -0.02f, 0.01f);  // at rest: the bias learned
+    float y = 0, p = 0;
+    in.gyro_take(&y, &p);
+    mech3::PlayerControls c;
+    c.view = 0;
+    // One frame: the button, 0.1 s of the pad turning left at `rate` rad/s, the controls' gyro step; the twist the
+    // gyro left over the frame's own (0 here).
+    auto frame = [&](bool held, float rate) {
+      SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_DPAD_UP, held);
+      SDL_UpdateJoysticks();
+      zin::joy_read(false);
+      gyro_send(v, in, t, 20, -0.02f, rate + 0.01f);
+      c.gyro_unadd();
+      c.gyro_add(0.1f);
+      return c.twist;
+    };
+    twist[0] = frame(false, 0.5f);  // aims
+    twist[1] = frame(true, 0.5f);   // pressed: dropped
+    twist[2] = frame(true, 0.5f);   // held: dropped
+    twist[3] = frame(false, 0.0f);  // let go at rest: nothing saved up from the hold
+    twist[4] = frame(false, 0.5f);  // aims again
+    zfix::options().gyro_aim = 2;   // WHILE HELD
+    twist[5] = frame(false, 0.5f);
+    twist[6] = frame(true, 0.5f);
+    zin::joy_close();
+    zin::state().di = di_was;
+    in.close(platform::Input::kJoystick);
+  }
+  std::printf("  CMD_GYRO_PAUSE %#x; twist: on %.3f, pressed %.3f, held %.3f, let go at rest %.3f, again %.3f; "
+              "while held: up %.3f, down %.3f\n", cmd, twist[0], twist[1], twist[2], twist[3], twist[4], twist[5], twist[6]);
+  EXPECT(cmd == mech3::kGyroPause);
+  EXPECT(std::fabs(twist[0]) > 0.45f && std::fabs(twist[0]) < 0.55f);
+  EXPECT(twist[1] == 0.0f && twist[2] == 0.0f && std::fabs(twist[3]) < 0.02f);
+  EXPECT(std::fabs(twist[4] - twist[0]) < 0.02f);
+  EXPECT(twist[5] == 0.0f && std::fabs(twist[6] - twist[0]) < 0.02f);
+  zfix::options() = was;
   SDL_CloseJoystick(v);
   SDL_DetachVirtualJoystick(id);
 }
@@ -2710,6 +2887,41 @@ TEST(sdl_render_keeps_a_shown_frame) {
   EXPECT(cw == aw && ch == ah && c == a);
   r->drop_frame();
   EXPECT(!r->restore_frame());
+}
+
+// FIX (A), BT-53: a lost graphics device (the probe's fence no longer signalled) is said once, with a reason,
+// and nothing is drawn after it: SDL 3.4's next uniform push would read a null (docs/fixes.md).
+TEST(sdl_render_stops_drawing_once_the_gpu_is_lost) {
+  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return;
+  sdlfe::SdlWindow w;
+  EXPECT(w.init(true));
+  w.create("mw3 lost device test", 640, 480);
+  w.frame_size(640, 480, 640, 480);
+  sdlfe::SdlRender3D* r = w.render();
+  auto frame = [&](uint8_t red) {
+    r->set_viewport(0, 0, 640, 480);
+    r->clear(true, red, 40, 200);
+    r->begin_scene();
+    r->end_scene();
+    r->present();
+  };
+  int said = 0;
+  std::string why;
+  r->on_gpu_lost = [&](const std::string& reason) { ++said, why = reason; };
+  frame(10);
+  std::vector<uint32_t> before, after;
+  int bw = 0, bh = 0, aw = 0, ah = 0;
+  if (!r->read_back(&before, &bw, &bh)) return;  // no GPU on this runner
+  EXPECT(!r->gpu_lost() && said == 0);
+  r->query_fence = [](SDL_GPUDevice*, SDL_GPUFence*) { return false; };
+  frame(250);
+  frame(120);
+  EXPECT(r->gpu_lost());
+  EXPECT(said == 1 && !why.empty());
+  EXPECT(r->read_back(&after, &aw, &ah) && aw == bw && ah == bh);
+  std::printf("lost: said %d (%s), frame kept %d\n", said, why.c_str(), after == before);
+  EXPECT(after == before);
+  r->on_gpu_lost = nullptr;
 }
 
 // A mission's colour clear is off (start_mission): a new back buffer, at the first frame or after
@@ -7419,7 +7631,7 @@ TEST(sdl_program_plain_start_takes_the_copy_the_status_shows) {
   if (!check::failures) fs::remove_all(dir, ec);
 }
 
-// The launcher contract (re-setup-kit's DESIGN.md): --status prints one JSON
+// The launcher contract (re-kit's DESIGN.md): --status prints one JSON
 // line and exits 0 without a window or a log; --setup shows the find screen
 // alone whatever is found, exits 0 once a pick is installed (saved to
 // mw3.cfg), 1 when the player quits it.
@@ -7459,6 +7671,7 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/status_setup";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   for (const char* d : {"/wd", "/wd2", "/wd3", "/wd4", "/disc"}) std::filesystem::create_directories(dir + d, ec);
   auto run = [&](const std::vector<std::string>& args, const std::string& log, int* code) {
     int status = 0;
@@ -7548,7 +7761,8 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   // served with an empty folder (the install would go to ".new" in the working folder) or played with nothing saved.
   {
     const char* had_home = std::getenv("HOME");
-    const std::string old_home = had_home ? had_home : "", home = dir + "/no_folder_home";
+    const char* had_xdg = std::getenv("XDG_DATA_HOME");
+    const std::string old_home = had_home ? had_home : "", old_xdg = had_xdg ? had_xdg : "", home = dir + "/no_folder_home";
 #if defined(__APPLE__)
     const std::string base = home + "/Library/Application Support";
 #else
@@ -7573,7 +7787,8 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
     EXPECT(code == 1 && no_folder.find(fallback + " cannot be made or written") != std::string::npos);
     fs::permissions(home, fs::perms::owner_all, ec);
     unsetenv("MW3_USUAL_FOLDER");
-    unsetenv("XDG_DATA_HOME");
+    if (had_xdg) setenv("XDG_DATA_HOME", old_xdg.c_str(), 1);
+    else unsetenv("XDG_DATA_HOME");
     if (had_home) setenv("HOME", old_home.c_str(), 1);
     else unsetenv("HOME");
   }
@@ -9765,7 +9980,7 @@ TEST(sdl_program_launcher_takes_a_fetched_catalog) {
   if (!check::failures) fs::remove_all(dir, ec);
 }
 
-// A kit game that serves its setup (its status says `"setup": 1`; re-setup-kit's rekit/sdl/setup_serve.h) has its game
+// A kit game that serves its setup (its status says `"setup": 1`; re-kit's rekit/sdl/setup_serve.h) has its game
 // files found and copied in on the launcher's own screens; its own setup window never opens. A stand-in answers.
 TEST(sdl_program_launcher_sets_a_kit_game_up) {
   namespace fs = std::filesystem;
@@ -11040,6 +11255,7 @@ TEST(sdl_program_launcher_plays_the_menus_sounds) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_sounds";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   std::filesystem::create_directories(dir + "/wd", ec);
   const std::string log = dir + "/sounds.log";
   setenv("MW3_LAUNCHER_MUTE", "1", 1);  // played at no volume (the machine may be streaming)
@@ -11314,6 +11530,7 @@ TEST(sdl_program_launcher_starts_pirates_moon) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher pm's caf\xc3\xa9";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   std::filesystem::create_directories(dir + "/wd", ec);
   setenv("MW3_PM_WRITE_DIR", (dir + "/pmwd").c_str(), 1);  // never the player's own
   std::filesystem::path install = std::filesystem::path(MW3_GAME_DIR).parent_path() / "pm";
@@ -11423,6 +11640,7 @@ TEST(sdl_program_launcher_finds_pirates_moon) {
   }
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher finds pm", home = dir + "/home";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   const fs::path wine = fs::path(home) / ".wine/drive_c/Program Files/MicroProse/MechWarrior 3";
   const fs::path bottle = fs::path(home) / "Library/Application Support/CrossOver/Bottles/Games/drive_c/Program Files/MicroProse/MechWarrior 3 Pirate's Moon";
   // MW3's data under a PM name, in the prefix searched first: never taken.
@@ -12387,6 +12605,7 @@ TEST(sdl_program_launcher_game_files_pirates_moon) {
   if (!fs::is_regular_file(cue, ec) || !fs::is_regular_file(game / "pm" / "zbd" / "soundsH.zbd", ec)) return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher pm files";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   const std::string wd = dir + "/wd", usual = dir + "/usual/MechWarrior 3", pmwd = dir + "/usual/Pirate's Moon";
   for (const std::string& d : {wd, usual, dir + "/home"}) fs::create_directories(d, ec);
   std::ofstream(wd + "/mw3.cfg") << "install=" << MW3_GAME_DIR << "\n";
@@ -12685,6 +12904,7 @@ TEST(sdl_program_launcher_game_files_through_the_game) {
   std::error_code ec;
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher files served", wd = dir + "/wd", pmwd = dir + "/pmwd";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   for (const std::string& d : {wd, pmwd, dir + "/disc", dir + "/home"}) fs::create_directories(d, ec);
   auto text = [](const std::string& path) {
     std::ifstream in(path);
@@ -13112,6 +13332,7 @@ TEST(sdl_pm_find_screen_lists_its_copy) {
   if (!fs::is_regular_file(pm / "Mech3.exe", ec)) return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/pm_copies";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   fs::create_directories(dir + "/pmwd", ec), fs::create_directories(dir + "/home", ec);
   std::ofstream(dir + "/pmwd/mw3.cfg") << "install=" << pm.string() << "\n";
   int code = -1;
@@ -13136,6 +13357,7 @@ TEST(sdl_pm_status_checks_its_copy) {
   if (!fs::is_regular_file(game / "Mech3.exe", ec) || !fs::is_regular_file(game / "zbd" / "soundsH.zbd", ec)) return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/pm status checks";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   fs::create_directories(dir + "/home", ec);
   auto copy = [&](const std::string& name, const std::string& gone, const std::string& empty, const std::string& changed) {
     const fs::path to = fs::path(dir) / name;
@@ -13204,6 +13426,7 @@ TEST(sdl_pm_find_screen_game_files) {
     return;
   const std::string dir = std::string(MW3_TEST_TMP) + "/pm find files", wd = dir + "/wd", install = wd + "/install";
   fs::remove_all(dir, ec);
+  OWN_HOME(own, dir + "/home");
   fs::create_directories(wd, ec), fs::create_directories(dir + "/home", ec);
   auto setup = [&](const char* name, std::vector<std::pair<const char*, std::string>> env, int* code) {
     env.push_back({"HOME", dir + "/home"}), env.push_back({"MW3_FIND_INSTALL", "1"}), env.push_back({"MW3_NO_IMPORT", "1"});
@@ -14103,16 +14326,24 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   const fs::path top = fs::path(MW3_TEST_TMP) / "mw3_portable", L = top / "MechWarrior 3", home = top / "home";
   fs::remove_all(top, ec);
   std::vector<std::pair<std::string, std::string>> was;
-  for (const char* n : {"REKIT_PORTABLE_ANY_SYSTEM", "MW3_USUAL_FOLDER", "HOME", "XDG_DATA_HOME", "APPDATA"}) was.push_back({n, std::getenv(n) ? std::getenv(n) : "\x01"});
-  setenv("REKIT_PORTABLE_ANY_SYSTEM", "1", 1), setenv("HOME", home.string().c_str(), 1), setenv("XDG_DATA_HOME", (home / "share").string().c_str(), 1);
+  for (const char* n : {"REKIT_PORTABLE_ANY_SYSTEM", "MW3_USUAL_FOLDER", "HOME", "XDG_DATA_HOME", "APPDATA"})
+    was.push_back({n, std::getenv(n) ? std::getenv(n) : "\x01"});
+  setenv("REKIT_PORTABLE_ANY_SYSTEM", "1", 1), setenv("HOME", home.string().c_str(), 1);
+  setenv("XDG_DATA_HOME", (home / "share").string().c_str(), 1);
+  setenv("APPDATA", (home / "AppData").string().c_str(), 1);  // Windows' user_data_base (BT-58: HOME alone reached the real one)
   unsetenv("MW3_USUAL_FOLDER");
+  auto env_back = [&] {
+    for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+  };
   sdlfe::portable_at_start();  // this binary's own folder, unmarked: off; the test's copy is set below
-#if defined(_WIN32)
-  setenv("APPDATA", home.string().c_str(), 1);
-  const fs::path usual = home / "BattleTech" / "MechWarrior 3";
-#else
   const fs::path usual = fs::path(rekit::user_data_base()) / "BattleTech" / "MechWarrior 3";
-#endif
+  // Nothing is written in a usual folder outside the test's own.
+  EXPECT(usual.string().rfind(home.string(), 0) == 0);
+  if (usual.string().rfind(home.string(), 0) != 0) {
+    std::printf("the usual folder %s is not the test's: nothing written\n", usual.string().c_str());
+    env_back();
+    return;
+  }
   auto put = [&](const fs::path& p, const std::string& text) {
     fs::create_directories(p.parent_path(), ec);
     std::ofstream(p, std::ios::binary) << text;
@@ -14140,7 +14371,7 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   // ignores HOME; a launcher test's break once wrote mw3.cfg into it, 2026-11-30).
   if (dir.rfind(top.string(), 0) != 0) {
     rekit::use_portable(rekit::Portable{});
-    for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+    env_back();
     return;
   }
   for (const char* f : {"pilots/Jose.mw3", "configs/Mad Cat.mw3", "keys/mine.zrd", "settings.reg"}) EXPECT(fs::is_regular_file(L / rekit::kPortableData / f, ec));
@@ -14166,7 +14397,8 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   const fs::path L3 = top / "locked" / "MechWarrior 3", stand_in = top / "usual";
   put(L3 / rekit::kPortableMark, "portable\n");
   fs::create_directories(stand_in, ec);
-  // Windows ignores directory write bits. A file blocks creation of the data directory on every platform.
+  // Ours (#766): Windows ignores directory write bits, and root ignores them on Linux, so a file blocks
+  // creation of the data directory on every platform (upstream drops write bits off Windows).
   put(L3 / rekit::kPortableData, "blocked");
   setenv("MW3_USUAL_FOLDER", stand_in.string().c_str(), 1);
   rekit::use_portable(rekit::portable_mode(L3.string()));
@@ -14178,6 +14410,6 @@ TEST(mw3_portable_start_copies_the_saves_in_once) {
   EXPECT(sdlfe::data_folder_at_start(&dir, false) && sdlfe::portable_start_note().empty());
   fs::permissions(L3, fs::perms::owner_write, fs::perm_options::add, ec);
   rekit::use_portable(rekit::Portable{});
-  for (const auto& [n, v] : was) v == "\x01" ? unsetenv(n.c_str()) : setenv(n.c_str(), v.c_str(), 1);
+  env_back();
   fs::remove_all(top, ec);
 }

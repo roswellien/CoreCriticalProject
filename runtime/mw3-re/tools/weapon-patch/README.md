@@ -25,6 +25,8 @@ Made with AI assistance, by Claude.
 | Antivirus | **may be flagged** | less likely |
 | A turret's `PITCH` | read | ignored |
 | A decimal `FLYOUT_HEALTH` (`FLYOUT_HEALTH_DECIMALS`) | read | read as a whole number, as the original |
+| More than 8 skins for the AI, Instant Action and the lobby (`MORE_SKINS`) | read | 8, as the original |
+| The crash on a critical hit after an arm with hand weapons is lost | fixed | as in the original |
 
 Use the stand-in unless you have a reason not to. Use the patched copy if your antivirus objects, or you want one file
 you can start beside the original.
@@ -47,8 +49,16 @@ start: restore it (below) or take it out of quarantine.
 
 **If the game says `IFORCE2o.dll` was not found,** the stand-in is in the game folder without the original beside it. Put the original `IFORCE2.dll` back, 61,440 bytes, then run `install.cmd`.
 
-To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes five lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
-`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
+To change your rows, edit `weapon-rows.txt` in the game folder with any text editor. Each time the game starts, the stand-in writes seven lines to `weapon-patch.log` beside it: how many weapons it added or why it added none, such as
+`weapon-rows.txt line 3: family is not 0..14`, then whether it reads the turrets' `PITCH`, then whether `ECM_HIDE` is on, then whether `FLYOUT_HEALTH_DECIMALS` is, then whether `FLYOUT_IGNORE_OWN` is, then whether `MORE_SKINS` is, then whether the critical-hit crash fix is in.
+
+**A line in `weapon-patch-settings.txt` it doesn't know** (a setting from a newer version, or a misspelled one; the
+names are in capitals) is skipped, and the log says so before the `ECM_HIDE` line, with its line number:
+`weapon-patch-settings.txt line 13: not a setting this version knows, skipped: MORE_SKINS`. Every other setting still
+applies. A known setting with a bad value (`ECM_HIDE 0`, or a line twice) is off by itself, and its own log line says
+why; the others still apply. Only a file that isn't plain text turns every setting off. Versions before 1.6.1 turned
+off every setting for any line they didn't know or didn't like, so update the patch before adding a new setting's
+line. **Past that, it never stops the game:** a bad row, a missing file or an exe it doesn't recognize means no changes at all, and the game runs as usual.
 
 ### A turret's up and down limits (PITCH)
 
@@ -169,6 +179,68 @@ shots in flight are walked, and the game has a slot for each shot that can be in
 its range over its speed over its time between shots, 0x583880): 164 in the stock 1.2 game. Only with the line set are the calls changed.
 It works on the exes it adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs,
 its log says so and shots hit as in the original. The patched copy doesn't read it.
+
+### More than 8 skins (MORE_SKINS)
+
+A mech's file (`dfn_<mech>.zrd`) can list more than 8 skins, and the mech lab offers them all, but the rest of the
+game stops at 8: a mission's computer mech (its skin number in the mission's `aiv` file) gets the first skin if its
+number is 8 or more, Instant Action puts the player's paint back to the 8th if it's past it, and the multiplayer
+lobby offers 8 colours. With the stand-in installed, one line in `weapon-patch-settings.txt` raises all three to the
+number of skins your mechs have, 9 to 26:
+
+    MORE_SKINS 26
+
+Then an `aiv` skin number from 0 to 25 picks that skin, Instant Action keeps paints up to the 26th, and the lobby
+offers 26 colours (colour N is the mech's Nth skin, as before). A number past a mech's own skins still gives it its
+first skin, as in the original. Instant Action's enemies take the skin before the player's (the last one when the
+player has the first), as the original does with 8, so they can wear any of them and never the player's. Campaign
+lancemates already took the player's paint, whatever it was.
+
+The lobby names its colours from `Mech3Msg.dll`: colours 1 to 8 with the game's own names (messages 3543 to 3550),
+colour 9 on with the messages from 4087 (4087 is colour 9's name, 4088 colour 10's, and so on). To use other
+numbers for colour 9 on, put the first one after the count: `MORE_SKINS 26 5000`. Every name has to be there, or the
+stand-in changes nothing and its log names the first missing one (the original would crash on a missing name). The
+picture beside the list is colour N's `popup_boxN` in `rimage.zbd`; a missing one shows no picture. Up to 8 teams and
+8 players, as before; a new team is named by its colour's letter, A to Z. Everyone in a multiplayer game needs the
+same line, `Mech3Msg.dll` and mech files: nothing checks.
+
+Without the line (the file as installed has it behind a `#`), or without the file, everything stops at 8 as in the
+original. An update adds the line, behind a `#`, to a settings file that lacks it (from the release after v1.5.0;
+with an earlier zip, add it by hand).
+
+How: the `aiv` skin check (0x49fb1c, `cmp eax, 8`) and the lobby's colour list (0x49c3f1, `cmp edi, 8`) take the
+count, and Instant Action's clamp (0x49df0b `cmp eax, 7` and its store at 0x49df13) the count less one. Instant Action's
+enemies' paint (0x49df3e, `(p + 7) & 7`) becomes `p + count - 1`, less the count when that reaches it: the same
+numbers as the original's at 8, in the same 18 bytes, leaving ECX and EDX as it did. The three
+calls that name a colour (the players list 0x498857, the teams list 0x498e26, the colour list 0x49c3d8, each asking
+message 0xdd6 + N) go to the stand-in, which moves N 9 and on to the line's ids and calls the game's own. The rest
+was read to be safe past 8: the colour travels the network as a whole 32-bit number (0x499030, 0x499280, the launch
+record), a mech's skin is checked against its file's count wherever it's used (0x49fb65, 0x414390, the network
+launch), a team's colour is its team number and so a bit of a 32-bit mask, and the first-free colour on joining
+(0x497824) only runs outside team play, where every colour is free, so it always takes 1. It works on the exes it
+adds rows to, with or without weapon rows; on any other, or if any byte it relies on differs, its log says so and
+skins work as in the original. The patched copy doesn't read it.
+
+### The crash on a critical hit after an arm is lost (always on)
+
+The original game can crash under heavy fire, after a mech has lost an arm that carried weapons in its hand. When an arm
+is destroyed, the game destroys its weapons and frees the hand, but the hand's weapons still point at it. A later
+critical hit on a weapon of that mech reads the freed hand, and once Windows has reused that memory the game stops
+with an access violation at `Mech3.exe+0xb0f6f`. 14 of the 19 stock mechs carry weapons in their hands.
+
+From v1.5.0 the stand-in fixes it, always, with no setting: the critical hit passes over a destroyed weapon before it
+reads that weapon's part. The original passes over destroyed weapons a few instructions later anyway, so which weapon
+a critical hit takes is unchanged; only the crash is gone. It changes nothing on disk.
+
+How: Weapons::CriticalPick (0x4b0de0), picking a weapon on one part (the call from 0x460fcb), reads each weapon's part
+(+0x24), its node (+8) and the node's id (+0x28) before its destroyed test (0x4b3010, damage +0x70 against 1.0 at
+0x5c8ff4). The stand-in replaces the 31 bytes from 0x4b0f5e with the same test first, then the same lookup:
+`mov ecx,[esi]; cmp ebx,-1; je 0x4b0f7d; cmp dword [ecx+0x70],0x3f800000; je 0x4b0fe0; mov eax,[ecx+0x24];
+mov eax,[eax+8]; test eax,eax; je 0x4b0fe0; cmp [eax+0x28],ebx; jne 0x4b0fe0`. It does so on any exe at 0x400000 whose
+31 bytes and the code they lead to are as 1.2 has them, even one it adds no rows to; otherwise its log says so and the
+code is as in the original. The exe's self-check (0x4854c0) covers only the mech roster and structure tables, not
+this code. Not covered: a weapon not yet destroyed on a hand whose arm is gone, which happens only if a mech's file
+lists a hand weapon under a part other than its arm or hand (no stock mech does). The patched copy doesn't have it.
 
 ### Building it yourself
 
@@ -299,6 +371,7 @@ changed, where and why (`what-was-changed.txt`, also in the zip):
     python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip texture laser_red.flt my_texture
     python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip copy hvy_gauss.flt railgun.flt
     python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip bullets
+    python tools/weapon-patch/edit_gamez.py gamez.zip -o out.zip turret rbunk
 
 - `look WEAPON`: a weapon's own look. Copies the node its FLYOUT MODEL names (with the nodes under it) under a new name and gives
   the copy's model a texture of its own; the list ends with the line to change in `weapons.json`. A flyout several weapons share
@@ -308,6 +381,7 @@ changed, where and why (`what-was-changed.txt`, also in the zip):
   `--only` takes the numbers to use.
 - `copy NODE NEW_NAME`: the node and everything under it, with no parent (like the weapon nodes the game finds by name).
 - `bullets`: the machine gun's tracer, one point of light, becomes the thin streak of the autocannon's (found by name).
+- `turret BUILDING`: invisible guns on a building, below (Making a building shoot).
 
 Each run first says which of the game's worlds (c1, c2, c3, c4, c4b, t1) the gamez is from, at the top of the list:
 "This is c4's gamez (stock or edited from it). Put the result back in the c4 folder." Every world has its own node and
@@ -341,6 +415,102 @@ page's wasm (`--extra FILE=WORLD` adds an edited one).
 `test_gamez_page.py` runs the page itself in a headless Chrome on t1, files dropped and chosen as a modder does: after
 "Start over" the page must be as a fresh one (no files, no edits) and the next download the bytes a fresh page gives,
 also when the world dropped before it already held an edit.
+The turrets: `test_gamez_edit.py` has made-up buildings (slits, a full circle, two firepoints, several buildings by the
+start of their names, each refusal; the building's own healthy, target and centroid still found first), and
+`--stock-turrets [GAME]` runs the ready-made settings on c1 with both twins, the check and a wasm round trip.
+`test_turret_edit.py --only-add` adds guns to a made-up and the game's `reader.zbd` (names that start each other
+refused). `test_gamez_page.py --turrets` makes the edits on the page and compares both downloads with the code's.
+`test_turret_load.py` has the rebuild load c1m1 with the bunkers' guns (`mission_c1_bunker_turrets_headless`): each gun a
+turret with its own parts, centroid and target, the free slots intact, and the guns of a destroyed bunker quiet.
+
+### Making a building shoot (turrets)
+
+The page can give a building guns that fire while it stands and go quiet when it is destroyed. It is made for c1's
+bunkers (`rbunk01` to `rbunk03`) and c1m4's naval laser towers (`lastower01` and `lastower02`), and works on other
+buildings too. Two files change: the world's `gamez.zbd` (the guns) and the game's `reader.zbd` (the list of turrets).
+Keep a copy of both before you start.
+
+1. In the world edit, drop the world's `gamez.zbd` (for the bunkers and towers, the one in the game's `zbd/c1` folder).
+2. Under "What to do", pick **Make a building shoot (a turret)**.
+3. In **Building**, type or pick the building. `rbunk` does all three bunkers; `rbunk01` only the first. The list shows
+   the ready-made ones first; picking one fills in everything below.
+4. Check the settings, change them if you like, and press **Make this edit**:
+   - **Guns:** *one gun turning all the way round* (the towers) or *one gun per slit* (the bunkers).
+   - **The slit table** (one gun per slit): a row per slit. *Facing* is the way the slit looks, in degrees: 0 is the
+     building's -z side, -90 its +x side, 90 its -x side, 180 its +z side (x and z as in `nodes.json`). *Turns* is how far
+     the gun turns either side of that. *Height* and *Out* say where the gun sits: meters up from the ground and out from
+     the building's middle, just outside the wall so it can see out. **Add a slit** adds a row; **Remove** takes one away.
+   - **Weapon**, **Seconds between shots** and **Burst and pause**: what it fires, as `weapons.json` names it, and how
+     often.
+5. Press **Download the edited gamez.zbd**, rename it to `gamez.zbd` and put it in the world's folder.
+6. Under **Last step: the guns in aiTurrets.zrd**, drop the game's `reader.zbd` (the one in the `zbd` folder itself, not
+   in `c1`). The page adds the guns to it and downloads it; put it in the `zbd` folder in place of the old one. Nothing
+   else in it changes. (Or download `turrets.txt` and add its lines to the `TURRET` list in `aiTurrets.zrd` yourself.)
+
+The ready-made settings:
+
+- **The bunkers:** a machine gun at each of the three slits, 3.4 m up, each turning 30 degrees either side. The bunker's
+  model has three slits painted on it (the faces with the dark band); the other three faces are sloped armor.
+- **The towers:** one ER large laser at the tip of the arm, 56 m up, turning all the way round.
+
+What to know:
+
+- **The gun can't be shot.** It has no model; you destroy the building, and its guns go quiet.
+- **Each gun is a turret of its own**, and the game aims one turret a frame, so many guns make every turret in the
+  mission react a little slower. The page makes at most 9 guns on one building.
+- **Do it once per building.** A building that already has guns from the page is refused: start again from the files
+  you kept.
+- The page refuses, changing nothing and saying why, a building with no `healthy` part right under it (the game shuts
+  the guns down when that part goes), a name used by more than one node, and a name too long for its guns' names.
+- The guns are built only from what the game's own turrets use (no new kind of part or setting), so the original game,
+  with or without the weapons patch, reads them as it reads its own.
+
+`edit_gamez.py turret` does the same: `--shape circle|slits`, `--slit YAW,ARC,HEIGHT,OUT` (once per slit), `--at X,Y,Z`,
+`--weapon`, `--fire-rate`, `--fire-limits BURST,PAUSE`, `--detection-range`, `--firepoints 2`. Its zip holds `turrets.txt`.
+How the guns are put together, and why that way: `docs/vehicles.md`, Turrets on a building.
+
+### Moving a mech's joints and firepoints (mechlib)
+
+For a mech replacement, the page can move a node in a mech's model: an elbow, a knee, a shoulder, a foot's pivot, the
+torso's pivot or a firepoint, to where the new model needs it. Keep a copy of `mechlib.zbd` before you start.
+
+1. Under **Move a mech's joints and firepoints**, drop the game's `zbd/mechlib.zbd`.
+2. Choose the mech. Its model shows as a tree: each node's place in its parent's frame, in meters (+x the mech's right,
+   +y up, -z forward), and where it sits in the whole mech standing at rest.
+3. Click a node. A joint is the pivot of the part below it: the elbow is the hand's (`lhand`), the knee the calf's
+   (`lcalf`), the shoulder the arm's (`larm`).
+4. Give the move **by** an amount or **to the place**, and how:
+   - **with everything under it**: the node moves with its model and the nodes under it;
+   - **only the pivot**: the point it turns about moves, and its model and the nodes under it move back by the same
+     amount, so nothing is seen to move. This is the one for putting an elbow or knee where a new model bends.
+5. Press **Move**. Each move shows what changed, in the full model and the low-detail one. Make as many as you like,
+   then **Download mechlib.zbd** and put it in the `zbd` folder in place of the old one.
+
+What to know:
+
+- **The same move is made in the low-detail model** (`mech_<mech>_1`), which the game shows far off. It has no toes;
+  the page says what it skipped there.
+- **Knees bend where you put them.** The game measures the thigh and calf from the model when the mech is built and
+  bends the knee so the foot lands where the walk puts it. Legs much longer or shorter than before straighten or fold
+  deeper with the game's own walks; the page warns when a leg changes by more than a quarter.
+- **The walk places the hip and the feet**, so moving them changes the mech at rest. The foot's place still sets the
+  calf's length, and its sideways place (x) sets the stance width; the hip's height sets how deep the mech crouches
+  when its file gives no crouch height.
+- **Firepoints stay under their part.** The game reads them from the full model only, in their part's frame. The page
+  never moves a node to another parent.
+- **Shots hit what you see.** Where a mech can be hit moves with the models; a pivot-only move changes neither. The
+  line between front and rear torso hits is centred on the torso's pivot, so a pivot-only move of `torso` moves it;
+  moving `torso_polys` doesn't.
+- **Every player in a multiplayer game needs the same `mechlib.zbd`.** Nothing compares it, and each machine draws and
+  hits mechs with its own.
+- The page refuses, changing nothing and saying why: a node that isn't there or whose name is used twice, the model's
+  top, a move over 100 m, a thigh or calf shorter than 5 cm, a scaled node's pivot, and a firepoint that isn't directly
+  under a part.
+
+`edit_mechlib.py mechlib.zip tree MECH` lists the tree; `edit_mechlib.py mechlib.zip -o out.zip move MECH NODE --by
+X,Y,Z` (or `--to X,Y,Z`, `--pivot-only`, `--dfn dfn_<mech>.zrd.json` to check its firepoints too) does a move on
+`unzbd mw mechlib`'s zip, for `rezbd mw mechlib`. What the game does with a node's place, with its addresses:
+`docs/mechlib.md`, Moving a node.
 
 ### Checking a mech (dfn_<mech>.zrd)
 
@@ -603,6 +773,32 @@ As of 2026-11-05:
   relied-on byte that differs leaves the frame as in the original. 28 deliberate breaks were all caught. In the
   rebuild, before the fix, a Mad Cat's LRM20s ran into their own salvo 0.7 to 8 m out of the launcher. Seen in a real
   game on 2026-12-14 by the player who reported it: the fix confirmed.
+- **The critical-hit crash fix (2026-12-19), in the emulator with the built DLL:** the 31 bytes at 0x4b0f5e become
+  the new ones, nothing else in the exe changes, and the code pages go back to read-and-execute. CriticalPick's part
+  loop, run from 0x4b0f5e on made-up weapons for parts 2, 3, 9, 7, 0 and any part, takes on the same weapons as the
+  unpatched exe's; with destroyed weapons whose part is freed (nothing mapped there), the unpatched exe crashes and the
+  fixed one passes them over. Any one of the 31 bytes, or of the 23 it relies on past them, that differs leaves the
+  code as in the original, with the weapons still added; on an exe whose weapon table differs the fix is in all the
+  same; on a small image, an exe loaded elsewhere and Pirate's Moon's, it is not. 12 deliberate breaks were all caught,
+  the four that change the new bytes by the loop runs too. Not yet run on a real game.
+- **The settings file's lines (2026-12-20, 1.6.1), in the emulator with the built DLL:** a modder's real file
+  (the ECM notes, then `ECM_HIDE 400`, `FLYOUT_HEALTH_DECIMALS`, `FLYOUT_IGNORE_OWN` and `MORE_SKINS 20`) turned
+  every setting off with 1.5.0's released DLL (its log: line 13 is not a setting it knows), and keeps all four on
+  with 1.6.0's and this one. With words it doesn't know before, between and after the settings, a long word, and
+  eleven of them, every setting is on, and the log names each skipped line (the first 8, then how many more). A bad
+  value of one setting (a bad `ECM_HIDE` before a good one or another bad one, `ECM_HIDE` twice, `MORE_SKINS 30`,
+  or one bad line of each) turns off only that one, with its first bad line and why; a NUL in the file still turns
+  all off. 8 deliberate breaks were all caught.
+- **MORE_SKINS (2026-12-19), in the emulator with the built DLL:** with the line and every name in a made-up
+  `Mech3Msg.dll`, the four counts and the three calls change, and nothing else in the exe does. The exe's own code
+  run: the `aiv` check takes skin numbers up to the count less one, Instant Action keeps paints up to the count less
+  one (more, put back to it; below 0, to 0) and gives its enemies the paint before the player's for every paint,
+  the colour list holds every colour with its name's id and number, and
+  the two lists name colours 1 to 8 with the game's ids and 9 on with the line's, for 9, 12 (at 5000) and 26 skins.
+  Without the line each stops at 8 as the original. A bad line, a missing name (skin 3, 17 or 26), the shipped
+  `Mech3Msg.dll`, and any of the 74 bytes it relies on that differs leave the skins as in the original, the weapons
+  still added. 24 deliberate breaks were all caught. With a copy of a modder's real message ids, `MORE_SKINS 26` is
+  in and names colours 9 to 26 from 4087 to 4104. Not yet run on a real game.
 - **On a real game, the patched copy with the plain PPC** (Windows 11 with DDrawCompat): on the official exe with a mounted disc image, and on a NOCD exe with
   ZipperFixup 0.1.1's DLL, the PPC is in the lab, last in the list, at 7 tons and 3 slots. It saves, reloads and fires.
 - **On a real game, the stand-in with the plain PPC:** on the same two exes, 38 weapons, and the PPC fits, saves, reloads and fires. A bad row leaves the game running as usual with a clear
@@ -636,8 +832,13 @@ As of 2026-11-05:
     python tools/weapon-patch/test_gamez_check.py
     python tools/weapon-patch/test_gamez_edit.py
     python tools/weapon-patch/test_gamez_zbd.py --game GAME --unzbd P --rezbd P --weapons weapons.zrd.json
+    python tools/weapon-patch/test_gamez_zbd.py --mechlib --game GAME --unzbd P --rezbd P
+    python tools/weapon-patch/test_mechlib_edit.py [--page]
+    python tools/weapon-patch/test_mechlib_load.py
     python tools/weapon-patch/test_gamez_page.py --game GAME
-    python tools/weapon-patch/test_turret_edit.py [--game GAME --unzbd P --rezbd P]
+    python tools/weapon-patch/test_turret_edit.py [--game GAME --unzbd P --rezbd P] [--only-add]
+    python tools/weapon-patch/test_gamez_page.py --game GAME --turrets
+    python tools/weapon-patch/test_turret_load.py --game GAME --build BUILD
     python tools/weapon-patch/test_mech_check.py
     python tools/weapon-patch/test_stock_diff.py
 

@@ -5,11 +5,14 @@ definitions through the game's own reader and turn limits, against the limits 0x
 the settings file, and the sensors' five contact calls run through the stand-in with made-up mechs. Then its
 refusals, the installer, and breaks of the source, rebuilt each. Then FLYOUT_HEALTH_DECIMALS: the weapon reader's
 FLYOUT_HEALTH load run on made-up values, with the line and without. Then FLYOUT_IGNORE_OWN: the shot frame's two
-redirected calls run on made-up definitions and shots.
+redirected calls run on made-up definitions and shots. Then MORE_SKINS: the settings line, the names checked in a made-up
+Mech3Msg.dll, and the AI's cap, Instant Action's clamp, the lobby's colour list and its three names run. Then the
+critical-hit crash fix: CriticalPick's part loop run on
+made-up weapons, against the unpatched exe's.
 
     python tools/weapon-patch/test_proxy.py [--base OTHER.exe] [--breaks WORD]
 
---breaks WORD runs only the breaks whose name holds WORD (the ones for the code that changed).
+--breaks WORD runs only the breaks whose name holds WORD, or any of WORD,WORD (the ones for the code that changed).
 
 Needs what test_weapon_patch.py needs, and mingw (i686-w64-mingw32-gcc). Everything built goes in a temporary folder
 under build/ and is deleted.
@@ -28,7 +31,7 @@ sys.path.insert(0, str(HERE))
 import proxy_install as pi  # noqa: E402
 import test_weapon_patch as t  # noqa: E402
 from original import STACK_TOP  # noqa: E402
-from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UcError  # noqa: E402
+from unicorn import UC_HOOK_CODE, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UcError  # noqa: E402
 from unicorn.x86_const import (UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX,  # noqa: E402
                                UC_X86_REG_EDI, UC_X86_REG_EDX, UC_X86_REG_EFLAGS, UC_X86_REG_EIP, UC_X86_REG_ESI,
                                UC_X86_REG_ESP)
@@ -78,6 +81,18 @@ class Proxied(t.Machine):
             self.prot[page] = RX
         self.before = cpu.read(TEXT[0], TEXT[1])
         self.load(dll)
+        # The critical-hit line, written last, is kept apart: check_crit and unchanged() check it and its range.
+        self.crit_log, cut = None, self.log.rfind(CRIT_PREFIX)
+        if cut >= 0 and self.log[cut - 2:cut] in (b'', b'\r\n'):
+            self.crit_log, self.log = self.log[cut:].removesuffix(b'\r\n'), self.log[:cut]
+        # And the settings file's skipped lines, written before ECM's: check_settings checks them.
+        keep = self.log.split(b'\r\n')
+        self.skipped = [x for x in keep if x.startswith(SKIP_PREFIX)]
+        self.log = b'\r\n'.join(x for x in keep if not x.startswith(SKIP_PREFIX))
+        # So is MORE_SKINS's, written just before it: check_skins checks it and its sites.
+        self.skins_log, cut = None, self.log.rfind(SKINS_PREFIX)
+        if cut >= 0 and self.log[cut - 2:cut] in (b'', b'\r\n'):
+            self.skins_log, self.log = self.log[cut:].removesuffix(b'\r\n'), self.log[:cut]
 
     def load(self, dll):
         cpu = self.cpu
@@ -175,17 +190,32 @@ class Proxied(t.Machine):
         return self.cpu.read(TEXT[0], TEXT[1])
 
     def changed(self):
-        return [i + TEXT[0] for i, (x, y) in enumerate(zip(self.before, self.after())) if x != y]
+        """Each changed code byte, outside the critical-hit range."""
+        return [i + TEXT[0] for i, (x, y) in enumerate(zip(self.before, self.after())) if x != y
+                and i + TEXT[0] not in CRIT_REL and i + TEXT[0] not in SKIN_REL]
+
+    def skin_bytes(self):
+        return {a: self.cpu.read(a, 1)[0] for a in sorted(SKIN_REL)}
+
+    def crit_state(self):
+        """The critical-hit line and range: 'on', 'off', or what they hold."""
+        got = (self.crit_log, self.cpu.read(CRIT_SITE, CRIT_LEN))
+        if got == (CRIT_ON_LINE, CRIT_NEW):
+            return 'on'
+        old = self.before[CRIT_SITE - TEXT[0]:CRIT_SITE - TEXT[0] + CRIT_LEN]
+        return 'off' if got == (CRIT_OFF_LINE, old) else repr((got[0], got[1].hex()))
 
     def text_perms(self):
         return {(s, e, p) for s, e, p in self.cpu.uc.mem_regions() if s < TEXT[0] + TEXT[1] and e >= TEXT[0]
                 and not (s == t.IMAGE_BASE and e < TEXT[0])}
 
 
-def unchanged(m, what, want_log, turrets=False):
+def unchanged(m, what, want_log, turrets=False, crit=True):
     """No weapons added. turrets: the exe is one the stand-in knows, so the turret call is redirected all the same
-    and the log has the turrets' line after the weapons'; else nothing changes and the log is one line."""
+    and the log has the turrets' line after the weapons'; else nothing changes and the log is one line. crit: the
+    critical-hit fix is in all the same; else it says no changes."""
     out = t.fails(f'{what}: DllMain', m.main_result, 1)
+    out += t.fails(f'{what}: the critical-hit fix', m.crit_state(), 'on' if crit else 'off')
     changed = [a for a in m.changed() if not (turrets and a in TURRET_REL)]
     if changed:
         out.append(f'{what}: the exe changed at {changed[0]:#x}')
@@ -318,8 +348,8 @@ def check_refusals(base_bytes, dll):
     def small(cpu):
         pe = struct.unpack('<I', cpu.read(t.IMAGE_BASE + 0x3c, 4))[0]
         cpu.u32(t.IMAGE_BASE + pe + 80, 0x1000)
-    out += unchanged(Proxied(base_bytes, dll, [PPC], edit=small), 'a small image', 'not an exe')
-    out += unchanged(Proxied(base_bytes, dll, [PPC], base=0x500000), 'loaded elsewhere', 'not an exe')
+    out += unchanged(Proxied(base_bytes, dll, [PPC], edit=small), 'a small image', 'not an exe', crit=False)
+    out += unchanged(Proxied(base_bytes, dll, [PPC], base=0x500000), 'loaded elsewhere', 'not an exe', crit=False)
     return out
 
 
@@ -328,7 +358,7 @@ def check_exes(dll):
     out = unchanged(Proxied(pw.build(t.OFFICIAL, [PPC]), dll, [PPC]), 'an on-disk patched exe', 'not an exe')
     pm = ROOT / 'game' / 'pm' / 'Mech3.exe'
     if pm.is_file():
-        out += unchanged(Proxied(pm.read_bytes(), dll, [PPC], exe='pm'), "Pirate's Moon's exe", 'not an exe')
+        out += unchanged(Proxied(pm.read_bytes(), dll, [PPC], exe='pm'), "Pirate's Moon's exe", 'not an exe', crit=False)
     return out
 
 
@@ -645,8 +675,7 @@ def check_ecm(base_bytes, dll):
     refusals = {
         'an empty file': (b'', 'as in the original: no ECM_HIDE line'),
         'only comments': (b'# ECM_HIDE 400\n\n  # nothing\n', 'as in the original: no ECM_HIDE line'),
-        'a word it doesn\'t know': (b'ECM_HIDE 400\nBAP_RANGE 10\n', 'no changes: weapon-patch-settings.txt line 2'),
-        'lower case': (b'ecm_hide 400\n', 'not a setting it knows'),
+        'lower case': (b'ecm_hide 400\n', 'as in the original: no ECM_HIDE line'),
         'no number': (b'ECM_HIDE\n', 'wants ECM_HIDE and a number'),
         'two numbers': (b'ECM_HIDE 400 500\n', 'wants ECM_HIDE and a number'),
         '0 metres': (b'ECM_HIDE 0\n', 'not 1 to 50000'),
@@ -799,9 +828,7 @@ def check_flyout(base_bytes, dll):
         'with a number': (b'FLYOUT_HEALTH_DECIMALS 1\n', 'no changes: weapon-patch-settings.txt line 1'),
         'with a word': (b'FLYOUT_HEALTH_DECIMALS on\n', 'wants FLYOUT_HEALTH_DECIMALS alone'),
         'twice': (b'FLYOUT_HEALTH_DECIMALS\nFLYOUT_HEALTH_DECIMALS\n', 'there twice'),
-        'lower case': (b'flyout_health_decimals\n', 'not a setting it knows'),
-        'a bad ECM_HIDE beside it': (b'FLYOUT_HEALTH_DECIMALS\nECM_HIDE 0\n', 'line 2'),
-        'a word it doesn\'t know': (b'FLYOUT_HEALTH_DECIMALS\nBAP_RANGE 10\n', 'not a setting it knows'),
+        'lower case': (b'flyout_health_decimals\n', 'as in the original: no FLYOUT_HEALTH_DECIMALS line'),
     }
     for what, (text, want) in refusals.items():
         m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
@@ -1132,9 +1159,7 @@ def check_own(base_bytes, dll):
         'with a number': (b'FLYOUT_IGNORE_OWN 1\n', 'no changes: weapon-patch-settings.txt line 1'),
         'with a word': (b'FLYOUT_IGNORE_OWN yes\n', 'wants FLYOUT_IGNORE_OWN alone'),
         'twice': (b'FLYOUT_IGNORE_OWN\nFLYOUT_IGNORE_OWN\n', 'there twice'),
-        'lower case': (b'flyout_ignore_own\n', 'not a setting it knows'),
-        'a bad ECM_HIDE beside it': (b'FLYOUT_IGNORE_OWN\nECM_HIDE 0\n', 'line 2'),
-        'a word it doesn\'t know': (b'FLYOUT_IGNORE_OWN\nBAP_RANGE 10\n', 'FLYOUT_IGNORE_OWN)'),
+        'lower case': (b'flyout_ignore_own\n', 'as in the original: no FLYOUT_IGNORE_OWN line'),
     }
     for what, (text, want) in refusals.items():
         m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text})
@@ -1209,8 +1234,412 @@ def check_own(base_bytes, dll):
     return out
 
 
+# ---- MORE_SKINS (iforce2_proxy.c, MORE_SKINS; README, more skins) ----
+
+SKINS_PREFIX = pi.MARKER + b': MORE_SKINS: '
+SKIN_IMM = {0x49fb1e: 'count', 0x49df0d: 'count - 1', 0x49df16: 'count - 1', 0x49c3f3: 'count'}
+SKIN_CALLS = (0x498857, 0x498e26, 0x49c3d8)
+SKIN_REL = frozenset({0x49fb1e, 0x49df0d, 0x49c3f3, *range(0x49df16, 0x49df1a), *range(0x49df3e, 0x49df50),
+                      *(c + i for c in SKIN_CALLS for i in range(1, 5))})
+SKIN_SITE_BYTES = (*range(0x49fb1c, 0x49fb21), *range(0x49df0b, 0x49df0e), *range(0x49df13, 0x49df1a), *range(0x49df3e, 0x49df53),
+                   *range(0x49c3f1, 0x49c3f6), *range(0x498851, 0x49885c), *range(0x498e18, 0x498e1e),
+                   *range(0x498e26, 0x498e2b), *range(0x49c3d2, 0x49c3dd))
+STOCK_NAMES = list(range(0xdd7, 0xddf))  # skins 1..8: GUNMETAL .. SPECTRE
+NAME_TEXT = 0x5e3000  # what the stubbed 0x576040 answers: a string the exe has, never written
+
+
+def skins_line(text):
+    return SKINS_PREFIX + text.encode()
+
+
+def msg_blocks(dll):
+    """A Mech3Msg.dll's message blocks, [(low id, high id)]."""
+    pe = struct.unpack_from('<I', dll, 0x3c)[0]
+    table = pe + 24 + struct.unpack_from('<H', dll, pe + 20)[0]
+    for i in range(struct.unpack_from('<H', dll, pe + 6)[0]):
+        if dll[table + i * 40:table + i * 40 + 5] == b'.rsrc':
+            va, raw = struct.unpack_from('<I', dll, table + i * 40 + 12)[0], struct.unpack_from('<I', dll, table + i * 40 + 20)[0]
+
+    def entry(d, want=None):
+        for j in range(sum(struct.unpack_from('<HH', dll, d + 12))):
+            ident, off = struct.unpack_from('<II', dll, d + 16 + j * 8)
+            if want is None or ident == want:
+                return off
+    e = entry(raw, 11)
+    e = entry(raw + (e & 0x7fffffff))
+    e = entry(raw + (e & 0x7fffffff))
+    data = struct.unpack_from('<I', dll, raw + e)[0] - va + raw
+    return [struct.unpack_from('<II', dll, data + 4 + i * 12) for i in range(struct.unpack_from('<I', dll, data)[0])]
+
+
+def made_msg_dll(add=(), drop=()):
+    """A Mech3Msg.dll that is only what the stand-in reads: the shipped one's message blocks, with the ids in add
+    and without those in drop. Its texts are never read."""
+    ids = sorted((set().union(*(range(lo, hi + 1) for lo, hi in msg_blocks(MSG_DLL))) | set(add)) - set(drop))
+    blocks = []
+    for i in ids:
+        if blocks and blocks[-1][1] == i - 1:
+            blocks[-1][1] = i
+        else:
+            blocks.append([i, i])
+    va, raw = 0x1000, 0x200
+    rsrc = bytearray(0x58)
+    struct.pack_into('<HH', rsrc, 12, 0, 1)
+    struct.pack_into('<II', rsrc, 16, 11, 0x80000018)
+    struct.pack_into('<HH', rsrc, 0x18 + 12, 0, 1)
+    struct.pack_into('<II', rsrc, 0x18 + 16, 1, 0x80000030)
+    struct.pack_into('<HH', rsrc, 0x30 + 12, 0, 1)
+    struct.pack_into('<II', rsrc, 0x30 + 16, 1033, 0x48)
+    table = struct.pack('<I', len(blocks)) + b''.join(struct.pack('<III', lo, hi, 0) for lo, hi in blocks)
+    struct.pack_into('<II', rsrc, 0x48, va + 0x58, len(table))
+    rsrc += table
+    head = bytearray(raw)
+    head[:2], head[0x3c:0x40] = b'MZ', struct.pack('<I', 0x40)
+    head[0x40:0x44] = b'PE\0\0'
+    struct.pack_into('<HH', head, 0x44, 0x14c, 1)
+    struct.pack_into('<H', head, 0x44 + 16, 0xe0)
+    sec = 0x40 + 24 + 0xe0
+    head[sec:sec + 8] = b'.rsrc\0\0\0'
+    struct.pack_into('<IIII', head, sec + 8, len(rsrc), va, len(rsrc), raw)
+    return bytes(head + rsrc)
+
+
+THEIRS = list(range(4087, 4087 + 18))  # skins 9..26 at the default ids, as a mod's file has them
+NAMES26 = made_msg_dll(THEIRS)
+
+
+def stub_names(m):
+    """0x576040 recording each id asked (ECX); 0x49bd10 answering every skin free; 0x48bac0 recording each item."""
+    if not hasattr(m, 'names'):  # one stub each per machine
+        m.cpu.stub_function(0x576040, lambda c: m.names.append(c.ecx) or NAME_TEXT)
+        m.cpu.stub_function(0x49bd10, lambda c: 0, pop_bytes=8)
+        m.cpu.stub_function(0x48bac0, lambda c: m.items.append((c.arg(0), c.arg(1))) or 0, pop_bytes=8)
+    m.names, m.items = [], []
+
+
+def run_from(m, start, until, regs, count=10_000):
+    """The exe's code from start to until with these registers and a stack; returns its problems."""
+    esp = STACK_TOP - 0x3000
+    keep = {UC_X86_REG_EBX: 0x2468ace, UC_X86_REG_EDI: 0x7654321, UC_X86_REG_EBP: STACK_TOP - 0x1000,
+            UC_X86_REG_ESI: 0x1234567, UC_X86_REG_EDX: 0x13579bd, **regs}
+    for r, v in keep.items():
+        m.cpu.uc.reg_write(r, v & 0xffffffff)
+    m.cpu.uc.reg_write(UC_X86_REG_ESP, esp)
+    m.cpu.uc.emu_start(start, until, count=count)
+    out = []
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != until:
+        out.append(f'did not reach {until:#x}')
+    if m.cpu.uc.reg_read(UC_X86_REG_ESP) != esp:
+        out.append('the stack moved')
+    return out
+
+
+def ai_takes(m, v):
+    """Whether the aiv skin check (0x49fb1c) lets skin number v through."""
+    m.cpu.uc.reg_write(UC_X86_REG_EAX, v)
+    m.cpu.uc.emu_start(0x49fb1c, 0, count=2)
+    return {0x49fb21: True, 0x49fb8f: False}.get(m.cpu.uc.reg_read(UC_X86_REG_EIP), 'lost')
+
+
+def ia_paint(m, p):
+    """Instant Action's clamp (0x49df0b): the player's paint it keeps."""
+    ebp = STACK_TOP - 0x1000
+    m.cpu.u32(ebp - 0x30, 0xdeadbeef)
+    m.cpu.uc.reg_write(UC_X86_REG_EAX, p & 0xffffffff)
+    m.cpu.uc.reg_write(UC_X86_REG_EBP, ebp)
+    hooks = [m.cpu.uc.hook_add(UC_HOOK_CODE, lambda uc, a, size, user: uc.emu_stop(), begin=x, end=x)
+             for x in (0x49df27, 0x49df3e)]
+    try:
+        m.cpu.uc.emu_start(0x49df0b, 0, count=20)
+    finally:
+        for h in hooks:
+            m.cpu.uc.hook_del(h)
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) not in (0x49df27, 0x49df3e):
+        return 'lost'
+    return struct.unpack('<i', m.cpu.read(ebp - 0x30, 4))[0]
+
+
+def enemy_paint(m, p):
+    """Instant Action's enemies' paint (0x49df3e..0x49df53) for the player's clamped paint p, and whether ECX holds
+    the mission's mech count [edi+0x7c] and EDX 0 after it, as the original leaves them."""
+    ebp, edi = STACK_TOP - 0x1000, m.new(0x100)
+    m.cpu.u32(edi + 0x7c, 0x31)
+    m.cpu.u32(ebp - 0x64, 0xdeadbeef)
+    for r, v in ((UC_X86_REG_EAX, p), (UC_X86_REG_EBP, ebp), (UC_X86_REG_EDI, edi), (UC_X86_REG_EDX, 0x5555)):
+        m.cpu.uc.reg_write(r, v)
+    m.cpu.uc.emu_start(0x49df3e, 0x49df53, count=20)
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != 0x49df53:
+        return 'lost'
+    regs = (m.cpu.uc.reg_read(UC_X86_REG_ECX), m.cpu.uc.reg_read(UC_X86_REG_EDX))
+    return struct.unpack('<i', m.cpu.read(ebp - 0x64, 4))[0] if regs == (0x31, 0) else f'registers {regs}'
+
+
+def skin_list(m):
+    """The colour list (0x49c3bc..0x49c3f6) with every skin free: [(its name's id, its value)]."""
+    stub_names(m)
+    problems = run_from(m, 0x49c3bc, 0x49c3f6, {UC_X86_REG_EDI: 0, UC_X86_REG_EBX: m.new(0x12000),
+                                                UC_X86_REG_EBP: m.new(0x400)})
+    if problems or len(m.names) != len(m.items):
+        return problems or ['names and items differ']
+    return [(n, v) for n, (_, v) in zip(m.names, m.items)]
+
+
+def list_names(m, skins):
+    """The players list's (0x498851) and the teams list's (0x498e18) name for each skin: the ids asked."""
+    stub_names(m)
+    out = []
+    for n in skins:
+        out += run_from(m, 0x498851, 0x49885c, {UC_X86_REG_ECX: n})
+        out += run_from(m, 0x498e18, 0x498e2b, {UC_X86_REG_ESI: n})
+    return out or m.names
+
+
+def check_skins(base_bytes, dll):
+    out = []
+    plain = Proxied(base_bytes, dll, [PPC])
+    out += t.fails('no settings: the line', plain.skins_log, skins_line('as in the original: no weapon-patch-settings.txt it can read'))
+    stock_bytes = plain.skin_bytes()
+    out += t.fails('no settings: the sites', [hex(a) for a in SKIN_REL if plain.cpu.read(a, 1) != base_bytes[a - 0x400c00:a - 0x400c00 + 1]], [])
+    refusals = {
+        'no line': (b'ECM_HIDE 400\n', 'as in the original: no MORE_SKINS line'),
+        'behind a #': (b'# MORE_SKINS 26\n', 'as in the original: no MORE_SKINS line'),
+        'no count': (b'MORE_SKINS\n', 'wants MORE_SKINS, a number of skins'),
+        '8 skins': (b'MORE_SKINS 8\n', 'not 9 to 26 skins'),
+        '27 skins': (b'MORE_SKINS 27\n', 'not 9 to 26 skins'),
+        'a word': (b'MORE_SKINS many\n', 'not 9 to 26 skins'),
+        'id 0': (b'MORE_SKINS 26 0\n', "skin 9's name is not 1 to 65535"),
+        'ids past 65535': (b'MORE_SKINS 26 65519\n', "skin 9's name is not 1 to 65535"),
+        'an id word': (b'MORE_SKINS 26 x\n', "skin 9's name is not 1 to 65535"),
+        'four words': (b'MORE_SKINS 26 4087 1\n', 'wants MORE_SKINS'),
+        'twice': (b'MORE_SKINS 26\nMORE_SKINS 26\n', 'there twice'),
+        'lower case': (b'more_skins 26\n', 'as in the original: no MORE_SKINS line'),
+        'the shipped DLL': (b'MORE_SKINS 26\n', 'no changes: Mech3Msg.dll has no name for skin 9'),
+    }
+    for what, (text, want) in refusals.items():
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text, 'Mech3Msg.dll': NAMES26 if what != 'the shipped DLL' else MSG_DLL})
+        if not m.skins_log or want.encode() not in m.skins_log:
+            out.append(f'{what}: the line says {m.skins_log!r}, wanted {want!r}')
+        out += t.fails(f'{what}: the sites', m.skin_bytes(), stock_bytes)
+    for what, drop, n in (('no name for skin 17', [4095], 17), ('no name for skin 26', [4104], 26),
+                          ('no name for skin 3', [0xdd9], 3)):
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: b'MORE_SKINS 26\n', 'Mech3Msg.dll': made_msg_dll(THEIRS, drop)})
+        out += t.fails(f'{what}: the line', m.skins_log, skins_line(f'no changes: Mech3Msg.dll has no name for skin {n}'))
+        out += t.fails(f'{what}: the sites', m.skin_bytes(), stock_bytes)
+    # On: the bytes, then each changed piece of code run.
+    for what, text, msg, count, ids in (
+            ('26 skins', b'MORE_SKINS 26\n', NAMES26, 26, STOCK_NAMES + THEIRS),
+            ('9 skins', b'MORE_SKINS 9\n', made_msg_dll([4087]), 9, STOCK_NAMES + [4087]),
+            ('12 skins at 5000', b'  MORE_SKINS\t12   5000 # mine\r\n', made_msg_dll(range(5000, 5004)), 12,
+             STOCK_NAMES + list(range(5000, 5004)))):
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text, 'Mech3Msg.dll': msg})
+        out += t.fails(f'{what}: the line', m.skins_log, skins_line(f'skins for the AI, Instant Action and the lobby: {count}'))
+        out += t.fails(f'{what}: the others', m.log.split(b'\r\n')[0], pi.MARKER + b': weapons in the lab: 38')
+        got = {a: m.cpu.read(a, 4 if a == 0x49df16 else 1) for a in SKIN_IMM}
+        want = {a: (count - (v != 'count')).to_bytes(4 if a == 0x49df16 else 1, 'little') for a, v in SKIN_IMM.items()}
+        out += t.fails(f'{what}: the counts', got, want)
+        to = [(c + 5 + struct.unpack('<i', m.cpu.read(c + 1, 4))[0]) & 0xffffffff for c in SKIN_CALLS]
+        if not all(m.dll_base <= x < m.dll_end for x in to) or len(set(to)) != 1:
+            out.append(f'{what}: the name calls go to {[hex(x) for x in to]}')
+        out += protections(m, what)
+        out += t.fails(f'{what}: the AI', [ai_takes(m, v) for v in (1, 7, 8, count - 1, count, 40)],
+                       [True, True, True, True, False, False])
+        out += t.fails(f'{what}: Instant Action', [ia_paint(m, p) for p in (0, 7, 8, count - 1, count, 99, -1)],
+                       [0, 7, 8, count - 1, count - 1, count - 1, 0])
+        out += t.fails(f'{what}: Instant Action\'s enemies', [enemy_paint(m, p) for p in range(count)],
+                       [(p + count - 1) % count for p in range(count)])
+        out += t.fails(f'{what}: the colour list', skin_list(m), [(ids[i], i + 1) for i in range(count)])
+        out += t.fails(f'{what}: the lists\' names', list_names(m, range(1, count + 1)),
+                       [x for i in ids for x in (i, i)])
+    # As the original without the line: eight of each.
+    out += t.fails('no line: the AI', [ai_takes(plain, v) for v in (7, 8)], [True, False])
+    out += t.fails('no line: Instant Action', [ia_paint(plain, p) for p in (7, 8, -1)], [7, 7, 0])
+    out += t.fails('no line: Instant Action\'s enemies', [enemy_paint(plain, p) for p in range(8)], [7, 0, 1, 2, 3, 4, 5, 6])
+    out += t.fails('no line: the colour list', skin_list(plain), [(STOCK_NAMES[i], i + 1) for i in range(8)])
+    out += t.fails('no line: the lists\' names', list_names(plain, (1, 8, 9)), [0xdd7, 0xdd7, 0xdde, 0xdde, 0xddf, 0xddf])
+    # Any one byte the hook relies on different: the skins left alone, the rest as usual.
+    for site in SKIN_SITE_BYTES:
+        def edit(cpu, site=site):
+            cpu.write(site, bytes([cpu.read(site, 1)[0] ^ 1]))
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: b'MORE_SKINS 26\n', 'Mech3Msg.dll': NAMES26}, edit=edit)
+        what = f'MORE_SKINS site {site:#x} different'
+        out += t.fails(f'{what}: the line', m.skins_log, skins_line("no changes: the skin code differs from Mech3.exe 1.2's"))
+        if [a for a in SKIN_REL if m.cpu.read(a, 1) != m.before[a - TEXT[0]:a - TEXT[0] + 1]]:
+            out.append(f'{what}: a site changed')
+        out += t.fails(f'{what}: the weapons', m.log.split(b'\r\n')[0], pi.MARKER + b': weapons in the lab: 38')
+    return out
+
+
+# ---- the settings file's lines (iforce2_proxy.c, parse_settings; README, the settings file) ----
+
+SKIP_PREFIX = pi.MARKER + b': weapon-patch-settings.txt'
+
+
+def skip_line(n, word):
+    return SKIP_PREFIX + f' line {n}: not a setting this version knows, skipped: {word}'.encode()
+
+
+def settings_state(m):
+    """Each setting's log line after its name, and whether its code is the stand-in's."""
+    lines = m.log.split(b'\r\n')
+    return {'ECM': (lines[2], ecm_hooked(m) == ['stand-in'] * 5), 'FLYOUT_HEALTH': (lines[3], flyout_hooked(m) == 'stand-in'),
+            'FLYOUT_IGNORE_OWN': (lines[4], own_hooked(m) == 'stand-in'), 'MORE_SKINS': (m.skins_log, ai_takes(m, 19) is True)}
+
+
+def check_settings(base_bytes, dll):
+    out = []
+    on = {'ECM': (ecm_line('a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres: 400'), True),
+          'FLYOUT_HEALTH': (FLYOUT_ON_LINE, True), 'FLYOUT_IGNORE_OWN': (own_line("a shooter's shots don't hit its own shootable shots"), True),
+          'MORE_SKINS': (skins_line('skins for the AI, Instant Action and the lobby: 20'), True)}
+    names = made_msg_dll(THEIRS)
+    # A modder's file as reported: the ECM notes, then the four settings, MORE_SKINS last.
+    shipped = (HERE / 'package' / 'weapon-patch-settings.txt').read_bytes()
+    notes = shipped[:shipped.index(b'# ECM_HIDE 400')].replace(b'\n', b'\r\n')
+    cases = (
+        ('a modder\'s file', notes + b'ECM_HIDE 400\r\nFLYOUT_HEALTH_DECIMALS\r\nFLYOUT_IGNORE_OWN\r\nMORE_SKINS 20\r\n', on, []),
+        ('words it doesn\'t know between', b'ECM_HIDE 400\nBAP_RANGE 10\nFLYOUT_HEALTH_DECIMALS\n  more_skins 26 # mine\n'
+         b'FLYOUT_IGNORE_OWN\nMORE_SKINS 20\nSKINS_GALORE\n', on,
+         [skip_line(2, 'BAP_RANGE'), skip_line(4, 'more_skins'), skip_line(7, 'SKINS_GALORE')]),
+        ('a word it doesn\'t know first', b'NEW_SETTING 1 2 3\nECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20',
+         on, [skip_line(1, 'NEW_SETTING')]),
+        ('a long word', b'ECM_HIDE 400\n' + b'X' * 40 + b'\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n', on,
+         [skip_line(2, 'X' * 32 + '...')]),
+        ('a bad ECM_HIDE, then a good one', b'ECM_HIDE 0\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\nECM_HIDE 400\n',
+         {**on, 'ECM': (ecm_line('no changes: weapon-patch-settings.txt line 1: ECM_HIDE is not 1 to 50000 metres'), False)}, []),
+        ('a bad ECM_HIDE, then another', b'ECM_HIDE 0\nFLYOUT_HEALTH_DECIMALS\nECM_HIDE\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n',
+         {**on, 'ECM': (ecm_line('no changes: weapon-patch-settings.txt line 1: ECM_HIDE is not 1 to 50000 metres'), False)}, []),
+        ('ECM_HIDE twice', b'ECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nECM_HIDE 500\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n',
+         {**on, 'ECM': (ecm_line('no changes: weapon-patch-settings.txt line 3: ECM_HIDE is there twice'), False)}, []),
+        ('a bad MORE_SKINS beside the rest', b'ECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 30\n',
+         {**on, 'MORE_SKINS': (skins_line('no changes: weapon-patch-settings.txt line 4: MORE_SKINS is not 9 to 26 skins'), False)}, []),
+        ('a bad line of each', b'ECM_HIDE x\nFLYOUT_HEALTH_DECIMALS 1\nFLYOUT_IGNORE_OWN yes\nMORE_SKINS\nBAP_RANGE 10\n',
+         {'ECM': (ecm_line('no changes: weapon-patch-settings.txt line 1: ECM_HIDE is not 1 to 50000 metres'), False),
+          'FLYOUT_HEALTH': (flyout_line('no changes: weapon-patch-settings.txt line 2: wants FLYOUT_HEALTH_DECIMALS alone'), False),
+          'FLYOUT_IGNORE_OWN': (own_line('no changes: weapon-patch-settings.txt line 3: wants FLYOUT_IGNORE_OWN alone'), False),
+          'MORE_SKINS': (skins_line('no changes: weapon-patch-settings.txt line 4: wants MORE_SKINS, a number of skins and maybe a message id'), False)},
+         [skip_line(5, 'BAP_RANGE')]),
+        ('a NUL turns all off', b'ECM_HIDE 400\nBAP_RANGE 10\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n\0',
+         {k: (v[0].split(b': ')[0] + b': ' + v[0].split(b': ')[1] + b': no changes: weapon-patch-settings.txt line: a character that is not plain text', False)
+          for k, v in on.items()}, []),
+    )
+    for what, text, want, skipped in cases:
+        m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: text, 'Mech3Msg.dll': names})
+        out += t.fails(f'{what}: the weapons', m.log.split(b'\r\n')[0], pi.MARKER + b': weapons in the lab: 38')
+        out += t.fails(f'{what}: the settings', settings_state(m), want)
+        out += t.fails(f'{what}: the lines skipped', m.skipped, skipped)
+        out += t.fails(f'{what}: the log\'s length', len(m.log.split(b'\r\n')), 6)
+    many = b''.join(f'WORD_{i}\n'.encode() for i in range(11)) + b'ECM_HIDE 400\nFLYOUT_HEALTH_DECIMALS\nFLYOUT_IGNORE_OWN\nMORE_SKINS 20\n'
+    m = Proxied(base_bytes, dll, [PPC], files={SETTINGS: many, 'Mech3Msg.dll': names})
+    out += t.fails('eleven words: the settings', settings_state(m), on)
+    out += t.fails('eleven words: the lines skipped', m.skipped, [skip_line(i + 1, f'WORD_{i}') for i in range(8)]
+                   + [SKIP_PREFIX + b': more lines that are no setting skipped: 3'])
+    return out
+
+
+# ---- the critical-hit crash (iforce2_proxy.c, critical hits; README, the crash fix) ----
+
+CRIT_SITE, CRIT_LEN = 0x4b0f5e, 31
+CRIT_OLD = bytes.fromhex('83fbff74188b0e8b41248b400885c074058b4028eb0383c8ff3bc375658b0e')
+CRIT_NEW = bytes.fromhex('8b0e83fbff7418817970000080 3f74728b41248b400885c074683958287563'.replace(' ', ''))
+CRIT_REL = frozenset(range(CRIT_SITE, CRIT_SITE + CRIT_LEN))
+# Each byte past the range the new bytes rely on: call 0x4b3010 and fcomp [1.0], the next weapon, 0x4b3010, 1.0.
+CRIT_SITES = (*range(0x4b0f7d, 0x4b0f88), *range(0x4b0fe0, 0x4b0fe4), *range(0x4b3010, 0x4b3014),
+              *range(0x5c8ff4, 0x5c8ff8))
+CRIT_PICKED, CRIT_NEXT, CRIT_DONE = 0x4b0f9c, 0x4b0fe0, 0x4b0ff1  # a weapon taken on; the next one; the loop's end
+CRIT_PREFIX = pi.MARKER + b': critical hits: '
+CRIT_ON_LINE = CRIT_PREFIX + b'a destroyed weapon is passed over before its part is read (the crash fix)'
+CRIT_OFF_LINE = CRIT_PREFIX + b"no changes: the code differs from Mech3.exe 1.2's"
+FREED = 0xdead0000  # a hand's part after Arm::destroy: nothing mapped there
+
+
+def crit_weapons(m, specs):
+    """A weapon list (+0x24 the count, +0x40 the weapons) of made-up weapons, each (part, destroyed): part a node
+    id, 'freed' (the part freed) or 'no node'."""
+    w = m.new(0x40 + 4 * len(specs))
+    m.cpu.u32(w + 0x24, len(specs))
+    for i, (part, destroyed) in enumerate(specs):
+        weapon = m.new(0x80)
+        m.cpu.u32(w + 0x40 + 4 * i, weapon)
+        m.cpu.u32(weapon + 0x70, f2u(1.0 if destroyed else 0.25))
+        if part == 'freed':
+            m.cpu.u32(weapon + 0x24, FREED)
+            continue
+        p = m.new(0x10)
+        m.cpu.u32(weapon + 0x24, p)
+        if part != 'no node':
+            node = m.new(0x30)
+            m.cpu.u32(p + 8, node)
+            m.cpu.u32(node + 0x28, part & 0xffffffff)
+    return w
+
+
+def run_part_loop(m, specs, part):
+    """CriticalPick's loop from 0x4b0f5e for one part id (-1: any): the indexes of the weapons it takes on, or
+    'crashed' when it reads memory that isn't there."""
+    w = crit_weapons(m, specs)
+    esp = STACK_TOP - 0x2000
+    m.cpu.u32(esp + 0x18, w)
+    for r, v in ((UC_X86_REG_ESP, esp), (UC_X86_REG_EBX, part & 0xffffffff), (UC_X86_REG_ESI, w + 0x40),
+                 (UC_X86_REG_EDI, 0), (UC_X86_REG_EBP, 0)):
+        m.cpu.uc.reg_write(r, v)
+    picked = []
+
+    def take(uc, address, size, user):
+        picked.append(uc.reg_read(UC_X86_REG_EDI))
+        uc.reg_write(UC_X86_REG_EIP, CRIT_NEXT)
+    hook = m.cpu.uc.hook_add(UC_HOOK_CODE, take, begin=CRIT_PICKED, end=CRIT_PICKED)
+    try:
+        m.cpu.uc.emu_start(CRIT_SITE, CRIT_DONE, count=100_000)
+    except UcError:
+        return 'crashed'
+    finally:
+        m.cpu.uc.hook_del(hook)
+    if m.cpu.uc.reg_read(UC_X86_REG_EIP) != CRIT_DONE or m.cpu.uc.reg_read(UC_X86_REG_EDI) != len(specs):
+        return 'lost its way'
+    return picked
+
+
+ARM = [(2, False), (3, False), (2, True), ('no node', False), (9, False), (2, False)]  # no freed part
+GONE = [(2, False), ('freed', True), (3, False), ('freed', True), (2, False)]  # hand weapons of a lost arm
+
+
+def check_crit(base_bytes, dll):
+    out = []
+    m = Proxied(base_bytes, dll, [PPC])
+    out += t.fails('the critical-hit fix', m.crit_state(), 'on')
+    out += t.fails('the critical-hit line is the last', m.log.endswith(OWN_NONE_LINE + b'\r\n'), True)
+    out += protections(m, 'the critical-hit fix')
+    plain = t.Machine(base_bytes)
+    # As the original wherever it doesn't crash: every part id, any part, with and without a weapon destroyed.
+    for part in (2, 3, 9, 7, 0, -1):
+        out += t.fails(f'no freed part, part {part}', run_part_loop(m, ARM, part), run_part_loop(plain, ARM, part))
+    out += t.fails('a freed part, any part, as the original', run_part_loop(m, GONE, -1), run_part_loop(plain, GONE, -1))
+    out += t.fails('no freed part, part 2', run_part_loop(m, ARM, 2), [0, 5])
+    out += t.fails('no freed part, any part', run_part_loop(m, ARM, -1), [0, 1, 3, 4, 5])
+    # The crash: a part named, and a destroyed hand weapon's freed part read. The fix passes it over.
+    out += t.fails('the original with a freed part', run_part_loop(plain, GONE, 2), 'crashed')
+    out += t.fails('a freed part, part 2', run_part_loop(m, GONE, 2), [0, 4])
+    out += t.fails('a freed part, part 3', run_part_loop(m, GONE, 3), [2])
+    out += t.fails('a freed part, any part', run_part_loop(m, GONE, -1), [0, 2, 4])
+    # Any one byte it relies on different: the range left alone, the rest as usual.
+    for site in (*sorted(CRIT_REL), *CRIT_SITES):
+        def edit(cpu, site=site):
+            cpu.write(site, bytes([cpu.read(site, 1)[0] ^ 1]))
+        e = Proxied(base_bytes, dll, [PPC], edit=edit)
+        what = f'critical-hit site {site:#x} different'
+        out += t.fails(f'{what}: the fix', e.crit_state(), 'off')
+        out += t.fails(f'{what}: the weapons', e.log.split(b'\r\n')[0], pi.MARKER + b': weapons in the lab: 38')
+    # An exe the rest leaves alone, the weapon table differing: the fix is in all the same.
+    def table(cpu):
+        cpu.write(0x48490f, bytes([cpu.read(0x48490f, 1)[0] ^ 1]))
+    out += unchanged(Proxied(base_bytes, dll, [PPC], edit=table), 'the table different', 'not an exe')
+    return out
+
+
 def suite(base_bytes, dll):
     out = check_exports(dll)
+    out += check_skins(base_bytes, dll)
+    out += check_settings(base_bytes, dll)
+    out += check_crit(base_bytes, dll)
     out += check_turrets(base_bytes, dll)
     out += check_ecm(base_bytes, dll)
     out += check_flyout(base_bytes, dll)
@@ -1242,7 +1671,7 @@ BREAKS = COUNT_BREAKS + [
     ('code left writable', 'if (!VirtualProtect((void*)(ULONG_PTR)at[i], size[i], prot, &unused)) {', 'if (0) {'),
     ('no protection change', 'if (!VirtualProtect((void*)(ULONG_PTR)at[i], size[i], PAGE_EXECUTE_READWRITE, &prot)) break;', 'prot = 0;'),
     ('the table left writable', 'if (!VirtualProtect(table, size, PAGE_READONLY, &prot)) {', 'if (0) {'),
-    ('any exe taken', 'if (!known_exe()) {', 'if (0) {'),
+    ('any exe taken', 'if (known_exe()) {', 'if (1) {'),
     ('one site unchecked', 'if (at32(REFS[i].at) != TABLE + REFS[i].offset) return 0;', 'if (i && at32(REFS[i].at) != TABLE + REFS[i].offset) return 0;'),
     ('the image size unchecked', '|| nt->OptionalHeader.SizeOfImage < TABLE + OLD_ROWS * ROW - IMAGE', ''),
     ('family unchecked', '|| row->family > MAX_FAMILY', ''),
@@ -1288,9 +1717,16 @@ BREAKS = COUNT_BREAKS + [
     ('ECM: no team check', 'return team && (', 'return ('),
     ("ECM: the game's call not made", 'return ((ContactFn)CONTACT_MAKE)(record, seen, offset, d2, in_sight);', 'return NULL;'),
     ('ECM: an argument changed', '(record, seen, offset, d2, in_sight);', '(record, seen, offset, d2, in_sight & 0xff);'),
-    ('ECM: twice taken', 'if (*metres) return "ECM_HIDE is there twice";', ''),
-    ('ECM: the range unchecked', ' || *metres > MAX_ECM_HIDE', ''),
-    ('ECM: any word taken', 'if (!same(words[0], "ECM_HIDE"))\n      return "not a setting it knows (ECM_HIDE, FLYOUT_HEALTH_DECIMALS, FLYOUT_IGNORE_OWN)";', ''),
+    ('ECM: twice taken', 'if (st->metres) return "ECM_HIDE is there twice";', ''),
+    ('ECM: the range unchecked', ' || v > MAX_ECM_HIDE', ''),
+    ('SETTINGS: an unknown word turns all off', '      skip_line(st, st->line, words[0]);\n      continue;', '      return "not a setting it knows";'),
+    ('SETTINGS: an unknown word not logged', 'if (++st->skipped <= MAX_SKIPPED_LOGGED)', 'if (++st->skipped > 1000)'),
+    ('SETTINGS: its line number lost', 'skip_line(st, st->line, words[0]);', 'skip_line(st, 0, words[0]);'),
+    ('SETTINGS: a long word not cut', 'word[i] && i < 32;', 'word[i] && i < 40;'),
+    ('SETTINGS: the rest not counted', '  if (st->skipped > MAX_SKIPPED_LOGGED)\n', '  if (0)\n'),
+    ('SETTINGS: a bad value turns all off', 'st->why[k] = why, st->why_line[k] = st->line;', 'return why;'),
+    ('SETTINGS: a later refusal kept', '    if (st->why[k]) continue;\n', ''),
+    ('SETTINGS: case ignored', 'for (k = 0; k < SET_COUNT && !same(words[0], names[k]); k++) {', 'for (k = 0; k < SET_COUNT && !same_name(words[0], names[k]); k++) {'),
     ('ECM: the line lost', 'log_line("ECM: a mech carrying ECM is hidden from its enemies beyond ECM_HIDE metres:", metres, NULL);', ''),
     ('ECM left out', '  apply_ecm(&st);\n', '\n'),
     ('FLYOUT: the hook not put in', 'if (!write_sites(at, value, sizes, 3)) {', 'if (0) {'),
@@ -1303,10 +1739,10 @@ BREAKS = COUNT_BREAKS + [
     ('FLYOUT: the model not loaded', '"movl 0x100(%ebx), %eax\\n\\t"', '"xorl %eax, %eax\\n\\t"'),
     ('FLYOUT: no nops after the call', 'value[2] = 0x90909090u;', 'value[2] = 0x9090900cu;'),
     ('FLYOUT: the call misaimed', '(FLYOUT_SITE + 5);', '(FLYOUT_SITE + 4);'),
-    ('FLYOUT: twice taken', 'if (*decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";', ''),
+    ('FLYOUT: twice taken', 'if (st->decimals) return "FLYOUT_HEALTH_DECIMALS is there twice";', ''),
     ('FLYOUT: a value taken', 'if (n != 1) return "wants FLYOUT_HEALTH_DECIMALS alone";', ''),
     ('FLYOUT: on without the line', 'if (!st->decimals) {', 'if (0) {'),
-    ('FLYOUT: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_HEALTH: no changes', '  if (0) {\n    log_line("FLYOUT_HEALTH: no changes'),
+    ('FLYOUT: on with a bad file', '  if ((why = refused(st, SET_DECIMALS, &line))) {', '  if ((why = refused(st, SET_DECIMALS, &line)) && 0) {'),
     ('FLYOUT: the line lost', 'log_line("FLYOUT_HEALTH: a decimal is read as a decimal (FLYOUT_HEALTH_DECIMALS)", 0, NULL);', ''),
     ('FLYOUT left out', '  apply_flyout(&st);\n', '\n'),
     ('OWN: the hook not put in', 'if (!write_sites(at, value, sizes, 2)) {', 'if (0) {'),
@@ -1332,19 +1768,57 @@ BREAKS = COUNT_BREAKS + [
     ('OWN: no walk limit', 'if (++walked > MAX_WALK) return;', '++walked;'),
     ('OWN: past its room', 'if (g_hidden_n == MAX_HIDDEN) return 0;', 'if (g_hidden_n == MAX_HIDDEN + 8) return 0;'),
     ('OWN: no null node check', ' || !*(BYTE**)(q + 0xc)) continue;', ') continue;'),
-    ('OWN: twice taken', 'if (*own) return "FLYOUT_IGNORE_OWN is there twice";', ''),
+    ('OWN: twice taken', 'if (st->own) return "FLYOUT_IGNORE_OWN is there twice";', ''),
     ('OWN: a value taken', 'if (n != 1) return "wants FLYOUT_IGNORE_OWN alone";', ''),
     ('OWN: on without the line', 'if (!st->own) {', 'if (0) {'),
-    ('OWN: on with a bad file', '  if (st->bad) {\n    log_line("FLYOUT_IGNORE_OWN: no changes', '  if (0) {\n    log_line("FLYOUT_IGNORE_OWN: no changes'),
+    ('OWN: on with a bad file', '  if ((why = refused(st, SET_OWN, &line))) {', '  if ((why = refused(st, SET_OWN, &line)) && 0) {'),
     ('OWN: the line lost', 'log_line("FLYOUT_IGNORE_OWN: a shooter\'s shots don\'t hit its own shootable shots", 0, NULL);', ''),
     ('OWN left out', '  apply_own(&st);\n', '\n'),
+    ('SKINS left out', '    apply_skins(&st);\n', ''),
+    ('SKINS: the sites unchecked', 'if (!skin_sites()) {', 'if (0) {'),
+    ('SKINS: the last site unchecked', '    {0x49c3d2, 11, {0x8d, 0x8e, 0xd6, 0x0d, 0x00, 0x00, 0xe8, 0x63, 0x9c, 0x0d, 0x00}},  // lea ecx, [esi+0xdd6]; call\n', ''),
+    ('SKINS: the names unchecked', 'if (found == 0) {', 'if (0) {'),
+    ('SKINS: names 1..8 not the game\'s', 'i < 8 ? SKIN_FIRST_ID + i', 'i < 7 ? SKIN_FIRST_ID + i'),
+    ('SKINS: the AI one short', 'value[0] = st->skins;', 'value[0] = st->skins - 1;'),
+    ('SKINS: Instant Action past the last', 'value[1] = st->skins - 1;', 'value[1] = st->skins;'),
+    ('SKINS: Instant Action\'s store left at 7', 'value[2] = st->skins - 1;', 'value[2] = 7;'),
+    ('SKINS: the list left at 8', 'value[3] = st->skins;', 'value[3] = 8;'),
+    ('SKINS: enemies left at 8', 'enemy[2] = (BYTE)(st->skins - 1);', 'enemy[2] = 7;'),
+    ('SKINS: enemies not wrapped', 'enemy[8] = enemy[13] = (BYTE)st->skins;', 'enemy[8] = enemy[13] = 0x7f;'),
+    ('SKINS: enemy bytes unchecked', '    {0x49df49, 10, {0x83, 0xe0, 0x07, 0x33, 0xc2, 0x2b, 0xc2, 0x89, 0x45, 0x9c}},', ''),
+    ('SKINS: an enemy byte not written', 'for (; i < ENEMY_LEN; i++, n++)', 'for (; i < ENEMY_LEN - 1; i++, n++)'),
+    ('SKINS: a name call missed', ', 0x49c3d8u};', '};'),
+    ('SKINS: skin 9 not moved', '"cmpl $0xddf, %ecx\\n\\t"', '"cmpl $0xde0, %ecx\\n\\t"'),
+    ('SKINS: the names one off', 'g_skin_shift = st->skin9 - (SKIN_FIRST_ID + 8);', 'g_skin_shift = st->skin9 - (SKIN_FIRST_ID + 7);'),
+    ('SKINS: 27 taken', '#define MAX_SKINS 26u', '#define MAX_SKINS 27u'),
+    ('SKINS: 8 taken', 'v < MIN_SKINS', 'v < 8'),
+    ('SKINS: on with a bad file', '  if ((why = refused(st, SET_SKINS, &line))) {', '  if ((why = refused(st, SET_SKINS, &line)) && 0) {'),
+    ('SKINS: on without the line', 'if (!st->skins) {', 'if (0) {'),
+    ('SKINS: the id range unchecked', ' || id + (v - MIN_SKINS) > 0xffffu', ''),
+    ('SKINS: four words taken', 'if (n < 2 || n > 3) return', 'if (n < 2) return'),
+    ('SKINS: twice taken', 'if (st->skins) return "MORE_SKINS is there twice";', ''),
+    ('SKINS: the line lost', 'log_line("MORE_SKINS: skins for the AI, Instant Action and the lobby:", st->skins, NULL);', ''),
+    ('CRIT left out', '  apply_crit();\n', '\n'),
+    ('CRIT: only with an exe it knows', '    apply_skins(&st);\n  } else {\n    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2\'s)", 0, NULL);\n  }\n  apply_crit();',
+     '    apply_skins(&st);\n    apply_crit();\n  } else {\n    log_line("no changes: not an exe it knows (each patch site differs from Mech3.exe 1.2\'s)", 0, NULL);\n  }'),
+    ('CRIT: the bytes unchecked', 'if (!crit_sites()) {', 'if (0) {'),
+    ('CRIT: the last old byte unchecked', 'for (i = 0; i < CRIT_LEN; i++)\n    if (at8', 'for (i = 0; i + 1 < CRIT_LEN; i++)\n    if (at8'),
+    ('CRIT: 1.0 unchecked', '    {0x5c8ff4, 4, {0x00, 0x00, 0x80, 0x3f}},', ''),
+    ('CRIT: the image unchecked', 'if ((ULONG_PTR)dos != IMAGE || dos->e_magic != IMAGE_DOS_SIGNATURE || (DWORD)dos->e_lfanew > 0x1000) return 0;\n  nt = (const IMAGE_NT_HEADERS32*)((const BYTE*)dos + dos->e_lfanew);\n  if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage < CRIT_END - IMAGE) return 0;\n  for (i = 0; i < CRIT_LEN',
+     '(void)nt;\n  for (i = 0; i < CRIT_LEN'),
+    ('CRIT: the destroyed test left out', '0x80, 0x3f, 0x74, 0x72, 0x8b', '0x80, 0x3f, 0x90, 0x90, 0x8b'),
+    ('CRIT: a destroyed weapon taken', '0x80, 0x3f, 0x74, 0x72, 0x8b', '0x80, 0x3f, 0x74, 0x2e, 0x8b'),
+    ('CRIT: no node taken as a match', '0x85, 0xc0, 0x74, 0x68, 0x39', '0x85, 0xc0, 0x74, 0x05, 0x39'),
+    ('CRIT: any part taken', '0x39, 0x58, 0x28, 0x75, 0x63}', '0x39, 0x58, 0x28, 0x90, 0x90}'),
+    ('CRIT: the last byte not written', 'for (; i < CRIT_LEN; i++, n++)', 'for (; i + 1 < CRIT_LEN; i++, n++)'),
+    ('CRIT: the line lost', 'log_line("critical hits: a destroyed weapon is passed over before its part is read (the crash fix)", 0, NULL);', ''),
 ]
 
 
 def breaks(folder, base_bytes, word=None):
     source = (HERE / 'proxy' / 'iforce2_proxy.c').read_text()
     missed = []
-    chosen = [b for b in BREAKS if word is None or word in b[0]]
+    chosen = [b for b in BREAKS if word is None or any(w in b[0] for w in word.split(','))]
     for what, old, new in chosen:
         if old not in source:
             missed.append(f'{what}: its text is gone')

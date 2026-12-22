@@ -623,7 +623,7 @@ void tell_game_watched(bool watching) {
 
 // ---- Copies installed without the launcher (2026-11-24) ----
 
-// A game's id in its --status (re-setup-kit's contract), where known: a stand-in for a stamp an AppImage hides; the
+// A game's id in its --status (re-kit's contract), where known: a stand-in for a stamp an AppImage hides; the
 // launcher's --with names the needed games by it (b5).
 const char* kit_id(u::Game g) {
   switch (g) {

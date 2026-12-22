@@ -243,6 +243,8 @@ void mouse_integrate();                // 0x0051b910
 // Ours (BT-50, docs/fixed-clock.md): the mouse as the next read would leave it (its place, its scaled motion), from
 // the host's motion so far (platform::Input::mouse_pending), nothing read or changed. False: none.
 bool mouse_preview(MouseInfo* out);
+bool gyro_take(float* yaw, float* pitch);  // ours (GYRO AIM, BT-26): the host's (platform::Input::gyro_take)
+void gyro_drop();
 int32_t mouse_copy(MouseInfo* out);    // 0x0051ba60: the last read's result
 void mouse_reset();                    // 0x0051ba80
 uint32_t set_mode(uint32_t mode);      // 0x0051bae0: the old one

@@ -13,6 +13,7 @@
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/options.h"
 #include "gamez/zutil/zutl_reg.h"
+#include "upgrades/messages/messages.h"
 
 namespace mech3 {
 
@@ -173,6 +174,7 @@ const DefaultGroup kDefaults[] = {
         {0x70, 0x8a2, 0x29, 0x0, 0, 0, "CMD_MESSAGE_TOGGLE"},
     }},
 };
+constexpr int32_t kCockpitGroup = 4;  // kDefaults' fifth
 constexpr int32_t kQuickExit = 1, kQuickExitName = 0x8a1, kAltF4 = 0x13e;  // no group, no CMD_ name
 
 const char* const kAxisNames[4] = {"Throttle", "Twist", "Pitch", "LR"};  // 0x005e1e80 .. 0x005e1e6c
@@ -254,6 +256,12 @@ int32_t controls_set_defaults() {
         g_setup.commands[d.cmd].axis = d.axis;
       }
     }
+  }
+  if (zfix::options().fixed) {  // ours (BT-167): GYRO PAUSE last in the Cockpit group, unbound
+    const int32_t was = g_setup.group;
+    g_setup.group = kCockpitGroup;
+    controls_add(kGyroPause, upgrades::messages::kGyroPause, 0, 0, 0, 0, "CMD_GYRO_PAUSE");
+    g_setup.group = was;
   }
   bind(kQuickExit, message(kQuickExitName), kAltF4, 0, 0, 0);
   return 1;
@@ -412,8 +420,8 @@ bool controls_repair_mouse_fire(const platform::Input* di) {  // after the table
   const platform::Input* active_di = di ? di : zin::state().di;
   if (active_di && active_di->command_has_extended_binding(kTrigger1)) return false;
   const zin::CmdMap* m = zin::state().map;
-  if (!m || m->count < 0xa7 || zin::mouse_of(kTrigger1) != 0) return false;
-  for (int32_t c = 1; c < 0xa7; ++c)
+  if (!m || m->count < kCommandCount || zin::mouse_of(kTrigger1) != 0) return false;
+  for (int32_t c = 1; c < kCommandCount; ++c)
     if (zin::mouse_of(c) == 1) return false;
   zin::bind_mouse(1, kTrigger1);
   std::printf("mw3: controls: mouse button 1 was bound to nothing, put back on fire (TRIGGER1)\n");

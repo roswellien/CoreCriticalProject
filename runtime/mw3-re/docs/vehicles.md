@@ -1681,6 +1681,55 @@ list; with the player walked up to tur_srm08 it is sensed, picks, targets
 the player and fires; killed outright (vt+0x70) it shuts down and the
 player's kills of buildings go 0 to 1 (200 points).
 
+## Turrets on a building (BT-165, 2026-12-21)
+
+The weapons page's "make a building shoot" (`edit_gamez.py turret`, `web/gamez-edit.js` `makeTurrets`) puts invisible
+guns on a building such as c1's `rbunk01` or c1m4's `lastower01` (call it T). Traced in the exe, which is what players
+with the original and the weapons patch run.
+
+**The shape.** Per gun, T gets one more child, last: `T_tk` (an Object3d at the gun's place, no model), under it
+`healthy`, `turret`, `gun` and `firepoint` (no models, no boxes; the firepoint 0.3 m in front of the gun, or out to
+the wall plus 0.5 m for a gun at the middle of the top). The `aiTurrets.zrd` entry is
+`T_tk (PARTS (turret gun firepoint) WEAPON (...) LIMITS (YAW (lo hi)) DEACTIVATE (T healthy))`, with no HEALTH and no
+DESTROY_ANIM. T keeps its own health, destroy animation and targets.zrd entry; anim.zbd and the partitions are not
+touched.
+
+- **Found and made.** 0x4a76b0 walks list 6 by the entry's name as a prefix and needs the node's `healthy` (0x4f9d60)
+  active; `T_tk` matches only its own entry (the page refuses a name that starts another, and stops at 9 guns, as
+  `T_t1` would start `T_t10`).
+- **Why last.** 0x4eb0d0 searches preorder, first child to last; the game's lookups from T (its `healthy` for the
+  turret load of T itself and DEACTIVATE, its `target` and `centroid` for zEntity3d 0x5a8390) find T's own parts
+  before reaching the guns. 0x4f9d60 runs last to first but is only called from the turret's own node.
+- **DEACTIVATE.** 0x4a63d1 finds T by name (0x4f7fe0), then `healthy` under it with 0x4eb0d0, into +0xf8. The frame
+  (0x4a6be0) reads the turret's own `healthy` (0x4a6c3a), its node (0x4a6c48) and +0xf8 (0x4a6c52..0x4a6c60); any one
+  inactive goes to 0x4a70b3, `push 0; call 0x4a7620`: a shutdown, not a destruction (no animation, no kill credit
+  from it). So when T's destroy animation turns its `healthy` off, the guns go quiet.
+- **Can't be shot.** With no DESTROY_ANIM and no GENERIC_DESTROY_ANIM, the setup only reports (0x49bfd0, empty in
+  release) and installs no hit handler; with no model nothing is drawn or hit.
+- **The tower crash** (a modder's earlier hand-made try): the aim 0x4a71c0 reads `[esi+0x120]+0x24` (the gun's
+  matrix) at 0x4a71cb with no null check. +0x120 is set only when PARTS gave a gun (0x4a6969..0x4a6978), so a turret
+  without one crashes at its first aim, once the pick finds a target within DETECTION_RANGE (the weapon's range by
+  default). The port returns instead (FIX (bug)). The page always makes the gun.
+- **Line of sight.** 0x4d5980 casts from the turret's centroid (+0x14) to the target's and clears the flag only on
+  the two entities' own nodes: the building's walls block it. So the gun sits at the slit, outside the wall, or at the
+  top.
+- **Markers.** zEntity3d's set-node (0x5a8390) makes `centroid` and `target` under `T_tk` when missing (0x4fb740,
+  0x4eb300), from the free node slots at load: the chain must not run into the new nodes (docs/gamez.md, Adding
+  nodes). The page's wasm writer sets the head and the last free slot's link itself; `edit_gamez.py` relinks them in
+  the JSON for rezbd.
+- **Zones.** The turret's zone record (+0x64) comes from where it is placed (0x5a80f0), not the node's zone id; the
+  new nodes take T's.
+- **YAW.** In the node's frame, the direction for yaw psi is (-sin psi, 0, -cos psi): 0 is -z, -90 is +x. The limits'
+  edges (0x4a4b30) are sines and cosines, so a range across 180 (150 to 210) works.
+
+The bunker's slits are painted, not cut: model 115 is a hexagon with walls 10.75 m from the middle; the three faces
+textured `bunkr02.tif` (facing yaw 180, -60 and 60) have a dark band at about 3.4 m, the other three (`bunkr01.tif`)
+are sloped armor. The tower (model 898) leans its arm over -z to a tip 56 m up at (0, -8.3).
+
+Checked by `mission_c1_bunker_turrets_headless` (`tools/weapon-patch/test_turret_load.py`): the rebuild loads c1m1
+with the bunkers' guns, each a turret with its parts, its own centroid and target, DEACTIVATE on its bunker's healthy,
+the bunkers' own parts found first, no live node in the free chain, and a bunker's guns quiet once its healthy is off.
+
 ## The stealth object and BASIC mode (2026-10-23; ported 2026-11-01, editor S1)
 
 The mission load makes it in every mission ("Creating Stealth", 0x4a4de0,
