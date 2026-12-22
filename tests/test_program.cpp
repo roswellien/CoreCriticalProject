@@ -30136,8 +30136,8 @@ GyroRun gyro_run(bool on, bool fixed, float speed) {
       g_gyro_tremor = 0.002f;  // a hand's tremor from here (0.06 rad/s at 30 a second)
       mech3::mech_torso_centre(mech3::mission_player_mech(), 1);  // CENTER_TORSO (command 6)
     }
-    if (f == 150 && got) r.centred = x.torso_yaw;
-    return f >= 150;
+    if (f == 330 && got) r.centred = x.torso_yaw;  // the centring eases in (kCentre)
+    return f >= 330;
   });
   mech3::controls_calls().gyro_take = nullptr;
   r.calls = g_gyro_calls;
