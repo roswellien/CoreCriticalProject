@@ -692,6 +692,24 @@ TEST(sdl_input_virtual_gamepad_reads_as_directinput_xinput) {
   SDL_DetachVirtualJoystick(id);
 }
 
+// BT-26: the tests see SDL's virtual pads only (tests/main.cpp turns the real backends off), whatever is plugged in.
+TEST(sdl_tests_see_virtual_pads_only) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_UpdateJoysticks();
+  int n = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&n);
+  int real = 0;
+  for (int i = 0; i < n; ++i)
+    if (!SDL_IsJoystickVirtual(ids[i])) {
+      const char* name = SDL_GetJoystickNameForID(ids[i]);
+      std::printf("  a real device listed: \"%s\"\n", name ? name : "");
+      ++real;
+    }
+  SDL_free(ids);
+  std::printf("  %d device(s), %d real\n", n, real);
+  EXPECT(real == 0);
+}
+
 // GYRO AIM (BT-26; input.md section 17): a virtual pad with a gyro and an accelerometer at 200 Hz. On, SdlInput turns
 // its sensors on, learns the bias from a second at rest, and gives a one-second turn (0.5 rad/s left, 0.2 up) as 0.5
 // and 0.2 rad, integrated by the samples' own clock (they all arrive at once here). Off, or outside a mission, nothing.

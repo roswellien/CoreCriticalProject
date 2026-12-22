@@ -24,6 +24,9 @@
 #include "own_home.h"
 #include "pm_left_out.h"
 #include "platform/pointer_hands_off.h"
+#if defined(MW3_SDL_TESTS)
+#include <SDL3/SDL.h>
+#endif
 
 namespace check {
 std::vector<Test>& registry() {
@@ -84,6 +87,13 @@ void on_crash(int sig) {
 #endif
 
 int main() {
+#if defined(MW3_SDL_TESTS)
+  // BT-26: SDL's real joystick backends off before any SDL start, so the tests see their virtual pads only, never a
+  // player's pad plugged in (one picked as "the best ranked" was read, and its gyro switched on, once).
+  for (const char* h : {SDL_HINT_JOYSTICK_HIDAPI, SDL_HINT_JOYSTICK_MFI, SDL_HINT_JOYSTICK_IOKIT, SDL_HINT_JOYSTICK_RAWINPUT,
+                        SDL_HINT_JOYSTICK_DIRECTINPUT, SDL_HINT_XINPUT_ENABLED, SDL_HINT_JOYSTICK_WGI, SDL_HINT_JOYSTICK_GAMEINPUT})
+    SDL_SetHint(h, "0");
+#endif
   // The real family folders, the record and each game's own user folder, noted before any test runs; a test that
   // makes, changes or removes anything there fails, naming it (the kit's own_home.h, BT-119). A program running beside
   // the tests that writes there shows the same way.

@@ -1112,7 +1112,7 @@ if(SDL3_FOUND)
     endif()
     # The kit's test keys (signed catalogs in the original files' check; Monocypher is in rekit).
     target_include_directories(mw3sdltests PRIVATE extern/re-kit/tests extern/re-kit/third_party)
-    target_compile_definitions(mw3sdltests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
+    target_compile_definitions(mw3sdltests PRIVATE MW3_SDL_TESTS=1 MW3_GAME_DIR="${MW3_GAME_DIR}"
                                                  MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                                  MW3_BIN="$<TARGET_FILE:mw3>"
                                                  MW3_LAUNCHER_BIN="$<TARGET_FILE:mw3launcher>"
