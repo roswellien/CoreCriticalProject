@@ -110,7 +110,7 @@ void config_defaults() {
   zfix::options().precise_mouse = false;
   zfix::options().mouse_vector = false;
   zfix::options().lab_drag = false;
-  zfix::options().gyro_aim = false;
+  zfix::options().gyro_aim = 0;
   zfix::options().gyro_speed = 1.0f;
   zfix::options().turret_pitch = false;
   zfix::options().raw_mouse = zfix::kRawMouseDefault;

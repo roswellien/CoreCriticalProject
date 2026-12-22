@@ -21988,7 +21988,8 @@ TEST(options_mouse_sensitivity_slider_headless) {
                     u->mouse_vector.get_y() == u->precise_mouse.get_y() + 30 && u->box[7].get_y() == u->box[6].get_y() + 30 &&
                     u->lab_drag.selected_value() == 0 && u->lab_drag.count() == 2 &&  // off by default
                     u->lab_drag.get_y() == u->mouse_vector.get_y() + 30 && u->box[8].get_y() == u->box[7].get_y() + 30 &&
-                    u->gyro_aim.selected_value() == 0 && u->gyro_aim.count() == 2 &&  // BT-26: off by default
+                    u->gyro_aim.selected_value() == 0 && u->gyro_aim.count() == 3 &&  // BT-26: off by default
+                    std::string(u->gyro_aim.item(2)->text) == "WHILE HELD" &&  // BT-167
                     u->gyro_aim.get_y() == u->lab_drag.get_y() + 30 &&
                     u->gyro_speed.count() == 9 && u->gyro_speed.selected_value() == 3 &&  // 1X
                     std::string(u->gyro_speed.item(3)->text) == "1X" && std::string(u->gyro_speed.item(0)->text) == "0.25X" &&
@@ -22034,12 +22035,12 @@ TEST(options_mouse_sensitivity_slider_headless) {
         for (int i = 0; i < 3; ++i) u->switch_up.on_left_up();
         scroll_back = window_ok(0);
         u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1), u->mouse_vector.select(1), u->lab_drag.select(1);
-        u->gyro_aim.select(1), u->gyro_speed.select(6);  // 2X
+        u->gyro_aim.select(2), u->gyro_speed.select(6);  // WHILE HELD (BT-167), 2X
         u->apply(1);
         const zfix::Options& o = zfix::options();
         page_left_raw = o.raw_mouse == !raw_was;
         page_applied = o.water && o.small_fixes && !o.mfb_regroup && !o.improved_ai && !o.artemis && !o.wide_menus &&
-                       o.precise_mouse && o.mouse_vector && o.lab_drag && o.gyro_aim && o.gyro_speed == 2.0f &&
+                       o.precise_mouse && o.mouse_vector && o.lab_drag && o.gyro_aim == 2 && o.gyro_speed == 2.0f &&
                        !o.fixed;  // the page never touches the always-on fixes
         stage = 3;
       }
@@ -22091,7 +22092,7 @@ TEST(options_mouse_sensitivity_slider_headless) {
   EXPECT(scroll_start && scroll_down && scroll_ends && scroll_wheel && scroll_back);
   EXPECT(saved == std::vector<std::string>({"upgrade_water=1", "upgrade_mfb_regroup=0", "upgrade_improved_ai=0", "upgrade_artemis=0",
                                             "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1",
-                                            "gyroaim=1", "gyrospeed=2"}));
+                                            "gyroaim=2", "gyrospeed=2"}));
   mech3::options_upgrades_saver() = nullptr;
   mech3::options_text_saver() = nullptr;
   // The mission's step: zInput's read counts times the acceleration (cut toward zero).

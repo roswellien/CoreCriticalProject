@@ -127,6 +127,13 @@ class GameOptionsScreen : public MenuScreen {
 // Ours (BT-26): GYRO SPEED's steps, the gyro's turn per turn of the pad (zfix gyro_speed).
 const std::vector<float>& gyro_speeds();
 int32_t gyro_speed_step(float speed);  // the step nearest
+// Ours (BT-167): GYRO AIM's OFF, ON and WHILE HELD (zfix gyro_aim 0, 1, 2).
+class GyroAimCycle : public CycleButton {
+ public:
+  explicit GyroAimCycle(Engine& e) : CycleButton(e, -1) {}
+  void after_bind() override;
+};
+
 class GyroSpeedCycle : public CycleButton {
  public:
   explicit GyroSpeedCycle(Engine& e) : CycleButton(e, -1) {}
@@ -170,7 +177,7 @@ class UpgradesScreen : public MenuScreen {
   OnOffCycle precise_mouse;          // PRECISE_MOUSE (issue #10): local, like WIDE_MENUS
   OnOffCycle mouse_vector;           // MOUSE_VECTOR (BT-61): local too
   OnOffCycle lab_drag;               // LAB_DRAG (BT-60): local too
-  OnOffCycle gyro_aim;               // GYRO_AIM (BT-26): local too
+  GyroAimCycle gyro_aim;             // GYRO_AIM (BT-26, BT-167): local too
   GyroSpeedCycle gyro_speed;         // GYRO_SPEED (BT-26): gyro_speeds()' steps
   ReadList small_list;               // SMALL_LIST: upgrades::small_fixes_list()
   ztwod::Image lines{0};             // LINES

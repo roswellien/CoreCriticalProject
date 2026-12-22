@@ -570,6 +570,8 @@ void PlayerControls::gyro_add(float dt) {
   float y = 0.0f, p = 0.0f;
   const bool got = g_calls.gyro_take ? g_calls.gyro_take(&y, &p) : zin::gyro_take(&y, &p);
   if (!got || view == 2) return;
+  const bool pause = held(kGyroPause);  // ours (BT-167): what came in while held is dropped
+  if (zfix::options().gyro_aim == 2 ? !pause : pause) return;
   // While the torso centres (its own key), only a deliberate turn takes the aim back, as any twist did.
   if (owner && owner->torso && owner->torso->centring != 0 &&
       std::hypot(y, p) / dt < upgrades::gyro::Tuning{}.deliberate)

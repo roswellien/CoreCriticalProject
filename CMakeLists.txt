@@ -283,6 +283,7 @@ add_library(mw3core STATIC
   src/upgrades/lance/repair_wait.cpp
   src/upgrades/lab/lab_drag.cpp
   src/upgrades/gyro/gyro.cpp
+  src/upgrades/messages/messages.cpp
   src/upgrades/lance/order_log.cpp
   src/upgrades/editor/ddx.cpp
   src/upgrades/editor/form.cpp

@@ -10,6 +10,7 @@
 #include "gamez/zutil/zfix.h"
 #include "gamez/ztwod/twod_host.h"
 #include "platform/list_wheel.h"
+#include "upgrades/messages/messages.h"
 #include "upgrades/settings/rumble.h"
 #include "upgrades/settings/upgrades.h"
 #include "mech3/options.h"
@@ -216,6 +217,13 @@ std::string gyro_speed_text(float speed) {
   return t;
 }
 
+void GyroAimCycle::after_bind() {
+  CycleButton::after_bind();
+  add_item(e_.message(0x20), 0);
+  add_item(e_.message(0x21), 1);
+  add_item(e_.message(upgrades::messages::kGyroWhileHeld), 2);
+}
+
 void GyroSpeedCycle::after_bind() {
   CycleButton::after_bind();
   const std::vector<float>& k = gyro_speeds();
@@ -353,7 +361,7 @@ void UpgradesScreen::apply(int32_t to_options) {
   o.precise_mouse = precise_mouse.selected_value() != 0;  // a local preference, never the host's (input.md section 15)
   o.mouse_vector = mouse_vector.selected_value() != 0;
   o.lab_drag = lab_drag.selected_value() != 0;
-  o.gyro_aim = gyro_aim.selected_value() != 0;
+  o.gyro_aim = static_cast<uint8_t>(std::clamp(gyro_aim.selected_value(), 0, 2));
   o.gyro_speed = gyro_speeds()[std::clamp<size_t>(static_cast<size_t>(std::max(0, gyro_speed.selected_value())), 0, gyro_speeds().size() - 1)];
   if (auto& save = options_upgrades_saver()) {
     if (!hosts)
@@ -362,9 +370,11 @@ void UpgradesScreen::apply(int32_t to_options) {
     save("precisemouse", o.precise_mouse);
     save("mousevector", o.mouse_vector);
     save("labdrag", o.lab_drag);
-    save("gyroaim", o.gyro_aim);
   }
-  if (auto& save = options_text_saver()) save("gyrospeed", gyro_speed_text(o.gyro_speed));
+  if (auto& save = options_text_saver()) {
+    save("gyroaim", std::to_string(o.gyro_aim));
+    save("gyrospeed", gyro_speed_text(o.gyro_speed));
+  }
 }
 
 float sensitivity_of_slider(float v) {

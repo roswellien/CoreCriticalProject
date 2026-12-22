@@ -587,6 +587,7 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--no-precise-mouse") a.precise_mouse = 0;
     else if (s == "--gyro-aim") a.gyro_aim = 1;
     else if (s == "--no-gyro-aim") a.gyro_aim = 0;
+    else if (s == "--gyro-aim-while-held") a.gyro_aim = 2;
     else if (s == "--gyro-speed" && next(1)) a.gyro_speed = static_cast<float>(std::atof(argv[++i]));
     else if (s == "--mouse-vector") a.mouse_vector = 1;
     else if (s == "--no-mouse-vector") a.mouse_vector = 0;
@@ -666,6 +667,7 @@ void read_config(const std::string& dir, Args& a) {
     else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
     else if (line == "gyroaim=0") a.cfg_gyro_aim = 0;
     else if (line == "gyroaim=1") a.cfg_gyro_aim = 1;
+    else if (line == "gyroaim=2") a.cfg_gyro_aim = 2;  // WHILE HELD (BT-167)
     else if (line.rfind("gyrospeed=", 0) == 0) a.cfg_gyro_speed = static_cast<float>(std::atof(line.c_str() + 10));
     else if (line == "mousevector=0") a.cfg_mouse_vector = 0;
     else if (line == "mousevector=1") a.cfg_mouse_vector = 1;
@@ -1245,7 +1247,7 @@ int program(int argc, char** argv) {
   // MOUSE VECTOR (BT-61): the command line's, else mw3.cfg's mousevector=, else off.
   zfix::options().mouse_vector = a.mouse_vector >= 0 ? a.mouse_vector != 0 : a.cfg_mouse_vector == 1;
   // GYRO AIM (BT-26): the command line's, else mw3.cfg's gyroaim=, else off; its speed the same, else 1, kept to 0.1..8.
-  zfix::options().gyro_aim = a.gyro_aim >= 0 ? a.gyro_aim != 0 : a.cfg_gyro_aim == 1;
+  zfix::options().gyro_aim = static_cast<uint8_t>(a.gyro_aim >= 0 ? a.gyro_aim : std::max(a.cfg_gyro_aim, 0));
   {
     const float g = a.gyro_speed > 0 ? a.gyro_speed : a.cfg_gyro_speed > 0 ? a.cfg_gyro_speed : 1.0f;
     zfix::options().gyro_speed = std::clamp(g, 0.1f, 8.0f);

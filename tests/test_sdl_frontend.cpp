@@ -733,7 +733,7 @@ void gyro_send(SDL_Joystick* v, sdlfe::SdlInput& in, uint64_t& t, int n, float g
 TEST(sdl_input_virtual_pad_gyro_turns_by_its_own_clock) {
   EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
   const zfix::Options was = zfix::options();
-  zfix::options().fixed = true, zfix::options().gyro_aim = true;
+  zfix::options().fixed = true, zfix::options().gyro_aim = 1;
   const SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_GYRO, 200.0f}, {SDL_SENSOR_ACCEL, 200.0f}};
   SDL_VirtualJoystickDesc d;
   SDL_INIT_INTERFACE(&d);
@@ -773,13 +773,86 @@ TEST(sdl_input_virtual_pad_gyro_turns_by_its_own_clock) {
     mission = true;
     in.refresh();
     // Off: the sensors told off and nothing taken.
-    zfix::options().gyro_aim = false;
+    zfix::options().gyro_aim = 0;
     in.refresh();
     gyro_send(v, in, t, 40, 0.0f, 0.5f);
     std::printf("  gyro off: on %d, sensors told %d\n", in.gyro_active(), g_gyro_sensors_on);
     EXPECT(!in.gyro_active() && !g_gyro_sensors_on && !in.gyro_take(&y, &p));
     in.close(platform::Input::kJoystick);
   }
+  zfix::options() = was;
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
+// GYRO PAUSE (BT-167; controls.md, "Ours: GYRO PAUSE"): the same pad, its d-pad up (button 11) bound to
+// CMD_GYRO_PAUSE in the controls setup. Held, the pad's turn adds nothing to the torso's twist; let go, the aim goes
+// on from there (what came in while held is gone). GYRO AIM WHILE HELD: the other way round.
+TEST(sdl_input_virtual_pad_gyro_pause_button_holds_the_aim) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  const zfix::Options was = zfix::options();
+  zfix::options().fixed = true, zfix::options().gyro_aim = 1;
+  const SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_GYRO, 200.0f}, {SDL_SENSOR_ACCEL, 200.0f}};
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.nsensors = 2, d.sensors = sensors, d.SetSensorsEnabled = gyro_sensors_enabled;
+  d.name = "mw3 test gyro pad";
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  SDL_Event e;
+  while (SDL_PollEvent(&e)) {
+  }
+  zin::init(mech3::kCommandCount, "DefaultCmdMap");
+  mech3::controls_setup() = mech3::ControlsSetup{};
+  mech3::controls_set_defaults();
+  const int32_t cmd = mech3::controls_command("CMD_GYRO_PAUSE");
+  float twist[7] = {};
+  {
+    sdlfe::SdlInput in;
+    in.joystick_want = "mw3 test gyro pad";
+    in.in_mission = [] { return true; };
+    platform::Input* di_was = zin::state().di;
+    zin::state().di = &in;
+    EXPECT(zin::joy_init(0) == 1);
+    in.refresh();
+    zin::bind_joy(11, cmd);
+    uint64_t t = 7000000000ull;
+    gyro_send(v, in, t, 240, -0.02f, 0.01f);  // at rest: the bias learned
+    float y = 0, p = 0;
+    in.gyro_take(&y, &p);
+    mech3::PlayerControls c;
+    c.view = 0;
+    // One frame: the button, 0.1 s of the pad turning left at `rate` rad/s, the controls' gyro step; the twist the
+    // gyro left over the frame's own (0 here).
+    auto frame = [&](bool held, float rate) {
+      SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_DPAD_UP, held);
+      SDL_UpdateJoysticks();
+      zin::joy_read(false);
+      gyro_send(v, in, t, 20, -0.02f, rate + 0.01f);
+      c.gyro_unadd();
+      c.gyro_add(0.1f);
+      return c.twist;
+    };
+    twist[0] = frame(false, 0.5f);  // aims
+    twist[1] = frame(true, 0.5f);   // pressed: dropped
+    twist[2] = frame(true, 0.5f);   // held: dropped
+    twist[3] = frame(false, 0.0f);  // let go at rest: nothing saved up from the hold
+    twist[4] = frame(false, 0.5f);  // aims again
+    zfix::options().gyro_aim = 2;   // WHILE HELD
+    twist[5] = frame(false, 0.5f);
+    twist[6] = frame(true, 0.5f);
+    zin::joy_close();
+    zin::state().di = di_was;
+    in.close(platform::Input::kJoystick);
+  }
+  std::printf("  CMD_GYRO_PAUSE %#x; twist: on %.3f, pressed %.3f, held %.3f, let go at rest %.3f, again %.3f; "
+              "while held: up %.3f, down %.3f\n", cmd, twist[0], twist[1], twist[2], twist[3], twist[4], twist[5], twist[6]);
+  EXPECT(cmd == mech3::kGyroPause);
+  EXPECT(std::fabs(twist[0]) > 0.45f && std::fabs(twist[0]) < 0.55f);
+  EXPECT(twist[1] == 0.0f && twist[2] == 0.0f && std::fabs(twist[3]) < 0.02f);
+  EXPECT(std::fabs(twist[4] - twist[0]) < 0.02f);
+  EXPECT(twist[5] == 0.0f && std::fabs(twist[6] - twist[0]) < 0.02f);
   zfix::options() = was;
   SDL_CloseJoystick(v);
   SDL_DetachVirtualJoystick(id);
