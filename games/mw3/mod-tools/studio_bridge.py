@@ -6,7 +6,8 @@ Errors print `{"ok": false, "context": ..., "message": ...}` and exit non-zero; 
 argparse exit (`-h`/`--help` included) prints the same shape with context `"arguments"`.
 
 Commands:
-- `version`: report bridge, Python and Pillow versions.
+- `version`: verify the mech sibling and its converter dependencies, then report
+  bridge, Python and Pillow versions.
 - `inspect-source`: extract one LOD's normalized scene JSON to `--geometry-out` and
   return object summaries (name, material, triangle count) on standard output.
 - `convert`: run the converter's convert() on a project into a fresh `--output`
@@ -215,6 +216,7 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(arguments)
         if args.command == "version":
+            _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
             payload = command_version()
         elif args.command == "inspect-source":
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)

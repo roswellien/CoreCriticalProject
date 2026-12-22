@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -7,6 +8,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using CoreCriticalModStudio;
 using CoreCriticalModStudio.Core;
+using Point3D = System.Windows.Media.Media3D.Point3D;
 
 // Checks what the window adds around the mech editor: the section rail, the File menu and the
 // save question. The window is never shown, so no graphics device is needed.
@@ -39,6 +41,8 @@ internal static class SectionChecks
 
     public static async Task CheckProjectReplacement(string root)
     {
+        await CheckSaveKeepsUnknownViewFields(root);
+
         var first = ViewerChecks.CreateProject(root, "section-first", withSources: true, studio: null);
         var second = ViewerChecks.CreateProject(root, "section-second", withSources: false, studio: null);
 
@@ -122,6 +126,40 @@ internal static class SectionChecks
             answer = MessageBoxResult.No;
             if (!section.IsClosed) window.Close();
         }
+    }
+
+    // A newer Mod Studio, or a person, may add fields inside camera and layout that this
+    // version doesn't know. Saving must update its own fields and keep the others as written.
+    private static async Task CheckSaveKeepsUnknownViewFields(string root)
+    {
+        // The unusual number spelling and spacing show that the bytes were not rewritten.
+        const string unknownCameraField = "\"lens\": { \"zoom\": 1.50, \"tags\": [\"a\",  null] }";
+        const string unknownLayoutField = "\"panels\": { \"open\": true, \"size\": 2e2 }";
+        const string studio = "{\"camera\": {" + unknownCameraField
+            + ", \"position\": [3, 4, 5], \"look\": [0, 0, -7], \"up\": [0, 1, 0]},"
+            + " \"layout\": {\"lod\": 0, " + unknownLayoutField + "}}";
+        var folder = ViewerChecks.CreateProject(
+            root, "section-unknown-view", withSources: false, studio);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        try
+        {
+            var section = window.MechEditor;
+            await section.UseProjectAsync(MechProject.Open(folder));
+            section.SceneView.Camera.Position = new Point3D(7, 8, 9);
+            section.LodTabs.SelectedIndex = 1;
+            Require(section.SaveProject(), "A project with unknown view fields could not be saved.");
+
+            var savedText = File.ReadAllText(Path.Combine(folder, "studio.json"));
+            var saved = StudioViewSettings.Parse(JsonNode.Parse(savedText)!.AsObject());
+            Require(saved.Camera is not null
+                && saved.Camera.Position.SequenceEqual(new double[] { 7, 8, 9 }) && saved.Lod == 1,
+                "Saving did not update the camera and layout.");
+            Require(savedText.Contains(unknownCameraField),
+                "Saving lost or rewrote an unknown camera field.");
+            Require(savedText.Contains(unknownLayoutField),
+                "Saving lost or rewrote an unknown layout field.");
+        }
+        finally { window.Close(); }
     }
 
     private static Dictionary<string, string> UnusableProjects(string root)

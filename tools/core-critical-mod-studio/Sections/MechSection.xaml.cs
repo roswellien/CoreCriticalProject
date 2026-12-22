@@ -172,7 +172,12 @@ public partial class MechSection : UserControl
     {
         bool existed = current.Studio.TryGetPropertyValue(key, out var existing);
         if (existed && !JsonFieldWriter.CanReplace(existing, value)) return;
-        current.Studio[key] = value;
+
+        // The writer deletes fields missing from the new object, so start from a copy of the
+        // saved one: it may hold fields that only a newer version understands.
+        var updated = existing is JsonObject saved ? saved.DeepClone().AsObject() : new JsonObject();
+        foreach (var (name, setting) in value) updated[name] = setting?.DeepClone();
+        current.Studio[key] = updated;
     }
 
     private void RestoreView()
