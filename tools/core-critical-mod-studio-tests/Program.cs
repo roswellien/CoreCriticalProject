@@ -47,6 +47,12 @@ try
     await CheckAsync("damaged studio.json view and non-string bone neither block Save nor crash",
         WindowMalformedProjectData);
     Check("malformed studio.json falls back to the default view", StudioViewFallback);
+    Check("saved cameras with unusable directions are ignored", ViewerChecks.SavedCameras);
+    await CheckAsync("the first view frames the whole model once and keeps the user's view",
+        () => wpf.RunAsync("Viewer framing", ViewerChecks.CheckFraming, TimeSpan.FromSeconds(20)));
+    await CheckAsync("project changes keep saved views and discard late inspections",
+        () => wpf.RunAsync("Viewer projects", _ => ViewerChecks.CheckProjects(root),
+            TimeSpan.FromSeconds(30)));
     Check("per-machine settings round trip and validation", PerMachineSettings);
     Check("legacy blender key in studio.json stays untouched", LegacyBlenderKey);
     Check("blend import preflight before the bridge", BlendPreflight);

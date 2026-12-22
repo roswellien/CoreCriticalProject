@@ -5,17 +5,11 @@ using System.Numerics;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Media3D;
 using CoreCriticalModStudio.Core;
-using HelixToolkit.Maths;
-using HelixToolkit.SharpDX;
-using HelixToolkit.Wpf.SharpDX;
+using CoreCriticalModStudio.Viewer;
 using Microsoft.Win32;
 using MW3RemasterLauncher.Core;
 using MeshGeometry3D = HelixToolkit.SharpDX.MeshGeometry3D;
-using PerspectiveCamera = HelixToolkit.Wpf.SharpDX.PerspectiveCamera;
 
 namespace CoreCriticalModStudio;
 
@@ -25,19 +19,8 @@ public partial class MainWindow : Window
     private MechProject? project;
     // Per-machine settings (the Blender path), stored outside any project folder.
     private readonly ModStudioSettings studioSettings = new();
-    private Viewport3DX? viewport;
-    private DefaultEffectsManager? effects;
-    private readonly GroupModel3D meshes = new();
     private readonly List<ObjectRow>[] objects = [[], []];
     private readonly CancellationTokenSource lifetime = new();
-    private readonly PhongMaterial normalMaterial = new()
-    {
-        DiffuseColor = new Color4(0.55f, 0.65f, 0.73f, 1)
-    };
-    private readonly PhongMaterial selectedMaterial = new()
-    {
-        DiffuseColor = new Color4(1, 0.65f, 0.15f, 1)
-    };
     private ConversionRuns? conversions;
     private ExportRun? checkedExport;
     private CancellationTokenSource? operationCancellation;
@@ -54,7 +37,12 @@ public partial class MainWindow : Window
     private ConversionErrorTarget? errorTarget;
     private string? errorDetails;
 
-    public MainWindow() => InitializeComponent();
+    public MainWindow()
+    {
+        InitializeComponent();
+        SceneView.ItemPicked += item => ObjectList.SelectedItem = item;
+        SceneView.RenderingFailed += ShowError;
+    }
 
     private void MinimizeWindow(object sender, RoutedEventArgs e) =>
         WindowState = WindowState.Minimized;
@@ -81,68 +69,7 @@ public partial class MainWindow : Window
     {
         try { layout = ModStudioLayout.Discover(AppContext.BaseDirectory); }
         catch (Exception error) { ShowError(error); }
-        try
-        {
-            effects = new DefaultEffectsManager();
-            viewport = new Viewport3DX
-            {
-                EffectsManager = effects,
-                Camera = new PerspectiveCamera
-                {
-                    Position = new Point3D(20, 12, 20),
-                    LookDirection = new Vector3D(-20, -8, -20),
-                    UpDirection = new Vector3D(0, 1, 0)
-                },
-                BackgroundColor = Colors.DarkSlateGray,
-                ShowCoordinateSystem = true
-            };
-            viewport.RenderExceptionOccurred += (_, error) =>
-            {
-                error.Handled = true;
-                Dispatcher.InvokeAsync(() => DisableViewport(error.Exception));
-            };
-            viewport.Items.Add(new AmbientLight3D { Color = Colors.Gray });
-            viewport.Items.Add(new DirectionalLight3D
-            {
-                Color = Colors.White,
-                Direction = new Vector3D(-1, -2, -1)
-            });
-            viewport.Items.Add(CreateGrid());
-            viewport.Items.Add(meshes);
-            ViewportHost.Child = viewport;
-        }
-        catch (Exception error) { DisableViewport(error); }
-    }
-
-    private static LineGeometryModel3D CreateGrid()
-    {
-        var grid = new LineBuilder();
-        for (int offset = -20; offset <= 20; offset++)
-        {
-            grid.AddLine(new Vector3(offset, 0, -20), new Vector3(offset, 0, 20));
-            grid.AddLine(new Vector3(-20, 0, offset), new Vector3(20, 0, offset));
-        }
-        return new LineGeometryModel3D
-        {
-            Geometry = grid.ToLineGeometry3D(),
-            Color = Colors.DimGray,
-            Thickness = 0.5,
-            IsHitTestVisible = false
-        };
-    }
-
-    private void DisableViewport(Exception error)
-    {
-        ViewportHost.Child = new TextBlock
-        {
-            Text = "The 3D view is unavailable. Mesh objects are still listed on the left.",
-            Foreground = Brushes.White,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(20)
-        };
-        viewport?.Dispose();
-        viewport = null;
-        ShowError(error);
+        SceneView.Start();
     }
 
     private async void NewProject(object sender, RoutedEventArgs e)
@@ -194,6 +121,7 @@ public partial class MainWindow : Window
             if (string.IsNullOrWhiteSpace(source)) continue;
             var path = Path.GetFullPath(source, opened.Folder);
             if (File.Exists(path)) await InspectSource(path, lod, changeSource: false);
+            if (closed || !ReferenceEquals(project, opened)) return;
         }
     }
 
@@ -220,14 +148,15 @@ public partial class MainWindow : Window
         {
             ConversionEditorValues.Parse(ModelEditor.Text, MotionDonorEditor.Text,
                 TargetHeightEditor.Text, DonorHeightEditor.Text).Apply(project);
-            if (viewport?.Camera is PerspectiveCamera camera)
+            // There is no view to save until the project has been framed or the user has
+            // moved the camera, so an empty project still gets its first fit later.
+            if (SceneView.CurrentView is { } view)
             {
                 SetViewPreference(project, "camera", new JsonObject
                 {
-                    ["position"] = Array(camera.Position.X, camera.Position.Y, camera.Position.Z),
-                    ["look"] = Array(camera.LookDirection.X, camera.LookDirection.Y,
-                        camera.LookDirection.Z),
-                    ["up"] = Array(camera.UpDirection.X, camera.UpDirection.Y, camera.UpDirection.Z)
+                    ["position"] = Array(view.Position),
+                    ["look"] = Array(view.Look),
+                    ["up"] = Array(view.Up)
                 });
             }
             SetViewPreference(project, "layout", new JsonObject
@@ -245,7 +174,7 @@ public partial class MainWindow : Window
         catch (Exception error) { ShowError(error); return false; }
     }
 
-    private static JsonArray Array(double x, double y, double z) => new(x, y, z);
+    private static JsonArray Array(double[] vector) => new(vector[0], vector[1], vector[2]);
 
     // studio.json saves through the byte-preserving writer, which refuses to change a value
     // between object, array and scalar or an array's length. A damaged view entry (the
@@ -264,21 +193,13 @@ public partial class MainWindow : Window
         // Bad app-only preferences must not prevent opening the portable converter
         // project: parsing validates before use and falls back to the default view.
         var settings = StudioViewSettings.Parse(project.Studio);
+        // First, so resizing or changing LOD below cannot act on the previous project's scene.
+        SceneView.BeginProject(settings.Camera);
         if (settings.Width is double width) Width = Math.Clamp(width, 800, 4000);
         if (settings.Height is double height) Height = Math.Clamp(height, 500, 2400);
         if (settings.ObjectsWidth is double objectsWidth)
             ObjectsColumn.Width = new GridLength(Math.Clamp(objectsWidth, 160, 800));
         LodTabs.SelectedIndex = Math.Clamp(settings.Lod, 0, 1);
-        if (viewport?.Camera is PerspectiveCamera camera && settings.Camera is { } saved)
-        {
-            var look = new Vector3D(saved.Look[0], saved.Look[1], saved.Look[2]);
-            var up = new Vector3D(saved.Up[0], saved.Up[1], saved.Up[2]);
-            if (look.LengthSquared == 0 || up.LengthSquared == 0) return;
-            camera.Position = new Point3D(
-                saved.Position[0], saved.Position[1], saved.Position[2]);
-            camera.LookDirection = look;
-            camera.UpDirection = up;
-        }
     }
 
     private void SetBlender(object sender, RoutedEventArgs e)
@@ -336,7 +257,7 @@ public partial class MainWindow : Window
             var workspace = InspectionScratch.Create();
             scratch = workspace;
             layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
-            var client = new BridgeClient(layout);
+            var client = createBridge(layout);
             workspace.WriteSnapshot(current.CreateInspectionSnapshot(lod, source, changeSource));
             var viewFrame = ViewFrame.FromNormalization(current.Project["normalization"]);
             var results = await Task.Run(async () =>
@@ -349,6 +270,8 @@ public partial class MainWindow : Window
                     string.Join(", ", group.Select(item => item.Material).Distinct()),
                     group.Select(item => BuildGeometry(item, viewFrame)).ToList())).ToList();
             }, cancellation.Token);
+            // A result for a project that is no longer open must not appear in this one.
+            if (closed || !ReferenceEquals(project, current)) return;
             objects[lod] = results;
             if (changeSource)
             {
@@ -358,8 +281,6 @@ public partial class MainWindow : Window
             }
             if (changeSource) ClearFeedback();
             RefreshLod();
-            if (viewport is not null && current.Studio["camera"] is not JsonObject { Count: > 0 })
-                viewport.ZoomExtents();
             Status.Text = $"LOD {lod}: {results.Count} mesh objects loaded.";
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -437,26 +358,8 @@ public partial class MainWindow : Window
         ObjectList.ItemsSource = objects[lod];
         ObjectList.SelectedItem = objects[lod].FirstOrDefault(row => row.Name == selectedName);
         SourceLabel.Text = project?.Lod(lod)["source"]?.GetValue<string>() ?? "No source selected";
-        meshes.Children.Clear();
-        foreach (var row in objects[lod])
-        {
-            foreach (var geometry in row.Geometry)
-            {
-                var mesh = new MeshGeometryModel3D
-                {
-                    Geometry = geometry,
-                    Material = normalMaterial
-                };
-                mesh.MouseDown3D += (_, args) =>
-                {
-                    if (args is Mouse3DEventArgs mouse
-                        && mouse.OriginalInputEventArgs is MouseButtonEventArgs
-                        { ChangedButton: MouseButton.Left }) ObjectList.SelectedItem = row;
-                };
-                mesh.Tag = row;
-                meshes.Children.Add(mesh);
-            }
-        }
+        SceneView.ShowScene(objects[lod].SelectMany(row =>
+            row.Geometry.Select(geometry => new ViewerMesh(geometry, row))));
         RefreshSelection();
     }
 
@@ -465,8 +368,7 @@ public partial class MainWindow : Window
     private void RefreshSelection()
     {
         var selected = ObjectList.SelectedItem as ObjectRow;
-        foreach (var mesh in meshes.Children.OfType<MeshGeometryModel3D>())
-            mesh.Material = ReferenceEquals(mesh.Tag, selected) ? selectedMaterial : normalMaterial;
+        SceneView.SelectItem(selected);
         Details.Text = errorDetails ?? (selected is null ? "" :
             $"{selected.Name}\n{selected.Description}\n{selected.Mapping}");
         if (selected is not null) ObjectList.ScrollIntoView(selected);
@@ -886,8 +788,7 @@ public partial class MainWindow : Window
         if (!ConfirmDiscard()) { e.Cancel = true; return; }
         closed = true;
         lifetime.Cancel();
-        viewport?.Dispose();
-        effects?.Dispose();
+        SceneView.Dispose();
         lifetime.Dispose();
     }
 

@@ -1,0 +1,9 @@
+<UserControl x:Class="CoreCriticalModStudio.Viewer.StudioViewport"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             SizeChanged="ViewportSizeChanged">
+    <Border x:Name="ViewportFrame">
+        <TextBlock Text="The 3D view is starting…" Foreground="White"
+                   VerticalAlignment="Center" HorizontalAlignment="Center" />
+    </Border>
+</UserControl>
