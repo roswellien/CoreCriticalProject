@@ -230,7 +230,7 @@ frame says what off means, or, for a joiner in a network game, that the five
 are the host's (greyed, not saved). The frame holds seven switches
 (BT-154, 2026-12-18): with nine since PRECISE MOUSE, MOUSE VECTOR and LAB
 DRAG (eleven since GYRO AIM and GYRO SPEED, BT-26, whose speed row cycles
-through 0.25X to 4X), the switches scroll inside it a row at a time, by SWITCH_UP and
+through 0.25X to 4X; GYRO AIM's through OFF, ON and WHILE HELD since BT-167), the switches scroll inside it a row at a time, by SWITCH_UP and
 SWITCH_DOWN (the arrows inside the frame's right edge, between the buttons
 and its line; SMALL FIXES' own arrows now sit right of its text) and by the
 wheel over the frame. The

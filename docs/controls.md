@@ -442,6 +442,59 @@ reset buttons write, so until one of them is pressed or a profile is saved
 or loaded there the bindings are the defaults plus what the registry's
 DefaultCmdMap restored.
 
+### Ours: GYRO PAUSE (BT-167, 2026-12-21)
+
+`CMD_GYRO_PAUSE`, "Gyro pause": held, the gyro's motion is dropped; with GYRO AIM on WHILE HELD the gyro aims only
+while it is held (input.md section 17). With `fixed` on, the defaults add it after the seven groups' commands, last in
+the Cockpit group (12 rows there), with no binding (`controls_add`); with `fixed` off (the probes, the original's
+path) they are the original's.
+
+**Its number is 0x0a**, a command that already exists and that nothing uses, so no number moves:
+
+- The map's size stays 0xa7 (`kCommandCount`, InitInstance's 0x0051c630). It matters: the bindings are the
+  DefaultCmdMap settings entry, `count` dwords, and the store reads a saved value only when its size is the entry's
+  (`zreg::read_all`, 0x005977d0). A 0xa8th command would have made every saved block unreadable, all of a player's
+  bindings back to the defaults.
+- 0x0a in 1.2's exe: no default, no CMD_ name, no callback (none of set_callback's commands in 0x40db60, 0x426ce0,
+  0x48f400), and never polled: all 43 calls of zInput's command() (0x0051d300) pass a constant, 2..6, 8, 9,
+  0xc..0x12, 0x14, 0x17..0x19, 0x9b or 0x9c. Its slot has always been 0 in every saved block.
+- A controls file names commands, never numbers: an old file has no line for it, so it ends unbound (its default)
+  and everything else reads as before. A new file in the original or an older rebuild: an unknown name, added as
+  command 0, which does nothing; its keys go there and nothing else changes.
+
+**What walks every slot**, each fine with 0x0a's name and binding: the map's rebuild (0x0051bca0, 1..count), clear
+(0x0051be60), copy and push (the console's and the editor's maps, 0x0040e430: a copy, 0x0a in it does nothing there);
+the registry block (all slots saved and read as one); the screen's resets (0x0042d210, 0x0042d2b0, 0x0042d730) call
+the defaults, which bind it to nothing again (zInput's bind sets all four fields); the "already bound" prompt
+(0x0042c670 and its three siblings) finds the old command by key and names it from the map's names (here "Gyro
+pause"); `controls_repair_mouse_fire` (1..0xa6, mouse button 1 on any command). The writer lists every name in the
+map, so a new file has one more line, `(CMD_GYRO_PAUSE ...)`, in its strcmp place.
+
+**Network games**: nothing sends a command's state or the map. No message carries input (network.md, Sync model);
+no function of the network code (mech3's between mech_reader.cpp and mech_salvage.cpp, znet_dplay.cpp) calls any of
+zInput's map functions or reads its map pointer (0x0063cdb8); their callers outside zInput are the app, the
+controls setup and screen, the player's controls, the mech's update and build, the HUD, the objectives, the pocket
+panel, the stealth vehicle's and the console. Nothing records or replays inputs (the two REPLAY strings, pushed at
+0x004055d6 and 0x00492a58, are names on screens). The gyro's turn
+reaches others as any twist does, in the mech's state; an original-exe peer sees nothing new.
+
+**Its texts** are ours (`upgrades/messages`): 0x10000 the name, 0x10100 its description (the screen shows message +
+0x100), 0x10001 GYRO AIM's WHILE HELD. They are looked up before Mech3Msg.dll's (`zutl` get_text). The dll's highest
+id is 0xadf1 in 1.0, 1.2 and Pirate's Moon alike, so the dll never has one of ours.
+
+**Pirate's Moon** numbers its commands its own way (a map of 0xb0, its defaults reaching 0xad), and 0x0a is free
+there too: not among its defaults or its player controls' and app's callbacks, and its 44 calls of command()
+(0x00536c50, a stack argument there) all push a constant, 2..6, 8, 9, 0xc..0x12, 0x14, 0x17..0x19, 0x3e, 0xa3 or
+0xa4. Its block is 0xb0 dwords, which the same rule keeps.
+
+Proof: `controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it`, on files written by the build before (main
+845f590cb; `tests/data/controls/make_fixture.cpp` linked against that build's core): a controls file and a
+settings.reg with its DefaultCmdMap block, both with bindings off the defaults (two keys, buttons 9..17 and 128, all
+three mouse buttons, a stolen key, an unbound command, four axes off the stick), and `want.txt`, that build's reading
+of both. Read now: every slot of the file and of the block, every name and the axes the same; CMD_GYRO_PAUSE 0x0a and
+unbound; saved again, the old file plus its one line; bound and read the original's way, its keys on command 0 and
+every other slot the same. Breaks: the command on 0x3d (TRIGGER1), and the map grown to 0xa8.
+
 ### The controls' mode, 0x426650 (ported)
 
 `MechControls::set_mode(mode)`: +0x08 = mode, +0x3e cleared; while the

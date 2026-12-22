@@ -858,7 +858,14 @@ mouse control alike, and only in a mission with the window focused and the mouse
 Known limits: a single Joy-Con held sideways reports its gyro in its own axes, and nothing here turns them (not
 checked: yaw and pitch may come out swapped or reversed). A slow steady turn about gravity (under 5.7 degrees/s for more
 than a second) can be taken for a bias. Under the fixed clock the gyro's turn is drawn at the step's rate (not
-previewed as PRECISE MOUSE's is). Pausing the gyro while a button is held (ratcheting) is BT-167.
+previewed as PRECISE MOUSE's is).
+
+**GYRO PAUSE and WHILE HELD** (BT-167): a bindable command, `CMD_GYRO_PAUSE` (command 0x0a, last in the controls
+screen's Cockpit group, unbound to start; its number and the files: controls.md, "Ours: GYRO PAUSE"). While it is held
+the gyro's motion is taken from the filter and dropped (`gyro_add`, after the take), so nothing builds up: let go, and
+the aim goes on from wherever the torso is (ratcheting, as a mouse is lifted). GYRO AIM's row has a third value, WHILE
+HELD (`gyroaim=2`, `--gyro-aim-while-held`, `gyro_aim == 2`): the other way round, the gyro aims only while the command
+is held. An older build reads `gyroaim=2` as off (only `=1` turned it on).
 
 Tests: `gyro_filter_integrates_by_its_clock_and_learns_the_bias` (the filter: a still pad's bias learned, a one-second
 turn of 0.5 and 0.2 rad/s given as 0.5 and 0.2 rad, a slow steady turn not taken for a bias, the noise ease, a stall
@@ -867,9 +874,12 @@ accelerometer at 200 Hz, every sample sent at once: the sensors told on and off,
 the samples' own clock, nothing outside a mission or with the switch off),
 `gyro_aim_turns_the_torso_and_its_centre_key_brings_it_back_headless` (c1m1: 0.3 rad turned at 1X and 0.6 at 2X; the
 centre key brings the torso back to 0 through a 0.06 rad/s tremor; off and on the probes' path, not read),
-`options_mouse_sensitivity_slider_headless` (the two rows, off and 1X to start, saved as `gyroaim=1`, `gyrospeed=2`).
+`options_mouse_sensitivity_slider_headless` (the two rows, off and 1X to start, three values, WHILE HELD saved as
+`gyroaim=2`, `gyrospeed=2`), `sdl_input_virtual_pad_gyro_pause_button_holds_the_aim` (BT-167: the virtual pad's d-pad
+up bound to CMD_GYRO_PAUSE; a 0.5 rad/s turn gives the twist 0.5 with it up, nothing while it is pressed and held,
+nothing saved up when it is let go at rest, 0.5 again after; WHILE HELD the reverse).
 Breaks, each caught: no bias learned; the event's clock for the sensor's; no centring gate; the gyro's part left for the
-easing; the switch not read; GYRO SPEED not saved.
+easing; the switch not read; GYRO SPEED not saved; (BT-167) the pause not read.
 
 ## Open
 

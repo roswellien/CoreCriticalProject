@@ -292,7 +292,7 @@ TEST(controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it) {
   const zfix::Options saved = zfix::options();
   zfix::options().fixed = true;
   const Want w = read_want();
-  EXPECT(w.names.size() == 104 && w.axes.size() == 4 && w.names.count("CMD_GYRO_PAUSE") == 0);
+  EXPECT(w.names.size() == 105 && w.axes.size() == 4 && w.names.count("CMD_GYRO_PAUSE") == 0);
   const std::string before = slurp(kFixture + "/keys/pre-bt167.zrd");
 
   // The file, read over the defaults as the start does.
@@ -330,8 +330,8 @@ TEST(controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it) {
   EXPECT(at != std::string::npos && now.find("\t\t(CMD_HUD_TOGGLE") == at + line.size());
   if (at != std::string::npos) now.erase(at, line.size());
   EXPECT(now == before);
-  // Bound and saved, then read the original's way (fixes off): an unknown name, so its keys go to command 0, and
-  // every other command reads as before.
+  // Bound and saved, then read the original's way (fixes off): an unknown name, so its keys go to command 0 (none),
+  // and every other command reads as before.
   zin::bind(mech3::kGyroPause, nullptr, 0x15, 0, 11, 0);  // Y, the d-pad's up
   mech3::controls_save("keys\\bound.zrd");
   EXPECT(slurp(kDir + "/keys/bound.zrd").find("\t\t(CMD_GYRO_PAUSE\tkeya(0x15)\tjoybtn(0xb))\n") != std::string::npos);
@@ -341,7 +341,7 @@ TEST(controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it) {
   mech3::controls_set_defaults();
   mech3::controls_load("keys\\bound.zrd");
   std::printf("  read as the original: CMD_GYRO_PAUSE -> %#x\n", mech3::controls_command("CMD_GYRO_PAUSE"));
-  EXPECT(mech3::controls_command("CMD_GYRO_PAUSE") == 0 && zin::key1_of(0) == 0x15 && slots_differing(w, "slot", 1) == 0);
+  EXPECT(mech3::controls_command("CMD_GYRO_PAUSE") == 0 && zin::key1_command(0x15) == 0 && slots_differing(w, "slot") == 0);
   zfix::options().fixed = true;
 
   // The DefaultCmdMap block, read back by the settings store as the start does: the same size, every slot the same.
