@@ -36,12 +36,19 @@ MARKER_PREFIX = "<!-- api-review-v1:"
 MARKER_SUFFIX = " -->"
 MAX_GH_REQUEST_BYTES = 256 * 1024
 MAX_GH_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_REVIEW_BODY_CHARS = 60_000
 MAX_PAGES = 5
 PER_PAGE = 100
 MAX_FILES = 100
 MAX_PACKET_BYTES = 128 * 1024
+BATCH_TARGET_PACKET_BYTES = 100_000
+MAX_REVIEW_BATCHES = 3
+BATCH_INPUT_VERSION = 2
+_HASH_PLACEHOLDER = "0" * 64
 MAX_OUTPUT_TOKENS = 8192
 MISTRAL_MAX_OUTPUT_TOKENS = 32768
+MAX_BATCH_REVIEW_MICRO_USD = 375_000
+MAX_OPENAI_INPUT_TOKENS = 1_000_000
 CHECK_WORKFLOW_NAME = "Bootstrap checks"
 CHECK_WORKFLOW_PATH = ".github/workflows/build.yml"
 
@@ -234,6 +241,11 @@ SYSTEM_INSTRUCTIONS = (
     "(42:+text) or context line (43: text). "
     "Never count lines or cite unnumbered lines."
 )
+BATCH_COVERAGE_INSTRUCTIONS = (
+    "This packet is one bounded batch of a larger pull request. "
+    "Review only the files included in changed_files here; do not assume or cite "
+    "files from other batches."
+)
 
 RECEIPT_FIELDS = {
     "version",
@@ -252,6 +264,15 @@ RECEIPT_FIELDS = {
     "max_review_micro_usd",
     "usage",
     "binding",
+}
+BATCH_RECEIPT_FIELDS = RECEIPT_FIELDS | {"batch"}
+BATCH_PLAN_FIELDS = {
+    "version", "count", "packet_digests", "output_tokens", "input_tokens",
+    "per_request_reserved_micro_usd", "coverage",
+}
+BATCH_EVIDENCE_FIELDS = BATCH_PLAN_FIELDS | {
+    "request_ids",
+    "per_request_actual_micro_usd", "per_request_usage",
 }
 
 
@@ -290,10 +311,55 @@ class ReviewOutput:
     findings: tuple[Finding, ...]
 
 
+@dataclass(frozen=True)
+class PreparedFile:
+    path: str
+    status: str
+    patch: str
+    lines: frozenset[int]
+
+    def as_patch(self) -> dict:
+        return {"path": self.path, "status": self.status, "patch": self.patch}
+
+
+@dataclass(frozen=True)
+class PreparedPacket:
+    index: int
+    total: int
+    packet: dict[str, Any]
+    input_sha256: str
+    encoded: bytes
+    paths: tuple[str, ...]
+    line_map: dict[str, frozenset[int]]
+
+
+@dataclass(frozen=True)
+class ReviewPacketPlan:
+    mode: str
+    packets: tuple[PreparedPacket, ...]
+    input_sha256: str
+
+
+@dataclass(frozen=True)
+class ProviderAdmission:
+    output_tokens: tuple[int, ...]
+    input_tokens: tuple[int, ...] | None
+    per_request_micro_usd: tuple[int, ...]
+    total_micro_usd: int
+    payloads: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class AdmittedReviewPlan:
+    plan: ReviewPacketPlan
+    providers: dict[str, ProviderAdmission]
+
+
 def validate_safe_path(path: Any) -> str:
     check(type(path) is str and 1 <= len(path) <= 400, "invalid_file_path")
     check(
         not path.startswith("/")
+        and "<!--" not in path and "-->" not in path
         and "\\" not in path
         and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path),
         "invalid_file_path",
@@ -324,33 +390,63 @@ def validate_safe_path(path: Any) -> str:
     return path
 
 
-def _number_patch(patch: str) -> tuple[str, frozenset[int]]:
-    """Label the lines a reviewer may cite and return the same numbers for validation."""
+def _parse_and_number_patch(
+    patch: str, *, allow_deletions_only: bool = False
+) -> tuple[str, frozenset[int], int, int]:
+    """Label citable lines, verify unified hunk lengths, and count additions/deletions."""
     check(type(patch) is str and bool(patch.strip()), "missing_file_patch")
     normalized = domain.github_text(patch, MAX_PACKET_BYTES)
     visible: set[int] = set()
     current_new: int | None = None
-    saw_hunk = False
+    old_exp = new_exp = old_seen = new_seen = additions = deletions = 0
+    saw_hunk = saw_hunk_line = False
     lines = normalized.split("\n")
     for index, raw_line in enumerate(lines):
         if raw_line.startswith("@@"):
-            match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw_line)
+            if saw_hunk:
+                check(old_seen == old_exp and new_seen == new_exp, "invalid_patch_hunk_length")
+            match = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw_line)
             check(match is not None, "invalid_patch_hunk")
-            current_new = int(match.group(1))
-            saw_hunk = True
+            old_start, old_exp, new_start, new_exp = map(int, match.groups("1"))
+            check(
+                old_exp + new_exp > 0
+                and (old_exp == 0 or old_start >= 1)
+                and (new_exp == 0 or new_start >= 1),
+                "invalid_patch_hunk",
+            )
+            current_new, old_seen, new_seen = new_start, 0, 0
+            saw_hunk, saw_hunk_line = True, False
             continue
         check(saw_hunk and current_new is not None, "invalid_patch_line")
         if raw_line.startswith("\\"):
+            check(saw_hunk_line, "invalid_patch_line")
             continue
         prefix = raw_line[:1]
         check(prefix in ("+", "-", " "), "invalid_patch_line")
-        if prefix in ("+", " "):
+        saw_hunk_line = True
+        if prefix == "-":
+            old_seen += 1
+            deletions += 1
+        else:
             check(current_new >= 1, "invalid_patch_line")
             visible.add(current_new)
             lines[index] = f"{current_new}:{raw_line}"
             current_new += 1
-    check(saw_hunk and bool(visible), "empty_patch_hunks")
-    return "\n".join(lines), frozenset(visible)
+            new_seen += 1
+            if prefix == "+":
+                additions += 1
+            else:
+                old_seen += 1
+    check(saw_hunk, "empty_patch_hunks")
+    check(old_seen == old_exp and new_seen == new_exp, "invalid_patch_hunk_length")
+    check(bool(visible) or (allow_deletions_only and deletions > 0), "empty_patch_hunks")
+    return "\n".join(lines), frozenset(visible), additions, deletions
+
+
+def _number_patch(patch: str) -> tuple[str, frozenset[int]]:
+    """Label the lines a reviewer may cite and return the same numbers for validation."""
+    numbered, visible, _, _ = _parse_and_number_patch(patch)
+    return numbered, visible
 
 
 def parse_patch_lines(patch: str) -> frozenset[int]:
@@ -358,9 +454,27 @@ def parse_patch_lines(patch: str) -> frozenset[int]:
     return _number_patch(patch)[1]
 
 
+def _validate_provider_config(
+    config: ProviderConfig, expected_provider: str | None = None
+) -> None:
+    check(
+        isinstance(config, ProviderConfig) and config.provider in PROVIDERS,
+        "invalid_provider_config",
+    )
+    if expected_provider is not None:
+        check(config.provider == expected_provider, "invalid_provider_config")
+    domain.identifier(config.api_key, r"[A-Za-z0-9_-]{1,512}")
+    domain.identifier(config.model, r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+    domain.integer(config.input_micro_usd_per_million, 1, 10**12)
+    domain.integer(config.output_micro_usd_per_million, 1, 10**12)
+    if config.max_review_micro_usd is not None:
+        domain.integer(config.max_review_micro_usd, 1, 10**12)
+
+
 def estimate_cost_micro_usd(
     config: ProviderConfig, packet_utf8_bytes: int, max_output_tokens: int | None = None
 ) -> int:
+    _validate_provider_config(config)
     domain.integer(packet_utf8_bytes, 1, MAX_PACKET_BYTES)
     provider_limit = (
         MISTRAL_MAX_OUTPUT_TOKENS if config.provider == "mistral" else MAX_OUTPUT_TOKENS
@@ -371,15 +485,11 @@ def estimate_cost_micro_usd(
     fixed_bytes = len(SYSTEM_INSTRUCTIONS.encode("utf-8")) + len(
         json.dumps(REVIEW_SCHEMA, separators=(",", ":"), allow_nan=False).encode("utf-8")
     )
-    conservative_input_tokens = packet_utf8_bytes + fixed_bytes
-    numerator = (
-        conservative_input_tokens * config.input_micro_usd_per_million
-        + max_output_tokens * config.output_micro_usd_per_million
-    )
-    return (numerator + 999_999) // 1_000_000
+    return actual_cost_micro_usd(config, packet_utf8_bytes + fixed_bytes, max_output_tokens)
 
 
 def actual_cost_micro_usd(config: ProviderConfig, input_tokens: int, output_tokens: int) -> int:
+    _validate_provider_config(config)
     domain.integer(input_tokens, 0, 10**9)
     domain.integer(output_tokens, 0, 10**9)
     numerator = (
@@ -527,29 +637,38 @@ class GitHubPort:
     def create_comment_review(self, pr_number: int, commit_id: str, body: str) -> int:
         domain.integer(pr_number, 1, 2**31 - 1)
         domain.identifier(commit_id, r"[0-9a-f]{40}")
-        domain.text_value(body, 60_000)
+        _validate_review_body(body)
         res = self._request(
             "POST",
             f"{ROOT}/pulls/{pr_number}/reviews",
             {"commit_id": commit_id, "event": "COMMENT", "body": body},
         ).body
-        check(
-            type(res) is dict and res.get("state") in (None, "COMMENTED"),
-            "invalid_review_post_response",
-        )
-        return domain.integer(res.get("id"), 1, 2**63 - 1)
+        return _confirm_review(res, commit_id, body)
 
-    def update_review_body(self, pr_number: int, review_id: int, body: str) -> None:
+    def update_review_body(self, pr_number: int, review_id: int, head: str, body: str) -> None:
         domain.integer(pr_number, 1, 2**31 - 1)
         domain.integer(review_id, 1, 2**63 - 1)
-        domain.text_value(body, 60_000)
+        _validate_review_body(body)
         res = self._request(
             "PUT", f"{ROOT}/pulls/{pr_number}/reviews/{review_id}", {"body": body}
         ).body
-        check(
-            type(res) is dict and domain.integer(res.get("id"), 1, 2**63 - 1) == review_id,
-            "invalid_review_put_response",
-        )
+        check(_confirm_review(res, head, body) == review_id, "invalid_review_put_response")
+
+
+def _confirm_review(row: dict, head: str, body: str) -> int:
+    err = "invalid_review_response"
+    check(isinstance(row, dict) and isinstance(row.get("user"), dict), err)
+    check(row["user"].get("login") in BOT_LOGINS and row.get("commit_id") == head, err)
+    text = row.get("body")
+    check(row.get("state") == "COMMENTED" and isinstance(text, str), err)
+    check(text.replace("\r\n", "\n").rstrip("\n") == body.rstrip("\n"), err)
+    return domain.integer(row.get("id"), 1, 2**63 - 1)
+
+
+def _validate_review_body(body: str) -> None:
+    # _request checks the complete encoded payload separately.
+    check(type(body) is str and len(body) <= MAX_REVIEW_BODY_CHARS, "review_body_too_large")
+    domain.text_value(body, MAX_GH_REQUEST_BYTES)
 
 
 def verify_pr_metadata(
@@ -581,6 +700,8 @@ def verify_pr_metadata(
     if expected_head is not None:
         block(head_sha == expected_head, "pr_head_mismatch")
     domain.integer(pull.get("changed_files"), 1, MAX_FILES)
+    domain.integer(pull.get("additions"), 0, 10**9)
+    domain.integer(pull.get("deletions"), 0, 10**9)
     return head_sha
 
 
@@ -614,32 +735,81 @@ def verify_bootstrap_checks(runs: list[dict], head_sha: str) -> int:
     return domain.integer(latest.get("id"), 1, 2**63 - 1)
 
 
-def build_review_packet(
-    pull: dict, files: list[dict], check_run_id: int
-) -> tuple[dict, str, bytes, dict[str, frozenset[int]]]:
+def _encode_packet(packet: dict[str, Any]) -> bytes:
+    return json.dumps(
+        packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def allocate_output_tokens(total_tokens: int, packet_count: int) -> tuple[int, ...]:
+    domain.integer(total_tokens, 1, 10**6)
+    domain.integer(packet_count, 1, MAX_REVIEW_BATCHES)
+    base, extra = divmod(total_tokens, packet_count)
+    return tuple(base + (1 if idx < extra else 0) for idx in range(packet_count))
+
+
+def batch_input_fingerprint(
+    packet_digests: tuple[str, ...],
+) -> str:
+    count = len(packet_digests)
+    return domain.fingerprint({
+        "version": BATCH_INPUT_VERSION,
+        "packet_digests": list(packet_digests),
+        "output_allocations": {
+            "openai": list(allocate_output_tokens(MAX_OUTPUT_TOKENS, count)),
+            "mistral": list(allocate_output_tokens(MISTRAL_MAX_OUTPUT_TOKENS, count)),
+        },
+    })
+
+
+def _prepare_review_inputs(
+    pull: dict, files: list[dict], check_run_id: int, *, require_counts: bool = False
+) -> tuple[dict, tuple[PreparedFile, ...]]:
+    domain.integer(check_run_id, 1, 2**63 - 1)
     pr_number = domain.integer(pull["number"], 1)
     head_sha = domain.identifier(pull["head"]["sha"], r"[0-9a-f]{40}")
     base_sha = domain.identifier(pull["base"]["sha"], r"[0-9a-f]{40}")
     title = domain.github_text(pull.get("title") or "", 512)
     body = domain.github_text(pull.get("body") or "", 16_000, empty=True)
     check(1 <= len(files) <= MAX_FILES, "invalid_changed_file_count")
-    packet_files: list[dict] = []
-    line_map: dict[str, frozenset[int]] = {}
+    if require_counts or "changed_files" in pull:
+        check(
+            len(files) == domain.integer(pull.get("changed_files"), 1, MAX_FILES),
+            "changed_file_count_mismatch",
+        )
+    if require_counts:
+        exp_adds = domain.integer(pull.get("additions"), 0, 10**9)
+        exp_dels = domain.integer(pull.get("deletions"), 0, 10**9)
+    prepared: list[PreparedFile] = []
     seen_paths: set[str] = set()
+    total_adds = total_dels = 0
     for row in files:
+        check(type(row) is dict, "invalid_changed_file")
         path = validate_safe_path(row.get("filename"))
         check(path not in seen_paths, "duplicate_changed_file")
         seen_paths.add(path)
         status = domain.text_value(row.get("status"), 32)
         check(status in ("added", "modified", "renamed", "removed"), "unsupported_file_status")
         if status == "renamed":
-            validate_safe_path(row.get("previous_filename"))
-        patch = row.get("patch")
-        if status == "removed" and patch is None:
-            continue
-        numbered_patch, line_map[path] = _number_patch(patch)
-        packet_files.append({"path": path, "status": status, "patch": numbered_patch})
-    check(bool(packet_files), "no_reviewable_patches")
+            check(validate_safe_path(row.get("previous_filename")) != path, "invalid_rename_source")
+        numbered, visible, p_adds, p_dels = _parse_and_number_patch(
+            row.get("patch"), allow_deletions_only=(status == "removed")
+        )
+        if require_counts or "additions" in row or "deletions" in row:
+            r_adds = domain.integer(row.get("additions"), 0, 10**9)
+            r_dels = domain.integer(row.get("deletions"), 0, 10**9)
+            check(p_adds == r_adds and p_dels == r_dels, "patch_line_count_mismatch")
+            if row.get("changes") is not None:
+                check(
+                    domain.integer(row.get("changes"), 0, 2 * 10**9) == r_adds + r_dels,
+                    "patch_line_count_mismatch",
+                )
+        total_adds += p_adds
+        total_dels += p_dels
+        prepared.append(PreparedFile(path, status, numbered, visible))
+    check(bool(prepared), "no_reviewable_patches")
+    if require_counts:
+        check(total_adds == exp_adds and total_dels == exp_dels, "pull_line_count_mismatch")
     core = {
         "repository": REPOSITORY,
         "pull_request": pr_number,
@@ -652,24 +822,102 @@ def build_review_packet(
         },
         "untrusted_title": title,
         "untrusted_body": body,
-        "changed_files": packet_files,
     }
-    input_sha256 = domain.fingerprint(core)
-    packet = {"version": 1, "input_sha256": input_sha256, **core}
-    encoded = json.dumps(
-        packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    check(len(encoded) <= MAX_PACKET_BYTES, "review_packet_too_large")
-    return packet, input_sha256, encoded, line_map
+    return core, tuple(prepared)
 
 
-def build_openai_payload(model: str, packet_json: str) -> dict:
+def _packet_core(context: dict, group, index=1, total=1, *, batch=True) -> dict:
+    core = {**context, "changed_files": [f.as_patch() for f in group]}
+    if batch:
+        core["batch"] = {"index": index, "total": total, "instructions": BATCH_COVERAGE_INSTRUCTIONS}
+    return core
+
+
+def _partition_prepared_files(context: dict, files: tuple[PreparedFile, ...]):
+    # Encoded array members cost their UTF-8 length plus one comma after the first.
+    # Indices and totals always occupy one digit.
+    empty = _packet_core(context, [])
+    overhead = len(_encode_packet(dict(empty, version=BATCH_INPUT_VERSION, input_sha256=_HASH_PLACEHOLDER)))
+    groups = [[]]
+    size = overhead
+    for item in files:
+        length = len(_encode_packet(item.as_patch()))
+        check(overhead + length <= MAX_PACKET_BYTES, "review_packet_too_large")
+        if groups[-1] and size + length + 1 > BATCH_TARGET_PACKET_BYTES:
+            check(len(groups) < MAX_REVIEW_BATCHES, "review_batch_limit_exceeded")
+            groups.append([])
+            size = overhead
+        size += length + bool(groups[-1])
+        groups[-1].append(item)
+    return groups
+
+
+def _verify_batch_coverage(
+    expected_files: tuple[PreparedFile, ...], packets: tuple[PreparedPacket, ...]
+) -> None:
+    paths = [path for pkt in packets for path in pkt.paths]
+    check(len(set(paths)) == len(paths), "duplicate_batch_file")
+    check(paths == [f.path for f in expected_files], "batch_coverage_mismatch")
+    for pkt in packets:
+        check(pkt.paths and tuple(pkt.line_map) == pkt.paths, "batch_line_map_mismatch")
+
+
+def _build_packet(context: dict, group, index: int, total: int, batched: bool) -> PreparedPacket:
+    core = _packet_core(context, group, index, total, batch=batched)
+    digest = domain.fingerprint(core)
+    packet = {"version": BATCH_INPUT_VERSION if batched else 1, "input_sha256": digest, **core}
+    encoded = _encode_packet(packet)
+    limit = BATCH_TARGET_PACKET_BYTES if batched and len(group) > 1 else MAX_PACKET_BYTES
+    check(len(encoded) <= limit, "review_packet_too_large")
+    paths = tuple(item.path for item in group)
+    return PreparedPacket(
+        index, total, packet, digest, encoded, paths, {item.path: item.lines for item in group}
+    )
+
+
+def prepare_review_packets(
+    pull: dict,
+    files: list[dict],
+    check_run_id: int,
+    *,
+    batch: bool = False,
+    require_counts: bool = True,
+) -> ReviewPacketPlan:
+    context, prepared = _prepare_review_inputs(
+        pull, files, check_run_id, require_counts=require_counts
+    )
+    if not batch:
+        single = _build_packet(context, prepared, 1, 1, False)
+        return ReviewPacketPlan("single", (single,), single.input_sha256)
+    groups = _partition_prepared_files(context, prepared)
+    packets = tuple(
+        _build_packet(context, group, idx, len(groups), True)
+        for idx, group in enumerate(groups, start=1)
+    )
+    _verify_batch_coverage(prepared, packets)
+    plan_sha = batch_input_fingerprint(tuple(pkt.input_sha256 for pkt in packets))
+    return ReviewPacketPlan("batched", packets, plan_sha)
+
+
+def build_review_packet(
+    pull: dict, files: list[dict], check_run_id: int, *, require_counts: bool = False
+) -> tuple[dict, str, bytes, dict[str, frozenset[int]]]:
+    single = prepare_review_packets(
+        pull, files, check_run_id, batch=False, require_counts=require_counts
+    ).packets[0]
+    return single.packet, single.input_sha256, single.encoded, single.line_map
+
+
+def build_openai_payload(
+    model: str, packet_json: str, *, max_output_tokens: int = MAX_OUTPUT_TOKENS
+) -> dict:
+    domain.integer(max_output_tokens, 1, MAX_OUTPUT_TOKENS)
     return {
         "model": model,
         "instructions": SYSTEM_INSTRUCTIONS,
         "service_tier": "default",
         "input": packet_json,
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": max_output_tokens,
         "store": False,
         "text": {
             "format": {
@@ -682,7 +930,10 @@ def build_openai_payload(model: str, packet_json: str) -> dict:
     }
 
 
-def build_mistral_payload(model: str, packet_json: str) -> dict:
+def build_mistral_payload(
+    model: str, packet_json: str, *, max_tokens: int = MISTRAL_MAX_OUTPUT_TOKENS
+) -> dict:
+    domain.integer(max_tokens, 1, MISTRAL_MAX_OUTPUT_TOKENS)
     return {
         "model": model,
         "messages": [
@@ -692,12 +943,146 @@ def build_mistral_payload(model: str, packet_json: str) -> dict:
         "temperature": 0,
         "top_p": 1,
         "service_tier": "standard_only",
-        "max_tokens": MISTRAL_MAX_OUTPUT_TOKENS,
+        "max_tokens": max_tokens,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "pr_review", "strict": True, "schema": REVIEW_SCHEMA},
         },
     }
+
+
+def _encoded_request_bytes(payload: Mapping[str, Any]) -> int:
+    encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    check(len(encoded) <= api_review_http._MAX, "provider_request_too_large")
+    return len(encoded)
+
+
+def build_openai_input_tokens_payload(openai_payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: openai_payload[key] for key in ("model", "instructions", "input", "text")}
+
+
+def count_openai_input_tokens(
+    config: ProviderConfig,
+    openai_payload: Mapping[str, Any],
+    *,
+    opener: Callable | None = None,
+) -> int:
+    _validate_provider_config(config, "openai")
+    count_payload = build_openai_input_tokens_payload(openai_payload)
+    _encoded_request_bytes(count_payload)
+    response, _ = api_review_http.request(
+        "openai_input_tokens", config.api_key, count_payload, opener=opener
+    )
+    check(
+        type(response) is dict and response.get("object") == "response.input_tokens",
+        "invalid_openai_input_tokens_response",
+    )
+    return domain.integer(response.get("input_tokens"), 1, MAX_OPENAI_INPUT_TOKENS)
+
+
+def admit_review_plan(
+    plan: ReviewPacketPlan,
+    configs: Mapping[str, ProviderConfig],
+    *,
+    provider_opener: Callable | None = None,
+    before_count: Callable[[], None] | None = None,
+) -> AdmittedReviewPlan:
+    check(plan.mode in ("single", "batched"), "invalid_review_plan_mode")
+    count = len(plan.packets)
+    check(
+        count == 1 if plan.mode == "single" else 1 <= count <= MAX_REVIEW_BATCHES,
+        "invalid_review_packet_count",
+    )
+    for provider in PROVIDERS:
+        check(provider in configs, "invalid_provider_config")
+        cfg = configs[provider]
+        _validate_provider_config(cfg, provider)
+        if plan.mode == "batched":
+            block(cfg.max_review_micro_usd is not None, f"missing_{provider}_batch_cap")
+            block(
+                cfg.max_review_micro_usd <= MAX_BATCH_REVIEW_MICRO_USD,
+                f"{provider}_batch_cap_exceeds_ceiling",
+            )
+
+    allocs = {
+        "openai": allocate_output_tokens(MAX_OUTPUT_TOKENS, count),
+        "mistral": allocate_output_tokens(MISTRAL_MAX_OUTPUT_TOKENS, count),
+    }
+    texts = tuple(pkt.encoded.decode("utf-8") for pkt in plan.packets)
+    payloads = {
+        "openai": tuple(
+            build_openai_payload(configs["openai"].model, text, max_output_tokens=tok)
+            for text, tok in zip(texts, allocs["openai"], strict=True)
+        ),
+        "mistral": tuple(
+            build_mistral_payload(configs["mistral"].model, text, max_tokens=tok)
+            for text, tok in zip(texts, allocs["mistral"], strict=True)
+        ),
+    }
+    for provider in PROVIDERS:
+        for payload in payloads[provider]:
+            _encoded_request_bytes(payload)
+
+    admissions: dict[str, ProviderAdmission] = {}
+    order = ("mistral", "openai") if plan.mode == "batched" else PROVIDERS
+    for provider in order:
+        cfg = configs[provider]
+        if plan.mode == "batched" and provider == "openai":
+            counted: list[int] = []
+            for payload in payloads["openai"]:
+                if before_count is not None:
+                    before_count()
+                counted.append(count_openai_input_tokens(cfg, payload, opener=provider_opener))
+            in_tokens: tuple[int, ...] | None = tuple(counted)
+            costs = tuple(
+                actual_cost_micro_usd(cfg, in_tok, out_tok)
+                for in_tok, out_tok in zip(in_tokens, allocs["openai"], strict=True)
+            )
+        else:
+            in_tokens = None
+            costs = tuple(
+                estimate_cost_micro_usd(cfg, len(pkt.encoded), max_output_tokens=out_tok)
+                for pkt, out_tok in zip(plan.packets, allocs[provider], strict=True)
+            )
+        total = sum(costs)
+        if cfg.max_review_micro_usd is not None:
+            block(total <= cfg.max_review_micro_usd, f"{provider}_estimated_cost_exceeds_cap")
+        admissions[provider] = ProviderAdmission(
+            allocs[provider], in_tokens, costs, total, payloads[provider]
+        )
+    return AdmittedReviewPlan(plan, {provider: admissions[provider] for provider in PROVIDERS})
+
+
+def prepare_and_admit_review(
+    pull: dict,
+    files: list[dict],
+    check_run_id: int,
+    configs: Mapping[str, ProviderConfig],
+    *,
+    provider_opener: Callable | None = None,
+    require_counts: bool = True,
+    before_count: Callable[[], None] | None = None,
+) -> AdmittedReviewPlan:
+    try:
+        single = prepare_review_packets(
+            pull, files, check_run_id, batch=False, require_counts=require_counts
+        )
+    except domain.AutomationError as err:
+        if str(err) != "review_packet_too_large":
+            raise
+        single = None
+    if single is not None:
+        try:
+            return admit_review_plan(single, configs, provider_opener=provider_opener)
+        except domain.Blocked as err:
+            if not str(err).endswith("_estimated_cost_exceeds_cap"):
+                raise
+    batch_plan = prepare_review_packets(
+        pull, files, check_run_id, batch=True, require_counts=require_counts
+    )
+    return admit_review_plan(
+        batch_plan, configs, provider_opener=provider_opener, before_count=before_count
+    )
 
 
 def parse_provider_metadata(
@@ -856,6 +1241,25 @@ def _clean_review_text(value: Any, max_chars: int, *, single_line: bool = False)
     return normalized
 
 
+def _batch_receipt_spec(
+    plan: ReviewPacketPlan, admission: ProviderAdmission
+) -> dict[str, Any] | None:
+    if plan.mode != "batched":
+        return None
+    return {
+        "version": BATCH_INPUT_VERSION,
+        "count": len(plan.packets),
+        "packet_digests": [pkt.input_sha256 for pkt in plan.packets],
+        "output_tokens": list(admission.output_tokens),
+        "input_tokens": (
+            list(admission.input_tokens) if admission.input_tokens is not None else None
+        ),
+        "per_request_reserved_micro_usd": list(admission.per_request_micro_usd),
+        "coverage": [list(pkt.paths) for pkt in plan.packets],
+        **dict.fromkeys(BATCH_EVIDENCE_FIELDS - BATCH_PLAN_FIELDS),
+    }
+
+
 def reservation_binding(
     provider: str,
     pr_number: int,
@@ -863,10 +1267,15 @@ def reservation_binding(
     input_sha256: str,
     config: ProviderConfig,
     reserved_micro_usd: int,
+    *,
+    batch: Mapping[str, Any] | None = None,
 ) -> str:
+    # Only immutable admission data belongs in a reservation, never response metadata.
+    extra = {"batch": {k: batch[k] for k in BATCH_PLAN_FIELDS}} if batch else {}
     return domain.fingerprint(
         {
-            "version": 1,
+            "version": BATCH_INPUT_VERSION if batch else 1,
+            **extra,
             "repository": REPOSITORY,
             "provider": provider,
             "pull_request": pr_number,
@@ -895,6 +1304,7 @@ def build_receipt_record(
     request_id: str | None = None,
     usage: dict | None = None,
     actual_micro_usd: int | None = None,
+    batch: Mapping[str, Any] | None = None,
 ) -> dict:
     return parse_receipt_record(
         {
@@ -914,14 +1324,77 @@ def build_receipt_record(
             "max_review_micro_usd": config.max_review_micro_usd,
             "usage": usage,
             "binding": reservation_binding(
-                provider, pr_number, head_sha, input_sha256, config, reserved_micro_usd
+                provider, pr_number, head_sha, input_sha256, config, reserved_micro_usd, batch=batch
             ),
+            **({"batch": batch} if batch is not None else {}),
         }
     )
 
 
+def _parse_batch_evidence(row: Mapping[str, Any]) -> dict[str, Any]:
+    err = "invalid_batch_receipt"
+    batch = domain.exact_object(row["batch"], BATCH_EVIDENCE_FIELDS)
+    check(domain.integer(batch["version"]) == BATCH_INPUT_VERSION, err)
+    count = domain.integer(batch["count"], 1, MAX_REVIEW_BATCHES)
+    cap = row["max_review_micro_usd"]
+    check(
+        cap is not None and cap <= MAX_BATCH_REVIEW_MICRO_USD and row["reserved_micro_usd"] <= cap,
+        err,
+    )
+
+    def sized(key: str) -> list:
+        val = batch[key]
+        check(type(val) is list and len(val) == count, err)
+        return val
+
+    digests = sized("packet_digests")
+    for digest in digests:
+        domain.identifier(digest, r"[0-9a-f]{64}")
+    check(row["input_sha256"] == batch_input_fingerprint(tuple(digests)), err)
+    limit = MISTRAL_MAX_OUTPUT_TOKENS if row["provider"] == "mistral" else MAX_OUTPUT_TOKENS
+    shares = [domain.integer(n, 1, limit) for n in sized("output_tokens")]
+    check(tuple(shares) == allocate_output_tokens(limit, count), err)
+    if row["provider"] == "openai":
+        for tok in sized("input_tokens"):
+            domain.integer(tok, 1, MAX_OPENAI_INPUT_TOKENS)
+    else:
+        check(batch["input_tokens"] is None, err)
+    reserved_list = [domain.integer(amt, 1, 10**12) for amt in sized("per_request_reserved_micro_usd")]
+    check(sum(reserved_list) == row["reserved_micro_usd"], err)
+    seen_paths: set[str] = set()
+    for group in sized("coverage"):
+        check(type(group) is list and bool(group), err)
+        for path in group:
+            validate_safe_path(path)
+            check(path not in seen_paths, "duplicate_batch_file")
+            seen_paths.add(path)
+    if row["status"] == "reserved":
+        check(
+            all(batch[k] is None for k in BATCH_EVIDENCE_FIELDS - BATCH_PLAN_FIELDS),
+            "inconsistent_reserved_receipt",
+        )
+        return dict(batch)
+    check(row["actual_micro_usd"] <= cap, err)
+    req_ids = [domain.identifier(rid, r"[A-Za-z0-9_.-]{1,128}") for rid in sized("request_ids")]
+    check(len(set(req_ids)) == count, "duplicate_batch_request_id")
+    check(req_ids[-1] == row["request_id"], err)
+    actuals = [domain.integer(amt, 0, 10**9) for amt in sized("per_request_actual_micro_usd")]
+    check(sum(actuals) == row["actual_micro_usd"], err)
+    check(all(a <= b for a, b in zip(actuals, reserved_list, strict=True)), err)
+    usage_keys = {"input_tokens", "output_tokens", "total_tokens"}
+    usages = [
+        domain.usage_tokens(domain.exact_object(u, usage_keys)) for u in sized("per_request_usage")
+    ]
+    check(row["usage"] == {k: sum(u[k] for u in usages) for k in usage_keys}, err)
+    return dict(batch)
+
+
 def parse_receipt_record(value: Any) -> dict:
-    row = domain.exact_object(value, RECEIPT_FIELDS)
+    check(
+        type(value) is dict and set(value) in (RECEIPT_FIELDS, BATCH_RECEIPT_FIELDS),
+        "invalid_object_fields",
+    )
+    row = dict(value)
     check(domain.integer(row["version"]) == 1, "invalid_receipt_version")
     check(row["repository"] == REPOSITORY, "wrong_receipt_repository")
     check(row["provider"] in PROVIDERS, "invalid_receipt_provider")
@@ -950,7 +1423,9 @@ def parse_receipt_record(value: Any) -> dict:
         domain.usage_tokens(
             domain.exact_object(row["usage"], {"input_tokens", "output_tokens", "total_tokens"})
         )
-    return dict(row)
+    if "batch" in row:
+        row["batch"] = _parse_batch_evidence(row)
+    return row
 
 
 def format_review_body(receipt: dict, review: ReviewOutput | None) -> str:
@@ -958,13 +1433,16 @@ def format_review_body(receipt: dict, review: ReviewOutput | None) -> str:
     compact = json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
     marker = f"{MARKER_PREFIX}{compact}{MARKER_SUFFIX}"
     label = "OpenAI" if receipt["provider"] == "openai" else "Mistral"
+    batch = receipt.get("batch")
     if review is None:
+        extra = f"- Batches: `{batch['count']}`\n" if batch is not None else ""
         return (
             f"{marker}\n### {label} API Review (Reservation)\n\n"
             f"- Status: `reserved` (inference in progress or awaiting reconciliation)\n"
             f"- Head SHA: `{receipt['head_sha']}`\n"
             f"- Requested model: `{receipt['requested_model']}`\n"
             f"- Admission estimate: `{receipt['reserved_micro_usd']}` micro-USD\n"
+            f"{extra}"
         )
     lines = [marker, f"### {label} API Review", "", review.summary, ""]
     if review.findings:
@@ -979,12 +1457,13 @@ def format_review_body(receipt: dict, review: ReviewOutput | None) -> str:
     else:
         lines.extend(["No actionable findings reported on the changed patch lines.", ""])
     usage = receipt["usage"]
+    req_label = "Last request ID" if batch is not None else "Request ID"
     lines.extend(
         [
             "#### Audit Receipt",
             f"- Provider: `{receipt['provider']}`",
             f"- Model: `{receipt['actual_model']}` (requested `{receipt['requested_model']}`)",
-            f"- Request ID: `{receipt['request_id']}`",
+            f"- {req_label}: `{receipt['request_id']}`",
             f"- Head SHA: `{receipt['head_sha']}`",
             f"- Input SHA-256: `{receipt['input_sha256']}`",
             (
@@ -997,6 +1476,21 @@ def format_review_body(receipt: dict, review: ReviewOutput | None) -> str:
             ),
         ]
     )
+    if batch is not None:
+        coverage = "; ".join(
+            f"batch {i}: " + ", ".join(f"`{p}`" for p in paths)
+            for i, paths in enumerate(batch["coverage"], 1)
+        )
+        lines.extend(
+            [
+                f"- Batches: `{batch['count']}`",
+                "- Batch request IDs: " + ", ".join(f"`{x}`" for x in batch["request_ids"]),
+                "- Batch input SHA-256: " + ", ".join(f"`{x}`" for x in batch["packet_digests"]),
+                "- Batch costs (micro-USD): "
+                + ", ".join(f"`{x}`" for x in batch["per_request_actual_micro_usd"]),
+                f"- Batch coverage: {coverage}",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -1008,10 +1502,12 @@ def inspect_existing_reservations(
     input_sha256: str,
     config: ProviderConfig,
     reserved_micro_usd: int,
+    *,
+    batch: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict | None, int | None]:
     """Inspect bot review comments across complete pagination for this provider and head."""
     expected_binding = reservation_binding(
-        provider, pr_number, head_sha, input_sha256, config, reserved_micro_usd
+        provider, pr_number, head_sha, input_sha256, config, reserved_micro_usd, batch=batch
     )
     matched_completed: tuple[dict, int] | None = None
     for row in reviews:
@@ -1025,6 +1521,10 @@ def inspect_existing_reservations(
         start = body.find(MARKER_PREFIX)
         end = body.find(MARKER_SUFFIX, start + len(MARKER_PREFIX))
         block(end != -1, f"corrupt_{provider}_reservation_marker")
+        block(
+            body.find(MARKER_PREFIX, start + len(MARKER_PREFIX)) == -1,
+            f"ambiguous_{provider}_reservation_marker",
+        )
         try:
             receipt = parse_receipt_record(
                 domain.strict_json(body[start + len(MARKER_PREFIX) : end])
@@ -1034,14 +1534,31 @@ def inspect_existing_reservations(
         if receipt["provider"] != provider or receipt["head_sha"] != head_sha:
             continue
         block(
-            receipt["pull_request"] == pr_number
+            row.get("commit_id") == head_sha and row.get("state") == "COMMENTED"
+            and receipt["pull_request"] == pr_number
             and receipt["requested_model"] == config.model
             and receipt["input_sha256"] == input_sha256
+            and ("batch" in receipt) == (batch is not None)
             and receipt["binding"] == expected_binding,
             f"conflicting_{provider}_reservation",
         )
         if receipt["status"] != "completed":
             raise domain.Blocked(f"pending_{provider}_reservation")
+        if "batch" in receipt:
+            actual_model = receipt["actual_model"]
+            err = f"corrupt_{provider}_reservation_marker"
+            block(actual_model == config.model or actual_model.startswith(f"{config.model}-"), err)
+            bd = receipt["batch"]
+            block(receipt["reserved_micro_usd"] == reserved_micro_usd, err)
+            block(receipt["max_review_micro_usd"] == config.max_review_micro_usd, err)
+            block(all(bd[k] == batch[k] for k in BATCH_PLAN_FIELDS), err)
+            for amt, usage in zip(
+                bd["per_request_actual_micro_usd"], bd["per_request_usage"], strict=True
+            ):
+                block(
+                    amt == actual_cost_micro_usd(config, usage["input_tokens"], usage["output_tokens"]),
+                    err,
+                )
         block(matched_completed is None, f"duplicate_{provider}_reservation")
         matched_completed = (receipt, review_id)
     if matched_completed is not None:
@@ -1102,6 +1619,205 @@ def resolve_event_target(
     return cli_pr, cli_head
 
 
+def _extract_completion_status(provider: str, resp_data: Mapping[str, Any]) -> str | None:
+    if provider == "openai":
+        raw = resp_data.get("status")
+    else:
+        choices = resp_data.get("choices")
+        raw = (
+            choices[0].get("finish_reason")
+            if type(choices) is list and len(choices) == 1 and type(choices[0]) is dict
+            else None
+        )
+    return raw if type(raw) is str and re.fullmatch(r"[A-Za-z_]{1,40}", raw) else None
+
+
+@dataclass
+class _ReviewSession:
+    github: GitHubPort
+    pr_number: int
+    head_sha: str
+    base_sha: str
+    check_run_id: int
+    pull: Mapping[str, Any]
+    configs: Mapping[str, ProviderConfig]
+    receipts_path: Path
+    provider_opener: Callable | None
+    allow_draft: bool
+    admitted: AdmittedReviewPlan | None = None
+    summary: dict[str, Any] | None = None
+
+    def revalidate(self) -> None:
+        pull = self.github.get_pull(self.pr_number)
+        verify_pr_metadata(pull, self.pr_number, self.head_sha, allow_draft=self.allow_draft)
+        block(pull["base"]["sha"] == self.base_sha, "pr_base_mismatch")
+        for key in ("title", "body", "changed_files", "additions", "deletions"):
+            block(pull.get(key) == self.pull.get(key), "pr_metadata_changed")
+        run_id = verify_bootstrap_checks(
+            self.github.list_workflow_runs(self.head_sha), self.head_sha
+        )
+        block(run_id == self.check_run_id, "bootstrap_check_run_changed")
+
+    def save(self) -> None:
+        write_receipts_file(self.receipts_path, self.summary)
+
+    def receipt(self, provider: str, status: str, **extra: Any) -> dict:
+        return build_receipt_record(
+            provider=provider,
+            pr_number=self.pr_number,
+            head_sha=self.head_sha,
+            base_sha=self.base_sha,
+            input_sha256=self.admitted.plan.input_sha256,
+            config=self.configs[provider],
+            reserved_micro_usd=self.admitted.providers[provider].total_micro_usd,
+            status=status,
+            **extra,
+        )
+
+    def reserve(self, provider: str) -> int:
+        self.revalidate()
+        batch_spec = _batch_receipt_spec(self.admitted.plan, self.admitted.providers[provider])
+        res_rcpt = self.receipt(provider, "reserved", batch=batch_spec)
+        review_id = self.github.create_comment_review(
+            self.pr_number, self.head_sha, format_review_body(res_rcpt, None)
+        )
+        self.summary["providers"][provider] = {
+            "outcome": "reserved",
+            "review_id": review_id,
+            "receipt": res_rcpt,
+            "attempts": [],
+        }
+        self.save()
+        return review_id
+
+    def infer(self, provider: str, review_id: int) -> tuple[dict, ReviewOutput]:
+        plan = self.admitted.plan
+        adm = self.admitted.providers[provider]
+        cfg = self.configs[provider]
+        is_batched = plan.mode == "batched"
+        pstate = self.summary["providers"][provider]
+        outputs: list[ReviewOutput] = []
+        usages: list[dict[str, int]] = []
+        costs: list[int] = []
+        req_ids: list[str] = []
+        seen_model: str | None = None
+
+        for idx, pkt in enumerate(plan.packets):
+            self.revalidate()
+            prior = sum(costs)
+            if cfg.max_review_micro_usd is not None:
+                block(
+                    prior + sum(adm.per_request_micro_usd[idx:]) <= cfg.max_review_micro_usd,
+                    f"{provider}_projected_cost_exceeds_cap",
+                )
+            attempt: dict[str, Any] = {
+                "batch_index": pkt.index,
+                "batch_total": pkt.total,
+                "input_sha256": pkt.input_sha256,
+                "paths": list(pkt.paths),
+                "max_output_tokens": adm.output_tokens[idx],
+                "reserved_micro_usd": adm.per_request_micro_usd[idx],
+                "status": "in_flight",
+            }
+            if adm.input_tokens is not None:
+                attempt["counted_input_tokens"] = adm.input_tokens[idx]
+            pstate["attempts"].append(attempt)
+            self.save()
+
+            try:
+                resp_data, xrid = api_review_http.request(
+                    provider, cfg.api_key, adm.payloads[idx], opener=self.provider_opener
+                )
+            except domain.AutomationError as err:
+                is_unknown = str(err) == "api_review_outcome_unknown"
+                attempt["status"] = "unknown_spend" if is_unknown else "request_failed"
+                attempt["blocker"] = str(err)
+                self.save()
+                raise
+
+            usage, actual_model, req_id = parse_provider_metadata(
+                provider, cfg.model, resp_data, xrid
+            )
+            actual_cost = actual_cost_micro_usd(cfg, usage["input_tokens"], usage["output_tokens"])
+            comp_status = _extract_completion_status(provider, resp_data)
+            attempt.update(
+                status="response_received_unvalidated",
+                request_id=req_id,
+                actual_model=actual_model,
+                usage=usage,
+                actual_micro_usd=actual_cost,
+            )
+            if comp_status is not None:
+                attempt["completion_status"] = pstate["completion_status"] = comp_status
+            pstate["outcome"] = "response_received_unvalidated"
+            pstate["actual_micro_usd_so_far"] = prior + actual_cost
+            if not is_batched:
+                pstate["receipt"] = self.receipt(
+                    provider,
+                    "completed",
+                    actual_model=actual_model,
+                    request_id=req_id,
+                    usage=usage,
+                    actual_micro_usd=actual_cost,
+                )
+            self.save()
+
+            if is_batched:
+                block(actual_cost <= adm.per_request_micro_usd[idx], f"{provider}_batch_overrun")
+            seen_model = seen_model or actual_model
+            check(actual_model == seen_model, f"{provider}_inconsistent_model")
+            check(req_id not in req_ids, f"{provider}_duplicate_request_id")
+
+            review_out, _, _, _ = parse_provider_response(
+                provider, cfg.model, resp_data, xrid, pkt.line_map
+            )
+            attempt.update(status="validated", finding_count=len(review_out.findings))
+            outputs.append(review_out)
+            usages.append(usage)
+            costs.append(actual_cost)
+            req_ids.append(req_id)
+            if cfg.max_review_micro_usd is not None:
+                block(sum(costs) <= cfg.max_review_micro_usd, f"{provider}_actual_cost_exceeds_cap")
+            self.save()
+
+        summed_usage = {
+            k: sum(u[k] for u in usages) for k in ("input_tokens", "output_tokens", "total_tokens")
+        }
+        batch_done = _batch_receipt_spec(plan, adm)
+        if batch_done is not None:
+            batch_done.update(
+                request_ids=req_ids, per_request_actual_micro_usd=costs, per_request_usage=usages
+            )
+        comp_rcpt = self.receipt(
+            provider, "completed", actual_model=seen_model, request_id=req_ids[-1],
+            usage=summed_usage, actual_micro_usd=sum(costs), batch=batch_done,
+        )
+        if is_batched:
+            summary_txt = "\n\n".join(
+                f"**Batch {i}/{len(outputs)}:** {o.summary}" for i, o in enumerate(outputs, 1)
+            )
+            combined = ReviewOutput(summary_txt, tuple(f for o in outputs for f in o.findings))
+        else:
+            combined = outputs[0]
+        pstate.update(
+            outcome="inference_completed_unpublished",
+            review_id=review_id,
+            receipt=comp_rcpt,
+            finding_count=len(combined.findings),
+        )
+        self.save()
+        return comp_rcpt, combined
+
+    def publish(
+        self, provider: str, review_id: int, comp_receipt: dict, review_out: ReviewOutput
+    ) -> None:
+        body = format_review_body(comp_receipt, review_out)
+        self.revalidate()
+        self.github.update_review_body(self.pr_number, review_id, self.head_sha, body)
+        self.summary["providers"][provider]["outcome"] = "completed"
+        self.save()
+
+
 def run_reviews(
     *,
     pr_number: int,
@@ -1116,19 +1832,20 @@ def run_reviews(
     head_sha = verify_pr_metadata(pull, pr_number, expected_head, allow_draft=allow_draft)
     base_sha = pull["base"]["sha"]
     check_run_id = verify_bootstrap_checks(github.list_workflow_runs(head_sha), head_sha)
+    session = _ReviewSession(
+        github, pr_number, head_sha, base_sha, check_run_id,
+        pull, configs, receipts_path, provider_opener, allow_draft,
+    )
     files = github.list_pull_files(pr_number, pull["changed_files"])
-    _, input_sha256, packet_bytes, line_map = build_review_packet(pull, files, check_run_id)
-    packet_json = packet_bytes.decode("utf-8")
-
-    estimates: dict[str, int] = {}
-    for provider in PROVIDERS:
-        cfg = configs[provider]
-        est = estimate_cost_micro_usd(cfg, len(packet_bytes))
-        if cfg.max_review_micro_usd is not None:
-            block(est <= cfg.max_review_micro_usd, f"{provider}_estimated_cost_exceeds_cap")
-        estimates[provider] = est
-
+    session.revalidate()
+    session.admitted = prepare_and_admit_review(
+        pull, files, check_run_id, configs,
+        provider_opener=provider_opener, require_counts=True, before_count=session.revalidate,
+    )
     existing_reviews = github.list_pull_reviews(pr_number)
+    session.revalidate()
+    plan = session.admitted.plan
+    input_sha256 = plan.input_sha256
     summary_out: dict[str, Any] = {
         "version": 1,
         "repository": REPOSITORY,
@@ -1139,123 +1856,50 @@ def run_reviews(
         "check_run_id": check_run_id,
         "providers": {},
     }
-    write_receipts_file(receipts_path, summary_out)
+    session.summary = summary_out
+    summary_out["mode"] = plan.mode
+    session.save()
 
+    # Resolve both histories before allowing either provider to spend.
     first_error: domain.AutomationError | None = None
     for provider in PROVIDERS:
         cfg = configs[provider]
-        reserved = estimates[provider]
+        adm = session.admitted.providers[provider]
         try:
             state, existing_receipt, existing_id = inspect_existing_reservations(
-                existing_reviews, provider, pr_number, head_sha, input_sha256, cfg, reserved
+                existing_reviews, provider, pr_number, head_sha, input_sha256, cfg,
+                adm.total_micro_usd, batch=_batch_receipt_spec(plan, adm),
             )
             if state == "reused":
+                block(existing_receipt["base_sha"] == base_sha, "receipt_base_mismatch")
                 summary_out["providers"][provider] = {
                     "outcome": "reused",
                     "review_id": existing_id,
                     "receipt": existing_receipt,
                 }
                 write_receipts_file(receipts_path, summary_out)
-                continue
-
-            verify_pr_metadata(
-                github.get_pull(pr_number), pr_number, head_sha, allow_draft=allow_draft
-            )
-            res_receipt = build_receipt_record(
-                provider=provider,
-                pr_number=pr_number,
-                head_sha=head_sha,
-                base_sha=base_sha,
-                input_sha256=input_sha256,
-                config=cfg,
-                reserved_micro_usd=reserved,
-                status="reserved",
-            )
-            review_id = github.create_comment_review(
-                pr_number, head_sha, format_review_body(res_receipt, None)
-            )
-            summary_out["providers"][provider] = {
-                "outcome": "reserved",
-                "review_id": review_id,
-                "receipt": res_receipt,
-            }
-            write_receipts_file(receipts_path, summary_out)
-
-            verify_pr_metadata(
-                github.get_pull(pr_number), pr_number, head_sha, allow_draft=allow_draft
-            )
-            payload = (
-                build_openai_payload(cfg.model, packet_json)
-                if provider == "openai"
-                else build_mistral_payload(cfg.model, packet_json)
-            )
-            resp_data, xrid = api_review_http.request(
-                provider, cfg.api_key, payload, opener=provider_opener
-            )
-            usage, actual_model, req_id = parse_provider_metadata(
-                provider, cfg.model, resp_data, xrid
-            )
-            actual_cost = actual_cost_micro_usd(cfg, usage["input_tokens"], usage["output_tokens"])
-            comp_receipt = build_receipt_record(
-                provider=provider,
-                pr_number=pr_number,
-                head_sha=head_sha,
-                base_sha=base_sha,
-                input_sha256=input_sha256,
-                config=cfg,
-                reserved_micro_usd=reserved,
-                status="completed",
-                actual_model=actual_model,
-                request_id=req_id,
-                usage=usage,
-                actual_micro_usd=actual_cost,
-            )
-            summary_out["providers"][provider] = {
-                "outcome": "response_received_unvalidated",
-                "review_id": review_id,
-                "receipt": comp_receipt,
-            }
-            if provider == "openai":
-                completion_status = resp_data.get("status")
-            else:
-                choices = resp_data.get("choices")
-                completion_status = (
-                    choices[0].get("finish_reason")
-                    if type(choices) is list and len(choices) == 1 and type(choices[0]) is dict
-                    else None
-                )
-            if type(completion_status) is str and re.fullmatch(
-                r"[A-Za-z_]{1,40}", completion_status
-            ):
-                summary_out["providers"][provider]["completion_status"] = completion_status
-            write_receipts_file(receipts_path, summary_out)
-            review_out, _, _, _ = parse_provider_response(
-                provider, cfg.model, resp_data, xrid, line_map
-            )
-            summary_out["providers"][provider]["outcome"] = "inference_completed_unpublished"
-            summary_out["providers"][provider]["finding_count"] = len(review_out.findings)
-            write_receipts_file(receipts_path, summary_out)
-            if cfg.max_review_micro_usd is not None:
-                block(
-                    actual_cost <= cfg.max_review_micro_usd, f"{provider}_actual_cost_exceeds_cap"
-                )
-
-            verify_pr_metadata(
-                github.get_pull(pr_number), pr_number, head_sha, allow_draft=allow_draft
-            )
-            github.update_review_body(
-                pr_number, review_id, format_review_body(comp_receipt, review_out)
-            )
-            summary_out["providers"][provider]["outcome"] = "completed"
-            write_receipts_file(receipts_path, summary_out)
         except domain.AutomationError as err:
-            if provider in summary_out["providers"]:
-                summary_out["providers"][provider]["blocker"] = str(err)
-            else:
-                summary_out["providers"][provider] = {"outcome": "blocked", "blocker": str(err)}
-            write_receipts_file(receipts_path, summary_out)
-            if first_error is None:
-                first_error = err
+            summary_out["providers"][provider] = {"outcome": "blocked", "blocker": str(err)}
+            session.save()
+            first_error = first_error or err
+    if first_error is not None:
+        raise first_error
+
+    for provider in PROVIDERS:
+        if provider in summary_out["providers"]:
+            continue
+        try:
+            review_id = session.reserve(provider)
+            comp_rcpt, review_out = session.infer(provider, review_id)
+            session.publish(provider, review_id, comp_rcpt, review_out)
+        except domain.AutomationError as err:
+            session.summary["providers"].setdefault(provider, {"outcome": "blocked"})["blocker"] = (
+                str(err)
+            )
+            session.save()
+            first_error = first_error or err
+            if plan.mode == "batched":
+                break
     if first_error is not None:
         raise first_error
     return summary_out
