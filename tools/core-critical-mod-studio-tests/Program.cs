@@ -54,6 +54,11 @@ try
     await CheckAsync("project changes keep saved views and discard late inspections",
         () => wpf.RunAsync("Viewer projects", _ => ViewerChecks.CheckProjects(root),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("only the mech section can be used and it fits the minimum window",
+        () => wpf.RunAsync("Section rail", SectionChecks.CheckRail, TimeSpan.FromSeconds(20)));
+    await CheckAsync("a refused or cancelled open keeps the project, selection and edits",
+        () => wpf.RunAsync("Project replacement",
+            _ => SectionChecks.CheckProjectReplacement(root), TimeSpan.FromSeconds(30)));
     Check("per-machine settings round trip and validation", PerMachineSettings);
     Check("legacy blender key in studio.json stays untouched", LegacyBlenderKey);
     Check("blend import preflight before the bridge", BlendPreflight);
@@ -562,27 +567,32 @@ async Task WindowExportLifecycle()
     await wpf!.RunAsync("WPF export/install fixture", async application =>
     {
         var window = new CoreCriticalModStudio.MainWindow();
-        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-        var type = window.GetType();
-        object? Invoke(string name, params object[] arguments) => type.GetMethod(name, flags)!.Invoke(window, arguments);
-        void Set(string name, object? value) => type.GetField(name, flags)!.SetValue(window, value);
-        object? Get(string name) => type.GetField(name, flags)!.GetValue(window);
-        T Control<T>(string name) where T : System.Windows.UIElement => (T)window.FindName(name);
-        var status = Control<System.Windows.Controls.TextBlock>("Status");
-        var details = Control<System.Windows.Controls.TextBox>("Details");
-        var exportButton = Control<System.Windows.Controls.Button>("ExportButton");
-        var installButton = Control<System.Windows.Controls.Button>("InstallButton");
-        var cancelButton = Control<System.Windows.Controls.Button>("CancelButton");
+        // A check that fails with unsaved edits must not wait for a person to answer.
+        window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
+        var section = window.MechEditor;
+        var status = section.Status;
+        var details = section.Details;
+        var exportButton = section.ExportButton;
+        var installButton = section.InstallButton;
+        var cancelButton = section.CancelButton;
+        var model = section.ModelEditor;
         await ExerciseWindow();
+
+        // Puts the saved name back after a refused edit.
+        void RestoreModelEditor()
+        {
+            model.Text = "hatamoto";
+            reopened.IsDirty = false;
+        }
 
         async Task ExerciseWindow()
         {
             try
             {
-                Set("layout", layout);
-                Set("createBridge", (Func<ModStudioLayout, BridgeClient>)(_ => bridge));
-                Set("resolveLauncherInputs", (Func<LauncherInputs>)(() => inputs));
-                await (Task)Invoke("UseProject", reopened)!;
+                section.Layout = layout;
+                section.CreateBridge = _ => bridge;
+                section.ResolveLauncherInputs = () => inputs;
+                await section.UseProjectAsync(reopened);
                 Require(exportButton.IsEnabled && !installButton.IsEnabled,
                     "Reopening did not resolve a verified conversion, or restored an install-ready export.");
                 var projectPath = Path.Combine(reopened.Folder, "project.json");
@@ -590,138 +600,140 @@ async Task WindowExportLifecycle()
                 var savedProject = File.ReadAllBytes(projectPath);
                 var savedStudio = File.ReadAllBytes(studioPath);
                 var inMemory = reopened.Project.ToJsonString();
-                var model = Control<System.Windows.Controls.TextBox>("ModelEditor");
                 foreach (var mode in new[] { "edited", "pending", "memory", "disk" })
                 {
-                    Set("checkedExport", new ExportRun("old", "old.mw3pack", "old"));
+                    section.AcceptCheckedExport(new ExportRun("old", "old.mw3pack", "old"));
                     if (mode is "edited" or "pending") model.Text = "hatamoto_x";
-                    if (mode == "pending") Set("edited", false);
+                    if (mode == "pending") reopened.IsDirty = false;
                     if (mode == "memory") reopened.Project["model"] = "hatamoto_x";
                     if (mode == "disk") File.WriteAllText(projectPath,
                         Encoding.UTF8.GetString(savedProject).Replace("hatamoto", "hatamoto_x"));
-                    await (Task)Invoke("ExportCurrentAsync")!;
-                    Require(Get("checkedExport") is null && !installButton.IsEnabled && calls.Count == 0
+                    await section.ExportCurrentAsync();
+                    Require(section.CheckedExport is null && !installButton.IsEnabled && calls.Count == 0
                         && status.Text.Contains("Save and convert again."), "Unsaved export escaped refusal: " + mode);
                     Require(File.ReadAllBytes(studioPath).SequenceEqual(savedStudio), "Refused export saved studio.json.");
                     reopened.Project["model"] = "hatamoto";
                     File.WriteAllBytes(projectPath, savedProject);
-                    Set("edited", false);
-                    Invoke("LoadEditors");
+                    RestoreModelEditor();
                 }
                 Require(reopened.Project.ToJsonString() == inMemory, "Export applied detached editor values.");
                 var manifest = Path.Combine(reopened.Folder, "source", "payload", "pack.json");
                 File.AppendAllText(manifest, "\n ");
                 var external = File.ReadAllBytes(manifest);
-                await (Task)Invoke("ExportCurrentAsync")!;
+                await section.ExportCurrentAsync();
                 Require(calls.SequenceEqual(new[] { "build-pack", "check-pack" })
-                    && Get("checkedExport") is ExportRun && installButton.IsEnabled,
+                    && section.CheckedExport is not null && installButton.IsEnabled,
                     "Window did not stage/build/check the reopened conversion.");
                 Require(File.ReadAllBytes(projectPath).SequenceEqual(savedProject)
                     && File.ReadAllBytes(studioPath).SequenceEqual(savedStudio)
                     && File.ReadAllBytes(manifest).SequenceEqual(external), "Export wrote an authored document.");
-                var checkedRun = (ExportRun)Get("checkedExport")!;
+                var checkedRun = section.CheckedExport!;
                 holdBuild = true;
-                var cancelledExport = (Task)Invoke("ExportCurrentAsync")!;
+                var cancelledExport = section.ExportCurrentAsync();
                 await buildEntered.Task;
-                Require((bool)Get("busy")! && cancelButton.IsEnabled, "Building did not expose cancellation.");
-                Invoke("CancelOperation", window, new System.Windows.RoutedEventArgs());
+                Require(section.IsBusy && cancelButton.IsEnabled, "Building did not expose cancellation.");
+                SectionChecks.Click(cancelButton);
                 await cancelledExport;
-                Require(Get("checkedExport") is null && !installButton.IsEnabled
+                Require(section.CheckedExport is null && !installButton.IsEnabled
                     && status.Text.Contains("Export cancelled"), "Cancelled build retained an install-ready artifact.");
                 holdBuild = false;
-                Set("checkedExport", checkedRun); Invoke("SetBusy", false);
+                section.AcceptCheckedExport(checkedRun);
+                Require(installButton.IsEnabled, "A checked export could not be installed.");
                 model.Text = "hatamoto_x";
-                Require(Get("checkedExport") is null && !installButton.IsEnabled, "Field edit retained install success.");
-                Set("edited", false); Invoke("LoadEditors");
-                Set("checkedExport", checkedRun);
-                await (Task)Invoke("InspectSource", Path.Combine(root, "missing.blend"), 0, true)!;
-                Require(Get("checkedExport") is null, "Failed import preflight retained install success.");
-                Set("checkedExport", checkedRun);
+                Require(section.CheckedExport is null && !installButton.IsEnabled, "Field edit retained install success.");
+                RestoreModelEditor();
+                section.AcceptCheckedExport(checkedRun);
+                await section.InspectSourceAsync(Path.Combine(root, "missing.blend"), 0, changeSource: true);
+                Require(section.CheckedExport is null, "Failed import preflight retained install success.");
                 model.Text = "INVALID";
-                Invoke("ConvertProject", window, new System.Windows.RoutedEventArgs());
-                Require(Get("checkedExport") is null, "Failed conversion validation retained install success.");
-                Set("edited", false); Invoke("LoadEditors");
-                Invoke("ShowError", new BridgeException("model", "pack check diagnostic: all details"));
-                Require(Control<System.Windows.Controls.TextBlock>("ModelError").Text == ""
+                section.AcceptCheckedExport(checkedRun);
+                SectionChecks.Click(section.ConvertButton);
+                Require(section.CheckedExport is null, "Failed conversion validation retained install success.");
+                RestoreModelEditor();
+                section.ShowError(new BridgeException("model", "pack check diagnostic: all details"));
+                Require(section.ModelError.Text == ""
                     && details.Text.Contains("pack check diagnostic: all details"),
                     "Pack error targeted a converter field or discarded full diagnostics.");
                 var installed = new PackManifest { Id = "fixture", DirectoryPath = Path.Combine(root, "installed") };
-                Set("checkedExport", checkedRun);
-                Set("installPack", (Func<ExportRun, IProgress<PackInstallProgress>, Action<string>, CancellationToken,
-                    Task<InstallAndTestResult>>)((_, _, _, _) =>
-                        Task.FromException<InstallAndTestResult>(new IOException("Simulated install failure"))));
-                await (Task)Invoke("InstallCurrentAsync")!;
-                Require(ReferenceEquals(Get("checkedExport"), checkedRun) && installButton.IsEnabled,
+                section.AcceptCheckedExport(checkedRun);
+                section.InstallPack = (_, _, _, _) =>
+                    Task.FromException<InstallAndTestResult>(new IOException("Simulated install failure"));
+                await section.InstallCurrentAsync();
+                Require(ReferenceEquals(section.CheckedExport, checkedRun) && installButton.IsEnabled,
                     "Failed installation prevented retry.");
+                // The game session keeps logging after launch, so keep the log it was given.
+                Action<string>? sessionLog = null;
+                var sessionEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 foreach (var mode in new[] { "cancel", "launch-failure", "launched" })
                 {
                     var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     CancellationToken observed = default;
-                    Set("installPack", (Func<ExportRun, IProgress<PackInstallProgress>, Action<string>, CancellationToken,
-                        Task<InstallAndTestResult>>)(async (_, progress, log, token) =>
+                    section.InstallPack = async (_, progress, log, token) =>
                     {
                         observed = token;
-                        InvokeOnDispatcher(() => Invoke("ShowPhase", "Installing"));
+                        sessionLog = log;
+                        section.ShowPhase("Installing");
                         progress.Report(new PackInstallProgress("copying", 25, 100));
                         entered.SetResult();
                         await finish.Task;
                         if (mode == "cancel") return new(installed, false, true,
                             "Pack installed at fixture. Installation completed; launch cancelled.", null, null);
-                        InvokeOnDispatcher(() =>
+                        section.ShowPhase("Starting");
+                        application.Dispatcher.Invoke(() =>
                         {
-                            Invoke("ShowPhase", "Starting");
                             Require(!cancelButton.IsEnabled, "Cancellation stayed enabled after launch started.");
-                            var startingClose = new System.ComponentModel.CancelEventArgs();
-                            Invoke("WindowClosing", window, startingClose);
-                            Require(startingClose.Cancel, "Window closed while launch was starting.");
+                            window.Close();
+                            Require(!section.IsClosed, "Window closed while launch was starting.");
                         });
                         if (mode == "launch-failure") return new(installed, false, false,
                             "Pack installed; launch failed. full diagnostic", "full diagnostic", null);
-                        return new(installed, true, false, "Pack installed at fixture.", null, Task.Delay(100));
-                    }));
-                    Set("checkedExport", checkedRun); Invoke("SetBusy", false);
-                    var operation = (Task)Invoke("InstallCurrentAsync")!;
+                        return new(installed, true, false, "Pack installed at fixture.", null, sessionEnded.Task);
+                    };
+                    section.AcceptCheckedExport(checkedRun);
+                    var operation = section.InstallCurrentAsync();
                     await entered.Task;
-                    Require((bool)Get("busy")! && cancelButton.IsEnabled && !exportButton.IsEnabled
-                        && !installButton.IsEnabled && !Control<System.Windows.Controls.Menu>("ProjectMenu").IsEnabled,
+                    Require(section.IsBusy && cancelButton.IsEnabled && !exportButton.IsEnabled
+                        && !installButton.IsEnabled && !window.ProjectMenu.IsEnabled,
                         "Install busy state left conflicting controls enabled.");
-                    var progressBar = Control<System.Windows.Controls.ProgressBar>("OperationProgress");
+                    var progressBar = section.OperationProgress;
                     Require(!progressBar.IsIndeterminate && progressBar.Value == 25, "Install bytes did not drive actual progress.");
-                    var closing = new System.ComponentModel.CancelEventArgs();
-                    Invoke("WindowClosing", window, closing);
-                    Require(closing.Cancel, "Window closed during the install transaction.");
+                    window.Close();
+                    Require(!section.IsClosed && status.Text.Contains("before closing"),
+                        "Window closed during the install transaction.");
                     if (mode == "cancel")
                     {
-                        Invoke("CancelOperation", window, new System.Windows.RoutedEventArgs());
+                        SectionChecks.Click(cancelButton);
                         Require(observed.IsCancellationRequested && !operation.IsCompleted
-                            && Control<System.Windows.Controls.TextBlock>("CancellationNote").Text.Contains("Waiting for installation"),
+                            && section.CancellationNote.Text.Contains("Waiting for installation"),
                             "Cancellation abandoned the transaction or omitted deferred-cancel advice.");
                     }
                     finish.SetResult();
                     await operation;
-                    Require(!(bool)Get("busy")! && !cancelButton.IsEnabled && Get("checkedExport") is null,
+                    Require(!section.IsBusy && !cancelButton.IsEnabled && window.ProjectMenu.IsEnabled
+                        && section.CheckedExport is null,
                         "Install did not clear busy at launch return or retained stale success.");
                     Require(status.Text.Contains(mode == "cancel" ? "launch cancelled" : mode == "launch-failure"
                         ? "Pack installed; launch failed." : "arrival is not yet confirmed"), "Partial completion status was lost: " + mode);
                 }
-                Set("checkedExport", checkedRun);
-                await (Task)Invoke("UseProject", reopened)!;
-                Require(Get("checkedExport") is null && !installButton.IsEnabled, "Project reopen retained install success.");
+                sessionLog!("Session log while Studio is open.");
+                Require(details.Text.Contains("Session log while Studio is open."),
+                    "The running game's log was not shown after launch.");
+                section.AcceptCheckedExport(checkedRun);
+                await section.UseProjectAsync(reopened);
+                Require(section.CheckedExport is null && !installButton.IsEnabled, "Project reopen retained install success.");
                 window.Close();
-                Require((bool)Get("closed")!, "An idle window with no edits refused to close.");
-                bool calledAfterClose = false;
-                Invoke("OnUi", (Action)(() => calledAfterClose = true));
-                Require(!calledAfterClose, "Session callback touched a closed window.");
+                Require(section.IsClosed, "A running game or an unedited project stopped Studio closing.");
+                var detailsAtClose = details.Text;
+                sessionLog("Session log after Studio closed.");
+                Require(details.Text == detailsAtClose, "Session callback touched a closed window.");
+                sessionEnded.SetResult();
             }
             finally
             {
-                Set("edited", false);
-                Set("busy", false);
-                if (!(bool)Get("closed")!) window.Close();
+                if (!section.IsClosed) window.Close();
             }
         }
-        void InvokeOnDispatcher(Action action) => application.Dispatcher.Invoke(action);
     }, TimeSpan.FromSeconds(30));
 }
 
@@ -799,83 +811,86 @@ async Task WindowEditorFeedback()
     var folder = Path.Combine(root, "window-editors");
     var project = MechProject.Open(folder);
     var originalBytes = File.ReadAllBytes(Path.Combine(folder, "project.json"));
-    await wpf!.RunAsync("WPF editor fixture", _ =>
+    // When set, an inspection waits here so that the check can look at the busy window.
+    TaskCompletionSource? holdInspection = null;
+    await wpf!.RunAsync("WPF editor fixture", async _ =>
     {
         // Initialize the real WPF controls without Show/Loaded: no render device,
-        // tool discovery, source inspection, picker or message box is involved.
+        // tool discovery, picker or message box is involved.
         var window = new CoreCriticalModStudio.MainWindow();
-        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
-        var windowType = window.GetType();
-        object? Invoke(string name, params object[] arguments) =>
-            windowType.GetMethod(name, privateInstance)!.Invoke(window, arguments);
-        bool IsEdited() => (bool)windowType.GetField("edited", privateInstance)!.GetValue(window)!;
-        T Control<T>(string name) where T : System.Windows.UIElement =>
-            (T)window.FindName(name);
+        // Closing with the edits this check leaves behind must not wait for a person to answer.
+        window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
+        var section = window.MechEditor;
+        section.Layout = new ModStudioLayout(root, root, "python.exe", IsInstalled: false);
+        section.CreateBridge = _ => new BridgeClient("bridge.py", async (arguments, _, _) =>
+        {
+            if (holdInspection is not null) await holdInspection.Task;
+            return ViewerChecks.WriteInspection(arguments);
+        });
+        var source = Path.Combine(folder, "fixture.glb");
         try
         {
-            windowType.GetField("project", privateInstance)!.SetValue(window, project);
-            Invoke("LoadEditors");
-            Invoke("SetBusy", false);
-            var model = Control<System.Windows.Controls.TextBox>("ModelEditor");
-            var lods = Control<System.Windows.Controls.TabControl>("LodTabs");
-            var status = Control<System.Windows.Controls.TextBlock>("Status");
-            var details = Control<System.Windows.Controls.TextBox>("Details");
-            Require(model.Text == "hatamoto" && !IsEdited(),
+            await section.UseProjectAsync(project);
+            var model = section.ModelEditor;
+            var lods = section.LodTabs;
+            var status = section.Status;
+            var details = section.Details;
+            Require(model.Text == "hatamoto" && !project.IsDirty,
                 "Loading field editors marked the project dirty.");
             lods.SelectedIndex = 1;
             lods.SelectedIndex = 0;
-            Require(!IsEdited(), "Switching LODs marked the project dirty.");
+            Require(!project.IsDirty, "Switching LODs marked the project dirty.");
 
-            Invoke("ShowConversionError", new BridgeException("model", "stale field failure"));
-            var inline = Control<System.Windows.Controls.TextBlock>("ModelError");
+            section.ShowConversionError(new BridgeException("model", "stale field failure"));
+            var inline = section.ModelError;
             Require(inline.Text == "stale field failure"
                 && status.Text.Contains("stale field failure"),
                 "Field context did not display inline and status feedback.");
             model.Text = "hatamoto_x";
-            Require(IsEdited() && inline.Text == "" && details.Text == ""
+            Require(project.IsDirty && inline.Text == "" && details.Text == ""
                 && !status.Text.Contains("stale field failure"),
                 "A relevant pending edit did not clear stale inline/details/status feedback.");
             Require(project.Project["model"]!.GetValue<string>() == "hatamoto",
                 "A pending edit was committed before Save/Convert.");
 
-            // Populate the existing row collection through its private fixture seam;
-            // empty geometry exercises selection and row indicators without GPU work.
-            var rowType = windowType.GetNestedType("ObjectRow", BindingFlags.NonPublic)!;
-            var constructor = rowType.GetConstructors().Single();
-            var geometryType = constructor.GetParameters()[3].ParameterType;
-            object Row() => constructor.Invoke(["Torso", 0, "fixture",
-                Activator.CreateInstance(geometryType)!]);
-            var rows = (Array)windowType.GetField("objects", privateInstance)!.GetValue(window)!;
-            var row0 = Row();
-            var row1 = Row();
-            ((System.Collections.IList)rows.GetValue(0)!).Add(row0);
-            ((System.Collections.IList)rows.GetValue(1)!).Add(row1);
-            Invoke("RefreshLod");
-            Invoke("ShowConversionError", new BridgeException("LOD 1, object Torso", "bad geometry"));
-            var list = Control<System.Windows.Controls.ListBox>("ObjectList");
+            // The fake bridge reports one Torso object for each LOD.
+            await section.InspectSourceAsync(source, 0, changeSource: false);
+            await section.InspectSourceAsync(source, 1, changeSource: false);
+            var row0 = section.Rows(0).Single();
+            var row1 = section.Rows(1).Single();
+            section.ShowConversionError(new BridgeException("LOD 1, object Torso", "bad geometry"));
+            var list = section.ObjectList;
             Require(lods.SelectedIndex == 1 && ReferenceEquals(list.SelectedItem, row1)
                 && details.Text.Contains("LOD 1, object Torso: bad geometry"),
                 "An inactive LOD error did not switch/select while preserving its full context.");
-            Invoke("ShowConversionError", new BridgeException("Torso", "ambiguous geometry"));
-            var rowError = rowType.GetProperty("Error")!;
-            Require((string)rowError.GetValue(row0)! == "ambiguous geometry"
-                && (string)rowError.GetValue(row1)! == "ambiguous geometry"
+            section.ShowConversionError(new BridgeException("Torso", "ambiguous geometry"));
+            Require(row0.Error == "ambiguous geometry"
+                && row1.Error == "ambiguous geometry"
                 && status.Text.Contains("Ambiguous"),
                 "A bare duplicate name did not mark both LOD rows and disclose ambiguity.");
 
-            Invoke("SetBusy", true);
-            foreach (var name in new[] { "ProjectMenu", "ProjectFields", "BoneEditor", "ImportButton",
-                "ConvertButton", "LodTabs", "ObjectList" })
-                Require(!Control<System.Windows.UIElement>(name).IsEnabled,
-                    $"Conflicting control {name} stayed enabled while running.");
-            Require(!Control<System.Windows.UIElement>("ViewportHost").IsHitTestVisible,
+            holdInspection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inspection = section.InspectSourceAsync(source, 0, changeSource: false);
+            foreach (var control in new System.Windows.FrameworkElement[] { window.ProjectMenu,
+                section.ProjectFields, section.BoneEditor, section.ImportButton,
+                section.ConvertButton, section.LodTabs, section.ObjectList })
+                Require(!control.IsEnabled,
+                    $"Conflicting control {control.Name} stayed enabled while running.");
+            Require(!section.ViewportHost.IsHitTestVisible,
                 "Viewport selection remained active while running.");
-            Invoke("SetBusy", false);
+            Require(!section.SaveProject(), "Save ran during another operation.");
+            window.Close();
+            Require(!section.IsClosed, "The window closed while an operation was running.");
+            holdInspection.SetResult();
+            await inspection;
+            Require(!section.IsBusy && window.ProjectMenu.IsEnabled
+                && section.ViewportHost.IsHitTestVisible,
+                "The controls stayed disabled after the operation finished.");
 
             model.Text = "INVALID";
-            Require(Invoke("SaveCurrentProject") is false,
+            Require(!section.SaveProject(),
                 "Invalid pending editor values did not stop Save.");
-            Invoke("ConvertProject", window, new System.Windows.RoutedEventArgs());
+            SectionChecks.Click(section.ConvertButton);
             Require(originalBytes.SequenceEqual(File.ReadAllBytes(Path.Combine(folder, "project.json")))
                 && !File.Exists(Path.Combine(folder, "studio.json"))
                 && !Directory.Exists(Path.Combine(folder, "build"))
@@ -886,7 +901,7 @@ async Task WindowEditorFeedback()
             var projectPath = Path.Combine(folder, "project.json");
             File.AppendAllText(projectPath, "\n ");
             var externallyChangedBytes = File.ReadAllBytes(projectPath);
-            Invoke("ConvertProject", window, new System.Windows.RoutedEventArgs());
+            SectionChecks.Click(section.ConvertButton);
             Require(externallyChangedBytes.SequenceEqual(File.ReadAllBytes(projectPath))
                 && !File.Exists(Path.Combine(folder, "studio.json"))
                 && !Directory.Exists(Path.Combine(folder, "build"))
@@ -895,11 +910,9 @@ async Task WindowEditorFeedback()
         }
         finally
         {
-            // Prevent a discard prompt when disposing this unshown fixture window.
-            windowType.GetField("edited", privateInstance)!.SetValue(window, false);
+            holdInspection?.TrySetResult();
             window.Close();
         }
-        return Task.CompletedTask;
     }, TimeSpan.FromSeconds(20));
 }
 
@@ -916,45 +929,33 @@ async Task WindowMalformedProjectData()
     var folder = Path.Combine(root, "window-malformed");
     File.WriteAllText(Path.Combine(folder, "studio.json"), studio);
     var project = MechProject.Open(folder);
-    await wpf!.RunAsync("WPF malformed-data fixture", _ =>
+    await wpf!.RunAsync("WPF malformed-data fixture", async _ =>
     {
         var window = new CoreCriticalModStudio.MainWindow();
-        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
-        var windowType = window.GetType();
-        object? Invoke(string name, params object[] arguments) =>
-            windowType.GetMethod(name, privateInstance)!.Invoke(window, arguments);
+        // A check that fails with unsaved edits must not wait for a person to answer.
+        window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
+        var section = window.MechEditor;
+        section.Layout = new ModStudioLayout(root, root, "python.exe", IsInstalled: false);
+        section.CreateBridge = _ => new BridgeClient("bridge.py",
+            (arguments, _, _) => Task.FromResult(ViewerChecks.WriteInspection(arguments)));
         try
         {
-            windowType.GetField("project", privateInstance)!.SetValue(window, project);
-            Invoke("LoadEditors");
-            Invoke("SetBusy", false);
-            var rowType = windowType.GetNestedType("ObjectRow", BindingFlags.NonPublic)!;
-            var constructor = rowType.GetConstructors().Single();
-            var geometryType = constructor.GetParameters()[3].ParameterType;
-            var row = constructor.Invoke(["Torso", 0, "fixture",
-                Activator.CreateInstance(geometryType)!]);
-            var rows = (Array)windowType.GetField("objects", privateInstance)!.GetValue(window)!;
-            ((System.Collections.IList)rows.GetValue(0)!).Add(row);
-            Invoke("RefreshLod");
-            var list = (System.Windows.Controls.ListBox)window.FindName("ObjectList");
-            list.SelectedItem = row;
-            var picker = (System.Windows.Controls.ComboBox)window.FindName("BonePicker");
-            Require(ReferenceEquals(list.SelectedItem, row) && picker.SelectedItem is null,
+            await section.UseProjectAsync(project);
+            await section.InspectSourceAsync(Path.Combine(folder, "fixture.glb"), 0, changeSource: false);
+            var row = section.Rows(0).Single();
+            section.ObjectList.SelectedItem = row;
+            Require(ReferenceEquals(section.ObjectList.SelectedItem, row)
+                && section.BonePicker.SelectedItem is null,
                 "Selecting a part with a non-string bone did not leave the picker empty.");
 
-            ((System.Windows.Controls.TextBox)window.FindName("ModelEditor")).Text = "hatamoto_x";
-            Require(Invoke("SaveCurrentProject") is true,
+            section.ModelEditor.Text = "hatamoto_x";
+            Require(section.SaveProject(),
                 "A damaged studio.json view entry blocked saving project.json.");
             Require(File.ReadAllText(Path.Combine(folder, "project.json")).Contains("\"hatamoto_x\"")
                 && File.ReadAllText(Path.Combine(folder, "studio.json")) == studio,
                 "Save did not write project.json or changed the damaged view entries.");
         }
-        finally
-        {
-            windowType.GetField("edited", privateInstance)!.SetValue(window, false);
-            window.Close();
-        }
-        return Task.CompletedTask;
+        finally { window.Close(); }
     }, TimeSpan.FromSeconds(20));
 }
 

@@ -164,7 +164,8 @@ internal static class ThemeChecks
         Require(glyphs.CharacterToGlyphMap.ContainsKey('A'), $"{key} has no glyph for A.");
     }
 
-    private static void RequireControlStyles(Window window, Application application)
+    private static void RequireControlStyles(
+        CoreCriticalModStudio.MainWindow window, Application application)
     {
         var expectedStyles = new Dictionary<string, string>
         {
@@ -188,14 +189,16 @@ internal static class ThemeChecks
         };
         foreach (var (name, styleKey) in expectedStyles)
         {
-            var control = (FrameworkElement)window.FindName(name);
+            // The window and the section inside it each keep their own list of names.
+            var control = (FrameworkElement)(window.FindName(name)
+                ?? window.MechEditor.FindName(name));
             Require(ReferenceEquals(control.Style, application.Resources[styleKey]),
                 $"{name} does not use {styleKey}.");
         }
         Require(ReferenceEquals(window.FontFamily, application.Resources["FontBody"]),
             "The Studio window does not use the shared body font.");
 
-        var export = (Button)window.FindName("ExportButton");
+        var export = window.MechEditor.ExportButton;
         Require(!export.IsEnabled && export.Opacity < 1, "A disabled button looks enabled.");
         export.IsEnabled = true;
         Require(export.Opacity == 1, "An enabled button looks disabled.");
@@ -203,17 +206,17 @@ internal static class ThemeChecks
             "Buttons lost their keyboard focus or its visible outline.");
         export.IsEnabled = false;
 
-        var bones = (ComboBox)window.FindName("BonePicker");
+        var bones = window.MechEditor.BonePicker;
         Require(bones.MinHeight == 36, "The bone picker does not inherit the launcher's combo box style.");
     }
 
-    private static void RequireTemplates(Window window)
+    private static void RequireTemplates(CoreCriticalModStudio.MainWindow window)
     {
         // WPF finds these parts by name. Without them, typing or opening a menu does nothing.
-        var editor = (TextBox)window.FindName("ModelEditor");
+        var editor = window.MechEditor.ModelEditor;
         Require(editor.Template.FindName("PART_ContentHost", editor) is ScrollViewer,
             "The themed text box has nowhere to edit text.");
-        var fileMenu = (MenuItem)((Menu)window.FindName("ProjectMenu")).Items[0]!;
+        var fileMenu = (MenuItem)window.ProjectMenu.Items[0]!;
         Require(fileMenu.Template.FindName("PART_Popup", fileMenu) is Popup,
             "The themed File menu cannot open.");
         foreach (var item in fileMenu.Items.OfType<MenuItem>())
@@ -222,7 +225,10 @@ internal static class ThemeChecks
             Require(item.Template.FindName("Chrome", item) is Border,
                 $"Menu item {item.Header} is not themed.");
         }
-        var tabs = (TabControl)window.FindName("LodTabs");
+        var newProjectMenu = (MenuItem)window.NewMechMenuItem.Parent;
+        Require(newProjectMenu.Template.FindName("PART_Popup", newProjectMenu) is Popup,
+            "The themed New project menu cannot open.");
+        var tabs = window.MechEditor.LodTabs;
         Require(tabs.Items.OfType<TabItem>().All(tab => tab.ActualWidth > 0 && tab.ActualHeight > 0),
             "The LOD tabs are not visible.");
     }

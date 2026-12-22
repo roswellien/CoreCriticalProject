@@ -1,9 +1,7 @@
 using System.IO;
 using System.Numerics;
-using System.Reflection;
 using System.Text.Json.Nodes;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Media.Media3D;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Viewer;
@@ -79,19 +77,15 @@ internal static class ViewerChecks
         });
 
         var window = new CoreCriticalModStudio.MainWindow();
-        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
-        var type = window.GetType();
-        object? Invoke(string name, params object[] arguments) =>
-            type.GetMethod(name, privateInstance)!.Invoke(window, arguments);
-        void Set(string name, object? value) =>
-            type.GetField(name, privateInstance)!.SetValue(window, value);
-        bool IsEdited() => (bool)type.GetField("edited", privateInstance)!.GetValue(window)!;
-        Task Open(string folder) => (Task)Invoke("UseProject", MechProject.Open(folder))!;
-        var view = (StudioViewport)window.FindName("SceneView");
+        // A check that fails with unsaved edits must not wait for a person to answer.
+        window.AskToSaveChanges = () => MessageBoxResult.No;
+        var section = window.MechEditor;
+        Task Open(string folder) => section.UseProjectAsync(MechProject.Open(folder));
+        var view = section.SceneView;
         try
         {
-            Set("layout", new ModStudioLayout(root, root, "python.exe", IsInstalled: false));
-            Set("createBridge", (Func<ModStudioLayout, BridgeClient>)(_ => bridge));
+            section.Layout = new ModStudioLayout(root, root, "python.exe", IsInstalled: false);
+            section.CreateBridge = _ => bridge;
             Resize((FrameworkElement)window.Content, new Size(1200, 800));
             Require(view.ActualWidth > 0 && view.ActualHeight > 0, "The viewer was not laid out.");
 
@@ -101,46 +95,45 @@ internal static class ViewerChecks
             await Open(empty);
             Require(view.CurrentView is null && view.Camera.Position == new Point3D(20, 12, 20),
                 "An empty project kept the previous project's camera.");
-            Require(Invoke("SaveCurrentProject") is true, "An empty project could not be saved.");
+            Require(section.SaveProject(), "An empty project could not be saved.");
             Require(ReadSavedCamera(empty) is null, "Saving an empty project stored a placeholder camera.");
 
             await Open(empty);
             var import = Path.Combine(empty, "import.glb");
             File.WriteAllText(import, "fixture");
-            await (Task)Invoke("InspectSource", import, 0, true)!;
+            await section.InspectSourceAsync(import, 0, changeSource: true);
             RequireLookingAt(view, new Point3D(1, 6, 0), "The first import was not framed.");
-            Require(Invoke("SaveCurrentProject") is true && ReadSavedCamera(empty) is not null,
+            Require(section.Project!.IsDirty, "An import did not mark the project edited.");
+            Require(section.SaveProject() && ReadSavedCamera(empty) is not null,
                 "A framed view was not saved.");
 
             await Open(twoLods);
             RequireLookingAt(view, new Point3D(101, 6, 0), "The selected LOD was not the one framed.");
-            Require(!IsEdited() && File.ReadAllText(Path.Combine(twoLods, "studio.json"))
+            Require(!section.Project!.IsDirty && File.ReadAllText(Path.Combine(twoLods, "studio.json"))
                 == secondLodSelected, "Framing marked the project edited or saved it.");
             var framed = view.CurrentView!;
-            ((TabControl)window.FindName("LodTabs")).SelectedIndex = 0;
+            section.LodTabs.SelectedIndex = 0;
             RequireSameView(view, framed, "Switching LOD moved the camera.");
 
             await Open(saved);
             RequireSavedView(view);
-            Require(Invoke("SaveCurrentProject") is true, "The saved-view project could not be saved.");
+            Require(section.SaveProject(), "The saved-view project could not be saved.");
             Require(ReadSavedCamera(saved)!.Position.SequenceEqual(new double[] { 3, 4, 5 }),
                 "Saving changed the saved view.");
 
             release = NewSignal();
-            var staleInspection = (Task)Invoke("InspectSource",
-                Path.Combine(saved, "lod0.glb"), 0, false)!;
+            var staleInspection = section.InspectSourceAsync(
+                Path.Combine(saved, "lod0.glb"), 0, changeSource: false);
             await inspectionStarted.Task;
             await Open(replacement);
             release.SetResult();
             await staleInspection;
-            Require(((ListBox)window.FindName("ObjectList")).Items.Count == 0
+            Require(section.ObjectList.Items.Count == 0
                 && view.CurrentView is null, "A late inspection appeared in the next project.");
         }
         finally
         {
             release?.TrySetResult();
-            Set("edited", false);
-            Set("busy", false);
             window.Close();
         }
     }
@@ -275,7 +268,7 @@ internal static class ViewerChecks
         }
     }
 
-    private static void Resize(FrameworkElement element, Size size)
+    internal static void Resize(FrameworkElement element, Size size)
     {
         element.Measure(size);
         element.Arrange(new Rect(size));
@@ -306,7 +299,7 @@ internal static class ViewerChecks
         return new ViewerMesh(geometry, new object());
     }
 
-    private static string CreateProject(string root, string name, bool withSources, string? studio)
+    internal static string CreateProject(string root, string name, bool withSources, string? studio)
     {
         var folder = Path.Combine(root, name);
         Directory.CreateDirectory(folder);
@@ -333,7 +326,7 @@ internal static class ViewerChecks
 
     // Writes one upright triangle, 2 wide and 12 high. LOD 1 is 100 units to the right of
     // LOD 0, so the camera shows which one was framed.
-    private static JsonObject WriteInspection(IReadOnlyList<string> arguments)
+    internal static JsonObject WriteInspection(IReadOnlyList<string> arguments)
     {
         string Argument(string name) => arguments[arguments.ToList().IndexOf(name) + 1];
         int lod = int.Parse(Argument("--lod"));

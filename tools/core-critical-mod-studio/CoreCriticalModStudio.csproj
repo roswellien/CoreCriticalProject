@@ -16,6 +16,7 @@
     </ValidateExecutableReferencesMatchSelfContained>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="ModStudioChecks" />
     <ProjectReference Include="../mw3-remaster-launcher/MW3RemasterLauncher.csproj" />
     <PackageReference Include="HelixToolkit.Wpf.SharpDX" Version="[3.1.2]" />
     <!-- Preserve both sets of notices when the launcher reference contributes its own file. -->
