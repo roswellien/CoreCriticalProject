@@ -500,7 +500,12 @@ class ReviewLifecycleTests(unittest.TestCase):
         deploy = "services/mw3-directory/deploy"
         allowed = [f"{deploy}/guard.nft", f"{deploy}/guard.service", f"{deploy}/lab.env.example"]
         patch = {
-            f"{deploy}/guard.nft": "@@ -1 +1 @@\n-old\n+new",
+            f"{deploy}/guard.nft": (
+                "@@ -0,0 +1,3 @@\n"
+                "+    set outer_dst {\n"
+                "+        elements = { __OUTER_ELEMENTS__ }\n"
+                "+    }"
+            ),
             f"{deploy}/guard.service": (
                 "@@ -8,4 +8,4 @@\n [Service]\n-Type=simple\n+Type=simple\n User=root\n+\n"
                 "\\ No newline at end of file"
@@ -546,6 +551,56 @@ class ReviewLifecycleTests(unittest.TestCase):
         env = f"{deploy}/lab.env.example"
         hunk = "@@ -1 +1 @@\n"
         cases = {
+            "nft_secret_comment": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                "@@ -1 +1,2 @@\n table inet mw3_outer {\n+# token=EXAMPLE_PLACEHOLDER",
+            ),
+            "nft_rendered_endpoint": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                hunk
+                + "-        elements = { __OUTER_ELEMENTS__ }\n"
+                + "+        elements = { 192.0.2.1 . udp . 53 }",
+            ),
+            "nft_unsafe_deletion": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                hunk + '-        iifname "mw3edge" accept\n+    }',
+            ),
+            "nft_unsafe_context": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                '@@ -1 +1,2 @@\n         iifname "mw3edge" accept\n+    }',
+            ),
+            "nft_header_suffix": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                "@@ -1 +1 @@ EXAMPLE_PLACEHOLDER\n-    }\n+    }",
+            ),
+            "nft_metadata_unknown": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                "@@ -0,0 +1 @@\n+    }\n\\ unexpected",
+            ),
+            "nft_rename_to_deploy_file": (
+                f"{deploy}/guard.nft",
+                "renamed",
+                "tools/old.py",
+                hunk + "-    }\n+# token=EXAMPLE_PLACEHOLDER",
+            ),
+            "nft_rename_from_deploy_file": (
+                "tools/new.py",
+                "renamed",
+                f"{deploy}/guard.nft",
+                hunk + "-    }\n+# token=EXAMPLE_PLACEHOLDER",
+            ),
             "service_credential_comment": (
                 service,
                 "modified",

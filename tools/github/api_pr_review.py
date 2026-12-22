@@ -624,6 +624,93 @@ def verify_bootstrap_checks(runs: list[dict], head_sha: str) -> int:
 DEPLOY_PATCH_NO_NEWLINE = "\\ No newline at end of file"
 DEPLOY_PATCH_HUNK = re.compile(r"@@ -[0-9]+(?:,[0-9]+)? \+[0-9]+(?:,[0-9]+)? @@", re.ASCII)
 DEPLOY_PATCH_SAFE_LINES: dict[str, frozenset[str]] = {
+    "services/mw3-directory/deploy/guard.nft": frozenset(
+        {
+            "#!/usr/sbin/nft -f",
+            "# mw3-guard outer template (host side).  Applied by guard.py with:",
+            "#     nft -f <rendered file>",
+            '# __OUTER_ELEMENTS__ is replaced with the exact "ipv4 . proto . service"',
+            "# tuples permitted for WARP bootstrap/control/DNS.  This table only touches",
+            "# the mw3edge veth and its own base chains; it never flushes or rewrites any",
+            "# global ruleset.",
+            "",
+            "table inet mw3_outer {",
+            "    set outer_dst {",
+            "        type ipv4_addr . inet_proto . inet_service",
+            "        elements = { __OUTER_ELEMENTS__ }",
+            "    }",
+            "    # Effective early prerouting, scoped to input from the isolated veth end:",
+            "    # reject IPv6 and fragments, drop non-IPv4 and spoofed sources.",
+            "    chain early {",
+            "        type filter hook prerouting priority -450; policy accept;",
+            '        iifname "mw3edge" meta nfproto ipv6 counter drop',
+            '        iifname "mw3edge" meta nfproto != ipv4 counter drop',
+            '        iifname "mw3edge" ip frag-off & 0x3fff != 0 counter drop',
+            (
+                '        iifname "mw3edge" ip saddr 10.203.16.2 ip daddr . meta l4proto . '
+                "th dport @outer_dst counter accept"
+            ),
+            '        iifname "mw3edge" counter drop',
+            "    # No local input from the isolated end.",
+            "    chain input {",
+            "        type filter hook input priority filter; policy accept;",
+            "    # No local output toward the isolated end.",
+            "    chain output {",
+            "        type filter hook output priority filter; policy accept;",
+            '        oifname "mw3edge" counter drop',
+            "    # Forwarding: out only to exact outer tuples (post-DNAT destination),",
+            "    # in only exact matching established replies from outer tuples.",
+            "    chain forward {",
+            "        type filter hook forward priority filter; policy accept;",
+            '        oifname "mw3edge" ct state invalid counter drop',
+            (
+                '        oifname "mw3edge" ip daddr 10.203.16.2 ct state established '
+                "ip saddr . meta l4proto . th sport @outer_dst counter accept"
+            ),
+            '        iifname "mw3edge" ct state invalid counter drop',
+            "    # Separate scoped srcnat for the isolated end only.",
+            "    chain postrouting {",
+            "        type nat hook postrouting priority srcnat; policy accept;",
+            '        iifname "mw3edge" ip saddr 10.203.16.2 counter masquerade',
+            "}",
+            "# NAMESPACE",
+            "table inet mw3_inner {",
+            "        type ipv4_addr . inet_proto . inet_service;",
+            "    set pilot_keys {",
+            "        typeof meta oif . ip daddr . ip saddr;",
+            "        flags timeout;",
+            "    set observer_keys {",
+            "        typeof meta oif . ip daddr . ip saddr . udp dport;",
+            "        type filter hook input priority filter; policy drop;",
+            "        meta nfproto ipv6 counter drop",
+            '        iifname "lo" accept',
+            (
+                '        iifname "ethguard" ct state established ip saddr . meta l4proto . '
+                "th sport @outer_dst counter accept"
+            ),
+            (
+                "        ct state established meta iif . ip saddr . ip daddr . "
+                "udp sport @observer_keys counter accept"
+            ),
+            "        counter drop",
+            "        type filter hook output priority filter; policy drop;",
+            '        oifname "lo" meta skuid 0 counter accept',
+            (
+                '        meta skuid 0 oifname "ethguard" ip daddr . meta l4proto . '
+                "th dport @outer_dst counter accept"
+            ),
+            (
+                "        meta skuid 62001 meta oif . ip daddr . ip saddr @pilot_keys "
+                "udp dport 1024-65535 counter accept"
+            ),
+            (
+                "        meta skuid 62001 meta oif . ip daddr . ip saddr . udp dport "
+                "@observer_keys counter accept"
+            ),
+            "        type filter hook forward priority filter; policy drop;",
+            "        drop",
+        }
+    ),
     "services/mw3-directory/deploy/lab.env.example": frozenset(
         {
             "# Offline Compose validation only. This fixture contains no WARP daemon.",
