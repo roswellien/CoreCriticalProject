@@ -3681,19 +3681,41 @@ private:
     draw.push.mode[0] = 2 | (draw.texture >= 0 ? 4 : 0) | (state.fog ? 16 : 0);
     if (sharp)
       draw.push.mode[0] |= 64;
+    std::string_view texture_name{};
+    unsigned catalog_kind = 0U;
+    float catalog_radius = 0.0f;
     // Effect sprites fade where they meet a surface (#892); vk_scene copies the
     // depth they need and drops the flag where it cannot.
     if (state.texture >= 0) {
       const auto &slot = textures_.at(std::size_t(state.texture));
+      texture_name = slot.name;
       const auto catalog_entry = local_catalog_.find(slot.surface_key);
-      const unsigned catalog_kind =
-          catalog_entry == local_catalog_.end() ? 0U : catalog_entry->second.kind;
+      if (catalog_entry != local_catalog_.end()) {
+        catalog_kind = catalog_entry->second.kind;
+        catalog_radius = catalog_entry->second.radius;
+      }
       const mw34::soft_edges::SpriteDraw sprite{
           hud,         sharp,          state.blend,    state.depth_write,
           state.additive, state.multiply, state.brighten, state.subtract,
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
+    const mw34::world_rain::EffectsReflectionSprite reflection_sprite{
+        hud,
+        sharp,
+        depth_only,
+        state.blend,
+        state.depth_write,
+        state.multiply,
+        state.brighten,
+        state.subtract,
+        state.effect_sprite,
+        vertices[0].tu,
+        texture_name,
+        catalog_kind,
+        catalog_radius};
+    draw.effects_reflection_source =
+        mw34::world_rain::effects_reflection_source(reflection_sprite);
     // The modern blast's particles (#939) share the exhaust's procedural
     // branch (their u is 4 and above) and fade where they meet a surface.
     const auto effect_kind = state.effect_sprite.kind;
@@ -3760,6 +3782,7 @@ private:
           previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
+          previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
           auto merged_normals =
