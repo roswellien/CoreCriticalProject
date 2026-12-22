@@ -897,7 +897,12 @@ std::string slurp(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   std::ostringstream s;
   s << f.rdbuf();
-  return s.str();
+  // Ours (#766): Core Critical's .gitattributes checks the fixtures out with LF
+  // line ends on every platform, while controls_save writes text mode as the
+  // original does (CRLF on Windows), so line ends are left out of the compare.
+  std::string text = s.str();
+  text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+  return text;
 }
 struct Want {
   std::map<std::string, std::vector<uint32_t>> slots;  // "reg 5" / "slot 5" -> key1 key2 joy mouse

@@ -32689,7 +32689,9 @@ GyroRun gyro_run(bool on, bool fixed, float speed) {
     if (f == 5) g_gyro_turns = 30;  // 30 reads of 0.01 rad: 0.3 rad left
     mech3::LaunchedMech x;
     const bool got = mech3::describe_mech(mech3::mission_player_mech(), &x);
-    if (f == 60 && got) {
+    // Ours (#766): the fixed step (#485) reads the gyro once per 1/30 s step, not once per drawn frame, and
+    // headless draws about two frames a step, so the 30 reads are all in by frame 90, not 60.
+    if (f == 90 && got) {
       r.turned = x.torso_yaw;
       g_gyro_tremor = 0.002f;  // a hand's tremor from here (0.06 rad/s at 30 a second)
       mech3::mech_torso_centre(mech3::mission_player_mech(), 1);  // CENTER_TORSO (command 6)
