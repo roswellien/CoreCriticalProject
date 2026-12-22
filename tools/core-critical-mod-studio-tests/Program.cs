@@ -22,20 +22,29 @@ if (args.Contains("--fake-bridge-delay"))
     Console.WriteLine("""{"ok":true}""");
     return 0;
 }
+if (args is [ThemeChecks.Argument, "launcher"]) return ThemeChecks.RunLauncher();
+if (args is [ThemeChecks.Argument, "studio"]) return await ThemeChecks.RunStudioAsync();
 
 var root = Path.Combine(Path.GetTempPath(), "ModStudioChecks-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 int passed = 0;
+WpfTestApplication? wpf = null;
 try
 {
+    wpf = await WpfTestApplication.StartAsync();
+    await CheckAsync("Studio uses the shared launcher theme, embedded fonts and named styles",
+        () => wpf.RunAsync("Studio theme", ThemeChecks.CheckStudio, TimeSpan.FromSeconds(20)));
+    await CheckAsync("launcher loads the shared theme and embedded fonts in its own process",
+        ThemeChecks.CheckLauncherInOwnProcess);
+    Check("Studio notices include every bundled font licence", FontNotices);
     Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
     Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
     await CheckAsync("conversion errors route from bridge failures to fields and LOD rows", ConversionErrorRouting);
-    Check("WPF pending edits, contextual feedback and conversion guards", WindowEditorFeedback);
-    Check("damaged studio.json view and non-string bone neither block Save nor crash",
+    await CheckAsync("WPF pending edits, contextual feedback and conversion guards", WindowEditorFeedback);
+    await CheckAsync("damaged studio.json view and non-string bone neither block Save nor crash",
         WindowMalformedProjectData);
     Check("malformed studio.json falls back to the default view", StudioViewFallback);
     Check("per-machine settings round trip and validation", PerMachineSettings);
@@ -89,7 +98,14 @@ catch (Exception error)
 }
 finally
 {
-    Directory.Delete(root, recursive: true);
+    try { wpf?.Shutdown(); }
+    finally { Directory.Delete(root, recursive: true); }
+}
+
+void FontNotices()
+{
+    var layout = ModStudioLayout.Discover(Directory.GetCurrentDirectory(), () => Environment.ProcessPath);
+    ThemeChecks.RequireFontNotices(layout.InstallRoot);
 }
 
 void ViewFrameChecks()
@@ -536,12 +552,8 @@ async Task WindowExportLifecycle()
             ["pack"] = ArgValue(arguments, "--pack"), ["message"] = "fixture checked" };
     });
     var inputs = new LauncherInputs(new LauncherSettings(), fixture.Stock, Path.Combine(root, "runtime.exe"));
-    Exception? failure = null;
-    var thread = new Thread(() =>
+    await wpf!.RunAsync("WPF export/install fixture", async application =>
     {
-        var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
-        SynchronizationContext.SetSynchronizationContext(
-            new System.Windows.Threading.DispatcherSynchronizationContext(dispatcher));
         var window = new CoreCriticalModStudio.MainWindow();
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         var type = window.GetType();
@@ -554,7 +566,9 @@ async Task WindowExportLifecycle()
         var exportButton = Control<System.Windows.Controls.Button>("ExportButton");
         var installButton = Control<System.Windows.Controls.Button>("InstallButton");
         var cancelButton = Control<System.Windows.Controls.Button>("CancelButton");
-        dispatcher.BeginInvoke(new Action(async () =>
+        await ExerciseWindow();
+
+        async Task ExerciseWindow()
         {
             try
             {
@@ -687,27 +701,21 @@ async Task WindowExportLifecycle()
                 Set("checkedExport", checkedRun);
                 await (Task)Invoke("UseProject", reopened)!;
                 Require(Get("checkedExport") is null && !installButton.IsEnabled, "Project reopen retained install success.");
-                Invoke("WindowClosing", window, new System.ComponentModel.CancelEventArgs());
+                window.Close();
+                Require((bool)Get("closed")!, "An idle window with no edits refused to close.");
                 bool calledAfterClose = false;
                 Invoke("OnUi", (Action)(() => calledAfterClose = true));
                 Require(!calledAfterClose, "Session callback touched a closed window.");
             }
-            catch (Exception error) { failure = error; }
             finally
             {
                 Set("edited", false);
                 Set("busy", false);
                 if (!(bool)Get("closed")!) window.Close();
-                dispatcher.InvokeShutdown();
             }
-        }));
-        void InvokeOnDispatcher(Action action) => dispatcher.Invoke(action);
-        System.Windows.Threading.Dispatcher.Run();
-    }) { IsBackground = true };
-    thread.SetApartmentState(ApartmentState.STA);
-    thread.Start();
-    Require(thread.Join(TimeSpan.FromSeconds(30)), "WPF export/install fixture did not finish.");
-    if (failure is not null) throw new Exception("WPF export/install fixture failed.", failure);
+        }
+        void InvokeOnDispatcher(Action action) => application.Dispatcher.Invoke(action);
+    }, TimeSpan.FromSeconds(30));
 }
 
 async Task ConversionErrorRouting()
@@ -774,7 +782,7 @@ async Task ConversionErrorRouting()
     }
 }
 
-void WindowEditorFeedback()
+async Task WindowEditorFeedback()
 {
     WriteProject("window-editors", """
         {"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,
@@ -784,8 +792,7 @@ void WindowEditorFeedback()
     var folder = Path.Combine(root, "window-editors");
     var project = MechProject.Open(folder);
     var originalBytes = File.ReadAllBytes(Path.Combine(folder, "project.json"));
-    Exception? failure = null;
-    var thread = new Thread(() =>
+    await wpf!.RunAsync("WPF editor fixture", _ =>
     {
         // Initialize the real WPF controls without Show/Loaded: no render device,
         // tool discovery, source inspection, picker or message box is involved.
@@ -879,22 +886,17 @@ void WindowEditorFeedback()
                 && status.Text.Contains("changed on disk", StringComparison.OrdinalIgnoreCase),
                 "A save conflict did not stop conversion before output or bookkeeping writes.");
         }
-        catch (Exception error) { failure = error; }
         finally
         {
             // Prevent a discard prompt when disposing this unshown fixture window.
             windowType.GetField("edited", privateInstance)!.SetValue(window, false);
             window.Close();
-            System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
         }
-    }) { IsBackground = true };
-    thread.SetApartmentState(ApartmentState.STA);
-    thread.Start();
-    Require(thread.Join(TimeSpan.FromSeconds(20)), "WPF editor fixture did not complete promptly.");
-    if (failure is not null) throw new Exception("WPF editor fixture failed.", failure);
+        return Task.CompletedTask;
+    }, TimeSpan.FromSeconds(20));
 }
 
-void WindowMalformedProjectData()
+async Task WindowMalformedProjectData()
 {
     // A damaged studio.json view entry opens with the default view; it must not block
     // saving project.json. A hand-edited non-string bone must not crash selection.
@@ -907,8 +909,7 @@ void WindowMalformedProjectData()
     var folder = Path.Combine(root, "window-malformed");
     File.WriteAllText(Path.Combine(folder, "studio.json"), studio);
     var project = MechProject.Open(folder);
-    Exception? failure = null;
-    var thread = new Thread(() =>
+    await wpf!.RunAsync("WPF malformed-data fixture", _ =>
     {
         var window = new CoreCriticalModStudio.MainWindow();
         const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -941,18 +942,13 @@ void WindowMalformedProjectData()
                 && File.ReadAllText(Path.Combine(folder, "studio.json")) == studio,
                 "Save did not write project.json or changed the damaged view entries.");
         }
-        catch (Exception error) { failure = error; }
         finally
         {
             windowType.GetField("edited", privateInstance)!.SetValue(window, false);
             window.Close();
-            System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
         }
-    }) { IsBackground = true };
-    thread.SetApartmentState(ApartmentState.STA);
-    thread.Start();
-    Require(thread.Join(TimeSpan.FromSeconds(20)), "WPF malformed-data fixture did not complete.");
-    if (failure is not null) throw new Exception("WPF malformed-data fixture failed.", failure);
+        return Task.CompletedTask;
+    }, TimeSpan.FromSeconds(20));
 }
 
 void StudioViewFallback()

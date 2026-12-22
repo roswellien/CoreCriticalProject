@@ -56,6 +56,27 @@ public partial class MainWindow : Window
 
     public MainWindow() => InitializeComponent();
 
+    private void MinimizeWindow(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState.Minimized;
+
+    private void MaximizeWindow(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized
+            ? WindowState.Normal : WindowState.Maximized;
+
+    private void CloseWindow(object sender, RoutedEventArgs e) => Close();
+
+    private void WindowStateChanged(object? sender, EventArgs e)
+    {
+        bool maximized = WindowState == WindowState.Maximized;
+        string action = maximized ? "Restore Down" : "Maximize";
+        MaximizeButton.Content = maximized ? "\u29C9" : "\u25A1";
+        MaximizeButton.ToolTip = action;
+        System.Windows.Automation.AutomationProperties.SetName(MaximizeButton, action);
+        // A maximized window with custom chrome extends past the screen edges, so the
+        // launcher uses the same padding to keep its content visible.
+        RootBorder.Padding = new Thickness(maximized ? 7 : 0);
+    }
+
     private void WindowLoaded(object sender, RoutedEventArgs e)
     {
         try { layout = ModStudioLayout.Discover(AppContext.BaseDirectory); }
