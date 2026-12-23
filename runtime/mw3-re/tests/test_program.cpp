@@ -94,6 +94,8 @@
 #include "mech3/app_mech.h"
 #include "mech3/arena.h"
 #include "mech3/arena_log.h"
+#include "mech3/arena_setup.h"
+#include "mech3/mp_stock.h"
 #include "program_harness.h"
 #include "mech3/controls_cfg.h"
 #include "mech3/mech_objective.h"
@@ -7526,6 +7528,43 @@ TEST(net_lobby_screen_headless) {
   mech3::reset_states();
   reset_process_state();
   mech3::options() = mech3::Options{};
+}
+
+TEST(server_preflight_stock_maps_match_mounted_install) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zrdr::close_archives(true);
+
+  int verified_maps = 0;
+  for (const mech3::StockMpMap& entry : mech3::kStockMpMaps) {
+    const char* dir = mech3::mission_dir(entry.folder_index);
+    EXPECT(dir != nullptr && std::strcmp(dir, entry.folder) == 0);
+    EXPECT(entry.world_key == ((entry.map_number << 8) | entry.folder_index));
+
+    const std::string expected_reader =
+        mech3::arena::reader_path(entry.folder, "mp" + std::to_string(entry.map_number));
+    EXPECT(expected_reader == std::string("zbd\\") + entry.folder + "\\" + entry.reader_file);
+
+    mech3::arena::AivTree tree;
+    const bool read_ok = tree.read(expected_reader);
+    EXPECT(read_ok);
+    if (!read_ok) continue;
+
+    bool all_spawns = true;
+    for (int spot = 0; spot < mech3::arena::kSpawnSpots; ++spot) {
+      const std::string name = "remote_" + std::to_string(spot);
+      if (tree.find(name.c_str()) == nullptr) {
+        all_spawns = false;
+        break;
+      }
+    }
+    EXPECT(all_spawns);
+    if (all_spawns) ++verified_maps;
+  }
+  EXPECT(verified_maps == static_cast<int>(mech3::kStockMpMapCount));
+  zrdr::close_archives(true);
 }
 
 TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {

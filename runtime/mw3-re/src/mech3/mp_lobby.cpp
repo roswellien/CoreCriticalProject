@@ -1,4 +1,5 @@
 #include "mech3/mp_lobby.h"
+#include "mech3/mp_stock.h"
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/mods/mp_mods.h"
 #include "mech3/mission.h"
@@ -417,9 +418,9 @@ void LobbyScreen::enter() {
       }
   worlds.clear_items();
   worlds.add_item(e.message(0xfdf), 0);  // "UNAVAILABLE"
-  worlds.add_item(e.message(0x320), 0x100);  // the shipped eight: (number << 8) | folder
-  static const int32_t kShipped[7][2] = {{0, 2}, {1, 1}, {1, 2}, {2, 1}, {2, 2}, {3, 1}, {3, 2}};
-  for (int32_t i = 0; i < 7; ++i) worlds.add_item(e.message(0x321 + i), kShipped[i][1] << 8 | kShipped[i][0]);
+  for (const StockMpMap& stock : kStockMpMaps) {
+    worlds.add_item(e.message(stock.message_id), stock.world_key);
+  }
   // The add-on worlds (readermp3 on): each folder's numbered readers, named
   // by their mpinfo.zrd's db_name, recorded in the data. Ours: on past the
   // exe's six to the mods' worlds (9 on), t1, lab and dev1/dev2 still left out;
