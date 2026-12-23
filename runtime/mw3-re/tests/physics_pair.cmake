@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
 set(MW3_PAIR_SCHEMA "mw3_physics_pair_v1")
-set(MW3_PAIR_SCENARIO "fixed_step_clock_v1")
 set(MW3_PAIR_SEED "1")
 set(MW3_PAIR_CHILD_TIMEOUT 20)
 set(MW3_PAIR_MAX_LINE_LEN 256)
@@ -29,6 +28,7 @@ endfunction()
 # Parse and validate one child stdout trace. Returns error string or empty on success.
 function(mw3_pair_parse_and_validate
     raw_stdout
+    expected_scenario
     expected_role
     expected_case
     expected_nonce
@@ -37,9 +37,11 @@ function(mw3_pair_parse_and_validate
     expected_src_sha
     out_error
     out_header_sig
+    out_base_header_sig
     out_records)
   set(${out_error} "" PARENT_SCOPE)
   set(${out_header_sig} "" PARENT_SCOPE)
+  set(${out_base_header_sig} "" PARENT_SCOPE)
   set(${out_records} "" PARENT_SCOPE)
 
   if("${raw_stdout}" STREQUAL "")
@@ -155,13 +157,12 @@ function(mw3_pair_parse_and_validate
         endif()
         math(EXPR header_count "${header_count} + 1")
         if(header_count EQUAL 7)
-          # Validate every header before transitioning to records.
           if(NOT "${hdr_schema}" STREQUAL "${MW3_PAIR_SCHEMA}")
             set(${out_error} "schema mismatch: got '${hdr_schema}', expected '${MW3_PAIR_SCHEMA}'" PARENT_SCOPE)
             return()
           endif()
-          if(NOT "${hdr_scenario}" STREQUAL "${MW3_PAIR_SCENARIO}")
-            set(${out_error} "scenario mismatch: got '${hdr_scenario}', expected '${MW3_PAIR_SCENARIO}'" PARENT_SCOPE)
+          if(NOT "${hdr_scenario}" STREQUAL "${expected_scenario}")
+            set(${out_error} "scenario mismatch: got '${hdr_scenario}', expected '${expected_scenario}'" PARENT_SCOPE)
             return()
           endif()
           if(NOT "${hdr_role}" STREQUAL "${expected_role}")
@@ -270,9 +271,10 @@ function(mw3_pair_parse_and_validate
     return()
   endif()
 
-  # Canonical header signature excludes role and nonce after validating both.
-  set(header_sig "schema=${hdr_schema} scenario=${hdr_scenario} seed=${hdr_seed} binary_sha256=${hdr_bin_sha} source_sha=${hdr_src_sha}")
+  set(base_sig "schema=${hdr_schema} seed=${hdr_seed} binary_sha256=${hdr_bin_sha} source_sha=${hdr_src_sha}")
+  set(header_sig "${base_sig} scenario=${hdr_scenario}")
   set(${out_header_sig} "${header_sig}" PARENT_SCOPE)
+  set(${out_base_header_sig} "${base_sig}" PARENT_SCOPE)
   set(${out_records} "${records}" PARENT_SCOPE)
 endfunction()
 
@@ -337,9 +339,21 @@ function(mw3_pair_compare_traces
   endif()
 endfunction()
 
+# Extract only gameplay-sample records (excluding per-frame clock_feed records).
+function(mw3_pair_filter_gameplay records out_filtered)
+  set(filtered "")
+  foreach(rec IN LISTS records)
+    if(NOT rec MATCHES "^MW3_PAIR_RECORD [0-9]+ clock_feed ")
+      list(APPEND filtered "${rec}")
+    endif()
+  endforeach()
+  set(${out_filtered} "${filtered}" PARENT_SCOPE)
+endfunction()
+
 # Run one isolated child invocation and validate its trace.
 function(mw3_pair_run_child
     inv_index
+    scenario_name
     case_name
     expected_role
     child_dir
@@ -347,11 +361,13 @@ function(mw3_pair_run_child
     out_nonce
     out_raw_stdout
     out_header_sig
+    out_base_header_sig
     out_records)
   set(${out_error} "" PARENT_SCOPE)
   set(${out_nonce} "" PARENT_SCOPE)
   set(${out_raw_stdout} "" PARENT_SCOPE)
   set(${out_header_sig} "" PARENT_SCOPE)
+  set(${out_base_header_sig} "" PARENT_SCOPE)
   set(${out_records} "" PARENT_SCOPE)
 
   set(work_dir "${child_dir}/work")
@@ -372,8 +388,10 @@ function(mw3_pair_run_child
       --unset=MW3_TEST_TRACE
       --unset=MW3_TEST_FDS
       --unset=MW3_RUN_LEFT_OUT
+      --unset=MW3_PAIR_SCENARIO
       --unset=SDL_AUDIODRIVER
       "MW3_TEST=${case_name}"
+      "MW3_PAIR_SCENARIO=${scenario_name}"
       "MW3_PAIR_NONCE=${nonce}"
       "MW3_PAIR_SEED=${MW3_PAIR_SEED}"
       "MW3_PAIR_BINARY_SHA256=${MW3_BINARY_SHA256}"
@@ -404,13 +422,14 @@ function(mw3_pair_run_child
 
   if(NOT "${exit_code}" STREQUAL "0")
     set(${out_error}
-      "child ${case_name} (${expected_role}) exited with '${exit_code}'; stderr: ${raw_stderr}"
+      "child ${scenario_name}/${case_name} (${expected_role}) exited with '${exit_code}'; stderr: ${raw_stderr}"
       PARENT_SCOPE)
     return()
   endif()
 
   mw3_pair_parse_and_validate(
     "${raw_stdout}"
+    "${scenario_name}"
     "${expected_role}"
     "${case_name}"
     "${nonce}"
@@ -419,18 +438,128 @@ function(mw3_pair_run_child
     "${MW3_RESOLVED_SOURCE_SHA}"
     parse_err
     header_sig
+    base_header_sig
     records
   )
 
   if(NOT "${parse_err}" STREQUAL "")
     set(${out_error}
-      "child ${case_name} (${expected_role}) trace invalid: ${parse_err}; stderr: ${raw_stderr}"
+      "child ${scenario_name}/${case_name} (${expected_role}) trace invalid: ${parse_err}; stderr: ${raw_stderr}"
       PARENT_SCOPE)
     return()
   endif()
 
   set(${out_header_sig} "${header_sig}" PARENT_SCOPE)
+  set(${out_base_header_sig} "${base_header_sig}" PARENT_SCOPE)
   set(${out_records} "${records}" PARENT_SCOPE)
+endfunction()
+
+# Run one scenario in both child orders (ref->cand and cand->ref) and cross-compare.
+function(mw3_pair_run_both_orders
+    scenario_name
+    run_root
+    inv_counter_var
+    out_error
+    out_ref_nonce
+    out_ref_raw
+    out_ref_base_hdr
+    out_ref_records)
+  set(${out_error} "" PARENT_SCOPE)
+  set(idx "${${inv_counter_var}}")
+
+  math(EXPR idx "${idx} + 1")
+  mw3_pair_run_child(
+    ${idx} "${scenario_name}" "mw3_pair_reference" "reference" "${run_root}/inv_${idx}"
+    err nonce_rc_ref raw_rc_ref hdr_rc_ref base_rc_ref rec_rc_ref
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} order 1 reference failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  math(EXPR idx "${idx} + 1")
+  mw3_pair_run_child(
+    ${idx} "${scenario_name}" "mw3_pair_candidate" "candidate" "${run_root}/inv_${idx}"
+    err nonce_rc_cand raw_rc_cand hdr_rc_cand base_rc_cand rec_rc_cand
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} order 1 candidate failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  mw3_pair_compare_traces(
+    "${scenario_name}_rc_ref" "${hdr_rc_ref}" "${rec_rc_ref}"
+    "${scenario_name}_rc_cand" "${hdr_rc_cand}" "${rec_rc_cand}"
+    err
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} order 1 comparison failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  math(EXPR idx "${idx} + 1")
+  mw3_pair_run_child(
+    ${idx} "${scenario_name}" "mw3_pair_candidate" "candidate" "${run_root}/inv_${idx}"
+    err nonce_cr_cand raw_cr_cand hdr_cr_cand base_cr_cand rec_cr_cand
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} order 2 candidate failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  math(EXPR idx "${idx} + 1")
+  mw3_pair_run_child(
+    ${idx} "${scenario_name}" "mw3_pair_reference" "reference" "${run_root}/inv_${idx}"
+    err nonce_cr_ref raw_cr_ref hdr_cr_ref base_cr_ref rec_cr_ref
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} order 2 reference failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  mw3_pair_compare_traces(
+    "${scenario_name}_cr_cand" "${hdr_cr_cand}" "${rec_cr_cand}"
+    "${scenario_name}_cr_ref" "${hdr_cr_ref}" "${rec_cr_ref}"
+    err
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} order 2 comparison failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  mw3_pair_compare_traces(
+    "${scenario_name}_rc_ref" "${hdr_rc_ref}" "${rec_rc_ref}"
+    "${scenario_name}_cr_ref" "${hdr_cr_ref}" "${rec_cr_ref}"
+    err
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} cross-order reference comparison failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  mw3_pair_compare_traces(
+    "${scenario_name}_rc_cand" "${hdr_rc_cand}" "${rec_rc_cand}"
+    "${scenario_name}_cr_cand" "${hdr_cr_cand}" "${rec_cr_cand}"
+    err
+  )
+  if(NOT "${err}" STREQUAL "")
+    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+    set(${out_error} "${scenario_name} cross-order candidate comparison failed: ${err}" PARENT_SCOPE)
+    return()
+  endif()
+
+  set(${inv_counter_var} "${idx}" PARENT_SCOPE)
+  set(${out_ref_nonce} "${nonce_rc_ref}" PARENT_SCOPE)
+  set(${out_ref_raw} "${raw_rc_ref}" PARENT_SCOPE)
+  set(${out_ref_base_hdr} "${base_rc_ref}" PARENT_SCOPE)
+  set(${out_ref_records} "${rec_rc_ref}" PARENT_SCOPE)
 endfunction()
 
 # --- Main CTest driver ---
@@ -474,102 +603,123 @@ macro(mw3_pair_fail msg)
   message(FATAL_ERROR "${msg}")
 endmacro()
 
-# Order 1: reference -> candidate
-mw3_pair_run_child(
-  1 "mw3_pair_reference" "reference" "${run_root}/order_rc_ref"
-  err nonce_rc_ref raw_rc_ref hdr_rc_ref rec_rc_ref
+set(inv_counter 0)
+
+# 1. Step 2 clock fixture (always runs in both orders).
+mw3_pair_run_both_orders(
+  "fixed_step_clock_v1" "${run_root}" inv_counter
+  err clock_nonce clock_raw clock_base_hdr clock_records
 )
 if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Order 1 reference failed: ${err}")
+  mw3_pair_fail("${err}")
 endif()
 
-mw3_pair_run_child(
-  2 "mw3_pair_candidate" "candidate" "${run_root}/order_rc_cand"
-  err nonce_rc_cand raw_rc_cand hdr_rc_cand rec_rc_cand
-)
-if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Order 1 candidate failed: ${err}")
-endif()
+# 2. Step 3 projectile interaction schedules (pair identical inputs in both orders first).
+foreach(sched IN ITEMS "projectile_plate_3x30_v1" "projectile_plate_0_01_v1")
+  mw3_pair_run_both_orders(
+    "${sched}" "${run_root}" inv_counter
+    err s_nonce s_raw s_base_hdr s_records
+  )
+  if(NOT "${err}" STREQUAL "")
+    mw3_pair_fail("${err}")
+  endif()
+  set("nonce_${sched}" "${s_nonce}")
+  set("raw_${sched}" "${s_raw}")
+  set("base_hdr_${sched}" "${s_base_hdr}")
+  set("records_${sched}" "${s_records}")
+endforeach()
 
-mw3_pair_compare_traces(
-  "order_rc_reference" "${hdr_rc_ref}" "${rec_rc_ref}"
-  "order_rc_candidate" "${hdr_rc_cand}" "${rec_rc_cand}"
-  err
-)
-if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Order 1 comparison failed: ${err}")
-endif()
-
-# Order 2: candidate -> reference
-mw3_pair_run_child(
-  3 "mw3_pair_candidate" "candidate" "${run_root}/order_cr_cand"
-  err nonce_cr_cand raw_cr_cand hdr_cr_cand rec_cr_cand
-)
-if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Order 2 candidate failed: ${err}")
-endif()
-
-mw3_pair_run_child(
-  4 "mw3_pair_reference" "reference" "${run_root}/order_cr_ref"
-  err nonce_cr_ref raw_cr_ref hdr_cr_ref rec_cr_ref
-)
-if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Order 2 reference failed: ${err}")
+# Compare just the three admitted gameplay samples across schedules.
+mw3_pair_filter_gameplay("${records_projectile_plate_3x30_v1}" gameplay_3x30)
+mw3_pair_filter_gameplay("${records_projectile_plate_0_01_v1}" gameplay_0_01)
+list(LENGTH gameplay_3x30 gp_len_3x30)
+list(LENGTH gameplay_0_01 gp_len_0_01)
+if(gp_len_3x30 EQUAL 0 OR gp_len_0_01 EQUAL 0)
+  mw3_pair_fail("Cross-schedule gameplay filter produced empty record list")
 endif()
 
 mw3_pair_compare_traces(
-  "order_cr_candidate" "${hdr_cr_cand}" "${rec_cr_cand}"
-  "order_cr_reference" "${hdr_cr_ref}" "${rec_cr_ref}"
+  "schedule_3x30_gameplay" "${base_hdr_projectile_plate_3x30_v1}" "${gameplay_3x30}"
+  "schedule_0_01_gameplay" "${base_hdr_projectile_plate_0_01_v1}" "${gameplay_0_01}"
   err
 )
 if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Order 2 comparison failed: ${err}")
+  mw3_pair_fail("Cross-schedule gameplay comparison failed: ${err}")
 endif()
 
-# Cross-order comparisons (both roles must match across child orders).
-mw3_pair_compare_traces(
-  "order_rc_reference" "${hdr_rc_ref}" "${rec_rc_ref}"
-  "order_cr_reference" "${hdr_cr_ref}" "${rec_cr_ref}"
-  err
-)
-if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Cross-order reference comparison failed: ${err}")
-endif()
+# 3. Separate baseline work runs (omit plate and intermediate snapshots).
+foreach(work_case IN ITEMS
+    "work_empty_30_v1"
+    "work_empty_300_v1"
+    "work_empty_3000_v1"
+    "work_shot_30_v1"
+    "work_shot_300_v1"
+    "work_shot_3000_v1")
+  mw3_pair_run_both_orders(
+    "${work_case}" "${run_root}" inv_counter
+    err w_nonce w_raw w_hdr w_records
+  )
+  if(NOT "${err}" STREQUAL "")
+    mw3_pair_fail("${err}")
+  endif()
+endforeach()
 
-mw3_pair_compare_traces(
-  "order_rc_candidate" "${hdr_rc_cand}" "${rec_rc_cand}"
-  "order_cr_candidate" "${hdr_cr_cand}" "${rec_cr_cand}"
-  err
-)
-if(NOT "${err}" STREQUAL "")
-  mw3_pair_fail("Cross-order candidate comparison failed: ${err}")
-endif()
-
-# Automated negative control: strip MW3_PAIR_END footer and require rejection.
-string(REPLACE "\r\n" "\n" norm_rc_ref "${raw_rc_ref}")
-string(REGEX REPLACE "MW3_PAIR_END[^\n]*\n" "" no_footer_stdout "${norm_rc_ref}")
-if("${no_footer_stdout}" STREQUAL "${norm_rc_ref}")
+# 4. Automated negative controls.
+# Control A: strip MW3_PAIR_END footer and require rejection.
+string(REPLACE "\r\n" "\n" norm_clock_raw "${clock_raw}")
+string(REGEX REPLACE "MW3_PAIR_END[^\n]*\n" "" no_footer_stdout "${norm_clock_raw}")
+if("${no_footer_stdout}" STREQUAL "${norm_clock_raw}")
   mw3_pair_fail("Negative control setup failed: could not strip MW3_PAIR_END footer")
 endif()
-
 mw3_pair_parse_and_validate(
   "${no_footer_stdout}"
+  "fixed_step_clock_v1"
   "reference"
   "mw3_pair_reference"
-  "${nonce_rc_ref}"
+  "${clock_nonce}"
   "${MW3_PAIR_SEED}"
   "${MW3_BINARY_SHA256}"
   "${MW3_RESOLVED_SOURCE_SHA}"
-  neg_err
-  neg_hdr
-  neg_rec
+  neg_footer_err neg_hdr neg_base_hdr neg_rec
 )
-if("${neg_err}" STREQUAL "")
-  mw3_pair_fail("Negative control failed: missing MW3_PAIR_END footer was accepted")
+if("${neg_footer_err}" STREQUAL "" OR NOT neg_footer_err MATCHES "MW3_PAIR_END")
+  mw3_pair_fail("Negative footer control failed: got '${neg_footer_err}'")
 endif()
-if(NOT neg_err MATCHES "MW3_PAIR_END")
-  mw3_pair_fail("Negative control returned unexpected error: ${neg_err}")
+
+# Control B: mismatched expected scenario header must be rejected.
+mw3_pair_parse_and_validate(
+  "${raw_projectile_plate_3x30_v1}"
+  "projectile_plate_0_01_v1"
+  "reference"
+  "mw3_pair_reference"
+  "${nonce_projectile_plate_3x30_v1}"
+  "${MW3_PAIR_SEED}"
+  "${MW3_BINARY_SHA256}"
+  "${MW3_RESOLVED_SOURCE_SHA}"
+  neg_scen_err neg_hdr neg_base_hdr neg_rec
+)
+if("${neg_scen_err}" STREQUAL "" OR NOT neg_scen_err MATCHES "scenario mismatch")
+  mw3_pair_fail("Negative scenario-header control failed: got '${neg_scen_err}'")
+endif()
+
+# Control C: single-bit divergence in gameplay trace must be rejected.
+set(mutated_gameplay "${gameplay_3x30}")
+list(GET mutated_gameplay 0 first_gp_rec)
+if(first_gp_rec MATCHES "0$")
+  string(REGEX REPLACE "0$" "1" mutated_first "${first_gp_rec}")
+else()
+  string(REGEX REPLACE "[0-9a-f]$" "0" mutated_first "${first_gp_rec}")
+endif()
+list(REMOVE_AT mutated_gameplay 0)
+list(INSERT mutated_gameplay 0 "${mutated_first}")
+mw3_pair_compare_traces(
+  "mutated_3x30" "${base_hdr_projectile_plate_3x30_v1}" "${mutated_gameplay}"
+  "schedule_0_01" "${base_hdr_projectile_plate_0_01_v1}" "${gameplay_0_01}"
+  neg_div_err
+)
+if("${neg_div_err}" STREQUAL "" OR NOT neg_div_err MATCHES "divergence at record")
+  mw3_pair_fail("Negative divergence control failed: got '${neg_div_err}'")
 endif()
 
 mw3_pair_cleanup("${run_root}" "${scratch_base}")
-message(STATUS "mw3physics_pair passed: 4 isolated runs matched across both orders; missing-footer control rejected (${neg_err})")
+message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases); 3 negative controls rejected")
