@@ -39,6 +39,19 @@ void print_usage(std::ostream& out, const char* program_name) {
       << "  --help               Show this help text\n";
 }
 
+znet::MatchAvailabilityReason map_eligibility_to_wire_reason(
+    mw3server::MatchEligibilityCause cause) {
+  switch (cause) {
+    case mw3server::MatchEligibilityCause::kMissingInputs:
+      return znet::MatchAvailabilityReason::kMissingInputs;
+    case mw3server::MatchEligibilityCause::kIncompatibleRequirements:
+      return znet::MatchAvailabilityReason::kIncompatibleProtocol;
+    case mw3server::MatchEligibilityCause::kSimulationUnavailable:
+      return znet::MatchAvailabilityReason::kSimulationUnavailable;
+  }
+  return znet::MatchAvailabilityReason::kSimulationUnavailable;
+}
+
 bool parse_strict_uint(std::string_view text, uint32_t low, uint32_t high, uint32_t* out) {
   if (text.empty()) return false;
   if (text.size() > 1 && text[0] == '0') return false;
@@ -204,10 +217,21 @@ int main(int argc, char* argv[]) {
     return inspection.complete ? 0 : 1;
   }
 
+  // Ordinary hosting requires no local content root and reports simulation
+  // unavailable (an unconfigured host has no evidence that files are missing).
+  mw3server::MatchEligibilityInput host_eligibility_input;
+  host_eligibility_input.map_world_key = mech3::kStockMpMaps[0].world_key;
+  host_eligibility_input.max_players = config.max_players;
+  host_eligibility_input.requirements_compatible = true;
+  host_eligibility_input.stock_inputs_present = true;
+  const mw3server::MatchEligibilityDecision host_decision =
+      mw3server::evaluate_match_eligibility(host_eligibility_input);
+
   sdlfe::NetOptions options;
   options.bind = config.bind_ip;
   options.port = config.port;
   options.discovery_port = -1;
+  options.dedicated_match_reason = map_eligibility_to_wire_reason(host_decision.cause);
 
   sdlfe::EnetTransport server(options);
   if (!server.ok() || server.port() != config.port) {

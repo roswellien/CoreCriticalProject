@@ -15,6 +15,8 @@ namespace sdlfe {
 constexpr uint32_t kDedicatedCapabilityMagic = 0x44454431u;  // "DED1"
 constexpr uint32_t kDedicatedProtocolVersion = 1u;
 constexpr uint32_t kDedicatedBaseProtocol = 2u;
+constexpr uint8_t kDedicatedMatchQueryVersion = 1u;
+constexpr uint8_t kDedicatedMatchProtocolVersion = 1u;
 constexpr uint32_t kDedicatedMaxPlayers = 64u;
 constexpr size_t kDedicatedMaxPendingPeers = 32u;
 constexpr size_t kDedicatedNameMax = 63u;
@@ -75,6 +77,10 @@ class DedicatedSession {
   // Removes a disconnected peer; returns its admitted player id, or 0 if pending.
   uint32_t on_disconnect(void* peer);
 
+  // Validates and consumes the single post-admission match availability query
+  // for an admitted peer on this connection.
+  bool on_match_query(void* peer);
+
   // Removes and returns pending peers whose connection age reached pending_timeout_ms_.
   std::vector<void*> collect_expired_pending(uint32_t now_ms);
 
@@ -95,6 +101,7 @@ class DedicatedSession {
     PeerStage stage = PeerStage::kConnected;
     uint32_t connected_at_ms = 0;
     uint32_t player_id = 0;
+    bool match_query_answered = false;
   };
 
   uint32_t allocate_id();

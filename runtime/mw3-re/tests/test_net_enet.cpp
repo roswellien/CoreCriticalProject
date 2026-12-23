@@ -479,6 +479,14 @@ struct RawPeer {
     enet_peer_send(peer, 0, pkt);
     enet_host_flush(host);
   }
+  void send_channel(uint8_t channel, const std::vector<uint8_t>& frame) {
+    if (!peer) return;
+    const enet_uint32 flags =
+        channel == 0 ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED;
+    ENetPacket* pkt = enet_packet_create(frame.data(), frame.size(), flags);
+    enet_peer_send(peer, channel, pkt);
+    enet_host_flush(host);
+  }
   void service_once() {
     if (!host) return;
     ENetEvent ev;
@@ -1166,6 +1174,381 @@ TEST(net_enet_dedicated_znet_refusal_preserves_reason_and_rejoin) {
   EXPECT(znet::open_join(g) == znet::kOk && znet::create_player("Charlie") != 0);
   EXPECT(znet::is_dedicated_session() && znet::last_refusal() == znet::RefusalReason::kNone);
   EXPECT(znet::enum_players() == 2);
+  znet::shutdown();
+  znet::session() = znet::Session{};
+}
+
+TEST(net_enet_dedicated_match_availability_reasons_and_slot_reuse) {
+  auto verify_reason = [](znet::MatchAvailabilityReason configured,
+                          znet::MatchAvailabilityReason expected) {
+    NetOptions server_opts = loopback();
+    server_opts.dedicated_match_reason = configured;
+    Machine server(server_opts);
+    znet::SessionDesc desc;
+    desc.name = "Preflight Room";
+    desc.max_players = 2;
+    EXPECT(server.t->host_dedicated(desc));
+
+    Machine a(dedicated_client_options(&server));
+    EXPECT(a.t->join(at(*server.t)));
+    EXPECT(!a.t->match_availability().answered);
+    EXPECT(a.t->create_player("Alpha", "Alpha") != 0);
+    EXPECT(pump({&server, &a}, [&] { return a.t->match_availability().answered; }));
+    const znet::MatchAvailability avail = a.t->match_availability();
+    EXPECT(avail.answered && avail.supported_protocol == 0 && avail.reason == expected);
+  };
+
+  // Safe default, all three closed wire reasons, and sanitization of kUnknown.
+  verify_reason(NetOptions{}.dedicated_match_reason,
+                znet::MatchAvailabilityReason::kSimulationUnavailable);
+  verify_reason(znet::MatchAvailabilityReason::kMissingInputs,
+                znet::MatchAvailabilityReason::kMissingInputs);
+  verify_reason(znet::MatchAvailabilityReason::kIncompatibleProtocol,
+                znet::MatchAvailabilityReason::kIncompatibleProtocol);
+  verify_reason(znet::MatchAvailabilityReason::kSimulationUnavailable,
+                znet::MatchAvailabilityReason::kSimulationUnavailable);
+  verify_reason(znet::MatchAvailabilityReason::kUnknown,
+                znet::MatchAvailabilityReason::kSimulationUnavailable);
+
+  // Full lobby refusal and slot reuse deliver a fresh answer to the new occupant.
+  NetOptions server_opts = loopback();
+  server_opts.dedicated_match_reason = znet::MatchAvailabilityReason::kMissingInputs;
+  Machine server(server_opts);
+  znet::SessionDesc desc;
+  desc.name = "Reuse Room";
+  desc.max_players = 2;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+  Machine c(dedicated_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)) && a.t->create_player("Alpha", "Alpha") != 0);
+  EXPECT(b.t->join(at(*server.t)) && b.t->create_player("Beta", "Beta") != 0);
+  EXPECT(pump({&server, &a, &b}, [&] {
+    return a.t->match_availability().answered && b.t->match_availability().answered;
+  }));
+
+  EXPECT(!c.t->join(at(*server.t)));
+  EXPECT(c.t->last_refusal() == znet::RefusalReason::kFull);
+  EXPECT(!c.t->match_availability().answered);
+
+  a.t->close();
+  std::vector<znet::Transport::Member> rs;
+  EXPECT(pump({&server, &a, &b}, [&] {
+    server.t->players(&rs);
+    return rs.size() == 1;
+  }));
+
+  EXPECT(c.t->join(at(*server.t)) && c.t->create_player("Charlie", "Charlie") != 0);
+  EXPECT(pump({&server, &b, &c}, [&] { return c.t->match_availability().answered; }));
+  EXPECT(c.t->match_availability().supported_protocol == 0 &&
+         c.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
+}
+
+TEST(net_enet_dedicated_match_availability_validation_and_legacy) {
+  // 1. Both legacy directions ignore kinds 18 and 19 without timeouts.
+  {
+    Machine legacy_host;
+    znet::SessionDesc desc;
+    desc.name = "Legacy Host";
+    desc.max_players = 4;
+    EXPECT(legacy_host.t->host(desc) && legacy_host.t->create_player("Host", "Host") == 1);
+
+    Machine opted_in(dedicated_client_options(&legacy_host));
+    EXPECT(opted_in.t->join(at(*legacy_host.t)) && opted_in.t->create_player("Guest", "Guest") == 2);
+    EXPECT(!opted_in.t->match_availability().answered);
+    EXPECT(!legacy_host.t->match_availability().answered);
+  }
+
+  // 2. Old dedicated server (ignores kind 18): client joins with no timeout and stays lobby-only.
+  {
+    RawPeer old_server;
+    EXPECT(old_server.host != nullptr);
+    if (!old_server.host) return;
+    NetOptions opts = loopback();
+    opts.dedicated_client = true;
+    int stage = 0;
+    bool saw_query = false;
+    opts.while_waiting = [&] {
+      old_server.service_once();
+      while (!old_server.received.empty()) {
+        const std::vector<uint8_t> frame = std::move(old_server.received.front());
+        old_server.received.erase(old_server.received.begin());
+        if (frame.empty()) continue;
+        old_server.peer = &old_server.host->peers[0];
+        if (frame[0] == 2 && stage == 0) {
+          stage = 1;
+          WireBuilder w;
+          w.u8(16);  // kDedicatedWelcome
+          w.u32(sdlfe::kDedicatedProtocolVersion);
+          w.str("Legacy Dedicated");
+          w.u32(2);
+          for (int i = 0; i < 5; ++i) w.u32(0);
+          old_server.send_reliable(w.bytes);
+        } else if (frame[0] == 4 && stage == 1) {
+          stage = 2;
+          WireBuilder id;
+          id.u8(5);
+          id.u32(1);
+          id.u32(0);
+          old_server.send_reliable(id.bytes);
+          WireBuilder roster;
+          roster.u8(17);
+          roster.u32(1);
+          roster.u32(1);
+          roster.str("Alpha");
+          roster.str("Alpha");
+          old_server.send_reliable(roster.bytes);
+        } else if (frame[0] == 18) {
+          saw_query = true;  // old server silently ignores kind 18
+        }
+      }
+    };
+    Machine client(opts);
+    const std::string addr = "127.0.0.1:" + std::to_string(old_server.host->address.port);
+    EXPECT(client.t->join(addr));
+    EXPECT(client.t->create_player("Alpha", "Alpha") == 1);
+    for (int i = 0; i < 40; ++i) {
+      client.t->service(1);
+      opts.while_waiting();
+    }
+    EXPECT(saw_query);
+    EXPECT(client.t->session_mode() == znet::SessionMode::kDedicatedServer);
+    EXPECT(!client.t->match_availability().answered);
+    EXPECT(client.t->match_availability().reason == znet::MatchAvailabilityReason::kUnknown);
+  }
+
+  // 3. Server-side guards: pre-admission, malformed, wrong channel, wrong direction, repeated query,
+  // and incompatible requested match protocol.
+  {
+    Machine server;
+    znet::SessionDesc desc;
+    desc.name = "Guard Room";
+    desc.max_players = 2;
+    EXPECT(server.t->host_dedicated(desc));
+
+    RawPeer peer;
+    EXPECT(peer.connect(server.t->port()));
+    for (int i = 0; i < 200 && !peer.connected; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.connected);
+
+    // Pre-admission before kHello: ignored, no answer, no slot allocated.
+    peer.send_reliable({18, 1, 1});
+    for (int i = 0; i < 30; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.empty());
+    std::vector<znet::Transport::Member> rs;
+    EXPECT(server.t->players(&rs) && rs.empty());
+
+    // Send kHello, then pre-admission query before kCreate: still ignored.
+    WireBuilder hello;
+    hello.u8(2);
+    hello.u32(sdlfe::kDedicatedBaseProtocol);
+    hello.u32(sdlfe::kDedicatedCapabilityMagic);
+    hello.u32(sdlfe::kDedicatedProtocolVersion);
+    peer.send_reliable(hello.bytes);
+    for (int i = 0; i < 200 && peer.received.empty(); ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 1 && peer.received[0][0] == 16);
+
+    peer.send_reliable({18, 1, 1});
+    for (int i = 0; i < 30; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 1);
+
+    // Admit peer via kCreate.
+    WireBuilder create;
+    create.u8(4);
+    create.str("RawPeer");
+    create.str("RawPeer");
+    peer.send_reliable(create.bytes);
+    for (int i = 0; i < 200 && peer.received.size() < 3; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 3);
+
+    // Malformed, wrong-channel, and wrong-direction frames after admission: all ignored.
+    peer.send_reliable({18, 1});           // too short
+    peer.send_reliable({18, 1, 1, 0});     // too long
+    peer.send_reliable({18, 2, 1});        // unknown version
+    peer.send_channel(1, {18, 1, 1});      // wrong channel
+    peer.send_reliable({19, 1, 0, 3});     // wrong direction
+    for (int i = 0; i < 40; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 3);
+
+    // Different requested protocol -> exactly one answer with reason 2 (kIncompatibleProtocol).
+    peer.send_reliable({18, 1, 2});
+    for (int i = 0; i < 200 && peer.received.size() < 4; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 4);
+    if (peer.received.size() == 4) {
+      const std::vector<uint8_t>& ans = peer.received[3];
+      EXPECT(ans.size() == 4 && ans[0] == 19 && ans[1] == 1 && ans[2] == 0 && ans[3] == 2);
+    }
+
+    // Repeated query on same connection -> ignored, no second answer.
+    peer.send_reliable({18, 1, 1});
+    for (int i = 0; i < 40; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 4);
+  }
+
+  // 4. Client-side guards: unsolicited, malformed, positive start flag, wrong channel, and replay.
+  {
+    RawPeer fake_server;
+    EXPECT(fake_server.host != nullptr);
+    if (!fake_server.host) return;
+    NetOptions opts = loopback();
+    opts.dedicated_client = true;
+    int stage = 0;
+    opts.while_waiting = [&] {
+      fake_server.service_once();
+      while (!fake_server.received.empty()) {
+        const std::vector<uint8_t> frame = std::move(fake_server.received.front());
+        fake_server.received.erase(fake_server.received.begin());
+        if (frame.empty()) continue;
+        fake_server.peer = &fake_server.host->peers[0];
+        if (frame[0] == 2 && stage == 0) {
+          stage = 1;
+          WireBuilder w;
+          w.u8(16);
+          w.u32(sdlfe::kDedicatedProtocolVersion);
+          w.str("Fake Ded");
+          w.u32(2);
+          for (int i = 0; i < 5; ++i) w.u32(0);
+          fake_server.send_reliable(w.bytes);
+          // Unsolicited answer before kId must be ignored.
+          fake_server.send_reliable({19, 1, 0, 1});
+        } else if (frame[0] == 4 && stage == 1) {
+          stage = 2;
+          WireBuilder id;
+          id.u8(5);
+          id.u32(1);
+          id.u32(0);
+          fake_server.send_reliable(id.bytes);
+        } else if (frame[0] == 18 && stage == 2) {
+          stage = 3;
+          // Malformed, wrong-channel, positive protocol, invalid reason, wrong-direction: all ignored.
+          fake_server.send_reliable({19, 1, 0});        // too short
+          fake_server.send_reliable({19, 1, 0, 1, 0});  // too long
+          fake_server.send_reliable({19, 2, 0, 1});     // unknown version
+          fake_server.send_reliable({19, 1, 1, 1});     // positive supported protocol rejected
+          fake_server.send_reliable({19, 1, 0, 0});     // reason 0 rejected
+          fake_server.send_reliable({19, 1, 0, 4});     // out-of-range reason rejected
+          fake_server.send_channel(1, {19, 1, 0, 3});   // wrong channel rejected
+          fake_server.send_reliable({18, 1, 1});        // wrong direction rejected
+          // First valid answer accepted; replayed answer with different reason ignored.
+          fake_server.send_reliable({19, 1, 0, 1});
+          fake_server.send_reliable({19, 1, 0, 3});
+        }
+      }
+    };
+    Machine client(opts);
+    const std::string addr = "127.0.0.1:" + std::to_string(fake_server.host->address.port);
+    EXPECT(client.t->join(addr));
+    EXPECT(!client.t->match_availability().answered);
+    EXPECT(client.t->create_player("Alpha", "Alpha") == 1);
+    for (int i = 0; i < 100 && !client.t->match_availability().answered; ++i) {
+      client.t->service(1);
+      opts.while_waiting();
+    }
+    for (int i = 0; i < 30; ++i) {
+      client.t->service(1);
+      opts.while_waiting();
+    }
+    EXPECT(client.t->match_availability().answered);
+    EXPECT(client.t->match_availability().supported_protocol == 0);
+    EXPECT(client.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
+  }
+}
+
+TEST(net_enet_dedicated_match_availability_stale_close_loss_and_reconnect) {
+  NetOptions opts_a = loopback();
+  opts_a.dedicated_match_reason = znet::MatchAvailabilityReason::kSimulationUnavailable;
+  Machine server_a(opts_a);
+  znet::SessionDesc desc;
+  desc.name = "Server A";
+  desc.max_players = 2;
+  EXPECT(server_a.t->host_dedicated(desc));
+
+  Machine client(dedicated_client_options(&server_a));
+  znet::session() = znet::Session{};
+  znet::initialise(client.t.get());
+  znet::session().address = at(*server_a.t);
+  uint32_t count = 0;
+  for (int i = 0; i < 200 && count == 0; ++i) {
+    EXPECT(znet::find_games(&count) == znet::kOk);
+    server_a.t->service(1), server_a.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  znet::GameInfo g;
+  EXPECT(count == 1 && znet::game_info(0, &g));
+  g.index = 0;
+  EXPECT(znet::open_join(g) == znet::kOk && znet::create_player("Alpha") != 0);
+  for (int i = 0; i < 200 && !znet::dedicated_match_availability().answered; ++i) {
+    server_a.t->service(1), server_a.drain();
+    znet::poll(-1);
+  }
+  EXPECT(znet::dedicated_match_availability().answered);
+  EXPECT(znet::dedicated_match_availability().reason ==
+         znet::MatchAvailabilityReason::kSimulationUnavailable);
+
+  // Close clears client and znet state.
+  znet::close_session();
+  EXPECT(!znet::dedicated_match_availability().answered);
+  EXPECT(!client.t->match_availability().answered);
+
+  // Rejoin then lose server: client state clears immediately.
+  EXPECT(znet::open_join(g) == znet::kOk && znet::create_player("Alpha") != 0);
+  for (int i = 0; i < 200 && !znet::dedicated_match_availability().answered; ++i) {
+    server_a.t->service(1), server_a.drain();
+    znet::poll(-1);
+  }
+  EXPECT(znet::dedicated_match_availability().answered);
+  server_a.t->close();
+  for (int i = 0; i < 300 && !znet::session().session_lost; ++i) {
+    server_a.t->service(1), server_a.drain();
+    znet::poll(-1);
+  }
+  EXPECT(znet::session().session_lost);
+  EXPECT(!client.t->match_availability().answered);
+  EXPECT(!znet::dedicated_match_availability().answered);
+  znet::close_session();
+
+  // Failed open keeps state cleared.
+  EXPECT(znet::open_join(g) < 0);
+  EXPECT(!client.t->match_availability().answered);
+  EXPECT(!znet::dedicated_match_availability().answered);
+
+  // Reconnect to a server with a different reason receives the fresh reason.
+  NetOptions opts_b = loopback();
+  opts_b.dedicated_match_reason = znet::MatchAvailabilityReason::kMissingInputs;
+  Machine server_b(opts_b);
+  desc.name = "Server B";
+  EXPECT(server_b.t->host_dedicated(desc));
+
+  Machine client_b(dedicated_client_options(&server_b));
+  EXPECT(client_b.t->join(at(*server_b.t)) && client_b.t->create_player("Beta", "Beta") != 0);
+  EXPECT(pump({&server_b, &client_b}, [&] { return client_b.t->match_availability().answered; }));
+  EXPECT(client_b.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
+
   znet::shutdown();
   znet::session() = znet::Session{};
 }

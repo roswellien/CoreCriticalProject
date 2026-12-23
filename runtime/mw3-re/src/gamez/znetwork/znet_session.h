@@ -107,6 +107,20 @@ enum class RefusalReason : uint8_t {
   kRejected = 10,
 };
 
+// Post-admission dedicated match availability reason (wire values 1..3; 0 = unknown/legacy).
+enum class MatchAvailabilityReason : uint8_t {
+  kUnknown = 0,
+  kMissingInputs = 1,
+  kIncompatibleProtocol = 2,
+  kSimulationUnavailable = 3,
+};
+
+struct MatchAvailability {
+  bool answered = false;
+  uint8_t supported_protocol = 0;  // 0 means unsupported
+  MatchAvailabilityReason reason = MatchAvailabilityReason::kUnknown;
+};
+
 // The platform's side: one machine's place in a session.
 class Transport {
  public:
@@ -142,6 +156,7 @@ class Transport {
   // The active session's hosting mode and the last refusal reason, if any.
   virtual SessionMode session_mode() const { return SessionMode::kLegacyPeerHost; }
   virtual RefusalReason last_refusal() const { return RefusalReason::kNone; }
+  virtual MatchAvailability match_availability() const { return {}; }
 
   // Teams, players and their data (piece 3b; DirectPlay's groups and its
   // replicated "remote" data, every player told by a system event).
@@ -267,6 +282,7 @@ bool is_host();         // 0x00586d20: the local player is the host
 SessionMode session_mode();
 bool is_dedicated_session();
 RefusalReason last_refusal();
+MatchAvailability dedicated_match_availability();
 // 0x005888a0: a message from the local player to `to` (0 all); the async
 // send's id, else 0 (also on a failure, which is reported).
 uint32_t send(const void* msg, uint32_t size, bool guaranteed, uint32_t to);

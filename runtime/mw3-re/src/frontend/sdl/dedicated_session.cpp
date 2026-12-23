@@ -240,6 +240,15 @@ uint32_t DedicatedSession::on_disconnect(void* peer) {
   return gone_id;
 }
 
+bool DedicatedSession::on_match_query(void* peer) {
+  if (!active_ || !peer) return false;
+  auto it = peers_.find(peer);
+  if (it == peers_.end() || it->second.stage != PeerStage::kAdmitted) return false;
+  if (it->second.match_query_answered) return false;
+  it->second.match_query_answered = true;
+  return true;
+}
+
 std::vector<void*> DedicatedSession::collect_expired_pending(uint32_t now_ms) {
   std::vector<void*> expired;
   if (!active_) return expired;
