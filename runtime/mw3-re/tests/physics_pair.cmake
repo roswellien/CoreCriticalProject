@@ -25,6 +25,27 @@ function(mw3_pair_cleanup run_root scratch_base)
   endif()
 endfunction()
 
+# Expected total record count for each schema scenario.
+function(mw3_pair_expected_record_count scenario_name out_count)
+  if("${scenario_name}" STREQUAL "fixed_step_clock_v1")
+    set(${out_count} 22 PARENT_SCOPE)
+  elseif("${scenario_name}" STREQUAL "projectile_plate_3x30_v1")
+    set(${out_count} 168 PARENT_SCOPE)
+  elseif("${scenario_name}" STREQUAL "projectile_plate_0_01_v1")
+    set(${out_count} 165 PARENT_SCOPE)
+  elseif("${scenario_name}" STREQUAL "work_empty_30_v1"
+      OR "${scenario_name}" STREQUAL "work_empty_300_v1"
+      OR "${scenario_name}" STREQUAL "work_empty_3000_v1")
+    set(${out_count} 6 PARENT_SCOPE)
+  elseif("${scenario_name}" STREQUAL "work_shot_30_v1"
+      OR "${scenario_name}" STREQUAL "work_shot_300_v1"
+      OR "${scenario_name}" STREQUAL "work_shot_3000_v1")
+    set(${out_count} 19 PARENT_SCOPE)
+  else()
+    set(${out_count} -1 PARENT_SCOPE)
+  endif()
+endfunction()
+
 # Parse and validate one child stdout trace. Returns error string or empty on success.
 function(mw3_pair_parse_and_validate
     raw_stdout
@@ -74,13 +95,10 @@ function(mw3_pair_parse_and_validate
   string(REPLACE "\n" ";" lines "${trimmed}")
 
   set(state "HEADER")
-  set(hdr_schema "")
-  set(hdr_scenario "")
-  set(hdr_role "")
-  set(hdr_nonce "")
-  set(hdr_seed "")
-  set(hdr_bin_sha "")
-  set(hdr_src_sha "")
+  # Match the writer's fixed header order, including the two per-child fields.
+  set(header_keys schema scenario role nonce seed binary_sha256 source_sha)
+  set(header_values "${MW3_PAIR_SCHEMA}" "${expected_scenario}" "${expected_role}"
+      "${expected_nonce}" "${expected_seed}" "${expected_bin_sha}" "${expected_src_sha}")
   set(header_count 0)
 
   set(records "")
@@ -106,90 +124,15 @@ function(mw3_pair_parse_and_validate
     endif()
 
     if("${state}" STREQUAL "HEADER")
-      if(line MATCHES "^MW3_PAIR_HEADER ([a-z0-9_]+) ([A-Za-z0-9_.-]+)$")
-        set(h_key "${CMAKE_MATCH_1}")
-        set(h_val "${CMAKE_MATCH_2}")
-        if("${h_key}" STREQUAL "schema")
-          if(NOT "${hdr_schema}" STREQUAL "")
-            set(${out_error} "line ${line_no}: duplicate header 'schema'" PARENT_SCOPE)
-            return()
-          endif()
-          set(hdr_schema "${h_val}")
-        elseif("${h_key}" STREQUAL "scenario")
-          if(NOT "${hdr_scenario}" STREQUAL "")
-            set(${out_error} "line ${line_no}: duplicate header 'scenario'" PARENT_SCOPE)
-            return()
-          endif()
-          set(hdr_scenario "${h_val}")
-        elseif("${h_key}" STREQUAL "role")
-          if(NOT "${hdr_role}" STREQUAL "")
-            set(${out_error} "line ${line_no}: duplicate header 'role'" PARENT_SCOPE)
-            return()
-          endif()
-          set(hdr_role "${h_val}")
-        elseif("${h_key}" STREQUAL "nonce")
-          if(NOT "${hdr_nonce}" STREQUAL "")
-            set(${out_error} "line ${line_no}: duplicate header 'nonce'" PARENT_SCOPE)
-            return()
-          endif()
-          set(hdr_nonce "${h_val}")
-        elseif("${h_key}" STREQUAL "seed")
-          if(NOT "${hdr_seed}" STREQUAL "")
-            set(${out_error} "line ${line_no}: duplicate header 'seed'" PARENT_SCOPE)
-            return()
-          endif()
-          set(hdr_seed "${h_val}")
-        elseif("${h_key}" STREQUAL "binary_sha256")
-          if(NOT "${hdr_bin_sha}" STREQUAL "")
-            set(${out_error} "line ${line_no}: duplicate header 'binary_sha256'" PARENT_SCOPE)
-            return()
-          endif()
-          set(hdr_bin_sha "${h_val}")
-        elseif("${h_key}" STREQUAL "source_sha")
-          if(NOT "${hdr_src_sha}" STREQUAL "")
-            set(${out_error} "line ${line_no}: duplicate header 'source_sha'" PARENT_SCOPE)
-            return()
-          endif()
-          set(hdr_src_sha "${h_val}")
-        else()
-          set(${out_error} "line ${line_no}: unknown header key '${h_key}'" PARENT_SCOPE)
-          return()
-        endif()
-        math(EXPR header_count "${header_count} + 1")
-        if(header_count EQUAL 7)
-          if(NOT "${hdr_schema}" STREQUAL "${MW3_PAIR_SCHEMA}")
-            set(${out_error} "schema mismatch: got '${hdr_schema}', expected '${MW3_PAIR_SCHEMA}'" PARENT_SCOPE)
-            return()
-          endif()
-          if(NOT "${hdr_scenario}" STREQUAL "${expected_scenario}")
-            set(${out_error} "scenario mismatch: got '${hdr_scenario}', expected '${expected_scenario}'" PARENT_SCOPE)
-            return()
-          endif()
-          if(NOT "${hdr_role}" STREQUAL "${expected_role}")
-            set(${out_error} "role mismatch: got '${hdr_role}', expected '${expected_role}'" PARENT_SCOPE)
-            return()
-          endif()
-          if(NOT "${hdr_nonce}" STREQUAL "${expected_nonce}")
-            set(${out_error} "nonce mismatch: got '${hdr_nonce}', expected '${expected_nonce}'" PARENT_SCOPE)
-            return()
-          endif()
-          if(NOT "${hdr_seed}" STREQUAL "${expected_seed}")
-            set(${out_error} "seed mismatch: got '${hdr_seed}', expected '${expected_seed}'" PARENT_SCOPE)
-            return()
-          endif()
-          if(NOT "${hdr_bin_sha}" STREQUAL "${expected_bin_sha}")
-            set(${out_error} "binary_sha256 mismatch: got '${hdr_bin_sha}', expected '${expected_bin_sha}'" PARENT_SCOPE)
-            return()
-          endif()
-          if(NOT "${hdr_src_sha}" STREQUAL "${expected_src_sha}")
-            set(${out_error} "source_sha mismatch: got '${hdr_src_sha}', expected '${expected_src_sha}'" PARENT_SCOPE)
-            return()
-          endif()
-          set(state "RECORDS")
-        endif()
-      else()
-        set(${out_error} "line ${line_no}: expected MW3_PAIR_HEADER, got '${line}'" PARENT_SCOPE)
+      list(GET header_keys ${header_count} key)
+      list(GET header_values ${header_count} value)
+      if(NOT "${line}" STREQUAL "MW3_PAIR_HEADER ${key} ${value}")
+        set(${out_error} "${key} mismatch: line ${line_no} got '${line}', expected '${value}'" PARENT_SCOPE)
         return()
+      endif()
+      math(EXPR header_count "${header_count} + 1")
+      if(header_count EQUAL 7)
+        set(state "RECORDS")
       endif()
 
     elseif("${state}" STREQUAL "RECORDS")
@@ -232,6 +175,15 @@ function(mw3_pair_parse_and_validate
           set(${out_error} "line ${line_no}: footer sample count ${end_samples} != actual ${actual_samples}" PARENT_SCOPE)
           return()
         endif()
+        mw3_pair_expected_record_count("${expected_scenario}" expected_records)
+        if(expected_records LESS 0)
+          set(${out_error} "line ${line_no}: unknown scenario '${expected_scenario}' for schema record count" PARENT_SCOPE)
+          return()
+        endif()
+        if(NOT record_count EQUAL expected_records)
+          set(${out_error} "line ${line_no}: schema record count mismatch for '${expected_scenario}': got ${record_count}, expected ${expected_records}" PARENT_SCOPE)
+          return()
+        endif()
         set(state "TAIL_OK")
       else()
         set(${out_error} "line ${line_no}: expected MW3_PAIR_RECORD or MW3_PAIR_END, got '${line}'" PARENT_SCOPE)
@@ -271,8 +223,8 @@ function(mw3_pair_parse_and_validate
     return()
   endif()
 
-  set(base_sig "schema=${hdr_schema} seed=${hdr_seed} binary_sha256=${hdr_bin_sha} source_sha=${hdr_src_sha}")
-  set(header_sig "${base_sig} scenario=${hdr_scenario}")
+  set(base_sig "schema=${MW3_PAIR_SCHEMA} seed=${expected_seed} binary_sha256=${expected_bin_sha} source_sha=${expected_src_sha}")
+  set(header_sig "${base_sig} scenario=${expected_scenario}")
   set(${out_header_sig} "${header_sig}" PARENT_SCOPE)
   set(${out_base_header_sig} "${base_sig}" PARENT_SCOPE)
   set(${out_records} "${records}" PARENT_SCOPE)
@@ -348,6 +300,154 @@ function(mw3_pair_filter_gameplay records out_filtered)
     endif()
   endforeach()
   set(${out_filtered} "${filtered}" PARENT_SCOPE)
+endfunction()
+
+# Independent hand-derived oracle for projectile_plate gameplay records.
+function(mw3_pair_check_gameplay_oracle gameplay_records out_error)
+  set(${out_error} "" PARENT_SCOPE)
+  list(LENGTH gameplay_records rec_len)
+  if(rec_len EQUAL 0)
+    set(${out_error} "oracle empty gameplay record list" PARENT_SCOPE)
+    return()
+  endif()
+
+  set(damage_events "")
+  set(rng_draws "")
+  set(last_rng_sample "")
+  set(last_rng_state "")
+  set(plate_move_idx -1)
+  set(plate_move_count 0)
+  set(plate_before_bits "")
+  set(plate_after_bits "")
+  set(b_q2_plate_idx -1)
+  set(b_q2_plate_bits "")
+  set(b_q2_hit_bits "")
+
+  set(idx 0)
+  foreach(rec IN LISTS gameplay_records)
+    if(NOT rec MATCHES "^MW3_PAIR_RECORD ([0-9]+) ([a-z0-9_]+) ([a-z0-9_]+) ([a-z0-9_]+) ([0-9a-f]+)$")
+      set(${out_error} "oracle malformed record at index ${idx}: '${rec}'" PARENT_SCOPE)
+      return()
+    endif()
+    set(r_sample "${CMAKE_MATCH_1}")
+    set(r_phase "${CMAKE_MATCH_2}")
+    set(r_id "${CMAKE_MATCH_3}")
+    set(r_field "${CMAKE_MATCH_4}")
+    set(r_bits "${CMAKE_MATCH_5}")
+
+    if("${r_phase}" STREQUAL "damage_cb" AND "${r_field}" STREQUAL "damage_f32")
+      list(APPEND damage_events "${r_sample}:${r_id}:${r_bits}")
+    elseif("${r_phase}" STREQUAL "rng_draw" AND "${r_field}" STREQUAL "draw_i32")
+      list(APPEND rng_draws "${r_sample}:${r_id}:${r_bits}")
+    elseif("${r_phase}" STREQUAL "post_tick" AND "${r_id}" STREQUAL "rng" AND "${r_field}" STREQUAL "state_u32")
+      set(last_rng_sample "${r_sample}")
+      set(last_rng_state "${r_bits}")
+    elseif("${r_sample}" STREQUAL "1" AND "${r_phase}" STREQUAL "effect" AND "${r_id}" STREQUAL "plate")
+      if("${r_field}" STREQUAL "plate_before_f32")
+        set(plate_before_bits "${r_bits}")
+      elseif("${r_field}" STREQUAL "plate_after_f32")
+        set(plate_after_bits "${r_bits}")
+        set(plate_move_idx ${idx})
+        math(EXPR plate_move_count "${plate_move_count} + 1")
+      endif()
+    elseif("${r_sample}" STREQUAL "1" AND "${r_phase}" STREQUAL "seg_query" AND "${r_id}" STREQUAL "shot_b")
+      if("${r_field}" STREQUAL "plate_x_f32")
+        set(b_q2_plate_bits "${r_bits}")
+        set(b_q2_plate_idx ${idx})
+      elseif("${r_field}" STREQUAL "hit_i32")
+        set(b_q2_hit_bits "${r_bits}")
+      endif()
+    endif()
+    math(EXPR idx "${idx} + 1")
+  endforeach()
+
+  # Exact two ordered damage events: 4.0f (40800000) then 8.0f (41000000).
+  set(expected_damage "1:shot_a:40800000;2:shot_b:41000000")
+  if(NOT "${damage_events}" STREQUAL "${expected_damage}")
+    set(${out_error}
+      "oracle damage events mismatch: got '${damage_events}', expected '${expected_damage}'"
+      PARENT_SCOPE)
+    return()
+  endif()
+
+  # Exact two ordered RNG draws: 41 (00000029) then 18467 (00004823).
+  set(expected_draws "1:shot_a:00000029;2:shot_b:00004823")
+  if(NOT "${rng_draws}" STREQUAL "${expected_draws}")
+    set(${out_error}
+      "oracle rng draws mismatch: got '${rng_draws}', expected '${expected_draws}'"
+      PARENT_SCOPE)
+    return()
+  endif()
+
+  # Final RNG state: 3357800067 (c823f683) at sample 2 post_tick.
+  if(NOT "${last_rng_sample}" STREQUAL "2" OR NOT "${last_rng_state}" STREQUAL "c823f683")
+    set(${out_error}
+      "oracle final rng state mismatch: got sample='${last_rng_sample}' state='${last_rng_state}', expected sample='2' state='c823f683'"
+      PARENT_SCOPE)
+    return()
+  endif()
+
+  # Plate moved (3.0f -> 5.0f) before shot_b second query (sample 1), which sees 5.0f and misses.
+  if(NOT plate_move_count EQUAL 1
+      OR plate_move_idx LESS 0
+      OR b_q2_plate_idx LESS 0
+      OR NOT plate_move_idx LESS b_q2_plate_idx
+      OR NOT "${plate_before_bits}" STREQUAL "40400000"
+      OR NOT "${plate_after_bits}" STREQUAL "40a00000"
+      OR NOT "${b_q2_plate_bits}" STREQUAL "40a00000"
+      OR NOT "${b_q2_hit_bits}" STREQUAL "00000000")
+    set(${out_error}
+      "oracle plate movement mismatch: move_count=${plate_move_count} move_idx=${plate_move_idx} b_q2_idx=${b_q2_plate_idx} before=${plate_before_bits} after=${plate_after_bits} b_q2_plate=${b_q2_plate_bits} b_q2_hit=${b_q2_hit_bits}"
+      PARENT_SCOPE)
+    return()
+  endif()
+endfunction()
+
+# Find first index in a record list matching regex_pattern, or -1 if absent.
+function(mw3_pair_find_record_index records regex_pattern out_idx)
+  set(idx 0)
+  foreach(rec IN LISTS records)
+    if(rec MATCHES "${regex_pattern}")
+      set(${out_idx} ${idx} PARENT_SCOPE)
+      return()
+    endif()
+    math(EXPR idx "${idx} + 1")
+  endforeach()
+  set(${out_idx} -1 PARENT_SCOPE)
+endfunction()
+
+# Flip the least-significant bit (XOR 1) of a record's trailing hex bits field.
+function(mw3_pair_flip_lsb record_line out_mutated)
+  string(LENGTH "${record_line}" rec_len)
+  if(rec_len LESS 2)
+    set(${out_mutated} "" PARENT_SCOPE)
+    return()
+  endif()
+  math(EXPR prefix_len "${rec_len} - 1")
+  string(SUBSTRING "${record_line}" 0 ${prefix_len} rec_prefix)
+  string(SUBSTRING "${record_line}" ${prefix_len} 1 last_hex)
+  set(hex_digits "0123456789abcdef")
+  string(FIND "${hex_digits}" "${last_hex}" hex_pos)
+  if(hex_pos LESS 0)
+    set(${out_mutated} "" PARENT_SCOPE)
+    return()
+  endif()
+  math(EXPR flipped_pos "${hex_pos} ^ 1")
+  string(SUBSTRING "${hex_digits}" ${flipped_pos} 1 new_hex)
+  set(${out_mutated} "${rec_prefix}${new_hex}" PARENT_SCOPE)
+endfunction()
+
+# Return a copy of list_in with element at idx replaced by new_val.
+function(mw3_pair_replace_at list_in idx new_val out_list)
+  list(LENGTH list_in list_len)
+  if(idx LESS 0 OR NOT idx LESS list_len)
+    set(${out_list} "" PARENT_SCOPE)
+    return()
+  endif()
+  set(copy "${list_in}")
+  list(REMOVE_AT copy ${idx})
+  list(INSERT copy ${idx} "${new_val}")
+  set(${out_list} "${copy}" PARENT_SCOPE)
 endfunction()
 
 # Run one isolated child invocation and validate its trace.
@@ -466,100 +566,36 @@ function(mw3_pair_run_both_orders
     out_ref_records)
   set(${out_error} "" PARENT_SCOPE)
   set(idx "${${inv_counter_var}}")
-
-  math(EXPR idx "${idx} + 1")
-  mw3_pair_run_child(
-    ${idx} "${scenario_name}" "mw3_pair_reference" "reference" "${run_root}/inv_${idx}"
-    err nonce_rc_ref raw_rc_ref hdr_rc_ref base_rc_ref rec_rc_ref
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} order 1 reference failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
-  math(EXPR idx "${idx} + 1")
-  mw3_pair_run_child(
-    ${idx} "${scenario_name}" "mw3_pair_candidate" "candidate" "${run_root}/inv_${idx}"
-    err nonce_rc_cand raw_rc_cand hdr_rc_cand base_rc_cand rec_rc_cand
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} order 1 candidate failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
-  mw3_pair_compare_traces(
-    "${scenario_name}_rc_ref" "${hdr_rc_ref}" "${rec_rc_ref}"
-    "${scenario_name}_rc_cand" "${hdr_rc_cand}" "${rec_rc_cand}"
-    err
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} order 1 comparison failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
-  math(EXPR idx "${idx} + 1")
-  mw3_pair_run_child(
-    ${idx} "${scenario_name}" "mw3_pair_candidate" "candidate" "${run_root}/inv_${idx}"
-    err nonce_cr_cand raw_cr_cand hdr_cr_cand base_cr_cand rec_cr_cand
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} order 2 candidate failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
-  math(EXPR idx "${idx} + 1")
-  mw3_pair_run_child(
-    ${idx} "${scenario_name}" "mw3_pair_reference" "reference" "${run_root}/inv_${idx}"
-    err nonce_cr_ref raw_cr_ref hdr_cr_ref base_cr_ref rec_cr_ref
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} order 2 reference failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
-  mw3_pair_compare_traces(
-    "${scenario_name}_cr_cand" "${hdr_cr_cand}" "${rec_cr_cand}"
-    "${scenario_name}_cr_ref" "${hdr_cr_ref}" "${rec_cr_ref}"
-    err
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} order 2 comparison failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
-  mw3_pair_compare_traces(
-    "${scenario_name}_rc_ref" "${hdr_rc_ref}" "${rec_rc_ref}"
-    "${scenario_name}_cr_ref" "${hdr_cr_ref}" "${rec_cr_ref}"
-    err
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} cross-order reference comparison failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
-  mw3_pair_compare_traces(
-    "${scenario_name}_rc_cand" "${hdr_rc_cand}" "${rec_rc_cand}"
-    "${scenario_name}_cr_cand" "${hdr_cr_cand}" "${rec_cr_cand}"
-    err
-  )
-  if(NOT "${err}" STREQUAL "")
-    set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-    set(${out_error} "${scenario_name} cross-order candidate comparison failed: ${err}" PARENT_SCOPE)
-    return()
-  endif()
-
+  # Comparing every child to the first makes both order and role differences visible.
+  set(first TRUE)
+  foreach(role IN ITEMS reference candidate candidate reference)
+    math(EXPR idx "${idx} + 1")
+    mw3_pair_run_child(
+      ${idx} "${scenario_name}" "mw3_pair_${role}" "${role}" "${run_root}/inv_${idx}"
+      err nonce raw header base records
+    )
+    if("${err}" STREQUAL "")
+      if(first)
+        set(first FALSE)
+        set(first_header "${header}")
+        set(first_records "${records}")
+        set(${out_ref_nonce} "${nonce}" PARENT_SCOPE)
+        set(${out_ref_raw} "${raw}" PARENT_SCOPE)
+        set(${out_ref_base_hdr} "${base}" PARENT_SCOPE)
+        set(${out_ref_records} "${records}" PARENT_SCOPE)
+      else()
+        mw3_pair_compare_traces(
+          "first_reference" "${first_header}" "${first_records}"
+          "${role}_${idx}" "${header}" "${records}" err
+        )
+      endif()
+    endif()
+    if(NOT "${err}" STREQUAL "")
+      set(${out_error} "${scenario_name} child ${idx} (${role}) failed: ${err}" PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
   set(${inv_counter_var} "${idx}" PARENT_SCOPE)
-  set(${out_ref_nonce} "${nonce_rc_ref}" PARENT_SCOPE)
-  set(${out_ref_raw} "${raw_rc_ref}" PARENT_SCOPE)
-  set(${out_ref_base_hdr} "${base_rc_ref}" PARENT_SCOPE)
-  set(${out_ref_records} "${rec_rc_ref}" PARENT_SCOPE)
 endfunction()
 
 # --- Main CTest driver ---
@@ -647,6 +683,11 @@ if(NOT "${err}" STREQUAL "")
   mw3_pair_fail("Cross-schedule gameplay comparison failed: ${err}")
 endif()
 
+mw3_pair_check_gameplay_oracle("${gameplay_3x30}" err)
+if(NOT "${err}" STREQUAL "")
+  mw3_pair_fail("Independent gameplay oracle failed: ${err}")
+endif()
+
 # 3. Separate baseline work runs (omit plate and intermediate snapshots).
 foreach(work_case IN ITEMS
     "work_empty_30_v1"
@@ -665,61 +706,248 @@ foreach(work_case IN ITEMS
 endforeach()
 
 # 4. Automated negative controls.
-# Control A: strip MW3_PAIR_END footer and require rejection.
+function(mw3_pair_expect_parse_reject label raw_in scenario_in role_in case_in nonce_in expected_regex)
+  mw3_pair_parse_and_validate(
+    "${raw_in}"
+    "${scenario_in}"
+    "${role_in}"
+    "${case_in}"
+    "${nonce_in}"
+    "${MW3_PAIR_SEED}"
+    "${MW3_BINARY_SHA256}"
+    "${MW3_RESOLVED_SOURCE_SHA}"
+    neg_err neg_hdr neg_base_hdr neg_rec
+  )
+  if("${neg_err}" STREQUAL "" OR NOT neg_err MATCHES "${expected_regex}")
+    mw3_pair_fail("Negative parser control '${label}' failed: got '${neg_err}', expected /${expected_regex}/")
+  endif()
+endfunction()
+
+function(mw3_pair_expect_cmp_reject label lbl_a hdr_a rec_a lbl_b hdr_b rec_b expected_regex)
+  mw3_pair_compare_traces("${lbl_a}" "${hdr_a}" "${rec_a}" "${lbl_b}" "${hdr_b}" "${rec_b}" neg_err)
+  if("${neg_err}" STREQUAL "" OR NOT neg_err MATCHES "${expected_regex}")
+    mw3_pair_fail("Negative compare control '${label}' failed: got '${neg_err}', expected /${expected_regex}/")
+  endif()
+endfunction()
+
+function(mw3_pair_expect_equal_corrupt_oracle label hdr_in bad_records expected_regex)
+  mw3_pair_compare_traces("corrupt_a" "${hdr_in}" "${bad_records}" "corrupt_b" "${hdr_in}" "${bad_records}" eq_err)
+  if(NOT "${eq_err}" STREQUAL "")
+    mw3_pair_fail("Equal-corrupt setup '${label}' failed: identical copies did not compare equal: ${eq_err}")
+  endif()
+  mw3_pair_check_gameplay_oracle("${bad_records}" neg_err)
+  if("${neg_err}" STREQUAL "" OR NOT neg_err MATCHES "${expected_regex}")
+    mw3_pair_fail("Negative oracle control '${label}' failed: got '${neg_err}', expected /${expected_regex}/")
+  endif()
+endfunction()
+
+# 4a. Parser negative controls (missing footer, scenario, role, nonce, truncated, empty, schema count).
 string(REPLACE "\r\n" "\n" norm_clock_raw "${clock_raw}")
 string(REGEX REPLACE "MW3_PAIR_END[^\n]*\n" "" no_footer_stdout "${norm_clock_raw}")
 if("${no_footer_stdout}" STREQUAL "${norm_clock_raw}")
   mw3_pair_fail("Negative control setup failed: could not strip MW3_PAIR_END footer")
 endif()
-mw3_pair_parse_and_validate(
-  "${no_footer_stdout}"
-  "fixed_step_clock_v1"
-  "reference"
-  "mw3_pair_reference"
-  "${clock_nonce}"
-  "${MW3_PAIR_SEED}"
-  "${MW3_BINARY_SHA256}"
-  "${MW3_RESOLVED_SOURCE_SHA}"
-  neg_footer_err neg_hdr neg_base_hdr neg_rec
+mw3_pair_expect_parse_reject(
+  "missing_footer" "${no_footer_stdout}"
+  "fixed_step_clock_v1" "reference" "mw3_pair_reference" "${clock_nonce}"
+  "^line 30: expected MW3_PAIR_RECORD or MW3_PAIR_END, got 'ok   mw3_pair_reference'$"
 )
-if("${neg_footer_err}" STREQUAL "" OR NOT neg_footer_err MATCHES "MW3_PAIR_END")
-  mw3_pair_fail("Negative footer control failed: got '${neg_footer_err}'")
+
+mw3_pair_expect_parse_reject(
+  "scenario_mismatch" "${raw_projectile_plate_3x30_v1}"
+  "projectile_plate_0_01_v1" "reference" "mw3_pair_reference" "${nonce_projectile_plate_3x30_v1}"
+  "^scenario mismatch:"
+)
+
+string(REPLACE "MW3_PAIR_HEADER role reference\n" "MW3_PAIR_HEADER role candidate\n" bad_role_stdout "${norm_clock_raw}")
+if("${bad_role_stdout}" STREQUAL "${norm_clock_raw}")
+  mw3_pair_fail("Negative control setup failed: could not mutate role header")
+endif()
+mw3_pair_expect_parse_reject(
+  "role_mismatch" "${bad_role_stdout}"
+  "fixed_step_clock_v1" "reference" "mw3_pair_reference" "${clock_nonce}"
+  "^role mismatch:"
+)
+
+string(REPLACE "MW3_PAIR_HEADER nonce ${clock_nonce}\n" "MW3_PAIR_HEADER nonce ${clock_nonce}x\n" bad_nonce_stdout "${norm_clock_raw}")
+if("${bad_nonce_stdout}" STREQUAL "${norm_clock_raw}")
+  mw3_pair_fail("Negative control setup failed: could not mutate nonce header")
+endif()
+mw3_pair_expect_parse_reject(
+  "nonce_mismatch" "${bad_nonce_stdout}"
+  "fixed_step_clock_v1" "reference" "mw3_pair_reference" "${clock_nonce}"
+  "^nonce mismatch:"
+)
+
+string(LENGTH "${norm_clock_raw}" norm_clock_len)
+math(EXPR norm_clock_trim_len "${norm_clock_len} - 1")
+string(SUBSTRING "${norm_clock_raw}" 0 ${norm_clock_trim_len} norm_clock_trimmed)
+string(REPLACE "\n" ";" clock_raw_lines "${norm_clock_trimmed}")
+list(LENGTH clock_raw_lines clock_raw_lines_len)
+if(clock_raw_lines_len LESS 12)
+  mw3_pair_fail("Negative control setup failed: clock trace too short (${clock_raw_lines_len} lines)")
+endif()
+list(SUBLIST clock_raw_lines 0 10 trunc_clock_lines)
+list(JOIN trunc_clock_lines "\n" trunc_clock_body)
+set(trunc_clock_stdout "${trunc_clock_body}\n")
+mw3_pair_expect_parse_reject(
+  "truncated_stream" "${trunc_clock_stdout}"
+  "fixed_step_clock_v1" "reference" "mw3_pair_reference" "${clock_nonce}"
+  "^missing MW3_PAIR_END footer$"
+)
+
+mw3_pair_expect_parse_reject(
+  "empty_stream" ""
+  "fixed_step_clock_v1" "reference" "mw3_pair_reference" "${clock_nonce}"
+  "^empty stdout$"
+)
+
+# Self-consistent truncated and extra-data streams must fail schema record count checks.
+string(REPLACE "\r\n" "\n" norm_3x30_raw "${raw_projectile_plate_3x30_v1}")
+string(LENGTH "${norm_3x30_raw}" norm_3x30_len)
+math(EXPR norm_3x30_trim_len "${norm_3x30_len} - 1")
+string(SUBSTRING "${norm_3x30_raw}" 0 ${norm_3x30_trim_len} norm_3x30_trimmed)
+string(REPLACE "\n" ";" raw_3x30_lines "${norm_3x30_trimmed}")
+mw3_pair_find_record_index("${raw_3x30_lines}" "^MW3_PAIR_END records 168 samples 3$" end_3x30_idx)
+if(end_3x30_idx LESS 8)
+  mw3_pair_fail("Negative control setup failed: could not locate MW3_PAIR_END in 3x30 trace")
+endif()
+math(EXPR last_rec_3x30_idx "${end_3x30_idx} - 1")
+list(GET raw_3x30_lines ${last_rec_3x30_idx} last_rec_3x30_line)
+
+set(sc_trunc_lines "${raw_3x30_lines}")
+list(REMOVE_AT sc_trunc_lines ${last_rec_3x30_idx})
+math(EXPR sc_trunc_end_idx "${end_3x30_idx} - 1")
+mw3_pair_replace_at("${sc_trunc_lines}" ${sc_trunc_end_idx} "MW3_PAIR_END records 167 samples 3" sc_trunc_lines)
+list(JOIN sc_trunc_lines "\n" sc_trunc_body)
+mw3_pair_expect_parse_reject(
+  "self_consistent_truncated" "${sc_trunc_body}\n"
+  "projectile_plate_3x30_v1" "reference" "mw3_pair_reference" "${nonce_projectile_plate_3x30_v1}"
+  "schema record count mismatch for 'projectile_plate_3x30_v1': got 167, expected 168"
+)
+
+set(sc_extra_lines "${raw_3x30_lines}")
+list(INSERT sc_extra_lines ${end_3x30_idx} "${last_rec_3x30_line}")
+math(EXPR sc_extra_end_idx "${end_3x30_idx} + 1")
+mw3_pair_replace_at("${sc_extra_lines}" ${sc_extra_end_idx} "MW3_PAIR_END records 169 samples 3" sc_extra_lines)
+list(JOIN sc_extra_lines "\n" sc_extra_body)
+mw3_pair_expect_parse_reject(
+  "self_consistent_extra" "${sc_extra_body}\n"
+  "projectile_plate_3x30_v1" "reference" "mw3_pair_reference" "${nonce_projectile_plate_3x30_v1}"
+  "schema record count mismatch for 'projectile_plate_3x30_v1': got 169, expected 168"
+)
+
+# 4b. Isolated pair comparison controls with well-formed one-sided gameplay mutations.
+mw3_pair_find_record_index("${gameplay_3x30}" "^MW3_PAIR_RECORD 1 damage_cb shot_a damage_f32 " idx_dmg_a)
+mw3_pair_find_record_index("${gameplay_3x30}" "^MW3_PAIR_RECORD 2 damage_cb shot_b damage_f32 " idx_dmg_b)
+mw3_pair_find_record_index("${gameplay_3x30}" "^MW3_PAIR_RECORD 1 rng_draw shot_a draw_i32 " idx_draw_a)
+mw3_pair_find_record_index("${gameplay_3x30}" "^MW3_PAIR_RECORD 2 post_tick rng state_u32 " idx_rng_final)
+mw3_pair_find_record_index("${gameplay_3x30}" "^MW3_PAIR_RECORD 1 effect plate plate_after_f32 " idx_plate_after)
+if(idx_dmg_a LESS 0 OR idx_dmg_b LESS 0 OR idx_draw_a LESS 0 OR idx_rng_final LESS 0 OR idx_plate_after LESS 0
+    OR NOT idx_dmg_a LESS idx_dmg_b)
+  mw3_pair_fail("Negative control setup failed: missing expected gameplay records")
 endif()
 
-# Control B: mismatched expected scenario header must be rejected.
-mw3_pair_parse_and_validate(
-  "${raw_projectile_plate_3x30_v1}"
-  "projectile_plate_0_01_v1"
-  "reference"
-  "mw3_pair_reference"
-  "${nonce_projectile_plate_3x30_v1}"
-  "${MW3_PAIR_SEED}"
-  "${MW3_BINARY_SHA256}"
-  "${MW3_RESOLVED_SOURCE_SHA}"
-  neg_scen_err neg_hdr neg_base_hdr neg_rec
-)
-if("${neg_scen_err}" STREQUAL "" OR NOT neg_scen_err MATCHES "scenario mismatch")
-  mw3_pair_fail("Negative scenario-header control failed: got '${neg_scen_err}'")
-endif()
+list(GET gameplay_3x30 ${idx_dmg_a} rec_dmg_a)
+list(GET gameplay_3x30 ${idx_dmg_b} rec_dmg_b)
+list(GET gameplay_3x30 ${idx_draw_a} rec_draw_a)
+list(GET gameplay_3x30 ${idx_rng_final} rec_rng_final)
+list(GET gameplay_3x30 ${idx_plate_after} rec_plate_after)
 
-# Control C: single-bit divergence in gameplay trace must be rejected.
-set(mutated_gameplay "${gameplay_3x30}")
-list(GET mutated_gameplay 0 first_gp_rec)
-if(first_gp_rec MATCHES "0$")
-  string(REGEX REPLACE "0$" "1" mutated_first "${first_gp_rec}")
-else()
-  string(REGEX REPLACE "[0-9a-f]$" "0" mutated_first "${first_gp_rec}")
+# One-bit float change.
+mw3_pair_flip_lsb("${rec_dmg_a}" rec_dmg_a_flipped)
+if("${rec_dmg_a_flipped}" STREQUAL "" OR "${rec_dmg_a_flipped}" STREQUAL "${rec_dmg_a}")
+  mw3_pair_fail("Negative control setup failed: could not flip float LSB")
 endif()
-list(REMOVE_AT mutated_gameplay 0)
-list(INSERT mutated_gameplay 0 "${mutated_first}")
-mw3_pair_compare_traces(
-  "mutated_3x30" "${base_hdr_projectile_plate_3x30_v1}" "${mutated_gameplay}"
-  "schedule_0_01" "${base_hdr_projectile_plate_0_01_v1}" "${gameplay_0_01}"
-  neg_div_err
+mw3_pair_replace_at("${gameplay_3x30}" ${idx_dmg_a} "${rec_dmg_a_flipped}" mut_float)
+mw3_pair_expect_cmp_reject(
+  "one_bit_float"
+  "mut_float" "${base_hdr_projectile_plate_3x30_v1}" "${mut_float}"
+  "clean" "${base_hdr_projectile_plate_3x30_v1}" "${gameplay_3x30}"
+  "^divergence at record ${idx_dmg_a}: sample=1 phase=damage_cb id=shot_a field=damage_f32 mut_float_bits=40800001 clean_bits=40800000$"
 )
-if("${neg_div_err}" STREQUAL "" OR NOT neg_div_err MATCHES "divergence at record")
-  mw3_pair_fail("Negative divergence control failed: got '${neg_div_err}'")
+
+# Swap events.
+mw3_pair_replace_at("${gameplay_3x30}" ${idx_dmg_a} "${rec_dmg_b}" mut_swap)
+mw3_pair_replace_at("${mut_swap}" ${idx_dmg_b} "${rec_dmg_a}" mut_swap)
+mw3_pair_expect_cmp_reject(
+  "swap_events"
+  "mut_swap" "${base_hdr_projectile_plate_3x30_v1}" "${mut_swap}"
+  "clean" "${base_hdr_projectile_plate_3x30_v1}" "${gameplay_3x30}"
+  "^record structure divergence at record ${idx_dmg_a}: mut_swap=\\(sample=2 phase=damage_cb id=shot_b field=damage_f32 bits=41000000\\) clean=\\(sample=1 phase=damage_cb id=shot_a field=damage_f32 bits=40800000\\)$"
+)
+
+# Insert a draw.
+set(mut_ins_draw "${gameplay_3x30}")
+math(EXPR idx_draw_ins "${idx_draw_a} + 1")
+list(INSERT mut_ins_draw ${idx_draw_ins} "${rec_draw_a}")
+mw3_pair_expect_cmp_reject(
+  "insert_draw"
+  "mut_ins_draw" "${base_hdr_projectile_plate_3x30_v1}" "${mut_ins_draw}"
+  "clean" "${base_hdr_projectile_plate_3x30_v1}" "${gameplay_3x30}"
+  "^record structure divergence at record ${idx_draw_ins}: mut_ins_draw=\\(sample=1 phase=rng_draw id=shot_a field=draw_i32 bits=00000029\\) clean=\\(sample=1 phase=rng_draw id=shot_a field=state_u32 bits=0029e2c0\\)$"
+)
+
+# Drop a draw.
+set(mut_drop_draw "${gameplay_3x30}")
+list(REMOVE_AT mut_drop_draw ${idx_draw_a})
+mw3_pair_expect_cmp_reject(
+  "drop_draw"
+  "mut_drop_draw" "${base_hdr_projectile_plate_3x30_v1}" "${mut_drop_draw}"
+  "clean" "${base_hdr_projectile_plate_3x30_v1}" "${gameplay_3x30}"
+  "^record structure divergence at record ${idx_draw_a}: mut_drop_draw=\\(sample=1 phase=rng_draw id=shot_a field=state_u32 bits=0029e2c0\\) clean=\\(sample=1 phase=rng_draw id=shot_a field=draw_i32 bits=00000029\\)$"
+)
+
+# Duplicate an impact.
+set(mut_dup_impact "${gameplay_3x30}")
+math(EXPR idx_dup_dmg "${idx_dmg_a} + 1")
+list(INSERT mut_dup_impact ${idx_dup_dmg} "${rec_dmg_a}")
+mw3_pair_expect_cmp_reject(
+  "duplicate_impact"
+  "mut_dup_impact" "${base_hdr_projectile_plate_3x30_v1}" "${mut_dup_impact}"
+  "clean" "${base_hdr_projectile_plate_3x30_v1}" "${gameplay_3x30}"
+  "^record structure divergence at record ${idx_dup_dmg}: mut_dup_impact=\\(sample=1 phase=damage_cb id=shot_a field=damage_f32 bits=40800000\\) clean=\\(sample=1 phase=rng_draw id=shot_a field=draw_i32 bits=00000029\\)$"
+)
+
+# 4c. Independent oracle controls on both-identical corrupted gameplay lists.
+mw3_pair_expect_equal_corrupt_oracle(
+  "equal_corrupt_damage_bits" "${base_hdr_projectile_plate_3x30_v1}" "${mut_float}"
+  "^oracle damage events mismatch:"
+)
+mw3_pair_expect_equal_corrupt_oracle(
+  "equal_corrupt_damage_order" "${base_hdr_projectile_plate_3x30_v1}" "${mut_swap}"
+  "^oracle damage events mismatch:"
+)
+
+mw3_pair_flip_lsb("${rec_draw_a}" rec_draw_a_flipped)
+if("${rec_draw_a_flipped}" STREQUAL "" OR "${rec_draw_a_flipped}" STREQUAL "${rec_draw_a}")
+  mw3_pair_fail("Negative control setup failed: could not flip RNG draw LSB")
 endif()
+mw3_pair_replace_at("${gameplay_3x30}" ${idx_draw_a} "${rec_draw_a_flipped}" mut_draw_bits)
+mw3_pair_expect_equal_corrupt_oracle(
+  "equal_corrupt_rng_draw" "${base_hdr_projectile_plate_3x30_v1}" "${mut_draw_bits}"
+  "^oracle rng draws mismatch:"
+)
+
+mw3_pair_flip_lsb("${rec_rng_final}" rec_rng_final_flipped)
+if("${rec_rng_final_flipped}" STREQUAL "" OR "${rec_rng_final_flipped}" STREQUAL "${rec_rng_final}")
+  mw3_pair_fail("Negative control setup failed: could not flip final RNG state LSB")
+endif()
+mw3_pair_replace_at("${gameplay_3x30}" ${idx_rng_final} "${rec_rng_final_flipped}" mut_rng_state)
+mw3_pair_expect_equal_corrupt_oracle(
+  "equal_corrupt_rng_state" "${base_hdr_projectile_plate_3x30_v1}" "${mut_rng_state}"
+  "^oracle final rng state mismatch:"
+)
+
+string(REPLACE " 40a00000" " 40400000" rec_plate_unmoved "${rec_plate_after}")
+if("${rec_plate_unmoved}" STREQUAL "${rec_plate_after}")
+  mw3_pair_fail("Negative control setup failed: could not mutate plate_after_f32")
+endif()
+mw3_pair_replace_at("${gameplay_3x30}" ${idx_plate_after} "${rec_plate_unmoved}" mut_plate_move)
+mw3_pair_expect_equal_corrupt_oracle(
+  "equal_corrupt_plate_move" "${base_hdr_projectile_plate_3x30_v1}" "${mut_plate_move}"
+  "^oracle plate movement mismatch:"
+)
 
 mw3_pair_cleanup("${run_root}" "${scratch_base}")
-message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases); 3 negative controls rejected")
+message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases); 18 negative controls rejected")
