@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Core;
@@ -31,33 +32,41 @@ public abstract class StudioProject
 
     public abstract void Save();
 
-    public static ProjectKind Detect(string folder, string? installRoot = null)
+    public static ProjectKind Detect(string folder, string? installRoot = null) =>
+        DetectInternal(folder, installRoot, hooks: null);
+
+    internal static ProjectKind DetectInternal(
+        string folder, string? installRoot, ProjectFileAccess.FileAccessHooks? hooks)
     {
         RequireOutsideInstall(folder, installRoot);
         var fullFolder = Path.GetFullPath(folder);
-        if (!Directory.Exists(fullFolder))
-            throw new DirectoryNotFoundException($"Project folder '{fullFolder}' does not exist.");
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(fullFolder, hooks);
+        return DetectPinned(pinnedFolder, hooks);
+    }
 
-        var studioPath = Path.Combine(fullFolder, "studio.json");
-        var projectPath = Path.Combine(fullFolder, "project.json");
-        var campaignPath = Path.Combine(fullFolder, "campaign.json");
+    internal static ProjectKind DetectPinned(
+        ProjectFileAccess.PinnedDirectory pinnedFolder,
+        ProjectFileAccess.FileAccessHooks? hooks = null)
+    {
+        // Open and verify every candidate manifest handle before reading so linked files are never touched.
+        using var studioHandle = ProjectFileAccess.TryOpenRegularFileForRead(
+            pinnedFolder, "studio.json", "studio.json", hooks);
+        using var projectHandle = ProjectFileAccess.TryOpenRegularFileForRead(
+            pinnedFolder, "project.json", "project.json", hooks);
+        using var campaignHandle = ProjectFileAccess.TryOpenRegularFileForRead(
+            pinnedFolder, "campaign.json", "campaign.json", hooks);
 
-        // Validate every candidate manifest path before reading so linked files are never touched.
-        RequireCandidatePath(studioPath, "studio.json");
-        RequireCandidatePath(projectPath, "project.json");
-        RequireCandidatePath(campaignPath, "campaign.json");
-
-        bool hasStudio = File.Exists(studioPath);
-        bool hasProject = File.Exists(projectPath);
-        bool hasCampaign = File.Exists(campaignPath);
+        bool hasStudio = studioHandle is not null;
+        bool hasProject = projectHandle is not null;
+        bool hasCampaign = campaignHandle is not null;
 
         if (hasStudio)
         {
-            var studio = ParseObjectFile(studioPath, "studio.json");
+            var studio = ParseObjectHandle(studioHandle!, "studio.json");
             if (studio.TryGetPropertyValue("type", out var typeNode))
             {
                 var declared = ParseDeclaredKind(typeNode);
-                ValidateDeclaredKind(declared, projectPath, hasProject, campaignPath, hasCampaign);
+                ValidateDeclaredKind(declared, projectHandle, campaignHandle);
                 return declared;
             }
         }
@@ -71,7 +80,7 @@ public abstract class StudioProject
 
         if (hasProject)
         {
-            var project = ParseObjectFile(projectPath, "project.json");
+            var project = ParseObjectHandle(projectHandle!, "project.json");
             bool isMap = IsMapProjectDocument(project);
             bool isMech = IsMechProjectDocument(project);
             if (isMap && isMech)
@@ -89,7 +98,7 @@ public abstract class StudioProject
 
         if (hasCampaign)
         {
-            ParseObjectFile(campaignPath, "campaign.json");
+            ParseObjectHandle(campaignHandle!, "campaign.json");
             return ProjectKind.Campaign;
         }
 
@@ -100,10 +109,13 @@ public abstract class StudioProject
 
     public static StudioProject Open(string folder, string? installRoot = null)
     {
-        var kind = Detect(folder, installRoot);
+        RequireOutsideInstall(folder, installRoot);
+        var fullFolder = Path.GetFullPath(folder);
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(fullFolder);
+        var kind = DetectPinned(pinnedFolder);
         return kind switch
         {
-            ProjectKind.Mech => MechProject.OpenDetected(folder),
+            ProjectKind.Mech => MechProject.OpenDetected(pinnedFolder),
             _ => throw new NotSupportedException(
                 $"Opening {kind.ToString().ToLowerInvariant()} projects is not supported yet.")
         };
@@ -166,19 +178,11 @@ public abstract class StudioProject
             && format == MapPackFormat;
     }
 
-    private static void RequireCandidatePath(string candidatePath, string relativeName)
-    {
-        ExportSource.RequireUnlinkedPath(candidatePath, allowMissing: true);
-        if (Directory.Exists(candidatePath))
-            throw new InvalidDataException(
-                $"Expected a JSON file at '{relativeName}', but found a directory.");
-    }
-
-    private static JsonObject ParseObjectFile(string path, string relativeName)
+    private static JsonObject ParseObjectHandle(SafeFileHandle handle, string relativeName)
     {
         try
         {
-            return JsonFieldWriter.Parse(File.ReadAllBytes(path), relativeName).Model;
+            return JsonFieldWriter.Parse(ProjectFileAccess.ReadAllBytes(handle), relativeName).Model;
         }
         catch (JsonException error)
         {
@@ -209,11 +213,11 @@ public abstract class StudioProject
 
     private static void ValidateDeclaredKind(
         ProjectKind declared,
-        string projectPath,
-        bool hasProject,
-        string campaignPath,
-        bool hasCampaign)
+        SafeFileHandle? projectHandle,
+        SafeFileHandle? campaignHandle)
     {
+        bool hasProject = projectHandle is not null;
+        bool hasCampaign = campaignHandle is not null;
         switch (declared)
         {
             case ProjectKind.Mech:
@@ -227,7 +231,7 @@ public abstract class StudioProject
                     throw new InvalidDataException(
                         "studio.json declares a mech project, but project.json is missing.");
                 }
-                var mechProject = ParseObjectFile(projectPath, "project.json");
+                var mechProject = ParseObjectHandle(projectHandle!, "project.json");
                 if (IsMapProjectDocument(mechProject))
                 {
                     throw new InvalidDataException(
@@ -253,7 +257,7 @@ public abstract class StudioProject
                     throw new InvalidDataException(
                         "studio.json declares a map project, but project.json is missing.");
                 }
-                var mapProject = ParseObjectFile(projectPath, "project.json");
+                var mapProject = ParseObjectHandle(projectHandle!, "project.json");
                 if (IsMechProjectDocument(mapProject))
                 {
                     throw new InvalidDataException(
@@ -279,7 +283,7 @@ public abstract class StudioProject
                     throw new InvalidDataException(
                         "studio.json declares a campaign project, but campaign.json is missing.");
                 }
-                ParseObjectFile(campaignPath, "campaign.json");
+                ParseObjectHandle(campaignHandle!, "campaign.json");
                 break;
 
             case ProjectKind.Content:

@@ -24,20 +24,23 @@ public sealed class MechProject : StudioProject
     public JsonObject? Pack { get; }
     public JsonObject Studio { get; }
 
-    private MechProject(string folder) : base(folder)
+    private MechProject(
+        ProjectFileAccess.PinnedDirectory pinnedFolder,
+        ProjectFileAccess.FileAccessHooks? hooks = null)
+        : base(pinnedFolder.FullPath)
     {
         documents = new List<ProjectDocument>();
-        Project = Load("project.json", required: true)!;
+        Project = Load(pinnedFolder, [], "project.json", required: true, hooks)!;
         if (!IsMechProjectDocument(Project))
             throw new InvalidDataException(
                 "project.json must be a version 1 project with two LODs.");
-        MechSource = Load(Path.Combine("source", "mech-source.json"));
-        Pack = Load(Path.Combine("source", "payload", "pack.json"));
+        MechSource = Load(pinnedFolder, ["source"], "mech-source.json", required: false, hooks);
+        Pack = Load(pinnedFolder, ["source", "payload"], "pack.json", required: false, hooks);
         // A "blender" key in an existing studio.json is deliberately ignored and left
         // byte-for-byte untouched: the Blender path is a per-machine setting
         // (ModStudioSettings), never project data, so a shared project cannot name an
         // executable for import to run.
-        Studio = Load("studio.json") ?? new JsonObject
+        Studio = Load(pinnedFolder, [], "studio.json", required: false, hooks) ?? new JsonObject
         {
             ["camera"] = new JsonObject(),
             ["layout"] = new JsonObject()
@@ -52,19 +55,28 @@ public sealed class MechProject : StudioProject
         studioDocument = existingStudio;
     }
 
-    public static new MechProject Open(string folder, string? installRoot = null)
+    public static new MechProject Open(string folder, string? installRoot = null) =>
+        OpenInternal(folder, installRoot, hooks: null);
+
+    internal static MechProject OpenInternal(
+        string folder, string? installRoot, ProjectFileAccess.FileAccessHooks? hooks)
     {
-        var kind = Detect(folder, installRoot);
+        RequireOutsideInstall(folder, installRoot);
+        var fullFolder = Path.GetFullPath(folder);
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(fullFolder, hooks);
+        var kind = DetectPinned(pinnedFolder, hooks);
         if (kind != ProjectKind.Mech)
         {
             throw new InvalidDataException(
                 $"Expected a mech project, but found a {kind.ToString().ToLowerInvariant()} "
                 + "project.");
         }
-        return OpenDetected(folder);
+        return OpenDetected(pinnedFolder, hooks);
     }
 
-    internal static MechProject OpenDetected(string folder) => new(folder);
+    internal static MechProject OpenDetected(
+        ProjectFileAccess.PinnedDirectory pinnedFolder,
+        ProjectFileAccess.FileAccessHooks? hooks = null) => new(pinnedFolder, hooks);
 
     public static MechProject Create(string folder, string templateFolder, string? installRoot = null)
     {
@@ -112,7 +124,8 @@ public sealed class MechProject : StudioProject
 
             try
             {
-                model = JsonFieldWriter.Parse(File.ReadAllBytes(file), relativePath).Model;
+                model = JsonFieldWriter.Parse(
+                    ProjectFileAccess.ReadAllBytesUnlinked(file, relativePath), relativePath).Model;
             }
             catch (JsonException ex)
             {
@@ -144,9 +157,15 @@ public sealed class MechProject : StudioProject
 
     private static void EnsureMechStudioType(string folder)
     {
-        var studioPath = Path.Combine(folder, "studio.json");
-        ExportSource.RequireUnlinkedPath(studioPath, allowMissing: true);
-        if (!File.Exists(studioPath))
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(folder);
+        byte[]? studioBytes;
+        using (var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+            pinnedFolder, "studio.json", "studio.json"))
+        {
+            studioBytes = handle is null ? null : ProjectFileAccess.ReadAllBytes(handle);
+        }
+
+        if (studioBytes is null)
         {
             var studio = new JsonObject
             {
@@ -155,11 +174,12 @@ public sealed class MechProject : StudioProject
                 ["layout"] = new JsonObject()
             };
             var candidate = JsonFieldWriter.CreateNew(studio, "studio.json");
-            JsonDocumentStore.WriteAtomically(studioPath, candidate);
+            JsonDocumentStore.WriteAtomicallyInPinnedDirectory(
+                pinnedFolder, "studio.json", candidate, expectedSnapshot: null);
             return;
         }
 
-        var snapshot = JsonFieldWriter.Parse(File.ReadAllBytes(studioPath), "studio.json");
+        var snapshot = JsonFieldWriter.Parse(studioBytes, "studio.json");
         var editable = snapshot.CreateEditableModel();
         if (editable.TryGetPropertyValue("type", out var existingTypeNode))
         {
@@ -176,7 +196,8 @@ public sealed class MechProject : StudioProject
         editable["type"] = "mech";
         var updated = snapshot.Prepare(editable, "studio.json");
         if (updated is not null)
-            JsonDocumentStore.WriteAtomically(studioPath, updated);
+            JsonDocumentStore.WriteAtomicallyInPinnedDirectory(
+                pinnedFolder, "studio.json", updated, expectedSnapshot: snapshot);
     }
 
     private static IEnumerable<string> TemplateFiles(string folder)
@@ -397,12 +418,14 @@ public sealed class MechProject : StudioProject
     /// Saves only studio.json using the same external-edit check and atomic replace as
     /// <see cref="Save"/>, refreshing its snapshot without checking or touching project.json.
     /// </summary>
-    public void SaveStudio()
+    public void SaveStudio() => SaveStudioInternal(hooks: null);
+
+    internal void SaveStudioInternal(ProjectFileAccess.FileAccessHooks? hooks)
     {
-        studioDocument.CheckUnchangedOnDisk();
+        studioDocument.CheckUnchangedOnDisk(hooks);
         var candidate = studioDocument.PrepareSave();
         if (candidate is not null)
-            studioDocument.WritePrepared(candidate);
+            studioDocument.WritePrepared(candidate, hooks);
     }
 
     private bool HasUnsavedDocumentChanges()
@@ -415,17 +438,43 @@ public sealed class MechProject : StudioProject
         return false;
     }
 
-    private JsonObject? Load(string relative, bool required = false)
+    private JsonObject? Load(
+        ProjectFileAccess.PinnedDirectory pinnedFolder,
+        IReadOnlyList<string> subdirs,
+        string leafName,
+        bool required,
+        ProjectFileAccess.FileAccessHooks? hooks)
     {
+        string relative = subdirs.Count == 0
+            ? leafName
+            : Path.Combine([.. subdirs, leafName]);
         var path = Path.Combine(Folder, relative);
-        ExportSource.RequireUnlinkedPath(path, allowMissing: true);
-        if (!File.Exists(path))
+
+        byte[]? bytes;
+        if (subdirs.Count > 0)
+        {
+            using var pinnedSub = ProjectFileAccess.TryPinSubdirectory(
+                pinnedFolder, subdirs, allowMissing: !required, hooks);
+            if (pinnedSub is null)
+                return null;
+            using var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+                pinnedSub, leafName, relative, hooks);
+            bytes = handle is null ? null : ProjectFileAccess.ReadAllBytes(handle);
+        }
+        else
+        {
+            using var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+                pinnedFolder, leafName, relative, hooks);
+            bytes = handle is null ? null : ProjectFileAccess.ReadAllBytes(handle);
+        }
+
+        if (bytes is null)
         {
             if (required)
                 throw new FileNotFoundException("Select a folder containing project.json.", path);
             return null;
         }
-        var bytes = File.ReadAllBytes(path);
+
         var snapshot = JsonFieldWriter.Parse(bytes, relative);
         var model = snapshot.CreateEditableModel();
         documents.Add(new ProjectDocument(path, relative, model, snapshot));
@@ -446,8 +495,8 @@ public sealed class MechProject : StudioProject
         public bool HasUnsavedChanges =>
             savedSnapshot is not null && !JsonNode.DeepEquals(savedSnapshot.Model, model);
 
-        public void CheckUnchangedOnDisk() =>
-            JsonDocumentStore.RequireUnchangedOnDisk(Path, savedSnapshot);
+        public void CheckUnchangedOnDisk(ProjectFileAccess.FileAccessHooks? hooks = null) =>
+            JsonDocumentStore.RequireUnchangedOnDisk(Path, savedSnapshot, hooks);
 
         public JsonFieldWriter? PrepareSave()
         {
@@ -456,9 +505,10 @@ public sealed class MechProject : StudioProject
             return savedSnapshot.Prepare(model, relativePath);
         }
 
-        public void WritePrepared(JsonFieldWriter candidate)
+        public void WritePrepared(
+            JsonFieldWriter candidate, ProjectFileAccess.FileAccessHooks? hooks = null)
         {
-            JsonDocumentStore.WriteAtomically(Path, candidate);
+            JsonDocumentStore.WriteAtomically(Path, candidate, savedSnapshot, hooks);
             savedSnapshot = candidate;
         }
     }
