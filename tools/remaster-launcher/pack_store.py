@@ -48,9 +48,9 @@ MAX_PENDING_BYTES = 512 * 1024 * 1024
 
 
 # The manifest pins the registry and mesh bytes checked by both store paths.
-# Update only after comparing all 87 lamps and both short-torso Orion LODs
-# (including the lower hip guards) with the independent authoring sources.
-MODEL_RELEASE_SHA256 = "aa3c666569425a82c23bfc22c49ace4e7cf834c75d2d8866a7d002a6b21f7f6b"
+# Update only after comparing all 87 lamps and both full R4 torso, collar, and lowered hip guards at both LODs
+# with the independent authoring sources.
+MODEL_RELEASE_SHA256 = "8c368f74077b292a81888ef24c5b7e567fd8189f99e019e99a49de78acb996aa"
 
 
 def _check_model_release(manifest: dict) -> None:
