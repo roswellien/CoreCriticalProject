@@ -51,6 +51,7 @@ ALLOWED_EXTENSIONS = frozenset(
         ".cfg",
         ".cmake",
         ".cmd",
+        ".comp",
         ".cpp",
         ".cs",
         ".css",
