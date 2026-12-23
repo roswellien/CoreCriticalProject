@@ -36,6 +36,7 @@
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/blast_tracker.hpp"
 #include "renderer/blast_sheet_images.hpp"
+#include "renderer/world_rain.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -1244,6 +1245,63 @@ public:
     native_context_.material_active = false;
   }
   bool wants_missile_exhaust() const override { return bridge_config_.missile_exhaust; }
+  // Ours (#997): the world rain, and the campaign table's rain for this mission.
+  bool wants_world_rain() const override { return bridge_config_.world_rain; }
+  bool wants_canopy_drops() const override { return bridge_config_.canopy_drops; }
+  float campaign_rain_intensity() const override { return campaign_rain_intensity_; }
+  // The world wets while it rains and dries after, on the game's clock: a
+  // paused or frozen clock holds it, and the zoom view's second call in the
+  // same frame adds nothing.
+  // Ours (#997): the water field on the cockpit glass, uploaded to one texture
+  // the glass polygon samples.
+  void canopy_field(const uint8_t *rgba, int width, int height) override {
+    if (!bridge_config_.canopy_drops || !rgba || width <= 0 || height <= 0)
+      return;
+    if (canopy_texture_ >= 0 && (canopy_width_ != width || canopy_height_ != height)) {
+      release_texture(canopy_texture_);
+      canopy_texture_ = -1;
+    }
+    if (canopy_texture_ < 0) {
+      canopy_texture_ = create_texture(width, height, rgba, 4);
+      canopy_width_ = width, canopy_height_ = height;
+    } else {
+      update_texture(canopy_texture_, width, height, rgba);
+    }
+  }
+  void world_rain_frame(float intensity, float seconds) override {
+    if (!bridge_config_.world_rain)
+      return;
+    VisualFloatScope float_scope;
+    if (rain_clock_valid_ && seconds > rain_clock_)
+      world_wetness_ = mw34::world_rain::next_wetness(world_wetness_, intensity, seconds - rain_clock_);
+    if (rain_clock_valid_ && seconds > rain_clock_)
+      world_puddles_ = mw34::world_rain::next_puddles(world_puddles_, intensity, seconds - rain_clock_);
+    // A preview for screenshots and look reviews: MW3_RAIN_PREVIEW_PUDDLES=0..1
+    // soaks the world at once and holds the puddles at that level, instead of
+    // waiting minutes of game time for them to fill.
+    if (const char *preview = std::getenv("MW3_RAIN_PREVIEW_PUDDLES")) {
+      world_puddles_ = std::clamp(float(std::atof(preview)), 0.0f, 1.0f);
+      world_wetness_ = 1.0f;
+    }
+    rain_clock_ = seconds;
+    rain_clock_valid_ = true;
+  }
+  // The lightning's light for the next scene (the main view's call; the zoom
+  // view repeats the same values).
+  void world_lightning(float flash, float azimuth, float elevation) override {
+    if (!bridge_config_.world_rain)
+      return;
+    lightning_ = {std::isfinite(flash) ? std::max(flash, 0.0f) : 0.0f, azimuth, elevation};
+  }
+  // The main view's camera for the wet screen pass; the zoom window has no pass.
+  void world_rain_camera(const float rows_and_eye[12]) override {
+    if (!bridge_config_.world_rain || !rows_and_eye)
+      return;
+    if (producer_view_.present && producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)
+      return;
+    std::copy(rows_and_eye, rows_and_eye + 12, wet_camera_.begin());
+    wet_camera_valid_ = true;
+  }
   // Ours (#895): the rocket bodies of the view being drawn. Only the main
   // world view feeds the nozzle lights; the zoom view draws the same rockets
   // again and must not light them twice.
@@ -1706,6 +1764,7 @@ public:
   }
   vk::Renderer::MissionTargetPrepResult prepare_mission_targets_sync(
       uint32_t target_width, uint32_t target_height) {
+    forget_hud();
     struct MissionTargetPrepOutcome {
       vk::Renderer::MissionTargetPrepResult result{
           vk::Renderer::MissionTargetPrepResult::ready};
@@ -1738,6 +1797,7 @@ public:
                                            bool frontend, bool require_mission) {
     if (worker_)
       worker_->drain();
+    forget_hud();
     const auto resize = [this, next_width, next_height, frontend,
                          require_mission]() -> SyncResizeOutcome {
       try {
@@ -1885,6 +1945,7 @@ public:
   }
   void discard_pending_mission_targets() override {
     if (renderer_) {
+      forget_hud();
       const auto discard = [this] { renderer_->discard_speculative_mission_targets(); };
       if (worker_)
         worker_->call(discard);
@@ -1898,6 +1959,7 @@ public:
   void release_prepared_mission_targets_sync() {
     if (!renderer_)
       return;
+    forget_hud();
     const auto release = [this] { renderer_->release_prepared_mission_targets(); };
     if (worker_)
       worker_->call(release);
@@ -2006,6 +2068,21 @@ public:
         environment_.get(), lighting_id);
     const bool profile_active =
         campaign_enabled_ && resolved.has_profile && resolved.environment;
+    // Ours (#997): every mission starts dry, with no water on the glass.
+    world_wetness_ = 0.0f;
+    world_puddles_ = 0.0f;
+    wet_camera_valid_ = false;
+    lightning_ = {};
+    if (canopy_texture_ >= 0) {
+      release_texture(canopy_texture_);
+      canopy_texture_ = -1;
+    }
+    rain_clock_valid_ = false;
+    // Ours (#997): the campaign table's rain for an outdoor mission. The world
+    // rain's own switch is the opt-in; Settings::weather_enabled is not used
+    // here, because this runtime's base settings always leave it off.
+    campaign_rain_intensity_ =
+        profile_active && !resolved.environment->is_interior ? resolved.environment->rain_intensity : 0.0f;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
     lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
@@ -2092,6 +2169,7 @@ public:
     // code between them ever queues work.
     if (worker_)
       worker_->drain();
+    forget_hud();
     if (renderer_)
       renderer_->reset_preload();
   }
@@ -2155,6 +2233,7 @@ public:
     return shown.ground_albedo;
   }
   void reset_scene_resources() override {
+    forget_hud();
     // Clear pending preload before the empty mission callback so scene teardown
     // does not warm old mission textures right before resetting them.
     surface_normals_.preload_pending = false;
@@ -2214,6 +2293,7 @@ public:
     }
     try {
       drain();
+      forget_hud();
     } catch (const std::exception &error) {
       MW3_LOG(W, "Core Critical render worker shutdown: %s\n",
                    error.what());
@@ -2461,35 +2541,91 @@ public:
           renderer_->apply_menu_ripple(vk_pass);
   }
 
+  std::uint64_t hud_serial_ = 0;
+  std::uint64_t hud_active_ = 0;
+  std::uint64_t hud_device_ = 0;
+  bool hud_used_ = false;
+  std::vector<vk::TextureRef> hud_set_;
+
+  std::uint64_t hud_expiring_ = 0;
+  void forget_hud() {
+    hud_expiring_ = 0;
+    const auto id = std::exchange(hud_active_, 0);
+    if (!id)
+      return;
+    hud_set_.clear();
+    hud_used_ = false;
+    if (worker_)
+      worker_->call([this, id] { renderer_->retire_hud(id); });
+    else
+      renderer_->retire_hud(id);
+  }
   void prepare_canvas_textures(const std::vector<int32_t> &handles) override {
-      std::vector<vk::TextureRef> references;
-      for (const auto handle : handles) {
-          auto &entry = textures_.at(handle);
-          // The HUD and menus draw into these every frame, so they are counted
-          // apart and never stored at 16 bits (#518).
-          entry.source = vk::TextureSource::canvas;
-          references.push_back({std::uint64_t(handle) * 2 + 2,
-                                entry.version,
-                                entry.width,
-                                entry.height,
-                                vk::TexFormat::rgba8888,
-                                {},
-                                {},
-                                entry.source});
+    prepare_canvas_impl(handles, false);
+  }
+
+  void prepare_hud_textures(const std::vector<int32_t> &handles) override {
+    prepare_canvas_impl(handles, worker_ && !reset_pending_ && !mission_targets_unusable_ &&
+                                     !handles.empty() && handles.size() <= 64);
+  }
+
+  void prepare_canvas_impl(const std::vector<int32_t> &handles, bool hud) {
+    if (hud_expiring_) {
+      forget_hud();
+    }
+    std::vector<vk::TextureRef> references;
+    for (const auto handle : handles) {
+      auto &entry = textures_.at(handle);
+      // The HUD and menus draw into these every frame, so they are counted
+      // apart and never stored at 16 bits (#518).
+      entry.source = vk::TextureSource::canvas;
+      if (entry.pixels.empty() || !entry.width || !entry.height)
+        hud = false;
+      references.push_back({std::uint64_t(handle) * 2 + 2,
+                            entry.version,
+                            entry.width,
+                            entry.height,
+                            vk::TexFormat::rgba8888,
+                            {},
+                            {},
+                            entry.source});
+    }
+    // The reservation covers storage only. Content versions still flow through bind_texture.
+    if (hud && hud_active_ && hud_device_ == device_generation_ &&
+        hud_set_.size() == references.size() &&
+        std::equal(hud_set_.begin(), hud_set_.end(), references.begin(), references.end(),
+                   [](const vk::TextureRef &a, const vk::TextureRef &b) {
+                     return a.key == b.key && a.width == b.width && a.height == b.height;
+                   })) {
+      worker_->require_running();
+      hud_used_ = true;
+      return;
+    }
+    forget_hud();
+
+    const auto id = hud ? ++hud_serial_ : 0;
+    bool reserved = false;
+
+    const auto prepare = [this, id, &references, &reserved] {
+      try {
+        renderer_->prepare_canvas_textures(references);
+        reserved = id && renderer_->reserve_hud(id, references);
+        return std::exception_ptr{};
+      } catch (...) {
+        return std::current_exception();
       }
-      const auto prepare = [this, &references] {
-          // Return the failure as data: letting it escape a worker job permanently
-          // stops that worker, including the CPU compositor's subsequent uploads.
-          try {
-              renderer_->prepare_canvas_textures(references);
-              return std::exception_ptr{};
-          } catch (...) {
-              return std::current_exception();
-          }
-      };
-      const auto failure = worker_ ? worker_->call(prepare) : prepare();
-      if (failure)
-          std::rethrow_exception(failure);
+    };
+
+    const auto failure = worker_ ? worker_->call(prepare) : prepare();
+    if (failure)
+      std::rethrow_exception(failure);
+
+    if (reserved) {
+      hud_set_ = std::move(references);
+      hud_device_ = device_generation_;
+      hud_active_ = id;
+      hud_used_ = true;
+    }
   }
 
   int32_t create_texture(int width, int height, const uint8_t *rgba,
@@ -2578,6 +2714,9 @@ public:
     auto &entry = textures_.at(handle);
     if (entry.scene_index != no_binding || entry.sharp_index != no_binding) {
       flush();
+    }
+    if (hud_active_ && std::any_of(hud_set_.begin(), hud_set_.end(), [handle](const auto& ref) { return ref.key == std::uint64_t(handle) * 2 + 2; })) {
+      forget_hud();
     }
     entry = {};
   }
@@ -2827,6 +2966,72 @@ public:
       append_draw(primitive, vertices, count, flame, false);
       return;
     }
+    // Ours (#997): rain drops and splashes are drawn by the shader from their
+    // UVs over the scene, blended and without writing depth, in the colour of
+    // the light around them.
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::Rain) {
+      DrawState rain = state;
+      rain.blend = true;
+      rain.additive = rain.multiply = rain.brighten = rain.subtract = rain.unsupported_blend = false;
+      rain.depth_write = rain.depth_always = false;
+      rain.fog = rain.flat = false;
+      rain.texture = -1;
+      // The cockpit glass samples the water field and asks for the scene's
+      // colour to be copied just before it.
+      // The wet screen pass reflects the scene in wet surfaces and puddles:
+      // only in the main view, once the camera is known and something is wet.
+      const bool wet_pass = count > 0 && vertices[0].tu >= mw34::world_rain::kWetScreenMarkerU;
+      if (wet_pass && (!wet_camera_valid_ || (world_wetness_ <= 0.0f && world_puddles_ <= 0.0f) ||
+                       (producer_view_.present &&
+                        producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)))
+        return;
+      const bool glass = !wet_pass && count > 0 && vertices[0].tu >= mw34::world_rain::kCanopyFieldU;
+      if (glass && canopy_texture_ < 0)
+        return;  // no field uploaded yet
+      if (glass)
+        rain.texture = canopy_texture_;
+      // The pass lies far behind everything (so the transparent sort draws it
+      // first) but covers every pixel: it does its own depth reading.
+      if (wet_pass)
+        rain.depth_always = true;
+      if (wet_pass && vertices[0].tu >= mw34::world_rain::kEffectsReflectionMarkerU) {
+        rain.additive = true;  // with blend on: ONE, ONE
+      }
+      const TLVertex *submitted = vertices;
+      TLVertex lit[5];
+      // A lightning bolt carries its own light; it is not shaded.
+      const bool bolt = count > 0 && vertices[0].tu >= mw34::world_rain::kBoltU && vertices[0].tu < mw34::world_rain::kBoltU + 2.0f;
+      if (lighting_.enabled && count <= 5 && !bolt) {
+        VisualFloatScope float_scope;
+        const auto sun = mw34::sun::uniform({}, display_lighting());
+        mw34::world_rain::RainLight light;
+        for (int c = 0; c < 3; ++c) {
+          light.sun_color[c] = sun.color[c] * sun.direction[3];  // direction.w is the strength
+          light.ambient[c] = sun.ambient[c];
+        }
+        for (int i = 0; i < count; ++i) {
+          lit[i] = vertices[i];
+          lit[i].diffuse = mw34::world_rain::lit_colour(vertices[i].diffuse, light);
+        }
+        submitted = lit;
+      }
+      append_draw(primitive, submitted, count, rain, false);
+      if (glass && !scene_.order.empty() && !scene_.order.back().clear)
+        scene_.draws.back().scene_color = true;
+      if (wet_pass && !scene_.order.empty() && !scene_.order.back().clear) {
+        auto &pass = scene_.draws.back();
+        // u 200 and up: the effects reflection, drawn last, adding the
+        // effects' light to the reflections over a second copy.
+        const bool effects = vertices[0].tu >= mw34::world_rain::kEffectsReflectionMarkerU;
+        pass.scene_color = !effects;
+        pass.effects_color = effects;
+        pass.wet_pass = true;
+        pass.wet_camera = wet_camera_;
+        pass.wet_state = {world_wetness_, world_puddles_,
+                          rain_clock_valid_ ? std::fmod(rain_clock_, 600.0f) : 0.0f, 0.0f};
+      }
+      return;
+    }
     // Ours (#895): a missile trail puff is shaded by the sun and its age when
     // the world is sun lit; every other sprite keeps its colours.
     TLVertex shaded[4];
@@ -2929,6 +3134,7 @@ private:
   }
 
   void begin_scene_housekeeping() {
+    prepared_.reset_poses();
     if (!scene_.draws.empty())
       flush();
     // The scene is empty here, so releasing skin slots cannot split a draw.
@@ -3475,19 +3681,41 @@ private:
     draw.push.mode[0] = 2 | (draw.texture >= 0 ? 4 : 0) | (state.fog ? 16 : 0);
     if (sharp)
       draw.push.mode[0] |= 64;
+    std::string_view texture_name{};
+    unsigned catalog_kind = 0U;
+    float catalog_radius = 0.0f;
     // Effect sprites fade where they meet a surface (#892); vk_scene copies the
     // depth they need and drops the flag where it cannot.
     if (state.texture >= 0) {
       const auto &slot = textures_.at(std::size_t(state.texture));
+      texture_name = slot.name;
       const auto catalog_entry = local_catalog_.find(slot.surface_key);
-      const unsigned catalog_kind =
-          catalog_entry == local_catalog_.end() ? 0U : catalog_entry->second.kind;
+      if (catalog_entry != local_catalog_.end()) {
+        catalog_kind = catalog_entry->second.kind;
+        catalog_radius = catalog_entry->second.radius;
+      }
       const mw34::soft_edges::SpriteDraw sprite{
           hud,         sharp,          state.blend,    state.depth_write,
           state.additive, state.multiply, state.brighten, state.subtract,
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
+    const mw34::world_rain::EffectsReflectionSprite reflection_sprite{
+        hud,
+        sharp,
+        depth_only,
+        state.blend,
+        state.depth_write,
+        state.multiply,
+        state.brighten,
+        state.subtract,
+        state.effect_sprite,
+        vertices[0].tu,
+        texture_name,
+        catalog_kind,
+        catalog_radius};
+    draw.effects_reflection_source =
+        mw34::world_rain::effects_reflection_source(reflection_sprite);
     // The modern blast's particles (#939) share the exhaust's procedural
     // branch (their u is 4 and above) and fade where they meet a surface.
     const auto effect_kind = state.effect_sprite.kind;
@@ -3501,6 +3729,10 @@ private:
       if (effect_kind == ::platform::EffectSpriteKind::BlastFire)
         draw.push.mode[0] |= mw34::soft_edges::kSoftEdgeAdditiveFlag;
     }
+    // Rain fades into the surfaces behind it, and a splash reads the scene
+    // depth to show only where it lands (vk_scene copies the depth).
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::Rain)
+      draw.push.mode[0] |= mw34::world_rain::kRainFlag | mw34::soft_edges::kSoftEdgeFlag;
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse
@@ -3549,7 +3781,8 @@ private:
           previous.sampler == draw.sampler &&
           previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
-          previous.key.packed() == draw.key.packed() &&
+          previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
+          previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
           auto merged_normals =
@@ -3971,6 +4204,7 @@ private:
   }
 
   void initialize_renderer() {
+    forget_hud();
     if (renderer_) {
       // A normal scene reset retires the old device's owner on the producer.
       // Never turn a failed editor/device lifetime into automatic recovery.
@@ -4068,6 +4302,9 @@ private:
       mission_targets_device_generation_ = device_generation_;
     }
     scene_.detail_settings = surface_detail_settings();
+    scene_.world_wetness = world_wetness_;  // ours (#997)
+    scene_.world_rain_clock = rain_clock_valid_ ? std::fmod(rain_clock_, 600.0f) : 0.0f;
+    scene_.lightning = lightning_;
     {
       // Every scene start, canvas scenes included, runs here on the guest
       // thread. Converting the host clock to seconds and rebasing it raise
@@ -4533,6 +4770,7 @@ private:
       worker_->drain();
     if (reset_pending_)
       ensure_extent();
+    forget_hud();
     renderer_->begin_preload();
     struct PreloadGuard {
       vk::Renderer &renderer;
@@ -4868,6 +5106,21 @@ private:
   const bool native_wsi_;
   const vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
+  // Ours (#997): the campaign table's rain for the loaded mission (0 none),
+  // how wet the world is, and the game clock it was last advanced to.
+  float campaign_rain_intensity_ = 0.0f;
+  float world_wetness_ = 0.0f;
+  float world_puddles_ = 0.0f;
+  // The lightning's light: flash, azimuth, elevation (world_lightning).
+  std::array<float, 3> lightning_{};
+  // The main view's camera for the wet screen pass (world_rain_camera).
+  std::array<float, 12> wet_camera_{};
+  bool wet_camera_valid_ = false;
+  // Ours (#997): the cockpit glass's water field texture (-1 none yet).
+  int32_t canopy_texture_ = -1;
+  int canopy_width_ = 0, canopy_height_ = 0;
+  float rain_clock_ = 0.0f;
+  bool rain_clock_valid_ = false;
   bool display_hdr_ = false;
   const mw34::sun::Settings base_lighting_;
   const bool campaign_enabled_;

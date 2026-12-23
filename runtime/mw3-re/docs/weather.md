@@ -9,6 +9,10 @@ layer's rect and tick), the program's wiring in `src/mech3/app_mission.cpp`
 original file is unknown: the functions sit between `zTwoD\twod_wintext.cpp`
 and `zEntity\zent_init.cpp` (0x005a5310..0x005a6860).
 
+With the Core Critical Vulkan renderer and `--cc-world-rain 1` (an optional
+layer, off by default) the rain is drawn in the world instead, with splashes
+(world-rain.md); the original rain below still updates but is not drawn then.
+
 Shipped: RAIN in c4 (m2, m3, ia, mp; 100 particles, colour 128 128 172,
 gravity 3, wind 0 at 0.2, alpha_gradient 0.5 0), t1 m1..m4 (60, grey 165,
 gravity 0.8, wind 0.1) and c3 mp2 only; SNOW in c4b m4 and m6.

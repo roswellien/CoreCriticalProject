@@ -1746,6 +1746,8 @@ namespace {
 // The cameras render_world drew since rendered_cameras() was last emptied,
 // in the order first drawn (#485: camera_prepare's).
 std::vector<Node*> g_rendered_cameras;
+// Ours (#997): the camera whose puffer step is running (puffer_step_camera).
+Node* g_puffer_step_camera = nullptr;
 
 // Part of 0x004f7030: the zones the scene walk starts from. The camera's own
 // list (+0x1e4) while it has one set (+0x1e0, zone mode 1), else the ground's
@@ -1795,6 +1797,8 @@ void camera_prepare(Node* camera_node) {
 // Mech3.exe 1.2 @ 0x004f7030 (ECX camera node, EDX: after the flush, 0x005a67c0).
 // The Direct3D frame's 3D part: LoD scale, lights, camera, horizon,
 // viewport, zones, then the scene walk between BeginScene and EndScene.
+Node* puffer_step_camera() { return g_puffer_step_camera; }
+
 int render_world(Node* camera_node, int32_t after) {
   if (skip_camera_with_empty_window(camera_node)) return 0;
   // Ours (#781): a frozen photo frame does not add to the rendered-camera list.
@@ -1843,7 +1847,14 @@ int render_world(Node* camera_node, int32_t after) {
     const WalkSkyScope sky_scope(g_walk.camera);
     render_scene(world, camera_node, g_walk.camera);
   }
-  if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
+  if (g_hooks.puffers) {
+    struct RestoreCamera {
+      Node* previous;
+      ~RestoreCamera() { g_puffer_step_camera = previous; }
+    } restore_camera{g_puffer_step_camera};
+    g_puffer_step_camera = camera_node;
+    g_hooks.puffers(g_hooks.ctx);
+  }
   const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();
   zmth::pop();

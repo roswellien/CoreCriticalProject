@@ -98,6 +98,9 @@ class Rain : public Weather {
  public:
   explicit Rain(int32_t particles, std::optional<uint32_t> private_seed = std::nullopt);  // 0x005a60a0
   void update(float dt) override;    // +0x24  0x005a6110
+  // Ours (#997): nothing drawn while WeatherHooks::rain_replaced says the
+  // world rain stands in; the update (and its CRT rand calls) runs as before.
+  void draw_in_rect() override;
 
  private:
   WeatherClock private_clock_;
@@ -155,6 +158,9 @@ struct WeatherHooks {
   void (*draw)(int32_t count, const zvid::D3DTexture*, int32_t priority, float opacity, int32_t overlay) = nullptr;
   void (*reload)(zvid::D3DTexture*, const zimg::Texture*) = nullptr;
   void (*flush)() = nullptr;
+  // Ours (#997): true while the renderer draws the world rain instead
+  // (mech3/world_rain). Unset: the original streaks are drawn.
+  bool (*rain_replaced)() = nullptr;
 };
 WeatherHooks& weather_hooks();
 struct WeatherState {
