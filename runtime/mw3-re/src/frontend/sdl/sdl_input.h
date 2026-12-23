@@ -332,7 +332,9 @@ class SdlInput : public platform::Input {
   ControllerState controller_state_;
   upgrades::gyro::Filter gyro_;  // ours (GYRO AIM, BT-26)
   bool gyro_on_ = false;          // the pad's gyro and accelerometer turned on
-  bool gyro_counts() const { return mission_ && focused_ && !muted(); }
+  // Ours (#781): nothing takes the gyro in photo mode, so motion kept there would turn the torso
+  // all at once on leaving it.
+  bool gyro_counts() const { return mission_ && focused_ && !muted() && !photo_quarantine_; }
 };
 
 // The default hid_usages: the device's HID descriptor through SDL_hid, only

@@ -109,6 +109,7 @@ bool g_box = false;
 bool g_test = false;
 #if defined(_WIN32)
 char g_dump_path[MAX_PATH + 16];
+char g_sdl_error[512] = "";  // ours (#766): the faulting thread's, for the worker to print
 // Handler admission must not acquire a library lock on an exhausted or faulting thread.
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> g_exception_in_progress{false};
@@ -375,12 +376,17 @@ void report_exception() {
   } else {
     crash_log("%s: crashed: exception details unavailable\n", g_program);
   }
+  // BT-53: a lost graphics device's reason is among these (docs/fixes.md).
+  if (g_sdl_error[0]) crash_log("%s:   SDL's last error: %s\n", g_program, g_sdl_error);
 }
 
 // Fills the preallocated capture. Both pointers are cleared first: an abort or terminate request
 // carries no exception, and must not report an earlier capture's record or context.
 void store_capture(const EXCEPTION_POINTERS* exception, CrashReportCause cause) {
   g_report_cause = cause;
+  // Ours (#766): SDL keeps its last error per thread, so the faulting thread copies it here. The
+  // worker prints it: formatting on this thread could overflow what is left of its stack.
+  SDL_strlcpy(g_sdl_error, SDL_GetError(), sizeof g_sdl_error);
   g_dump_exception_pointers = {};
   if (exception && exception->ExceptionRecord) {
     g_dump_exception_record = *exception->ExceptionRecord;
@@ -515,11 +521,7 @@ void log_where(const EXCEPTION_POINTERS* e) {
 }
 
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
-  // BT-53: SDL's last error, a lost graphics device's reason among them (docs/fixes.md).
-  // Ours (#766): SDL's error is per thread, so it is read here on the faulting thread;
-  // the rest of upstream's report (address, where, say_crash) is the crash worker's.
-  const char* sdl_error = SDL_GetError();
-  if (sdl_error && *sdl_error) crash_log("%s:   SDL's last error: %s\n", g_program, sdl_error);
+  // Ours (#766): all of upstream's report (BT-53, BT-56) is written by the crash worker.
   request_crash_report(e, CrashReportCause::exception);
   return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -776,6 +778,7 @@ void crash_report_install(const std::string& program, const std::string& log, bo
   if (g_test) {
     if (std::strcmp(std::getenv("MW3_CRASH_TEST"), "abort") == 0) std::abort();
 #if defined(_WIN32)
+    SDL_SetError("crash test");  // ours (#766): the report must carry the crashed thread's error
     volatile int* nothing = nullptr;  // the CRT's raise(SIGSEGV) never reaches the filter
     *nothing = 0;
 #else

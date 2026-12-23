@@ -10,9 +10,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-// Win16 memory-model macros collide with the game's near() and test predicates.
-#undef near
-#undef far
 #include <stdexcept>
 #endif
 #include <sstream>
@@ -52,7 +49,14 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include <vector>
 
 #include "check.h"
-#include "own_home.h"  // before the archive block's #undef far: its Windows headers use FAR (BT-119)
+#include "own_home.h"  // before both #undef far below: its Windows headers use FAR (BT-119)
+#if defined(_WIN32)
+// Win16 memory-model macros collide with the game's near() and test predicates, and the RPC
+// headers' small with a field of SdlInput.
+#undef near
+#undef far
+#undef small
+#endif
 // A test's own user folders (the kit's own_home.h, BT-119): refused, nothing written, unless the kit's resolve inside.
 #define OWN_HOME(var, path)                                                                                       \
   const rekit_test::UserFolders var(path);                                                                        \
@@ -1327,6 +1331,11 @@ TEST(sdl_input_virtual_pad_gyro_turns_by_its_own_clock) {
     EXPECT(!in.gyro_take(&y, &p) && y == 0.0f);
     mission = true;
     in.refresh();
+    // Ours (#781): in photo mode the samples are dropped too, not kept for when it ends.
+    in.set_photo_quarantine(true);
+    gyro_send(v, in, t, 40, 0.0f, 0.5f);
+    in.set_photo_quarantine(false);
+    EXPECT(!in.gyro_take(&y, &p) && y == 0.0f && p == 0.0f);
     // Off: the sensors told off and nothing taken.
     zfix::options().gyro_aim = 0;
     in.refresh();
@@ -2897,7 +2906,10 @@ TEST(sdl_render_stops_drawing_once_the_gpu_is_lost) {
   EXPECT(w.init(true));
   w.create("mw3 lost device test", 640, 480);
   w.frame_size(640, 480, 640, 480);
-  sdlfe::SdlRender3D* r = w.render();
+  // Ours (#766): the hook and the probe are the SDL GPU renderer's; Vulkan reports its own loss.
+  auto* r = dynamic_cast<sdlfe::SdlRender3D*>(w.render());
+  EXPECT(r != nullptr);
+  if (!r) return;
   auto frame = [&](uint8_t red) {
     r->set_viewport(0, 0, 640, 480);
     r->clear(true, red, 40, 200);
@@ -4234,12 +4246,14 @@ TEST(sdl_program_crash_names_module_offset_and_stack) {
   const intptr_t code = _spawnl(_P_WAIT, exe.c_str(), ("\"" + exe + "\"").c_str(), "--nosound", "--write-dir", wd.c_str(), nullptr);
   _putenv_s("MW3_CRASH_TEST", "");
   EXPECT(code == 70);
-  std::ifstream in(dir + "/mw3.log");
+  // Ours (#766): the crash worker writes these to crash.txt beside the log, in its own words.
+  std::ifstream in(dir + "/crash.txt");
   const std::string log((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   EXPECT(log.find("mw3: crashed: exception 0xc0000005") != std::string::npos);
   EXPECT(log.find("mw3:   at mw3.exe+0x") != std::string::npos);
-  EXPECT(log.find("mw3:   write to address 0000000000000000") != std::string::npos);
+  EXPECT(log.find("mw3: access violation: write (1) target 0000000000000000") != std::string::npos);
   EXPECT(log.find("mw3:   #1 ") != std::string::npos);
+  EXPECT(log.find("mw3:   SDL's last error: crash test") != std::string::npos);
 }
 #endif
 
