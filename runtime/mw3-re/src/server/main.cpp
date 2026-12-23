@@ -6,7 +6,9 @@
 #include <string_view>
 
 #include "frontend/sdl/net_enet.h"
+#include "mech3/mp_stock.h"
 #include "mech3/mp_version.h"
+#include "server/preflight.h"
 
 namespace {
 
@@ -25,13 +27,15 @@ void handle_stop_signal(int /*signal_number*/) {
 }
 
 void print_usage(std::ostream& out, const char* program_name) {
-  out << "Usage: " << program_name
-      << " [--bind IPV4] [--port PORT] [--max-players LIMIT]\n"
+  out << "Usage:\n"
+      << "  " << program_name << " [--bind IPV4] [--port PORT] [--max-players LIMIT]\n"
+      << "  " << program_name << " --check-content DIR\n"
       << "Options:\n"
       << "  --bind IPV4          Unicast IPv4 address (default: " << kDefaultBind << ")\n"
       << "  --port PORT          UDP port 1..65535 (default: " << kDefaultPort << ")\n"
       << "  --max-players LIMIT  Player limit " << kMinMaxPlayers << ".." << kMaxMaxPlayers
       << " (default: " << kDefaultMaxPlayers << ")\n"
+      << "  --check-content DIR  Offline stock reader presence check (exclusive)\n"
       << "  --help               Show this help text\n";
 }
 
@@ -82,11 +86,31 @@ struct ServerConfig {
   uint16_t port = kDefaultPort;
   uint32_t max_players = kDefaultMaxPlayers;
   bool show_help = false;
+  bool check_content = false;
+  std::string check_content_dir;
 };
 
 bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error) {
   if (argc == 2 && std::string_view(argv[1]) == "--help") {
     config->show_help = true;
+    return true;
+  }
+  if (argc >= 2 && std::string_view(argv[1]) == "--check-content") {
+    if (argc == 2) {
+      *error = "Missing value for option: --check-content";
+      return false;
+    }
+    if (argc > 3) {
+      *error = "--check-content cannot be combined with other options";
+      return false;
+    }
+    const std::string_view dir(argv[2]);
+    if (dir.empty()) {
+      *error = "Empty directory for option: --check-content";
+      return false;
+    }
+    config->check_content = true;
+    config->check_content_dir = std::string(dir);
     return true;
   }
 
@@ -98,6 +122,10 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     const std::string_view option(argv[i]);
     if (option == "--help") {
       *error = "--help cannot be combined with other options";
+      return false;
+    }
+    if (option == "--check-content") {
+      *error = "--check-content cannot be combined with other options";
       return false;
     }
 
@@ -168,6 +196,12 @@ int main(int argc, char* argv[]) {
     print_usage(std::cout, program_name);
     std::cout << std::flush;
     return 0;
+  }
+  if (config.check_content) {
+    const mw3server::ContentInspectionResult inspection =
+        mw3server::inspect_stock_content(config.check_content_dir);
+    std::cout << mw3server::format_content_inspection_report(inspection) << std::flush;
+    return inspection.complete ? 0 : 1;
   }
 
   sdlfe::NetOptions options;
