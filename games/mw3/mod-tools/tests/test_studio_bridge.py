@@ -26,12 +26,14 @@ from unittest.mock import patch
 TESTS_DIR = Path(__file__).resolve().parent
 MOD_TOOLS_DIR = TESTS_DIR.parent
 BRIDGE_SCRIPT = MOD_TOOLS_DIR / "studio_bridge.py"
+MECH_BRIDGE_SCRIPT = MOD_TOOLS_DIR / "studio_bridge_mech.py"
 
 for _import_dir in (str(MOD_TOOLS_DIR), str(TESTS_DIR)):
     if _import_dir not in sys.path:
         sys.path.insert(0, _import_dir)
 
 import studio_bridge  # noqa: E402
+import studio_bridge_mech  # noqa: E402
 from mech_model_converter import ConversionError, convert  # noqa: E402
 from mech_model_converter.data import identity  # noqa: E402
 from test_mech_model_converter import fixture, glb_bytes, glb_fixture  # noqa: E402
@@ -478,29 +480,109 @@ class StudioBridgeTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["context"], "arguments")
 
-        # A copy of the bridge in an empty folder cannot import mech_model_converter;
-        # it must still print exactly one JSON failure object and exit 1.
-        empty = self.root / "empty"
-        empty.mkdir()
-        bridge_copy = empty / "studio_bridge.py"
+        version_args = ["version"]
+        mech_args = [
+            "inspect-source",
+            "--project",
+            str(self.root / "unused-project.json"),
+            "--lod",
+            "0",
+            "--geometry-out",
+            str(self.root / "unused-scene.json"),
+        ]
+
+        # Dispatcher copied alone: both version and mech commands fail with one JSON
+        # bridge error naming studio_bridge_mech and never search-path substitute.
+        dispatcher_only = self.root / "dispatcher-only"
+        dispatcher_only.mkdir()
+        dispatcher_copy = dispatcher_only / "studio_bridge.py"
+        dispatcher_copy.write_text(BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+        search_env = dict(os.environ, PYTHONPATH=str(MOD_TOOLS_DIR))
+        for command_label, command_args in (("version", version_args), ("mech", mech_args)):
+            for mode_label, command, env in (
+                (
+                    "isolated",
+                    [sys.executable, "-B", "-I", str(dispatcher_copy), *command_args],
+                    None,
+                ),
+                (
+                    "pythonpath",
+                    [sys.executable, "-B", str(dispatcher_copy), *command_args],
+                    search_env,
+                ),
+            ):
+                with self.subTest(case=f"dispatcher-only-{command_label}-{mode_label}"):
+                    completed = subprocess.run(
+                        command,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=60,
+                        check=False,
+                        env=env,
+                    )
+                    self.assertEqual(completed.returncode, 1)
+                    self.assertNotIn("Traceback", completed.stderr)
+                    output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
+                    self.assertEqual(len(output_lines), 1)
+                    payload = json.loads(output_lines[0])
+                    self.assertEqual(set(payload), {"ok", "context", "message"})
+                    self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["context"], "bridge")
+                    self.assertIn("studio_bridge_mech", payload["message"])
+
+        # Dispatcher + sibling without mech_model_converter: both version and mech commands
+        # emit one JSON bridge failure naming mech_model_converter, exit 1, no traceback,
+        # and no SystemExit escaping from import.
+        missing_converter = self.root / "missing-converter"
+        missing_converter.mkdir()
+        bridge_copy = missing_converter / "studio_bridge.py"
+        mech_copy = missing_converter / "studio_bridge_mech.py"
         bridge_copy.write_text(BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
-        completed = subprocess.run(
-            [sys.executable, "-B", "-I", str(bridge_copy), "version"],
+        mech_copy.write_text(MECH_BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        for command_label, command_args in (("version", version_args), ("mech", mech_args)):
+            with self.subTest(case=f"missing-converter-{command_label}"):
+                completed = subprocess.run(
+                    [sys.executable, "-B", "-I", str(bridge_copy), *command_args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 1)
+                self.assertNotIn("Traceback", completed.stderr)
+                output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
+                self.assertEqual(len(output_lines), 1)
+                payload = json.loads(output_lines[0])
+                self.assertEqual(set(payload), {"ok", "context", "message"})
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["context"], "bridge")
+                self.assertIn("mech_model_converter", payload["message"])
+
+        import_probe = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-I",
+                "-c",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import studio_bridge_mech"
+                ),
+                str(missing_converter),
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=60,
             check=False,
         )
-        self.assertEqual(completed.returncode, 1)
-        self.assertNotIn("Traceback", completed.stderr)
-        output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
-        self.assertEqual(len(output_lines), 1)
-        payload = json.loads(output_lines[0])
-        self.assertEqual(set(payload), {"ok", "context", "message"})
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["context"], "bridge")
-        self.assertIn("mech_model_converter", payload["message"])
+        self.assertNotEqual(import_probe.returncode, 0)
+        self.assertEqual(import_probe.stdout, "")
+        self.assertIn("ImportError", import_probe.stderr)
+        self.assertNotIn("SystemExit", import_probe.stderr)
 
     def test_split_error_message(self) -> None:
         self.assertEqual(
@@ -1061,7 +1143,7 @@ class StudioBridgeConvertTests(unittest.TestCase):
         ]
         for error, expected in cases:
             with self.subTest(expected=expected):
-                self.assertEqual(str(studio_bridge.unwrap_convert_error(error)), expected)
+                self.assertEqual(str(studio_bridge_mech.unwrap_convert_error(error)), expected)
 
 
 if __name__ == "__main__":
