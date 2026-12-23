@@ -971,6 +971,20 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(mw3tests PRIVATE mw3net)
 endif()
 
+if(NOT EMSCRIPTEN AND NOT CMAKE_CROSSCOMPILING)
+  target_sources(mw3tests PRIVATE tests/physics_pair.cpp)
+  add_test(
+    NAME mw3physics_pair
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DMW3TESTS_BIN=$<TARGET_FILE:mw3tests>"
+      "-DMW3_SOURCE_SHA=${MW3_SOURCE_SHA}"
+      "-DMW3_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/physics_pair.cmake"
+  )
+  set_tests_properties(mw3physics_pair PROPERTIES TIMEOUT 180)
+endif()
+
 add_executable(mw3geometry_checks tests/test_geometry_handoff.cpp)
 target_link_libraries(mw3geometry_checks PRIVATE mw3core)
 if(MSVC)
