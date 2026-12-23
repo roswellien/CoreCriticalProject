@@ -7,6 +7,7 @@
 #include "mech3/debriefing.h"
 #include "mech3/lab_items.h"
 #include "mech3/menu_widgets.h"
+#include "upgrades/lab/lab_drag.h"
 
 // The mech lab's screen (docs/mechlab.md section 2): the Lab State's
 // (new(0x1b468), 0x0044b920), dlgMechLabII.zrd's LABMENU. Original file
@@ -393,6 +394,17 @@ class LabArmorToggle : public CycleButton {
   void refresh(Handle config);       // 0x00450880: its one choice the points
   int32_t section = 0;               // +0x424  a part (0..10; 3..5 the rear torsos)
   ztwod::Text* most = nullptr;       // +0x428
+  // Ours (LAB DRAG, BT-60; docs/mechlab.md, Dragging a number): a press on the number and a sideways drag step it as
+  // its arrows do, and so does the wheel over it. Nothing runs with the switch off.
+  void update(float dt) override;
+  void on_press() override;
+  void on_drag(int32_t px, int32_t py) override;
+  void on_release() override;
+  void on_left_up() override;
+  void drag_press(int32_t px, int32_t py);  // a press at the pointer: armed on the number, not on an arrow
+  void wheel_at(int32_t px, int32_t py, int32_t z);  // the wheel at z with the pointer at (px, py)
+  void drag_steps(int32_t steps);           // each step the arrow's own (step), the screen told once
+  upgrades::NumberDrag drag;
 };
 
 // ARMOR_TITLES' ARMOR_DISTRIBUTE (0x0044fad0, vtable 0x005c1a10): the armour

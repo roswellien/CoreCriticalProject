@@ -71,7 +71,7 @@ stopped at launch with "Library not loaded: @rpath/libbrotlicommon.1.dylib".
 Releases are Developer ID signed and notarized from the next one on (every
 release before was signed ad hoc, with no identity, and macOS asked once
 before the first open). `make_app.sh` does it through the setup kit's
-`extern/re-setup-kit/tools/macos/sign_notarize.sh`, the script every game's
+`extern/re-kit/tools/macos/sign_notarize.sh`, the script every game's
 build and the launcher's use (the kit's README, Mac signing). It takes the
 identity and the notary profile from the environment, so no name or team ID
 is ever in the repo: `RE_SIGN_IDENTITY` (the keychain's Developer ID

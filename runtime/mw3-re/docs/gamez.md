@@ -441,6 +441,14 @@ end), and the port plays c1m1 for 3,000 frames 2,647 slots deep without
 touching them. Nothing else moves the chain: a node freed later goes on the
 head, as in the shipped game.
 
+The weapons page's wasm writer (`web/mech3ax-gamez.wasm`, `pack`) does not
+take the chain from the JSON: given c1 with 45 nodes appended and the last
+Empty (`g15689`) and `node_last_free` left pointing at 9560, it wrote the
+head as 2724 and `g15689`'s link as 9605, the new list length (BT-165,
+2026-12-21). So a gamez written by the page is always relinked; the JSON
+from `edit_gamez.py` is relinked as well, for `rezbd`, whose writer was not
+checked for this.
+
 ## Writing a world back (0x4fe8e0; ported for preservation, 2026-11-14)
 
 `GameZWriteZBDFile` (the authoring build's, under `ifdef COMPILE`; the engine's entry stays null) saves the world in

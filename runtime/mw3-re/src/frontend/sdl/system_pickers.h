@@ -1,7 +1,7 @@
 #pragma once
 // Ours: the system's file and folder pickers, the one way the programs open them (the launcher's FIND THE GAME and
 // GAME FILES, the MODS screen's ADD MOD and EXPORT, the install search). They live in the shared setup kit since
-// 2026-11-21 (extern/re-setup-kit, rekit/sdl/pickers.h). In a run no player is at (pointer_hands_off.h: hidden,
+// 2026-11-21 (extern/re-kit, rekit/sdl/pickers.h). In a run no player is at (pointer_hands_off.h: hidden,
 // --shot, --frames, scripted, every test program and what a test starts) no picker ever opens: the kit asks
 // pointer_hands_off through its unattended() hook, set here once.
 #include "platform/pointer_hands_off.h"

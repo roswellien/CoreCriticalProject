@@ -75,6 +75,7 @@ const std::vector<const char*>& small_fixes_list() {
       "The Strider has its recoil slide (a number typed as text).",
       "The Vulture's DESERT camo has its cockpit canopy.",
       "A lancemate waiting for the field base point says so.",
+      "Linked fire steps past a switched-off weapon.",
   };
   return l;
 }

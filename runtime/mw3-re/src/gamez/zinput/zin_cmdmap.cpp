@@ -134,10 +134,11 @@ void map_clear(CmdMap* m, bool callbacks) {
 }
 
 // Mech3.exe 1.2 @ 0x0051beb0
-// FIX (B): button 16 (a pad's right trigger) is bit 28; the original's 16 is
-// none (the field's four bits), every other number wraps as it did.
+// FIX (B): a button's high four bits (16..128) go in bits 28-31; the original
+// keeps four bits (16 is none, 17 is 1). Past 128 is none.
 uint32_t pack(uint32_t key1, uint32_t key2, uint32_t joy, uint32_t mouse) {
-  const uint32_t high = zfix::options().fixed && joy == 16 ? 1u << 28 : 0;
+  if (zfix::options().fixed && joy >= static_cast<uint32_t>(kJoyButtons)) joy = 0;
+  const uint32_t high = zfix::options().fixed ? (joy >> 4 & 0xf) << 28 : 0;
   return high | ((((mouse & 3) << 4 | (joy & 0xf)) << 11 | (key2 & 0x7ff)) << 11 | (key1 & 0x7ff));
 }
 
@@ -195,9 +196,9 @@ void bind_key2(uint32_t key, int32_t cmd) {
 }
 
 // Mech3.exe 1.2 @ 0x0051c0b0
-// FIX (B): the button through pack and joy_field, so 16 keeps its bit 28.
+// FIX (B): the button through pack and joy_field, so 16..128 keep bits 28-31.
 void bind_joy(uint32_t b, int32_t cmd) {
-  const uint32_t kNoJoy = 0xfc3fffff & ~(1u << 28);
+  const uint32_t kNoJoy = 0xfc3fffff & ~(0xfu << 28);
   CmdMap* m = cur();
   if (cmd >= m->count) return;  // ours (#693), as bind_key1
   const uint32_t slot = zfix::options().fixed ? joy_field(pack(0, 0, b, 0)) : b;
