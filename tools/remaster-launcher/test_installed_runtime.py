@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -37,6 +38,333 @@ class InstalledPreparationTests(unittest.TestCase):
         self.assertEqual(descriptor["files"]["resources/stock-headlights.bin"], pin)
         self.assertIn("resources/stock-headlights.bin", descriptor["dependencies"])
         self.assertEqual(descriptor["capabilities"], {"controller-profile": [1], "input-bindings": [1], "vsync": [1]})
+
+    def _synthetic_mw3h(self, width, height, *, magic=b"MW3H", uvs=(0.0, 0.0, 1.0, 1.0), fill=b"\x10\x20\x30\xff"):
+        header = struct.pack("<4sII4f", magic, width, height, *uvs)
+        return header + fill * (width * height)
+
+    def _synthetic_mwfx1(self, records, *, magic=b"MWFX1\0\0\0", declared_count=None):
+        count = len(records) if declared_count is None else declared_count
+        body = b"".join(struct.pack("<4IQ6f", *record) for record in records)
+        return struct.pack("<8sI", magic, count) + body
+
+    def _synthetic_explosion_bundle(self, root):
+        import explosion_resources
+
+        sheet_dir = root / "blast-sheets"
+        sheet_dir.mkdir(parents=True, exist_ok=True)
+        pins = []
+        for index, pin in enumerate(explosion_resources.EXPECTED_PINS):
+            if pin.is_sheet:
+                width, height = 8, pin.rows
+                pixel = bytes((index + 1, 0x20, 0x30, 0xff))
+                data = self._synthetic_mw3h(width, height, fill=pixel)
+                (root / pin.relative).write_bytes(data)
+                pins.append(explosion_resources.ResourcePin(
+                    relative=pin.relative, bytes=len(data),
+                    sha256=hashlib.sha256(data).hexdigest(),
+                    width=width, height=height, rows=pin.rows))
+            else:
+                data = self._synthetic_mwfx1([
+                    (64, 64, 1, 6, 0x1001, 28.0, 2.5, 0.5, 1.0, 0.6, 0.2),
+                    (64, 64, 1, 6, 0x1002, 45.0, 4.0, 0.5, 1.0, 0.8, 0.3),
+                ])
+                (root / pin.relative).write_bytes(data)
+                pins.append(explosion_resources.ResourcePin(
+                    relative=pin.relative, bytes=len(data),
+                    sha256=hashlib.sha256(data).hexdigest()))
+        return tuple(pins)
+
+    def test_mwfx1_minimum_lifetime(self):
+        import explosion_resources
+        def catalog(lifetime):
+            return self._synthetic_mwfx1([
+                (64,64,1,6,0x1001,28.0,2.5,lifetime,1.0,0.6,0.2),
+                (64,64,1,6,0x1002,45.0,4.0,0.5,1.0,0.8,0.3),
+            ])
+        assert explosion_resources.validate_mwfx1(catalog(0.01)) is None
+        with self.assertRaises(ValueError):
+            explosion_resources.validate_mwfx1(catalog(0.009))
+
+    def test_explosion_resources_reviewed_pin_table_contract(self):
+        import explosion_resources
+
+        self.assertEqual(len(explosion_resources.EXPECTED_PINS), 8)
+        sheets = [pin for pin in explosion_resources.EXPECTED_PINS if pin.is_sheet]
+        catalogs = [pin for pin in explosion_resources.EXPECTED_PINS if not pin.is_sheet]
+        self.assertEqual(len(sheets), 7)
+        self.assertEqual(len(catalogs), 1)
+        self.assertEqual(catalogs[0].relative, "stock-effect-lights.bin")
+        self.assertEqual(catalogs[0].bytes, 41724)
+        self.assertEqual(sum(1 for pin in sheets if (pin.width, pin.height, pin.bytes) == (2048, 2048, 16777244)), 6)
+        self.assertEqual(sum(1 for pin in sheets if (pin.width, pin.height, pin.bytes) == (2048, 1024, 8388636)), 1)
+        for pin in explosion_resources.EXPECTED_PINS:
+            self.assertRegex(pin.sha256, r"\A[0-9a-f]{64}\Z")
+            self.assertTrue(pin.staged_relative.startswith("resources/"))
+            if pin.is_sheet:
+                self.assertTrue(pin.relative.startswith("blast-sheets/"))
+
+    def test_explosion_resources_synthetic_validation_and_drift(self):
+        import explosion_resources
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "explosions"
+            pins = self._synthetic_explosion_bundle(root)
+            inputs, staged = explosion_resources.collect_explosion_resources(root, pins=pins)
+            self.assertEqual(len(inputs), 8)
+            self.assertEqual(len(staged), 8)
+            self.assertEqual({name for name, _ in staged}, explosion_resources.STAGED_PATHS)
+
+            # Unexpected member in root or blast-sheets is rejected.
+            extra_root = root / "unexpected.txt"
+            extra_root.write_text("extra\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must contain only"):
+                explosion_resources.collect_explosion_resources(root, pins=pins)
+            extra_root.unlink()
+
+            extra_sheet = root / "blast-sheets/extra.mw3h"
+            extra_sheet.write_bytes(b"extra")
+            with self.assertRaisesRegex(ValueError, "missing or unexpected"):
+                explosion_resources.collect_explosion_resources(root, pins=pins)
+            extra_sheet.unlink()
+
+            # Missing sheet is rejected.
+            dust = root / "blast-sheets/dust_burst.mw3h"
+            saved_dust = dust.read_bytes()
+            dust.unlink()
+            with self.assertRaisesRegex(ValueError, "missing or unexpected"):
+                explosion_resources.collect_explosion_resources(root, pins=pins)
+
+            # Wrong size is rejected before reading file bytes.
+            dust.write_bytes(saved_dust + b"\x00")
+            with patch.object(Path, "open", side_effect=AssertionError("read before size check")), \
+                 self.assertRaisesRegex(ValueError, "size mismatch"):
+                explosion_resources.collect_explosion_resources(root, pins=pins)
+
+            # Wrong SHA-256 hash with matching size is rejected.
+            tampered = bytearray(saved_dust)
+            tampered[-1] ^= 0x01
+            dust.write_bytes(bytes(tampered))
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                explosion_resources.collect_explosion_resources(root, pins=pins)
+            dust.write_bytes(saved_dust)
+
+            # Identity drift during read is rejected.
+            original_identity = explosion_resources._identity
+            calls = {"count": 0}
+            def drifting_identity(path):
+                value = original_identity(path)
+                if path == dust:
+                    calls["count"] += 1
+                    if calls["count"] > 1:
+                        return (value[0], value[1], value[2], value[3] + 1)
+                return value
+            with patch.object(explosion_resources, "_identity", side_effect=drifting_identity), \
+                 self.assertRaisesRegex(ValueError, "changed during read"):
+                explosion_resources.collect_explosion_resources(root, pins=pins)
+
+            # Duplicate file alias (hardlink) is rejected.
+            wisp = root / "blast-sheets/smoke_wisp.mw3h"
+            saved_wisp = wisp.read_bytes()
+            wisp.unlink()
+            os.link(dust, wisp)
+            try:
+                with self.assertRaisesRegex(ValueError, "duplicate file alias"):
+                    explosion_resources.collect_explosion_resources(root, pins=pins)
+            finally:
+                wisp.unlink()
+                wisp.write_bytes(saved_wisp)
+
+            # Corrupt MW3H and MWFX1 payloads fail contract checks even with matching pins.
+            bad_magic = self._synthetic_mw3h(8, 8, magic=b"NOPE")
+            bad_uvs = self._synthetic_mw3h(8, 8, uvs=(0.0, 0.0, 0.5, 1.0))
+            for payload in (bad_magic, bad_uvs, b"short"):
+                with self.subTest(mw3h=payload[:4]), self.assertRaises(ValueError):
+                    explosion_resources.validate_mw3h(payload, 8, 8, 8)
+            no_blast = self._synthetic_mwfx1([(64, 64, 1, 6, 0x1001, 28.0, 2.5, 0.5, 1.0, 0.6, 0.2)])
+            dup_key = self._synthetic_mwfx1([
+                (64, 64, 1, 6, 0x1001, 45.0, 4.0, 0.5, 1.0, 0.8, 0.3),
+                (64, 64, 1, 6, 0x1001, 45.0, 4.0, 0.5, 1.0, 0.8, 0.3),
+            ])
+            bad_fx_magic = self._synthetic_mwfx1(
+                [(64, 64, 1, 6, 0x1001, 45.0, 4.0, 0.5, 1.0, 0.8, 0.3)], magic=b"MWFX2\0\0\0")
+            for payload in (no_blast, dup_key, bad_fx_magic, no_blast[:-1], no_blast + b"\x00"):
+                with self.assertRaises(ValueError):
+                    explosion_resources.validate_mwfx1(payload)
+
+    def test_enhanced_explosions_capability_metadata_and_version_pin(self):
+        import explosion_resources
+        import stage_mw3_re_runtime as producer
+
+        self.assertEqual(producer._runtime_version("1.2.3"), "1.2.3")
+        for bad in ("", "1.2", "1.2.3\n", "1.2.3-preview", "v1.2.3", "1.2.3 ", "\u0661.\u0662.\u0663",
+                    "1.0.073", "2147483648.0.1"):
+            with self.subTest(bad_version=bad), self.assertRaisesRegex(ValueError, "numeric runtime version"):
+                producer._runtime_version(bad)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle_dir = root / "explosions"
+            pins = self._synthetic_explosion_bundle(bundle_dir)
+            _, explosion_generated = explosion_resources.collect_explosion_resources(bundle_dir, pins=pins)
+            generated = (
+                ("resources/stock-headlights.bin", b"MWHDLT1\0fixture"),
+                *explosion_generated,
+                ("metadata/runtime-version.txt", b"1.2.3"),
+            )
+            capable_exe = root / "mw3.exe"
+            capable_exe.write_bytes(b"MZ\0--cc-enhanced-explosions\0--cc-blast-sheets\0")
+            older_exe = root / "mw3-old.exe"
+            older_exe.write_bytes(b"MZ\0--cc-missile-exhaust\0")
+
+            repo = Path(__file__).resolve().parents[2]
+            caps = producer._source_capabilities(repo, executable=capable_exe, generated_files=generated)
+            self.assertIn(("enhanced-explosions", (1,)), caps)
+            # Older binary or incomplete bundle must not declare enhanced-explosions.
+            self.assertNotIn(("enhanced-explosions", (1,)),
+                             producer._source_capabilities(repo, executable=older_exe, generated_files=generated))
+            self.assertNotIn(("enhanced-explosions", (1,)),
+                             producer._source_capabilities(repo, executable=capable_exe, generated_files=generated[:-2]))
+
+            # Removing any single source link drops enhanced-explosions.
+            fake = root / "fake-source"
+            source_files = {
+                "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp": (
+                    '"--cc-enhanced-explosions"\na.cc_assets.enhanced_explosions_catalog =\n'
+                    '"--cc-blast-sheets"\na.cc_assets.blast_sheets =\n'
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp": (
+                    "config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;\n"
+                    "config.blast_sheets = assets.blast_sheets;\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/renderer/blast_sheet_images.hpp": (
+                    "load_blast_sheet_images(\n"
+                ),
+                "runtime/mw3-re/src/platform/blast_sheets.h": "kBlastSheets[\n",
+            }
+            for relative, text in source_files.items():
+                path = fake / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            self.assertIn(("enhanced-explosions", (1,)),
+                          producer._source_capabilities(fake, executable=capable_exe, generated_files=generated))
+            for relative, text in source_files.items():
+                path = fake / relative
+                for marker in text.splitlines():
+                    with self.subTest(file=relative, missing=marker):
+                        path.write_text(text.replace(marker, ""), encoding="utf-8")
+                        self.assertNotIn(("enhanced-explosions", (1,)),
+                                         producer._source_capabilities(fake, executable=capable_exe,
+                                                                       generated_files=generated))
+                        path.write_text(text, encoding="utf-8")
+
+            # Metadata, pins and descriptor include all explosion resources and version pin.
+            components = [dict(name="fixture", version="1", source="authored", notices=["LICENSE.txt"])]
+            metadata, build_id = producer._metadata([], components, "a" * 40, "fixture", "b" * 64,
+                                                    generated_files=generated)
+            witness = json.loads(dict(metadata)["metadata/build-observation.json"])
+            all_pins = producer._pins([], (*metadata, *generated))
+            descriptor = json.loads(producer._descriptor(all_pins, "a" * 40, "fixture", build_id, capabilities=caps))
+            self.assertEqual(descriptor["capabilities"]["enhanced-explosions"], [1])
+            self.assertEqual(all_pins["metadata/runtime-version.txt"],
+                             dict(bytes=5, sha256=hashlib.sha256(b"1.2.3").hexdigest()))
+            for relative, data in generated:
+                expected_pin = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                self.assertEqual(witness["artifacts"][relative], expected_pin)
+                self.assertEqual(descriptor["files"][relative], expected_pin)
+                self.assertIn(relative, descriptor["dependencies"])
+
+    def test_weather_capabilities_require_parser_renderer_and_executable_support(self):
+        import stage_mw3_re_runtime as producer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            both_exe = root / "mw3-weather.exe"
+            both_exe.write_bytes(b"MZ\0--cc-world-rain\0--cc-canopy-drops\0")
+            rain_only_exe = root / "mw3-rain-only.exe"
+            rain_only_exe.write_bytes(b"MZ\0--cc-world-rain\0")
+            canopy_only_exe = root / "mw3-canopy-only.exe"
+            canopy_only_exe.write_bytes(b"MZ\0--cc-canopy-drops\0")
+            older_exe = root / "mw3-old.exe"
+            older_exe.write_bytes(b"MZ\0--cc-missile-exhaust\0")
+
+            repo = Path(__file__).resolve().parents[2]
+            # Without an executable, weather capabilities are never declared.
+            no_exe_caps = producer._source_capabilities(repo)
+            self.assertNotIn(("world-rain", (1,)), no_exe_caps)
+            self.assertNotIn(("canopy-drops", (1,)), no_exe_caps)
+
+            # Supported executable against current source declares both v1 capabilities.
+            full_caps = producer._source_capabilities(repo, executable=both_exe)
+            self.assertIn(("world-rain", (1,)), full_caps)
+            self.assertIn(("canopy-drops", (1,)), full_caps)
+
+            # Partial executable support declares only the supported capability.
+            rain_caps = producer._source_capabilities(repo, executable=rain_only_exe)
+            self.assertIn(("world-rain", (1,)), rain_caps)
+            self.assertNotIn(("canopy-drops", (1,)), rain_caps)
+
+            canopy_caps = producer._source_capabilities(repo, executable=canopy_only_exe)
+            self.assertNotIn(("world-rain", (1,)), canopy_caps)
+            self.assertIn(("canopy-drops", (1,)), canopy_caps)
+
+            old_caps = producer._source_capabilities(repo, executable=older_exe)
+            self.assertNotIn(("world-rain", (1,)), old_caps)
+            self.assertNotIn(("canopy-drops", (1,)), old_caps)
+
+            # Removing any single parser or renderer marker drops only that capability.
+            fake = root / "fake-weather-source"
+            source_files = {
+                "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp": (
+                    '"--cc-world-rain"\n'
+                    "a.cc_assets.world_rain =\n"
+                    '"--cc-canopy-drops"\n'
+                    "a.cc_assets.canopy_drops =\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp": (
+                    "config.world_rain = assets.world_rain_explicit && assets.world_rain;\n"
+                    "config.canopy_drops = config.world_rain && assets.canopy_drops;\n"
+                ),
+            }
+            for relative, text in source_files.items():
+                path = fake / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            self.assertIn(("world-rain", (1,)),
+                          producer._source_capabilities(fake, executable=both_exe))
+            self.assertIn(("canopy-drops", (1,)),
+                          producer._source_capabilities(fake, executable=both_exe))
+
+            rain_markers = (
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", '"--cc-world-rain"'),
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", "a.cc_assets.world_rain ="),
+                ("runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp",
+                 "config.world_rain = assets.world_rain_explicit && assets.world_rain;"),
+            )
+            for relative, marker in rain_markers:
+                path = fake / relative
+                with self.subTest(capability="world-rain", file=relative, missing=marker):
+                    path.write_text(source_files[relative].replace(marker, ""), encoding="utf-8")
+                    caps = producer._source_capabilities(fake, executable=both_exe)
+                    self.assertNotIn(("world-rain", (1,)), caps)
+                    self.assertIn(("canopy-drops", (1,)), caps)
+                    path.write_text(source_files[relative], encoding="utf-8")
+
+            canopy_markers = (
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", '"--cc-canopy-drops"'),
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", "a.cc_assets.canopy_drops ="),
+                ("runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp",
+                 "config.canopy_drops = config.world_rain && assets.canopy_drops;"),
+            )
+            for relative, marker in canopy_markers:
+                path = fake / relative
+                with self.subTest(capability="canopy-drops", file=relative, missing=marker):
+                    path.write_text(source_files[relative].replace(marker, ""), encoding="utf-8")
+                    caps = producer._source_capabilities(fake, executable=both_exe)
+                    self.assertIn(("world-rain", (1,)), caps)
+                    self.assertNotIn(("canopy-drops", (1,)), caps)
+                    path.write_text(source_files[relative], encoding="utf-8")
 
     def test_vendored_components_match_the_source_tree(self):
         import stage_mw3_re_runtime as producer
@@ -1221,9 +1549,10 @@ def native_recipe_tests(inputs):
         def test_recipe_destinations_and_cpu_are_rejected_before_mutation(self):
             from argparse import Namespace
             arguments = dict(self.paths, vs=Path(inputs.vs), commit="a" * 40, jobs=1,
+                             runtime_version="1.2.3",
                              build=self.root / "never-built", output=self.root / "never-staged")
             for name in ("sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "vulkan_headers", "ttf_notices",
-                         "freetype"):
+                         "freetype", "explosion_resources"):
                 directory = self.root / ("path-" + name)
                 directory.mkdir()
                 arguments[name] = directory
@@ -1236,8 +1565,12 @@ def native_recipe_tests(inputs):
             existing = self.root / "existing-destination"
             existing.mkdir()
             for changes, reason in ((dict(jobs=0), "CPU budget"), (dict(jobs=9), "CPU budget"),
+                                    (dict(runtime_version="1.2.3\n"), "numeric runtime version"),
+                                    (dict(runtime_version="1.2.3-preview"), "numeric runtime version"),
+                                    (dict(explosion_resources=arguments["source"] / "runtime"), "outside the source"),
                                     (dict(build=existing), "already exists"),
                                     (dict(output=arguments["source"] / "owned-stage-must-not-exist"), "overlaps"),
+                                    (dict(output=arguments["explosion_resources"] / "nested"), "overlaps"),
                                     (dict(output=arguments["build"] / "nested"), "overlap")):
                 candidate = {key: str(value) if isinstance(value, Path) else value
                              for key, value in dict(arguments, **changes).items()}

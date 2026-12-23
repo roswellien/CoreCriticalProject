@@ -123,6 +123,8 @@ internal sealed class JsonFieldWriter
 
     public void WriteTo(string path) => File.WriteAllBytes(path, originalBytes);
 
+    public byte[] Bytes => originalBytes;
+
     /// <summary>
     /// Builds and validates a new snapshot for <paramref name="currentModel"/>, or returns null
     /// when there are no semantic changes to write.

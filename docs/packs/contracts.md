@@ -11,8 +11,8 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.5 | What the runtime says it found | Launcher, Mod Studio |
-| [4. Visual binding rules](#4-visual-binding-rules) | 1.5 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
+| [3. Runtime content report](#3-runtime-content-report) | 1.7 | What the runtime says it found | Launcher, Mod Studio |
+| [4. Visual binding rules](#4-visual-binding-rules) | 1.6 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
 A version of 1.x means the contract is fixed enough to build against. It does not mean
@@ -24,7 +24,8 @@ registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime
 ordered `HudArtworkSelection` through `SdlScreen2D` to `GpuHud` in `core-critical` mode,
 and emits the contextual `hud` section and UI binding fields in `--content-report`.
 A native c1m1 run drew two packs' `compass/frame` and `heat/meter` this way (issue 899).
-Layout and data-only elements are not built.
+Piece layout is defined by contract 4 version 1.6 (registry version 2) and report 1.6,
+but nothing reads, checks, reports or draws it yet. Data-only elements are not defined.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.4. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
@@ -78,6 +79,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `pack-visuals-line-invalid` | A line of `visuals.txt` that is not blank or a comment is not `pack=<pack id>`, or the file cannot be read | warning | Runtime |
 | `visual-skin-lod-fallback` | A selected named skin has only one winning LOD; its file serves the other LOD too | warning | Runtime |
 | `visual-skin-name-replaced` | A skin's report name needs a safe replacement for display | warning | Runtime |
+| `mod-mission-name-omitted` | The report cannot show a mission's name, so it does not list the mission; what the game loads does not change | warning | Runtime |
 | `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
 | `cockpit-screen-slot-repeated` | A cockpit's `marks` file names one material for two screen slots; the first slot is kept and the cockpit loads | warning | Runtime |
 | `cockpit-load-failed` | An HD cockpit's files fail to load, its marks are bad or name a material the mesh lacks, or its mesh version can't be a cockpit; the mech shows its native cockpit | warning | Runtime |
@@ -94,6 +96,11 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `hud-slot-unavailable` | Native image is absent; draw nothing | warning | Draw lookup, later |
 | `hud-mode-original` | Selected HUD records are inactive in original mode | warning | Resolver, later |
 | `hud-state-bands-indistinct` | Shared status light artwork obscures state bands | error | Author review |
+| `hud-piece-unknown` | A piece name is outside the catalogue or reserved | error | Pack check |
+| `hud-piece-duplicate` | A pack lays out one piece more than once | error | Pack check |
+| `hud-piece-shadowed` | An earlier valid piece record wins this piece | warning | Resolver, later |
+| `hud-piece-unsupported` | This release cannot transform the piece; it draws natively | warning | Resolver, later |
+| `hud-state-colors-indistinct` | A piece tint makes two state colours look alike | error | Author review |
 
 A new pack check rule gets a new code here, a broken example pack named for it, and a
 line in the examples' `expected.json`. The HUD byte limits use temporary unit-test packs
@@ -540,10 +547,10 @@ Both install the same folder tree; the container is only how the files travel.
   that runtime's version and cannot say what the launcher itself can install. So the entry's
   `minimum_runtime_version` must also be higher than every legacy runtime version ever
   published; store-container packs are then offered to bundled-runtime installs only.
-- Today `tools/remaster-launcher/build_environment_packs.py --container store` and
-  `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack) write
-  the store container, and the builder's default is still `zip`. The lighting repackager
-  follows in [issue 836](https://github.com/roswellien/CoreCriticalProject/issues/836).
+- Today `tools/remaster-launcher/build_environment_packs.py --container store`,
+  `tools/remaster-launcher/repackage_environment_lighting.py --container store` and
+  `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack)
+  write the store container. Both `--container` options still default to `zip`.
 
 ### Settled questions
 
@@ -589,6 +596,9 @@ there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 wi
 and the contextual pre-draw `hud` object. Reader behavior and the remaining reader
 work are stated in the status above.
 
+Report 1.6 adds the optional `hud.pieces` rows for piece layout. Nothing emits them
+yet; report 1.0 to 1.4 documents remain valid without them.
+
 Contract 3 version 1.5 clarifies the legacy asset boundary without changing the report document
 version. The library may contain schema 1 and 2 asset packs beside schema 3 packs.
 A well-formed JSON manifest that explicitly declares integer `schema_version: 1` or
@@ -602,6 +612,12 @@ prove runtime acceptance or a draw. Their schema 1/2 launch-planner arguments ar
 When an older runtime reports a schema 3 rejection for an installed legacy pack, the
 launcher keeps this legacy presentation. Schema 3 packs and player mods still use the
 report's acceptance and problems.
+
+Contract 3 version 1.7 defines which missions a source lists, under
+[Missions](#missions). It adds no field and changes neither the schema nor
+`report_version`, so there is no report 1.7 document form. The runtime does not follow
+this rule yet: it lists campaign missions only, and does not check their scripts or
+mission files.
 
 ### What it holds
 
@@ -630,6 +646,75 @@ report's acceptance and problems.
   - `ticked_for`: the entries it is on for;
   - `problems`.
 - `problems`: those that belong to no one source.
+
+#### Missions
+
+Each item in `adds.missions` is named `<world>/<n>`. A source's missions come from its
+campaigns or, when those supply none, from its own worlds.
+
+**Campaign missions.** Within a source, the first campaign file that loads with a given id,
+compared without case, holds that id, even if one of its missions fails below. A later file
+with the same id is left out. A campaign is complete when its file loads, it holds its id,
+and every one of its missions has all three of these, as a start requires:
+
+- its world: one of the game's own, or one with a valid `world=` row, and with its world file
+  (`zbd/<world>/gamez.zbd`, or another form of it the runtime accepts). A `world=` row is
+  valid when its name is allowed, is not one of the game's own and has its world file in the
+  source that declares it. A world file alone, with no valid row, does not make a world;
+- its world's build script: `<world>.gs` as a loose file, or a name in the first
+  `interp.zbd` a start would use. The game's own worlds need no check;
+- its mission file: `zbd/<world>/readerm<n>` as `.zbd`, `.zbd.entries` or `.zip`.
+
+These rows and files may come from any enabled source, and the files also from the game. A
+source that is not on is also checked against its own rows and files.
+
+An incomplete campaign is left out whole, even when only one mission is missing something.
+It is listed with `used: false`, supplies no missions, and gives the source a
+`mod-campaign-invalid` error. For a missing world, script or mission file, its display-safe
+message names the first such mission and what it lacks, for example
+`Mission 2 of world my-map has no mission file.` If that mission's name cannot be reported
+(see below), or its world name contains `:`, `/` or `\`, the message leaves the world out:
+`Mission 2 of a campaign has no mission file.` The source's other complete campaigns stay in
+use.
+
+**Standalone missions.** Only when a source has no complete campaign, it also lists the
+missions of each world with a valid `world=` row of its own. For this list:
+
+- `<world>.gs` must be a loose regular file at the same gameplay root. A world scripted only
+  in `interp.zbd` can still play, but its missions are not listed;
+- each mission is a regular file `zbd/<world>/readerm<n>.zbd` in that source, matched whatever
+  its case, where `<n>` is 1 to 99 in ASCII digits with no leading zero.
+
+**One item per mission.** A source lists each `<world>/<n>` once, however many campaigns or
+worlds name it. It has `used: true` when any complete campaign or the standalone list
+supplies it, and `used: false` when only incomplete campaigns name it. For example, a
+source's only campaign names `my-map/1` and `my-map/2`, and the second has no mission file.
+The campaign is left out, but if `my-map` qualifies for the standalone list, `my-map/1` has
+`used: true` and `my-map/2` has `used: false`. As for every item, `used` is false when the
+whole source is left out.
+
+**Names that cannot be reported.** Some mission names do not fit this report. The whole
+`<world>/<n>` must be valid UTF-8, at most 80 characters, and pass the launcher's
+display-safety rules. For example, `arena+/1` fails: after `+`, the launcher reads `/1` as an
+absolute path. The runtime checks the full name before adding an item, for campaign and
+standalone missions alike:
+
+- it leaves the item out. It never shortens, replaces or escapes the name, because two
+  missions could then share one;
+- the source gets one `mod-mission-name-omitted` warning, without the optional `file` field. Its
+  message gives only the number of different missions left out, never a name, for example
+  `Missions not listed because their names cannot be shown, 2 in total.`;
+- nothing else changes. The missions still count when judging a campaign and when deciding
+  whether to use the standalone list, and `used` values, visual targets and what the game
+  loads stay the same. Other items and other sources are reported as usual.
+
+**Shared world names.** Two sources that declare the same new world both list it. The
+standalone rule applies to each source on its own, so a source with a complete campaign lists
+only its campaign missions, while the other may list the world's standalone ones. This report
+does not choose between them; a start keeps the first one mounted. A reader that offers such
+a mission must not assume whose copy will play.
+
+#### Visual items
 
 For report 1.3, every UI binding has a distinct item name `game:mw3/ui/<index>`.
 `index` is its zero-based position in the manifest's `visuals` array, from 0 to 511.
@@ -756,6 +841,36 @@ Do not invent keys for legacy draws outside this catalogue. Each row has:
   `winner`. The row's state is `legacy`. These two winner fields are mutually exclusive.
   Omit both for native fallback or native absence.
 
+**Piece layout rows.** From version 1.6, `hud` may also have `pieces`: the catalogue
+piece names found in named version 2 records, sorted by name, at most 8. A report
+with no version 2 record omits `pieces`. Each row has:
+
+- `key`: the piece name; `name`: `hud/piece/<key>`.
+- `state`: `inventory`, `original`, `selected`, `unsupported` or `native`. `inventory` is a row
+  without context. `original` is a row in original mode. `selected` means a winner is
+  chosen and the release transforms the piece. `unsupported` means a winner is chosen
+  but the release does not transform that piece (`hud-piece-unsupported`); the piece
+  draws natively. `native` means no candidate can win, because none is both
+  selected and valid; the piece draws natively.
+- `candidates`: as for artwork rows, with the same fields, order and `reason`
+  precedence. `shadowed` means an earlier valid selected record wins this piece.
+- `winner`: `pack_id` and `binding` of the winning record, one of the row's candidates.
+  A piece record has no images, so the winner is known before any draw. Rows in
+  `selected` and `unsupported` state must have it; rows in `inventory`, `original` and
+  `native` state must omit it.
+
+The report producer must group candidates from all packs into one row per key and emit
+rows in strictly increasing key order. The schema subset checks the row shape, that only
+`selected` and `unsupported` rows carry a `winner`, and that a row with a `winner` has
+at least one candidate. Typed report validators must also reject duplicate keys even
+when candidates differ, out-of-order rows, any name other than `hud/piece/<key>` for
+that row, a `selected` or `unsupported` row without a `winner`, and a `winner` that is
+not one of the row's candidates. For example,
+a row with key `heat` and name `hud/piece/compass` is invalid.
+
+Emit `hud-piece-shadowed` for each shadowed record and `hud-piece-unsupported` for an
+unsupported winner.
+
 If `needs_gameplay: true` and this pack's gameplay payload would not be mounted for
 `context.entry` (the pack is not ticked for that entry and does not own it as a
 campaign entry), `selected` must be false. A valid candidate then has `reason: not-selected`, even if its
@@ -842,7 +957,9 @@ the native image.
   several gigabytes would make the report too slow to show each time the launcher
   asks. The file table check therefore does not find a change of content that keeps
   the file's size. The command does read `mod.txt` and campaign files, to list what a
-  source adds, and may find problems in them, but does not verify their hashes. It does not decode
+  source adds, and may find problems in them, but does not verify their hashes. From version
+  1.7 it may also read the list of names in `interp.zbd`, to find a campaign world's build
+  script, but not the scripts themselves. It does not decode
   meshes or textures. A file that fails to decode is found when it is first needed, falls
   back to the base model or texture, and is named in the log with the same problem form.
 
@@ -1096,8 +1213,8 @@ There are only 98 distinct names in this version. A name must occur at most once
 pack, even if records point to different images. Array order does not set priority.
 
 Reject repeated JSON keys and non-JSON numbers, as for the manifest. Unknown fields
-are errors at every level. `pieces` and `elements` are reserved and rejected, even
-when empty. They are not usable features. Duplicate names, registry byte limits and
+are errors at every level. In version 1, `pieces` and `elements` are reserved and
+rejected, even when empty. They are not usable features. Duplicate names, registry byte limits and
 resource checks are required of the typed checker; JSON Schema does not check them all.
 The image pattern rejects absolute paths, empty or dot path parts, trailing dots/spaces,
 Windows device names, backslashes, forbidden punctuation, ASCII controls and DEL. The filename
@@ -1297,6 +1414,120 @@ metres-per-pixel calibration must stay together, beyond this named HUD artwork c
 | `waypoint/dock-arrow/right` | `hud_mfbarrow_right` |
 | `waypoint/dock-arrow/up` | `hud_mfbarrow_up` |
 | `waypoint/dock-arrow/down` | `hud_mfbarrow_down` |
+
+### Named HUD layout (registry version 2)
+
+Registry version 2 adds piece layout to named artwork. It follows
+[hud-registry-v2.schema.json](schemas/hud-registry-v2.schema.json). The binding,
+profile name, byte limit, JSON rules and file-table rules of the
+[Named HUD registry](#named-hud-registry) are unchanged. Only these differ:
+
+- `schema_version` is `2`. `profile` stays `modular-hud-v1`.
+- `artwork` is optional. When present it has 1 to 98 records with exactly the
+  version 1 meaning and checks.
+- `pieces` is optional. When present it has 1 to 8 records, one per piece from the
+  [piece catalogue](#hud-piece-catalogue).
+- At least one of `artwork` and `pieces` is present.
+- `elements` stays reserved and rejected, even when empty.
+
+A version 2 reader keeps reading version 1 registries with their artwork-only
+meaning. A version 1 reader rejects a version 2 registry with
+`hud-registry-unsupported`, so the whole registry, artwork included, is left out on an
+older release. A pack that uses `pieces` must therefore set `min_engine_version` to the
+first release that reads version 2. That release number is not assigned here.
+
+Each piece record has `name` and at least one of the layout fields below. Unknown
+fields are `hud-registry-invalid`. So are a record with only `name`, a record with
+`hide` and another layout field, a `scale` that is not a whole number of sixteenths,
+and a registry with neither `artwork` nor `pieces`. JSON Schema cannot express these
+four rules in the subset the pack check reads, so the typed checker must enforce them,
+with the duplicate-name rules.
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `name` | A catalogue piece name | The piece the record lays out. |
+| `hide` | `true` | Draw nothing for the piece. A record with `hide` has no other layout field. |
+| `offset` | `[x, y]`, integers from -640 to 640 | Move the piece by this many native HUD pixels. |
+| `anchor_x` | `left`, `center` or `right` | The screen edge the piece keeps its distance from on a wider screen. |
+| `anchor_y` | `top` or `bottom` | The same, vertically. |
+| `scale` | A number from 0.5 to 2, a whole number of sixteenths | Uniform size about the piece's pivot. |
+| `tint` | `#rrggbb`, lowercase hex | Multiply the colour of everything the piece draws. `#ffffff` changes nothing. |
+
+**Units and order.** Native HUD pixels are the units of `hud.zrd`. On a screen wider
+or taller than 640x480 the native any-resolution layout shifts each position by its
+anchor: by the extra width for `right`, half of it for `center`, by the extra height
+for `bottom`, and not at all for `left` and `top` (`hud_anchor`). Every key a catalogue
+piece reads has one native anchor, listed in the catalogue.
+
+The runtime starts from the piece's effective native layout, including an enabled
+mod's `hud.zrd`, as the 640x480 reference positions before any anchor shift. It then
+applies, in this order: the scale about the pivot, the offset, and the anchor shift of
+`anchor_x` and `anchor_y`. Omitted fields keep the native value: scale 1, no offset,
+and the piece's native anchor. At exactly 640x480 every anchor gives the same place.
+
+**What a transform covers.** Everything the piece draws moves, scales, tints and hides
+together: its artwork, text, bars, boxes, lines and clips. Labels and bars that the
+native code places relative to a frame stay where the native code puts them relative
+to that frame. Text is drawn at the output density after scaling, not stretched.
+
+**What a transform never changes.** Layout is presentation only. It is applied to the
+piece's drawing after the native HUD has updated, and is never fed back into native
+positions, layout relationships, hit tests, timers or any game state. A hidden piece
+keeps updating: its timers run, its sounds play and its state changes exactly as when
+it is drawn. Native draw order between pieces is unchanged. A pack cannot change
+which data a piece shows, its colour states or when it appears; for example
+`jump-fuel` still draws only for a mech with jump jets. Drawing that falls outside the
+screen after a transform is clipped. The runtime does not reject an offset because it
+moves a piece off screen; keeping the piece visible is the author's check.
+
+**Tint and state colours.** Several pieces show state by colour, for example weapon
+rows. A tint multiplies those colours too, so a strong tint can make two states look
+alike. Keeping every state distinguishable is an author and reviewer check,
+`hud-state-colors-indistinct`, like the status light rule. A tool cannot judge it.
+Per-role colours are not part of this version.
+
+**Combining packs.** Resolve each piece name separately, in the selected pack order
+of [Combining named and legacy artwork](#combining-named-and-legacy-artwork). The first
+selected, eligible, valid record for a piece wins the whole record; a later pack's
+record for the same piece is `hud-piece-shadowed` and is not merged field by field. A
+pack defines a piece at most once (`hud-piece-duplicate`). Standalone legacy inputs
+have no pieces. Layout and artwork resolve independently: one pack's layout for
+`heat` can apply to another pack's `heat/meter` artwork.
+
+**Original mode** applies no layout. Selected valid records are inactive with
+`hud-mode-original`, as for artwork.
+
+**Release support.** A release transforms a piece only when every path that draws
+the piece can be transformed, including damage static, power down and death. A
+release that reads version 2 but cannot yet transform a catalogue piece ignores that
+piece's winning record with `hud-piece-unsupported` and draws the piece natively. It
+still uses the rest of the registry. The release's runtime descriptor names the
+pieces it transforms; that descriptor field is defined by the task that first
+implements layout.
+
+### HUD piece catalogue
+
+Only these piece names are usable in version 2. Names are case sensitive. The pivot is
+the top-left corner of the named native layout position, which the native code reads
+from the named `hud.zrd` block and key.
+
+| Piece | Draws | Pivot (`hud.zrd` block and key) | Native anchor |
+| --- | --- | --- | --- |
+| `compass` | Heading tape and frame | `COMPASS`, `frame` | center, top |
+| `speed` | Speed frame, throttle bar and speed text | `GAUGES`, `speed_frame` | right, top |
+| `heat` | Heat bar, meter, forecast arrow and label | `GAUGES`, `heat_bar` | left, top |
+| `coolant` | Coolant frame, bar and label | `GAUGES`, `coolant_frame` | left, top |
+| `jump-fuel` | Jump fuel frame and bar | `GAUGES`, `fuel_frame` | right, top |
+| `timer` | Mission time text | `TIMER`, `position` | right, top |
+| `weapons` | Weapon rows, recycle, ammo, lights and group bracket | `WEAPONS`, `position` | right, top |
+| `equipment` | Equipment names, lights and AMS ammo | `EQUIPMENT`, `position` | right, top |
+
+These names are reserved for later versions and rejected now with `hud-piece-unknown`:
+`radar`, `reticle`, `zoom`, `mfd`, `target`, `target-markers`, `objectives`,
+`messages`, `waypoint-markers`, `command-panel` and `chat`. When a later version admits
+them, it follows the owner's 2026-12-13 decisions in [hud-design.md](hud-design.md): the
+reticle, zoom window and markers keep their native point and may only be sized, tinted
+and hidden, and the radar transforms only as its complete drawing.
 
 ## 5. Feed format
 

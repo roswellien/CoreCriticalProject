@@ -204,6 +204,10 @@ class FrameRenderer : public platform::Render3D {
   virtual void prepare_menu_ripple() {}
   virtual void apply_menu_ripple(const MenuRipplePass &) {}
   virtual void prepare_canvas_textures(const std::vector<int32_t> &) {}
+  virtual void prepare_hud_textures(const std::vector<int32_t> &handles) {
+    prepare_canvas_textures(handles);
+  }
+
   // Every frame renderer knows its viewport, so it always returns true.
   bool viewport(int* x, int* y, int* w, int* h) const override = 0;
   virtual void set_shape(const FrameShape* shape) = 0;
