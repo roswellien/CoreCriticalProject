@@ -613,6 +613,11 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
                                      b"prepared_.batch_headlight_socket(context, batch, ancestry)")
             and _file_contains_bytes(binding, b"PreparedModels::batch_headlight_socket(")):
         caps.append(("mech-headlights", (2,)))
+    scenery_reader = source / "runtime/mw3-re/src/frontend/core_critical/scenery_packs.hpp"
+    if (_file_contains_bytes(main_source, b"--cc-scenery-pack")
+            and _file_contains_bytes(renderer_source, b"scenery_packs_.load(assets.scenery_packs)")
+            and _file_contains_bytes(scenery_reader, b"prepared-scenery-v1")):
+        caps.append(("scenery-replacements", (1,)))
     environment_reader = source / "runtime/mw3-re/src/platform/prepared_environment.inc"
     if (_file_contains_bytes(environment_reader, b"MW34-c1-height-stream-v1")
             and _file_contains_bytes(renderer_source, b"void select_terrain_cell(")):

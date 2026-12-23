@@ -112,7 +112,8 @@ struct GroundFixture {
   }
   std::size_t append(std::size_t count) { auto p = bytes.size(); bytes.resize(p + count); return p; }
   explicit GroundFixture(std::uint32_t corners = 3, bool normals = false,
-                         std::uint32_t polygons = 1, bool reverse_first = false) {
+                         std::uint32_t polygons = 1, bool reverse_first = false,
+                         bool shared_model = false) {
     append(0x24);
     put<std::uint32_t>(0, 0x02971222); put<std::uint32_t>(4, 27);
     put<std::int32_t>(8, 1); put<std::int32_t>(12, std::int32_t(bytes.size()));
@@ -160,22 +161,35 @@ struct GroundFixture {
       }
       append(corners * 12); // Colours do not enter the UV identity.
     }
-    put<std::int32_t>(24, 2); put<std::int32_t>(28, -1);
+    const std::int32_t node_count = shared_model ? 3 : 2;
+    put<std::int32_t>(24, node_count); put<std::int32_t>(28, -1);
     put<std::int32_t>(32, std::int32_t(bytes.size()));
-    nodes = append(2 * 0xd4);
+    nodes = append(node_count * 0xd4);
     std::memcpy(bytes.data() + nodes, "authored_world", 15);
     std::memcpy(bytes.data() + nodes + 0xd4, "authored_ground", 16);
     put<std::int32_t>(nodes + 0x34, 2); put<std::int32_t>(nodes + 0x3c, -1);
     put<std::int32_t>(nodes + 0xd4 + 0x34, 5);
     put<std::uint32_t>(nodes + 0xd0, zcls::kNodeLive);
     put<std::uint32_t>(nodes + 0xd4 + 0xd0, zcls::kNodeLive);
+    if (shared_model) {
+      const auto second = nodes + 2 * 0xd4;
+      std::memcpy(bytes.data() + second, "authored_second", 16);
+      put<std::int32_t>(second + 0x34, 5);
+      put<std::uint32_t>(second + 0xd0, zcls::kNodeLive);
+    }
     world = append(0xbc);
     put<float>(world + 0x24, 1000); put<float>(world + 0x28, 100);
     put<std::int32_t>(world + 0x88, 1); put<std::int32_t>(world + 0x8c, 1);
-    partition = append(0x48); put<std::int16_t>(partition + 0x3a, 1);
-    auto member = append(4); put<std::uint32_t>(member, 1);
-    auto object = append(0x90);
-    for (int i = 0; i < 4; ++i) put<float>(object + 0x30 + i * 20, 1);
+    partition = append(0x48);
+    put<std::int16_t>(partition + 0x3a, static_cast<std::int16_t>(node_count - 1));
+    for (std::int32_t slot = 1; slot < node_count; ++slot) {
+      auto member = append(4);
+      put<std::uint32_t>(member, static_cast<std::uint32_t>(slot));
+    }
+    for (std::int32_t slot = 1; slot < node_count; ++slot) {
+      auto object = append(0x90);
+      for (int i = 0; i < 4; ++i) put<float>(object + 0x30 + i * 20, 1);
+    }
   }
   zcls::ZbdSourceRequest request() const {
     platform::integrity::Sha256 hash; hash.update(bytes.data(), bytes.size());
@@ -291,6 +305,28 @@ TEST(bounded_world_source_strict_authored_identity_and_membership) {
   }
   EXPECT(proof.partitions.size() == 1 && proof.partitions[0].nodes == std::vector<std::uint32_t>{1});
   EXPECT(cc_mw3_re::native_mesh_uv_hash(*m) == authored_ground_uv_hash());
+}
+
+TEST(bounded_world_source_observes_shared_model_nodes_independently) {
+  GroundFixture fixture(3, false, 1, false, true);
+  zcls::ZbdReadContext proof(zcls::ZbdReadMode::StrictExport);
+  proof.expected = fixture.request();
+  proof.expected.observed_nodes = {0, 1, 2, 999};
+  GroundFixtureScope scope(fixture, true);
+  EXPECT(zcls::read_zbd(proof.expected.member.c_str(), &proof) == 0);
+  EXPECT(!proof.failed);
+  if (proof.failed) return;
+  auto* first = zcls::node_at(1);
+  auto* second = zcls::node_at(2);
+  const auto epoch = zcls::world_source_epoch();
+  EXPECT(first != second && first->model && first->model == second->model);
+  EXPECT(first->world_node_proof.epoch == epoch && first->world_node_proof.index == 1);
+  EXPECT(second->world_node_proof.epoch == epoch && second->world_node_proof.index == 2);
+  EXPECT(first->world_node_proof.model_slot == 0 && second->world_node_proof.model_slot == 0);
+  EXPECT(first->world_node_proof.model == first->model && second->world_node_proof.model == second->model);
+  EXPECT(zcls::node_at(0)->world_node_proof.epoch == 0);
+  EXPECT(zcls::node_set_model(first, nullptr) == 0);
+  EXPECT(first->world_node_proof.epoch == 0 && second->world_node_proof.epoch == epoch);
 }
 
 TEST(bounded_world_source_observation_preserves_legacy_failed_read_results) {
