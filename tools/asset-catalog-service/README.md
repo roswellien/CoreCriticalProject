@@ -1,32 +1,54 @@
 # Asset catalog service
 
-Source for the `core-critical-asset-catalog` Cloudflare Worker
-(`https://core-critical-asset-catalog.jcblackwell84.workers.dev`). It serves:
+Source for the `core-critical-asset-catalog` Cloudflare Worker. It runs in
+front of static assets (`run_worker_first: true`) on two hosts:
 
-- the signed asset pack catalog, as a static asset at
+- **Public catalog host**
+  (`https://core-critical-asset-catalog.jcblackwell84.workers.dev`): serves the
+  signed asset pack catalog as a static asset at
   `/channels/<channel>/catalog.json` (`assets/` is not in Git; the signed file
-  is produced during publication); and
-- pack archives from the `core-critical-playtests` R2 bucket at
-  `/packs/<release>/<file>.mw3pack`, which maps to the R2 key
-  `packs/<release>/<file>.mw3pack`.
+  is produced during publication), and serves only reviewed, pinned pack
+  archives from the `core-critical-playtests` R2 bucket at
+  `/packs/<release>/<file>.mw3pack` (R2 key `packs/<release>/<file>.mw3pack`).
+- **Protected playtest host** (`playtest.corecritical.dev/*`, zone
+  `corecritical.dev`): guards the Access-protected R2 custom domain for the same
+  bucket without touching Cloudflare Access tokens or exposing `ASSETS`/`PACKS`
+  bindings. Unrelated protected paths (installers, tools, queries, Access
+  endpoints) and one-level `/packs/` directory indexes and release listings
+  (`index.html`, `packs.json`, `SHA256SUMS.txt`) pass through unchanged; pack
+  downloads must match `approved-packs.json` and have their origin `ETag` and
+  byte count (`200` `Content-Length` or `206` `Content-Range` total) verified
+  before streaming.
 
-The launcher reads the catalog, then downloads the archive itself. It verifies
-the archive's size and SHA-256 against the signed catalog entry before it
-installs anything, so the Worker only has to deliver bytes reliably: a strong
-`ETag`, `HEAD`, and one open-ended `Range: bytes=N-` with `If-Range` for resume.
+The Worker's ETag and byte-count checks enforce storage identity at delivery
+time; the launcher still verifies every archive's size and SHA-256 against the
+signed catalog before installing anything.
 
-## What is public
+## Delivery allowlist and what is reachable
 
-Owner decision, 2026-12-05 (issue #852): every `.mw3pack` archive under
-`packs/` may be public. Nothing else in the bucket is reachable. Only paths
-matching `/packs/<release>/<file>.mw3pack` (one folder level; each part starts
-with a letter or digit; letters, digits, `.`, `_` and `-` only) reach R2.
-Installers, ISOs, patches, catalog snapshots (`index.html`, `packs.json`,
-`SHA256SUMS.txt`) and `online-updates/` objects are not reachable. The
-`playtest.corecritical.dev` Access policy is unchanged.
+Only exact R2 keys pinned in `approved-packs.json` (`[byte_count, unquoted_etag]`)
+are deliverable as `.mw3pack` archives on either host. Unlisted archives,
+arbitrary names under `/packs/`, case or percent-encoded aliases, traversal
+aliases, and `.mw3pack` paths (or disguised suffixes) outside `/packs/` on the
+protected host are denied `404` with `Cache-Control: no-store` before any
+backend request.
 
-Launchers from 1.0.66 on already approve this host in `asset-pack-updates.json`,
-so a catalog whose archive URLs point here is accepted by them too.
+- **Historical URLs preserved:** the 38 existing immutable release archives are
+  pinned in `approved-packs.json` so historical URLs continue working.
+- **Independent reviewed admission:** adding any future archive requires a
+  reviewed code change updating `approved-packs.json` before delivery. Do
+  **not** generate or auto-import `approved-packs.json` from the live R2 bucket.
+- **Public host isolation:** non-`/packs` paths go to static `ASSETS` only;
+  public requests never pass through to the protected origin, and `installers/`,
+  ISOs, patches, `/packs/` listings (`index.html`, `packs.json`,
+  `SHA256SUMS.txt`) and `online-updates/` remain unreachable on the public host.
+- **Protected host Access preservation:** `playtest.corecritical.dev/*` forwards
+  to the Access-protected origin with `redirect: "manual"` on approved pack
+  downloads, preserving Access redirects and errors without buffering bodies.
+
+Launchers from 1.0.66 on already approve the public host in
+`asset-pack-updates.json`, so a catalog whose archive URLs point there is
+accepted by them too.
 
 ## Checks
 
@@ -63,10 +85,13 @@ authoring baseline.
   JSON keys, or lets another entry reuse the official archive namespace.
 - **Prohibited practices:** Do **not** perform ad hoc raw uploads to R2
   (`wrangler r2 object put`, manual R2 dashboard uploads, raw `aws s3 cp` or
-  unverified `put_object` calls), do **not** hand-edit live listing files
-  without ETag preconditions, and do **not** deploy with an old `wrangler.json`
-  that omits the `python mech_release.py` build hook. Keep all private assets
-  and staged catalogs outside Git.
+  unverified `put_object` calls), do **not** auto-generate or import
+  `approved-packs.json` from the live bucket, do **not** hand-edit live listing
+  files without ETag preconditions, and do **not** deploy prior `wrangler.json`
+  configs or unguarded deployments that omit `approved-packs.json`,
+  `run_worker_first: true`, the `playtest.corecritical.dev/*` route, or the
+  `python mech_release.py` build hook. Keep all private assets and staged
+  catalogs outside Git.
 
 ## Publish
 
@@ -74,8 +99,9 @@ Every step that changes the live service needs the owner's go-ahead. Use the
 maintainer's authenticated Wrangler session and a private staging folder
 outside Git.
 
-1. **Stage.** Make a folder outside Git with `worker.mjs`, `mech_release.py`,
-   this `wrangler.json` (add the account's `account_id`, keeping the
+1. **Stage.** Make a folder outside Git with `worker.mjs`,
+   `approved-packs.json`, `mech_release.py`, this `wrangler.json` (add the
+   account's `account_id`, keeping `routes`, `run_worker_first: true`, and the
    `build.command` hook intact), and `assets/` holding the current live
    `assets/_headers` and `assets/channels/playtest/catalog.json`. Check that the
    staged catalog's SHA-256 equals the live one:
@@ -84,16 +110,20 @@ outside Git.
    curl.exe -s https://core-critical-asset-catalog.jcblackwell84.workers.dev/channels/playtest/catalog.json -o live.json
    ```
 
-   Then run a dry run, which must list the `PACKS` R2 and `ASSETS` bindings:
+   Then run a dry run using `--cwd` on the staging folder, which must list the
+   `PACKS` R2 binding, `ASSETS` binding, and `playtest.corecritical.dev/*`
+   route:
 
    ```powershell
-   npx --yes wrangler@4.151.0 deploy --config wrangler.json --dry-run --outdir dry-run
+   npx --yes wrangler@4.151.0 deploy --cwd <staging-dir> --config wrangler.json --dry-run --outdir dry-run
    ```
 
 2. **Deploy the Worker with the unchanged catalog.** Record the current
-   version first (`npx wrangler@4.151.0 deployments list`) for rollback, then
-   run `npx --yes wrangler@4.151.0 deploy --config wrangler.json`. Launchers see
-   no change yet; the archives become reachable on the new path.
+   version first (`npx wrangler@4.151.0 deployments list --cwd <staging-dir> --config wrangler.json`)
+   for rollback, then run
+   `npx --yes wrangler@4.151.0 deploy --cwd <staging-dir> --config wrangler.json`.
+   Launchers see no change yet; both the public host and
+   `playtest.corecritical.dev/*` enforce the reviewed allowlist.
 
 3. **Check delivery.** For each archive in the catalog, request it through
    `https://core-critical-asset-catalog.jcblackwell84.workers.dev/packs/<release>/<file>`.
