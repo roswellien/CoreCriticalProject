@@ -316,6 +316,8 @@ internal static partial class ProjectKindChecks
         created.SaveStudio();
         Require(created.IsDirty, "SaveStudio cleared IsDirty.");
 
+        created.IsDirty = false;
+        Require(!created.IsDirty, "Expected a clean project before editing project.json.");
         created.Project["model"] = "madcat";
         Require(created.IsDirty, "Editing project.json did not mark MechProject dirty.");
         var projectPath = Path.Combine(createdFolder, "project.json");
@@ -334,7 +336,7 @@ internal static partial class ProjectKindChecks
         CheckParentPinningAndConcurrentReads(root);
         CheckReadLeafAndSubdirSubstitution(root);
         CheckSaveParentSwapAndRecovery(root);
-        CheckSaveLeafJunctionExternalEditAndTempProtection(root);
+        CheckSaveExpectedAbsentAndReadOnlyRace(root);
         CheckCreatePathRaceProtection(root);
     }
 
