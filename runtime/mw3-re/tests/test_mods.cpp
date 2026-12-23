@@ -18,6 +18,7 @@
 #include "check.h"
 #include "mods_game_mw3.h"
 #include "upgrades/mods/campaign_entries.h"
+#include "upgrades/mods/found_worlds.h"
 #include "zip_write.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zutil/zfix.h"
@@ -50,6 +51,7 @@
 #include "upgrades/mods/mod_needs.h"
 #include "upgrades/mods/mod_report.h"
 #include "gamez/zweapon/zwep_init.h"
+#include "mech3/mods_menu.h"
 #include "mech3/mods_tables.h"
 #include "mech3/patch12.h"
 #include "mech3/mod_campaign.h"
@@ -3014,6 +3016,91 @@ TEST(mods_screen_campaign_rows_ticks_order_and_conflicts) {
   EXPECT(mech3::entry_save_ticks(wd, *own, on) && mech3::entry_ticks(wd, "mw3") == on && mech3::entry_ticks(wd, "camp~lost").empty());
   EXPECT(mods_rows(mech3::entry_ticks(wd, "mw3"), &m) == "[x] A|[x] Off|[ ] B|");
   EXPECT(mech3::mods_enabled(wd).empty());  // mw3.cfg is not where ticks live
+}
+
+// MODS' EDIT and TEST missions read from a world's files (mods_edit_rows, mods_test_rows): only names the strict
+// rule takes (found_worlds.h, mission_file_number), in number order, each mission once.
+namespace {
+// The rows come from the files only when the mod has no mounted campaign: none for the test, the caller's put back.
+struct NoCampaigns {
+  std::vector<mech3::ModCampaign> saved = mech3::mod_campaigns();
+  NoCampaigns() { mech3::mod_campaigns().clear(); }
+  ~NoCampaigns() { mech3::mod_campaigns() = saved; }
+};
+std::string mission_rows_text(const std::vector<mech3::ModsEditRow>& rows) {
+  std::string text;
+  for (const mech3::ModsEditRow& row : rows) text += row.world + " " + std::to_string(row.number) + "|";
+  return text;
+}
+mech3::ModInfo mod_with_world(const std::string& folder, const std::string& world) {
+  mech3::ModInfo info;
+  info.path = folder;
+  info.folder = fs::path(folder).filename().string();
+  info.worlds = {world};
+  return info;
+}
+// Names that are no mission archive. The first six were rows when the screen read them with sscanf.
+void put_names_that_are_no_mission(const std::string& world_folder) {
+  for (const char* file : {"readerm01.zbd", "readerm0002.zbd", "readerm05.zbd", "readerm100.zbd", "readerm+6.zbd", "readerm 7.zbd",
+                           "readerm123456789012345678901234567890.zbd", "readerm0.zbd", "readerm-8.zbd", "readerm9.zbd.bak",
+                           "readermp1.zbd", "readeria1.zbd", "reader.zbd"})
+    put(world_folder + "/" + file, "x");
+}
+// A folder with a mission archive's name (mission 20, which no test here has as a file). True once it is there.
+bool make_folder_named_as_mission(const std::string& world_folder) {
+  const fs::path folder = fs::path(world_folder) / "readerm20.zbd";
+  std::error_code ec;
+  fs::create_directories(folder, ec);
+  return fs::is_directory(folder, ec);
+}
+}  // namespace
+
+TEST(mods_edit_missions_take_strict_file_names_once) {
+  NoCampaigns none;
+  const std::string mod = tmp("mods_edit_missions");
+  put_names_that_are_no_mission(mod + "/zbd/coast");
+  // readerm1 stands beside readerm01: mission 1 is one row. Any case of a name counts.
+  for (const char* file : {"readerm1.zbd", "ReaderM3.ZBD", "readerm10.zbd", "readerm99.zbd"}) put(mod + "/zbd/coast/" + file, "x");
+  // Where the disk tells case apart these are two files, still one mission; elsewhere the second is the first again.
+  put(mod + "/zbd/coast/READERM1.zbd", "x");
+  EXPECT(make_folder_named_as_mission(mod + "/zbd/coast"));
+  const std::string rows = mission_rows_text(mech3::mods_edit_rows(mod_with_world(mod, "coast")));
+  std::printf("  edit rows: %s\n", rows.c_str());
+  EXPECT(rows == "coast 1|coast 3|coast 10|coast 99|");
+}
+
+TEST(mods_test_missions_take_strict_file_names_once) {
+  NoCampaigns none;
+  const std::string root = tmp("mods_test_missions"), mod = root + "/m", install = root + "/install";
+  put(mod + "/zbd/coast/readerm2.zbd", "x");
+  put_names_that_are_no_mission(install + "/zbd/c1");
+  for (const char* file : {"readerm1.zbd", "ReaderM4.ZBD", "readerm12.zbd"}) put(install + "/zbd/c1/" + file, "x");
+  put(install + "/zbd/c1/READERM1.zbd", "x");
+  EXPECT(make_folder_named_as_mission(install + "/zbd/c1"));
+  put(install + "/zbd/c4b/readerm4.zbd", "x");
+  const std::string rows = mission_rows_text(mech3::mods_test_rows(mod_with_world(mod, "coast"), install));
+  std::printf("  test rows: %s\n", rows.c_str());
+  EXPECT(rows == "coast 2|c1 1|c1 4|c1 12|c4b 4|");  // the mod's own first, then the game's worlds in their order
+}
+
+// A world whose build script is only in the mod's interp.zbd (a zStudio export's way) plays, so its missions stay on
+// the list: MODS shares the content report's rule for file names, not its need for a loose script.
+TEST(mods_missions_kept_for_a_world_scripted_in_interp_zbd) {
+  NoCampaigns none;
+  const std::string mod = tmp("mods_archived_script");
+  for (const char* file : {"gamez.zbd", "readerm1.zbd", "readerm4.zbd"}) put(mod + "/zbd/coast/" + file, "x");
+  {
+    std::ofstream archive(mod + "/zbd/interp.zbd", std::ios::binary);
+    const uint32_t header[3] = {0x08971119u, 7, 1};  // the signature, a version, one script
+    archive.write(reinterpret_cast<const char*>(header), sizeof header);
+    const char name[128] = "coast.gs";
+    archive.write(name, sizeof name);
+  }
+  const std::vector<mech3::FoundWorld> worlds = mech3::found_worlds(mod);
+  EXPECT(worlds.size() == 1 && worlds[0].script_archive && !worlds[0].script_root);
+  const mech3::ModInfo info = mod_with_world(mod, "coast");
+  EXPECT(mission_rows_text(mech3::mods_edit_rows(info)) == "coast 1|coast 4|");
+  EXPECT(mission_rows_text(mech3::mods_test_rows(info, mod + "/no-install")) == "coast 1|coast 4|");
 }
 
 // The modding reference's JSON forms (docs/modding-reference.md): every member our readers look up in
