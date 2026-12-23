@@ -324,7 +324,8 @@ int32_t SegmentHook(const zwep::Vec3f3* from, const zwep::Vec3f3* to, zwep::HitL
   const bool is_a = (f->shot_a != nullptr && from == &f->shot_a->position);
   const bool is_b = (f->shot_b != nullptr && from == &f->shot_b->position);
   EXPECT(is_a || is_b);
-  const char* obj = is_a ? "shot_a" : (is_b ? "shot_b" : "shot_unknown");
+  if (!is_a && !is_b) return 1;
+  const char* obj = is_a ? "shot_a" : "shot_b";
 
   if (is_b) {
     ++f->b_queries;
@@ -396,8 +397,9 @@ uint32_t CallHandlerHook(uintptr_t handler,
   const bool is_a = (def == f->def_a);
   const bool is_b = (def == f->def_b);
   EXPECT(is_a || is_b);
-  const uint32_t def_id = is_a ? 0u : (is_b ? 1u : 0xffffffffu);
-  const char* obj = is_a ? "shot_a" : (is_b ? "shot_b" : "shot_unknown");
+  if (!is_a && !is_b) return 0u;
+  const uint32_t def_id = is_a ? 0u : 1u;
+  const char* obj = is_a ? "shot_a" : "shot_b";
   const uint32_t order = f->damage_calls++;
 
   if (f->trace != nullptr) {

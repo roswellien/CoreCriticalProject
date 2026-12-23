@@ -521,8 +521,10 @@ function(mw3_pair_run_child
   set(${out_raw_stdout} "${raw_stdout}" PARENT_SCOPE)
 
   if(NOT "${exit_code}" STREQUAL "0")
+    # EXPECT writes to stdout. Keep its first failure without dumping the trace.
+    string(REGEX MATCH "  FAILED [^\r\n]+" assertion "${raw_stdout}")
     set(${out_error}
-      "child ${scenario_name}/${case_name} (${expected_role}) exited with '${exit_code}'; stderr: ${raw_stderr}"
+      "child ${scenario_name}/${case_name} (${expected_role}) exited with '${exit_code}'${assertion}; stderr: ${raw_stderr}"
       PARENT_SCOPE)
     return()
   endif()
