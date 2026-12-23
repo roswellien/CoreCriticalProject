@@ -1336,6 +1336,11 @@ TEST(sdl_input_virtual_pad_gyro_turns_by_its_own_clock) {
     gyro_send(v, in, t, 40, 0.0f, 0.5f);
     in.set_photo_quarantine(false);
     EXPECT(!in.gyro_take(&y, &p) && y == 0.0f && p == 0.0f);
+    // So is motion from just before it opened, though no sample came while it was open.
+    gyro_send(v, in, t, 40, 0.0f, 0.5f);
+    in.set_photo_quarantine(true);
+    in.set_photo_quarantine(false);
+    EXPECT(!in.gyro_take(&y, &p) && y == 0.0f && p == 0.0f);
     // Off: the sensors told off and nothing taken.
     zfix::options().gyro_aim = 0;
     in.refresh();

@@ -1245,6 +1245,7 @@ void SdlInput::set_photo_quarantine(bool active) {
   photo_blocked_buttons_ |= photo_buttons_ | SDL_GetMouseState(nullptr, nullptr);
   photo_joystick_gate_ = true;
   discard_loading_input();
+  gyro_.drop();  // motion no step had taken yet
   zin::reset();
   // reset() retains legacy wheel/button quirks; transitions require no pending edges.
   auto& state = zin::state();
