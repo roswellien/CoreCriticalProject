@@ -46,6 +46,7 @@
 #include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "visibility_comp.h"
 #include "canopy_film_comp.h"
 #include "canopy_sim_comp.h"
 #include "canopy_render_comp.h"
@@ -520,6 +521,15 @@ public:
     std::uint64_t index_buffer_binds_saved{};
   };
   DrawStateCounters draw_state_counters{};
+  // Cumulative GPU visibility compute and indirect draw accounting.
+  struct IndirectVisibilityCounters {
+    std::uint64_t dispatches{};
+    std::uint64_t admitted_draws{};
+    std::uint64_t indirect_calls{};
+    std::uint64_t grouped_draws{};
+    std::uint64_t direct_fallbacks{};
+  };
+  IndirectVisibilityCounters indirect_visibility_counters{};
   ~Renderer() { shutdown(); }
   // Presents a 16-bit RGB565 frame (rows of `pitch` bytes) to the window. False
   // when this device cannot present to the window (no surface/swapchain
@@ -3308,6 +3318,7 @@ private:
         f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
       }
     }
+    const auto visibility_prep = prepare_visibility(s, visibility_flags);
     trace::VkFrameTrace::ScopedRecord scene_trace(
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::Scene);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
@@ -3319,6 +3330,7 @@ private:
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
     record_canopy(s, canopy_prep);
+    record_visibility(visibility_prep);
     if (profile_queries) {
       f.vkCmdResetQueryPool(cmd, profile_queries, 0, 2);
       f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -3839,6 +3851,164 @@ private:
         continue;
       if (model_skipped_this_frame(d))
         continue;
+      const std::uint32_t vis_cmd =
+          orderAt < visibility_prep.order_to_command.size()
+              ? visibility_prep.order_to_command[orderAt]
+              : kInvalidVisibilityIndex;
+      if (vis_cmd != kInvalidVisibilityIndex) {
+        const auto &b = model_buffers.at(d.model->geometry->key);
+        if (!b.uploaded)
+          throw std::runtime_error("GPU model draw range mismatch");
+        const bool clockwise = (d.push.mode[3] & 0x80000000U) != 0;
+        const VkRect2D sc = scaled(d.scissor);
+        const auto &group_push = visibility_prep.order_model_push[orderAt];
+        std::uint32_t group_count = 1u;
+        std::uint32_t group_normal_draws = d.normal_texture >= 0 ? 1u : 0u;
+        while (orderAt + group_count < s.order.size()) {
+          const std::size_t next_order = orderAt + group_count;
+          const auto &next_cmd = s.order[next_order];
+          if (next_cmd.clear)
+            break;
+          if (visibility_prep.order_to_command[next_order] != vis_cmd + group_count)
+            break;
+          const auto &next_d = s.draws[next_cmd.index];
+          const auto &next_b = model_buffers.at(next_d.model->geometry->key);
+          const VkRect2D next_sc = scaled(next_d.scissor);
+          if (next_d.key.packed() != d.key.packed() ||
+              ((next_d.push.mode[3] & 0x80000000U) != 0) != clockwise ||
+              drawSets[next_cmd.index] != drawSets[o.index] ||
+              sunUniformOffsets[next_cmd.index] != sunUniformOffsets[o.index] ||
+              drawNormalSets[next_cmd.index] != drawNormalSets[o.index] ||
+              next_b.local.buffer != b.local.buffer ||
+              next_b.indices.buffer != b.indices.buffer ||
+              next_sc.offset.x != sc.offset.x || next_sc.offset.y != sc.offset.y ||
+              next_sc.extent.width != sc.extent.width ||
+              next_sc.extent.height != sc.extent.height ||
+              !::platform::same_producer_view_bits(next_d.producer_view, d.producer_view) ||
+              std::memcmp(&visibility_prep.order_model_push[next_order], &group_push,
+                          sizeof(ModelPush)) != 0)
+            break;
+          if (next_d.normal_texture >= 0)
+            ++group_normal_draws;
+          ++group_count;
+        }
+        if (producer_view_observer) {
+          for (std::uint32_t g = 0; g < group_count; ++g) {
+            const auto &gd = s.draws[s.order[orderAt + g].index];
+            cc_mw3_re::testing::ProducerViewObservation observation{};
+            observation.stage = cc_mw3_re::testing::ProducerViewStage::backend_group;
+            observation.view = gd.producer_view;
+            observation.first = gd.first;
+            observation.count = gd.count;
+            observation.logical_draws = 1;
+            observation.combined = false;
+            observation.tl_combine = combine;
+            producer_view_observer->backend(observation);
+          }
+        }
+        if (d.key.zenable && d.key.zwrite)
+          soft_depth_current = false;
+        const auto draw_pipeline = pipeline(d.key, true, false, true, true, clockwise);
+        if (draw_pipeline != bound_state.pipeline) {
+          f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
+          bound_state.pipeline = draw_pipeline;
+          ++draw_state_counters.pipeline_binds;
+        } else {
+          ++draw_state_counters.pipeline_binds_saved;
+        }
+        if (modelLayout != bound_state.layout) {
+          bound_state.layout = modelLayout;
+          bound_state.invalidate_descriptors();
+        }
+        if (drawSets[o.index] != bound_state.set0) {
+          f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelLayout, 0, 1,
+                                    &drawSets[o.index], 0, nullptr);
+          bound_state.set0 = drawSets[o.index];
+          ++draw_state_counters.descriptor_binds;
+        } else {
+          ++draw_state_counters.descriptor_binds_saved;
+        }
+        const std::uint32_t offset = sunUniformOffsets[o.index];
+        if (sunSet != bound_state.set1 || !bound_state.set1_has_dynamic_offset ||
+            offset != bound_state.set1_dynamic_offset) {
+          f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelLayout, 1, 1,
+                                    &sunSet, 1, &offset);
+          bound_state.set1 = sunSet;
+          bound_state.set1_has_dynamic_offset = true;
+          bound_state.set1_dynamic_offset = offset;
+          ++draw_state_counters.descriptor_binds;
+        } else {
+          ++draw_state_counters.descriptor_binds_saved;
+        }
+        if (drawNormalSets[o.index] != bound_state.set2) {
+          f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelLayout, 2, 1,
+                                    &drawNormalSets[o.index], 0, nullptr);
+          bound_state.set2 = drawNormalSets[o.index];
+          ++draw_state_counters.descriptor_binds;
+        } else {
+          ++draw_state_counters.descriptor_binds_saved;
+        }
+        const bool same_scissor =
+            bound_state.has_scissor && sc.offset.x == bound_state.scissor.offset.x &&
+            sc.offset.y == bound_state.scissor.offset.y &&
+            sc.extent.width == bound_state.scissor.extent.width &&
+            sc.extent.height == bound_state.scissor.extent.height;
+        if (!same_scissor) {
+          f.vkCmdSetScissor(cmd, 0, 1, &sc);
+          bound_state.scissor = sc;
+          bound_state.has_scissor = true;
+          ++draw_state_counters.scissor_sets;
+        } else {
+          ++draw_state_counters.scissor_sets_saved;
+        }
+        if (bound_state.index_buffer != b.indices.buffer) {
+          f.vkCmdBindIndexBuffer(cmd, b.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+          bound_state.index_buffer = b.indices.buffer;
+          ++draw_state_counters.index_buffer_binds;
+        } else {
+          ++draw_state_counters.index_buffer_binds_saved;
+        }
+        if (bound_state.vb0 != b.local.buffer) {
+          f.vkCmdBindVertexBuffers(cmd, 0, 1, &b.local.buffer, &zero);
+          bound_state.vb0 = b.local.buffer;
+          ++draw_state_counters.vertex_buffer_binds;
+        } else {
+          ++draw_state_counters.vertex_buffer_binds_saved;
+        }
+        f.vkCmdPushConstants(cmd, modelLayout,
+                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                             sizeof(ModelPush), &group_push);
+        const std::uint32_t max_chunk = visibility_active_max_indirect_count();
+        std::uint32_t emitted = 0u;
+        std::uint32_t group_calls = 0u;
+        while (emitted < group_count) {
+          const std::uint32_t chunk = std::min(group_count - emitted, max_chunk);
+          const VkDeviceSize cmd_offset =
+              VkDeviceSize(vis_cmd + emitted) * sizeof(VkDrawIndexedIndirectCommand);
+          f.vkCmdDrawIndexedIndirect(cmd, visibility_indirect_.buffer, cmd_offset, chunk,
+                                     sizeof(VkDrawIndexedIndirectCommand));
+          emitted += chunk;
+          ++group_calls;
+        }
+        if (effects_reflection_gate.active) {
+          const auto &view = d.producer_view;
+          if (view.present &&
+              (!mw34::world_rain::EffectsReflectionGate::is_main_world_view(view) ||
+               view.producer_generation != effects_reflection_gate.producer_generation)) {
+            effects_reflection_gate.reset();
+            effects_reflection_draws.clear();
+          }
+        }
+        normal_draws += group_normal_draws;
+        model_draws += group_count;
+        sun_model_draws += group_count;
+        draws += group_count;
+        submitted_draws += group_calls;
+        indirect_visibility_counters.indirect_calls += group_calls;
+        indirect_visibility_counters.grouped_draws += group_count - group_calls;
+        orderAt += group_count - 1u;
+        continue;
+      }
       unsigned vertexCount = d.count, logicalDraws = 1;
       if (combine && !d.model && !d.key.points && d.count % 3 == 0) {
         while (orderAt + 1 < s.order.size()) {
@@ -4036,24 +4206,7 @@ private:
         } else if (!recording_backdrop) {
           ++draw_state_counters.vertex_buffer_binds_saved;
         }
-        ModelPush mp{};
-        mp.base = d.push;
-        // mode.x low bits keep the legacy material flags. ModelPush already
-        // occupies Vulkan's guaranteed 128 bytes; its upper half-word carries metres.
-        mp.base.mode[0] |= radial_far << 16;
-        mp.base.mode[0] |= visibility_flags[o.index];
-        mp.camera = i.camera;
-        mp.base.target[2] = i.projection[0];
-        mp.base.target[3] = i.projection[5];
-        mp.projection = {i.projection[1], i.projection[2], i.projection[3],
-                         i.projection[4]};
-        if (!i.world) {
-          mp.base.factor[0] = float((i.color >> 16) & 255) / 255.f;
-          mp.base.factor[1] = float((i.color >> 8) & 255) / 255.f;
-          mp.base.factor[2] = float(i.color & 255) / 255.f;
-          mp.base.factor[3] =
-              i.gpu_vertices ? i.geometry_near : i.diagnostic_fog_factor;
-        }
+        const ModelPush mp = make_model_push(d, radial_far, visibility_flags[o.index]);
         f.vkCmdPushConstants(cmd, layout,
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -4570,7 +4723,7 @@ private:
     X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkDestroyPipeline) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdCopyImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
-    X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdClearAttachments) X(vkCmdBindVertexBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCreateFence) \
+    X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdDrawIndexedIndirect) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdClearAttachments) X(vkCmdBindVertexBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCreateFence) \
     X(vkDestroyFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)
 #define MW34_VK_DECL(n) PFN_##n n{};
@@ -5226,6 +5379,9 @@ private:
     // render_frame_ of the last frame that drew or warmed this model; buffers
     // unused for long enough are freed first when video memory runs out (#496).
     std::uint64_t last_used_frame{};
+    // Immutable local-space bounds cached once at upload/registration (#1150).
+    std::array<float, 3> bounds_min{}, bounds_max{};
+    bool bounds_valid{};
   };
   std::map<std::uint64_t, ModelBuffer> model_buffers;
   std::vector<TerrainShadowSource> terrain_shadow_sources_;
@@ -7202,6 +7358,8 @@ private:
       if (!supported.shaderClipDistance)
         throw std::runtime_error("GPU geometry requires shaderClipDistance");
       enabled.shaderClipDistance = VK_TRUE;
+      if (supported.multiDrawIndirect)
+        enabled.multiDrawIndirect = VK_TRUE;
     }
     dci.pEnabledFeatures = &enabled;
     if (anisotropy() > 1) {
@@ -7994,6 +8152,7 @@ private:
       b.count = unsigned(g.vertices.size());
       b.index_count = unsigned(g.indices.size());
       b.source = g.source;
+      b.bounds_valid = cache_geometry_bounds(g, b.bounds_min, b.bounds_max);
       if (!g.indices.empty()) {
         for (auto index : g.indices)
           if (index >= g.vertices.size())
@@ -8953,10 +9112,22 @@ private:
                  (unsigned long long)draw_state_counters.vertex_buffer_binds_saved,
                  (unsigned long long)draw_state_counters.index_buffer_binds,
                  (unsigned long long)draw_state_counters.index_buffer_binds_saved);
+    if (indirect_visibility_counters.dispatches ||
+        indirect_visibility_counters.direct_fallbacks) {
+      MW3_LOG(I,
+                   "Indirect visibility: dispatches=%llu admitted=%llu "
+                   "indirect_calls=%llu grouped=%llu direct_fallbacks=%llu\n",
+                   (unsigned long long)indirect_visibility_counters.dispatches,
+                   (unsigned long long)indirect_visibility_counters.admitted_draws,
+                   (unsigned long long)indirect_visibility_counters.indirect_calls,
+                   (unsigned long long)indirect_visibility_counters.grouped_draws,
+                   (unsigned long long)indirect_visibility_counters.direct_fallbacks);
+    }
     log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
     destroy_canopy();
+    destroy_visibility();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -9124,6 +9295,7 @@ private:
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
 #include "canopy_drops_stage.inc"
+#include "indirect_visibility_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
   // Move-only bundle of per-target Vulkan resources and layout/content flags

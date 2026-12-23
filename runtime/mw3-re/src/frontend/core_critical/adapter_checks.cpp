@@ -8139,6 +8139,231 @@ void check_draw_state_dedup() {
   std::fprintf(stderr, "check_draw_state_dedup: passed\n");
 }
 
+void check_indirect_visibility_gpu() {
+  mw34::sun::Settings lighting{};
+  lighting.enabled = true;
+  lighting.normals = true;
+  lighting.shadows = false;
+  lighting.strength = 0.8f;
+  lighting.ambient = 0.3f;
+  lighting.elevation = 70.f;
+  lighting.azimuth = 0.5f;
+  lighting.normal_strength = 1.0f;
+  lighting.ground_normal_strength = 1.0f;
+
+  cc_mw3_re::RendererBridgeConfig config{};
+  config.tl_combine = false;
+
+  // Two-quad indexed geometry with two separate sub-ranges (indices 0..5 and
+  // 6..11) to exercise contiguous indirect range grouping with identical state.
+  auto make_quad_geometry = [](std::uint64_t key, float x0, float y0, float x1, float y1,
+                               bool two_ranges, bool subnormal_corner) {
+    auto geometry = std::make_shared<mw34::vkscene::ModelGeometry>();
+    geometry->key = key;
+    geometry->hash = key;
+    auto push_quad = [&](float qx0, float qy0, float qx1, float qy1) {
+      const std::uint32_t base = std::uint32_t(geometry->vertices.size());
+      const float z_corner = subnormal_corner ? std::numeric_limits<float>::denorm_min() : 0.0f;
+      geometry->vertices.push_back({qx0, qy0, z_corner, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f});
+      geometry->vertices.push_back({qx1, qy0, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f});
+      geometry->vertices.push_back({qx1, qy1, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f});
+      geometry->vertices.push_back({qx0, qy1, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f});
+      geometry->indices.insert(geometry->indices.end(),
+                               {base + 0u, base + 1u, base + 2u, base + 0u, base + 2u, base + 3u});
+    };
+    push_quad(x0, y0, x1, y1);
+    if (two_ranges)
+      push_quad(x0 + 2.5f, y0, x1 + 2.5f, y1);
+    return geometry;
+  };
+
+  const auto grouped_geom = make_quad_geometry(5001, -2.0f, -2.0f, 0.0f, 2.0f, true, false);
+  const auto unit_geom = make_quad_geometry(5002, -2.0f, -2.0f, 2.0f, 2.0f, false, false);
+  const auto uncertain_geom = make_quad_geometry(5003, -2.0f, -2.0f, 2.0f, 2.0f, false, true);
+
+  auto build_scene = [&](unsigned width, unsigned height, bool tiny_only) {
+    mw34::vkscene::Scene scene{};
+    scene.width = width;
+    scene.height = height;
+    scene.has_depth = true;
+    scene.color.assign(std::size_t(width) * height, 0);
+    scene.depth.assign(std::size_t(width) * height, 0);
+
+    auto add_texture = [&](std::uint64_t key, std::uint32_t rgba) -> int {
+      mw34::vkscene::TextureRef ref{};
+      ref.key = key;
+      ref.hash = key;
+      ref.width = 1;
+      ref.height = 1;
+      ref.format = mw34::vkscene::TexFormat::rgba8888;
+      ref.pixels32 = {rgba};
+      const int slot = int(scene.textures.size());
+      scene.textures.push_back(std::move(ref));
+      return slot;
+    };
+    const int white_tex = add_texture(6001, 0xffffffffu);
+    const int flat_norm = add_texture(6002, 0xffff8080u);
+
+    mw34::vkscene::Clear clear{};
+    clear.flags = 3u;
+    clear.color[0] = 0.0f;
+    clear.color[1] = 0.0f;
+    clear.color[2] = 0.5f;
+    clear.color[3] = 1.0f;
+    clear.z = 0.0f;
+    clear.rects.push_back({{0, 0}, {width, height}});
+    scene.order.push_back({true, unsigned(scene.clears.size())});
+    scene.clears.push_back(std::move(clear));
+
+    const float fx = float(width) * 0.5f;
+    const float fy = float(height) * 0.5f;
+    const float cx = float(width) * 0.5f - 0.5f;
+    const float cy = float(height) * 0.5f - 0.5f;
+
+    auto add_native_draw = [&](std::shared_ptr<const mw34::vkscene::ModelGeometry> geom,
+                               unsigned first, unsigned count, float tx, float ty, float tz,
+                               std::uint32_t color, bool blended) {
+      auto instance = std::make_shared<mw34::vkscene::ModelInstance>();
+      instance->geometry = std::move(geom);
+      instance->camera = {1, 0, 0, tx, 0, 1, 0, ty, 0, 0, 1, tz};
+      instance->sun_normal = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+      instance->sun_world = {1, 0, 0, tx, 0, 1, 0, ty, 0, 0, 1, tz};
+      instance->projection = {1.0f, fx, fy, cx, cy, 100.0f};
+      instance->color = color;
+      instance->gpu_vertices = true;
+      instance->sun_eligible = true;
+      instance->geometry_near = 1.0f;
+
+      mw34::vkscene::Draw draw{};
+      draw.first = first;
+      draw.count = count;
+      draw.texture = white_tex;
+      draw.normal_texture = flat_norm;
+      draw.sampler = (3u << 4) | (3u << 8) | 3u;
+      draw.key = {std::uint8_t(blended ? 1 : 0), 5, 6, 1, 7, std::uint8_t(blended ? 0 : 1), 1, 0};
+      draw.scissor = {{0, 0}, {width, height}};
+      draw.model = std::move(instance);
+      draw.push.target[0] = float(width);
+      draw.push.target[1] = float(height);
+      draw.push.mode[0] = 2u;
+      draw.push.mode[1] = 2u; // diffuse only (ModelPush::base.factor.rgb)
+      draw.push.mode[2] = 2u;
+
+      scene.order.push_back({false, unsigned(scene.draws.size())});
+      scene.draws.push_back(std::move(draw));
+    };
+
+    if (tiny_only) {
+      add_native_draw(unit_geom, 0, 6, -3.0f, 0.0f, 10.0f, 0x00ff0000u, false);
+      add_native_draw(unit_geom, 0, 6, 3.0f, 0.0f, 10.0f, 0x0000ff00u, false);
+      return scene;
+    }
+
+    // 0, 1: two contiguous compatible sub-ranges of the same geometry (grouped).
+    add_native_draw(grouped_geom, 0, 6, -1.0f, 0.0f, 10.0f, 0x00ff0000u, false);
+    add_native_draw(grouped_geom, 6, 6, -1.0f, 0.0f, 10.0f, 0x00ff0000u, false);
+    // 2: culled strictly to the left of the frustum.
+    add_native_draw(unit_geom, 0, 6, -40.0f, 0.0f, 10.0f, 0x00ffff00u, false);
+    // 3: culled strictly to the right of the frustum.
+    add_native_draw(unit_geom, 0, 6, 40.0f, 0.0f, 10.0f, 0x0000ffffu, false);
+    // Interleaved blended draw (not eligible for opaque indirect path; must stay in order).
+    add_native_draw(unit_geom, 0, 6, 0.0f, 0.0f, 9.0f, 0x00ffffffu, true);
+    // 4: culled behind the near plane.
+    add_native_draw(unit_geom, 0, 6, 0.0f, 0.0f, -5.0f, 0x00ff00ffu, false);
+    // 5: culled beyond the far plane.
+    add_native_draw(unit_geom, 0, 6, 0.0f, 0.0f, 140.0f, 0x00ff8000u, false);
+    // 6: visible overlapping draw at equal depth after the red draw (verifies order).
+    add_native_draw(unit_geom, 0, 6, 1.5f, 0.0f, 10.0f, 0x0000ff00u, false);
+    // 7: uncertain-bounds geometry outside the frustum must remain conservatively visible.
+    add_native_draw(uncertain_geom, 0, 6, -40.0f, 0.0f, 10.0f, 0x000080ffu, false);
+    return scene;
+  };
+
+  mw34::vkscene::Renderer indirect_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                            {1, 1, 1, false}, true, lighting, true, config);
+  mw34::vkscene::Renderer direct_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                          {1, 1, 1, false}, true, lighting, true, config);
+  direct_renderer.set_indirect_visibility_enabled_for_test(false);
+
+  // 1. Visible, culled, uncertain, grouped and interleaved draws at 32x32.
+  auto scene_indirect = build_scene(32, 32, false);
+  auto scene_direct = build_scene(32, 32, false);
+  indirect_renderer.render(scene_indirect, true, true);
+  direct_renderer.render(scene_direct, true, true);
+
+  require(scene_indirect.color == scene_direct.color &&
+              scene_indirect.depth == scene_direct.depth,
+          "Indirect visibility output differed from the direct path at 32x32");
+  require(std::any_of(scene_indirect.color.begin(), scene_indirect.color.end(),
+                      [&](std::uint16_t pixel) { return pixel != scene_indirect.color[0]; }),
+          "Indirect visibility scene produced no rasterized geometry pixels");
+  const auto &ic = indirect_renderer.indirect_visibility_counters;
+  require(ic.dispatches == 1 && ic.admitted_draws == 8 && ic.indirect_calls > 0,
+          "Indirect visibility counters did not record the expected dispatch and admissions");
+  if (indirect_renderer.multi_draw_indirect_supported_for_test()) {
+    require(ic.grouped_draws == 1 && ic.indirect_calls == 7,
+            "Contiguous compatible indirect ranges were not grouped under multiDrawIndirect");
+  } else {
+    require(ic.grouped_draws == 0 && ic.indirect_calls == 8,
+            "Single-draw indirect path did not emit one indirect call per admitted draw");
+  }
+
+  const auto commands = indirect_renderer.probe_visibility_commands_for_test();
+  require(commands.size() == 8, "Visibility command probe returned unexpected command count");
+  require(commands[0].instanceCount == 1 && commands[0].indexCount == 6 &&
+              commands[0].firstIndex == 0 && commands[1].instanceCount == 1 &&
+              commands[1].indexCount == 6 && commands[1].firstIndex == 6,
+          "Visible grouped native draws did not emit instanceCount=1 with exact index ranges");
+  require(commands[2].instanceCount == 0 && commands[3].instanceCount == 0 &&
+              commands[4].instanceCount == 0 && commands[5].instanceCount == 0,
+          "Out-of-frustum or near/far culled native draws did not emit instanceCount=0");
+  require(commands[6].instanceCount == 1 && commands[7].instanceCount == 1,
+          "Visible overlapping draw or uncertain-bounds draw was falsely culled");
+
+  // 2. Non-multidraw (drawCount == 1) path produces identical pixels.
+  indirect_renderer.set_multi_draw_indirect_enabled_for_test(false);
+  const auto calls_before_single = ic.indirect_calls;
+  const auto grouped_before_single = ic.grouped_draws;
+  auto scene_single = build_scene(32, 32, false);
+  indirect_renderer.render(scene_single, true, true);
+  require(scene_single.color == scene_direct.color && scene_single.depth == scene_direct.depth,
+          "Single-draw indirect fallback differed from the direct path");
+  require(ic.indirect_calls == calls_before_single + 8 &&
+              ic.grouped_draws == grouped_before_single,
+          "Single-draw indirect fallback did not emit drawCount=1 per admitted draw");
+  indirect_renderer.set_multi_draw_indirect_enabled_for_test(true);
+
+  // 3. Resize to 64x48 keeps conservative visibility and exact pixels.
+  auto scene_resize_indirect = build_scene(64, 48, false);
+  auto scene_resize_direct = build_scene(64, 48, false);
+  indirect_renderer.render(scene_resize_indirect, true, true);
+  direct_renderer.render(scene_resize_direct, true, true);
+  require(scene_resize_indirect.color == scene_resize_direct.color &&
+              scene_resize_indirect.depth == scene_resize_direct.depth,
+          "Indirect visibility output differed from the direct path after resize");
+  const auto resized_commands = indirect_renderer.probe_visibility_commands_for_test();
+  require(resized_commands.size() == 8 && resized_commands[0].instanceCount == 1 &&
+              resized_commands[2].instanceCount == 0 && resized_commands[4].instanceCount == 0 &&
+              resized_commands[7].instanceCount == 1,
+          "Resized visibility compute produced unexpected visible/culled results");
+
+  // 4. Tiny workload skips compute dispatch and stays on the direct path.
+  const auto dispatches_before_tiny = ic.dispatches;
+  const auto fallbacks_before_tiny = ic.direct_fallbacks;
+  auto scene_tiny_indirect = build_scene(64, 48, true);
+  auto scene_tiny_direct = build_scene(64, 48, true);
+  indirect_renderer.render(scene_tiny_indirect, true, true);
+  direct_renderer.render(scene_tiny_direct, true, true);
+  require(scene_tiny_indirect.color == scene_tiny_direct.color &&
+              scene_tiny_indirect.depth == scene_tiny_direct.depth,
+          "Tiny workload direct fallback differed from the direct path");
+  require(ic.dispatches == dispatches_before_tiny &&
+              ic.direct_fallbacks == fallbacks_before_tiny + 2,
+          "Tiny workload did not skip visibility compute dispatch");
+
+  std::fprintf(stderr, "check_indirect_visibility_gpu: passed\n");
+}
+
 int main(int argc, char **argv) {
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
@@ -8365,6 +8590,7 @@ int main(int argc, char **argv) {
       check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
       check_draw_state_dedup();
+      check_indirect_visibility_gpu();
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
       check_canopy_drops_gpu(window, backend);
