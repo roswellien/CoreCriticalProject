@@ -32,7 +32,41 @@ so a catalog whose archive URLs point here is accepted by them too.
 
 ```powershell
 node --test tools/asset-catalog-service/worker.test.mjs
+python -m unittest tools/asset-catalog-service/test_mech_release.py
 ```
+
+## MW3 Remastered Models release path (fail-closed)
+
+The official full-roster MW3 Remastered Models pack (`com.mw3remaster.mw5-mechs`
+1.5.6) is governed by the independent reviewed exact archive lock in
+`mech_release.py` (whole store file, exact byte count and SHA-256). There is no
+automatic lock regeneration, bypass, version exception or trust in archive
+metadata; any future archive change requires a deliberate code review replacing
+the lock after comparing `#1144` `pack_store.verify` against the independent R4
+authoring baseline.
+
+- **Protected website upload and R1/R2 listings (`playtest.corecritical.dev`):**
+  Use `mech_release.publish_protected_release` (or `publish_mech_archive` then
+  `promote_protected_listings`) with an authenticated boto3-compatible client
+  against bucket `core-critical-playtests`. It copies the source into a private
+  temporary snapshot and verifies exact bytes and SHA-256 before any remote
+  write, uploads via immutable multipart with `IfNoneMatch="*"` conditional
+  completion and abort-on-failure, stream-verifies the remote `GET` body against
+  the pin, and only then prepends the fixed approved row onto
+  `packs/2026-10-21-r1` and `packs/2026-10-21-r2` (`index.html`, `packs.json`,
+  `SHA256SUMS.txt`) using `IfMatch` ETags while preserving old rows and
+  unrelated data.
+- **Signed catalog deploy gate:** `wrangler.json` configures
+  `"build": { "command": "python mech_release.py" }` so every Wrangler dry run
+  and deploy fails closed if `assets/channels/playtest/catalog.json` drifts from
+  the pinned `com.mw3remaster.mw5-mechs` 1.5.6 entry, has duplicate/case-aliased
+  JSON keys, or lets another entry reuse the official archive namespace.
+- **Prohibited practices:** Do **not** perform ad hoc raw uploads to R2
+  (`wrangler r2 object put`, manual R2 dashboard uploads, raw `aws s3 cp` or
+  unverified `put_object` calls), do **not** hand-edit live listing files
+  without ETag preconditions, and do **not** deploy with an old `wrangler.json`
+  that omits the `python mech_release.py` build hook. Keep all private assets
+  and staged catalogs outside Git.
 
 ## Publish
 
@@ -40,8 +74,9 @@ Every step that changes the live service needs the owner's go-ahead. Use the
 maintainer's authenticated Wrangler session and a private staging folder
 outside Git.
 
-1. **Stage.** Make a folder with `worker.mjs`, this `wrangler.json` (add the
-   account's `account_id`), and `assets/` holding the current live
+1. **Stage.** Make a folder outside Git with `worker.mjs`, `mech_release.py`,
+   this `wrangler.json` (add the account's `account_id`, keeping the
+   `build.command` hook intact), and `assets/` holding the current live
    `assets/_headers` and `assets/channels/playtest/catalog.json`. Check that the
    staged catalog's SHA-256 equals the live one:
 
