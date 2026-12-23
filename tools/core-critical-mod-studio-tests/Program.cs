@@ -28,6 +28,7 @@ Directory.CreateDirectory(root);
 int passed = 0;
 try
 {
+    Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
