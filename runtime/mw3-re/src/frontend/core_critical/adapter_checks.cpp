@@ -7925,6 +7925,220 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
   std::fprintf(stderr, "check_frame_renderer_menu_handoff: passed\n");
 }
 
+void check_draw_state_dedup() {
+  mw34::sun::Settings lighting{};
+  lighting.enabled = true;
+  lighting.normals = true;
+  lighting.shadows = false;
+  lighting.strength = 0.8f;
+  lighting.ambient = 0.25f;
+  lighting.elevation = 70.f;
+  lighting.azimuth = 0.5f;
+  lighting.normal_strength = 1.0f;
+  lighting.ground_normal_strength = 1.0f;
+
+  cc_mw3_re::RendererBridgeConfig config{};
+  // Disable adjacent TL coalescing so repeated draws exercise per-draw state
+  // and sun-uniform deduplication directly.
+  config.tl_combine = false;
+
+  mw34::vkscene::Renderer renderer(
+      mw34::vkscene::Renderer::ColorTarget::rgba8, {}, {1, 1, 1, false}, true,
+      lighting, false, config);
+
+  mw34::vkscene::Scene scene{};
+  scene.width = 32;
+  scene.height = 32;
+  scene.has_depth = true;
+  scene.color.assign(32u * 32u, 0);
+  scene.depth.assign(32u * 32u, 0);
+
+  auto add_solid_texture = [&](std::uint64_t key, std::uint32_t rgba) -> int {
+    mw34::vkscene::TextureRef ref{};
+    ref.key = key;
+    ref.hash = key;
+    ref.width = 1;
+    ref.height = 1;
+    ref.format = mw34::vkscene::TexFormat::rgba8888;
+    ref.pixels32 = {rgba};
+    const int slot = int(scene.textures.size());
+    scene.textures.push_back(std::move(ref));
+    return slot;
+  };
+  const int red_tex = add_solid_texture(1001, 0xff0000ffu);
+  const int green_tex = add_solid_texture(1002, 0xff00ff00u);
+  const int flat_norm = add_solid_texture(1003, 0xffff8080u);
+  const int tilted_norm = add_solid_texture(1004, 0xffb480dcu);
+
+  auto sun_tl_bright = std::make_shared<mw34::sun::Tl>();
+  sun_tl_bright->camera_world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  sun_tl_bright->projection = {1.0f, 16.0f, 16.0f, 16.0f, 16.0f, 100.0f};
+
+  // 180-degree X rotation flips camera +Y to world -Y (facing away from sun).
+  auto sun_tl_dark = std::make_shared<mw34::sun::Tl>();
+  sun_tl_dark->camera_world = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0};
+  sun_tl_dark->projection = {1.0f, 16.0f, 16.0f, 16.0f, 16.0f, 100.0f};
+
+  auto add_clear = [&](unsigned flags, float r, float g, float b) {
+    mw34::vkscene::Clear clear{};
+    clear.flags = flags;
+    clear.color[0] = r;
+    clear.color[1] = g;
+    clear.color[2] = b;
+    clear.color[3] = 1.0f;
+    clear.z = 0.0f;
+    clear.rects.push_back({{0, 0}, {32, 32}});
+    scene.order.push_back({true, unsigned(scene.clears.size())});
+    scene.clears.push_back(std::move(clear));
+  };
+
+  auto add_quad = [&](float x0, float y0, float x1, float y1, int texture,
+                      int normal_texture,
+                      std::shared_ptr<const mw34::sun::Tl> sun_tl,
+                      VkRect2D scissor, bool blended, std::uint32_t diffuse) {
+    const unsigned first = unsigned(scene.vertices.size() / 32);
+    const platform::TLVertex corners[4] = {
+        {x0, y0, 0.5f, 1.0f, diffuse, 0xff000000u, 0.0f, 0.0f},
+        {x1, y0, 0.5f, 1.0f, diffuse, 0xff000000u, 1.0f, 0.0f},
+        {x1, y1, 0.5f, 1.0f, diffuse, 0xff000000u, 1.0f, 1.0f},
+        {x0, y1, 0.5f, 1.0f, diffuse, 0xff000000u, 0.0f, 1.0f}};
+    const int tri_indices[6] = {0, 1, 2, 0, 2, 3};
+    for (int idx : tri_indices) {
+      const auto *bytes =
+          reinterpret_cast<const unsigned char *>(&corners[idx]);
+      scene.vertices.insert(scene.vertices.end(), bytes, bytes + 32);
+    }
+
+    mw34::vkscene::Draw draw{};
+    draw.first = first;
+    draw.count = 6;
+    draw.texture = texture;
+    draw.normal_texture = normal_texture;
+    draw.sampler = (3u << 4) | (3u << 8) | 3u;
+    draw.key = {std::uint8_t(blended ? 1 : 0), 5, 6, 1, 7,
+                std::uint8_t(blended ? 0 : 1), 1, 0};
+    draw.scissor = scissor;
+    draw.sun_tl = std::move(sun_tl);
+    if (draw.sun_tl) {
+      draw.lit_normals =
+          std::make_shared<std::vector<std::array<float, 3>>>(
+              6, std::array<float, 3>{0.0f, 1.0f, 0.0f});
+    }
+    draw.push.target[0] = 32.0f;
+    draw.push.target[1] = 32.0f;
+    draw.push.mode[0] = 2u | (texture >= 0 ? 4u : 0u);
+    constexpr unsigned kArgTexture = 2u << 8;
+    draw.push.mode[1] = texture >= 0 ? (4u | kArgTexture) : 2u;
+    draw.push.mode[2] = texture >= 0 ? (2u | kArgTexture) : 2u;
+
+    scene.order.push_back({false, unsigned(scene.draws.size())});
+    scene.draws.push_back(std::move(draw));
+  };
+
+  const VkRect2D full_scissor{{0, 0}, {32, 32}};
+  const VkRect2D half_scissor{{8, 8}, {4, 8}};
+
+  // Clear to blue background.
+  add_clear(3u, 0.0f, 0.0f, 1.0f);
+  // Draws 0..2: three identical sun-lit red draws (reuse uniform, pipeline,
+  // scissor, sets 0/1/2, VBs).
+  add_quad(0, 0, 8, 8, red_tex, flat_norm, sun_tl_bright, full_scissor, false,
+           0xffffffffu);
+  add_quad(8, 0, 16, 8, red_tex, flat_norm, sun_tl_bright, full_scissor, false,
+           0xffffffffu);
+  add_quad(16, 0, 24, 8, red_tex, flat_norm, sun_tl_bright, full_scissor, false,
+           0xffffffffu);
+  // Draw 3: changed albedo + normal with identical sun uniform (rebinds sets 0
+  // and 2, keeps sun uniform offset, pipeline, scissor, set 1, VBs).
+  add_quad(24, 0, 32, 8, green_tex, tilted_norm, sun_tl_bright, full_scissor,
+           false, 0xffffffffu);
+  // Draw 4: changed sun uniform (must upload new uniform and rebind set 1 with
+  // the new dynamic offset).
+  add_quad(0, 8, 8, 16, red_tex, flat_norm, sun_tl_dark, full_scissor, false,
+           0xffffffffu);
+  // Draw 5: changed scissor (must emit new scissor; only left half is green).
+  add_quad(8, 8, 16, 16, green_tex, flat_norm, sun_tl_bright, half_scissor,
+           false, 0xffffffffu);
+  // Draws 6..7: layout switch to unlit blended pipelineLayout, then repeated
+  // identical unlit blended draw.
+  add_quad(16, 8, 24, 16, -1, -1, nullptr, full_scissor, true, 0x80ffffffu);
+  add_quad(24, 8, 32, 16, -1, -1, nullptr, full_scissor, true, 0x80ffffffu);
+  // Mid-scene depth clear invalidates tracked state; Draw 8 repeats Draw 7's
+  // state and must rebind cleanly.
+  add_clear(2u, 0.0f, 0.0f, 0.0f);
+  add_quad(0, 16, 8, 24, -1, -1, nullptr, full_scissor, true, 0x80ffffffu);
+  // Draw 9: layout switch back to lit modelLayout with sun_tl_bright + red.
+  add_quad(8, 16, 16, 24, red_tex, flat_norm, sun_tl_bright, full_scissor,
+           false, 0xffffffffu);
+
+  renderer.render(scene, true, true);
+
+  auto pixel = [&](unsigned x, unsigned y) -> std::uint16_t {
+    return scene.color.at(y * 32u + x);
+  };
+  auto red5 = [](std::uint16_t p) -> unsigned { return (p >> 11) & 31u; };
+  auto green6 = [](std::uint16_t p) -> unsigned { return (p >> 5) & 63u; };
+  auto blue5 = [](std::uint16_t p) -> unsigned { return p & 31u; };
+
+  const std::uint16_t bg = pixel(30, 30);
+  require(red5(bg) == 0 && green6(bg) == 0 && blue5(bg) == 31u,
+          "Draw state dedup: background clear lost blue color");
+
+  const std::uint16_t lit_red0 = pixel(4, 4);
+  const std::uint16_t lit_red1 = pixel(12, 4);
+  const std::uint16_t lit_red2 = pixel(20, 4);
+  const std::uint16_t lit_red_return = pixel(12, 20);
+  require(red5(lit_red0) > 10 && green6(lit_red0) == 0 && blue5(lit_red0) == 0,
+          "Draw state dedup: repeated lit red draw lost expected color");
+  require(lit_red1 == lit_red0 && lit_red2 == lit_red0 &&
+              lit_red_return == lit_red0,
+          "Draw state dedup: repeated or returned lit red draws diverged");
+
+  const std::uint16_t lit_green = pixel(28, 4);
+  require(red5(lit_green) == 0 && green6(lit_green) > 10 &&
+              blue5(lit_green) == 0,
+          "Draw state dedup: changed albedo/normal draw did not bind new "
+          "material");
+
+  const std::uint16_t dark_red = pixel(4, 12);
+  require(red5(dark_red) > 0 && red5(dark_red) < red5(lit_red0) &&
+              green6(dark_red) == 0 && blue5(dark_red) == 0,
+          "Draw state dedup: changed sun uniform dynamic offset did not update "
+          "shading");
+
+  const std::uint16_t scissored_in = pixel(9, 12);
+  const std::uint16_t scissored_out = pixel(14, 12);
+  require(green6(scissored_in) > 10 && red5(scissored_in) == 0 &&
+              scissored_out == bg,
+          "Draw state dedup: changed scissor rectangle was not applied");
+
+  const std::uint16_t blend0 = pixel(20, 12);
+  const std::uint16_t blend1 = pixel(28, 12);
+  const std::uint16_t blend_after_clear = pixel(4, 20);
+  require(red5(blend0) > 5 && green6(blend0) > 10 && blue5(blend0) > 10 &&
+              blend1 == blend0 && blend_after_clear == blend0,
+          "Draw state dedup: blended unlit draws or post-clear draw diverged");
+
+  const auto &c = renderer.draw_state_counters;
+  require(renderer.submitted_draws == 10,
+          "Draw state dedup: expected 10 submitted draws");
+  require(c.pipeline_binds + c.pipeline_binds_saved == renderer.submitted_draws,
+          "Draw state dedup: pipeline bind accounting mismatch");
+  require(c.scissor_sets + c.scissor_sets_saved == renderer.submitted_draws,
+          "Draw state dedup: scissor set accounting mismatch");
+  require(c.sun_uniform_uploads == 3 && c.sun_uniform_uploads_saved == 4,
+          "Draw state dedup: unexpected sun uniform upload/saved counts");
+  require(c.pipeline_binds == 4 && c.pipeline_binds_saved == 6,
+          "Draw state dedup: unexpected pipeline bind/saved counts");
+  require(c.scissor_sets == 4 && c.scissor_sets_saved == 6,
+          "Draw state dedup: unexpected scissor set/saved counts");
+  require(c.descriptor_binds == 17 && c.descriptor_binds_saved == 10,
+          "Draw state dedup: unexpected descriptor bind/saved counts");
+  require(c.vertex_buffer_binds == 5 && c.vertex_buffer_binds_saved == 15,
+          "Draw state dedup: unexpected vertex buffer bind/saved counts");
+  std::fprintf(stderr, "check_draw_state_dedup: passed\n");
+}
+
 int main(int argc, char **argv) {
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
@@ -8150,6 +8364,7 @@ int main(int argc, char **argv) {
       check_native_fixture_gpu(window, backend);
       check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
+      check_draw_state_dedup();
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
       check_canopy_drops_gpu(window, backend);

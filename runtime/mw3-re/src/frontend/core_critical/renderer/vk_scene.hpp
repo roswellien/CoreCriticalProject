@@ -504,6 +504,22 @@ public:
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
       combined_draws{};
+  // Cumulative per-draw upload and state-binding counts reported at shutdown.
+  struct DrawStateCounters {
+    std::uint64_t sun_uniform_uploads{};
+    std::uint64_t sun_uniform_uploads_saved{};
+    std::uint64_t pipeline_binds{};
+    std::uint64_t pipeline_binds_saved{};
+    std::uint64_t scissor_sets{};
+    std::uint64_t scissor_sets_saved{};
+    std::uint64_t descriptor_binds{};
+    std::uint64_t descriptor_binds_saved{};
+    std::uint64_t vertex_buffer_binds{};
+    std::uint64_t vertex_buffer_binds_saved{};
+    std::uint64_t index_buffer_binds{};
+    std::uint64_t index_buffer_binds_saved{};
+  };
+  DrawStateCounters draw_state_counters{};
   ~Renderer() { shutdown(); }
   // Presents a 16-bit RGB565 frame (rows of `pitch` bytes) to the window. False
   // when this device cannot present to the window (no surface/swapchain
@@ -2805,6 +2821,10 @@ private:
     // Upload memory can be write-combined: never read it for CPU comparisons.
     mw34::submission::ExactUniformRuns<mw34::sun::Uniform> uniformRuns;
     std::vector<unsigned> sunUniformIds(s.draws.size());
+    std::vector<std::uint32_t> sunUniformOffsets(s.draws.size());
+    const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
+        rgba && s.has_depth &&
+        !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
     std::vector<mw34::tiled::View> tiledFrameViews;
     constexpr unsigned allEffectLights = ~0u - 1;
     std::vector<unsigned> tiledDrawViews(s.draws.size(), ~0u);
@@ -2948,6 +2968,8 @@ private:
           std::max(effect_light_peak, std::uint64_t(fx.params[0]));
       fixture_light_peak =
           std::max(fixture_light_peak, std::uint64_t(fx.params[2]));
+      unsigned lastSunUniformRun = 0;
+      std::uint32_t lastSunUniformOffset = 0;
       for (size_t at = 0; at < s.draws.size(); ++at)
         if (!s.hud && sun_lit(s.draws[at])) {
           const auto &draw = s.draws[at];
@@ -3057,10 +3079,33 @@ private:
           if (draw.model && draw.model->skin && !model_skipped_this_frame(draw))
             u.skin = {skin_offsets[at],
                       std::uint32_t(draw.model->geometry->vertices.size() * 8), 1, 0};
-          sunUniformIds[at] = uniformRuns.identify(u);
-          std::memcpy(static_cast<unsigned char *>(sunBuffer.mapped) +
-                          at * sunStride,
-                      &u, sizeof(u));
+          const unsigned run_id = uniformRuns.identify(u);
+          sunUniformIds[at] = run_id;
+          const bool new_run = run_id != lastSunUniformRun;
+          // record_flare_sky_depth() binds sunSet at sky_draw.index * sunStride,
+          // so captured lit sky draws still need their own direct slot populated.
+          const bool needs_direct_flare_slot =
+              !new_run && capture_flare_sky &&
+              (draw.native_sky || draw.sky == 1 || draw.sky == 2) &&
+              draw.key.zenable && draw.key.zwrite;
+          if (new_run) {
+            lastSunUniformRun = run_id;
+            lastSunUniformOffset = std::uint32_t(at * sunStride);
+            std::memcpy(static_cast<unsigned char *>(sunBuffer.mapped) +
+                            lastSunUniformOffset,
+                        &u, sizeof(u));
+            if (!recording_backdrop)
+              ++draw_state_counters.sun_uniform_uploads;
+          } else if (needs_direct_flare_slot) {
+            std::memcpy(static_cast<unsigned char *>(sunBuffer.mapped) +
+                            at * sunStride,
+                        &u, sizeof(u));
+            if (!recording_backdrop)
+              ++draw_state_counters.sun_uniform_uploads;
+          } else if (!recording_backdrop) {
+            ++draw_state_counters.sun_uniform_uploads_saved;
+          }
+          sunUniformOffsets[at] = lastSunUniformOffset;
           sunScene = true;
         }
     }
@@ -3468,7 +3513,45 @@ private:
     f.vkCmdSetViewport(cmd, 0, 1, &vp);
     VkDeviceSize zero = 0;
     f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
-    VkBuffer boundVertices = vertexBuffer.buffer;
+    // Tracks per-draw command-buffer state within the active scene render pass.
+    // Invalidated on clears, render-pass splits, reflection replays, and layout
+    // switches so redundant binds are skipped only when demonstrably identical.
+    struct BoundDrawState {
+      VkPipeline pipeline{VK_NULL_HANDLE};
+      VkPipelineLayout layout{VK_NULL_HANDLE};
+      VkDescriptorSet set0{VK_NULL_HANDLE};
+      VkDescriptorSet set1{VK_NULL_HANDLE};
+      bool set1_has_dynamic_offset{false};
+      std::uint32_t set1_dynamic_offset{0};
+      VkDescriptorSet set2{VK_NULL_HANDLE};
+      bool has_scissor{false};
+      VkRect2D scissor{};
+      VkBuffer vb0{VK_NULL_HANDLE};
+      bool vb1_normal{false};
+      bool vb2_fog{false};
+      VkBuffer index_buffer{VK_NULL_HANDLE};
+
+      void invalidate_descriptors() noexcept {
+        set0 = VK_NULL_HANDLE;
+        set1 = VK_NULL_HANDLE;
+        set1_has_dynamic_offset = false;
+        set1_dynamic_offset = 0;
+        set2 = VK_NULL_HANDLE;
+      }
+
+      void reset() noexcept {
+        pipeline = VK_NULL_HANDLE;
+        layout = VK_NULL_HANDLE;
+        invalidate_descriptors();
+        has_scissor = false;
+        scissor = {};
+        vb0 = VK_NULL_HANDLE;
+        vb1_normal = false;
+        vb2_fog = false;
+        index_buffer = VK_NULL_HANDLE;
+      }
+    } bound_state{};
+    bound_state.vb0 = vertexBuffer.buffer;
     // Soft sprite edges (#892): only the ordinary full-resolution world pass
     // has a depth copy that matches what it draws.
     const bool soft_edges_possible = softDepthSet && !recording_backdrop &&
@@ -3520,6 +3603,7 @@ private:
       // The render pass loads its attachments, so the picture carries on.
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
+      bound_state.reset();
       soft_depth_current = true;
       ++soft_depth_copies;
       ++soft_depth_copy_count;
@@ -3571,6 +3655,7 @@ private:
       sync_depth_across_split();
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
+      bound_state.reset();
     };
     const auto copy_scene_color = [&] {
       copy_color_into(sceneColorImage, sceneColorLayout);
@@ -3603,9 +3688,9 @@ private:
       f.vkCmdClearAttachments(cmd, 1, &clear_color, 1, &clear_rect);
 
       f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
-      if (boundVertices != vertexBuffer.buffer) {
+      if (bound_state.vb0 != vertexBuffer.buffer) {
         f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
-        boundVertices = vertexBuffer.buffer;
+        bound_state.vb0 = vertexBuffer.buffer;
       }
       bind_soft_edge_set();
       const float fallback_near =
@@ -3687,10 +3772,8 @@ private:
       sync_depth_across_split();
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
+      bound_state.reset();
     };
-    const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
-        rgba && s.has_depth &&
-        !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
     std::vector<FlareSkyDraw> flare_sky_draws;
     std::uint64_t flare_sky_generation = 0;
     // Coalesce only adjacent complete TL triangle lists. All effective
@@ -3748,6 +3831,7 @@ private:
         if (!at.empty() && !rects.empty())
           f.vkCmdClearAttachments(cmd, unsigned(at.size()), at.data(),
                                   unsigned(rects.size()), rects.data());
+        bound_state.reset();
         continue;
       }
       const auto &d = s.draws[o.index];
@@ -3828,20 +3912,67 @@ private:
       const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
                                          d.model && d.model->gpu_vertices,
                                          (d.push.mode[3] & 0x80000000U) != 0);
-      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
-      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
-                                1, &drawSets[o.index], 0, nullptr);
-      if (layout == pipelineLayout)
-        bind_soft_edge_set();
+      if (draw_pipeline != bound_state.pipeline) {
+        f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
+        bound_state.pipeline = draw_pipeline;
+        if (!recording_backdrop)
+          ++draw_state_counters.pipeline_binds;
+      } else if (!recording_backdrop) {
+        ++draw_state_counters.pipeline_binds_saved;
+      }
+      if (layout != bound_state.layout) {
+        bound_state.layout = layout;
+        bound_state.invalidate_descriptors();
+      }
+      if (drawSets[o.index] != bound_state.set0) {
+        f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
+                                  1, &drawSets[o.index], 0, nullptr);
+        bound_state.set0 = drawSets[o.index];
+        if (!recording_backdrop)
+          ++draw_state_counters.descriptor_binds;
+      } else if (!recording_backdrop) {
+        ++draw_state_counters.descriptor_binds_saved;
+      }
+      if (layout == pipelineLayout) {
+        if (!softDepthSet || bound_state.set1 != softDepthSet ||
+            bound_state.set1_has_dynamic_offset) {
+          bind_soft_edge_set();
+          bound_state.set1 = softDepthSet;
+          bound_state.set1_has_dynamic_offset = false;
+          bound_state.set1_dynamic_offset = 0;
+          if (!recording_backdrop)
+            ++draw_state_counters.descriptor_binds;
+        } else if (!recording_backdrop) {
+          ++draw_state_counters.descriptor_binds_saved;
+        }
+      }
       if (lit) {
         if (d.normal_texture >= 0)
           ++normal_draws;
         const auto drawSunSet = skin_sets[o.index] ? skin_sets[o.index] : sunSet;
-        const std::uint32_t offset = std::uint32_t(o.index * sunStride);
-        f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
-                                  1, 1, &drawSunSet, 1, &offset);
-        f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
-                                  2, 1, &drawNormalSets[o.index], 0, nullptr);
+        const std::uint32_t offset = sunUniformOffsets[o.index];
+        if (drawSunSet != bound_state.set1 ||
+            !bound_state.set1_has_dynamic_offset ||
+            offset != bound_state.set1_dynamic_offset) {
+          f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                    1, 1, &drawSunSet, 1, &offset);
+          bound_state.set1 = drawSunSet;
+          bound_state.set1_has_dynamic_offset = true;
+          bound_state.set1_dynamic_offset = offset;
+          if (!recording_backdrop)
+            ++draw_state_counters.descriptor_binds;
+        } else if (!recording_backdrop) {
+          ++draw_state_counters.descriptor_binds_saved;
+        }
+        if (drawNormalSets[o.index] != bound_state.set2) {
+          f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                    2, 1, &drawNormalSets[o.index], 0, nullptr);
+          bound_state.set2 = drawNormalSets[o.index];
+          if (!recording_backdrop)
+            ++draw_state_counters.descriptor_binds;
+        } else if (!recording_backdrop) {
+          ++draw_state_counters.descriptor_binds_saved;
+        }
         if (!d.model)
           sun_tl_draws += logicalDraws;
         else if (d.model->world)
@@ -3851,7 +3982,21 @@ private:
       }
       {
         const VkRect2D sc = scaled(d.scissor);
-        f.vkCmdSetScissor(cmd, 0, 1, &sc);
+        const bool same_scissor =
+            bound_state.has_scissor &&
+            sc.offset.x == bound_state.scissor.offset.x &&
+            sc.offset.y == bound_state.scissor.offset.y &&
+            sc.extent.width == bound_state.scissor.extent.width &&
+            sc.extent.height == bound_state.scissor.extent.height;
+        if (!same_scissor) {
+          f.vkCmdSetScissor(cmd, 0, 1, &sc);
+          bound_state.scissor = sc;
+          bound_state.has_scissor = true;
+          if (!recording_backdrop)
+            ++draw_state_counters.scissor_sets;
+        } else if (!recording_backdrop) {
+          ++draw_state_counters.scissor_sets_saved;
+        }
       }
       TlPush submitted_tl{};
       bool has_submitted_tl = false;
@@ -3864,17 +4009,32 @@ private:
                         d.count > b.index_count - d.first)
                      : ((!i.world && d.first) || d.count != b.count)))
           throw std::runtime_error("GPU model draw range mismatch");
-        if (indexed)
-          f.vkCmdBindIndexBuffer(cmd, b.indices.buffer, 0,
-                                 VK_INDEX_TYPE_UINT32);
+        if (indexed) {
+          if (bound_state.index_buffer != b.indices.buffer) {
+            f.vkCmdBindIndexBuffer(cmd, b.indices.buffer, 0,
+                                   VK_INDEX_TYPE_UINT32);
+            bound_state.index_buffer = b.indices.buffer;
+            if (!recording_backdrop)
+              ++draw_state_counters.index_buffer_binds;
+          } else if (!recording_backdrop) {
+            ++draw_state_counters.index_buffer_binds_saved;
+          }
+        }
         if (i.world) {
           const VkBuffer buffers[2]{b.local.buffer, vertexBuffer.buffer};
           const VkDeviceSize offsets[2]{0, VkDeviceSize(d.first) * 32};
           f.vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
-          boundVertices = b.local.buffer;
-        } else if (boundVertices != b.local.buffer) {
+          bound_state.vb0 = b.local.buffer;
+          bound_state.vb1_normal = false;
+          if (!recording_backdrop)
+            ++draw_state_counters.vertex_buffer_binds;
+        } else if (bound_state.vb0 != b.local.buffer) {
           f.vkCmdBindVertexBuffers(cmd, 0, 1, &b.local.buffer, &zero);
-          boundVertices = b.local.buffer;
+          bound_state.vb0 = b.local.buffer;
+          if (!recording_backdrop)
+            ++draw_state_counters.vertex_buffer_binds;
+        } else if (!recording_backdrop) {
+          ++draw_state_counters.vertex_buffer_binds_saved;
         }
         ModelPush mp{};
         mp.base = d.push;
@@ -3904,17 +4064,35 @@ private:
       } else { // A model draw binds its own VBO; ordinary TL draws must restore
                // theirs.
         // Every ordinary TL pipeline reads the raw fog at binding 2. Binding 0 is covered below:
-        // it holds vertexBuffer from the start of the pass, and boundVertices forces a rebind
-        // after any model draw replaced it, so only an already-bound vertexBuffer is skipped.
-        f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+        // it holds vertexBuffer from the start of the pass, and bound_state forces a rebind
+        // after any model draw or render-pass split replaced or invalidated it.
+        if (!bound_state.vb2_fog) {
+          f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+          bound_state.vb2_fog = true;
+          if (!recording_backdrop)
+            ++draw_state_counters.vertex_buffer_binds;
+        } else if (!recording_backdrop) {
+          ++draw_state_counters.vertex_buffer_binds_saved;
+        }
         if (lit) {
-          const VkBuffer buffers[2]{vertexBuffer.buffer, normalBuffer.buffer};
-          const VkDeviceSize offsets[2]{0, 0};
-          f.vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
-          boundVertices = vertexBuffer.buffer;
-        } else if (boundVertices != vertexBuffer.buffer) {
+          if (bound_state.vb0 != vertexBuffer.buffer || !bound_state.vb1_normal) {
+            const VkBuffer buffers[2]{vertexBuffer.buffer, normalBuffer.buffer};
+            const VkDeviceSize offsets[2]{0, 0};
+            f.vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+            bound_state.vb0 = vertexBuffer.buffer;
+            bound_state.vb1_normal = true;
+            if (!recording_backdrop)
+              ++draw_state_counters.vertex_buffer_binds;
+          } else if (!recording_backdrop) {
+            ++draw_state_counters.vertex_buffer_binds_saved;
+          }
+        } else if (bound_state.vb0 != vertexBuffer.buffer) {
           f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
-          boundVertices = vertexBuffer.buffer;
+          bound_state.vb0 = vertexBuffer.buffer;
+          if (!recording_backdrop)
+            ++draw_state_counters.vertex_buffer_binds;
+        } else if (!recording_backdrop) {
+          ++draw_state_counters.vertex_buffer_binds_saved;
         }
         TlPush tl{d.push, {}, {}, {}, {}};
         tl.soft_edge[2] = mw34::soft_edges::kFireballBrightness;
@@ -8758,6 +8936,23 @@ private:
                  "adjacent TL draws combined\n",
                  (unsigned long long)draws, (unsigned long long)submitted_draws,
                  (unsigned long long)combined_draws);
+    MW3_LOG(I,
+                 "Draw state: sun_uniforms=%llu saved=%llu, "
+                 "pipelines=%llu saved=%llu, scissors=%llu saved=%llu, "
+                 "descriptors=%llu saved=%llu, vbs=%llu saved=%llu, "
+                 "ibs=%llu saved=%llu\n",
+                 (unsigned long long)draw_state_counters.sun_uniform_uploads,
+                 (unsigned long long)draw_state_counters.sun_uniform_uploads_saved,
+                 (unsigned long long)draw_state_counters.pipeline_binds,
+                 (unsigned long long)draw_state_counters.pipeline_binds_saved,
+                 (unsigned long long)draw_state_counters.scissor_sets,
+                 (unsigned long long)draw_state_counters.scissor_sets_saved,
+                 (unsigned long long)draw_state_counters.descriptor_binds,
+                 (unsigned long long)draw_state_counters.descriptor_binds_saved,
+                 (unsigned long long)draw_state_counters.vertex_buffer_binds,
+                 (unsigned long long)draw_state_counters.vertex_buffer_binds_saved,
+                 (unsigned long long)draw_state_counters.index_buffer_binds,
+                 (unsigned long long)draw_state_counters.index_buffer_binds_saved);
     log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
