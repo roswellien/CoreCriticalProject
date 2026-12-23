@@ -1,0 +1,154 @@
+{
+  "packs/2026-10-21-r2/CD-Audio-Soundtrack.mw3pack": [
+    24819658,
+    "38455e2113a07e64bc49b97b3144274c"
+  ],
+  "packs/2026-10-21-r2/hud-1.0.0.mw3pack": [
+    26130,
+    "c51eea3f72d104dfd991ea1d50d79cf8"
+  ],
+  "packs/2026-10-21-r2/menu-1.0.0.mw3pack": [
+    58998167,
+    "c00315fb867fe623329fa71bc3740916"
+  ],
+  "packs/2026-10-21-r2/training-textures-1.1.0.mw3pack": [
+    1277979230,
+    "a49e43cb415c337716834d5fe7215461-20"
+  ],
+  "packs/2026-10-24-models-r1/mw3-stock-model-textures-1.1.0.mw3pack": [
+    2023158585,
+    "016a01c1f2dca360b762371e754425ae-31"
+  ],
+  "packs/2026-10-25-additions-r1/sommerset-1.0.1.mw3pack": [
+    2238959,
+    "a59439c575412304089fba16d3bc0c19"
+  ],
+  "packs/2026-10-25-additions-r2/com.corecritical.marauder-0.1.1-preview.mw3pack": [
+    10555848,
+    "d8a4cde89f07dd81e46c2bb87857526e"
+  ],
+  "packs/2026-10-25-additions-r2/gunmetal-0.1.3-preview.mw3pack": [
+    5411715,
+    "7863183e5b818f92499c0f7633262221"
+  ],
+  "packs/2026-11-04-assets-r1/cinematics-960p24-two-pass-library-0.1.0.mw3pack": [
+    631418763,
+    "42acf1c85c989d4dceba737e47d2c785-10"
+  ],
+  "packs/2026-11-04-assets-r1/com.corecritical.marauder-0.1.2-preview.mw3pack": [
+    10556071,
+    "33b8d1b8b96a231df45ecf80ec85850e"
+  ],
+  "packs/2026-11-04-assets-r1/com.corecritical.pm-atlas-0.1.2-appearance-acceptance.mw3pack": [
+    22864788,
+    "abf84695c8367ac38f888c01ca85e27b"
+  ],
+  "packs/2026-11-04-assets-r1/gunmetal-worn-0.1.4-preview.mw3pack": [
+    5412402,
+    "0d277bcc83810a1b3edbfa41c0892578"
+  ],
+  "packs/2026-11-04-assets-r1/mw3-remastered-models-1.4.0.mw3pack": [
+    2309019977,
+    "c79a665d03a2641a006c289ef980ee88-35"
+  ],
+  "packs/2026-11-04-assets-r1/operation1-textures-1.2.0.mw3pack": [
+    2718973922,
+    "cfc98d8e4583c0733a170e81a26e1d86-41"
+  ],
+  "packs/2026-11-04-assets-r1/operation2-textures-1.2.0.mw3pack": [
+    2870588758,
+    "afea48185533d501ce0ac9a99c5090c2-43"
+  ],
+  "packs/2026-11-04-assets-r1/training-textures-1.2.0.mw3pack": [
+    835307143,
+    "e8bea45b59b95a071567cac7ce8eb9d8-13"
+  ],
+  "packs/2026-11-05-assets-r1/operation3-textures-1.2.1.mw3pack": [
+    2874650953,
+    "b42a805f10449aa50f23e9702f0e88cf-43"
+  ],
+  "packs/2026-11-05-assets-r1/operation4-textures-1.2.0.mw3pack": [
+    5131004672,
+    "d14c77efa672d0180b0e72648e1dfa1f-77"
+  ],
+  "packs/2026-11-05-assets-r1/training-textures-1.1.4.mw3pack": [
+    1278771175,
+    "48d7818a0dd44f6a1be3bbbe4e111c04-20"
+  ],
+  "packs/2026-11-28-assets-r1/mw3-remastered-models-1.5.0.mw3pack": [
+    2404339519,
+    "a5b9b0a65ac44602cafd39091aeb294a-36"
+  ],
+  "packs/2026-12-05-env-lighting-r1/operation1-textures-1.3.0.mw3pack": [
+    2718973949,
+    "ce636d7eebcd559e008485b255666ddb-41"
+  ],
+  "packs/2026-12-05-env-lighting-r1/operation2-textures-1.3.0.mw3pack": [
+    2870588769,
+    "6015ca0a2710bd0a2302885790ff580c-43"
+  ],
+  "packs/2026-12-05-env-lighting-r1/operation3-textures-1.3.0.mw3pack": [
+    2874650902,
+    "716593af73022b1efa01f4fe0df89a53-43"
+  ],
+  "packs/2026-12-05-env-lighting-r1/operation4-textures-1.3.0.mw3pack": [
+    5131004707,
+    "0177714f3b61cadb571a5330168637eb-77"
+  ],
+  "packs/2026-12-07-hud-r1/hud-1.1.0.mw3pack": [
+    131449,
+    "40aaeb9ac003dbfa5aaf170aa5e9640c"
+  ],
+  "packs/2026-12-09-hud-r1/hud-1.2.0.mw3pack": [
+    129107,
+    "dd338b8da14972eed3eeb7322c50cdfb"
+  ],
+  "packs/2026-12-09-hud-r2/hud-1.3.0.mw3pack": [
+    131025,
+    "4a833fc2af544a227a38859432d8de87"
+  ],
+  "packs/2026-12-10-env-store-r1/operation1-textures-1.4.0.mw3pack": [
+    782966589,
+    "0b31df2dba71627f304547d8ffd49556"
+  ],
+  "packs/2026-12-10-env-store-r1/operation2-textures-1.4.0.mw3pack": [
+    913041013,
+    "ae1971567b4dcbff1bceb5fd171f6142"
+  ],
+  "packs/2026-12-10-env-store-r1/operation3-textures-1.4.0.mw3pack": [
+    879316380,
+    "36a1f3d16902679854679596ac74c90d"
+  ],
+  "packs/2026-12-10-env-store-r1/operation4-textures-1.4.0.mw3pack": [
+    1075718129,
+    "1219f9cf8fdd9f4b644a58009ace073c"
+  ],
+  "packs/2026-12-11-orion-r1/mw3-remastered-models-1.5.1.mw3pack": [
+    2413811664,
+    "bfc97b016ac6b1e2a92a0f928b81bec7-36"
+  ],
+  "packs/2026-12-11-orion-r2/mw3-remastered-models-1.5.2.mw3pack": [
+    2413980434,
+    "2acd0c7fae08565602ef564f92077304-36"
+  ],
+  "packs/2026-12-11-supernova-r1/mw3-remastered-models-1.5.3.mw3pack": [
+    2414069399,
+    "76ad6fe19f9a17f8ced70d2b6b3f1a15-36"
+  ],
+  "packs/2026-12-11-training-store-r1/training-textures-1.2.0.mw3pack": [
+    323903035,
+    "f4be854807c4a3d6ed84ca3422b62463"
+  ],
+  "packs/2026-12-12-mech-store-r1/mw3-remastered-models-1.5.3.mw3pack": [
+    1824110078,
+    "d490392af1452849b5eaba4fde7d3a6d"
+  ],
+  "packs/2026-12-12-mech-store-r1/mw3-stock-model-textures-1.1.0.mw3pack": [
+    1175934319,
+    "69fcdfd61dc159129532b8651eeec16f"
+  ],
+  "packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw3pack": [
+    1824115632,
+    "b4994e39e8c37e9a12e97d4bc12c28f8-28"
+  ]
+}
