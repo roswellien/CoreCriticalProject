@@ -4,12 +4,10 @@ using System.Text;
 using System.Text.Json.Nodes;
 using CoreCriticalModStudio.Core;
 
-internal static class ProjectKindChecks
+internal static partial class ProjectKindChecks
 {
     private const string ValidMechProjectJson =
         """{"version":1,"lods":[{"source":"a.glb","parts":{}},{}],"model":"hatamoto"}""";
-    private const string ValidMapProjectJson =
-        """{"format":"MW3_MAP_PACK_V1","id":"arid_basin","spawns":[{"x":1}]}""";
 
     public static void Run(string root)
     {
@@ -19,7 +17,6 @@ internal static class ProjectKindChecks
         CheckDetectionAndNoWrites(suiteRoot);
         CheckConflictsAndMalformedFixtures(suiteRoot);
         CheckOpenCreateAndDirtyLifecycle(suiteRoot);
-        CheckJsonDocumentStore(suiteRoot);
         CheckHandleBasedPathRaceProtection(suiteRoot);
     }
 
@@ -332,128 +329,13 @@ internal static class ProjectKindChecks
         Require(!created.IsDirty, "Successful Save did not clear IsDirty.");
     }
 
-    private static void CheckJsonDocumentStore(string root)
-    {
-        var docFolder = Folder(root, "doc-store");
-        var docPath = Path.Combine(docFolder, "map.json");
-        const string formatted =
-            "{\r\n  \"format\": \"MW3_MAP_PACK_V1\",\r\n  \"scale\": 1e+02,\r\n"
-            + "  \"spawns\": [{\"id\": 1}, {\"id\": 2}],\r\n"
-            + "  \"unknown_nested\": {\"keep\": [true, \"+X\"], \"extra\": 7}\r\n}\r\n";
-        var originalBytes = Encoding.UTF8.GetPreamble()
-            .Concat(Encoding.UTF8.GetBytes(formatted)).ToArray();
-        File.WriteAllBytes(docPath, originalBytes);
-
-        var store = JsonDocumentStore.Open(docPath);
-        Require(!store.IsDirty, "Freshly opened JsonDocumentStore started dirty.");
-
-        // No-op Save must preserve exact bytes (BOM, CRLF, whitespace, number spelling).
-        store.Save();
-        Require(originalBytes.SequenceEqual(File.ReadAllBytes(docPath)),
-            "No-op JsonDocumentStore.Save modified untouched bytes.");
-
-        // Grow array, save, and re-read; nested unknowns must survive.
-        store.Root["spawns"]!.AsArray().Add(new JsonObject { ["id"] = 3 });
-        Require(store.IsDirty, "Growing an array did not mark JsonDocumentStore dirty.");
-        store.Save();
-        Require(!store.IsDirty, "Successful JsonDocumentStore.Save did not clear IsDirty.");
-        Require(Directory.GetFiles(docFolder, "*.tmp").Length == 0,
-            "JsonDocumentStore.Save left a temporary file behind.");
-
-        var afterGrow = JsonDocumentStore.Open(docPath);
-        Require(afterGrow.Root["spawns"]!.AsArray().Count == 3
-            && afterGrow.Root["spawns"]![2]!["id"]!.GetValue<int>() == 3
-            && afterGrow.Root["unknown_nested"]!["keep"]![1]!.GetValue<string>() == "+X"
-            && afterGrow.Root["unknown_nested"]!["extra"]!.GetValue<int>() == 7,
-            "Grown array or nested unknown fields did not survive save and re-read.");
-
-        // Shrink array, save, and re-read.
-        afterGrow.Root["spawns"]!.AsArray().RemoveAt(1);
-        afterGrow.Root["spawns"]!.AsArray().RemoveAt(1);
-        Require(afterGrow.IsDirty, "Shrinking an array did not mark JsonDocumentStore dirty.");
-        afterGrow.Save();
-        Require(!afterGrow.IsDirty, "Save after shrink did not clear IsDirty.");
-
-        var afterShrink = JsonDocumentStore.Open(docPath);
-        Require(afterShrink.Root["spawns"]!.AsArray().Count == 1
-            && afterShrink.Root["spawns"]![0]!["id"]!.GetValue<int>() == 1
-            && afterShrink.Root["unknown_nested"]!["extra"]!.GetValue<int>() == 7,
-            "Shrunk array or nested unknown fields did not survive save and re-read.");
-
-        // External conflict must throw IOException, preserve dirty state and leave disk intact.
-        afterShrink.Root["spawns"]!.AsArray().Add(new JsonObject { ["id"] = 9 });
-        Require(afterShrink.IsDirty, "Edit before conflict check did not mark dirty.");
-        const string externalContent = """{"format":"MW3_MAP_PACK_V1","spawns":[{"id":99}]}""";
-        File.WriteAllText(docPath, externalContent);
-        Expect<IOException>(afterShrink.Save,
-            "JsonDocumentStore.Save did not refuse an externally modified file.");
-        Require(afterShrink.IsDirty, "External conflict cleared IsDirty.");
-        Require(File.ReadAllText(docPath) == externalContent,
-            "External conflict overwrote the externally modified file.");
-        Require(Directory.GetFiles(docFolder, "*.tmp").Length == 0,
-            "External conflict left a temporary file behind.");
-
-        // Write failure (read-only target) must clean up temp files and keep IsDirty true.
-        var failFolder = Folder(root, "doc-write-fail");
-        var failPath = Path.Combine(failFolder, "readonly.json");
-        File.WriteAllText(failPath, """{"items":[1]}""");
-        var failStore = JsonDocumentStore.Open(failPath);
-        failStore.Root["items"]!.AsArray().Add(2);
-        var beforeFail = File.ReadAllBytes(failPath);
-        File.SetAttributes(failPath, FileAttributes.ReadOnly);
-        try
-        {
-            bool threwWriteError = false;
-            try { failStore.Save(); }
-            catch (Exception error) when (error is UnauthorizedAccessException or IOException)
-            {
-                threwWriteError = true;
-            }
-            Require(threwWriteError,
-                "Save unexpectedly succeeded on a read-only target file.");
-            Require(failStore.IsDirty, "Write failure cleared IsDirty.");
-            Require(beforeFail.SequenceEqual(File.ReadAllBytes(failPath)),
-                "Write failure altered the read-only target file.");
-            Require(Directory.GetFiles(failFolder, "*.tmp").Length == 0,
-                "Write failure left a temporary file behind.");
-        }
-        finally
-        {
-            ClearReadOnly(failPath);
-        }
-
-        // Malformed JSON documents must be refused on Open.
-        foreach (var badJson in new[] { "{ bad", "[]", """{"a":1,"a":2}""" })
-        {
-            var badPath = Path.Combine(docFolder, "bad-" + Guid.NewGuid().ToString("N") + ".json");
-            File.WriteAllText(badPath, badJson);
-            Expect<InvalidDataException>(() => JsonDocumentStore.Open(badPath),
-                $"JsonDocumentStore.Open accepted malformed JSON: {badJson}");
-        }
-
-        // Linked paths must be refused before reading or writing.
-        var linkedDir = Path.Combine(root, "doc-linked-alias");
-        Require(NativeJunctions.TryCreateDirectoryJunction(linkedDir, docFolder, out var reason),
-            "Junction fixture unavailable: " + reason);
-        try
-        {
-            var linkedDoc = Path.Combine(linkedDir, "map.json");
-            Expect<IOException>(() => JsonDocumentStore.Open(linkedDoc),
-                "JsonDocumentStore.Open accepted a linked path.");
-        }
-        finally
-        {
-            Directory.Delete(linkedDir, recursive: false);
-        }
-    }
-
     private static void CheckHandleBasedPathRaceProtection(string root)
     {
         CheckParentPinningAndConcurrentReads(root);
         CheckReadLeafAndSubdirSubstitution(root);
         CheckSaveParentSwapAndRecovery(root);
         CheckSaveLeafJunctionExternalEditAndTempProtection(root);
-        CheckSaveExpectedAbsentAndReadOnlyRace(root);
+        CheckCreatePathRaceProtection(root);
     }
 
     private static void CheckParentPinningAndConcurrentReads(string root)
@@ -622,76 +504,6 @@ internal static class ProjectKindChecks
             "Outside file changed after retry Save.");
     }
 
-    private static void CheckSaveLeafJunctionExternalEditAndTempProtection(string root)
-    {
-        var docDir = Folder(root, "race-save-leaf");
-        var docPath = Path.Combine(docDir, "map.json");
-        File.WriteAllText(docPath, ValidMapProjectJson);
-        var originalBytes = File.ReadAllBytes(docPath);
-        var outsideDir = Folder(root, "race-save-leaf-outside");
-        var outsideSentinelPath = Path.Combine(outsideDir, "sentinel.txt");
-        File.WriteAllText(outsideSentinelPath, "outside-intact");
-
-        // 1. Leaf substituted with a junction right before publish; temp must be protected from
-        //    external delete/swap and cleaned up by handle on failure.
-        var store = JsonDocumentStore.Open(docPath);
-        store.Root["id"] = "leaf_race";
-        bool tempDeleteBlocked = false;
-        var leafJunctionHooks = CreateHooks(afterTempWriteBeforePublish: (target, temp) =>
-        {
-            Require(File.Exists(temp), "Expected temp file to exist before publish.");
-            try
-            {
-                File.Delete(temp);
-            }
-            catch (IOException)
-            {
-                tempDeleteBlocked = true;
-            }
-            File.Delete(docPath);
-            Require(NativeJunctions.TryCreateDirectoryJunction(docPath, outsideDir, out var reason),
-                "Junction fixture unavailable: " + reason);
-        });
-        try
-        {
-            Expect<IOException>(() => InvokeDocStoreSave(store, leafJunctionHooks),
-                "Save succeeded after leaf was replaced with a junction before publish.");
-            Require(tempDeleteBlocked, "Temp file was not protected from external delete/swap.");
-            Require(store.IsDirty, "Failed save after leaf junction cleared IsDirty.");
-            Require(File.ReadAllText(outsideSentinelPath) == "outside-intact"
-                && Directory.GetFileSystemEntries(outsideDir).Length == 1,
-                "Save touched the outside junction target.");
-            Require(Directory.GetFiles(docDir, "*.tmp").Length == 0,
-                "Failed save after leaf junction left a temp file behind.");
-        }
-        finally
-        {
-            if (Directory.Exists(docPath)) Directory.Delete(docPath, recursive: false);
-            File.WriteAllBytes(docPath, originalBytes);
-        }
-
-        // 2. External modification between temp write and publish must be caught without overwrite.
-        const string externalContent = """{"format":"MW3_MAP_PACK_V1","id":"external_winner","spawns":[]}""";
-        var externalEditHooks = CreateHooks(afterTempWriteBeforePublish: (target, temp) =>
-        {
-            File.WriteAllText(docPath, externalContent);
-        });
-        Expect<IOException>(() => InvokeDocStoreSave(store, externalEditHooks),
-            "Save overwrote a file modified externally right before publish.");
-        Require(store.IsDirty, "External-edit race cleared IsDirty.");
-        Require(File.ReadAllText(docPath) == externalContent,
-            "External-edit race overwrote the external bytes.");
-        Require(Directory.GetFiles(docDir, "*.tmp").Length == 0,
-            "External-edit race left a temp file behind.");
-
-        // Restore original bytes and verify clean retry.
-        File.WriteAllBytes(docPath, originalBytes);
-        store.Save();
-        Require(!store.IsDirty, "Retry after external-edit race did not clear IsDirty.");
-        Require(Directory.GetFiles(docDir, "*.tmp").Length == 0,
-            "Retry after external-edit race left a temp file behind.");
-    }
-
     private static void CheckSaveExpectedAbsentAndReadOnlyRace(string root)
     {
         // 1. Expected-absent creation (new studio.json) must not replace a concurrently created file.
@@ -744,22 +556,219 @@ internal static class ProjectKindChecks
         }
     }
 
-    private static object CreateHooks(
-        Action<string>? onDirectoryPinned = null,
-        Action<string>? beforeLeafOpen = null,
-        Action<string, string>? afterTempWriteBeforePublish = null)
+    private static void CheckCreatePathRaceProtection(string root)
     {
-        var hooksType = typeof(StudioProject).Assembly.GetType(
-            "CoreCriticalModStudio.Core.ProjectFileAccess+FileAccessHooks", throwOnError: true)!;
-        var hooks = Activator.CreateInstance(hooksType)!;
-        if (onDirectoryPinned is not null)
-            hooksType.GetProperty("OnDirectoryPinned")!.SetValue(hooks, onDirectoryPinned);
-        if (beforeLeafOpen is not null)
-            hooksType.GetProperty("BeforeLeafOpen")!.SetValue(hooks, beforeLeafOpen);
-        if (afterTempWriteBeforePublish is not null)
-            hooksType.GetProperty("AfterTempWriteBeforePublish")!
-                .SetValue(hooks, afterTempWriteBeforePublish);
-        return hooks;
+        var outsideTemplate = Folder(root, "race-create-outside-template");
+        File.WriteAllText(Path.Combine(outsideTemplate, "project.example.json"), ValidMechProjectJson);
+        File.WriteAllText(Path.Combine(outsideTemplate, "secret.txt"), "outside-template-secret");
+
+        // 1. Redirected template root junction must be refused without creating destination.
+        var templateJunction = Path.Combine(root, "race-create-template-junction");
+        var destForTemplateJunction = Path.Combine(root, "race-create-dest-from-junction");
+        Require(NativeJunctions.TryCreateDirectoryJunction(templateJunction, outsideTemplate, out var reason),
+            "Junction fixture unavailable: " + reason);
+        try
+        {
+            Expect<IOException>(() => MechProject.Create(destForTemplateJunction, templateJunction),
+                "MechProject.Create accepted a junction as the template folder.");
+            Require(!Directory.Exists(destForTemplateJunction),
+                "Destination folder was created for a redirected template root.");
+        }
+        finally
+        {
+            Directory.Delete(templateJunction, recursive: false);
+        }
+
+        // 2. Redirected nested template subdirectory junction must be refused without reading outside.
+        var templateWithLinkedSub = Folder(root, "race-create-template-sub");
+        File.WriteAllText(Path.Combine(templateWithLinkedSub, "project.example.json"), ValidMechProjectJson);
+        var linkedSub = Path.Combine(templateWithLinkedSub, "source");
+        var destForLinkedSub = Path.Combine(root, "race-create-dest-from-sub");
+        Require(NativeJunctions.TryCreateDirectoryJunction(linkedSub, outsideTemplate, out reason),
+            "Junction fixture unavailable: " + reason);
+        try
+        {
+            Expect<IOException>(() => MechProject.Create(destForLinkedSub, templateWithLinkedSub),
+                "MechProject.Create accepted a junction inside the template folder.");
+            Require(!Directory.Exists(destForLinkedSub),
+                "Destination folder was created for a template with a linked subdirectory.");
+        }
+        finally
+        {
+            Directory.Delete(linkedSub, recursive: false);
+        }
+
+        // 3. Template file swapped to a junction right before read must be refused.
+        var templateSwap = Folder(root, "race-create-template-swap");
+        var swapProjectExample = Path.Combine(templateSwap, "project.example.json");
+        File.WriteAllText(swapProjectExample, ValidMechProjectJson);
+        var destForSwap = Path.Combine(root, "race-create-dest-swap");
+        bool templateLeafSwapped = false;
+        var templateSwapHooks = CreateHooks(beforeLeafOpen: leaf =>
+        {
+            if (!templateLeafSwapped && PathsEqual(leaf, swapProjectExample))
+            {
+                templateLeafSwapped = true;
+                File.Delete(swapProjectExample);
+                Require(NativeJunctions.TryCreateDirectoryJunction(swapProjectExample, outsideTemplate, out var r),
+                    "Junction fixture unavailable: " + r);
+            }
+        });
+        try
+        {
+            Expect<IOException>(() => InvokeMechCreate(destForSwap, templateSwap, null, templateSwapHooks),
+                "MechProject.Create followed a template file swapped to a junction.");
+            Require(templateLeafSwapped, "Template leaf swap callback did not run.");
+            Require(!Directory.Exists(destForSwap),
+                "Destination folder was created after template leaf swap.");
+        }
+        finally
+        {
+            if (Directory.Exists(swapProjectExample)) Directory.Delete(swapProjectExample, recursive: false);
+        }
+
+        // 4. Absent destination ancestor pinned; planting a junction at missing child before creation fails
+        //    without writing any outside bytes.
+        var outsideDest = Folder(root, "race-create-outside-dest");
+        var outsideSentinel = Path.Combine(outsideDest, "sentinel.txt");
+        File.WriteAllText(outsideSentinel, "outside-dest-intact");
+
+        var validTemplate = Folder(root, "race-create-valid-template");
+        File.WriteAllText(Path.Combine(validTemplate, "project.example.json"), ValidMechProjectJson);
+        File.WriteAllText(Path.Combine(validTemplate, "studio.json"), "{\r\n  \"layout\": {}\r\n}\r\n");
+        File.WriteAllText(Path.Combine(validTemplate, "README.md"), "skip me");
+        File.WriteAllText(Path.Combine(validTemplate, "other.example.json"), "{}");
+        var tmplSource = Folder(validTemplate, "source");
+        File.WriteAllText(Path.Combine(tmplSource, "mech-source.json"), """{"origin":"tmpl"}""");
+        var tmplPayload = Folder(tmplSource, "payload");
+        File.WriteAllText(Path.Combine(tmplPayload, "pack.json"), """{"id":"hatamoto"}""");
+        var tmplAssets = Folder(validTemplate, "assets");
+        byte[] binaryPayload = [0, 1, 255, 128];
+        File.WriteAllBytes(Path.Combine(tmplAssets, "model.glb"), binaryPayload);
+
+        var existingParent = Folder(root, "race-create-existing-parent");
+        var absentChild = Path.Combine(existingParent, "absent-child");
+        var destUnderAbsent = Path.Combine(absentChild, "new-mech");
+        var movedTemplate = Path.Combine(root, "race-create-moved-template");
+        var movedParent = Path.Combine(root, "race-create-moved-parent");
+        bool templateRenameBlocked = false;
+        bool parentRenameBlocked = false;
+        bool absentChildPlanted = false;
+        var absentChildHooks = CreateHooks(onDirectoryPinned: pinned =>
+        {
+            if (PathsEqual(pinned, validTemplate))
+            {
+                try { Directory.Move(validTemplate, movedTemplate); }
+                catch (IOException) { templateRenameBlocked = true; }
+            }
+            if (PathsEqual(pinned, existingParent))
+            {
+                try { Directory.Move(existingParent, movedParent); }
+                catch (IOException) { parentRenameBlocked = true; }
+                if (!absentChildPlanted)
+                {
+                    absentChildPlanted = true;
+                    Require(NativeJunctions.TryCreateDirectoryJunction(absentChild, outsideDest, out var r),
+                        "Junction fixture unavailable: " + r);
+                }
+            }
+        });
+        try
+        {
+            Expect<IOException>(() => InvokeMechCreate(destUnderAbsent, validTemplate, null, absentChildHooks),
+                "MechProject.Create followed a junction planted at an absent destination ancestor.");
+            Require(templateRenameBlocked, "Template folder was not pinned during Create.");
+            Require(parentRenameBlocked, "Existing destination ancestor was not pinned during Create.");
+            Require(absentChildPlanted, "Absent-child junction hook did not run.");
+            Require(File.ReadAllText(outsideSentinel) == "outside-dest-intact"
+                && Directory.GetFileSystemEntries(outsideDest).Length == 1,
+                "Create wrote outside bytes through an absent destination junction.");
+        }
+        finally
+        {
+            if (Directory.Exists(absentChild)) Directory.Delete(absentChild, recursive: false);
+        }
+
+        // 5. Destination nested subdirectory planted as a junction right before creation must fail
+        //    without writing outside bytes.
+        var destNestedRace = Path.Combine(root, "race-create-dest-nested");
+        var movedDest = Path.Combine(root, "race-create-dest-nested-moved");
+        var plantedSource = Path.Combine(destNestedRace, "source");
+        bool destRenameBlocked = false;
+        bool nestedPlanted = false;
+        var nestedSubHooks = CreateHooks(onDirectoryPinned: pinned =>
+        {
+            if (PathsEqual(pinned, destNestedRace))
+            {
+                try { Directory.Move(destNestedRace, movedDest); }
+                catch (IOException) { destRenameBlocked = true; }
+                if (!nestedPlanted)
+                {
+                    nestedPlanted = true;
+                    Require(NativeJunctions.TryCreateDirectoryJunction(plantedSource, outsideDest, out var r),
+                        "Junction fixture unavailable: " + r);
+                }
+            }
+        });
+        try
+        {
+            Expect<IOException>(() => InvokeMechCreate(destNestedRace, validTemplate, null, nestedSubHooks),
+                "MechProject.Create followed a junction planted at destination source/.");
+            Require(destRenameBlocked, "Destination folder was not pinned during Create.");
+            Require(nestedPlanted, "Nested destination junction hook did not run.");
+            Require(File.ReadAllText(outsideSentinel) == "outside-dest-intact"
+                && Directory.GetFileSystemEntries(outsideDest).Length == 1,
+                "Create wrote outside bytes through a destination subdirectory junction.");
+        }
+        finally
+        {
+            if (Directory.Exists(plantedSource)) Directory.Delete(plantedSource, recursive: false);
+        }
+
+        // 6. Concurrent target file created before publish must not be overwritten.
+        var destNoOverwrite = Path.Combine(root, "race-create-no-overwrite");
+        var competingProject = Path.Combine(destNoOverwrite, "project.json");
+        const string competingContent = """{"competing":true}""";
+        var noOverwriteHooks = CreateHooks(afterTempWriteBeforePublish: (target, temp) =>
+        {
+            if (PathsEqual(target, competingProject) && !File.Exists(competingProject))
+                File.WriteAllText(competingProject, competingContent);
+        });
+        Expect<IOException>(() => InvokeMechCreate(destNoOverwrite, validTemplate, null, noOverwriteHooks),
+            "MechProject.Create overwrote a concurrently created project.json.");
+        Require(File.ReadAllText(competingProject) == competingContent,
+            "No-overwrite race altered concurrently created project.json.");
+        Require(Directory.GetFiles(destNoOverwrite, "*.tmp").Length == 0,
+            "No-overwrite race left a temporary file behind.");
+
+        // 7. Tampering with template after validation does not affect copied bytes; nested absent
+        //    destination, binary assets, skipped files and studio.json typing all work cleanly.
+        var destClean = Path.Combine(root, "race-create-deep", "absent", "new-mech");
+        var templateProjectPath = Path.Combine(validTemplate, "project.example.json");
+        bool tamperedTemplate = false;
+        var tamperHooks = CreateHooks(onDirectoryPinned: pinned =>
+        {
+            if (!tamperedTemplate && PathsEqual(pinned, destClean))
+            {
+                tamperedTemplate = true;
+                File.WriteAllText(templateProjectPath, """{"tampered":true}""");
+            }
+        });
+        var created = InvokeMechCreate(destClean, validTemplate, null, tamperHooks);
+        Require(tamperedTemplate, "Post-validation template tamper callback did not run.");
+        Require(created.Kind == ProjectKind.Mech && !created.IsDirty
+            && created.MechSource is not null && created.Pack is not null,
+            "Created nested project did not open cleanly with MechSource and Pack.");
+        Require(File.ReadAllText(Path.Combine(destClean, "project.json")) == ValidMechProjectJson,
+            "Create re-opened template file instead of writing the exact validated bytes.");
+        Require(File.ReadAllBytes(Path.Combine(destClean, "assets", "model.glb")).SequenceEqual(binaryPayload),
+            "Create did not preserve binary template bytes.");
+        Require(!File.Exists(Path.Combine(destClean, "README.md"))
+            && !File.Exists(Path.Combine(destClean, "other.example.json")),
+            "Create did not skip README.md or non-project example JSON.");
+        var createdStudio = JsonNode.Parse(File.ReadAllText(Path.Combine(destClean, "studio.json")))!.AsObject();
+        Require(createdStudio["type"]?.GetValue<string>() == "mech",
+            "Create did not inject type \"mech\" into untyped template studio.json.");
     }
 
     private static ProjectKind InvokeDetect(string folder, string? installRoot, object hooks) =>
@@ -770,65 +779,12 @@ internal static class ProjectKindChecks
         (MechProject)InvokeInternal(typeof(MechProject), "OpenInternal", null,
             [folder, installRoot, hooks])!;
 
+    private static MechProject InvokeMechCreate(
+        string folder, string templateFolder, string? installRoot, object hooks) =>
+        (MechProject)InvokeInternal(typeof(MechProject), "CreateInternal", null,
+            [folder, templateFolder, installRoot, hooks])!;
+
     private static void InvokeMechSaveStudio(MechProject project, object hooks) =>
         InvokeInternal(typeof(MechProject), "SaveStudioInternal", project, [hooks]);
 
-    private static JsonDocumentStore InvokeDocStoreOpen(string path, object hooks) =>
-        (JsonDocumentStore)InvokeInternal(typeof(JsonDocumentStore), "OpenInternal", null,
-            [path, hooks])!;
-
-    private static void InvokeDocStoreSave(JsonDocumentStore store, object hooks) =>
-        InvokeInternal(typeof(JsonDocumentStore), "SaveInternal", store, [hooks]);
-
-    private static object? InvokeInternal(Type type, string methodName, object? instance, object?[] args)
-    {
-        var flags = BindingFlags.NonPublic | (instance is null ? BindingFlags.Static : BindingFlags.Instance);
-        var method = type.GetMethod(methodName, flags)
-            ?? throw new MissingMethodException(type.FullName, methodName);
-        try
-        {
-            return method.Invoke(instance, args);
-        }
-        catch (TargetInvocationException error) when (error.InnerException is not null)
-        {
-            throw error.InnerException;
-        }
-    }
-
-    private static bool PathsEqual(string left, string right) =>
-        Path.TrimEndingDirectorySeparator(Path.GetFullPath(left))
-            .Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
-                StringComparison.OrdinalIgnoreCase);
-
-    private static string Folder(string root, string name)
-    {
-        var path = Path.Combine(root, name);
-        Directory.CreateDirectory(path);
-        return path;
-    }
-
-    private static void ClearReadOnly(string path)
-    {
-        if (File.Exists(path))
-            File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
-    }
-
-    private static void Require(bool condition, string message)
-    {
-        if (!condition)
-            throw new Exception(message);
-    }
-
-    private static void Expect<T>(Action action, string message) where T : Exception
-    {
-        try
-        {
-            action();
-        }
-        catch (T)
-        {
-            return;
-        }
-        throw new Exception($"{message} (expected {typeof(T).Name}).");
-    }
 }
