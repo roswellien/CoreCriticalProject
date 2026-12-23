@@ -1090,17 +1090,6 @@ TEST(content_report_campaign_script_in_the_first_interp_zbd) {
     EXPECT(items_text(item, "campaigns") == "m~story+|");
     EXPECT(items_text(item, "missions") == "coast/1+|");
 
-    // An enabled source before it has its own interp.zbd: a start reads that one only.
-    mission_mod(test, "a-first", "");
-    put(test.write / "mods/a-first/zbd/interp.zbd", interp_table({"other.gs"}, 1));
-    put(test.write / "campaigns/ia/mods.txt", "mod=a-first\n");
-    item = mod_report(test);
-    EXPECT(items_text(item, "campaigns") == "m~story-|");
-    EXPECT(campaign_message(item).find("script") != std::string::npos);
-    // The standalone list asks for a loose script, so nothing replaces the campaign.
-    EXPECT(items_text(item, "missions") == "coast/1-|");
-    fs::remove(test.write / "campaigns/ia/mods.txt");
-
     // Tables that cannot be read name no scripts: a wrong signature, a count the file cannot
     // hold, and a header cut short.
     const std::string good = interp_table({"coast.gs"}, 1);
@@ -1111,12 +1100,144 @@ TEST(content_report_campaign_script_in_the_first_interp_zbd) {
         EXPECT(item["used"] == true);
         EXPECT(items_text(item, "campaigns") == "m~story-|");
         EXPECT(campaign_message(item).find("script") != std::string::npos);
+        // The standalone list asks for a loose script, so nothing replaces the campaign.
+        EXPECT(items_text(item, "missions") == "coast/1-|");
     }
     // A whole table past one MiB is refused, although it names the script.
     put(interp, interp_table(std::vector<std::string>(8200, "coast.gs"), 8200));
     item = mod_report(test);
     EXPECT(item["used"] == false && item["adds"].empty());
     EXPECT(has_code(item, "mod-report-limit"));
+}
+
+// A start of m~story reads one interp.zbd: the first in entry_mount_list's order (its own mod,
+// its bases, what those need, its own ticks), then the 1.2 patch's, then the game's. Names
+// starting a- and z- sort before and after m, so the order in the report never decides.
+namespace {
+const std::string kStoryTicks = "campaigns/m~story/mods.txt";
+const std::string kActionTicks = "campaigns/ia/mods.txt"; // Instant Action's, not the campaign's
+
+void script_archive(const fs::path &root, const std::string &script) {
+    put(root / "zbd/interp.zbd", interp_table({script}, 1));
+}
+
+void script_mod(const Library &test, const std::string &id, const std::string &script,
+                const std::string &rows = "") {
+    mission_mod(test, id, rows);
+    script_archive(test.write / "mods" / id, script);
+}
+
+// The campaign's own mod, complete but for a build script.
+void story_mod(const Library &test, const std::string &rows = "") {
+    mission_mod(test, "m", "world=coast\ncampaign=story.txt\n" + rows,
+                {"zbd/coast/gamez.zbd", "zbd/coast/readerm1.zbd"});
+    campaign_file(test, "m", "story.txt", {"coast 1"});
+}
+
+void expect_story(const Library &test, bool complete) {
+    const auto item = mod_report(test);
+    EXPECT(item["used"] == true);
+    EXPECT(items_text(item, "campaigns") == (complete ? "m~story+|" : "m~story-|"));
+    if (!complete)
+        EXPECT(campaign_message(item) == "Mission 1 of world coast has no build script.");
+}
+} // namespace
+
+TEST(content_report_campaign_reads_its_own_script_archive_first) {
+    for (const std::string &ticks : {kStoryTicks, kActionTicks})
+        for (const std::string other : {"a-first", "z-last"})
+            for (const bool owner_has_script : {true, false}) {
+                Library test;
+                story_mod(test);
+                script_archive(test.write / "mods/m", owner_has_script ? "Coast.GS" : "other.gs");
+                script_mod(test, other, owner_has_script ? "other.gs" : "coast.gs");
+                put(test.write / ticks, "mod=" + other + "\n");
+                expect_story(test, owner_has_script);
+            }
+}
+
+TEST(content_report_campaign_script_archive_without_one_of_its_own) {
+    for (const std::string other : {"a-first", "z-last"}) {
+        // Only a mod ticked for the campaign itself supplies its archive.
+        Library test;
+        story_mod(test);
+        script_mod(test, other, "coast.gs");
+        put(test.write / kActionTicks, "mod=" + other + "\n");
+        expect_story(test, false);
+        put(test.write / kStoryTicks, "mod=" + other + "\n");
+        expect_story(test, true);
+
+        // The game's archive is read unless a mod the start mounts has one.
+        script_archive(test.install, "coast.gs");
+        script_mod(test, other, "other.gs");
+        expect_story(test, false);
+        fs::remove(test.write / kStoryTicks);
+        expect_story(test, true);
+        // The imported 1.2 patch comes before the game's own files.
+        script_archive(test.write / "patch12", "other.gs");
+        expect_story(test, false);
+    }
+}
+
+TEST(content_report_campaign_script_archive_follows_the_mount_order) {
+    for (const bool first_has_script : {true, false}) {
+        const std::string first = first_has_script ? "coast.gs" : "other.gs";
+        const std::string second = first_has_script ? "other.gs" : "coast.gs";
+        {
+            // Ticks win in the order of the entry's own file.
+            Library test;
+            story_mod(test);
+            script_mod(test, "z-last", first);
+            script_mod(test, "a-first", second);
+            put(test.write / kStoryTicks, "mod=z-last\nmod=a-first\n");
+            expect_story(test, first_has_script);
+        }
+        {
+            // What the campaign's mod needs, ticked or not, comes before its ticks. A mod is
+            // needed by its folder or by its name.
+            for (const std::string need : {"Z-LAST", "Shared Scripts"}) {
+                Library test;
+                story_mod(test, "needs=" + need + "\n");
+                script_mod(test, "z-last", first);
+                put(test.write / "mods/z-last/mod.txt", "name=Shared Scripts\n");
+                script_mod(test, "a-first", second);
+                put(test.write / kStoryTicks, "mod=a-first\n");
+                expect_story(test, first_has_script);
+            }
+        }
+        {
+            // The campaign it was copied from comes before what either needs.
+            Library test;
+            story_mod(test, "base=z-base\nneeds=a-first\n");
+            script_mod(test, "z-base", first, "kind=campaign\n");
+            script_mod(test, "a-first", second);
+            expect_story(test, first_has_script);
+        }
+        {
+            // What the base needs is mounted too.
+            Library test;
+            story_mod(test, "base=z-base\n");
+            mission_mod(test, "z-base", "kind=campaign\nneeds=z-last\n");
+            script_mod(test, "z-last", first);
+            script_mod(test, "a-first", second);
+            put(test.write / kStoryTicks, "mod=a-first\n");
+            expect_story(test, first_has_script);
+        }
+    }
+}
+
+TEST(content_report_campaigns_of_one_source_have_their_own_script_archive) {
+    Library test;
+    story_mod(test, "campaign=second.txt\n");
+    campaign_file(test, "m", "second.txt", {"coast 1"});
+    script_mod(test, "a-first", "other.gs");
+    script_mod(test, "z-last", "coast.gs");
+    put(test.write / kStoryTicks, "mod=a-first\n");
+    put(test.write / "campaigns/m~second/mods.txt", "mod=z-last\n");
+    const auto item = mod_report(test);
+    EXPECT(items_text(item, "campaigns") == "m~second+|m~story-|");
+    EXPECT(items_text(item, "missions") == "coast/1+|");
+    EXPECT(campaign_message(item) == "Mission 1 of world coast has no build script.");
 }
 
 TEST(content_report_campaign_ids_ignore_case) {

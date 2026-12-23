@@ -455,23 +455,130 @@ bool world_row_valid(Source &source, const std::string &world) {
            report_world_available(source.mod->path, world, &source.budget);
 }
 
+// The folders a start of one campaign reads, in the order they win. Follows entry_mount_list
+// (campaign_entries.cpp), which reads mod and tick files without the report's limits, so this
+// uses what the report has already read. Keep the two in step.
+class StartOrder {
+  public:
+    // `later` holds the folders behind every mod: the 1.2 patch, then the game. Which sources
+    // are usable is settled here, so a source that fails afterwards changes no other campaign.
+    StartOrder(const std::vector<Source> &sources,
+               const std::map<std::string, std::vector<std::string>> &ticks_by_entry,
+               const std::vector<std::string> &later)
+        : sources_(sources), ticks_by_entry_(ticks_by_entry), later_(later) {
+        std::vector<size_t> usable;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto &source = sources[i];
+            if (source.mod && !source.limited && source.mod->error.empty() &&
+                source.value["used"].get<bool>())
+                usable.push_back(i);
+        }
+        // mods_found lists mods by folder name, and the first match for a name wins.
+        std::sort(usable.begin(), usable.end(), [&](size_t a, size_t b) {
+            return sources[a].mod->folder < sources[b].mod->folder;
+        });
+        for (const size_t i : usable) {
+            const auto &source = sources[i];
+            by_folder_.emplace(content_io::lower(source.mod->folder), i);
+            if (!source.mod->name.empty())
+                by_name_.emplace(content_io::lower(source.mod->name), i);
+            for (const auto &entry : source.entries)
+                entries_.emplace(entry.id, EntryPlace{i, &entry});
+        }
+    }
+
+    std::vector<std::string> roots(const Source &owner, size_t campaign_index) const {
+        // A kind=assets mod can have campaign rows but no entry, so no bases or ticks.
+        const CampaignEntry *entry =
+            campaign_index < owner.entries.size() ? &owner.entries[campaign_index] : nullptr;
+        std::vector<size_t> order;
+        std::set<size_t> taken;
+        const auto add = [&](size_t index) {
+            const bool is_new = taken.insert(index).second;
+            if (is_new)
+                order.push_back(index);
+            return is_new;
+        };
+        // Its own mod, then what it was copied from. A repeated mod ends a loop of bases.
+        add(static_cast<size_t>(&owner - sources_.data()));
+        std::string base = entry ? entry->base : "";
+        while (!base.empty()) {
+            const auto place = entries_.find(base);
+            if (place == entries_.end() || !add(place->second.source_index))
+                break;
+            base = place->second.entry->base;
+        }
+        // Then what those need, and what that needs in turn: `order` grows as it is read.
+        for (size_t i = 0; i < order.size(); ++i)
+            for (const auto &need : sources_[order[i]].mod->needs)
+                if (const auto needed = named(need.first))
+                    add(*needed);
+        // Then its own ticks, which must spell the folder exactly.
+        const auto ticks = entry ? ticks_by_entry_.find(entry->id) : ticks_by_entry_.end();
+        if (ticks != ticks_by_entry_.end())
+            for (const auto &tick : ticks->second) {
+                const auto ticked = by_folder_.find(content_io::lower(tick));
+                if (ticked != by_folder_.end() && sources_[ticked->second].mod->folder == tick)
+                    add(ticked->second);
+            }
+        std::vector<std::string> paths;
+        for (const size_t index : order)
+            paths.push_back(sources_[index].mod->path);
+        paths.insert(paths.end(), later_.begin(), later_.end());
+        return paths;
+    }
+
+  private:
+    struct EntryPlace {
+        size_t source_index;
+        const CampaignEntry *entry;
+    };
+
+    std::optional<size_t> named(const std::string &name) const {
+        const std::string key = content_io::lower(name);
+        if (const auto found = by_folder_.find(key); found != by_folder_.end())
+            return found->second;
+        if (const auto found = by_name_.find(key); found != by_name_.end())
+            return found->second;
+        return std::nullopt;
+    }
+
+    const std::vector<Source> &sources_;
+    const std::map<std::string, std::vector<std::string>> &ticks_by_entry_;
+    std::vector<std::string> later_;
+    std::map<std::string, size_t> by_folder_, by_name_; // lower case
+    std::map<std::string, EntryPlace> entries_;
+};
+
 // Judges one source's campaigns as a start does: every mission needs its world, that world's
 // build script and its own file. Each world and mission is looked up once for the source.
+// Loose files may come from any enabled source (contract 3); only the script archive depends
+// on the campaign, because a start reads just the first one it mounts.
 class CampaignCheck {
   public:
     // `registered` holds the worlds of every source that is on, in lower case.
     CampaignCheck(Source &source, const std::vector<std::string> &roots,
-                  const std::set<std::string> &registered)
-        : source_(source), roots_(roots), registered_(registered) {
+                  const std::set<std::string> &registered, const StartOrder &starts)
+        : source_(source), roots_(roots), registered_(registered), starts_(starts) {
         for (const auto &world : source.worlds)
             registered_.insert(content_io::lower(world));
     }
 
     // "" for a complete campaign, else a message about its first faulty mission.
-    std::string fault(const ModCampaign &campaign) {
+    std::string fault(const ModCampaign &campaign, size_t campaign_index) {
+        const std::set<std::string> *archived_scripts = nullptr;
         for (const auto &mission : campaign.missions) {
             const std::string number = std::to_string(mission.number);
-            std::string why = check_world(mission.world);
+            const WorldState world = world_state(mission.world);
+            std::string why;
+            if (world == WorldState::missing) {
+                why = "needs a world that neither the game nor an enabled source provides.";
+            } else if (world == WorldState::needs_archived_script) {
+                if (!archived_scripts)
+                    archived_scripts = &first_archive(starts_.roots(source_, campaign_index));
+                if (!archived_scripts->count(content_io::lower(mission.world) + ".gs"))
+                    why = "has no build script.";
+            }
             if (why.empty() && !has_mission(mission.world, number))
                 why = "has no mission file.";
             if (why.empty())
@@ -486,17 +593,20 @@ class CampaignCheck {
     }
 
   private:
-    const std::string &check_world(const std::string &world) {
+    enum class WorldState { missing, needs_archived_script, ready };
+
+    WorldState world_state(const std::string &world) {
         const std::string key = content_io::lower(world);
-        const auto known = world_faults_.find(key);
-        if (known != world_faults_.end())
+        const auto known = world_states_.find(key);
+        if (known != world_states_.end())
             return known->second;
-        std::string why;
+        WorldState state = WorldState::needs_archived_script;
         if (!has_world(world, key))
-            why = "needs a world that neither the game nor an enabled source provides.";
-        else if (!game_world_name(world) && !has_script(world, key))
-            why = "has no build script.";
-        return world_faults_.emplace(key, why).first->second;
+            state = WorldState::missing;
+        else if (game_world_name(world) || has_loose_script(world))
+            state = WorldState::ready;
+        world_states_.emplace(key, state);
+        return state;
     }
 
     bool has_world(const std::string &world, const std::string &key) {
@@ -508,31 +618,38 @@ class CampaignCheck {
         });
     }
 
-    bool has_script(const std::string &world, const std::string &key) {
-        // A loose script is cheaper to find, and either kind is enough for a start.
-        for (const auto &root : roots_)
-            if (content_io::metadata_file(fs::u8path(root), world + ".gs", &source_.budget))
-                return true;
-        if (!archived_scripts_)
-            archived_scripts_ = read_archived_scripts();
-        return archived_scripts_->count(key + ".gs") != 0;
+    // Looked for before any archive: it is cheaper to find, and either is enough for a start.
+    bool has_loose_script(const std::string &world) {
+        return std::any_of(roots_.begin(), roots_.end(), [&](const std::string &root) {
+            return content_io::metadata_file(fs::u8path(root), world + ".gs", &source_.budget);
+        });
     }
 
-    // The names in the first interp.zbd only: a start reads no other.
-    std::set<std::string> read_archived_scripts() {
-        std::set<std::string> scripts;
-        for (const auto &root : roots_) {
-            fs::path archive;
-            std::error_code error;
-            if (!content_io::metadata_path(fs::u8path(root), "zbd/interp.zbd", &source_.budget,
-                                           &archive) ||
-                !fs::is_regular_file(archive, error))
-                continue;
+    // The script names in the first of these folders with an interp.zbd, in lower case. Even
+    // an archive that names no scripts hides the ones behind it. Empty when none has one.
+    const std::set<std::string> &first_archive(const std::vector<std::string> &start_roots) {
+        for (const auto &root : start_roots)
+            if (const auto &scripts = archive_in(root))
+                return *scripts;
+        return no_scripts_;
+    }
+
+    // Nothing when the folder has no interp.zbd. Each folder is read once for the source.
+    const std::optional<std::set<std::string>> &archive_in(const std::string &root) {
+        const auto known = archives_.find(root);
+        if (known != archives_.end())
+            return known->second;
+        std::optional<std::set<std::string>> scripts;
+        fs::path archive;
+        std::error_code error;
+        if (content_io::metadata_path(fs::u8path(root), "zbd/interp.zbd", &source_.budget,
+                                      &archive) &&
+            fs::is_regular_file(archive, error)) {
+            scripts.emplace();
             for (const auto &name : interp_archive_names_bounded(archive, source_.budget))
-                scripts.insert(content_io::lower(name));
-            break;
+                scripts->insert(content_io::lower(name));
         }
-        return scripts;
+        return archives_.emplace(root, std::move(scripts)).first->second;
     }
 
     bool has_mission(const std::string &world, const std::string &number) {
@@ -551,9 +668,11 @@ class CampaignCheck {
     Source &source_;
     const std::vector<std::string> &roots_;
     std::set<std::string> registered_;
-    std::map<std::string, std::string> world_faults_; // by lower-case world; "" for none
+    const StartOrder &starts_;
+    std::map<std::string, WorldState> world_states_; // by lower-case world
     std::map<std::string, bool> missions_;
-    std::optional<std::set<std::string>> archived_scripts_; // lower case, once read
+    std::map<std::string, std::optional<std::set<std::string>>> archives_; // by folder
+    const std::set<std::string> no_scripts_;
 };
 
 // The missions in the source's own worlds, for a source with no complete campaign. Stricter
@@ -604,7 +723,7 @@ bool on(const Source &source) {
 }
 
 void inventory_mod(Source &source, const std::vector<std::string> &roots,
-                   const std::set<std::string> &registered_worlds) {
+                   const std::set<std::string> &registered_worlds, const StartOrder &starts) {
     const ModInfo &mod = *source.mod;
     if (!mod.error.empty()) {
         source.value["used"] = false;
@@ -669,7 +788,7 @@ void inventory_mod(Source &source, const std::vector<std::string> &roots,
             mod_problem(source, "mod-campaign-invalid", entry.error, true);
     }
     names.clear();
-    CampaignCheck check(source, roots, registered_worlds);
+    CampaignCheck check(source, roots, registered_worlds, starts);
     bool complete_campaign = false;
     for (size_t campaign_index = 0; campaign_index < mod.campaigns.size(); ++campaign_index) {
         const auto &file = mod.campaigns[campaign_index];
@@ -679,7 +798,7 @@ void inventory_mod(Source &source, const std::vector<std::string> &roots,
         if (campaign_error.empty() && !names.insert(content_io::lower(campaign.id)).second)
             campaign_error = "There is already a campaign with this id.";
         if (campaign_error.empty())
-            campaign_error = check.fault(campaign);
+            campaign_error = check.fault(campaign, campaign_index);
         const bool used = campaign_error.empty();
         if (used)
             complete_campaign = true;
@@ -903,6 +1022,7 @@ std::string content_report(const std::string &install, const std::string &write_
             entry_ids.insert(id);
     }
     std::set<std::string> enabled;
+    std::map<std::string, std::vector<std::string>> ticks_by_entry; // in the order they win
     std::map<std::string, std::vector<size_t>> source_ids;
     for (size_t i = 0; i < sources.size(); ++i)
         source_ids[sources[i].value["id"].get<std::string>()].push_back(i);
@@ -958,7 +1078,8 @@ std::string content_report(const std::string &install, const std::string &write_
                           "An entry tick file is linked, unreadable or exceeds one MiB."));
             continue;
         }
-        for (const auto &tick : entry_ticks_parse(text)) {
+        const auto &ticks = ticks_by_entry[id] = entry_ticks_parse(text);
+        for (const auto &tick : ticks) {
             enabled.insert(tick);
             const auto found = source_ids.find(tick);
             if (found == source_ids.end())
@@ -1031,6 +1152,8 @@ std::string content_report(const std::string &install, const std::string &write_
         if (source.mod && on(source))
             roots.push_back(source.mod->path);
     roots.push_back(install);
+    // As mw3_main.cpp mounts them: the imported 1.2 patch over the game's own files.
+    const StartOrder starts(sources, ticks_by_entry, {write_dir + "/patch12", install});
     for (auto &source : sources) {
         if (!source.mod || source.limited)
             continue;
@@ -1038,7 +1161,7 @@ std::string content_report(const std::string &install, const std::string &write_
         if (!on(source))
             own_roots.insert(own_roots.begin(), source.mod->path);
         try {
-            inventory_mod(source, own_roots, registered_worlds);
+            inventory_mod(source, own_roots, registered_worlds, starts);
         } catch (const content_io::Limit &error) {
             reject_source_limit(source, error.what());
         } catch (const std::system_error &) {

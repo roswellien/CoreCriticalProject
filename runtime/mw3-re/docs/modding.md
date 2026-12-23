@@ -61,6 +61,12 @@ source has no complete campaign, the report also lists the missions in its own
 for a world whose `<world>.gs` is a loose file in the mod. A script only in
 `interp.zbd` is enough for a campaign, but not for this list.
 
+A start reads one `interp.zbd` only, so the report looks in the first one that
+campaign's start would mount: its own mod's, then those of the campaigns it was
+copied from (`base=`), the mods these need (`needs=`), the mods ticked for that
+campaign in their order, the 1.2 patch and the game. A mod ticked only for Instant
+Action or another campaign does not affect it.
+
 A mission name the launcher could not show safely, or longer than 80 characters,
 is left out and never shortened. One `mod-mission-name-omitted` warning gives the
 number left out; what the game loads does not change. The full rules are under
