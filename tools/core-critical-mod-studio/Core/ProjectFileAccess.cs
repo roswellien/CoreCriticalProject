@@ -14,7 +14,7 @@ namespace CoreCriticalModStudio.Core;
 /// files via CREATE_NEW temp handles and no-overwrite handle-based rename, and updates existing
 /// files atomically via local NTFS transactions (TxF).
 /// </summary>
-internal static class ProjectFileAccess
+internal static partial class ProjectFileAccess
 {
     private const uint FILE_READ_DATA = 0x00000001, FILE_WRITE_DATA = 0x00000002;
     private const uint FILE_READ_ATTRIBUTES = 0x00000080, FILE_WRITE_ATTRIBUTES = 0x00000100;
