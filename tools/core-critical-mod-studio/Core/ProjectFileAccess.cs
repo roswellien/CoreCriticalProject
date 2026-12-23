@@ -10,8 +10,9 @@ namespace CoreCriticalModStudio.Core;
 /// <summary>
 /// Windows handle-based file and directory access for Mod Studio project documents.
 /// Pins parent directory components with no-follow handles (disallowing rename/delete while held),
-/// opens leaf files relative to the pinned parent without following reparse points, and publishes
-/// saves via CREATE_NEW temp handles and atomic handle-based rename.
+/// opens leaf files relative to the pinned parent without following reparse points, publishes new
+/// files via CREATE_NEW temp handles and no-overwrite handle-based rename, and updates existing
+/// files atomically via local NTFS transactions (TxF).
 /// </summary>
 internal static class ProjectFileAccess
 {
@@ -26,11 +27,17 @@ internal static class ProjectFileAccess
     private const uint FILE_ATTRIBUTE_READONLY = 0x00000001, FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
     private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080, FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
     private const uint OBJ_CASE_INSENSITIVE = 0x00000040;
-    private const int FileRenameInformation = 10, FileDispositionInformation = 13, FileRenameInformationEx = 65;
-    private const uint FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x00000001, FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x00000002;
+    private const uint FILE_BEGIN = 0, FILE_NAME_NORMALIZED = 0x0, VOLUME_NAME_NT = 0x2;
+    private const int FileRenameInformation = 10, FileDispositionInformation = 13;
 
-    private const int STATUS_INVALID_INFO_CLASS = unchecked((int)0xC0000003);
-    private const int STATUS_INVALID_PARAMETER = unchecked((int)0xC000000D);
+    private const int ERROR_INVALID_FUNCTION = 1, ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3;
+    private const int ERROR_ACCESS_DENIED = 5, ERROR_WRITE_PROTECT = 19;
+    private const int ERROR_SHARING_VIOLATION = 32, ERROR_LOCK_VIOLATION = 33;
+    private const int ERROR_NOT_SUPPORTED = 50, ERROR_CALL_NOT_IMPLEMENTED = 120;
+    private const int ERROR_TRANSACTIONAL_CONFLICT = 6800, ERROR_RM_NOT_ACTIVE = 6801;
+    private const int ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE = 6806;
+    private const int ERROR_EFS_NOT_ALLOWED_IN_TRANSACTION = 6831, ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED = 6832;
+
     private const int STATUS_ACCESS_DENIED = unchecked((int)0xC0000022);
     private const int STATUS_OBJECT_NAME_NOT_FOUND = unchecked((int)0xC0000034);
     private const int STATUS_OBJECT_NAME_COLLISION = unchecked((int)0xC0000035);
@@ -38,7 +45,6 @@ internal static class ProjectFileAccess
     private const int STATUS_SHARING_VIOLATION = unchecked((int)0xC0000043);
     private const int STATUS_MEDIA_WRITE_PROTECTED = unchecked((int)0xC00000A2);
     private const int STATUS_FILE_IS_A_DIRECTORY = unchecked((int)0xC00000BA);
-    private const int STATUS_NOT_SUPPORTED = unchecked((int)0xC00000BB);
     private const int STATUS_NOT_A_DIRECTORY = unchecked((int)0xC0000103);
     private static readonly char[] InvalidLeafChars = ['\\', '/', '\0'];
 
@@ -212,7 +218,7 @@ internal static class ProjectFileAccess
         ValidateLeafName(leafName);
         var fullPath = Path.Combine(pinnedParent.FullPath, leafName);
         var (tempHandle, tempFullPath) = CreateTemporaryFile(pinnedParent, leafName);
-        bool published = false;
+        bool tempPublishedAsTarget = false;
         try
         {
             WriteAllBytes(tempHandle, content);
@@ -223,60 +229,111 @@ internal static class ProjectFileAccess
 
             if (expectExisting)
             {
-                var targetHandle = OpenRelativeHandle(
-                    pinnedParent.Handle, leafName,
-                    FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    FILE_SHARE_READ | FILE_SHARE_DELETE,
-                    FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-                    out int openStatus);
-
-                if (openStatus == STATUS_OBJECT_NAME_NOT_FOUND)
-                    throw new IOException($"{fullPath} changed on disk. Reopen the project before saving.");
-                if (openStatus < 0 || targetHandle is null)
-                    throw ExceptionFromNtStatus(openStatus, fullPath, isDirectory: false);
-
-                using (targetHandle)
-                {
-                    uint attrs = GetAttributesByHandle(targetHandle, fullPath);
-                    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-                        throw new IOException($"Refused linked path '{fullPath}'.");
-                    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
-                        throw new InvalidDataException($"Expected a JSON file at '{fullPath}', not a directory.");
-                    if ((attrs & FILE_ATTRIBUTE_READONLY) != 0)
-                        throw new UnauthorizedAccessException($"Access to the path '{fullPath}' is denied.");
-
-                    if (expectedContentMatcher is not null && !expectedContentMatcher(ReadAllBytes(targetHandle)))
-                        throw new IOException($"{fullPath} changed on disk. Reopen the project before saving.");
-
-                    int renameStatus = RenameByHandle(
-                        tempHandle, pinnedParent.Handle, leafName, useEx: true, replaceIfExists: true);
-                    if (renameStatus is STATUS_INVALID_INFO_CLASS or STATUS_NOT_SUPPORTED or STATUS_INVALID_PARAMETER)
-                    {
-                        targetHandle.Dispose();
-                        renameStatus = RenameByHandle(
-                            tempHandle, pinnedParent.Handle, leafName, useEx: false, replaceIfExists: true);
-                    }
-                    if (renameStatus < 0)
-                        throw ExceptionFromNtStatus(renameStatus, fullPath, isDirectory: false);
-                    published = true;
-                }
+                PublishExistingFileTransacted(pinnedParent, leafName, fullPath, content, expectedContentMatcher);
             }
             else
             {
-                int renameStatus = RenameByHandle(
-                    tempHandle, pinnedParent.Handle, leafName, useEx: false, replaceIfExists: false);
+                int renameStatus = RenameByHandleNoOverwrite(tempHandle, pinnedParent.Handle, leafName);
                 if (renameStatus == STATUS_OBJECT_NAME_COLLISION)
                     throw new IOException($"{fullPath} changed on disk. Reopen the project before saving.");
                 if (renameStatus < 0)
                     throw ExceptionFromNtStatus(renameStatus, fullPath, isDirectory: false);
-                published = true;
+                tempPublishedAsTarget = true;
             }
         }
         finally
         {
-            if (!published) TryMarkDeleteByHandle(tempHandle);
+            if (!tempPublishedAsTarget) TryMarkDeleteByHandle(tempHandle);
             tempHandle.Dispose();
         }
+    }
+
+    private static void PublishExistingFileTransacted(
+        PinnedDirectory pinnedParent, string leafName, string fullPath, byte[] content,
+        Func<byte[], bool>? expectedContentMatcher)
+    {
+        using var transaction = CreateTransaction(
+            IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 0, "CoreCriticalModStudio save");
+        if (transaction.IsInvalid)
+            throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), fullPath);
+
+        bool committed = false;
+        try
+        {
+            using (var targetHandle = OpenExistingFileTransacted(fullPath, transaction))
+            {
+                VerifyTransactedTargetHandle(pinnedParent, leafName, fullPath, targetHandle);
+
+                if (expectedContentMatcher is not null && !expectedContentMatcher(ReadAllBytes(targetHandle)))
+                    throw new IOException($"{fullPath} changed on disk. Reopen the project before saving.");
+
+                if (!SetFilePointerEx(targetHandle, 0, out _, FILE_BEGIN))
+                    throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                if (!SetEndOfFile(targetHandle))
+                    throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+
+                WriteAllBytes(targetHandle, content);
+                if (!FlushFileBuffers(targetHandle))
+                    throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+            }
+
+            if (!CommitTransaction(transaction))
+                throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), fullPath);
+            committed = true;
+        }
+        finally
+        {
+            if (!committed)
+                RollbackTransaction(transaction);
+        }
+    }
+
+    private static SafeFileHandle OpenExistingFileTransacted(string fullPath, SafeFileHandle transaction)
+    {
+        var handle = CreateFileTransactedW(
+            fullPath,
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero,
+            transaction,
+            IntPtr.Zero,
+            IntPtr.Zero);
+
+        if (!handle.IsInvalid)
+            return handle;
+
+        int error = Marshal.GetLastWin32Error();
+        handle.Dispose();
+        if (error is ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND)
+            throw new IOException($"{fullPath} changed on disk. Reopen the project before saving.");
+        throw ExceptionFromTxFError(error, fullPath);
+    }
+
+    private static void VerifyTransactedTargetHandle(
+        PinnedDirectory pinnedParent, string leafName, string fullPath, SafeFileHandle targetHandle)
+    {
+        var targetInfo = GetFileInfoByHandle(targetHandle, fullPath);
+        if ((targetInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            throw new IOException($"Refused linked path '{fullPath}'.");
+        if ((targetInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            throw new InvalidDataException($"Expected a JSON file at '{fullPath}', not a directory.");
+        if ((targetInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0)
+            throw new UnauthorizedAccessException($"Access to the path '{fullPath}' is denied.");
+        if (targetInfo.NumberOfLinks != 1)
+            throw new IOException($"Refused hard-linked or unlinked path '{fullPath}'.");
+
+        var parentInfo = GetFileInfoByHandle(pinnedParent.Handle, pinnedParent.FullPath);
+        if (targetInfo.VolumeSerialNumber != parentInfo.VolumeSerialNumber)
+            throw new IOException($"Refused redirected path '{fullPath}'.");
+
+        var parentFinalPath = GetFinalPathByHandle(pinnedParent.Handle, pinnedParent.FullPath);
+        var targetFinalPath = GetFinalPathByHandle(targetHandle, fullPath);
+        var expectedFinalPath = parentFinalPath.TrimEnd('\\') + "\\" + leafName;
+        if (!string.Equals(targetFinalPath, expectedFinalPath, StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"Refused redirected path '{fullPath}'.");
     }
 
     private static string? PinRelativeSegments(
@@ -420,9 +477,8 @@ internal static class ProjectFileAccess
         }
     }
 
-    private static int RenameByHandle(
-        SafeFileHandle sourceHandle, SafeFileHandle targetDirectory, string targetLeafName,
-        bool useEx, bool replaceIfExists)
+    private static int RenameByHandleNoOverwrite(
+        SafeFileHandle sourceHandle, SafeFileHandle targetDirectory, string targetLeafName)
     {
         byte[] nameBytes = Encoding.Unicode.GetBytes(targetLeafName);
         int ptrSize = IntPtr.Size;
@@ -433,18 +489,13 @@ internal static class ProjectFileAccess
         try
         {
             for (int i = 0; i < bufferSize; i++) Marshal.WriteByte(buffer, i, 0);
-            uint flags = useEx
-                ? (replaceIfExists ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS : 0u)
-                : (replaceIfExists ? 1u : 0u);
-            Marshal.WriteInt32(buffer, 0, unchecked((int)flags));
             targetDirectory.DangerousAddRef(ref addedRef);
             Marshal.WriteIntPtr(buffer, ptrSize, targetDirectory.DangerousGetHandle());
             Marshal.WriteInt32(buffer, ptrSize * 2, nameBytes.Length);
             Marshal.Copy(nameBytes, 0, IntPtr.Add(buffer, headerSize), nameBytes.Length);
 
             return NtSetInformationFile(
-                sourceHandle, out _, buffer, (uint)bufferSize,
-                useEx ? FileRenameInformationEx : FileRenameInformation);
+                sourceHandle, out _, buffer, (uint)bufferSize, FileRenameInformation);
         }
         finally
         {
@@ -476,19 +527,54 @@ internal static class ProjectFileAccess
             {
                 if (!WriteFile(handle, IntPtr.Add(basePtr, offset), (uint)(content.Length - offset), out uint written, IntPtr.Zero))
                     throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
-                if (written == 0) throw new IOException("Short write while writing temporary file.");
+                if (written == 0) throw new IOException("Short write while writing file.");
                 offset += (int)written;
             }
         }
         finally { pinned.Free(); }
     }
 
-    private static uint GetAttributesByHandle(SafeFileHandle handle, string path)
+    private static BY_HANDLE_FILE_INFORMATION GetFileInfoByHandle(SafeFileHandle handle, string path)
     {
         if (!GetFileInformationByHandle(handle, out var info))
             throw new IOException($"Could not inspect handle for '{path}': {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
-        return info.FileAttributes;
+        return info;
     }
+
+    private static uint GetAttributesByHandle(SafeFileHandle handle, string path) =>
+        GetFileInfoByHandle(handle, path).FileAttributes;
+
+    private static string GetFinalPathByHandle(SafeFileHandle handle, string path)
+    {
+        uint capacity = 260;
+        while (true)
+        {
+            var buffer = new char[capacity];
+            uint length = GetFinalPathNameByHandleW(handle, buffer, capacity, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+            if (length == 0)
+                throw new IOException($"Could not resolve final path for '{path}': {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
+            if (length < capacity)
+                return new string(buffer, 0, (int)length);
+            capacity = length + 1;
+        }
+    }
+
+    private static Exception ExceptionFromTxFError(int error, string path) => error switch
+    {
+        ERROR_ACCESS_DENIED or ERROR_WRITE_PROTECT =>
+            new UnauthorizedAccessException($"Access to the path '{path}' is denied."),
+        ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION =>
+            new IOException($"The process cannot access '{path}' because it is being used by another process."),
+        ERROR_TRANSACTIONAL_CONFLICT =>
+            new IOException($"Cannot atomically save '{path}' because another transaction is modifying it."),
+        ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED or ERROR_CALL_NOT_IMPLEMENTED or
+        ERROR_RM_NOT_ACTIVE or ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE or
+        ERROR_EFS_NOT_ALLOWED_IN_TRANSACTION or ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED =>
+            new IOException(
+                $"Atomic save for existing file '{path}' requires local NTFS transaction (TxF) support, " +
+                $"which is unavailable on this volume or path: {new Win32Exception(error).Message}"),
+        _ => new IOException($"Transactional save failed for '{path}': {new Win32Exception(error).Message}")
+    };
 
     private static void ValidateLeafName(string leafName)
     {
@@ -559,6 +645,38 @@ internal static class ProjectFileAccess
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileTransactedW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile,
+        SafeFileHandle hTransaction, IntPtr pusMiniVersion, IntPtr lpExtendedParameter);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFilePointerEx(
+        SafeFileHandle hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetEndOfFile(SafeFileHandle hFile);
+
+    [DllImport("ktmw32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateTransaction(
+        IntPtr lpTransactionAttributes, IntPtr uow, uint createOptions, uint isolationLevel,
+        uint isolationFlags, uint timeout, string? description);
+
+    [DllImport("ktmw32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CommitTransaction(SafeFileHandle transactionHandle);
+
+    [DllImport("ktmw32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RollbackTransaction(SafeFileHandle transactionHandle);
 
     [DllImport("ntdll.dll")]
     private static extern int NtCreateFile(
