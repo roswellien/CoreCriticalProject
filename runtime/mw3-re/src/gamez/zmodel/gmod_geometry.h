@@ -18,6 +18,7 @@ struct RigidGeometryEligibility {
     bool overlay{};
     bool second_pass{};
     float opacity{1.f};
+    bool allow_inactive_morph{false};
 };
 
 struct RegisteredRigidSource {

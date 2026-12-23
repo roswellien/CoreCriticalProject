@@ -32,7 +32,8 @@ void require(bool value, const char *message) {
 struct Renderer : platform::Render3D {
     cc::geometry::Mode mode = cc::geometry::Mode::partial;
     std::shared_ptr<const cc::geometry::Resource> submitted;
-    unsigned legacy_draws{}, unsupported{};
+    unsigned legacy_draws{}, unsupported{}, inactive_morph_submissions{};
+    std::array<unsigned, std::size_t(cc::geometry::FallbackReason::count)> unsupported_by_reason{};
     unsigned range{};
     unsigned opaque_world_range() const override { return range; }
     bool accept = true;
@@ -46,17 +47,31 @@ struct Renderer : platform::Render3D {
     }
     cc::geometry::Mode geometry_mode() const override { return mode; }
     cc::geometry::Submission submit_model_geometry(
-        std::shared_ptr<const cc::geometry::Resource> source, const platform::ModelDrawContext &,
+        std::shared_ptr<const cc::geometry::Resource> source,
+        const platform::ModelDrawContext &context,
         const std::vector<cc::geometry::Material> &materials, const cc::geometry::Fog &) override {
         require(materials.size() == source->ranges.size(), "Material ownership missing");
         std::fesetround(FE_DOWNWARD);
         std::feraiseexcept(FE_INVALID);
         if (!accept)
             return cc::geometry::Submission::unsupported;
+        if (context.inactive_morph)
+            ++inactive_morph_submissions;
         submitted = std::move(source);
         return cc::geometry::Submission::submitted;
     }
-    void note_cpu_model_geometry() override { ++unsupported; }
+    void note_cpu_model_geometry() override {
+        note_cpu_model_geometry(cc::geometry::FallbackReason::other);
+    }
+    void note_cpu_model_geometry(cc::geometry::FallbackReason reason) override {
+        ++unsupported;
+        const auto index = std::size_t(reason);
+        if (index < unsupported_by_reason.size())
+            ++unsupported_by_reason[index];
+    }
+    unsigned fallback_count(cc::geometry::FallbackReason reason) const {
+        return unsupported_by_reason[std::size_t(reason)];
+    }
     int32_t create_texture(int, int, const uint8_t *, uint8_t) override { return 0; }
     void release_texture(int32_t) override {}
     void update_texture(int32_t, int, int, const uint8_t *) override {}
@@ -1056,6 +1071,274 @@ void check_native_sky_handoff() {
     std::cout << "Native sky handoff: passed (" << sky_cases << " cases)\n";
 }
 
+void check_inactive_morph_handoff() {
+    using Reason = cc::geometry::FallbackReason;
+    auto set_factor = [](zmod::Model &model, float factor) {
+        std::memcpy(model.header + 0x24, &factor, sizeof(factor));
+    };
+    auto set_factor_bits = [](zmod::Model &model, uint32_t bits) {
+        std::memcpy(model.header + 0x24, &bits, sizeof(bits));
+    };
+
+    {
+        FarFixture fixture;
+        std::array<float, 9> morph_deltas{2.f, 0.f, 0.f, 0.f, 3.f, 0.f, 0.f, 0.f, 1.f};
+        fixture.model.morphs = morph_deltas.data();
+        fixture.count(8, 8u);
+        fixture.count(0x1c, 3u);
+        set_factor(fixture.model, 0.0f);
+
+        // Preload / rigid capture default eligibility stays closed for morph-capable models.
+        require(!zmod::rigid_source_supported(fixture.model, {false, false, 1.f}),
+                "Default rigid_source_supported broadened preload contract to morph-capable model");
+        require(zmod::rigid_source_supported(fixture.model, {false, false, 1.f, true}),
+                "Controlled inactive-morph eligibility rejected zero-factor model");
+        set_factor(fixture.model, -0.0f);
+        require(zmod::rigid_source_supported(fixture.model, {false, false, 1.f, true}),
+                "Controlled inactive-morph eligibility rejected negative-zero factor");
+        set_factor(fixture.model, 0.25f);
+        require(!zmod::rigid_source_supported(fixture.model, {false, false, 1.f, true}),
+                "Controlled inactive-morph eligibility admitted nonzero factor");
+        set_factor(fixture.model, std::numeric_limits<float>::quiet_NaN());
+        require(!zmod::rigid_source_supported(fixture.model, {false, false, 1.f, true}),
+                "Controlled inactive-morph eligibility admitted NaN factor");
+        set_factor_bits(fixture.model, 1u);
+        require(!zmod::rigid_source_supported(fixture.model, {false, false, 1.f, true}),
+                "Controlled inactive-morph eligibility admitted subnormal factor");
+        set_factor(fixture.model, 0.0f);
+
+        // CPU reference mode keeps its existing contract and rejects morph-capable models.
+        fixture.renderer.mode = cc::geometry::Mode::cpu_reference;
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &fixture.camera;
+        require(!zmod::submit_geometry(fixture.node) && fixture.renderer.submissions == 0 &&
+                    fixture.renderer.inactive_morph_submissions == 0 &&
+                    fixture.renderer.fallback_count(Reason::other) == 1,
+                "CPU reference mode broadened contract to morph-capable model");
+        fixture.renderer.mode = cc::geometry::Mode::partial;
+
+        // Admitted inactive morph draw skips CPU buffers, preserves FP state and caches resource.
+        std::fesetround(FE_UPWARD);
+        std::feclearexcept(FE_ALL_EXCEPT);
+        std::feraiseexcept(FE_DIVBYZERO);
+        const auto before_buffers = zmod::draw_buffers();
+        const auto before_work = zmod::clip2d();
+        fixture.draw(0x3f);
+        require(fixture.renderer.submissions == 1 &&
+                    fixture.renderer.inactive_morph_submissions == 1 &&
+                    fixture.emissions.empty() && fixture.model.render_geometry &&
+                    !std::memcmp(&before_buffers, &zmod::draw_buffers(), sizeof before_buffers) &&
+                    !std::memcmp(&before_work, &zmod::clip2d(), sizeof before_work) &&
+                    std::fegetround() == FE_UPWARD &&
+                    std::fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO,
+                "Inactive morph draw failed GPU admission, buffer skip or FP preservation");
+        const auto cached = fixture.model.render_geometry;
+        fixture.draw(0x3f);
+        require(fixture.renderer.submissions == 2 &&
+                    fixture.renderer.inactive_morph_submissions == 2 &&
+                    fixture.model.render_geometry == cached,
+                "Unchanged inactive morph draw did not reuse cached immutable geometry");
+
+        // Transition to active morph after cache hit must return to the original CPU morph path.
+        std::fesetround(FE_TONEAREST);
+        set_factor(fixture.model, 0.5f);
+        fixture.draw(0x20);
+        require(fixture.renderer.submissions == 2 &&
+                    fixture.renderer.inactive_morph_submissions == 2 &&
+                    fixture.renderer.fallback_count(Reason::active_morph) == 1 &&
+                    fixture.emissions.size() == 1,
+                "Active morph after cache hit did not fall back to original CPU path");
+        const auto &morphed = fixture.emissions[0];
+        require(morphed.camera.size() == 3 &&
+                    morphed.camera[0] == std::array<float, 3>{0.f, 1.f, 3.5f} &&
+                    morphed.camera[1] == std::array<float, 3>{1.f, 0.5f, 3.f} &&
+                    morphed.camera[2] == std::array<float, 3>{0.f, -1.f, 3.f},
+                "Active morph fallback did not produce original morphed vertices");
+
+        // Subnormal factor must still be treated as active morph even under DAZ MXCSR.
+        set_factor_bits(fixture.model, 1u);
+#ifdef GEOMETRY_TEST_MXCSR
+        const unsigned saved_mxcsr = _mm_getcsr();
+        _mm_setcsr((saved_mxcsr & ~0x8040u) | 0x8040u);
+#endif
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &fixture.camera;
+        require(!zmod::submit_geometry(fixture.node) &&
+                    fixture.renderer.fallback_count(Reason::active_morph) == 2,
+                "Subnormal morph factor was misclassified as inactive");
+#ifdef GEOMETRY_TEST_MXCSR
+        _mm_setcsr(saved_mxcsr);
+#endif
+
+        // Material mutation while morphed must invalidate and rebuild once morph becomes inactive.
+        zmod::Material replacement = fixture.material;
+        replacement.r = 0;
+        replacement.g = 255;
+        fixture.polygon.material = &replacement;
+        set_factor(fixture.model, 0.0f);
+        fixture.draw(0x3f);
+        require(fixture.renderer.submissions == 3 &&
+                    fixture.renderer.inactive_morph_submissions == 3 &&
+                    fixture.emissions.empty() && fixture.model.render_geometry != cached &&
+                    fixture.model.render_geometry->identity != cached->identity &&
+                    fixture.model.render_materials ==
+                        std::vector<const zmod::Material *>{&replacement},
+                "Return to inactive morph failed to invalidate changed material cache");
+
+        // Morph flag off with nonzero count and nonzero factor is also inactive in draw_model.
+        fixture.count(8, 0u);
+        set_factor(fixture.model, 0.75f);
+        const auto after_mat = fixture.model.render_geometry;
+        fixture.draw(0x3f);
+        require(fixture.renderer.submissions == 4 &&
+                    fixture.renderer.inactive_morph_submissions == 4 &&
+                    fixture.model.render_geometry == after_mat,
+                "Morph-flag-clear model with nonzero target count was not admitted");
+
+        // Light-bearing model (+0x20) with inactive morph must still reject as lights.
+        fixture.count(0x20, 1u);
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &fixture.camera;
+        require(!zmod::submit_geometry(fixture.node) &&
+                    fixture.renderer.fallback_count(Reason::lights) == 1,
+                "Light-bearing inactive-morph model was not rejected as lights");
+    }
+
+    // Strict GPU mode rejects active morph with clean unwind and FP preservation.
+    {
+        FarFixture strict;
+        std::array<float, 9> morph_deltas{};
+        strict.model.morphs = morph_deltas.data();
+        strict.count(8, 8u);
+        strict.count(0x1c, 3u);
+        set_factor(strict.model, 0.5f);
+        strict.renderer.mode = cc::geometry::Mode::gpu;
+        std::fesetround(FE_UPWARD);
+        std::feclearexcept(FE_ALL_EXCEPT);
+        std::feraiseexcept(FE_DIVBYZERO);
+        bool rejected = false;
+        try {
+            strict.draw(0x3f);
+        } catch (const std::runtime_error &error) {
+            rejected = std::string_view(error.what()) ==
+                       "Strict GPU geometry: unsupported model family";
+        }
+        require(rejected && strict.renderer.fallback_count(Reason::active_morph) == 1 &&
+                    strict.renderer.submissions == 0 && strict.emissions.empty() &&
+                    zmth::matrix_stack().top == 0 && std::fegetround() == FE_UPWARD &&
+                    std::fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO,
+                "Strict GPU active-morph rejection lost accounting, unwind or FP state");
+    }
+
+    // Oversized inactive-morph model is admitted when inactive and rejects before CPU buffers when active.
+    {
+        FarFixture oversized;
+        const uint32_t count = zmod::kModelVerts + 1;
+        oversized.positions.resize(count * 3, 0.f);
+        oversized.model.vertices = oversized.positions.data();
+        oversized.count(0x14, count);
+        oversized.count(0x1c, 3u);
+        oversized.count(8, 8u);
+        set_factor(oversized.model, 0.0f);
+        oversized.submit(true);
+        set_factor(oversized.model, 0.5f);
+        const auto before_buffers = zmod::draw_buffers();
+        bool capacity_error = false;
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &oversized.camera;
+        try {
+            zmod::submit_geometry(oversized.node);
+        } catch (const std::runtime_error &error) {
+            capacity_error = std::string_view(error.what()) ==
+                             "Legacy model draw buffer capacity exceeded";
+        }
+        require(capacity_error && oversized.renderer.submissions == 1 &&
+                    !std::memcmp(&before_buffers, &zmod::draw_buffers(), sizeof before_buffers),
+                "Oversized active-morph fallback did not guard legacy CPU buffers");
+    }
+
+    std::cout << "Inactive morph handoff, transitions, material invalidation and eligibility pass\n";
+}
+
+void check_fallback_reason_counters() {
+    using Reason = cc::geometry::FallbackReason;
+    FarFixture fixture;
+    zmth::matrix_stack().top = 1;
+    zmth::matrix_stack().slot[1] = &fixture.camera;
+
+    auto expect_reason = [&](Reason expected, auto mutate, auto restore) {
+        const auto before_total = fixture.renderer.unsupported;
+        const auto before_reason = fixture.renderer.fallback_count(expected);
+        mutate();
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &fixture.camera;
+        require(!zmod::submit_geometry(fixture.node),
+                "Fallback reason fixture unexpectedly admitted model");
+        restore();
+        require(fixture.renderer.unsupported == before_total + 1 &&
+                    fixture.renderer.fallback_count(expected) == before_reason + 1,
+                "Fallback reason counter did not record the expected reason");
+    };
+
+    // Points go through draw_model type 2.
+    fixture.count(0, 2u);
+    fixture.draw(0x3f);
+    fixture.count(0, 0u);
+    require(fixture.renderer.fallback_count(Reason::points) == 1 &&
+                fixture.renderer.unsupported == 1,
+            "Point model did not record points fallback reason");
+
+    expect_reason(Reason::sky, [] { zvid::set_native_sky(true); },
+                  [] { zvid::set_native_sky(false); });
+    expect_reason(Reason::facade, [&] { fixture.count(0, 1u); },
+                  [&] { fixture.count(0, 0u); });
+    expect_reason(Reason::lights, [&] { fixture.count(0x20, 1u); },
+                  [&] { fixture.count(0x20, 0u); });
+    expect_reason(
+        Reason::active_morph,
+        [&] {
+            fixture.count(8, 8u);
+            fixture.count(0x1c, 3u);
+            const float f = 0.5f;
+            std::memcpy(fixture.model.header + 0x24, &f, 4);
+        },
+        [&] {
+            fixture.count(8, 0u);
+            fixture.count(0x1c, 0u);
+            const float f = 0.0f;
+            std::memcpy(fixture.model.header + 0x24, &f, 4);
+        });
+    expect_reason(Reason::overlay, [] { zmod::draw_state().overlay = 1; },
+                  [] { zmod::draw_state().overlay = 0; });
+    expect_reason(Reason::second_pass, [] { zmod::draw_state().second_pass = 1; },
+                  [] { zmod::draw_state().second_pass = 0; });
+    expect_reason(Reason::opacity, [] { zmod::draw_state().opacity = 0.5f; },
+                  [] { zmod::draw_state().opacity = 1.0f; });
+    expect_reason(
+        Reason::scroll,
+        [&] {
+            const float u = 0.25f;
+            std::memcpy(fixture.model.header + 0x28, &u, 4);
+        },
+        [&] {
+            const float u = 0.0f;
+            std::memcpy(fixture.model.header + 0x28, &u, 4);
+        });
+    expect_reason(Reason::material, [&] { fixture.material.alpha = 128; },
+                  [&] { fixture.material.alpha = 255; });
+    expect_reason(Reason::far_plane, [&] { fixture.depths(12.f, 12.f, 12.f); },
+                  [&] { fixture.depths(3.f, 3.f, 3.f); });
+    expect_reason(Reason::renderer, [&] { fixture.renderer.accept = false; },
+                  [&] { fixture.renderer.accept = true; });
+
+    unsigned sum = 0;
+    for (const auto count : fixture.renderer.unsupported_by_reason)
+        sum += count;
+    require(sum == fixture.renderer.unsupported && sum == 12u,
+            "Per-reason fallback counts did not sum to total unsupported count");
+    std::cout << "Per-reason fallback counters: passed (" << sum << " reasons)\n";
+}
+
 void check_far_regressions() {
     struct Group { const char *name; void (*run)(); };
     const Group groups[]{
@@ -1235,6 +1518,8 @@ int main() try {
                  "rejection pass\n";
     check_native_sky_handoff();
     check_far_regressions();
+    check_inactive_morph_handoff();
+    check_fallback_reason_counters();
     {
         auto check_raw_ordinals = [&](std::uint32_t poly_count) {
             float pos[]{-1, -1, 3, 1, -1, 3, 0, 1, 3, 1, 1, 3};
