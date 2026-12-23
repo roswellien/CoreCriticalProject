@@ -8152,6 +8152,7 @@ int main(int argc, char **argv) {
       check_scene(window, backend);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
+      check_canopy_drops_gpu(window, backend);
       check_frame_trace(window, backend);
     }
     if (native_wsi || material_check)

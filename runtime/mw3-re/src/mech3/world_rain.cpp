@@ -28,6 +28,10 @@ struct CanopyState {
   bool have_last = false;
   float pending = 0;
   bool uploaded = false;
+  bool gpu_initialized = false;
+  bool gpu_active = false;
+  uint32_t gpu_step_index = 0;
+  float gpu_dry_elapsed = 0;
 };
 CanopyState g_canopy;
 
@@ -142,6 +146,9 @@ constexpr float kAirflowStart = 6.0f;        // metres per second before the air
 constexpr float kAirflowPush = 0.6f;         // pixels per second per metre per second past that
 constexpr float kTurnPush = 8.0f;            // pixels per second per radian per second (runners only)
 constexpr float kGlassUpdatesPerSecond = 30.0f;
+// Conservative dry-glass cutoff on the GPU path (no GPU readback): after this
+// many dry seconds with zero rain, every drop and film value has fully dried.
+constexpr float kCanopyDryCutoffSeconds = 180.0f;
 // The glass is taken to be this far in front of the eye. Drops are drawn at
 // that depth; the shader hides them where the cockpit's own frame or panels
 // stand nearer than kCanopyClear (d3d_scene.frag).
@@ -1115,7 +1122,8 @@ void draw_world_rain() {
   // The water on the glass: stepped on the game clock with the mech's motion
   // (from the eye's move and turn since the last cockpit frame), handed to
   // the renderer, and drawn as one polygon over the screen.
-  auto& [field, last_time, last_eye, last_heading, have_last, pending, uploaded] = g_canopy;
+  auto& [field, last_time, last_eye, last_heading, have_last, pending, uploaded,
+         gpu_initialized, gpu_active, gpu_step_index, gpu_dry_elapsed] = g_canopy;
   const float heading = canopy_heading(camera[2], camera[8]);  // the view's forward, in x and z
   CanopyField::Motion motion;
   const float seconds = have_last ? time - last_time : 0.0f;
@@ -1129,7 +1137,61 @@ void draw_world_rain() {
   have_last = true;
   last_time = time, last_heading = heading;
   std::memcpy(last_eye, eye, sizeof eye);
-  field.set_aspect(view.cy > 0 ? view.cx / view.cy : 2.4f);
+  const float aspect = view.cy > 0 ? view.cx / view.cy : 2.4f;
+  // Ours (#1148): on the live Vulkan path, cockpit droplets simulate and
+  // rasterize wholly on the GPU with no CPU field stepping, rasterization,
+  // texture upload or readback.
+  if (renderer->wants_gpu_canopy_drops()) {
+    const float rain_on_glass = covered ? 0.0f : weather.intensity;
+    const bool need_reset = !gpu_initialized || seconds < 0.0f;
+    if (need_reset) {
+      gpu_initialized = true;
+      gpu_active = false;
+      gpu_step_index = 0;
+      gpu_dry_elapsed = 0.0f;
+      pending = 0.0f;
+    }
+    if (seconds > 0.0f) pending += seconds;
+    if (rain_on_glass > 0.0f) {
+      gpu_active = true;
+      gpu_dry_elapsed = 0.0f;
+    }
+    float step_dt = 0.0f;
+    bool finish_drying = false;
+    if (pending >= 1.0f / kGlassUpdatesPerSecond) {
+      step_dt = pending;
+      pending = 0.0f;
+      ++gpu_step_index;
+      if (rain_on_glass <= 0.0f && gpu_active) {
+        gpu_dry_elapsed += std::min(step_dt, 0.1f);
+        if (gpu_dry_elapsed >= kCanopyDryCutoffSeconds) {
+          gpu_active = false;
+          gpu_dry_elapsed = 0.0f;
+          finish_drying = true;
+        }
+      }
+    }
+    if (need_reset || finish_drying || (gpu_active && step_dt > 0.0f)) {
+      platform::Render3D::CanopyUpdate update;
+      update.dt = gpu_active ? step_dt : 0.0f;
+      update.intensity = rain_on_glass;
+      update.forward = motion.forward;
+      update.turn = motion.turn;
+      update.aspect = aspect;
+      update.reset = (need_reset || finish_drying) ? 1u : 0u;
+      update.seed = 0x9e3779b9U;
+      update.step_index = gpu_step_index;
+      renderer->canopy_update(update);
+    }
+    if (!gpu_active) return;
+    const float glass_z = std::max(kGlassDistance * view.inv_near, view.near_plane * 1.01f);
+    if (canopy_glass_fan(view, glass_z, colour, fan) && room > 0) {
+      budget = std::max<std::size_t>(budget, 1);
+      queue_fan();
+    }
+    return;
+  }
+  field.set_aspect(aspect);
   // Water on glass moves slowly: the field is stepped, drawn and uploaded at
   // most kGlassUpdatesPerSecond times a second; between, the glass is drawn
   // from the last upload.
