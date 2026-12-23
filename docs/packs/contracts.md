@@ -79,6 +79,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `pack-visuals-line-invalid` | A line of `visuals.txt` that is not blank or a comment is not `pack=<pack id>`, or the file cannot be read | warning | Runtime |
 | `visual-skin-lod-fallback` | A selected named skin has only one winning LOD; its file serves the other LOD too | warning | Runtime |
 | `visual-skin-name-replaced` | A skin's report name needs a safe replacement for display | warning | Runtime |
+| `mod-mission-name-omitted` | The report cannot show a mission's name, so it does not list the mission; what the game loads does not change | warning | Runtime |
 | `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
 | `cockpit-screen-slot-repeated` | A cockpit's `marks` file names one material for two screen slots; the first slot is kept and the cockpit loads | warning | Runtime |
 | `cockpit-load-failed` | An HD cockpit's files fail to load, its marks are bad or name a material the mesh lacks, or its mesh version can't be a cockpit; the mech shows its native cockpit | warning | Runtime |
@@ -651,9 +652,10 @@ mission files.
 Each item in `adds.missions` is named `<world>/<n>`. A source's missions come from its
 campaigns or, when those supply none, from its own worlds.
 
-**Campaign missions.** A campaign is complete when its file loads, its id is not already
-taken in that source, and every one of its missions has all three of these, as a start
-requires:
+**Campaign missions.** Within a source, the first campaign file that loads with a given id,
+compared without case, holds that id, even if one of its missions fails below. A later file
+with the same id is left out. A campaign is complete when its file loads, it holds its id,
+and every one of its missions has all three of these, as a start requires:
 
 - its world: one of the game's own, or one with a valid `world=` row, and with its world file
   (`zbd/<world>/gamez.zbd`, or another form of it the runtime accepts). A `world=` row is
@@ -670,8 +672,10 @@ An incomplete campaign is left out whole, even when only one mission is missing 
 It is listed with `used: false`, supplies no missions, and gives the source a
 `mod-campaign-invalid` error. For a missing world, script or mission file, its display-safe
 message names the first such mission and what it lacks, for example
-`Mission 2 of world my-map has no mission file.` The source's other complete campaigns stay
-in use.
+`Mission 2 of world my-map has no mission file.` If that mission's name cannot be reported
+(see below), or its world name contains `:`, `/` or `\`, the message leaves the world out:
+`Mission 2 of a campaign has no mission file.` The source's other complete campaigns stay in
+use.
 
 **Standalone missions.** Only when a source has no complete campaign, it also lists the
 missions of each world with a valid `world=` row of its own. For this list:
@@ -689,9 +693,26 @@ The campaign is left out, but if `my-map` qualifies for the standalone list, `my
 `used: true` and `my-map/2` has `used: false`. As for every item, `used` is false when the
 whole source is left out.
 
-**Shared world names.** Two sources that declare the same new world both list it, and both
-list its missions. This report does not choose between them; a start keeps the first one
-mounted. A reader that offers such a mission must not assume whose copy will play.
+**Names that cannot be reported.** Some mission names do not fit this report. The whole
+`<world>/<n>` must be valid UTF-8, at most 80 characters, and pass the launcher's
+display-safety rules. For example, `arena+/1` fails: after `+`, the launcher reads `/1` as an
+absolute path. The runtime checks the full name before adding an item, for campaign and
+standalone missions alike:
+
+- it leaves the item out. It never shortens, replaces or escapes the name, because two
+  missions could then share one;
+- the source gets one `mod-mission-name-omitted` warning, without the optional `file` field. Its
+  message gives only the number of different missions left out, never a name, for example
+  `Missions not listed because their names cannot be shown, 2 in total.`;
+- nothing else changes. The missions still count when judging a campaign and when deciding
+  whether to use the standalone list, and `used` values, visual targets and what the game
+  loads stay the same. Other items and other sources are reported as usual.
+
+**Shared world names.** Two sources that declare the same new world both list it. The
+standalone rule applies to each source on its own, so a source with a complete campaign lists
+only its campaign missions, while the other may list the world's standalone ones. This report
+does not choose between them; a start keeps the first one mounted. A reader that offers such
+a mission must not assume whose copy will play.
 
 #### Visual items
 
