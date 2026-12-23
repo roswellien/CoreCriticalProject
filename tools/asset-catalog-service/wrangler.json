@@ -4,6 +4,9 @@
   "compatibility_date": "2026-11-26",
   "workers_dev": true,
   "preview_urls": false,
+  "build": {
+    "command": "python mech_release.py"
+  },
   "assets": {
     "directory": "./assets",
     "binding": "ASSETS",
