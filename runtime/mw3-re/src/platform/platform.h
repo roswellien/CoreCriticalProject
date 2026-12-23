@@ -190,9 +190,18 @@ class Input {
   // first, removed; *count becomes the number given.
   virtual int32_t keyboard_data(KeyEvent* out, uint32_t* count) = 0;
   virtual int32_t mouse_state(MouseState* out) = 0;    // GetDeviceState(0x10)
+  // Ours (#751): the motion the next mouse_state would hand out, with nothing
+  // consumed or changed; no buttons. The live view's preview of the next step.
+  virtual int32_t peek_mouse_motion(MouseState* out) {
+    *out = MouseState{};
+    return kNotAcquired;
+  }
   // Ours (PRECISE MOUSE, zfix precise_mouse): the last mouse_state's motion with its fractions, which its whole counts
   // round off and carry; false when the host has none (the original's path).
   virtual bool mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
+  // Ours (#751 with PRECISE MOUSE): the motion with its fractions the next
+  // mouse_exact would give, peeked as peek_mouse_motion is; false as mouse_exact.
+  virtual bool peek_mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
   virtual int32_t joystick_state(JoyState* out) = 0;   // Poll, then GetDeviceState(0x110)
   // Additional profile buttons/triggers share the command state queried by
   // keyboard and joystick bindings. Most input backends have no overlay.

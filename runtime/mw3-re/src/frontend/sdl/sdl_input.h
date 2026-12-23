@@ -56,7 +56,9 @@ class SdlInput : public platform::Input {
   int32_t unacquire(Device d) override;
   int32_t keyboard_data(platform::KeyEvent* out, uint32_t* count) override;
   int32_t mouse_state(platform::MouseState* out) override;
+  int32_t peek_mouse_motion(platform::MouseState* out) override;
   bool mouse_exact(float* x, float* y) override;  // ours: PRECISE MOUSE (platform.h)
+  bool peek_mouse_exact(float* x, float* y) override;  // ours (#751): the next mouse_exact, nothing consumed
   int32_t joystick_state(platform::JoyState* out) override;
   void set_cooperative_level(Device d, uint32_t flags) override;
   // W54 (ours): mw3.cfg's joystick= (a part of the device's name, any case:
