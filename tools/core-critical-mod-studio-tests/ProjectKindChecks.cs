@@ -280,6 +280,27 @@ internal static class ProjectKindChecks
         var template = Folder(root, "create-template");
         File.WriteAllText(Path.Combine(template, "project.example.json"), ValidMechProjectJson);
         var createdFolder = Path.Combine(root, "created-mech");
+        var templateStudio = Path.Combine(template, "studio.json");
+        var invalidStudioTypes = new[] { """{"type":"map"}""", """{"type":123}""", "{" };
+
+        foreach (var invalidType in invalidStudioTypes)
+        {
+            File.WriteAllText(templateStudio, invalidType);
+            Expect<InvalidDataException>(() => MechProject.Create(createdFolder, template),
+                $"MechProject.Create accepted a studio.json with invalid type: {invalidType}");
+            Require(!Directory.Exists(createdFolder), $"Created folder should not exist for invalid type: {invalidType}");
+        }
+
+        File.Delete(templateStudio);
+        Directory.CreateDirectory(createdFolder);
+        File.WriteAllText(Path.Combine(template, "project.example.json"), "{}");
+
+        Expect<InvalidDataException>(() => MechProject.Create(createdFolder, template),
+            "MechProject.Create accepted a project.example.json with invalid content.");
+        Require(!Directory.EnumerateFileSystemEntries(createdFolder).Any(), "Failed creation left files behind.");
+
+        File.WriteAllText(Path.Combine(template, "project.example.json"), ValidMechProjectJson);
+        File.WriteAllBytes(Path.Combine(template, "model.glb"), [0, 255]);
         var created = MechProject.Create(createdFolder, template);
         var createdStudioPath = Path.Combine(createdFolder, "studio.json");
         Require(File.Exists(createdStudioPath), "MechProject.Create did not create studio.json.");

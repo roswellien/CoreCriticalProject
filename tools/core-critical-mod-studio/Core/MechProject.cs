@@ -85,6 +85,7 @@ public sealed class MechProject : StudioProject
             Path.GetRelativePath(templateFolder, file) == "project.example.json");
         if (!hasProject)
             throw new FileNotFoundException("The template is missing project.example.json.");
+        ValidateTemplate(templateFolder, files);
         Directory.CreateDirectory(folder);
         foreach (var file in files)
         {
@@ -96,6 +97,49 @@ public sealed class MechProject : StudioProject
         }
         EnsureMechStudioType(folder);
         return Open(folder, installRoot);
+    }
+
+    private static void ValidateTemplate(string templateFolder, List<string> files)
+    {
+        foreach (var file in files)
+        {
+            var relativePath = Path.GetRelativePath(templateFolder, file).Replace('\\', '/');
+            var name = relativePath.ToLowerInvariant();
+            if (name is not ("project.example.json" or "project.json" or "campaign.json"
+                or "studio.json" or "source/mech-source.json" or "source/payload/pack.json"))
+                continue;
+            JsonObject model;
+
+            try
+            {
+                model = JsonFieldWriter.Parse(File.ReadAllBytes(file), relativePath).Model;
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidDataException($"Malformed JSON in {relativePath}", ex);
+            }
+
+            switch (name)
+            {
+                case "project.json":
+                case "campaign.json":
+                    throw new InvalidDataException($"Conflicting root JSON file: {relativePath}");
+                case "project.example.json":
+                    if (!IsMechProjectDocument(model) || IsMapProjectDocument(model))
+                    {
+                        throw new InvalidDataException($"Invalid project document: {relativePath}");
+                    }
+                    break;
+                case "studio.json":
+                    if (model.TryGetPropertyValue("type", out var typeNode)
+                        && (typeNode is not JsonValue typeValue
+                            || !typeValue.TryGetValue<string>(out var type) || type != "mech"))
+                    {
+                        throw new InvalidDataException($"Invalid studio type: {relativePath}");
+                    }
+                    break;
+            }
+        }
     }
 
     private static void EnsureMechStudioType(string folder)
