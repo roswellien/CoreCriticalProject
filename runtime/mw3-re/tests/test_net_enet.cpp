@@ -1488,7 +1488,10 @@ TEST(net_enet_dedicated_match_availability_stale_close_loss_and_reconnect) {
   desc.max_players = 2;
   EXPECT(server_a.t->host_dedicated(desc));
 
-  Machine client(dedicated_client_options(&server_a));
+  Machine* serving = &server_a;
+  NetOptions options = dedicated_client_options(serving);
+  options.while_waiting = [&serving] { serving->t->service(1), serving->drain(); };
+  Machine client(options);
   znet::session() = znet::Session{};
   znet::initialise(client.t.get());
   znet::session().address = at(*server_a.t);
@@ -1544,10 +1547,10 @@ TEST(net_enet_dedicated_match_availability_stale_close_loss_and_reconnect) {
   desc.name = "Server B";
   EXPECT(server_b.t->host_dedicated(desc));
 
-  Machine client_b(dedicated_client_options(&server_b));
-  EXPECT(client_b.t->join(at(*server_b.t)) && client_b.t->create_player("Beta", "Beta") != 0);
-  EXPECT(pump({&server_b, &client_b}, [&] { return client_b.t->match_availability().answered; }));
-  EXPECT(client_b.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
+  serving = &server_b;
+  EXPECT(client.t->join(at(*server_b.t)) && client.t->create_player("Beta", "Beta") != 0);
+  EXPECT(pump({&server_b, &client}, [&] { return client.t->match_availability().answered; }));
+  EXPECT(client.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
 
   znet::shutdown();
   znet::session() = znet::Session{};

@@ -7788,14 +7788,28 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     EXPECT(l->cancel_btn.enabled != 0);
     EXPECT(l->start_btn.enabled == 0 && l->mechlab_btn.enabled == 0 && l->lock_btn.enabled == 0 &&
            l->ready_box.enabled == 0 && l->chat_edit.enabled == 0 && l->new_team_btn.enabled == 0);
+    auto expect_visible_status = [&](const char* expected) {
+      int visible = 0;
+      auto& lines = l->chat_log.lines;
+      for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].flags & ztwod::kHidden) continue;
+        const char* text = lines[i].rendered_text();
+        if (!text || !*text || std::strcmp(text, "   ") == 0) continue;
+        ++visible;
+        EXPECT(expected && std::strcmp(text, expected) == 0);
+      }
+      EXPECT(visible == (expected ? 1 : 0));
+    };
     EXPECT(l->chat_log.history.size() == 2);
     EXPECT(l->chat_log.history.back().find("Lobby only. Status unknown.") != std::string::npos);
+    expect_visible_status("Lobby only. Status unknown.");
 
     // Delayed server match availability answers refresh the single status line without a roster change.
     fake.availability = {true, 0, znet::MatchAvailabilityReason::kMissingInputs};
     l->update(0.1f);
     EXPECT(l->chat_log.history.size() == 2);
     EXPECT(l->chat_log.history.back().find("Lobby only. Server files missing.") != std::string::npos);
+    expect_visible_status("Lobby only. Server files missing.");
     EXPECT(l->players_list.item_count() == 2);
 
     fake.availability = {true, 0, znet::MatchAvailabilityReason::kIncompatibleProtocol};
@@ -7803,11 +7817,13 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     EXPECT(l->chat_log.history.size() == 2);
     EXPECT(l->chat_log.history.back().find("Lobby only. Protocol mismatch.") !=
            std::string::npos);
+    expect_visible_status("Lobby only. Protocol mismatch.");
 
     fake.availability = {true, 0, znet::MatchAvailabilityReason::kSimulationUnavailable};
     l->update(0.1f);
     EXPECT(l->chat_log.history.size() == 2);
     EXPECT(l->chat_log.history.back().find("Lobby only. No match simulation.") != std::string::npos);
+    expect_visible_status("Lobby only. No match simulation.");
 
     // 5. Arrival and departure update the roster cleanly.
     fake.roster.push_back({3, "Charlie", "Charlie"});
@@ -7861,6 +7877,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     EXPECT(l->start_btn.enabled == 0 && l->ready_box.enabled == 0);
     EXPECT(l->chat_log.history.size() == 2);
     EXPECT(l->chat_log.history.back().find("Lobby only. No match simulation.") != std::string::npos);
+    expect_visible_status("Lobby only. No match simulation.");
     EXPECT(!znet::is_host() && znet::session().host_id == 0);
 
     // 7. Server loss: marked during poll, handled once in update, clears status, returns to page 1.
@@ -7872,6 +7889,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     EXPECT(boxes.size() == 1 && !znet::session().open && !znet::session().session_lost);
     EXPECT(znet::session().initialised && g->want == 1 && g->x19 == 1 && game.lobby_players.empty());
     EXPECT(l->chat_log.history.size() == 1 && !znet::dedicated_match_availability().answered);
+    expect_visible_status(nullptr);
     l->update(0.1f);  // second update must not re-fire the disconnect box
     EXPECT(boxes.size() == 1);
 
@@ -7888,8 +7906,10 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     l->update(0.1f);
     EXPECT(l->chat_log.history.size() == 2);
     EXPECT(l->chat_log.history.back().find("Lobby only. Server files missing.") != std::string::npos);
+    expect_visible_status("Lobby only. Server files missing.");
     l->on_button(1, 0, 0);  // CANCEL exits cleanly and clears status
     EXPECT(!znet::session().initialised && l->chat_log.history.size() == 1);
+    expect_visible_status(nullptr);
 
     use_legacy_hub = true;
     legacy_hub = std::make_unique<znet::Hub>();

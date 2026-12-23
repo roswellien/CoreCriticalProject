@@ -582,10 +582,21 @@ std::string format_content_inspection_report(const ContentInspectionResult& resu
   for (const StockMapInspection& map : result.maps) {
     out << "  " << map.id << ": " << reader_status_text(map.status) << "\n";
   }
+  auto write_limits = [&](const auto& limits) {
+    const char* separator = "";
+    for (int32_t value : limits) {
+      out << separator;
+      if (value == mech3::kStockUnlimitedLimit) out << "unlimited";
+      else out << value;
+      separator = ",";
+    }
+  };
   out << "Constraints: players=" << mech3::kStockMinPlayers << ".." << mech3::kStockMaxPlayers
-      << "; kills=1,5,10,20,40,unlimited (team x2)"
-      << "; time_min=5,10,20,30,unlimited"
-      << "; weight_tons=" << mech3::kStockWeightMinTons << ".." << mech3::kStockWeightMaxTons
+      << "; kills=";
+  write_limits(mech3::kStockKillsLimits);
+  out << " (team x2); time_min=";
+  write_limits(mech3::kStockTimeLimitsMinutes);
+  out << "; weight_tons=" << mech3::kStockWeightMinTons << ".." << mech3::kStockWeightMaxTons
       << " step " << mech3::kStockWeightStepTons
       << "; flags=regen,mobile,stock,ammo,select (all 8 stock maps allow mobile)\n";
   out << "Presence: " << (result.complete ? "complete (unverified)" : "incomplete") << "\n";

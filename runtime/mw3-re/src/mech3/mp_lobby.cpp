@@ -65,6 +65,8 @@ const char* dedicated_status_text(const znet::MatchAvailability& avail) {
 
 void clear_dedicated_status(LobbyScreen& lobby) {
   g_dedicated_status = DedicatedStatusState{};
+  // clear_log resets history but advances the text box past previously drawn lines.
+  lobby.chat_log.clear();
   lobby.chat_log.clear_log();
 }
 
@@ -77,7 +79,7 @@ void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
                          g_dedicated_status.last.supported_protocol == current.supported_protocol &&
                          g_dedicated_status.last.reason == current.reason;
   if (!force && unchanged) return;
-  lobby.chat_log.clear_log();
+  clear_dedicated_status(lobby);
   lobby.chat_log.add(dedicated_status_text(current));
   g_dedicated_status.screen = &lobby;
   g_dedicated_status.shown = true;
@@ -533,15 +535,18 @@ void LobbyScreen::enter() {
   const int32_t unit = team ? 2 : 1;
   kills_list.clear_items();
   kills_list.add_item(unit < 2 ? e.message(0x2b1) : zutl::format_message_f(0x2b2, unit).c_str(), unit);
-  for (int32_t m : {5, 10, 20, 40}) kills_list.add_item(zutl::format_message_f(0x2b2, unit * m).c_str(), unit * m);
-  kills_list.add_item(e.message(0x2b5), 100);
+  for (int32_t m : kStockKillsLimits) {
+    if (m == 1 || m == kStockUnlimitedLimit) continue;
+    kills_list.add_item(zutl::format_message_f(0x2b2, unit * m).c_str(), unit * m);
+  }
+  kills_list.add_item(e.message(0x2b5), kStockUnlimitedLimit);
   kills_list.select_value(5);
   time_list.clear_items();
-  static const int32_t kMinutes[4] = {5, 10, 20, 30};
-  for (int32_t i = 0; i < 4; ++i) time_list.add_item(e.message(0x2b6 + i), kMinutes[i]);
-  time_list.add_item(e.message(0x2ba), 100);
+  for (size_t i = 0; i < kStockTimeLimitsMinutes.size(); ++i)
+    time_list.add_item(e.message(0x2b6 + static_cast<int32_t>(i)), kStockTimeLimitsMinutes[i]);
   weight_list.clear_items();
-  for (int32_t t = 30; t < 0x69; t += 5) weight_list.add_item(zutl::format_message_f(0x2bb, t).c_str(), t);
+  for (int32_t t = kStockWeightMinTons; t <= kStockWeightMaxTons; t += kStockWeightStepTons)
+    weight_list.add_item(zutl::format_message_f(0x2bb, t).c_str(), t);
   weight_list.select_value(0x37);
   if (worlds.select_value(game->world()) == -1) {
     worlds.select(0);  // both, as the exe: BEACHHEAD in the end
