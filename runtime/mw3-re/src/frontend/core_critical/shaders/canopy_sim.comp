@@ -1,0 +1,386 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Per-drop simulation, spatial binning, deterministic merging and compaction
+// for GPU cockpit canopy droplets (#1148).
+#include "canopy_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+bool drop_beats(CanopyDrop a, uint ia, CanopyDrop b, uint ib) {
+    if (a.r != b.r) return a.r > b.r;
+    return ia < ib;
+}
+
+bool drops_can_merge(CanopyDrop a, CanopyDrop b) {
+    float dx = a.x - b.x;
+    float dy = a.y - b.y;
+    float reach = (a.r + b.r) * 0.85;
+    if (dx * dx + dy * dy > reach * reach) return false;
+    bool a_run = (a.flags & 1u) != 0u;
+    bool b_run = (b.flags & 1u) != 0u;
+    if (a_run != b_run) {
+        // A runner takes in what lies in its path, not the beads it has just
+        // left behind it.
+        float runner_y = a_run ? a.y : b.y;
+        float other_y = a_run ? b.y : a.y;
+        if (other_y < runner_y) return false;
+    }
+    return true;
+}
+
+void emit_moved_drop(CanopyDrop d) {
+    if (d.r < 0.5 || d.x < -8.0 || d.x > float(pc.field_w) + 8.0 ||
+        d.y < -8.0 || d.y > float(pc.field_h) + 8.0) {
+        return;
+    }
+    uint slot = atomicAdd(scratch.next_count, 1u);
+    if (slot < K_DROP_CAPACITY) {
+        dropsA_buf.drops[slot] = d;
+        uint bin = clamp(uint((d.r - 0.5) * 8.0), 0u, K_HIST_BINS - 1u);
+        atomicAdd(scratch.hist[bin], 1u);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint grid_cells = pc.grid_cols * pc.grid_rows;
+
+    if (pc.pass_mode == K_PASS_CLEAR_GRID) {
+        if (gid < grid_cells) {
+            scratch.cell_counts[gid] = 0u;
+        }
+        if (gid == 0u) {
+            scratch.next_count = 0u;
+            scratch.cut_taken = 0u;
+            for (uint b = 0u; b < K_HIST_BINS; ++b) {
+                scratch.hist[b] = 0u;
+            }
+        }
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_SPAWN) {
+        if (pc.rain <= 0.0 || pc.dt <= 0.0) return;
+
+        float mist_f = K_MIST_PER_SECOND * pc.rain * pc.dt;
+        uint mist_whole = uint(floor(mist_f));
+        float mist_frac = mist_f - float(mist_whole);
+        uint mist_count_rng = canopy_hash(pc.seed ^ (pc.step_index * 0x9e3779b9u) ^ 0x11111111u);
+        uint mist_n = mist_whole + ((canopy_rand(mist_count_rng) < mist_frac) ? 1u : 0u);
+        if (gid < mist_n) {
+            uint rng = canopy_hash(pc.seed ^ (pc.step_index * 0x9e3779b9u) ^
+                                   (gid * 0x85ebca6bu) ^ 0x33333333u);
+            float mx = canopy_rand(rng) * float(pc.field_w);
+            float my = canopy_rand(rng) * float(pc.field_h);
+            float mr = 0.8 + canopy_rand(rng) * 0.8;
+            float ma = 0.08 + 0.1 * canopy_rand(rng);
+            canopy_stamp_film(mx, my, mr, ma);
+        }
+
+        float drop_f = K_DROPS_PER_SECOND * pc.rain * pc.dt;
+        uint drop_whole = uint(floor(drop_f));
+        float drop_frac = drop_f - float(drop_whole);
+        uint drop_count_rng = canopy_hash(pc.seed ^ (pc.step_index * 0x9e3779b9u) ^ 0x22222222u);
+        uint drop_n = drop_whole + ((canopy_rand(drop_count_rng) < drop_frac) ? 1u : 0u);
+        if (gid < drop_n) {
+            uint rng = canopy_hash(pc.seed ^ (pc.step_index * 0x9e3779b9u) ^
+                                   (gid * 0x85ebca6bu) ^ 0x44444444u);
+            CanopyDrop d;
+            d.x = canopy_rand(rng) * float(pc.field_w);
+            d.y = canopy_rand(rng) * float(pc.field_h);
+            float size = canopy_rand(rng);
+            float s2 = size * size;
+            d.r = 0.35 + 4.2 * s2 * s2;
+            d.vx = 0.0;
+            d.vy = 0.0;
+            d.travel = 0.0;
+            d.seed = uint(canopy_rand(rng) * 16777216.0);
+            d.flags = 0u;
+            uint slot = atomicAdd(scratch.count, 1u);
+            if (slot < K_DROP_CAPACITY) {
+                dropsA_buf.drops[slot] = d;
+            }
+        }
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_BIN_CENTER) {
+        uint active_count = min(scratch.count, K_DROP_CAPACITY);
+        if (gid >= active_count) return;
+        CanopyDrop d = dropsA_buf.drops[gid];
+        if (d.r <= 0.0) return;
+        int cx = clamp(int(floor(d.x)) / int(K_CELL_SIZE), 0, int(pc.grid_cols) - 1);
+        int cy = clamp(int(floor(d.y)) / int(K_CELL_SIZE), 0, int(pc.grid_rows) - 1);
+        uint cell = uint(cy) * pc.grid_cols + uint(cx);
+        uint slot = atomicAdd(scratch.cell_counts[cell], 1u);
+        if (slot < K_CELL_MAX_DROPS) {
+            scratch.cell_indices[cell * K_CELL_MAX_DROPS + slot] = gid;
+        }
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_MERGE_FIND) {
+        uint active_count = min(scratch.count, K_DROP_CAPACITY);
+        if (gid >= active_count) return;
+        CanopyDrop a = dropsA_buf.drops[gid];
+        if (a.r <= 0.0) {
+            scratch.merge_target[gid] = -1;
+            return;
+        }
+        int cx = clamp(int(floor(a.x)) / int(K_CELL_SIZE), 0, int(pc.grid_cols) - 1);
+        int cy = clamp(int(floor(a.y)) / int(K_CELL_SIZE), 0, int(pc.grid_rows) - 1);
+        int best_j = -1;
+        CanopyDrop best_b = a;
+        for (int ny = max(0, cy - 1); ny <= min(int(pc.grid_rows) - 1, cy + 1); ++ny) {
+            for (int nx = max(0, cx - 1); nx <= min(int(pc.grid_cols) - 1, cx + 1); ++nx) {
+                uint cell = uint(ny) * pc.grid_cols + uint(nx);
+                uint cell_n = min(scratch.cell_counts[cell], K_CELL_MAX_DROPS);
+                for (uint k = 0u; k < cell_n; ++k) {
+                    uint j = scratch.cell_indices[cell * K_CELL_MAX_DROPS + k];
+                    if (j == gid) continue;
+                    CanopyDrop b = dropsA_buf.drops[j];
+                    if (b.r <= 0.0) continue;
+                    if (!drops_can_merge(a, b)) continue;
+                    if (drop_beats(b, j, a, gid)) {
+                        if (best_j < 0 || drop_beats(b, j, best_b, uint(best_j))) {
+                            best_j = int(j);
+                            best_b = b;
+                        }
+                    }
+                }
+            }
+        }
+        scratch.merge_target[gid] = best_j;
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_MERGE_APPLY) {
+        uint active_count = min(scratch.count, K_DROP_CAPACITY);
+        if (gid >= active_count) return;
+        CanopyDrop a = dropsA_buf.drops[gid];
+        if (a.r <= 0.0) {
+            dropsB_buf.drops[gid] = a;
+            return;
+        }
+        int target = scratch.merge_target[gid];
+        if (target >= 0) {
+            // Only vanish if our target is a root survivor; otherwise survive
+            // intact and merge on the next tick so total water is conserved.
+            if (scratch.merge_target[uint(target)] < 0) {
+                a.r = 0.0;
+            }
+            dropsB_buf.drops[gid] = a;
+            return;
+        }
+        // Root survivor: absorb all neighbors that chose gid as their merge target.
+        int cx = clamp(int(floor(a.x)) / int(K_CELL_SIZE), 0, int(pc.grid_cols) - 1);
+        int cy = clamp(int(floor(a.y)) / int(K_CELL_SIZE), 0, int(pc.grid_rows) - 1);
+        for (int ny = max(0, cy - 1); ny <= min(int(pc.grid_rows) - 1, cy + 1); ++ny) {
+            for (int nx = max(0, cx - 1); nx <= min(int(pc.grid_cols) - 1, cx + 1); ++nx) {
+                uint cell = uint(ny) * pc.grid_cols + uint(nx);
+                uint cell_n = min(scratch.cell_counts[cell], K_CELL_MAX_DROPS);
+                for (uint k = 0u; k < cell_n; ++k) {
+                    uint j = scratch.cell_indices[cell * K_CELL_MAX_DROPS + k];
+                    if (j == gid || scratch.merge_target[j] != int(gid)) continue;
+                    CanopyDrop b = dropsA_buf.drops[j];
+                    if (b.r <= 0.0) continue;
+                    float va = a.r * a.r * a.r;
+                    float vb = b.r * b.r * b.r;
+                    float total_v = va + vb;
+                    float share = vb / max(total_v, 1e-6);
+                    a.x += (b.x - a.x) * share;
+                    a.y += (b.y - a.y) * share;
+                    a.vx += (b.vx - a.vx) * share;
+                    a.vy += (b.vy - a.vy) * share;
+                    a.r = pow(max(total_v, 0.0), 1.0 / 3.0);
+                    a.flags |= (b.flags & 1u);
+                }
+            }
+        }
+        dropsB_buf.drops[gid] = a;
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_MOVE) {
+        uint active_count = min(scratch.count, K_DROP_CAPACITY);
+        if (gid >= active_count) return;
+        CanopyDrop d = dropsB_buf.drops[gid];
+        if (d.r <= 0.0) return;
+
+        float h = float(pc.field_h);
+        float w = float(pc.field_w);
+        bool running = (d.flags & 1u) != 0u;
+        float slope = 0.2 + 0.8 * clamp(d.y / h, 0.0, 1.0);
+        float threshold = (K_RUN_RADIUS + K_RUN_RADIUS_SPREAD * float((d.seed >> 8u) & 255u) / 255.0) /
+                          (0.5 + 0.5 * slope);
+        if (!running && d.r >= threshold) running = true;
+        if (running && d.r < K_STOP_RADIUS) running = false;
+
+        float grip = clamp((d.r - 1.2) / 3.0, 0.0, 1.0);
+        float out_x = (d.x - w * 0.5) / w;
+        float push = pc.speed > K_AIRFLOW_START ? (pc.speed - K_AIRFLOW_START) * K_AIRFLOW_PUSH * grip : 0.0;
+        float want_x = out_x * push * 2.0;
+        float want_y = -push;
+        if (running) {
+            want_x -= pc.turn * K_TURN_PUSH;
+            want_y += K_RUN_SPEED * (d.r - K_STOP_RADIUS) * slope;
+        }
+        float take = min(1.0, pc.dt / K_RUN_RESPONSE);
+        d.vx += (want_x - d.vx) * take;
+        d.vy += (want_y - d.vy) * take;
+        float old_x = d.x;
+        float old_y = d.y;
+        d.x += d.vx * pc.dt;
+        d.y += d.vy * pc.dt;
+        d.flags = running ? 1u : 0u;
+
+        float moved = length(vec2(d.x - old_x, d.y - old_y));
+        if (moved < 0.02) {
+            if (pc.rain <= 0.0) d.r -= K_DRY_RATE * pc.dt;
+            emit_moved_drop(d);
+            return;
+        }
+
+        uint rng = canopy_hash(pc.seed ^ (pc.step_index * 0x9e3779b9u) ^
+                               (d.seed * 0x85ebca6bu) ^ (gid * 0xc2b2ae35u) ^ 0x55555555u);
+        int ahead_x = clamp(int(floor(d.x)), 0, int(pc.field_w) - 1);
+        int ahead_y = clamp(int(floor(d.y + d.r + 1.0)), 0, int(pc.field_h) - 1);
+        float ahead_film = min(float(film_buf.film[uint(ahead_y) * pc.field_w + uint(ahead_x)]) /
+                               K_FILM_FIXED_SCALE, 1.0);
+        if (running && ahead_film < 0.03 && canopy_rand(rng) < 2.0 * pc.dt) {
+            d.x += (canopy_rand(rng) - 0.5) * 0.6 * d.r;
+        }
+
+        int steps = min(int(ceil(moved / 0.7)), 64);
+        for (int s = 0; s < steps; ++s) {
+            float t = float(s) * 0.7;
+            if (t >= moved) break;
+            float frac = t / moved;
+            canopy_stamp_film(old_x + (d.x - old_x) * frac,
+                              old_y + (d.y - old_y) * frac,
+                              max(0.6, d.r * 0.25), 0.15);
+        }
+
+        d.r -= K_LOSS_PER_PIXEL * moved;
+        d.travel += moved;
+        float inv_speed = 1.0 / max(moved / pc.dt, 1e-3);
+        int max_beads = 8;
+        while (d.r > 0.0 && d.travel > K_BEAD_SPACING * (0.5 + canopy_rand(rng)) && max_beads > 0) {
+            --max_beads;
+            d.travel -= K_BEAD_SPACING;
+            CanopyDrop bead;
+            bead.x = d.x - d.vx * inv_speed * d.r * 1.2 + (canopy_rand(rng) - 0.5) * 0.6 * d.r;
+            bead.y = d.y - d.vy * inv_speed * d.r * 1.2;
+            bead.r = max(0.6, d.r * (0.2 + 0.15 * canopy_rand(rng)));
+            bead.vx = 0.0;
+            bead.vy = 0.0;
+            bead.travel = 0.0;
+            bead.seed = uint(canopy_rand(rng) * 16777216.0);
+            bead.flags = 0u;
+            emit_moved_drop(bead);
+        }
+
+        if (pc.rain <= 0.0) d.r -= K_DRY_RATE * pc.dt;
+        emit_moved_drop(d);
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_PREP_RENDER_GRID) {
+        if (gid < grid_cells) {
+            scratch.cell_counts[gid] = 0u;
+        }
+        if (gid == 0u) {
+            uint total = min(scratch.next_count, K_DROP_CAPACITY);
+            scratch.count = 0u;
+            scratch.cut_taken = 0u;
+            if (total <= K_MAX_DROPS) {
+                scratch.cut_bin = 0u;
+                scratch.cut_allow = K_DROP_CAPACITY;
+            } else {
+                uint kept = 0u;
+                uint cbin = 0u;
+                uint callow = 0u;
+                for (int b = int(K_HIST_BINS) - 1; b >= 0; --b) {
+                    uint h = scratch.hist[b];
+                    if (kept + h >= K_MAX_DROPS) {
+                        cbin = uint(b);
+                        callow = K_MAX_DROPS - kept;
+                        break;
+                    }
+                    kept += h;
+                }
+                scratch.cut_bin = cbin;
+                scratch.cut_allow = callow;
+            }
+        }
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_CAP_AND_BIN_RENDER) {
+        uint total = min(scratch.next_count, K_DROP_CAPACITY);
+        if (gid >= total) return;
+        CanopyDrop d = dropsA_buf.drops[gid];
+        if (d.r < 0.5) return;
+
+        if (total > K_MAX_DROPS) {
+            uint bin = clamp(uint((d.r - 0.5) * 8.0), 0u, K_HIST_BINS - 1u);
+            if (bin < scratch.cut_bin) return;
+            if (bin == scratch.cut_bin) {
+                if (atomicAdd(scratch.cut_taken, 1u) >= scratch.cut_allow) return;
+            }
+        }
+
+        uint slot = atomicAdd(scratch.count, 1u);
+        if (slot >= K_MAX_DROPS) return;
+        dropsB_buf.drops[slot] = d;
+
+        // Bin the kept drop into every grid cell overlapped by its render AABB.
+        float scale = float(K_RENDER_SCALE);
+        float oval = 0.10 * (float(d.seed & 255u) / 255.0 - 0.5);
+        bool running = (d.flags & 1u) != 0u;
+        float tail = running ? (1.0 + min(length(vec2(d.vx, d.vy)) / 80.0, 0.8)) : 1.0;
+        float radius = d.r * scale;
+        float rx = radius * (1.0 + oval);
+        float ry = radius * (1.0 - oval);
+        float margin = min(2.0, max(1.3, 1.0 + 1.5 / max(radius, 0.1)));
+        float cx = d.x * scale;
+        float cy = d.y * scale;
+        int reach_x = int(ceil(rx * margin)) + 1;
+        int reach_y = int(ceil(ry * margin * tail)) + 1;
+
+        int render_w = int(pc.field_w * K_RENDER_SCALE);
+        int render_h = int(pc.field_h * K_RENDER_SCALE);
+        int px0 = max(0, int(floor(cx)) - reach_x);
+        int px1 = min(render_w - 1, int(floor(cx)) + reach_x);
+        int py0 = max(0, int(floor(cy)) - reach_y);
+        int py1 = min(render_h - 1, int(floor(cy)) + reach_y);
+        if (px0 > px1 || py0 > py1) return;
+
+        int cell_render_size = int(K_CELL_SIZE * K_RENDER_SCALE);
+        int gx0 = clamp(px0 / cell_render_size, 0, int(pc.grid_cols) - 1);
+        int gx1 = clamp(px1 / cell_render_size, 0, int(pc.grid_cols) - 1);
+        int gy0 = clamp(py0 / cell_render_size, 0, int(pc.grid_rows) - 1);
+        int gy1 = clamp(py1 / cell_render_size, 0, int(pc.grid_rows) - 1);
+        for (int gy = gy0; gy <= gy1; ++gy) {
+            for (int gx = gx0; gx <= gx1; ++gx) {
+                uint cell = uint(gy) * pc.grid_cols + uint(gx);
+                uint idx = atomicAdd(scratch.cell_counts[cell], 1u);
+                if (idx < K_CELL_MAX_DROPS) {
+                    scratch.cell_indices[cell * K_CELL_MAX_DROPS + idx] = slot;
+                }
+            }
+        }
+        return;
+    }
+
+    if (pc.pass_mode == K_PASS_COPY_BACK) {
+        uint kept = min(scratch.count, K_MAX_DROPS);
+        if (gid == 0u && scratch.count > K_MAX_DROPS) {
+            scratch.count = K_MAX_DROPS;
+        }
+        if (gid < kept) {
+            dropsA_buf.drops[gid] = dropsB_buf.drops[gid];
+        }
+        return;
+    }
+}
