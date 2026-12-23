@@ -3,10 +3,11 @@
 page's wasm, and the game's reader.zbd with their entries added by the turret table's code, are put in a folder that
 mw3tests' mission_c1_bunker_turrets_headless mounts in front of the game (MW3_TURRET_MOD). That test loads c1m1 and
 checks each gun is a turret, active, with its own centroid and target made under it and its parts untouched, that it
-goes quiet when its bunker's healthy part goes, and that the bunker's own parts are the ones the game finds.
+goes quiet when its bunker's healthy part goes, and that the bunker's own parts are the ones the game finds; its
+target marker and centroid are at its gun's height, its AiTarget height 9.2, and the player's mech can see it.
 
 Then the folder is made wrong in turn (the free slots starting at the first gun, the guns put first under the bunker,
-DEACTIVATE naming another part) and the test must fail on each. (The page's wasm writes the chain itself, from the
+DEACTIVATE naming another part, the boxes without bbox_model) and the test must fail on each. (The page's wasm writes the chain itself, from the
 head to the last free slot's link past the list, so the written file's head is put on the first gun, the gun's link
 on to the old head: the load's first new node takes the gun's slot.)
 
@@ -14,7 +15,8 @@ on to the old head: the load's first new node takes the gun's slot.)
 
 --tower does the same for c1m4's naval laser towers (lastower's ready-made lasers, mw3tests'
 mission_c1m4_tower_turrets_headless, MW3_TOWER_MOD), each with its gun and the gun's matrix set (the aim reads it with
-no null check in the exe); its break names a gun that isn't there.
+no null check in the exe); its breaks name a gun that isn't there, put the centroid level with the arm's top (nothing
+sees it) and drop bbox_model.
 
 GAME defaults to game/mw3-1.2 at the top of the repository, BUILD to build. Runs mw3tests under run_capped.py with no
 sound, the right folder through the test ledger; every file it makes goes to a temporary folder. The game's files are read, never changed.
@@ -71,12 +73,17 @@ def make_mod(game, tmp, label, wrong=None, spec='rbunk'):
     w = edit_gamez.world_from_files(check_gamez.read_files(stock))
     st = edit_gamez.turret_settings(spec)
     old_nn = len(w['nodes'])
-    r = edit_gamez.make_turrets(w, spec, st['shape'], st['slits'], None, None, None, 1, st['at'])
+    r = edit_gamez.make_turrets(w, spec, st['shape'], st['slits'], None, None, None, 1, st['at'],
+                                56.0 if wrong == 'atgun' else None)  # a tower's gun level with the arm's top
     if wrong == 'first':
         for n in w['nodes']:
             k = n['child_indices']
             if n['name'] in ('rbunk01', 'rbunk02', 'rbunk03'):
                 n['child_indices'] = k[-3:] + k[:-3]
+    if wrong == 'nomodel':  # a box without bbox_model: the game's box update takes it off again
+        for n in w['nodes']:
+            if '_t' in str(n.get('name')) and 'flags' in n:
+                n['flags']['bbox_model'] = False
     entries = [edit_gamez.turret_entry(t, st['weapon'], st['fire_rate'], st['fire_limits']) for t in r['turrets']]
     if wrong == 'nogun':  # a gun PARTS names that isn't there, as in a hand-made tower's crash
         for e in entries:
@@ -130,10 +137,13 @@ def tower(game, build, tmp, argv):
     print(f'the towers\' lasers as the rebuild loads them: {"pass" if ok else "FAILED"}')
     if not ok or '--no-breaks' in argv:
         return 0 if ok else 1
-    ok, out = run_test(build, make_mod(game, tmp, 'tower-nogun', 'nogun', 'lastower'), 'nogun', TOWER, 'MW3_TOWER_MOD')
-    fails = [x for x in out.splitlines() if 'FAIL' in x]
-    print(f'break nogun: {"MISSED" if ok else "caught: " + "; ".join(fails[:4])}')
-    return 1 if ok else 0
+    missed = 0
+    for wrong in ('nogun', 'atgun', 'nomodel'):
+        ok, out = run_test(build, make_mod(game, tmp, f'tower-{wrong}', wrong, 'lastower'), wrong, TOWER, 'MW3_TOWER_MOD')
+        fails = [x for x in out.splitlines() if 'FAIL' in x or 'marker ' in x]
+        print(f'break {wrong}: {"MISSED" if ok else "caught: " + "; ".join(fails[:4])}')
+        missed += ok
+    return 1 if missed else 0
 
 
 def main(argv):
@@ -153,7 +163,7 @@ def main(argv):
         if not ok or '--no-breaks' in argv:
             return 0 if ok else 1
         missed = []
-        for wrong in ('chain', 'first', 'deactivate'):
+        for wrong in ('chain', 'first', 'deactivate', 'nomodel'):
             ok, out = run_test(build, make_mod(game, tmp, wrong, wrong), wrong)
             fails = [x for x in out.splitlines() if 'FAIL' in x or 'EXPECT' in x]
             print(f'break {wrong}: {"MISSED" if ok else "caught: " + "; ".join(fails[:4])}')

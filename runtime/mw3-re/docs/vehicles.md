@@ -1688,8 +1688,8 @@ guns on a building such as c1's `rbunk01` or c1m4's `lastower01` (call it T). Tr
 with the original and the weapons patch run.
 
 **The shape.** Per gun, T gets one more child, last: `T_tk` (an Object3d at the gun's place, no model), under it
-`healthy`, `turret`, `gun` and `firepoint` (no models, no boxes; the firepoint 0.3 m in front of the gun, or out to
-the wall plus 0.5 m for a gun at the middle of the top). The `aiTurrets.zrd` entry is
+`healthy`, `turret`, `gun` and `firepoint` (no models; the firepoint 0.3 m in front of the gun, or out to
+the wall plus 0.5 m for a gun at the middle of the top). `T_tk` alone has a box (below). The `aiTurrets.zrd` entry is
 `T_tk (PARTS (turret gun firepoint) WEAPON (...) LIMITS (YAW (lo hi)) DEACTIVATE (T healthy))`, with no HEALTH and no
 DESTROY_ANIM. T keeps its own health, destroy animation and targets.zrd entry; anim.zbd and the partitions are not
 touched.
@@ -1719,6 +1719,32 @@ touched.
   the JSON for rezbd.
 - **Zones.** The turret's zone record (+0x64) comes from where it is placed (0x5a80f0), not the node's zone id; the
   new nodes take T's.
+- **The box, and the markers' heights** (2026-12-22). The setup reads the node's box (0x4a6b08 -> 0x4ebd50, 0 only with
+  flag 0x100) and puts `centroid` 0.5 ([0x5c8870]) and `target`, the marker missiles home on, 0.65 ([0x5c8874]) of its
+  y extent above the node; without one it takes height 8 and width 4, so a gun's marker sat 5.2 m above it and
+  missiles flew over the bunkers. The AiTarget's height (+0x68) is `TURRET_HEIGHT`, else the larger of the y and x
+  extents x 1.15 ([0x5c8878]). `T_tk`'s box is x -4..4, y 0..h, z 0: h = (marker - gun) / 0.65, and the width 8 keeps
+  the height 9.2 for any h up to 8 (never 0).
+  - A node box alone does not last. Adding the markers links two children to `T_tk` (0x4eba90 sets +0x2c bit 2), and
+    the pending updates run before the box is read (0x4a6ad7 -> 0x4f7e50 -> 0x4eca00 -> 0x4ecf70, then 0x4ecc00).
+    0x4ecc00 rebuilds the node box from the model box (flag 0x200, +0x8c) and the children's (0x400, +0xa4), and with
+    neither clears 0x100 (0x4ecf5c). So `T_tk` has `bbox_node` and `bbox_model` with `model_bbox` the same box, and no
+    model. The other readers of 0x200 either want a model first (0x50ea6f, 0x50ef8d) or only read the box (0x506138).
+  - `bbox_model` is cleared by `node_set_model` (0x4eb370), which the destructible buildings' reset runs on every
+    node of a building (0x500760 -> 0x4ff730). The markers were placed at the setup and stay.
+  - **The building's own box.** With a box, `T_tk`'s update marks T (0x4ecc00's parents), and T's box is rebuilt from
+    its children's, the gun's included (0x4ecf70), and T refiled in its world cell. The bunkers' guns lie inside their
+    box. The tower's lift stands 0.77 m above its 56 m. A raised marker may grow T's box upward.
+  - **Hit tests and culling.** The segment, ground and point queries test a node's box before its children and model
+    (0x4f1470, 0x4f1350, 0x4f12e0); `T_tk` and its children have no model and not `intersect_bbox`, so nothing new is
+    hit. The renderer now culls `T_tk` by its sphere instead of skipping it; there is nothing to draw either way.
+  - **Line of sight from and to the gun** is cast at the centroid (0x4d5980), both ways. A slit's gun is outside the
+    wall, so h = 0: it sees and is seen from the gun's own height, over its own front faces (hills between hide it
+    where the old centroid, 4 m above the roof, saw over them). On the tower h = 0 puts the centroid level with the
+    arm's top, and nothing on the ground sees it (a probe in this rebuild, a mech at 24 places 40 to 180 m out: seen
+    from none, though the gun still saw out), so a gun at a place given has its marker 0.5 m up (seen from 21 of 24, as
+    without a box). A gun at the middle of a roof keeps no box (marker 5.2 m up, seen from 21): on c1's bunkers a
+    marker at the roof's height left it seen from 7 of 24, 1 m above it from 15.
 - **YAW.** In the node's frame, the direction for yaw psi is (-sin psi, 0, -cos psi): 0 is -z, -90 is +x. The limits'
   edges (0x4a4b30) are sines and cosines, so a range across 180 (150 to 210) works.
 
@@ -1727,7 +1753,8 @@ textured `bunkr02.tif` (facing yaw 180, -60 and 60) have a dark band at about 3.
 are sloped armor. The tower (model 898) leans its arm over -z to a tip 56 m up at (0, -8.3).
 
 Checked by `mission_c1_bunker_turrets_headless` (`tools/weapon-patch/test_turret_load.py`): the rebuild loads c1m1
-with the bunkers' guns, each a turret with its parts, its own centroid and target, DEACTIVATE on its bunker's healthy,
+with the bunkers' guns, each a turret with its parts, its own centroid and target at the gun's height, seen by the
+player's mech, DEACTIVATE on its bunker's healthy,
 the bunkers' own parts found first, no live node in the free chain, and a bunker's guns quiet once its healthy is off.
 
 ## The stealth object and BASIC mode (2026-10-23; ported 2026-11-01, editor S1)

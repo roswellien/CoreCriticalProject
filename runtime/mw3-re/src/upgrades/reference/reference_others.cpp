@@ -38,8 +38,11 @@ File turrets() {
               {"TURRET/<turret>/WEAPON", "NAME", "a weapons.zrd name", "none", "", "The weapon."},
               {"TURRET/<turret>/WEAPON", "AMMO", "int", "0 (unlimited)", "", "Its rounds."},
               {"TURRET/<turret>/WEAPON", "DETECTION_RANGE", "float (m)", "the weapon's range (200 without one)", "", "How far it sees."},
-              {"TURRET/<turret>/WEAPON", "FIRE_LIMITS", "list: two floats", "none", "", "Its bursts' bounds."},
-              {"TURRET/<turret>/WEAPON", "FIRE_RATE", "float", "the weapon's", "", "How fast it fires."},
+              {"TURRET/<turret>/WEAPON", "FIRE_LIMITS", "list: two floats (s)", "none", "",
+               "Bursts: how long a burst lasts, then the pause after it, in seconds."},
+              {"TURRET/<turret>/WEAPON", "FIRE_RATE", "float (s)", "1", "",
+               "Seconds between shots (smaller is faster, the opposite of weapons.zrd's FIRE_RATE). One turret gets a turn "
+               "each frame, so a time shorter than the wait for its next turn does nothing."},
               {T, "AMS_RANGE", "float (m)", "no AMS", "", "An anti-missile system with this range."},
               {T, "TURRET_HEIGHT", "float (m)", "the model's", "", "Its height."},
           },

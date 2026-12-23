@@ -509,6 +509,9 @@
   // ---- operation 5: make a building a turret (edit_gamez.py's make_turrets) ----
 
   var DIAG = 0.7071067811865476, MUZZLE = 0.3;
+  // The game's markers by the node's box (edit_gamez.py says which): 0.65 of its height, 8 and 4 without one.
+  var MARKER = 0.65, BOX_WIDTH = 8, NO_BOX_TALL = 8, AT_LIFT = 0.5;
+  function mm(v) { return Math.floor(v * 1000 + 0.5) / 1000 + 0; }  // to the millimeter, as edit_gamez.py
   function plain(v) { return v; }
   function num(v) { return v === 0 ? '0' : String(v); }
 
@@ -574,7 +577,7 @@
     return [Math.min.apply(null, reach), Math.max.apply(null, reach)];
   }
 
-  function turretNode(world, name, parent, zone, at, children) {
+  function turretNode(world, name, parent, zone, at, children, tall) {
     var t = world.nodes[parent];
     function zero() { return { a: { x: 0, y: 0, z: 0 }, b: { x: 0, y: 0, z: 0 } }; }
     var n = { name: name,
@@ -586,6 +589,12 @@
       parent_indices: [parent], child_indices: (children || []).slice(), active_bbox: 'Node',
       node_bbox: zero(), model_bbox: zero(), child_bbox: zero(),
       field192: 0, field196: 160, field200: 0, field204: 0 };
+    if (tall !== null && tall !== undefined) {  // bbox_model too, or the game's box update takes the box off again
+      n.flags.bbox_node = n.flags.bbox_model = true;
+      ['node_bbox', 'model_bbox'].forEach(function (k) {
+        n[k].a.x = -BOX_WIDTH / 2; n[k].b.x = BOX_WIDTH / 2; n[k].b.y = tall;
+      });
+    }
     if (at === null || at === undefined) {
       n.data = { Object3d: { opacity: null, color: null, unk: 0, transform: 'Initial', signs: 128 } };
     } else {
@@ -603,7 +612,6 @@
   function slitAt(s) {
     if (s.at !== undefined && s.at !== null) return s.at.slice();
     var r = s.yaw * Math.PI / 180;
-    function mm(v) { return Math.floor(v * 1000 + 0.5) / 1000 + 0; }
     return [mm(-Math.sin(r) * s.out), s.height, mm(-Math.cos(r) * s.out)];
   }
 
@@ -617,7 +625,7 @@
     return w === null || w[1] - w[0] + 0.5 <= 1.0 ? 'circle' : 'slits';
   }
 
-  function turretPlan(world, target, shape, slits, height, fireHeight, reach, at) {
+  function turretPlan(world, target, shape, slits, height, fireHeight, reach, at, marker) {
     var nodes = world.nodes, t = nodes[target], tn = t.name;
     if (clsOf(t) !== 'Object3d') {
       throw new EditError(whereIs(world, target) + ' is a ' + clsOf(t) + ' node; only a building\'s own node (an Object3d, ' +
@@ -646,7 +654,7 @@
         h = at[1];
         fy = fireHeight === null || fireHeight === undefined ? h : fireHeight;
         r = reach === null || reach === undefined ? MUZZLE : reach;
-        plan.push({ at: [at[0], at[1], at[2]], fire: [0, fy - h, -r], yaw: null });
+        plan.push({ at: [at[0], at[1], at[2]], fire: [0, fy - h, -r], yaw: null, tall: mm(AT_LIFT / MARKER) });
       } else {
         h = height === null || height === undefined ? top : height;
         fy = fireHeight === null || fireHeight === undefined ? h : fireHeight;
@@ -655,18 +663,27 @@
           var w = wallAt(world, healthy[0], fy);
           r = (w ? w[1] : 0) + 0.5;
         }
-        plan.push({ at: [0, h, 0], fire: [0, fy - h, -r], yaw: null });
+        plan.push({ at: [0, h, 0], fire: [0, fy - h, -r], yaw: null, tall: null });  // (the roof would hide a lower one)
       }
     } else if (shape === 'slits') {
       if (!slits || !slits.length) throw new EditError('Give at least one slit: which way it faces and where it is.');
       slits.forEach(function (s) {
         var arc = s.arc === undefined ? 30 : s.arc;
-        plan.push({ at: slitAt(s), fire: [0, 0, -MUZZLE], yaw: [s.yaw - arc, s.yaw + arc] });
+        plan.push({ at: slitAt(s), fire: [0, 0, -MUZZLE], yaw: [s.yaw - arc, s.yaw + arc], tall: 0 });
       });
     } else throw new EditError('Pick a full circle or one gun per slit.');
     if (plan.length > 9) {
       throw new EditError(plan.length + ' guns on one building: the page makes 9 at most (and each one slows every turret ' +
         'in the mission a little, since they take turns to aim).');
+    }
+    if (marker !== null && marker !== undefined) {
+      plan.forEach(function (g) {
+        if (!(marker >= g.at[1] - 0.001)) {
+          throw new EditError('The target marker can\'t go below its gun: ' + num(marker) + ' m up was asked for, and the ' +
+            'gun on ' + tn + ' is ' + num(g.at[1]) + ' m up.');
+        }
+        g.tall = Math.max(mm((marker - g.at[1]) / MARKER), 0);
+      });
     }
     plan.forEach(function (g, k) {
       g.name = tn + '_t' + (k + 1);
@@ -686,13 +703,13 @@
     return plan;
   }
 
-  function makeTurrets(world, spec, shape, slits, height, fireHeight, reach, firepoints, at) {
+  function makeTurrets(world, spec, shape, slits, height, fireHeight, reach, firepoints, at, marker) {
     if (firepoints === undefined || firepoints === null) firepoints = 1;
     if (firepoints !== 1 && firepoints !== 2) {
       throw new EditError('A turret has one or two firepoints, and ' + firepoints + ' were asked for.');
     }
     var targets = turretTargets(world, spec);
-    var plans = targets.map(function (t) { return [t, turretPlan(world, t, shape, slits, height, fireHeight, reach, at)]; });
+    var plans = targets.map(function (t) { return [t, turretPlan(world, t, shape, slits, height, fireHeight, reach, at, marker)]; });
     var nodes = world.nodes, oldNn = nodes.length, changes = [], made = [], turrets = [];
     plans.forEach(function (tp) {
       var t = tp[0], plan = tp[1], tn = nodes[t].name, zone = nodes[t].zone_id;
@@ -701,7 +718,7 @@
         var names = ['healthy', 'turret', 'gun'].concat(firepoints === 1 ? ['firepoint'] : ['firepoint1', 'firepoint2']);
         var idx = [];
         for (var k = 0; k <= names.length; k++) idx.push(base + k);
-        nodes.push(turretNode(world, g.name, t, zone, g.at, [idx[1]]));
+        nodes.push(turretNode(world, g.name, t, zone, g.at, [idx[1]], g.tall));
         nodes.push(turretNode(world, 'healthy', idx[0], zone, null, [idx[2]]));
         nodes.push(turretNode(world, 'turret', idx[1], zone, null, [idx[3]]));
         nodes.push(turretNode(world, 'gun', idx[2], zone, null, idx.slice(4)));
@@ -715,11 +732,11 @@
         idx.forEach(function (i) { made.push({ kind: 'node', name: nodes[i].name, index: i, from: null }); });
         turrets.push({ name: g.name, building: tn, parts: names.slice(1), yaw: g.yaw });
         var where = g.yaw === null ? 'all the way round' : 'from ' + num(g.yaw[0]) + ' to ' + num(g.yaw[1]) + ' degrees';
-        var a = g.at;
+        var a = g.at, up = mm(a[1] + MARKER * (g.tall === null ? NO_BOX_TALL : g.tall));
         changes.push(ch('nodes.json', 'Added the gun ' + g.name + ' to ' + tn + ' (nodes ' + idx[0] + ' to ' + idx[idx.length - 1] + ')',
           'An invisible gun that turns ' + where + ', ' + num(a[1]) + ' m up, at ' + num(a[0]) + ', ' + num(a[2]) + ' ' +
           'from ' + tn + '\'s middle. It has no model, so nothing new is drawn or can be hit; it goes quiet when ' +
-          tn + '\'s healthy part goes, as its aiTurrets.zrd entry says.',
+          tn + '\'s healthy part goes, as its aiTurrets.zrd entry says. Its target marker (where missiles home) is ' + num(up) + ' m up.',
           idx[0], 'name', undefined, g.name, '"name": "' + g.name + '"'));
       });
       changes.push(ch('nodes.json', 'Listed the new guns under ' + tn, tn + ' holds its guns as its last ' +
@@ -1204,6 +1221,7 @@
       inp.weapon = field(fields, 'Weapon', 'ge-gunweapon', '', 'Its name as weapons.json has it, for example MGUN or ERLaser_Large.');
       inp.rate = field(fields, 'Seconds between shots', 'ge-rate', '', 'FIRE_RATE: 0.1 is ten shots a second.');
       inp.burst = field(fields, 'Burst and pause (optional)', 'ge-burst', '', 'FIRE_LIMITS: seconds of firing, then seconds of rest, for example 1 3. Empty: it fires without stopping.');
+      inp.marker = field(fields, 'Target marker height (optional)', 'ge-marker', '', 'Where missiles home: meters above the building\'s ground. Empty: at a slit\'s gun, half a meter above a gun on an arm (lastower\'s), 5.2 m above a gun at the middle of a roof. It can\'t be below the gun; much lower than the empty setting and the building hides the gun.');
       var at = null;
 
       function slitTable(rows) {
@@ -1293,7 +1311,8 @@
       var burst = value(inp.burst) ? value(inp.burst).split(/[\s,]+/) : [];
       if (burst.length && burst.length !== 2) throw new EditError('Burst and pause: two numbers, seconds of firing and seconds of rest, or leave it empty.');
       burst = burst.map(function (x) { return numberIn({ value: x }, 'Burst and pause'); });
-      var report = makeTurrets(world, nodeSpec(value(inp.node)), inp.shape.value, slits, null, null, null, 1, inp.at());
+      var marker = value(inp.marker) ? numberIn(inp.marker, 'Target marker height') : null;
+      var report = makeTurrets(world, nodeSpec(value(inp.node)), inp.shape.value, slits, null, null, null, 1, inp.at(), marker);
       guns = guns.concat(report.turrets.map(function (t) { return turretEntry(t, weapon, rate, burst.length ? burst : null, null); }));
       return report;
     }

@@ -5786,6 +5786,8 @@ TEST(mission_c1_bunker_turrets_headless) {
     }
   } host;
   int guns = 0, active = 0, parts_ok = 0, markers_ok = 0, off_ok = 0, own_ok = 0, buildings = 0;
+  int heights_ok = 0, seen_ok = -1;
+  float up[2] = {};
   int quiet = 0, still = 0, aimed = 0, chain_live = -1, chain_len = 0, total_nodes = 0;
   std::string first_bad;
   auto bad = [&](const std::string& s) { if (first_bad.empty()) first_bad = s; };
@@ -5839,6 +5841,19 @@ TEST(mission_c1_bunker_turrets_headless) {
               tg != tu && tg != g && tg != f)
             ++markers_ok;
           else bad(name + ": its centroid and target aren't new nodes under it");
+          // The target marker and the centroid at the gun (BT-165), above the building's ground; the AiTarget's height.
+          if (c && tg && n->parent_count() == 1) {
+            float ground[3], at_c[3], at_t[3];
+            zcls::node_world_position(n->parents[0], ground);
+            zcls::node_world_position(c, at_c);
+            zcls::node_world_position(tg, at_t);
+            const float mu = at_t[1] - ground[1], cu = at_c[1] - ground[1];
+            if (heights_ok == 0) up[0] = mu, up[1] = cu;
+            if (std::fabs(mu - 3.4f) < 0.01f && std::fabs(cu - 3.4f) < 0.01f && std::fabs(t->height - 9.2f) < 0.01f)
+              ++heights_ok;
+            else bad(name + ": its marker and centroid are " + std::to_string(mu) + " and " + std::to_string(cu) +
+                     " m up, its height " + std::to_string(t->height));
+          }
           zcls::Node* off = node(t->off_node);
           if (off && n->parent_count() == 1 && off == child_named(n->parents[0], "healthy") &&
               building == n->parents[0]->name())
@@ -5864,6 +5879,13 @@ TEST(mission_c1_bunker_turrets_headless) {
           }
         }
       }
+      // From where the player stands, its mech can see the gun (the centroid isn't inside or behind the building).
+      if (frames == 30)
+        for (mech3::tur::Turret* t : ours)
+          if (std::strcmp(node(t->node)->name(), "rbunk01_t1") == 0) {
+            const mech3::tur::Handle me = mech3::tur::turret_hooks().player_vehicle();
+            seen_ok = mech3::ai::clear_line(me, t->self, nullptr) ? 1 : 0;
+          }
       if (frames > 3 && frames < 40)
         for (mech3::tur::Turret* t : ours) aimed += t->aimed != 0;
       if (frames == 40 && gone) zcls::node_set_active(gone, 0);
@@ -5886,6 +5908,8 @@ TEST(mission_c1_bunker_turrets_headless) {
     mech3::set_app(nullptr);
     ztwod::set_host(nullptr);
   }
+  std::printf("  marker %.3f and centroid %.3f m up on %d guns; rbunk01_t1 seen from the player: %d\n", up[0], up[1],
+              heights_ok, seen_ok);
   std::printf("  %d guns on %d bunkers: %d active, %d with their parts, %d with their own centroid and target, %d off "
               "with their bunker; %d bunkers find their own parts first; rbunk01 gone: %d quiet, %d others still on; "
               "aimed on %d gun-frames; %d free slots of %d, %d of them live%s%s\n",
@@ -5894,6 +5918,7 @@ TEST(mission_c1_bunker_turrets_headless) {
   EXPECT(guns == 9 && buildings == 3);
   EXPECT(active == guns && parts_ok == guns && markers_ok == guns && off_ok == guns);
   EXPECT(own_ok == buildings);
+  EXPECT(heights_ok == guns && seen_ok == 1);
   EXPECT(quiet == 3 && still == 6);
   EXPECT(chain_live == 0 && chain_len > 0 && chain_len <= total_nodes);
   zrdr::close_archives(true);
@@ -5941,6 +5966,8 @@ TEST(mission_c1m4_tower_turrets_headless) {
     }
   } host;
   int guns = 0, active = 0, parts_ok = 0, markers_ok = 0, off_ok = 0, own_ok = 0, buildings = 0, gun_ok = 0;
+  int heights_ok = 0, seen_ok = -1;
+  float up[2] = {};
   int quiet = 0, still = 0, aimed = 0, chain_live = -1, chain_len = 0, total_nodes = 0;
   std::string first_bad;
   auto bad = [&](const std::string& s) { if (first_bad.empty()) first_bad = s; };
@@ -5998,6 +6025,19 @@ TEST(mission_c1m4_tower_turrets_headless) {
               tg != tu && tg != g && tg != f)
             ++markers_ok;
           else bad(name + ": its centroid and target aren't new nodes under it");
+          // The target marker and the centroid at the gun (BT-165), above the building's ground; the AiTarget's height.
+          if (c && tg && n->parent_count() == 1) {
+            float ground[3], at_c[3], at_t[3];
+            zcls::node_world_position(n->parents[0], ground);
+            zcls::node_world_position(c, at_c);
+            zcls::node_world_position(tg, at_t);
+            const float mu = at_t[1] - ground[1], cu = at_c[1] - ground[1];
+            if (heights_ok == 0) up[0] = mu, up[1] = cu;
+            if (std::fabs(mu - 56.5f) < 0.01f && std::fabs(cu - 56.385f) < 0.01f && std::fabs(t->height - 9.2f) < 0.01f)
+              ++heights_ok;
+            else bad(name + ": its marker and centroid are " + std::to_string(mu) + " and " + std::to_string(cu) +
+                     " m up, its height " + std::to_string(t->height));
+          }
           zcls::Node* off = node(t->off_node);
           if (off && n->parent_count() == 1 && off == child_named(n->parents[0], "healthy") &&
               building == n->parents[0]->name())
@@ -6023,6 +6063,13 @@ TEST(mission_c1m4_tower_turrets_headless) {
           }
         }
       }
+      // From where the player stands, its mech can see the gun (the centroid isn't inside or behind the building).
+      if (frames == 30)
+        for (mech3::tur::Turret* t : ours)
+          if (std::strcmp(node(t->node)->name(), "lastower01_t1") == 0) {
+            const mech3::tur::Handle me = mech3::tur::turret_hooks().player_vehicle();
+            seen_ok = mech3::ai::clear_line(me, t->self, nullptr) ? 1 : 0;
+          }
       if (frames > 3 && frames < 40)
         for (mech3::tur::Turret* t : ours) aimed += t->aimed != 0;
       if (frames == 40 && gone) zcls::node_set_active(gone, 0);
@@ -6045,6 +6092,8 @@ TEST(mission_c1m4_tower_turrets_headless) {
     mech3::set_app(nullptr);
     ztwod::set_host(nullptr);
   }
+  std::printf("  marker %.3f and centroid %.3f m up on %d guns; lastower01_t1 seen from the player: %d\n", up[0], up[1],
+              heights_ok, seen_ok);
   std::printf("  %d guns on %d towers: %d active, %d with their parts, %d with a gun and its matrix, %d with their own "
               "centroid and target, %d off with their tower; %d towers find their own parts first; lastower01 gone: %d "
               "quiet, %d others still on; "
@@ -6054,6 +6103,7 @@ TEST(mission_c1m4_tower_turrets_headless) {
   EXPECT(guns == 2 && buildings == 2);
   EXPECT(active == guns && parts_ok == guns && gun_ok == guns && markers_ok == guns && off_ok == guns);
   EXPECT(own_ok == buildings);
+  EXPECT(heights_ok == guns && seen_ok == 1);
   EXPECT(quiet == 1 && still == 1);
   EXPECT(chain_live == 0 && chain_len > 0 && chain_len <= total_nodes);
   zrdr::close_archives(true);
