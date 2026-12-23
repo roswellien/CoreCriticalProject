@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "gamez/zutil/zutl_path.h"
+#include "upgrades/mods/content_io.h"
 
 namespace fs = std::filesystem;
 
@@ -109,19 +110,43 @@ std::optional<int> mission_file_number(const std::string& file) {
   return std::stoi(digits);
 }
 
-std::vector<std::string> interp_archive_names(const std::string& file) {
-  std::vector<std::string> out;
-  std::ifstream f(file, std::ios::binary);
-  if (!f) return out;
+namespace {
+constexpr size_t kInterpHeaderBytes = 12;  // a signature, a version, the count of names
+constexpr size_t kInterpNameBytes = 128;   // one script's name, then where the archive holds it
+
+// The count of names an interp.zbd's header gives; 0 when it is not one or the file cannot hold that many. Leaves
+// `f` at the first name.
+uint32_t interp_name_count(std::istream& f, const fs::path& file) {
   uint32_t head[3] = {};
-  if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != 0x08971119u) return out;  // interp.zbd's signature
+  static_assert(sizeof head == kInterpHeaderBytes);
+  if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != 0x08971119u) return 0;  // interp.zbd's signature
   std::error_code ec;
   const uintmax_t size = fs::file_size(file, ec);
-  if (ec || head[2] > (size - 12) / 128) return out;  // a count the file cannot hold
-  char entry[128];
-  for (uint32_t i = 0; i < head[2] && f.read(entry, sizeof entry); ++i)
-    out.emplace_back(entry, strnlen(entry, 120));
+  if (ec || size < kInterpHeaderBytes || head[2] > (size - kInterpHeaderBytes) / kInterpNameBytes) return 0;
+  return head[2];
+}
+
+std::vector<std::string> interp_names(std::istream& f, uint32_t count) {
+  std::vector<std::string> out;
+  char entry[kInterpNameBytes];
+  for (uint32_t i = 0; i < count && f.read(entry, sizeof entry); ++i) out.emplace_back(entry, strnlen(entry, 120));
   return out;
+}
+}  // namespace
+
+std::vector<std::string> interp_archive_names(const std::string& file) {
+  std::ifstream f(file, std::ios::binary);
+  return interp_names(f, interp_name_count(f, file));
+}
+
+std::vector<std::string> interp_archive_names_bounded(const fs::path& file, content_io::Budget& budget) {
+  budget.text(kInterpHeaderBytes);
+  std::ifstream f(file, std::ios::binary);
+  const uint32_t count = interp_name_count(f, file);
+  if (count > (content_io::kTextLimit - kInterpHeaderBytes) / kInterpNameBytes)
+    throw content_io::Limit("The script name table in interp.zbd exceeds the 1 MiB read limit.");
+  budget.text(count * kInterpNameBytes);
+  return interp_names(f, count);
 }
 
 std::vector<std::vector<std::string>> interp_archive_script(const std::string& file, const std::string& name) {

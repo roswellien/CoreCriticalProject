@@ -57,7 +57,7 @@ std::string safe_message(const std::string &message) {
     return bounded(message.empty() ? "A mod entry could not be used." : message, 400);
 }
 
-bool display_safe_skin_name(const std::string &name) {
+bool display_safe_name(const std::string &name) {
     // Keep in step with ContentReport.cs CheckDisplaySafety (Windows path rules
     // even on other hosts). Resolution still uses the unchanged authored name.
     const auto ascii_letter = [](unsigned char c) {
@@ -71,7 +71,8 @@ bool display_safe_skin_name(const std::string &name) {
     if (std::regex_search(name, paths))
         return false;
     // Decode UTF-8 so Char.IsControl and the regex's Unicode \S agree with .NET.
-    // Manifest strings have already passed JSON's UTF-8 validation.
+    // The caller must pass valid UTF-8. Manifest strings have passed JSON's validation, and
+    // mission_name_reportable checks first.
     for (size_t i = 0; i < name.size();) {
         const size_t start = i;
         const auto lead = static_cast<unsigned char>(name[i++]);
@@ -137,6 +138,8 @@ struct Source {
     };
     std::vector<VisualRecord> visual_records;
     std::set<std::string> models, worlds, missions;
+    // Missions whose names the report cannot show (contract 3). Only their count is reported.
+    std::set<std::string> omitted_missions;
 };
 
 void reject_source_limit(Source &source, const std::string &message) {
@@ -152,6 +155,7 @@ void reject_source_limit(Source &source, const std::string &message) {
     source.models.clear();
     source.worlds.clear();
     source.missions.clear();
+    source.omitted_missions.clear();
     if (source.mod)
         source.mod->error = message;
 }
@@ -196,6 +200,39 @@ Json &add_item(Source &source, const char *category, const std::string &name,
     index.emplace(key, items.size());
     items.push_back(std::move(item));
     return items.back();
+}
+
+bool valid_utf8(const std::string &text) {
+    try {
+        // The library's default is to refuse text that is not UTF-8.
+        static_cast<void>(Json(text).dump());
+        return true;
+    } catch (const Json::type_error &) {
+        return false;
+    }
+}
+
+// Contract 3: a mission's whole "<world>/<n>" is shown as written or not at all.
+bool mission_name_reportable(const std::string &name) {
+    constexpr size_t kLongestItemName = 80; // characters, as the schema counts them
+    size_t characters = 0;
+    for (const char c : name)
+        if ((static_cast<unsigned char>(c) & 0xc0) != 0x80)
+            ++characters;
+    // The display check decodes UTF-8 without checking it, so that comes first. The launcher
+    // applies the same display rules to every name, not only a skin's.
+    return characters <= kLongestItemName && valid_utf8(name) && display_safe_name(name);
+}
+
+// add_item cuts long names, and two missions could then share one, so a name that does not
+// fit never reaches it. What the mission provides to visual targets does not change.
+void list_mission(Source &source, const std::string &name, bool used) {
+    if (used)
+        source.missions.insert(name);
+    if (mission_name_reportable(name))
+        add_item(source, "missions", name, "", used);
+    else
+        source.omitted_missions.insert(name);
 }
 
 void mod_problem(Source &source, const char *code, const std::string &message, bool error = false) {
@@ -402,6 +439,159 @@ bool report_world_available(const std::string &root, const std::string &world,
     return false;
 }
 
+// Match mods.cpp has_mission's accepted regular files.
+bool report_mission_available(const std::string &root, const std::string &world,
+                              const std::string &number, content_io::Budget *budget) {
+    const std::string file = "zbd/" + world + "/readerm" + number;
+    for (const char *form : {".zbd", ".zbd.entries", ".zip"})
+        if (content_io::metadata_file(fs::u8path(root), file + form, budget))
+            return true;
+    return false;
+}
+
+// A world= row the mount would take: a new world with its world file in the same mod.
+bool world_row_valid(Source &source, const std::string &world) {
+    return world_name_ok(world) && !game_world_name(world) &&
+           report_world_available(source.mod->path, world, &source.budget);
+}
+
+// Judges one source's campaigns as a start does: every mission needs its world, that world's
+// build script and its own file. Each world and mission is looked up once for the source.
+class CampaignCheck {
+  public:
+    // `registered` holds the worlds of every source that is on, in lower case.
+    CampaignCheck(Source &source, const std::vector<std::string> &roots,
+                  const std::set<std::string> &registered)
+        : source_(source), roots_(roots), registered_(registered) {
+        for (const auto &world : source.worlds)
+            registered_.insert(content_io::lower(world));
+    }
+
+    // "" for a complete campaign, else a message about its first faulty mission.
+    std::string fault(const ModCampaign &campaign) {
+        for (const auto &mission : campaign.missions) {
+            const std::string number = std::to_string(mission.number);
+            std::string why = check_world(mission.world);
+            if (why.empty() && !has_mission(mission.world, number))
+                why = "has no mission file.";
+            if (why.empty())
+                continue;
+            // A message with any of these characters is replaced as a whole (safe_message).
+            const bool show_world = mission_name_reportable(mission.world + "/" + number) &&
+                                    mission.world.find_first_of(":/\\") == std::string::npos;
+            const std::string place = show_world ? "world " + mission.world : "a campaign";
+            return "Mission " + number + " of " + place + " " + why;
+        }
+        return "";
+    }
+
+  private:
+    const std::string &check_world(const std::string &world) {
+        const std::string key = content_io::lower(world);
+        const auto known = world_faults_.find(key);
+        if (known != world_faults_.end())
+            return known->second;
+        std::string why;
+        if (!has_world(world, key))
+            why = "needs a world that neither the game nor an enabled source provides.";
+        else if (!game_world_name(world) && !has_script(world, key))
+            why = "has no build script.";
+        return world_faults_.emplace(key, why).first->second;
+    }
+
+    bool has_world(const std::string &world, const std::string &key) {
+        // Before any lookup: an unregistered name may not even be a possible path.
+        if (!game_world_name(world) && !registered_.count(key))
+            return false;
+        return std::any_of(roots_.begin(), roots_.end(), [&](const std::string &root) {
+            return report_world_available(root, world, &source_.budget);
+        });
+    }
+
+    bool has_script(const std::string &world, const std::string &key) {
+        // A loose script is cheaper to find, and either kind is enough for a start.
+        for (const auto &root : roots_)
+            if (content_io::metadata_file(fs::u8path(root), world + ".gs", &source_.budget))
+                return true;
+        if (!archived_scripts_)
+            archived_scripts_ = read_archived_scripts();
+        return archived_scripts_->count(key + ".gs") != 0;
+    }
+
+    // The names in the first interp.zbd only: a start reads no other.
+    std::set<std::string> read_archived_scripts() {
+        std::set<std::string> scripts;
+        for (const auto &root : roots_) {
+            fs::path archive;
+            std::error_code error;
+            if (!content_io::metadata_path(fs::u8path(root), "zbd/interp.zbd", &source_.budget,
+                                           &archive) ||
+                !fs::is_regular_file(archive, error))
+                continue;
+            for (const auto &name : interp_archive_names_bounded(archive, source_.budget))
+                scripts.insert(content_io::lower(name));
+            break;
+        }
+        return scripts;
+    }
+
+    bool has_mission(const std::string &world, const std::string &number) {
+        const std::string key = content_io::lower(world) + "/" + number;
+        const auto known = missions_.find(key);
+        if (known != missions_.end())
+            return known->second;
+        const bool found =
+            std::any_of(roots_.begin(), roots_.end(), [&](const std::string &root) {
+                return report_mission_available(root, world, number, &source_.budget);
+            });
+        missions_.emplace(key, found);
+        return found;
+    }
+
+    Source &source_;
+    const std::vector<std::string> &roots_;
+    std::set<std::string> registered_;
+    std::map<std::string, std::string> world_faults_; // by lower-case world; "" for none
+    std::map<std::string, bool> missions_;
+    std::optional<std::set<std::string>> archived_scripts_; // lower case, once read
+};
+
+// The missions in the source's own worlds, for a source with no complete campaign. Stricter
+// than a start: the script must be loose and the mission a .zbd file (contract 3).
+void list_world_missions(Source &source) {
+    const fs::path root = fs::u8path(source.mod->path);
+    std::set<std::string> done; // two rows can spell one world with different case
+    for (const auto &world : source.mod->worlds) {
+        if (!source.worlds.count(world) || !done.insert(content_io::lower(world)).second)
+            continue;
+        fs::path folder;
+        if (!content_io::metadata_file(root, world + ".gs", &source.budget) ||
+            !content_io::metadata_path(root, "zbd/" + world, &source.budget, &folder))
+            continue;
+        std::set<int> numbers;
+        size_t count = 0;
+        std::error_code error;
+        for (fs::directory_iterator it(folder, error), end; !error && it != end;
+             it.increment(error)) {
+            source.budget.metadata();
+            if (++count > content_io::kDirectoryLimit)
+                throw std::runtime_error("A content directory exceeds the entry limit.");
+            const auto number = mission_file_number(content_io::utf8(it->path().filename()));
+            if (!number)
+                continue;
+            if (content_io::is_link(it->path()))
+                throw std::runtime_error("A content path is a link.");
+            std::error_code entry_error;
+            if (it->is_regular_file(entry_error))
+                numbers.insert(*number);
+        }
+        if (error)
+            throw std::runtime_error("A content directory cannot be read.");
+        for (const int number : numbers)
+            list_mission(source, world + "/" + std::to_string(number), true);
+    }
+}
+
 bool on(const Source &source) {
     if (!source.value["used"].get<bool>())
         return false;
@@ -413,7 +603,8 @@ bool on(const Source &source) {
                : source.owns_entry || !source.value["ticked_for"].empty();
 }
 
-void inventory_mod(Source &source, const std::vector<std::string> &roots) {
+void inventory_mod(Source &source, const std::vector<std::string> &roots,
+                   const std::set<std::string> &registered_worlds) {
     const ModInfo &mod = *source.mod;
     if (!mod.error.empty()) {
         source.value["used"] = false;
@@ -453,8 +644,7 @@ void inventory_mod(Source &source, const std::vector<std::string> &roots) {
             mod_problem(source, "mod-weapon-invalid", why, true);
     }
     for (const auto &world : mod.worlds) {
-        const bool used = world_name_ok(world) && !game_world_name(world) &&
-                          report_world_available(mod.path, world, &source.budget);
+        const bool used = world_row_valid(source, world);
         if (used)
             source.worlds.insert(world);
         else
@@ -479,28 +669,22 @@ void inventory_mod(Source &source, const std::vector<std::string> &roots) {
             mod_problem(source, "mod-campaign-invalid", entry.error, true);
     }
     names.clear();
+    CampaignCheck check(source, roots, registered_worlds);
+    bool complete_campaign = false;
     for (size_t campaign_index = 0; campaign_index < mod.campaigns.size(); ++campaign_index) {
         const auto &file = mod.campaigns[campaign_index];
         const auto &campaign = report_campaign(source, file);
         std::string campaign_error = campaign.error;
-        bool used = campaign_error.empty();
-        if (used && !names.insert(campaign.id).second) {
-            used = false;
+        // As in the mount, a file that loads holds its id even if a mission fails below.
+        if (campaign_error.empty() && !names.insert(content_io::lower(campaign.id)).second)
             campaign_error = "There is already a campaign with this id.";
-        }
-        if (used && campaign_missing_world(campaign, [&](const std::string &world) {
-                return std::any_of(roots.begin(), roots.end(), [&](const std::string &root) {
-                    return world_name_ok(world) &&
-                           report_world_available(root, world, &source.budget);
-                });
-            })) {
-            used = false;
-            campaign_error =
-                "A campaign mission names a world no enabled source or the game provides.";
-        }
-        if (!used) {
+        if (campaign_error.empty())
+            campaign_error = check.fault(campaign);
+        const bool used = campaign_error.empty();
+        if (used)
+            complete_campaign = true;
+        else
             mod_problem(source, "mod-campaign-invalid", campaign_error, true);
-        }
         if (campaign_index < entries.size())
             add_item(source, "campaigns", entries[campaign_index].id, entries[campaign_index].name,
                      used);
@@ -508,12 +692,16 @@ void inventory_mod(Source &source, const std::vector<std::string> &roots) {
             // Mission names are world/number from campaign rows, not entry ids.
             // Several campaign entries can refer to the same mission; the source
             // inventory deduplicates matching items rather than prefixing an entry.
-            const std::string name = mission.world + "/" + std::to_string(mission.number);
-            add_item(source, "missions", name, "", used);
-            if (used)
-                source.missions.insert(name);
+            list_mission(source, mission.world + "/" + std::to_string(mission.number), used);
         }
     }
+    if (!complete_campaign)
+        list_world_missions(source);
+    if (!source.omitted_missions.empty())
+        source.value["problems"].push_back(
+            issue("mod-mission-name-omitted", "warning",
+                  "Missions not listed because their names cannot be shown, " +
+                      std::to_string(source.omitted_missions.size()) + " in total."));
 }
 
 void sort_unique(Json &values) {
@@ -819,6 +1007,25 @@ std::string content_report(const std::string &install, const std::string &write_
         }
     };
     resolve_dependencies(true);
+    // A campaign may use a world that a later source adds, so every world that is on is known
+    // before the first campaign is judged. Names are compared without case, as the mount does.
+    std::set<std::string> registered_worlds;
+    for (auto &source : sources) {
+        if (!source.mod || source.limited || !source.mod->error.empty() || !on(source))
+            continue;
+        try {
+            // Kept apart until every row is read: a source that fails here adds no world.
+            std::set<std::string> source_worlds;
+            for (const auto &world : source.mod->worlds)
+                if (world_row_valid(source, world))
+                    source_worlds.insert(content_io::lower(world));
+            registered_worlds.insert(source_worlds.begin(), source_worlds.end());
+        } catch (const content_io::Limit &error) {
+            reject_source_limit(source, error.what());
+        } catch (const std::exception &) {
+            // The same lookup fails again in inventory_mod below, which reports it once.
+        }
+    }
     std::vector<std::string> roots;
     for (const auto &source : sources)
         if (source.mod && on(source))
@@ -831,7 +1038,7 @@ std::string content_report(const std::string &install, const std::string &write_
         if (!on(source))
             own_roots.insert(own_roots.begin(), source.mod->path);
         try {
-            inventory_mod(source, own_roots);
+            inventory_mod(source, own_roots, registered_worlds);
         } catch (const content_io::Limit &error) {
             reject_source_limit(source, error.what());
         } catch (const std::system_error &) {
@@ -876,12 +1083,8 @@ std::string content_report(const std::string &install, const std::string &write_
                         const auto slash = target.find('/');
                         if (slash == std::string::npos)
                             continue;
-                        const auto file = "zbd/" + target.substr(0, slash) + "/readerm" +
-                                          target.substr(slash + 1);
-                        for (const char *form : {".zbd", ".zbd.entries", ".zip"})
-                            if (content_io::metadata_file(fs::u8path(root), file + form,
-                                                          &source.budget))
-                                break;
+                        report_mission_available(root, target.substr(0, slash),
+                                                 target.substr(slash + 1), &source.budget);
                     }
                 }
             }
@@ -1059,16 +1262,11 @@ std::string content_report(const std::string &install, const std::string &write_
                     if (slash != std::string::npos) {
                         const std::string world = target.substr(0, slash),
                                           number = target.substr(slash + 1);
-                        const std::string file = "zbd/" + world + "/readerm" + number;
                         known =
                             missions.count(target) ||
                             std::any_of(roots.begin(), roots.end(), [&](const std::string &root) {
-                                // Match mods.cpp has_mission's accepted regular files.
-                                for (const char *form : {".zbd", ".zbd.entries", ".zip"})
-                                    if (content_io::metadata_file(fs::u8path(root), file + form,
-                                                                  &source.budget))
-                                        return true;
-                                return false;
+                                return report_mission_available(root, world, number,
+                                                                &source.budget);
                             });
                     }
                 }
@@ -1107,7 +1305,7 @@ std::string content_report(const std::string &install, const std::string &write_
             const auto texture_file = visual.files.find("textures");
             const std::string textures = texture_file != visual.files.end() &&
                 pack_relative_path_valid(texture_file->second) ? texture_file->second : "";
-            if (visual.kind == "skin" && !display_safe_skin_name(visual.name)) {
+            if (visual.kind == "skin" && !display_safe_name(visual.name)) {
                 auto &label = skin_labels[{visual.target, visual.name}];
                 if (label.empty()) {
                     auto &next = next_skin_label[visual.target];
@@ -1143,7 +1341,7 @@ std::string content_report(const std::string &install, const std::string &write_
                     item["name"] = bounded(report_name.empty() ? "invalid-entry" : report_name, 80);
                     // Invalid manifests can retain targets with control characters
                     // or paths. The optional display field must be safe too.
-                    if (!display_safe_skin_name(visual.target))
+                    if (!display_safe_name(visual.target))
                         item.erase("target");
                 }
                 source.visual_records.push_back(

@@ -26,7 +26,9 @@
 #endif
 
 #include "gamez/zutil/zutl_path.h"
+#include "mech3/mod_campaign.h"
 #include "mech3/mods.h"
+#include "mech3/mods_menu.h"
 #include "platform/sha256.hpp"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/content_report.h"
@@ -796,6 +798,517 @@ TEST(content_report_accepts_all_runtime_mission_archive_forms) {
         EXPECT(item["adds"]["visuals"][0]["used"] == true);
         EXPECT(!has_code(item, "visual-target-unknown"));
     }
+}
+
+// Contract 3, "Missions": campaigns are judged whole, and a source without a complete one
+// lists the missions in its own worlds. World archives are never opened, so "x" stands in.
+namespace {
+// A player mod: its mod.txt, then placeholder files by path.
+void mission_mod(const Library &test, const std::string &id, const std::string &rows,
+                 const std::vector<std::string> &placeholders = {}) {
+    const fs::path folder = test.write / "mods" / id;
+    put(folder / "mod.txt", "name=" + id + "\n" + rows);
+    for (const auto &file : placeholders)
+        put(folder / fs::u8path(file), "x");
+}
+
+// What a world needs to load: its world file and a loose build script, then its missions.
+std::vector<std::string> world_files(const std::string &world, const std::vector<int> &missions) {
+    std::vector<std::string> files = {world + ".gs", "zbd/" + world + "/gamez.zbd"};
+    for (const int number : missions)
+        files.push_back("zbd/" + world + "/readerm" + std::to_string(number) + ".zbd");
+    return files;
+}
+
+void campaign_file(const Library &test, const std::string &id, const std::string &file,
+                   const std::vector<std::string> &missions) {
+    std::string text = "name=Story\n";
+    for (const auto &mission : missions)
+        text += "mission=" + mission + "\n";
+    put(test.write / "mods" / id / file, text);
+}
+
+// One kind of item as "name+|" when used and "name-|" when not, in the report's order. A
+// repeated item shows twice.
+std::string items_text(const Json &value, const std::string &kind) {
+    std::string text;
+    for (const auto &item : value["adds"].value(kind, Json::array()))
+        text += item["name"].get<std::string>() + (item["used"].get<bool>() ? "+|" : "-|");
+    return text;
+}
+
+Json problems_with(const Json &value, const std::string &code) {
+    Json found = Json::array();
+    for (const auto &problem : value["problems"])
+        if (problem["code"] == code)
+            found.push_back(problem);
+    return found;
+}
+
+// The message of the source's only broken campaign.
+std::string campaign_message(const Json &value) {
+    const auto problems = problems_with(value, "mod-campaign-invalid");
+    EXPECT(problems.size() == 1);
+    if (problems.size() != 1)
+        return "";
+    EXPECT(problems[0]["severity"] == "error");
+    return problems[0]["message"];
+}
+
+Json mod_report(const Library &test, const std::string &id = "m") {
+    return source(Json::parse(test.report()), id, "player-mod");
+}
+
+// interp.zbd's name table: a signature, a version, the script count, then 128 bytes a name.
+std::string interp_table(const std::vector<std::string> &names, uint32_t count,
+                         uint32_t signature = 0x08971119u) {
+    const uint32_t header[3] = {signature, 7, count};
+    std::string bytes(reinterpret_cast<const char *>(header), sizeof header);
+    for (const auto &name : names) {
+        std::string entry = name;
+        entry.resize(128, '\0');
+        bytes += entry;
+    }
+    return bytes;
+}
+
+// A directory link inside the test's scratch tree. A junction needs no Windows privilege.
+struct DirectoryLink {
+    fs::path link;
+    bool created = false;
+    DirectoryLink(const fs::path &at, const fs::path &target) : link(at) {
+        fs::create_directories(at.parent_path());
+        fs::create_directories(target);
+#if defined(_WIN32)
+        const std::string command =
+            "mklink /J \"" + at.string() + "\" \"" + target.string() + "\" >nul";
+        created = std::system(command.c_str()) == 0;
+#else
+        std::error_code error;
+        fs::create_directory_symlink(target, at, error);
+        created = !error;
+#endif
+    }
+    ~DirectoryLink() {
+        if (!created)
+            return;
+#if defined(_WIN32)
+        RemoveDirectoryW(link.c_str());
+#else
+        std::error_code error;
+        fs::remove(link, error);
+#endif
+    }
+};
+
+struct NoMountedCampaigns {
+    std::vector<mech3::ModCampaign> saved = mech3::mod_campaigns();
+    NoMountedCampaigns() { mech3::mod_campaigns().clear(); }
+    ~NoMountedCampaigns() { mech3::mod_campaigns() = saved; }
+};
+} // namespace
+
+TEST(content_report_world_missions_without_a_campaign) {
+    Library test;
+    test.pack("maps", {{"gameplay", {{"root", "mod"}}}},
+              {{"mod/mod.txt", "name=Maps\nworld=coast\nworld=ridge\nworld=noscript\n"
+                               "world=dirscript\n"},
+               {"mod/coast.gs", "x"},
+               {"mod/zbd/coast/gamez.zbd", "x"},
+               {"mod/zbd/coast/readerm1.zbd", "x"},
+               {"mod/zbd/coast/readerm4.zbd", "x"},
+               {"mod/zbd/coast/ReaderM12.ZBD", "x"},
+               // Not mission files: bad numbers, another archive form and a folder.
+               {"mod/zbd/coast/readerm0.zbd", "x"},
+               {"mod/zbd/coast/readerm02.zbd", "x"},
+               {"mod/zbd/coast/readerm100.zbd", "x"},
+               {"mod/zbd/coast/readerm5.zip", "x"},
+               {"mod/zbd/coast/readermp1.zbd", "x"},
+               {"mod/zbd/coast/readerm7.zbd/inside.dat", "x"},
+               {"mod/ridge.gs", "x"},
+               {"mod/zbd/ridge/gamez.zbd", "x"},
+               {"mod/zbd/ridge/readerm4.zbd", "x"},
+               {"mod/zbd/noscript/gamez.zbd", "x"},
+               {"mod/zbd/noscript/readerm1.zbd", "x"},
+               {"mod/dirscript.gs/inside.dat", "x"},
+               {"mod/zbd/dirscript/gamez.zbd", "x"},
+               {"mod/zbd/dirscript/readerm1.zbd", "x"},
+               // Has every file, but no world= row.
+               {"mod/stray.gs", "x"},
+               {"mod/zbd/stray/gamez.zbd", "x"},
+               {"mod/zbd/stray/readerm1.zbd", "x"}});
+    const auto before = snapshot(test.root);
+    const auto mounts = zutl::mounts();
+    const auto report = Json::parse(test.report());
+    const auto &maps = source(report, "maps");
+    EXPECT(maps["used"] == true);
+    EXPECT(maps["problems"].empty());
+    EXPECT(items_text(maps, "missions") == "coast/1+|coast/12+|coast/4+|ridge/4+|");
+    EXPECT(report["report_version"] == "1.4");
+    EXPECT(snapshot(test.root) == before);
+    EXPECT(zutl::mounts().mods == mounts.mods && zutl::mounts().write == mounts.write);
+    const fs::path schema_path = fs::path(MW3_SOURCE_DIR).parent_path().parent_path() /
+                                 "docs/packs/schemas/content-report-v1.schema.json";
+    const auto schema = Json::parse(read(schema_path));
+    shape(report, schema, schema);
+}
+
+TEST(content_report_complete_campaign_replaces_world_missions) {
+    Library test;
+    mission_mod(test, "m", "world=coast\ncampaign=story.txt\n", world_files("coast", {1, 3}));
+    campaign_file(test, "m", "story.txt", {"coast 1", "c1 2"});
+    auto item = mod_report(test);
+    EXPECT(items_text(item, "campaigns") == "m~story+|");
+    EXPECT(items_text(item, "missions") == "c1/2+|coast/1+|");
+    EXPECT(item["problems"].empty());
+
+    // A file that does not load supplies nothing: the world's missions, as in MODS.
+    put(test.write / "mods/m/story.txt", "mission=coast\n");
+    item = mod_report(test);
+    EXPECT(items_text(item, "campaigns") == "m~story-|");
+    EXPECT(items_text(item, "missions") == "coast/1+|coast/3+|");
+    EXPECT(has_code(item, "mod-campaign-invalid"));
+    const NoMountedCampaigns none;
+    std::string menu;
+    for (const auto &mod : mech3::mods_found(test.write.generic_string()))
+        if (mod.folder == "m")
+            for (const auto &row : mech3::mods_edit_rows(mod))
+                menu += row.world + "/" + std::to_string(row.number) + "+|";
+    EXPECT(menu == items_text(item, "missions"));
+}
+
+TEST(content_report_incomplete_campaign_is_left_out_whole) {
+    // Mission 3 is in the folder but in no campaign, so it shows whether the worlds were read.
+    const auto files = world_files("coast", {1, 3});
+    Library test;
+    mission_mod(test, "m", "world=coast\ncampaign=part.txt\n", files);
+    campaign_file(test, "m", "part.txt", {"coast 1", "coast 2"});
+    auto item = mod_report(test);
+    EXPECT(item["used"] == true);
+    EXPECT(items_text(item, "campaigns") == "m~part-|");
+    EXPECT(items_text(item, "missions") == "coast/1+|coast/2-|coast/3+|");
+    EXPECT(campaign_message(item) == "Mission 2 of world coast has no mission file.");
+
+    // Beside a complete campaign, in either order: no world missions, and a mission both name
+    // is one used item.
+    for (const std::string order : {"campaign=part.txt\ncampaign=whole.txt\n",
+                                    "campaign=whole.txt\ncampaign=part.txt\n"}) {
+        mission_mod(test, "m", "world=coast\n" + order);
+        campaign_file(test, "m", "whole.txt", {"coast 1", "c1 2"});
+        item = mod_report(test);
+        EXPECT(items_text(item, "campaigns") == "m~part-|m~whole+|");
+        EXPECT(items_text(item, "missions") == "c1/2+|coast/1+|coast/2-|");
+        EXPECT(campaign_message(item) == "Mission 2 of world coast has no mission file.");
+    }
+}
+
+TEST(content_report_campaign_error_names_the_first_faulty_mission) {
+    const struct Row {
+        std::vector<std::string> missions;
+        std::string names, items;
+        bool script; // what is missing is the build script
+    } rows[] = {
+        {{"coast 1", "nowhere 2"}, "Mission 2 of world nowhere ", "coast/1+|nowhere/2-|", false},
+        {{"coast 1", "bare 2"}, "Mission 2 of world bare ", "bare/2-|coast/1+|", true},
+        // The game's own world still needs its mission file, but no script.
+        {{"c1 2", "c1 9"}, "Mission 9 of world c1 ", "c1/2-|c1/9-|coast/1+|", false},
+        {{"coast 1", "coast 5", "nowhere 2", "bare 2"},
+         "Mission 5 of world coast ",
+         "bare/2-|coast/1+|coast/5-|nowhere/2-|",
+         false}};
+    for (const auto &row : rows) {
+        Library test;
+        auto files = world_files("coast", {1});
+        files.insert(files.end(), {"zbd/bare/gamez.zbd", "zbd/bare/readerm2.zbd"});
+        mission_mod(test, "m", "world=coast\nworld=bare\ncampaign=story.txt\n", files);
+        campaign_file(test, "m", "story.txt", row.missions);
+        const auto item = mod_report(test);
+        const auto message = campaign_message(item);
+        EXPECT(message.rfind(row.names, 0) == 0);
+        EXPECT((message.find("script") != std::string::npos) == row.script);
+        EXPECT(items_text(item, "campaigns") == "m~story-|");
+        EXPECT(items_text(item, "missions") == row.items);
+    }
+}
+
+TEST(content_report_campaign_accepts_every_mission_archive_form) {
+    for (const std::string form : {".zbd", ".zbd.entries", ".zip"}) {
+        Library test;
+        auto files = world_files("coast", {});
+        files.push_back("zbd/coast/readerm6" + form);
+        mission_mod(test, "m", "world=coast\ncampaign=story.txt\n", files);
+        campaign_file(test, "m", "story.txt", {"coast 6"});
+        const auto item = mod_report(test);
+        EXPECT(items_text(item, "campaigns") == "m~story+|");
+        EXPECT(items_text(item, "missions") == "coast/6+|");
+        EXPECT(item["problems"].empty());
+    }
+}
+
+TEST(content_report_campaign_worlds_must_be_registered) {
+    {
+        // Every file is there, but no world= row names the world.
+        Library test;
+        auto files = world_files("coast", {1});
+        const auto ridge = world_files("ridge", {4});
+        files.insert(files.end(), ridge.begin(), ridge.end());
+        mission_mod(test, "m", "world=ridge\ncampaign=story.txt\n", files);
+        campaign_file(test, "m", "story.txt", {"coast 1"});
+        const auto item = mod_report(test);
+        EXPECT(items_text(item, "campaigns") == "m~story-|");
+        EXPECT(items_text(item, "missions") == "coast/1-|ridge/4+|");
+        EXPECT(campaign_message(item).rfind("Mission 1 of world coast ", 0) == 0);
+    }
+    // Another source registers it, whether it is reported before or after the campaign's.
+    for (const std::string provider : {"a-provider", "z-provider"}) {
+        Library test;
+        mission_mod(test, provider, "world=coast\n", world_files("coast", {1}));
+        // A row's world matches whatever its case, as when the game mounts it.
+        mission_mod(test, "m", "campaign=story.txt\n");
+        campaign_file(test, "m", "story.txt", {"COAST 1"});
+        auto report = Json::parse(test.report());
+        EXPECT(items_text(source(report, "m", "player-mod"), "campaigns") == "m~story-|");
+        // Off, the provider's own world still counts for itself.
+        EXPECT(items_text(source(report, provider, "player-mod"), "missions") == "coast/1+|");
+
+        put(test.write / "campaigns/ia/mods.txt", "mod=" + provider + "\n");
+        report = Json::parse(test.report());
+        EXPECT(items_text(source(report, "m", "player-mod"), "campaigns") == "m~story+|");
+        EXPECT(source(report, "m", "player-mod")["problems"].empty());
+        EXPECT(items_text(source(report, provider, "player-mod"), "missions") == "coast/1+|");
+    }
+}
+
+TEST(content_report_campaign_script_in_the_first_interp_zbd) {
+    Library test;
+    mission_mod(test, "m", "world=coast\ncampaign=story.txt\n",
+                {"zbd/coast/gamez.zbd", "zbd/coast/readerm1.zbd", "zbd/coast/readerm3.zbd"});
+    campaign_file(test, "m", "story.txt", {"coast 1"});
+    const auto interp = test.write / "mods/m/zbd/interp.zbd";
+    put(interp, interp_table({"other.gs", "Coast.GS"}, 2));
+    auto item = mod_report(test);
+    EXPECT(items_text(item, "campaigns") == "m~story+|");
+    EXPECT(items_text(item, "missions") == "coast/1+|");
+
+    // An enabled source before it has its own interp.zbd: a start reads that one only.
+    mission_mod(test, "a-first", "");
+    put(test.write / "mods/a-first/zbd/interp.zbd", interp_table({"other.gs"}, 1));
+    put(test.write / "campaigns/ia/mods.txt", "mod=a-first\n");
+    item = mod_report(test);
+    EXPECT(items_text(item, "campaigns") == "m~story-|");
+    EXPECT(campaign_message(item).find("script") != std::string::npos);
+    // The standalone list asks for a loose script, so nothing replaces the campaign.
+    EXPECT(items_text(item, "missions") == "coast/1-|");
+    fs::remove(test.write / "campaigns/ia/mods.txt");
+
+    // Tables that cannot be read name no scripts: a wrong signature, a count the file cannot
+    // hold, and a header cut short.
+    const std::string good = interp_table({"coast.gs"}, 1);
+    for (const auto &bad : {interp_table({"coast.gs"}, 1, 0), interp_table({"coast.gs"}, 1000000),
+                            good.substr(0, 8), std::string()}) {
+        put(interp, bad);
+        item = mod_report(test);
+        EXPECT(item["used"] == true);
+        EXPECT(items_text(item, "campaigns") == "m~story-|");
+        EXPECT(campaign_message(item).find("script") != std::string::npos);
+    }
+    // A whole table past one MiB is refused, although it names the script.
+    put(interp, interp_table(std::vector<std::string>(8200, "coast.gs"), 8200));
+    item = mod_report(test);
+    EXPECT(item["used"] == false && item["adds"].empty());
+    EXPECT(has_code(item, "mod-report-limit"));
+}
+
+TEST(content_report_campaign_ids_ignore_case) {
+    Library test;
+    mission_mod(test, "m", "world=coast\ncampaign=one.txt\ncampaign=again/ONE.txt\n",
+                world_files("coast", {1}));
+    campaign_file(test, "m", "again/ONE.txt", {"c1 2"});
+    // The first loads, so it holds the id although it is incomplete.
+    campaign_file(test, "m", "one.txt", {"coast 1", "coast 2"});
+    auto item = mod_report(test);
+    EXPECT(items_text(item, "campaigns") == "m~ONE-|m~one-|");
+    EXPECT(items_text(item, "missions") == "c1/2-|coast/1+|coast/2-|");
+    // The first does not load, so the second gets the id.
+    put(test.write / "mods/m/one.txt", "mission=coast\n");
+    item = mod_report(test);
+    EXPECT(items_text(item, "campaigns") == "m~ONE+|m~one-|");
+    EXPECT(items_text(item, "missions") == "c1/2+|");
+}
+
+TEST(content_report_mission_names_that_cannot_be_reported) {
+    // Longest name allowed: 78 characters, "/" and one digit. At 79 characters, cutting to 80
+    // would give missions 1 and 12 one name.
+    const std::string fits(78, 'x'), too_long(79, 'x');
+    const struct Row {
+        std::string world, listed;
+        int omitted;
+    } rows[] = {{"arena+", "", 2}, {too_long, "", 2}, {fits, fits + "/1+|", 1}};
+    for (const auto &row : rows)
+        for (const bool from_campaign : {true, false}) {
+            Library test;
+            std::string text = "world=" + row.world + "\n";
+            std::vector<int> missions = {1, 12};
+            if (from_campaign) {
+                text += "campaign=story.txt\ncampaign=again.txt\n";
+                missions.push_back(9); // in no campaign: counted only if the worlds are read
+            }
+            mission_mod(test, "m", text, world_files(row.world, missions));
+            if (from_campaign)
+                for (const std::string file : {"story.txt", "again.txt"})
+                    campaign_file(test, "m", file, {row.world + " 1", row.world + " 12"});
+            mission_mod(test, "other", "world=coast\n", world_files("coast", {1}));
+            const auto report = Json::parse(test.report());
+            const auto &item = source(report, "m", "player-mod");
+            EXPECT(item["used"] == true);
+            EXPECT(items_text(item, "missions") == row.listed);
+            EXPECT(items_text(item, "maps") == row.world + "+|");
+            if (from_campaign)
+                EXPECT(items_text(item, "campaigns") == "m~again+|m~story+|");
+            EXPECT(item["problems"].size() == 1);
+            const auto warnings = problems_with(item, "mod-mission-name-omitted");
+            EXPECT(warnings.size() == 1);
+            if (warnings.size() == 1) {
+                const std::string message = warnings[0]["message"];
+                EXPECT(warnings[0]["severity"] == "warning");
+                EXPECT(!warnings[0].contains("file"));
+                EXPECT(message.find(std::to_string(row.omitted)) != std::string::npos);
+                EXPECT(message.find(row.world) == std::string::npos);
+                EXPECT(message.find_first_of("/\\:") == std::string::npos);
+            }
+            const auto &other = source(report, "other", "player-mod");
+            EXPECT(items_text(other, "missions") == "coast/1+|" && other["problems"].empty());
+        }
+
+    // The limit is in characters, not bytes; a name that is not UTF-8 is never listed.
+    Library test;
+    std::string accented;
+    for (int i = 0; i < 77; ++i)
+        accented += "\xc3\xa9";
+    accented += "x";
+    mission_mod(test, "m", "world=coast\ncampaign=long.txt\ncampaign=bytes.txt\n",
+                world_files("coast", {1}));
+    campaign_file(test, "m", "long.txt", {accented + " 1"});
+    campaign_file(test, "m", "bytes.txt", {"bad\xff 1"});
+    const auto item = mod_report(test);
+    EXPECT(item["used"] == true);
+    EXPECT(items_text(item, "missions") == "coast/1+|" + accented + "/1-|");
+    EXPECT(problems_with(item, "mod-mission-name-omitted").size() == 1);
+}
+
+TEST(content_report_campaign_error_hides_unsafe_world_names) {
+    for (const std::string world : {std::string("arena+"), std::string(79, 'x')}) {
+        Library test;
+        mission_mod(test, "m", "world=" + world + "\ncampaign=story.txt\n",
+                    world_files(world, {1}));
+        campaign_file(test, "m", "story.txt", {world + " 1", world + " 2"});
+        const auto item = mod_report(test);
+        EXPECT(campaign_message(item) == "Mission 2 of a campaign has no mission file.");
+        EXPECT(items_text(item, "campaigns") == "m~story-|");
+        // Mission 1 from the world and mission 2 from the campaign.
+        const auto warnings = problems_with(item, "mod-mission-name-omitted");
+        EXPECT(warnings.size() == 1);
+        if (warnings.size() == 1)
+            EXPECT(warnings[0]["message"].get<std::string>().find("2") != std::string::npos);
+    }
+    // This name can be listed, but a message with ":" would be replaced as a whole.
+    Library test;
+    mission_mod(test, "m", "campaign=story.txt\n");
+    campaign_file(test, "m", "story.txt", {"ab:c 2"});
+    const auto item = mod_report(test);
+    EXPECT(campaign_message(item).rfind("Mission 2 of a campaign ", 0) == 0);
+    EXPECT(items_text(item, "missions") == "ab:c/2-|");
+}
+
+TEST(content_report_shared_world_falls_back_per_source) {
+    Library test;
+    for (const std::string id : {"first", "second"})
+        mission_mod(test, id, "world=coast\n", world_files("coast", {1, 3}));
+    auto report = Json::parse(test.report());
+    for (const std::string id : {"first", "second"})
+        EXPECT(items_text(source(report, id, "player-mod"), "missions") == "coast/1+|coast/3+|");
+    mission_mod(test, "second", "world=coast\ncampaign=story.txt\n");
+    campaign_file(test, "second", "story.txt", {"coast 1"});
+    report = Json::parse(test.report());
+    EXPECT(items_text(source(report, "first", "player-mod"), "missions") == "coast/1+|coast/3+|");
+    EXPECT(items_text(source(report, "second", "player-mod"), "missions") == "coast/1+|");
+}
+
+TEST(content_report_world_missions_refuse_links) {
+    for (const std::string at : {"zbd/coast", "zbd"}) {
+        Library test;
+        const fs::path outside = test.root / "outside";
+        put(outside / (at == "zbd" ? "coast/gamez.zbd" : "gamez.zbd"), "outside world");
+        put(outside / (at == "zbd" ? "coast/readerm1.zbd" : "readerm1.zbd"), "outside mission");
+        mission_mod(test, "m", "world=coast\n", {"coast.gs"});
+        const DirectoryLink link(test.write / "mods/m" / at, outside);
+        EXPECT(link.created);
+        if (!link.created)
+            return;
+        const auto item = mod_report(test);
+        EXPECT(item["used"] == false);
+        EXPECT(has_code(item, "mod-unreadable"));
+        EXPECT(items_text(item, "missions").empty());
+    }
+    // A linked interp.zbd in the game's folder, reached only by the script lookup.
+    Library test;
+    mission_mod(test, "m", "world=coast\ncampaign=story.txt\n",
+                {"zbd/coast/gamez.zbd", "zbd/coast/readerm1.zbd"});
+    campaign_file(test, "m", "story.txt", {"coast 1"});
+    mission_mod(test, "other", "world=ridge\n", world_files("ridge", {1}));
+    const DirectoryLink link(test.install / "zbd/interp.zbd", test.root / "outside");
+    EXPECT(link.created);
+    if (!link.created)
+        return;
+    const auto report = Json::parse(test.report());
+    EXPECT(source(report, "m", "player-mod")["used"] == false);
+    EXPECT(has_code(source(report, "m", "player-mod"), "mod-unreadable"));
+    EXPECT(items_text(source(report, "other", "player-mod"), "missions") == "ridge/1+|");
+}
+
+TEST(content_report_large_campaigns_fit_the_metadata_budget) {
+    Library test;
+    // Every lookup misses here first and walks 300 names. The 99 missions cost about 90,000 of
+    // the 131,072 steps once, so looking them up again for each campaign would not fit.
+    mission_mod(test, "a-neighbour", "");
+    for (int i = 0; i < 300; ++i)
+        put(test.write / "mods/a-neighbour/zbd" / ("unused" + std::to_string(i)), "x");
+    put(test.write / "campaigns/ia/mods.txt", "mod=a-neighbour\n");
+    std::vector<int> numbers;
+    std::vector<std::string> missions;
+    for (int number = 1; number <= 99; ++number) {
+        numbers.push_back(number);
+        missions.push_back("coast " + std::to_string(number));
+    }
+    std::string rows = "world=coast\n";
+    for (int i = 0; i < 10; ++i)
+        rows += "campaign=story" + std::to_string(i) + ".txt\n";
+    mission_mod(test, "m", rows, world_files("coast", numbers));
+    for (int i = 0; i < 10; ++i)
+        campaign_file(test, "m", "story" + std::to_string(i) + ".txt", missions);
+    const auto item = mod_report(test);
+    EXPECT(item["used"] == true && item["problems"].empty());
+    const auto listed = item["adds"].value("missions", Json::array());
+    EXPECT(listed.size() == 99);
+    for (const auto &mission : listed)
+        EXPECT(mission["used"] == true);
+}
+
+TEST(content_report_caps_world_mission_items) {
+    Library test;
+    std::vector<int> numbers;
+    for (int number = 1; number <= 99; ++number)
+        numbers.push_back(number);
+    std::string rows;
+    for (int i = 0; i < 42; ++i) { // 42 worlds of 99 missions: 4158 items
+        const std::string world = "w" + std::to_string(i);
+        rows += "world=" + world + "\n";
+        mission_mod(test, "m", rows, world_files(world, numbers));
+    }
+    const auto item = mod_report(test);
+    EXPECT(item["used"] == false && item["adds"].empty());
+    EXPECT(item["problems"].size() == 1);
+    EXPECT(has_code(item, "mod-report-limit"));
 }
 
 TEST(content_report_manifest_bom_and_parser_guards) {
