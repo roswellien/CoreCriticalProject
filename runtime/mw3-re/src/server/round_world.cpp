@@ -1,0 +1,511 @@
+#include "server/round_world.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cwctype>
+#include <filesystem>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "gamez/zreader/zreader.h"
+#include "gamez/zutil/zutl_path.h"
+#include "mech3/app.h"
+#include "mech3/app_engine.h"
+#include "mech3/app_mech.h"
+#include "mech3/app_states.h"
+#include "mech3/mech_control.h"
+#include "mech3/mission.h"
+#include "mech3/options.h"
+#include "mech3/pilot.h"
+#include "platform/platform.h"
+#include "platform/silent_sound.h"
+
+namespace mw3server::detail {
+
+struct SpawnOutcome {
+  mech3::Mech* mech = nullptr;
+  mech3::MechControls* controls = nullptr;
+  bool ok = false;
+};
+
+bool read_stock_spawn_point(const char* name, float pos[3], float* yaw);
+bool verify_stock_mech_config0(int32_t roster);
+SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spawn_pos[3],
+                              float spawn_yaw);
+bool verify_no_local_player_mech();
+void reset_mech_globals_and_hooks();
+
+}  // namespace mw3server::detail
+
+namespace mw3server {
+
+namespace {
+
+// mw3core holds process-wide engine/world globals, so only one RoundWorld may
+// be active in a process at a time.
+RoundWorld* g_active_world = nullptr;
+
+struct HeadlessWindow final : platform::Window {
+  uint32_t create(const std::string&, int, int) override { return 0x1234; }
+  void set_title(const std::string&) override {}
+  void show() override {}
+  void client_size(int* width, int* height) override {
+    *width = 640;
+    *height = 480;
+  }
+};
+
+struct HeadlessAlert final : platform::Alert {
+  bool aborted = false;
+  std::string last_message;
+  void reset() {
+    aborted = false;
+    last_message.clear();
+  }
+  void abort_message(const std::string& message) override {
+    aborted = true;
+    last_message = message;
+  }
+  int32_t message_box(const std::string& text, const std::string& caption, uint32_t) override {
+    aborted = true;
+    last_message = caption + ": " + text;
+    return 0;
+  }
+};
+
+struct HeadlessClock final : platform::Clock {
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  uint32_t ticks_ms() override {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    return static_cast<uint32_t>(elapsed.count());
+  }
+  uint64_t ticks_ns() override {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start);
+    return static_cast<uint64_t>(elapsed.count());
+  }
+};
+
+struct HeadlessScreen final : platform::Screen2D {
+  void present_16(const uint16_t*, int, int, int, bool) override {}
+};
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const auto ca = static_cast<unsigned char>(a[i]);
+    const auto cb = static_cast<unsigned char>(b[i]);
+    const int la = (ca >= 'A' && ca <= 'Z') ? (ca - 'A' + 'a') : ca;
+    const int lb = (cb >= 'A' && cb <= 'Z') ? (cb - 'A' + 'a') : cb;
+    if (la != lb) return false;
+  }
+  return true;
+}
+
+bool path_component_equal(const std::filesystem::path& a, const std::filesystem::path& b) {
+#if defined(_WIN32)
+  const std::wstring wa = a.native();
+  const std::wstring wb = b.native();
+  if (wa.size() != wb.size()) return false;
+  for (size_t i = 0; i < wa.size(); ++i) {
+    if (std::towlower(static_cast<wint_t>(wa[i])) != std::towlower(static_cast<wint_t>(wb[i]))) {
+      return false;
+    }
+  }
+  return true;
+#else
+  return a == b;
+#endif
+}
+
+bool has_nonempty_game_file(const std::filesystem::path& root,
+                            std::initializer_list<const char*> components) {
+  std::filesystem::path current = root;
+  for (const char* part : components) {
+    std::error_code ec;
+    const std::filesystem::path direct = current / part;
+    if (std::filesystem::exists(direct, ec) && !ec) {
+      current = direct;
+      continue;
+    }
+    bool found = false;
+    for (std::filesystem::directory_iterator it(current, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      if (ascii_iequals(it->path().filename().u8string(), part)) {
+        current = it->path();
+        found = true;
+        break;
+      }
+    }
+    if (!found || ec) return false;
+  }
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(current, ec) || ec) return false;
+  const uintmax_t size = std::filesystem::file_size(current, ec);
+  return !ec && size > 0;
+}
+
+bool is_same_or_inside(const std::filesystem::path& candidate,
+                       const std::filesystem::path& root) {
+  std::error_code ec;
+  const std::filesystem::path candidate_canon = std::filesystem::weakly_canonical(candidate, ec);
+  if (ec) return true;
+  const std::filesystem::path root_canon = std::filesystem::weakly_canonical(root, ec);
+  if (ec) return true;
+
+  // Check every existing ancestor against root via filesystem::equivalent so
+  // case aliases, junctions, symlinks, and 8.3 names cannot alias game_dir.
+  for (std::filesystem::path cur = candidate_canon; !cur.empty();) {
+    std::error_code exist_ec;
+    if (std::filesystem::exists(cur, exist_ec) && !exist_ec) {
+      std::error_code eq_ec;
+      if (std::filesystem::equivalent(cur, root_canon, eq_ec) && !eq_ec) {
+        return true;
+      }
+    }
+    const std::filesystem::path parent = cur.parent_path();
+    if (parent == cur) break;
+    cur = parent;
+  }
+
+  auto root_it = root_canon.begin();
+  auto cand_it = candidate_canon.begin();
+  for (; root_it != root_canon.end(); ++root_it) {
+    if (root_it->empty()) continue;
+    while (cand_it != candidate_canon.end() && cand_it->empty()) ++cand_it;
+    if (cand_it == candidate_canon.end()) return false;
+    if (!path_component_equal(*root_it, *cand_it)) return false;
+    ++cand_it;
+  }
+  return true;
+}
+
+bool positions_distinct(const float a[3], const float b[3]) {
+  const float dx = a[0] - b[0];
+  const float dy = a[1] - b[1];
+  const float dz = a[2] - b[2];
+  return (dx * dx + dy * dy + dz * dz) > 1e-4f;
+}
+
+bool valid_roster(const std::vector<uint32_t>& pilot_ids) {
+  return pilot_ids.size() == 2 && pilot_ids[0] != 0 && pilot_ids[1] != 0 &&
+         pilot_ids[0] != pilot_ids[1];
+}
+
+}  // namespace
+
+struct RoundWorld::Impl {
+  bool loaded = false;
+  bool owns_active_slot = false;
+  bool mounts_saved = false;
+  bool app_installed = false;
+  bool app_initialized = false;
+  bool game_started = false;
+  bool load_state_entered = false;
+
+  zutl::Mounts saved_mounts;
+  HeadlessWindow window;
+  HeadlessAlert alert;
+  HeadlessClock clock;
+  HeadlessScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+
+  std::unique_ptr<mech3::GameEngine> engine;
+  std::unique_ptr<mech3::Mech3App> app;
+  std::unique_ptr<mech3::MultiplayerGame> multi_game;
+
+  // MechControls::release() returns false, so RoundWorld owns and deletes each
+  // controller after missions().cleanup(true) frees the mechs.
+  std::vector<mech3::MechControls*> owned_controls;
+  std::vector<SpawnedPilot> pilots;
+  std::string last_error;
+};
+
+RoundWorld::RoundWorld() : impl_(std::make_unique<Impl>()) {}
+
+RoundWorld::~RoundWorld() { unload(); }
+
+WorldResult RoundWorld::load(const RoundWorldConfig& config) {
+  impl_->last_error.clear();
+
+  if (impl_->loaded || g_active_world != nullptr || mech3::app_if_any() != nullptr) {
+    impl_->last_error = "a dedicated round world or engine app is already active";
+    return WorldResult::kAlreadyLoaded;
+  }
+
+  if (!valid_roster(config.pilot_ids)) {
+    impl_->last_error = "roster must contain exactly two distinct nonzero pilot IDs";
+    return WorldResult::kInvalidRoster;
+  }
+
+  std::error_code ec;
+  if (config.game_dir.empty() || !std::filesystem::is_directory(config.game_dir, ec) || ec) {
+    impl_->last_error = "game directory does not exist";
+    return WorldResult::kInvalidGameDir;
+  }
+
+  if (config.scratch_dir.empty() || is_same_or_inside(config.scratch_dir, config.game_dir)) {
+    impl_->last_error = "scratch directory must be non-empty and outside game_dir";
+    return WorldResult::kInvalidScratchDir;
+  }
+
+  if (!has_nonempty_game_file(config.game_dir, {"Mech3Msg.dll"}) ||
+      !has_nonempty_game_file(config.game_dir, {"zbd", "reader.zbd"}) ||
+      !has_nonempty_game_file(config.game_dir, {"zbd", "c1", "reader.zbd"}) ||
+      !has_nonempty_game_file(config.game_dir, {"zbd", "c1", "readermp1.zbd"})) {
+    impl_->last_error =
+        "game directory is missing or has empty required MW3 c1mp1 content";
+    return WorldResult::kMissingContent;
+  }
+
+  std::filesystem::create_directories(config.scratch_dir, ec);
+  if (ec) {
+    impl_->last_error = "failed to create private scratch directory";
+    return WorldResult::kInvalidScratchDir;
+  }
+
+  auto fail = [this](WorldResult result, std::string message) {
+    unload();
+    impl_->last_error = std::move(message);
+    return result;
+  };
+
+  auto aborted = [this]() {
+    return impl_->alert.aborted || !impl_->alert.last_message.empty();
+  };
+
+  g_active_world = this;
+  impl_->owns_active_slot = true;
+  impl_->saved_mounts = zutl::mounts();
+  impl_->mounts_saved = true;
+  impl_->alert.reset();
+
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(config.game_dir.u8string());
+  zutl::set_write_dir(config.scratch_dir.u8string());
+
+  mech3::reset_states();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  detail::reset_mech_globals_and_hooks();
+
+  mech3::Platform platform;
+  platform.window = &impl_->window;
+  platform.alert = &impl_->alert;
+  platform.clock = &impl_->clock;
+  platform.movie_clock = &impl_->clock;
+  platform.screen = &impl_->screen;
+  platform.sound = &impl_->sound;
+  platform.files = &impl_->files;
+
+  impl_->engine = std::make_unique<mech3::GameEngine>(platform, "mech3.exe -nofmv");
+  impl_->engine->quiet = true;
+  impl_->engine->may_ask = false;
+
+  impl_->app = std::make_unique<mech3::Mech3App>(impl_->engine.get());
+  mech3::set_app(impl_->app.get());
+  impl_->app_installed = true;
+
+  if (aborted()) {
+    return fail(WorldResult::kEngineInitFailed,
+                "engine aborted during startup: " + impl_->alert.last_message);
+  }
+
+  if (!impl_->app->init_instance() || aborted()) {
+    return fail(WorldResult::kEngineInitFailed,
+                aborted() ? "Mech3App::init_instance aborted: " + impl_->alert.last_message
+                          : "Mech3App::init_instance failed");
+  }
+  impl_->app_initialized = true;
+
+  impl_->multi_game = std::make_unique<mech3::MultiplayerGame>(nullptr);
+  impl_->multi_game->x70 = 1 << 30;
+
+  mech3::GameEngine::Launch launch;
+  launch.index = 0;   // c1
+  launch.number = 1;  // mp1 (c1mp1)
+  launch.type = 3;    // multiplayer stock free-for-all
+  launch.multi = impl_->multi_game.get();
+  launch.auto_launch = false;
+  impl_->engine->set_launch(launch);
+
+  if (!impl_->app->start_game(impl_->app->main_window()) || aborted()) {
+    return fail(WorldResult::kEngineInitFailed,
+                aborted() ? "Mech3App::start_game aborted: " + impl_->alert.last_message
+                          : "Mech3App::start_game failed");
+  }
+  impl_->game_started = true;
+
+  if (!mech3::states().load.enter() || aborted()) {
+    return fail(WorldResult::kMissionLoadFailed,
+                aborted() ? "LoadState::enter aborted: " + impl_->alert.last_message
+                          : "LoadState::enter failed");
+  }
+  impl_->load_state_entered = true;
+
+  // Runs GameEngine::missions_start synchronously without entering App::run.
+  mech3::states().load.update();
+  mech3::states().load.leave();
+  impl_->load_state_entered = false;
+
+  if (aborted() || mech3::missions().failed || !mech3::missions().loaded) {
+    return fail(WorldResult::kMissionLoadFailed,
+                aborted() ? "c1mp1 mission load aborted: " + impl_->alert.last_message
+                          : "c1mp1 mission load failed");
+  }
+
+  if (!detail::verify_no_local_player_mech() || mech3::program_net_running()) {
+    return fail(WorldResult::kInvariantViolation,
+                "unexpected local player mech or active network wire after load");
+  }
+
+  static constexpr const char* kSpawnNames[2] = {"remote_0", "remote_1"};
+  float spawn_pos[2][3] = {};
+  float spawn_yaw[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    if (!detail::read_stock_spawn_point(kSpawnNames[i], spawn_pos[i], &spawn_yaw[i])) {
+      return fail(WorldResult::kSpawnPointMissing, "failed to resolve stock spawn point");
+    }
+  }
+  if (!positions_distinct(spawn_pos[0], spawn_pos[1])) {
+    return fail(WorldResult::kSpawnPointMissing, "stock spawn points are not distinct");
+  }
+
+  if (!detail::verify_stock_mech_config0(config.mech_roster)) {
+    return fail(WorldResult::kInvalidMechData,
+                "stock mech roster index or config 0 could not be verified");
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    const std::string mech_name = "pilot_" + std::to_string(config.pilot_ids[i]);
+    const detail::SpawnOutcome spawned =
+        detail::spawn_local_mech(config.mech_roster, mech_name.c_str(), spawn_pos[i], spawn_yaw[i]);
+    if (spawned.controls != nullptr) {
+      impl_->owned_controls.push_back(spawned.controls);
+    }
+    if (!spawned.ok || spawned.mech == nullptr) {
+      return fail(WorldResult::kMechSpawnFailed, "failed to spawn local colliding mech");
+    }
+
+    // Free-for-all team/enemy masks so the two mechs are independent opponents.
+    const uint32_t team_bit = 1u << static_cast<uint32_t>(i);
+    if (!mech3::mech_set_mask(spawned.mech, 0xc0, team_bit) ||
+        !mech3::mech_set_mask(spawned.mech, 0xc4, team_bit) ||
+        !mech3::mech_set_mask(spawned.mech, 0xc8, ~team_bit)) {
+      return fail(WorldResult::kInvariantViolation, "failed to assign FFA opponent masks");
+    }
+
+    float actual_pos[3] = {};
+    if (!mech3::mech_world_position(spawned.mech, actual_pos) || !std::isfinite(actual_pos[0]) ||
+        !std::isfinite(actual_pos[1]) || !std::isfinite(actual_pos[2])) {
+      return fail(WorldResult::kInvariantViolation, "spawned mech has invalid world coordinates");
+    }
+
+    SpawnedPilot record;
+    record.pilot_id = config.pilot_ids[i];
+    record.mech_roster = config.mech_roster;
+    record.spawn_position = {actual_pos[0], actual_pos[1], actual_pos[2]};
+    record.spawn_yaw = spawn_yaw[i];
+    record.mech = spawned.mech;
+    impl_->pilots.push_back(record);
+
+    if (i == 0 && config.after_first_spawn_hook && !config.after_first_spawn_hook()) {
+      return fail(WorldResult::kMechSpawnFailed, "aborted after first spawn by test hook");
+    }
+  }
+
+  const bool distinct_mechs = impl_->pilots[0].mech != impl_->pilots[1].mech;
+  const bool distinct_controls =
+      mech3::mech_controls(impl_->pilots[0].mech) != nullptr &&
+      mech3::mech_controls(impl_->pilots[1].mech) != nullptr &&
+      mech3::mech_controls(impl_->pilots[0].mech) != mech3::mech_controls(impl_->pilots[1].mech);
+  const bool distinct_actual_spawns = positions_distinct(impl_->pilots[0].spawn_position.data(),
+                                                         impl_->pilots[1].spawn_position.data());
+  if (aborted() || !distinct_mechs || !distinct_controls || !distinct_actual_spawns ||
+      !detail::verify_no_local_player_mech() || mech3::program_net_running() ||
+      mech3::mechs_alive() != 2) {
+    return fail(WorldResult::kInvariantViolation,
+                aborted() ? "engine aborted during mech spawn: " + impl_->alert.last_message
+                          : "post-spawn dedicated world invariants failed");
+  }
+
+  impl_->loaded = true;
+  return WorldResult::kOk;
+}
+
+void RoundWorld::unload() {
+  if (!impl_) return;
+
+  if (impl_->load_state_entered) {
+    mech3::states().load.leave();
+    impl_->load_state_entered = false;
+  }
+
+  if (impl_->game_started) {
+    mech3::missions().cleanup(true);
+  }
+
+  impl_->pilots.clear();
+  for (mech3::MechControls* controls : impl_->owned_controls) {
+    delete controls;
+  }
+  impl_->owned_controls.clear();
+
+  if (impl_->game_started) {
+    impl_->app->stop_game();
+    impl_->game_started = false;
+  }
+
+  if (impl_->app_initialized) {
+    impl_->app->exit_instance();
+    impl_->app_initialized = false;
+  }
+
+  if (impl_->app_installed) {
+    mech3::set_app(nullptr);
+    impl_->app_installed = false;
+  }
+
+  impl_->app.reset();
+  impl_->engine.reset();
+  impl_->multi_game.reset();
+
+  if (impl_->owns_active_slot) {
+    zrdr::close_archives(true);
+    mech3::wire_mission_hooks(nullptr);
+    mech3::wire_mech_build(nullptr);
+    detail::reset_mech_globals_and_hooks();
+    mech3::reset_states();
+    mech3::missions() = mech3::Missions{};
+    mech3::mech_types_forget();
+    mech3::player_controls_instance() = nullptr;
+    mech3::options() = mech3::Options{};
+  }
+
+  if (impl_->mounts_saved) {
+    zutl::mounts() = impl_->saved_mounts;
+    impl_->mounts_saved = false;
+  }
+
+  impl_->loaded = false;
+  if (impl_->owns_active_slot) {
+    if (g_active_world == this) g_active_world = nullptr;
+    impl_->owns_active_slot = false;
+  }
+}
+
+bool RoundWorld::is_loaded() const { return impl_ && impl_->loaded; }
+
+const std::vector<SpawnedPilot>& RoundWorld::pilots() const { return impl_->pilots; }
+
+const std::string& RoundWorld::last_error() const { return impl_->last_error; }
+
+}  // namespace mw3server
