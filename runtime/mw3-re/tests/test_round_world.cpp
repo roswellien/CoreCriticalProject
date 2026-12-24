@@ -7,13 +7,35 @@
 #include <string>
 
 #include "check.h"
+#include "gamez/zreader/zreader.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/mech.h"
 #include "mech3/mech_build.h"
 #include "mech3/mech_control.h"
 #include "mech3/mission_launch.h"
+#include "mech3/turret.h"
+#include "mech3/veh_basic_object.h"
 
 namespace {
+
+// Compare hook identities without calling a callback after its engine has gone.
+struct WorldHooks {
+  WorldHooks() {
+    mech3::set_veh_basic_hooks(nullptr);
+    mech3::tur::set_turret_hooks(nullptr);
+    vehicles = &mech3::veh_basic_hooks();
+    turrets = &mech3::tur::turret_hooks();
+  }
+
+  void check(bool loaded) const {
+    if (!loaded) EXPECT(!zrdr::state().archives_created);
+    EXPECT((&mech3::veh_basic_hooks() != vehicles) == loaded);
+    EXPECT((&mech3::tur::turret_hooks() != turrets) == loaded);
+  }
+
+  mech3::VehBasicHooks* vehicles;
+  mech3::tur::TurretHooks* turrets;
+};
 
 struct MountGuard {
   zutl::Mounts saved = zutl::mounts();
@@ -161,6 +183,7 @@ TEST(round_world_fails_closed_on_missing_content) {
 }
 
 TEST(round_world_two_loads_and_unloads_same_process) {
+  WorldHooks hooks;
   EXPECT(have_local_mw3());
   if (!have_local_mw3()) return;
 
@@ -180,6 +203,7 @@ TEST(round_world_two_loads_and_unloads_same_process) {
 
     const mw3server::WorldResult result = world.load(config);
     EXPECT(result == mw3server::WorldResult::kOk);
+    hooks.check(true);
     EXPECT(world.is_loaded());
     EXPECT(world.pilots().size() == 2);
 
@@ -234,12 +258,14 @@ TEST(round_world_two_loads_and_unloads_same_process) {
     world.unload();
     EXPECT(!world.is_loaded());
     EXPECT(world.pilots().empty());
+    hooks.check(false);
     EXPECT(mech3::mechs_alive() == 0);
     EXPECT(!zutl::exists("Mech3Msg.dll"));
   }
 }
 
 TEST(round_world_failure_after_first_spawn_cleans_up) {
+  WorldHooks hooks;
   EXPECT(have_local_mw3());
   if (!have_local_mw3()) return;
 
@@ -256,6 +282,7 @@ TEST(round_world_failure_after_first_spawn_cleans_up) {
   config.scratch_dir = make_scratch_dir("rw_fail_after_first_spawn");
   config.pilot_ids = {501, 502};
   config.after_first_spawn_hook = [&] {
+    hooks.check(true);
     hook_called = true;
     mechs_at_hook = mech3::mechs_alive();
     return false;
@@ -267,6 +294,7 @@ TEST(round_world_failure_after_first_spawn_cleans_up) {
   EXPECT(mechs_at_hook == 1);
   EXPECT(!world.is_loaded());
   EXPECT(world.pilots().empty());
+  hooks.check(false);
   EXPECT(mech3::mechs_alive() == 0);
   EXPECT(!zutl::exists("Mech3Msg.dll"));
 }

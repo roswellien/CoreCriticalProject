@@ -11,12 +11,13 @@
 #include <string_view>
 #include <vector>
 
-#include "gamez/zreader/zreader.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_mech.h"
 #include "mech3/app_states.h"
+#include "mech3/app_turret.h"
+#include "mech3/app_vehicle.h"
 #include "mech3/mech_control.h"
 #include "mech3/mission.h"
 #include "mech3/options.h"
@@ -327,7 +328,7 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   impl_->app_initialized = true;
 
   impl_->multi_game = std::make_unique<mech3::MultiplayerGame>(nullptr);
-  impl_->multi_game->x70 = 1 << 30;
+  impl_->multi_game->x70 = 0x7fffffff;  // Unlimited kills, as in the stock lobby.
 
   mech3::GameEngine::Launch launch;
   launch.index = 0;   // c1
@@ -474,12 +475,21 @@ void RoundWorld::unload() {
     impl_->app_installed = false;
   }
 
+  if (impl_->engine) {
+    // The desktop destructor also saves the player's options. Release only
+    // the headless services here, while their engine and mounts still exist.
+    impl_->engine->input_maps_free();
+    impl_->engine->reader_shutdown();
+    impl_->engine->settings_free();
+    // These subsystems keep independent copies of the engine callbacks.
+    mech3::wire_vehicles(nullptr);
+    mech3::wire_turrets(nullptr);
+  }
   impl_->app.reset();
   impl_->engine.reset();
   impl_->multi_game.reset();
 
   if (impl_->owns_active_slot) {
-    zrdr::close_archives(true);
     mech3::wire_mission_hooks(nullptr);
     mech3::wire_mech_build(nullptr);
     detail::reset_mech_globals_and_hooks();
