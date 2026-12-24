@@ -1369,6 +1369,7 @@ turn); on its node (0x4a6230: 0x4d6c90, zEntity's list 0x5a7f50), the setup.
 | `IS_IDLE` | +0x27c |
 | `SOUNDS` / `FIRE` | the fire sound (0x56f6f0) |
 | `LIMITS` / `YAW` | degrees (default -360, 360) into +0x204 / +0x208 radians and the limits rebuilt with them |
+| `LIMITS` / `PITCH` | not read by the exe; ours (BT-67, below): degrees (default -90, 90), the limits rebuilt with them as the pitch |
 | `BBOX` | the healthy node's box collision flag (0x4eb750; 1 without it) |
 | `WEAPON` | `NAME` (one name: zWeapon's definition 0x581ed0), `AMMO`, `DETECTION_RANGE` (else the weapon's +0x1c), `FIRE_LIMITS` (two values' bits: a burst's length and the pause after it), `FIRE_RATE` |
 | `AMS_RANGE` | an AMS (0x4b3ab0: range, period 0, 100 rounds), +0x138 set |
@@ -1398,6 +1399,27 @@ vtable 0x5c8310); under pi 0x4a4580, under 2 pi 0x4a4800 (both over
 TurretLimits). A new kind is built over the old one in place (the old one's
 destructor runs, nothing is freed). Only triturret has a yaw (-30..30:
 narrow). Their within / clamp are the aim's (4c2).
+
+**PITCH, ours (BT-67).** The exe gives every turret the pitch -1.570796..1.570796 (0x4a5f46, and again in YAW's
+path, the pushes at 0x4a67c5 / 0x4a67d0) and reads no key for it. `LIMITS` / `PITCH` low high, in degrees, sets
+it, read as YAW is (0x4a674a..0x4a67d5): 0x5569e0 finds `LIMITS` in the definition (fastcall: ECX the node, EDX the
+key; the item after it, nested lists searched depth first, capitals exact), 0x5570d0 reads two numbers from the key
+inside it (fastcall, the out array on the stack, `ret 4`; false without two items; an item that isn't a number
+keeps its default, here -90 / 90), each times the double [0x5c8860] (0.01745329251994) and rounded to a float,
+then 0x4a4b30 on +0x20c (thiscall; pitch low, pitch high, yaw low, yaw high; `ret 0x10`) with the yaw the setup
+left at +0x204 / +0x208 (YAW's, else the constructor's -2 pi..2 pi). Without the key nothing changes. The limits'
+within compares the direction's y with the two sines, so a target outside is refused as any other: the turret
+keeps its facing and holds fire. An angle past -90 or 90 folds back (its sine), and a low above the high refuses
+every direction. Two routes read it, so one `aiTurrets.zrd` behaves the same in both:
+
+- **The original:** the weapons patch's stand-in IFORCE2.dll (tools/weapon-patch/proxy) redirects the
+  constructor's call to the setup (`4a5fa1: e8 ca 02 00 00`, thiscall, `ret 8` at 0x4a6bd4, its only caller) to
+  its own: the setup, then PITCH as above through the exe's own functions. It checks 30 bytes and dwords first
+  (the call, the setup's exception handler push and `ret 8`, YAW's keys, offsets and call, the reader's and the
+  limits' entries and returns, the double) and leaves the turrets alone on any other exe.
+- **This rebuild:** `upgrades::turret_pitch` (src/upgrades/mods/turret_pitch.cpp) after YAW in `Turret::setup`,
+  behind TURRET PITCH (`zfix::turret_pitch_on()`: mw3.cfg `turretpitch=1`, `--turret-pitch`; off by default and on
+  the probes' path). `upgrade_turret_pitch_sets_the_limits` (mw3tests); the stand-in's in test_proxy.py.
 
 **Damage and death.** The callback 0x4a7940 hands a hit to 0x4a7530: the
 health fraction loses damage / HEALTH, the attacker's object (0x581e40,
@@ -1658,6 +1680,82 @@ twice as many at 60.
 list; with the player walked up to tur_srm08 it is sensed, picks, targets
 the player and fires; killed outright (vt+0x70) it shuts down and the
 player's kills of buildings go 0 to 1 (200 points).
+
+## Turrets on a building (BT-165, 2026-12-21)
+
+The weapons page's "make a building shoot" (`edit_gamez.py turret`, `web/gamez-edit.js` `makeTurrets`) puts invisible
+guns on a building such as c1's `rbunk01` or c1m4's `lastower01` (call it T). Traced in the exe, which is what players
+with the original and the weapons patch run.
+
+**The shape.** Per gun, T gets one more child, last: `T_tk` (an Object3d at the gun's place, no model), under it
+`healthy`, `turret`, `gun` and `firepoint` (no models; the firepoint 0.3 m in front of the gun, or out to
+the wall plus 0.5 m for a gun at the middle of the top). `T_tk` alone has a box (below). The `aiTurrets.zrd` entry is
+`T_tk (PARTS (turret gun firepoint) WEAPON (...) LIMITS (YAW (lo hi)) DEACTIVATE (T healthy))`, with no HEALTH and no
+DESTROY_ANIM. T keeps its own health, destroy animation and targets.zrd entry; anim.zbd and the partitions are not
+touched.
+
+- **Found and made.** 0x4a76b0 walks list 6 by the entry's name as a prefix and needs the node's `healthy` (0x4f9d60)
+  active; `T_tk` matches only its own entry (the page refuses a name that starts another, and stops at 9 guns, as
+  `T_t1` would start `T_t10`).
+- **Why last.** 0x4eb0d0 searches preorder, first child to last; the game's lookups from T (its `healthy` for the
+  turret load of T itself and DEACTIVATE, its `target` and `centroid` for zEntity3d 0x5a8390) find T's own parts
+  before reaching the guns. 0x4f9d60 runs last to first but is only called from the turret's own node.
+- **DEACTIVATE.** 0x4a63d1 finds T by name (0x4f7fe0), then `healthy` under it with 0x4eb0d0, into +0xf8. The frame
+  (0x4a6be0) reads the turret's own `healthy` (0x4a6c3a), its node (0x4a6c48) and +0xf8 (0x4a6c52..0x4a6c60); any one
+  inactive goes to 0x4a70b3, `push 0; call 0x4a7620`: a shutdown, not a destruction (no animation, no kill credit
+  from it). So when T's destroy animation turns its `healthy` off, the guns go quiet.
+- **Can't be shot.** With no DESTROY_ANIM and no GENERIC_DESTROY_ANIM, the setup only reports (0x49bfd0, empty in
+  release) and installs no hit handler; with no model nothing is drawn or hit.
+- **The tower crash** (a modder's earlier hand-made try): the aim 0x4a71c0 reads `[esi+0x120]+0x24` (the gun's
+  matrix) at 0x4a71cb with no null check. +0x120 is set only when PARTS gave a gun (0x4a6969..0x4a6978), so a turret
+  without one crashes at its first aim, once the pick finds a target within DETECTION_RANGE (the weapon's range by
+  default). The port returns instead (FIX (bug)). The page always makes the gun.
+- **Line of sight.** 0x4d5980 casts from the turret's centroid (+0x14) to the target's and clears the flag only on
+  the two entities' own nodes: the building's walls block it. So the gun sits at the slit, outside the wall, or at the
+  top.
+- **Markers.** zEntity3d's set-node (0x5a8390) makes `centroid` and `target` under `T_tk` when missing (0x4fb740,
+  0x4eb300), from the free node slots at load: the chain must not run into the new nodes (docs/gamez.md, Adding
+  nodes). The page's wasm writer sets the head and the last free slot's link itself; `edit_gamez.py` relinks them in
+  the JSON for rezbd.
+- **Zones.** The turret's zone record (+0x64) comes from where it is placed (0x5a80f0), not the node's zone id; the
+  new nodes take T's.
+- **The box, and the markers' heights** (2026-12-22). The setup reads the node's box (0x4a6b08 -> 0x4ebd50, 0 only with
+  flag 0x100) and puts `centroid` 0.5 ([0x5c8870]) and `target`, the marker missiles home on, 0.65 ([0x5c8874]) of its
+  y extent above the node; without one it takes height 8 and width 4, so a gun's marker sat 5.2 m above it and
+  missiles flew over the bunkers. The AiTarget's height (+0x68) is `TURRET_HEIGHT`, else the larger of the y and x
+  extents x 1.15 ([0x5c8878]). `T_tk`'s box is x -4..4, y 0..h, z 0: h = (marker - gun) / 0.65, and the width 8 keeps
+  the height 9.2 for any h up to 8 (never 0).
+  - A node box alone does not last. Adding the markers links two children to `T_tk` (0x4eba90 sets +0x2c bit 2), and
+    the pending updates run before the box is read (0x4a6ad7 -> 0x4f7e50 -> 0x4eca00 -> 0x4ecf70, then 0x4ecc00).
+    0x4ecc00 rebuilds the node box from the model box (flag 0x200, +0x8c) and the children's (0x400, +0xa4), and with
+    neither clears 0x100 (0x4ecf5c). So `T_tk` has `bbox_node` and `bbox_model` with `model_bbox` the same box, and no
+    model. The other readers of 0x200 either want a model first (0x50ea6f, 0x50ef8d) or only read the box (0x506138).
+  - `bbox_model` is cleared by `node_set_model` (0x4eb370), which the destructible buildings' reset runs on every
+    node of a building (0x500760 -> 0x4ff730). The markers were placed at the setup and stay.
+  - **The building's own box.** With a box, `T_tk`'s update marks T (0x4ecc00's parents), and T's box is rebuilt from
+    its children's, the gun's included (0x4ecf70), and T refiled in its world cell. The bunkers' guns lie inside their
+    box. The tower's lift stands 0.77 m above its 56 m. A raised marker may grow T's box upward.
+  - **Hit tests and culling.** The segment, ground and point queries test a node's box before its children and model
+    (0x4f1470, 0x4f1350, 0x4f12e0); `T_tk` and its children have no model and not `intersect_bbox`, so nothing new is
+    hit. The renderer now culls `T_tk` by its sphere instead of skipping it; there is nothing to draw either way.
+  - **Line of sight from and to the gun** is cast at the centroid (0x4d5980), both ways. A slit's gun is outside the
+    wall, so h = 0: it sees and is seen from the gun's own height, over its own front faces (hills between hide it
+    where the old centroid, 4 m above the roof, saw over them). On the tower h = 0 puts the centroid level with the
+    arm's top, and nothing on the ground sees it (a probe in this rebuild, a mech at 24 places 40 to 180 m out: seen
+    from none, though the gun still saw out), so a gun at a place given has its marker 0.5 m up (seen from 21 of 24, as
+    without a box). A gun at the middle of a roof keeps no box (marker 5.2 m up, seen from 21): on c1's bunkers a
+    marker at the roof's height left it seen from 7 of 24, 1 m above it from 15.
+- **YAW.** In the node's frame, the direction for yaw psi is (-sin psi, 0, -cos psi): 0 is -z, -90 is +x. The limits'
+  edges (0x4a4b30) are sines and cosines, so a range across 180 (150 to 210) works.
+
+The bunker's slits are painted, not cut: model 115 is a hexagon with walls 10.75 m from the middle; the three faces
+textured `bunkr02.tif` (facing yaw 180, -60 and 60) have a dark band at about 3.4 m, the other three (`bunkr01.tif`)
+are sloped armor. The tower (model 898) leans its arm over -z to a tip 56 m up at (0, -8.3).
+
+Checked by `mission_c1_bunker_turrets_headless` (`tools/weapon-patch/test_turret_load.py`): the rebuild loads c1m1
+with the bunkers' guns, each a turret with its parts, its own centroid and target at the gun's height, seen by the
+player's mech, DEACTIVATE on its bunker's healthy,
+the bunkers' own parts found first, no live node in the free chain, and a bunker's guns quiet once its healthy is off.
 
 ## The stealth object and BASIC mode (2026-10-23; ported 2026-11-01, editor S1)
 

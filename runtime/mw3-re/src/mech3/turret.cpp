@@ -11,6 +11,7 @@
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "mech3/weapon.h"
+#include "upgrades/mods/turret_pitch.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -321,6 +322,7 @@ void Turret::setup(Handle generic_anim, zrdr::Node* def) {
       yaw_hi = static_cast<float>(static_cast<double>(yaw[1]) * kDegToRad);
       limits.make(-kPitch, kPitch, yaw_lo, yaw_hi);
     }
+    if (zfix::turret_pitch_on()) upgrades::turret_pitch(lim, yaw_lo, yaw_hi, limits);  // ours (BT-67)
   }
   zrdr::get_int(def, "BBOX", &box_hit);
   if (zrdr::Node* w = zrdr::find(def, "WEAPON")) {
@@ -645,7 +647,7 @@ bool Turret::pick(Handle player) {
   Handle at = 0;
   if (!ams_on) {
     const uint32_t n = static_cast<uint32_t>(g_count);  // at least this turret
-    const bool due = zfix::options().per_second ? turn_due(turn_seen, h.clock(), n, id)
+    const bool due = zfix::step_fixes() ? turn_due(turn_seen, h.clock(), n, id)
                                                 : n && h.frame_number() % n == static_cast<uint32_t>(id);
     if (due) {
       g_turn = static_cast<int32_t>((static_cast<uint32_t>(g_turn) + 1) % n);

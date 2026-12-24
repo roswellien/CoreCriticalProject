@@ -673,6 +673,14 @@ class GameEngine : public Engine {
   void hud_update() override;  // 0x0040fac0: the HUD frame, its parts in the exe's order
   void hud_in_steps(bool in_steps) override;
   void hud_step() override;
+  // Upstream's fixed clock (forced off while Core Critical's fixed step runs, #766).
+  void step_sync() override;   // ours (BT-47): sync_frame_step with the step's time
+  void hud_step(float dt) override;  // ours (BT-47): program_hud_step
+  void view_settle() override;
+  void aim_preview() override;
+  void aim_step() override;
+  void aim_preview_end() override;
+  void aim_preview_blend(float alpha) override;
   Handle interp_console_new(Handle script) override;  // 0x005960a0 on the interp ([0x006040b0])
   void hud_draw_begin(float alpha) override;
   void hud_draw_end() override;

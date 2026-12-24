@@ -265,4 +265,177 @@ void check_world_rain() {
     require(!gate.should_run_effects_pass(true, main8),
             "Next quiet frame must not leak collected sources from prior frame");
   }
+
+  // GPU canopy droplet helpers and ABI (#1148).
+  {
+    require(canopy_field_height(2.4f) == 320u, "2.4:1 canopy height must be 320");
+    require(canopy_field_height(16.0f / 9.0f) == 432u, "16:9 canopy height must be 432");
+    require(canopy_field_height(4.0f / 3.0f) == 576u, "4:3 canopy height must be 576");
+    require(canopy_field_height(10.0f) == kCanopyMinHeight, "Wide aspect must clamp to min height");
+    require(canopy_field_height(0.1f) == kCanopyMaxHeight, "Tall aspect must clamp to max height");
+    require(canopy_field_height(std::numeric_limits<float>::quiet_NaN()) == kCanopyMaxHeight,
+            "Non-finite aspect must clamp safely");
+
+    ::platform::Render3D::CanopyUpdate raw{};
+    raw.dt = 2.0f;
+    raw.intensity = 1.5f;
+    raw.forward = -5.0f;
+    raw.turn = 99.0f;
+    raw.aspect = -1.0f;
+    raw.reset = 3u;
+    raw.seed = 0u;
+    raw.step_index = 42u;
+    const auto clean = sanitize_canopy_update(raw);
+    require(clean.active, "Sanitized update must be active");
+    require(clean.dt == kCanopyMaxStepSeconds, "Canopy dt must clamp to 0.1 s");
+    require(clean.intensity == 1.0f, "Canopy intensity must clamp to 1.0");
+    require(clean.forward == 0.0f, "Canopy forward speed must clamp non-negative");
+    require(clean.turn == 10.0f, "Canopy turn rate must clamp");
+    require(clean.aspect == 2.4f, "Invalid canopy aspect must fall back to 2.4");
+    require(clean.reset == 1u, "Nonzero reset must normalize to 1");
+    require(clean.seed == 0x9e3779b9U, "Zero seed must fall back to default seed");
+    require(clean.step_index == 42u, "Step index must be preserved");
+  }
+}
+
+void check_canopy_drops_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
+  sdlfe::CoreCriticalAssets assets;
+  assets.world_rain_explicit = true;
+  assets.world_rain = true;
+  assets.canopy_drops = true;
+  auto renderer = make_check_renderer(window, backend, {}, assets);
+  require(renderer->wants_canopy_drops(), "Canopy drops must be enabled");
+  require(renderer->wants_gpu_canopy_drops(), "Vulkan backend must use GPU canopy droplets");
+  renderer->set_viewport(0, 0, 64, 64);
+
+  auto submit_glass_frame = [&](const std::optional<::platform::Render3D::CanopyUpdate> &update) {
+    renderer->clear(true, 20, 40, 60);
+    // Opaque background quad behind the canopy glass.
+    ::platform::DrawState bg{};
+    bg.depth_write = true;
+    const ::platform::TLVertex bg_v[4] = {
+        {0.0f, 0.0f, 0.2f, 0.2f, 0xff204060U, 0xff000000U, 0.0f, 0.0f},
+        {64.0f, 0.0f, 0.2f, 0.2f, 0xff204060U, 0xff000000U, 1.0f, 0.0f},
+        {64.0f, 64.0f, 0.2f, 0.2f, 0xff204060U, 0xff000000U, 1.0f, 1.0f},
+        {0.0f, 64.0f, 0.2f, 0.2f, 0xff204060U, 0xff000000U, 0.0f, 1.0f}};
+    renderer->draw(::platform::Primitive::kFan, bg_v, 4, bg);
+
+    if (update)
+      renderer->canopy_update(*update);
+
+    ::platform::DrawState glass{};
+    glass.blend = true;
+    glass.depth_write = false;
+    glass.effect_sprite.kind = ::platform::EffectSpriteKind::Rain;
+    const float u0 = mw34::world_rain::kCanopyFieldU;
+    const ::platform::TLVertex glass_v[4] = {
+        {0.0f, 0.0f, 0.9f, 0.9f, 0xff8080acU, 0xff000000U, u0, 0.0f},
+        {64.0f, 0.0f, 0.9f, 0.9f, 0xff8080acU, 0xff000000U, u0 + 1.0f, 0.0f},
+        {64.0f, 64.0f, 0.9f, 0.9f, 0xff8080acU, 0xff000000U, u0 + 1.0f, 1.0f},
+        {0.0f, 64.0f, 0.9f, 0.9f, 0xff8080acU, 0xff000000U, u0, 1.0f}};
+    renderer->draw(::platform::Primitive::kFan, glass_v, 4, glass);
+    renderer->flush();
+  };
+
+  // 1. Initial reset at 16:9: clean dry field, zero CPU texture uploads.
+  ::platform::Render3D::CanopyUpdate u{};
+  u.dt = 0.0f;
+  u.intensity = 0.0f;
+  u.aspect = 16.0f / 9.0f;
+  u.reset = 1u;
+  u.seed = 0x9e3779b9U;
+  u.step_index = 0u;
+  submit_glass_frame(u);
+  const auto initial = cc_mw3_re::testing::canopy_gpu_test_state(*renderer);
+  require(initial.compute_dispatches == 1, "Initial canopy reset must dispatch once");
+  require(initial.texture_uploads == 0, "GPU canopy must not perform CPU texture uploads");
+  require(initial.device_local, "GPU canopy buffers must be device-local");
+  require(initial.field_width == mw34::world_rain::kCanopyWidth && initial.field_height == 432u,
+          "16:9 canopy field dimensions mismatch");
+  require(initial.render_width == 1536u && initial.render_height == 864u,
+          "16:9 canopy render dimensions mismatch");
+  require(initial.drop_count == 0 && initial.bead_texels == 0 && initial.film_texels == 0,
+          "Initial reset canopy field must be dry");
+
+  // 2. Heavy rain with motion: drops and film accumulate on GPU.
+  for (uint32_t step = 1; step <= 12; ++step) {
+    u.dt = 1.0f / 30.0f;
+    u.intensity = 1.0f;
+    u.forward = 12.0f;
+    u.turn = 0.4f;
+    u.reset = 0u;
+    u.step_index = step;
+    submit_glass_frame(u);
+  }
+  const auto rainy = cc_mw3_re::testing::canopy_gpu_test_state(*renderer);
+  require(rainy.compute_dispatches == 13, "Expected one compute dispatch per stepped update");
+  require(rainy.texture_uploads == 0, "Rainy canopy steps must not upload CPU textures");
+  require(rainy.drop_count > 0 && rainy.drop_count <= mw34::world_rain::kCanopyMaxDrops,
+          "Rainy canopy must hold bounded active drops");
+  require(rainy.bead_texels > 0 && rainy.film_texels > 0,
+          "Rainy canopy render texture must contain beads and film");
+
+  // 3. Intermediate frame without a new update: zero extra compute dispatches.
+  submit_glass_frame(std::nullopt);
+  const auto idle = cc_mw3_re::testing::canopy_gpu_test_state(*renderer);
+  require(idle.compute_dispatches == rainy.compute_dispatches,
+          "Frame without canopy_update must not dispatch extra compute work");
+  require(idle.drop_count == rainy.drop_count && idle.bead_texels == rainy.bead_texels,
+          "Persistent canopy field must remain intact between updates");
+
+  // 4. Cover / drying response: film fades when rain stops.
+  for (uint32_t step = 13; step <= 42; ++step) {
+    u.dt = 0.1f;
+    u.intensity = 0.0f;
+    u.forward = 0.0f;
+    u.turn = 0.0f;
+    u.reset = 0u;
+    u.step_index = step;
+    submit_glass_frame(u);
+  }
+  const auto drying = cc_mw3_re::testing::canopy_gpu_test_state(*renderer);
+  require(drying.film_sum < rainy.film_sum, "Canopy film must fade when rain stops or under cover");
+  require(drying.drop_count <= mw34::world_rain::kCanopyMaxDrops,
+          "Drying canopy must stay within bounded drop capacity");
+  require(drying.texture_uploads == 0, "Drying canopy must not upload CPU textures");
+
+  // 5. Aspect change (16:9 -> 2.4:1): recreates field texture and resets cleanly.
+  u.dt = 0.0f;
+  u.intensity = 0.0f;
+  u.aspect = 2.4f;
+  u.reset = 0u;
+  u.step_index = 43u;
+  submit_glass_frame(u);
+  const auto resized = cc_mw3_re::testing::canopy_gpu_test_state(*renderer);
+  require(resized.field_height == 320u && resized.render_width == 1536u &&
+              resized.render_height == 640u,
+          "Aspect change must resize canopy field texture");
+  require(resized.drop_count == 0 && resized.bead_texels == 0 && resized.film_texels == 0,
+          "Aspect change must reset canopy state cleanly");
+
+  // 6. Mission change forces a clean reset on the next canopy update.
+  for (uint32_t step = 44; step <= 49; ++step) {
+    u.dt = 1.0f / 30.0f;
+    u.intensity = 1.0f;
+    u.reset = 0u;
+    u.step_index = step;
+    submit_glass_frame(u);
+  }
+  const auto before_mission = cc_mw3_re::testing::canopy_gpu_test_state(*renderer);
+  require(before_mission.drop_count > 0, "Canopy should accumulate drops before mission change");
+  ::platform::MissionIdentity next_mission{};
+  next_mission.world_index = 2;
+  next_mission.number = 1;
+  renderer->mission_changed(next_mission);
+  u.dt = 0.0f;
+  u.intensity = 0.0f;
+  u.reset = 0u;
+  u.step_index = 50u;
+  submit_glass_frame(u);
+  const auto after_mission = cc_mw3_re::testing::canopy_gpu_test_state(*renderer);
+  require(after_mission.drop_count == 0 && after_mission.bead_texels == 0 &&
+              after_mission.film_texels == 0,
+          "Mission change must reset GPU canopy state");
+  require(after_mission.texture_uploads == 0,
+          "GPU canopy test must never perform CPU texture uploads");
 }

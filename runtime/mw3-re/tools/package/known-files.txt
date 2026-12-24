@@ -1,5 +1,5 @@
 # The files our Setups installed before rebuild-files.sha256, by name and SHA-256 (tools/package/known_files.py
-# build; re-setup-kit docs/plan-old-installs.md). Generated: do not edit.
+# build; re-kit docs/plan-old-installs.md). Generated: do not edit.
 da867a18691ffe7cd73848ca94582e8626a8bb4d77dbd73e1df99f66670dfd60  LICENSE.txt
 f1b273e459ef4f5d0084d6e6d82bda9265f8632e6d880ed026dcd8a6c7e4cec0  LICENSE.txt
 0555073da9d81ab725d0f14b591c92d0dc9075b7796b4a8795e12aa4311b634d  README-MW1.txt

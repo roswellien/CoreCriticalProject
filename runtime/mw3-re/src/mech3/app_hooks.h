@@ -699,6 +699,21 @@ class Engine : public zgame::AppHooks {
   // (hud_step) instead of in hud_update. `in_steps` false puts it back there.
   virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
   virtual void hud_step() {}
+  // Upstream's fixed clock hooks below are kept so its code compiles, but the
+  // clock is forced off while Core Critical's fixed step runs (zfix::fixed_clock_on, #766).
+  // Ours (BT-47, upgrades/clock): under the fixed clock, each step: the step's frame time into the modules' copies
+  // of it, and the HUD frame's play part (the missile lock and the aim at the reticle; its drawing stays per frame).
+  virtual void step_sync() {}
+  virtual void hud_step(float dt) { (void)dt; }
+  // Ours (BT-49): the player's camera made again from the scene as the steps left it, after a blended drawing.
+  virtual void view_settle() {}
+  // Ours (BT-50): the mouse's motion since the last step shown in the cockpit, for this drawing (fclock's blend).
+  virtual void aim_preview() {}
+  virtual void aim_step() {}  // after each step: what the preview starts from
+  virtual void aim_preview_end() {}  // after the drawing: what aim_preview moved, back
+  // Ours (#766): Core Critical's fixed step runs the aim preview too; this gives it the draw's
+  // blend (interp's alpha), -1 after the draw.
+  virtual void aim_preview_blend(float alpha) { (void)alpha; }
   // The GameZ Interpreter console on the script object (operator new 0x71c, 0x005960a0; debug command 0xa3).
   virtual Handle interp_console_new(Handle script) { return unported("0x005960a0", {script}); }
   // Ours (#715): around a frame drawn between fixed steps, the zoom window at

@@ -35,6 +35,13 @@ struct AxisTable {
 };
 AxisTable& axis_table();
 
+// The command map's size: InitInstance's 0x0051c630(0xa7, "DefaultCmdMap"). The DefaultCmdMap block is this many
+// dwords, and a saved block of another size is not read (zreg::read_all), so it never changes.
+constexpr int32_t kCommandCount = 0xa7;
+// Ours (BT-167; controls.md, "Ours: GYRO PAUSE"): held, the gyro's motion is dropped (GYRO AIM WHILE HELD: the gyro
+// aims only while held). A command number the original never binds, polls or calls back.
+constexpr int32_t kGyroPause = 0x0a;
+
 // A command's entry at 0x00604128 (0x14 bytes, 0xa7 of them).
 struct CommandEntry {
   int32_t message = 0;         // +0x00  its name's message id
@@ -53,7 +60,7 @@ struct ControlsSetup {
   std::map<std::string, int32_t> names;  // 0x006040b8  CMD_ name -> command, a std::map in strcmp order
   int32_t group = 0;                     // 0x006040c8  the group commands are added to
   std::vector<ControlGroup> groups;      // 0x0060411c
-  CommandEntry commands[0xa7];           // 0x00604128
+  CommandEntry commands[kCommandCount];  // 0x00604128
 };
 ControlsSetup& controls_setup();
 

@@ -46,6 +46,9 @@
 #include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "canopy_film_comp.h"
+#include "canopy_sim_comp.h"
+#include "canopy_render_comp.h"
 #include "test_gpu_hang_comp.h"
 #include "prepared_skinning_check_comp.h"
 #include "menu_ripple_frag.h"
@@ -301,6 +304,9 @@ struct Draw {
   // just before this draw, so its shader can show the world bent through the
   // water on the glass.
   bool scene_color{};
+  // Ours (#1148): bind the GPU-simulated canopy water field texture at set 0
+  // binding 0 instead of a CPU-uploaded texture slot.
+  bool canopy_glass{};
   // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
   // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
   // wetness, puddles and rain clock it draws with.
@@ -346,6 +352,8 @@ struct Scene {
   float world_rain_clock{};
   // The lightning's light: flash (0 none), azimuth and elevation in degrees.
   std::array<float, 3> lightning{};
+  // Ours (#1148): immutable cockpit canopy droplet update for GPU compute.
+  mw34::world_rain::CanopySceneUpdate canopy_update{};
   // Private authored-fixture capture. Mode 1 packs the actual fragment UV in
   // four raw bytes; production guest color remains the ordinary RGB565 copy.
   unsigned pom_diagnostic_mode{};
@@ -1872,7 +1880,9 @@ public:
       mission_heap_budget_active_ = false;
   }
   void release_prepared_mission_targets() noexcept {
-    if (speculative_mission_targets_ || retained_mission_targets_) {
+    const bool has_canopy_state =
+        canopy_field_tex_.image != VK_NULL_HANDLE || canopy_drops_a_.buffer != VK_NULL_HANDLE;
+    if (speculative_mission_targets_ || retained_mission_targets_ || has_canopy_state) {
       if (device)
         (void)vk_trace_.wait_device_idle(trace::WaitKind::DeviceWaitIdleTargetResize,
                                          [&] { return f.vkDeviceWaitIdle(device); });
@@ -1884,6 +1894,8 @@ public:
         destroy_target_set(*retained_mission_targets_);
         retained_mission_targets_.reset();
       }
+      if (has_canopy_state)
+        destroy_canopy_state();
     }
     if (!active_mission_targets_)
       mission_heap_budget_active_ = false;
@@ -3054,6 +3066,7 @@ private:
     }
     emission_draw_records += s.draws.size();
     emission_payloads += s.emissions.size();
+    const auto canopy_prep = prepare_canopy(s);
     // Descriptor sets: one per distinct (texture, sampler).
     const auto descriptor_count = material_descriptor_capacity(s.draws.size(), fixtureFrameCasters.size());
     if (descriptorCapacity < descriptor_count - 63)
@@ -3070,7 +3083,9 @@ private:
             "Scene albedo texture slot out of range: draw=" +
             std::to_string(i) + " slot=" + std::to_string(d.texture) +
             " textures=" + std::to_string(bound.size()));
-      Tex *t = d.texture >= 0 ? bound[size_t(d.texture)] : &white;
+      Tex *t = d.canopy_glass && canopy_field_tex_.view
+                   ? &canopy_field_tex_
+                   : (d.texture >= 0 ? bound[size_t(d.texture)] : &white);
       const unsigned backdrop = range_backdrop(s, d);
       if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops()[backdrop-1].resident ? (1U << 14) : 0U);
       auto &sets = material_sets[backdrop];
@@ -3258,6 +3273,7 @@ private:
     scene_trace.on_cmd_began(cmd);
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
+    record_canopy(s, canopy_prep);
     if (profile_queries) {
       f.vkCmdResetQueryPool(cmd, profile_queries, 0, 2);
       f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -3689,6 +3705,8 @@ private:
           left.key.packed() != right.key.packed() ||
           left.native_sky != right.native_sky || left.sky != right.sky ||
           left.depth_only != right.depth_only ||
+          left.canopy_glass != right.canopy_glass ||
+          left.scene_color != right.scene_color ||
           left.effects_reflection_source != right.effects_reflection_source ||
           !::platform::same_producer_view_bits(left.producer_view, right.producer_view) ||
           drawSets[a] != drawSets[b] ||
@@ -6917,7 +6935,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+            (!(effects_settings.enabled || bridge_config.lens_flare ||
+               bridge_config.canopy_drops) ||
              (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
@@ -7499,6 +7518,8 @@ private:
     }
     if (fxaa_enabled())
       init_quality();
+    if (bridge_config.canopy_drops)
+      init_canopy();
     const auto grid = sample_grid();
     const char *aa_name = "AA off";
     if (fxaa_enabled())
@@ -8740,6 +8761,7 @@ private:
     log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
+    destroy_canopy();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -8906,6 +8928,7 @@ private:
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
+#include "canopy_drops_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
   // Move-only bundle of per-target Vulkan resources and layout/content flags

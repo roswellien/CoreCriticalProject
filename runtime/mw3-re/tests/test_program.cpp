@@ -50,6 +50,7 @@
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zinput/zinput.h"
+#include "platform/list_wheel.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -153,6 +154,7 @@
 #include "gamez/znetwork/znet_session.h"
 #include "mech3/briefing.h"
 #include "gamez/zutil/zfix.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "mech3/debriefing.h"
 #include "mech3/salvage_screen.h"
 #include "mech3/action_menu.h"
@@ -3745,6 +3747,12 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
     bool launch_current = false;
     int32_t loadouts = 0;
     int32_t weapons_before = -1, weapons_after = -1, engine_before = -1, ct_before = -1;
+    // LAB DRAG (BT-60): the left torso's number (toggle 1) dragged and wheeled in the real lab, switch on and off.
+    struct LabDrag {
+      bool ran = false, found = false, off_still = false, left_exact = false, right_exact = false, wheel_up = false, wheel_down = false,
+           limits = false, clicks_unchanged = false;
+      int32_t base = -1, cap = -1;
+    } labdrag;
     bool second_launched = false;
     mech3::LaunchedMech mech2;
     int core2_frames = 0;
@@ -3931,6 +3939,57 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
           }
           ls->on_button(20, 0, 0);  // slower
           ls->armor_titles->toggles[0].step(-1);
+          {
+            mech3::LabArmorTitles& at = *ls->armor_titles;
+            mech3::LabArmorToggle& t = at.toggles[1];
+            ls->on_button(26, 0, 0);  // the ARMOR tab: the toggles shown, the arrows on while editable
+            const zfix::Options fix_was = zfix::options();
+            int32_t px = -1, py = -1;  // a point on the number itself, not on an arrow
+            for (int32_t yy = t.get_y() - 20; yy < t.get_y() + 40 && px < 0; ++yy)
+              for (int32_t xx = t.get_x() - 40; xx < t.get_x() + 120; ++xx)
+                if (t.ztwod::Control::hit(xx, yy) && !t.prev.hit(xx, yy) && !t.next.hit(xx, yy)) {
+                  px = xx, py = yy;
+                  break;
+                }
+            labdrag.found = px >= 0;
+            auto drag = [&](int32_t dx) {  // press on the number, move, release (the window's calls)
+              t.drag_press(px, py);
+              t.on_drag(px + dx, py);
+              t.on_left_up();
+              return edited->armor[1];
+            };
+            labdrag.ran = true;
+            labdrag.base = edited->armor[1];
+            labdrag.cap = t.most ? std::atoi(t.most->text) : -1;
+            const int32_t rear_base = edited->armor[4];
+            zfix::options().fixed = true;
+            zfix::options().lab_drag = false;
+            labdrag.off_still = drag(-4000) == labdrag.base && drag(40) == labdrag.base && (t.wheel_at(px, py, 0), t.wheel_at(px, py, 1),
+                                edited->armor[1] == labdrag.base);
+            zfix::options().lab_drag = true;
+            const int32_t from = drag(-4 * 3 - 1);  // a drag left of 3 whole steps (13 px: three)
+            labdrag.left_exact = labdrag.base >= 3 && from == labdrag.base - 3;
+            const int32_t back = drag(4 * 2 + 3);   // right of 2 steps
+            labdrag.right_exact = back == from + 2;
+            t.drag.wheel_read = false;                       // (the frames before read the wheel at 0)
+            t.wheel_at(px, py, 10), t.wheel_at(px, py, 11);  // the first read takes the position; one notch up
+            labdrag.wheel_up = edited->armor[1] == back + 1;
+            t.wheel_at(px, py, 10);                          // one notch down
+            labdrag.wheel_down = edited->armor[1] == back;
+            // The limits: far left stops at 0; far right at the most (the pair with the rear torso) or the points left.
+            const int32_t zero = drag(-4000);
+            const int32_t full = drag(4000);
+            int32_t total = 0;
+            for (int32_t k = 0; k < 11; ++k) total += edited->armor[k];
+            labdrag.limits = zero == 0 && full >= zero && full + edited->armor[4] <= labdrag.cap && edited->armor[4] >= 0 &&
+                             total <= mech3::armor_points(edited->armor_tech, edited->ferro != 0, edited->armor_tons);
+            // A press that does not move is the original's click: left alone by LAB DRAG.
+            t.drag_press(px, py);
+            t.on_left_up();
+            labdrag.clicks_unchanged = edited->armor[1] == full;
+            (void)rear_base;
+            zfix::options() = fix_was;
+          }
           weapons_after = weapons_of(edited);
         }
         if (ls) ls->on_button(6, 0, 0);  // ACCEPT
@@ -3976,6 +4035,11 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
     EXPECT(edited && second_launched && mech2.config == edited);
     EXPECT(weapons_after == weapons_before - 1 && mech2.weapons == weapons_after);
     EXPECT(edited && edited->engine == engine_before - 1 && mech2.max_speed < mech.max_speed);
+    std::printf("  lab drag: base %d cap %d; off still %d, left %d, right %d, wheel up %d down %d, limits %d, click %d\n",
+                labdrag.base, labdrag.cap, labdrag.off_still, labdrag.left_exact, labdrag.right_exact, labdrag.wheel_up,
+                labdrag.wheel_down, labdrag.limits, labdrag.clicks_unchanged);
+    EXPECT(labdrag.ran && labdrag.found && labdrag.off_still && labdrag.left_exact && labdrag.right_exact && labdrag.wheel_up &&
+           labdrag.wheel_down && labdrag.limits && labdrag.clicks_unchanged);
     EXPECT(edited && edited->armor[0] == ct_before - 1 && ct_before > 1 &&
            std::fabs(mech2.torso_armor_scale - 100.0f / static_cast<float>(edited->armor[0])) < 1e-4f);
     EXPECT(engine.unported_counts().count("0x0044b920") == 0);  // the screen is the port
@@ -5452,6 +5516,13 @@ TEST(mission_c1m1_mfd_shows_the_mech_and_target_its_target_headless) {
 // object is dead; a building (a node with a damage record and no object) is
 // over at any range. Until W6 only a mech's flag was read: a turret, a
 // vehicle or a targets.zrd object stayed green.
+// BT-51 (docs/fixed-clock.md, The tests under the clock): a twin's run under the fixed clock, as a player's game
+// runs by default; the switch put back after.
+struct ClockOn {
+  zfix::Options was = zfix::options();
+  ClockOn() { zfix::options().fixed_clock = true; }
+  ~ClockOn() { zfix::options() = was; }
+};
 TEST(mission_c1m1_reticle_turns_yellow_over_each_kind_headless) {
   if (!have_game()) return;
   SavedMounts keep;
@@ -5655,6 +5726,392 @@ TEST(mission_c1m1_target_views_a_turret_headless) {
   reset_process_state();
   mech3::options() = mech3::Options{};
 }
+
+// The weapons page's turrets on a building (BT-165, tools/weapon-patch/
+// test_turret_load.py makes the folder): c1's gamez.zbd with rbunk's guns as
+// each bunker's last children, reader.zbd with their aiTurrets entries,
+// mounted in front of the game. Each gun a turret, active, its healthy,
+// turret, gun and firepoint untouched by the load, the centroid and target
+// made under it from the free slots; each bunker's own healthy, target and
+// centroid still the first found under it (0x004eb0d0); DEACTIVATE on the
+// bunker's healthy, and the guns of a bunker whose healthy goes go quiet.
+namespace {
+zcls::Node* first_named(zcls::Node* n, const char* name, int depth = 0) {
+  if (!n || depth > 64) return nullptr;
+  if (std::strcmp(n->name(), name) == 0) return n;
+  for (int i = 0; i < n->child_count(); ++i)
+    if (zcls::Node* hit = first_named(n->children[i], name, depth + 1)) return hit;
+  return nullptr;
+}
+zcls::Node* child_named(zcls::Node* n, const char* name) {
+  for (int i = 0; n && i < n->child_count(); ++i)
+    if (std::strcmp(n->children[i]->name(), name) == 0) return n->children[i];
+  return nullptr;
+}
+}  // namespace
+
+TEST(mission_c1_bunker_turrets_headless) {
+  const char* mod = std::getenv("MW3_TURRET_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_TURRET_MOD not set: skipped (tools/weapon-patch/test_turret_load.py sets it)\n");
+    return;
+  }
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mission_bunker_turrets_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  int guns = 0, active = 0, parts_ok = 0, markers_ok = 0, off_ok = 0, own_ok = 0, buildings = 0;
+  int heights_ok = 0, seen_ok = -1;
+  float up[2] = {};
+  int quiet = 0, still = 0, aimed = 0, chain_live = -1, chain_len = 0, total_nodes = 0;
+  std::string first_bad;
+  auto bad = [&](const std::string& s) { if (first_bad.empty()) first_bad = s; };
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0;
+    std::vector<mech3::tur::Turret*> ours;
+    zcls::Node* gone = nullptr;  // rbunk01's healthy, put out at frame 40
+    auto node = [&](mech3::tur::Handle h) { return static_cast<zcls::Node*>(engine.object_of(h)); };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        // The free slots from the head on: none of them a live node (ours put
+        // where the chain went, it would hand them out).
+        chain_live = 0;
+        const int32_t total = total_nodes = zcls::node_total();
+        for (int32_t i = zcls::nodes().free_head; i >= 0 && i < total && chain_len <= total; ++chain_len) {
+          const uint32_t link = zcls::node_at(i)->link;
+          chain_live += (link & zcls::kNodeLive) != 0;
+          i = static_cast<int32_t>(link << 8) >> 8;
+        }
+        std::vector<zcls::Node*> seen;
+        for (mech3::tur::Turret* t : mech3::tur::turret_list()) {
+          zcls::Node* n = node(t->node);
+          if (!n || std::strncmp(n->name(), "rbunk0", 6) != 0) continue;
+          ours.push_back(t);
+          ++guns;
+          active += t->active != 0;
+          const std::string name = n->name(), building = name.substr(0, name.find("_t"));
+          zcls::Node* h = child_named(n, "healthy");
+          zcls::Node* tu = child_named(h, "turret");
+          zcls::Node* g = child_named(tu, "gun");
+          zcls::Node* f = child_named(g, "firepoint");
+          if (h && tu && g && f && n->parent_count() == 1 && n->child_count() == 3 && f->child_count() == 0) ++parts_ok;
+          else bad(name + ": its parts aren't healthy, turret, gun, firepoint (and the markers)");
+          zcls::Node* c = node(t->centroid_node);
+          zcls::Node* tg = node(t->target_node);
+          if (c && tg && c != n && tg != n && c != tg && std::strcmp(c->name(), "centroid") == 0 &&
+              std::strcmp(tg->name(), "target") == 0 && c->parent_count() == 1 && c->parents[0] == n &&
+              tg->parent_count() == 1 && tg->parents[0] == n && c != h && c != tu && c != g && c != f && tg != h &&
+              tg != tu && tg != g && tg != f)
+            ++markers_ok;
+          else bad(name + ": its centroid and target aren't new nodes under it");
+          // The target marker and the centroid at the gun (BT-165), above the building's ground; the AiTarget's height.
+          if (c && tg && n->parent_count() == 1) {
+            float ground[3], at_c[3], at_t[3];
+            zcls::node_world_position(n->parents[0], ground);
+            zcls::node_world_position(c, at_c);
+            zcls::node_world_position(tg, at_t);
+            const float mu = at_t[1] - ground[1], cu = at_c[1] - ground[1];
+            if (heights_ok == 0) up[0] = mu, up[1] = cu;
+            if (std::fabs(mu - 3.4f) < 0.01f && std::fabs(cu - 3.4f) < 0.01f && std::fabs(t->height - 9.2f) < 0.01f)
+              ++heights_ok;
+            else bad(name + ": its marker and centroid are " + std::to_string(mu) + " and " + std::to_string(cu) +
+                     " m up, its height " + std::to_string(t->height));
+          }
+          zcls::Node* off = node(t->off_node);
+          if (off && n->parent_count() == 1 && off == child_named(n->parents[0], "healthy") &&
+              building == n->parents[0]->name())
+            ++off_ok;
+          else bad(name + ": DEACTIVATE isn't its bunker's healthy");
+          if (n->parent_count() == 1 && std::find(seen.begin(), seen.end(), n->parents[0]) == seen.end()) {
+            zcls::Node* b = n->parents[0];
+            seen.push_back(b);
+            ++buildings;
+            bool own = true;
+            for (const char* part : {"healthy", "target", "centroid"})
+              if (zcls::Node* mine = child_named(b, part)) own = own && first_named(b, part) == mine;
+            own_ok += own;
+            if (!own) bad(building + ": a search from it finds a gun's part before its own");
+            if (building == "rbunk01") {
+              gone = child_named(b, "healthy");
+              float at[3];
+              zcls::node_world_position(b, at);
+              const float x = at[0], z = at[2] + 60.0f;  // in front of the slit facing +z
+              const float pos[3] = {x, ground_under(x, at[1] + 100.0f, z), z};
+              mech3::move_mech(engine.object_of(engine.field32(engine.pilot(), 0x14)), pos, 0.0f);
+            }
+          }
+        }
+      }
+      // From where the player stands, its mech can see the gun (the centroid isn't inside or behind the building).
+      if (frames == 30)
+        for (mech3::tur::Turret* t : ours)
+          if (std::strcmp(node(t->node)->name(), "rbunk01_t1") == 0) {
+            const mech3::tur::Handle me = mech3::tur::turret_hooks().player_vehicle();
+            seen_ok = mech3::ai::clear_line(me, t->self, nullptr) ? 1 : 0;
+          }
+      if (frames > 3 && frames < 40)
+        for (mech3::tur::Turret* t : ours) aimed += t->aimed != 0;
+      if (frames == 40 && gone) zcls::node_set_active(gone, 0);
+      if (frames == 50) {
+        for (mech3::tur::Turret* t : ours) {
+          zcls::Node* n = node(t->node);
+          const bool first = n && std::strncmp(n->name(), "rbunk01_", 8) == 0;
+          if (first) quiet += t->active == 0;
+          else still += t->active != 0;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 52; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  std::printf("  marker %.3f and centroid %.3f m up on %d guns; rbunk01_t1 seen from the player: %d\n", up[0], up[1],
+              heights_ok, seen_ok);
+  std::printf("  %d guns on %d bunkers: %d active, %d with their parts, %d with their own centroid and target, %d off "
+              "with their bunker; %d bunkers find their own parts first; rbunk01 gone: %d quiet, %d others still on; "
+              "aimed on %d gun-frames; %d free slots of %d, %d of them live%s%s\n",
+              guns, buildings, active, parts_ok, markers_ok, off_ok, own_ok, quiet, still, aimed, chain_len, total_nodes, chain_live,
+              first_bad.empty() ? "" : "; first problem: ", first_bad.c_str());
+  EXPECT(guns == 9 && buildings == 3);
+  EXPECT(active == guns && parts_ok == guns && markers_ok == guns && off_ok == guns);
+  EXPECT(own_ok == buildings);
+  EXPECT(heights_ok == guns && seen_ok == 1);
+  EXPECT(quiet == 3 && still == 6);
+  EXPECT(chain_live == 0 && chain_len > 0 && chain_len <= total_nodes);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+// The same for c1m4's naval laser towers (BT-165): each tower's ER large
+// laser at its arm's tip, found as a turret with its gun (the crash case of
+// a hand-made try: no gun, and the aim read through null).
+TEST(mission_c1m4_tower_turrets_headless) {
+  const char* mod = std::getenv("MW3_TOWER_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_TOWER_MOD not set: skipped (tools/weapon-patch/test_turret_load.py --tower sets it)\n");
+    return;
+  }
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mission_tower_turrets_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  int guns = 0, active = 0, parts_ok = 0, markers_ok = 0, off_ok = 0, own_ok = 0, buildings = 0, gun_ok = 0;
+  int heights_ok = 0, seen_ok = -1;
+  float up[2] = {};
+  int quiet = 0, still = 0, aimed = 0, chain_live = -1, chain_len = 0, total_nodes = 0;
+  std::string first_bad;
+  auto bad = [&](const std::string& s) { if (first_bad.empty()) first_bad = s; };
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.number = 4;  // c1m4
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0;
+    std::vector<mech3::tur::Turret*> ours;
+    zcls::Node* gone = nullptr;  // lastower01's healthy, put out at frame 40
+    auto node = [&](mech3::tur::Handle h) { return static_cast<zcls::Node*>(engine.object_of(h)); };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        // The free slots from the head on: none of them a live node (ours put
+        // where the chain went, it would hand them out).
+        chain_live = 0;
+        const int32_t total = total_nodes = zcls::node_total();
+        for (int32_t i = zcls::nodes().free_head; i >= 0 && i < total && chain_len <= total; ++chain_len) {
+          const uint32_t link = zcls::node_at(i)->link;
+          chain_live += (link & zcls::kNodeLive) != 0;
+          i = static_cast<int32_t>(link << 8) >> 8;
+        }
+        std::vector<zcls::Node*> seen;
+        for (mech3::tur::Turret* t : mech3::tur::turret_list()) {
+          zcls::Node* n = node(t->node);
+          if (!n || std::strncmp(n->name(), "lastower0", 9) != 0) continue;
+          ours.push_back(t);
+          ++guns;
+          active += t->active != 0;
+          const std::string name = n->name(), building = name.substr(0, name.find("_t"));
+          zcls::Node* h = child_named(n, "healthy");
+          zcls::Node* tu = child_named(h, "turret");
+          zcls::Node* g = child_named(tu, "gun");
+          zcls::Node* f = child_named(g, "firepoint");
+          if (h && tu && g && f && n->parent_count() == 1 && n->child_count() == 3 && f->child_count() == 0) ++parts_ok;
+          else bad(name + ": its parts aren't healthy, turret, gun, firepoint (and the markers)");
+          // The gun and its matrix: without them the exe's aim reads through null (0x4a71cb).
+          if (t->gun && t->gun_matrix && node(t->gun) == g && t->firepoints == 1) ++gun_ok;
+          else bad(name + ": its gun or the gun's matrix isn't set");
+          zcls::Node* c = node(t->centroid_node);
+          zcls::Node* tg = node(t->target_node);
+          if (c && tg && c != n && tg != n && c != tg && std::strcmp(c->name(), "centroid") == 0 &&
+              std::strcmp(tg->name(), "target") == 0 && c->parent_count() == 1 && c->parents[0] == n &&
+              tg->parent_count() == 1 && tg->parents[0] == n && c != h && c != tu && c != g && c != f && tg != h &&
+              tg != tu && tg != g && tg != f)
+            ++markers_ok;
+          else bad(name + ": its centroid and target aren't new nodes under it");
+          // The target marker and the centroid at the gun (BT-165), above the building's ground; the AiTarget's height.
+          if (c && tg && n->parent_count() == 1) {
+            float ground[3], at_c[3], at_t[3];
+            zcls::node_world_position(n->parents[0], ground);
+            zcls::node_world_position(c, at_c);
+            zcls::node_world_position(tg, at_t);
+            const float mu = at_t[1] - ground[1], cu = at_c[1] - ground[1];
+            if (heights_ok == 0) up[0] = mu, up[1] = cu;
+            if (std::fabs(mu - 56.5f) < 0.01f && std::fabs(cu - 56.385f) < 0.01f && std::fabs(t->height - 9.2f) < 0.01f)
+              ++heights_ok;
+            else bad(name + ": its marker and centroid are " + std::to_string(mu) + " and " + std::to_string(cu) +
+                     " m up, its height " + std::to_string(t->height));
+          }
+          zcls::Node* off = node(t->off_node);
+          if (off && n->parent_count() == 1 && off == child_named(n->parents[0], "healthy") &&
+              building == n->parents[0]->name())
+            ++off_ok;
+          else bad(name + ": DEACTIVATE isn't its bunker's healthy");
+          if (n->parent_count() == 1 && std::find(seen.begin(), seen.end(), n->parents[0]) == seen.end()) {
+            zcls::Node* b = n->parents[0];
+            seen.push_back(b);
+            ++buildings;
+            bool own = true;
+            for (const char* part : {"healthy", "target", "centroid"})
+              if (zcls::Node* mine = child_named(b, part)) own = own && first_named(b, part) == mine;
+            own_ok += own;
+            if (!own) bad(building + ": a search from it finds a gun's part before its own");
+            if (building == "lastower01") {
+              gone = child_named(b, "healthy");
+              float at[3];
+              zcls::node_world_position(b, at);
+              const float x = at[0], z = at[2] - 120.0f;  // under the arm's side
+              const float pos[3] = {x, ground_under(x, at[1] + 100.0f, z), z};
+              mech3::move_mech(engine.object_of(engine.field32(engine.pilot(), 0x14)), pos, 0.0f);
+            }
+          }
+        }
+      }
+      // From where the player stands, its mech can see the gun (the centroid isn't inside or behind the building).
+      if (frames == 30)
+        for (mech3::tur::Turret* t : ours)
+          if (std::strcmp(node(t->node)->name(), "lastower01_t1") == 0) {
+            const mech3::tur::Handle me = mech3::tur::turret_hooks().player_vehicle();
+            seen_ok = mech3::ai::clear_line(me, t->self, nullptr) ? 1 : 0;
+          }
+      if (frames > 3 && frames < 40)
+        for (mech3::tur::Turret* t : ours) aimed += t->aimed != 0;
+      if (frames == 40 && gone) zcls::node_set_active(gone, 0);
+      if (frames == 50) {
+        for (mech3::tur::Turret* t : ours) {
+          zcls::Node* n = node(t->node);
+          const bool first = n && std::strncmp(n->name(), "lastower01_", 11) == 0;
+          if (first) quiet += t->active == 0;
+          else still += t->active != 0;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 52; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  std::printf("  marker %.3f and centroid %.3f m up on %d guns; lastower01_t1 seen from the player: %d\n", up[0], up[1],
+              heights_ok, seen_ok);
+  std::printf("  %d guns on %d towers: %d active, %d with their parts, %d with a gun and its matrix, %d with their own "
+              "centroid and target, %d off with their tower; %d towers find their own parts first; lastower01 gone: %d "
+              "quiet, %d others still on; "
+              "aimed on %d gun-frames; %d free slots of %d, %d of them live%s%s\n",
+              guns, buildings, active, parts_ok, gun_ok, markers_ok, off_ok, own_ok, quiet, still, aimed, chain_len, total_nodes, chain_live,
+              first_bad.empty() ? "" : "; first problem: ", first_bad.c_str());
+  EXPECT(guns == 2 && buildings == 2);
+  EXPECT(active == guns && parts_ok == guns && gun_ok == guns && markers_ok == guns && off_ok == guns);
+  EXPECT(own_ok == buildings);
+  EXPECT(heights_ok == guns && seen_ok == 1);
+  EXPECT(quiet == 1 && still == 1);
+  EXPECT(chain_live == 0 && chain_len > 0 && chain_len <= total_nodes);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
 
 // TARGET and the MFD through every mode while their targets die (W1's
 // class: a view drawing an object as it goes; the sanitizer runs, 2026-10-30).
@@ -6459,6 +6916,88 @@ TEST(mech_build_launches_the_player_c1m1_headless) {
   mech3::options() = mech3::Options{};
 }
 
+
+// BT-166: a mechlib.zbd from the weapons page's node mover (the Mad Cat's left
+// knee and foot and its firepoints moved), mounted in front of the game; the
+// leg's lengths and stance (0x004637b0) and each weapon's firepoint place
+// (0x0046cb80) must be the moved model's, as want.txt in the folder gives them.
+TEST(mech_build_moved_nodes_c1m1_headless) {
+  const char* mod = std::getenv("MW3_MECHLIB_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_MECHLIB_MOD not set: skipped (tools/weapon-patch/test_mechlib_load.py sets it)\n");
+    return;
+  }
+  std::ifstream want_file(std::string(mod) + "/want.txt");
+  float thigh = 0, calf = 0, hip_x = 0;
+  want_file >> thigh >> calf >> hip_x;
+  std::map<std::string, std::array<float, 3>> want_fp;
+  for (std::string name; want_file >> name;) {
+    std::array<float, 3> v{};
+    want_file >> v[0] >> v[1] >> v[2];
+    want_fp[name] = v;
+  }
+  EXPECT(thigh > 0 && !want_fp.empty());
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mech_moved_nodes_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1, mission 1, the Mad Cat
+    engine.set_launch(l);
+    engine.missions_start(0x6098d0);
+    EXPECT(!mech3::missions().failed);
+    mech3::LaunchedMech m;
+    EXPECT(mech3::launched_mech(&m));
+    std::printf("  left leg: thigh %.4f (want %.4f), calf %.4f (want %.4f), hip_x %.4f (want %.4f)\n", m.thigh_len[0], thigh,
+                m.calf_len[0], calf, m.hip_x[0], hip_x);
+    EXPECT(std::fabs(m.thigh_len[0] - thigh) < 1e-3f);
+    EXPECT(std::fabs(m.calf_len[0] - calf) < 1e-3f);
+    EXPECT(std::fabs(m.hip_x[0] - hip_x) < 1e-3f);
+    int checked = 0, right = 0;
+    for (const auto& [name, q] : m.firepoints) {
+      const auto it = want_fp.find(name);
+      if (it == want_fp.end()) continue;
+      ++checked;
+      const bool ok = std::fabs(q[0] - it->second[0]) < 1e-4f && std::fabs(q[1] - it->second[1]) < 1e-4f &&
+                      std::fabs(q[2] - it->second[2]) < 1e-4f;
+      right += ok;
+      if (!ok) std::printf("  %s at (%.4f, %.4f, %.4f), want (%.4f, %.4f, %.4f)\n", name.c_str(), q[0], q[1], q[2],
+                           it->second[0], it->second[1], it->second[2]);
+    }
+    std::printf("  weapons' firepoints at the moved places: %d of %d\n", right, checked);
+    EXPECT(checked > 0);
+    EXPECT(right == checked);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+}
 
 namespace {
 // A reader file's node tree (docs/zreader.md: int32 type then value; 1 int,
@@ -14559,8 +15098,11 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
     uint32_t fire = 0, left = 0, next_enemy = 0;
     float yaw0 = 0;
     mech3::LaunchedMech o;
+    uint64_t stepped = ~0ull;  // BT-51: under the fixed clock the script runs once a step, its frames counted in steps
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
+      if (fclock::on() && fclock::state().steps == stepped) return;
+      stepped = fclock::state().steps;
       ++frames;
       if (frames == 3) {
         player = engine.object_of(engine.field32(engine.pilot(), 0x14));
@@ -14594,7 +15136,9 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
         if (turn_away) keys.key(left, true);
       }
       // Turned away until the reticle is 10 degrees off (ours, #485: by the
-      // angle, not a count of ticks), at most 3 s, inside the lock's 3.5 s.
+      // angle, not a count of ticks, so it holds at any step rate; upstream's
+      // fixed-clock count of 12 steps or 25 frames is not needed), at most 3 s,
+      // inside the lock's 3.5 s.
       float turned_now = 0.0f;
       if (r.lock_frame > 0 && fire_frame < 0) {
         mech3::LaunchedMech me;
@@ -14634,7 +15178,7 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
   mech3::options() = mech3::Options{};
   return r;
 }
-TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
+static void lrm_homes_check() {
   if (!have_game()) return;
   const LrmRun r = lrm_after_lock(true);
   std::printf("  lrm (%s): targeted %d, locked on frame %d, turned %.1f deg, still locked %d; the Owens' armour %.3f -> %.3f\n",
@@ -14642,6 +15186,11 @@ TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
   EXPECT(r.targeted && r.lock_frame > 0 && r.locked);
   EXPECT(std::fabs(r.turned) > 0.14f);  // the reticle off the Owens (8 degrees: 20 m at 150 m)
   EXPECT(r.armor1 < r.armor0);          // and the missiles found it
+}
+TEST(mission_c1m1_lrm_homes_on_the_lock_headless) { lrm_homes_check(); }
+TEST(mission_c1m1_lrm_homes_on_the_lock_fixed_clock_headless) {
+  ClockOn on;
+  lrm_homes_check();
 }
 
 // Ours (#895): the missile exhaust shades a rocket's smoke trail, so it must
@@ -16119,8 +16668,11 @@ static LaserAim laser_on_the_reticle(bool turning) {
     uint32_t fire = 0, left = 0;
     uint32_t clicked_step = 0;  // the step count at the click
     bool fire_seen = false, held_seen = false;
+    uint64_t stepped = ~0ull;  // BT-51: under the fixed clock the script runs once a step, its frames counted in steps
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
+      if (fclock::on() && fclock::state().steps == stepped) return;
+      stepped = fclock::state().steps;
       ++frames;
       if (frames == 3) {
         player = engine.object_of(engine.field32(engine.pilot(), 0x14));
@@ -16201,7 +16753,7 @@ static LaserAim laser_on_the_reticle(bool turning) {
   mech3::options() = mech3::Options{};
   return r;
 }
-TEST(mission_c1m1_laser_lands_on_the_reticle_headless) {
+static void laser_lands_check() {
   if (!have_game()) return;
   const LaserAim r = laser_on_the_reticle(false);
   std::printf("  laser (%s): the aim point (hit %d) %.3f m off the beam's line; the Owens' armour %.3f -> %.3f\n",
@@ -16210,10 +16762,15 @@ TEST(mission_c1m1_laser_lands_on_the_reticle_headless) {
   EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f);  // the beam goes where the reticle points
   EXPECT(r.armor1 < r.armor0);                       // through the Owens in front
 }
+TEST(mission_c1m1_laser_lands_on_the_reticle_headless) { laser_lands_check(); }
+TEST(mission_c1m1_laser_lands_on_the_reticle_fixed_clock_headless) {
+  ClockOn on;
+  laser_lands_check();
+}
 // The same turning left: the beam fires at the aim point the click saw
 // (the HUD's of the frame before the tick), and while held follows the
 // reticle (0x004b41b0 re-aims each frame at the manager's aim).
-TEST(mission_c1m1_laser_turning_on_the_reticle_headless) {
+static void laser_turning_check() {
   if (!have_game()) return;
   const LaserAim r = laser_on_the_reticle(true);
   std::printf("  laser turning: off the fired beam's line, the click's aim point %.3f m, the fire frame's %.3f m; "
@@ -16221,6 +16778,11 @@ TEST(mission_c1m1_laser_turning_on_the_reticle_headless) {
   EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f && !r.step_skipped);
   EXPECT(r.beam_off2 > 1.0f);  // the turn moved the reticle meanwhile
   EXPECT(r.beam_held >= 0.0f && r.beam_held < 0.25f);
+}
+TEST(mission_c1m1_laser_turning_on_the_reticle_headless) { laser_turning_check(); }
+TEST(mission_c1m1_laser_turning_on_the_reticle_fixed_clock_headless) {
+  ClockOn on;
+  laser_turning_check();
 }
 // Playtest #28, recoil (WeaponCalls::recoil -> the part's vt+0x24): the
 // Bushwhacker (roster 3) fires each group in turn in c1m1; a projectile
@@ -16662,6 +17224,28 @@ TEST(mission_c1m1_jump_jets_lift_in_every_state_headless) {
   mech3::set_fixed_step_enabled(fixed_was);
   std::printf("  jets %-20s fixes 0, variable step: firing %d, climb %6.2f m\n", skim.what, r.firing, r.climb);
   EXPECT(r.firing && r.climb < 3.0f);
+}
+
+// Ours (#766 review): upstream's fixed clock never runs in Core Critical, so its switch reads off
+// even under --variable-step with fixedclock on (a player's default), and the per-second fixes
+// (lava heat, smoke drag, the turrets' picks, the skis' catch-up) stay on there.
+TEST(variable_step_keeps_the_per_second_fixes_with_fixedclock_on) {
+  const bool fixed_was = mech3::fixed_step_enabled();
+  const bool clock_was = zfix::options().fixed_clock;
+  const bool per_second_was = zfix::options().per_second;
+  const bool fixes_was = zfix::options().fixed;
+  mech3::set_fixed_step_enabled(false);
+  zfix::options().fixed = true;  // the condition the old code read the clock as on under
+  zfix::options().fixed_clock = true;
+  zfix::options().per_second = true;
+  const bool clock_on = zfix::fixed_clock_on();
+  const bool fixes_on = zfix::step_fixes();
+  mech3::set_fixed_step_enabled(fixed_was);
+  zfix::options().fixed = fixes_was;
+  zfix::options().fixed_clock = clock_was;
+  zfix::options().per_second = per_second_was;
+  EXPECT(!clock_on);
+  EXPECT(fixes_on);
 }
 // The view leaving the player's mech (0x0041b980, the mech's vt+0x104 from the view's attach 0x0040adf0)
 // suspends it (state 14: Mech::update returns at once) and hides its HUD; coming back (0x0041b930, vt+0x100)
@@ -23859,12 +24443,14 @@ TEST(options_mouse_sensitivity_slider_headless) {
   int stage = 0;
   bool bound = false, default_kept = false, set_both = false, invert_after = false, sens_after = false, click_moves = false;
   bool page = false, page_read = false, page_applied = false;
+  bool scroll_start = false, scroll_down = false, scroll_ends = false, scroll_wheel = false, scroll_back = false;
   bool raw_row = false, raw_read = false, raw_at_once = false, raw_back = false, page_left_raw = false;
   const bool raw_was = zfix::options().raw_mouse;
   bool rumble_row = false, rumble_read = false, rumble_at_once = false;
   const bool rumble_was = upgrades::rumble::on();
   std::vector<std::string> saved, raw_saved, rumble_saved;
   mech3::options_upgrades_saver() = [&](const char* key, bool on) { saved.push_back(std::string(key) + "=" + (on ? "1" : "0")); };
+  mech3::options_text_saver() = [&](const char* key, const std::string& v) { saved.push_back(std::string(key) + "=" + v); };
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -23950,14 +24536,64 @@ TEST(options_mouse_sensitivity_slider_headless) {
         page_read = u->wide_menus.selected_value() == (zfix::options().wide_menus ? 1 : 0) &&
                     u->precise_mouse.selected_value() == 0 && u->precise_mouse.count() == 2 &&  // off by default
                     u->precise_mouse.get_y() == u->wide_menus.get_y() + 30 && u->box[6].get_y() == u->box[5].get_y() + 30 &&
+                    u->mouse_vector.selected_value() == 0 && u->mouse_vector.count() == 2 &&  // off by default
+                    u->mouse_vector.get_y() == u->precise_mouse.get_y() + 30 && u->box[7].get_y() == u->box[6].get_y() + 30 &&
+                    u->lab_drag.selected_value() == 0 && u->lab_drag.count() == 2 &&  // off by default
+                    u->lab_drag.get_y() == u->mouse_vector.get_y() + 30 && u->box[8].get_y() == u->box[7].get_y() + 30 &&
+                    u->gyro_aim.selected_value() == 0 && u->gyro_aim.count() == 3 &&  // BT-26: off by default
+                    std::string(u->gyro_aim.item(2)->text) == "WHILE HELD" &&  // BT-167
+                    u->gyro_aim.get_y() == u->lab_drag.get_y() + 30 &&
+                    u->gyro_speed.count() == 9 && u->gyro_speed.selected_value() == 3 &&  // 1X
+                    std::string(u->gyro_speed.item(3)->text) == "1X" && std::string(u->gyro_speed.item(0)->text) == "0.25X" &&
+                    u->gyro_speed.get_y() == u->gyro_aim.get_y() + 30 &&
                     u->small_list.item_count() == static_cast<int32_t>(upgrades::small_fixes_list().size());
         for (mech3::OnOffCycle* c : u->five) page_read = page_read && c->selected_value() == 0;
-        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1);
+        // BT-154: kShown rows in the frame's slots, the rest hidden with their names; the title (WATER's third
+        // label) stays; the arrows and the wheel scroll a row, stopping at the ends.
+        const auto hid = [](const ztwod::Object2D* o) { return (o->flags & ztwod::kHidden) != 0; };
+        const auto window_ok = [&](int32_t top) {
+          bool ok = u->top == top && !hid(u->water.labels[2]);
+          for (int32_t k = 0; k < mech3::UpgradesScreen::kRows; ++k) {
+            mech3::CycleButton& r = *u->rows[k];
+            const bool in = k >= top && k < top + mech3::UpgradesScreen::kShown;
+            const bool all = hid(&r) == !in && hid(&r.prev) == !in && hid(&r.next) == !in && hid(r.labels[0]) == !in &&
+                             hid(r.labels[1]) == !in;
+            ok = ok && all && (!in || (r.get_y() == u->row_y[k - top] && r.labels[1]->get_y() - r.get_y() == 5 &&
+                                       r.get_y() <= u->row_y[mech3::UpgradesScreen::kShown - 1]));
+          }
+          return ok && u->switch_up.enabled == (top > 0) &&
+                 u->switch_down.enabled == (top < mech3::UpgradesScreen::kRows - mech3::UpgradesScreen::kShown);
+        };
+        scroll_start = window_ok(0) && u->box[7].owner == nullptr && u->box[8].owner == nullptr;
+        u->switch_down.on_left_up();
+        u->switch_down.on_left_up();
+        scroll_down = window_ok(2);
+        for (int i = 0; i < 3; ++i) u->switch_down.on_left_up();
+        scroll_ends = window_ok(4);
+        const bool wheel_was = platform::list_wheel();
+        platform::set_list_wheel(true);
+        zin::MouseInfo* mi = zin::mouse_info();
+        PointerHost over;  // the menus' mouse over the frame
+        over.e = host.e, ztwod::set_host(&over);
+        over.x = u->switch_up.get_x() - 100, over.y = u->switch_up.get_y() + 60;
+        u->update(0.0f);  // the wheel's first read
+        mi->z += 120, u->update(0.0f);
+        scroll_wheel = window_ok(3);
+        over.x = u->switch_up.get_x() + 200;  // right of the frame: the list's, not the switches'
+        mi->z += 120, u->update(0.0f);
+        scroll_wheel = scroll_wheel && window_ok(3);
+        ztwod::set_host(&host);
+        platform::set_list_wheel(wheel_was);
+        for (int i = 0; i < 3; ++i) u->switch_up.on_left_up();
+        scroll_back = window_ok(0);
+        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1), u->mouse_vector.select(1), u->lab_drag.select(1);
+        u->gyro_aim.select(2), u->gyro_speed.select(6);  // WHILE HELD (BT-167), 2X
         u->apply(1);
         const zfix::Options& o = zfix::options();
         page_left_raw = o.raw_mouse == !raw_was;
         page_applied = o.water && o.small_fixes && !o.mfb_regroup && !o.improved_ai && !o.artemis && !o.wide_menus &&
-                       o.precise_mouse && !o.fixed;  // the page never touches the always-on fixes
+                       o.precise_mouse && o.mouse_vector && o.lab_drag && o.gyro_aim == 2 && o.gyro_speed == 2.0f &&
+                       !o.fixed;  // the page never touches the always-on fixes
         stage = 3;
       }
     };
@@ -24003,9 +24639,14 @@ TEST(options_mouse_sensitivity_slider_headless) {
   EXPECT(zfix::raw_mouse_of_line("rawmouse_mac=1", true) == 1 && zfix::raw_mouse_of_line("rawmouse_mac=0", true) == 0);
   EXPECT(zfix::raw_mouse_of_line("rawmouse=2", false) == -1 && zfix::raw_mouse_of_line("rawmouse=10", false) == -1);
   EXPECT(page && page_read && page_applied);
+  std::printf("  switches scroll: start %d, down %d, stop at the end %d, wheel %d, back %d\n", scroll_start, scroll_down,
+              scroll_ends, scroll_wheel, scroll_back);
+  EXPECT(scroll_start && scroll_down && scroll_ends && scroll_wheel && scroll_back);
   EXPECT(saved == std::vector<std::string>({"upgrade_water=1", "upgrade_mfb_regroup=0", "upgrade_improved_ai=0", "upgrade_artemis=0",
-                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1"}));
+                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1",
+                                            "gyroaim=2", "gyrospeed=2"}));
   mech3::options_upgrades_saver() = nullptr;
+  mech3::options_text_saver() = nullptr;
   // The mission's step: zInput's read counts times the acceleration (cut toward zero).
   zin::State& st = zin::state();
   const zin::MouseInfo keep_mouse = st.mouse;
@@ -24085,13 +24726,13 @@ TEST(options_our_records_take_the_dialogs_font) {
                 font("WIDE_MENUS").c_str(),
                 zrdr::find(r, "UPGRADES_DIALOG") != nullptr, zrdr::find(r, "MOUSE_SENSITIVITY") != nullptr);
     EXPECT(font("CONTROLS_CFG") == want && font("UPGRADES") == want && font("WIDE_MENUS") == want &&
-           font("PRECISE_MOUSE") == want);
+           font("PRECISE_MOUSE") == want && font("MOUSE_VECTOR") == want && font("LAB_DRAG") == want);
     for (const char* k : {"WATER", "MFB_REGROUP", "IMPROVED_AI", "ARTEMIS", "SMALL_FIXES", "RAW_MOUSE", "RUMBLE"}) EXPECT(font(k) == want);
     // RAW MOUSE's one row is the game options', not the page's (2026-11-25).
     zrdr::Node* page = zrdr::find(r, "UPGRADES_DIALOG");
     zrdr::Node* game = zrdr::find(r, "GAME_OPTION_DIALOG");
-    EXPECT(page && !zrdr::find(page, "RAW_MOUSE") && !zrdr::find(page, "BOX8") && zrdr::find(page, "BOX7") &&
-           zrdr::find(page, "PRECISE_MOUSE"));
+    EXPECT(page && !zrdr::find(page, "RAW_MOUSE") && !zrdr::find(page, "BOX10") && zrdr::find(page, "BOX9") &&
+           zrdr::find(page, "PRECISE_MOUSE") && zrdr::find(page, "MOUSE_VECTOR") && zrdr::find(page, "LAB_DRAG"));
     EXPECT(game && zrdr::find(game, "RAW_MOUSE") && zrdr::find(game, "RAW_MOUSE_BOX"));
     EXPECT(game && zrdr::find(game, "RUMBLE") && zrdr::find(game, "RUMBLE_BOX") && !zrdr::find(page, "RUMBLE"));  // issue #22
     EXPECT(zrdr::find(r, "UPGRADES_DIALOG") != nullptr && zrdr::find(r, "MOUSE_SENSITIVITY") != nullptr);
@@ -32497,6 +33138,63 @@ float issue10_twist(bool small) {
   return limit > 0.0f ? worst / limit : 0.0f;
 }
 }  // namespace
+// GYRO AIM (BT-26; input.md section 17): the pad's turn reaches the torso one to one (times GYRO SPEED), and the
+// torso's own centre key brings it back while the hand's tremor goes on. Off, and on the probes' path, nothing.
+namespace {
+int g_gyro_calls = 0, g_gyro_turns = 0;
+float g_gyro_tremor = 0.0f;
+bool gyro_scripted(float* yaw, float* pitch) {
+  ++g_gyro_calls;
+  *pitch = 0.0f;
+  *yaw = g_gyro_turns > 0 ? (--g_gyro_turns, 0.01f) : g_gyro_tremor;
+  return *yaw != 0.0f;
+}
+struct GyroRun {
+  float turned = 0.0f, centred = 1.0f;
+  int calls = 0;
+};
+GyroRun gyro_run(bool on, bool fixed, float speed) {
+  const zfix::Options was = zfix::options();
+  zfix::options().gyro_aim = on, zfix::options().gyro_speed = speed;
+  g_gyro_calls = g_gyro_turns = 0, g_gyro_tremor = 0.0f;
+  GyroRun r;
+  cheat_mission("gyro_write", 0, 1, 900, [&](int f, mech3::GameEngine&, CheatKeys&) {
+    if (f == 1) {
+      zfix::options().fixed = fixed;
+      if (auto* c = mech3::player_controls_instance()) c->view = 0;
+      mech3::controls_calls().gyro_take = gyro_scripted;
+    }
+    if (f == 5) g_gyro_turns = 30;  // 30 reads of 0.01 rad: 0.3 rad left
+    mech3::LaunchedMech x;
+    const bool got = mech3::describe_mech(mech3::mission_player_mech(), &x);
+    // Ours (#766): the fixed step (#485) reads the gyro once per 1/30 s step, not once per drawn frame, and
+    // headless draws about two frames a step, so the 30 reads are all in by frame 90, not 60.
+    if (f == 90 && got) {
+      r.turned = x.torso_yaw;
+      g_gyro_tremor = 0.002f;  // a hand's tremor from here (0.06 rad/s at 30 a second)
+      mech3::mech_torso_centre(mech3::mission_player_mech(), 1);  // CENTER_TORSO (command 6)
+    }
+    if (f == 330 && got) r.centred = x.torso_yaw;  // the centring eases in (kCentre)
+    return f >= 330;
+  });
+  mech3::controls_calls().gyro_take = nullptr;
+  r.calls = g_gyro_calls;
+  zfix::options() = was;
+  std::printf("  gyro (on %d, fixed %d, speed %.1f): turned %.4f, after the centre key %.4f, %d reads\n", on, fixed,
+              speed, r.turned, r.centred, r.calls);
+  return r;
+}
+}  // namespace
+TEST(gyro_aim_turns_the_torso_and_its_centre_key_brings_it_back_headless) {
+  if (!have_game()) return;
+  const GyroRun one = gyro_run(true, true, 1.0f), two = gyro_run(true, true, 2.0f);
+  EXPECT(std::fabs(one.turned - 0.3f) < 0.01f);  // one to one
+  EXPECT(std::fabs(two.turned - 0.6f) < 0.02f);  // GYRO SPEED 2X
+  EXPECT(std::fabs(one.centred) < 0.01f && std::fabs(two.centred) < 0.01f);  // centred through the tremor
+  const GyroRun off = gyro_run(false, true, 1.0f), probe = gyro_run(true, false, 1.0f);
+  EXPECT(off.calls == 0 && std::fabs(off.turned) < 1e-4f);
+  EXPECT(probe.calls == 0 && std::fabs(probe.turned) < 1e-4f);  // never on the probes' path
+}
 TEST(issue10_auto_return_torso_keeps_its_limit_headless) {
   if (!have_game()) return;
   EXPECT(issue10_twist(true) <= 1.001f);

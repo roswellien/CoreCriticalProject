@@ -33,7 +33,7 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    Stage the MW3-RE runtime directory with
    `tools/remaster-launcher/stage_mw3_re_runtime.py` (its --help lists inputs);
    include its `runtime.json` receipt. The clone needs `git submodule update --init`
-   first (the setup kit in `runtime/mw3-re/extern/re-setup-kit`), and `--freetype`
+   first (the setup kit in `runtime/mw3-re/extern/re-kit`), and `--freetype`
    names a FreeType 2.14.3 install prefix, such as the `deps\ttf` folder that
    `runtime/mw3-re/tools/windows/build_deps_ttf.cmd` builds; `mw3.exe` links it
    statically through RmlUi, and the script ships its notices. The runtime is

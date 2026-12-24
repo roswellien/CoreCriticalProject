@@ -48,6 +48,8 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "mech3/hud.h"
+#include "upgrades/gyro/gyro.h"
+#include "upgrades/lab/lab_drag.h"
 #include "upgrades/lance/repair_wait.h"
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/sounds/menu_sounds.h"
@@ -175,6 +177,7 @@ TEST(small_fixes_list_matches_its_gates) {
       {"The Strider has its recoil slide (a number typed as text).", {{"mech3/mech_reader.cpp", 1}}},
       {"The Vulture's DESERT camo has its cockpit canopy.", {{"mech3/mech_skin.cpp", 1}}},
       {"A lancemate waiting for the field base point says so.", {{"upgrades/lance/repair_wait.cpp", 1}}},
+      {"Linked fire steps past a switched-off weapon.", {{"mech3/weapon.cpp", 2}}},
   };
   // The page's list and the table, line for line.
   const std::vector<const char*>& list = upgrades::small_fixes_list();
@@ -2626,6 +2629,72 @@ TEST(fix_turret_turns_by_time) {
   set_turret_hooks(nullptr);
 }
 
+// Ours (BT-67, upgrades/mods/turret_pitch.h): LIMITS / PITCH sets a turret's up and down limits with TURRET PITCH
+// on, read as the setup reads YAW and as the stand-in IFORCE2.dll reads it for the original; off, or on the probes'
+// path, the key is ignored as the original ignores it.
+TEST(upgrade_turret_pitch_sets_the_limits) {
+  using namespace mech3::tur;
+  struct Hooks : TurretHooks {} hooks;
+  set_turret_hooks(&hooks);
+  const bool saved = zfix::options().turret_pitch, saved_fixed = zfix::options().fixed;
+  auto deg = [](double d) {
+    const uint64_t bits = 0x3f91df46a2529983ull;  // [0x005c8860]
+    double k;
+    std::memcpy(&k, &bits, 8);
+    return static_cast<float>(d * k);
+  };
+  auto same = [](const TurnLimits& a, const TurnLimits& b) {
+    return a.kind == b.kind && std::memcmp(&a.lo_sin, &b.lo_sin, sizeof(float) * 10) == 0;
+  };
+  auto made = [](float lo, float hi, float ylo, float yhi) {
+    TurnLimits l;
+    l.make(lo, hi, ylo, yhi);
+    return l;
+  };
+  auto limits_of = [&](const char* json, float* yaw = nullptr) {
+    std::string why;
+    TurnLimits out;
+    zrdr::Node* def = zrdr::parse_json(json, &why);
+    EXPECT(def != nullptr);
+    if (!def) return out;
+    Turret* t = new Turret(0x100, 0, 0, def);
+    out = t->limits;
+    if (yaw) yaw[0] = t->yaw_lo, yaw[1] = t->yaw_hi;
+    delete t;
+    zrdr::free_node(def);
+    return out;
+  };
+  float yaw[2] = {};
+  const TurnLimits plain = limits_of("[\"HEALTH\", [20.0]]");
+  const TurnLimits yaw_only = limits_of("[\"LIMITS\", [\"YAW\", [-30.0, 30.0]]]", yaw);
+  const float level[3] = {0.0f, 0.1f, -0.99f}, below[3] = {0.0f, -0.5f, -0.866f}, steep[3] = {0.0f, 0.9f, -0.43f};
+  const float full = 6.2831855f;  // the constructor's yaw, 0x40c90fdb
+
+  zfix::options().turret_pitch = false;  // off: ignored
+  TurnLimits got = limits_of("[\"LIMITS\", [\"PITCH\", [0.0, 60.0]]]");
+  EXPECT(same(got, plain));
+  EXPECT(got.within(below));
+  zfix::options().turret_pitch = true;
+  zfix::options().fixed = false;  // the probes' path: ignored
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [0.0, 60.0]]]"), plain));
+  zfix::options().fixed = true;
+
+  got = limits_of("[\"HEALTH\", [20.0], \"LIMITS\", [\"PITCH\", [0.0, 60.0]]]");
+  EXPECT(same(got, made(deg(0.0), deg(60.0), -full, full)) && got.kind == LimitKind::Full);
+  EXPECT(!got.within(below) && got.within(level) && !got.within(steep));
+  // Whole numbers read the same; YAW kept; a word keeps the default -90; one value, or PITCH outside LIMITS: ignored.
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [0, 60]]]"), made(deg(0.0), deg(60.0), -full, full)));
+  got = limits_of("[\"LIMITS\", [\"YAW\", [-30.0, 30.0], \"PITCH\", [-10.0, 45.0]]]");
+  EXPECT(same(got, made(deg(-10.0), deg(45.0), yaw[0], yaw[1])) && got.kind == LimitKind::Narrow);
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [\"low\", 60.0]]]"), made(deg(-90.0), deg(60.0), -full, full)));
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [10.0]]]"), plain));
+  EXPECT(same(limits_of("[\"PITCH\", [0.0, 60.0], \"LIMITS\", [\"YAW\", [-30.0, 30.0]]]"), yaw_only));
+
+  zfix::options().turret_pitch = saved;
+  zfix::options().fixed = saved_fixed;
+  set_turret_hooks(nullptr);
+}
+
 // FIX (A), playtest W9: the lab's skin swap (0x0044fd90) locks and unlocks
 // the 3D inside the screen's own lock. The port's layer goes over the frame
 // at the unlock, so the inner unlock ending the lock lost the 2D drawn after
@@ -3734,6 +3803,66 @@ TEST(fix_group_release_lets_every_loop_go) {
   zfix::options() = saved;
 }
 
+// LAB DRAG (BT-60, issue #24; mechlab.md, Dragging a number): the drag's and the wheel's counting. A press arms it,
+// each 4 px sideways is a step (right +, left -, the remainder kept), a drag that stepped is not a click, the wheel's
+// first read only takes its position.
+TEST(lab_drag_counts_steps_and_notches) {
+  upgrades::NumberDrag d;
+  EXPECT(upgrades::lab_drag_steps(d, 500) == 0);  // not pressed on the number: nothing
+  upgrades::lab_drag_press(d, 100);
+  EXPECT(upgrades::lab_drag_steps(d, 103) == 0 && !d.moved);
+  EXPECT(upgrades::lab_drag_steps(d, 104) == 1 && d.moved && d.anchor == 104);
+  EXPECT(upgrades::lab_drag_steps(d, 105) == 0);
+  EXPECT(upgrades::lab_drag_steps(d, 121) == 4 && d.anchor == 120);  // the one pixel left over counts on
+  EXPECT(upgrades::lab_drag_steps(d, 109) == -2 && d.anchor == 112);
+  upgrades::lab_drag_end(d);
+  EXPECT(!d.armed && !d.moved && upgrades::lab_drag_steps(d, 0) == 0);
+  EXPECT(upgrades::lab_wheel_steps(d, 7) == 0);   // the first read
+  EXPECT(upgrades::lab_wheel_steps(d, 8) == 1);   // up
+  EXPECT(upgrades::lab_wheel_steps(d, 8) == 0);
+  EXPECT(upgrades::lab_wheel_steps(d, 6) == -1);  // down
+}
+
+// Pirate's Moon 1.0 @ 0x004b4a90 (small_fixes): in chain fire a press that cannot fire stays held when the current
+// weapon is switched off (an arm weapon turned out of view, a non-energy weapon under water), so the release steps on
+// to the next weapon. Off, the exe's 1.2: the press drops and the cycle stays. A reloading weapon is not off: it
+// holds the cycle either way.
+TEST(fix_linked_fire_steps_past_a_switched_off_weapon) {
+  const zfix::Options saved = zfix::options();
+  for (const bool fix : {true, false})
+    for (const int k : {0, 1}) {  // k 0: the weapon is switched off; k 1: it is reloading
+      zfix::options().small_fixes = fix;
+      mech3::WeaponType type{};
+      type.heat = 0.1f, type.range = 1000.0f, type.range_sq = 1e6f;
+      zwep::WeaponDef def{};
+      def.type = &type;
+      def.flags = zwep::kBeam;
+      mech3::WeaponManager m(nullptr);
+      LoopUnlimited a(&def, nullptr, &m, true), b(&def, nullptr, &m, true);
+      for (LoopUnlimited* w : {&a, &b}) w->rating = 5.0f, w->reload = 0.0f;
+      m.weapons[0] = &a, m.weapons[1] = &b, m.count = 2;
+      m.groups[0]->add(&a), m.groups[0]->add(&b);
+      a.group = 0, b.group = 0;
+      m.group = 0, m.groups[0]->current_weapon = &a, m.groups[0]->current = 0;
+      m.mode = 0, m.online = true;
+      if (k == 0) a.enabled = false;
+      else a.reload = 5.0f;
+      m.set_trigger(true);
+      m.update(0.0f);
+      const bool held = m.trigger_down;
+      m.set_trigger(false);
+      m.update(0.0f);
+      const bool stepped = m.groups[0]->current_weapon == &b;
+      std::printf("  fix %d %s: press held %d, stepped on %d\n", fix, k ? "reloading" : "off", held, stepped);
+      EXPECT(held == (fix && k == 0));
+      EXPECT(stepped == (fix && k == 0));
+      m.groups[0]->remove(&a), m.groups[0]->remove(&b);
+      for (int i = 0; i < 2; ++i) m.weapons[i] = nullptr;
+      m.count = 0;
+    }
+  zfix::options() = saved;
+}
+
 // Issue #19 (ours): two screens holding a sound set (a debriefing, then the salvage): the first one gone leaves it to
 // the second, the last one gone unloads it; a screen asked twice holds it once; none with SMALL FIXES off.
 TEST(menu_sounds_list_arrows_click) {
@@ -3785,10 +3914,11 @@ bool g_precise_key = false;
 struct PreciseAim {
   float twist, pitch, look_yaw, look_pitch;
 };
-PreciseAim precise_aim(bool precise, bool fixed, bool stick, int32_t view) {
+PreciseAim precise_aim(bool precise, bool fixed, bool stick, int32_t view, bool vec = false, float fdx = 0.01f,
+                       float fdy = 0.02f) {
   const zfix::Options fix_was = zfix::options();
   const mech3::AxisTable axes_was = mech3::axis_table();
-  zfix::options().fixed = fixed, zfix::options().precise_mouse = precise;
+  zfix::options().fixed = fixed, zfix::options().precise_mouse = precise, zfix::options().mouse_vector = vec;
   static mech3::Mech m;
   static mech3::PlayerControls c;
   m = mech3::Mech{};
@@ -3803,7 +3933,7 @@ PreciseAim precise_aim(bool precise, bool fixed, bool stick, int32_t view) {
   g_precise_joy = platform::JoyState{};
   g_precise_joy.rz = 500, g_precise_joy.y = 300;  // twist -0.5, pitch 0.3
   g_precise_mouse = zin::MouseInfo{};
-  g_precise_mouse.fdx = 0.01f, g_precise_mouse.fdy = 0.02f;  // this frame's motion, scaled
+  g_precise_mouse.fdx = fdx, g_precise_mouse.fdy = fdy;  // this frame's motion, scaled
   auto& k = mech3::controls_calls();
   k.command = [](int cmd) { return g_precise_key && cmd == 8 ? 2u : 0u; };  // CMD twist left
   k.joy_present = [] { return true; };
@@ -3847,4 +3977,81 @@ TEST(fix_precise_mouse_aim_unsmoothed) {
   const PreciseAim key_on = precise_aim(true, true, false, 0);
   g_precise_key = false;
   EXPECT(std::fabs(key_on.twist - 1.5f * ease) < 1e-6f && std::fabs(key_on.pitch - p) < 1e-6f);
+}
+
+// GYRO AIM (BT-26; input.md section 17): the filter alone. Samples at 200 Hz integrated by their own clock; a pad lying
+// still learns its bias in a second; a slow steady turn is not taken for one; hand-sized noise eased toward nothing; a
+// stall counted as a short gap. Tuning unchecked against a real pad (the published IMU class).
+namespace {
+void gyro_feed(upgrades::gyro::Filter& f, uint64_t& t, int n, float gx, float gy, float gz, float jitter = 0.0f) {
+  const float g[3] = {0.0f, 9.81f, 0.0f};
+  for (int i = 0; i < n; ++i) {
+    const float j = (i % 2 ? jitter : -jitter);
+    const float r[3] = {gx + j, gy - j, gz + j};
+    f.accel(g);
+    f.gyro(t, r);
+    t += 5000000;  // 200 Hz
+  }
+}
+}  // namespace
+
+TEST(gyro_filter_integrates_by_its_clock_and_learns_the_bias) {
+  using upgrades::gyro::Filter;
+  float y = 0, p = 0;
+  // A pad on the table, its bias 0.01 / -0.02 rad/s with jitter: learned after a second.
+  Filter f;
+  uint64_t t = 1000000000ull;
+  gyro_feed(f, t, 260, -0.02f, 0.01f, 0.004f, 0.003f);
+  std::printf("  rest: calibrated %d, bias %.4f %.4f %.4f\n", f.calibrated(), f.bias()[0], f.bias()[1], f.bias()[2]);
+  EXPECT(f.calibrated() && std::fabs(f.bias()[1] - 0.01f) < 0.001f && std::fabs(f.bias()[0] + 0.02f) < 0.001f);
+  f.take(&y, &p);
+  // Then a turn left at 0.5 rad/s and up at 0.2 for one second: 0.5 and 0.2 rad, the bias taken off.
+  gyro_feed(f, t, 200, 0.2f - 0.02f, 0.5f + 0.01f, 0.004f);
+  EXPECT(f.take(&y, &p));
+  std::printf("  turn: yaw %.4f, pitch %.4f\n", y, p);
+  EXPECT(std::fabs(y - 0.5f) < 0.004f && std::fabs(p - 0.2f) < 0.004f);
+  // Taken: nothing left.
+  EXPECT(!f.take(&y, &p) && y == 0.0f && p == 0.0f);
+  // A slow steady turn (0.2 rad/s yaw, the accelerometer unchanged, as a turn about gravity) for two seconds: past
+  // max_bias, not learned; it all reaches the aim.
+  Filter slow;
+  uint64_t ts = 0;
+  gyro_feed(slow, ts, 400, 0.0f, 0.2f, 0.0f);
+  slow.take(&y, &p);
+  std::printf("  slow turn: calibrated %d, yaw %.4f\n", slow.calibrated(), y);
+  EXPECT(!slow.calibrated() && std::fabs(y - 0.4f) < 0.004f);
+  // Noise under 0.7 deg/s eased (r * |r| / noise): half the noise level gives half its rate.
+  EXPECT(std::fabs(upgrades::gyro::ease_noise(0.006f, 0.012f) - 0.003f) < 1e-6f);
+  EXPECT(upgrades::gyro::ease_noise(0.5f, 0.012f) == 0.5f && upgrades::gyro::ease_noise(-0.5f, 0.012f) == -0.5f);
+  // A stall: two samples two seconds apart at 0.5 rad/s count as 0.05 s, not 2.
+  Filter gap;
+  const float r[3] = {0.0f, 0.5f, 0.0f};
+  gap.gyro(0, r);
+  gap.gyro(2000000000ull, r);
+  gap.take(&y, &p);
+  EXPECT(std::fabs(y - 0.025f) < 1e-5f);
+}
+
+// MOUSE VECTOR (BT-61, issue #24; input.md section 16): a small diagonal, one axis nearly at its target. Eased per
+// axis, that axis snaps within 0.05 while the other still eases, so the aim leans to the long axis; as a vector the
+// pair eases together and keeps the target's direction. Off, and on the probes' path, the original's.
+TEST(fix_mouse_vector_keeps_a_small_diagonals_direction) {
+  const float tw = 0.003846f * 30 * -0.26f, p = 0.041667f * 30 * -0.16f;  // about -0.03 and -0.2
+  const float ease = 6.0f / 30;
+  for (const int32_t view : {0, 3}) {
+    const PreciseAim on = precise_aim(false, true, false, view, true, 0.003846f, 0.041667f);
+    const PreciseAim off = precise_aim(false, true, false, view, false, 0.003846f, 0.041667f);
+    const PreciseAim probe = precise_aim(false, false, false, view, true, 0.003846f, 0.041667f);
+    std::printf("  view %d: on %.4f, %.4f; off %.4f, %.4f; probe %.4f, %.4f\n", view, on.twist, on.pitch, off.twist,
+                off.pitch, probe.twist, probe.pitch);
+    EXPECT(std::fabs(on.twist - tw * ease) < 1e-6f && std::fabs(on.pitch - p * ease) < 1e-6f);  // the ratio kept
+    EXPECT(std::fabs(off.twist - tw) < 1e-6f && std::fabs(off.pitch - p * ease) < 1e-6f);       // twist snapped
+    EXPECT(probe.twist == off.twist && probe.pitch == off.pitch);                               // never on the probes
+  }
+  const PreciseAim look_on = precise_aim(false, true, false, 1, true, 0.003846f, 0.041667f);
+  const PreciseAim look_off = precise_aim(false, true, false, 1, false, 0.003846f, 0.041667f);
+  EXPECT(std::fabs(look_on.look_yaw - tw * 1.5f * ease) < 1e-6f && std::fabs(look_off.look_yaw - tw * 1.5f) < 1e-6f);
+  // A stick's twist and pitch: eased as before with the switch on.
+  const PreciseAim stick_on = precise_aim(false, true, true, 0, true), stick_off = precise_aim(false, true, true, 0, false);
+  EXPECT(stick_on.twist == stick_off.twist && stick_on.pitch == stick_off.pitch);
 }

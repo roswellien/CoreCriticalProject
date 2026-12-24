@@ -22,6 +22,12 @@ void flush() override {
         static_cast<std::uint32_t>(scene_.draws.size()));
     if (!local_active_)
       local_lights_attach(scene_);
+    // Ours (#1148): attach a pending GPU canopy update once to one immutable
+    // world scene packet so it dispatches exactly once for its intended step.
+    if (pending_canopy_update_.active && !scene_.hud && !scene_.frontend_canvas) {
+      scene_.canopy_update = pending_canopy_update_;
+      pending_canopy_update_ = {};
+    }
     CpuInterval interval(cpu_profile_ ? &render_ticks_ : nullptr);
     if (cpu_profile_)
         ++render_calls_;

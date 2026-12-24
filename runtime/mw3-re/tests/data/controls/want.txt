@@ -1,0 +1,443 @@
+reg 0 0 0 0 0
+reg 1 13e 0 0 0
+reg 2 cb d2 0 0
+reg 3 cd c9 0 0
+reg 4 c 0 0 0
+reg 5 d 0 0 0
+reg 6 2e 0 0 0
+reg 7 35 0 8 0
+reg 8 33 0 0 0
+reg 9 34 0 0 0
+reg a 0 0 0 0
+reg b 0 0 0 0
+reg c 0 0 80 0
+reg d c7 0 0 0
+reg e cf 0 0 0
+reg f d3 0 0 0
+reg 10 d1 0 0 0
+reg 11 d2 0 0 0
+reg 12 c9 0 0 0
+reg 13 0 0 0 0
+reg 14 2c 0 0 0
+reg 15 52 0 10 0
+reg 16 252 0 0 0
+reg 17 26 0 0 3
+reg 18 c8 11 0 0
+reg 19 d0 0 0 0
+reg 1a e 0 a 0
+reg 1b 2 0 0 0
+reg 1c 3 0 0 0
+reg 1d 4 0 0 0
+reg 1e 5 0 0 0
+reg 1f 6 0 0 0
+reg 20 7 0 0 0
+reg 21 8 0 0 0
+reg 22 9 0 0 0
+reg 23 a 0 0 0
+reg 24 b 0 0 0
+reg 25 21b 0 0 0
+reg 26 21a 0 0 0
+reg 27 1c 0 0 0
+reg 28 2b 0 5 0
+reg 29 0 0 0 0
+reg 2a 1b 0 4 0
+reg 2b 1a 0 0 0
+reg 2c 3b 0 0 0
+reg 2d 3c 0 0 0
+reg 2e 3d 0 0 0
+reg 2f 3e 0 0 0
+reg 30 3f 0 0 0
+reg 31 43b 0 0 0
+reg 32 43c 0 0 0
+reg 33 43d 0 0 0
+reg 34 43e 0 0 0
+reg 35 43f 0 0 0
+reg 36 31 0 0 0
+reg 37 431 0 0 0
+reg 38 231 0 0 0
+reg 39 9c 0 6 0
+reg 3a 1e 0 0 0
+reg 3b 425 0 0 0
+reg 3c 0 0 0 0
+reg 3d 1d 0 11 1
+reg 3e 0 0 0 0
+reg 3f 1f 0 0 0
+reg 40 18 0 0 0
+reg 41 21 0 0 0
+reg 42 0 0 0 0
+reg 43 58 0 0 0
+reg 44 22 0 0 0
+reg 45 0 0 0 0
+reg 46 12 0 c 0
+reg 47 11 0 0 0
+reg 48 10 0 0 0
+reg 49 14 0 0 0
+reg 4a 0 0 0 0
+reg 4b 211 0 0 0
+reg 4c 212 0 0 0
+reg 4d 412 0 0 0
+reg 4e 411 0 0 0
+reg 4f 57 0 0 0
+reg 50 0 0 0 0
+reg 51 43 0 0 0
+reg 52 42 0 0 0
+reg 53 0 0 0 0
+reg 54 40 0 0 0
+reg 55 41 0 0 0
+reg 56 44 0 0 0
+reg 57 457 0 0 0
+reg 58 257 0 0 0
+reg 59 48 0 0 0
+reg 5a 4c 0 0 0
+reg 5b 4b 0 0 0
+reg 5c 4d 0 0 0
+reg 5d 47 0 0 0
+reg 5e 49 0 0 0
+reg 5f 4f 0 0 0
+reg 60 51 0 0 0
+reg 61 2d 0 0 0
+reg 62 14b 0 0 0
+reg 63 14d 0 0 0
+reg 64 150 0 0 0
+reg 65 148 0 0 0
+reg 66 14c 0 0 0
+reg 67 153 430 0 0
+reg 68 13 0 0 0
+reg 69 113 0 0 0
+reg 6a 0 0 0 0
+reg 6b 23 0 0 0
+reg 6c 42f 0 0 0
+reg 6d 0 0 0 0
+reg 6e 0 0 0 0
+reg 6f 0 0 0 0
+reg 70 29 0 9 0
+reg 71 210 0 0 0
+reg 72 0 0 0 0
+reg 73 32 0 0 0
+reg 74 20 0 0 0
+reg 75 220 0 0 0
+reg 76 4a 0 0 0
+reg 77 37 0 0 0
+reg 78 0 0 0 0
+reg 79 0 0 0 0
+reg 7a 0 0 0 0
+reg 7b 0 0 0 0
+reg 7c 0 0 0 0
+reg 7d 0 0 0 0
+reg 7e 0 0 0 0
+reg 7f 0 0 0 0
+reg 80 0 0 0 0
+reg 81 0 0 0 0
+reg 82 0 0 0 0
+reg 83 0 0 0 0
+reg 84 0 0 0 0
+reg 85 0 0 0 0
+reg 86 0 0 0 0
+reg 87 0 0 0 0
+reg 88 0 0 0 0
+reg 89 0 0 0 0
+reg 8a 0 0 0 0
+reg 8b 0 0 0 0
+reg 8c 0 0 0 0
+reg 8d 0 0 0 0
+reg 8e 0 0 0 0
+reg 8f 0 0 0 0
+reg 90 0 0 0 0
+reg 91 0 0 0 0
+reg 92 0 0 0 0
+reg 93 0 0 0 0
+reg 94 0 0 0 0
+reg 95 0 0 0 0
+reg 96 0 0 0 0
+reg 97 0 0 0 0
+reg 98 0 0 0 0
+reg 99 0 0 0 0
+reg 9a 0 0 0 0
+reg 9b 0 0 0 0
+reg 9c 0 0 0 0
+reg 9d 0 0 0 0
+reg 9e 0 0 0 0
+reg 9f 0 0 0 0
+reg a0 0 0 0 0
+reg a1 0 0 0 0
+reg a2 0 0 0 0
+reg a3 0 0 0 0
+reg a4 0 0 0 0
+reg a5 413 22 0 0
+reg a6 0 0 0 0
+slot 0 0 0 0 0
+slot 1 0 0 0 0
+slot 2 cb d2 0 0
+slot 3 cd c9 0 0
+slot 4 c 0 0 0
+slot 5 d 0 0 0
+slot 6 2e 0 0 0
+slot 7 35 0 8 0
+slot 8 33 0 0 0
+slot 9 34 0 0 0
+slot a 0 0 0 0
+slot b 0 0 0 0
+slot c 0 0 80 0
+slot d c7 0 0 0
+slot e cf 0 0 0
+slot f d3 0 0 0
+slot 10 d1 0 0 0
+slot 11 d2 0 0 0
+slot 12 c9 0 0 0
+slot 13 0 0 0 0
+slot 14 2c 0 0 0
+slot 15 52 0 10 0
+slot 16 252 0 0 0
+slot 17 26 0 0 3
+slot 18 c8 11 0 0
+slot 19 d0 0 0 0
+slot 1a e 0 a 0
+slot 1b 2 0 0 0
+slot 1c 3 0 0 0
+slot 1d 4 0 0 0
+slot 1e 5 0 0 0
+slot 1f 6 0 0 0
+slot 20 7 0 0 0
+slot 21 8 0 0 0
+slot 22 9 0 0 0
+slot 23 a 0 0 0
+slot 24 b 0 0 0
+slot 25 21b 0 0 0
+slot 26 21a 0 0 0
+slot 27 1c 0 0 0
+slot 28 2b 0 5 0
+slot 29 0 0 0 0
+slot 2a 1b 0 4 0
+slot 2b 1a 0 0 0
+slot 2c 3b 0 0 0
+slot 2d 3c 0 0 0
+slot 2e 3d 0 0 0
+slot 2f 3e 0 0 0
+slot 30 3f 0 0 0
+slot 31 43b 0 0 0
+slot 32 43c 0 0 0
+slot 33 43d 0 0 0
+slot 34 43e 0 0 0
+slot 35 43f 0 0 0
+slot 36 31 0 0 0
+slot 37 431 0 0 0
+slot 38 231 0 0 0
+slot 39 9c 0 6 0
+slot 3a 1e 0 0 0
+slot 3b 425 0 0 0
+slot 3c 0 0 0 0
+slot 3d 1d 0 11 1
+slot 3e 0 0 0 0
+slot 3f 1f 0 0 0
+slot 40 18 0 0 0
+slot 41 21 0 0 0
+slot 42 0 0 0 0
+slot 43 58 0 0 0
+slot 44 22 0 0 0
+slot 45 0 0 0 0
+slot 46 12 0 c 0
+slot 47 11 0 0 0
+slot 48 10 0 0 0
+slot 49 14 0 0 0
+slot 4a 0 0 0 0
+slot 4b 211 0 0 0
+slot 4c 212 0 0 0
+slot 4d 412 0 0 0
+slot 4e 411 0 0 0
+slot 4f 57 0 0 0
+slot 50 0 0 0 0
+slot 51 43 0 0 0
+slot 52 42 0 0 0
+slot 53 0 0 0 0
+slot 54 40 0 0 0
+slot 55 41 0 0 0
+slot 56 44 0 0 0
+slot 57 457 0 0 0
+slot 58 257 0 0 0
+slot 59 48 0 0 0
+slot 5a 4c 0 0 0
+slot 5b 4b 0 0 0
+slot 5c 4d 0 0 0
+slot 5d 47 0 0 0
+slot 5e 49 0 0 0
+slot 5f 4f 0 0 0
+slot 60 51 0 0 0
+slot 61 2d 0 0 0
+slot 62 14b 0 0 0
+slot 63 14d 0 0 0
+slot 64 150 0 0 0
+slot 65 148 0 0 0
+slot 66 14c 0 0 0
+slot 67 153 430 0 0
+slot 68 13 0 0 0
+slot 69 113 0 0 0
+slot 6a 0 0 0 0
+slot 6b 23 0 0 0
+slot 6c 42f 0 0 0
+slot 6d 0 0 0 0
+slot 6e 0 0 0 0
+slot 6f 0 0 0 0
+slot 70 29 0 9 0
+slot 71 210 0 0 0
+slot 72 0 0 0 0
+slot 73 32 0 0 0
+slot 74 20 0 0 0
+slot 75 220 0 0 0
+slot 76 4a 0 0 0
+slot 77 37 0 0 0
+slot 78 0 0 0 0
+slot 79 0 0 0 0
+slot 7a 0 0 0 0
+slot 7b 0 0 0 0
+slot 7c 0 0 0 0
+slot 7d 0 0 0 0
+slot 7e 0 0 0 0
+slot 7f 0 0 0 0
+slot 80 0 0 0 0
+slot 81 0 0 0 0
+slot 82 0 0 0 0
+slot 83 0 0 0 0
+slot 84 0 0 0 0
+slot 85 0 0 0 0
+slot 86 0 0 0 0
+slot 87 0 0 0 0
+slot 88 0 0 0 0
+slot 89 0 0 0 0
+slot 8a 0 0 0 0
+slot 8b 0 0 0 0
+slot 8c 0 0 0 0
+slot 8d 0 0 0 0
+slot 8e 0 0 0 0
+slot 8f 0 0 0 0
+slot 90 0 0 0 0
+slot 91 0 0 0 0
+slot 92 0 0 0 0
+slot 93 0 0 0 0
+slot 94 0 0 0 0
+slot 95 0 0 0 0
+slot 96 0 0 0 0
+slot 97 0 0 0 0
+slot 98 0 0 0 0
+slot 99 0 0 0 0
+slot 9a 0 0 0 0
+slot 9b 0 0 0 0
+slot 9c 0 0 0 0
+slot 9d 0 0 0 0
+slot 9e 0 0 0 0
+slot 9f 0 0 0 0
+slot a0 0 0 0 0
+slot a1 0 0 0 0
+slot a2 0 0 0 0
+slot a3 0 0 0 0
+slot a4 0 0 0 0
+slot a5 413 22 0 0
+slot a6 0 0 0 0
+name CMD_ALPHASTRIKE 39
+name CMD_AMS_TOGGLE 3a
+name CMD_CENTER_LEGS 7
+name CMD_CENTER_TORSO 6
+name CMD_CHAT_ALL 77
+name CMD_CHAT_TEAM 76
+name CMD_COOLANTFLUSH 41
+name CMD_CROUCH 13
+name CMD_CYCLE_CAM 61
+name CMD_DAMAGE_TOGGLE 74
+name CMD_DIRECT_ATTACKT 54
+name CMD_DIRECT_AWAITCMD 57
+name CMD_DIRECT_AWAITCMDCANCEL 58
+name CMD_DIRECT_DEFENDT 55
+name CMD_DIRECT_FOLLOW 52
+name CMD_DIRECT_PAUSE 51
+name CMD_DIRECT_POCKET 4f
+name CMD_DIRECT_REFITT 56
+name CMD_EDAMAGE_TOGGLE 75
+name CMD_FIREMODE 28
+name CMD_FREELOOK 17
+name CMD_GETUP 44
+name CMD_HUD_TOGGLE 6b
+name CMD_JETTISON_AMMO 3b
+name CMD_JJ_BACKWARD e
+name CMD_JJ_FORWARD d
+name CMD_JJ_LEFT f
+name CMD_JJ_RIGHT 10
+name CMD_JJ_ROTLEFT 11
+name CMD_JJ_ROTRIGHT 12
+name CMD_JJ_UP c
+name CMD_LOOK_DOWN 65
+name CMD_LOOK_FRONT 66
+name CMD_LOOK_LEFT 62
+name CMD_LOOK_REAR 67
+name CMD_LOOK_RIGHT 63
+name CMD_LOOK_UP 64
+name CMD_MASC 6e
+name CMD_MCB_COMMAND 73
+name CMD_MESSAGE_TOGGLE 70
+name CMD_MISSION_COMPLETE 71
+name CMD_MOVETOWG_1 31
+name CMD_MOVETOWG_2 32
+name CMD_MOVETOWG_3 33
+name CMD_MOVETOWG_4 34
+name CMD_MOVETOWG_5 35
+name CMD_NAVPT_NEAR 38
+name CMD_NAVPT_NEXT 36
+name CMD_NAVPT_PREV 37
+name CMD_NEXT_WEAPON 27
+name CMD_OBJECTIVES 43
+name CMD_PITCH_DN 5
+name CMD_PITCH_UP 4
+name CMD_RADAR_MAP_TOGGLE a5
+name CMD_RADAR_RANGE 69
+name CMD_RADAR_TOGGLE 68
+name CMD_RETICULE_ZOOM 14
+name CMD_SHUTDOWN 3f
+name CMD_SHUT_OVER 40
+name CMD_TARGET_CLOSE_E 4c
+name CMD_TARGET_CLOSE_F 4b
+name CMD_TARGET_CURSOR 48
+name CMD_TARGET_HEAD 59
+name CMD_TARGET_LARM 5d
+name CMD_TARGET_LLEG 5f
+name CMD_TARGET_LTORSO 5b
+name CMD_TARGET_NEXT_E 46
+name CMD_TARGET_NEXT_F 47
+name CMD_TARGET_NONE 49
+name CMD_TARGET_PREV_E 4d
+name CMD_TARGET_PREV_F 4e
+name CMD_TARGET_RARM 5e
+name CMD_TARGET_RLEG 60
+name CMD_TARGET_RTORSO 5c
+name CMD_TARGET_TORSO 5a
+name CMD_THROTTLE0 24
+name CMD_THROTTLE1 1b
+name CMD_THROTTLE2 1c
+name CMD_THROTTLE3 1d
+name CMD_THROTTLE4 1e
+name CMD_THROTTLE5 1f
+name CMD_THROTTLE6 20
+name CMD_THROTTLE7 21
+name CMD_THROTTLE8 22
+name CMD_THROTTLE9 23
+name CMD_THROTTLE_DN 19
+name CMD_THROTTLE_REV 1a
+name CMD_THROTTLE_UP 18
+name CMD_TOGGLE_TMODE 16
+name CMD_TRIGGER1 3d
+name CMD_TURN_LEFT 2
+name CMD_TURN_RIGHT 3
+name CMD_TWIST_LEFT 8
+name CMD_TWIST_RIGHT 9
+name CMD_VMODE_TOGGLE 6c
+name CMD_WEPGRP_1 2c
+name CMD_WEPGRP_2 2d
+name CMD_WEPGRP_3 2e
+name CMD_WEPGRP_4 2f
+name CMD_WEPGRP_5 30
+name CMD_WEPGRP_NEXT 2a
+name CMD_WEPGRP_PREV 2b
+name CMD_WEP_NEXT 25
+name CMD_WEP_PREV 26
+name CMD_ZOOM_LOCK 15
+axis 7 -0.500000 0.500000 0.100000
+axis 9 1.250000 0.000000 0.000000
+axis 10 -1.000000 0.000000 0.020000
+axis 1 -1.000000 0.000000 0.000000

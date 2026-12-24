@@ -610,13 +610,14 @@ public:
 #endif
     initialize_renderer();
     if (assets.render_thread) {
-      worker_ = std::make_unique<RenderWorker>(8, staging::native_budget_bytes, [] {
+      constexpr std::size_t kMaxJobs = 16; // Room for one typical gameplay frame avoids producer blocking partway through the frame
+      worker_ = std::make_unique<RenderWorker>(kMaxJobs, staging::native_budget_bytes, [] {
         // Process only synchronous window messages, without consuming
         // input or reentering the game. DXGI may send one while waiting.
         cc_mw3_re::platform::pump_presentation_messages();
       });
       MW3_LOG(I,
-                   "Core Critical render worker: enabled (8 jobs, 1024 MiB)\n");
+                   "Core Critical render worker: enabled (%zu jobs, 1024 MiB)\n", kMaxJobs);
     }
     std::vector<zcls::ZbdSourceRequest> requests;
     const auto groups = ::platform::prepared::collect_material_target_sources(
@@ -1248,25 +1249,31 @@ public:
   // Ours (#997): the world rain, and the campaign table's rain for this mission.
   bool wants_world_rain() const override { return bridge_config_.world_rain; }
   bool wants_canopy_drops() const override { return bridge_config_.canopy_drops; }
+  bool wants_gpu_canopy_drops() const override { return bridge_config_.canopy_drops; }
   float campaign_rain_intensity() const override { return campaign_rain_intensity_; }
   // The world wets while it rains and dries after, on the game's clock: a
   // paused or frozen clock holds it, and the zoom view's second call in the
   // same frame adds nothing.
-  // Ours (#997): the water field on the cockpit glass, uploaded to one texture
-  // the glass polygon samples.
-  void canopy_field(const uint8_t *rgba, int width, int height) override {
-    if (!bridge_config_.canopy_drops || !rgba || width <= 0 || height <= 0)
+  // Ours (#1148): Vulkan simulates and rasterizes cockpit droplets on the GPU;
+  // CPU canopy_field pixel uploads are intentionally unused on this backend.
+  void canopy_field(const uint8_t * /*rgba*/, int /*width*/, int /*height*/) override {}
+  void canopy_update(const ::platform::Render3D::CanopyUpdate &update) override {
+    if (!bridge_config_.canopy_drops)
       return;
-    if (canopy_texture_ >= 0 && (canopy_width_ != width || canopy_height_ != height)) {
-      release_texture(canopy_texture_);
-      canopy_texture_ = -1;
+    VisualFloatScope float_scope;
+    auto next = mw34::world_rain::sanitize_canopy_update(update);
+    if (canopy_reset_pending_) {
+      next.reset = 1u;
+      canopy_reset_pending_ = false;
     }
-    if (canopy_texture_ < 0) {
-      canopy_texture_ = create_texture(width, height, rgba, 4);
-      canopy_width_ = width, canopy_height_ = height;
-    } else {
-      update_texture(canopy_texture_, width, height, rgba);
+    if (pending_canopy_update_.active) {
+      next.reset = (next.reset || pending_canopy_update_.reset) ? 1u : 0u;
+      if (!update.reset)
+        next.dt = std::min(mw34::world_rain::kCanopyMaxStepSeconds,
+                           pending_canopy_update_.dt + next.dt);
     }
+    next.active = true;
+    pending_canopy_update_ = next;
   }
   void world_rain_frame(float intensity, float seconds) override {
     if (!bridge_config_.world_rain)
@@ -2073,10 +2080,8 @@ public:
     world_puddles_ = 0.0f;
     wet_camera_valid_ = false;
     lightning_ = {};
-    if (canopy_texture_ >= 0) {
-      release_texture(canopy_texture_);
-      canopy_texture_ = -1;
-    }
+    pending_canopy_update_ = {};
+    canopy_reset_pending_ = true;
     rain_clock_valid_ = false;
     // Ours (#997): the campaign table's rain for an outdoor mission. The world
     // rain's own switch is the opt-in; Settings::weather_enabled is not used
@@ -2986,10 +2991,8 @@ public:
                         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)))
         return;
       const bool glass = !wet_pass && count > 0 && vertices[0].tu >= mw34::world_rain::kCanopyFieldU;
-      if (glass && canopy_texture_ < 0)
-        return;  // no field uploaded yet
-      if (glass)
-        rain.texture = canopy_texture_;
+      if (glass && !bridge_config_.canopy_drops)
+        return;
       // The pass lies far behind everything (so the transparent sort draws it
       // first) but covers every pixel: it does its own depth reading.
       if (wet_pass)
@@ -3016,8 +3019,10 @@ public:
         submitted = lit;
       }
       append_draw(primitive, submitted, count, rain, false);
-      if (glass && !scene_.order.empty() && !scene_.order.back().clear)
+      if (glass && !scene_.order.empty() && !scene_.order.back().clear) {
         scene_.draws.back().scene_color = true;
+        scene_.draws.back().canopy_glass = true;
+      }
       if (wet_pass && !scene_.order.empty() && !scene_.order.back().clear) {
         auto &pass = scene_.draws.back();
         // u 200 and up: the effects reflection, drawn last, adding the
@@ -3782,6 +3787,7 @@ private:
           previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
+          !previous.canopy_glass && !draw.canopy_glass &&
           previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
@@ -4223,6 +4229,8 @@ private:
     ++device_generation_;
     mission_targets_admitted_ = false;
     mission_targets_device_generation_ = 0;
+    pending_canopy_update_ = {};
+    canopy_reset_pending_ = true;
     renderer_ = std::make_unique<vk::Renderer>(
         vk::Renderer::ColorTarget::rgba8, std::move(source), quality_,
         !prepared_.empty() || geometry_mode_ != cc::geometry::Mode::legacy ||
@@ -5116,9 +5124,10 @@ private:
   // The main view's camera for the wet screen pass (world_rain_camera).
   std::array<float, 12> wet_camera_{};
   bool wet_camera_valid_ = false;
-  // Ours (#997): the cockpit glass's water field texture (-1 none yet).
-  int32_t canopy_texture_ = -1;
-  int canopy_width_ = 0, canopy_height_ = 0;
+  // Ours (#1148): pending GPU canopy droplet update attached once to the next
+  // non-HUD, non-canvas scene packet.
+  mw34::world_rain::CanopySceneUpdate pending_canopy_update_{};
+  bool canopy_reset_pending_ = true;
   float rain_clock_ = 0.0f;
   bool rain_clock_valid_ = false;
   bool display_hdr_ = false;
@@ -5697,6 +5706,21 @@ MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer) 
           backend.raster_height(),
           backend.target_generation(),
           backend.zoom_vram_stats().target_allocations};
+}
+CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  const auto probe = backend.probe_canopy_for_test();
+  return {probe.compute_dispatches,
+          backend.uploads,
+          probe.drop_count,
+          probe.field_width,
+          probe.field_height,
+          probe.render_width,
+          probe.render_height,
+          probe.bead_texels,
+          probe.film_texels,
+          probe.film_sum,
+          probe.device_local};
 }
 
 struct RigidCaptureTestAccess {

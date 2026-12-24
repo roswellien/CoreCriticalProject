@@ -1356,11 +1356,11 @@ def _vendored_components(native):
     """Code compiled into mw3.exe from the source tree, each as (name, version, {notice basename: path}).
 
     runtime/mw3-re/third_party (RmlUi among them: mw3 links it for the game's own find screen), and the shared
-    setup kit (extern/re-setup-kit, a submodule) with its own third_party and the launcher font it embeds in
+    setup kit (extern/re-kit, a submodule; upstream renamed it from re-setup-kit) with its own third_party and the launcher font it embeds in
     rekit_sdl. FreeType, which RmlUi draws with, comes from the --freetype prefix (_notice_inputs).
     """
     third_party = native / "third_party"
-    kit = native / "extern/re-setup-kit"
+    kit = native / "extern/re-kit"
     pl_mpeg_commit = "c871f2be022ece7ef4f64230b4fb8e1fb9eb6023"
     components = (
         ("pl_mpeg", pl_mpeg_commit, {"README.md": third_party / "pl_mpeg/README.md"}),
@@ -1369,7 +1369,7 @@ def _vendored_components(native):
         ("imgui", "1.93.0", {"LICENSE.txt": third_party / "imgui/LICENSE.txt"}),
         ("rmlui", "6.3", {"LICENSE.txt": third_party / "rmlui/LICENSE.txt",
                           "containers-LICENSE.txt": third_party / "rmlui/Include/RmlUi/Core/Containers/LICENSE.txt"}),
-        ("re-setup-kit", "observed-source", {"LICENSE": kit / "LICENSE"}),
+        ("re-kit", "observed-source", {"LICENSE": kit / "LICENSE"}),
         ("miniz", "3.0.2", {"LICENSE": kit / "third_party/miniz/LICENSE"}),
         ("monocypher", "4.0.2", {"LICENCE.md": kit / "third_party/monocypher/LICENCE.md"}),
         ("stb", "stb_truetype 1.28, stb_image 2.34", {"LICENSE": kit / "third_party/stb/LICENSE"}),

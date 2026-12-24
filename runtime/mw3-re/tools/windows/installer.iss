@@ -670,7 +670,7 @@ begin
   if not Result then Say('skipped a line of rebuild-files.sha256 that leaves its folder: ' + Rel);
 end;
 
-// Old installs no uninstaller points to (re-setup-kit docs/plan-old-installs.md; the kit's clear_old_installs at the
+// Old installs no uninstaller points to (re-kit docs/plan-old-installs.md; the kit's clear_old_installs at the
 // game's start is the same rule). A folder is cleared only when it is not this install's, not a registered
 // InstallLocation of either AppId, a real folder (never a link or junction), and holds Inno's unins000.dat or .exe: a
 // zip copy, our mark alone or the player's folder never qualifies. Only what we shipped there goes, each file only while

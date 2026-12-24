@@ -934,7 +934,7 @@ void material_cycle(Material& mat) {
                                  : "Material Cycle Pointer is NULL: flag is (FALSE)");
     return;
   }
-  const uint32_t frame = zcls::frames().frame;
+  const uint32_t frame = zcls::draw_frame();  // ours (BT-47): the flips under the fixed clock
   if (c->frame == frame) return;
   const int32_t at = crt::msvc_ftol(c->index);
   mat.texture = c->textures[at % static_cast<int32_t>(c->texture_count)];

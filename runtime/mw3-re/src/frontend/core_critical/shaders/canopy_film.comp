@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Film fade and reset pass for GPU cockpit canopy droplets (#1148).
+#include "canopy_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.field_w || y >= pc.field_h) return;
+
+    uint idx = y * pc.field_w + x;
+    if (pc.reset != 0u) {
+        film_buf.film[idx] = 0u;
+        if (x == 0u && y == 0u) {
+            scratch.count = 0u;
+            scratch.next_count = 0u;
+            scratch.cut_bin = 0u;
+            scratch.cut_allow = K_DROP_CAPACITY;
+            scratch.cut_taken = 0u;
+        }
+        return;
+    }
+
+    if (pc.dt > 0.0) {
+        float fade = exp(-pc.dt / K_FILM_LIFE);
+        float current = min(float(film_buf.film[idx]), K_FILM_FIXED_SCALE);
+        film_buf.film[idx] = uint(current * fade + 0.5);
+    }
+}
