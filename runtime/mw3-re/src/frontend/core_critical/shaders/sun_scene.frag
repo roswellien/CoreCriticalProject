@@ -240,8 +240,15 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
     float weatherDensity = clamp(
         max(sun.weather.x, 0.0) + max(sun.weather.z, 0.0) + max(sun.weatherFog.x, 0.0),
         0.0, 1.0);
-    float scatterGain = mix(0.015, 0.029, weatherDensity);
-    float scatterCap = mix(0.012, 0.035, weatherDensity);
+    // WorldZoom is also used by the HUD damage diagram, not only optical zoom,
+    // so restrict the enhanced beam curve to MainWorld (skyEye.w == 1) and keep
+    // the original dim haze curve for all auxiliary views (skyEye.w == 2).
+    bool mainWorld = sun.skyEye.w < 1.5;
+    float scatterGain = mainWorld ? mix(0.30, 0.48, weatherDensity)
+                                  : mix(0.015, 0.029, weatherDensity);
+    float scatterCap = mainWorld ? mix(0.18, 0.24, weatherDensity)
+                                 : mix(0.012, 0.035, weatherDensity);
+    float opticalDepthDivisor = mainWorld ? 3.5 : 2.0;
     vec3 scatter = vec3(0.0);
     const float beamLength = 28.0;
     const float coneSlope = 0.30;
@@ -286,7 +293,7 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
         }
         float opticalDepth = density * stride;
         if (opticalDepth > 0.0) {
-            float lampScatter = opticalDepth / (opticalDepth + 2.0);
+            float lampScatter = opticalDepth / (opticalDepth + opticalDepthDivisor);
             scatter += lamp.color.rgb * (lamp.color.w * lampScatter * scatterGain);
         }
     }
@@ -923,8 +930,8 @@ void shadeScene() {
         if (!pass) discard;
     }
 #if defined(MW34_EFFECT_LIGHTING) && !defined(MW3_HEADLIGHT_SURFACE_ONLY)
-    if (effects.params.w > effects.params.y && alpha >= 0.99 && sun.extra.w < 1.5 && sun.skyEye.w > 0.5 &&
-        sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
+    if (effects.params.w > effects.params.y && alpha >= 0.99 && sun.extra.w < 1.5 &&
+        sun.skyEye.w > 0.5 && sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
         float headroom = clamp(1.0 - max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
         if (headroom > 0.0) {
             rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition) * headroom;
