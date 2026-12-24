@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "gamez/zsound/zsnd.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
@@ -235,7 +236,8 @@ RoundWorld::~RoundWorld() { unload(); }
 WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   impl_->last_error.clear();
 
-  if (impl_->loaded || g_active_world != nullptr || mech3::app_if_any() != nullptr) {
+  if (impl_->loaded || g_active_world != nullptr || mech3::app_if_any() != nullptr ||
+      zsnd::state().open || zsnd::state().queue != nullptr) {
     impl_->last_error = "a dedicated round world or engine app is already active";
     return WorldResult::kAlreadyLoaded;
   }
@@ -307,6 +309,9 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   platform.sound = &impl_->sound;
   platform.files = &impl_->files;
 
+  // The native shutdown frees the queue but leaves the initialized flag set.
+  // Start a closed sound system as a fresh process would.
+  zsnd::state() = zsnd::State{};
   impl_->engine = std::make_unique<mech3::GameEngine>(platform, "mech3.exe -nofmv");
   impl_->engine->quiet = true;
   impl_->engine->may_ask = false;
@@ -320,12 +325,14 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
                 "engine aborted during startup: " + impl_->alert.last_message);
   }
 
-  if (!impl_->app->init_instance() || aborted()) {
+  // init_instance calls start_game and owns rollback if startup fails.
+  impl_->app_initialized = impl_->app->init_instance();
+  impl_->game_started = impl_->app_initialized;
+  if (!impl_->app_initialized || aborted() || !zsnd::state().queue) {
     return fail(WorldResult::kEngineInitFailed,
                 aborted() ? "Mech3App::init_instance aborted: " + impl_->alert.last_message
                           : "Mech3App::init_instance failed");
   }
-  impl_->app_initialized = true;
 
   impl_->multi_game = std::make_unique<mech3::MultiplayerGame>(nullptr);
   impl_->multi_game->x70 = 0x7fffffff;  // Unlimited kills, as in the stock lobby.
@@ -337,13 +344,6 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   launch.multi = impl_->multi_game.get();
   launch.auto_launch = false;
   impl_->engine->set_launch(launch);
-
-  if (!impl_->app->start_game(impl_->app->main_window()) || aborted()) {
-    return fail(WorldResult::kEngineInitFailed,
-                aborted() ? "Mech3App::start_game aborted: " + impl_->alert.last_message
-                          : "Mech3App::start_game failed");
-  }
-  impl_->game_started = true;
 
   if (!mech3::states().load.enter() || aborted()) {
     return fail(WorldResult::kMissionLoadFailed,
@@ -478,6 +478,11 @@ void RoundWorld::unload() {
   if (impl_->engine) {
     // The desktop destructor also saves the player's options. Release only
     // the headless services here, while their engine and mounts still exist.
+    if (zsnd::hooks().output == &impl_->sound) {
+      if (zsnd::state().queue || zsnd::state().open) impl_->engine->sound_shutdown();
+      zsnd::hooks() = zsnd::Hooks{};
+      zsnd::state() = zsnd::State{};
+    }
     impl_->engine->input_maps_free();
     impl_->engine->reader_shutdown();
     impl_->engine->settings_free();

@@ -8,6 +8,7 @@
 
 #include "check.h"
 #include "gamez/zreader/zreader.h"
+#include "gamez/zsound/zsnd.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/mech.h"
 #include "mech3/mech_build.h"
@@ -28,6 +29,9 @@ struct WorldHooks {
   }
 
   void check(bool loaded) const {
+    EXPECT((zsnd::state().queue != nullptr) == loaded);
+    EXPECT((zsnd::hooks().output != nullptr) == loaded);
+    EXPECT((zsnd::state().initialized != 0) == loaded);
     if (!loaded) EXPECT(!zrdr::state().archives_created);
     EXPECT((&mech3::veh_basic_hooks() != vehicles) == loaded);
     EXPECT((&mech3::tur::turret_hooks() != turrets) == loaded);
