@@ -2,6 +2,7 @@
 #include <csignal>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -9,6 +10,9 @@
 #include "mech3/mp_stock.h"
 #include "mech3/mp_version.h"
 #include "server/preflight.h"
+#ifdef MW3_DEDICATED_WORLD_DEV
+#include "server/world_check.h"
+#endif
 
 namespace {
 
@@ -101,6 +105,10 @@ struct ServerConfig {
   bool show_help = false;
   bool check_content = false;
   std::string check_content_dir;
+#ifdef MW3_DEDICATED_WORLD_DEV
+  bool world_check = false;
+  std::string world_check_root;
+#endif
 };
 
 bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error) {
@@ -130,6 +138,9 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
   bool bind_set = false;
   bool port_set = false;
   bool max_players_set = false;
+#ifdef MW3_DEDICATED_WORLD_DEV
+  bool world_check_set = false;
+#endif
 
   for (int i = 1; i < argc; i += 2) {
     const std::string_view option(argv[i]);
@@ -142,8 +153,11 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       return false;
     }
 
-    const bool is_known =
-        option == "--bind" || option == "--port" || option == "--max-players";
+    const bool is_known = option == "--bind" || option == "--port" || option == "--max-players"
+#ifdef MW3_DEDICATED_WORLD_DEV
+                          || option == "--world-check"
+#endif
+        ;
     if (!is_known) {
       *error = "Unknown option: " + std::string(option);
       return false;
@@ -190,7 +204,35 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       config->max_players = parsed_limit;
       max_players_set = true;
     }
+#ifdef MW3_DEDICATED_WORLD_DEV
+    else if (option == "--world-check") {
+      if (world_check_set) {
+        *error = "Duplicate option: --world-check";
+        return false;
+      }
+      if (value.empty()) {
+        *error = "Empty directory for option: --world-check";
+        return false;
+      }
+      config->world_check = true;
+      config->world_check_root = std::string(value);
+      world_check_set = true;
+    }
+#endif
   }
+
+#ifdef MW3_DEDICATED_WORLD_DEV
+  if (config->world_check) {
+    if (!bind_set || config->bind_ip != "127.0.0.1") {
+      *error = "--world-check requires explicit --bind 127.0.0.1";
+      return false;
+    }
+    if (!max_players_set || config->max_players != 2) {
+      *error = "--world-check requires explicit --max-players 2";
+      return false;
+    }
+  }
+#endif
 
   return true;
 }
@@ -216,6 +258,17 @@ int main(int argc, char* argv[]) {
     std::cout << mw3server::format_content_inspection_report(inspection) << std::flush;
     return inspection.complete ? 0 : 1;
   }
+
+#ifdef MW3_DEDICATED_WORLD_DEV
+  std::unique_ptr<mw3server::WorldCheckSupervisor> world_check;
+  if (config.world_check) {
+    world_check = mw3server::WorldCheckSupervisor::create(config.world_check_root, &error);
+    if (!world_check) {
+      std::cerr << error << "\n";
+      return 1;
+    }
+  }
+#endif
 
   // Ordinary hosting requires no local content root and reports simulation
   // unavailable (an unconfigured host has no evidence that files are missing).
@@ -257,6 +310,9 @@ int main(int argc, char* argv[]) {
 #ifdef SIGBREAK
   std::signal(SIGBREAK, handle_stop_signal);
 #endif
+#ifdef SIGPIPE
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
 
   std::cout << "Listening " << config.bind_ip << ":" << config.port << " 0/" << config.max_players
             << "\n"
@@ -282,8 +338,18 @@ int main(int argc, char* argv[]) {
         std::cout << "Players " << occupancy << "/" << config.max_players << "\n" << std::flush;
       }
     }
+#ifdef MW3_DEDICATED_WORLD_DEV
+    if (world_check && !world_check->tick(server, std::cout)) {
+      break;
+    }
+#endif
   }
 
+#ifdef MW3_DEDICATED_WORLD_DEV
+  if (world_check) {
+    world_check->shutdown();
+  }
+#endif
   server.close();
   return 0;
 }
