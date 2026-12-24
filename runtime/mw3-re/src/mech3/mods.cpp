@@ -363,6 +363,88 @@ std::vector<ModInfo> mods_found(const std::string& write_dir, std::vector<std::s
 }
 
 namespace {
+enum class LooseFileMatch { kMissing, kFound, kAmbiguous };
+
+bool ascii_iequals(const std::string &a, const std::string &b) {
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto low = [](char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+        };
+        if (low(a[i]) != low(b[i]))
+            return false;
+    }
+    return true;
+}
+
+bool safe_path_component(const std::string &part) {
+    if (part.empty() || part == "." || part == "..")
+        return false;
+    for (char c : part)
+        if (c == '/' || c == '\\' || c == ':' || c == '\0')
+            return false;
+    return true;
+}
+
+// Resolve one direct child of `parent` without following symlinks: exact match
+// first, else a unique ASCII case-insensitive match. Multiple case-insensitive
+// matches are rejected as ambiguous so lookup never depends on directory order.
+LooseFileMatch resolve_child_no_symlink(const fs::path &parent, const std::string &name,
+                                        bool want_directory, fs::path *out) {
+    if (!safe_path_component(name))
+        return LooseFileMatch::kMissing;
+    std::error_code ec;
+    const fs::path exact = parent / name;
+    const fs::file_status exact_status = fs::symlink_status(exact, ec);
+    if (!ec) {
+        const bool right_kind = want_directory ? fs::is_directory(exact_status)
+                                               : fs::is_regular_file(exact_status);
+        if (!right_kind)
+            return LooseFileMatch::kMissing;
+        if (out)
+            *out = exact;
+        return LooseFileMatch::kFound;
+    }
+    if (exact_status.type() != fs::file_type::not_found)
+        return LooseFileMatch::kMissing;
+
+    std::error_code dir_ec;
+    fs::path matched;
+    bool matched_right_kind = false;
+    size_t matches = 0;
+    for (fs::directory_iterator it(parent, dir_ec), end; !dir_ec && it != end;
+         it.increment(dir_ec)) {
+        const fs::path candidate = it->path();
+        if (!ascii_iequals(candidate.filename().string(), name))
+            continue;
+        ++matches;
+        if (matches > 1)
+            return LooseFileMatch::kAmbiguous;
+        std::error_code st_ec;
+        const fs::file_status cand_status = fs::symlink_status(candidate, st_ec);
+        matched = candidate;
+        matched_right_kind = !st_ec && (want_directory ? fs::is_directory(cand_status)
+                                                       : fs::is_regular_file(cand_status));
+    }
+    if (dir_ec || matches != 1 || !matched_right_kind)
+        return LooseFileMatch::kMissing;
+    if (out)
+        *out = matched;
+    return LooseFileMatch::kFound;
+}
+
+LooseFileMatch loose_regular_file(const fs::path &root, const std::vector<std::string> &subdirs,
+                                  const std::string &filename) {
+    fs::path dir = root;
+    for (const std::string &part : subdirs) {
+        const LooseFileMatch step = resolve_child_no_symlink(dir, part, true, &dir);
+        if (step != LooseFileMatch::kFound)
+            return step;
+    }
+    return resolve_child_no_symlink(dir, filename, false, nullptr);
+}
+
 // Whether the game would find `entry`: in the first of `roots` holding the
 // archive `rel` (a mod's before the install's), or as a loose file beside it
 // (`loose`, a reader file's). Ours: mechlib entries remain visible across sources.
@@ -370,10 +452,25 @@ bool archive_has(const std::vector<std::string>& roots, const std::string& rel, 
   std::error_code ec;
   const fs::path archive(rel);
   const std::string json = entry + ".json";  // mech3ax's, in a folder named as the archive or its zip (docs/modding.md)
+  std::vector<std::string> json_subdirs;
+  for (const fs::path &part : archive.parent_path())
+    if (!part.empty() && part != ".")
+      json_subdirs.push_back(part.string());
+  json_subdirs.push_back(archive.stem().string());
   for (const std::string& root : roots) {
-    if (loose && fs::is_regular_file(fs::path(root) / "zbd" / entry, ec)) return true;
+    if (loose) {
+      const LooseFileMatch loose_match = loose_regular_file(fs::path(root), {"zbd"}, entry);
+      if (loose_match == LooseFileMatch::kFound)
+        return true;
+      if (loose_match == LooseFileMatch::kAmbiguous)
+        return false;
+    }
     const fs::path dir = fs::path(root) / archive.parent_path();
-    if (fs::is_regular_file(dir / archive.stem() / json, ec)) return true;
+    const LooseFileMatch json_match = loose_regular_file(fs::path(root), json_subdirs, json);
+    if (json_match == LooseFileMatch::kFound)
+      return true;
+    if (json_match == LooseFileMatch::kAmbiguous)
+      return false;
     if (zutl_zip::Zip zip; fs::is_regular_file(dir / (archive.stem().string() + ".zip"), ec) &&
                            zip.open(dir / (archive.stem().string() + ".zip")))
       for (const zutl_zip::Zip::Entry& e : zip.entries)
@@ -1289,8 +1386,8 @@ std::vector<std::string> mod_check(const std::string& dir, const std::string& in
       row("mech " + r.name, miss + " (the mod's, else the install's)");
     else
       ++usable_rows, fx.mechs.push_back(r.name), out.push_back("mech " + r.name + ": ok, " + std::to_string(r.mass) + " t, the models of " + r.model +
-                    (fs::is_regular_file(fs::path(dir) / "zbd" / ("dfn_" + r.name + ".zrd"), ec) ? ", its zbd/dfn_" + r.name + ".zrd"
-                                                                                                  : ", its dfn_" + r.name + ".zrd from a reader archive"));
+                    (loose_regular_file(fs::path(dir), {"zbd"}, "dfn_" + r.name + ".zrd") == LooseFileMatch::kFound ? ", its zbd/dfn_" + r.name + ".zrd"
+                                                                                                                    : ", its dfn_" + r.name + ".zrd from a reader archive"));
   }
   for (const std::string& line : m.weapons) {
     ModWeapon r;

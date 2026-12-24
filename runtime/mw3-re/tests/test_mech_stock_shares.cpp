@@ -466,6 +466,41 @@ TEST(stock_shares_mixed_case_roster_resolves_icons) {
     EXPECT(fixture.test.image("ICON_ALPHA_GREEN") == 0x1f);
 }
 
+TEST(stock_shares_mixed_case_roster_rejects_ambiguous_loose_definition) {
+    StockShareTest fixture;
+    const fs::path lower_dfn = fixture.test.alpha / "zbd/dfn_alpha.zrd";
+    const fs::path upper_dfn = fixture.test.alpha / "zbd/dfn_ALPHA.zrd";
+    put(upper_dfn, "()");
+    std::error_code ec;
+    const bool case_insensitive = fs::equivalent(lower_dfn, upper_dfn, ec);
+    if (!ec && case_insensitive)
+        return;
+
+    put(fixture.test.alpha / "mod.txt",
+        "name=alpha\nmech=AlPhA tech=clan mass=70 class=heavy model=alpha\n");
+    zutl::mounts() = {};
+    zutl::set_write_dir(fixture.test.pack.write);
+    const auto log = mech3::mods_mount(fixture.test.pack.write, {"alpha", "beta"},
+                                       {fixture.test.stock.generic_string()});
+    EXPECT(contains(log, "no dfn_AlPhA.zrd in the reader archive"));
+    EXPECT(contains(log, "left out"));
+    EXPECT(mech3::mech_index("AlPhA") == -1);
+    EXPECT(mech3::mech_index("beta") == mech3::kFirstModMech);
+    EXPECT(mech3::mech_count() == mech3::kFirstModMech + 1);
+
+    // An exact regular loose file wins over other case variants in the same directory.
+    put(fixture.test.alpha / "zbd/dfn_AlPhA.zrd", "()");
+    zutl::mounts() = {};
+    zutl::set_write_dir(fixture.test.pack.write);
+    const auto exact_log = mech3::mods_mount(fixture.test.pack.write, {"alpha", "beta"},
+                                             {fixture.test.stock.generic_string()});
+    EXPECT(!contains(exact_log, "refused") && !contains(exact_log, "left out"));
+    EXPECT(mech3::mech_index("AlPhA") == mech3::kFirstModMech);
+    EXPECT(std::string(mech3::mech_name(mech3::kFirstModMech)) == "AlPhA");
+    EXPECT(mech3::mech_index("beta") == mech3::kFirstModMech + 1);
+    EXPECT(mech3::mech_count() == mech3::kFirstModMech + 2);
+}
+
 TEST(stock_shares_lost_icon_target_returns_null_without_refusal_output) {
     StockShareTest fixture;
     fixture.mount();
