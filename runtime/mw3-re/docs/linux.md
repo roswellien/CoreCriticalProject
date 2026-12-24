@@ -116,6 +116,37 @@ environment), and shows the box if the game ended by a signal. Checks must run
 the AppImage mounted, without `APPIMAGE_EXTRACT_AND_RUN`: unpacked, this never
 shows.
 
+### CoreCritical development packaging
+
+On Ubuntu 24.04 x86-64, from this directory after initializing the pinned
+`extern/re-setup-kit` submodule from the repository root:
+
+```sh
+bash tools/deps/build_deps.sh linux
+MW3_PKG_CORECRITICAL=1 sh tools/linux/make-appimage.sh build-deps/linux/prefix
+```
+
+This mode uses a separate build tree, `build-linux-corecritical-pkg`.
+It creates `dist/CoreCritical.AppImage` in that tree, with a source revision
+record and checksum. The image entry is `mw3`, not `mw3launcher`; `mw3import`
+is required. It uses the stock SDL renderer, disables upstream updates and does
+not offer upstream downloads of original media. The mode is selected by the
+build flag, not by the AppImage filename. This is a development package recipe,
+not a qualified release. On a first start, choose a mounted U.S. retail disc,
+ISO or CUE, then **Select 1.2 Patch** and select the official patch `.exe`.
+CoreCritical reads the executable as data; it never runs it. It verifies the
+complete base and patch locally, then publishes a new `install-retail-12`
+folder in the user data directory without replacing an earlier copy. A verified
+retail 1.2 install can instead be selected and used in place. For a new
+command-line install, use `--install-from DISC_OR_ISO --patch PATCH_EXE`.
+This preview doesn't accept prepacked archive installs or apply patch overlays.
+
+Run `python3 tests/test_linux_package.py` to check the staging rules with stubbed
+build tools. Run `python3 tests/test_linux_retail.py` (C++17 and libarchive
+development headers) to exercise the real native installer against authored
+fixtures. Neither check qualifies the AppImage libraries, an actual retail
+disc/patch, Ubuntu WSL2 GUI startup, or SteamOS gameplay.
+
 ## Checking
 
 - Under WSL2 (2026-10-31): `mw3tests` 262 tests, 0 failed; `mw3sdltests`
