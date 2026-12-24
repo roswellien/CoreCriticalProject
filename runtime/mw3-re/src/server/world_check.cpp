@@ -343,16 +343,30 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
 
   emit_idle_if_ready(out);
 
-  // 3. Poll bounded stdin commands without blocking ENet.
+  // Drain all complete lines already read. Never let excess commands become
+  // eligible after another service tick changes the roster or reaps a child.
+  // The reader bounds total work even while discarding a multi-tick burst.
   command_reader_.begin_tick();
-  for (int i = 0; i < PipeCommandReader::kMaxCommandsPerTick; ++i) {
+  int handled = 0;
+  for (;;) {
     const CommandPollResult cmd = command_reader_.poll();
     if (cmd == CommandPollResult::kNone) {
+      if (command_reader_.budget_exhausted()) {
+        draining_burst_ = true;
+      } else if (draining_burst_) {
+        draining_burst_ = false;
+        emit_line(out, "World Rejected command_limit");
+      }
       break;
     }
     if (cmd == CommandPollResult::kEof) {
       return false;
     }
+    if (draining_burst_ || handled >= PipeCommandReader::kMaxCommandsPerTick) {
+      draining_burst_ = true;
+      continue;
+    }
+    ++handled;
     if (cmd == CommandPollResult::kInvalid) {
       emit_line(out, "World Rejected invalid_command");
       continue;

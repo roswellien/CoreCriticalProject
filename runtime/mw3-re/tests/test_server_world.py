@@ -251,6 +251,12 @@ def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: P
                 id2 = parse_joined(p2.read_line())
                 assert id1 != id2 and srv.read_line() == "Players 2/2"
                 assert_full(peer_bin, port, "Charlie", work_dir)
+                # Reject surplus loads in one read and across the byte budget.
+                for count in (8, 200):
+                    srv.send("bad\n" * count + "load")
+                    for _ in range(8):
+                        assert srv.read_line() == "World Rejected invalid_command"
+                    assert srv.read_line() == "World Rejected command_limit"
                 last_gen = 0
                 for _ in range(2):
                     srv.send("load")

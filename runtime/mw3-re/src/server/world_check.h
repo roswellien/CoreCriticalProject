@@ -48,6 +48,7 @@ class PipeCommandReader {
   CommandPollResult poll();
 
   bool eof() const { return eof_; }
+  bool budget_exhausted() const { return tick_bytes_read_ >= kMaxBytesPerTick; }
 
  private:
   bool refill_buffer();
@@ -95,6 +96,7 @@ class WorldCheckSupervisor {
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
   bool awaiting_idle_ = false;
+  bool draining_burst_ = false;
 };
 
 }  // namespace mw3server
