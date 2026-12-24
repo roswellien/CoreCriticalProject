@@ -34,10 +34,37 @@ enum Kind : uint8_t {
   kKick = 13,     // the host -> a player: leave
   kRefused = 14,           // host -> joiner: another protocol, or full
   kDesc = 15,              // host -> the others: the session's description changed (SetSessionDesc)
-  kDedicatedWelcome = 16,  // dedicated host -> opted-in joiner: validated session + roster
-  kDedicatedRoster = 17,   // dedicated host -> admitted clients: full ordered roster snapshot
+  kDedicatedWelcome = 16,      // dedicated host -> opted-in joiner: validated session + roster
+  kDedicatedRoster = 17,       // dedicated host -> admitted clients: full ordered roster snapshot
+  kDedicatedMatchQuery = 18,   // admitted client -> dedicated host: [18, version=1, requested=1]
+  kDedicatedMatchAnswer = 19,  // dedicated host -> admitted client: [19, version=1, supported=0, reason]
 };
 constexpr uint32_t kProtocol = 2;  // 2: the search's answer carries the user words
+
+znet::MatchAvailabilityReason sanitize_host_match_reason(znet::MatchAvailabilityReason reason) {
+  switch (reason) {
+    case znet::MatchAvailabilityReason::kMissingInputs:
+    case znet::MatchAvailabilityReason::kIncompatibleProtocol:
+    case znet::MatchAvailabilityReason::kSimulationUnavailable:
+      return reason;
+    case znet::MatchAvailabilityReason::kUnknown:
+      break;
+  }
+  return znet::MatchAvailabilityReason::kSimulationUnavailable;
+}
+
+bool parse_match_availability_reason(uint8_t wire_code, znet::MatchAvailabilityReason* out) {
+  switch (static_cast<znet::MatchAvailabilityReason>(wire_code)) {
+    case znet::MatchAvailabilityReason::kMissingInputs:
+    case znet::MatchAvailabilityReason::kIncompatibleProtocol:
+    case znet::MatchAvailabilityReason::kSimulationUnavailable:
+      *out = static_cast<znet::MatchAvailabilityReason>(wire_code);
+      return true;
+    case znet::MatchAvailabilityReason::kUnknown:
+      break;
+  }
+  return false;
+}
 
 // Little-endian fields by offset (section 3: no structs on the wire).
 struct Writer {
@@ -209,6 +236,8 @@ struct EnetTransport::Impl {
   ENetPeer* to_host = nullptr;
   bool welcomed = false, refused = false, server_closing = false;
   uint32_t given_id = 0;
+  bool match_query_sent = false;
+  znet::MatchAvailability match_availability;
   std::mt19937 rng{1999};
   // The LAN's answer while hosting, and the game list's search.
   ENetSocket lan = ENET_SOCKET_NULL;
@@ -397,6 +426,8 @@ void EnetTransport::Impl::reset_client_session(bool keep_refusal) {
   opened = hosting = false;
   welcomed = refused = server_closing = false;
   local_id = host_id = given_id = 0;
+  match_query_sent = false;
+  match_availability = znet::MatchAvailability{};
   session_mode = znet::SessionMode::kLegacyPeerHost;
   last_refusal = saved_refusal;
 }
@@ -470,6 +501,8 @@ bool EnetTransport::host(const znet::SessionDesc& d) {
   m.last_refusal = znet::RefusalReason::kNone;
   m.welcomed = m.refused = m.server_closing = false;
   m.local_id = m.host_id = m.given_id = 0;
+  m.match_query_sent = false;
+  m.match_availability = znet::MatchAvailability{};
   m.to_host = nullptr;
   m.opened = m.hosting = true;
   m.desc = d;
@@ -486,6 +519,8 @@ bool EnetTransport::host_dedicated(const znet::SessionDesc& d) {
   m.last_refusal = znet::RefusalReason::kNone;
   m.welcomed = m.refused = m.server_closing = false;
   m.local_id = m.host_id = m.given_id = 0;
+  m.match_query_sent = false;
+  m.match_availability = znet::MatchAvailability{};
   m.to_host = nullptr;
   if (!m.dedicated.open(d, m.o.dedicated_pending_timeout_ms)) return false;
   m.opened = m.hosting = true;
@@ -552,8 +587,18 @@ uint32_t EnetTransport::create_player(const std::string& s, const std::string& l
       return 0;
     }
     m.local_id = m.given_id;
-    // Linked to each other player in legacy mesh mode; dedicated clients never form a mesh.
-    if (!m.is_dedicated_client()) {
+    // Linked to each other player in legacy mesh mode; dedicated clients never form a mesh
+    // and send one post-admission match availability query on reliable channel 0.
+    if (m.is_dedicated_client()) {
+      m.match_query_sent = true;
+      m.match_availability = znet::MatchAvailability{};
+      Writer query;
+      query.u8(kDedicatedMatchQuery);
+      query.u8(kDedicatedMatchQueryVersion);
+      query.u8(kDedicatedMatchProtocolVersion);
+      m.put(m.to_host, 0, query.b);
+      enet_host_flush(m.host);
+    } else {
       for (auto& [id, pl] : m.players)
         if (id != m.local_id && !pl.link) pl.link = enet_host_connect(m.host, &pl.address, 2, 0);
     }
@@ -576,6 +621,10 @@ znet::SessionMode EnetTransport::session_mode() const { return impl_->session_mo
 
 znet::RefusalReason EnetTransport::last_refusal() const { return impl_->last_refusal; }
 
+znet::MatchAvailability EnetTransport::match_availability() const {
+  return impl_->is_dedicated_client() ? impl_->match_availability : znet::MatchAvailability{};
+}
+
 void EnetTransport::close() {
   Impl& m = *impl_;
   if (!m.host) return;
@@ -593,6 +642,8 @@ void EnetTransport::close() {
   m.session_mode = znet::SessionMode::kLegacyPeerHost;
   m.last_refusal = znet::RefusalReason::kNone;
   m.local_id = m.host_id = m.given_id = 0;
+  m.match_query_sent = false;
+  m.match_availability = znet::MatchAvailability{};
   m.to_host = nullptr;
   if (m.lan != ENET_SOCKET_NULL) enet_socket_destroy(m.lan);
   m.lan = ENET_SOCKET_NULL;
@@ -851,6 +902,25 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
     event(e);
     return;
   }
+  if (kind == kDedicatedMatchQuery) {
+    if (n != 3) return;
+    const uint8_t version = r.u8();
+    const uint8_t requested_protocol = r.u8();
+    if (r.bad || r.remaining() != 0) return;
+    if (version != kDedicatedMatchQueryVersion) return;
+    if (!dedicated.on_match_query(from)) return;
+    const znet::MatchAvailabilityReason answer_reason =
+        (requested_protocol != kDedicatedMatchProtocolVersion)
+            ? znet::MatchAvailabilityReason::kIncompatibleProtocol
+            : sanitize_host_match_reason(o.dedicated_match_reason);
+    Writer w;
+    w.u8(kDedicatedMatchAnswer);
+    w.u8(kDedicatedMatchQueryVersion);
+    w.u8(0);  // supported match protocol: 0 means unsupported
+    w.u8(static_cast<uint8_t>(answer_reason));
+    put(from, 0, w.b);
+    return;
+  }
 }
 
 void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t channel,
@@ -893,6 +963,22 @@ void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t chan
       if (r.bad || r.remaining() != 0) return;
       if (!validate_dedicated_roster(next_roster, desc.max_players)) return;
       apply_dedicated_roster(next_roster);
+      return;
+    }
+    case kDedicatedMatchAnswer: {
+      if (local_id == 0 || !match_query_sent || match_availability.answered) return;
+      if (n != 4) return;
+      const uint8_t version = r.u8();
+      const uint8_t supported_protocol = r.u8();
+      const uint8_t reason_byte = r.u8();
+      if (r.bad || r.remaining() != 0) return;
+      if (version != kDedicatedMatchQueryVersion) return;
+      if (supported_protocol != 0) return;
+      znet::MatchAvailabilityReason reason = znet::MatchAvailabilityReason::kUnknown;
+      if (!parse_match_availability_reason(reason_byte, &reason)) return;
+      match_availability.answered = true;
+      match_availability.supported_protocol = 0;
+      match_availability.reason = reason;
       return;
     }
     default:

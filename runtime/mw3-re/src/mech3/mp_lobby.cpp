@@ -1,4 +1,5 @@
 #include "mech3/mp_lobby.h"
+#include "mech3/mp_stock.h"
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/mods/mp_mods.h"
 #include "mech3/mission.h"
@@ -37,6 +38,53 @@ constexpr uint32_t kUpgradesMark = 0x52475055;  // "UPGR": after it, the Upgrade
 constexpr uint32_t kSkinSelectionMark = 0x314e4b53u;  // SKN1, per-mech appearance
 LobbyScreen* g_lobby = nullptr;  // [0x006099d4]
 int32_t g_order_next = 1;        // [0x005e7920]
+
+struct DedicatedStatusState {
+  const LobbyScreen* screen = nullptr;
+  bool shown = false;
+  znet::MatchAvailability last{};
+};
+DedicatedStatusState g_dedicated_status;
+
+const char* dedicated_status_text(const znet::MatchAvailability& avail) {
+  if (!avail.answered) {
+    return "Lobby only. Status unknown.";
+  }
+  switch (avail.reason) {
+    case znet::MatchAvailabilityReason::kMissingInputs:
+      return "Lobby only. Server files missing.";
+    case znet::MatchAvailabilityReason::kIncompatibleProtocol:
+      return "Lobby only. Protocol mismatch.";
+    case znet::MatchAvailabilityReason::kSimulationUnavailable:
+      return "Lobby only. No match simulation.";
+    case znet::MatchAvailabilityReason::kUnknown:
+      break;
+  }
+  return "Lobby only. Status unknown.";
+}
+
+void clear_dedicated_status(LobbyScreen& lobby) {
+  g_dedicated_status = DedicatedStatusState{};
+  // clear_log resets history but advances the text box past previously drawn lines.
+  lobby.chat_log.clear();
+  lobby.chat_log.clear_log();
+}
+
+void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
+  if (!znet::is_dedicated_session()) return;
+  const znet::MatchAvailability current = znet::dedicated_match_availability();
+  const bool same_screen = g_dedicated_status.screen == &lobby;
+  const bool unchanged = same_screen && g_dedicated_status.shown &&
+                         g_dedicated_status.last.answered == current.answered &&
+                         g_dedicated_status.last.supported_protocol == current.supported_protocol &&
+                         g_dedicated_status.last.reason == current.reason;
+  if (!force && unchanged) return;
+  clear_dedicated_status(lobby);
+  lobby.chat_log.add(dedicated_status_text(current));
+  g_dedicated_status.screen = &lobby;
+  g_dedicated_status.shown = true;
+  g_dedicated_status.last = current;
+}
 
 void set_labels(ztwod::Control& c, const char* text) {  // 0x00495240
   for (std::vector<ztwod::Text*>* l : {&c.activate_labels, &c.disable_labels, &c.rollover_labels, &c.labels})
@@ -106,6 +154,7 @@ void handle_session_lost(LobbyScreen& lobby) {
   lobby.players_list.empty();
   lobby.teams_list.empty();
   lobby.chat_edit.set_focus(0);
+  clear_dedicated_status(lobby);
   restore_lobby_controls(lobby);
   znet::close_session();
   lobby.cursor_obj.erase();
@@ -361,6 +410,7 @@ LobbyScreen::LobbyScreen(Engine& e, Handle s)
 // Mech3.exe 1.2 @ 0x00496b90
 LobbyScreen::~LobbyScreen() {
   if (handlers_on_) handlers(false);
+  if (g_dedicated_status.screen == this) g_dedicated_status = DedicatedStatusState{};
   if (g_lobby == this) g_lobby = nullptr;
 }
 
@@ -391,7 +441,7 @@ void LobbyScreen::enter() {
     locked = 0, all_ready = 0, start_pending = 0;
     teams_list.empty();
     players_list.empty();
-    chat_log.clear_log();
+    clear_dedicated_status(*this);
     chat_edit.set_text("");
     apply_dedicated_controls(*this);
     g_lobby_dirty = 1;
@@ -400,8 +450,10 @@ void LobbyScreen::enter() {
     znet::enum_players();
     refresh_lists();
     refresh_buttons();
+    refresh_dedicated_status(*this, true);
     return;
   }
+  g_dedicated_status = DedicatedStatusState{};
   scores(true);
   std::vector<uint32_t> data(5, 0);  // 0x0046dd90(1, 0x14)
   data[0] = 1;
@@ -417,9 +469,9 @@ void LobbyScreen::enter() {
       }
   worlds.clear_items();
   worlds.add_item(e.message(0xfdf), 0);  // "UNAVAILABLE"
-  worlds.add_item(e.message(0x320), 0x100);  // the shipped eight: (number << 8) | folder
-  static const int32_t kShipped[7][2] = {{0, 2}, {1, 1}, {1, 2}, {2, 1}, {2, 2}, {3, 1}, {3, 2}};
-  for (int32_t i = 0; i < 7; ++i) worlds.add_item(e.message(0x321 + i), kShipped[i][1] << 8 | kShipped[i][0]);
+  for (const StockMpMap& stock : kStockMpMaps) {
+    worlds.add_item(e.message(stock.message_id), stock.world_key);
+  }
   // The add-on worlds (readermp3 on): each folder's numbered readers, named
   // by their mpinfo.zrd's db_name, recorded in the data. Ours: on past the
   // exe's six to the mods' worlds (9 on), t1, lab and dev1/dev2 still left out;
@@ -483,15 +535,18 @@ void LobbyScreen::enter() {
   const int32_t unit = team ? 2 : 1;
   kills_list.clear_items();
   kills_list.add_item(unit < 2 ? e.message(0x2b1) : zutl::format_message_f(0x2b2, unit).c_str(), unit);
-  for (int32_t m : {5, 10, 20, 40}) kills_list.add_item(zutl::format_message_f(0x2b2, unit * m).c_str(), unit * m);
-  kills_list.add_item(e.message(0x2b5), 100);
+  for (int32_t m : kStockKillsLimits) {
+    if (m == 1 || m == kStockUnlimitedLimit) continue;
+    kills_list.add_item(zutl::format_message_f(0x2b2, unit * m).c_str(), unit * m);
+  }
+  kills_list.add_item(e.message(0x2b5), kStockUnlimitedLimit);
   kills_list.select_value(5);
   time_list.clear_items();
-  static const int32_t kMinutes[4] = {5, 10, 20, 30};
-  for (int32_t i = 0; i < 4; ++i) time_list.add_item(e.message(0x2b6 + i), kMinutes[i]);
-  time_list.add_item(e.message(0x2ba), 100);
+  for (size_t i = 0; i < kStockTimeLimitsMinutes.size(); ++i)
+    time_list.add_item(e.message(0x2b6 + static_cast<int32_t>(i)), kStockTimeLimitsMinutes[i]);
   weight_list.clear_items();
-  for (int32_t t = 30; t < 0x69; t += 5) weight_list.add_item(zutl::format_message_f(0x2bb, t).c_str(), t);
+  for (int32_t t = kStockWeightMinTons; t <= kStockWeightMaxTons; t += kStockWeightStepTons)
+    weight_list.add_item(zutl::format_message_f(0x2bb, t).c_str(), t);
   weight_list.select_value(0x37);
   if (worlds.select_value(game->world()) == -1) {
     worlds.select(0);  // both, as the exe: BEACHHEAD in the end
@@ -557,6 +612,7 @@ void LobbyScreen::update(float dt) {
       refresh_buttons();
       g_lobby_dirty = 0;
     }
+    refresh_dedicated_status(*this);
     if ((reach_timer -= dt) <= 0.0f) {
       show_reach();
       reach_timer = 0.5f;
@@ -614,9 +670,19 @@ void LobbyScreen::update(float dt) {
 void LobbyScreen::on_button(int32_t id, int32_t a, int32_t b) {
   (void)a, (void)b;
   Engine& e = engine();
-  if (id != 1 && dedicated_lobby()) return;
+  if (id != 1 && dedicated_lobby()) {
+    if (id == 0 || id == 0x15) {
+      start_pending = 0;
+      ready_box.set_checked(0);
+      set_enabled(start_btn, 0);
+      set_enabled(ready_box, 0);
+      refresh_dedicated_status(*this, true);
+    }
+    return;
+  }
   switch (id) {
     case 1:  // CANCEL: the handlers off, back, the network off, the records gone
+      clear_dedicated_status(*this);
       restore_lobby_controls(*this);
       handlers(false);
       e.pop_state(1);
@@ -1222,6 +1288,10 @@ NetLobbyAccess net_lobby_access() {
 void LobbyScreen::start() {
   if (dedicated_lobby()) {
     start_pending = 0;
+    ready_box.set_checked(0);
+    set_enabled(start_btn, 0);
+    set_enabled(ready_box, 0);
+    refresh_dedicated_status(*this, true);
     return;
   }
   Engine& e = engine();
@@ -1286,7 +1356,13 @@ void LobbyScreen::start() {
 // Mech3.exe 1.2 @ 0x0049bcb0: the host's places for its players; then our
 // start. FIX (A): only the host's, whole (the exe took any player's).
 void LobbyScreen::on_start(uint32_t from, const uint8_t* msg, size_t size) {
-  if (dedicated_lobby()) return;
+  if (dedicated_lobby()) {
+    if (g_lobby) {
+      g_lobby->start_pending = 0;
+      refresh_dedicated_status(*g_lobby, true);
+    }
+    return;
+  }
   LobbyScreen* l = g_lobby;
   if (!l || !l->game || size < 0x24 || from != znet::session().host_id || znet::is_host()) return;
   uint32_t extension = 0;
@@ -1326,7 +1402,10 @@ void LobbyScreen::on_scores(uint32_t, const uint8_t* msg, size_t size) {
 // with the skin as the exception, which never answers one) is dead.
 void LobbyScreen::ready() {
   if (dedicated_lobby()) {
+    start_pending = 0;
     ready_box.set_checked(0);
+    set_enabled(ready_box, 0);
+    refresh_dedicated_status(*this, true);
     return;
   }
   if (!game) return;
@@ -1503,7 +1582,12 @@ void ChatScroll::on_left_up() { up ? log->scroll_up() : log->scroll_down(); }
 
 // Mech3.exe 1.2 @ 0x00499880
 void ChatBar::on_return() {
-  if (!screen || dedicated_lobby()) return;
+  if (!screen) return;
+  if (dedicated_lobby()) {
+    screen->start_pending = 0;
+    refresh_dedicated_status(*screen, true);
+    return;
+  }
   if (multiplayer_team_play() && screen->chat_team.checked) screen->on_button(3, 0, 0);
   else screen->on_button(2, 0, 0);
 }

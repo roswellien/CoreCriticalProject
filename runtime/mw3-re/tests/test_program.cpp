@@ -95,6 +95,8 @@
 #include "mech3/app_mech.h"
 #include "mech3/arena.h"
 #include "mech3/arena_log.h"
+#include "mech3/arena_setup.h"
+#include "mech3/mp_stock.h"
 #include "program_harness.h"
 #include "mech3/controls_cfg.h"
 #include "mech3/mech_objective.h"
@@ -8067,6 +8069,43 @@ TEST(net_lobby_screen_headless) {
   mech3::options() = mech3::Options{};
 }
 
+TEST(server_preflight_stock_maps_match_mounted_install) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zrdr::close_archives(true);
+
+  int verified_maps = 0;
+  for (const mech3::StockMpMap& entry : mech3::kStockMpMaps) {
+    const char* dir = mech3::mission_dir(entry.folder_index);
+    EXPECT(dir != nullptr && std::strcmp(dir, entry.folder) == 0);
+    EXPECT(entry.world_key == ((entry.map_number << 8) | entry.folder_index));
+
+    const std::string expected_reader =
+        mech3::arena::reader_path(entry.folder, "mp" + std::to_string(entry.map_number));
+    EXPECT(expected_reader == std::string("zbd\\") + entry.folder + "\\" + entry.reader_file);
+
+    mech3::arena::AivTree tree;
+    const bool read_ok = tree.read(expected_reader);
+    EXPECT(read_ok);
+    if (!read_ok) continue;
+
+    bool all_spawns = true;
+    for (int spot = 0; spot < mech3::arena::kSpawnSpots; ++spot) {
+      const std::string name = "remote_" + std::to_string(spot);
+      if (tree.find(name.c_str()) == nullptr) {
+        all_spawns = false;
+        break;
+      }
+    }
+    EXPECT(all_spawns);
+    if (all_spawns) ++verified_maps;
+  }
+  EXPECT(verified_maps == static_cast<int>(mech3::kStockMpMapCount));
+  zrdr::close_archives(true);
+}
+
 TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
   if (!have_game()) return;
   struct FakeDedicatedTransport : znet::Transport {
@@ -8081,6 +8120,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     znet::RefusalReason create_refusal = znet::RefusalReason::kNone;
     znet::SessionMode mode = znet::SessionMode::kLegacyPeerHost;
     znet::RefusalReason refusal = znet::RefusalReason::kNone;
+    znet::MatchAvailability availability;
     uint32_t next_id = 2;
     uint32_t local_id = 0;
     int send_calls = 0;
@@ -8103,6 +8143,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
       local_id = 0;
       mode = znet::SessionMode::kLegacyPeerHost;
       refusal = znet::RefusalReason::kDisconnected;
+      availability = znet::MatchAvailability{};
       znet::SystemEvent e;
       e.kind = znet::kSysSessionLost;
       push_event(e);
@@ -8141,6 +8182,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
       local_id = 0;
       mode = znet::SessionMode::kLegacyPeerHost;
       refusal = znet::RefusalReason::kNone;
+      availability = znet::MatchAvailability{};
       inbox.clear();
     }
     bool send(uint32_t, const void*, size_t, bool, uint32_t*) override {
@@ -8156,6 +8198,9 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     bool is_host(uint32_t) const override { return false; }
     znet::SessionMode session_mode() const override { return mode; }
     znet::RefusalReason last_refusal() const override { return refusal; }
+    znet::MatchAvailability match_availability() const override {
+      return opened ? availability : znet::MatchAvailability{};
+    }
     uint32_t create_group(const std::string&) override {
       ++create_group_calls;
       return 0;
@@ -8282,6 +8327,42 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     EXPECT(l->cancel_btn.enabled != 0);
     EXPECT(l->start_btn.enabled == 0 && l->mechlab_btn.enabled == 0 && l->lock_btn.enabled == 0 &&
            l->ready_box.enabled == 0 && l->chat_edit.enabled == 0 && l->new_team_btn.enabled == 0);
+    auto expect_visible_status = [&](const char* expected) {
+      int visible = 0;
+      auto& lines = l->chat_log.lines;
+      for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].flags & ztwod::kHidden) continue;
+        const char* text = lines[i].rendered_text();
+        if (!text || !*text || std::strcmp(text, "   ") == 0) continue;
+        ++visible;
+        EXPECT(expected && std::strcmp(text, expected) == 0);
+      }
+      EXPECT(visible == (expected ? 1 : 0));
+    };
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Status unknown.") != std::string::npos);
+    expect_visible_status("Lobby only. Status unknown.");
+
+    // Delayed server match availability answers refresh the single status line without a roster change.
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kMissingInputs};
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Server files missing.") != std::string::npos);
+    expect_visible_status("Lobby only. Server files missing.");
+    EXPECT(l->players_list.item_count() == 2);
+
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kIncompatibleProtocol};
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Protocol mismatch.") !=
+           std::string::npos);
+    expect_visible_status("Lobby only. Protocol mismatch.");
+
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kSimulationUnavailable};
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. No match simulation.") != std::string::npos);
+    expect_visible_status("Lobby only. No match simulation.");
 
     // 5. Arrival and departure update the roster cleanly.
     fake.roster.push_back({3, "Charlie", "Charlie"});
@@ -8312,10 +8393,12 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
       EXPECT(std::string(l->players_list.items[1]->text) == "Charlie");
     }
 
-    // 6. All non-exit actions (UI, keyboard, inbound messages) are disabled.
+    // 6. All non-exit actions (UI, direct handlers, keyboard, inbound messages) stay blocked and explain refusal.
     for (int32_t btn : {0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xb, 0xc, 0xd, 0x15, 0x16, 0x17}) {
       l->on_button(btn, 0, 0);
     }
+    l->ready();
+    l->start();
     l->chat_edit.set_text("ignored");
     l->chat_edit.on_return();
     const uint8_t msg_host[4] = {0x0d, 0, 4, 0};
@@ -8329,10 +8412,14 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     l->update(0.1f);
     EXPECT(fake.send_calls == 0 && fake.set_data_calls == 0 && fake.create_group_calls == 0 &&
            fake.set_session_desc_calls == 0);
-    EXPECT(l->start_pending == 0 && l->locked == 0 && l->chat_log.history.size() == 1);
+    EXPECT(l->start_pending == 0 && l->locked == 0 && l->ready_box.checked == 0);
+    EXPECT(l->start_btn.enabled == 0 && l->ready_box.enabled == 0);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. No match simulation.") != std::string::npos);
+    expect_visible_status("Lobby only. No match simulation.");
     EXPECT(!znet::is_host() && znet::session().host_id == 0);
 
-    // 7. Server loss: marked during poll, handled once in update, returns to page 1 with working transport.
+    // 7. Server loss: marked during poll, handled once in update, clears status, returns to page 1.
     boxes.clear();
     fake.simulate_server_loss();
     znet::poll(-1);
@@ -8340,20 +8427,28 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     l->update(0.1f);
     EXPECT(boxes.size() == 1 && !znet::session().open && !znet::session().session_lost);
     EXPECT(znet::session().initialised && g->want == 1 && g->x19 == 1 && game.lobby_players.empty());
+    EXPECT(l->chat_log.history.size() == 1 && !znet::dedicated_match_availability().answered);
+    expect_visible_status(nullptr);
     l->update(0.1f);  // second update must not re-fire the disconnect box
     EXPECT(boxes.size() == 1);
 
-    // 8. Rejoin on the same transport, then exit via CANCEL and verify ordinary legacy hosting works.
+    // 8. Rejoin on the same transport, verify status refreshes, exit via CANCEL, and verify ordinary hosting.
     boxes.clear();
     fake.roster = {{1, "Alpha", "Alpha"}};
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kMissingInputs};
     c->take_pilot(1, "Beta");
     c->update(1.0f);
     c->sessions.select(0);
     c->join();
     EXPECT(boxes.empty() && znet::is_dedicated_session() && g->want == 2);
     l->enter();
-    l->on_button(1, 0, 0);  // CANCEL exits cleanly
-    EXPECT(!znet::session().initialised);
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Server files missing.") != std::string::npos);
+    expect_visible_status("Lobby only. Server files missing.");
+    l->on_button(1, 0, 0);  // CANCEL exits cleanly and clears status
+    EXPECT(!znet::session().initialised && l->chat_log.history.size() == 1);
+    expect_visible_status(nullptr);
 
     use_legacy_hub = true;
     legacy_hub = std::make_unique<znet::Hub>();
@@ -8362,9 +8457,10 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     c->session_name.set_text("Ordinary Host");
     c->host();
     EXPECT(znet::session().open && znet::is_host() && !znet::is_dedicated_session());
+    EXPECT(!znet::dedicated_match_availability().answered);
     l->enter();
     l->update(0.1f);
-    EXPECT(l->lock_btn.enabled == 1 && l->chat_edit.enabled != 0);
+    EXPECT(l->lock_btn.enabled == 1 && l->chat_edit.enabled != 0 && l->chat_log.history.size() == 1);
 
     engine.network_set(0);
     app.exit_instance();

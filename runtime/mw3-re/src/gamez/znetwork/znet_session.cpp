@@ -197,6 +197,14 @@ bool is_dedicated_session() {
 
 RefusalReason last_refusal() { return session().last_refusal; }
 
+MatchAvailability dedicated_match_availability() {
+  const Session& s = session();
+  if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) {
+    return {};
+  }
+  return s.transport->match_availability();
+}
+
 // Mech3.exe 1.2 @ 0x005888a0: SendEx from the local player, DPSEND_GUARANTEED
 // when asked, DPSEND_ASYNC when the provider allows ([0x00730765]); a failure
 // other than DPERR_PENDING goes to the error report (0x0058a880, line 0x1d9).

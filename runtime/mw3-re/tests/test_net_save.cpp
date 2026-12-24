@@ -4,6 +4,7 @@
 // every shipped archive rewritten with an entry's own bytes is the same file;
 // the editor's own mod: made with its marker, reused, a folder not ours passed
 // over, an earlier save kept as .bak, turned on just before its source.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
