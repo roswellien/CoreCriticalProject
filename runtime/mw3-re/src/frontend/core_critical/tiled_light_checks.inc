@@ -649,6 +649,478 @@ void check_tiled_profile_flags() {
   std::fprintf(stderr, "Renderer profile flags: disabled/enabled configuration passed\n");
 }
 
+void check_tiled_spotlight_cones(mw34::vkscene::Renderer &renderer) {
+  using namespace mw34;
+  constexpr double kPi = 3.14159265358979323846;
+  const tiled::Mat34 identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  const auto view = tiled::make_view(identity, {128, -128, 128, 96}, 0.5f, 100.f, 256, 192);
+  const unsigned total_tiles = view.extent[2] * view.extent[3];
+
+  auto normalize3 = [](float x, float y, float z) {
+    const float len = std::sqrt(x * x + y * y + z * z);
+    return std::array<float, 3>{x / len, y / len, z / len};
+  };
+  auto tile_contains = [](const std::vector<std::uint32_t> &words, const tiled::View &v,
+                          unsigned tx, unsigned ty, std::uint32_t light_index) {
+    const auto offset = (ty * v.extent[2] + tx) * tiled::words_per_tile;
+    const auto count = words[offset];
+    for (std::uint32_t i = 0; i < count; ++i)
+      if (words[offset + 1 + i] == light_index)
+        return true;
+    return false;
+  };
+  auto count_tiles_with = [](const std::vector<std::uint32_t> &words, const tiled::View &v,
+                             std::uint32_t light_index) {
+    unsigned hits = 0;
+    for (unsigned ty = 0; ty < v.extent[3]; ++ty)
+      for (unsigned tx = 0; tx < v.extent[2]; ++tx) {
+        const auto offset = (ty * v.extent[2] + tx) * tiled::words_per_tile;
+        const auto count = words[offset];
+        require(count <= tiled::capacity, "Tiled spotlight count exceeded capacity");
+        for (std::uint32_t i = 0; i < count; ++i) {
+          if (i > 0)
+            require(words[offset + 1 + i] > words[offset + i],
+                    "Tiled spotlight list was not strictly ascending");
+          if (words[offset + 1 + i] == light_index)
+            ++hits;
+        }
+      }
+    return hits;
+  };
+  auto count_sphere_tiles = [](const tiled::View &v, const effects::Light &l) {
+    unsigned hits = 0;
+    for (unsigned ty = 0; ty < v.extent[3]; ++ty)
+      for (unsigned tx = 0; tx < v.extent[2]; ++tx)
+        if (tiled_expected(v, l, tx, ty))
+          ++hits;
+    return hits;
+  };
+  // Mirrors sun_scene.frag's spotlight test for a world point p.
+  auto spotlight_point_lit = [](const effects::Light &l, const std::array<float, 4> &cone,
+                                const std::array<double, 3> &p) {
+    const double dx = p[0] - l.start[0], dy = p[1] - l.start[1], dz = p[2] - l.start[2];
+    const double d2 = dx * dx + dy * dy + dz * dz;
+    const double r = l.start[3];
+    if (d2 >= r * r)
+      return false;
+    const double inv = 1.0 / std::sqrt(std::max(d2, 1e-8));
+    const double cos_angle = (dx * l.end[0] + dy * l.end[1] + dz * l.end[2]) * inv;
+    if (cone[2] > 0.5f) {
+      const double inner = cone[0], outer = cone[1];
+      return inner > outer ? (cos_angle > outer) : (cos_angle >= outer);
+    }
+    return cos_angle > 0.2;
+  };
+  auto verify_no_missing_lit_points = [&](const tiled::View &v,
+                                          const std::vector<std::uint32_t> &words,
+                                          std::uint32_t light_index, const effects::Light &l,
+                                          const std::array<float, 4> &cone,
+                                          bool require_lit_samples) {
+    // Cone rejection may only tighten the sphere result, never add out-of-sphere tiles.
+    for (unsigned ty = 0; ty < v.extent[3]; ++ty)
+      for (unsigned tx = 0; tx < v.extent[2]; ++tx)
+        if (tile_contains(words, v, tx, ty, light_index))
+          require(tiled_expected(v, l, tx, ty),
+                  "Tiled spotlight cone admitted a tile outside its sphere bound");
+
+    unsigned checked_lit = 0;
+    auto check_world_point = [&](const std::array<double, 3> &p) {
+      if (!spotlight_point_lit(l, cone, p))
+        return;
+      std::array<double, 3> cam{};
+      for (unsigned row = 0; row < 3; ++row)
+        cam[row] = double(v.camera[row * 4 + 3]) + double(v.camera[row * 4 + 0]) * p[0] +
+                   double(v.camera[row * 4 + 1]) * p[1] + double(v.camera[row * 4 + 2]) * p[2];
+      if (cam[2] < double(v.depth[0]) + 1e-4 || cam[2] > double(v.depth[1]) - 1e-4)
+        return;
+      const double sx = double(v.projection[2]) + double(v.projection[0]) * (cam[0] / cam[2]);
+      const double sy = double(v.projection[3]) + double(v.projection[1]) * (cam[1] / cam[2]);
+      if (sx < 1e-4 || sx > double(v.extent[0]) - 1e-4 || sy < 1e-4 ||
+          sy > double(v.extent[1]) - 1e-4)
+        return;
+      const unsigned tx = std::min(unsigned(sx / 16.0), v.extent[2] - 1);
+      const unsigned ty = std::min(unsigned(sy / 16.0), v.extent[3] - 1);
+      require(tile_contains(words, v, tx, ty, light_index),
+              "Tiled spotlight cone dropped a lit point");
+      ++checked_lit;
+    };
+
+    const double ax = l.end[0], ay = l.end[1], az = l.end[2];
+    const double axis_len = std::sqrt(ax * ax + ay * ay + az * az);
+    if (axis_len > 1e-9) {
+      const std::array<double, 3> u{ax / axis_len, ay / axis_len, az / axis_len};
+      const std::array<double, 3> ref =
+          std::abs(u[0]) < 0.9 ? std::array<double, 3>{1, 0, 0} : std::array<double, 3>{0, 1, 0};
+      std::array<double, 3> t1{u[1] * ref[2] - u[2] * ref[1], u[2] * ref[0] - u[0] * ref[2],
+                               u[0] * ref[1] - u[1] * ref[0]};
+      const double t1_len = std::sqrt(t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
+      for (double &c : t1)
+        c /= t1_len;
+      const std::array<double, 3> t2{u[1] * t1[2] - u[2] * t1[1], u[2] * t1[0] - u[0] * t1[2],
+                                     u[0] * t1[1] - u[1] * t1[0]};
+      const double cos_thresh = std::clamp(double(cone[1]) / axis_len, -1.0, 1.0);
+      const double half = std::acos(cos_thresh);
+      const double radius = l.start[3];
+      const std::array<double, 8> radii{1e-5,           5e-5,           1e-4,
+                                        0.02 * radius,  0.15 * radius,  0.45 * radius,
+                                        0.8 * radius,   0.999 * radius};
+      const std::array<double, 7> angles{0.0,         0.25 * half, 0.5 * half, 0.85 * half,
+                                         0.99 * half, 0.9995 * half, half};
+      for (double r : radii) {
+        if (r >= radius)
+          continue;
+        for (double theta : angles) {
+          const double ct = std::cos(theta), st = std::sin(theta);
+          for (unsigned k = 0; k < 16; ++k) {
+            const double phi = (2.0 * kPi * k) / 16.0;
+            const double cp = std::cos(phi), sp = std::sin(phi);
+            check_world_point({l.start[0] + r * (ct * u[0] + st * (cp * t1[0] + sp * t2[0])),
+                               l.start[1] + r * (ct * u[1] + st * (cp * t1[1] + sp * t2[1])),
+                               l.start[2] + r * (ct * u[2] + st * (cp * t1[2] + sp * t2[2]))});
+          }
+        }
+        if (r <= 1e-4 || cone[1] <= 0.f) {
+          for (double theta : {0.5 * kPi, 0.75 * kPi, kPi}) {
+            const double ct = std::cos(theta), st = std::sin(theta);
+            for (unsigned k = 0; k < 8; ++k) {
+              const double phi = (2.0 * kPi * k) / 8.0;
+              const double cp = std::cos(phi), sp = std::sin(phi);
+              check_world_point({l.start[0] + r * (ct * u[0] + st * (cp * t1[0] + sp * t2[0])),
+                                 l.start[1] + r * (ct * u[1] + st * (cp * t1[1] + sp * t2[1])),
+                                 l.start[2] + r * (ct * u[2] + st * (cp * t1[2] + sp * t2[2]))});
+            }
+          }
+        }
+      }
+    }
+
+    // Also probe tile edges/corners in screen space to catch frustum-grazing drops.
+    const auto inv_cam = tiled::inverse_affine(v.camera);
+    const std::array<double, 8> depths{double(v.depth[0]) + 1e-3,
+                                       double(v.depth[0]) + 0.5,
+                                       2.0,
+                                       5.0,
+                                       10.0,
+                                       25.0,
+                                       50.0,
+                                       double(v.depth[1]) - 1e-3};
+    for (unsigned ty = 0; ty < v.extent[3]; ++ty) {
+      const double y0 = double(ty * 16) + 0.5;
+      const double y1 = std::min(double((ty + 1) * 16), double(v.extent[1])) - 0.5;
+      const double ym = 0.5 * (y0 + y1);
+      for (unsigned tx = 0; tx < v.extent[2]; ++tx) {
+        const double x0 = double(tx * 16) + 0.5;
+        const double x1 = std::min(double((tx + 1) * 16), double(v.extent[0])) - 0.5;
+        const double xm = 0.5 * (x0 + x1);
+        const std::array<std::array<double, 2>, 5> pixels{
+            {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}, {xm, ym}}};
+        for (const auto &px : pixels) {
+          const double rx = (px[0] - double(v.projection[2])) / double(v.projection[0]);
+          const double ry = (px[1] - double(v.projection[3])) / double(v.projection[1]);
+          for (double z : depths) {
+            if (z <= double(v.depth[0]) || z >= double(v.depth[1]))
+              continue;
+            const std::array<double, 3> c{rx * z, ry * z, z};
+            std::array<double, 3> p{};
+            for (unsigned row = 0; row < 3; ++row)
+              p[row] = double(inv_cam[row * 4 + 3]) + double(inv_cam[row * 4 + 0]) * c[0] +
+                       double(inv_cam[row * 4 + 1]) * c[1] + double(inv_cam[row * 4 + 2]) * c[2];
+            if (spotlight_point_lit(l, cone, p)) {
+              require(tile_contains(words, v, tx, ty, light_index),
+                      "Tiled spotlight cone dropped a lit tile-edge sample");
+              ++checked_lit;
+            }
+          }
+        }
+      }
+    }
+    if (require_lit_samples)
+      require(checked_lit > 0, "Spotlight sample fixture found no visible lit points");
+  };
+
+  // 1. Camera-near player headlight with a wide sphere: must reject most tiles
+  //    compared to its full-screen sphere while keeping every lit point, and a
+  //    legacy spotlight (cones.z == 0) must keep its full sphere tile count.
+  {
+    const auto dir = normalize3(0.2f, -0.05f, 1.f);
+    effects::Uniform fx{};
+    fx.params[0] = 1;
+    fx.lights[0] = {{0.f, -0.4f, 0.2f, 60.f}, {dir[0], dir[1], dir[2], 2.f}, {1, 1, 1, 1}};
+    fx.cones[0] = {0.9781f, 0.9397f, 1.f, 0.f};
+    const unsigned sphere_tiles = count_sphere_tiles(view, fx.lights[0]);
+    require(sphere_tiles == total_tiles,
+            "Camera-near headlight fixture sphere did not cover the whole screen");
+    const auto data = renderer.probe_tiled_lists({view}, fx);
+    const unsigned cone_tiles = count_tiles_with(data[0], view, 0);
+    require(cone_tiles > 0 && cone_tiles * 2 < sphere_tiles,
+            "Authored camera-near headlight did not materially reduce tile coverage");
+    verify_no_missing_lit_points(view, data[0], 0, fx.lights[0], fx.cones[0], true);
+
+    fx.cones[0][2] = 0.f;
+    const auto legacy = renderer.probe_tiled_lists({view}, fx);
+    require(count_tiles_with(legacy[0], view, 0) == sphere_tiles,
+            "Legacy spotlight (cones.z == 0) did not retain sphere tile bounds");
+  }
+
+  // 2. Grazing hard-edge cone (inner == outer), apex behind near plane pointing
+  //    forward, and apex behind near plane pointing backward (fully culled).
+  {
+    const auto grazing_dir = normalize3(0.45f, 0.f, 1.f);
+    effects::Uniform fx{};
+    fx.params[0] = 3;
+    fx.lights[0] = {
+        {-1.5f, 0.f, 2.f, 40.f}, {grazing_dir[0], grazing_dir[1], grazing_dir[2], 2.f}, {1, 1, 1, 1}};
+    fx.cones[0] = {0.95f, 0.95f, 1.f, 0.f};
+    fx.lights[1] = {{0.f, 0.f, -0.5f, 50.f}, {0.f, 0.f, 1.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[1] = {0.98f, 0.94f, 1.f, 0.f};
+    fx.lights[2] = {{0.f, 0.f, -0.5f, 50.f}, {0.f, 0.f, -1.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[2] = {0.98f, 0.94f, 1.f, 0.f};
+    const auto data = renderer.probe_tiled_lists({view}, fx);
+    for (std::uint32_t i : {0u, 1u}) {
+      const unsigned sphere_tiles = count_sphere_tiles(view, fx.lights[i]);
+      const unsigned cone_tiles = count_tiles_with(data[0], view, i);
+      require(cone_tiles > 0 && cone_tiles < sphere_tiles,
+              "Grazing/near-apex authored spotlight did not narrow tile coverage");
+      verify_no_missing_lit_points(view, data[0], i, fx.lights[i], fx.cones[i], true);
+    }
+    require(count_sphere_tiles(view, fx.lights[2]) > 0 && count_tiles_with(data[0], view, 2) == 0,
+            "Backward authored spotlight behind near plane was not fully culled");
+  }
+
+  // 3. Rotated, reflected, slightly non-orthogonal, and large-cancellation cameras.
+  {
+    const double cy = std::cos(0.61), sy = std::sin(0.61);
+    const double cp = std::cos(-0.35), sp = std::sin(-0.35);
+    const double cr = std::cos(0.26), sr = std::sin(0.26);
+    const tiled::Mat34 rotated{
+        float(cy * cr + sy * sp * sr),  float(-cy * sr + sy * sp * cr), float(sy * cp), 12.f,
+        float(cp * sr),                 float(cp * cr),                 float(-sp),     -5.f,
+        float(-sy * cr + cy * sp * sr), float(sy * sr + cy * sp * cr),  float(cy * cp), 8.f};
+    const auto inv_rot = tiled::inverse_affine(rotated);
+    const auto cam_dir = normalize3(0.2f, -0.1f, 1.f);
+    std::array<float, 3> rot_apex{}, rot_axis{};
+    const std::array<float, 3> local_apex{0.f, -0.3f, 0.25f};
+    for (unsigned r = 0; r < 3; ++r) {
+      rot_apex[r] = inv_rot[r * 4 + 3] + inv_rot[r * 4 + 0] * local_apex[0] +
+                    inv_rot[r * 4 + 1] * local_apex[1] + inv_rot[r * 4 + 2] * local_apex[2];
+      rot_axis[r] = inv_rot[r * 4 + 0] * cam_dir[0] + inv_rot[r * 4 + 1] * cam_dir[1] +
+                    inv_rot[r * 4 + 2] * cam_dir[2];
+    }
+    const auto rot_view = tiled::make_view(rotated, view.projection, 0.5f, 100.f, 256, 192);
+    effects::Uniform rot_fx{};
+    rot_fx.params[0] = 1;
+    rot_fx.lights[0] = {
+        {rot_apex[0], rot_apex[1], rot_apex[2], 60.f}, {rot_axis[0], rot_axis[1], rot_axis[2], 2.f},
+        {1, 1, 1, 1}};
+    rot_fx.cones[0] = {0.97f, 0.92f, 1.f, 0.f};
+    const auto rot_data = renderer.probe_tiled_lists({rot_view}, rot_fx);
+    require(count_tiles_with(rot_data[0], rot_view, 0) <
+                count_sphere_tiles(rot_view, rot_fx.lights[0]),
+            "Rotated camera spotlight did not narrow tile coverage");
+    verify_no_missing_lit_points(rot_view, rot_data[0], 0, rot_fx.lights[0], rot_fx.cones[0], true);
+
+    tiled::Mat34 reflected = identity;
+    reflected[0] = -1.f;
+    const tiled::Mat34 non_ortho{1.0007f, 0.0006f, 0.f, 0.f,  0.0002f, 0.9994f,
+                                 0.0005f, 0.f,     0.f, -0.0004f, 1.0006f, 0.f};
+    const auto refl_view = tiled::make_view(reflected, view.projection, 0.5f, 100.f, 256, 192);
+    const auto skew_view = tiled::make_view(non_ortho, view.projection, 0.5f, 100.f, 256, 192);
+    effects::Uniform cam_fx{};
+    cam_fx.params[0] = 1;
+    cam_fx.lights[0] = {
+        {0.1f, -0.2f, 0.2f, 60.f}, {cam_dir[0], cam_dir[1], cam_dir[2], 2.f}, {1, 1, 1, 1}};
+    cam_fx.cones[0] = {0.97f, 0.92f, 1.f, 0.f};
+    const auto cam_data = renderer.probe_tiled_lists({refl_view, skew_view}, cam_fx);
+    for (std::size_t idx = 0; idx < 2; ++idx) {
+      const auto &cv = idx == 0 ? refl_view : skew_view;
+      require(count_tiles_with(cam_data[idx], cv, 0) < count_sphere_tiles(cv, cam_fx.lights[0]),
+              "Reflected/non-orthogonal camera spotlight did not narrow tile coverage");
+      verify_no_missing_lit_points(cv, cam_data[idx], 0, cam_fx.lights[0], cam_fx.cones[0], true);
+    }
+
+    tiled::Mat34 large_cancel = identity;
+    large_cancel[3] = -5000.f;
+    large_cancel[7] = 4000.f;
+    large_cancel[11] = -3000.f;
+    const auto cancel_view = tiled::make_view(large_cancel, view.projection, 0.5f, 100.f, 256, 192);
+    effects::Uniform cancel_fx{};
+    cancel_fx.params[0] = 1;
+    cancel_fx.lights[0] = {{5000.f, -4000.f, 3000.3f, 60.f}, {0.f, 0.f, 1.f, 2.f}, {1, 1, 1, 1}};
+    cancel_fx.cones[0] = {0.97f, 0.93f, 1.f, 0.f};
+    const auto cancel_data = renderer.probe_tiled_lists({cancel_view}, cancel_fx);
+    require(count_tiles_with(cancel_data[0], cancel_view, 0) <
+                count_sphere_tiles(cancel_view, cancel_fx.lights[0]),
+            "Large-coordinate spotlight did not narrow tile coverage");
+    verify_no_missing_lit_points(cancel_view, cancel_data[0], 0, cancel_fx.lights[0],
+                                 cancel_fx.cones[0], true);
+  }
+
+  // 4. Non-unit axes, wide cone (outer < 0 with apex guard), and uncertain/degenerate
+  //    inputs that must fall back to exact sphere bounds.
+  {
+    effects::Uniform fx{};
+    fx.params[0] = 7;
+    fx.lights[0] = {{0.f, 0.f, 0.3f, 60.f}, {0.f, 0.f, 2.5f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[0] = {2.45f, 2.35f, 1.f, 0.f}; // outer / |axis| = 0.94
+    fx.lights[1] = {{0.f, 0.f, 0.3f, 60.f}, {0.f, 0.f, 0.4f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[1] = {0.388f, 0.372f, 1.f, 0.f}; // outer / |axis| = 0.93
+    fx.lights[2] = {{0.f, 0.f, 2.f, 10.f}, {0.f, 0.f, 1.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[2] = {0.1f, -0.35f, 1.f, 0.f}; // wide cone > 90 deg
+    // Uncertain / full-sphere inputs: zero axis, tiny axis, outer == -1, NaN outer.
+    fx.lights[3] = {{-2.f, 0.f, 6.f, 2.f}, {0.f, 0.f, 0.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[3] = {0.95f, 0.9f, 1.f, 0.f};
+    fx.lights[4] = {{2.f, 0.f, 6.f, 2.f}, {1e-7f, 0.f, 0.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[4] = {0.95f, 0.9f, 1.f, 0.f};
+    fx.lights[5] = {{0.f, 1.5f, 6.f, 2.f}, {0.f, 0.f, 1.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[5] = {0.5f, -1.f, 1.f, 0.f};
+    fx.lights[6] = {{0.f, -1.5f, 6.f, 2.f}, {0.f, 0.f, 1.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[6] = {0.95f, std::numeric_limits<float>::quiet_NaN(), 1.f, 0.f};
+    const auto data = renderer.probe_tiled_lists({view}, fx);
+    for (std::uint32_t i : {0u, 1u}) {
+      require(count_tiles_with(data[0], view, i) < count_sphere_tiles(view, fx.lights[i]),
+              "Non-unit axis authored spotlight did not narrow tile coverage");
+      verify_no_missing_lit_points(view, data[0], i, fx.lights[i], fx.cones[i], true);
+    }
+    verify_no_missing_lit_points(view, data[0], 2, fx.lights[2], fx.cones[2], true);
+    for (std::uint32_t i = 3; i < 7; ++i) {
+      for (unsigned ty = 0; ty < view.extent[3]; ++ty)
+        for (unsigned tx = 0; tx < view.extent[2]; ++tx)
+          require(tile_contains(data[0], view, tx, ty, i) == tiled_expected(view, fx.lights[i], tx, ty),
+                  "Uncertain spotlight cone did not preserve exact sphere fallback");
+    }
+  }
+
+  // 5. Mixed light kinds across 64-lane bands: point, capsule, legacy spot,
+  //    authored headlights and backward-culled spotlight preserve order and bounds.
+  {
+    const effects::Light miss{{0.f, 0.f, -20.f, 0.5f}, {0.f, 0.f, -20.f, 0.f}, {1, 1, 1, 1}};
+    effects::Uniform fx{};
+    for (auto &l : fx.lights)
+      l = miss;
+    fx.params[0] = 132.f;
+    const auto d1 = normalize3(-0.2f, 0.1f, 1.f);
+    const auto d2 = normalize3(0.25f, -0.15f, 1.f);
+    fx.lights[0] = {{-2.f, 0.f, 6.f, 1.5f}, {-2.f, 0.f, 6.f, 0.f}, {1, 1, 1, 1}};
+    fx.lights[1] = {{0.f, 0.f, 0.2f, 60.f}, {d1[0], d1[1], d1[2], 2.f}, {1, 1, 1, 1}};
+    fx.cones[1] = {0.98f, 0.94f, 1.f, 0.f};
+    fx.lights[2] = {{-3.f, -1.f, 7.f, 0.4f}, {3.f, 1.f, 7.f, 1.f}, {1, 1, 1, 1}};
+    fx.lights[3] = {{2.f, 0.f, 6.f, 1.5f}, {0.f, 0.f, -1.f, 2.f}, {1, 1, 1, 1}};
+    fx.lights[4] = {{0.f, 0.f, -1.f, 40.f}, {0.f, 0.f, -1.f, 2.f}, {1, 1, 1, 1}};
+    fx.cones[4] = {0.98f, 0.94f, 1.f, 0.f};
+    fx.lights[65] = {{0.f, 0.f, 0.2f, 60.f}, {d2[0], d2[1], d2[2], 2.f}, {1, 1, 1, 1}};
+    fx.cones[65] = {0.97f, 0.93f, 1.f, 0.f};
+    fx.lights[130] = {{-2.f, 2.f, 8.f, 0.5f}, {2.f, -2.f, 8.f, 1.f}, {1, 1, 1, 1}};
+    fx.lights[131] = {{1.f, -1.f, 5.f, 1.2f}, {1.f, -1.f, 5.f, 0.f}, {1, 1, 1, 1}};
+    const auto data = renderer.probe_tiled_lists({view}, fx);
+    (void)count_tiles_with(data[0], view, 0); // validates strictly ascending order on all tiles
+    for (std::uint32_t exact_slot : {0u, 2u, 3u, 130u, 131u}) {
+      for (unsigned ty = 0; ty < view.extent[3]; ++ty)
+        for (unsigned tx = 0; tx < view.extent[2]; ++tx)
+          require(tile_contains(data[0], view, tx, ty, exact_slot) ==
+                      tiled_expected(view, fx.lights[exact_slot], tx, ty),
+                  "Cone culling altered point/capsule/legacy spotlight tile membership");
+    }
+    require(count_sphere_tiles(view, fx.lights[4]) > 0 && count_tiles_with(data[0], view, 4) == 0,
+            "Mixed-batch backward authored spotlight was not culled");
+    for (std::uint32_t spot_slot : {1u, 65u}) {
+      require(count_tiles_with(data[0], view, spot_slot) <
+                  count_sphere_tiles(view, fx.lights[spot_slot]),
+              "Mixed-batch authored spotlight did not reduce tile count");
+      verify_no_missing_lit_points(view, data[0], spot_slot, fx.lights[spot_slot],
+                                   fx.cones[spot_slot], true);
+    }
+  }
+
+  // 6. End-to-end rendered pixel parity between cone-culled tiled lists and
+  //    all-lights fallback on a grazing camera-near headlight + capsule + point.
+  {
+    sun::Settings settings{};
+    settings.enabled = true;
+    settings.strength = 0;
+    settings.ambient = .1f;
+    cc_mw3_re::RendererBridgeConfig config{};
+    config.effect_lights = true;
+    config.effect_light_catalog = "diagnostic-owned-scene";
+    vkscene::Renderer pixel_renderer(vkscene::Renderer::ColorTarget::rgba8, {},
+                                     vkscene::Renderer::Quality{1, 1, 1, false}, true, settings,
+                                     false, config);
+    auto make_scene = [&](bool lit, bool force_fallback) {
+      auto scene = make_tiled_view_scene(false);
+      auto proto = scene.draws.front();
+      scene.draws.clear();
+      scene.order.clear();
+      std::vector<platform::TLVertex> vertices;
+      for (auto p : std::array<std::array<float, 2>, 6>{
+               {{4, 4}, {60, 4}, {60, 28}, {4, 4}, {60, 28}, {4, 28}}})
+        vertices.push_back({p[0], p[1], .5f, .5f, 0xffffffff, 0xff000000, 0, 0});
+      scene.vertices.resize(vertices.size() * sizeof(vertices[0]));
+      std::memcpy(scene.vertices.data(), vertices.data(), scene.vertices.size());
+      if (force_fallback) {
+        for (unsigned i = 0; i < tiled::max_views; ++i) {
+          auto dummy = proto;
+          dummy.first = 0;
+          dummy.scissor = {{0, 0}, {1, 1}};
+          auto cam = std::make_shared<sun::Tl>();
+          cam->camera_world = {1, 0, 0, float(100 + i), 0, 1, 0, 0, 0, 0, 1, 0};
+          cam->projection = {1, 32, 32, 32, 16, 100};
+          dummy.sun_tl = cam;
+          scene.draws.push_back(dummy);
+          scene.order.push_back({false, i});
+        }
+      }
+      auto receiver = proto;
+      receiver.first = 0;
+      receiver.scissor = {{0, 0}, {64, 32}};
+      auto cam = std::make_shared<sun::Tl>();
+      cam->camera_world = identity;
+      cam->projection = {1, 32, 32, 32, 16, 100};
+      receiver.sun_tl = cam;
+      const unsigned draw_idx = unsigned(scene.draws.size());
+      scene.draws.push_back(receiver);
+      scene.order.push_back({false, draw_idx});
+      if (lit) {
+        const auto dir = normalize3(0.25f, 0.f, 1.f);
+        scene.effect_lights.params[0] = 3.f;
+        scene.effect_lights.lights[0] = {
+            {-0.4f, 0.f, 0.2f, 20.f}, {dir[0], dir[1], dir[2], 2.f}, {1.f, 0.9f, 0.8f, 1.f}};
+        scene.effect_lights.cones[0] = {0.97f, 0.93f, 1.f, 0.f};
+        scene.effect_lights.lights[1] = {{-1.2f, -0.3f, 1.5f, 1.5f},
+                                         {-0.8f, 0.3f, 1.5f, 1.f},
+                                         {0.1f, 0.4f, 0.1f, 0.5f}};
+        scene.effect_lights.lights[2] = {
+            {1.1f, 0.f, 1.5f, 1.2f}, {1.1f, 0.f, 1.5f, 0.f}, {0.1f, 0.1f, 0.4f, 0.5f}};
+      }
+      return scene;
+    };
+    auto off = make_scene(false, false);
+    pixel_renderer.render(off);
+    auto tiled_scene = make_scene(true, false);
+    pixel_renderer.render(tiled_scene);
+    require(pixel_renderer.tiled_views_last == 1 &&
+                pixel_renderer.tiled_all_light_draws_last == 0 &&
+                pixel_renderer.tiled_draw_modes_last.size() == 1 &&
+                pixel_renderer.tiled_draw_modes_last[0] == 1,
+            "Headlight parity scene did not render via tiled lists");
+    auto fallback_scene = make_scene(true, true);
+    pixel_renderer.render(fallback_scene);
+    require(pixel_renderer.tiled_draw_modes_last.size() == tiled::max_views + 1 &&
+                pixel_renderer.tiled_draw_modes_last.back() == 2,
+            "Headlight parity reference did not exercise all-lights fallback");
+    unsigned lit_pixels = 0;
+    for (unsigned y = 4; y < 28; ++y)
+      for (unsigned x = 4; x < 60; ++x) {
+        const unsigned px = y * 64 + x;
+        require(tiled_scene.color[px] == fallback_scene.color[px],
+                "Cone-culled tiled headlight pixels differed from all-lights fallback");
+        if (tiled_scene.color[px] != off.color[px])
+          ++lit_pixels;
+      }
+    require(lit_pixels > 0, "Headlight parity receiver did not illuminate");
+  }
+  std::fprintf(stderr, "Tiled spotlight cones: camera-near reduction, grazing/rotated/non-ortho/"
+                       "non-unit/uncertain readback, mixed order and fallback parity passed\n");
+}
+
 void check_tiled_gpu() {
   using namespace mw34;
   check_tiled_view_budget();
@@ -903,6 +1375,7 @@ void check_tiled_gpu() {
     require(std::abs(roundtrip[i] - identity[i]) < 1e-5f, "Tiled affine inverse/composition");
   std::fprintf(stderr, "Tiled light GPU: exact masks, 64-light ordering, isolated views, maximum "
                        "extent and rejection recovery passed\n");
+  check_tiled_spotlight_cones(renderer);
   check_tiled_model_view_dedup();
   check_tiled_view_render();
   check_tiled_overflow_render();

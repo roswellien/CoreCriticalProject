@@ -32,32 +32,104 @@ view;
 layout(set = 0, binding = 2, std430) buffer TileLists { uint words[]; }
 tiles;
 shared uint hitMask[kMaskWords];
-bool intersects(vec3 n, vec3 center, float radius) { return dot(n, center) >= -radius * length(n); }
-// Whether light `index` can reach the tile spanning raster pixels lo..hi.
-bool lightReachesTile(uint index, vec2 lo, vec2 hi) {
-  Light light = effects.lights[index];
-  vec3 world = light.start.xyz;
-  float radius = light.start.w;
-  if (light.end.w == 1.0) {
-    world = (light.start.xyz + light.end.xyz) * 0.5;
-    radius += length(light.end.xyz - light.start.xyz) * 0.5;
+// Whether light `index` can reach the tile whose four side frustum planes have
+// normal z-components `sideZ` and Euclidean lengths `sideLen`.
+bool lightReachesTile(uint index, vec4 sideZ, vec4 sideLen, bool validSideLen, float camNorm,
+                      float transLen) {
+  vec4 start = effects.lights[index].start;
+  vec4 end = effects.lights[index].end;
+  vec3 world = start.xyz;
+  float radius = start.w;
+  if (end.w == 1.0) {
+    world = (start.xyz + end.xyz) * 0.5;
+    radius += length(end.xyz - start.xyz) * 0.5;
   }
   vec4 p = vec4(world, 1.0);
   vec3 center = vec3(dot(view.camera0, p), dot(view.camera1, p), dot(view.camera2, p));
-  // The admitted camera can differ slightly from an exact orthogonal basis.
-  // The Gram matrix infinity norm bounds its largest squared singular value.
-  vec3 a = view.camera0.xyz, b = view.camera1.xyz, c = view.camera2.xyz;
-  float ab = abs(dot(a, b)), ac = abs(dot(a, c)), bc = abs(dot(b, c));
-  radius *= sqrt(max(dot(a, a) + ab + ac, max(dot(b, b) + ab + bc, dot(c, c) + ac + bc)));
+  float radiusCam = radius * camNorm;
   // Include both operands of world-to-camera cancellation, not just the result.
-  vec3 translation = vec3(view.camera0.w, view.camera1.w, view.camera2.w);
-  radius += 1e-5 * (1.0 + length(world) + length(translation) + length(center) + radius);
-  vec4 v = view.projection;
-  return center.z + radius >= view.depth.x && center.z - radius <= view.depth.y &&
-         intersects(vec3(v.x, 0, v.z - lo.x), center, radius) &&
-         intersects(vec3(-v.x, 0, hi.x - v.z), center, radius) &&
-         intersects(vec3(0, v.y, v.w - lo.y), center, radius) &&
-         intersects(vec3(0, -v.y, hi.y - v.w), center, radius);
+  float posError = 1e-5 * (1.0 + length(world) + transLen + length(center) + radiusCam);
+  float boundRadius = radiusCam + posError;
+  vec2 centerXY = view.projection.xy * center.xy;
+  vec4 sideCenter = vec4(centerXY.x, -centerXY.x, centerXY.y, -centerXY.y) + sideZ * center.z;
+  bool sphereHit = center.z + boundRadius >= view.depth.x &&
+                   center.z - boundRadius <= view.depth.y &&
+                   all(greaterThanEqual(sideCenter, -boundRadius * sideLen));
+  if (!sphereHit) {
+    return false;
+  }
+  // Narrow authored spotlights (end.w == 2, cones.z > 0.5) with conservative cone
+  // bounds. All other light kinds and uncertain inputs retain the sphere result.
+  if (end.w <= 1.5 || effects.cones[index].z <= 0.5) {
+    return true;
+  }
+  vec3 rawAxis = end.xyz;
+  float axisLen2 = dot(rawAxis, rawAxis);
+  float outer = effects.cones[index].y;
+  if (!(axisLen2 > 1e-12 && axisLen2 < 1e30) || !(abs(outer) < 1e30) ||
+      !(radius > 0.0 && radius < 1e30) || !(camNorm > 0.0 && camNorm < 1e15)) {
+    return true;
+  }
+  float invAxisLen = inversesqrt(axisLen2);
+  // sun_scene.frag tests dot(dirToSurface, light.end.xyz) >= outer without
+  // normalizing light.end.xyz, so the effective cosine threshold is outer / |axis|.
+  // Widen the cone slightly to absorb fragment inversesqrt/dot and normal rounding.
+  float cosTheta = outer * invAxisLen - 1e-4;
+  if (!(cosTheta > 0.0)) {
+    return true;
+  }
+  cosTheta = min(cosTheta, 1.0);
+  float sinTheta = sqrt(max(0.0, (1.0 - cosTheta) * (1.0 + cosTheta)));
+  // Transform the unit world axis once into camera space. For any camera-space plane
+  // normal n and world normal w = M^T n, s = n.camAxis = w.axis and |w| <= |n| * camNorm.
+  // For cosTheta > 0, the cone support over |v| = 1, v.axis >= cosTheta is non-decreasing
+  // in |w|, so replacing |w| with inflated L = |n| * upperCamNorm is conservative:
+  // L when s >= cosTheta * L, else s * cosTheta + sqrt(max(0, L^2 - s^2)) * sinTheta.
+  vec3 axis = rawAxis * invAxisLen;
+  vec3 camAxis = vec3(dot(view.camera0.xyz, axis), dot(view.camera1.xyz, axis),
+                      dot(view.camera2.xyz, axis));
+  // Cover the fragment shader's max(dot(delta, delta), 1e-8) apex direction guard.
+  float apexGuard = min(radius, 1e-4);
+  // Conservative minimum world distance from the apex to any point in the near..far
+  // depth slab, using the upper camera norm bound and subtracting position error.
+  float depthGap = max(view.depth.x - center.z, center.z - view.depth.y) - posError;
+  float upperCamNorm = camNorm * (1.0 + 2e-5);
+  float minDist = depthGap > 0.0 ? min(radius, depthGap / upperCamNorm) : 0.0;
+  bool beyondApexGuard = minDist > apexGuard * (1.0 + 1e-4);
+  float apexGuardCam = apexGuard * upperCamNorm;
+  float marginScale = posError + 1e-5 * radiusCam;
+  // Depth slab planes: near (+z >= depth.x) and far (-z >= -depth.y), |n| = 1.
+  vec2 depthAxis = vec2(camAxis.z, -camAxis.z);
+  float depthPerp =
+      sqrt(max(0.0, (upperCamNorm - abs(camAxis.z)) * (upperCamNorm + abs(camAxis.z))));
+  vec2 depthDirUpper =
+      mix(depthAxis * cosTheta + vec2(depthPerp * sinTheta), vec2(upperCamNorm),
+          greaterThanEqual(depthAxis, vec2(cosTheta * upperCamNorm)));
+  vec2 depthSupport = max(radius * depthDirUpper,
+                          beyondApexGuard ? (minDist * depthDirUpper) : vec2(apexGuardCam));
+  vec2 depthSigned = vec2(center.z - view.depth.x, view.depth.y - center.z);
+  vec2 depthMargin = vec2(marginScale) + 1e-5 * abs(view.depth.xy);
+  if (any(lessThan(depthSigned + depthSupport + depthMargin, vec2(0.0)))) {
+    return false;
+  }
+  if (!validSideLen) {
+    return true;
+  }
+  // Vectorized four tile side planes (left, right, top, bottom), reusing sideZ/sideLen/sideCenter.
+  vec2 axisXY = view.projection.xy * camAxis.xy;
+  vec4 sideAxis = vec4(axisXY.x, -axisXY.x, axisXY.y, -axisXY.y) + sideZ * camAxis.z;
+  vec4 sideL = sideLen * upperCamNorm;
+  if (!all(greaterThan(sideL, vec4(0.0))) || !all(lessThan(sideL, vec4(1e18)))) {
+    return true;
+  }
+  vec4 absSideAxis = abs(sideAxis);
+  vec4 sidePerp = sqrt(max(vec4(0.0), (sideL - absSideAxis) * (sideL + absSideAxis)));
+  vec4 sideDirUpper = mix(sideAxis * cosTheta + sidePerp * sinTheta, sideL,
+                          greaterThanEqual(sideAxis, cosTheta * sideL));
+  vec4 sideSupport = max(radius * sideDirUpper,
+                         beyondApexGuard ? (minDist * sideDirUpper) : (apexGuardCam * sideLen));
+  vec4 sideMargin = sideLen * marginScale;
+  return !any(lessThan(sideCenter + sideSupport + sideMargin, vec4(0.0)));
 }
 void main() {
   uint lane = gl_LocalInvocationID.x;
@@ -80,12 +152,27 @@ void main() {
   }
   memoryBarrierShared();
   barrier();
+  // The admitted camera can differ slightly from an exact orthogonal basis.
+  // The Gram matrix infinity norm bounds its largest squared singular value.
+  vec3 a = view.camera0.xyz;
+  vec3 b = view.camera1.xyz;
+  vec3 c = view.camera2.xyz;
+  float ab = abs(dot(a, b));
+  float ac = abs(dot(a, c));
+  float bc = abs(dot(b, c));
+  float camNorm = sqrt(max(dot(a, a) + ab + ac, max(dot(b, b) + ab + bc, dot(c, c) + ac + bc)));
+  float transLen = length(vec3(view.camera0.w, view.camera1.w, view.camera2.w));
   vec2 lo = vec2(tile * 16u);
   vec2 hi = vec2(min((tile + 1u) * 16u, view.extent.xy));
+  vec4 v = view.projection;
+  vec4 sideZ = vec4(v.z - lo.x, hi.x - v.z, v.w - lo.y, hi.y - v.w);
+  vec4 sideLen = sqrt(v.xxyy * v.xxyy + sideZ * sideZ);
+  bool validSideLen =
+      all(greaterThan(sideLen, vec4(0.0))) && all(lessThan(sideLen, vec4(1e30)));
   // Lane L tests active lights L, L + 64 and L + 128.
   uint hitBits = 0u;
   for (uint index = lane; index < lightCount; index += kLanes) {
-    if (lightReachesTile(index, lo, hi)) {
+    if (lightReachesTile(index, sideZ, sideLen, validSideLen, camNorm, transLen)) {
       hitBits |= 1u << (index >> 6u);
       atomicOr(hitMask[index >> 5u], 1u << (index & 31u));
     }
