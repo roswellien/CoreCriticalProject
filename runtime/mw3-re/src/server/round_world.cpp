@@ -253,8 +253,9 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
     return WorldResult::kInvalidGameDir;
   }
 
-  if (config.scratch_dir.empty() || is_same_or_inside(config.scratch_dir, config.game_dir)) {
-    impl_->last_error = "scratch directory must be non-empty and outside game_dir";
+  if (config.scratch_dir.empty() || is_same_or_inside(config.scratch_dir, config.game_dir) ||
+      is_same_or_inside(config.game_dir, config.scratch_dir)) {
+    impl_->last_error = "scratch directory must be non-empty and disjoint from game_dir";
     return WorldResult::kInvalidScratchDir;
   }
 

@@ -107,6 +107,11 @@ TEST(round_world_rejects_invalid_roster_and_paths) {
   scratch_same_as_game.pilot_ids = {10, 20};
   EXPECT(world.load(scratch_same_as_game) == mw3server::WorldResult::kInvalidScratchDir);
 
+  mw3server::RoundWorldConfig game_in_scratch = scratch_same_as_game;
+  game_in_scratch.scratch_dir = fake_game.parent_path();
+  EXPECT(world.load(game_in_scratch) == mw3server::WorldResult::kInvalidScratchDir);
+  EXPECT(!world.is_loaded());
+
   mw3server::RoundWorldConfig scratch_in_fake_game;
   scratch_in_fake_game.game_dir = fake_game;
   scratch_in_fake_game.scratch_dir = fake_game / "nested_scratch";
