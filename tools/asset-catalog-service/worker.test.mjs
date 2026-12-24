@@ -662,31 +662,57 @@ test("protected setup downloads admit only the two exact pinned objects", async 
         return response();
     });
     const noBindings = {
-        ASSETS: { fetch() { throw new Error("must not expose static assets"); } },
-        PACKS: { head() { throw new Error("must not expose bucket"); }, get() { throw new Error("must not expose bucket"); } },
+        ASSETS: {
+            fetch() {
+                throw new Error("must not expose static assets");
+            },
+        },
+        PACKS: {
+            head() {
+                throw new Error("must not expose bucket");
+            },
+            get() {
+                throw new Error("must not expose bucket");
+            },
+        },
     };
-    const call = (path, opts = {}) => worker.fetch(protectedRequest(path, {
-        ...opts, headers: { Cookie: "CF_Authorization=fixture", ...opts.headers },
-    }), noBindings);
+    const call = (path, opts = {}) =>
+        worker.fetch(
+            protectedRequest(path, {
+                ...opts,
+                headers: { Cookie: "CF_Authorization=fixture", ...opts.headers },
+            }),
+            noBindings,
+        );
     for (const [path, size, etag] of files) {
-        const headers = { "Content-Length": String(size), "ETag": '"' + etag + '"' };
+        const headers = { "Content-Length": String(size), ETag: '"' + etag + '"' };
         response = () => new Response(null, { status: 200, headers });
         const head = await call(path, { method: "HEAD" });
         assert.equal(head.status, 200, path);
         assert.equal(head.headers.get("Content-Length"), String(size));
         assert.equal((await call(path)).status, 200);
-        response = () => new Response(null, { status: 206, headers: {
-            "ETag": '"' + etag + '"', "Content-Range": "bytes 0-3/" + size, "Content-Length": "4",
-        } });
+        response = () =>
+            new Response(null, {
+                status: 206,
+                headers: {
+                    ETag: '"' + etag + '"',
+                    "Content-Range": "bytes 0-3/" + size,
+                    "Content-Length": "4",
+                },
+            });
         assert.equal((await call(path, { headers: { Range: "bytes=0-3" } })).status, 206);
-        response = () => new Response(null, { status: 302, headers: { Location: "https://access.example.test/login" } });
+        response = () =>
+            new Response(null, {
+                status: 302,
+                headers: { Location: "https://access.example.test/login" },
+            });
         const redirect = await call(path);
         assert.equal(redirect.status, 302);
         assert.equal(redirect.headers.get("Location"), "https://access.example.test/login");
         response = () => new Response(null, { status: 403 });
         assert.equal((await call(path)).status, 403);
         for (const invalid of [
-            { ...headers, "ETag": '"changed"' },
+            { ...headers, ETag: '"changed"' },
             { ...headers, "Content-Length": String(size - 1) },
             { ...headers, "Content-Disposition": 'attachment; filename="hidden.mw3pack"' },
         ]) {
@@ -695,9 +721,15 @@ test("protected setup downloads admit only the two exact pinned objects", async 
             assert.equal(refused.status, 503);
             assert.equal(refused.headers.get("Cache-Control"), "no-store");
         }
-        response = () => new Response(null, { status: 206, headers: {
-            "ETag": '"' + etag + '"', "Content-Range": "bytes 0-3/" + (size - 1), "Content-Length": "4",
-        } });
+        response = () =>
+            new Response(null, {
+                status: 206,
+                headers: {
+                    ETag: '"' + etag + '"',
+                    "Content-Range": "bytes 0-3/" + (size - 1),
+                    "Content-Length": "4",
+                },
+            });
         assert.equal((await call(path, { headers: { Range: "bytes=0-3" } })).status, 503);
         const before = calls;
         assert.equal((await call(path, { method: "POST" })).status, 405);
