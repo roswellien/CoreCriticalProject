@@ -533,8 +533,12 @@ if(NOT EMSCRIPTEN)
   target_include_directories(mw3net PUBLIC src)
   target_link_libraries(mw3net PUBLIC enet)
 
-  add_library(mw3server_core STATIC src/server/preflight.cpp)
+  add_library(mw3server_core STATIC
+    src/server/preflight.cpp
+    src/server/match.cpp
+    src/server/round_host.cpp)
   target_include_directories(mw3server_core PUBLIC src)
+  target_link_libraries(mw3server_core PUBLIC mw3net)
 
   add_executable(mw3server src/server/main.cpp)
   if(WIN32)
@@ -986,13 +990,12 @@ target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
 if(NOT EMSCRIPTEN)
-  target_sources(mw3tests PRIVATE tests/test_net_enet.cpp tests/test_server_preflight.cpp)
-  target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
-endif()
-if(NOT EMSCRIPTEN)
   target_sources(mw3tests PRIVATE
-    src/server/match.cpp
-    tests/test_server_match.cpp)
+    tests/test_net_enet.cpp
+    tests/test_server_preflight.cpp
+    tests/test_server_match.cpp
+    tests/test_round_host.cpp)
+  target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
 endif()
 
 add_executable(mw3geometry_checks tests/test_geometry_handoff.cpp)
