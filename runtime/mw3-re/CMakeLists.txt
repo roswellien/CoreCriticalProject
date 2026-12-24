@@ -983,6 +983,11 @@ if(NOT EMSCRIPTEN)
   target_sources(mw3tests PRIVATE tests/test_net_enet.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net)
 endif()
+if(NOT EMSCRIPTEN)
+  target_sources(mw3tests PRIVATE
+    src/server/match.cpp
+    tests/test_server_match.cpp)
+endif()
 
 add_executable(mw3geometry_checks tests/test_geometry_handoff.cpp)
 target_link_libraries(mw3geometry_checks PRIVATE mw3core)
