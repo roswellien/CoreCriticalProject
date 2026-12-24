@@ -530,6 +530,17 @@ public:
     std::uint64_t direct_fallbacks{};
   };
   IndirectVisibilityCounters indirect_visibility_counters{};
+  // Cumulative resident scene batching accounting (#1150).
+  struct SceneBatchCounters {
+    std::uint64_t batched_scenes{};
+    std::uint64_t batch_submissions{};
+    std::uint64_t settled_waits_avoided{};
+    std::uint64_t consolidated_scenes{};
+    std::uint64_t fallback_scenes{};
+    std::uint64_t primary_submissions{};
+    std::uint64_t settle_waits{};
+  };
+  SceneBatchCounters scene_batch_counters{};
   ~Renderer() { shutdown(); }
   // Presents a 16-bit RGB565 frame (rows of `pitch` bytes) to the window. False
   // when this device cannot present to the window (no surface/swapchain
@@ -543,6 +554,7 @@ public:
                ) {
     mw34::timing::PresentBoundaryScope<mw34::timing::GpuResourceTiming>
         gpu_timing_scope(gpu_resource_timing_);
+    flush_scene_batch();
 #if defined(_WIN32)
     const bool requested_editor = editor_requested(editor);
     try {
@@ -914,6 +926,7 @@ public:
     try {
 #endif
     finish_world();
+    flush_scene_batch();
     const bool visible = surface_source.is_visible
                              ? surface_source.is_visible(hwnd)
                              : cc_mw3_re::platform::is_window_visible(hwnd);
@@ -2193,9 +2206,42 @@ public:
     profile_queries_pending = false;
   }
   void settle() {
-    if (!scene_pending)
+    flush_scene_batch();
+    if (!scene_pending && !batch_pending_)
       return;
     sdlfe::CpuInterval interval(profile_cpu ? &profile_wait_ticks : nullptr);
+    if (scene_pending && batch_pending_) {
+      const VkFence fences[2]{fence, batch_fence_};
+      const VkResult wait_result = vk_trace_.wait_fence(
+          trace::Stream::SceneBatch, trace::WaitKind::SceneFenceSettle, [&] {
+            return f.vkWaitForFences(device, 2u, fences, VK_TRUE, 10000000000ULL);
+          });
+      if (wait_result != VK_SUCCESS)
+        vk_trace_.invalidate_stream(trace::Stream::Scene, wait_result);
+      check(wait_result, "wait previous scene and batch");
+      ++scene_batch_counters.settle_waits;
+      collect_profile_queries();
+      collect_batch_profile_queries();
+      vk_trace_.collect_completed(trace::Stream::Scene);
+      vk_trace_.collect_completed(trace::Stream::SceneBatch);
+      scene_pending = false;
+      batch_pending_ = false;
+      if (preload_batch_inflight_)
+        complete_preload_batch();
+      return;
+    }
+    if (batch_pending_) {
+      check(vk_trace_.wait_fence(
+                trace::Stream::SceneBatch, trace::WaitKind::SceneFenceSettle, [&] {
+                  return f.vkWaitForFences(device, 1u, &batch_fence_, VK_TRUE, 10000000000ULL);
+                }),
+            "wait previous scene batch");
+      ++scene_batch_counters.settle_waits;
+      collect_batch_profile_queries();
+      vk_trace_.collect_completed(trace::Stream::SceneBatch);
+      batch_pending_ = false;
+      return;
+    }
     {
       mw34::timing::ScopedDuration wait_timer(
           preload_batch_inflight_ && gpu_resource_timing_.enabled
@@ -2208,6 +2254,7 @@ public:
                 }),
             "wait previous scene");
     }
+    ++scene_batch_counters.settle_waits;
     collect_profile_queries();
     vk_trace_.collect_completed(trace::Stream::Scene);
     scene_pending = false;
@@ -2475,6 +2522,53 @@ public:
   void render(Scene &s, bool upload_in = true, bool readback_out = true) {
     if (preload_active_ || preload_batch_recording_)
       throw std::runtime_error("Vulkan scene renderer: rendering during preload");
+    bool atmosphere_applied = false;
+    if (scene_batch_precheck(s, upload_in, readback_out)) {
+      refresh_health_snapshot();
+      s.pom_rgba8.clear();
+      s.pom_depth32.clear();
+      apply_atmosphere(s, lighting_settings);
+      atmosphere_applied = true;
+      BatchedScenePlan batch_plan{};
+      if (prepare_batched_scene_plan(s, batch_plan)) {
+        ++render_frame_;
+        frame_skin_bones_ = 0;
+        mark_used_this_frame(s);
+        if (bridge_config.temporal_inputs) {
+          if (s.frontend_canvas)
+            camera_history.invalidate(mw34::temporal::Reset::transition);
+          if (s.guest_surface_write) {
+            bool initial_clear =
+                !camera_history.pending() && s.draws.empty() && !s.clears.empty();
+            for (const auto &clear : s.clears) {
+              initial_clear &=
+                  clear.flags && !(clear.flags & ~3U) && clear.rects.size() == 1;
+              if (clear.rects.size() == 1) {
+                const auto &rectangle = clear.rects[0];
+                initial_clear &= rectangle.offset.x == 0 &&
+                                 rectangle.offset.y == 0 &&
+                                 rectangle.extent.width == s.width &&
+                                 rectangle.extent.height == s.height;
+              }
+            }
+            if (!initial_clear)
+              camera_history.invalidate(mw34::temporal::Reset::external_write);
+          }
+        }
+        for (auto &set : range_backdrop_sets)
+          for (auto &sky : set.backdrops)
+            sky.view = {};
+        if (render_batched_scene(s, batch_plan)) {
+          if (texture_memory_report_gate_.should_report(gpu_resource_timing_.enabled,
+                                                        std::chrono::steady_clock::now(),
+                                                        std::chrono::seconds(3)))
+            log_texture_memory("periodic");
+          return;
+        }
+      }
+    }
+    if (!upload_in && !readback_out && !recording_backdrop)
+      ++scene_batch_counters.fallback_scenes;
     settle();
     retire_height_images();
     ++render_frame_;
@@ -2568,7 +2662,8 @@ public:
         camera_history.observe(std::move(snapshot));
       }
     }
-    apply_atmosphere(s, lighting_settings);
+    if (!atmosphere_applied)
+      apply_atmosphere(s, lighting_settings);
     capture_range_backdrops(s, upload_in, readback_out);
     render_scene(s, upload_in, readback_out);
     // With MW3_CC_RESOURCE_TIMING=1, the texture memory line every 3 s of play (#518).
@@ -4414,8 +4509,10 @@ private:
     }
     profile_queries_pending = profile_queries != VK_NULL_HANDLE;
     if (!recording_backdrop) fixture_atlas_submitted();
-    if (!recording_backdrop)
+    if (!recording_backdrop) {
       ++scenes;
+      ++scene_batch_counters.primary_submissions;
+    }
     if (readback_out) {
       check(vk_trace_.wait_fence(
                 trace::Stream::Scene, trace::WaitKind::SceneFenceReadback, [&] {
@@ -9069,11 +9166,13 @@ private:
       loader.unload();
       return;
     }
+    abandon_scene_batch();
     const VkResult shutdown_idle_result = vk_trace_.wait_device_idle(
         trace::WaitKind::DeviceWaitIdleShutdown,
         [&] { return f.vkDeviceWaitIdle(device); });
     (void)shutdown_idle_result;
     collect_profile_queries();
+    collect_batch_profile_queries();
     if (profile_queries) {
       MW3_LOG(I,
                    "GPU scene profile (includes warmup/inline quality; "
@@ -9123,11 +9222,24 @@ private:
                    (unsigned long long)indirect_visibility_counters.grouped_draws,
                    (unsigned long long)indirect_visibility_counters.direct_fallbacks);
     }
+    if (scene_batch_counters.batched_scenes || scene_batch_counters.batch_submissions) {
+      MW3_LOG(I,
+                   "Scene batching: batched=%llu submissions=%llu consolidated=%llu "
+                   "waits_avoided=%llu fallbacks=%llu primary_submits=%llu settle_waits=%llu\n",
+                   (unsigned long long)scene_batch_counters.batched_scenes,
+                   (unsigned long long)scene_batch_counters.batch_submissions,
+                   (unsigned long long)scene_batch_counters.consolidated_scenes,
+                   (unsigned long long)scene_batch_counters.settled_waits_avoided,
+                   (unsigned long long)scene_batch_counters.fallback_scenes,
+                   (unsigned long long)scene_batch_counters.primary_submissions,
+                   (unsigned long long)scene_batch_counters.settle_waits);
+    }
     log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
     destroy_canopy();
     destroy_visibility();
+    destroy_scene_batch();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -9296,6 +9408,7 @@ private:
 #include "lens_flare_stage.inc"
 #include "canopy_drops_stage.inc"
 #include "indirect_visibility_stage.inc"
+#include "scene_batch_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
   // Move-only bundle of per-target Vulkan resources and layout/content flags

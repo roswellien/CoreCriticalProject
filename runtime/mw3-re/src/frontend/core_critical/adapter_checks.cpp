@@ -8364,6 +8364,423 @@ void check_indirect_visibility_gpu() {
   std::fprintf(stderr, "check_indirect_visibility_gpu: passed\n");
 }
 
+void check_scene_batching_gpu() {
+  mw34::sun::Settings lighting{};
+  lighting.enabled = true;
+  lighting.normals = false;
+  lighting.shadows = false;
+  lighting.azimuth = 35.0f;
+  lighting.elevation = 50.0f;
+  lighting.strength = 0.8f;
+  lighting.ambient = 0.35f;
+
+  cc_mw3_re::RendererBridgeConfig config{};
+  config.lens_flare = true;
+  config.tl_combine = true;
+
+  constexpr unsigned width = 32u;
+  constexpr unsigned height = 32u;
+
+  auto make_tl_quad = [](std::vector<unsigned char> &verts, float x0, float y0, float x1, float y1,
+                         float z, std::uint32_t color) -> std::pair<unsigned, unsigned> {
+    const unsigned first = unsigned(verts.size() / 32u);
+    struct PackedTl {
+      float x, y, z, rhw;
+      std::uint32_t diffuse, specular;
+      float u, v;
+    };
+    static_assert(sizeof(PackedTl) == 32u);
+    const PackedTl corners[6] = {
+        {x0, y0, z, 1.0f, color, 0xff000000u, 0.0f, 0.0f},
+        {x1, y0, z, 1.0f, color, 0xff000000u, 1.0f, 0.0f},
+        {x1, y1, z, 1.0f, color, 0xff000000u, 1.0f, 1.0f},
+        {x0, y0, z, 1.0f, color, 0xff000000u, 0.0f, 0.0f},
+        {x1, y1, z, 1.0f, color, 0xff000000u, 1.0f, 1.0f},
+        {x0, y1, z, 1.0f, color, 0xff000000u, 0.0f, 1.0f},
+    };
+    const auto *bytes = reinterpret_cast<const unsigned char *>(corners);
+    verts.insert(verts.end(), bytes, bytes + sizeof(corners));
+    return {first, 6u};
+  };
+
+  auto make_base_scene = [&](bool hud) {
+    mw34::vkscene::Scene scene{};
+    scene.width = width;
+    scene.height = height;
+    scene.has_depth = true;
+    scene.hud = hud;
+    return scene;
+  };
+
+  auto add_texture = [](mw34::vkscene::Scene &scene, std::uint64_t key, std::uint64_t hash,
+                        std::uint32_t rgba, bool include_pixels) -> int {
+    mw34::vkscene::TextureRef ref{};
+    ref.key = key;
+    ref.hash = hash;
+    ref.width = 2u;
+    ref.height = 2u;
+    ref.format = mw34::vkscene::TexFormat::rgba8888;
+    ref.source = mw34::vkscene::TextureSource::canvas;
+    if (include_pixels)
+      ref.pixels32.assign(4u, rgba);
+    const int slot = int(scene.textures.size());
+    scene.textures.push_back(std::move(ref));
+    return slot;
+  };
+
+  auto add_unlit_draw = [&](mw34::vkscene::Scene &scene, float x0, float y0, float x1, float y1,
+                            float z, std::uint32_t color, int tex_slot, bool blend,
+                            VkRect2D scissor) {
+    const auto [first, count] = make_tl_quad(scene.vertices, x0, y0, x1, y1, z, color);
+    mw34::vkscene::Draw draw{};
+    draw.first = first;
+    draw.count = count;
+    draw.texture = tex_slot;
+    draw.sampler = (3u << 4) | (3u << 8);
+    draw.key = {std::uint8_t(blend ? 1u : 0u), 5u, 6u, 1u, 8u, 0u, 1u, 0u};
+    draw.scissor = scissor;
+    draw.push.target[0] = float(width);
+    draw.push.target[1] = float(height);
+    draw.push.mode[0] = 2u | (tex_slot >= 0 ? 4u : 0u);
+    draw.push.mode[1] = tex_slot >= 0 ? (4u | (2u << 8)) : 2u;
+    draw.push.mode[2] = tex_slot >= 0 ? (4u | (2u << 8)) : 2u;
+    scene.order.push_back({false, unsigned(scene.draws.size())});
+    scene.draws.push_back(std::move(draw));
+  };
+
+  auto make_primary_init_scene = [&]() {
+    auto scene = make_base_scene(false);
+    scene.color.assign(std::size_t(width) * height, 0u);
+    scene.depth.assign(std::size_t(width) * height, 0u);
+    const int tex = add_texture(scene, 7001u, 1u, 0xff0000ffu, true); // RGBA red
+    mw34::vkscene::Clear clear{};
+    clear.flags = 3u;
+    clear.color[0] = 0.05f;
+    clear.color[1] = 0.10f;
+    clear.color[2] = 0.30f;
+    clear.color[3] = 1.0f;
+    clear.z = 0.0f;
+    clear.rects.push_back({{0, 0}, {width, height}});
+    scene.order.push_back({true, unsigned(scene.clears.size())});
+    scene.clears.push_back(std::move(clear));
+
+    const auto [first, count] = make_tl_quad(scene.vertices, 2.f, 2.f, 30.f, 30.f, 0.5f, 0xffc0c0c0u);
+    mw34::vkscene::Draw draw{};
+    draw.first = first;
+    draw.count = count;
+    draw.texture = tex;
+    draw.sampler = (3u << 4) | (3u << 8) | 3u;
+    draw.key = {0u, 5u, 6u, 1u, 7u, 1u, 1u, 0u};
+    draw.scissor = {{0, 0}, {width, height}};
+    draw.push.target[0] = float(width);
+    draw.push.target[1] = float(height);
+    draw.push.mode[0] = 2u | 4u;
+    draw.push.mode[1] = 4u | (2u << 8);
+    draw.push.mode[2] = 2u | (2u << 8);
+    auto sun_tl = std::make_shared<mw34::sun::Tl>();
+    sun_tl->camera_world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    sun_tl->projection = {1.f, 16.f, 16.f, 16.f, 16.f, 100.f};
+    draw.sun_tl = std::move(sun_tl);
+    scene.order.push_back({false, unsigned(scene.draws.size())});
+    scene.draws.push_back(std::move(draw));
+    return scene;
+  };
+
+  auto make_hud_batch_sequence = [&]() {
+    std::vector<mw34::vkscene::Scene> seq;
+    // Scene A: cached texture 7001 v1 (red) on left half.
+    {
+      auto s = make_base_scene(true);
+      const int tex = add_texture(s, 7001u, 1u, 0xff0000ffu, false);
+      add_unlit_draw(s, 0.f, 0.f, 14.f, 32.f, 0.1f, 0xffffffffu, tex, false,
+                     {{0, 0}, {width, height}});
+      seq.push_back(std::move(s));
+    }
+    // Scene B: alpha-blended untextured overlay in center with scissor.
+    {
+      auto s = make_base_scene(true);
+      add_unlit_draw(s, 8.f, 8.f, 24.f, 24.f, 0.1f, 0x8000ffffu, -1, true,
+                     {{10, 10}, {12, 12}});
+      seq.push_back(std::move(s));
+    }
+    // Scene C: in-place texture 7001 update to v2 (green) on right half.
+    {
+      auto s = make_base_scene(true);
+      const int tex = add_texture(s, 7001u, 2u, 0xff00ff00u, true);
+      add_unlit_draw(s, 18.f, 0.f, 32.f, 32.f, 0.1f, 0xffffffffu, tex, false,
+                     {{0, 0}, {width, height}});
+      seq.push_back(std::move(s));
+    }
+    // Scene D: partial corner clear + unlit overlay quad.
+    {
+      auto s = make_base_scene(true);
+      mw34::vkscene::Clear clear{};
+      clear.flags = 3u;
+      clear.color[0] = 0.0f;
+      clear.color[1] = 0.0f;
+      clear.color[2] = 1.0f;
+      clear.color[3] = 1.0f;
+      clear.z = 0.25f;
+      clear.rects.push_back({{0, 0}, {6, 6}});
+      s.order.push_back({true, unsigned(s.clears.size())});
+      s.clears.push_back(std::move(clear));
+      add_unlit_draw(s, 1.f, 1.f, 4.f, 4.f, 0.1f, 0xffffffffu, -1, false,
+                     {{0, 0}, {width, height}});
+      seq.push_back(std::move(s));
+    }
+    return seq;
+  };
+
+  auto readback_target = [&](mw34::vkscene::Renderer &r) {
+    auto out = make_base_scene(false);
+    out.color.assign(std::size_t(width) * height, 0u);
+    out.depth.assign(std::size_t(width) * height, 0u);
+    r.fetch_resident(out);
+    return out;
+  };
+
+  // 1. Consecutive resident HUD/TL scenes + mid-batch texture update: pixel parity & fewer waits/submits.
+  {
+    mw34::vkscene::Renderer batched(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                    {2, 1, 1, false}, true, lighting, false, config);
+    mw34::vkscene::Renderer serial(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                   {2, 1, 1, false}, true, lighting, false, config);
+    serial.set_scene_batching_enabled_for_test(false);
+
+    auto init_b = make_primary_init_scene();
+    auto init_s = make_primary_init_scene();
+    batched.render(init_b, true, false);
+    serial.render(init_s, true, false);
+
+    auto seq_b = make_hud_batch_sequence();
+    auto seq_s = make_hud_batch_sequence();
+    for (std::size_t i = 0; i < seq_b.size(); ++i) {
+      batched.render(seq_b[i], false, false);
+      serial.render(seq_s[i], false, false);
+    }
+
+    require(batched.scene_batch_recording_for_test(),
+            "check_scene_batching_gpu: compatible resident scenes did not stay open in batch");
+    require(batched.scene_batch_counters.batched_scenes == 4u &&
+                batched.scene_batch_counters.consolidated_scenes == 3u &&
+                batched.scene_batch_counters.settled_waits_avoided == 4u &&
+                batched.scene_batch_counters.batch_submissions == 0u &&
+                batched.scene_batch_counters.settle_waits == 0u,
+            "check_scene_batching_gpu: unexpected batch counters before flush");
+    require(serial.scene_batch_counters.settle_waits == 4u &&
+                serial.scene_batch_counters.primary_submissions == 5u,
+            "check_scene_batching_gpu: serial baseline did not execute per-scene waits/submits");
+
+    const auto out_b = readback_target(batched);
+    const auto out_s = readback_target(serial);
+    require(out_b.color == out_s.color && out_b.depth == out_s.depth,
+            "check_scene_batching_gpu: batched pixel/depth output differed from serial path");
+    // Verify Scene A kept v1 red on the left while Scene C drew v2 green on the right.
+    const std::uint16_t left_pixel = out_b.color[16u * width + 6u];
+    const std::uint16_t right_pixel = out_b.color[16u * width + 26u];
+    const std::uint16_t corner_white = out_b.color[2u * width + 2u];
+    const std::uint16_t corner_blue = out_b.color[5u * width + 5u];
+    require(left_pixel != right_pixel && corner_white != corner_blue &&
+                left_pixel != corner_blue,
+            "check_scene_batching_gpu: mid-batch texture update or clear ordering lost");
+    require(batched.scene_batch_counters.batch_submissions == 1u &&
+                (batched.scene_batch_counters.primary_submissions +
+                 batched.scene_batch_counters.batch_submissions) == 2u &&
+                batched.scene_batch_counters.settle_waits == 1u,
+            "check_scene_batching_gpu: batched run did not achieve fewer waits and submissions");
+
+    // 2. Fallback on incompatible work (lit scene and brand-new texture), then resume batching.
+    const auto fallbacks_before = batched.scene_batch_counters.fallback_scenes;
+    const auto batched_before = batched.scene_batch_counters.batched_scenes;
+    {
+      // One primary resident scene to restore attachment layout after fetch_resident.
+      auto reset_b = make_primary_init_scene();
+      auto reset_s = make_primary_init_scene();
+      reset_b.color.clear();
+      reset_b.depth.clear();
+      reset_s.color.clear();
+      reset_s.depth.clear();
+      // Texture 7001 is at v2 now; keep v1 payload so both upload cleanly.
+      batched.render(reset_b, false, false);
+      serial.render(reset_s, false, false);
+
+      // Compatible HUD scene opens batch.
+      auto hud1_b = make_base_scene(true);
+      const int t1_b = add_texture(hud1_b, 7001u, 1u, 0xff0000ffu, false);
+      add_unlit_draw(hud1_b, 0.f, 0.f, 8.f, 8.f, 0.1f, 0xffffffffu, t1_b, false,
+                     {{0, 0}, {width, height}});
+      auto hud1_s = hud1_b;
+      batched.render(hud1_b, false, false);
+      serial.render(hud1_s, false, false);
+      require(batched.scene_batch_recording_for_test(),
+              "check_scene_batching_gpu: HUD scene did not open batch before fallback");
+
+      // Incompatible: brand-new texture key 7002 (requires VkImage allocation -> fallback).
+      auto newtex_b = make_base_scene(true);
+      const int t2_b = add_texture(newtex_b, 7002u, 1u, 0xffff00ffu, true);
+      add_unlit_draw(newtex_b, 20.f, 20.f, 30.f, 30.f, 0.1f, 0xffffffffu, t2_b, false,
+                     {{0, 0}, {width, height}});
+      auto newtex_s = newtex_b;
+      batched.render(newtex_b, false, false);
+      serial.render(newtex_s, false, false);
+      require(!batched.scene_batch_recording_for_test() &&
+                  batched.scene_batch_counters.fallback_scenes > fallbacks_before,
+              "check_scene_batching_gpu: new texture allocation did not fall back");
+
+      // Now texture 7002 is resident: two consecutive HUD scenes using it must batch.
+      auto post1_b = make_base_scene(true);
+      const int tp1 = add_texture(post1_b, 7002u, 1u, 0xffff00ffu, false);
+      add_unlit_draw(post1_b, 10.f, 20.f, 18.f, 28.f, 0.1f, 0xffffffffu, tp1, false,
+                     {{0, 0}, {width, height}});
+      auto post1_s = post1_b;
+      auto post2_b = make_base_scene(true);
+      add_unlit_draw(post2_b, 12.f, 22.f, 16.f, 26.f, 0.1f, 0xff00ffffu, -1, false,
+                     {{0, 0}, {width, height}});
+      auto post2_s = post2_b;
+      batched.render(post1_b, false, false);
+      batched.render(post2_b, false, false);
+      serial.render(post1_s, false, false);
+      serial.render(post2_s, false, false);
+      require(batched.scene_batch_recording_for_test() &&
+                  batched.scene_batch_counters.batched_scenes == batched_before + 3u,
+              "check_scene_batching_gpu: batching did not resume cleanly after fallback");
+
+      const auto fb_b = readback_target(batched);
+      const auto fb_s = readback_target(serial);
+      require(fb_b.color == fb_s.color && fb_b.depth == fb_s.depth,
+              "check_scene_batching_gpu: fallback + resumed batch differed from serial");
+    }
+
+    // 3. C4M2 tail pattern: resident world -> lens flare -> 2 consecutive HUD scenes -> readback.
+    {
+      auto world_b = make_primary_init_scene();
+      auto world_s = make_primary_init_scene();
+      world_b.color.clear();
+      world_b.depth.clear();
+      world_s.color.clear();
+      world_s.depth.clear();
+      batched.render(world_b, false, false);
+      serial.render(world_s, false, false);
+
+      mw34::flare::Frame flare{};
+      flare.weight = 1.0f;
+      mw34::flare::Source src{};
+      src.uv = {0.5f, 0.5f};
+      src.color = {1.0f, 0.8f, 0.4f};
+      src.depth = 0.0f;
+      src.gain = 0.8f;
+      src.slot = 0u;
+      src.reset = true;
+      src.glow_radius = 0.2f;
+      flare.sources.push_back(src);
+      batched.draw_lens_flares(flare);
+      serial.draw_lens_flares(flare);
+
+      const auto waits_before = batched.scene_batch_counters.settle_waits;
+      const auto avoided_before = batched.scene_batch_counters.settled_waits_avoided;
+      const auto consolidated_before = batched.scene_batch_counters.consolidated_scenes;
+      auto tail1_b = make_base_scene(true);
+      add_unlit_draw(tail1_b, 2.f, 24.f, 10.f, 30.f, 0.1f, 0xff00ff80u, -1, false,
+                     {{0, 0}, {width, height}});
+      auto tail1_s = tail1_b;
+      auto tail2_b = make_base_scene(true);
+      add_unlit_draw(tail2_b, 22.f, 24.f, 30.f, 30.f, 0.1f, 0xffff8000u, -1, false,
+                     {{0, 0}, {width, height}});
+      auto tail2_s = tail2_b;
+
+      batched.render(tail1_b, false, false);
+      batched.render(tail2_b, false, false);
+      serial.render(tail1_s, false, false);
+      serial.render(tail2_s, false, false);
+
+      require(batched.scene_batch_recording_for_test() &&
+                  batched.scene_batch_counters.settle_waits == waits_before &&
+                  batched.scene_batch_counters.settled_waits_avoided == avoided_before + 2u &&
+                  batched.scene_batch_counters.consolidated_scenes == consolidated_before + 1u,
+              "check_scene_batching_gpu: HUD scenes after lens flare did not batch without waiting");
+
+      const auto tail_out_b = readback_target(batched);
+      const auto tail_out_s = readback_target(serial);
+      require(tail_out_b.color == tail_out_s.color && tail_out_b.depth == tail_out_s.depth,
+              "check_scene_batching_gpu: lens flare + batched HUD tail differed from serial");
+    }
+  }
+
+  // 4. Frame trace verification: batched run records strictly fewer SceneFenceSettle waits and submits.
+  {
+    auto run_traced = [&](bool enable_batching) {
+      cc_mw3_re::frame_trace::Recorder recorder(4096u, ft_checks::make_live_clock_source());
+      {
+        cc_mw3_re::frame_trace::ScopedActiveRecorder active(&recorder);
+        cc_mw3_re::frame_trace::ScopedContext ctx(1u, 0u, 0u,
+                                                  cc_mw3_re::frame_trace::ThreadRole::Main);
+        mw34::vkscene::Renderer r(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                  {2, 1, 1, false}, true, lighting, false, config);
+        r.set_scene_batching_enabled_for_test(enable_batching);
+        auto init_scene = make_primary_init_scene();
+        r.render(init_scene, true, false);
+        auto seq = make_hud_batch_sequence();
+        for (auto &s : seq)
+          r.render(s, false, false);
+        (void)readback_target(r);
+      }
+      recorder.finalize();
+      require(recorder.is_finalized() && !recorder.is_invalid() && recorder.dropped_count() == 0u,
+              "check_scene_batching_gpu: traced batch run produced invalid recorder");
+      std::size_t settle_waits = 0u;
+      std::size_t cpu_submits = 0u;
+      for (std::size_t i = 0; i < recorder.published_record_count(); ++i) {
+        const auto &rec = recorder.records()[i];
+        const auto kind = static_cast<cc_mw3_re::frame_trace::EventKind>(rec.kind);
+        const auto unit = static_cast<cc_mw3_re::frame_trace::TickUnit>(rec.unit);
+        if (kind == cc_mw3_re::frame_trace::EventKind::VulkanWait &&
+            static_cast<mw34::vkscene::trace::WaitKind>(rec.aux0) ==
+                mw34::vkscene::trace::WaitKind::SceneFenceSettle) {
+          ++settle_waits;
+        } else if (kind == cc_mw3_re::frame_trace::EventKind::VulkanSubmit &&
+                   unit == cc_mw3_re::frame_trace::TickUnit::HostTicks) {
+          ++cpu_submits;
+        }
+      }
+      return std::pair{settle_waits, cpu_submits};
+    };
+    const auto [batched_waits, batched_submits] = run_traced(true);
+    const auto [serial_waits, serial_submits] = run_traced(false);
+    require(batched_waits < serial_waits && batched_submits < serial_submits,
+            "check_scene_batching_gpu: trace did not show fewer SceneFenceSettle waits and submits");
+  }
+
+  // 5. Teardown safety while a batch is still open and unsubmitted.
+  {
+    mw34::vkscene::Renderer r(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                              {2, 1, 1, false}, true, lighting, false, config);
+    auto init_scene = make_primary_init_scene();
+    r.render(init_scene, true, false);
+    auto seq = make_hud_batch_sequence();
+    r.render(seq[0], false, false);
+    r.render(seq[1], false, false);
+    require(r.scene_batch_recording_for_test(),
+            "check_scene_batching_gpu: open batch teardown test did not enter recording state");
+  }
+
+  // Native FXAA must keep the original submission path.
+  {
+    mw34::vkscene::Renderer r(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                              {1, 1, 1, true}, true, lighting, false, config);
+    auto init_scene = make_primary_init_scene();
+    r.render(init_scene, true, false);
+    auto seq = make_hud_batch_sequence();
+    for (auto &scene : seq)
+      r.render(scene, false, false);
+    r.settle();
+    require(r.scene_batch_counters.batched_scenes == 0u &&
+                r.scene_batch_counters.primary_submissions == 5u,
+            "check_scene_batching_gpu: FXAA must stay on the primary path");
+  }
+
+  std::fprintf(stderr, "check_scene_batching_gpu: passed\n");
+}
+
 int main(int argc, char **argv) {
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
@@ -8591,6 +9008,7 @@ int main(int argc, char **argv) {
       check_scene(window, backend);
       check_draw_state_dedup();
       check_indirect_visibility_gpu();
+      check_scene_batching_gpu();
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
       check_canopy_drops_gpu(window, backend);
