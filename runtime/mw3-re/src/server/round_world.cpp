@@ -346,12 +346,12 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   launch.auto_launch = false;
   impl_->engine->set_launch(launch);
 
-  if (!mech3::states().load.enter() || aborted()) {
+  impl_->load_state_entered = mech3::states().load.enter();
+  if (!impl_->load_state_entered || aborted()) {
     return fail(WorldResult::kMissionLoadFailed,
                 aborted() ? "LoadState::enter aborted: " + impl_->alert.last_message
                           : "LoadState::enter failed");
   }
-  impl_->load_state_entered = true;
 
   // Runs GameEngine::missions_start synchronously without entering App::run.
   mech3::states().load.update();
