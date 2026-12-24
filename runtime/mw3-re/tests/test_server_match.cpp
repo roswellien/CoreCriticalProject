@@ -1,10 +1,13 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <type_traits>
 #include <vector>
 
 #include "check.h"
+#include "frontend/sdl/dedicated_session.h"
+#include "gamez/znetwork/znet_session.h"
 #include "server/match.h"
 
 namespace {
@@ -15,6 +18,12 @@ using mw3server::Outcome;
 using mw3server::Phase;
 using mw3server::Result;
 using mw3server::RoundResult;
+using sdlfe::DedicatedSession;
+using sdlfe::kDedicatedBaseProtocol;
+using sdlfe::kDedicatedProtocolVersion;
+using znet::RefusalReason;
+using znet::SessionDesc;
+using znet::Transport;
 
 constexpr uint64_t kMaxGeneration = std::numeric_limits<uint64_t>::max();
 constexpr uint64_t kMaxSequence = std::numeric_limits<uint64_t>::max();
@@ -27,6 +36,31 @@ void activate_round(Match& match, uint32_t first_pilot, uint32_t second_pilot) {
   EXPECT(match.acknowledge_pilot_loaded(gen, second_pilot) == Result::kOk);
   EXPECT(match.mark_world_ready(gen) == Result::kOk);
   EXPECT(match.phase() == Phase::kActive);
+}
+
+uint32_t admit_pilot(DedicatedSession& session, void* peer, uint32_t now_ms,
+                     const std::string& short_name, const std::string& long_name) {
+  EXPECT(session.on_connect(peer, now_ms));
+  EXPECT(session.on_hello(peer, kDedicatedBaseProtocol, true, kDedicatedProtocolVersion) ==
+         RefusalReason::kNone);
+  const DedicatedSession::RegisterResult registered =
+      session.on_register(peer, short_name, long_name);
+  EXPECT(registered.refusal == RefusalReason::kNone);
+  const uint32_t resolved_id = session.peer_player_id(peer);
+  EXPECT(resolved_id != 0);
+  EXPECT(registered.member.id == resolved_id);
+  EXPECT(session.is_admitted_peer(peer));
+  return resolved_id;
+}
+
+std::vector<uint32_t> roster_pilot_ids(const DedicatedSession& session) {
+  const std::vector<Transport::Member> roster = session.roster();
+  std::vector<uint32_t> ids;
+  ids.reserve(roster.size());
+  for (const Transport::Member& member : roster) {
+    ids.push_back(member.id);
+  }
+  return ids;
 }
 
 }  // namespace
@@ -673,4 +707,272 @@ TEST(server_match_consecutive_rounds_isolate_identical_pilot_ids) {
   EXPECT(match.return_to_lobby(2) == Result::kOk);
   EXPECT(match.phase() == Phase::kLobby);
   EXPECT(match.high_water_generation() == 2);
+}
+
+TEST(server_match_dedicated_session_admission_disconnect_and_slot_reuse) {
+  DedicatedSession session;
+  Match match;
+  int peer_slots[4] = {};
+  void* const peer_a = &peer_slots[0];
+  void* const peer_b = &peer_slots[1];
+  void* const peer_c = &peer_slots[2];
+  void* const peer_d = &peer_slots[3];
+
+  SessionDesc desc;
+  desc.name = "Dedicated Duel";
+  desc.max_players = 2;
+  EXPECT(session.open(desc));
+  EXPECT(session.active());
+  EXPECT(session.admitted_count() == 0);
+  EXPECT(session.pending_count() == 0);
+  EXPECT(session.roster().empty());
+
+  // One admitted pilot is not enough to start a 2-pilot round (no host member).
+  const uint32_t id_a = admit_pilot(session, peer_a, 100, "Alpha", "Alpha");
+  EXPECT(session.admitted_count() == 1);
+  EXPECT(match.begin_loading(roster_pilot_ids(session)) == Result::kInvalidPilotCount);
+  EXPECT(match.phase() == Phase::kLobby);
+
+  const uint32_t id_b = admit_pilot(session, peer_b, 110, "Beta", "Beta");
+  EXPECT(id_a == 1);
+  EXPECT(id_b == 2);
+  EXPECT(session.admitted_count() == 2);
+  EXPECT(session.pending_count() == 0);
+
+  const std::vector<Transport::Member> initial_roster = session.roster();
+  EXPECT(initial_roster.size() == 2);
+  if (initial_roster.size() == 2) {
+    EXPECT(initial_roster[0].id == id_a);
+    EXPECT(initial_roster[0].short_name == "Alpha");
+    EXPECT(initial_roster[1].id == id_b);
+    EXPECT(initial_roster[1].short_name == "Beta");
+  }
+
+  // At 2/2 capacity, a third peer is refused as full and stays pending with no pilot ID,
+  // and an admitted peer cannot register a second time.
+  EXPECT(session.on_connect(peer_c, 120));
+  EXPECT(session.pending_count() == 1);
+  EXPECT(session.on_hello(peer_c, kDedicatedBaseProtocol, true, kDedicatedProtocolVersion) ==
+         RefusalReason::kFull);
+  EXPECT(!session.is_admitted_peer(peer_c));
+  EXPECT(session.peer_player_id(peer_c) == 0);
+
+  const DedicatedSession::RegisterResult duplicate_reg =
+      session.on_register(peer_a, "AlphaTwo", "AlphaTwo");
+  EXPECT(duplicate_reg.refusal == RefusalReason::kAlreadyRegistered);
+  EXPECT(duplicate_reg.member.id == 0);
+  EXPECT(session.admitted_count() == 2);
+  EXPECT(session.peer_player_id(peer_a) == id_a);
+
+  // Round 1 uses only admitted roster IDs; pending peer_c is rejected during loading and play.
+  EXPECT(match.begin_loading(roster_pilot_ids(session)) == Result::kOk);
+  const uint64_t round1 = match.generation();
+  EXPECT(round1 == 1);
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_c)) ==
+         Result::kInvalidPilotId);
+  EXPECT(match.loaded_pilot_count() == 0);
+
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_a)) == Result::kOk);
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_b)) == Result::kOk);
+  EXPECT(match.mark_world_ready(round1) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive);
+
+  EXPECT(match.validate_input(round1, session.peer_player_id(peer_c), 1) ==
+         Result::kInvalidPilotId);
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_c), 1) == Result::kInvalidPilotId);
+  EXPECT(session.on_disconnect(peer_c) == 0);
+  EXPECT(session.pending_count() == 0);
+  EXPECT(session.admitted_count() == 2);
+
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_a), 1) == Result::kOk);
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_b), 1) == Result::kOk);
+  EXPECT(match.advance_tick(round1) == Result::kOk);
+  EXPECT(match.finish_with_winner(round1, session.peer_player_id(peer_a)) == Result::kOk);
+  EXPECT(match.phase() == Phase::kCompleted);
+  EXPECT(match.result().winner_pilot_id == id_a);
+
+  // Beta disconnects after completion: frozen result remains while Alpha is still connected,
+  // and another peer can reconnect under the reused name "Beta" with a fresh pilot ID.
+  const uint32_t departed_b = session.on_disconnect(peer_b);
+  EXPECT(departed_b == id_b);
+  EXPECT(!session.is_admitted_peer(peer_b));
+  EXPECT(session.peer_player_id(peer_b) == 0);
+  EXPECT(session.admitted_count() == 1);
+  EXPECT(match.record_pilot_departure(round1, departed_b) == Result::kOk);
+  EXPECT(match.phase() == Phase::kCompleted);
+  EXPECT(match.departed_pilot_count() == 1);
+
+  const uint32_t id_d = admit_pilot(session, peer_d, 200, "Beta", "Beta Rejoined");
+  EXPECT(id_d != 0);
+  EXPECT(id_d != id_a);
+  EXPECT(id_d != id_b);
+  EXPECT(session.admitted_count() == 2);
+  const std::vector<Transport::Member> rejoined_roster = session.roster();
+  EXPECT(rejoined_roster.size() == 2);
+  if (rejoined_roster.size() == 2) {
+    EXPECT(rejoined_roster[0].id == id_a);
+    EXPECT(rejoined_roster[0].short_name == "Alpha");
+    EXPECT(rejoined_roster[1].id == id_d);
+    EXPECT(rejoined_roster[1].short_name == "Beta");
+  }
+  EXPECT(!match.is_bound_pilot(id_d));
+  EXPECT(match.record_pilot_departure(round1, id_d) == Result::kUnknownPilot);
+  EXPECT(match.phase() == Phase::kCompleted);
+
+  // Alpha departs, clearing the completed round back to lobby; peer_c rejoins as "Alpha".
+  const uint32_t departed_a = session.on_disconnect(peer_a);
+  EXPECT(departed_a == id_a);
+  EXPECT(match.record_pilot_departure(round1, departed_a) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLobby);
+  EXPECT(!match.has_result());
+
+  const uint32_t id_c = admit_pilot(session, peer_c, 220, "Alpha", "Alpha Rejoined");
+  EXPECT(id_c != 0);
+  EXPECT(id_c != id_d);
+  EXPECT(id_c != id_a);
+  EXPECT(session.admitted_count() == 2);
+
+  // Round 2 rejects departed peers and old-generation acknowledgments and inputs.
+  EXPECT(match.begin_loading(roster_pilot_ids(session)) == Result::kOk);
+  const uint64_t round2 = match.generation();
+  EXPECT(round2 == 2);
+  EXPECT(match.acknowledge_pilot_loaded(round2, session.peer_player_id(peer_b)) ==
+         Result::kInvalidPilotId);
+  EXPECT(match.acknowledge_pilot_loaded(round2, id_b) == Result::kUnknownPilot);
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_d)) ==
+         Result::kStaleGeneration);
+  EXPECT(match.loaded_pilot_count() == 0);
+
+  EXPECT(match.acknowledge_pilot_loaded(round2, session.peer_player_id(peer_d)) == Result::kOk);
+  EXPECT(match.acknowledge_pilot_loaded(round2, session.peer_player_id(peer_c)) == Result::kOk);
+  EXPECT(match.mark_world_ready(round2) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive);
+
+  EXPECT(match.admit_input(round2, session.peer_player_id(peer_b), 1) == Result::kInvalidPilotId);
+  EXPECT(match.admit_input(round2, id_b, 1) == Result::kUnknownPilot);
+  EXPECT(match.validate_input(round1, session.peer_player_id(peer_d), 1) ==
+         Result::kStaleGeneration);
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_d), 1) == Result::kStaleGeneration);
+  EXPECT(match.last_input_sequence(id_d) == 0);
+
+  // Mid-round disconnect aborts to lobby without victory; draining all peers leaves host active.
+  const uint32_t departed_d = session.on_disconnect(peer_d);
+  EXPECT(departed_d == id_d);
+  EXPECT(match.record_pilot_departure(round2, departed_d) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLobby);
+  EXPECT(!match.has_result());
+
+  EXPECT(session.on_disconnect(peer_c) == id_c);
+  EXPECT(session.active());
+  EXPECT(session.admitted_count() == 0);
+  EXPECT(session.pending_count() == 0);
+  EXPECT(session.roster().empty());
+}
+
+TEST(server_match_dedicated_session_close_reopen_reuses_ids_with_new_generation) {
+  DedicatedSession session;
+  Match match;
+  int peer_slots[4] = {};
+  void* const peer_a = &peer_slots[0];
+  void* const peer_b = &peer_slots[1];
+  void* const peer_c = &peer_slots[2];
+  void* const peer_d = &peer_slots[3];
+
+  SessionDesc desc;
+  desc.name = "Dedicated Reboot";
+  desc.max_players = 2;
+  EXPECT(session.open(desc));
+
+  // First session lifetime: admit pilots 1 and 2 and finish Round 1.
+  const uint32_t id_a = admit_pilot(session, peer_a, 100, "Alpha", "Alpha");
+  const uint32_t id_b = admit_pilot(session, peer_b, 110, "Beta", "Beta");
+  EXPECT(id_a == 1);
+  EXPECT(id_b == 2);
+
+  EXPECT(match.begin_loading(roster_pilot_ids(session)) == Result::kOk);
+  const uint64_t round1 = match.generation();
+  EXPECT(round1 == 1);
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_a)) == Result::kOk);
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_b)) == Result::kOk);
+  EXPECT(match.mark_world_ready(round1) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive);
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_a), 1) == Result::kOk);
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_b), 1) == Result::kOk);
+  EXPECT(match.advance_tick(round1) == Result::kOk);
+  EXPECT(match.finish_with_winner(round1, session.peer_player_id(peer_a)) == Result::kOk);
+  EXPECT(match.phase() == Phase::kCompleted);
+  EXPECT(match.result().generation == round1);
+  EXPECT(match.result().winner_pilot_id == id_a);
+
+  // Close and reopen the session while retaining Match across the host reset.
+  session.close();
+  match.reset_host();
+  EXPECT(!session.active());
+  EXPECT(session.admitted_count() == 0);
+  EXPECT(session.roster().empty());
+  EXPECT(match.phase() == Phase::kLobby);
+  EXPECT(match.generation() == 0);
+  EXPECT(match.high_water_generation() == round1);
+  EXPECT(!match.has_result());
+  EXPECT(match.bound_pilot_count() == 0);
+
+  EXPECT(session.open(desc));
+  EXPECT(session.active());
+  const uint32_t id_c = admit_pilot(session, peer_c, 300, "Gamma", "Gamma");
+  const uint32_t id_d = admit_pilot(session, peer_d, 310, "Delta", "Delta");
+  // DedicatedSession resets its ID allocator on close/open, reusing identical pilot IDs 1 and 2.
+  EXPECT(id_c == id_a);
+  EXPECT(id_d == id_b);
+  const std::vector<Transport::Member> reopened_roster = session.roster();
+  EXPECT(reopened_roster.size() == 2);
+  if (reopened_roster.size() == 2) {
+    EXPECT(reopened_roster[0].id == id_c);
+    EXPECT(reopened_roster[0].short_name == "Gamma");
+    EXPECT(reopened_roster[1].id == id_d);
+    EXPECT(reopened_roster[1].short_name == "Delta");
+  }
+
+  // Round 2 advances the generation so stale round 1 acks and fresh-sequence inputs on the
+  // identical pilot IDs 1 and 2 are rejected without mutating Round 2 state.
+  EXPECT(match.begin_loading(roster_pilot_ids(session)) == Result::kOk);
+  const uint64_t round2 = match.generation();
+  EXPECT(round2 == round1 + 1);
+  EXPECT(match.high_water_generation() == round2);
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_c)) ==
+         Result::kStaleGeneration);
+  EXPECT(match.acknowledge_pilot_loaded(round1, session.peer_player_id(peer_d)) ==
+         Result::kStaleGeneration);
+  EXPECT(match.mark_world_ready(round1) == Result::kStaleGeneration);
+  EXPECT(match.loaded_pilot_count() == 0);
+  EXPECT(!match.world_ready());
+
+  EXPECT(match.acknowledge_pilot_loaded(round2, session.peer_player_id(peer_c)) == Result::kOk);
+  EXPECT(match.acknowledge_pilot_loaded(round2, session.peer_player_id(peer_d)) == Result::kOk);
+  EXPECT(match.mark_world_ready(round2) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive);
+
+  EXPECT(match.validate_input(round1, session.peer_player_id(peer_c), 1) ==
+         Result::kStaleGeneration);
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_c), 1) == Result::kStaleGeneration);
+  EXPECT(match.admit_input(round1, session.peer_player_id(peer_d), 1) == Result::kStaleGeneration);
+  EXPECT(match.last_input_sequence(id_c) == 0);
+  EXPECT(match.last_input_sequence(id_d) == 0);
+
+  // Round 2 accepts fresh sequence 1 for both reused pilot IDs and completes cleanly.
+  EXPECT(match.admit_input(round2, session.peer_player_id(peer_c), 1) == Result::kOk);
+  EXPECT(match.admit_input(round2, session.peer_player_id(peer_d), 1) == Result::kOk);
+  EXPECT(match.last_input_sequence(id_c) == 1);
+  EXPECT(match.last_input_sequence(id_d) == 1);
+  EXPECT(match.advance_tick(round2) == Result::kOk);
+  EXPECT(match.finish_with_winner(round2, session.peer_player_id(peer_d)) == Result::kOk);
+  EXPECT(match.phase() == Phase::kCompleted);
+  EXPECT(match.has_result());
+  EXPECT(match.result().generation == round2);
+  EXPECT(match.result().final_tick == 1);
+  EXPECT(match.result().outcome == Outcome::kWinner);
+  EXPECT(match.result().winner_pilot_id == id_d);
+
+  EXPECT(match.return_to_lobby(round2) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLobby);
+  EXPECT(match.high_water_generation() == round2);
 }
