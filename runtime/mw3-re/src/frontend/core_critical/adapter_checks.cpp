@@ -8763,10 +8763,151 @@ void check_scene_batching_gpu() {
             "check_scene_batching_gpu: open batch teardown test did not enter recording state");
   }
 
-  // Native FXAA must keep the original submission path.
+  // 6. Native 1x1 FXAA (implicit phase): first HUD falls back for inline FXAA, then remaining
+  // HUD scenes batch and consolidate with identical pixels, depth and FXAA pass count.
+  {
+    mw34::vkscene::Renderer batched(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                    {1, 1, 1, true}, true, lighting, false, config);
+    mw34::vkscene::Renderer serial(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                   {1, 1, 1, true}, true, lighting, false, config);
+    serial.set_scene_batching_enabled_for_test(false);
+
+    auto init_b = make_primary_init_scene();
+    auto init_s = make_primary_init_scene();
+    batched.render(init_b, true, false);
+    serial.render(init_s, true, false);
+
+    auto seq_b = make_hud_batch_sequence();
+    auto seq_s = make_hud_batch_sequence();
+    for (std::size_t i = 0; i < seq_b.size(); ++i) {
+      batched.render(seq_b[i], false, false);
+      serial.render(seq_s[i], false, false);
+    }
+
+    require(batched.scene_batch_recording_for_test(),
+            "check_scene_batching_gpu: FXAA implicit HUD tail did not stay open in batch");
+    require(batched.fxaa_passes == 1u && serial.fxaa_passes == 1u,
+            "check_scene_batching_gpu: FXAA implicit phase did not resolve exactly once");
+    require(batched.scene_batch_counters.fallback_scenes == 1u &&
+                batched.scene_batch_counters.primary_submissions == 2u &&
+                batched.scene_batch_counters.batched_scenes == 3u &&
+                batched.scene_batch_counters.consolidated_scenes == 2u &&
+                batched.scene_batch_counters.settled_waits_avoided == 3u &&
+                batched.scene_batch_counters.batch_submissions == 0u &&
+                batched.scene_batch_counters.settle_waits == 1u,
+            "check_scene_batching_gpu: unexpected FXAA implicit batch counters before flush");
+    require(serial.scene_batch_counters.primary_submissions == 5u &&
+                serial.scene_batch_counters.settle_waits == 4u,
+            "check_scene_batching_gpu: FXAA implicit serial baseline did not execute per-scene");
+
+    const auto out_b = readback_target(batched);
+    const auto out_s = readback_target(serial);
+    require(out_b.color == out_s.color && out_b.depth == out_s.depth,
+            "check_scene_batching_gpu: FXAA implicit batched pixels/depth differed from serial");
+    const std::uint16_t left_pixel = out_b.color[16u * width + 6u];
+    const std::uint16_t right_pixel = out_b.color[16u * width + 26u];
+    const std::uint16_t corner_white = out_b.color[2u * width + 2u];
+    const std::uint16_t corner_blue = out_b.color[5u * width + 5u];
+    require(left_pixel != right_pixel && corner_white != corner_blue &&
+                left_pixel != corner_blue,
+            "check_scene_batching_gpu: FXAA implicit texture update or clear ordering lost");
+    require(batched.fxaa_passes == 1u && serial.fxaa_passes == 1u &&
+                batched.scene_batch_counters.batch_submissions == 1u &&
+                (batched.scene_batch_counters.primary_submissions +
+                 batched.scene_batch_counters.batch_submissions) == 3u &&
+                batched.scene_batch_counters.settle_waits == 2u &&
+                batched.scene_batch_counters.settle_waits <
+                    serial.scene_batch_counters.settle_waits,
+            "check_scene_batching_gpu: FXAA implicit run did not consolidate submits/waits");
+  }
+
+  // 7. Native 1x1 FXAA (explicit gameplay phase): world -> batched unlit world overlay ->
+  // lens flare -> end_gameplay_world() FXAA resolve -> 4 consolidated HUD scenes -> readback.
+  {
+    mw34::vkscene::Renderer batched(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                    {1, 1, 1, true}, true, lighting, false, config);
+    mw34::vkscene::Renderer serial(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                   {1, 1, 1, true}, true, lighting, false, config);
+    serial.set_scene_batching_enabled_for_test(false);
+
+    batched.begin_gameplay_world();
+    serial.begin_gameplay_world();
+
+    auto init_b = make_primary_init_scene();
+    auto init_s = make_primary_init_scene();
+    batched.render(init_b, true, false);
+    serial.render(init_s, true, false);
+
+    // Compatible unlit world overlay must batch, then flush before flare and FXAA resolve.
+    auto world_overlay_b = make_base_scene(false);
+    add_unlit_draw(world_overlay_b, 6.f, 6.f, 15.f, 15.f, 0.2f, 0xffffff00u, -1, false,
+                   {{0, 0}, {width, height}});
+    auto world_overlay_s = world_overlay_b;
+    batched.render(world_overlay_b, false, false);
+    serial.render(world_overlay_s, false, false);
+    require(batched.scene_batch_recording_for_test() &&
+                batched.scene_batch_counters.batched_scenes == 1u &&
+                batched.fxaa_passes == 0u,
+            "check_scene_batching_gpu: FXAA unlit world overlay did not batch before resolve");
+
+    mw34::flare::Frame flare{};
+    flare.weight = 1.0f;
+    mw34::flare::Source src{};
+    src.uv = {0.5f, 0.5f};
+    src.color = {1.0f, 0.8f, 0.4f};
+    src.depth = 0.0f;
+    src.gain = 0.8f;
+    src.slot = 0u;
+    src.reset = true;
+    src.glow_radius = 0.2f;
+    flare.sources.push_back(src);
+    batched.draw_lens_flares(flare);
+    serial.draw_lens_flares(flare);
+    require(!batched.scene_batch_recording_for_test() &&
+                batched.scene_batch_counters.batch_submissions == 1u &&
+                batched.fxaa_passes == 0u,
+            "check_scene_batching_gpu: FXAA lens flare did not flush open world batch");
+
+    batched.end_gameplay_world();
+    serial.end_gameplay_world();
+    require(batched.fxaa_passes == 1u && serial.fxaa_passes == 1u,
+            "check_scene_batching_gpu: end_gameplay_world did not run FXAA resolve once");
+
+    const auto waits_after_resolve = batched.scene_batch_counters.settle_waits;
+    auto seq_b = make_hud_batch_sequence();
+    auto seq_s = make_hud_batch_sequence();
+    for (std::size_t i = 0; i < seq_b.size(); ++i) {
+      batched.render(seq_b[i], false, false);
+      serial.render(seq_s[i], false, false);
+    }
+
+    require(batched.scene_batch_recording_for_test(),
+            "check_scene_batching_gpu: FXAA post-resolve HUD scenes did not stay open in batch");
+    require(batched.scene_batch_counters.batched_scenes == 5u &&
+                batched.scene_batch_counters.consolidated_scenes == 3u &&
+                batched.scene_batch_counters.settled_waits_avoided == 5u &&
+                batched.scene_batch_counters.fallback_scenes == 0u &&
+                batched.scene_batch_counters.batch_submissions == 1u &&
+                batched.scene_batch_counters.settle_waits == waits_after_resolve,
+            "check_scene_batching_gpu: FXAA post-resolve HUD scenes did not batch without waits");
+
+    const auto out_b = readback_target(batched);
+    const auto out_s = readback_target(serial);
+    require(out_b.color == out_s.color && out_b.depth == out_s.depth,
+            "check_scene_batching_gpu: FXAA explicit-phase pixels/depth differed from serial");
+    require(batched.fxaa_passes == 1u && serial.fxaa_passes == 1u &&
+                batched.scene_batch_counters.primary_submissions == 1u &&
+                batched.scene_batch_counters.batch_submissions == 2u &&
+                serial.scene_batch_counters.primary_submissions == 6u &&
+                batched.scene_batch_counters.settle_waits == 3u &&
+                serial.scene_batch_counters.settle_waits == 8u,
+            "check_scene_batching_gpu: FXAA explicit-phase did not consolidate submits and waits");
+  }
+
+  // 8. Negative control: AA-off (1x1 without FXAA) must keep the original submission path.
   {
     mw34::vkscene::Renderer r(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
-                              {1, 1, 1, true}, true, lighting, false, config);
+                              {1, 1, 1, false}, true, lighting, false, config);
     auto init_scene = make_primary_init_scene();
     r.render(init_scene, true, false);
     auto seq = make_hud_batch_sequence();
@@ -8775,7 +8916,7 @@ void check_scene_batching_gpu() {
     r.settle();
     require(r.scene_batch_counters.batched_scenes == 0u &&
                 r.scene_batch_counters.primary_submissions == 5u,
-            "check_scene_batching_gpu: FXAA must stay on the primary path");
+            "check_scene_batching_gpu: AA-off must stay on the primary path");
   }
 
   std::fprintf(stderr, "check_scene_batching_gpu: passed\n");

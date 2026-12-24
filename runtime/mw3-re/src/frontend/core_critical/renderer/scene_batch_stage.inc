@@ -302,8 +302,12 @@ private:
   bool scene_batch_precheck(const Scene &s, bool upload_in, bool readback_out) const noexcept {
     if (!scene_batching_enabled_ || recording_backdrop || upload_in || readback_out)
       return false;
-    // Only the 2x1 raster improved in both combat tests. Native FXAA regressed.
-    if (fxaa_enabled() || quality_settings.samples_x != 2u || quality_settings.samples_y != 1u)
+    // Enable resident overlay batching for 2x1 SSAA and native 1x1 FXAA only.
+    const bool allow_ssaa_2x1 =
+        !fxaa_enabled() && quality_settings.samples_x == 2u && quality_settings.samples_y == 1u;
+    const bool allow_native_fxaa =
+        fxaa_enabled() && quality_settings.samples_x == 1u && quality_settings.samples_y == 1u;
+    if (!allow_ssaa_2x1 && !allow_native_fxaa)
       return false;
     // Briefing redraws must preserve the allocation baseline across mission target retries.
     if (s.frontend_canvas || preload_batch_inflight_)
