@@ -533,8 +533,33 @@ if(NOT EMSCRIPTEN)
   target_include_directories(mw3net PUBLIC src)
   target_link_libraries(mw3net PUBLIC enet)
 
-  add_library(mw3server_core STATIC src/server/preflight.cpp)
+  add_library(mw3server_core STATIC
+    src/server/preflight.cpp
+    src/server/match.cpp
+    src/server/round_host.cpp)
   target_include_directories(mw3server_core PUBLIC src)
+  target_link_libraries(mw3server_core PUBLIC mw3net)
+
+  option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
+  if(MW3_DEDICATED_WORLD_DEV)
+    add_library(mw3world_core STATIC
+      src/server/round_world.cpp
+      src/server/round_world_mech.cpp)
+    target_include_directories(mw3world_core PUBLIC src)
+    target_link_libraries(mw3world_core PUBLIC mw3core)
+    if(MSVC)
+      target_compile_options(mw3world_core PRIVATE /EHsc)
+    endif()
+
+    add_executable(mw3world src/server/world_main.cpp)
+    if(WIN32)
+      target_sources(mw3world PRIVATE tools/windows/utf8.manifest)
+    endif()
+    target_link_libraries(mw3world PRIVATE mw3world_core)
+    if(MSVC)
+      target_compile_options(mw3world PRIVATE /EHsc)
+    endif()
+  endif()
 
   add_executable(mw3server src/server/main.cpp)
   if(WIN32)
@@ -986,13 +1011,16 @@ target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
 if(NOT EMSCRIPTEN)
-  target_sources(mw3tests PRIVATE tests/test_net_enet.cpp tests/test_server_preflight.cpp)
-  target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
-endif()
-if(NOT EMSCRIPTEN)
   target_sources(mw3tests PRIVATE
-    src/server/match.cpp
-    tests/test_server_match.cpp)
+    tests/test_net_enet.cpp
+    tests/test_server_preflight.cpp
+    tests/test_server_match.cpp
+    tests/test_round_host.cpp)
+  target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
+  if(MW3_DEDICATED_WORLD_DEV)
+    target_sources(mw3tests PRIVATE tests/test_round_world.cpp)
+    target_link_libraries(mw3tests PRIVATE mw3world_core)
+  endif()
 endif()
 
 add_executable(mw3geometry_checks tests/test_geometry_handoff.cpp)
