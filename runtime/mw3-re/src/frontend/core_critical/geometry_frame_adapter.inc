@@ -6,7 +6,13 @@ cc::geometry::Statistics geometry_statistics() const override {
   return geometry_statistics_;
 }
 void note_cpu_model_geometry() override {
+  note_cpu_model_geometry(cc::geometry::FallbackReason::other);
+}
+void note_cpu_model_geometry(cc::geometry::FallbackReason reason) override {
   ++geometry_statistics_.unsupported_models;
+  const auto index = std::size_t(reason);
+  if (index < geometry_statistics_.unsupported_by_reason.size())
+    ++geometry_statistics_.unsupported_by_reason[index];
 }
 std::shared_ptr<const cc::geometry::DetailSlot>
 detailed_model_slot(const char *node_name, const float *positions, uint32_t position_count,
@@ -139,6 +145,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                            context.far_z, materials, camera, world);
   const auto headlight_lenses = capture_headlight_lenses(context);
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
+    if (context.inactive_morph)
+      return cc::geometry::Submission::unsupported;
     emit_reference_geometry(*source, materials, context, camera, world, fog, admissions, true,
                             headlight_lenses);
     ++geometry_statistics_.submitted_models;
@@ -221,6 +229,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     scene_.draws.push_back(std::move(draw));
   }
   ++geometry_statistics_.submitted_models;
+  if (context.inactive_morph)
+    ++geometry_statistics_.inactive_morph_models;
   geometry_statistics_.skipped_vertices += source->source_vertices;
   geometry_statistics_.skipped_polygons += source->source_polygons;
   return cc::geometry::Submission::submitted;

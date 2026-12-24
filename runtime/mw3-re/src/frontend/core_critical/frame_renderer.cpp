@@ -2366,7 +2366,7 @@ public:
           (unsigned long long)prepared_reference_vertices_,
           (unsigned long long)early_prepared_models_,
           (unsigned long long)prepared_cpu_fallback_batches_);
-    if (geometry_mode_ != cc::geometry::Mode::legacy)
+    if (geometry_mode_ != cc::geometry::Mode::legacy) {
       MW3_LOG(
           I,
           "Geometry handoff: %llu submitted models, %llu CPU vertex "
@@ -2377,6 +2377,31 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+      const auto reason_count = [&](cc::geometry::FallbackReason reason) {
+        return (unsigned long long)geometry_statistics_
+            .unsupported_by_reason[std::size_t(reason)];
+      };
+      MW3_LOG(
+          I,
+          "Geometry handoff detail: %llu inactive-morph models admitted; "
+          "unsupported reasons: points=%llu sky=%llu facade=%llu lights=%llu "
+          "active_morph=%llu overlay=%llu second_pass=%llu opacity=%llu "
+          "scroll=%llu material=%llu far=%llu renderer=%llu other=%llu\n",
+          (unsigned long long)geometry_statistics_.inactive_morph_models,
+          reason_count(cc::geometry::FallbackReason::points),
+          reason_count(cc::geometry::FallbackReason::sky),
+          reason_count(cc::geometry::FallbackReason::facade),
+          reason_count(cc::geometry::FallbackReason::lights),
+          reason_count(cc::geometry::FallbackReason::active_morph),
+          reason_count(cc::geometry::FallbackReason::overlay),
+          reason_count(cc::geometry::FallbackReason::second_pass),
+          reason_count(cc::geometry::FallbackReason::opacity),
+          reason_count(cc::geometry::FallbackReason::scroll),
+          reason_count(cc::geometry::FallbackReason::material),
+          reason_count(cc::geometry::FallbackReason::far_plane),
+          reason_count(cc::geometry::FallbackReason::renderer),
+          reason_count(cc::geometry::FallbackReason::other));
+    }
     if (!terrain_detail_.empty())
       MW3_LOG(I, "[TERRAIN-DETAIL] %llu successful terrain detail lookups; %zu available refined models; %llu GPU model draws (all models)\n",
               (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),

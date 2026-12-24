@@ -115,6 +115,9 @@ struct ModelDrawContext {
   // model. Only drawn, never read by the simulation, so the GPU path may take
   // them even when the original models stay on the CPU path (legacy mode).
   bool draw_only_detail = false;
+  // Ours (#1150): ordinary model with morph targets (+0x1c) whose deformation
+  // is inactive for this draw, admitted to the rigid GPU vertex path.
+  bool inactive_morph = false;
 };
 
 // Ours (#971): one native texture of the live cockpit, copied by value from
@@ -263,6 +266,9 @@ class Render3D {
     return cc::geometry::Submission::unsupported;
   }
   virtual void note_cpu_model_geometry() {}
+  virtual void note_cpu_model_geometry(cc::geometry::FallbackReason) {
+    note_cpu_model_geometry();
+  }
   // Ours (#1003, prototype): the refined, draw-only terrain model matching a
   // game model (cc::geometry::TerrainDetail), or nullptr to draw the model as
   // it is. The slot's mesh may still be loading (#1011): the model draws as

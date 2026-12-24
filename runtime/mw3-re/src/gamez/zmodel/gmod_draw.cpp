@@ -990,7 +990,7 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   if (type == 2) {
     if (auto* renderer = zvid::render3d(); renderer &&
         renderer->geometry_mode() != cc::geometry::Mode::legacy) {
-      renderer->note_cpu_model_geometry();
+      renderer->note_cpu_model_geometry(cc::geometry::FallbackReason::points);
       if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
         throw std::runtime_error("Strict GPU geometry: point model is not implemented");
     }
