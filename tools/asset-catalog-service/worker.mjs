@@ -11,7 +11,8 @@
 //   Access-protected origin without touching Access tokens or following redirects.
 // - Unrelated paths (installers, tools, Access endpoints, queries, etc.) pass through unchanged.
 // - Under /packs/, only directory indexes, one-level release listings (index.html, packs.json,
-//   SHA256SUMS.txt), and exact approved pack keys are allowed; approved pack downloads verify
+//   SHA256SUMS.txt), exact approved pack keys, and the two existing pinned private setup
+//   objects are allowed; approved binary downloads verify
 //   the actual origin ETag and byte size (200 Content-Length, 206 Content-Range total) without
 //   buffering the response body.
 //
@@ -30,6 +31,16 @@ const PACK_PATH = new RegExp(
 const PROTECTED_PACK_LISTING_PATH = new RegExp(
     `^\\/packs(?:\\/(?:index\\.html|${RELEASE_SEGMENT}\\/(?:index\\.html|packs\\.json|SHA256SUMS\\.txt)?)?)?$`,
 );
+// These existing setup objects may pass only through the Access-protected host.
+// Their immutable R2 identity is reviewed independently of the public pack allowlist.
+const PROTECTED_SETUP_PINS = new Map([
+    ["/packs/2026-10-21-r1/MechWarrior-3.iso", {
+        size: 545073152, etag: "ec2785cb1646833dcc4594f365c5cf98-9",
+    }],
+    ["/packs/2026-10-21-r1/mw3v12.exe", {
+        size: 6335192, etag: "63bc6d69001e4ab44d8e546f6b978fa9",
+    }],
+]);
 const NO_STORE_HEADERS = { "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" };
 const CONTENT_RANGE_PATTERN = /^bytes (\d+)-(\d+)\/(\d+)$/;
 
@@ -167,9 +178,10 @@ async function handleProtected(request, path, approved, originFetch) {
     }
 
     const packMatch = PACK_PATH.exec(path);
-    if (packMatch) {
+    const setupPin = PROTECTED_SETUP_PINS.get(path);
+    if (packMatch || setupPin) {
         const key = path.slice(1);
-        const pin = approved.get(key);
+        const pin = setupPin ?? approved.get(key);
         if (!pin) return new Response("Pack not found", { status: 404, headers: NO_STORE_HEADERS });
         if (!["GET", "HEAD"].includes(request.method)) {
             return new Response("Read-only pack delivery", {
@@ -178,7 +190,11 @@ async function handleProtected(request, path, approved, originFetch) {
             });
         }
         const upstream = await originFetch(new Request(request, { redirect: "manual" }));
-        if (!verifyProtectedPackResponse(upstream, pin)) {
+        if (
+            !verifyProtectedPackResponse(upstream, pin) ||
+            (setupPin && upstream.status < 300 &&
+                hasBlockedContentDisposition(upstream.headers.get("Content-Disposition")))
+        ) {
             await cancelResponseBody(upstream);
             return new Response("Pack does not match approved release", {
                 status: 503,

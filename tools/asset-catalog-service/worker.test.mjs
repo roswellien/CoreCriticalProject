@@ -646,3 +646,74 @@ test("protected host permits unrelated paths with escaped dots or literal percen
     }
     assert.deepEqual(forwarded, []);
 });
+
+test("protected setup downloads admit only the two exact pinned objects", async () => {
+    const files = [
+        ["/packs/2026-10-21-r1/MechWarrior-3.iso", 545073152, "ec2785cb1646833dcc4594f365c5cf98-9"],
+        ["/packs/2026-10-21-r1/mw3v12.exe", 6335192, "63bc6d69001e4ab44d8e546f6b978fa9"],
+    ];
+    let calls = 0;
+    let response;
+    const worker = createWorker({}, async (req) => {
+        calls++;
+        assert.equal(req.redirect, "manual");
+        assert.equal(req.headers.get("Cookie"), "CF_Authorization=fixture");
+        assert.ok(files.some(([path]) => new URL(req.url).pathname === path));
+        return response();
+    });
+    const noBindings = {
+        ASSETS: { fetch() { throw new Error("must not expose static assets"); } },
+        PACKS: { head() { throw new Error("must not expose bucket"); }, get() { throw new Error("must not expose bucket"); } },
+    };
+    const call = (path, opts = {}) => worker.fetch(protectedRequest(path, {
+        ...opts, headers: { Cookie: "CF_Authorization=fixture", ...opts.headers },
+    }), noBindings);
+    for (const [path, size, etag] of files) {
+        const headers = { "Content-Length": String(size), "ETag": '"' + etag + '"' };
+        response = () => new Response(null, { status: 200, headers });
+        const head = await call(path, { method: "HEAD" });
+        assert.equal(head.status, 200, path);
+        assert.equal(head.headers.get("Content-Length"), String(size));
+        assert.equal((await call(path)).status, 200);
+        response = () => new Response(null, { status: 206, headers: {
+            "ETag": '"' + etag + '"', "Content-Range": "bytes 0-3/" + size, "Content-Length": "4",
+        } });
+        assert.equal((await call(path, { headers: { Range: "bytes=0-3" } })).status, 206);
+        response = () => new Response(null, { status: 302, headers: { Location: "https://access.example.test/login" } });
+        const redirect = await call(path);
+        assert.equal(redirect.status, 302);
+        assert.equal(redirect.headers.get("Location"), "https://access.example.test/login");
+        response = () => new Response(null, { status: 403 });
+        assert.equal((await call(path)).status, 403);
+        for (const invalid of [
+            { ...headers, "ETag": '"changed"' },
+            { ...headers, "Content-Length": String(size - 1) },
+            { ...headers, "Content-Disposition": 'attachment; filename="hidden.mw3pack"' },
+        ]) {
+            response = () => new Response(null, { status: 200, headers: invalid });
+            const refused = await call(path);
+            assert.equal(refused.status, 503);
+            assert.equal(refused.headers.get("Cache-Control"), "no-store");
+        }
+        response = () => new Response(null, { status: 206, headers: {
+            "ETag": '"' + etag + '"', "Content-Range": "bytes 0-3/" + (size - 1), "Content-Length": "4",
+        } });
+        assert.equal((await call(path, { headers: { Range: "bytes=0-3" } })).status, 503);
+        const before = calls;
+        assert.equal((await call(path, { method: "POST" })).status, 405);
+        assert.equal((await worker.fetch(request(path), noBindings)).status, 404);
+        assert.equal(calls, before);
+    }
+    const before = calls;
+    for (const path of [
+        "/packs/2026-10-21-r1/other.iso",
+        "/packs/2026-10-21-r2/MechWarrior-3.iso",
+        "/packs/2026-10-21-r1/mechwarrior-3.iso",
+        "/packs/2026-10-21-r1/%4dechWarrior-3.iso",
+        "/packs/2026-10-21-r1/mw3v12.exe/",
+        "/packs/2026-10-21-r1/mw3v12.exe.mw3pack",
+    ]) {
+        assert.equal((await call(path)).status, 404, path);
+    }
+    assert.equal(calls, before);
+});
