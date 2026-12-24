@@ -33,7 +33,7 @@ class LinuxPackage(unittest.TestCase):
             self.file(f"prefix/lib/pkgconfig/{name}.pc")
         self.file("tools/linux/get_appimage_tools.sh", "touch tools-called\n")
         self.file("tools/deps/check_paths.py")
-        self.file("extern/re-setup-kit/tools/files_manifest.py",
+        self.file("extern/re-kit/tools/files_manifest.py",
                   "import pathlib, sys\n"
                   "(pathlib.Path(sys.argv[1]) / 'rebuild-files.sha256').write_text("
                   "'  setup-kit-settings.json\\n  badge_mw3.png\\n')\n")

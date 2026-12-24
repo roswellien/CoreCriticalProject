@@ -119,7 +119,7 @@ shows.
 ### CoreCritical development packaging
 
 On Ubuntu 24.04 x86-64, from this directory after initializing the pinned
-`extern/re-setup-kit` submodule from the repository root:
+`runtime/mw3-re/extern/re-kit` submodule from the repository root:
 
 ```sh
 bash tools/deps/build_deps.sh linux

@@ -176,6 +176,10 @@ bool unpack_wrapper(const uint8_t *bytes, size_t length, std::vector<uint8_t> *h
         const char *name = archive_entry_pathname(entry);
         std::string path = name ? lower(name) : std::string{};
         std::replace(path.begin(), path.end(), '\\', '/');
+        // If the path is not empty and starts with a '/', remove the first character
+        if (!path.empty() && path.front() == '/') {
+            path.erase(path.begin());
+        }
         auto *out = path == "disk1/data1.hdr" ? hdr : path == "disk1/data1.cab" ? cab : nullptr;
         if (!out)
             continue;

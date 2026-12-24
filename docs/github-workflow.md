@@ -408,6 +408,24 @@ For an urgent repair, use the same feature/fix PR and release PR route. Any
 different route requires an explicit owner instruction for that specific case;
 agents must not invent a direct-push exception.
 
+### Linux runtime release checks
+
+For every MW3 runtime release, including previews and hotfixes, build a fresh
+native Linux x86-64 AppImage from the same commit and for the same public
+version. Use the CoreCritical packaging instructions in
+[`linux.md`](../runtime/mw3-re/docs/linux.md). Launcher-only releases are exempt.
+
+Run the Linux native suite, packaging and retail setup tests. Smoke-test the
+packaged image through setup and a mission with locally supplied game files.
+Record the version, commit, AppImage SHA-256, test environment and results in
+the release evidence. Identify WSL tests separately from physical Linux and
+SteamOS tests. Keep game files and patches out of the package.
+
+If a build or check fails or cannot run, record the blocker and the last
+verified Linux version in the release notes. Leave Linux validation open
+until the matching build passes. Never present a previous image as the new
+release. Existing publication approvals still apply.
+
 ### Launcher publication gate
 
 This gate covers launcher releases and MW3-RE runtime updates. Complete these

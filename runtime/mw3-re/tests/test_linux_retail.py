@@ -15,7 +15,7 @@ import unittest
 
 
 RUNTIME = Path(__file__).resolve().parents[1]
-KIT = RUNTIME / "extern/re-setup-kit"
+KIT = RUNTIME / "extern/re-kit"
 
 
 def sha(data):
@@ -79,7 +79,7 @@ class LinuxRetail(unittest.TestCase):
         patch = {"reader.zbd": b"patched reader", "new.zbd": b"new mission data"}
         base_hdr, base_cab = installshield(base)
         patch_hdr, patch_cab = installshield(patch)
-        wrapper = microsoft_cabinet({"Disk1\\DATA1.HDR": patch_hdr, "Disk1\\DATA1.CAB": patch_cab})
+        wrapper = microsoft_cabinet({r"\Disk1\DATA1.HDR": patch_hdr, "Disk1\\DATA1.CAB": patch_cab})
         prefix = b"MZtest fixture; never an executable\0"
         official = prefix + wrapper
         profile = {
@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
             harness, RUNTIME / "src/mech3/linux_retail.cpp", RUNTIME / "src/mech3/disc_install.cpp",
             RUNTIME / "src/gamez/zutil/zutl_json.cpp", RUNTIME / "src/gamez/zutil/zutl_zar.cpp",
             RUNTIME / "src/upgrades/reference/reference.cpp",
-            *(KIT / f"src/{unit}.cpp" for unit in ("disc", "cue_audio", "hash", "installshield", "zip")),
+            *(KIT / f"src/{unit}.cpp" for unit in ("disc", "cue_audio", "hash", "installshield", "zip", "cue", "nrg")),
         ]
         c_obj = cls.root / "tinfl.o"
         subprocess.run(
