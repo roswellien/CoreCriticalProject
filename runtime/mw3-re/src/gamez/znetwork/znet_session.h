@@ -209,6 +209,13 @@ class Transport {
   virtual SessionMode session_mode() const { return SessionMode::kLegacyPeerHost; }
   virtual RefusalReason last_refusal() const { return RefusalReason::kNone; }
   virtual MatchAvailability match_availability() const { return {}; }
+  // A dedicated server's rounds: the latest one, and this client's answer to
+  // its load (once per load). A transport without them has no round.
+  virtual DedicatedRoundStatus round_status() const { return {}; }
+  virtual bool send_load_result(uint64_t generation, DedicatedLoadOutcome outcome) {
+    (void)generation, (void)outcome;
+    return false;
+  }
 
   // Teams, players and their data (piece 3b; DirectPlay's groups and its
   // replicated "remote" data, every player told by a system event).
@@ -335,6 +342,9 @@ SessionMode session_mode();
 bool is_dedicated_session();
 RefusalReason last_refusal();
 MatchAvailability dedicated_match_availability();
+// The dedicated session's round; phase kNone in any other session.
+DedicatedRoundStatus dedicated_round_status();
+bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome);
 // 0x005888a0: a message from the local player to `to` (0 all); the async
 // send's id, else 0 (also on a failure, which is reported).
 uint32_t send(const void* msg, uint32_t size, bool guaranteed, uint32_t to);

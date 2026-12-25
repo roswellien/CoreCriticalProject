@@ -1220,6 +1220,9 @@ TEST(bounded_readers_take_more_than_shipped) {
     std::printf("  gamez: c1 %d slots, %d live (pool %d); with %d more: read %d, %d live (pool %d); array past the file: %d\n", size,
                 live0, cap0, kMore, r1, live1, cap1, r2);
     EXPECT(r0 == 0 && r1 == 0 && live1 == live0 && cap1 >= size + kMore && r2 == -1);
+    // The world is let go: the next test that loads a mission crashed on its nodes.
+    zcls::nodes() = {}, zcls::lists() = {};
+    zmod::models() = zmod::ModelPool{};
   }
 }
 

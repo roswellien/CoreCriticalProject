@@ -1994,3 +1994,62 @@ TEST(net_enet_dedicated_rounds_client_waits_longer_only_while_loading) {
     }
   }
 }
+
+// The game reads its round through znet, never through the transport itself.
+TEST(net_enet_dedicated_rounds_reach_the_game_through_znet) {
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  Machine game(round_client_options(&server)), other(round_client_options(&server));
+  znet::session() = znet::Session{};
+  znet::initialise(game.t.get());
+  EXPECT(znet::join_session(at(*server.t), "Alpha"));
+  EXPECT(other.t->join(at(*server.t)));
+  const uint32_t other_id = other.t->create_player("Beta", "Beta");
+  EXPECT(pump({&server, &game, &other}, [&] {
+    return znet::dedicated_match_availability().answered &&
+           other.t->match_availability().answered;
+  }));
+  EXPECT(znet::dedicated_round_status().phase == RoundPhase::kNone);
+  EXPECT(!znet::send_dedicated_load_result(7, LoadOutcome::kLoaded));
+
+  const auto phase_is = [&](RoundPhase phase) {
+    return pump({&server, &game, &other},
+                [&] { return znet::dedicated_round_status().phase == phase; });
+  };
+  EXPECT(server.t->send_round_load({7, kRoundMapKey, {znet::local_id(), other_id}}));
+  EXPECT(phase_is(RoundPhase::kLoading));
+  EXPECT(znet::send_dedicated_load_result(7, LoadOutcome::kLoaded));
+  znet::DedicatedLoadResult result;
+  EXPECT(pump({&server, &game}, [&] { return server.t->receive_load_result(&result); }));
+  EXPECT(result.pilot_id == znet::local_id() && result.outcome == LoadOutcome::kLoaded);
+  server.t->send_round_active(7);
+  EXPECT(phase_is(RoundPhase::kActive));
+  server.t->send_round_ended(7, RoundEnd::kOperator);
+  EXPECT(phase_is(RoundPhase::kEnded));
+  znet::close_session();
+  EXPECT(znet::dedicated_round_status().phase == RoundPhase::kNone);
+  znet::shutdown();
+
+  // A player-hosted session has no server rounds, whatever its transport says.
+  struct ClaimsRound : znet::Transport {
+    bool host(const znet::SessionDesc&) override { return true; }
+    bool join(const std::string&) override { return true; }
+    uint32_t create_player(const std::string&, const std::string&) override { return 1; }
+    void close() override {}
+    bool send(uint32_t, const void*, size_t, bool, uint32_t*) override { return true; }
+    bool receive(znet::Packet*) override { return false; }
+    znet::DedicatedRoundStatus round_status() const override {
+      znet::DedicatedRoundStatus status;
+      status.phase = RoundPhase::kLoading;
+      return status;
+    }
+    bool send_load_result(uint64_t, LoadOutcome) override { return true; }
+  } claims_round;
+  znet::session() = znet::Session{};
+  znet::initialise(&claims_round);
+  EXPECT(znet::host_session(round_desc(), "Ann") && !znet::is_dedicated_session());
+  EXPECT(znet::dedicated_round_status().phase == RoundPhase::kNone);
+  EXPECT(!znet::send_dedicated_load_result(1, LoadOutcome::kLoaded));
+  znet::shutdown();
+  znet::session() = znet::Session{};
+}

@@ -362,6 +362,7 @@ add_library(mw3core STATIC
   src/mech3/action_menu.cpp
   src/mech3/mp_connect.cpp
   src/mech3/mp_lobby.cpp
+  src/mech3/dedicated_round.cpp
   src/mech3/chat_panel.cpp
   src/mech3/cheats.cpp
   src/mech3/briefing.cpp
@@ -1045,7 +1046,9 @@ if(NOT EMSCRIPTEN)
     tests/test_net_enet.cpp
     tests/test_server_preflight.cpp
     tests/test_server_match.cpp
-    tests/test_round_host.cpp)
+    tests/test_round_host.cpp
+    tests/test_dedicated_round.cpp
+    tests/test_dedicated_round_game.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
   if(MW3_DEDICATED_WORLD_DEV)
     target_sources(mw3tests PRIVATE
@@ -1325,6 +1328,9 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
       src/frontend/sdl/watch_launch.cpp
     )
     target_link_libraries(mw3 PRIVATE mw3rmlui mw3text mw3sdl mw3core SDL3::SDL3)
+    if(MW3_DEDICATED_WORLD_DEV)  # only then does the client offer to load a server's rounds
+      target_compile_definitions(mw3 PRIVATE MW3_DEDICATED_WORLD_DEV=1)
+    endif()
     add_test(NAME mw3_lens_flare_cli
              COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")
