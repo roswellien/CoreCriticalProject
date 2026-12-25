@@ -6820,6 +6820,29 @@ TEST(mission_start_reads_c1m1_vehicles_headless) {
           mech3::ai::valve_timers() ? mech3::ai::valve_timers()->as_composite() : nullptr;
       EXPECT(timers && timers->items.size() == 2);
     }
+    // The heading the AI reads for a contact that is not a vehicle: its node's flat forward (0x005a86e0).
+    {
+      int turrets_checked = 0, targets_checked = 0, turned_sideways = 0;
+      const auto check_heading = [&](zgame::Handle contact, zgame::Handle node_handle) {
+        const float* matrix = zcls::object3d_matrix(static_cast<zcls::Node*>(engine.object_of(node_handle)));
+        EXPECT(matrix != nullptr);
+        if (!matrix) return;
+        const float length = std::hypot(matrix[6], matrix[8]);
+        EXPECT(length > 0.0f);
+        float x = 0.0f, z = 0.0f;
+        mech3::ai::brain_hooks().forward(contact, &x, &z);
+        EXPECT(std::fabs(x + matrix[6] / length) < 1e-5f && std::fabs(z + matrix[8] / length) < 1e-5f);
+        if (std::fabs(matrix[6] / length) > 0.1f) ++turned_sideways;
+      };
+      for (const mech3::tur::Turret* t : mech3::tur::turret_list())
+        if (t->node) check_heading(t->self, t->node), ++turrets_checked;
+      for (const mech3::ai::CZAiTarget* t : mech3::ai::target_list())
+        if (t->node) check_heading(t->self, t->node), ++targets_checked;
+      std::printf("  contact headings: %d turrets, %d targets, %d turned sideways\n", turrets_checked, targets_checked,
+                  turned_sideways);
+      EXPECT(turrets_checked > 0 && targets_checked > 0);
+      EXPECT(turned_sideways > 0);  // one facing along z would not show a wrong x sign
+    }
     // targets.zrd (docs/ai.md section 14): the satellite dish, 35 health,
     // its triggers comcntr_hit below 35 and comcntr_down at 0.
     {

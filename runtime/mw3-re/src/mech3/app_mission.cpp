@@ -39,6 +39,7 @@
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zinterp/zinterp.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmath/zmth_vector.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_fog.h"
@@ -932,7 +933,29 @@ struct WiredBrainHooks : ai::BrainHooks {
   }
   void forward(Handle v, float* x, float* z) override {
     float f[3] = {0, 0, 0};
-    if (void* m = mech(v)) mech_forward(m, f);
+    if (void* m = mech(v); m && (entity_is_mech(m) || is_program_vehicle(m))) {
+      mech_forward(m, f);
+    } else {
+      // The original keeps this heading on every entity (+0x24) and refills it from the node's own
+      // matrix (0x005a84e0, 0x005a86e0). The port stores it only on vehicles, so any other contact
+      // reads the matrix here.
+      zcls::Node* node = nullptr;
+      if (PocketMarker* pocket_marker = marker(v)) {
+        node = static_cast<zcls::Node*>(pocket_marker->node);
+      } else if (tur::Turret* gun = turret(v)) {
+        node = static_cast<zcls::Node*>(e->object_of(gun->node));
+      } else if (ai::CZAiTarget* object_target = target(v)) {
+        node = static_cast<zcls::Node*>(e->object_of(object_target->node));
+      }
+      if (node && node->data && node->cls() == 5) {
+        if (const float* matrix = zcls::object3d_matrix(node)) {
+          zmth::Vec3 flat{-matrix[6], 0.0f, -matrix[8]};
+          zmth::normalize(flat);
+          f[0] = flat.x;
+          f[2] = flat.z;
+        }
+      }
+    }
     *x = f[0], *z = f[2];
   }
   // The firing's (docs/ai.md 17.7) on the mechs' weapon managers.
