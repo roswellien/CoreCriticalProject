@@ -535,7 +535,11 @@ void prepare_cameras() {
   const bool just_opened = placed && g_step_camera_placed_last != steps_place;
   if (just_opened) {
     auto found = g_cameras.find(steps_place);
-    if (found != g_cameras.end()) found->second.has_previous = false;  // this step's `record` takes both ends
+    if (found != g_cameras.end()) {
+      found->second.has_previous = false;  // this step's `record` takes both ends
+      // Several simulation steps may close and reopen zoom without a draw.
+      ++found->second.history_epoch;
+    }
   }
   g_step_camera_placed_last = placed ? steps_place : nullptr;
 }
@@ -693,6 +697,7 @@ struct SavedCameraRecordFlags {
     CameraPose applied{};
     bool has_previous = false;
     bool blended = false;
+    std::uint64_t history_epoch{};
 };
 
 // The bytes of a node's class data that a draw can change, and how many there
@@ -818,7 +823,7 @@ PhotoDrawScope::PhotoDrawScope(float entry_alpha) : saved_(std::make_unique<Save
     for (auto &[node_key, rec] : g_cameras) {
         (void)node_key;
         saved_state.camera_record_flags.push_back(
-            {&rec, rec.applied, rec.has_previous, rec.blended});
+            {&rec, rec.applied, rec.has_previous, rec.blended, rec.history_epoch});
     }
 
     // Sized before filling: growing these a step at a time copied the records
@@ -986,6 +991,7 @@ void PhotoDrawScope::restore_state() noexcept {
         rec.record->applied = rec.applied;
         rec.record->has_previous = rec.has_previous;
         rec.record->blended = rec.blended;
+        rec.record->history_epoch = rec.history_epoch;
     }
     // Swap vectors in noexcept restore so no allocation can occur during unwind.
     g_before_draw.swap(saved_state.before_draw);

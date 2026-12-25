@@ -472,8 +472,11 @@ public:
   mw34::temporal::History camera_history;
   bool temporal_world_written_{};
   void invalidate_camera_history(mw34::temporal::Reset reason) {
-    if (bridge_config.temporal_inputs)
+    if (bridge_config.temporal_inputs) {
       camera_history.invalidate(reason);
+      if (reason == mw34::temporal::Reset::transition)
+        temporal_world_written_ = false;
+    }
   }
   void complete_camera_history(std::uint64_t frame, std::uintptr_t target,
                                const char *admission = "none") {
@@ -483,8 +486,11 @@ public:
     unsigned valid = 0, mode_mask = 0;
     for (const auto &[view, pair] : camera_history.pairs()) {
       valid += pair.valid();
-      if (pair.current && pair.current->mode < 32)
-        mode_mask |= 1U << pair.current->mode;
+      if (pair.current) {
+        const unsigned camera_mode = pair.current->mode & 0xffffU;
+        if (camera_mode < 32)
+          mode_mask |= 1U << camera_mode;
+      }
     }
     MW3_LOG(I,
                  "Camera history frame=%llu views=%zu pairs=%u mode_mask=%x "
@@ -496,15 +502,22 @@ public:
   }
   void complete_drawn_camera_frame(const mw34::temporal::DrawnFrame::Packet& packet) {
     if (!bridge_config.temporal_inputs) return;
-    const auto target = (std::uintptr_t)colorImage.image;
-    const auto attachment = (std::uintptr_t)depthImage.image;
+    // World rendering can still own the swapped reduced attachments at this
+    // boundary. History describes the output identity regardless of that phase.
+    const auto target = (std::uintptr_t)(reduced_world_active ? worldColor.image : colorImage.image);
+    const auto attachment = (std::uintptr_t)(reduced_world_active ? worldDepth.image : depthImage.image);
     const auto samples = sample_grid();
     // rw/rh include SSAA samples; output pixels are the resolved extent.
     const unsigned output_width = (reduced_world_active ? alternate_width : rw) / samples.x;
     const unsigned output_height = (reduced_world_active ? alternate_height : rh) / samples.y;
+    unsigned internal_width = rw;
+    unsigned internal_height = rh;
+    if (worldColor.image && !reduced_world_active) {
+      internal_width = alternate_width;
+      internal_height = alternate_height;
+    }
     mw34::temporal::observe_packet(camera_history, packet, target, attachment,
-        {width, height, output_width, output_height, worldColor.image ? alternate_width : rw,
-         worldColor.image ? alternate_height : rh});
+        {width, height, output_width, output_height, internal_width, internal_height});
     // One completion after the whole blended draw, independent of scene,
     // packet and local-light batching. No native memory is read here.
     complete_camera_history(packet.frame, target, "drawn-frame");

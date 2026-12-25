@@ -669,7 +669,8 @@ bool CoreState::frame() {
         default: break;  // the original calls through a null object here
       }
     }
-    if (camera_frame.renderer) camera_frame.renderer->end_drawn_frame();
+    if (camera_frame.renderer)
+      camera_frame.renderer->end_drawn_frame(!stop && renderer_ == kHardware);
     camera_frame.completed = true;
   }
   if (stop) {

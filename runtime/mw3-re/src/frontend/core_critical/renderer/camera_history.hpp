@@ -147,17 +147,33 @@ class History {
   const char *disagreement_{"none"};
 
 public:
+  History() = default;
+  explicit History(std::uint64_t completed_frame) : last_frame_(completed_frame) {}
   static constexpr unsigned capacity = 8;
   const auto &pairs() const { return pairs_; }
   std::uint64_t completed_frame() const { return last_frame_; }
   bool pending() const { return !pending_.empty(); }
   Reset last_reset() const { return last_reset_; }
   const char *disagreement() const { return disagreement_; }
+  void discard() {
+    // An aborted draw ends its poison scope without consuming a drawn frame.
+    *this = History{last_frame_};
+    invalidate(Reset::transition);
+  }
   void invalidate(Reset reason) {
     completed_.clear();
     pairs_.clear();
-    // Keep this frame poisoned even if a later submission has valid data.
     pending_.clear();
+    // A lifecycle fence rejects the old pair, while the new camera seeds recovery.
+    // It must never forgive corruption already observed in the same draw.
+    if (reason == Reset::transition) {
+      if (pending_reset_ == Reset::none) {
+        next_reset_ = reason;
+        last_reset_ = reason;
+      }
+      return;
+    }
+    // Keep a bad draw poisoned even if a later submission has valid data.
     pending_reset_ = reason;
     next_reset_ = reason;
   }

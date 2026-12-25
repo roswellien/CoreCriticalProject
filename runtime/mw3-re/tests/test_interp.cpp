@@ -407,6 +407,13 @@ TEST(interp_the_step_camera_is_not_blended_from_before_the_window_opened) {
   zcls::interp::apply(0.5f);
   EXPECT(camera_x(zoom) == 2.0f);
   zcls::interp::restore();
+  const auto before_reopen = zcls::interp::camera_history_epoch(zoom);
+  g_zoom_shows = false;
+  zoom_step(3.0f);
+  g_zoom_shows = true;
+  zoom_step(3.1f);
+  // There was no closed-window draw to remove the previous zoom snapshot.
+  EXPECT(zcls::interp::camera_history_epoch(zoom) > before_reopen);
   zcls::interp::set_step_camera({});
   zcls::interp::clear();
   zcls::node_destroy(zoom);
@@ -1198,6 +1205,16 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
   // the caller sees the restored exact pose. The mock engine emits no world.
   struct Engine : mech3::Engine {
     bool fail_hud = false;
+    bool escape = false;
+    bool multiplayer = false;
+    unsigned flips{}, quit_prompts{};
+    uint32_t key_state(int32_t key) override { return key == 1 && escape ? 1 : 0; }
+    uint32_t vcall(mech3::Handle, uint32_t slot,
+                   std::initializer_list<zgame::Arg>) override {
+      return slot == 0x2c && multiplayer ? 3 : 0;
+    }
+    void video_flip(int32_t, int32_t, int32_t, int32_t) override { ++flips; }
+    void message_box_quit_prompt(mech3::Handle) override { ++quit_prompts; }
     void hud_draw_begin(float) override {
       if (fail_hud) throw std::runtime_error("authored missing draw");
     }
@@ -1218,12 +1235,35 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     mech3::CoreState core;
     (void)core.frame();
     EXPECT(receiver.begins == 1 && receiver.finishes == 1);
+    EXPECT(!receiver.last_drawn);
     EXPECT(near(receiver.begin_x, 1.5f) && near(receiver.finish_x, 1.5f));
     EXPECT(camera_x(camera) == 3.f);
+    core.renderer_ = mech3::CoreState::kHardware;
+    EXPECT(!core.frame() && receiver.last_drawn);
+    for (bool multiplayer : {false, true}) {
+      engine.multiplayer = multiplayer;
+      engine.escape = true;
+      const auto before_flips = engine.flips;
+      const auto before_prompts = engine.quit_prompts;
+      EXPECT(core.frame() == !multiplayer);
+      EXPECT(!receiver.last_drawn);
+      EXPECT(engine.flips == before_flips + unsigned(multiplayer));
+      EXPECT(engine.quit_prompts == before_prompts + unsigned(multiplayer));
+    }
+    engine.escape = false;
+    engine.multiplayer = false;
+    for (auto path : {mech3::CoreState::kSoftware, mech3::CoreState::kDoubled,
+                      mech3::CoreState::kNone}) {
+      core.renderer_ = path;
+      EXPECT(!core.frame() && !receiver.last_drawn);
+    }
+    core.renderer_ = mech3::CoreState::kHardware;
     engine.fail_hud = true;
+    const auto before_exception = receiver.begins;
     bool aborted = false;
     try { (void)core.frame(); } catch (const std::runtime_error&) { aborted = true; }
-    EXPECT(aborted && receiver.begins == 2 && receiver.finishes == 2 && !receiver.last_drawn);
+    EXPECT(aborted && receiver.begins == before_exception + 1 &&
+           receiver.finishes == receiver.begins && !receiver.last_drawn);
     EXPECT(camera_x(camera) == 3.f);
     core.suspend(0);
     EXPECT(receiver.resets == 1);
@@ -1243,6 +1283,17 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
   zcls::camera_set_position(camera, 100.f, 2.f, 3.f);
   zcls::interp::record();
   const auto before_cut = zcls::interp::camera_history_epoch(camera);
+  {
+    zcls::interp::PhotoDrawScope photo(.5f);
+    EXPECT(zcls::interp::camera_history_epoch(camera) > before_cut);
+  }
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_cut);
+  try {
+    zcls::interp::PhotoDrawScope photo(.5f);
+    EXPECT(zcls::interp::camera_history_epoch(camera) > before_cut);
+    throw std::runtime_error("authored photo draw failure");
+  } catch (const std::runtime_error&) {}
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_cut);
   zcls::interp::apply(.5f);
   EXPECT(zcls::interp::camera_history_epoch(camera) > before_cut);
   zcls::interp::restore();

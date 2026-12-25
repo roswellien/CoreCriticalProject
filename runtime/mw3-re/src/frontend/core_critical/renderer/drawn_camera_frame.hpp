@@ -21,14 +21,14 @@ public:
     if (active_ || frame_ == std::numeric_limits<std::uint64_t>::max())
       throw std::runtime_error("Invalid drawn camera frame sequence");
     packet_ = {};
-    packet_.frame = ++frame_;
+    packet_.frame = frame_ + 1;
     packet_.controller = controller;
     packet_.mode = mode;
     packet_.reset = std::exchange(deferred_reset_, Reset::none);
     active_ = true;
   }
   void observe(const platform::DrawnCamera& camera) {
-    if (!active_ || packet_.reset != Reset::none)
+    if (!active_ || (packet_.reset != Reset::none && packet_.reset != Reset::transition))
       return;
     const auto purpose = camera.view.purpose;
     if (!camera.view.present ||
@@ -43,20 +43,25 @@ public:
   }
   void invalidate(Reset reason) {
     auto& reset = active_ ? packet_.reset : deferred_reset_;
-    if (reset == Reset::none)
+    if (reset == Reset::none || reset == Reset::transition)
       reset = reason;
-    if (active_)
+    // A transition fences the previous frame; only a bad draw loses its camera.
+    if (active_ && reason != Reset::transition)
       packet_.views = {};
   }
   Packet finish(bool drawn = true) {
     if (!active_)
       throw std::runtime_error("Drawn camera frame completed twice");
-    if (!drawn)
+    if (!drawn) {
       invalidate(Reset::missing);
+      packet_.frame = 0;
+    } else
+      frame_ = packet_.frame;
     active_ = false;
     return std::exchange(packet_, Packet{});
   }
   bool active() const { return active_; }
+  std::uint64_t completed_frame() const { return frame_; }
 
 private:
   Packet packet_;
@@ -94,7 +99,7 @@ inline void observe_packet(History& history, const DrawnFrame::Packet& packet,
                             const std::array<unsigned, 6>& sizes) {
   if (packet.reset != Reset::none)
     history.invalidate(packet.reset);
-  else if (!packet.views[0])
+  if (!packet.views[0] && (packet.reset == Reset::none || packet.reset == Reset::transition))
     history.invalidate(Reset::missing);
   for (unsigned role = 0; role < packet.views.size(); ++role) {
     if (!packet.views[role]) continue;

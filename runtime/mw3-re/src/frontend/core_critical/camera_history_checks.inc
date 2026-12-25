@@ -122,17 +122,40 @@ void check_drawn_camera_history() {
           "camera-missing frame retained valid history");
   frame.begin(42, 1);
   frame.observe(camera_history_fixture());
-  complete(frame.finish(false));
-  require(history.last_reset() == Reset::missing && history.pairs().empty(),
-          "camera-aborted draw retained valid history");
-  for (auto reason : {Reset::transition, Reset::invalid, Reset::external_write}) {
+  const auto before_abort = history.completed_frame();
+  require(frame.finish(false).frame == 0 && frame.completed_frame() == before_abort,
+          "camera-aborted draw consumed a producer frame");
+  history.invalidate(Reset::external_write);
+  history.discard();
+  require(history.completed_frame() == before_abort && history.pairs().empty(),
+          "camera-aborted draw advanced history");
+  for (auto reason : {Reset::invalid, Reset::external_write}) {
     frame.begin(42, 1);
     frame.observe(camera_history_fixture());
     frame.invalidate(reason);
+    frame.invalidate(Reset::transition);
+    history.invalidate(reason);
+    history.invalidate(Reset::transition);
     frame.observe(camera_history_fixture());
     complete(frame.finish());
     require(history.pairs().empty() && history.last_reset() == reason,
             "camera-poisoned frame recovered from a later valid camera");
+  }
+  for (bool during_draw : {false, true}) {
+    if (!during_draw) frame.invalidate(Reset::transition);
+    frame.begin(42, 1);
+    frame.observe(camera_history_fixture());
+    if (during_draw) frame.invalidate(Reset::transition);
+    history.invalidate(Reset::transition);
+    complete(frame.finish());
+    require(history.pairs().size() == 1 && history.pairs().at(main).current &&
+                !history.pairs().at(main).valid() &&
+                history.last_reset() == Reset::transition,
+            "camera-transition discarded the first current camera");
+    frame.begin(42, 1);
+    frame.observe(camera_history_fixture());
+    complete(frame.finish());
+    require(history.pairs().at(main).valid(), "camera-transition delayed the second valid frame");
   }
   std::fprintf(stderr, "camera-history: drawn clock, owned worker packet and reset controls passed\n");
 }
@@ -161,7 +184,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
   auto renderer = make_check_renderer(window, backend);
   renderer->set_viewport(0, 0, 32, 32);
   for (unsigned number = 1; number <= 3; ++number) {
-    renderer->begin_drawn_frame(42, 1);
+    renderer->begin_drawn_frame(42, (3U << 16) | 1U);
     renderer->capture_drawn_camera(camera_history_fixture(0, number * .25f));
     renderer->capture_drawn_camera(camera_history_fixture(1, 10 + number));
     renderer->clear(true, 0, 0, 0);
@@ -187,59 +210,153 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
               "camera-FP completion changed the guest environment");
     }
     const auto state = renderer->camera_history_state();
-    require(state.completed_frame() == number && (number == 1 || state.pairs().size() == 2),
+    require(state.completed_frame() == number && state.pairs().size() == 2,
             "camera-bridge did not complete both views once");
-    if (number > 2)
-      for (const auto& [view, pair] : state.pairs())
+    for (const auto& [view, pair] : state.pairs()) {
+      require(pair.current && pair.current->mode == ((3U << 16) | 1U),
+              "camera-bridge lost current or packed mode");
+      if (number == 1)
+        require(!pair.valid() && pair.reset == Reset::transition &&
+                    state.last_reset() == Reset::transition,
+                "camera-bridge first target frame did not seed transition history");
+      else
         require(pair.valid() && pair.previous->frame == number - 1,
                 "camera-bridge lost the previous drawn frame");
+    }
   }
   const std::pair<const char*, std::function<void()>> transitions[] = {
       {"menu/cinematic canvas", [&] { renderer->set_frontend_canvas(true); }},
       {"Mech Lab", [&] { renderer->set_lab_preview_lighting(true); }},
-      {"mission/load", [&] { renderer->reset_scene_resources(); }}};
+      {"mission/load", [&] { renderer->reset_scene_resources(); }},
+      {"pause/resume", [&] { renderer->reset_drawn_camera_history(); }},
+      {"non-mission present", [&] { renderer->present(); renderer->present(); }}};
   for (const auto& [name, enter] : transitions) {
     enter();
     require(renderer->camera_history_state().pairs().empty(), name);
-    renderer->begin_drawn_frame(42, 1);
-    require(!renderer->wants_drawn_camera() || std::string_view(name) == "mission/load",
-            "camera-nonmission context admitted a mission camera");
-    renderer->end_drawn_frame(false);
+    const auto before_transition = renderer->camera_history_state().completed_frame();
+    if (std::string_view(name) == "menu/cinematic canvas" || std::string_view(name) == "Mech Lab") {
+      renderer->begin_drawn_frame(42, 1);
+      require(!renderer->wants_drawn_camera(),
+              "camera-nonmission context admitted a mission camera");
+      renderer->end_drawn_frame(false);
+      require(renderer->camera_history_state().completed_frame() == before_transition,
+              "camera-nonmission draw advanced history");
+    }
     renderer->set_frontend_canvas(false);
     renderer->set_lab_preview_lighting(false);
-    for (unsigned recovery = 0; recovery < 3; ++recovery) {
+    for (unsigned recovery = 1; recovery <= 2; ++recovery) {
       renderer->begin_drawn_frame(42, 1);
       renderer->capture_drawn_camera(camera_history_fixture());
       renderer->clear(true, 0, 0, 0);
       quad(*renderer, 4, 28, .5f, 0xffe08040);
       renderer->end_scene();
       renderer->end_drawn_frame();
+      const auto state = renderer->camera_history_state();
+      require(state.completed_frame() == before_transition + recovery && state.pairs().size() == 1,
+              "camera-transition did not record its first current camera");
+      const auto& pair = state.pairs().begin()->second;
+      require(pair.current && (recovery == 1
+                  ? (!pair.valid() && pair.reset == Reset::transition &&
+                     state.last_reset() == Reset::transition)
+                  : (pair.valid() && pair.previous->frame == before_transition + 1)),
+              "camera-transition did not recover on the second frame");
     }
     const auto recovered = renderer->camera_history_state();
     require(!recovered.pairs().empty() && recovered.pairs().begin()->second.valid(),
             "camera-transition never recovered with real camera samples");
   }
   {
+    const auto before_abort = renderer->camera_history_state().completed_frame();
+    renderer->begin_drawn_frame(42, 1);
+    renderer->capture_drawn_camera(camera_history_fixture());
+    renderer->clear(true, 0, 0, 0);
+    quad(*renderer, 4, 28, .5f, 0xffe08040);
+    renderer->end_scene();
+    renderer->end_drawn_frame(false);
+    require(renderer->camera_history_state().completed_frame() == before_abort &&
+                renderer->camera_history_state().pairs().empty(),
+            "camera-aborted hardware frame advanced history");
+    renderer->present();
+    for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(camera_history_fixture());
+      renderer->clear(true, 0, 0, 0);
+      quad(*renderer, 4, 28, .5f, 0xffe08040);
+      renderer->end_scene();
+      renderer->end_drawn_frame();
+      const auto state = renderer->camera_history_state();
+      require(state.completed_frame() == before_abort + recovery && state.pairs().size() == 1,
+              "camera-aborted recovery lost sequence or current");
+      const auto& pair = state.pairs().begin()->second;
+      require(recovery == 1 ? pair.current && pair.reset == Reset::transition : pair.valid(),
+              "camera-aborted recovery retained stale history");
+    }
+  }
+  {
     sdlfe::CoreCriticalQuality quality;
     quality.antialiasing = "ssaa4";
     auto supersampled = make_check_renderer(window, backend, quality);
     supersampled->set_viewport(0, 0, 32, 32);
-    for (unsigned number = 0; number < 3; ++number) {
+    for (unsigned number = 1; number <= 2; ++number) {
       supersampled->begin_drawn_frame(42, 1);
       supersampled->capture_drawn_camera(camera_history_fixture());
       supersampled->clear(true, 0, 0, 0);
       quad(*supersampled, 4, 28, .5f, 0xffe08040);
       supersampled->end_scene();
       supersampled->end_drawn_frame();
+      const auto state = supersampled->camera_history_state();
+      require(state.pairs().size() == 1 && state.pairs().begin()->second.current &&
+                  state.pairs().begin()->second.current->sizes ==
+                      std::array<unsigned, 6>{32, 32, 32, 32, 64, 64},
+              "camera-sizes first SSAA frame lost the current raster size");
+      require(number == 1 ? state.last_reset() == Reset::transition
+                          : state.pairs().begin()->second.valid(),
+              "camera-sizes SSAA recovery was delayed");
     }
     const auto state = supersampled->camera_history_state();
     require(!state.pairs().empty() && state.pairs().begin()->second.current->sizes ==
                 std::array<unsigned, 6>{32, 32, 32, 32, 64, 64},
             "camera-sizes confused the SSAA raster with output pixels");
   }
+  {
+    cc_mw3_re::RendererBridgeConfig config;
+    config.temporal_inputs = true;
+    config.world_scale_percent = 75;
+    mw34::vkscene::Renderer reduced(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                    {}, {1, 1, 1, false}, false, {}, false, config);
+    mw34::vkscene::Scene scene{};
+    scene.width = scene.height = 32;
+    scene.has_depth = true;
+    mw34::vkscene::Clear clear{};
+    clear.flags = 3;
+    clear.color[3] = 1.f;
+    clear.z = 1.f;
+    clear.rects.push_back({{0, 0}, {32, 32}});
+    scene.clears.push_back(clear);
+    scene.order.push_back({true, 0});
+    DrawnFrame frame;
+    for (unsigned number = 1; number <= 2; ++number) {
+      frame.begin(42, 1);
+      frame.observe(camera_history_fixture());
+      reduced.begin_gameplay_world();
+      reduced.render(scene, false, false);
+      require(reduced.reduced_world_active_for_test(), "camera-reduced target was not active");
+      if (number == 2) reduced.end_gameplay_world();
+      reduced.complete_drawn_camera_frame(frame.finish());
+      require(reduced.camera_history.pairs().size() == 1,
+              "camera-reduced completion lost its first current camera");
+      const auto& pair = reduced.camera_history.pairs().begin()->second;
+      require(pair.current && pair.current->sizes ==
+                  std::array<unsigned, 6>{32, 32, 32, 32, 24, 24},
+              "camera-reduced active target reported output as internal dimensions");
+      if (number == 1) reduced.end_gameplay_world();
+      else require(pair.valid(), "camera-reduced active phase changed output attachment identity");
+      reduced.reset_gameplay_world();
+    }
+    reduced.settle();
+  }
 #endif
-  // An off renderer must produce the exact same read-back color and draw
-  // receipts when the new API is called, including with unusable camera data.
+  // Unusable camera sidecars must leave the off path's read-back pixels intact.
   local_light_test_env("MW34_TEMPORAL_INPUTS", "0");
   std::array<std::vector<std::uint32_t>, 2> images;
   for (unsigned sidecars = 0; sidecars < 2; ++sidecars) {

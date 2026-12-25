@@ -999,6 +999,15 @@ public:
       complete_local_light_packets();
     }
     auto packet = drawn_camera_frame_.finish(drawn);
+    if (!drawn) {
+      temporal_frame_since_present_ = false;
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      submit_renderer_step([this] {
+        renderer_->camera_history.discard();
+        renderer_->temporal_world_written_ = false;
+      });
+      return;
+    }
     temporal_frame_since_present_ = true;
     submit_renderer_step([this, packet = std::move(packet)] {
       VisualFloatScope preserve;
@@ -4224,6 +4233,7 @@ private:
 
   void initialize_renderer() {
     forget_hud();
+    const bool replacing_renderer = bool(renderer_);
     if (renderer_) {
       // A normal scene reset retires the old device's owner on the producer.
       // Never turn a failed editor/device lifetime into automatic recovery.
@@ -4251,6 +4261,12 @@ private:
         // even when the original models stay on the CPU path.
         geometry_mode_ != cc::geometry::Mode::legacy || !terrain_detail_.empty(),
         bridge_config_);
+    if (bridge_config_.temporal_inputs && replacing_renderer) {
+      // Device recreation can happen after begin_drawn_frame. Retain only the
+      // producer's completed clock, never snapshots containing old GPU handles.
+      renderer_->camera_history = mw34::temporal::History{drawn_camera_frame_.completed_frame()};
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    }
     renderer_->set_health_session(health_session_);
 #ifndef MW3_PACKAGE_BUILD
     renderer_->set_optional_upload_cap_bytes(dev_zoom_cap_bytes_);
