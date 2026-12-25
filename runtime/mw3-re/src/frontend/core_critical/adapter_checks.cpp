@@ -1181,10 +1181,13 @@ void check_terrain_surface_normals(SDL_Window *window,
   // Producer active surface key channel
   mw34::materials::set_active_surface_key(t1m1_terrain_key);
   std::vector<uint8_t> green_data(128 * 128 * 4);
+  // The card may store this texture at 16 or 32 bits, and this test compares the
+  // two. Use a colour that reads back the same from both: RGB565 red 4/31, green
+  // 34/63 and blue 4/31 round to 0x21, 0x8a, 0x21. Not every RGB565 colour does.
   for (size_t i = 0; i < 128 * 128; ++i) {
-    green_data[i * 4 + 0] = 34;
-    green_data[i * 4 + 1] = 139;
-    green_data[i * 4 + 2] = 34;
+    green_data[i * 4 + 0] = 0x21;
+    green_data[i * 4 + 1] = 0x8a;
+    green_data[i * 4 + 2] = 0x21;
     green_data[i * 4 + 3] = 255;
   }
   const auto tex =
@@ -1353,7 +1356,7 @@ void check_terrain_surface_normals(SDL_Window *window,
     quad(*flat_renderer, 0, 64, .5f, 0xffffffff, blended_state);
     require(flat_renderer->read_back(&flat_blended_pixels, &width, &height),
             "Could not read back blended effect fixture");
-    require(flat_blended_pixels[32 * width + 32] == 0xff228b22,
+    require(flat_blended_pixels[32 * width + 32] == 0xff218a21,
             "Blended effect did not preserve its bright texture colour");
 
     auto additive_state = flat_state;
@@ -1365,7 +1368,7 @@ void check_terrain_surface_normals(SDL_Window *window,
             "Could not read back additive effect fixture");
     require(flat_additive_pixels != flat_blended_pixels,
             "Additive effect blend did not preserve ONE/ONE output");
-    require(flat_additive_pixels[32 * width + 32] == 0xff42cb82,
+    require(flat_additive_pixels[32 * width + 32] == 0xff41ca81,
             "Additive effect did not retain its bright ONE/ONE colour");
   }
 
@@ -3648,6 +3651,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     mech3::world().player = mech3::world().mission_player = &player;
     const uint8_t native_pixels[16] = {0, 255, 0, 255, 0, 255, 0, 255,
                                        0, 255, 0, 255, 0, 255, 0, 255};
+    const mw34::materials::SurfaceKey native_albedo_key{2, 2, 1, 0x11223344ULL};
     zimg::TextureEntry far_texture{}, near_texture{};
     zvid::D3DTexture far_surface{}, near_surface{};
     far_texture.surface = &far_surface;
@@ -3662,7 +3666,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     recovery_options.geometry = "partial";
     auto recovery_control = make_check_renderer(window, backend, quality, recovery_options);
     recovery_control->set_viewport(0, 0, 64, 64);
-    mw34::materials::set_active_surface_key({2, 2, 1, 0x11223344ULL});
+    mw34::materials::set_active_surface_key(native_albedo_key);
     const auto control_native_handle = recovery_control->create_texture(2, 2, native_pixels, 1);
     mw34::materials::clear_active_surface_key();
     recovery_control->mission_changed({});
@@ -3687,7 +3691,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
         auto failure_renderer = make_check_renderer(window, backend, quality, failure_options);
         set_preload_memory_block_cap(*failure_renderer, 1);
         failure_renderer->set_viewport(0, 0, 64, 64);
-        mw34::materials::set_active_surface_key({2, 2, 1, 0x11223344ULL});
+        mw34::materials::set_active_surface_key(native_albedo_key);
         const auto unused = failure_renderer->create_texture(2, 2, native_pixels, 1);
         far_surface.handle = failure_renderer->create_texture(2, 2, native_pixels, 1);
         near_surface.handle = failure_renderer->create_texture(2, 2, native_pixels, 1);
@@ -3890,11 +3894,19 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     const auto expected_white = draw_texture(*texture_control, -1);
     require(expected_texture != expected_white,
             "Texture fault fixture can't tell its texture from white");
+    // A texture created under a surface key can be drawn lit, unlike the plain
+    // one above, so the preloaded textures need a control with the same key.
+    mw34::materials::set_active_surface_key(native_albedo_key);
+    const auto keyed_texture = texture_control->create_texture(2, 2, native_pixels, 1);
+    mw34::materials::clear_active_surface_key();
+    const auto expected_preloaded = draw_texture(*texture_control, keyed_texture);
+    require(expected_preloaded != expected_white,
+            "Texture fault fixture can't tell its keyed texture from white");
     // A renderer whose mission preload uploaded the nearby native albedo, so the
     // frontend holds a receipt for it and stops sending its pixels.
     auto preloaded_texture_renderer = [&](std::size_t model_failures) {
       auto preloaded = play_texture_fault(0, model_failures);
-      mw34::materials::set_active_surface_key({2, 2, 1, 0x11223344ULL});
+      mw34::materials::set_active_surface_key(native_albedo_key);
       far_surface.handle = preloaded->create_texture(2, 2, native_pixels, 1);
       near_surface.handle = preloaded->create_texture(2, 2, native_pixels, 1);
       mw34::materials::clear_active_surface_key();
@@ -4013,16 +4025,16 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
       // (g) A freed texture the frontend holds a receipt for gets its pixels
       // sent again: white only for frames already queued, then its pixels.
       auto preloaded = preloaded_texture_renderer(0);
-      require(draw_texture(*preloaded, near_surface.handle) == expected_texture,
+      require(draw_texture(*preloaded, near_surface.handle) == expected_preloaded,
               "Preloaded texture did not draw");
       age_to(*preloaded, scene_render_frame(*preloaded) + 301);
       free_unused_textures(*preloaded, 300);
       require(!is_texture_gpu_resident(*preloaded, near_surface.handle),
               "Preloaded texture was not freed");
       const auto first = draw_texture(*preloaded, near_surface.handle);
-      require(first == expected_texture || first == expected_white,
+      require(first == expected_preloaded || first == expected_white,
               "A freed preloaded texture drew neither its pixels nor white");
-      require(draw_texture(*preloaded, near_surface.handle) == expected_texture &&
+      require(draw_texture(*preloaded, near_surface.handle) == expected_preloaded &&
                   is_texture_gpu_resident(*preloaded, near_surface.handle) &&
                   !texture_awaiting_pixels(*preloaded, near_surface.handle),
               "A freed preloaded texture did not draw its pixels again");
@@ -4069,7 +4081,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
       // (h) A model failure never frees a texture the same frame draws, however
       // old: this one has a receipt, so a freed copy couldn't come back in-frame.
       auto preloaded = preloaded_texture_renderer(0);
-      require(draw_texture(*preloaded, near_surface.handle) == expected_texture,
+      require(draw_texture(*preloaded, near_surface.handle) == expected_preloaded,
               "Preloaded texture did not draw");
       age_to(*preloaded, scene_render_frame(*preloaded) + 301);
       mw34::vkscene::PreloadFaultInjection model_fault{};
@@ -4287,6 +4299,9 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
               renderer->asset_statistics().normal_draws > 0,
           "Prepared materials did not reach a per-pixel normal-map draw");
 
+  // The numeric checks below assume the normal map at full strength. The default
+  // mech level, "light", applies only a sixth of it.
+  options.mech_normals = "ultra";
   // Use a white albedo so lighting has a direct numeric oracle independent of
   // UV filtering.
   auto albedo = prepared_fixture::textures();
