@@ -218,6 +218,13 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "gamez/zweapon/zweapon.h"
 #include "mech3/mech_control.h"
 #include "mech3/data_version.h"
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include "mech3/linux_retail.h"
+#endif
 #include "mech3/patch_import.h"
 #include "mech3/mission.h"
 #include "mech3/app_sensors.h"
@@ -1418,6 +1425,16 @@ bool find_install(Args& a) {
 #endif
   const sdlfe::StatusFind f = sdlfe::mw3_status_find(recipe_places(a));
   bool searched = false;
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (!f.ok) {
+      sdlfe::fatal_box(
+          f.summary.empty()
+              ? "No supported MW3 1.2 retail install was found. Open Find the Game to set it up."
+              : f.summary,
+          a.hidden);
+      return false;
+  }
+#endif
   if (!f.dir.empty()) {
     a.install = f.dir;
     searched = !same_folder(f.dir, a.cfg_install);
@@ -1924,7 +1941,21 @@ int program(int argc, char** argv) {
     return refused ? 1 : 0;
   }
   if (a.status) return print_status(a);
-  if (!a.setup_ask.empty()) return serve_setup_ask(a);
+  if (!a.setup_ask.empty()) {
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+      std::fprintf(stderr,
+                   "This standalone preview uses Find the Game, or --install-from with --patch.\n");
+      return 1;
+#else
+      return serve_setup_ask(a);
+#endif
+  }
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (!a.patch.empty() && a.install_from.empty()) {
+      std::fprintf(stderr, "Use --patch with --install-from in the CoreCritical Linux preview.\n");
+      return 1;
+  }
+#endif
   if (!a.shot.empty() || !a.launcher_shot.empty()) a.hidden = true;
   // Ours (MW1's FIXES 30): a run no player is at never holds or moves the system's pointer (pointer_hands_off.h).
   if (a.hidden || a.frames > 0 || !a.chain.empty() || !a.modes.empty()) platform::set_pointer_hands_off(true);
@@ -1969,6 +2000,27 @@ int program(int argc, char** argv) {
     std::filesystem::create_directories(a.write_dir, ec);
     if (ec) std::fprintf(stderr, "mw3: cannot make the write dir %s: %s\n", a.write_dir.c_str(), ec.message().c_str());
   }
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  // Serialize startup/setup and config writes for the same data root. A process exit releases the
+  // lock.
+  struct SetupLock {
+      int fd = -1;
+      ~SetupLock() {
+          if (fd >= 0)
+              close(fd);
+      }
+  } setup_lock;
+  if (!a.write_dir.empty())
+      setup_lock.fd = open((a.write_dir + "/.corecritical-linux.lock").c_str(),
+                           O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (setup_lock.fd < 0 || flock(setup_lock.fd, LOCK_EX | LOCK_NB) != 0) {
+      sdlfe::fatal_box("CoreCritical could not lock its data folder. Close other CoreCritical "
+                       "windows and try again.",
+                       a.hidden);
+      SDL_Quit();
+      return 1;
+  }
+#endif
   // Everything printed from here also goes to <write dir>/mw3.log, the last
   // start's kept as mw3.old.log (ours), each line stamped with its time and
   // level, problems also in mw3-problems.log (run_log.h). With no console (the
@@ -2040,9 +2092,11 @@ int program(int argc, char** argv) {
     SDL_Quit();
     return 0;  // started again from its game folder
   }
+#if !defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
   settle_game_folder(a);
 #if defined(MW3_PACKAGE_BUILD)
   clear_old_installs(a);
+#endif
 #endif
   if (const std::string& n = sdlfe::portable_start_note(); !n.empty() && !write_dir_given)  // portable: once, in the corner
     std::printf("mw3: portable: %s\n", n.c_str()), a.start_note += (a.start_note.empty() ? "" : " ") + n;
@@ -2242,13 +2296,19 @@ int program(int argc, char** argv) {
     } else if (f.ok && f.offered) {
       setup_only = true, look_first = f.dir;
       std::printf("mw3: found %s: the find screen offers to copy it in\n", f.dir.c_str());
-    } else if (!f.dir.empty()) {
-      find_install(a);  // the same find: taken, saved as find_install does
-      // A first start's copy, taken at once: a fresh setup, counted once by the start check (docs/in-game-menu.md, Counts).
-      if (a.cfg_install.empty() && !a.install.empty()) rekit::note_first_setup(a.write_dir);
+    } else if (!f.dir.empty()
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+               && f.ok
+#endif
+    ) {
+        find_install(a); // the same find: taken, saved as find_install does
+        // A first start's copy, taken at once: a fresh setup, counted once by the start check
+        // (docs/in-game-menu.md, Counts).
+        if (a.cfg_install.empty() && !a.install.empty())
+            rekit::note_first_setup(a.write_dir);
     } else {
-      setup_only = offer_download = true;
-      std::printf("mw3: no install found: the find screen\n");
+        setup_only = offer_download = true;
+        std::printf("mw3: no install found: the find screen\n");
     }
   }
   if (setup_only) {
@@ -2299,9 +2359,23 @@ int program(int argc, char** argv) {
     SDL_Quit();
     return 1;
   }
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  // Also covers explicit --install and checks that bypass the interactive picker.
+  std::string retail_error;
+  if (!mech3::linux_retail::verify_install(a.install, &retail_error)) {
+      sdlfe::fatal_box(retail_error, a.hidden);
+      SDL_Quit();
+      return 1;
+  }
+#endif
   for (const std::string& d : a.assets) zutl::mount(d);
   // The 1.2 patch's files, imported (ours: patch_import.h), over the install's.
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  const std::string
+      patch_dir; // hashed stock 1.2 files are installed together; never use an old overlay
+#else
   const std::string patch_dir = a.write_dir.empty() ? std::string() : a.write_dir + "/patch12";
+#endif
   // The enabled mods, in front of the patch and the install (docs/modding.md).
   mech3::mods_identity_set(a.write_dir, a.mods, a.install);  // for the lobby: the gameplay mods every player must share
   if (!a.mods.empty())
