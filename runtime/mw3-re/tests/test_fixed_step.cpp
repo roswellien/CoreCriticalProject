@@ -248,3 +248,22 @@ TEST(fixed_step_screen_tint_shows_on_every_frame_until_the_next_step) {
   quad = saved_quad;
   device = saved_device;
 }
+
+TEST(fixed_step_admission_across_hitch_and_reset) {
+  mech3::FixedStep step;
+  EXPECT(step.feed(1.0 / 60.0) == 0);
+  EXPECT(step.feed(1.0 / 60.0) == 1);
+  EXPECT(step.feed(0.03) == 0);
+  // A long hitch is capped rather than replayed in full.
+  EXPECT(step.feed(5.0) == 4);
+
+  step.reset();
+  EXPECT(step.alpha() == 0.0f);
+  EXPECT(step.feed(1.0 / 30.0) == 1);
+
+  // Fresh clocks on either side of the admission tolerance just below one step.
+  mech3::FixedStep outside_tolerance;
+  EXPECT(outside_tolerance.feed(mech3::FixedStep::kStepSeconds - 2e-9) == 0);
+  mech3::FixedStep inside_tolerance;
+  EXPECT(inside_tolerance.feed(mech3::FixedStep::kStepSeconds - 0.5e-9) == 1);
+}
