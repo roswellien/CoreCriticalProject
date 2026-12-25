@@ -82,10 +82,10 @@ class EnetTransport : public znet::Transport {
   bool receive_load_result(znet::DedicatedLoadResult* out);
 
   // Dedicated rounds, the client's side.
-  znet::DedicatedRoundStatus round_status() const;
+  znet::DedicatedRoundStatus round_status() const override;
   // Answers the current load, once. Allowed after the round has ended, so the
   // server learns that this client has finished loading.
-  bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome);
+  bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome) override;
   uint32_t create_group(const std::string& name) override;
   bool destroy_group(uint32_t group) override;
   bool add_to_group(uint32_t group, uint32_t player) override;
