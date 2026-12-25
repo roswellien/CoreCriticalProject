@@ -121,8 +121,6 @@ internal sealed class JsonFieldWriter
     public bool Matches(ReadOnlySpan<byte> diskBytes) =>
         originalBytes.AsSpan().SequenceEqual(diskBytes);
 
-    public void WriteTo(string path) => File.WriteAllBytes(path, originalBytes);
-
     public byte[] Bytes => originalBytes;
 
     /// <summary>

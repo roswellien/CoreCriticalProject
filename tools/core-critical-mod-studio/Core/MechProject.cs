@@ -2,38 +2,45 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Core;
 
 /// <summary>Owns editable JSON while preserving untouched bytes across saves.</summary>
-public sealed class MechProject
+public sealed class MechProject : StudioProject
 {
     private readonly List<ProjectDocument> documents;
     private readonly ProjectDocument studioDocument;
+    private bool pendingDirty;
 
-    public string Folder { get; }
+    public override ProjectKind Kind => ProjectKind.Mech;
+    public override bool IsDirty
+    {
+        get => pendingDirty || HasUnsavedDocumentChanges();
+        set => pendingDirty = value;
+    }
+
     public JsonObject Project { get; }
     public JsonObject? MechSource { get; }
     public JsonObject? Pack { get; }
     public JsonObject Studio { get; }
 
-    private MechProject(string folder)
+    private MechProject(
+        ProjectFileAccess.PinnedDirectory pinnedFolder,
+        ProjectFileAccess.FileAccessHooks? hooks = null)
+        : base(pinnedFolder.FullPath)
     {
-        Folder = Path.GetFullPath(folder);
         documents = new List<ProjectDocument>();
-        Project = Load("project.json", required: true)!;
-        if (Project["version"]?.GetValue<int>() != 1 || Project["lods"] is not JsonArray lods
-            || lods.Count != 2 || lods.Any(lod => lod is not JsonObject))
+        Project = Load(pinnedFolder, [], "project.json", required: true, hooks)!;
+        if (!IsMechProjectDocument(Project))
             throw new InvalidDataException(
                 "project.json must be a version 1 project with two LODs.");
-        MechSource = Load(Path.Combine("source", "mech-source.json"));
-        Pack = Load(Path.Combine("source", "payload", "pack.json"));
+        MechSource = Load(pinnedFolder, ["source"], "mech-source.json", required: false, hooks);
+        Pack = Load(pinnedFolder, ["source", "payload"], "pack.json", required: false, hooks);
         // A "blender" key in an existing studio.json is deliberately ignored and left
         // byte-for-byte untouched: the Blender path is a per-machine setting
         // (ModStudioSettings), never project data, so a shared project cannot name an
         // executable for import to run.
-        Studio = Load("studio.json") ?? new JsonObject
+        Studio = Load(pinnedFolder, [], "studio.json", required: false, hooks) ?? new JsonObject
         {
             ["camera"] = new JsonObject(),
             ["layout"] = new JsonObject()
@@ -48,98 +55,240 @@ public sealed class MechProject
         studioDocument = existingStudio;
     }
 
-    public static MechProject Open(string folder, string? installRoot = null)
+    public static new MechProject Open(string folder, string? installRoot = null) =>
+        OpenInternal(folder, installRoot, hooks: null);
+
+    internal static MechProject OpenInternal(
+        string folder, string? installRoot, ProjectFileAccess.FileAccessHooks? hooks)
     {
         RequireOutsideInstall(folder, installRoot);
-        return new(folder);
+        var fullFolder = Path.GetFullPath(folder);
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(fullFolder, hooks);
+        var kind = DetectPinned(pinnedFolder, hooks);
+        if (kind != ProjectKind.Mech)
+        {
+            throw new InvalidDataException(
+                $"Expected a mech project, but found a {kind.ToString().ToLowerInvariant()} "
+                + "project.");
+        }
+        return OpenDetected(pinnedFolder, hooks);
     }
 
-    private static void RequireOutsideInstall(string folder, string? installRoot)
-    {
-        PackLibrary.RequireOrdinaryPath(folder);
-        if (installRoot is null)
-        {
-            var application = new DirectoryInfo(AppContext.BaseDirectory);
-            if (application.Name.Equals("ModStudio", StringComparison.OrdinalIgnoreCase))
-                installRoot = application.Parent!.FullName;
-            else
-            {
-                // The checkout is the source-mode install root, so project writes stay outside it.
-                for (var ancestor = application; ancestor is not null; ancestor = ancestor.Parent)
-                    if (File.Exists(Path.Combine(ancestor.FullName, "games", "mw3", "mod-tools",
-                        "studio_bridge.py")))
-                    {
-                        installRoot = ancestor.FullName;
-                        break;
-                    }
-                installRoot ??= application.FullName;
-            }
-        }
-        PackLibrary.RequireOrdinaryPath(installRoot);
-        var projectFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-        var applicationRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot));
-        PackLibrary.RequireOrdinaryPath(projectFolder);
-        PackLibrary.RequireOrdinaryPath(applicationRoot);
-        if (PackLibrary.IsAtOrInside(projectFolder, applicationRoot))
-            throw new IOException("Choose a project folder outside the launcher install.");
-        try { ExportSource.RequireUnlinkedPath(projectFolder, allowMissing: true); }
-        catch (IOException error)
-        {
-            throw new IOException(
-                "Choose a project folder outside the launcher install without linked folders.", error);
-        }
-    }
+    internal static MechProject OpenDetected(
+        ProjectFileAccess.PinnedDirectory pinnedFolder,
+        ProjectFileAccess.FileAccessHooks? hooks = null) => new(pinnedFolder, hooks);
 
-    public static MechProject Create(string folder, string templateFolder, string? installRoot = null)
+    public static MechProject Create(string folder, string templateFolder, string? installRoot = null) =>
+        CreateInternal(folder, templateFolder, installRoot, hooks: null);
+
+    internal static MechProject CreateInternal(
+        string folder,
+        string templateFolder,
+        string? installRoot,
+        ProjectFileAccess.FileAccessHooks? hooks)
     {
         RequireOutsideInstall(folder, installRoot);
-        folder = Path.GetFullPath(folder);
-        templateFolder = Path.GetFullPath(templateFolder);
-        if (!Directory.Exists(templateFolder))
-            throw new DirectoryNotFoundException("The Hatamoto project template is missing.");
-        if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any())
-            throw new IOException("Choose an empty folder for the new project.");
+        folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        templateFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(templateFolder));
         if (folder.Equals(templateFolder, StringComparison.OrdinalIgnoreCase)
             || folder.StartsWith(templateFolder + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase))
             throw new IOException("Create the project outside the template folder.");
 
-        var files = TemplateFiles(templateFolder).ToList();
-        bool hasProject = files.Any(file =>
-            Path.GetRelativePath(templateFolder, file) == "project.example.json");
-        if (!hasProject)
-            throw new FileNotFoundException("The template is missing project.example.json.");
-        Directory.CreateDirectory(folder);
-        foreach (var file in files)
+        ProjectFileAccess.PinnedDirectory pinnedTemplate;
+        try
         {
-            var relative = Path.GetRelativePath(templateFolder, file);
-            var destination = relative == "project.example.json" ? "project.json" : relative;
-            var target = Path.Combine(folder, destination);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(file, target, overwrite: false);
+            pinnedTemplate = ProjectFileAccess.PinDirectory(templateFolder, hooks);
         }
-        return Open(folder, installRoot);
+        catch (DirectoryNotFoundException)
+        {
+            throw new DirectoryNotFoundException("The Hatamoto project template is missing.");
+        }
+
+        using (pinnedTemplate)
+        using (var destPrefix = ProjectFileAccess.PinExistingPrefix(folder, hooks))
+        {
+            if (destPrefix.TargetExists
+                && !ProjectFileAccess.IsDirectoryEmpty(destPrefix.ExistingAncestor))
+                throw new IOException("Choose an empty folder for the new project.");
+
+            var entries = new List<TemplateEntry>();
+            ReadTemplateEntries(pinnedTemplate, [], entries, hooks);
+            ValidateAndPrepareTemplateEntries(entries);
+
+            using var createdTarget = destPrefix.TargetExists
+                ? null
+                : ProjectFileAccess.CreateAndPinRelativeDirectory(
+                    destPrefix.ExistingAncestor, destPrefix.MissingSegments,
+                    allowExistingIntermediate: true, allowExistingLeaf: false, hooks);
+            var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
+            if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
+                throw new IOException("Choose an empty folder for the new project.");
+
+            var subdirMap = new Dictionary<string, ProjectFileAccess.PinnedDirectory>(
+                StringComparer.OrdinalIgnoreCase);
+            var ownedSubdirs = new List<ProjectFileAccess.PinnedDirectory>();
+            try
+            {
+                foreach (var entry in entries)
+                {
+                    var destDir = EnsurePinnedSubdirectory(
+                        pinnedTarget, entry.DirectorySegments, subdirMap, ownedSubdirs, hooks);
+                    ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                        destDir, entry.DestinationLeafName, entry.Bytes,
+                        expectedContentMatcher: null, expectExisting: false, hooks);
+                }
+
+                var kind = DetectPinned(pinnedTarget, hooks);
+                if (kind != ProjectKind.Mech)
+                {
+                    throw new InvalidDataException(
+                        $"Expected a mech project, but found a {kind.ToString().ToLowerInvariant()} "
+                        + "project.");
+                }
+                return OpenDetected(pinnedTarget, hooks);
+            }
+            finally
+            {
+                for (int i = ownedSubdirs.Count - 1; i >= 0; i--)
+                    ownedSubdirs[i].Dispose();
+            }
+        }
     }
 
-    private static IEnumerable<string> TemplateFiles(string folder)
+    private sealed record TemplateEntry(
+        IReadOnlyList<string> DirectorySegments,
+        string DestinationLeafName,
+        string RelativePath,
+        byte[] Bytes);
+
+    private static void ReadTemplateEntries(
+        ProjectFileAccess.PinnedDirectory pinnedDirectory,
+        IReadOnlyList<string> currentSegments,
+        List<TemplateEntry> entries,
+        ProjectFileAccess.FileAccessHooks? hooks)
     {
-        // Refuse linked template entries so a packaged template cannot copy unrelated files.
-        foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+        // Enumerate and read through pinned handles so template entries cannot be redirected.
+        foreach (var item in ProjectFileAccess.EnumerateDirectory(pinnedDirectory))
         {
-            var attributes = File.GetAttributes(entry);
-            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+            if (item.IsReparsePoint)
                 throw new IOException("Project templates cannot contain linked files or folders.");
-            if (attributes.HasFlag(FileAttributes.Directory))
+            if (item.IsDirectory)
             {
-                foreach (var file in TemplateFiles(entry)) yield return file;
+                using var pinnedSub = ProjectFileAccess.TryPinSubdirectory(
+                    pinnedDirectory, [item.Name], allowMissing: false, hooks)!;
+                ReadTemplateEntries(pinnedSub, [.. currentSegments, item.Name], entries, hooks);
                 continue;
             }
-            var name = Path.GetFileName(entry);
-            if (name.Equals("README.md", StringComparison.OrdinalIgnoreCase)) continue;
-            if (name.EndsWith(".example.json", StringComparison.OrdinalIgnoreCase)
-                && name != "project.example.json") continue;
-            yield return entry;
+            if (item.Name.Equals("README.md", StringComparison.OrdinalIgnoreCase)) continue;
+            if (item.Name.EndsWith(".example.json", StringComparison.OrdinalIgnoreCase)
+                && item.Name != "project.example.json") continue;
+
+            string relativePath = currentSegments.Count == 0
+                ? item.Name
+                : string.Join('/', currentSegments) + "/" + item.Name;
+            using var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+                pinnedDirectory, item.Name, relativePath, hooks)
+                ?? throw new FileNotFoundException(
+                    $"Template file '{relativePath}' disappeared during project creation.");
+            byte[] bytes = ProjectFileAccess.ReadAllBytes(handle);
+            string destLeaf = currentSegments.Count == 0 && item.Name == "project.example.json"
+                ? "project.json"
+                : item.Name;
+            entries.Add(new TemplateEntry(currentSegments, destLeaf, relativePath, bytes));
         }
+    }
+
+    private static void ValidateAndPrepareTemplateEntries(List<TemplateEntry> entries)
+    {
+        bool hasProject = entries.Any(entry => entry.RelativePath == "project.example.json");
+        if (!hasProject)
+            throw new FileNotFoundException("The template is missing project.example.json.");
+
+        bool hasStudio = false;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            var name = entry.RelativePath.ToLowerInvariant();
+            if (name is not ("project.example.json" or "project.json" or "campaign.json"
+                or "studio.json" or "source/mech-source.json" or "source/payload/pack.json"))
+                continue;
+
+            JsonFieldWriter snapshot;
+            try
+            {
+                snapshot = JsonFieldWriter.Parse(entry.Bytes, entry.RelativePath);
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidDataException($"Malformed JSON in {entry.RelativePath}", ex);
+            }
+
+            var model = snapshot.Model;
+            switch (name)
+            {
+                case "project.json":
+                case "campaign.json":
+                    throw new InvalidDataException($"Conflicting root JSON file: {entry.RelativePath}");
+                case "project.example.json":
+                    if (!IsMechProjectDocument(model) || IsMapProjectDocument(model))
+                        throw new InvalidDataException($"Invalid project document: {entry.RelativePath}");
+                    break;
+                case "studio.json":
+                    hasStudio = true;
+                    if (model.TryGetPropertyValue("type", out var typeNode))
+                    {
+                        if (typeNode is not JsonValue typeValue
+                            || !typeValue.TryGetValue<string>(out var type) || type != "mech")
+                            throw new InvalidDataException($"Invalid studio type: {entry.RelativePath}");
+                    }
+                    else
+                    {
+                        var editable = snapshot.CreateEditableModel();
+                        editable["type"] = "mech";
+                        var updated = snapshot.Prepare(editable, "studio.json");
+                        if (updated is not null)
+                            entries[i] = entry with { Bytes = updated.Bytes };
+                    }
+                    break;
+            }
+        }
+
+        if (!hasStudio)
+        {
+            var studio = new JsonObject
+            {
+                ["type"] = "mech",
+                ["camera"] = new JsonObject(),
+                ["layout"] = new JsonObject()
+            };
+            var candidate = JsonFieldWriter.CreateNew(studio, "studio.json");
+            entries.Add(new TemplateEntry([], "studio.json", "studio.json", candidate.Bytes));
+        }
+    }
+
+    private static ProjectFileAccess.PinnedDirectory EnsurePinnedSubdirectory(
+        ProjectFileAccess.PinnedDirectory pinnedTarget,
+        IReadOnlyList<string> segments,
+        Dictionary<string, ProjectFileAccess.PinnedDirectory> subdirMap,
+        List<ProjectFileAccess.PinnedDirectory> ownedSubdirs,
+        ProjectFileAccess.FileAccessHooks? hooks)
+    {
+        var current = pinnedTarget;
+        string key = string.Empty;
+        foreach (var segment in segments)
+        {
+            key = key.Length == 0 ? segment : key + "/" + segment;
+            if (!subdirMap.TryGetValue(key, out var next))
+            {
+                next = ProjectFileAccess.CreateAndPinRelativeDirectory(
+                    current, [segment], allowExistingIntermediate: false, allowExistingLeaf: false, hooks);
+                subdirMap[key] = next;
+                ownedSubdirs.Add(next);
+            }
+            current = next;
+        }
+        return current;
     }
 
     public JsonObject Lod(int index)
@@ -314,7 +463,7 @@ public sealed class MechProject
         return snapshot;
     }
 
-    public void Save()
+    public override void Save()
     {
         // Check every document on disk and prepare every candidate before writing any file,
         // so an external edit or unsupported structural change in a later document cannot
@@ -331,30 +480,71 @@ public sealed class MechProject
 
         foreach (var (document, candidate) in prepared)
             document.WritePrepared(candidate);
+
+        pendingDirty = false;
     }
 
     /// <summary>
     /// Saves only studio.json using the same external-edit check and atomic replace as
     /// <see cref="Save"/>, refreshing its snapshot without checking or touching project.json.
     /// </summary>
-    public void SaveStudio()
+    public void SaveStudio() => SaveStudioInternal(hooks: null);
+
+    internal void SaveStudioInternal(ProjectFileAccess.FileAccessHooks? hooks)
     {
-        studioDocument.CheckUnchangedOnDisk();
+        studioDocument.CheckUnchangedOnDisk(hooks);
         var candidate = studioDocument.PrepareSave();
         if (candidate is not null)
-            studioDocument.WritePrepared(candidate);
+            studioDocument.WritePrepared(candidate, hooks);
     }
 
-    private JsonObject? Load(string relative, bool required = false)
+    private bool HasUnsavedDocumentChanges()
     {
+        foreach (var document in documents)
+        {
+            if (!ReferenceEquals(document, studioDocument) && document.HasUnsavedChanges)
+                return true;
+        }
+        return false;
+    }
+
+    private JsonObject? Load(
+        ProjectFileAccess.PinnedDirectory pinnedFolder,
+        IReadOnlyList<string> subdirs,
+        string leafName,
+        bool required,
+        ProjectFileAccess.FileAccessHooks? hooks)
+    {
+        string relative = subdirs.Count == 0
+            ? leafName
+            : Path.Combine([.. subdirs, leafName]);
         var path = Path.Combine(Folder, relative);
-        if (!File.Exists(path))
+
+        byte[]? bytes;
+        if (subdirs.Count > 0)
+        {
+            using var pinnedSub = ProjectFileAccess.TryPinSubdirectory(
+                pinnedFolder, subdirs, allowMissing: !required, hooks);
+            if (pinnedSub is null)
+                return null;
+            using var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+                pinnedSub, leafName, relative, hooks);
+            bytes = handle is null ? null : ProjectFileAccess.ReadAllBytes(handle);
+        }
+        else
+        {
+            using var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+                pinnedFolder, leafName, relative, hooks);
+            bytes = handle is null ? null : ProjectFileAccess.ReadAllBytes(handle);
+        }
+
+        if (bytes is null)
         {
             if (required)
                 throw new FileNotFoundException("Select a folder containing project.json.", path);
             return null;
         }
-        var bytes = File.ReadAllBytes(path);
+
         var snapshot = JsonFieldWriter.Parse(bytes, relative);
         var model = snapshot.CreateEditableModel();
         documents.Add(new ProjectDocument(path, relative, model, snapshot));
@@ -372,14 +562,11 @@ public sealed class MechProject
         // studio.json is written for the first time.
         private JsonFieldWriter? savedSnapshot = snapshot;
 
-        public void CheckUnchangedOnDisk()
-        {
-            bool unchanged = savedSnapshot is null
-                ? !File.Exists(Path)
-                : File.Exists(Path) && savedSnapshot.Matches(File.ReadAllBytes(Path));
-            if (!unchanged)
-                throw new IOException($"{Path} changed on disk. Reopen the project before saving.");
-        }
+        public bool HasUnsavedChanges =>
+            savedSnapshot is not null && !JsonNode.DeepEquals(savedSnapshot.Model, model);
+
+        public void CheckUnchangedOnDisk(ProjectFileAccess.FileAccessHooks? hooks = null) =>
+            JsonDocumentStore.RequireUnchangedOnDisk(Path, savedSnapshot, hooks);
 
         public JsonFieldWriter? PrepareSave()
         {
@@ -388,20 +575,11 @@ public sealed class MechProject
             return savedSnapshot.Prepare(model, relativePath);
         }
 
-        public void WritePrepared(JsonFieldWriter candidate)
+        public void WritePrepared(
+            JsonFieldWriter candidate, ProjectFileAccess.FileAccessHooks? hooks = null)
         {
-            var temporary = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                candidate.WriteTo(temporary);
-                if (File.Exists(Path)) File.Replace(temporary, Path, null);
-                else File.Move(temporary, Path);
-                savedSnapshot = candidate;
-            }
-            finally
-            {
-                if (File.Exists(temporary)) File.Delete(temporary);
-            }
+            JsonDocumentStore.WriteAtomically(Path, candidate, savedSnapshot, hooks);
+            savedSnapshot = candidate;
         }
     }
 }
