@@ -119,8 +119,10 @@ HostResult RoundHost::sync_membership(sdlfe::EnetTransport& transport, TimePoint
   return HostResult::kOk;
 }
 
-HostResult RoundHost::mark_world_ready(sdlfe::EnetTransport& transport, uint64_t generation,
-                                       TimePoint now) {
+// What the world's and each pilot's "ready" have in common: the round must
+// still be loading this generation, with a fresh roster and time left.
+HostResult RoundHost::check_loading_signal(sdlfe::EnetTransport& transport, uint64_t generation,
+                                           TimePoint now) {
   if (match_.phase() != Phase::kLoading) {
     return HostResult::kInvalidPhase;
   }
@@ -129,19 +131,35 @@ HostResult RoundHost::mark_world_ready(sdlfe::EnetTransport& transport, uint64_t
     return HostResult::kStaleGeneration;
   }
 
-  // Always verify a fresh roster snapshot and loading deadline before accepting
-  // world readiness for the current generation.
-  const HostResult sync_result = sync_membership(transport, now);
-  if (sync_result != HostResult::kOk) {
-    return sync_result;
-  }
+  return sync_membership(transport, now);
+}
 
-  const Result match_result = match_.mark_world_ready(generation);
+HostResult RoundHost::finish_loading_signal(Result match_result) {
+  // The last signal activates the round, which has no deadline.
   if (match_result == Result::kOk && match_.phase() != Phase::kLoading) {
     has_load_started_at_ = false;
     load_started_at_ = TimePoint{};
   }
   return map_match_result(match_result);
+}
+
+HostResult RoundHost::mark_world_ready(sdlfe::EnetTransport& transport, uint64_t generation,
+                                       TimePoint now) {
+  const HostResult check_result = check_loading_signal(transport, generation, now);
+  if (check_result != HostResult::kOk) {
+    return check_result;
+  }
+  return finish_loading_signal(match_.mark_world_ready(generation));
+}
+
+HostResult RoundHost::acknowledge_pilot_loaded(sdlfe::EnetTransport& transport,
+                                               uint64_t generation, uint32_t pilot_id,
+                                               TimePoint now) {
+  const HostResult check_result = check_loading_signal(transport, generation, now);
+  if (check_result != HostResult::kOk) {
+    return check_result;
+  }
+  return finish_loading_signal(match_.acknowledge_pilot_loaded(generation, pilot_id));
 }
 
 HostResult RoundHost::fail_loading(uint64_t generation) {
@@ -219,6 +237,7 @@ HostResult RoundHost::map_match_result(Result result) {
     case Result::kInvalidPilotCount:
     case Result::kInvalidPilotId:
     case Result::kDuplicatePilotId:
+    case Result::kUnknownPilot:
       return HostResult::kInvalidRoster;
     case Result::kGenerationExhausted:
       return HostResult::kGenerationExhausted;
@@ -226,7 +245,6 @@ HostResult RoundHost::map_match_result(Result result) {
       return HostResult::kStaleGeneration;
     case Result::kAlreadyAcknowledged:
       return HostResult::kAlreadyAcknowledged;
-    case Result::kUnknownPilot:
     case Result::kInvalidSequence:
     case Result::kDuplicateSequence:
     case Result::kOutOfOrderSequence:
