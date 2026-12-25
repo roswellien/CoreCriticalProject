@@ -205,8 +205,9 @@ def run_client_dies(setup: Setup, while_loading: bool) -> str:
                 dying.expect(rf"round {generation}: loading map")
             else:
                 finish_load(server, [staying, dying], generation)
-            died_at, lines_before = time.monotonic(), len(server.log)
+            lines_before = len(server.log)
             dying.kill()
+            died_at = time.monotonic()
             # Slow to look up, so after the kill: the load must not finish first.
             # The server's world stays up until the round ends.
             world = find_world_child(server.proc.pid)
@@ -215,6 +216,7 @@ def run_client_dies(setup: Setup, while_loading: bool) -> str:
         ended = server.expect(r"^World (?:Failed|Aborted) \d+ (\w+)", DEAD_CLIENT_S).group(1)
         ended_after = time.monotonic() - died_at
         assert ended == "roster_changed", ended
+        assert ended_after < DEAD_CLIENT_S, f"noticed only after {ended_after:.0f} s"
         server.expect(r"^World Idle$", 15)
         assert wait_pid_exit(world), "mw3world is still running"
         expect_back_in_lobby([staying], generation)

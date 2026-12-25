@@ -771,11 +771,12 @@ void EnetTransport::Impl::drop_silent_peers() {
   const uint32_t now = now_ms();
   std::vector<ENetPeer*> silent;
   for (WatchedPeer& watched : rounds.watched) {
-    // ENet's own count of received bytes. It is also reset now and then, so
-    // only a change means something.
+    // ENet's own count of received bytes, which ENet sets back to 0 about once
+    // a second. That change is not a sign of life.
     const uint32_t received = watched.peer->incomingDataTotal;
-    if (received != watched.received) {
-      watched.received = received;
+    const bool has_heard = received != 0 && received != watched.received;
+    watched.received = received;
+    if (has_heard) {
       watched.heard_at_ms = now;
     } else if (now - watched.heard_at_ms >= o.dedicated_silence_timeout_ms) {
       silent.push_back(watched.peer);

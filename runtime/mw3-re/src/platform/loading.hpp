@@ -1,6 +1,8 @@
 // Host-only loading feedback: progress text, OS event pumping and per-phase timing.
 // A checkpoint only calls the frontend's observer (which pumps window messages and
 // draws the loading mark). No game callback may ever run from a checkpoint.
+// While a dedicated round loads, the observer also answers the server; messages are
+// only queued. Without a checkpoint for 15 s, the server gives the client up.
 //
 // Everything is thread_local: decoders also run on renderer worker threads, where
 // no observer is installed, so their checkpoints are free no-ops.

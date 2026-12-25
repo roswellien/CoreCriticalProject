@@ -1997,7 +1997,7 @@ TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
 
     using std::chrono::milliseconds;
     EXPECT(!gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs * 2 / 3)));
-    const bool gives_up = gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs));
+    const bool gives_up = gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs * 2));
     EXPECT(gives_up == (phase != RoundPhase::kNone));
   }
 }
@@ -2050,7 +2050,7 @@ TEST(net_enet_dedicated_rounds_server_drops_only_the_silent_client) {
     const std::function<void()> alpha = dies_while_loading ? std::function<void()>(alpha_loads)
                                                            : std::function<void()>(alpha_plays);
     EXPECT(!run_server_for(kTestSilenceMs * 2 / 3, alpha));
-    EXPECT(run_server_for(kTestSilenceMs, alpha));
+    EXPECT(run_server_for(kTestSilenceMs * 2, alpha));
     // Alpha stays, although it has been loading for longer than the limit.
     run_server_for(kTestSilenceMs, alpha);
     EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_a));

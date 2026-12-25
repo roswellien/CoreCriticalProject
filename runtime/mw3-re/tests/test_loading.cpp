@@ -1,4 +1,5 @@
 #include "check.h"
+#include "fake_round_server.h"
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_loading.h"
 #include "platform/loading.hpp"
@@ -112,6 +113,33 @@ TEST(loading_long_work_pumps_and_retains_safe_events) {
   EXPECT(!input.key_down(0x11));
   SDL_DestroyWindow(window);
   SDL_Quit();
+}
+
+// The display takes over the loading observer, so it has to do this itself.
+TEST(loading_display_keeps_answering_a_dedicated_server) {
+  FakeRoundServer server;
+  znet::session() = znet::Session{};
+  znet::initialise(&server);
+  EXPECT(znet::join_session("test", "Beta") && znet::is_dedicated_session());
+  EXPECT(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS));
+  SDL_Window* window = SDL_CreateWindow("Loading fixture", 640, 240, SDL_WINDOW_HIDDEN);
+  EXPECT(window != nullptr);
+  if (window) {
+    sdlfe::SdlInput input;
+    sdlfe::LoadingDisplay display(window, &input, true);
+    {
+      platform::loading::Session load("answer-fixture", "Loading fixture");
+      const int at_start = server.answers_while_loading;
+      platform::loading::checkpoint(true);
+      EXPECT(server.answers_while_loading == at_start + 1);
+    }
+    const int after_load = server.answers_while_loading;
+    platform::loading::checkpoint(true);
+    EXPECT(server.answers_while_loading == after_load);
+    SDL_DestroyWindow(window);
+  }
+  SDL_Quit();
+  znet::session() = znet::Session{};
 }
 
 TEST(loading_mark_original_clockwise_timing) {
