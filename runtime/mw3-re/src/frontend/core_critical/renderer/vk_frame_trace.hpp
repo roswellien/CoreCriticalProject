@@ -104,6 +104,7 @@ namespace mw34::vkscene::trace {
 enum class Stream : std::uint8_t {
     Scene = 0u,
     Present = 1u,
+    SceneBatch = 2u,
 };
 
 enum class SubmissionKind : std::uint16_t {
@@ -230,7 +231,7 @@ inline std::uint32_t float_to_u32_bits(float v) noexcept {
 
 class VkFrameTrace {
   public:
-    static constexpr std::size_t kStreams = 2u;
+    static constexpr std::size_t kStreams = 3u;
     static constexpr std::size_t kSlotsPerStream = 4u;
     static constexpr std::size_t kQueriesPerSlot = 4u;
     using Tracker = cc_mw3_re::frame_trace::BoundedQueryTracker<kStreams, kSlotsPerStream,
@@ -458,9 +459,11 @@ class VkFrameTrace {
 
         if (r == VK_SUCCESS) {
             collect_completed(Stream::Scene);
+            collect_completed(Stream::SceneBatch);
             collect_completed(Stream::Present);
         } else {
             invalidate_stream(Stream::Scene, r, MarkerReason::DeviceIdleFailedInvalidated);
+            invalidate_stream(Stream::SceneBatch, r, MarkerReason::DeviceIdleFailedInvalidated);
             invalidate_stream(Stream::Present, r, MarkerReason::DeviceIdleFailedInvalidated);
         }
         return r;
