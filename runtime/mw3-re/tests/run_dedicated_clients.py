@@ -104,7 +104,7 @@ class Client(Program):
         """Dies at once, telling nobody, as a crash would."""
         assert self.proc
         self.proc.kill()
-        self.proc.wait(timeout=5)
+        self.proc.wait(timeout=30)  # a busy graphics driver can hold it up
 
 
 def type_name(name: str, first_frame: int) -> list[str]:

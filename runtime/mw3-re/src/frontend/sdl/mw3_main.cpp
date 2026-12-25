@@ -1945,7 +1945,6 @@ int program(int argc, char** argv) {
   platform::loading::observer = [](const auto& progress) {
     sdlfe::pump_loading_events();
     sdlfe::set_ready_status(progress.active ? progress.text : "");
-    if (progress.active) znet::answer_while_loading_dedicated_round();
   };
   // Keep the callback from outliving SDL on every early return.
   struct LoadingObserverOff {
