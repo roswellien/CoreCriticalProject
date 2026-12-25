@@ -1,8 +1,10 @@
 #include "gamez/zclass/interp.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -151,6 +153,33 @@ float angle_step(float from, float to) {
   return std::remainder(to - from, kTurn);
 }
 
+// Host-only cut detection matching apply_camera's snap thresholds. Checked once
+// per simulation step in record_camera so high-refresh redraws of a cut step do
+// not bump history_epoch on every draw, and undrawn intermediate cut steps are
+// never missed.
+bool is_camera_cut(const CameraPose& from, const CameraPose& to) {
+  if (same_pose(from, to)) return false;
+  // Recording runs on the simulation thread. The host history's distance and
+  // angle calculations must not leave FP flags for gameplay's next operation.
+  struct FloatEnvironment {
+    std::fenv_t saved;
+    FloatEnvironment() {
+      if (std::fegetenv(&saved) != 0)
+        throw std::runtime_error("Cannot preserve camera history floating-point environment");
+    }
+    ~FloatEnvironment() { std::fesetenv(&saved); }
+  } preserve;
+  const float dx = to.position[0] - from.position[0];
+  const float dy = to.position[1] - from.position[1];
+  const float dz = to.position[2] - from.position[2];
+  const float moved = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (moved > kSnapDistance) return true;
+  for (int i = 0; i < 3; ++i) {
+    if (std::fabs(angle_step(from.angles[i], to.angles[i])) > kCameraSnapAngle) return true;
+  }
+  return false;
+}
+
 void record_camera(Node* node) {
   CameraPose now;
   if (!read_camera(node, &now)) {
@@ -161,6 +190,7 @@ void record_camera(Node* node) {
   r.pass = g_pass;
   r.previous = (r.blended || !r.has_previous) ? now : r.current;
   r.current = now;
+  if (is_camera_cut(r.previous, r.current)) ++r.history_epoch;
   r.has_previous = true;
   r.blended = false;
 }
@@ -180,11 +210,11 @@ void apply_camera(Node* node, float alpha) {
   const float* a = r.previous.position;
   const float* b = r.current.position;
   const float moved = std::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
-  if (moved > kSnapDistance) { ++r.history_epoch; return; }
+  if (moved > kSnapDistance) return;
   CameraPose blend;
   for (int i = 0; i < 3; ++i) {
     const float turn = angle_step(r.previous.angles[i], r.current.angles[i]);
-    if (std::fabs(turn) > kCameraSnapAngle) { ++r.history_epoch; return; }
+    if (std::fabs(turn) > kCameraSnapAngle) return;
     blend.angles[i] = r.previous.angles[i] + turn * alpha;
     blend.position[i] = a[i] + (b[i] - a[i]) * alpha;
   }

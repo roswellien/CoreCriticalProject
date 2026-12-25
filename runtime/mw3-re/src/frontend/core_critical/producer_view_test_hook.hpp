@@ -10,7 +10,15 @@ class VulkanFrameRenderer;
 namespace testing {
 
 enum class ProducerViewStage {
-  exchange, restore, append, local_packet, packet, backend_group, abandon, reset
+  exchange,
+  restore,
+  append,
+  local_packet,
+  packet,
+  backend_group,
+  abandon,
+  reset,
+  camera_history_complete
 };
 
 // Owned observations of actual producer/backend storage. No observer, receiver,

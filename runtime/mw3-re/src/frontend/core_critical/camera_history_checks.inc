@@ -71,6 +71,28 @@ void check_drawn_camera_history() {
   try { (void)frame.finish(); } catch (const std::runtime_error&) { duplicate_rejected = true; }
   require(duplicate_rejected, "camera-clock accepted a duplicate frame completion");
 
+  // prepare() keeps the scope active and leaves the completed clock unchanged
+  // until commit(), so an intervening failure can still abort() cleanly.
+  const auto before_prepare = frame.completed_frame();
+  frame.begin(42, 1);
+  frame.observe(camera_history_fixture());
+  const auto prepared_abort = frame.prepare();
+  require(prepared_abort.frame == before_prepare + 1 && frame.active() &&
+              frame.completed_frame() == before_prepare,
+          "camera-prepare advanced clock or closed active scope early");
+  require(frame.abort().frame == 0 && !frame.active() &&
+              frame.completed_frame() == before_prepare,
+          "camera-abort after prepare advanced clock or stayed active");
+  frame.begin(42, 1);
+  frame.observe(camera_history_fixture());
+  const auto prepared_commit = frame.prepare();
+  require(prepared_commit.frame == before_prepare + 1 && frame.active(),
+          "camera-prepare after abort lost frame sequence");
+  frame.commit();
+  require(!frame.active() && frame.completed_frame() == before_prepare + 1,
+          "camera-commit did not advance producer clock once");
+  complete(prepared_commit);
+
   DrawnFrame base_frame;
   base_frame.begin(42, 1);
   auto base = snapshot(camera_history_fixture(), base_frame.finish(), 0);
@@ -354,6 +376,319 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       reduced.reset_gameplay_world();
     }
     reduced.settle();
+  }
+  // B1: missing resident frame must advance neither producer nor History clock.
+  {
+    auto missing_resident = make_check_renderer(window, backend);
+    missing_resident->set_viewport(0, 0, 32, 32);
+    missing_resident->begin_drawn_frame(42, 1);
+    missing_resident->capture_drawn_camera(camera_history_fixture());
+    missing_resident->end_drawn_frame(true);
+    require(missing_resident->camera_history_state().completed_frame() == 0 &&
+                missing_resident->camera_history_state().pairs().empty(),
+            "camera-missing-resident advanced history without a resident frame");
+    for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+      missing_resident->begin_drawn_frame(42, 1);
+      missing_resident->capture_drawn_camera(camera_history_fixture(0, recovery * 0.25f));
+      missing_resident->clear(true, 0, 0, 0);
+      quad(*missing_resident, 4, 28, .5f, 0xffe08040);
+      missing_resident->end_scene();
+      missing_resident->end_drawn_frame(true);
+      const auto state = missing_resident->camera_history_state();
+      require(state.completed_frame() == recovery && state.pairs().size() == 1,
+              "camera-missing-resident recovery lost clock alignment");
+      const auto& pair = state.pairs().begin()->second;
+      require(pair.current &&
+                  (recovery == 1
+                       ? (!pair.valid() && pair.reset == Reset::transition &&
+                          state.last_reset() == Reset::transition)
+                       : (pair.valid() && pair.previous->frame == 1)),
+              "camera-missing-resident did not recover on the second valid frame");
+    }
+    std::fprintf(stderr, "camera-bridge-gating: missing-resident (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
+  // B2: target failure leaving stale backend handles (mid-draw and start gating).
+  {
+    auto target_fail = make_check_renderer(window, backend);
+    target_fail->set_viewport(0, 0, 32, 32);
+    require(target_fail->prepare_mission_scene({0, 1}, true, 32, 32) ==
+                platform::MissionAdmission::kReady,
+            "camera-target fixture could not admit initial mission targets");
+    target_fail->begin_drawn_frame(42, 1);
+    target_fail->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+    target_fail->clear(true, 0, 0, 0);
+    quad(*target_fail, 4, 28, .5f, 0xffe08040);
+    target_fail->end_scene();
+    target_fail->end_drawn_frame(true);
+    const auto before_target_fail = target_fail->camera_history_state().completed_frame();
+    const auto before_targets = cc_mw3_re::testing::mission_target_test_state(*target_fail);
+    require(before_target_fail == 1 && before_targets.has_usable_targets,
+            "camera-target fixture did not establish usable initial targets");
+    const uint32_t next_w = before_targets.raster_width == 64 ? 48u : 64u;
+    const uint32_t next_h = before_targets.raster_height == 64 ? 48u : 64u;
+    target_fail->mission_scene_changed({0, 1}, true);
+    mw34::vkscene::PreloadFaultInjection target_oom{};
+    target_oom.fail_target_kind = mw34::vkscene::TargetFaultKind::resize;
+    target_oom.fail_next_target_allocations = 4;
+    target_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    cc_mw3_re::testing::set_preload_fault_injection(*target_fail, target_oom);
+    target_fail->begin_drawn_frame(42, 1);
+    require(target_fail->wants_drawn_camera(),
+            "camera-target mid-draw fixture did not start active");
+    target_fail->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+    require(target_fail->prepare_mission_scene_for_drawable(
+                {0, 1}, true, next_w, next_h, next_w, next_h) ==
+                platform::MissionAdmission::kOutOfVideoMemory,
+            "camera-target OOM did not fail mission target admission");
+    require(target_fail->mission_targets_unusable(),
+            "camera-target OOM did not mark mission targets unusable");
+    require(cc_mw3_re::testing::mission_target_test_state(*target_fail).has_usable_targets,
+            "camera-target OOM fixture did not retain stale backend handles");
+    require(!target_fail->wants_drawn_camera(),
+            "camera-target unusable still wanted camera during active draw");
+    target_fail->end_drawn_frame(true);
+    require(target_fail->camera_history_state().completed_frame() == before_target_fail &&
+                target_fail->camera_history_state().pairs().empty(),
+            "camera-target mid-draw failure advanced history or kept pairs");
+    target_fail->begin_drawn_frame(42, 1);
+    require(!target_fail->wants_drawn_camera(),
+            "camera-target unusable admitted a camera at frame start");
+    target_fail->capture_drawn_camera(camera_history_fixture(0, 0.75f));
+    target_fail->end_drawn_frame(true);
+    require(target_fail->camera_history_state().completed_frame() == before_target_fail &&
+                target_fail->camera_history_state().pairs().empty(),
+            "camera-target start-gated failure advanced history or kept pairs");
+    cc_mw3_re::testing::set_preload_fault_injection(*target_fail, {});
+    require(target_fail->prepare_mission_scene({0, 1}, true, 32, 32) ==
+                platform::MissionAdmission::kReady,
+            "camera-target fixture could not recover mission targets");
+    for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+      target_fail->begin_drawn_frame(42, 1);
+      target_fail->capture_drawn_camera(camera_history_fixture(0, 1.0f + recovery * 0.25f));
+      target_fail->clear(true, 0, 0, 0);
+      quad(*target_fail, 4, 28, .5f, 0xffe08040);
+      target_fail->end_scene();
+      target_fail->end_drawn_frame(true);
+      const auto state = target_fail->camera_history_state();
+      require(state.completed_frame() == before_target_fail + recovery && state.pairs().size() == 1,
+              "camera-target recovery lost clock alignment");
+      const auto& pair = state.pairs().begin()->second;
+      require(pair.current &&
+                  (recovery == 1
+                       ? (!pair.valid() && pair.reset == Reset::transition &&
+                          state.last_reset() == Reset::transition)
+                       : (pair.valid() && pair.previous->frame == before_target_fail + 1)),
+              "camera-target did not recover on the second valid frame");
+    }
+    std::fprintf(stderr, "camera-bridge-gating: target-unusable-stale-handles (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
+  // B3: producer failure (mid-draw and start gating) and recovery after reset.
+  {
+    auto failed_producer = make_check_renderer(window, backend);
+    failed_producer->set_viewport(0, 0, 32, 32);
+    failed_producer->begin_drawn_frame(42, 1);
+    failed_producer->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+    failed_producer->clear(true, 0, 0, 0);
+    quad(*failed_producer, 4, 28, .5f, 0xffe08040);
+    failed_producer->end_scene();
+    failed_producer->end_drawn_frame(true);
+    const auto before_abandon = failed_producer->camera_history_state().completed_frame();
+    require(before_abandon == 1, "camera-producer-failed fixture did not seed frame 1");
+    failed_producer->begin_drawn_frame(42, 1);
+    failed_producer->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+    failed_producer->clear(true, 0, 0, 0);
+    quad(*failed_producer, 4, 28, .5f, 0xffe08040);
+    failed_producer->end_scene();
+    failed_producer->abandon_producer_work();
+    require(!failed_producer->wants_drawn_camera(),
+            "camera-producer-failed still wanted camera after mid-draw abandonment");
+    failed_producer->end_drawn_frame(true);
+    require(failed_producer->camera_history_state().completed_frame() == before_abandon &&
+                failed_producer->camera_history_state().pairs().empty(),
+            "camera-producer-failed mid-draw abandonment advanced history or kept pairs");
+    failed_producer->begin_drawn_frame(42, 1);
+    require(!failed_producer->wants_drawn_camera(),
+            "camera-producer-failed admitted camera at frame start");
+    failed_producer->capture_drawn_camera(camera_history_fixture(0, 0.75f));
+    failed_producer->end_drawn_frame(true);
+    require(failed_producer->camera_history_state().completed_frame() == before_abandon &&
+                failed_producer->camera_history_state().pairs().empty(),
+            "camera-producer-failed start-gated frame advanced history or kept pairs");
+    failed_producer->reset_producer_work();
+    for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+      failed_producer->begin_drawn_frame(42, 1);
+      failed_producer->capture_drawn_camera(camera_history_fixture(0, 1.0f + recovery * 0.25f));
+      failed_producer->clear(true, 0, 0, 0);
+      quad(*failed_producer, 4, 28, .5f, 0xffe08040);
+      failed_producer->end_scene();
+      failed_producer->end_drawn_frame(true);
+      const auto state = failed_producer->camera_history_state();
+      require(state.completed_frame() == before_abandon + recovery && state.pairs().size() == 1,
+              "camera-producer-failed recovery lost clock alignment");
+      const auto& pair = state.pairs().begin()->second;
+      require(pair.current &&
+                  (recovery == 1
+                       ? (!pair.valid() && pair.reset == Reset::transition &&
+                          state.last_reset() == Reset::transition)
+                       : (pair.valid() && pair.previous->frame == before_abandon + 1)),
+              "camera-producer-failed did not recover on the second valid frame");
+    }
+    std::fprintf(stderr, "camera-bridge-gating: producer-failed (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
+  // B4: frontend canvas and Mech Lab entered during an active draw (end_drawn_frame(true)).
+  {
+    const std::pair<const char*, std::function<void(cc_mw3_re::VulkanFrameRenderer&, bool)>>
+        non_mission_modes[] = {
+            {"frontend-canvas-during-draw",
+             [](auto& target, bool on) { target.set_frontend_canvas(on); }},
+            {"lab-preview-during-draw",
+             [](auto& target, bool on) { target.set_lab_preview_lighting(on); }}};
+    for (const auto& [label, set_mode] : non_mission_modes) {
+      const auto before_mode = renderer->camera_history_state().completed_frame();
+      renderer->begin_drawn_frame(42, 1);
+      require(renderer->wants_drawn_camera(), "camera-nonmission active draw did not start open");
+      renderer->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+      renderer->clear(true, 0, 0, 0);
+      quad(*renderer, 4, 28, .5f, 0xffe08040);
+      renderer->end_scene();
+      set_mode(*renderer, true);
+      require(!renderer->wants_drawn_camera(),
+              "camera-nonmission mode entered mid-draw still wanted camera");
+      renderer->end_drawn_frame(true);
+      require(renderer->camera_history_state().completed_frame() == before_mode &&
+                  renderer->camera_history_state().pairs().empty(),
+              "camera-nonmission mode entered mid-draw advanced history or kept pairs");
+      // Start-gated frame with end_drawn_frame(true) while still in non-mission mode.
+      renderer->begin_drawn_frame(42, 1);
+      require(!renderer->wants_drawn_camera(),
+              "camera-nonmission mode admitted camera at frame start");
+      renderer->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+      renderer->end_drawn_frame(true);
+      require(renderer->camera_history_state().completed_frame() == before_mode &&
+                  renderer->camera_history_state().pairs().empty(),
+              "camera-nonmission start-gated end_drawn_frame(true) advanced history");
+      set_mode(*renderer, false);
+      for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+        renderer->begin_drawn_frame(42, 1);
+        renderer->capture_drawn_camera(camera_history_fixture(0, 0.75f + recovery * 0.25f));
+        renderer->clear(true, 0, 0, 0);
+        quad(*renderer, 4, 28, .5f, 0xffe08040);
+        renderer->end_scene();
+        renderer->end_drawn_frame(true);
+        const auto state = renderer->camera_history_state();
+        require(state.completed_frame() == before_mode + recovery && state.pairs().size() == 1,
+                "camera-nonmission mid-draw recovery lost clock alignment");
+        const auto& pair = state.pairs().begin()->second;
+        require(pair.current &&
+                    (recovery == 1
+                         ? (!pair.valid() && pair.reset == Reset::transition &&
+                            state.last_reset() == Reset::transition)
+                         : (pair.valid() && pair.previous->frame == before_mode + 1)),
+                "camera-nonmission mid-draw did not recover on the second valid frame");
+      }
+      std::fprintf(stderr, "camera-bridge-gating: %s (%s) passed\n", label,
+                   threaded_checks ? "render-thread" : "inline");
+    }
+  }
+  // C: exception before submission (flush) and before History::complete, both
+  // inline and on the render thread, leaving an abortable scope and aligned clocks.
+  {
+    struct FaultObserver : cc_mw3_re::testing::ProducerViewObserver {
+      cc_mw3_re::testing::ProducerViewStage fail_stage{};
+      bool armed{};
+      unsigned hits{};
+      void producer(const cc_mw3_re::testing::ProducerViewObservation& obs) override {
+        if (armed && obs.stage == fail_stage) {
+          armed = false;
+          ++hits;
+          throw std::runtime_error("authored camera-history completion fault");
+        }
+      }
+      void backend(const cc_mw3_re::testing::ProducerViewObservation&) noexcept override {}
+    };
+    const std::pair<const char*, cc_mw3_re::testing::ProducerViewStage> fault_cases[] = {
+        {"before-submission", cc_mw3_re::testing::ProducerViewStage::packet},
+        {"before-history-complete",
+         cc_mw3_re::testing::ProducerViewStage::camera_history_complete}};
+    for (const auto& [label, stage] : fault_cases) {
+      auto fault_renderer = make_check_renderer(window, backend);
+      fault_renderer->set_viewport(0, 0, 32, 32);
+      auto draw_valid_frame = [&](float x) {
+        fault_renderer->begin_drawn_frame(42, 1);
+        fault_renderer->capture_drawn_camera(camera_history_fixture(0, x));
+        fault_renderer->clear(true, 0, 0, 0);
+        quad(*fault_renderer, 4, 28, .5f, 0xffe08040);
+        fault_renderer->end_scene();
+        fault_renderer->end_drawn_frame();
+      };
+      draw_valid_frame(0.25f);
+      const auto before_fault = fault_renderer->camera_history_state().completed_frame();
+      require(before_fault == 1 && fault_renderer->camera_history_state().pairs().size() == 1,
+              "camera-fault fixture did not seed initial frame");
+
+      FaultObserver observer;
+      observer.fail_stage = stage;
+      observer.armed = true;
+      require(cc_mw3_re::testing::observe_producer_views(*fault_renderer, &observer),
+              "camera-fault could not install producer observer");
+      struct UninstallObserver {
+        cc_mw3_re::VulkanFrameRenderer* target;
+        ~UninstallObserver() {
+          if (target) (void)cc_mw3_re::testing::observe_producer_views(*target, nullptr);
+        }
+      } uninstall{fault_renderer.get()};
+
+      fault_renderer->begin_drawn_frame(42, 1);
+      fault_renderer->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+      fault_renderer->clear(true, 0, 0, 0);
+      quad(*fault_renderer, 4, 28, .5f, 0xffe08040);
+      // For before-submission, leave the scene unflushed so end_drawn_frame's
+      // flush() hits ProducerViewStage::packet before submitting completion.
+      if (stage == cc_mw3_re::testing::ProducerViewStage::camera_history_complete)
+        fault_renderer->end_scene();
+      bool threw = false;
+      try {
+        fault_renderer->end_drawn_frame(true);
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      require(threw && observer.hits == 1,
+              "camera-fault did not throw at the injected completion boundary");
+      require(fault_renderer->camera_history_state().completed_frame() == before_fault,
+              "camera-fault advanced History clock before completion");
+      // Destructor-equivalent abort(false) must succeed without double-finish
+      // and discard history while keeping producer and consumer clocks aligned.
+      fault_renderer->end_drawn_frame(false);
+      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
+                  fault_renderer->camera_history_state().pairs().empty(),
+              "camera-fault abort(false) advanced History or retained pairs");
+      fault_renderer->present();
+      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
+                  fault_renderer->camera_history_state().pairs().empty(),
+              "camera-fault present after abort did not keep history empty");
+      uninstall.target = nullptr;
+      require(cc_mw3_re::testing::observe_producer_views(*fault_renderer, nullptr),
+              "camera-fault could not uninstall producer observer");
+
+      for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+        draw_valid_frame(0.75f + recovery * 0.25f);
+        const auto state = fault_renderer->camera_history_state();
+        require(state.completed_frame() == before_fault + recovery && state.pairs().size() == 1,
+                "camera-fault recovery lost clock alignment");
+        const auto& pair = state.pairs().begin()->second;
+        require(pair.current &&
+                    (recovery == 1
+                         ? (!pair.valid() && pair.reset == Reset::transition &&
+                            state.last_reset() == Reset::transition)
+                         : (pair.valid() && pair.previous->frame == before_fault + 1)),
+                "camera-fault did not recover pairing on the second valid frame");
+      }
+      std::fprintf(stderr, "camera-bridge-fault: %s (%s) passed\n", label,
+                   threaded_checks ? "render-thread" : "inline");
+    }
   }
 #endif
   // Unusable camera sidecars must leave the off path's read-back pixels intact.

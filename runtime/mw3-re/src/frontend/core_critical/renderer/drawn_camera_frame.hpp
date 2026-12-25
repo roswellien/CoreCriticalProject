@@ -49,16 +49,35 @@ public:
     if (active_ && reason != Reset::transition)
       packet_.views = {};
   }
-  Packet finish(bool drawn = true) {
+  // Returns an owned copy of the active packet without advancing the completed
+  // frame clock or ending the active scope. Call commit() only once backend
+  // completion succeeds, or abort() if completion fails or is skipped.
+  Packet prepare() const {
     if (!active_)
       throw std::runtime_error("Drawn camera frame completed twice");
-    if (!drawn) {
-      invalidate(Reset::missing);
-      packet_.frame = 0;
-    } else
-      frame_ = packet_.frame;
+    return packet_;
+  }
+  void commit() {
+    if (!active_)
+      throw std::runtime_error("Drawn camera frame completed twice");
+    frame_ = packet_.frame;
+    active_ = false;
+    packet_ = {};
+  }
+  Packet abort() {
+    if (!active_)
+      throw std::runtime_error("Drawn camera frame completed twice");
+    invalidate(Reset::missing);
+    packet_.frame = 0;
     active_ = false;
     return std::exchange(packet_, Packet{});
+  }
+  Packet finish(bool drawn = true) {
+    if (!drawn)
+      return abort();
+    Packet packet = prepare();
+    commit();
+    return packet;
   }
   bool active() const { return active_; }
   std::uint64_t completed_frame() const { return frame_; }

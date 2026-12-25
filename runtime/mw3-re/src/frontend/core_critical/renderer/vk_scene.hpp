@@ -511,7 +511,26 @@ public:
                  valid, mode_mask,
                  mw34::temporal::name(camera_history.last_reset()), admission,
                  camera_history.disagreement());
+    // The line above is repeat-limited, so a reset or a zoom view appearing
+    // mid-mission may not show. Report every change of state, unthrottled, so
+    // a live run shows where history broke and where it recovered.
+    const CameraHistoryLogState state{camera_history.pairs().size(), valid,
+                                      camera_history.last_reset()};
+    if (state != last_camera_history_log_) {
+      ::sdlfe::log::line(::sdlfe::log::Level::info,
+                         "Camera history change frame=%llu views=%zu pairs=%u reset=%s\n",
+                         (unsigned long long)frame, state.views, state.valid_pairs,
+                         mw34::temporal::name(state.reset));
+      last_camera_history_log_ = state;
+    }
   }
+  struct CameraHistoryLogState {
+    std::size_t views{};
+    unsigned valid_pairs{};
+    mw34::temporal::Reset reset{mw34::temporal::Reset::first};
+    bool operator==(const CameraHistoryLogState &) const = default;
+  };
+  CameraHistoryLogState last_camera_history_log_{};
   void complete_drawn_camera_frame(const mw34::temporal::DrawnFrame::Packet& packet) {
     if (!bridge_config.temporal_inputs) return;
     // World rendering can still own the swapped reduced attachments at this

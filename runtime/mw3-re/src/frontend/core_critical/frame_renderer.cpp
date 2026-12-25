@@ -979,9 +979,17 @@ public:
     renderer_->producer_view_observer = observer;
     return true;
   }
-  bool wants_drawn_camera() const override {
-    return bridge_config_.temporal_inputs && drawn_camera_frame_.active() &&
+  bool can_capture_drawn_camera() const {
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
            !frontend_canvas_scope_ && !lab_preview_lighting_;
+  }
+  bool can_complete_drawn_frame() const {
+    return can_capture_drawn_camera() && !reset_pending_ &&
+           resident_width_ != 0 && resident_height_ != 0 && renderer_ != nullptr;
+  }
+  bool wants_drawn_camera() const override {
+    return can_capture_drawn_camera() && drawn_camera_frame_.active();
   }
   void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
     if (!bridge_config_.temporal_inputs) return;
@@ -993,27 +1001,72 @@ public:
   void end_drawn_frame(bool drawn = true) override {
     if (!bridge_config_.temporal_inputs) return;
     VisualFloatScope preserve;
+    temporal_frame_since_present_ = false;
     // Finish packets before the completion job, including locally staged light
-    // packets. The worker closure owns copies, never a live camera or callback.
-    if (drawn) {
+    // packets. Re-evaluate after flushing because flush/extent checks may
+    // poison mission targets or producer state.
+    if (drawn && can_capture_drawn_camera()) {
       flush();
       complete_local_light_packets();
     }
-    auto packet = drawn_camera_frame_.finish(drawn);
-    if (!drawn) {
-      temporal_frame_since_present_ = false;
+    const bool effective_drawn = drawn && can_complete_drawn_frame();
+    if (!effective_drawn) {
+      (void)drawn_camera_frame_.abort();
       drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
-      submit_renderer_step([this] {
-        renderer_->camera_history.discard();
-        renderer_->temporal_world_written_ = false;
-      });
+      if (renderer_) {
+        const auto discard = [this]() -> std::exception_ptr {
+          try {
+            renderer_->camera_history.discard();
+            renderer_->temporal_world_written_ = false;
+            return {};
+          } catch (...) {
+            return std::current_exception();
+          }
+        };
+        const auto failure = worker_ ? worker_->call(discard) : discard();
+        if (failure)
+          std::rethrow_exception(failure);
+      }
       return;
     }
+    // Prepare without advancing the producer clock so an exception before
+    // History::complete leaves the active scope abortable and both clocks
+    // aligned. Run synchronously on the worker when enabled so a diagnostic
+    // completion error is reported to this caller without killing the worker.
+    const auto packet = drawn_camera_frame_.prepare();
+    bool completed = false;
+    const auto complete = [this, &packet, &completed]() -> std::exception_ptr {
+      try {
+        VisualFloatScope preserve_worker_fp;
+        if (producer_observer_) {
+          testing::ProducerViewObservation observation{};
+          observation.stage = testing::ProducerViewStage::camera_history_complete;
+          observation.packet = packet.frame;
+          producer_observer_->producer(observation);
+        }
+        if (!renderer_->has_usable_targets()) {
+          renderer_->camera_history.discard();
+          renderer_->temporal_world_written_ = false;
+          completed = false;
+          return {};
+        }
+        renderer_->complete_drawn_camera_frame(packet);
+        completed = true;
+        return {};
+      } catch (...) {
+        return std::current_exception();
+      }
+    };
+    const auto failure = worker_ ? worker_->call(complete) : complete();
+    if (failure)
+      std::rethrow_exception(failure);
+    if (!completed) {
+      (void)drawn_camera_frame_.abort();
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      return;
+    }
+    drawn_camera_frame_.commit();
     temporal_frame_since_present_ = true;
-    submit_renderer_step([this, packet = std::move(packet)] {
-      VisualFloatScope preserve;
-      renderer_->complete_drawn_camera_frame(packet);
-    });
   }
   void reset_drawn_camera_history() override {
     if (!bridge_config_.temporal_inputs) return;
@@ -3286,6 +3339,7 @@ private:
     renderer_->reset_gameplay_world();
   }
   void clear_producer_work(bool failed) noexcept {
+    temporal_frame_since_present_ = false;
     try { reset_drawn_camera_history(); } catch (...) {}
     const auto previous_view = producer_view_;
     scene_ = {};

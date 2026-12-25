@@ -1,3 +1,4 @@
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -1277,25 +1278,90 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
   mech3::mission_fixed_step() = previous_step;
   ztimer::state() = previous_timer;
 
+  // Recording-time cut accounting: one epoch bump per cut step across multiple
+  // drawn frames (120 Hz over 30 Hz steps), and intermediate undrawn cut steps
+  // whose net displacement falls below the snapshot cut threshold.
   zcls::interp::clear();
+  zcls::camera_set_rotation(camera, 0.f, 0.f, 0.f);
   zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
   zcls::interp::record();
+  const auto before_pos_cut = zcls::interp::camera_history_epoch(camera);
   zcls::camera_set_position(camera, 100.f, 2.f, 3.f);
   zcls::interp::record();
-  const auto before_cut = zcls::interp::camera_history_epoch(camera);
+  const auto after_pos_cut = zcls::interp::camera_history_epoch(camera);
+  EXPECT(after_pos_cut == before_pos_cut + 1);
+  for (float alpha : {0.25f, 0.5f, 0.75f, 1.0f}) {
+    zcls::interp::apply(alpha);
+    EXPECT(zcls::interp::camera_history_epoch(camera) == after_pos_cut);
+    EXPECT(near(camera_x(camera), 100.f));
+    zcls::interp::restore();
+  }
+  const auto before_angle_cut = zcls::interp::camera_history_epoch(camera);
+  zcls::camera_set_rotation(camera, 0.f, 2.0f, 0.f);
+  zcls::interp::record();
+  const auto after_angle_cut = zcls::interp::camera_history_epoch(camera);
+  EXPECT(after_angle_cut == before_angle_cut + 1);
+  for (float alpha : {0.25f, 0.5f, 0.75f, 1.0f}) {
+    zcls::interp::apply(alpha);
+    EXPECT(zcls::interp::camera_history_epoch(camera) == after_angle_cut);
+    EXPECT(near(static_cast<const zcls::Camera*>(camera->data)->get<float>(0x24), 2.0f));
+    zcls::interp::restore();
+  }
+
+  // Two steps between draws: first cuts (+60 m), second retreats (-15 m) for a
+  // net +45 m move below kSnapDistance. The intermediate cut still bumps epoch
+  // once while the second step blends normally.
+  zcls::interp::clear();
+  zcls::camera_set_rotation(camera, 0.f, 0.f, 0.f);
+  zcls::camera_set_position(camera, 0.f, 2.f, 3.f);
+  zcls::interp::record();
+  const auto before_two_step_pos = zcls::interp::camera_history_epoch(camera);
+  zcls::camera_set_position(camera, 60.f, 2.f, 3.f);
+  zcls::interp::record();
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + 1);
+  zcls::camera_set_position(camera, 45.f, 2.f, 3.f);
+  zcls::interp::record();
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + 1);
+  zcls::interp::apply(0.75f);
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + 1);
+  EXPECT(near(camera_x(camera), 48.75f));
+  zcls::interp::restore();
+
+  // Same two-step undrawn cut check for angular cuts (+2.0 rad then -0.8 rad,
+  // net +1.2 rad below kCameraSnapAngle).
+  const auto before_two_step_angle = zcls::interp::camera_history_epoch(camera);
+  zcls::camera_set_rotation(camera, 0.f, 2.0f, 0.f);
+  zcls::interp::record();
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + 1);
+  zcls::camera_set_rotation(camera, 0.f, 1.2f, 0.f);
+  zcls::interp::record();
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + 1);
+  zcls::interp::apply(0.75f);
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + 1);
+  EXPECT(near(static_cast<const zcls::Camera*>(camera->data)->get<float>(0x24), 1.4f));
+  zcls::interp::restore();
+
+  // PhotoDrawScope must restore temporary apply-time epoch increments caused by
+  // an outside-step camera move, both on normal exit and on exception unwind.
+  zcls::interp::clear();
+  zcls::camera_set_rotation(camera, 0.f, 0.f, 0.f);
+  zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
+  zcls::interp::record();
+  const auto before_outside_move = zcls::interp::camera_history_epoch(camera);
+  zcls::camera_set_position(camera, 5.f, 2.f, 3.f);  // moved outside a step
   {
     zcls::interp::PhotoDrawScope photo(.5f);
-    EXPECT(zcls::interp::camera_history_epoch(camera) > before_cut);
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move + 1);
   }
-  EXPECT(zcls::interp::camera_history_epoch(camera) == before_cut);
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
   try {
     zcls::interp::PhotoDrawScope photo(.5f);
-    EXPECT(zcls::interp::camera_history_epoch(camera) > before_cut);
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move + 1);
     throw std::runtime_error("authored photo draw failure");
   } catch (const std::runtime_error&) {}
-  EXPECT(zcls::interp::camera_history_epoch(camera) == before_cut);
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
   zcls::interp::apply(.5f);
-  EXPECT(zcls::interp::camera_history_epoch(camera) > before_cut);
+  EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move + 1);
   zcls::interp::restore();
   zvid::set_render3d(previous_receiver);
   zcls::interp::clear();
@@ -1428,4 +1494,39 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
     zcls::node_delete(window_node);
     zcls::node_delete(other_world_node);
     zcls::node_delete(world_node);
+}
+
+// Recording runs between the simulation and aim_step. Host cut detection must
+// not change the rounding mode or exception flags that gameplay sees next.
+TEST(interp_camera_record_preserves_guest_fp) {
+  zcls::interp::clear();
+  zcls::Node* camera = zcls::camera_create();
+  EXPECT(camera != nullptr);
+  if (!camera) return;
+  for (int rounding : {FE_DOWNWARD, FE_UPWARD}) {
+    zcls::interp::clear();
+    zcls::camera_set_position(camera, 0.f, 0.f, 0.f);
+    zcls::interp::record();
+    const auto before_cut = zcls::interp::camera_history_epoch(camera);
+    // This distance needs an inexact square root even though every component
+    // is exact; moving it to record must not leak FE_INEXACT into the step.
+    zcls::camera_set_position(camera, 61.f, 1.f, 1.f);
+    std::fenv_t saved;
+    const bool saved_environment = std::fegetenv(&saved) == 0;
+    EXPECT(saved_environment);
+    if (!saved_environment) break;
+    const bool set_rounding = std::fesetround(rounding) == 0;
+    std::feclearexcept(FE_ALL_EXCEPT);
+    std::feraiseexcept(FE_DIVBYZERO);
+    const int flags_before = std::fetestexcept(FE_ALL_EXCEPT);
+    zcls::interp::record();
+    const int flags_after = std::fetestexcept(FE_ALL_EXCEPT);
+    const int rounding_after = std::fegetround();
+    std::fesetenv(&saved);
+    EXPECT(set_rounding && rounding_after == rounding);
+    EXPECT(flags_after == flags_before);
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_cut + 1);
+  }
+  zcls::interp::clear();
+  zcls::node_destroy(camera);
 }
