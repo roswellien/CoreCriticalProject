@@ -443,14 +443,25 @@ float skyDiscVisibility(vec3 ray,bool texturedDome) {
     float sampledTransmission=mix(1.0,overcastTransmission,cover);
     return mix(overcastTransmission,sampledTransmission,textureWeight);
 }
-float cloudHash(vec2 p) {
-    return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);
+// Hash exact signed integer grid corners with deterministic 32-bit uint mixing
+// so adjacent cells sharing a corner always produce identical values without
+// floating-point regrouping seams (issue #1175).
+float cloudHash(ivec2 cell) {
+    uint h = uint(cell.x) * 374761393u + uint(cell.y) * 668265263u + 1442695041u;
+    h = (h ^ (h >> 15u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    h ^= h >> 16u;
+    return float(h >> 8u) * (1.0 / 16777216.0);
 }
 float cloudNoise(vec2 p) {
-    vec2 i=floor(p),f=fract(p);
-    vec2 u=f*f*(3.0-2.0*f);
-    return mix(mix(cloudHash(i),cloudHash(i+vec2(1.0,0.0)),u.x),
-               mix(cloudHash(i+vec2(0.0,1.0)),cloudHash(i+vec2(1.0,1.0)),u.x),u.y);
+    ivec2 cell = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float c00 = cloudHash(cell);
+    float c10 = cloudHash(cell + ivec2(1, 0));
+    float c01 = cloudHash(cell + ivec2(0, 1));
+    float c11 = cloudHash(cell + ivec2(1, 1));
+    return mix(mix(c00, c10, u.x), mix(c01, c11, u.x), u.y);
 }
 float cloudyNightCover(vec3 ray) {
     vec2 p=ray.xz/(max(ray.y,0.0)+0.35);

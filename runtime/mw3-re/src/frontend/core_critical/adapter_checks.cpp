@@ -1783,6 +1783,14 @@ void check_native_sky_unlit(SDL_Window *window,
     const int width = extent[0], height = extent[1];
     require(SDL_SetWindowSize(window, width, height) && SDL_SyncWindow(window),
             SDL_GetError());
+    // A tiny field of view that a check can aim at one sky ray (issue #1175).
+    const int narrow_view = 3;
+    struct NarrowSkyView {
+      float fx = 0.0f;
+      float fy = 0.0f;
+      float cx = 0.0f;
+      float cy = 0.0f;
+    } narrow_sky_view;
     // Both view axes vary, including yaw/pitch; projection variant 2 differs
     // ONLY in projection, to catch incomplete adjacent-draw compatibility.
     auto set_view = [&](int variant) {
@@ -1798,6 +1806,13 @@ void check_native_sky_unlit(SDL_Window *window,
       if (variant == 1)
         zmth::view().camera = {{.8f, .36f, -.48f, 0, .8f, .6f,
                                .6f, -.48f, .64f, 3, 4, 5}};
+      else if (variant == narrow_view) {
+        p.fx_near = narrow_sky_view.fx;
+        p.fy_near = narrow_sky_view.fy;
+        p.cx = narrow_sky_view.cx;
+        p.cy = narrow_sky_view.cy;
+        zmth::view().camera = {{-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0}};
+      }
     };
     auto poison_view = [&] {
       set_view(1);
@@ -1852,14 +1867,15 @@ void check_native_sky_unlit(SDL_Window *window,
         require(Hook::group_epoch(r) != 0,
                 "Sky fixture has no current texture epoch");
       }
+      const platform::MissionIdentity training{5, 1};
       // A negative face index omits that side. Separate submissions are also
       // the independent reference for combined, differently viewed sky draws.
       auto render = [&](int mode, bool sky, bool textured, int diagonal,
                         int left_view, int right_view, bool white = false,
-                        bool profile = false, bool poison = true) {
+                        platform::MissionIdentity mission = {},
+                        bool poison = true) {
         auto &r = *modes[mode].renderer;
-        r.mission_changed(profile ? platform::MissionIdentity{5, 1}
-                                  : platform::MissionIdentity{});
+        r.mission_changed(mission);
         set_view(0);
         r.clear(true, 7, 17, 27);
         r.begin_scene();
@@ -1889,7 +1905,8 @@ void check_native_sky_unlit(SDL_Window *window,
           if (poison)
             poison_view();
         }
-        if (profile && left_view >= 0 && right_view >= 0 &&
+        const bool has_sky_profile = mission.number != 0;
+        if (has_sky_profile && left_view >= 0 && right_view >= 0 &&
             left_view != right_view) {
           const auto observation = r.scene_binding_statistics();
           require(observation.supported && observation.draws == 2,
@@ -1989,21 +2006,21 @@ void check_native_sky_unlit(SDL_Window *window,
         for (int mode : {1, 2}) {
           for (bool textured : {true, false}) {
             const auto neutral = render(mode, true, textured, 0, 0, 0);
-            const auto profile = render(mode, true, textured, 0, 0, 0, false, true);
+            const auto profile = render(mode, true, textured, 0, 0, 0, false, training);
             require(profile != neutral,
                     "Intentional campaign sky-only profile no longer shades sky");
             for (int second_view : {1, 2}) {
-              const auto left = render(mode, true, textured, 0, 0, -1, false, true);
+              const auto left = render(mode, true, textured, 0, 0, -1, false, training);
               const auto right =
-                  render(mode, true, textured, 0, -1, second_view, false, true);
+                  render(mode, true, textured, 0, -1, second_view, false, training);
               const auto right_base =
-                  render(mode, true, textured, 0, -1, 0, false, true);
+                  render(mode, true, textured, 0, -1, 0, false, training);
               require(right != right_base,
                       "Profile sky view/projection pixel witness is insensitive");
               const auto combined =
-                  render(mode, true, textured, 0, 0, second_view, false, true);
+                  render(mode, true, textured, 0, 0, second_view, false, training);
               const auto unpoisoned =
-                  render(mode, true, textured, 0, 0, second_view, false, true, false);
+                  render(mode, true, textured, 0, 0, second_view, false, training, false);
               require(combined == unpoisoned,
                       "Sky retained a borrowed producer view after submission");
               for (int y = 0; y < height; ++y)
@@ -2015,6 +2032,165 @@ void check_native_sky_unlit(SDL_Window *window,
             }
           }
         }
+        // Procedural sky depends only on the view ray, so every mode, texture and
+        // triangle split must match the first one drawn at the same pixels. The
+        // outer pixels are skipped because raster coverage may differ there.
+        auto require_same_sky = [&](const std::vector<uint32_t> &reference,
+                                    const std::vector<uint32_t> &sample,
+                                    const char *failure) {
+          for (int y = 2; y < height - 2; ++y)
+            for (int x = 2; x < width - 2; ++x)
+              for (unsigned shift : {0u, 8u, 16u}) {
+                const int expected = (reference[y * width + x] >> shift) & 255;
+                const int actual = (sample[y * width + x] >> shift) & 255;
+                require(std::abs(actual - expected) <= 1, failure);
+              }
+        };
+        const platform::MissionIdentity comm_array{2, 6};  // c3m6, CloudyNight
+        const platform::MissionIdentity procedural_missions[] = {
+            {2, 1},      // c3m1, ClearDay
+            {0, 1},      // c1m1, Twilight
+            {2, 5},      // c3m5, ClearNight
+            {1, 3},      // c2m3, DustHaze
+            comm_array};
+        for (const auto mission : procedural_missions) {
+          for (int camera : {0, 1}) {
+            const auto reference =
+                render(1, true, true, 0, camera, camera, false, mission);
+            for (int mode : {1, 2})
+              for (bool textured : {true, false})
+                for (int diagonal : {0, 1})
+                  require_same_sky(reference,
+                                   render(mode, true, textured, diagonal, camera,
+                                          camera, false, mission),
+                                   "Procedural sky depends on the surface carrying it");
+          }
+        }
+
+        // Issue #1175: the cloudy-night clouds must stay continuous across the
+        // corners of their noise grid. Four narrow views, one in each cell around
+        // a corner, use the same screen pixels so the dither pattern cancels out.
+        auto aim_at_cloud_grid = [&](double grid_x, double grid_z) {
+          // Copies of the constants in cloudyNightCover (sun_scene.frag), which
+          // samples its first octave at first_octave * ray.xz / (ray.y + horizon_bias).
+          const double first_octave = 2.6;
+          const double horizon_bias = 0.35;
+          const double cloud_x = grid_x / first_octave;
+          const double cloud_z = grid_z / first_octave;
+          // ray.xz = cloud * (y + bias) and |ray| = 1 give a quadratic in y:
+          // (s + 1) y^2 + 2 s bias y + (s bias^2 - 1) = 0, with s = |cloud|^2.
+          const double s = cloud_x * cloud_x + cloud_z * cloud_z;
+          const double a = s + 1.0;
+          const double b = 2.0 * s * horizon_bias;
+          const double c = s * horizon_bias * horizon_bias - 1.0;
+          const double ray_y = (-b + std::sqrt(b * b - 4.0 * a * c)) / (2.0 * a);
+          const double ray_x = cloud_x * (ray_y + horizon_bias);
+          const double ray_z = cloud_z * (ray_y + horizon_bias);
+          // The narrow view's camera looks along negative z.
+          require(ray_y > 0.0 && ray_z < 0.0, "Cloud grid corner is out of view");
+          // At this focal length the sampled pixels stay within the aimed cell.
+          const double focal = 30000.0;
+          narrow_sky_view.fx = narrow_sky_view.fy = float(focal);
+          narrow_sky_view.cx = float(width * 0.5 - focal * ray_x / ray_z);
+          narrow_sky_view.cy = float(height * 0.5 + focal * ray_y / ray_z);
+        };
+        // Cloud cover here is neither 0 nor 1, so a wrong corner value shows.
+        const std::array<double, 2> grid_corners[] = {{-4.0, -2.0}, {-2.0, -2.0}};
+        const double cell_offset = 0.003;
+        double largest_step = 0.0;
+        for (int mode : {1, 2}) {
+          for (bool textured : {true, false}) {
+            for (int diagonal : {0, 1}) {
+              for (const auto &corner : grid_corners) {
+                double darkest = 255.0, brightest = 0.0;
+                for (double side_x : {-cell_offset, cell_offset}) {
+                  for (double side_z : {-cell_offset, cell_offset}) {
+                    aim_at_cloud_grid(corner[0] + side_x, corner[1] + side_z);
+                    const auto sky = render(mode, true, textured, diagonal, narrow_view,
+                                            narrow_view, false, comm_array);
+                    unsigned long blue_sum = 0;
+                    unsigned count = 0;
+                    for (int y = height / 2 - 8; y <= height / 2 + 8; ++y) {
+                      for (int x = width / 2 - 10; x <= width / 2 + 10; ++x) {
+                        if (x == width / 2)  // The two faces meet in this column.
+                          continue;
+                        const uint32_t pixel = sky[y * width + x];
+                        require(pixel != background, "Cloudy-night sky is blank");
+                        blue_sum += pixel & 255u;
+                        ++count;
+                      }
+                    }
+                    const double mean_blue = double(blue_sum) / double(count);
+                    darkest = std::min(darkest, mean_blue);
+                    brightest = std::max(brightest, mean_blue);
+                  }
+                }
+                largest_step = std::max(largest_step, brightest - darkest);
+              }
+            }
+          }
+        }
+        std::fprintf(stderr, "[NATIVE_SKY_CLOUD_CORNERS] largest_step=%.3f\n",
+                     largest_step);
+        require(largest_step <= 0.5,
+                "Cloudy-night sky has a discontinuity across a noise grid corner");
+
+        // A sky overlay must blend by its alpha. c1m2 keeps its original cloud
+        // artwork, so the overlay differs from the sky below it. On a procedural
+        // sky both layers have the same colour, which would hide a blending error.
+        const platform::MissionIdentity original_clouds{0, 2};
+        auto render_overlay = [&](bool base, int overlay_alpha) {
+          auto &r = *modes[1].renderer;
+          r.mission_changed(original_clouds);
+          set_view(0);
+          r.clear(true, 7, 17, 27);
+          r.begin_scene();
+          platform::DrawState state;
+          state.native_sky = true;
+          state.address_u = state.address_v = 3;
+          state.alpha_modulate = true;
+          for (int side = 0; side != 2; ++side) {
+            auto vertices = face(side, false);
+            if (base) {
+              state.texture = -1;
+              state.blend = false;
+              r.draw(platform::Primitive::kFan, vertices.data(), 4, state);
+            }
+            if (overlay_alpha >= 0) {
+              for (auto &vertex : vertices)
+                vertex.diffuse = (vertex.diffuse & 0x00ffffffu) | (uint32_t(overlay_alpha) << 24);
+              state.texture = modes[1].texture;
+              state.blend = true;
+              r.draw(platform::Primitive::kFan, vertices.data(), 4, state);
+            }
+          }
+          r.end_scene();
+          std::vector<uint32_t> pixels;
+          int read_width = 0, read_height = 0;
+          require(r.read_back(&pixels, &read_width, &read_height) &&
+                      read_width == width && read_height == height,
+                  "Sky overlay readback failed");
+          ++cases;
+          return pixels;
+        };
+        const auto base = render_overlay(true, -1);
+        const auto opaque_overlay = render_overlay(false, 255);
+        require(base != opaque_overlay, "Original cloud artwork is not visible");
+        require_same_sky(base, render_overlay(true, 0),
+                         "A transparent sky overlay changed the sky below it");
+        require_same_sky(opaque_overlay, render_overlay(true, 255),
+                         "An opaque sky overlay lost its own colour");
+        const auto half_overlay = render_overlay(true, 128);
+        for (int y = 2; y < height - 2; ++y)
+          for (int x = 2; x < width - 2; ++x)
+            for (unsigned shift : {0u, 8u, 16u}) {
+              const int below = (base[y * width + x] >> shift) & 255;
+              const int overlay = (opaque_overlay[y * width + x] >> shift) & 255;
+              const int blended = (half_overlay[y * width + x] >> shift) & 255;
+              // Dither and rounding can each move the average by one step.
+              require(std::abs(blended - (below + overlay) / 2) <= 2,
+                      "A half-transparent sky overlay did not blend evenly");
+            }
       }
     }
   }
@@ -7931,7 +8107,7 @@ int main(int argc, char **argv) {
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
-       menu_ripple_check = false, lens_flare_check = false;
+       menu_ripple_check = false, lens_flare_check = false, native_sky_check = false;
   sdlfe::CoreCriticalQuality quality;
   for (int i = 1; i < argc; ++i) {
     const std::string_view option(argv[i]);
@@ -7941,6 +8117,8 @@ int main(int argc, char **argv) {
         menu_ripple_check = true;
     else if (option == "--lens-flare")
       lens_flare_check = true;
+    else if (option == "--native-sky")
+      native_sky_check = true;
     else if (option == "--wsi")
       native_wsi = true;
     else if (option == "--prepared")
@@ -7968,7 +8146,8 @@ int main(int argc, char **argv) {
     } else {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
-                    "[--menu-ripple|--lens-flare|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
+                    "[--menu-ripple|--lens-flare|--native-sky|"
+                    "--prepared|--materials|--scene-bindings|--producer-view|--pom] "
                     "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
     }
@@ -8088,7 +8267,9 @@ int main(int argc, char **argv) {
       check_lens_flare_policy();
       check_lens_flare_depth();
       check_lens_flare_host(window, backend);
-    } else if (menu_ripple_check)
+    } else if (native_sky_check)
+      check_native_sky_unlit(window, backend);
+    else if (menu_ripple_check)
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);
