@@ -49,10 +49,10 @@ constexpr size_t kLoadResultBytes = 11;
 constexpr size_t kRoundStateBytes = 12;
 constexpr uint8_t kRoundStateActive = 1;
 constexpr uint8_t kRoundStateEnded = 2;
-// A client loads its map on its only game thread and cannot answer ENet
-// meanwhile. Longer than the server's 60-second load deadline, so the server
-// ends the round first and the connection survives.
-constexpr uint32_t kRoundLoadTimeoutMs = 75000;
+// ENet's own limit once a connection has had a round. ENet gives up only when
+// a retry is due, and after a pause its retries can be a minute apart, so the
+// silence limit (NetOptions) decides instead. This one only has to be longer.
+constexpr uint32_t kRoundEnetTimeoutMs = 75000;
 constexpr uint32_t kProtocol = 2;  // 2: the search's answer carries the user words
 
 znet::MatchAvailabilityReason sanitize_host_match_reason(znet::MatchAvailabilityReason reason) {
@@ -250,10 +250,15 @@ struct EnetTransport::Impl {
     std::vector<uint32_t> members;
     std::vector<uint8_t> data;
   };
+  struct WatchedPeer {
+    ENetPeer* peer = nullptr;
+    uint32_t received = 0;  // the peer's incomingDataTotal when it was last heard
+    uint32_t heard_at_ms = 0;
+  };
   struct RoundLink {  // dedicated rounds: the client's status, the host's results
     znet::DedicatedRoundStatus status;
     std::deque<znet::DedicatedLoadResult> results;
-    std::vector<ENetPeer*> restore_timeouts;  // back to ENet's limits once it is safe
+    std::vector<WatchedPeer> watched;  // connections that have had a round
   };
   struct Held {  // the shim's delay
     uint32_t due = 0;
@@ -315,8 +320,8 @@ struct EnetTransport::Impl {
   void on_round_load(const uint8_t* d, size_t n);
   void on_round_state(const uint8_t* d, size_t n);
   void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason);
-  void extend_timeout(ENetPeer* peer);
-  void restore_timeouts_when_safe();
+  void watch_for_silence(ENetPeer* peer);
+  void drop_silent_peers();
   // The answers waiting on a socket: probes answered (hosting), answers kept.
   void drain(ENetSocket s, bool answer_probes, bool keep_answers);
 
@@ -689,7 +694,7 @@ bool EnetTransport::send_round_load(const znet::DedicatedRoundLoad& load) {
   for (uint32_t pilot_id : load.pilot_ids) w.u32(pilot_id);
   for (void* raw_peer : m.dedicated.round_peers(load.generation)) {
     ENetPeer* peer = static_cast<ENetPeer*>(raw_peer);
-    m.extend_timeout(peer);
+    m.watch_for_silence(peer);
     m.put(peer, 0, w.b);
   }
   enet_host_flush(m.host);
@@ -742,7 +747,6 @@ bool EnetTransport::send_load_result(uint64_t generation, znet::DedicatedLoadOut
   m.put(m.to_host, 0, w.b);
   enet_host_flush(m.host);
   status.result = outcome;
-  m.rounds.restore_timeouts.push_back(m.to_host);
   return true;
 }
 
@@ -754,28 +758,32 @@ void EnetTransport::answer_while_loading_round() {
   if (owes_result) impl_->service(0);
 }
 
-void EnetTransport::Impl::extend_timeout(ENetPeer* peer) {
-  std::vector<ENetPeer*>& waiting = rounds.restore_timeouts;
-  waiting.erase(std::remove(waiting.begin(), waiting.end(), peer), waiting.end());
-  enet_peer_timeout(peer, 0, kRoundLoadTimeoutMs, kRoundLoadTimeoutMs);
+void EnetTransport::Impl::watch_for_silence(ENetPeer* peer) {
+  const auto is_peer = [peer](const WatchedPeer& watched) { return watched.peer == peer; };
+  if (std::any_of(rounds.watched.begin(), rounds.watched.end(), is_peer)) return;
+  enet_peer_timeout(peer, 0, kRoundEnetTimeoutMs, kRoundEnetTimeoutMs);
+  rounds.watched.push_back({peer, peer->incomingDataTotal, now_ms()});
 }
 
-// A load result does not mean the link has caught up: packets sent before the
-// silence can still be unacknowledged and almost a minute old. ENet checks
-// their age before it reads the socket, so its short limits would drop a
-// healthy peer. Wait until everything sent has been acknowledged.
-void EnetTransport::Impl::restore_timeouts_when_safe() {
-  std::vector<ENetPeer*>& waiting = rounds.restore_timeouts;
-  for (auto it = waiting.begin(); it != waiting.end();) {
-    ENetPeer* peer = *it;
-    const bool is_caught_up =
-        peer->earliestTimeout == 0 && enet_list_empty(&peer->sentReliableCommands);
-    if (!is_caught_up) {
-      ++it;
-      continue;
+// Runs after the socket has been read: an end that was itself stuck for a while
+// first gets to see what the other sent meanwhile.
+void EnetTransport::Impl::drop_silent_peers() {
+  const uint32_t now = now_ms();
+  std::vector<ENetPeer*> silent;
+  for (WatchedPeer& watched : rounds.watched) {
+    // ENet's own count of received bytes. It is also reset now and then, so
+    // only a change means something.
+    const uint32_t received = watched.peer->incomingDataTotal;
+    if (received != watched.received) {
+      watched.received = received;
+      watched.heard_at_ms = now;
+    } else if (now - watched.heard_at_ms >= o.dedicated_silence_timeout_ms) {
+      silent.push_back(watched.peer);
     }
-    enet_peer_timeout(peer, 0, 0, 0);  // 0: ENet's default
-    it = waiting.erase(it);
+  }
+  for (ENetPeer* peer : silent) {
+    enet_peer_disconnect_now(peer, 0);  // makes no event, so tell the session here
+    on_disconnect(peer);
   }
 }
 
@@ -967,7 +975,7 @@ void EnetTransport::Impl::service(uint32_t ms) {
       send_refusal(static_cast<ENetPeer*>(raw_peer), znet::RefusalReason::kTimeout, true);
     }
   }
-  restore_timeouts_when_safe();
+  drop_silent_peers();
   enet_host_flush(host);
 }
 
@@ -1095,7 +1103,6 @@ void EnetTransport::Impl::on_load_result(ENetPeer* from, const uint8_t* d, size_
   if (!dedicated.accept_load_result(from, result.generation)) return;
   result.pilot_id = dedicated.peer_player_id(from);
   rounds.results.push_back(result);
-  rounds.restore_timeouts.push_back(from);
 }
 
 void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
@@ -1119,7 +1126,7 @@ void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
   rounds.status = znet::DedicatedRoundStatus{};
   rounds.status.phase = znet::DedicatedRoundPhase::kLoading;
   rounds.status.load = load;
-  extend_timeout(to_host);
+  watch_for_silence(to_host);
 }
 
 void EnetTransport::Impl::on_round_state(const uint8_t* d, size_t n) {
@@ -1515,8 +1522,9 @@ void EnetTransport::Impl::on_frame(ENetPeer* from, uint8_t channel, const uint8_
 // A player's link gone: it left (or was kicked, or lost). Its end for all;
 // the host gone, the lowest id left takes over (DPSYS_HOST to it).
 void EnetTransport::Impl::on_disconnect(ENetPeer* p) {
-  std::vector<ENetPeer*>& waiting = rounds.restore_timeouts;
-  waiting.erase(std::remove(waiting.begin(), waiting.end(), p), waiting.end());
+  const auto is_peer = [p](const WatchedPeer& watched) { return watched.peer == p; };
+  std::vector<WatchedPeer>& watched = rounds.watched;
+  watched.erase(std::remove_if(watched.begin(), watched.end(), is_peer), watched.end());
   if (is_dedicated_host()) {
     const uint32_t gone = dedicated.on_disconnect(p);
     if (gone != 0) {

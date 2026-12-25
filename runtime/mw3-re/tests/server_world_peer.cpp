@@ -236,9 +236,17 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client) {
   } else if (command == "failed") {
     client->send_load_result(generation, znet::DedicatedLoadOutcome::kLoadFailed);
   } else if (command.rfind("silent ", 0) == 0) {
-    // Like a game client busy loading on its only thread: no network at all.
+    // Like a frozen or dead game: no network at all.
     const int seconds = std::atoi(command.c_str() + 7);
     std::this_thread::sleep_for(std::chrono::seconds(std::clamp(seconds, 1, 60)));
+  } else if (command.rfind("loading ", 0) == 0) {
+    // Like the game in a long map load: it only answers the network, now and then.
+    const int seconds = std::clamp(std::atoi(command.c_str() + 8), 1, 60);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (std::chrono::steady_clock::now() < end) {
+      client->answer_while_loading_round();
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
   }
   return true;
 }

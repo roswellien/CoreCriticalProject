@@ -1681,9 +1681,12 @@ struct ScriptedRoundServer {
   }
 };
 
+// Instead of the usual 15 seconds. ENet's pings are half a second apart.
+constexpr uint32_t kTestSilenceMs = 1500;
+
 // Runs the client while its server says nothing, not even an acknowledgment.
 // True if the client gives the session up within `limit`.
-bool gives_up_on_silent_server(Machine* client, std::chrono::seconds limit) {
+bool gives_up_on_silent_server(Machine* client, std::chrono::milliseconds limit) {
   const auto deadline = std::chrono::steady_clock::now() + limit;
   while (std::chrono::steady_clock::now() < deadline) {
     client->t->service(10);
@@ -1969,29 +1972,96 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   EXPECT(client.t->round_status().phase == RoundPhase::kActive);
 }
 
-// ENet gives a silent peer up after 5 to 30 seconds, and only while it has
-// something unacknowledged, such as its own ping.
-TEST(net_enet_dedicated_rounds_client_waits_longer_only_while_loading) {
-  for (const bool still_loading : {true, false}) {
+// In the lobby ENet's own limits hold, which are 5 seconds or more.
+TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
+  for (const RoundPhase phase : {RoundPhase::kNone, RoundPhase::kLoading, RoundPhase::kActive}) {
     ScriptedRoundServer server;
     EXPECT(server.link.host != nullptr);
     if (!server.link.host) return;
-    Machine client(server.client_options());
+    NetOptions options = server.client_options();
+    options.dedicated_silence_timeout_ms = kTestSilenceMs;
+    Machine client(options);
     EXPECT(server.admit(&client));
     server.settle(&client);
     server.link.send_reliable({19, 1, 2, 0});
-    server.link.send_reliable(load_frame(3, 1, 2));
     server.settle(&client);
-    EXPECT(client.t->round_status().phase == RoundPhase::kLoading);
-
-    if (still_loading) {
-      EXPECT(!gives_up_on_silent_server(&client, std::chrono::seconds(12)));
-    } else {
+    if (phase != RoundPhase::kNone) server.link.send_reliable(load_frame(3, 1, 2));
+    server.settle(&client);
+    if (phase == RoundPhase::kActive) {
       EXPECT(client.t->send_load_result(3, LoadOutcome::kLoaded));
       server.settle(&client);
-      EXPECT(server.results.size() == 1);
-      EXPECT(gives_up_on_silent_server(&client, std::chrono::seconds(35)));
+      server.link.send_reliable(round_frame(22, 1, 3, {1, 0}));
+      server.settle(&client);
     }
+    EXPECT(client.t->round_status().phase == phase);
+
+    using std::chrono::milliseconds;
+    EXPECT(!gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs * 2 / 3)));
+    const bool gives_up = gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs));
+    EXPECT(gives_up == (phase != RoundPhase::kNone));
+  }
+}
+
+// Beta's game dies while loading, or right after a load that kept both busy.
+TEST(net_enet_dedicated_rounds_server_drops_only_the_silent_client) {
+  for (const bool dies_while_loading : {true, false}) {
+    NetOptions host_options = round_host_options();
+    host_options.dedicated_silence_timeout_ms = kTestSilenceMs;
+    Machine server(host_options);
+    EXPECT(server.t->host_dedicated(round_desc()));
+    Machine a(round_client_options(&server)), b(round_client_options(&server));
+    EXPECT(a.t->join(at(*server.t)) && b.t->join(at(*server.t)));
+    const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+    const uint32_t id_b = b.t->create_player("Beta", "Beta");
+    const std::vector<Machine*> all = {&server, &a, &b};
+    EXPECT(pump(all, [&] {
+      return a.t->match_availability().answered && b.t->match_availability().answered;
+    }));
+    const auto run_server_for = [&](uint32_t duration_ms, const std::function<void()>& also) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(duration_ms);
+      while (std::chrono::steady_clock::now() < deadline) {
+        server.t->service(5);
+        server.drain();
+        also();
+      }
+      return server.has_event(znet::kSysDestroyPlayerOrGroup, id_b);
+    };
+    const auto nothing = [] {};
+
+    // No round yet: the silence limit does not hold in the lobby.
+    EXPECT(!run_server_for(kTestSilenceMs * 3 / 2, nothing));
+    EXPECT(server.t->send_round_load({1, kRoundMapKey, {id_a, id_b}}));
+    EXPECT(pump({&a, &b}, [&] {
+      return a.t->round_status().phase == RoundPhase::kLoading &&
+             b.t->round_status().phase == RoundPhase::kLoading;
+    }));
+    const auto alpha_loads = [&] { a.t->answer_while_loading_round(); };
+    const auto alpha_plays = [&] { a.t->service(0), a.drain(); };
+    if (!dies_while_loading) {
+      EXPECT(!run_server_for(kTestSilenceMs * 2 / 3, nothing));  // both too busy to answer
+      EXPECT(a.t->send_load_result(1, LoadOutcome::kLoaded));
+      EXPECT(b.t->send_load_result(1, LoadOutcome::kLoaded));
+      EXPECT(pump(all, [&] { return !server.t->load_result_owed(); }));
+      server.t->send_round_active(1);
+      EXPECT(pump(all, [&] { return b.t->round_status().phase == RoundPhase::kActive; }));
+    }
+
+    const std::function<void()> alpha = dies_while_loading ? std::function<void()>(alpha_loads)
+                                                           : std::function<void()>(alpha_plays);
+    EXPECT(!run_server_for(kTestSilenceMs * 2 / 3, alpha));
+    EXPECT(run_server_for(kTestSilenceMs, alpha));
+    // Alpha stays, although it has been loading for longer than the limit.
+    run_server_for(kTestSilenceMs, alpha);
+    EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_a));
+
+    // A newcomer in Beta's place has had no round, so its silence is allowed.
+    Machine newcomer(round_client_options(&server));
+    EXPECT(newcomer.t->join(at(*server.t)));
+    const uint32_t newcomer_id = newcomer.t->create_player("Gamma", "Gamma");
+    EXPECT(newcomer_id != 0);
+    run_server_for(kTestSilenceMs * 3 / 2, alpha);
+    EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, newcomer_id));
   }
 }
 

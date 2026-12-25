@@ -36,6 +36,10 @@ struct NetOptions {
   bool dedicated_client = false;
   // Pending connection expiry for dedicated hosting (default 5 s from connect).
   uint32_t dedicated_pending_timeout_ms = 5000;
+  // From a connection's first round on, an end that hears nothing from the
+  // other for this long gives it up. Clients answer even while loading, with
+  // gaps of about a second at most.
+  uint32_t dedicated_silence_timeout_ms = 15000;
   // Dedicated host match availability refusal reason (safe lobby-only default).
   znet::MatchAvailabilityReason dedicated_match_reason =
       znet::MatchAvailabilityReason::kSimulationUnavailable;
