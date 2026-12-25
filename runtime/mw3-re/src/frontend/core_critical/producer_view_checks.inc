@@ -211,8 +211,8 @@ void ground_eye(SDL_Window* window, sdlfe::RendererBackend backend,
   mat::SurfaceMaterialImage height;
   height.name = "ggter1_h"; height.role = mat::surface_role_height;
   height.width = height.height = 4; height.pixels.assign(16, 128);
-  height.hash = mat::normal_hash(height.pixels.data(), height.pixels.size() * 4);
-  pack->decoded_reservation->grow(height.pixels.size() * sizeof(uint32_t));
+  height.hash = mat::normal_hash(height.pixels.data(), height.pixels.size());
+  pack->decoded_reservation->grow(height.pixels.size());
   pack->images.push_back(std::move(height));
   auto record = std::make_shared<mat::SurfaceMaterialRecord>();
   record->asset_id = "env:t1m1_ground"; record->material_name = "ggter1";
