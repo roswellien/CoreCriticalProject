@@ -36,9 +36,8 @@ EXE = ".exe" if os.name == "nt" else ""
 FRAME_MS = 33
 JOIN_S = 60.0
 ROUND_S = 70.0  # the server's own load limit is 60
-# A dead client keeps its slot until the network gives up: 30 seconds, or 75
-# from the start of a load.
-SLOT_FREE_S = 85.0
+# Both ends give the other up after 15 silent seconds, also during a load.
+DEAD_CLIENT_S = 20.0
 FRAMES_LIMIT = 12000  # about 400 seconds: a client never outlives a broken run for long
 
 # Where the menus' buttons are, in their 640x480 screen.
@@ -105,7 +104,7 @@ class Client(Program):
         """Dies at once, telling nobody, as a crash would."""
         assert self.proc
         self.proc.kill()
-        self.proc.wait(timeout=5)
+        self.proc.wait(timeout=30)  # a busy graphics driver can hold it up
 
 
 def type_name(name: str, first_frame: int) -> list[str]:
@@ -206,22 +205,24 @@ def run_client_dies(setup: Setup, while_loading: bool) -> str:
                 dying.expect(rf"round {generation}: loading map")
             else:
                 finish_load(server, [staying, dying], generation)
-            died_at, lines_before = time.monotonic(), len(server.log)
+            lines_before = len(server.log)
             dying.kill()
+            died_at = time.monotonic()
             # Slow to look up, so after the kill: the load must not finish first.
             # The server's world stays up until the round ends.
             world = find_world_child(server.proc.pid)
             died_loading = "load returned" not in dying.whole_log()
             assert died_loading == while_loading, "the client died at the wrong moment"
-        ended = server.expect(r"^World (?:Failed|Aborted) \d+ (\w+)", SLOT_FREE_S).group(1)
+        ended = server.expect(r"^World (?:Failed|Aborted) \d+ (\w+)", DEAD_CLIENT_S).group(1)
         ended_after = time.monotonic() - died_at
-        assert ended == ("deadline_expired" if while_loading else "roster_changed"), ended
+        assert ended == "roster_changed", ended
+        assert ended_after < DEAD_CLIENT_S, f"noticed only after {ended_after:.0f} s"
         server.expect(r"^World Idle$", 15)
         assert wait_pid_exit(world), "mw3world is still running"
         expect_back_in_lobby([staying], generation)
         # The slot is free once the network has given the dead client up.
         if "Players 1/2" not in server.log[lines_before:]:
-            server.expect(r"^Players 1/2$", SLOT_FREE_S)
+            server.expect(r"^Players 1/2$", 5)
         with setup.joining_client("set") as newcomer:
             server.expect(r"^Players 2/2$", JOIN_S)
             again = play_round(server, [staying, newcomer])

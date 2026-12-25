@@ -16,6 +16,7 @@ struct FakeRoundServer : znet::Transport {
   std::vector<znet::DedicatedLoadOutcome> answers;
   std::function<void()> on_answer;  // the moment an answer is sent, unset: nothing
   int game_messages_sent = 0;
+  int answers_while_loading = 0;
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
     status = znet::DedicatedRoundStatus{};
@@ -43,6 +44,7 @@ struct FakeRoundServer : znet::Transport {
     return false;
   }
   bool receive(znet::Packet*) override { return false; }
+  void answer_while_loading_round() override { ++answers_while_loading; }
   znet::SessionMode session_mode() const override { return znet::SessionMode::kDedicatedServer; }
   znet::MatchAvailability match_availability() const override { return availability; }
   znet::DedicatedRoundStatus round_status() const override { return status; }

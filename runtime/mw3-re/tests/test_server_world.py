@@ -7,8 +7,8 @@ import ctypes, math, os, queue, shutil, signal, socket, subprocess, sys, tempfil
 from pathlib import Path
 
 SHORT_S, READY_S, DEADLINE_S, MIN_DEADLINE_S, PERSIST_S = 10.0, 35.0, 75.0, 55.0, 0.35
-# ENet drops a silent peer after 5 to 30 seconds by default, and after 75 while it loads.
-LOADING_SILENCE_S, ACTIVE_SILENCE_S, DEFAULT_DROP_S = 45, 40, 38.0
+# From its first round on, a pilot is dropped after 15 silent seconds, also while it loads.
+LONG_LOAD_S, ALLOWED_SILENCE_S, SILENCE_LIMIT_S, SILENCE_MARGIN_S = 20, 8, 15, 5
 MAP_KEY = 0x100  # c1mp1
 # DedicatedRoundEnd in znet_session.h
 OPERATOR, PILOT_LEFT, PILOT_LOAD_FAILED, SERVER_WORLD_FAILED, DEADLINE, SERVER_STOPPING = range(1, 7)
@@ -423,36 +423,54 @@ def test_round_ends(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Pa
                 assert p1.wait_exit() == 0 and p2.wait_exit() == 0
 
 
+def expect_silent_pilot_dropped(srv: ManagedProcess, silent: ManagedProcess, state: str) -> None:
+    started = time.monotonic()
+    silent.send("silent 40")
+    srv.wait_prefix("Players 1/2", timeout_s=SILENCE_LIMIT_S + SILENCE_MARGIN_S)
+    waited = time.monotonic() - started
+    print(f"silent pilot dropped after {waited:.1f} s while {state}")
+    assert waited > SILENCE_LIMIT_S - 2
+
+
 def test_silent_peers(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
     port, env = free_port(), isolated_env(work_dir / "silent_tmp")
     with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
         assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
-        with ManagedProcess(peer_bin, [str(port), "Prompt"], work_dir) as prompt:
-            with ManagedProcess(peer_bin, [str(port), "Slow"], work_dir) as slow:
-                peers = {parse_joined(prompt.read_line()): prompt, parse_joined(slow.read_line()): slow}
+        with ManagedProcess(peer_bin, [str(port), "Slow"], work_dir) as slow:
+            slow_id = parse_joined(slow.read_line())
+            srv.wait_prefix("Players 1/2")
+            with ManagedProcess(peer_bin, [str(port), "Prompt"], work_dir) as prompt:
+                peers = {parse_joined(prompt.read_line()): prompt, slow_id: slow}
                 srv.wait_prefix("Players 2/2")
 
-                # A client busy loading answers nothing for longer than ENet's own limit.
+                # A load may take longer than the limit, because the client keeps answering.
                 gen, pilots = start_round(srv, peers)
                 started = time.monotonic()
                 prompt.send("loaded")
-                slow.send(f"silent {LOADING_SILENCE_S}")
+                slow.send(f"loading {LONG_LOAD_S}")
                 slow.send("loaded")
                 verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
-                assert srv.read_line(timeout_s=LOADING_SILENCE_S + SHORT_S) == f"Round Active {gen}"
-                assert time.monotonic() - started >= LOADING_SILENCE_S - 1
+                assert srv.read_line(timeout_s=LONG_LOAD_S + SHORT_S) == f"Round Active {gen}"
+                assert time.monotonic() - started >= LONG_LOAD_S - 1
                 for peer in peers.values():
                     assert peer.read_line() == f"Round Active {gen}"
 
-                # The limits are back to normal afterwards. Tried on the other pilot, because
-                # ENet's retry delay stays long for a while after a long silence.
-                started = time.monotonic()
-                prompt.send(f"silent {ACTIVE_SILENCE_S}")
-                assert srv.read_line(timeout_s=DEFAULT_DROP_S) == "Players 1/2"
-                print(f"silent pilot dropped after {time.monotonic() - started:.1f} s")
+                # A short freeze is forgiven, a long one is not.
+                prompt.send(f"silent {ALLOWED_SILENCE_S}")
+                srv.assert_quiet(ALLOWED_SILENCE_S + 1)
+                expect_silent_pilot_dropped(srv, prompt, "active")
                 assert srv.read_line() == f"World Aborted {gen} roster_changed"
                 expect_ended([slow], gen, PILOT_LEFT)
                 assert srv.read_line() == "World Idle"
+
+            with ManagedProcess(peer_bin, [str(port), "Crash"], work_dir) as crash:
+                peers = {parse_joined(crash.read_line()): crash, slow_id: slow}
+                srv.wait_prefix("Players 2/2")
+                gen, _ = start_round(srv, peers)
+                slow.send("loaded")
+                expect_silent_pilot_dropped(srv, crash, "loading")
+                srv.wait_prefix(f"World Aborted {gen} roster_changed")
+                expect_ended([slow], gen, PILOT_LEFT)
 
 
 def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:

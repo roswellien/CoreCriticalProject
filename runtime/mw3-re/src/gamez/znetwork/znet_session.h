@@ -216,6 +216,9 @@ class Transport {
     (void)generation, (void)outcome;
     return false;
   }
+  // Reads and answers the network until this client has answered its load, and
+  // keeps the messages for later. Does nothing at any other time.
+  virtual void answer_while_loading_round() {}
 
   // Teams, players and their data (piece 3b; DirectPlay's groups and its
   // replicated "remote" data, every player told by a system event).
@@ -345,6 +348,9 @@ MatchAvailability dedicated_match_availability();
 // The dedicated session's round; phase kNone in any other session.
 DedicatedRoundStatus dedicated_round_status();
 bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome);
+// For the middle of a map load, where no message may be handled: shows the
+// dedicated server that this client is alive. Safe to call at any time.
+void answer_while_loading_dedicated_round();
 // 0x005888a0: a message from the local player to `to` (0 all); the async
 // send's id, else 0 (also on a failure, which is reported).
 uint32_t send(const void* msg, uint32_t size, bool guaranteed, uint32_t to);
