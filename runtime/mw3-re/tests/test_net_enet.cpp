@@ -1608,7 +1608,8 @@ void pump_raw(Machine* server, RawPeer* raw, const std::function<bool()>& done) 
 }
 
 // Joins a raw peer as a pilot that asks for `protocol`; its id, 0 on failure.
-uint32_t admit_raw_pilot(Machine* server, RawPeer* raw, uint8_t protocol) {
+uint32_t admit_raw_pilot(Machine* server, RawPeer* raw, uint8_t protocol,
+                         const std::string& name = "RawPilot") {
   if (!raw->connect(server->t->port())) return 0;
   pump_raw(server, raw, [&] { return raw->connected; });
   WireBuilder hello;
@@ -1619,8 +1620,8 @@ uint32_t admit_raw_pilot(Machine* server, RawPeer* raw, uint8_t protocol) {
   raw->send_reliable(hello.bytes);
   WireBuilder create;
   create.u8(4);
-  create.str("RawPilot");
-  create.str("RawPilot");
+  create.str(name);
+  create.str(name);
   raw->send_reliable(create.bytes);
   raw->send_reliable({18, 1, protocol});
   const auto is_answered = [&] {
@@ -1632,6 +1633,64 @@ uint32_t admit_raw_pilot(Machine* server, RawPeer* raw, uint8_t protocol) {
     if (frame[0] == 5) return frame[1];  // kId, little-endian; ids are small here
   }
   return 0;
+}
+
+// A scripted server that admits one client as pilot 1 and records what it
+// sends. The test answers its match query itself.
+struct ScriptedRoundServer {
+  RawPeer link;
+  uint8_t requested_protocol = 0;
+  std::vector<std::vector<uint8_t>> results;
+
+  void answer() {
+    link.service_once();
+    for (const std::vector<uint8_t>& frame : link.received) {
+      link.peer = &link.host->peers[0];
+      if (frame[0] == 2) {
+        WireBuilder welcome;
+        welcome.u8(16);
+        welcome.u32(sdlfe::kDedicatedProtocolVersion);
+        welcome.str("Fake Ded");
+        welcome.u32(2);
+        for (int i = 0; i < 5; ++i) welcome.u32(0);
+        link.send_reliable(welcome.bytes);
+      } else if (frame[0] == 4) {
+        link.send_reliable({5, 1, 0, 0, 0, 0, 0, 0, 0});
+      } else if (frame[0] == 18) {
+        requested_protocol = frame[2];
+      } else if (frame[0] == 21) {
+        results.push_back(frame);
+      }
+    }
+    link.received.clear();
+  }
+  // Its client must not outlive this server.
+  NetOptions client_options() {
+    NetOptions options = loopback();
+    options.dedicated_client = true;
+    options.dedicated_rounds = true;
+    options.while_waiting = [this] { answer(); };
+    return options;
+  }
+  bool admit(Machine* client) {
+    return client->t->join("127.0.0.1:" + std::to_string(link.host->address.port)) &&
+           client->t->create_player("Alpha", "Alpha") == 1;
+  }
+  void settle(Machine* client) {
+    for (int i = 0; i < 20; ++i) client->t->service(1), client->drain(), answer();
+  }
+};
+
+// Runs the client while its server says nothing, not even an acknowledgment.
+// True if the client gives the session up within `limit`.
+bool gives_up_on_silent_server(Machine* client, std::chrono::seconds limit) {
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  while (std::chrono::steady_clock::now() < deadline) {
+    client->t->service(10);
+    client->drain();
+    if (client->has_event(znet::kSysSessionLost, 0)) return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -1803,13 +1862,17 @@ TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
   pump_raw(&server, &raw, [] { return false; });
   EXPECT(!got_result());
 
-  // A pilot on protocol 1 blocks the load and its result is ignored; so is one
-  // from a peer that was never admitted.
+  // One pilot on protocol 1 blocks the load for both. Its result is ignored,
+  // and so is one from a peer that was never admitted.
   Machine old_server(round_host_options());
   EXPECT(old_server.t->host_dedicated(round_desc()));
-  RawPeer old_pilot, stranger;
-  EXPECT(admit_raw_pilot(&old_server, &old_pilot, 1) != 0);
-  EXPECT(!old_server.t->all_players_support_rounds());
+  RawPeer new_pilot, old_pilot, stranger;
+  const uint32_t id_new = admit_raw_pilot(&old_server, &new_pilot, 2);
+  EXPECT(id_new != 0 && old_server.t->all_players_support_rounds());
+  const uint32_t id_old = admit_raw_pilot(&old_server, &old_pilot, 1, "OldPilot");
+  EXPECT(id_old != 0 && !old_server.t->all_players_support_rounds());
+  EXPECT(!old_server.t->send_round_load({generation, kRoundMapKey, {id_new, id_old}}));
+  EXPECT(!old_server.t->load_result_owed());
   EXPECT(stranger.connect(old_server.t->port()));
   pump_raw(&old_server, &stranger, [&] { return stranger.connected; });
   old_pilot.send_reliable(round_frame(21, 1, generation, {loaded}));
@@ -1819,45 +1882,15 @@ TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
 }
 
 TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
-  // A scripted server that admits the client as pilot 1 and answers its query.
-  RawPeer fake_server;
-  EXPECT(fake_server.host != nullptr);
-  if (!fake_server.host) return;
-  NetOptions opts = loopback();
-  opts.dedicated_client = true;
-  opts.dedicated_rounds = true;
-  uint8_t requested_protocol = 0;
-  std::vector<std::vector<uint8_t>> results;
-  opts.while_waiting = [&] {
-    fake_server.service_once();
-    for (const std::vector<uint8_t>& frame : fake_server.received) {
-      fake_server.peer = &fake_server.host->peers[0];
-      if (frame[0] == 2) {
-        WireBuilder welcome;
-        welcome.u8(16);
-        welcome.u32(sdlfe::kDedicatedProtocolVersion);
-        welcome.str("Fake Ded");
-        welcome.u32(2);
-        for (int i = 0; i < 5; ++i) welcome.u32(0);
-        fake_server.send_reliable(welcome.bytes);
-      } else if (frame[0] == 4) {
-        fake_server.send_reliable({5, 1, 0, 0, 0, 0, 0, 0, 0});
-      } else if (frame[0] == 18) {
-        requested_protocol = frame[2];
-      } else if (frame[0] == 21) {
-        results.push_back(frame);
-      }
-    }
-    fake_server.received.clear();
-  };
-  Machine client(opts);
-  EXPECT(client.t->join("127.0.0.1:" + std::to_string(fake_server.host->address.port)));
-  EXPECT(client.t->create_player("Alpha", "Alpha") == 1);
-  const auto settle = [&] {
-    for (int i = 0; i < 20; ++i) client.t->service(1), opts.while_waiting();
-  };
+  ScriptedRoundServer server;
+  EXPECT(server.link.host != nullptr);
+  if (!server.link.host) return;
+  RawPeer& fake_server = server.link;
+  Machine client(server.client_options());
+  EXPECT(server.admit(&client));
+  const auto settle = [&] { server.settle(&client); };
   settle();
-  EXPECT(requested_protocol == 2);
+  EXPECT(server.requested_protocol == 2);
 
   // Before the server agrees to protocol 2, and for answers it never asked for.
   fake_server.send_reliable(load_frame(3, 1, 2));
@@ -1921,7 +1954,7 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   // "Active" also needs this client's own success.
   EXPECT(client.t->send_load_result(3, LoadOutcome::kWrongMap));
   settle();
-  EXPECT(results.size() == 1 && results[0] == round_frame(21, 1, 3, {3}));
+  EXPECT(server.results.size() == 1 && server.results[0] == round_frame(21, 1, 3, {3}));
   expect_ignored({{"active after a failure", 0, round_frame(22, 1, 3, {1, 0})}},
                  RoundPhase::kLoading, 3);
 
@@ -1934,4 +1967,30 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   fake_server.send_reliable(round_frame(22, 1, 4, {1, 0}));
   settle();
   EXPECT(client.t->round_status().phase == RoundPhase::kActive);
+}
+
+// ENet gives a silent peer up after 5 to 30 seconds, and only while it has
+// something unacknowledged, such as its own ping.
+TEST(net_enet_dedicated_rounds_client_waits_longer_only_while_loading) {
+  for (const bool still_loading : {true, false}) {
+    ScriptedRoundServer server;
+    EXPECT(server.link.host != nullptr);
+    if (!server.link.host) return;
+    Machine client(server.client_options());
+    EXPECT(server.admit(&client));
+    server.settle(&client);
+    server.link.send_reliable({19, 1, 2, 0});
+    server.link.send_reliable(load_frame(3, 1, 2));
+    server.settle(&client);
+    EXPECT(client.t->round_status().phase == RoundPhase::kLoading);
+
+    if (still_loading) {
+      EXPECT(!gives_up_on_silent_server(&client, std::chrono::seconds(12)));
+    } else {
+      EXPECT(client.t->send_load_result(3, LoadOutcome::kLoaded));
+      server.settle(&client);
+      EXPECT(server.results.size() == 1);
+      EXPECT(gives_up_on_silent_server(&client, std::chrono::seconds(35)));
+    }
+  }
 }

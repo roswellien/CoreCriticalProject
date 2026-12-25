@@ -200,6 +200,8 @@ class OptionalPipeCommandReader {
 class RoundReporter {
  public:
   void report(const znet::DedicatedRoundStatus& status) {
+    // No round yet, or a lost session, which forgets the round.
+    if (status.phase == znet::DedicatedRoundPhase::kNone) return;
     const znet::DedicatedRoundLoad& load = status.load;
     if (load.generation != generation_) {
       generation_ = load.generation;
