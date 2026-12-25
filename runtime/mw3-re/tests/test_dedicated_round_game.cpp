@@ -359,7 +359,11 @@ TEST(dedicated_round_game_player_hosted_match_still_launches) {
     mech3::LaunchedMech mech;
     EXPECT(mech3::launched_mech(&mech) && mech3::program_net_running());
     EXPECT(game.engine->loads == 1 && game.server.answers.empty());
+    EXPECT(mech3::program_net_game_over());
+  });
+  game.then("lobby again", [&] { return game.lobby() != nullptr; }, [&] {
+    EXPECT(!mech3::program_net_running());
+    game.engine->network_set(0);
   });
   game.run();
-  game.engine->network_set(0);
 }
