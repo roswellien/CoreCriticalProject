@@ -311,12 +311,6 @@ is compiled but forced off while it runs (`zfix::core_critical_fixed_step()`,
 cleared only by `--variable-step`), so later pulls still merge. What was better
 in his was moved into this one:
 
-- **Owed time in whole units.** `FixedStep` counts owed time as an integer of
-  nanoseconds x 30, so one step is exactly 10^9 units and no float rounding
-  can gain or lose a step over a long run. A frame clock that has whole
-  nanoseconds (ztimer's `raw_ns`) feeds them straight in (`feed_ns`); a
-  seconds value carries its leftover fraction. The stall cap (0.125 s a pass)
-  was the same in both, so it stays.
 - **Step hooks and `--pin-start`.** Each step calls fclock's `step_hook` and
   `step_end_hook` and counts `fclock::state().steps`, so `--step-state N` (a
   state dump with a hash after N steps) and `--fight-report` run on this step.
@@ -332,8 +326,14 @@ in his was moved into this one:
   FIX (B) forms (lava heat, puff drag, turret turns by clock) apply; skis use
   FIX (B) on the exact step and the capped catch-up under `--variable-step`.
 
-Kept from ours over his: the quaternion slerp and camera blend in
-`interp`, the cameras' prepare per step, `settle_world_caches`, the tint hold,
+Kept from ours over his: the time a step is owed from. It is the timer's `dt`
+(whole milliseconds, as the original reads its clock) added up as a double, with
+a 1 ns allowance. The #766 pull had replaced it with whole nanoseconds, which is
+closer to real time but ran some steps a drawn frame early, so a step could
+sample different input (#1164: at 16.75 ms a frame the first step came on frame
+2, not 3). ztimer still keeps `raw_ns` for upstream's clock. Also kept: the
+quaternion slerp and camera blend in `interp`, the cameras' prepare per step,
+`settle_world_caches`, the tint hold,
 `DrawnFrameInput`, the reshown-nodes fix (#954) and the zoom window's blend.
 His tests `sdl_program_fixed_clock_same_state_at_any_rate` (c1m1, 600 steps at
 `--frame-ms` 67/33/17/7, same hash; `--variable-step` as the control) and
