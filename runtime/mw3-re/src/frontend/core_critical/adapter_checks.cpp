@@ -8116,6 +8116,445 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
   std::fprintf(stderr, "check_frame_renderer_menu_handoff: passed\n");
 }
 
+void check_draw_state_dedup() {
+  mw34::sun::Settings lighting{};
+  lighting.enabled = true;
+  lighting.normals = true;
+  lighting.shadows = false;
+  lighting.strength = 0.8f;
+  lighting.ambient = 0.25f;
+  lighting.elevation = 70.f;
+  lighting.azimuth = 0.5f;
+  lighting.normal_strength = 1.0f;
+  lighting.ground_normal_strength = 1.0f;
+
+  cc_mw3_re::RendererBridgeConfig config{};
+  // Disable adjacent TL coalescing so repeated draws exercise per-draw state
+  // and sun-uniform deduplication directly.
+  config.tl_combine = false;
+
+  mw34::vkscene::Renderer renderer(
+      mw34::vkscene::Renderer::ColorTarget::rgba8, {}, {1, 1, 1, false}, true,
+      lighting, false, config);
+
+  mw34::vkscene::Scene scene{};
+  scene.width = 32;
+  scene.height = 32;
+  scene.has_depth = true;
+  scene.color.assign(32u * 32u, 0);
+  scene.depth.assign(32u * 32u, 0);
+
+  auto add_solid_texture = [&](std::uint64_t key, std::uint32_t rgba) -> int {
+    mw34::vkscene::TextureRef ref{};
+    ref.key = key;
+    ref.hash = key;
+    ref.width = 1;
+    ref.height = 1;
+    ref.format = mw34::vkscene::TexFormat::rgba8888;
+    ref.pixels32 = {rgba};
+    const int slot = int(scene.textures.size());
+    scene.textures.push_back(std::move(ref));
+    return slot;
+  };
+  const int red_tex = add_solid_texture(1001, 0xff0000ffu);
+  const int green_tex = add_solid_texture(1002, 0xff00ff00u);
+  const int flat_norm = add_solid_texture(1003, 0xffff8080u);
+  const int tilted_norm = add_solid_texture(1004, 0xffb480dcu);
+
+  auto sun_tl_bright = std::make_shared<mw34::sun::Tl>();
+  sun_tl_bright->camera_world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  sun_tl_bright->projection = {1.0f, 16.0f, 16.0f, 16.0f, 16.0f, 100.0f};
+
+  // 180-degree X rotation flips camera +Y to world -Y (facing away from sun).
+  auto sun_tl_dark = std::make_shared<mw34::sun::Tl>();
+  sun_tl_dark->camera_world = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0};
+  sun_tl_dark->projection = {1.0f, 16.0f, 16.0f, 16.0f, 16.0f, 100.0f};
+
+  auto add_clear = [&](unsigned flags, float r, float g, float b) {
+    mw34::vkscene::Clear clear{};
+    clear.flags = flags;
+    clear.color[0] = r;
+    clear.color[1] = g;
+    clear.color[2] = b;
+    clear.color[3] = 1.0f;
+    clear.z = 0.0f;
+    clear.rects.push_back({{0, 0}, {32, 32}});
+    scene.order.push_back({true, unsigned(scene.clears.size())});
+    scene.clears.push_back(std::move(clear));
+  };
+
+  auto add_quad = [&](float x0, float y0, float x1, float y1, int texture,
+                      int normal_texture,
+                      std::shared_ptr<const mw34::sun::Tl> sun_tl,
+                      VkRect2D scissor, bool blended, std::uint32_t diffuse) {
+    const unsigned first = unsigned(scene.vertices.size() / 32);
+    const platform::TLVertex corners[4] = {
+        {x0, y0, 0.5f, 1.0f, diffuse, 0xff000000u, 0.0f, 0.0f},
+        {x1, y0, 0.5f, 1.0f, diffuse, 0xff000000u, 1.0f, 0.0f},
+        {x1, y1, 0.5f, 1.0f, diffuse, 0xff000000u, 1.0f, 1.0f},
+        {x0, y1, 0.5f, 1.0f, diffuse, 0xff000000u, 0.0f, 1.0f}};
+    const int tri_indices[6] = {0, 1, 2, 0, 2, 3};
+    for (int idx : tri_indices) {
+      const auto *bytes =
+          reinterpret_cast<const unsigned char *>(&corners[idx]);
+      scene.vertices.insert(scene.vertices.end(), bytes, bytes + 32);
+    }
+
+    mw34::vkscene::Draw draw{};
+    draw.first = first;
+    draw.count = 6;
+    draw.texture = texture;
+    draw.normal_texture = normal_texture;
+    draw.sampler = (3u << 4) | (3u << 8) | 3u;
+    draw.key = {std::uint8_t(blended ? 1 : 0), 5, 6, 1, 7,
+                std::uint8_t(blended ? 0 : 1), 1, 0};
+    draw.scissor = scissor;
+    draw.sun_tl = std::move(sun_tl);
+    if (draw.sun_tl) {
+      draw.lit_normals =
+          std::make_shared<std::vector<std::array<float, 3>>>(
+              6, std::array<float, 3>{0.0f, 1.0f, 0.0f});
+    }
+    draw.push.target[0] = 32.0f;
+    draw.push.target[1] = 32.0f;
+    draw.push.mode[0] = 2u | (texture >= 0 ? 4u : 0u);
+    constexpr unsigned kArgTexture = 2u << 8;
+    draw.push.mode[1] = texture >= 0 ? (4u | kArgTexture) : 2u;
+    draw.push.mode[2] = texture >= 0 ? (2u | kArgTexture) : 2u;
+
+    scene.order.push_back({false, unsigned(scene.draws.size())});
+    scene.draws.push_back(std::move(draw));
+  };
+
+  const VkRect2D full_scissor{{0, 0}, {32, 32}};
+  const VkRect2D half_scissor{{8, 8}, {4, 8}};
+
+  // Clear to blue background.
+  add_clear(3u, 0.0f, 0.0f, 1.0f);
+  // Draws 0..2: three identical sun-lit red draws (reuse uniform, pipeline,
+  // scissor, sets 0/1/2, VBs).
+  add_quad(0, 0, 8, 8, red_tex, flat_norm, sun_tl_bright, full_scissor, false,
+           0xffffffffu);
+  add_quad(8, 0, 16, 8, red_tex, flat_norm, sun_tl_bright, full_scissor, false,
+           0xffffffffu);
+  add_quad(16, 0, 24, 8, red_tex, flat_norm, sun_tl_bright, full_scissor, false,
+           0xffffffffu);
+  // Draw 3: changed albedo + normal with identical sun uniform (rebinds sets 0
+  // and 2, keeps sun uniform offset, pipeline, scissor, set 1, VBs).
+  add_quad(24, 0, 32, 8, green_tex, tilted_norm, sun_tl_bright, full_scissor,
+           false, 0xffffffffu);
+  // Draw 4: changed sun uniform (must upload new uniform and rebind set 1 with
+  // the new dynamic offset).
+  add_quad(0, 8, 8, 16, red_tex, flat_norm, sun_tl_dark, full_scissor, false,
+           0xffffffffu);
+  // Draw 5: changed scissor (must emit new scissor; only left half is green).
+  add_quad(8, 8, 16, 16, green_tex, flat_norm, sun_tl_bright, half_scissor,
+           false, 0xffffffffu);
+  // Draws 6..7: layout switch to unlit blended pipelineLayout, then repeated
+  // identical unlit blended draw.
+  add_quad(16, 8, 24, 16, -1, -1, nullptr, full_scissor, true, 0x80ffffffu);
+  add_quad(24, 8, 32, 16, -1, -1, nullptr, full_scissor, true, 0x80ffffffu);
+  // Mid-scene depth clear invalidates tracked state; Draw 8 repeats Draw 7's
+  // state and must rebind cleanly.
+  add_clear(2u, 0.0f, 0.0f, 0.0f);
+  add_quad(0, 16, 8, 24, -1, -1, nullptr, full_scissor, true, 0x80ffffffu);
+  // Draw 9: layout switch back to lit modelLayout with sun_tl_bright + red.
+  add_quad(8, 16, 16, 24, red_tex, flat_norm, sun_tl_bright, full_scissor,
+           false, 0xffffffffu);
+
+  renderer.render(scene, true, true);
+
+  auto pixel = [&](unsigned x, unsigned y) -> std::uint16_t {
+    return scene.color.at(y * 32u + x);
+  };
+  auto red5 = [](std::uint16_t p) -> unsigned { return (p >> 11) & 31u; };
+  auto green6 = [](std::uint16_t p) -> unsigned { return (p >> 5) & 63u; };
+  auto blue5 = [](std::uint16_t p) -> unsigned { return p & 31u; };
+
+  const std::uint16_t bg = pixel(30, 30);
+  require(red5(bg) == 0 && green6(bg) == 0 && blue5(bg) == 31u,
+          "Draw state dedup: background clear lost blue color");
+
+  const std::uint16_t lit_red0 = pixel(4, 4);
+  const std::uint16_t lit_red1 = pixel(12, 4);
+  const std::uint16_t lit_red2 = pixel(20, 4);
+  const std::uint16_t lit_red_return = pixel(12, 20);
+  require(red5(lit_red0) > 10 && green6(lit_red0) == 0 && blue5(lit_red0) == 0,
+          "Draw state dedup: repeated lit red draw lost expected color");
+  require(lit_red1 == lit_red0 && lit_red2 == lit_red0 &&
+              lit_red_return == lit_red0,
+          "Draw state dedup: repeated or returned lit red draws diverged");
+
+  const std::uint16_t lit_green = pixel(28, 4);
+  require(red5(lit_green) == 0 && green6(lit_green) > 10 &&
+              blue5(lit_green) == 0,
+          "Draw state dedup: changed albedo/normal draw did not bind new "
+          "material");
+
+  const std::uint16_t dark_red = pixel(4, 12);
+  require(red5(dark_red) > 0 && red5(dark_red) < red5(lit_red0) &&
+              green6(dark_red) == 0 && blue5(dark_red) == 0,
+          "Draw state dedup: changed sun uniform dynamic offset did not update "
+          "shading");
+
+  const std::uint16_t scissored_in = pixel(9, 12);
+  const std::uint16_t scissored_out = pixel(14, 12);
+  require(green6(scissored_in) > 10 && red5(scissored_in) == 0 &&
+              scissored_out == bg,
+          "Draw state dedup: changed scissor rectangle was not applied");
+
+  const std::uint16_t blend0 = pixel(20, 12);
+  const std::uint16_t blend1 = pixel(28, 12);
+  const std::uint16_t blend_after_clear = pixel(4, 20);
+  require(red5(blend0) > 5 && green6(blend0) > 10 && blue5(blend0) > 10 &&
+              blend1 == blend0 && blend_after_clear == blend0,
+          "Draw state dedup: blended unlit draws or post-clear draw diverged");
+
+  const auto &c = renderer.draw_state_counters;
+  require(renderer.submitted_draws == 10,
+          "Draw state dedup: expected 10 submitted draws");
+  require(c.pipeline_binds + c.pipeline_binds_saved == renderer.submitted_draws,
+          "Draw state dedup: pipeline bind accounting mismatch");
+  require(c.scissor_sets + c.scissor_sets_saved == renderer.submitted_draws,
+          "Draw state dedup: scissor set accounting mismatch");
+  require(c.sun_uniform_uploads == 3 && c.sun_uniform_uploads_saved == 4,
+          "Draw state dedup: unexpected sun uniform upload/saved counts");
+  require(c.pipeline_binds == 4 && c.pipeline_binds_saved == 6,
+          "Draw state dedup: unexpected pipeline bind/saved counts");
+  require(c.scissor_sets == 4 && c.scissor_sets_saved == 6,
+          "Draw state dedup: unexpected scissor set/saved counts");
+  require(c.descriptor_binds == 17 && c.descriptor_binds_saved == 10,
+          "Draw state dedup: unexpected descriptor bind/saved counts");
+  require(c.vertex_buffer_binds == 5 && c.vertex_buffer_binds_saved == 15,
+          "Draw state dedup: unexpected vertex buffer bind/saved counts");
+  std::fprintf(stderr, "check_draw_state_dedup: passed\n");
+}
+
+void check_indirect_visibility_gpu() {
+  mw34::sun::Settings lighting{};
+  lighting.enabled = true;
+  lighting.normals = true;
+  lighting.shadows = false;
+  lighting.strength = 0.8f;
+  lighting.ambient = 0.3f;
+  lighting.elevation = 70.f;
+  lighting.azimuth = 0.5f;
+  lighting.normal_strength = 1.0f;
+  lighting.ground_normal_strength = 1.0f;
+
+  cc_mw3_re::RendererBridgeConfig config{};
+  config.tl_combine = false;
+
+  // Two-quad indexed geometry with two separate sub-ranges (indices 0..5 and
+  // 6..11) to exercise contiguous indirect range grouping with identical state.
+  auto make_quad_geometry = [](std::uint64_t key, float x0, float y0, float x1, float y1,
+                               bool two_ranges, bool subnormal_corner) {
+    auto geometry = std::make_shared<mw34::vkscene::ModelGeometry>();
+    geometry->key = key;
+    geometry->hash = key;
+    auto push_quad = [&](float qx0, float qy0, float qx1, float qy1) {
+      const std::uint32_t base = std::uint32_t(geometry->vertices.size());
+      const float z_corner = subnormal_corner ? std::numeric_limits<float>::denorm_min() : 0.0f;
+      geometry->vertices.push_back({qx0, qy0, z_corner, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f});
+      geometry->vertices.push_back({qx1, qy0, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f});
+      geometry->vertices.push_back({qx1, qy1, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f});
+      geometry->vertices.push_back({qx0, qy1, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f});
+      geometry->indices.insert(geometry->indices.end(),
+                               {base + 0u, base + 1u, base + 2u, base + 0u, base + 2u, base + 3u});
+    };
+    push_quad(x0, y0, x1, y1);
+    if (two_ranges)
+      push_quad(x0 + 2.5f, y0, x1 + 2.5f, y1);
+    return geometry;
+  };
+
+  const auto grouped_geom = make_quad_geometry(5001, -2.0f, -2.0f, 0.0f, 2.0f, true, false);
+  const auto unit_geom = make_quad_geometry(5002, -2.0f, -2.0f, 2.0f, 2.0f, false, false);
+  const auto uncertain_geom = make_quad_geometry(5003, -2.0f, -2.0f, 2.0f, 2.0f, false, true);
+
+  auto build_scene = [&](unsigned width, unsigned height, bool tiny_only) {
+    mw34::vkscene::Scene scene{};
+    scene.width = width;
+    scene.height = height;
+    scene.has_depth = true;
+    scene.color.assign(std::size_t(width) * height, 0);
+    scene.depth.assign(std::size_t(width) * height, 0);
+
+    auto add_texture = [&](std::uint64_t key, std::uint32_t rgba) -> int {
+      mw34::vkscene::TextureRef ref{};
+      ref.key = key;
+      ref.hash = key;
+      ref.width = 1;
+      ref.height = 1;
+      ref.format = mw34::vkscene::TexFormat::rgba8888;
+      ref.pixels32 = {rgba};
+      const int slot = int(scene.textures.size());
+      scene.textures.push_back(std::move(ref));
+      return slot;
+    };
+    const int white_tex = add_texture(6001, 0xffffffffu);
+    const int flat_norm = add_texture(6002, 0xffff8080u);
+
+    mw34::vkscene::Clear clear{};
+    clear.flags = 3u;
+    clear.color[0] = 0.0f;
+    clear.color[1] = 0.0f;
+    clear.color[2] = 0.5f;
+    clear.color[3] = 1.0f;
+    clear.z = 0.0f;
+    clear.rects.push_back({{0, 0}, {width, height}});
+    scene.order.push_back({true, unsigned(scene.clears.size())});
+    scene.clears.push_back(std::move(clear));
+
+    const float fx = float(width) * 0.5f;
+    const float fy = float(height) * 0.5f;
+    const float cx = float(width) * 0.5f - 0.5f;
+    const float cy = float(height) * 0.5f - 0.5f;
+
+    auto add_native_draw = [&](std::shared_ptr<const mw34::vkscene::ModelGeometry> geom,
+                               unsigned first, unsigned count, float tx, float ty, float tz,
+                               std::uint32_t color, bool blended) {
+      auto instance = std::make_shared<mw34::vkscene::ModelInstance>();
+      instance->geometry = std::move(geom);
+      instance->camera = {1, 0, 0, tx, 0, 1, 0, ty, 0, 0, 1, tz};
+      instance->sun_normal = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+      instance->sun_world = {1, 0, 0, tx, 0, 1, 0, ty, 0, 0, 1, tz};
+      instance->projection = {1.0f, fx, fy, cx, cy, 100.0f};
+      instance->color = color;
+      instance->gpu_vertices = true;
+      instance->sun_eligible = true;
+      instance->geometry_near = 1.0f;
+
+      mw34::vkscene::Draw draw{};
+      draw.first = first;
+      draw.count = count;
+      draw.texture = white_tex;
+      draw.normal_texture = flat_norm;
+      draw.sampler = (3u << 4) | (3u << 8) | 3u;
+      draw.key = {std::uint8_t(blended ? 1 : 0), 5, 6, 1, 7, std::uint8_t(blended ? 0 : 1), 1, 0};
+      draw.scissor = {{0, 0}, {width, height}};
+      draw.model = std::move(instance);
+      draw.push.target[0] = float(width);
+      draw.push.target[1] = float(height);
+      draw.push.mode[0] = 2u;
+      draw.push.mode[1] = 2u; // diffuse only (ModelPush::base.factor.rgb)
+      draw.push.mode[2] = 2u;
+
+      scene.order.push_back({false, unsigned(scene.draws.size())});
+      scene.draws.push_back(std::move(draw));
+    };
+
+    if (tiny_only) {
+      add_native_draw(unit_geom, 0, 6, -3.0f, 0.0f, 10.0f, 0x00ff0000u, false);
+      add_native_draw(unit_geom, 0, 6, 3.0f, 0.0f, 10.0f, 0x0000ff00u, false);
+      return scene;
+    }
+
+    // 0, 1: two contiguous compatible sub-ranges of the same geometry (grouped).
+    add_native_draw(grouped_geom, 0, 6, -1.0f, 0.0f, 10.0f, 0x00ff0000u, false);
+    add_native_draw(grouped_geom, 6, 6, -1.0f, 0.0f, 10.0f, 0x00ff0000u, false);
+    // 2: culled strictly to the left of the frustum.
+    add_native_draw(unit_geom, 0, 6, -40.0f, 0.0f, 10.0f, 0x00ffff00u, false);
+    // 3: culled strictly to the right of the frustum.
+    add_native_draw(unit_geom, 0, 6, 40.0f, 0.0f, 10.0f, 0x0000ffffu, false);
+    // Interleaved blended draw (not eligible for opaque indirect path; must stay in order).
+    add_native_draw(unit_geom, 0, 6, 0.0f, 0.0f, 9.0f, 0x00ffffffu, true);
+    // 4: culled behind the near plane.
+    add_native_draw(unit_geom, 0, 6, 0.0f, 0.0f, -5.0f, 0x00ff00ffu, false);
+    // 5: culled beyond the far plane.
+    add_native_draw(unit_geom, 0, 6, 0.0f, 0.0f, 140.0f, 0x00ff8000u, false);
+    // 6: visible overlapping draw at equal depth after the red draw (verifies order).
+    add_native_draw(unit_geom, 0, 6, 1.5f, 0.0f, 10.0f, 0x0000ff00u, false);
+    // 7: uncertain-bounds geometry outside the frustum must remain conservatively visible.
+    add_native_draw(uncertain_geom, 0, 6, -40.0f, 0.0f, 10.0f, 0x000080ffu, false);
+    return scene;
+  };
+
+  mw34::vkscene::Renderer indirect_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                            {1, 1, 1, false}, true, lighting, true, config);
+  mw34::vkscene::Renderer direct_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                          {1, 1, 1, false}, true, lighting, true, config);
+  direct_renderer.set_indirect_visibility_enabled_for_test(false);
+
+  // 1. Visible, culled, uncertain, grouped and interleaved draws at 32x32.
+  auto scene_indirect = build_scene(32, 32, false);
+  auto scene_direct = build_scene(32, 32, false);
+  indirect_renderer.render(scene_indirect, true, true);
+  direct_renderer.render(scene_direct, true, true);
+
+  require(scene_indirect.color == scene_direct.color &&
+              scene_indirect.depth == scene_direct.depth,
+          "Indirect visibility output differed from the direct path at 32x32");
+  require(std::any_of(scene_indirect.color.begin(), scene_indirect.color.end(),
+                      [&](std::uint16_t pixel) { return pixel != scene_indirect.color[0]; }),
+          "Indirect visibility scene produced no rasterized geometry pixels");
+  const auto &ic = indirect_renderer.indirect_visibility_counters;
+  require(ic.dispatches == 1 && ic.admitted_draws == 8 && ic.indirect_calls > 0,
+          "Indirect visibility counters did not record the expected dispatch and admissions");
+  if (indirect_renderer.multi_draw_indirect_supported_for_test()) {
+    require(ic.grouped_draws == 1 && ic.indirect_calls == 7,
+            "Contiguous compatible indirect ranges were not grouped under multiDrawIndirect");
+  } else {
+    require(ic.grouped_draws == 0 && ic.indirect_calls == 8,
+            "Single-draw indirect path did not emit one indirect call per admitted draw");
+  }
+
+  const auto commands = indirect_renderer.probe_visibility_commands_for_test();
+  require(commands.size() == 8, "Visibility command probe returned unexpected command count");
+  require(commands[0].instanceCount == 1 && commands[0].indexCount == 6 &&
+              commands[0].firstIndex == 0 && commands[1].instanceCount == 1 &&
+              commands[1].indexCount == 6 && commands[1].firstIndex == 6,
+          "Visible grouped native draws did not emit instanceCount=1 with exact index ranges");
+  require(commands[2].instanceCount == 0 && commands[3].instanceCount == 0 &&
+              commands[4].instanceCount == 0 && commands[5].instanceCount == 0,
+          "Out-of-frustum or near/far culled native draws did not emit instanceCount=0");
+  require(commands[6].instanceCount == 1 && commands[7].instanceCount == 1,
+          "Visible overlapping draw or uncertain-bounds draw was falsely culled");
+
+  // 2. Non-multidraw (drawCount == 1) path produces identical pixels.
+  indirect_renderer.set_multi_draw_indirect_enabled_for_test(false);
+  const auto calls_before_single = ic.indirect_calls;
+  const auto grouped_before_single = ic.grouped_draws;
+  auto scene_single = build_scene(32, 32, false);
+  indirect_renderer.render(scene_single, true, true);
+  require(scene_single.color == scene_direct.color && scene_single.depth == scene_direct.depth,
+          "Single-draw indirect fallback differed from the direct path");
+  require(ic.indirect_calls == calls_before_single + 8 &&
+              ic.grouped_draws == grouped_before_single,
+          "Single-draw indirect fallback did not emit drawCount=1 per admitted draw");
+  indirect_renderer.set_multi_draw_indirect_enabled_for_test(true);
+
+  // 3. Resize to 64x48 keeps conservative visibility and exact pixels.
+  auto scene_resize_indirect = build_scene(64, 48, false);
+  auto scene_resize_direct = build_scene(64, 48, false);
+  indirect_renderer.render(scene_resize_indirect, true, true);
+  direct_renderer.render(scene_resize_direct, true, true);
+  require(scene_resize_indirect.color == scene_resize_direct.color &&
+              scene_resize_indirect.depth == scene_resize_direct.depth,
+          "Indirect visibility output differed from the direct path after resize");
+  const auto resized_commands = indirect_renderer.probe_visibility_commands_for_test();
+  require(resized_commands.size() == 8 && resized_commands[0].instanceCount == 1 &&
+              resized_commands[2].instanceCount == 0 && resized_commands[4].instanceCount == 0 &&
+              resized_commands[7].instanceCount == 1,
+          "Resized visibility compute produced unexpected visible/culled results");
+
+  // 4. Tiny workload skips compute dispatch and stays on the direct path.
+  const auto dispatches_before_tiny = ic.dispatches;
+  const auto fallbacks_before_tiny = ic.direct_fallbacks;
+  auto scene_tiny_indirect = build_scene(64, 48, true);
+  auto scene_tiny_direct = build_scene(64, 48, true);
+  indirect_renderer.render(scene_tiny_indirect, true, true);
+  direct_renderer.render(scene_tiny_direct, true, true);
+  require(scene_tiny_indirect.color == scene_tiny_direct.color &&
+              scene_tiny_indirect.depth == scene_tiny_direct.depth,
+          "Tiny workload direct fallback differed from the direct path");
+  require(ic.dispatches == dispatches_before_tiny &&
+              ic.direct_fallbacks == fallbacks_before_tiny + 2,
+          "Tiny workload did not skip visibility compute dispatch");
+
+  std::fprintf(stderr, "check_indirect_visibility_gpu: passed\n");
+}
+
 int main(int argc, char **argv) {
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
@@ -8346,6 +8785,8 @@ int main(int argc, char **argv) {
       check_native_fixture_gpu(window, backend);
       check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
+      check_draw_state_dedup();
+      check_indirect_visibility_gpu();
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
       check_canopy_drops_gpu(window, backend);

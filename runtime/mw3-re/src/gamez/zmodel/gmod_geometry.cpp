@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace zmod {
@@ -31,17 +32,56 @@ class PreserveFloat {
     std::fenv_t saved_;
 };
 
-bool raw_model_header_supported(const Model &model,
-                                const RigidGeometryEligibility &eligibility) noexcept {
-    // Light-bearing/morph/facade producers still have independent effect contracts.
-    if (model.count(0) != 0 || model.count(0x1c) || model.count(0x20) || !model.count(0x10) ||
-        !model.vertices || !model.polygons || eligibility.overlay || eligibility.second_pass ||
-        eligibility.opacity != 1.f)
+std::uint32_t float_bits(float value) noexcept {
+    std::uint32_t bits{};
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+// Active morph deformation blends m.vertices + m.morphs * factor in draw_model.
+// Inspect raw IEEE-754 bits so subnormals and NaNs never appear as zero under DAZ/FTZ.
+bool model_has_active_morph(const Model &model) noexcept {
+    if (model.count(0x1c) == 0 || (model.header[8] & 8u) == 0)
         return false;
+    float factor{};
+    std::memcpy(&factor, model.header + 0x24, sizeof(factor));
+    return (float_bits(factor) & 0x7fffffffu) != 0u;
+}
+
+std::optional<cc::geometry::FallbackReason> raw_model_header_rejection(
+    const Model &model, const RigidGeometryEligibility &eligibility) noexcept {
+    using Reason = cc::geometry::FallbackReason;
+    // Light-bearing, active-morph and facade producers still have independent effect contracts.
+    const std::uint32_t model_type = model.count(0);
+    if (model_type == 1)
+        return Reason::facade;
+    if (model_type != 0 || !model.count(0x10) || !model.vertices || !model.polygons)
+        return Reason::other;
+    if (model.count(0x20) != 0)
+        return Reason::lights;
+    if (model.count(0x1c) != 0) {
+        if (model_has_active_morph(model))
+            return Reason::active_morph;
+        if (!eligibility.allow_inactive_morph)
+            return Reason::other;
+    }
+    if (eligibility.overlay)
+        return Reason::overlay;
+    if (eligibility.second_pass)
+        return Reason::second_pass;
+    if (eligibility.opacity != 1.f)
+        return Reason::opacity;
     float scroll_u{}, scroll_v{};
     std::memcpy(&scroll_u, model.header + 0x28, 4);
     std::memcpy(&scroll_v, model.header + 0x2c, 4);
-    return scroll_u == 0 && scroll_v == 0;
+    if (!(scroll_u == 0 && scroll_v == 0))
+        return Reason::scroll;
+    return std::nullopt;
+}
+
+bool raw_model_header_supported(const Model &model,
+                                const RigidGeometryEligibility &eligibility) noexcept {
+    return !raw_model_header_rejection(model, eligibility).has_value();
 }
 
 bool raw_polygon_supported(const Polygon &polygon) noexcept {
@@ -61,11 +101,13 @@ bool raw_polygon_supported(const Polygon &polygon) noexcept {
     return true;
 }
 
-bool source_supported(Model &model) {
+std::optional<cc::geometry::FallbackReason> source_rejection(
+    Model &model, bool allow_inactive_morph) {
     const RigidGeometryEligibility eligibility{
-        draw_state().overlay != 0, draw_state().second_pass != 0, draw_state().opacity};
-    if (!raw_model_header_supported(model, eligibility))
-        return false;
+        draw_state().overlay != 0, draw_state().second_pass != 0, draw_state().opacity,
+        allow_inactive_morph};
+    if (const auto reason = raw_model_header_rejection(model, eligibility))
+        return reason;
     for (std::uint32_t index = 0; index < model.count(0x10); ++index) {
         const auto &polygon = model.polygons[index];
         const auto *material = polygon.material;
@@ -73,9 +115,9 @@ bool source_supported(Model &model) {
                                       model.render_materials[index] != material))
             model.invalidate_render_geometry();
         if (!raw_polygon_supported(polygon))
-            return false;
+            return cc::geometry::FallbackReason::material;
     }
-    return true;
+    return std::nullopt;
 }
 
 void add_checked_bytes(std::size_t &total, std::size_t count, std::size_t elem_size,
@@ -86,12 +128,6 @@ void add_checked_bytes(std::size_t &total, std::size_t count, std::size_t elem_s
     if (bytes > std::numeric_limits<std::size_t>::max() - total)
         throw std::runtime_error(overflow_msg);
     total += bytes;
-}
-
-std::uint32_t float_bits(float value) noexcept {
-    std::uint32_t bits{};
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
 }
 
 bool is_nonfinite_or_subnormal(float value) noexcept {
@@ -443,13 +479,14 @@ bool submit_geometry(zcls::Node &node) {
         return false;
     PreserveFloat preserve;
     auto &model = *node.model;
-    const auto unsupported = [&] {
-        renderer->note_cpu_model_geometry();
+    const auto unsupported = [&](cc::geometry::FallbackReason reason) {
+        renderer->note_cpu_model_geometry(reason);
         if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
             throw std::runtime_error("Strict GPU geometry: unsupported model family");
         return false;
     };
-    if (!zmth::matrix_stack().top) return unsupported();
+    if (!zmth::matrix_stack().top)
+        return unsupported(cc::geometry::FallbackReason::other);
     platform::ModelDrawContext context = current_model_context(node);
     const cc::geometry::Fog fog_state = current_geometry_fog();
     // Prepared assets own their materials. Admit their rigid draw before stock
@@ -468,10 +505,20 @@ bool submit_geometry(zcls::Node &node) {
         if (model.count(0x14) > std::uint32_t(kModelVerts) ||
             model.count(0x18) > std::uint32_t(kModelVerts))
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
-        return unsupported();
+        return unsupported(cc::geometry::FallbackReason::sky);
     }
-    if (!source_supported(model))
-        return unsupported();
+    // Keep the CPU reference contract unchanged; admit inactive morph geometry
+    // only on the native GPU vertex path (partial and strict gpu modes).
+    const bool allow_inactive_morph = renderer->geometry_mode() != cc::geometry::Mode::cpu_reference;
+    if (const auto reason = source_rejection(model, allow_inactive_morph)) {
+        if (*reason == cc::geometry::FallbackReason::active_morph &&
+            (model.count(0x14) > std::uint32_t(kModelVerts) ||
+             model.count(0x18) > std::uint32_t(kModelVerts) ||
+             model.count(0x1c) > std::uint32_t(kModelVerts)))
+            throw std::runtime_error("Legacy model draw buffer capacity exceeded");
+        return unsupported(*reason);
+    }
+    context.inactive_morph = model.count(0x1c) != 0;
     if (!model.render_geometry) {
         auto registered = register_rigid_source(model);
         model.render_geometry = std::move(registered.resource);
@@ -482,13 +529,13 @@ bool submit_geometry(zcls::Node &node) {
         if (model.count(0x14) > std::uint32_t(kModelVerts) ||
             model.count(0x18) > std::uint32_t(kModelVerts))
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
-        return unsupported();
+        return unsupported(cc::geometry::FallbackReason::far_plane);
     }
     const auto materials = copy_rigid_materials(model, *model.render_geometry);
     if (zvid::submit_model_geometry_for_current_view(
             renderer, model.render_geometry, context, materials, fog_state) !=
         cc::geometry::Submission::submitted)
-        return unsupported();
+        return unsupported(cc::geometry::FallbackReason::renderer);
     return true;
 }
 bool submit_detail_walls(zcls::Node &node, const Model &walls,
