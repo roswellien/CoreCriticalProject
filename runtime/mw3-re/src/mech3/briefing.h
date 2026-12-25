@@ -189,6 +189,7 @@ class BriefingScreen : public MenuScreen {
   StoreList realloc_list;            // +0x12790  REALLOC_LIST (what did not fit)
   std::list<ztwod::Object2D*> objects;  // +0x12e60  the map's, deleted with the screen
   upgrades::MenuSounds menu_sounds;  // ours (issue #19)
+  bool suppress_launch_key_ = false; // ours (#1077): native-only admission UI state
 };
 
 // The stores' sums: tons (0x00409fd0, each weight(-1) added as a float),

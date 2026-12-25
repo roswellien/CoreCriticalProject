@@ -786,7 +786,8 @@ int32_t GameEngine::video_open(uint32_t, int32_t hw, int32_t, int32_t) {
 
 // The screen at a size (FIX (A): DirectDraw's surfaces and the device made
 // for a mode): the 16-bit buffer, Render3D's viewport, the window's shape.
-void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h) {
+void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h,
+                             bool apply_window_frame_size) {
   if (p_.screen) p_.screen->cancel_overlay_16();
   if (!quiet) std::printf("mw3: screen: frame %d x %d, canvas %d x %d\n", frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);  // ours (tests)
   width_ = w, height_ = h;
@@ -809,7 +810,8 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
   zvid::set_producer_canvas_rect(0, 0, frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h);
   if (p_.render) p_.render->set_viewport(0, 0, frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h);
   // The window's shape (ours, resolution.md step 2): the 3D frame, the 2D canvas over it (step 4).
-  if (p_.window) p_.window->frame_size(frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);
+  if (apply_window_frame_size && p_.window)
+    p_.window->frame_size(frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);
   // The tint quad as 0x00579c60 and the device's setup (0x0057a900, not
   // ported) leave it: unfogged, at depth 0.99 (without them the fades' quad
   // took the mission's fog colour); and fog enabled, as the setup leaves it
@@ -831,11 +833,62 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
 // surfaces and the device made again (0x00577cd0), here the screen at that
 // size. A mode zVideo does not know keeps the size it had.
 int32_t GameEngine::video_set_mode(int32_t mode) {
+  const bool gameplay_mode =
+      mission_world_loaded_ && !missions().failed && screen_mode_gameplay_intent();
+  if (gameplay_mode) {
+    uint32_t prospective_w = 0, prospective_h = 0;
+    resolve_vmode_prospective_drawable(mode, &prospective_w, &prospective_h);
+    if (mode != mission_admitted_vmode_ ||
+        prospective_w != mission_admitted_drawable_w_ ||
+        prospective_h != mission_admitted_drawable_h_) {
+      if (!admit_in_game_vmode(mode)) return -1;
+    }
+  }
   int32_t fw = 0, fh = 0, w = width_, h = height_;
-  if (!mech3::vmode_size(mode, &fw, &fh) || !mech3::vmode_canvas(mode, &w, &h)) fw = w = width_, fh = h = height_;
-  screen_size(w, h, fw, fh);
+  if (!mech3::vmode_size(mode, &fw, &fh) || !mech3::vmode_canvas(mode, &w, &h))
+    fw = w = width_, fh = h = height_;
+  const int32_t eff_fw = fw > 0 ? fw : w;
+  const int32_t eff_fh = fh > 0 ? fh : h;
+  bool window_sized = false;
+  if (gameplay_mode && p_.window) {
+    const platform::Window::FrameState saved_frame = p_.window->save_frame_state();
+    p_.window->frame_size(eff_fw, eff_fh, w, h);
+    window_sized = true;
+    int actual_dw = 0, actual_dh = 0;
+    const bool measured = p_.window->drawable_size(&actual_dw, &actual_dh) &&
+                          actual_dw > 0 && actual_dh > 0;
+    if (!measured && p_.window->requires_drawable_size()) {
+      p_.window->restore_frame_state(saved_frame);
+      restore_last_live_mission_admission();
+      // A rejected toggle can keep playing. Entry has no verified gameplay view.
+      if (screen_mode_mandatory_entry()) mission_drawable_unavailable_ = true;
+      std::fprintf(stderr, "mw3: Cannot verify window pixel size. Restoring previous frame.\n");
+      return -1;
+    }
+    if (measured) {
+      const uint32_t actual_w = static_cast<uint32_t>(actual_dw);
+      const uint32_t actual_h = static_cast<uint32_t>(actual_dh);
+      if (actual_w != mission_admitted_drawable_w_ ||
+          actual_h != mission_admitted_drawable_h_) {
+        if (!admit_actual_in_game_drawable(mode, actual_w, actual_h)) {
+          p_.window->restore_frame_state(saved_frame);
+          restore_last_live_mission_admission();
+          return -1;
+        }
+      }
+    }
+  }
+  if (gameplay_mode) {
+    mission_drawable_unavailable_ = false;
+    mission_last_live_vmode_ = mode;
+    mission_last_live_drawable_w_ = mission_admitted_drawable_w_;
+    mission_last_live_drawable_h_ = mission_admitted_drawable_h_;
+  }
+  screen_size(w, h, fw, fh, !window_sized);
   return 0;
 }
+
+platform::Render3D* GameEngine::render3d() { return p_.render ? p_.render : zvid::render3d(); }
 
 // 0x0040f330 on the options' rects by their handles (1 render, 2 display, 3 window).
 void GameEngine::message_panel_place(Handle kept, Handle area) {
@@ -928,6 +981,11 @@ void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
   // first) draws only the key colour; it does not count as a frame drawn,
   // or the lab's held frame was dropped and the box shown over the key's
   // magenta.
+  if (mission_targets_unusable()) {
+    scene_drawn_ = layer_drawn_ = false;
+    layer_blank_ = true;
+    return;
+  }
   if (held_ && !scene_drawn_ && (!layer_drawn_ || layer_blank_) && p_.render && p_.screen && p_.render->restore_frame()) {
     p_.screen->cancel_menu_observation();
     p_.screen->overlay_16(buffer_.data(), width_, height_, width_ * 2, true, kLayerKey, nullptr, nullptr);
@@ -1020,7 +1078,7 @@ void GameEngine::video_clear_a(Handle rect) {
 // 0x00576cf0: the frame before the Core state draws. The exe's colour clear is off here (0x005777f0), depth
 // only. FIX (bug): with bug fixes on, the fog's colour fills what no draw covers (zmod::fog_frame_fill).
 void GameEngine::video_clear_b(Handle) {
-  if (!p_.render) return;
+  if (!p_.render || mission_targets_unusable()) return;
   uint8_t r, g, b;
   zmod::fog_frame_fill(&r, &g, &b);
   p_.render->clear(zfix::options().fixed, r, g, b);
@@ -1299,7 +1357,10 @@ void GameEngine::sound_free_playing(Handle l) {
     zsnd::free_playing(o);
   }
 }
-void GameEngine::mission_abort() { missions().abort_now(); }
+void GameEngine::mission_abort() {
+  clear_pending_in_game_vmode();
+  missions().abort_now();
+}
 void GameEngine::maps_init(const char* name) { maps_read(name); }
 void GameEngine::mech_data_shutdown() { maps_free(); }
 void GameEngine::set_reopen_training(uint8_t v) { app().set_reopen_training(v); }

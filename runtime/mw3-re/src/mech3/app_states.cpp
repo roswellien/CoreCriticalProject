@@ -296,9 +296,29 @@ bool CoreState::enter() {
   // Ours (#287): a spectator's launch has no vehicle by design (the arena's
   // seat), so only the pilot's absence sends it back to the menu.
   const bool no_vehicle = pilot != 0 && en.field32(pilot, 0x14) == 0;
-  if (pilot == 0 || (no_vehicle && !launch_spectator())) a().replace(a().state(2), 0);
+  if (en.mission_targets_unusable() || en.mission_renderer_refused()) {
+    photo_mode.teardown();
+    const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+    a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+    return true;
+  }
+  if (pilot == 0 || (no_vehicle && !launch_spectator())) {
+    a().replace(a().state(2), 0);
+  }
   paused_ = 0;
-  en.set_screen_mode(en.in_game_vmode());
+  en.clear_gameplay_mode_oom();
+  if (!en.set_gameplay_screen_mode(en.in_game_vmode(), /*mandatory_entry=*/true)) {
+    photo_mode.teardown();
+    if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
+      const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+      a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+      return true;
+    }
+    en.mission_cleanup(1);
+    en.set_screen_mode(en.menu_vmode());
+    a().replace(a().state(2), 0);
+    return true;
+  }
   pick_renderer();
   message_box_ = en.message_box_new("dlgMessage.zrd", "MESSAGEBOX");
   en.vcall(message_box_, 0x04, {0});
@@ -584,6 +604,10 @@ bool CoreState::frame() {
   }
   ft::ScopedEvent frame_ev(ft::EventKind::Frame, true, frame_token != 0u ? trace_rec : nullptr,
                            kTraceFrameCore, static_cast<std::uint32_t>(renderer_));
+  if (e().mission_targets_unusable()) {
+    frame_ev.set_status(ft::EventStatus::Skipped);
+    return false;
+  }
     // Ours (#781): frozen and resume-transition frames bypass all simulation,
     // input, action lists, sound updates and HUD/message-box updates.
     if (photo_mode.state() != PhotoMode::State::kInactive) {
@@ -691,6 +715,10 @@ bool CoreState::frame() {
     en.message_box_quit_prompt(message_box_);
   }
   // The hardware path's, past its stop, is in its 2D with the HUD (W46).
+  if (en.mission_targets_unusable()) {
+    frame_ev.set_status(ft::EventStatus::Skipped);
+    return false;
+  }
   if (renderer_ != kHardware || stop) en.vcall(message_box_, 0x00, {zgame::bits(en.frame_dt())});
   en.video_flip(0, 0, 0, 0);
   return false;
@@ -763,7 +791,20 @@ bool CoreState::frame_stepped() {
 // picks the drawing path again.
 bool CoreState::update() {
   Engine& en = e();
-  if (frame()) a().push(a().state(3), 0);
+  if (en.mission_targets_unusable()) {
+    photo_mode.teardown();
+    const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+    a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+    return false;
+  }
+  const bool pause_requested = frame();
+  if (en.mission_targets_unusable()) {
+    photo_mode.teardown();
+    const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+    a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+    return false;
+  }
+  if (pause_requested) a().push(a().state(3), 0);
   // Ours (#287): an arena match's log and end, after the frame's play; with the
   // fixed step it runs in each step instead (#485: its log records every
   // simulation update, and the match ends on the steps' time).
@@ -1113,6 +1154,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
 void CoreState::leave() {
   photo_mode.teardown();  // Ours (#781): release borrowed sound before mission resources retire.
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   en.mouse_set_accel(1.3f, 1.3f);
   en.set_screen_mode(en.menu_vmode());  // 5 (ours: the wide canvas with wide_menus)
   en.cd_stop();
@@ -1147,6 +1189,7 @@ void interp_console_toggle(Engine& en) {
 // Mech3.exe 1.2 @ 0x00481250
 void CoreState::suspend(uint32_t) {
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   en.mouse_set_accel(1.3f, 1.3f);
   if (Handle dv = globals().debug_view) {
     en.vcall(dv, 0x00, {1});
@@ -1160,7 +1203,19 @@ void CoreState::resume(uint32_t arg) {
   Engine& en = e();
   restart_fixed_step(true);  // ours (#485): the pause's time is not caught up
   en.mouse_set_accel(en.mouse_accel_x(), en.mouse_accel_y());
-  en.set_screen_mode(en.in_game_vmode());
+  en.clear_gameplay_mode_oom();
+  if (!en.set_gameplay_screen_mode(en.in_game_vmode(), /*mandatory_entry=*/true)) {
+    photo_mode.teardown();
+    if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
+      const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+      a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+      return;
+    }
+    en.mission_cleanup(1);
+    en.set_screen_mode(en.menu_vmode());
+    a().replace(a().state(2), 0);
+    return;
+  }
   pick_renderer();
   if (arg == 4) {
     const Handle cfg = en.vcall(en.field32(en.pilot(), 0x6c), 0x34, {0});
@@ -1526,6 +1581,7 @@ bool PauseState::enter() {
 // Mech3.exe 1.2 @ 0x004931e0: also the three option menus the main menu made.
 void PauseState::leave() {
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   ShellState::leave();
   if (screen_) en.vcall(screen_, 0x08, {1});
   delete_object(en, 0x609868);
@@ -1551,7 +1607,7 @@ void PauseState::escape() {
 // not the menus' 640x480 until the mission resumes (the exe's modes were all
 // 4:3, the jump unseen).
 void PauseState::resume(uint32_t arg) {
-  if (zfix::options().any_resolution) e().set_screen_mode(e().in_game_vmode());
+  if (zfix::options().any_resolution) e().resume_pause_screen_mode();
   ShellState::resume(arg);
 }
 
