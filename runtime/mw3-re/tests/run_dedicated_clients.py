@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,9 @@ class Client(Program):
                     return line
             time.sleep(0.02)
         raise AssertionError(f"{self.name}: no more lines")
+
+    def whole_log(self) -> str:
+        return self.log_file.read_text("utf-8", "replace")
 
     def kill(self) -> None:
         """Dies at once, telling nobody, as a crash would."""
@@ -202,11 +206,16 @@ def run_client_dies(setup: Setup, while_loading: bool) -> str:
                 dying.expect(rf"round {generation}: loading map")
             else:
                 finish_load(server, [staying, dying], generation)
-            world = find_world_child(server.proc.pid)
             died_at, lines_before = time.monotonic(), len(server.log)
             dying.kill()
+            # Slow to look up, so after the kill: the load must not finish first.
+            # The server's world stays up until the round ends.
+            world = find_world_child(server.proc.pid)
+            died_loading = "load returned" not in dying.whole_log()
+            assert died_loading == while_loading, "the client died at the wrong moment"
         ended = server.expect(r"^World (?:Failed|Aborted) \d+ (\w+)", SLOT_FREE_S).group(1)
         ended_after = time.monotonic() - died_at
+        assert ended == ("deadline_expired" if while_loading else "roster_changed"), ended
         server.expect(r"^World Idle$", 15)
         assert wait_pid_exit(world), "mw3world is still running"
         expect_back_in_lobby([staying], generation)
@@ -228,8 +237,9 @@ def run_server_restarts(setup: Setup) -> str:
     for frame in range(first, last, 90):
         clicks += ["--click-at", f"{FIRST_GAME}@{frame}", "--click-at", f"{JOIN}@{frame + 30}"]
     started = time.monotonic()
-    with (setup.joining_client("test", *clicks, *type_name("test", first - 40)) as one,
-          setup.joining_client("best", *clicks, *type_name("best", first - 40)) as two):  # fmt: skip
+    first_client = setup.joining_client("test", *clicks, *type_name("test", first - 40))
+    second_client = setup.joining_client("best", *clicks, *type_name("best", first - 40))
+    with first_client as one, second_client as two:
         clients = [one, two]
         with setup.server() as server:
             server.expect(r"^Players 2/2$", JOIN_S)
@@ -252,9 +262,7 @@ def run_server_restarts(setup: Setup) -> str:
 
 def run_player_hosted(setup: Setup) -> str:
     search_port = free_port()
-    host_clicks = []
-    for point in ("421,406@180",):
-        host_clicks += ["--click-at", point]
+    host_clicks = ["--click-at", "421,406@180"]
     for point in ("183,430@60/2", "246,290@100/2", "515,446@140/2", "585,418@600/2"):
         host_clicks += ["--click-players", point]  # LOCK OPTIONS, its OK, READY, START
     host = setup.client("test", "--net-port", str(setup.port), "--net-discovery",
@@ -285,7 +293,9 @@ def run_default_client(setup: Setup) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
@@ -316,7 +326,7 @@ def main() -> int:
         for name, run in runs.items():
             try:
                 print(f"{name} ok: {run.result()}", flush=True)
-            except (AssertionError, OSError) as error:
+            except (AssertionError, OSError, subprocess.SubprocessError) as error:
                 failed = True
                 print(f"{name} FAILED: {error}", flush=True)
     return 1 if failed else 0
