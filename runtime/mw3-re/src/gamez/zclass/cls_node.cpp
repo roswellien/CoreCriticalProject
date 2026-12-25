@@ -21,18 +21,21 @@
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "gamez/zutil/zfix.h"
 #include "platform/platform.h"
 
 namespace zcls {
 
 namespace {
 NodePool g_pool;
+uint32_t g_serial = 0;  // ours (BT-49): Node::serial
 Frames g_frames;
 platform::Alert* g_alert = nullptr;
 }  // namespace
 
 NodePool& nodes() { return g_pool; }
 Frames& frames() { return g_frames; }
+uint32_t draw_frame() { return zfix::fixed_clock_on() ? g_frames.drawn : g_frames.frame; }
 
 namespace {
 std::uint64_t g_fixture_next_life = 1, g_fixture_pool = 1, g_fixture_load = 1;
@@ -223,6 +226,7 @@ Node* node_alloc() {
   fixture_source_retire(n);
   *n = Node{};
   n->link = link;
+  n->serial = ++g_serial;
   ++p.live;
   push_front(kAllNodes, n);
   n->set_flags(0x0108001c);

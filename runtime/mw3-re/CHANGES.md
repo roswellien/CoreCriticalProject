@@ -58,6 +58,19 @@ it is clear what the designers meant.
 - **A vehicle driving over burning ground no longer crashes the game.** When a tank's collision check touched a floor marked as fire, the original wrote into memory it should not have and could crash.
 - **A vehicle gun's pitch limit is worked out with the right length.** The original's function for putting an aim on a vehicle gun's top or bottom angle used the wrong length (a slip of one letter), so the result missed the limit. Nothing in the game uses that result (the AI aims with the unclipped direction), so this changes nothing you can see; it matters only if a mod or later code relies on it.
 - **A vehicle with chassis pitch settings and no roll settings keeps its pitch.** The original zeroed the pitch values when the roll values were missing (a copy slip). No vehicle in the game has either setting, so this only matters for modded vehicles.
+- **A fixed game clock.** A mission's game runs in steps of exactly 1/30 of
+  a second, the pace the original was made at, however fast your screen
+  draws: walking, jets, falls, heat, weapons, turrets and the missile lock
+  then play as the original did at 30 fps, at any frame rate, and the
+  picture still moves smoothly on a fast screen (it is drawn between the
+  game's steps). The mouse aim is drawn every frame, not just at each step:
+  the reticle follows the mouse at once, and with PRECISE MOUSE so do the
+  torso and the cockpit view. To turn the clock off, put `fixedclock=0` in
+  mw3.cfg, or start with `--no-fixed-clock` for one run.
+- **Linked fire steps past a switched-off weapon.** In linked fire a press that could not fire, because the current weapon was off (an arm weapon turned out of view, a weapon that cannot fire under water), dropped the trigger and the release never stepped the cycle, so it stuck on that weapon until Next Weapon (issue #24). The release now steps on to the next weapon and the HUD follows, as Pirate's Moon 1.0 does. Under SMALL FIXES.
+- **A MOUSE VECTOR option.** The aim eases toward the mouse on each axis on its own, so a small diagonal stroke snapped one axis while the other still eased and the aim leaned toward the long axis (issue #24). With MOUSE VECTOR on, the two axes ease as one and keep the stroke's direction. The Upgrades page's row, off by default (`mousevector=1` in mw3.cfg, `--mouse-vector`).
+- **A LAB DRAG option.** In the mech lab's armor page a number can be dragged sideways (one step for each 4 pixels) or turned with the mouse wheel, each step the arrow's own, so the limits hold (issue #24). The Upgrades page's row, off by default (`labdrag=1` in mw3.cfg, `--lab-drag`).
+- **A TURRET PITCH option, for modders.** A turret in `aiTurrets.zrd` may have `PITCH` low high (degrees, beside `YAW` under `LIMITS`) to set how far it aims down and up; the original gives every turret straight down to straight up and has no such setting. Off by default (`turretpitch=1` in mw3.cfg, `--turret-pitch`); the weapons patch's stand-in IFORCE2.dll reads the same key for the original game.
 - **Lava heats the same at any frame rate.** The original added heat on
   every frame a foot touched lava, so a faster computer cooked you faster
   (1.5 heat a second at 30 fps, over 7 at 144). It is now 1.5 a second
@@ -449,15 +462,22 @@ These change how the game talks to the computer, not how it plays.
   for a joystick only at its start, so one plugged in later did nothing
   until the game was started again. Now it is taken when it is plugged in,
   with your joystick setting and axes as they were saved.
-- **Joystick buttons 11 to 16 can be bound.** The original read only the
-  first ten buttons, so the extra buttons on today's pads and sticks did
-  nothing. In the controls screen they bind like the others.
+- **Joystick buttons 11 to 128 can be bound.** The original read only the
+  first ten buttons, so the extra buttons on today's pads, sticks and HOTAS
+  setups did nothing. In the controls screen they bind like the others. I
+  raised the limit from 16 to 63 after a player's HOTAS had buttons past 16
+  that it could not bind, then to 128, the most Windows gives one device,
+  for a stick with add-on modules that has more than 63; a controls file
+  with a button past 15 reads in the original and in older rebuilds as a
+  different button or none. A stick or HOTAS the system sees as a gamepad
+  also has its other buttons, from 17 up, besides the pad buttons its
+  mapping names.
 - **A gamepad's d-pad and triggers can be bound as buttons** (issue #14).
   The original saw a pad's d-pad only as the free look and its triggers only
   as the throttle, so a pad could not reach enough commands. In the controls
   screen's joystick column they now bind like buttons, shown as D-pad Up,
   D-pad Right, D-pad Down, D-pad Left, Left Trigger and Right Trigger (a
-  trigger counts as pressed half way down). A d-pad direction bound to a
+  trigger counts as pressed halfway down). A d-pad direction bound to a
   command stops moving the view, and a trigger bound to one stops moving
   the throttle; the ones left unbound work as before. The controls file
   keeps them; the original and older rebuilds read a right trigger
@@ -481,6 +501,8 @@ These change how the game talks to the computer, not how it plays.
 - RAW MOUSE, on the Game Options screen under MOUSE SENSITIVITY and on to start on Windows and Linux (off on the Mac): the mouse moves the view by its own movement, the same distance for the same hand movement however fast, as the original read it through DirectInput. Before, the system's pointer acceleration came along (slow movements shrank, fast ones grew), on the Mac whatever its settings. Off gives the system's pointer speed, as 1.1.0 to 1.2.1 did (issue #15). It was on the UPGRADES page, and on for the Mac too, up to 1.5.1; a Magic Mouse was several times too fast with it. What you set stays as you set it.
 - RAW MOUSE is switched off once on the Mac with this update: earlier versions saved it on for most Mac players who never chose it. After that, your own choice is kept. Windows and Linux keep the setting they had.
 - PRECISE MOUSE, on the UPGRADES page and off to start: the mouse moves the aim exactly as far as you move it: no rounding to whole pixels, no smoothing. Off, the mouse aims as in the original: its motion is counted in whole pixels, and the torso's twist and pitch and the free look ease toward it. A stick, a held twist or pitch key and the pointer's free look are as before. It is your own setting in a network game, not the host's (issue #10).
+- GYRO AIM, on the UPGRADES page and off to start: with a controller that has a motion sensor (a Switch Pro Controller, a DualShock 4 or DualSense), turning or tilting the controller turns the torso by the same amount, on top of the sticks, the mouse and the keys. GYRO SPEED under it scales the turn (1X: turn the controller 10 degrees and the torso turns 10). The controller can lie still for a second now and then to keep the aim from drifting, and the center torso key still centers it. It is your own setting in a network game, not the host's (`gyroaim=1` and `gyrospeed=` in mw3.cfg, `--gyro-aim`).
+- GYRO PAUSE, a new command on the controls screen (Cockpit, unbound to start): hold it and moving the controller doesn't aim, so you can bring your hands back to a comfortable place and carry on from where the torso is. GYRO AIM can also be set to WHILE HELD, so the controller aims only while that button is held. Saved controls and key setups from before keep every binding as it was.
 - The mouse wheel scrolls the menus' lists: over a list (the Mech Lab's, the pilots, the saved games, the multiplayer lobby's) a notch does what a click on its up or down arrow does, and on the controls screen it steps through the commands as NEXT and PREV do. The original's menus ignored the wheel (issue #20). Always on (since 1.8.3; it was under SMALL FIXES). Only the list under the pointer moves: on the salvage screen a notch after moving an item scrolled both lists until the pointer had crossed the other one (since 1.8.5).
 - Moving the mouse slowly moves the reticle. With MOUSE SENSITIVITY below its middle, a slow mouse could cross the whole pad and the aim never moved, then jumped when moved fast: each frame's small motion was rounded down to nothing. The part rounded off is now kept for the next frame.
 - In a window, the menus leave the mouse free: the menu cursor follows the system's, and the mouse can leave the window (to resize it, or to use another program).
@@ -688,6 +710,7 @@ These change how the game talks to the computer, not how it plays.
 - **A gamepad that rumbles answers again after the window loses the focus, and when the game starts without it** (issue #16; FIX (A)). A DualSense or an XInput pad is taken as a force-feedback stick, which DirectInput gives the game only while its window is in front. When the window was not in front at the start (the Mac's full screen coming up, a launcher handing over) or lost the focus later, the pad stayed dead for the rest of the run: it still rumbled, but no button or stick reached the game or the controls screen. It is now taken again as soon as the window is in front.
 - **A mission's load asks far less of the graphics driver at once** (issue #7). Each of its hundreds of textures was sent to the graphics card on its own; on NVIDIA's Linux driver the game appears to have run out of open files that way and crashed as a mission started. They are sent 64 at a time now, and the game may keep more files open.
 - **The picture behind a mission's fade, the pause menu and pop-ups no longer risks a crash on some Linux graphics drivers** (issue #7, ours). The game reads the last frame back from the graphics card for these; when the driver would not give it, the game crashed at a mission's start or in the mech lab. It now goes on without that picture and says why in mw3.log.
+- **When the graphics driver stops responding, the game closes with a message instead of crashing** (issue #25, ours). If the graphics card's driver gives up mid-mission (on Windows, Direct3D 12 drops the device), the graphics library the game uses crashed on its next step. The game now notices, stops drawing, says that the graphics driver stopped responding and why in mw3.log, and closes as its close button does.
 
 ## Test tools, not in play
 

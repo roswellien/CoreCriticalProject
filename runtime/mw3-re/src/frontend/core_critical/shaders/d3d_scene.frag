@@ -34,8 +34,10 @@ layout(push_constant) uniform Push {
 // The scene depth copied before effect sprites, at the render size.
 layout(set=1,binding=0) uniform sampler2D softEdgeDepth;
 // The scene colour copied before the world rain's cockpit glass and wet
-// screen pass (#997); for the effects reflection pass, the scene after every
-// effect, with the scene just after the wet pass in effectsColor.
+// screen pass (#997); for the effects reflection pass (#1074), sceneColor
+// holds the current displayed scene and effectsColor holds the isolated
+// emission/depth source mask (RGB premultiplied emission, A zero for Light
+// or log-encoded view-space depth for Fire).
 layout(set=1,binding=1) uniform sampler2D sceneColor;
 layout(set=1,binding=2) uniform sampler2D effectsColor;
 #else
@@ -177,18 +179,56 @@ vec2 wetRipples(vec2 p, float time, float rain) {
         }
     return slope * 0.35;
 }
-// The effects reflection pass (u 200 and up) reflects only the light the
-// effects added (weapons fire, explosions, flames, lightning): the scene after
-// them less the scene before them, never darker (smoke is left out). The
-// falling rain is drawn in between too, but faintly: light below a threshold
-// is dropped so the water does not mirror every rain streak.
+// The effects reflection pass (u 200 and up) reads the isolated source mask
+// captured in effectsColor (#1074): RGB holds premultiplied emission from
+// eligible combat lights and fires (never rain or smoke), and A is 0 for
+// Light sources (full reach) or a positive log-encoded view-space Z for Fire
+// sources (faded by 3D distance to the puddle and rejected when off the
+// reflected ray). texelFetch avoids linear filtering mixing Light/empty alpha
+// with Fire depth.
 bool wetEffects = false;
-const float kEffectsThreshold = 0.25;
+vec3 wetReceiverP = vec3(0.0);
+vec3 wetReceiverR = vec3(0.0, 0.0, 1.0);
+const float kFireDepthMin = 1.0;
+const float kFireDepthMax = 4096.0;
+const float kFireAlphaMin = 1.0 / 255.0;
+const float kFireFadeNear = 28.0;
+const float kFireFadeFar = 80.0;
+float encodeFireDepth(float z) {
+    float t = clamp(log2(clamp(z, kFireDepthMin, kFireDepthMax)) / log2(kFireDepthMax), 0.0, 1.0);
+    return mix(kFireAlphaMin, 1.0, t);
+}
+float decodeFireDepth(float encoded) {
+    float t = clamp((encoded - kFireAlphaMin) / (1.0 - kFireAlphaMin), 0.0, 1.0);
+    return exp2(t * log2(kFireDepthMax));
+}
+vec3 wetSampleEffects(vec2 at, bool allowFire) {
+    ivec2 size = textureSize(effectsColor, 0);
+    ivec2 coord = clamp(ivec2(at * vec2(size)), ivec2(0), size - 1);
+    vec4 mask = texelFetch(effectsColor, coord, 0);
+    if (max(mask.r, max(mask.g, mask.b)) <= 0.0) return vec3(0.0);
+    if (mask.a < 0.5 / 255.0) return mask.rgb;
+    if (!allowFire) return vec3(0.0);
+    float fireZ = decodeFireDepth(mask.a);
+    vec3 sourcePos = wetViewPoint(vec2(coord) + 0.5, fireZ);
+    vec3 toSource = sourcePos - wetReceiverP;
+    float dist = length(toSource);
+    float distanceFade = 1.0 - smoothstep(kFireFadeNear, kFireFadeFar, dist);
+    if (distanceFade <= 0.0) return vec3(0.0);
+    float proj = dot(toSource, wetReceiverR);
+    if (proj <= 0.0) return vec3(0.0);
+    float perpDist = length(toSource - wetReceiverR * proj);
+    float tolerance = max(3.0, 0.25 * proj);
+    float rayMatch = 1.0 - smoothstep(tolerance * 0.5, tolerance, perpDist);
+    return mask.rgb * (distanceFade * rayMatch);
+}
 vec3 wetSample(vec2 at) {
-    vec3 now = textureLod(sceneColor, at, 0.0).rgb;
-    if (!wetEffects) return now;
-    vec3 added = max(now - textureLod(effectsColor, at, 0.0).rgb, vec3(0.0));
-    return max(added - kEffectsThreshold, vec3(0.0)) / (1.0 - kEffectsThreshold);
+    if (!wetEffects) return textureLod(sceneColor, at, 0.0).rgb;
+    return wetSampleEffects(at, true);
+}
+vec3 wetSampleSky(vec2 at) {
+    if (!wetEffects) return textureLod(sceneColor, at, 0.0).rgb;
+    return wetSampleEffects(at, false);
 }
 // The sky's colour as the screen shows it: the average of a few points in
 // the upper part of the screen that see the sky (no surface there), for a
@@ -200,7 +240,7 @@ vec3 wetSkyColour(vec2 screen, vec3 fallback) {
         for (int x = 0; x < 5; ++x) {
             vec2 pixel = screen * vec2((float(x) + 0.5) / 5.0, 0.06 + 0.12 * float(y));
             if (wetSceneZ(pixel) <= 0.0) {
-                total += wetSample(pixel / screen);
+                total += wetSampleSky(pixel / screen);
                 found += 1.0;
             }
         }
@@ -314,6 +354,8 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     }
     vec3 V = normalize(P);
     vec3 R = reflect(V, nReflect);
+    wetReceiverP = P;
+    wetReceiverR = R;
     // Trace the reflected ray through the depth copy.
     vec3 hitColour = vec3(0.0);
     float hit = 0.0;
@@ -365,7 +407,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         if (R.z > 0.05) {
             vec2 towards = clamp(wetPixelOf(R.xy / R.z), vec2(0.5), screen - 0.5);
             if (wetSceneZ(towards) <= 0.0 || wetSceneZ(towards) > 150.0)
-                skyColour = wetSample(towards / screen);
+                skyColour = wetSampleSky(towards / screen);
         }
     }
     float NoV = clamp(dot(nReflect, -V), 0.0, 1.0);
@@ -429,9 +471,11 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         // mirrored inside its own flames.
         float covered = 0.0;
         {
+            ivec2 maskSize = textureSize(effectsColor, 0);
             const vec2 near4[5] = vec2[](vec2(0.0), vec2(3.0, 0.0), vec2(-3.0, 0.0), vec2(0.0, 3.0), vec2(0.0, -3.0));
             for (int k = 0; k < 5; ++k) {
-                vec3 over = wetSample((here + near4[k] * screen.y / 1440.0) / screen);
+                ivec2 coord = clamp(ivec2(here + near4[k] * screen.y / 1440.0), ivec2(0), maskSize - 1);
+                vec3 over = texelFetch(effectsColor, coord, 0).rgb;
                 covered = max(covered, max(over.r, max(over.g, over.b)));
             }
         }
@@ -903,4 +947,21 @@ void main() {
     vec4 visibility = radialVisibility(radialEye, ivec2(gl_FragCoord.xy), draw.mode.x);
     shadeScene();
     result.rgb = mix(visibility.rgb, result.rgb, visibility.a);
+#ifdef MW34_SOFT_EDGES
+    // Isolated wet effects reflection source mask replay (#1074):
+    // softEdge.w < -0.5 selects the replay branch (-1 Light, -2 Fire). Blend is
+    // disabled so we emit premultiplied RGB and discard effectively dark pixels
+    // to avoid overwriting brighter overlapping sources.
+    if (draw.softEdge.w < -0.5) {
+        vec3 emission = draw.wetCamera1.x > 0.5 ? result.rgb : result.rgb * clamp(result.a, 0.0, 1.0);
+        emission = max(emission, vec3(0.0));
+        if (max(emission.r, max(emission.g, emission.b)) < 0.01) discard;
+        if (draw.softEdge.w < -1.5) {
+            if (!(draw.softEdge.x > 0.0 && gl_FragCoord.z > 0.0)) discard;
+            result = vec4(emission, encodeFireDepth(draw.softEdge.x / gl_FragCoord.z));
+        } else {
+            result = vec4(emission, 0.0);
+        }
+    }
+#endif
 }

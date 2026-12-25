@@ -15,6 +15,9 @@ namespace sdlfe {
 constexpr uint32_t kDedicatedCapabilityMagic = 0x44454431u;  // "DED1"
 constexpr uint32_t kDedicatedProtocolVersion = 1u;
 constexpr uint32_t kDedicatedBaseProtocol = 2u;
+constexpr uint8_t kDedicatedMatchQueryVersion = 1u;
+constexpr uint8_t kDedicatedMatchProtocolVersion = 1u;
+constexpr uint8_t kDedicatedRoundProtocolVersion = 2u;  // match protocol with round messages
 constexpr uint32_t kDedicatedMaxPlayers = 64u;
 constexpr size_t kDedicatedMaxPendingPeers = 32u;
 constexpr size_t kDedicatedNameMax = 63u;
@@ -75,6 +78,23 @@ class DedicatedSession {
   // Removes a disconnected peer; returns its admitted player id, or 0 if pending.
   uint32_t on_disconnect(void* peer);
 
+  // Validates and consumes the single post-admission match availability query
+  // for an admitted peer on this connection, and records the match protocol
+  // both sides agreed on (0: none).
+  bool on_match_query(void* peer, uint8_t agreed_protocol);
+
+  // Whether every admitted pilot agreed to round messages (true when empty).
+  bool all_members_support_rounds() const;
+  // Whether any connected pilot still has to answer the last load it was sent.
+  bool load_result_owed() const;
+  // Marks both named pilots as owing a result for this load. Changes nothing
+  // and returns false unless both can take it.
+  bool begin_round_load(const znet::DedicatedRoundLoad& load);
+  // Consumes the one result a peer owes for exactly this generation.
+  bool accept_load_result(void* peer, uint64_t generation);
+  // The connected peers that were sent this generation's load.
+  std::vector<void*> round_peers(uint64_t generation) const;
+
   // Removes and returns pending peers whose connection age reached pending_timeout_ms_.
   std::vector<void*> collect_expired_pending(uint32_t now_ms);
 
@@ -95,6 +115,10 @@ class DedicatedSession {
     PeerStage stage = PeerStage::kConnected;
     uint32_t connected_at_ms = 0;
     uint32_t player_id = 0;
+    bool match_query_answered = false;
+    uint8_t match_protocol = 0;
+    uint64_t round_generation = 0;  // the last load sent to this peer
+    bool load_result_owed = false;
   };
 
   uint32_t allocate_id();

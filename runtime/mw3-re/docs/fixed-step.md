@@ -303,6 +303,42 @@ stop on their step count (`pump.stop`), the pump's pass limit only a ceiling.
 `MW3_VARIABLE_STEP=1` runs the whole test program with one step per drawn frame,
 as `--variable-step` does.
 
+## Taken from upstream's fixed clock (#766)
+
+The upstream rebuild (mech3-re) added its own fixed clock (`src/upgrades/clock`,
+its docs/fixed-clock.md). This step stays the one clock; upstream's runtime path
+is compiled but forced off while it runs (`zfix::core_critical_fixed_step()`,
+cleared only by `--variable-step`), so later pulls still merge. What was better
+in his was moved into this one:
+
+- **Owed time in whole units.** `FixedStep` counts owed time as an integer of
+  nanoseconds x 30, so one step is exactly 10^9 units and no float rounding
+  can gain or lose a step over a long run. A frame clock that has whole
+  nanoseconds (ztimer's `raw_ns`) feeds them straight in (`feed_ns`); a
+  seconds value carries its leftover fraction. The stall cap (0.125 s a pass)
+  was the same in both, so it stays.
+- **Step hooks and `--pin-start`.** Each step calls fclock's `step_hook` and
+  `step_end_hook` and counts `fclock::state().steps`, so `--step-state N` (a
+  state dump with a hash after N steps) and `--fight-report` run on this step.
+  `--pin-start` also sets `frames().step` and restarts our step totals.
+- **Aim preview (BT-50).** In a blended draw, what the mouse has moved since
+  the last step is drawn as the next step will take it: the reticle in mouse
+  mode 2, and the torso and cockpit camera in modes 0 and 3 with PRECISE
+  MOUSE. The torso node and camera are changed through `interp::hold` and
+  `interp::held`, so `restore` puts the step's own transforms back after the
+  draw; the motion stays in the input for the next step, so no step's result
+  changes. Off with `--no-aim-preview`.
+- **Per-second fixes.** `zfix::step_fixes()` holds under this step, so the
+  FIX (B) forms (lava heat, puff drag, turret turns by clock) apply; skis use
+  FIX (B) on the exact step and the capped catch-up under `--variable-step`.
+
+Kept from ours over his: the quaternion slerp and camera blend in
+`interp`, the cameras' prepare per step, `settle_world_caches`, the tint hold,
+`DrawnFrameInput`, the reshown-nodes fix (#954) and the zoom window's blend.
+His tests `sdl_program_fixed_clock_same_state_at_any_rate` (c1m1, 600 steps at
+`--frame-ms` 67/33/17/7, same hash; `--variable-step` as the control) and
+`sdl_program_aim_preview_never_changes_the_step` run on this step.
+
 ## Switches
 
 - `--variable-step`: one simulation step per drawn frame with the frame's own

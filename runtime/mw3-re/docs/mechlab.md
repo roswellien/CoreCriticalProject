@@ -839,6 +839,29 @@ covers both ends the lead asked for: a front at 0 stepped down, a rear
 and a front at the most with the other side empty and with some, and
 REMOVE with no armour on the loadout. lab_screen 80/80 identical. Breaks 28 of 28 caught (13 on REMOVE, 3 on DISTRIBUTE, 12 on the step; a section set so none are left (A mode 3) was added to catch the last two).
 
+### Dragging a number (ours, LAB DRAG, BT-60, issue #24)
+
+The lab's number controls that take clicks are the armour page's eleven ARMOR_TOGGLEs (a cycle button whose arrows
+press `LabArmorToggle::step`, 0x004509b0, which holds the section's most, the points left and the torsos' pair). The
+engine's FASTER / SLOWER are buttons of their own, and the salvage screen's ammo moves by whole stocks, so neither is
+a number control here.
+
+The Upgrades page's LAB DRAG row (off by default; mw3.cfg `labdrag=0/1`, `--lab-drag`, `--no-lab-drag`;
+`zfix::options().lab_drag`, read with `zfix::lab_drag_on()`, so never on the probes' path; local like PRECISE MOUSE,
+`src/upgrades/lab/`):
+
+- A press on the number itself (not on an arrow, and only while the arrows are on: the lab is editable) and a sideways
+  drag step it, one `step(+1)` (right) or `step(-1)` (left) for each 4 pixels, the remainder kept. Each step is the
+  arrow's own, so the limits hold: down at 0, up at the section's most, the points left, the rear torso's share.
+  The screen is told (`notify`) as a click tells it; a release after a drag is not a click.
+- The mouse wheel over the number steps it, a notch up as the right arrow, down as the left, read every frame so a
+  turn made elsewhere is not taken when the pointer comes over (the lists' wheel, platform/list_wheel.h).
+- Off, nothing here runs: a press and a release on the arrows are the original's.
+
+Tests: `lab_drag_counts_steps_and_notches` (the counting), and `campaign_menus_to_c1m1_through_the_briefing_headless`'s lab
+stage (the real lab: off, nothing moves; on, a 13 px drag left is 3 steps, 11 px right is 2, wheel notches +1 and -1, far
+left stops at 0, far right at the most or the points left, a click that does not move is left to the arrows).
+
 ## 3. What the rest of the game needs from it
 
 - **The briefing**: MECHLAB opens it on the lab store (0x00408b40); after

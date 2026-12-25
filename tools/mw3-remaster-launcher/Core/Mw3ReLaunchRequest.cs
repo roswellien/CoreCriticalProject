@@ -64,6 +64,13 @@ public sealed record Mw3RePreviewOptions
     /// never handed a flag it would reject; the runtime's own default is on.
     /// </summary>
     public bool? MissileExhaust { get; init; }
+    public bool EnhancedExplosions { get; init; }
+    public bool SupportsEnhancedExplosions { get; init; }
+    public string? BlastSheets { get; init; }
+    public bool WorldRain { get; init; }
+    public bool SupportsWorldRain { get; init; }
+    public bool CanopyDrops { get; init; }
+    public bool SupportsCanopyDrops { get; init; }
 }
 
 /// <summary>Project an integrity snapshot into wire data; only Python translates it into argv.</summary>
@@ -180,6 +187,24 @@ public static class Mw3ReLaunchRequest
             ((JsonObject)request["preview"]!)["mech_normal_maps"] = preview.MechNormalMaps;
         if (preview.MissileExhaust is bool missileExhaust)
             ((JsonObject)request["preview"]!)["missile_exhaust"] = missileExhaust;
+        var previewNode = (JsonObject)request["preview"]!;
+        if (preview.EnhancedExplosions || preview.SupportsEnhancedExplosions || preview.BlastSheets is not null)
+        {
+            previewNode["enhanced_explosions"] = preview.EnhancedExplosions;
+            previewNode["supports_enhanced_explosions"] = preview.SupportsEnhancedExplosions;
+            if (preview.BlastSheets is not null)
+                previewNode["blast_sheets"] = preview.BlastSheets;
+        }
+        if (preview.WorldRain || preview.SupportsWorldRain)
+        {
+            previewNode["world_rain"] = preview.WorldRain;
+            previewNode["supports_world_rain"] = preview.SupportsWorldRain;
+        }
+        if (preview.CanopyDrops || preview.SupportsCanopyDrops)
+        {
+            previewNode["canopy_drops"] = preview.CanopyDrops;
+            previewNode["supports_canopy_drops"] = preview.SupportsCanopyDrops;
+        }
         var visuals = BuildVisuals(options);
         if (visuals != null) request["visuals"] = visuals;
         return GameRunner.SerializeLaunchProfile(request);

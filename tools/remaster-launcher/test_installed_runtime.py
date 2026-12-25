@@ -274,6 +274,98 @@ class InstalledPreparationTests(unittest.TestCase):
                 self.assertEqual(descriptor["files"][relative], expected_pin)
                 self.assertIn(relative, descriptor["dependencies"])
 
+    def test_weather_capabilities_require_parser_renderer_and_executable_support(self):
+        import stage_mw3_re_runtime as producer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            both_exe = root / "mw3-weather.exe"
+            both_exe.write_bytes(b"MZ\0--cc-world-rain\0--cc-canopy-drops\0")
+            rain_only_exe = root / "mw3-rain-only.exe"
+            rain_only_exe.write_bytes(b"MZ\0--cc-world-rain\0")
+            canopy_only_exe = root / "mw3-canopy-only.exe"
+            canopy_only_exe.write_bytes(b"MZ\0--cc-canopy-drops\0")
+            older_exe = root / "mw3-old.exe"
+            older_exe.write_bytes(b"MZ\0--cc-missile-exhaust\0")
+
+            repo = Path(__file__).resolve().parents[2]
+            # Without an executable, weather capabilities are never declared.
+            no_exe_caps = producer._source_capabilities(repo)
+            self.assertNotIn(("world-rain", (1,)), no_exe_caps)
+            self.assertNotIn(("canopy-drops", (1,)), no_exe_caps)
+
+            # Supported executable against current source declares both v1 capabilities.
+            full_caps = producer._source_capabilities(repo, executable=both_exe)
+            self.assertIn(("world-rain", (1,)), full_caps)
+            self.assertIn(("canopy-drops", (1,)), full_caps)
+
+            # Partial executable support declares only the supported capability.
+            rain_caps = producer._source_capabilities(repo, executable=rain_only_exe)
+            self.assertIn(("world-rain", (1,)), rain_caps)
+            self.assertNotIn(("canopy-drops", (1,)), rain_caps)
+
+            canopy_caps = producer._source_capabilities(repo, executable=canopy_only_exe)
+            self.assertNotIn(("world-rain", (1,)), canopy_caps)
+            self.assertIn(("canopy-drops", (1,)), canopy_caps)
+
+            old_caps = producer._source_capabilities(repo, executable=older_exe)
+            self.assertNotIn(("world-rain", (1,)), old_caps)
+            self.assertNotIn(("canopy-drops", (1,)), old_caps)
+
+            # Removing any single parser or renderer marker drops only that capability.
+            fake = root / "fake-weather-source"
+            source_files = {
+                "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp": (
+                    '"--cc-world-rain"\n'
+                    "a.cc_assets.world_rain =\n"
+                    '"--cc-canopy-drops"\n'
+                    "a.cc_assets.canopy_drops =\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp": (
+                    "config.world_rain = assets.world_rain_explicit && assets.world_rain;\n"
+                    "config.canopy_drops = config.world_rain && assets.canopy_drops;\n"
+                ),
+            }
+            for relative, text in source_files.items():
+                path = fake / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            self.assertIn(("world-rain", (1,)),
+                          producer._source_capabilities(fake, executable=both_exe))
+            self.assertIn(("canopy-drops", (1,)),
+                          producer._source_capabilities(fake, executable=both_exe))
+
+            rain_markers = (
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", '"--cc-world-rain"'),
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", "a.cc_assets.world_rain ="),
+                ("runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp",
+                 "config.world_rain = assets.world_rain_explicit && assets.world_rain;"),
+            )
+            for relative, marker in rain_markers:
+                path = fake / relative
+                with self.subTest(capability="world-rain", file=relative, missing=marker):
+                    path.write_text(source_files[relative].replace(marker, ""), encoding="utf-8")
+                    caps = producer._source_capabilities(fake, executable=both_exe)
+                    self.assertNotIn(("world-rain", (1,)), caps)
+                    self.assertIn(("canopy-drops", (1,)), caps)
+                    path.write_text(source_files[relative], encoding="utf-8")
+
+            canopy_markers = (
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", '"--cc-canopy-drops"'),
+                ("runtime/mw3-re/src/frontend/sdl/mw3_main.cpp", "a.cc_assets.canopy_drops ="),
+                ("runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp",
+                 "config.canopy_drops = config.world_rain && assets.canopy_drops;"),
+            )
+            for relative, marker in canopy_markers:
+                path = fake / relative
+                with self.subTest(capability="canopy-drops", file=relative, missing=marker):
+                    path.write_text(source_files[relative].replace(marker, ""), encoding="utf-8")
+                    caps = producer._source_capabilities(fake, executable=both_exe)
+                    self.assertIn(("world-rain", (1,)), caps)
+                    self.assertNotIn(("canopy-drops", (1,)), caps)
+                    path.write_text(source_files[relative], encoding="utf-8")
+
     def test_vendored_components_match_the_source_tree(self):
         import stage_mw3_re_runtime as producer
 
@@ -304,14 +396,14 @@ class InstalledPreparationTests(unittest.TestCase):
                 "third_party/stb/stb_image.h": "/* stb_image - v2.34 - public domain\n",
             }
             for relative, text in kit_files.items():
-                path = copy / "extern/re-setup-kit" / relative
+                path = copy / "extern/re-kit" / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
 
             components = producer._vendored_components(copy)
             names = [name for name, _, _ in components]
             # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
-            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
+            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-kit", "miniz",
                                      "monocypher", "stb", "saira-condensed"])
             for name, _, files in components:
                 for path in files.values():
@@ -319,10 +411,10 @@ class InstalledPreparationTests(unittest.TestCase):
                         self.assertTrue(path.is_file())
             # miniz moved into the setup kit with the merge; the old copy must not be what gets staged.
             miniz = dict((name, files) for name, _, files in components)["miniz"]
-            self.assertIn("extern/re-setup-kit", miniz["LICENSE"].as_posix())
+            self.assertIn("extern/re-kit", miniz["LICENSE"].as_posix())
 
             # A different stb_truetype than the pinned one is refused.
-            header = copy / "extern/re-setup-kit/third_party/stb/stb_truetype.h"
+            header = copy / "extern/re-kit/third_party/stb/stb_truetype.h"
             header.write_text("// stb_truetype.h - v1.29 - public domain\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unexpected vendored static component version"):
                 producer._vendored_components(copy)

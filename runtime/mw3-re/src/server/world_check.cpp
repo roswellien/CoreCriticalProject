@@ -1,0 +1,522 @@
+#include "server/world_check.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <ostream>
+#include <string>
+#include <string_view>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "frontend/sdl/net_enet.h"
+#include "mech3/mp_stock.h"
+#include "server/preflight.h"
+
+namespace mw3server {
+namespace {
+
+void emit_line(std::ostream& out, std::string_view line) {
+  out << line << "\n" << std::flush;
+}
+
+const char* abort_reason_text(HostResult result) {
+  switch (result) {
+    case HostResult::kAbortedRosterChanged:
+      return "roster_changed";
+    case HostResult::kLoadDeadlineExpired:
+      return "deadline_expired";
+    case HostResult::kAbortedSessionLost:
+    case HostResult::kRosterEnumerationFailed:
+      return "session_lost";
+    default:
+      return "aborted";
+  }
+}
+
+znet::DedicatedRoundEnd abort_round_end(HostResult result) {
+  switch (result) {
+    case HostResult::kAbortedRosterChanged:
+      return znet::DedicatedRoundEnd::kPilotLeft;
+    case HostResult::kLoadDeadlineExpired:
+      return znet::DedicatedRoundEnd::kDeadline;
+    default:
+      return znet::DedicatedRoundEnd::kServerWorldFailed;
+  }
+}
+
+const char* reject_reason_text(HostResult result) {
+  switch (result) {
+    case HostResult::kInvalidPhase:
+      return "busy";
+    case HostResult::kInvalidRoster:
+      return "invalid_roster";
+    case HostResult::kInvalidSlotCount:
+      return "invalid_slot_count";
+    case HostResult::kNotDedicatedSession:
+      return "not_dedicated";
+    case HostResult::kRosterEnumerationFailed:
+      return "roster_error";
+    case HostResult::kGenerationExhausted:
+      return "generation_exhausted";
+    default:
+      return "rejected";
+  }
+}
+
+std::string format_ready_line(const WorldReadyReply& reply) {
+  char buffer[256] = {};
+  std::snprintf(buffer, sizeof(buffer),
+                "World Ready %llu %u %.6f %.6f %.6f %u %.6f %.6f %.6f",
+                static_cast<unsigned long long>(reply.generation),
+                static_cast<unsigned>(reply.pilots[0].pilot_id),
+                static_cast<double>(reply.pilots[0].spawn_position[0]),
+                static_cast<double>(reply.pilots[0].spawn_position[1]),
+                static_cast<double>(reply.pilots[0].spawn_position[2]),
+                static_cast<unsigned>(reply.pilots[1].pilot_id),
+                static_cast<double>(reply.pilots[1].spawn_position[0]),
+                static_cast<double>(reply.pilots[1].spawn_position[1]),
+                static_cast<double>(reply.pilots[1].spawn_position[2]));
+  return std::string(buffer);
+}
+
+}  // namespace
+
+bool PipeCommandReader::init(std::string* error) {
+#if defined(_WIN32)
+  const HANDLE stdin_handle = ::GetStdHandle(STD_INPUT_HANDLE);
+  if (stdin_handle == nullptr || stdin_handle == INVALID_HANDLE_VALUE ||
+      ::GetFileType(stdin_handle) != FILE_TYPE_PIPE) {
+    if (error != nullptr) {
+      *error = "--world-check requires a redirected pipe on stdin";
+    }
+    return false;
+  }
+#else
+  struct stat st {};
+  if (::fstat(STDIN_FILENO, &st) != 0 || !S_ISFIFO(st.st_mode)) {
+    if (error != nullptr) {
+      *error = "--world-check requires a redirected pipe on stdin";
+    }
+    return false;
+  }
+  const int flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
+  if (flags < 0 || ::fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) != 0) {
+    if (error != nullptr) {
+      *error = "Failed to configure nonblocking stdin pipe";
+    }
+    return false;
+  }
+#endif
+  initialized_ = true;
+  return true;
+}
+
+void PipeCommandReader::begin_tick() {
+  tick_bytes_read_ = 0;
+}
+
+bool PipeCommandReader::refill_buffer() {
+  if (!initialized_ || pipe_eof_) {
+    return false;
+  }
+  if (tick_bytes_read_ >= kMaxBytesPerTick) {
+    return false;
+  }
+
+  const size_t budget = kMaxBytesPerTick - tick_bytes_read_;
+  const size_t max_read = std::min(sizeof(pending_), budget);
+  if (max_read == 0) {
+    return false;
+  }
+
+#if defined(_WIN32)
+  const HANDLE stdin_handle = ::GetStdHandle(STD_INPUT_HANDLE);
+  if (stdin_handle == nullptr || stdin_handle == INVALID_HANDLE_VALUE) {
+    pipe_eof_ = true;
+    return false;
+  }
+
+  DWORD available = 0;
+  if (!::PeekNamedPipe(stdin_handle, nullptr, 0, nullptr, &available, nullptr)) {
+    pipe_eof_ = true;
+    return false;
+  }
+  if (available == 0) {
+    return false;
+  }
+
+  const DWORD to_read = static_cast<DWORD>(std::min<size_t>(available, max_read));
+  DWORD actual = 0;
+  if (!::ReadFile(stdin_handle, pending_, to_read, &actual, nullptr) || actual == 0) {
+    pipe_eof_ = true;
+    return false;
+  }
+  pending_pos_ = 0;
+  pending_len_ = static_cast<size_t>(actual);
+  tick_bytes_read_ += pending_len_;
+  return true;
+#else
+  const ssize_t n = ::read(STDIN_FILENO, pending_, max_read);
+  if (n > 0) {
+    pending_pos_ = 0;
+    pending_len_ = static_cast<size_t>(n);
+    tick_bytes_read_ += pending_len_;
+    return true;
+  }
+  if (n == 0) {
+    pipe_eof_ = true;
+    return false;
+  }
+  if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+    return false;
+  }
+  pipe_eof_ = true;
+  return false;
+#endif
+}
+
+CommandPollResult PipeCommandReader::poll() {
+  if (eof_) {
+    return CommandPollResult::kEof;
+  }
+
+  for (;;) {
+    while (pending_pos_ < pending_len_) {
+      const char ch = pending_[pending_pos_++];
+      if (ch == '\n') {
+        if (discarding_oversized_) {
+          discarding_oversized_ = false;
+          line_buf_.clear();
+          return CommandPollResult::kInvalid;
+        }
+        if (!line_buf_.empty() && line_buf_.back() == '\r') {
+          line_buf_.pop_back();
+        }
+        CommandPollResult command = CommandPollResult::kInvalid;
+        if (line_buf_ == "load") {
+          command = CommandPollResult::kLoad;
+        } else if (line_buf_ == "unload") {
+          command = CommandPollResult::kUnload;
+        }
+        line_buf_.clear();
+        return command;
+      }
+
+      if (discarding_oversized_) {
+        continue;
+      }
+
+      if (line_buf_.size() >= kMaxLineBytes) {
+        discarding_oversized_ = true;
+        line_buf_.clear();
+        continue;
+      }
+      line_buf_.push_back(ch);
+    }
+
+    if (pipe_eof_) {
+      line_buf_.clear();
+      discarding_oversized_ = false;
+      eof_ = true;
+      return CommandPollResult::kEof;
+    }
+
+    if (!refill_buffer()) {
+      if (pipe_eof_) {
+        line_buf_.clear();
+        discarding_oversized_ = false;
+        eof_ = true;
+        return CommandPollResult::kEof;
+      }
+      return CommandPollResult::kNone;
+    }
+  }
+}
+
+std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(const std::string& root_dir,
+                                                                   std::string* error) {
+  std::unique_ptr<WorldCheckSupervisor> supervisor(new WorldCheckSupervisor());
+
+  if (!supervisor->command_reader_.init(error)) {
+    return nullptr;
+  }
+
+  const ContentInspectionResult inspection = inspect_stock_content(root_dir);
+  if (!inspection.root_valid || !inspection.complete) {
+    if (error != nullptr) {
+      *error = "Invalid or incomplete stock content root for --world-check";
+    }
+    return nullptr;
+  }
+
+  std::error_code ec;
+  const std::filesystem::path utf8_root = std::filesystem::u8path(root_dir);
+  const std::filesystem::path absolute_root =
+      std::filesystem::absolute(utf8_root, ec).lexically_normal();
+  if (ec || absolute_root.empty() || !absolute_root.is_absolute()) {
+    if (error != nullptr) {
+      *error = "Failed to resolve absolute content root for --world-check";
+    }
+    return nullptr;
+  }
+
+  supervisor->game_root_ = absolute_root;
+  return supervisor;
+}
+
+bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& out) {
+  check_membership(transport, out);
+  check_world(transport, out);
+  take_load_results(transport, out);
+  announce_active_round(transport, out);
+  emit_idle_if_ready(out);
+  return handle_commands(transport, out);
+}
+
+bool WorldCheckSupervisor::is_round_running() const {
+  const Phase phase = round_host_.match().phase();
+  return phase == Phase::kLoading || phase == Phase::kActive;
+}
+
+// Session loss, a roster change or the 60-second loading deadline.
+void WorldCheckSupervisor::check_membership(sdlfe::EnetTransport& transport, std::ostream& out) {
+  const bool was_running = is_round_running();
+  const uint64_t generation = round_host_.match().generation();
+  const HostResult sync_result = round_host_.sync_membership(transport, RoundHost::Clock::now());
+  if (was_running && sync_result != HostResult::kOk) {
+    end_aborted_round(transport, out, generation, sync_result);
+  }
+}
+
+// Polls the supervised child without blocking. It stays loaded once ready, so
+// this also notices a world that dies during an active round.
+void WorldCheckSupervisor::check_world(sdlfe::EnetTransport& transport, std::ostream& out) {
+  const WorldProcessState state = world_process_.poll();
+  const bool has_failed = state == WorldProcessState::kFailed;
+  const bool is_ready = state == WorldProcessState::kReady;
+  if (!has_failed && !is_ready) {
+    return;
+  }
+
+  if (!is_round_running()) {
+    world_process_.cancel();
+    awaiting_idle_ = true;
+    return;
+  }
+
+  const Match& match = round_host_.match();
+  const uint64_t generation = match.generation();
+  if (has_failed) {
+    end_round(transport, out, generation, "Failed", "child_failed",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+    return;
+  }
+  if (match.world_ready()) {
+    return;
+  }
+
+  const WorldReadyReply* reply = world_process_.ready_reply();
+  if (reply == nullptr || reply->generation != generation) {
+    end_round(transport, out, generation, "Failed", "ready_mismatch",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+    return;
+  }
+  const std::array<uint32_t, 2> bound = match.bound_pilots();
+  const bool pilots_match =
+      reply->pilots[0].pilot_id == bound[0] && reply->pilots[1].pilot_id == bound[1];
+  if (!pilots_match) {
+    end_round(transport, out, generation, "Failed", "ready_rejected",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+    return;
+  }
+  const HostResult ready_result =
+      round_host_.mark_world_ready(transport, generation, RoundHost::Clock::now());
+  if (ready_result != HostResult::kOk) {
+    end_aborted_round(transport, out, generation, ready_result);
+    return;
+  }
+  emit_line(out, format_ready_line(*reply));
+}
+
+void WorldCheckSupervisor::take_load_results(sdlfe::EnetTransport& transport, std::ostream& out) {
+  znet::DedicatedLoadResult result;
+  while (transport.receive_load_result(&result)) {
+    // A late result for a round that is over only means that its pilot has
+    // finished loading; the transport has already noted that.
+    const Match& match = round_host_.match();
+    const bool is_current =
+        match.phase() == Phase::kLoading && result.generation == match.generation();
+    if (!is_current) {
+      continue;
+    }
+    if (result.outcome != znet::DedicatedLoadOutcome::kLoaded) {
+      end_round(transport, out, result.generation, "Failed", "client_failed",
+                znet::DedicatedRoundEnd::kPilotLoadFailed);
+      continue;
+    }
+    const HostResult load_result = round_host_.acknowledge_pilot_loaded(
+        transport, result.generation, result.pilot_id, RoundHost::Clock::now());
+    if (load_result != HostResult::kOk) {
+      end_aborted_round(transport, out, result.generation, load_result);
+    }
+  }
+}
+
+void WorldCheckSupervisor::announce_active_round(sdlfe::EnetTransport& transport,
+                                                 std::ostream& out) {
+  const uint64_t generation = round_host_.match().generation();
+  const bool is_newly_active =
+      round_host_.match().phase() == Phase::kActive && generation != announced_generation_;
+  if (!is_newly_active) {
+    return;
+  }
+  announced_generation_ = generation;
+  transport.send_round_active(generation);
+  emit_line(out, "Round Active " + std::to_string(generation));
+}
+
+void WorldCheckSupervisor::end_round(sdlfe::EnetTransport& transport, std::ostream& out,
+                                     uint64_t generation, std::string_view event,
+                                     std::string_view detail, znet::DedicatedRoundEnd reason) {
+  round_host_.cancel_round(generation);  // refused, harmlessly, if RoundHost already aborted it
+  world_process_.cancel();
+  awaiting_idle_ = true;
+  transport.send_round_ended(generation, reason);
+  std::string line = "World ";
+  line.append(event).append(" ").append(std::to_string(generation)).append(" ").append(detail);
+  emit_line(out, line);
+}
+
+void WorldCheckSupervisor::end_aborted_round(sdlfe::EnetTransport& transport, std::ostream& out,
+                                             uint64_t generation, HostResult result) {
+  end_round(transport, out, generation, "Aborted", abort_reason_text(result),
+            abort_round_end(result));
+}
+
+bool WorldCheckSupervisor::handle_commands(sdlfe::EnetTransport& transport, std::ostream& out) {
+  // Drain all complete lines already read. Never let excess commands become
+  // eligible after another service tick changes the roster or reaps a child.
+  // The reader bounds total work even while discarding a multi-tick burst.
+  command_reader_.begin_tick();
+  int handled = 0;
+  for (;;) {
+    const CommandPollResult cmd = command_reader_.poll();
+    if (cmd == CommandPollResult::kNone) {
+      if (command_reader_.budget_exhausted()) {
+        draining_burst_ = true;
+      } else if (draining_burst_) {
+        draining_burst_ = false;
+        emit_line(out, "World Rejected command_limit");
+      }
+      break;
+    }
+    if (cmd == CommandPollResult::kEof) {
+      return false;
+    }
+    if (draining_burst_ || handled >= PipeCommandReader::kMaxCommandsPerTick) {
+      draining_burst_ = true;
+      continue;
+    }
+    ++handled;
+    if (cmd == CommandPollResult::kInvalid) {
+      emit_line(out, "World Rejected invalid_command");
+      continue;
+    }
+    if (cmd == CommandPollResult::kLoad) {
+      handle_load_command(transport, out);
+    } else if (cmd == CommandPollResult::kUnload) {
+      handle_unload_command(transport, out);
+    }
+  }
+
+  return !command_reader_.eof();
+}
+
+void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
+                                               std::ostream& out) {
+  if (world_process_.running() || world_process_.state() != WorldProcessState::kIdle ||
+      awaiting_idle_ || round_host_.match().phase() != Phase::kLobby ||
+      transport.load_result_owed()) {
+    emit_line(out, "World Rejected busy");
+    return;
+  }
+  if (!transport.all_players_support_rounds()) {
+    emit_line(out, "World Rejected client_unsupported");
+    return;
+  }
+
+  const HostResult load_result = round_host_.request_load(transport, RoundHost::Clock::now());
+  if (load_result != HostResult::kOk) {
+    emit_line(out, std::string("World Rejected ") + reject_reason_text(load_result));
+    return;
+  }
+
+  const uint64_t generation = round_host_.match().generation();
+  const std::array<uint32_t, 2> pilots = round_host_.match().bound_pilots();
+  if (!world_process_.start(game_root_, generation, pilots)) {
+    round_host_.fail_loading(generation);
+    world_process_.cancel();
+    emit_line(out, "World Failed " + std::to_string(generation) + " start_failed");
+    emit_line(out, "World Idle");
+    return;
+  }
+
+  awaiting_idle_ = true;
+  emit_line(out, "World Loading " + std::to_string(generation) + " " + std::to_string(pilots[0]) +
+                     " " + std::to_string(pilots[1]));
+
+  znet::DedicatedRoundLoad load;
+  load.generation = generation;
+  load.map_key = static_cast<uint32_t>(mech3::kStockMpMaps[0].world_key);  // kFixedWorldMap
+  load.pilot_ids = pilots;
+  if (!transport.send_round_load(load)) {
+    end_round(transport, out, generation, "Failed", "send_failed",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+  }
+}
+
+void WorldCheckSupervisor::handle_unload_command(sdlfe::EnetTransport& transport,
+                                                 std::ostream& out) {
+  if (!is_round_running()) {
+    emit_line(out, "World Rejected no_round");
+    return;
+  }
+  end_round(transport, out, round_host_.match().generation(), "Ended", "operator",
+            znet::DedicatedRoundEnd::kOperator);
+}
+
+void WorldCheckSupervisor::emit_idle_if_ready(std::ostream& out) {
+  if (awaiting_idle_ && !world_process_.running() &&
+      world_process_.state() == WorldProcessState::kIdle &&
+      round_host_.match().phase() == Phase::kLobby) {
+    awaiting_idle_ = false;
+    emit_line(out, "World Idle");
+  }
+}
+
+void WorldCheckSupervisor::shutdown(sdlfe::EnetTransport& transport) {
+  // Told before the cleanup, which can wait a few seconds for the child.
+  if (is_round_running()) {
+    transport.send_round_ended(round_host_.match().generation(),
+                               znet::DedicatedRoundEnd::kServerStopping);
+  }
+  world_process_.cleanup();
+  round_host_.reset_host();
+  awaiting_idle_ = false;
+}
+
+}  // namespace mw3server

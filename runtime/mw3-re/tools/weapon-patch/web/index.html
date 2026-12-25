@@ -26,7 +26,9 @@
   <p>For MechWarrior 3 1.2 modders. Give it the <code>weapons.json</code> you made with mech3ax's <code>unzbd</code>, and it
     says what's wrong, on which line, and what it does in the game. Add your <code>weapon-rows.txt</code> and the
     <code>Mech3Msg.dll</code> you play with to check your mech-lab rows too, and <code>sounds.zrd.json</code> from the
-    same <code>reader.zbd</code> to check the sound names.</p>
+    same <code>reader.zbd</code> to check the sound names. Every tool on this page also lists what in the files you
+    give it is already changed from the game's own (the 1.0 or 1.2 English release), so you can see your mods before you
+    add to them.</p>
   <div id="weapon-check"><p>This check needs JavaScript.</p></div>
   <h2 class="display" id="world">World files (gamez and anim)</h2>
   <p>Give it the zips <code>unzbd</code> writes for a world's <code>gamez.zbd</code> and <code>anim.zbd</code> (or their folders, or one folder holding
@@ -35,7 +37,105 @@
     every node an animation names is in that world (an anim.zbd beside a world without its nodes crashes the mission as
     it starts), and every animation and model a weapon names is there.</p>
   <div id="gamez-check"><p>This check needs JavaScript.</p></div>
-  <h2 class="display" id="mechs">Mechs, sounds and missions (dfn, sounds.zrd, mechlib, targets, aiv, detail, interp)</h2>
+  <h2 class="display" id="edit">Edit a world's models (own texture, copied weapons, bigger bullets)</h2>
+  <p>Drop in a world's gamez.zbd and pick what you want done, by weapon or node name: no hunting through
+    <code>nodes.json</code> and <code>models.json</code>. You get the edited <code>gamez.zbd</code> back,
+    and a list of everything that was changed, where, and why. It says which of the game's worlds the gamez is from, and names the
+    download after it (<code>c4gamez.zbd</code> for c4's): rename it to <code>gamez.zbd</code> when you put it back in that world's folder. (If you use <code>unzbd</code> and <code>rezbd</code>, the
+    JSON files go in and out too.)</p>
+  <div id="gamez-edit"><p>This tool needs JavaScript.</p></div>
+  <details class="ge-how">
+    <summary>How this works, and what a new texture name needs</summary>
+    <p>Everything runs in your browser; your files aren't uploaded. The edits are made on the JSON files
+      <code>unzbd</code> writes, following the recipes modders have worked out by hand. Nothing shared is ever edited:
+      a texture slot of its own means a new texture entry, a copy of the material and a copy of the model, and only the
+      node you picked points at the copies. When nodes are added, the chain of free node slots in
+      <code>nodes.json</code> is moved past them, so the game doesn't overwrite them. The page then runs the world check
+      above on the result.</p>
+    <p><strong>The texture's picture.</strong> A texture in <code>textures.json</code> is only a name. When a mission
+      loads, the game looks for a picture with that name (without the <code>.tif</code>, capital letters don't matter)
+      in the game's texture files. If no texture file has one, nothing crashes: the game shows a small red and green
+      placeholder square instead. So a new texture name looks right in game only once a picture of that name has been
+      added to a texture file; this tool doesn't add pictures yet, so until then the new name shows the placeholder.</p>
+    <p><strong>Where the .zbd work comes from.</strong> Reading and writing <code>gamez.zbd</code> is done by
+      <a href="https://github.com/TerranMechworks/mech3ax">mech3ax</a>, the MechWarrior 3 modding community's
+      <code>unzbd</code> and <code>rezbd</code>: this page runs mech3ax's own gamez reader and writer, compiled to
+      WebAssembly (<code>mech3ax-gamez.wasm</code>, served with this page), so it unpacks and packs in your browser, and
+      nothing is uploaded. It is built from a copy of mech3ax that also relinks the free node slots when it writes a world
+      (<a href="https://github.com/telltaleatheist/mech3ax/tree/free-chain">source of that copy</a>, commit
+      <code>5ea564c</code>), plus a small wrapper that calls it (in mech3-re, <code>tools/weapon-patch/wasm</code>).
+      mech3ax is under the
+      <a href="https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12">European Union Public Licence 1.2</a>
+      (<a href="mech3ax-LICENSE.txt">its license text, served with this page</a>), and so is that wasm. The edits on this page are made on the JSON between unpacking and packing.</p>
+  </details>
+  <h2 class="display" id="missiles">Your reader.zbd: what's already changed, and shootable missiles</h2>
+  <p>Drop in the game's <code>zbd/reader.zbd</code>, modded or not. First it lists what in it is already changed from
+    the game's own (the 1.0 or 1.2 English release): each file, the weapons and turrets you added or changed, which
+    shots can already be shot down, and which turrets have an up and down limit. Then every weapon that fires a missile
+    is in a table with its <code>FLYOUT_HEALTH</code>: how much damage brings one of its missiles down in flight. Set it,
+    click Download, and you get <code>reader.zbd</code> back with only <code>weapons.zrd</code> changed, and in it only
+    the weapons you changed: every other mod in the file stays as it is. No command line, zip or JSON needed.</p>
+  <div id="missile-edit"><p>This tool needs JavaScript.</p></div>
+  <details class="ge-how">
+    <summary>How this works, and why shots couldn't be shot down before</summary>
+    <p>Everything runs in your browser; your file isn't uploaded. The game can already shoot down a shot in flight: a
+      weapon with <code>FLYOUT_HEALTH</code> gets shots that other shots can hit, and every hit (a laser, a machine gun, a
+      shell, splash) takes its damage off that health; at 0 the shot is destroyed. The game reads that number as a whole
+      number. The one weapon that has it in the game, the turrets' <code>LRM_BG</code>, has it written as
+      <code>1.0</code>, which reads as 1,065,353,216, so those missiles never come down to gunfire (AMS downs them a
+      different way). Written as <code>1</code>, any hit brings one down. This comes from reading the game's code; it
+      hasn't been checked in a played mission yet.</p>
+    <p>"Already changed" compares each file, each weapon and each turret with the game's own by a checksum: this page
+      holds only those checksums, not the game's data. A file from another language's release may show as changed even
+      if you never touched it.</p>
+  </details>
+  <h2 class="display" id="turrets">Edit the turrets (aiTurrets, in reader.zbd)</h2>
+  <p>Drop in the game's <code>zbd/reader.zbd</code> and every turret in it shows in a table: its health, how far it turns
+    side to side (<code>YAW</code>) and how far it aims up and down (<code>PITCH</code>). Change the numbers in the boxes,
+    or empty both of a pair to take that limit away, and click Download: you get <code>reader.zbd</code> back with only
+    the turrets changed, and every other file in it exactly as it was. Each box is checked as you type, with the same
+    rules as the turret check below (a <code>PITCH</code> is two angles from -90 to 90, the lower first). No command line,
+    zip or JSON needed.</p>
+  <div id="turret-edit"><p>This tool needs JavaScript.</p></div>
+  <details class="ge-how">
+    <summary>How this works</summary>
+    <p>Everything runs in your browser; your file isn't uploaded. <code>reader.zbd</code> is a bundle of the game's
+      settings files; the turrets are in the one called <code>aiTurrets.zrd</code>. The page reads the bundle and that file
+      the way mech3ax's <code>unzbd</code> does, changes only the numbers you changed, and writes it back the way
+      <code>rezbd</code> does. If you change nothing, the download is the very same file. A new limit is added to the
+      turret's <code>LIMITS</code> (made if it has none); an emptied pair is taken out. Put the download in the game's
+      <code>zbd</code> folder in place of <code>reader.zbd</code>, and keep the original, renamed, to go back.</p>
+    <p>The original game reads <code>YAW</code> but ignores <code>PITCH</code>: for the up and down limit you need the
+      weapons patch's stand-in <code>IFORCE2.dll</code>, or this rebuild with <code>turretpitch=1</code> in
+      <code>mw3.cfg</code>. The file formats are the ones worked out by
+      <a href="https://github.com/TerranMechworks/mech3ax">mech3ax</a> (European Union Public Licence 1.2).</p>
+  </details>
+  <h2 class="display" id="mechlib">Move a mech's joints and firepoints (mechlib.zbd)</h2>
+  <p>For a mech replacement: drop in the game's <code>zbd/mechlib.zbd</code>, choose a mech, and its model shows as a tree
+    of its nodes, each with its place. Click one (an elbow is the hand's pivot, a knee the calf's, a shoulder the arm's)
+    and move it by an amount or to a place. "With everything under it" moves the node with its model and children;
+    "only the pivot" moves the point it turns about and leaves everything you see where it was. The same move is made in
+    the low-detail model the game shows far off. Download gives <code>mechlib.zbd</code> back with only that mech's
+    models changed.</p>
+  <div id="mechlib-edit"><p>This tool needs JavaScript.</p></div>
+  <details class="ge-how">
+    <summary>What a move does in the game</summary>
+    <p>The walk and the other motions only turn the arms, hands, torso and head, so a moved elbow, shoulder, torso pivot
+      or firepoint is used as it is. A knee bends where you put it: the game measures the thigh and calf from the model
+      when the mech is built and solves the knee each step so the foot lands where the motion puts it. A leg much
+      longer or shorter than before may straighten or fold deeper; the page says so. The motions place the hip and the
+      feet while the mech moves, but the foot's place still sets the calf's length and, sideways, the stance width, and
+      the hip's height sets how deep the mech crouches when its definition gives no crouch height.</p>
+    <p>Firepoints are read from the full model when the mech is built, each in its part's frame, so they stay directly
+      under their part (the page never moves a node to another parent). Shots hit the models you see, as the part that
+      owns them, so where a mech can be hit moves with what you move; a pivot-only move changes neither. The line
+      between front and rear torso hits is centred on the torso's pivot.</p>
+    <p>Nothing in multiplayer compares <code>mechlib.zbd</code>: every player needs the same file, or mechs look and are
+      hit differently on each machine. Everything runs in your browser; the file is read and written with
+      <a href="https://github.com/TerranMechworks/mech3ax">mech3ax</a>'s own code (European Union Public Licence 1.2).
+      The details, with the game's addresses, are in <code>docs/mechlib.md</code>.</p>
+  </details>
+  <h2 class="display" id="mechs">Mechs, sounds and missions (dfn, sounds.zrd, mechlib, targets, aiv, detail, interp, aiTurrets)</h2>
   <p>Give it a mech's <code>dfn_&lt;mech&gt;.zrd.json</code> from <code>reader.zbd</code> and its models from
     <code>mechlib.zbd</code> (<code>mech_&lt;mech&gt;.flt.json</code> and <code>mech_&lt;mech&gt;_1.flt.json</code>),
     <code>sounds.zrd.json</code>, or the whole zips <code>unzbd</code> writes. It reads each field as the game does and
@@ -44,13 +144,22 @@
     <code>targets.zrd.json</code> and <code>aiv.zrd.json</code> (with its <code>reg_*.zrd.json</code> regions and the
     world's <code>metadata.json</code> from <code>anim.zbd</code>), <code>detail.zrd.json</code> and the scripts'
     <code>interp.json</code> are checked too: the targets' animations, the vehicles' settings, orders and radio voices,
-    detail.zrd's conditions and values, and every script command the game would skip. Add the
+    detail.zrd's conditions and values, and every script command the game would skip. In
+    <code>aiTurrets.zrd.json</code> it checks each turret's <code>LIMITS</code>, and a <code>PITCH</code> (two angles
+    from -90 to 90, the lower first). Add the
     <code>Mech3Msg.dll</code> you play with and every message name (<code>MSG_...</code>) in the reader files is checked
     against it: a name the DLL lacks shows in the game as the name itself.</p>
   <div id="mech-check"><p>This check needs JavaScript.</p></div>
 </main>
 <script src="weapon-check.js"></script>
 <script src="gamez-check.js"></script>
+<script src="gamez-zbd.js"></script>
+<script src="gamez-edit.js"></script>
 <script src="mech-check.js"></script>
+<script src="reader-zbd.js"></script>
+<script src="stock-diff.js"></script>
+<script src="turret-edit.js"></script>
+<script src="missile-edit.js"></script>
+<script src="mechlib-edit.js"></script>
 </body>
 </html>

@@ -240,6 +240,74 @@ uint32_t DedicatedSession::on_disconnect(void* peer) {
   return gone_id;
 }
 
+bool DedicatedSession::on_match_query(void* peer, uint8_t agreed_protocol) {
+  if (!active_ || !peer) return false;
+  auto it = peers_.find(peer);
+  if (it == peers_.end() || it->second.stage != PeerStage::kAdmitted) return false;
+  if (it->second.match_query_answered) return false;
+  it->second.match_query_answered = true;
+  it->second.match_protocol = agreed_protocol;
+  return true;
+}
+
+bool DedicatedSession::all_members_support_rounds() const {
+  for (const auto& [peer, state] : peers_) {
+    (void)peer;
+    const bool is_admitted = state.stage == PeerStage::kAdmitted;
+    if (is_admitted && state.match_protocol != kDedicatedRoundProtocolVersion) return false;
+  }
+  return true;
+}
+
+bool DedicatedSession::load_result_owed() const {
+  for (const auto& [peer, state] : peers_) {
+    (void)peer;
+    if (state.load_result_owed) return true;
+  }
+  return false;
+}
+
+bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {
+  if (!active_ || load.generation == 0 || load.pilot_ids[0] == load.pilot_ids[1]) return false;
+
+  std::vector<PeerState*> pilots;
+  for (uint32_t pilot_id : load.pilot_ids) {
+    const auto member = members_.find(pilot_id);
+    if (member == members_.end()) return false;
+    const auto peer = peers_.find(member->second.peer);
+    if (peer == peers_.end()) return false;
+    PeerState& state = peer->second;
+    const bool can_load = state.match_protocol == kDedicatedRoundProtocolVersion &&
+                          !state.load_result_owed && load.generation > state.round_generation;
+    if (!can_load) return false;
+    pilots.push_back(&state);
+  }
+
+  for (PeerState* state : pilots) {
+    state->round_generation = load.generation;
+    state->load_result_owed = true;
+  }
+  return true;
+}
+
+bool DedicatedSession::accept_load_result(void* peer, uint64_t generation) {
+  auto it = peers_.find(peer);
+  if (it == peers_.end()) return false;
+  PeerState& state = it->second;
+  if (!state.load_result_owed || state.round_generation != generation) return false;
+  state.load_result_owed = false;
+  return true;
+}
+
+std::vector<void*> DedicatedSession::round_peers(uint64_t generation) const {
+  std::vector<void*> out;
+  if (generation == 0) return out;
+  for (const auto& [peer, state] : peers_) {
+    if (state.round_generation == generation) out.push_back(peer);
+  }
+  return out;
+}
+
 std::vector<void*> DedicatedSession::collect_expired_pending(uint32_t now_ms) {
   std::vector<void*> expired;
   if (!active_) return expired;

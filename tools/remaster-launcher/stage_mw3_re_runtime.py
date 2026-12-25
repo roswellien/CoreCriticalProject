@@ -550,6 +550,14 @@ def _executable_supports_enhanced_explosions(executable):
             and _file_contains_bytes(executable, b"--cc-blast-sheets"))
 
 
+def _executable_supports_world_rain(executable):
+    return _file_contains_bytes(executable, b"--cc-world-rain")
+
+
+def _executable_supports_canopy_drops(executable):
+    return _file_contains_bytes(executable, b"--cc-canopy-drops")
+
+
 def _source_capabilities(source, *, executable=None, generated_files=()):
     caps = [("controller-profile", (1,))]
     main_source = source / "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp"
@@ -662,6 +670,22 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(blast_sheets, b"kBlastSheets[")
             and _executable_supports_enhanced_explosions(executable)):
         caps.append(("enhanced-explosions", (1,)))
+    # Declare world-rain and canopy-drops v1 independently only when the parser,
+    # renderer bridge wiring and built executable carry each option (#1039, #1049).
+    if (executable is not None
+            and _file_contains_bytes(main_source, b'"--cc-world-rain"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.world_rain =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.world_rain = assets.world_rain_explicit && assets.world_rain;")
+            and _executable_supports_world_rain(executable)):
+        caps.append(("world-rain", (1,)))
+    if (executable is not None
+            and _file_contains_bytes(main_source, b'"--cc-canopy-drops"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.canopy_drops =")
+            and _file_contains_bytes(renderer_source,
+                                     b"config.canopy_drops = config.world_rain && assets.canopy_drops;")
+            and _executable_supports_canopy_drops(executable)):
+        caps.append(("canopy-drops", (1,)))
     return tuple(caps)
 
 
@@ -1197,7 +1221,7 @@ def build_indeo_helper(source, build, vs, environment):
                "/Fo" + str(obj), "/Fe:" + str(output), "/link", "/SUBSYSTEM:WINDOWS",
                "/ENTRY:mainCRTStartup", "/MANIFEST:EMBED", "/MANIFESTINPUT:" +
                str(source / "tools/windows/utf8.manifest"), "vfw32.lib", "msvfw32.lib",
-               "avifil32.lib", "psapi.lib", "user32.lib"]
+               "avifil32.lib", "psapi.lib", "user32.lib", "shell32.lib"]
     build_output = _run(command, helper_environment, build, timeout=180).decode("utf-8", errors="replace")
     version_match = re.search(
         r"Microsoft \(R\) C/C\+\+ Optimizing Compiler Version [^\r\n]+ for x86", build_output)
@@ -1332,11 +1356,11 @@ def _vendored_components(native):
     """Code compiled into mw3.exe from the source tree, each as (name, version, {notice basename: path}).
 
     runtime/mw3-re/third_party (RmlUi among them: mw3 links it for the game's own find screen), and the shared
-    setup kit (extern/re-setup-kit, a submodule) with its own third_party and the launcher font it embeds in
+    setup kit (extern/re-kit, a submodule; upstream renamed it from re-setup-kit) with its own third_party and the launcher font it embeds in
     rekit_sdl. FreeType, which RmlUi draws with, comes from the --freetype prefix (_notice_inputs).
     """
     third_party = native / "third_party"
-    kit = native / "extern/re-setup-kit"
+    kit = native / "extern/re-kit"
     pl_mpeg_commit = "c871f2be022ece7ef4f64230b4fb8e1fb9eb6023"
     components = (
         ("pl_mpeg", pl_mpeg_commit, {"README.md": third_party / "pl_mpeg/README.md"}),
@@ -1345,7 +1369,7 @@ def _vendored_components(native):
         ("imgui", "1.93.0", {"LICENSE.txt": third_party / "imgui/LICENSE.txt"}),
         ("rmlui", "6.3", {"LICENSE.txt": third_party / "rmlui/LICENSE.txt",
                           "containers-LICENSE.txt": third_party / "rmlui/Include/RmlUi/Core/Containers/LICENSE.txt"}),
-        ("re-setup-kit", "observed-source", {"LICENSE": kit / "LICENSE"}),
+        ("re-kit", "observed-source", {"LICENSE": kit / "LICENSE"}),
         ("miniz", "3.0.2", {"LICENSE": kit / "third_party/miniz/LICENSE"}),
         ("monocypher", "4.0.2", {"LICENCE.md": kit / "third_party/monocypher/LICENCE.md"}),
         ("stb", "stb_truetype 1.28, stb_image 2.34", {"LICENSE": kit / "third_party/stb/LICENSE"}),

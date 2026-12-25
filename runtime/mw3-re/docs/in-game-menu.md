@@ -1,6 +1,6 @@
 # The setup menu inside the game
 
-The setup kit's in-game menu (`extern/re-setup-kit`, `rekit/sdl/game_menu.h`; the kit's
+The setup kit's in-game menu (`extern/re-kit`, `rekit/sdl/game_menu.h`; the kit's
 `docs/plan-in-game-menu.md`) wired into MechWarrior 3 (2026-11-27). It is ours: the
 original has nothing like it. The wiring is in `src/frontend/sdl/mw3_main.cpp`
 (`menu_hooks`, `MenuPause`, `menu_pass`); nothing in the ported tree changes.

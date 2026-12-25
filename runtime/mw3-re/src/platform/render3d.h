@@ -398,6 +398,22 @@ class Render3D {
   // queues afterwards (EffectSpriteKind::Rain, u kCanopyFieldU..+1) is drawn
   // with it, refracting the scene drawn before it.
   virtual void canopy_field(const uint8_t* /*rgba*/, int /*width*/, int /*height*/) {}
+  // Ours (#1148): small weather/motion/time/reset payload for GPU-simulated
+  // cockpit glass water. When wants_gpu_canopy_drops() is true, the game side
+  // sends only this payload instead of stepping, rasterizing or uploading
+  // CanopyField on the CPU.
+  struct CanopyUpdate {
+    float dt = 0.0f;           // seconds to advance this update (0 if no step due)
+    float intensity = 0.0f;    // rain hitting the glass (0..1; 0 under cover)
+    float forward = 0.0f;      // mech forward speed (m/s)
+    float turn = 0.0f;         // camera turn rate (rad/s, positive right)
+    float aspect = 2.4f;       // view width / height (sets field height)
+    uint32_t reset = 0;        // nonzero to clear drops and film (mission start / clock rewind)
+    uint32_t seed = 0x9e3779b9U;
+    uint32_t step_index = 0;   // monotonic step counter for deterministic per-step RNG
+  };
+  virtual bool wants_gpu_canopy_drops() const { return false; }
+  virtual void canopy_update(const CanopyUpdate& /*update*/) {}
   // Whether the game should simulate and draw the cockpit glass water at all.
   // Off by default and off unless the launch asks: when off, the canopy field
   // is never stepped, rendered or uploaded and no glass polygon is queued.

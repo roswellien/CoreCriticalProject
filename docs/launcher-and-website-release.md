@@ -33,7 +33,7 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    Stage the MW3-RE runtime directory with
    `tools/remaster-launcher/stage_mw3_re_runtime.py` (its --help lists inputs);
    include its `runtime.json` receipt. The clone needs `git submodule update --init`
-   first (the setup kit in `runtime/mw3-re/extern/re-setup-kit`), and `--freetype`
+   first (the setup kit in `runtime/mw3-re/extern/re-kit`), and `--freetype`
    names a FreeType 2.14.3 install prefix, such as the `deps\ttf` folder that
    `runtime/mw3-re/tools/windows/build_deps_ttf.cmd` builds; `mw3.exe` links it
    statically through RmlUi, and the script ships its notices. The runtime is
@@ -58,8 +58,12 @@ For an MW3-RE runtime-only update with no new launcher or installer:
      --signing-key '<external update-signing PEM>' --key-id '<trusted-key-id>'
    ```
 
-   Keep its output names `<version>.mw3update` and `<version>.zip`. Do not
-   include the original game directory in the output.
+   For MW3-RE schema-2 runtimes, also pass `--minimum-launcher-version 1.0.73`
+   (or newer) and `--stage-plan-tool <path-to-LauncherChecks.exe>`, and reserve
+   a distinct public numeric `<public-version>` that does not collide with any
+   published legacy `/mw3/<version>/` object. Keep its output names
+   `<version>.mw3update` and `<version>.zip`. Do not include the original game
+   directory in the output.
 
 3. **Stage the pinned launcher dependencies.** Run
    `tools/mw3-remaster-launcher/fetch_controller_runtime.ps1`; it downloads and
@@ -185,10 +189,19 @@ For an MW3-RE runtime-only update with no new launcher or installer:
      --trust-file tools/mw3-remaster-launcher/update-trust.json
    ```
 
-   This verifies both signed packages and writes a signed catalog plus
-   `publication.json`; it does not upload. If only the launcher changed, retain
-   the existing runtime version and signed package. Catalogs expire after 30
-   days, so a renewal still needs a new higher catalog sequence.
+   This verifies both signed packages (binding catalog metadata to the exact
+   verified bytes and companion ZIPs, rejecting input drift) and writes a signed
+   catalog plus `publication.json`; it does not upload. When `--runtime` uses
+   `mw3-local-runtime-v1`, `publication.json` targets the legacy playtest route
+   `/channels/playtest/catalog.json` (`online-updates/catalogs/playtest/`). When
+   `--runtime` uses `mw3-re-runtime-v1`, it requires a paired launcher version
+   `>= 1.0.73` meeting `minimum_launcher_version` and targets the separate
+   MW3-RE route `/channels/playtest/mw3-re/catalog.json`
+   (`online-updates/catalogs/playtest/mw3-re/`). Both routes keep
+   `channel: "playtest"` and must use globally increasing catalog sequences
+   across transitions. If only the launcher changed, retain the existing runtime
+   version and signed package. Catalogs expire after 30 days, so a renewal still
+   needs a new higher catalog sequence.
 
 7. **Upload immutable release objects to R2.** The R2 bucket is
    `core-critical-playtests`. The public read-only Worker is
@@ -246,14 +259,20 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    for tag, preview and marker rules.
 
 9. **Promote the signed feed.** With the allowlisted objects verified in
-   step 7, upload the signed catalog first
-   to its sequence archive key
-   `online-updates/catalogs/playtest/<sequence>.json`, then to the live feed
-   object `online-updates/catalogs/playtest/catalog.json`. This live object is
-   the **playtest update feed**. Confirm the prior live catalog has not changed
-   since review before promotion. Read back the live object, verify its hash and
-   signature, then check discovery and download through the public Worker.
-   Retain the prior catalog and publication receipts for rollback evidence.
+   step 7, upload each signed catalog first to its sequence archive key
+   (`online-updates/catalogs/playtest/<sequence>.json` for legacy, or
+   `online-updates/catalogs/playtest/mw3-re/<sequence>.json` for MW3-RE), then
+   to its live feed object (`online-updates/catalogs/playtest/catalog.json` or
+   `online-updates/catalogs/playtest/mw3-re/catalog.json`). Keep the existing
+   playtest announcement feed on the legacy `/channels/playtest/catalog.json`
+   route so older launchers can still self-update. For the initial MW3-RE feed
+   rollout, deploy the updated Worker allowlist and publish/verify the live
+   MW3-RE catalog **before** shipping a compatible launcher release (`>= 1.0.73`)
+   whose `online-updates.json` adds `mw3_re_catalog_url`. Confirm the prior live
+   catalog has not changed since review before promotion. Read back the live
+   object, verify its hash and signature, then check discovery and download
+   through the public Worker. Retain the prior catalog and publication receipts
+   for rollback evidence.
 
    The exact upload/readback and catalog checks are also documented in
    [`tools/update-service/README.md`](../tools/update-service/README.md).

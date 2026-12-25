@@ -20,6 +20,7 @@
 #include "mech3/mech_objective.h"
 #include "mech3/message_panel.h"
 #include "mech3/options.h"
+#include "upgrades/clock/fixed_clock.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -1641,6 +1642,24 @@ void HudReticle::place(float fx, float fy) {
   zoom.follow(get_x(), get_y());
 }
 
+void HudReticle::preview_at(float fx, float fy) {
+  HudHooks& k = *g_hooks;
+  const int32_t hw = k.display_w() / 2, hh = k.display_h() / 2;
+  const int32_t py = crt::msvc_ftol(static_cast<float>(hh) * fy) + hh;
+  const int32_t px = crt::msvc_ftol(static_cast<float>(hw) * fx) + hw;
+  if (!previewed) previewed = true, kept_x = x, kept_y = y;
+  Image::set_pos(px, py);
+  zoom.follow(get_x(), get_y());
+}
+
+void HudReticle::preview_end() {
+  if (!previewed) return;
+  previewed = false;
+  x = kept_x, y = kept_y;
+  dirty();
+  zoom.follow(get_x(), get_y());
+}
+
 // Mech3.exe 1.2 @ 0x00444350: the reticle's point unprojected at the player
 // camera's near and far planes, the segment between queried with the mech
 // left out; the nearest hit counts unless its ground is soil kind 1 (one
@@ -3119,6 +3138,10 @@ void HudReticle::update(float dt) {
   if (!hud_in_steps()) lock_tick(dt);  // ours (#485): else once a step, Hud::lock_step
 }
 
+// Upstream's name for lock_tick (BT-47), kept so its fixed clock code compiles; that clock is
+// forced off while Core Critical's fixed step runs (zfix::fixed_clock_on, #766).
+void HudReticle::step(float dt) { lock_tick(dt); }
+
 void HudReticle::lock_tick(float dt) {
   Hud* h = static_cast<Hud*>(source);
   if (h && h->mech && hud_hooks().mech_dead(h->mech) && h->active == 0) return;
@@ -4286,5 +4309,9 @@ void Hud::draw_photo() {
         draw_primitive_frozen(reticle);
     }
 }
+
+// Upstream's name (BT-47) for the step's play part; Core Critical's lock_step is the same and more
+// (the zoom window's growth and step marks), so this forwards to it (#766).
+void Hud::step(float dt) { lock_step(dt); }
 
 }  // namespace mech3

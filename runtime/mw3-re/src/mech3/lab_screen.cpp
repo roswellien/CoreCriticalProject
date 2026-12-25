@@ -10,6 +10,7 @@
 #include <string>
 
 #include "gamez/zreader/zreader.h"
+#include "gamez/zinput/zinput.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/ztwod/twod_host.h"
 #include "gamez/zimage/zimg_library.h"
@@ -1852,6 +1853,60 @@ void LabArmorToggle::place(ztwod::Dialog* dialog, int32_t part, ztwod::Text* tex
   most = text;
 }
 
+// Ours (LAB DRAG, BT-60; docs/mechlab.md, Dragging a number). A press on the number itself (not on an arrow, and
+// while the arrows are on: the lab is editable) arms a drag; its sideways steps are the arrows' own.
+void LabArmorToggle::drag_press(int32_t px, int32_t py) {
+  upgrades::lab_drag_end(drag);
+  if (!zfix::lab_drag_on() || !next.enabled || !prev.enabled || (flags & ztwod::kHidden)) return;
+  if (!ztwod::Control::hit(px, py) || prev.hit(px, py) || next.hit(px, py)) return;
+  upgrades::lab_drag_press(drag, px);
+}
+
+void LabArmorToggle::drag_steps(int32_t steps) {
+  if (!steps) return;
+  for (int32_t n = steps < 0 ? -steps : steps; n > 0; --n) step(steps < 0 ? -1 : 1);
+  notify(1, 0);
+}
+
+void LabArmorToggle::on_press() {
+  CycleButton::on_press();
+  int32_t mx = 0, my = 0;
+  if (auto* w = dynamic_cast<ztwod::Window*>(owner)) mx = w->m.x, my = w->m.y;
+  drag_press(mx, my);
+}
+
+void LabArmorToggle::on_drag(int32_t px, int32_t) {
+  CycleButton::on_drag(px, 0);
+  if (zfix::lab_drag_on()) drag_steps(upgrades::lab_drag_steps(drag, px));
+}
+
+void LabArmorToggle::on_release() {
+  CycleButton::on_release();
+  upgrades::lab_drag_end(drag);
+}
+
+// A drag's release is not a click: the arrows' press is left to a press that did not move.
+void LabArmorToggle::on_left_up() {
+  const bool dragged = drag.moved;
+  upgrades::lab_drag_end(drag);
+  if (!dragged) CycleButton::on_left_up();
+}
+
+// The wheel over the number steps it, up as the right arrow. Read every frame, shown or not (a step shows the toggles
+// again, so a read kept only while shown would lose the next notch), so a turn made elsewhere is not taken later.
+void LabArmorToggle::wheel_at(int32_t px, int32_t py, int32_t z) {
+  if (!zfix::lab_drag_on()) return;
+  const int32_t n = upgrades::lab_wheel_steps(drag, z);
+  if (n && !(flags & ztwod::kHidden) && next.enabled && prev.enabled && hit(px, py)) drag_steps(n);
+}
+
+void LabArmorToggle::update(float dt) {
+  CycleButton::update(dt);
+  const zin::MouseInfo* m = zin::mouse_info();
+  const auto* w = dynamic_cast<const ztwod::Window*>(owner);
+  if (m && w) wheel_at(w->m.x, w->m.y, m->z);
+}
+
 // Mech3.exe 1.2 @ 0x00450fb0. The toggles' arrows and REMOVE are on only
 // while the lab is editable ([0x00605a84] clear).
 void LabArmorTitles::show_for(float seconds) {
@@ -2411,6 +2466,9 @@ void LabScreen::show_slots(int32_t slot) {
   chassis.set_store(lab.store_);
   chassis.select_mech(m);
   refresh();
+  // FIX (bug), zfix fixed: a slot with no mech has no loadout, and its CRITICALS and WEAPON GROUPS tabs are off
+  // (refresh); the exe left the shown page up. The chassis page, the only one that can give the slot a mech, takes its place.
+  if (zfix::options().fixed && (page == 3 || page == 4) && !e.lab_slot_cfg(e.lab_slot(lab.pilot_, lab.slot_))) switch_page(0);
 }
 
 // Mech3.exe 1.2 @ 0x0044cf50: the shown slot read unchecked (one is always shown).

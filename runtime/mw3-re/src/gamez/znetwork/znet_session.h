@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -107,6 +108,71 @@ enum class RefusalReason : uint8_t {
   kRejected = 10,
 };
 
+// Post-admission dedicated match availability reason (wire values 1..3; 0 = unknown/legacy).
+enum class MatchAvailabilityReason : uint8_t {
+  kUnknown = 0,
+  kMissingInputs = 1,
+  kIncompatibleProtocol = 2,
+  kSimulationUnavailable = 3,
+};
+
+struct MatchAvailability {
+  bool answered = false;
+  uint8_t supported_protocol = 0;  // 0 means unsupported
+  MatchAvailabilityReason reason = MatchAvailabilityReason::kUnknown;
+};
+
+// Dedicated rounds (ours, match protocol 2; development servers only). The
+// server asks both pilots to load a map, each answers for itself, and the
+// server says when the round is active and why it ended. Every message carries
+// the server's round generation so one from an earlier round never counts.
+struct DedicatedRoundLoad {
+  uint64_t generation = 0;
+  uint32_t map_key = 0;  // a StockMpMap's world_key
+  std::array<uint32_t, 2> pilot_ids = {};
+};
+
+// A pilot's own load result (wire values 1..4; 0 = not answered yet).
+enum class DedicatedLoadOutcome : uint8_t {
+  kNone = 0,
+  kLoaded = 1,
+  kLoadFailed = 2,
+  kWrongMap = 3,
+  kModsActive = 4,
+};
+
+struct DedicatedLoadResult {
+  uint32_t pilot_id = 0;  // from the connection, never from the message
+  uint64_t generation = 0;
+  DedicatedLoadOutcome outcome = DedicatedLoadOutcome::kNone;
+};
+
+// Why a round ended (wire values 1..6; 0 = it has not).
+enum class DedicatedRoundEnd : uint8_t {
+  kNone = 0,
+  kOperator = 1,
+  kPilotLeft = 2,
+  kPilotLoadFailed = 3,
+  kServerWorldFailed = 4,
+  kDeadline = 5,
+  kServerStopping = 6,
+};
+
+enum class DedicatedRoundPhase : uint8_t {
+  kNone = 0,
+  kLoading,
+  kActive,
+  kEnded,
+};
+
+// The latest round as a client knows it.
+struct DedicatedRoundStatus {
+  DedicatedRoundPhase phase = DedicatedRoundPhase::kNone;
+  DedicatedRoundLoad load;
+  DedicatedLoadOutcome result = DedicatedLoadOutcome::kNone;  // what this client answered
+  DedicatedRoundEnd end_reason = DedicatedRoundEnd::kNone;
+};
+
 // The platform's side: one machine's place in a session.
 class Transport {
  public:
@@ -142,6 +208,14 @@ class Transport {
   // The active session's hosting mode and the last refusal reason, if any.
   virtual SessionMode session_mode() const { return SessionMode::kLegacyPeerHost; }
   virtual RefusalReason last_refusal() const { return RefusalReason::kNone; }
+  virtual MatchAvailability match_availability() const { return {}; }
+  // A dedicated server's rounds: the latest one, and this client's answer to
+  // its load (once per load). A transport without them has no round.
+  virtual DedicatedRoundStatus round_status() const { return {}; }
+  virtual bool send_load_result(uint64_t generation, DedicatedLoadOutcome outcome) {
+    (void)generation, (void)outcome;
+    return false;
+  }
 
   // Teams, players and their data (piece 3b; DirectPlay's groups and its
   // replicated "remote" data, every player told by a system event).
@@ -267,6 +341,10 @@ bool is_host();         // 0x00586d20: the local player is the host
 SessionMode session_mode();
 bool is_dedicated_session();
 RefusalReason last_refusal();
+MatchAvailability dedicated_match_availability();
+// The dedicated session's round; phase kNone in any other session.
+DedicatedRoundStatus dedicated_round_status();
+bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome);
 // 0x005888a0: a message from the local player to `to` (0 all); the async
 // send's id, else 0 (also on a failure, which is reported).
 uint32_t send(const void* msg, uint32_t size, bool guaranteed, uint32_t to);

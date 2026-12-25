@@ -190,10 +190,15 @@ class SdlScreen2D : public platform::Screen2D {
 // adds its time, so a run's timing is the same however fast it draws.
 class SdlClock : public platform::Clock {
  public:
-  SdlClock() : start_(SDL_GetTicks()) {}
+  SdlClock() : start_(SDL_GetTicks()), start_ns_(SDL_GetTicksNS()) {}
   uint32_t ticks_ms() override {
     if (frame_ms) return static_cast<uint32_t>(frames_ * frame_ms + slept_);
     return static_cast<uint32_t>(SDL_GetTicks() - start_);
+  }
+  // The performance counter's time (SDL_GetTicksNS); with `frame_ms` the stepped clock's, exactly.
+  uint64_t ticks_ns() override {
+    if (frame_ms) return (frames_ * frame_ms + slept_) * 1000000u;
+    return SDL_GetTicksNS() - start_ns_;
   }
   void sleep(uint32_t ms) override {
     if (frame_ms) slept_ += ms;
@@ -212,7 +217,7 @@ class SdlClock : public platform::Clock {
   bool paced = false;
 
  private:
-  Uint64 start_;
+  Uint64 start_, start_ns_;
   uint64_t frames_ = 0, slept_ = 0;
 };
 

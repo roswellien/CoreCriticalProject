@@ -47,6 +47,9 @@
 #include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "canopy_film_comp.h"
+#include "canopy_sim_comp.h"
+#include "canopy_render_comp.h"
 #include "test_gpu_hang_comp.h"
 #include "prepared_skinning_check_comp.h"
 #include "menu_ripple_frag.h"
@@ -304,12 +307,19 @@ struct Draw {
   // just before this draw, so its shader can show the world bent through the
   // water on the glass.
   bool scene_color{};
+  // Ours (#1148): bind the GPU-simulated canopy water field texture at set 0
+  // binding 0 instead of a CPU-uploaded texture slot.
+  bool canopy_glass{};
   // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
   // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
   // wetness, puddles and rain clock it draws with.
   bool wet_pass{};
-  // The effects reflection pass: the scene colour is copied again just
-  // before it (after every effect), into the second copy.
+  // Ours (#1074): what this world TL sprite contributes to the isolated wet
+  // effects reflection source mask (None, Light, or Fire).
+  mw34::world_rain::EffectsReflectionSource effects_reflection_source{
+      mw34::world_rain::EffectsReflectionSource::None};
+  // The effects reflection pass: replays eligible effects into effectsColor
+  // and adds their reflections over the wet surfaces.
   bool effects_color{};
   std::array<float, 12> wet_camera{};
   std::array<float, 4> wet_state{};
@@ -345,6 +355,8 @@ struct Scene {
   float world_rain_clock{};
   // The lightning's light: flash (0 none), azimuth and elevation in degrees.
   std::array<float, 3> lightning{};
+  // Ours (#1148): immutable cockpit canopy droplet update for GPU compute.
+  mw34::world_rain::CanopySceneUpdate canopy_update{};
   // Private authored-fixture capture. Mode 1 packs the actual fragment UV in
   // four raw bytes; production guest color remains the ordinary RGB565 copy.
   unsigned pom_diagnostic_mode{};
@@ -1901,7 +1913,9 @@ public:
       mission_heap_budget_active_ = false;
   }
   void release_prepared_mission_targets() noexcept {
-    if (speculative_mission_targets_ || retained_mission_targets_) {
+    const bool has_canopy_state =
+        canopy_field_tex_.image != VK_NULL_HANDLE || canopy_drops_a_.buffer != VK_NULL_HANDLE;
+    if (speculative_mission_targets_ || retained_mission_targets_ || has_canopy_state) {
       if (device)
         (void)vk_trace_.wait_device_idle(trace::WaitKind::DeviceWaitIdleTargetResize,
                                          [&] { return f.vkDeviceWaitIdle(device); });
@@ -1913,6 +1927,8 @@ public:
         destroy_target_set(*retained_mission_targets_);
         retained_mission_targets_.reset();
       }
+      if (has_canopy_state)
+        destroy_canopy_state();
     }
     if (!active_mission_targets_)
       mission_heap_budget_active_ = false;
@@ -3064,6 +3080,7 @@ private:
     }
     emission_draw_records += s.draws.size();
     emission_payloads += s.emissions.size();
+    const auto canopy_prep = prepare_canopy(s);
     // Descriptor sets: one per distinct (texture, sampler).
     const auto descriptor_count = material_descriptor_capacity(s.draws.size(), fixtureFrameCasters.size());
     if (descriptorCapacity < descriptor_count - 63)
@@ -3080,7 +3097,9 @@ private:
             "Scene albedo texture slot out of range: draw=" +
             std::to_string(i) + " slot=" + std::to_string(d.texture) +
             " textures=" + std::to_string(bound.size()));
-      Tex *t = d.texture >= 0 ? bound[size_t(d.texture)] : &white;
+      Tex *t = d.canopy_glass && canopy_field_tex_.view
+                   ? &canopy_field_tex_
+                   : (d.texture >= 0 ? bound[size_t(d.texture)] : &white);
       const unsigned backdrop = range_backdrop(s, d);
       if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops()[backdrop-1].resident ? (1U << 14) : 0U);
       auto &sets = material_sets[backdrop];
@@ -3268,6 +3287,7 @@ private:
     scene_trace.on_cmd_began(cmd);
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
+    record_canopy(s, canopy_prep);
     if (profile_queries) {
       f.vkCmdResetQueryPool(cmd, profile_queries, 0, 2);
       f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -3519,9 +3539,23 @@ private:
       ++soft_depth_copy_count;
     };
     // Ours (#997): the scene's colour so far, for the world rain's cockpit
-    // glass to refract. Once per scene, just before the glass draw.
+    // glass to refract and for saving the displayed scene around the isolated
+    // effects reflection replay (#1074).
     bool scene_color_copied = false;
-    bool effects_color_copied = false;
+    const auto sync_depth_across_split = [&] {
+      // renderPass declares no subpass dependencies, so order depth writes
+      // before a split against depth reads/writes in the resumed pass.
+      barrier(depthImage.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_IMAGE_ASPECT_DEPTH_BIT);
+    };
     const auto copy_color_into = [&](Image &target, VkImageLayout &layout) {
       f.vkCmdEndRenderPass(cmd);
       barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -3548,6 +3582,7 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      sync_depth_across_split();
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
     };
@@ -3556,14 +3591,116 @@ private:
       scene_color_copied = true;
       ++scene_color_copy_count;
     };
-    // The wet screen pass's effects reflection (#997) reflects the light the
-    // effects added: the scene just after the wet pass is kept in the second
-    // copy, and the first copy is taken again once every effect is drawn.
-    bool wet_pass_drawn = false;
-    const auto copy_after_wet_pass = [&] { copy_color_into(effectsColorImage, effectsColorLayout); };
-    const auto copy_after_effects = [&] {
-      copy_color_into(sceneColorImage, sceneColorLayout);
-      effects_color_copied = true;
+    // Ours (#1074): isolated wet effects reflection source collection.
+    // Armed after the main-world wet base pass and consumed (or skipped when
+    // empty) at the effects reflection pass, never crossing clears or views.
+    struct EffectsReflectionDraw {
+      unsigned draw_index;
+      unsigned vertex_count;
+      TlPush push;
+      mw34::world_rain::EffectsReflectionSource source;
+    };
+    mw34::world_rain::EffectsReflectionGate effects_reflection_gate{};
+    std::vector<EffectsReflectionDraw> effects_reflection_draws;
+    const auto build_effects_reflection_mask = [&](const ::platform::ProducerView &pass_view) {
+      // Save the actual current displayed scene into sceneColorImage, clear
+      // only the colour attachment to transparent black, replay the collected
+      // eligible TL sprites depth-tested without depth writes or blending,
+      // capture that isolated RGBA mask into effectsColorImage, then restore
+      // the exact original scene from sceneColorImage before resuming.
+      copy_scene_color();
+      VkClearAttachment clear_color{};
+      clear_color.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      clear_color.colorAttachment = 0;
+      clear_color.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      VkClearRect clear_rect{{{0, 0}, {rw, rh}}, 0, 1};
+      f.vkCmdClearAttachments(cmd, 1, &clear_color, 1, &clear_rect);
+
+      f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+      if (boundVertices != vertexBuffer.buffer) {
+        f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
+        boundVertices = vertexBuffer.buffer;
+      }
+      bind_soft_edge_set();
+      const float fallback_near =
+          (pass_view.projection.near_z > 0.0f && std::isfinite(pass_view.projection.near_z))
+              ? pass_view.projection.near_z
+              : 0.0f;
+      for (const auto &item : effects_reflection_draws) {
+        const auto &src_draw = s.draws[item.draw_index];
+        PipelineKey replay_key = src_draw.key;
+        replay_key.blend = 0;
+        replay_key.zwrite = 0;
+        const VkPipeline replay_pipeline =
+            pipeline(replay_key, false, false, false, false,
+                     (src_draw.push.mode[3] & 0x80000000U) != 0);
+        f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, replay_pipeline);
+        f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0,
+                                  1, &drawSets[item.draw_index], 0, nullptr);
+        const VkRect2D sc = scaled(src_draw.scissor);
+        f.vkCmdSetScissor(cmd, 0, 1, &sc);
+        TlPush replay_push = item.push;
+        replay_push.soft_edge[3] =
+            item.source == mw34::world_rain::EffectsReflectionSource::Fire ? -2.0f : -1.0f;
+        if (!(replay_push.soft_edge[0] > 0.0f && std::isfinite(replay_push.soft_edge[0]))) {
+          const float draw_near = src_draw.producer_view.projection.near_z;
+          replay_push.soft_edge[0] =
+              (draw_near > 0.0f && std::isfinite(draw_near)) ? draw_near : fallback_near;
+        }
+        const bool is_additive = src_draw.key.src == 2 && src_draw.key.dst == 2;
+        replay_push.wet_camera1[0] = is_additive ? 1.0f : 0.0f;
+        f.vkCmdPushConstants(cmd, pipelineLayout,
+                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                             0, sizeof(replay_push), &replay_push);
+        f.vkCmdDraw(cmd, item.vertex_count, 1, src_draw.first, 0);
+      }
+
+      f.vkCmdEndRenderPass(cmd);
+      // Capture isolated RGBA mask from colorImage into effectsColorImage.
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(effectsColorImage.image, effectsColorLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      VkImageCopy region{};
+      region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.extent = {rw, rh, 1};
+      f.vkCmdCopyImage(cmd, colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       effectsColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      barrier(effectsColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      effectsColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+      // Restore the exact original scene from sceneColorImage back into colorImage.
+      barrier(sceneColorImage.image, sceneColorLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      f.vkCmdCopyImage(cmd, sceneColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      barrier(sceneColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      sceneColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      sync_depth_across_split();
+      f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+      f.vkCmdSetViewport(cmd, 0, 1, &vp);
     };
     const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
         rgba && s.has_depth &&
@@ -3582,6 +3719,9 @@ private:
           left.key.packed() != right.key.packed() ||
           left.native_sky != right.native_sky || left.sky != right.sky ||
           left.depth_only != right.depth_only ||
+          left.canopy_glass != right.canopy_glass ||
+          left.scene_color != right.scene_color ||
+          left.effects_reflection_source != right.effects_reflection_source ||
           !::platform::same_producer_view_bits(left.producer_view, right.producer_view) ||
           drawSets[a] != drawSets[b] ||
           !mw34::materials::same_height_binding(left.height_binding, right.height_binding) ||
@@ -3601,6 +3741,8 @@ private:
     for (size_t orderAt = 0; orderAt < s.order.size(); ++orderAt) {
       const auto &o = s.order[orderAt];
       if (o.clear) {
+        effects_reflection_gate.on_clear();
+        effects_reflection_draws.clear();
         const auto &c = s.clears[o.index];
         std::vector<VkClearAttachment> at;
         if (c.flags & 1) {
@@ -3660,6 +3802,17 @@ private:
       // fogged ones through the lit shader; both shaders fade them.
       bool soft_edge = !model && soft_edges_possible &&
                        (d.push.mode[0] & mw34::soft_edges::kSoftEdgeFlag) != 0;
+      if (d.effects_color) {
+        const bool soft_edges_ready =
+            soft_edge && sceneColorImage.image && effectsColorImage.image &&
+            (soft_depth_current ||
+             soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene);
+        if (!effects_reflection_gate.should_run_effects_pass(soft_edges_ready, view)) {
+          effects_reflection_gate.reset();
+          effects_reflection_draws.clear();
+          continue;
+        }
+      }
       if (soft_edge && !soft_depth_current) {
         if (soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene)
           copy_soft_depth();
@@ -3671,12 +3824,14 @@ private:
       // The wet pass sampled the scene before the rain. Refresh it for the glass.
       if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass))
         copy_scene_color();
-      // Without the wet pass's copy there is nothing to compare with: no
-      // effects reflection this scene.
-      if (d.effects_color && !(soft_edge && effectsColorImage.image && wet_pass_drawn))
-        continue;
-      if (d.effects_color && !effects_color_copied)
-        copy_after_effects();
+      if (d.effects_color) {
+        if (!soft_edge) {
+          effects_reflection_gate.reset();
+          effects_reflection_draws.clear();
+          continue;
+        }
+        build_effects_reflection_mask(view);
+      }
       // Any depth this draw writes is missing from the copy until the next one.
       if (d.key.zenable && d.key.zwrite)
         soft_depth_current = false;
@@ -3712,6 +3867,8 @@ private:
         const VkRect2D sc = scaled(d.scissor);
         f.vkCmdSetScissor(cmd, 0, 1, &sc);
       }
+      TlPush submitted_tl{};
+      bool has_submitted_tl = false;
       if (model) {
         const auto &i = *d.model;
         const auto &b = model_buffers.at(i.geometry->key);
@@ -3823,6 +3980,8 @@ private:
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
                              0, sizeof(tl), &tl);
+        submitted_tl = tl;
+        has_submitted_tl = true;
         if (capture_flare_sky && (d.native_sky || d.sky == 1 || d.sky == 2) &&
             d.key.zenable && d.key.zwrite &&
             view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
@@ -3837,9 +3996,28 @@ private:
       else
         f.vkCmdDraw(cmd, vertexCount, 1,
                     d.model && d.model->world ? 0 : d.first, 0);
-      if (d.wet_pass && !d.effects_color && soft_edge && effectsColorImage.image && !wet_pass_drawn) {
-        copy_after_wet_pass();
-        wet_pass_drawn = true;
+      if (d.wet_pass && !d.effects_color) {
+        effects_reflection_draws.clear();
+        if (soft_edge && sceneColorImage.image && effectsColorImage.image && !s.hud)
+          effects_reflection_gate.arm(view);
+        else
+          effects_reflection_gate.reset();
+      } else if (d.effects_color) {
+        effects_reflection_gate.reset();
+        effects_reflection_draws.clear();
+      } else if (effects_reflection_gate.active) {
+        if (view.present &&
+            (!mw34::world_rain::EffectsReflectionGate::is_main_world_view(view) ||
+             view.producer_generation != effects_reflection_gate.producer_generation)) {
+          effects_reflection_gate.reset();
+          effects_reflection_draws.clear();
+        } else if (has_submitted_tl &&
+                   effects_reflection_gate.can_collect(model, s.hud, view,
+                                                       d.effects_reflection_source)) {
+          effects_reflection_draws.push_back(
+              {o.index, vertexCount, submitted_tl, d.effects_reflection_source});
+          effects_reflection_gate.note_collected();
+        }
       }
       if (!recording_backdrop) {
         draws += logicalDraws;
@@ -6771,7 +6949,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+            (!(effects_settings.enabled || bridge_config.lens_flare ||
+               bridge_config.canopy_drops) ||
              (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
@@ -7353,6 +7532,8 @@ private:
     }
     if (fxaa_enabled())
       init_quality();
+    if (bridge_config.canopy_drops)
+      init_canopy();
     const auto grid = sample_grid();
     const char *aa_name = "AA off";
     if (fxaa_enabled())
@@ -8594,6 +8775,7 @@ private:
     log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
+    destroy_canopy();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -8760,6 +8942,7 @@ private:
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
+#include "canopy_drops_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
   // Move-only bundle of per-target Vulkan resources and layout/content flags
@@ -9129,7 +9312,8 @@ private:
           VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::resize);
     image(dst.sceneColorImage.image, dst.sceneColorImage.memory,
           dst.sceneColorImage.view, next_rw, next_rh, color_format,
-          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              VK_IMAGE_USAGE_SAMPLED_BIT,
           VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
     image(dst.effectsColorImage.image, dst.effectsColorImage.memory,
           dst.effectsColorImage.view, next_rw, next_rh, color_format,

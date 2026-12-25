@@ -1,0 +1,618 @@
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#include "check.h"
+#include "frontend/sdl/net_enet.h"
+#include "gamez/znetwork/znet_session.h"
+#include "server/match.h"
+#include "server/round_host.h"
+
+namespace {
+
+using mw3server::HostResult;
+using mw3server::Match;
+using mw3server::Phase;
+using mw3server::RoundHost;
+using sdlfe::EnetTransport;
+using sdlfe::NetOptions;
+
+NetOptions loopback_options() {
+  NetOptions options;
+  options.bind = "127.0.0.1";
+  options.port = 0;
+  options.discovery_port = -1;
+  return options;
+}
+
+std::string loopback_address(const EnetTransport& transport) {
+  return "127.0.0.1:" + std::to_string(transport.port());
+}
+
+struct LoopbackNode {
+  std::unique_ptr<EnetTransport> transport;
+  std::vector<znet::Packet> packets;
+
+  explicit LoopbackNode(NetOptions options = loopback_options())
+      : transport(std::make_unique<EnetTransport>(options)) {}
+
+  void drain() {
+    znet::Packet packet;
+    while (transport->receive(&packet)) {
+      packets.push_back(std::move(packet));
+    }
+  }
+};
+
+NetOptions dedicated_client_options(LoopbackNode* server) {
+  NetOptions options = loopback_options();
+  options.dedicated_client = true;
+  options.while_waiting = [server] {
+    server->transport->service(1);
+    server->drain();
+  };
+  return options;
+}
+
+bool pump_until(std::vector<LoopbackNode*> nodes, const std::function<bool()>& done) {
+  for (int i = 0; i < 300; ++i) {
+    for (LoopbackNode* node : nodes) {
+      node->transport->service(1);
+      node->drain();
+    }
+    if (done()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+znet::SessionDesc dedicated_desc(uint32_t max_players, const std::string& name = "Round Host") {
+  znet::SessionDesc desc;
+  desc.name = name;
+  desc.max_players = max_players;
+  desc.user[0] = 1;
+  desc.user[3] = 1;
+  return desc;
+}
+
+size_t roster_count(EnetTransport& transport) {
+  std::vector<znet::Transport::Member> roster;
+  if (!transport.players(&roster)) {
+    return 0;
+  }
+  return roster.size();
+}
+
+bool roster_contains(EnetTransport& transport, uint32_t pilot_id) {
+  std::vector<znet::Transport::Member> roster;
+  if (!transport.players(&roster)) {
+    return false;
+  }
+  for (const znet::Transport::Member& member : roster) {
+    if (member.id == pilot_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(round_host_requires_dedicated_two_slot_explicit_request_with_pending_and_full_peers) {
+  static_assert(!std::is_copy_constructible_v<RoundHost>,
+                "RoundHost must not be copy-constructible");
+  static_assert(!std::is_copy_assignable_v<RoundHost>, "RoundHost must not be copy-assignable");
+  static_assert(!std::is_move_constructible_v<RoundHost>,
+                "RoundHost must not be move-constructible");
+  static_assert(!std::is_move_assignable_v<RoundHost>, "RoundHost must not be move-assignable");
+
+  RoundHost host;
+  const RoundHost::TimePoint t0 = RoundHost::Clock::now();
+
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().generation() == 0);
+  EXPECT(host.match().high_water_generation() == 0);
+  EXPECT(!host.has_load_deadline());
+
+  // Closed transport is rejected.
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kNotDedicatedSession);
+  EXPECT(host.match().high_water_generation() == 0);
+
+  // Legacy peer-hosted session is rejected even with two players.
+  EXPECT(server.transport->host(dedicated_desc(2, "Legacy")));
+  EXPECT(server.transport->create_player("HostPilot", "HostPilot") != 0);
+  NetOptions legacy_client_opts = loopback_options();
+  legacy_client_opts.while_waiting = [&] {
+    server.transport->service(1);
+    server.drain();
+  };
+  LoopbackNode legacy_client(legacy_client_opts);
+  EXPECT(legacy_client.transport->join(loopback_address(*server.transport)));
+  EXPECT(legacy_client.transport->create_player("GuestPilot", "GuestPilot") != 0);
+  EXPECT(pump_until({&server, &legacy_client},
+                    [&] { return roster_count(*server.transport) == 2; }));
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kNotDedicatedSession);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 0);
+  legacy_client.transport->close();
+  server.transport->close();
+
+  // Dedicated session with more than two slots is rejected even when two pilots are admitted.
+  EXPECT(server.transport->host_dedicated(dedicated_desc(4, "Four Slot")));
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  EXPECT(alpha.transport->create_player("Alpha", "Alpha") != 0);
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  EXPECT(beta.transport->create_player("Beta", "Beta") != 0);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kInvalidSlotCount);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 0);
+  alpha.transport->close();
+  beta.transport->close();
+  server.transport->close();
+
+  // Two-slot dedicated session: empty, one admitted + one pending peer, then two admitted + full
+  // peer rejection, then explicit load request.
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Two Slot")));
+  EXPECT(host.sync_membership(*server.transport, t0) == HostResult::kOk);
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kInvalidRoster);
+
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  const uint32_t alpha_id = alpha.transport->create_player("Alpha", "Alpha");
+  EXPECT(alpha_id != 0);
+
+  // Beta joins (welcomed pending peer) but has not registered a pilot yet.
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 1; }));
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kInvalidRoster);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 0);
+
+  const uint32_t beta_id = beta.transport->create_player("Beta", "Beta");
+  EXPECT(beta_id != 0 && beta_id != alpha_id);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  // Third peer is refused as full and does not disturb the two-pilot lobby.
+  LoopbackNode extra(dedicated_client_options(&server));
+  EXPECT(!extra.transport->join(loopback_address(*server.transport)));
+  EXPECT(extra.transport->last_refusal() == znet::RefusalReason::kFull);
+
+  // Post-service membership sync never auto-starts loading without an explicit operator request.
+  EXPECT(host.sync_membership(*server.transport, t0) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 0);
+
+  // Explicit operator request starts loading generation 1 bound to the two admitted IDs.
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLoading);
+  EXPECT(host.match().generation() == 1);
+  EXPECT(host.match().high_water_generation() == 1);
+  EXPECT(host.has_load_deadline());
+  EXPECT(host.match().is_bound_pilot(alpha_id));
+  EXPECT(host.match().is_bound_pilot(beta_id));
+
+  // Repeated request_load while loading is refused without changing state.
+  EXPECT(host.request_load(*server.transport, t0 + std::chrono::seconds(1)) ==
+         HostResult::kInvalidPhase);
+  EXPECT(host.match().generation() == 1);
+  EXPECT(host.match().high_water_generation() == 1);
+
+  host.reset_host();
+  alpha.transport->close();
+  beta.transport->close();
+  server.transport->close();
+}
+
+TEST(round_host_world_ready_stale_completions_failure_and_cancel) {
+  RoundHost host;
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Ready And Stale")));
+
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  EXPECT(alpha.transport->create_player("Alpha", "Alpha") != 0);
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  EXPECT(beta.transport->create_player("Beta", "Beta") != 0);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  const RoundHost::TimePoint t0 = RoundHost::Clock::now();
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kOk);
+  EXPECT(host.match().generation() == 1);
+
+  // Wrong and zero generations are rejected without mutating the active load.
+  EXPECT(host.mark_world_ready(*server.transport, 0, t0 + std::chrono::seconds(1)) ==
+         HostResult::kStaleGeneration);
+  EXPECT(host.mark_world_ready(*server.transport, 2, t0 + std::chrono::seconds(1)) ==
+         HostResult::kStaleGeneration);
+  EXPECT(!host.match().world_ready());
+
+  // Matching generation strictly before the 60-second deadline is accepted.
+  EXPECT(host.mark_world_ready(*server.transport, 1, t0 + std::chrono::seconds(59)) ==
+         HostResult::kOk);
+  EXPECT(host.match().world_ready());
+  EXPECT(host.match().phase() == Phase::kLoading);
+
+  // Duplicate world-ready for the same generation is rejected.
+  EXPECT(host.mark_world_ready(*server.transport, 1, t0 + std::chrono::seconds(59)) ==
+         HostResult::kAlreadyAcknowledged);
+
+  // Cancel returns to lobby and retains generation history.
+  EXPECT(host.cancel_round(2) == HostResult::kStaleGeneration);
+  EXPECT(host.cancel_round(1) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().generation() == 0);
+  EXPECT(host.match().high_water_generation() == 1);
+  EXPECT(!host.has_load_deadline());
+
+  // Delayed world-ready after cancel is rejected.
+  EXPECT(host.mark_world_ready(*server.transport, 1, t0 + std::chrono::seconds(59)) ==
+         HostResult::kInvalidPhase);
+
+  // Start generation 2, verify stale generation 1 signals cannot touch it, then fail loading.
+  const RoundHost::TimePoint t2 = t0 + std::chrono::seconds(65);
+  EXPECT(host.request_load(*server.transport, t2) == HostResult::kOk);
+  EXPECT(host.match().generation() == 2);
+  EXPECT(host.mark_world_ready(*server.transport, 1, t2 + std::chrono::seconds(1)) ==
+         HostResult::kStaleGeneration);
+  EXPECT(host.fail_loading(1) == HostResult::kStaleGeneration);
+  EXPECT(host.cancel_round(1) == HostResult::kStaleGeneration);
+  EXPECT(host.match().phase() == Phase::kLoading);
+  EXPECT(!host.match().world_ready());
+
+  // Server load failure aborts back to lobby with no automatic retry.
+  EXPECT(host.fail_loading(2) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().generation() == 0);
+  EXPECT(host.match().high_water_generation() == 2);
+  EXPECT(!host.has_load_deadline());
+
+  EXPECT(host.sync_membership(*server.transport, t2 + std::chrono::seconds(2)) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 2);
+
+  host.reset_host();
+  alpha.transport->close();
+  beta.transport->close();
+  server.transport->close();
+}
+
+TEST(round_host_loading_deadline_expires_with_supplied_time_and_no_retry) {
+  RoundHost host;
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Deadline")));
+
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  EXPECT(alpha.transport->create_player("Alpha", "Alpha") != 0);
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  EXPECT(beta.transport->create_player("Beta", "Beta") != 0);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  const RoundHost::TimePoint t0 = RoundHost::Clock::now();
+
+  // Expiry detected during post-service membership sync at exactly 60 seconds.
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kOk);
+  EXPECT(host.sync_membership(*server.transport, t0 + std::chrono::seconds(59)) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLoading);
+
+  EXPECT(host.sync_membership(*server.transport, t0 + std::chrono::seconds(60)) ==
+         HostResult::kLoadDeadlineExpired);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().generation() == 0);
+  EXPECT(host.match().high_water_generation() == 1);
+  EXPECT(!host.has_load_deadline());
+
+  // No automatic retry on subsequent ticks.
+  EXPECT(host.sync_membership(*server.transport, t0 + std::chrono::seconds(61)) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLobby);
+
+  // Expiry detected when mark_world_ready arrives at or after the 60-second deadline.
+  const RoundHost::TimePoint t2 = t0 + std::chrono::seconds(70);
+  EXPECT(host.request_load(*server.transport, t2) == HostResult::kOk);
+  EXPECT(host.match().generation() == 2);
+  EXPECT(host.mark_world_ready(*server.transport, 2, t2 + std::chrono::seconds(60)) ==
+         HostResult::kLoadDeadlineExpired);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(!host.match().world_ready());
+  EXPECT(host.match().high_water_generation() == 2);
+  EXPECT(!host.has_load_deadline());
+
+  host.reset_host();
+  alpha.transport->close();
+  beta.transport->close();
+  server.transport->close();
+}
+
+TEST(round_host_aborts_on_departure_replacement_and_same_name_refill) {
+  RoundHost host;
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Replacement")));
+
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  LoopbackNode charlie(dedicated_client_options(&server));
+
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  const uint32_t alpha_id = alpha.transport->create_player("Alpha", "Alpha");
+  EXPECT(alpha_id != 0);
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  const uint32_t beta_id_1 = beta.transport->create_player("Beta", "Beta");
+  EXPECT(beta_id_1 != 0);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  const RoundHost::TimePoint t0 = RoundHost::Clock::now();
+
+  // Case 1: simple bound pilot departure aborts loading back to lobby.
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kOk);
+  EXPECT(host.match().generation() == 1);
+  beta.transport->close();
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 1; }));
+  EXPECT(host.sync_membership(*server.transport, t0 + std::chrono::seconds(1)) ==
+         HostResult::kAbortedRosterChanged);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 1);
+  EXPECT(!host.has_load_deadline());
+
+  // Case 2: departure and refill by another pilot before the next membership check
+  // (occupancy stays 2, but the bound ID changed).
+  EXPECT(charlie.transport->join(loopback_address(*server.transport)));
+  const uint32_t charlie_id = charlie.transport->create_player("Charlie", "Charlie");
+  EXPECT(charlie_id != 0 && charlie_id != alpha_id);
+  EXPECT(pump_until({&server, &alpha, &charlie},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  const RoundHost::TimePoint t2 = t0 + std::chrono::seconds(5);
+  EXPECT(host.request_load(*server.transport, t2) == HostResult::kOk);
+  EXPECT(host.match().generation() == 2);
+
+  charlie.transport->close();
+  EXPECT(pump_until({&server, &alpha, &charlie},
+                    [&] { return !roster_contains(*server.transport, charlie_id); }));
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  const uint32_t beta_id_2 = beta.transport->create_player("Beta", "Beta");
+  EXPECT(beta_id_2 != 0 && beta_id_2 != beta_id_1 && beta_id_2 != charlie_id);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  EXPECT(host.sync_membership(*server.transport, t2 + std::chrono::seconds(1)) ==
+         HostResult::kAbortedRosterChanged);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 2);
+
+  // Case 3: bound pilot departs and reconnects with the exact same name before
+  // mark_world_ready; identity is never inferred from occupancy, name, or slot.
+  const RoundHost::TimePoint t3 = t0 + std::chrono::seconds(10);
+  EXPECT(host.request_load(*server.transport, t3) == HostResult::kOk);
+  EXPECT(host.match().generation() == 3);
+
+  beta.transport->close();
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return !roster_contains(*server.transport, beta_id_2); }));
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  const uint32_t beta_id_3 = beta.transport->create_player("Beta", "Beta");
+  EXPECT(beta_id_3 != 0 && beta_id_3 != beta_id_2);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  EXPECT(host.mark_world_ready(*server.transport, 3, t3 + std::chrono::seconds(1)) ==
+         HostResult::kAbortedRosterChanged);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(!host.match().world_ready());
+  EXPECT(host.match().high_water_generation() == 3);
+
+  host.reset_host();
+  alpha.transport->close();
+  beta.transport->close();
+  server.transport->close();
+}
+
+TEST(round_host_persists_across_close_reopen_reused_ids_and_empty_lobby) {
+  RoundHost host;
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+
+  const RoundHost::TimePoint t0 = RoundHost::Clock::now();
+
+  // Session 1: admit IDs 1 and 2, start loading generation 1, then reset before close.
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Session One")));
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  const uint32_t session1_a = alpha.transport->create_player("Alpha", "Alpha");
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  const uint32_t session1_b = beta.transport->create_player("Beta", "Beta");
+  EXPECT(session1_a == 1 && session1_b == 2);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kOk);
+  EXPECT(host.match().generation() == 1);
+
+  host.reset_host();
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().generation() == 0);
+  EXPECT(host.match().high_water_generation() == 1);
+  EXPECT(!host.has_load_deadline());
+
+  alpha.transport->close();
+  beta.transport->close();
+  server.transport->close();
+
+  // Session 2 on the same RoundHost: empty lobby persists and retains generation history.
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Session Two")));
+  EXPECT(host.sync_membership(*server.transport, t0 + std::chrono::seconds(5)) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 1);
+  EXPECT(host.request_load(*server.transport, t0 + std::chrono::seconds(5)) ==
+         HostResult::kInvalidRoster);
+
+  // Reopen resets DedicatedSession::next_id_ to 1, so new pilots reuse IDs 1 and 2.
+  LoopbackNode charlie(dedicated_client_options(&server));
+  LoopbackNode delta(dedicated_client_options(&server));
+  EXPECT(charlie.transport->join(loopback_address(*server.transport)));
+  const uint32_t session2_c = charlie.transport->create_player("Charlie", "Charlie");
+  EXPECT(delta.transport->join(loopback_address(*server.transport)));
+  const uint32_t session2_d = delta.transport->create_player("Delta", "Delta");
+  EXPECT(session2_c == 1 && session2_d == 2);
+  EXPECT(pump_until({&server, &charlie, &delta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  const RoundHost::TimePoint t2 = t0 + std::chrono::seconds(10);
+  EXPECT(host.request_load(*server.transport, t2) == HostResult::kOk);
+  EXPECT(host.match().generation() == 2);
+  EXPECT(host.match().high_water_generation() == 2);
+
+  // Stale generation 1 world-ready must be rejected even though pilot IDs 1 and 2 were reused.
+  EXPECT(host.mark_world_ready(*server.transport, 1, t2 + std::chrono::seconds(1)) ==
+         HostResult::kStaleGeneration);
+  EXPECT(!host.match().world_ready());
+  EXPECT(host.mark_world_ready(*server.transport, 2, t2 + std::chrono::seconds(1)) ==
+         HostResult::kOk);
+  EXPECT(host.match().world_ready());
+
+  // Unannounced transport close is caught by post-service membership sync and aborts cleanly.
+  server.transport->close();
+  EXPECT(host.sync_membership(*server.transport, t2 + std::chrono::seconds(2)) ==
+         HostResult::kAbortedSessionLost);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().generation() == 0);
+  EXPECT(host.match().high_water_generation() == 2);
+  EXPECT(!host.has_load_deadline());
+
+  // Reopen again empty and verify persistence with zero clients.
+  charlie.transport->close();
+  delta.transport->close();
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Session Three")));
+  EXPECT(host.sync_membership(*server.transport, t2 + std::chrono::seconds(3)) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().high_water_generation() == 2);
+  server.transport->close();
+}
+
+TEST(round_host_generation_exhaustion_refuses_new_load_without_mutating_state) {
+  const uint64_t max_generation = std::numeric_limits<uint64_t>::max();
+  RoundHost host(max_generation);
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Exhausted")));
+
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  EXPECT(alpha.transport->create_player("Alpha", "Alpha") != 0);
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  EXPECT(beta.transport->create_player("Beta", "Beta") != 0);
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  const RoundHost::TimePoint t0 = RoundHost::Clock::now();
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kGenerationExhausted);
+  EXPECT(host.match().phase() == Phase::kLobby);
+  EXPECT(host.match().generation() == 0);
+  EXPECT(host.match().high_water_generation() == max_generation);
+  EXPECT(!host.has_load_deadline());
+
+  alpha.transport->close();
+  beta.transport->close();
+  server.transport->close();
+}
+
+TEST(round_host_activates_only_when_the_world_and_both_pilots_are_ready) {
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Activation")));
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  const uint32_t alpha_id = alpha.transport->create_player("Alpha", "Alpha");
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  const uint32_t beta_id = beta.transport->create_player("Beta", "Beta");
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  RoundHost host;
+  RoundHost::TimePoint start = RoundHost::Clock::now();
+  const auto just_in_time = [&] { return start + std::chrono::seconds(59); };
+  const auto acknowledge = [&](uint64_t generation, uint32_t pilot_id) {
+    return host.acknowledge_pilot_loaded(*server.transport, generation, pilot_id, just_in_time());
+  };
+  const auto world_ready = [&](uint64_t generation) {
+    return host.mark_world_ready(*server.transport, generation, just_in_time());
+  };
+  EXPECT(acknowledge(1, alpha_id) == HostResult::kInvalidPhase);
+
+  // Every order of the three signals activates on the third, never earlier.
+  const uint32_t kWorld = 0;
+  const std::vector<std::vector<uint32_t>> orders = {
+      {kWorld, alpha_id, beta_id}, {alpha_id, kWorld, beta_id}, {beta_id, alpha_id, kWorld}};
+  uint64_t generation = 0;
+  for (const std::vector<uint32_t>& order : orders) {
+    EXPECT(host.request_load(*server.transport, start) == HostResult::kOk);
+    ++generation;
+    EXPECT(acknowledge(generation + 1, alpha_id) == HostResult::kStaleGeneration);
+    EXPECT(acknowledge(generation - 1, alpha_id) == HostResult::kStaleGeneration);
+    EXPECT(acknowledge(generation, 0) == HostResult::kInvalidRoster);
+    EXPECT(acknowledge(generation, beta_id + 1) == HostResult::kInvalidRoster);
+    for (uint32_t signal : order) {
+      EXPECT(host.match().phase() == Phase::kLoading && host.has_load_deadline());
+      const bool is_world = signal == kWorld;
+      EXPECT((is_world ? world_ready(generation) : acknowledge(generation, signal)) ==
+             HostResult::kOk);
+      if (host.match().phase() == Phase::kLoading) {
+        EXPECT((is_world ? world_ready(generation) : acknowledge(generation, signal)) ==
+               HostResult::kAlreadyAcknowledged);
+      }
+    }
+    EXPECT(host.match().phase() == Phase::kActive && !host.has_load_deadline());
+
+    // The loading deadline does not apply to an active round.
+    EXPECT(host.sync_membership(*server.transport, start + std::chrono::seconds(600)) ==
+           HostResult::kOk);
+    EXPECT(host.match().phase() == Phase::kActive);
+    EXPECT(host.cancel_round(generation) == HostResult::kOk);
+    EXPECT(acknowledge(generation, alpha_id) == HostResult::kInvalidPhase);
+  }
+
+  // A result at the deadline is too late, even as the last one missing.
+  EXPECT(host.request_load(*server.transport, start) == HostResult::kOk);
+  ++generation;
+  EXPECT(world_ready(generation) == HostResult::kOk);
+  EXPECT(acknowledge(generation, alpha_id) == HostResult::kOk);
+  EXPECT(host.acknowledge_pilot_loaded(*server.transport, generation, beta_id,
+                                       start + RoundHost::kLoadTimeout) ==
+         HostResult::kLoadDeadlineExpired);
+  EXPECT(host.match().phase() == Phase::kLobby);
+
+  // So is one that arrives together with the other pilot's departure.
+  EXPECT(host.request_load(*server.transport, start) == HostResult::kOk);
+  ++generation;
+  EXPECT(world_ready(generation) == HostResult::kOk);
+  EXPECT(acknowledge(generation, alpha_id) == HostResult::kOk);
+  alpha.transport->close();
+  EXPECT(pump_until({&server, &beta}, [&] { return roster_count(*server.transport) == 1; }));
+  EXPECT(acknowledge(generation, beta_id) == HostResult::kAbortedRosterChanged);
+  EXPECT(host.match().phase() == Phase::kLobby);
+}

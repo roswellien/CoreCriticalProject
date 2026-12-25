@@ -50,9 +50,10 @@ add_library(cc_geometry_resources STATIC
   src/frontend/core_critical/renderer/geometry/resource.cpp
   src/frontend/core_critical/renderer/geometry/terrain_detail.cpp)
 target_compile_features(cc_geometry_resources PUBLIC cxx_std_17)
-# The setup kit's tinfl (miniz's inflate, extern/re-setup-kit) inflates the
-# terrain sidecars' meshes (#1011).
-target_link_libraries(cc_geometry_resources PRIVATE rekit)
+# The setup kit's tinfl (miniz's inflate, extern/re-kit) inflates the
+# terrain sidecars' meshes (#1011). rekit_core, as mw3core links: the kit
+# allows a program rekit or rekit_core, never both.
+target_link_libraries(cc_geometry_resources PRIVATE rekit_core)
 if(MSVC)
   target_compile_options(cc_geometry_resources PRIVATE /EHsc)
 endif()
@@ -311,7 +312,13 @@ add_library(mw3core STATIC
   src/mech3/game_editor_tree.cpp
   src/mech3/game_editor_vehicles.cpp
   src/upgrades/sounds/menu_sounds.cpp
+  src/upgrades/clock/blend.cpp
+  src/upgrades/clock/clock_check.cpp
+  src/upgrades/clock/fixed_clock.cpp
   src/upgrades/lance/repair_wait.cpp
+  src/upgrades/lab/lab_drag.cpp
+  src/upgrades/gyro/gyro.cpp
+  src/upgrades/messages/messages.cpp
   src/upgrades/lance/order_log.cpp
   src/upgrades/editor/ddx.cpp
   src/upgrades/editor/form.cpp
@@ -355,6 +362,7 @@ add_library(mw3core STATIC
   src/mech3/action_menu.cpp
   src/mech3/mp_connect.cpp
   src/mech3/mp_lobby.cpp
+  src/mech3/dedicated_round.cpp
   src/mech3/chat_panel.cpp
   src/mech3/cheats.cpp
   src/mech3/briefing.cpp
@@ -446,6 +454,7 @@ add_library(mw3core STATIC
   src/upgrades/mods/import_texts.cpp
   src/upgrades/mods/import_loadout.cpp
   src/upgrades/mods/salvage_chance.cpp
+  src/upgrades/mods/turret_pitch.cpp
   src/upgrades/mods/loadout_fallback.cpp
   src/upgrades/mods/entry_archives.cpp
   src/upgrades/mods/bz2_read.cpp
@@ -525,8 +534,69 @@ if(NOT EMSCRIPTEN)
   target_include_directories(mw3net PUBLIC src)
   target_link_libraries(mw3net PUBLIC enet)
 
+  add_library(mw3server_core STATIC
+    src/server/preflight.cpp
+    src/server/match.cpp
+    src/server/round_host.cpp)
+  target_include_directories(mw3server_core PUBLIC src)
+  target_link_libraries(mw3server_core PUBLIC mw3net)
+
+  option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
+  if(MW3_DEDICATED_WORLD_DEV)
+    add_library(mw3world_core STATIC
+      src/server/round_world.cpp
+      src/server/round_world_mech.cpp)
+    target_include_directories(mw3world_core PUBLIC src)
+    target_link_libraries(mw3world_core PUBLIC mw3core)
+    if(MSVC)
+      target_compile_options(mw3world_core PRIVATE /EHsc)
+    endif()
+
+    add_executable(mw3world src/server/world_main.cpp)
+    if(WIN32)
+      target_sources(mw3world PRIVATE tools/windows/utf8.manifest)
+    endif()
+    target_link_libraries(mw3world PRIVATE mw3world_core)
+    if(MSVC)
+      target_compile_options(mw3world PRIVATE /EHsc)
+    endif()
+
+    add_library(mw3world_supervisor STATIC
+      src/server/world_process.cpp)
+    if(WIN32)
+      target_sources(mw3world_supervisor PRIVATE src/server/world_process_win.cpp)
+    else()
+      target_sources(mw3world_supervisor PRIVATE src/server/world_process_posix.cpp)
+    endif()
+    target_include_directories(mw3world_supervisor PUBLIC src)
+    if(MSVC)
+      target_compile_options(mw3world_supervisor PRIVATE /EHsc)
+    endif()
+  endif()
+
   add_executable(mw3server src/server/main.cpp)
-  target_link_libraries(mw3server PRIVATE mw3net)
+  if(WIN32)
+    target_sources(mw3server PRIVATE tools/windows/utf8.manifest)
+  endif()
+  target_link_libraries(mw3server PRIVATE mw3net mw3server_core)
+  if(MW3_DEDICATED_WORLD_DEV)
+    target_sources(mw3server PRIVATE src/server/world_check.cpp)
+    target_link_libraries(mw3server PRIVATE mw3world_supervisor)
+    target_compile_definitions(mw3server PRIVATE MW3_DEDICATED_WORLD_DEV=1)
+    add_dependencies(mw3server mw3world)
+    if(MSVC)
+      target_compile_options(mw3server PRIVATE /EHsc)
+    endif()
+
+    add_executable(server_world_peer tests/server_world_peer.cpp)
+    if(WIN32)
+      target_sources(server_world_peer PRIVATE tools/windows/utf8.manifest)
+    endif()
+    target_link_libraries(server_world_peer PRIVATE mw3net)
+    if(MSVC)
+      target_compile_options(server_world_peer PRIVATE /EHsc)
+    endif()
+  endif()
 endif()
 target_include_directories(enet PUBLIC third_party/enet/include)
 target_compile_options(enet PRIVATE "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
@@ -593,7 +663,7 @@ else()
   target_compile_definitions(mw3core PUBLIC MW3_HAVE_LIBARCHIVE=0)  # mod_export.cpp reads it as a value
   message(STATUS "libarchive not found: SETUP reads folders, drives, .iso and .cue only")
 endif()
-# The shared setup kit (extern/re-setup-kit, a submodule; DESIGN.md there): SETUP's archive reader, the cue
+# The shared setup kit (extern/re-kit, a submodule; DESIGN.md there): SETUP's archive reader, the cue
 # sheets' CD audio, InstallShield 5, ZIP and deflate (miniz's tinfl, its third_party/miniz), SHA-256 and MD5. It takes the libarchive found above.
 set(REKIT_LIBARCHIVE_INCLUDE "${LIBARCHIVE_INCLUDE}" CACHE PATH "" FORCE)
 set(REKIT_LIBARCHIVE_LIB "${LIBARCHIVE_LIB}" CACHE FILEPATH "" FORCE)
@@ -605,15 +675,18 @@ endif()
 if(MW3_LZMA_LIB)
   set(REKIT_LZMA_LIB "${MW3_LZMA_LIB}" CACHE FILEPATH "" FORCE)
 endif()
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/extern/re-setup-kit/CMakeLists.txt")
-  message(FATAL_ERROR "extern/re-setup-kit is empty: run git submodule update --init")
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/extern/re-kit/CMakeLists.txt")
+  message(FATAL_ERROR "extern/re-kit is empty: run git submodule update --init")
 endif()
-add_subdirectory(extern/re-setup-kit EXCLUDE_FROM_ALL)
+add_subdirectory(extern/re-kit EXCLUDE_FROM_ALL)
 if(WIN32 AND LIBARCHIVE_LIB MATCHES "\\.(a|lib)$")
-  # A static libarchive's BCryptGenRandom: on the kit's target, as mw3core has it, so the launcher (no mw3core) links.
+  # A static libarchive's BCryptGenRandom: on the kit's targets, as mw3core has it, so the launcher (no mw3core) links.
   target_link_libraries(rekit PUBLIC bcrypt)
+  target_link_libraries(rekit_core PUBLIC bcrypt)
 endif()
-target_link_libraries(mw3core PUBLIC rekit mw3update)
+# BT-124: the kit's core and only the modules MW3 reads: disc images (its disc), CD audio (a cue's tracks), cabinets
+# (patch_import's InstallShield 5). mw3_main and map_source call rekit::register_disc_images().
+target_link_libraries(mw3core PUBLIC rekit_core rekit_disc rekit_cdaudio rekit_cabinets mw3update)
 
 # The x87 never fuses a multiply and an add; clang does by default on arm64,
 # which rounds differently from the original (CLAUDE.md, FPU precision).
@@ -883,6 +956,7 @@ add_executable(mw3tests
   tests/test_fixed_step.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
+  tests/test_fixed_clock.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp
   tests/test_mainmenu.cpp
@@ -961,14 +1035,28 @@ endif()
 target_link_libraries(mw3tests PRIVATE mw3core mw3ground_export Threads::Threads
                                        rekit_test_build)  # the kit's test build: never the real /Applications (rekit/test_build.h)
 target_include_directories(mw3tests PRIVATE third_party tests)  # nlohmann-json and the shared test runner
+target_include_directories(mw3tests PRIVATE extern/re-kit/tests)  # own_home.h, the main's watch (BT-119)
 # Tests that read the player's install skip themselves when it is not there.
 target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
 if(NOT EMSCRIPTEN)
-  target_sources(mw3tests PRIVATE tests/test_net_enet.cpp)
-  target_link_libraries(mw3tests PRIVATE mw3net)
+  target_sources(mw3tests PRIVATE
+    tests/test_net_enet.cpp
+    tests/test_server_preflight.cpp
+    tests/test_server_match.cpp
+    tests/test_round_host.cpp
+    tests/test_dedicated_round.cpp
+    tests/test_dedicated_round_game.cpp)
+  target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
+  if(MW3_DEDICATED_WORLD_DEV)
+    target_sources(mw3tests PRIVATE
+      tests/test_round_world.cpp
+      tests/test_world_process.cpp)
+    target_link_libraries(mw3tests PRIVATE mw3world_core mw3world_supervisor)
+    add_dependencies(mw3tests mw3world)
+  endif()
 endif()
 
 add_executable(mw3geometry_checks tests/test_geometry_handoff.cpp)
@@ -1095,7 +1183,8 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
     src/frontend/sdl/log_start.cpp
     src/frontend/sdl/editor_imgui.cpp
   )
-  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 mw3net miniupnpc rekit_sdl)  # rekit_sdl: the setup kit's pickers and helpers
+  # Ours: mw3net (which links enet) in place of enet alone.
+  target_link_libraries(mw3sdl PUBLIC mw3core SDL3::SDL3 mw3net miniupnpc rekit_sdl_core)  # the setup kit's pickers and helpers, over rekit_core (BT-124)
   if(MSVC)
     target_compile_options(mw3sdl PRIVATE /EHsc)
   endif()
@@ -1239,6 +1328,9 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
       src/frontend/sdl/watch_launch.cpp
     )
     target_link_libraries(mw3 PRIVATE mw3rmlui mw3text mw3sdl mw3core SDL3::SDL3)
+    if(MW3_DEDICATED_WORLD_DEV)  # only then does the client offer to load a server's rounds
+      target_compile_definitions(mw3 PRIVATE MW3_DEDICATED_WORLD_DEV=1)
+    endif()
     add_test(NAME mw3_lens_flare_cli
              COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")
@@ -1407,7 +1499,7 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
       target_link_libraries(mw3sdltests PRIVATE ws2_32)  # the kit's count_server.h (the counts' stand-in server)
     endif()
     # The kit's test keys (signed catalogs in the original files' check; Monocypher is in rekit).
-    target_include_directories(mw3sdltests PRIVATE extern/re-setup-kit/tests extern/re-setup-kit/third_party)
+    target_include_directories(mw3sdltests PRIVATE extern/re-kit/tests extern/re-kit/third_party)
     add_executable(mw3frontend_lifetime_checks tests/test_frontend_lifetime.cpp)
     target_link_libraries(mw3frontend_lifetime_checks PRIVATE mw3text mw3sdl mw3core SDL3::SDL3)
     target_compile_definitions(mw3frontend_lifetime_checks PRIVATE
@@ -1445,7 +1537,7 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:mw3menu_sprite_checks> $<TARGET_FILE_DIR:mw3menu_sprite_checks>
         COMMAND_EXPAND_LISTS)
     endif()
-    target_compile_definitions(mw3sdltests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
+    target_compile_definitions(mw3sdltests PRIVATE MW3_SDL_TESTS=1 MW3_GAME_DIR="${MW3_GAME_DIR}"
                                                  MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                                  MW3_BIN="$<TARGET_FILE:mw3>"
                                                  MW3_LAUNCHER_BIN="$<TARGET_FILE:mw3launcher>"

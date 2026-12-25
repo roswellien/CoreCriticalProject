@@ -215,6 +215,20 @@ struct MissionTargetTestState {
   std::uint64_t target_allocations{};
 };
 MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer);
+struct CanopyGpuTestState {
+  std::uint64_t compute_dispatches{};
+  std::uint64_t texture_uploads{};
+  std::uint32_t drop_count{};
+  std::uint32_t field_width{};
+  std::uint32_t field_height{};
+  std::uint32_t render_width{};
+  std::uint32_t render_height{};
+  std::uint64_t bead_texels{};
+  std::uint64_t film_texels{};
+  std::uint64_t film_sum{};
+  bool device_local{};
+};
+CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer);
 } // namespace testing
 
 } // namespace cc_mw3_re

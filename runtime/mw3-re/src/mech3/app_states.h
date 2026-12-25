@@ -139,6 +139,7 @@ class CoreState : public State {
   void resume(uint32_t arg) override;   // 0x00481170
 
   bool frame();                       // 0x00481e70
+  bool frame_stepped();               // ours (BT-47): the same under the fixed clock (upgrades/clock)
   void pick_renderer();               // 0x00480bf0
   void start_mission();               // 0x00480df0
   bool draw_software(Handle veh, bool flag);  // 0x00481290

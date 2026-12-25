@@ -17,11 +17,19 @@ struct State {
   float total_scaled = 0.0f; // 0x0072c530
   float raw_dt = 0.0f;       // 0x0072c534
   float total_raw = 0.0f;    // 0x0072c538
+  // Ours (BT-47): the clock in nanoseconds and this pass's share, for the fixed clock (fixed_clock.h).
+  uint64_t prev_ns = 0;
+  uint64_t raw_ns = 0;
+  // Ours (BT-49): how far the drawing is between the last two steps, 0..1, while the fixed clock blends; else -1.
+  float blend = -1.0f;
 };
 
 State& state();
 void set_clock(platform::Clock* clock);
 uint32_t ticks_ms();  // timeGetTime as the clock gives it (ours: 0 without one)
+// Ours (#766): the nanosecond count's last reading set to now and its frame time to 0, so the
+// next update counts only from here, as init does (photo mode's held clock).
+void rebase_ns();
 
 void init();                       // 0x005759a0, the clock's start (zGameApp start, 0x00480570)
 void update();                     // 0x00575a00, once per frame from zGameApp::Run

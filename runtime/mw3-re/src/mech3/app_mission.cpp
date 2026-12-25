@@ -39,6 +39,7 @@
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zinterp/zinterp.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmath/zmth_vector.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_fog.h"
@@ -82,6 +83,7 @@
 #include "mech3/zai_target.h"
 #include "mech3/zai_valve.h"
 #include "mech3/app.h"
+#include "mech3/dedicated_round.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_hud.h"
 #include "mech3/hud.h"
@@ -932,7 +934,29 @@ struct WiredBrainHooks : ai::BrainHooks {
   }
   void forward(Handle v, float* x, float* z) override {
     float f[3] = {0, 0, 0};
-    if (void* m = mech(v)) mech_forward(m, f);
+    if (void* m = mech(v); m && (entity_is_mech(m) || is_program_vehicle(m))) {
+      mech_forward(m, f);
+    } else {
+      // The original keeps this heading on every entity (+0x24) and refills it from the node's own
+      // matrix (0x005a84e0, 0x005a86e0). The port stores it only on vehicles, so any other contact
+      // reads the matrix here.
+      zcls::Node* node = nullptr;
+      if (PocketMarker* pocket_marker = marker(v)) {
+        node = static_cast<zcls::Node*>(pocket_marker->node);
+      } else if (tur::Turret* gun = turret(v)) {
+        node = static_cast<zcls::Node*>(e->object_of(gun->node));
+      } else if (ai::CZAiTarget* object_target = target(v)) {
+        node = static_cast<zcls::Node*>(e->object_of(object_target->node));
+      }
+      if (node && node->data && node->cls() == 5) {
+        if (const float* matrix = zcls::object3d_matrix(node)) {
+          zmth::Vec3 flat{-matrix[6], 0.0f, -matrix[8]};
+          zmth::normalize(flat);
+          f[0] = flat.x;
+          f[2] = flat.z;
+        }
+      }
+    }
     *x = f[0], *z = f[2];
   }
   // The firing's (docs/ai.md 17.7) on the mechs' weapon managers.
@@ -2670,7 +2694,11 @@ void GameEngine::missions_start(uint32_t list) {
   if (m.failed) {
     std::fprintf(stderr, "mw3: the mission load failed\n");
     // FIX (bug): the exe's report is empty, so a failed load went back to the briefing without a word.
-    if (may_ask || on_message_box)
+    // A dedicated round tells the player in the lobby instead: a box here would
+    // keep this client from answering the server.
+    if (dedicated_round_is_held())
+      dedicated_round_note_load_failure(m.failed_why);
+    else if (may_ask || on_message_box)
       message_box_plain(0, 0x1e0, "This mission could not be loaded: " + (m.failed_why.empty() ? std::string("its files are incomplete") : m.failed_why) +
                                       ". Your game files may be damaged or incomplete: install them again from your disc (the launcher's GAME FILES).");
   }
@@ -2715,6 +2743,9 @@ void GameEngine::missions_start(uint32_t list) {
     }
     app().replace(app().state(5), 0);
   }
+  // Last, so that a "loaded" answer covers the renderer's work above too.
+  dedicated_round_finish_load({m.loaded != 0, m.failed != 0, static_cast<int32_t>(launch_.index),
+                               static_cast<int32_t>(launch_.number)});
 }
 
 // 0x004a8cd0 and 0x004d5ca0: the ports (mech3/sensors).

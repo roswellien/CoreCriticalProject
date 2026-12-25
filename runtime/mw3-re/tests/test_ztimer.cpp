@@ -79,3 +79,58 @@ TEST(ztimer_init_starts_the_step_from_now) {
   ztimer::update();
   EXPECT(ztimer::state().raw_dt > 0.0199f && ztimer::state().raw_dt < 0.0201f);
 }
+
+// BT-47 (docs/fixed-clock.md): the frame's time in whole nanoseconds, for the fixed clock: a clock's own when it has
+// them, else its milliseconds'. Either way the clock is read once a frame: the tests' clocks move on each read.
+TEST(ztimer_counts_nanoseconds_reading_the_clock_once) {
+  struct Moving : platform::Clock {
+    uint32_t now = 0, reads = 0;
+    uint32_t ticks_ms() override { return ++reads, now += 16; }
+    ~Moving() override { ztimer::set_clock(nullptr); }
+  };
+  struct Fine : Moving {
+    uint64_t ns = 0;
+    uint64_t ticks_ns() override { return ns += 16666667u; }
+  };
+  reset();
+  {
+    Moving clock;
+    ztimer::set_clock(&clock);
+    ztimer::init();
+    ztimer::update();
+    EXPECT(clock.reads == 2);
+    EXPECT(ztimer::state().raw_ns == 16000000u);
+    EXPECT(ztimer::state().raw_dt > 0.0159f && ztimer::state().raw_dt < 0.0161f);
+  }
+  reset();
+  {
+    Fine clock;
+    ztimer::set_clock(&clock);
+    ztimer::init();
+    ztimer::update();
+    ztimer::update();
+    EXPECT(ztimer::state().raw_ns == 16666667u);
+    EXPECT(clock.reads == 3);
+  }
+}
+
+// Ours (#766 review): photo mode holds the clock for as long as the player looks around; rebase_ns
+// makes the next frame count only from there, so the fixed step isn't fed the whole hold.
+TEST(ztimer_rebase_ns_counts_the_next_frame_from_now) {
+  struct Fine : platform::Clock {
+    uint64_t ns = 0;
+    uint32_t ticks_ms() override { return static_cast<uint32_t>(ns / 1000000u); }
+    uint64_t ticks_ns() override { return ns; }
+    ~Fine() override { ztimer::set_clock(nullptr); }
+  };
+  reset();
+  Fine clock;
+  ztimer::set_clock(&clock);
+  ztimer::init();
+  clock.ns += 5000000000u;  // five seconds held in photo mode
+  ztimer::rebase_ns();
+  EXPECT(ztimer::state().raw_ns == 0u);
+  clock.ns += 16666667u;
+  ztimer::update();
+  EXPECT(ztimer::state().raw_ns == 16666667u);
+}

@@ -113,6 +113,44 @@ def make_sources(root):
 
 
 @unittest.skipUnless(zstd, "needs Python 3.14 compression.zstd")
+class ModelReleaseTests(unittest.TestCase):
+    def test_approved_pack_and_unapproved_readback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "candidate.mw3pack"
+            _, sources, manifest_bytes = make_sources(Path(temp))
+            manifest = json.loads(manifest_bytes)
+            manifest["id"] = "com.mw3remaster.mw5-mechs"
+            manifest["native_payload"] = {"required_capabilities": {"mech-headlights": 2}}
+            pinned = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+            expected_digest = hashlib.sha256(pinned).hexdigest()
+            manifest.update(version="1.5.5", description="Test model pack")
+            data = json.dumps(manifest).encode()
+
+            with mock.patch.object(pack_store, "MODEL_RELEASE_SHA256", expected_digest):
+                write_store(path, data, sources)
+                self.assertEqual(read_store(path)[0], manifest)
+                pack_store._check_model_release(dict(manifest, version="1.10.0"))
+                for change in ({"native_payload": {}}, {"files": {}}, {"files": {"mesh": {}}}):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        pack_store._check_model_release(dict(manifest, **change))
+
+            with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_SHA256"):
+                read_store(path)
+            with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_SHA256"):
+                write_store(path, data, sources)
+
+    def test_malformed_version_and_release_boundary(self):
+        check = pack_store._check_model_release
+        check({"id": "unrelated"})
+        check({"id": None})
+        model = {"id": "com.mw3remaster.mw5-mechs"}
+        check(dict(model, version="1.5.4"))
+        for version in (None, "1.0", "1.05.3", "1.-1.0", "1. 1.0", "1.5.5", "1.10.0", "2.0.0"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                check(dict(model, version=version))
+
+
+@unittest.skipUnless(zstd, "needs Python 3.14 compression.zstd")
 class PackStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

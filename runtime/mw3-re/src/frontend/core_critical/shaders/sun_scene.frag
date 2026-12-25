@@ -81,6 +81,7 @@ float fixtureVisibility(int index,vec3 p,vec3 n){
 
 vec3 effectIllumination(vec3 p,vec3 n){
  vec3 illumination=vec3(0);
+ vec3 headlightIllumination=vec3(0);
  if (sun.tiledLights.w == 0u)
    return illumination;
  bool allLights = sun.tiledLights.w == 2u;
@@ -123,14 +124,30 @@ vec3 effectIllumination(vec3 p,vec3 n){
    float d2 = dot(delta, delta), r2 = l.start.w * l.start.w;
    if (d2 >= r2 || spotFactor <= 0.0)
      continue;
-   float attenuation = 1.0 - d2 / r2;
+   float normD2 = d2 / r2;
+   float attenuation = 1.0 - normD2;
    float diffuse = max(dot(n, delta * inversesqrt(max(d2, 1e-8))), 0.0);
-   illumination += l.color.rgb * l.color.w * attenuation * attenuation * diffuse * spotFactor *
-                   fixtureVisibility(i, p, n);
+   if (diffuse <= 0.0)
+     continue;
+   float visibility = fixtureVisibility(i, p, n);
+   if (l.end.w > 1.5 && effects.cones[i].z > 0.5) {
+     // Smooth distance falloff for headlights; shared rolloff below prevents multi-lamp washout.
+     float falloff = (attenuation * attenuation) / (1.0 + 0.75 * normD2);
+     headlightIllumination += l.color.rgb * (l.color.w * falloff * diffuse * spotFactor * visibility);
+   } else {
+     illumination += l.color.rgb * l.color.w * attenuation * attenuation * diffuse * spotFactor * visibility;
+   }
+ }
+ float headlightPeak = max(headlightIllumination.r, max(headlightIllumination.g, headlightIllumination.b));
+ if (headlightPeak > 0.0) {
+   const float headlightBudget = 0.95;
+   headlightIllumination *= headlightBudget / (headlightPeak + headlightBudget);
+   illumination += headlightIllumination;
  }
  return illumination;
 }
 
+#ifndef MW3_HEADLIGHT_SURFACE_ONLY
 bool clipHeadlightQuadratic(float a, float b, float c, inout float lower, inout float upper) {
     if (abs(a) < 1e-6) {
         if (abs(b) < 1e-6) {
@@ -212,7 +229,7 @@ bool clipHeadlightBeam(vec3 eyeOffset, vec3 rayAxis, vec3 beamAxis, float length
     return last > first;
 }
 
-// Integrate only the portion of each short haze cone in front of this surface.
+// Integrate only the clipped portion of each short haze cone in front of this surface.
 // The receiver bounds the view ray, so the contribution cannot pass through it.
 vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
     vec3 ray = receiver - eye;
@@ -220,10 +237,18 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
     if (rayLength <= 1e-4)
         return vec3(0.0);
     vec3 rayAxis = ray / rayLength;
+    float weatherDensity = clamp(
+        max(sun.weather.x, 0.0) + max(sun.weather.z, 0.0) + max(sun.weatherFog.x, 0.0),
+        0.0, 1.0);
+    float scatterGain = mix(0.015, 0.029, weatherDensity);
+    float scatterCap = mix(0.012, 0.035, weatherDensity);
     vec3 scatter = vec3(0.0);
     const float beamLength = 28.0;
     const float coneSlope = 0.30;
-    for (int i = int(effects.params.y); i < int(effects.params.w); ++i) {
+    const int sampleCount = 4;
+    int startIndex = max(int(effects.params.y), 0);
+    int endIndex = min(int(effects.params.w), 192);
+    for (int i = startIndex; i < endIndex; ++i) {
         if (effects.cones[i].w <= 0.5)
             continue;
         EffectLight lamp = effects.lights[i];
@@ -241,12 +266,12 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
         float last = min(rayLength, -projection + halfChord);
         if (last <= first)
             continue;
-        // A large bounding chord can skip the narrow cone at the lamp face.
-        if (surfacePoint && !clipHeadlightBeam(startToEye, rayAxis, lamp.end.xyz,
-                                              beamLength, baseRadius, coneSlope, first, last))
+        // Clip to the exact truncated cone for both stock and replacement mounts so
+        // non-intersecting rays reject early and four samples preserve near-mount detail.
+        if (!clipHeadlightBeam(startToEye, rayAxis, lamp.end.xyz,
+                               beamLength, baseRadius, coneSlope, first, last))
             continue;
-        int sampleCount = surfacePoint ? 8 : 20;
-        float stride = (last - first) / float(sampleCount);
+        float stride = (last - first) * 0.25;
         float density = 0.0;
         for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
             vec3 offset = startToEye + rayAxis * (first + (float(sampleIndex) + 0.5) * stride);
@@ -259,10 +284,19 @@ vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
             float nearMount = surfacePoint ? 1.0 + 0.7 * (1.0 - smoothstep(0.0, 4.0, along)) : 1.0;
             density += nearMount * edge * (1.0 - smoothstep(8.0, beamLength, along));
         }
-        scatter += lamp.color.rgb * lamp.color.w * min(density * stride * 0.08, 0.22);
+        float opticalDepth = density * stride;
+        if (opticalDepth > 0.0) {
+            float lampScatter = opticalDepth / (opticalDepth + 2.0);
+            scatter += lamp.color.rgb * (lamp.color.w * lampScatter * scatterGain);
+        }
     }
-    return min(scatter, vec3(0.24));
+    float peak = max(scatter.r, max(scatter.g, scatter.b));
+    if (peak > 0.0) {
+        scatter *= scatterCap / (peak + scatterCap);
+    }
+    return scatter;
 }
+#endif
 #endif
 
 layout(set=0,binding=0) uniform sampler2D image;
@@ -409,14 +443,25 @@ float skyDiscVisibility(vec3 ray,bool texturedDome) {
     float sampledTransmission=mix(1.0,overcastTransmission,cover);
     return mix(overcastTransmission,sampledTransmission,textureWeight);
 }
-float cloudHash(vec2 p) {
-    return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);
+// Hash exact signed integer grid corners with deterministic 32-bit uint mixing
+// so adjacent cells sharing a corner always produce identical values without
+// floating-point regrouping seams (issue #1175).
+float cloudHash(ivec2 cell) {
+    uint h = uint(cell.x) * 374761393u + uint(cell.y) * 668265263u + 1442695041u;
+    h = (h ^ (h >> 15u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    h ^= h >> 16u;
+    return float(h >> 8u) * (1.0 / 16777216.0);
 }
 float cloudNoise(vec2 p) {
-    vec2 i=floor(p),f=fract(p);
-    vec2 u=f*f*(3.0-2.0*f);
-    return mix(mix(cloudHash(i),cloudHash(i+vec2(1.0,0.0)),u.x),
-               mix(cloudHash(i+vec2(0.0,1.0)),cloudHash(i+vec2(1.0,1.0)),u.x),u.y);
+    ivec2 cell = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float c00 = cloudHash(cell);
+    float c10 = cloudHash(cell + ivec2(1, 0));
+    float c01 = cloudHash(cell + ivec2(0, 1));
+    float c11 = cloudHash(cell + ivec2(1, 1));
+    return mix(mix(c00, c10, u.x), mix(c01, c11, u.x), u.y);
 }
 float cloudyNightCover(vec3 ray) {
     vec2 p=ray.xz/(max(ray.y,0.0)+0.35);
@@ -888,10 +933,13 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
-#ifdef MW34_EFFECT_LIGHTING
+#if defined(MW34_EFFECT_LIGHTING) && !defined(MW3_HEADLIGHT_SURFACE_ONLY)
     if (effects.params.w > effects.params.y && alpha >= 0.99 && sun.extra.w < 1.5 && sun.skyEye.w > 0.5 &&
         sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
-        rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition);
+        float headroom = clamp(1.0 - max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
+        if (headroom > 0.0) {
+            rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition) * headroom;
+        }
     }
 #endif
     // Effect sprites routed here by campaign haze (#892): the same fade and

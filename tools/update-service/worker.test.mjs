@@ -87,3 +87,38 @@ test("HEAD is bounded; incorrect object size and forbidden allowlist entries fai
     };
     assert.equal((await worker.fetch(request("/packs/private.mw3pack"), bad)).status, 503);
 });
+test("serves both playtest and MW3-RE catalog routes and rejects other channel paths", async () => {
+    const legacyCatalog = "/channels/playtest/catalog.json";
+    const mw3ReCatalog = "/channels/playtest/mw3-re/catalog.json";
+    const otherCatalog = "/channels/playtest/other/catalog.json";
+    const catalogBytes = new TextEncoder().encode('{"signed":"fixture"}');
+    const catalogEnv = {
+        PUBLIC_OBJECTS: JSON.stringify({
+            [legacyCatalog]: { key: "online-updates/catalogs/playtest/catalog.json" },
+            [mw3ReCatalog]: { key: "online-updates/catalogs/playtest/mw3-re/catalog.json" },
+            [otherCatalog]: { key: "online-updates/catalogs/playtest/other/catalog.json" },
+        }),
+        UPDATES: {
+            async head() {
+                return { size: catalogBytes.length, etag: "cat", httpEtag: '"cat"' };
+            },
+            async get(key, options) {
+                assert.equal(options.onlyIf.etagMatches, "cat");
+                assert.ok(key.startsWith("online-updates/catalogs/playtest/"));
+                return { body: catalogBytes };
+            },
+        },
+    };
+    for (const route of [legacyCatalog, mw3ReCatalog]) {
+        const res = await worker.fetch(request(route), catalogEnv);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("Content-Type"), "application/json");
+        assert.equal(res.headers.get("Cache-Control"), "no-cache, no-store, must-revalidate");
+        assert.equal(res.headers.get("Content-Disposition"), null);
+    }
+    assert.equal((await worker.fetch(request(otherCatalog), catalogEnv)).status, 503);
+    assert.equal(
+        (await worker.fetch(request("/channels/playtest/mw3-re/extra.json"), catalogEnv)).status,
+        404,
+    );
+});

@@ -718,6 +718,16 @@ void Torso::shake_q(float out[4]) const {
   store(out, n);
 }
 
+bool Torso::preview_angles(Mech& m, float dyaw, float dpitch, float* y, float* p) const {
+  if (mode != 1 || absolute || centring != 0 || view_aim) return false;
+  const float f = slow_turn(m) ? kSlow : 1.0f;
+  const MechDfn* d = mech_def(m);  // the torso's limits (max_yaw and the rest end each update as the look's)
+  const float top = d->get<float>(0x174), up = d->get<float>(0x178), down = d->get<float>(0x17c);
+  *y = std::clamp(dyaw * f + yaw, -top, top);
+  *p = pitch_lock ? pitch : std::clamp(dpitch * f + pitch, down, up);
+  return true;
+}
+
 // Mech3.exe 1.2 @ 0x004659c0: the pose's rotation, then the turn and shake.
 void Torso::node_changed() {
   float r[4];

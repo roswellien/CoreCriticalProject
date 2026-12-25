@@ -2,19 +2,11 @@
 # Asyncify) made from main with a pinned Emscripten and published to GitHub
 # Pages. Only the page, its scripts and the wasm are published, checked by
 # name before the upload: no game files (the page reads the player's own) and
-# nothing else of ours. A push to main builds (a check); publishing is a run
-# started by hand (Actions, Web trial, Run workflow, publish ticked).
+# nothing else of ours. It runs only when started by hand (Actions, Web trial,
+# Run workflow): a build, published when publish is ticked.
 name: Web trial
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "src/**"
-      - "third_party/**"
-      - "extern/**"
-      - "CMakeLists.txt"
-      - ".github/workflows/web-trial.yml"
   workflow_dispatch:
     inputs:
       publish:

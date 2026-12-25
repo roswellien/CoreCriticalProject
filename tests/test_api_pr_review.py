@@ -316,6 +316,7 @@ class ApiPrReviewTests(unittest.TestCase):
             "tools/mw3-remaster-launcher-tests/LauncherChecks.csproj",
             "website/wrangler.jsonc",
             "services/mw3-directory/Server/DirectoryServer.csproj",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/canopy_film.comp",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(validate_safe_path(path), path)
@@ -347,6 +348,9 @@ class ApiPrReviewTests(unittest.TestCase):
             "../x.py",
             ".env",
             "secret.key",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/canopy_film.comp.spv",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/../canopy_film.comp/../x.spv",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/../../../../../../.env/canopy_film.comp",
         ]:
             with self.subTest(path=path):
                 self.assertRaises(domain.AutomationError, validate_safe_path, path)
@@ -495,6 +499,165 @@ class ReviewLifecycleTests(unittest.TestCase):
             )
             for name in review.PROVIDERS
         }
+
+    def test_directory_deploy_exact_paths(self):
+        deploy = "services/mw3-directory/deploy"
+        allowed = [f"{deploy}/guard.nft", f"{deploy}/guard.service", f"{deploy}/lab.env.example"]
+        patch = {
+            f"{deploy}/guard.nft": (
+                "@@ -0,0 +1,3 @@\n"
+                "+    set outer_dst {\n"
+                "+        elements = { __OUTER_ELEMENTS__ }\n"
+                "+    }"
+            ),
+            f"{deploy}/guard.service": (
+                "@@ -8,4 +8,4 @@\n [Service]\n-Type=simple\n+Type=simple\n User=root\n+\n"
+                "\\ No newline at end of file"
+            ),
+            f"{deploy}/lab.env.example": (
+                "@@ -1,3 +1,3 @@\n"
+                " # Offline Compose validation only. This fixture contains no WARP daemon.\n"
+                "-WARP_IMAGE=busybox@sha256:"
+                "aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a\n"
+                "+WARP_IMAGE=busybox@sha256:"
+                "aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a\n"
+                " "
+            ),
+        }
+        files = [{"filename": path, "status": "modified", "patch": patch[path]} for path in allowed]
+        packet, _, _, _ = review.build_review_packet(self.pull, files, 10)
+        self.assertEqual([item["path"] for item in packet["changed_files"]], allowed)
+        rejected = [
+            "guard.nft",
+            "guard.service",
+            "lab.env.example",
+            f"{deploy}/other.nft",
+            f"{deploy}/other.service",
+            f"{deploy}/other.env.example",
+            f"x/{deploy}/guard.nft",
+            f"{deploy}/prefix-guard.service",
+            f"{deploy}/Guard.nft",
+            f"{deploy}/GUARD.service",
+            f"{deploy}/Lab.env.example",
+            f"{deploy}/../deploy/guard.nft",
+            f"{deploy}/../../../.env",
+            f"{deploy}/.env",
+            f"{deploy}/lab.env",
+            f"{deploy}/guard.key",
+        ]
+        for path in rejected:
+            with self.subTest(path=path), self.assertRaises(domain.AutomationError):
+                review.validate_safe_path(path)
+
+    def test_deploy_patch_screening_rejects_unsafe_lines(self):
+        deploy = "services/mw3-directory/deploy"
+        service = f"{deploy}/guard.service"
+        env = f"{deploy}/lab.env.example"
+        hunk = "@@ -1 +1 @@\n"
+        cases = {
+            "nft_secret_comment": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                "@@ -1 +1,2 @@\n table inet mw3_outer {\n+# token=EXAMPLE_PLACEHOLDER",
+            ),
+            "nft_rendered_endpoint": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                hunk
+                + "-        elements = { __OUTER_ELEMENTS__ }\n"
+                + "+        elements = { 192.0.2.1 . udp . 53 }",
+            ),
+            "nft_unsafe_deletion": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                hunk + '-        iifname "mw3edge" accept\n+    }',
+            ),
+            "nft_unsafe_context": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                '@@ -1 +1,2 @@\n         iifname "mw3edge" accept\n+    }',
+            ),
+            "nft_header_suffix": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                "@@ -1 +1 @@ EXAMPLE_PLACEHOLDER\n-    }\n+    }",
+            ),
+            "nft_metadata_unknown": (
+                f"{deploy}/guard.nft",
+                "modified",
+                None,
+                "@@ -0,0 +1 @@\n+    }\n\\ unexpected",
+            ),
+            "nft_rename_to_deploy_file": (
+                f"{deploy}/guard.nft",
+                "renamed",
+                "tools/old.py",
+                hunk + "-    }\n+# token=EXAMPLE_PLACEHOLDER",
+            ),
+            "nft_rename_from_deploy_file": (
+                "tools/new.py",
+                "renamed",
+                f"{deploy}/guard.nft",
+                hunk + "-    }\n+# token=EXAMPLE_PLACEHOLDER",
+            ),
+            "service_credential_comment": (
+                service,
+                "modified",
+                None,
+                hunk + "-User=root\n+# token=EXAMPLE_PLACEHOLDER",
+            ),
+            "env_credential_comment": (
+                env,
+                "modified",
+                None,
+                hunk + "-# old\n+# api_key=EXAMPLE_PLACEHOLDER",
+            ),
+            "env_unknown_literal": (env, "added", None, hunk + "+LAB_MODE=example"),
+            "service_unknown_literal": (
+                service,
+                "modified",
+                None,
+                hunk + "-User=root\n+Description=MW3 other",
+            ),
+            "systemd_command_argument": (
+                service,
+                "modified",
+                None,
+                hunk + "-ExecStart=/usr/bin/python3 -I -B /opt/mw3-guard/guard.py serve\n"
+                "+ExecStart=/usr/bin/python3 -I -B /opt/mw3-guard/guard.py serve --debug",
+            ),
+            "deleted_unknown_line": (service, "modified", None, hunk + "-Unknown=1\n+User=root"),
+            "context_unknown_line": (env, "modified", None, hunk + " Unknown=1\n+# old"),
+            "hunk_suffix": (service, "modified", None, "@@ -1 +1 @@ ExecStart\n+User=root"),
+            "hunk_non_numeric": (service, "modified", None, "@@ -a +1 @@\n+User=root"),
+            "metadata_suffix": (
+                service,
+                "modified",
+                None,
+                hunk + "+User=root\n\\ No newline at end of file x",
+            ),
+            "metadata_unknown": (service, "modified", None, hunk + "+User=root\n\\ unexpected"),
+            "rename_to_deploy_file": (env, "renamed", "tools/old.py", hunk + "-old\n+new"),
+            "rename_from_deploy_file": ("tools/new.py", "renamed", service, hunk + "-old\n+new"),
+            "static_error": (env, "modified", None, hunk + "-# old\n+STATIC_ERROR=1"),
+        }
+        for name, (path, status, previous, patch) in cases.items():
+            with self.subTest(name=name):
+                row = {"filename": path, "status": status, "patch": patch}
+                if previous is not None:
+                    row["previous_filename"] = previous
+                self.github.list_pull_files = lambda pr_number, expected_count, rows=[row]: rows
+                with self.assertRaises(domain.AutomationError) as caught:
+                    self.run_review()
+                self.assertIn("unsafe_deploy_patch", str(caught.exception))
+                self.assertNotIn("EXAMPLE_PLACEHOLDER", str(caught.exception))
+                self.assertFalse(self.calls)
+                self.assertFalse(self.reviews)
 
     def test_numbered_patch_lines(self):
         patch = (

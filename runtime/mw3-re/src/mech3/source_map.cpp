@@ -11,6 +11,7 @@
 #include "mech3/patch_import.h"
 #include "mech3/source_archive.h"
 #include "rekit/sources.h"
+#include "rekit/disc_images.h"
 
 namespace mech3::source {
 namespace {
@@ -157,6 +158,7 @@ Found from_kit(const rekit::Found& k) {
 }
 
 Found map_source(const std::string& path, const MapProgress& progress) {
+  rekit::register_disc_images();  // BT-124: also for callers with no mw3 start (tests)
   return from_kit(rekit::find_source(path, source_rules(), progress));
 }
 

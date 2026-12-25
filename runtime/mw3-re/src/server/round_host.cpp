@@ -1,0 +1,259 @@
+#include "server/round_host.h"
+
+#include <algorithm>
+
+#include "frontend/sdl/net_enet.h"
+#include "gamez/znetwork/znet_session.h"
+
+namespace mw3server {
+namespace {
+
+bool contains_pilot_id(const std::vector<uint32_t>& pilot_ids, uint32_t pilot_id) {
+  return std::find(pilot_ids.begin(), pilot_ids.end(), pilot_id) != pilot_ids.end();
+}
+
+}  // namespace
+
+RoundHost::RoundHost(uint64_t initial_high_water_generation)
+    : match_(initial_high_water_generation) {}
+
+HostResult RoundHost::request_load(sdlfe::EnetTransport& transport, TimePoint now) {
+  if (match_.phase() != Phase::kLobby) {
+    return HostResult::kInvalidPhase;
+  }
+
+  if (transport.session_mode() != znet::SessionMode::kDedicatedServer) {
+    return HostResult::kNotDedicatedSession;
+  }
+
+  const znet::SessionDesc desc = transport.session_desc();
+  if (desc.max_players != Match::kRequiredPilotCount) {
+    return HostResult::kInvalidSlotCount;
+  }
+
+  const RosterSnapshot snapshot = take_roster_snapshot(transport);
+  if (snapshot.status != HostResult::kOk) {
+    return snapshot.status;
+  }
+
+  const Result match_result = match_.begin_loading(snapshot.pilot_ids);
+  if (match_result != Result::kOk) {
+    return map_match_result(match_result);
+  }
+
+  // Bind the active round to this transport lifetime and monotonic load start.
+  bound_transport_ = &transport;
+  has_load_started_at_ = true;
+  load_started_at_ = now;
+  return HostResult::kOk;
+}
+
+HostResult RoundHost::sync_membership(sdlfe::EnetTransport& transport, TimePoint now) {
+  const Phase current_phase = match_.phase();
+  const RosterSnapshot snapshot = take_roster_snapshot(transport);
+
+  if (current_phase == Phase::kLobby) {
+    clear_host_round_state();
+    return snapshot.status;
+  }
+
+  const uint64_t current_generation = match_.generation();
+  const bool wrong_transport = (bound_transport_ != nullptr && bound_transport_ != &transport);
+
+  if (current_phase == Phase::kCompleted) {
+    if (wrong_transport || snapshot.status != HostResult::kOk) {
+      reset_host();
+      return snapshot.status == HostResult::kRosterEnumerationFailed
+                 ? HostResult::kRosterEnumerationFailed
+                 : HostResult::kAbortedSessionLost;
+    }
+
+    // Keep completed results frozen per Match: record only distinct departures
+    // of bound pilots until all bound pilots have departed.
+    const std::array<uint32_t, Match::kRequiredPilotCount> bound = match_.bound_pilots();
+    for (uint32_t bound_id : bound) {
+      if (bound_id != 0 && !match_.is_pilot_departed(bound_id) &&
+          !contains_pilot_id(snapshot.pilot_ids, bound_id)) {
+        match_.record_pilot_departure(current_generation, bound_id);
+        if (match_.phase() == Phase::kLobby) {
+          clear_host_round_state();
+          return HostResult::kOk;
+        }
+      }
+    }
+    return HostResult::kOk;
+  }
+
+  // Loading or active round: any session loss, enumeration failure, slot-limit
+  // mismatch, or bound-pilot loss/replacement aborts back to lobby.
+  const bool slot_count_valid = (transport.session_desc().max_players == Match::kRequiredPilotCount);
+  if (wrong_transport || snapshot.status != HostResult::kOk || !slot_count_valid) {
+    match_.cancel_round(current_generation);
+    clear_host_round_state();
+    return snapshot.status == HostResult::kRosterEnumerationFailed
+               ? HostResult::kRosterEnumerationFailed
+               : HostResult::kAbortedSessionLost;
+  }
+
+  const std::array<uint32_t, Match::kRequiredPilotCount> bound = match_.bound_pilots();
+  for (uint32_t bound_id : bound) {
+    if (!contains_pilot_id(snapshot.pilot_ids, bound_id)) {
+      match_.record_pilot_departure(current_generation, bound_id);
+      clear_host_round_state();
+      return HostResult::kAbortedRosterChanged;
+    }
+  }
+
+  if (snapshot.pilot_ids.size() != Match::kRequiredPilotCount) {
+    match_.cancel_round(current_generation);
+    clear_host_round_state();
+    return HostResult::kAbortedRosterChanged;
+  }
+
+  if (current_phase == Phase::kLoading && is_load_deadline_expired(now)) {
+    match_.fail_loading(current_generation);
+    clear_host_round_state();
+    return HostResult::kLoadDeadlineExpired;
+  }
+
+  return HostResult::kOk;
+}
+
+// What the world's and each pilot's "ready" have in common: the round must
+// still be loading this generation, with a fresh roster and time left.
+HostResult RoundHost::check_loading_signal(sdlfe::EnetTransport& transport, uint64_t generation,
+                                           TimePoint now) {
+  if (match_.phase() != Phase::kLoading) {
+    return HostResult::kInvalidPhase;
+  }
+
+  if (generation == 0 || generation != match_.generation()) {
+    return HostResult::kStaleGeneration;
+  }
+
+  return sync_membership(transport, now);
+}
+
+HostResult RoundHost::finish_loading_signal(Result match_result) {
+  // The last signal activates the round, which has no deadline.
+  if (match_result == Result::kOk && match_.phase() != Phase::kLoading) {
+    has_load_started_at_ = false;
+    load_started_at_ = TimePoint{};
+  }
+  return map_match_result(match_result);
+}
+
+HostResult RoundHost::mark_world_ready(sdlfe::EnetTransport& transport, uint64_t generation,
+                                       TimePoint now) {
+  const HostResult check_result = check_loading_signal(transport, generation, now);
+  if (check_result != HostResult::kOk) {
+    return check_result;
+  }
+  return finish_loading_signal(match_.mark_world_ready(generation));
+}
+
+HostResult RoundHost::acknowledge_pilot_loaded(sdlfe::EnetTransport& transport,
+                                               uint64_t generation, uint32_t pilot_id,
+                                               TimePoint now) {
+  const HostResult check_result = check_loading_signal(transport, generation, now);
+  if (check_result != HostResult::kOk) {
+    return check_result;
+  }
+  return finish_loading_signal(match_.acknowledge_pilot_loaded(generation, pilot_id));
+}
+
+HostResult RoundHost::fail_loading(uint64_t generation) {
+  const Result match_result = match_.fail_loading(generation);
+  if (match_result == Result::kOk) {
+    clear_host_round_state();
+  }
+  return map_match_result(match_result);
+}
+
+HostResult RoundHost::cancel_round(uint64_t generation) {
+  const Result match_result = match_.cancel_round(generation);
+  if (match_result == Result::kOk) {
+    clear_host_round_state();
+  }
+  return map_match_result(match_result);
+}
+
+void RoundHost::reset_host() {
+  match_.reset_host();
+  clear_host_round_state();
+}
+
+RoundHost::RosterSnapshot RoundHost::take_roster_snapshot(sdlfe::EnetTransport& transport) const {
+  RosterSnapshot snapshot;
+  if (transport.session_mode() != znet::SessionMode::kDedicatedServer) {
+    snapshot.status = HostResult::kNotDedicatedSession;
+    return snapshot;
+  }
+
+  std::vector<znet::Transport::Member> members;
+  if (!transport.players(&members)) {
+    snapshot.status = HostResult::kRosterEnumerationFailed;
+    return snapshot;
+  }
+
+  snapshot.pilot_ids.reserve(members.size());
+  for (const znet::Transport::Member& member : members) {
+    // Only trust server-assigned nonzero unique IDs; never infer identity from
+    // occupancy, pilot name, slot position, or packet payloads.
+    if (member.id == 0 || contains_pilot_id(snapshot.pilot_ids, member.id)) {
+      snapshot.status = HostResult::kInvalidRoster;
+      snapshot.pilot_ids.clear();
+      return snapshot;
+    }
+    snapshot.pilot_ids.push_back(member.id);
+  }
+
+  snapshot.status = HostResult::kOk;
+  return snapshot;
+}
+
+bool RoundHost::is_load_deadline_expired(TimePoint now) const {
+  if (!has_load_started_at_) {
+    return false;
+  }
+  if (now < load_started_at_) {
+    return false;
+  }
+  return (now - load_started_at_) >= kLoadTimeout;
+}
+
+void RoundHost::clear_host_round_state() {
+  bound_transport_ = nullptr;
+  has_load_started_at_ = false;
+  load_started_at_ = TimePoint{};
+}
+
+HostResult RoundHost::map_match_result(Result result) {
+  switch (result) {
+    case Result::kOk:
+      return HostResult::kOk;
+    case Result::kInvalidPhase:
+      return HostResult::kInvalidPhase;
+    case Result::kInvalidPilotCount:
+    case Result::kInvalidPilotId:
+    case Result::kDuplicatePilotId:
+    case Result::kUnknownPilot:
+      return HostResult::kInvalidRoster;
+    case Result::kGenerationExhausted:
+      return HostResult::kGenerationExhausted;
+    case Result::kStaleGeneration:
+      return HostResult::kStaleGeneration;
+    case Result::kAlreadyAcknowledged:
+      return HostResult::kAlreadyAcknowledged;
+    case Result::kInvalidSequence:
+    case Result::kDuplicateSequence:
+    case Result::kOutOfOrderSequence:
+    case Result::kSequenceExhausted:
+    case Result::kTickExhausted:
+    case Result::kAlreadyDeparted:
+      return HostResult::kInvalidPhase;
+  }
+  return HostResult::kInvalidPhase;
+}
+
+}  // namespace mw3server
