@@ -66,6 +66,13 @@ class RoundHost {
   HostResult mark_world_ready(sdlfe::EnetTransport& transport, uint64_t generation,
                               TimePoint now);
 
+  // Records that a pilot finished loading the matching generation, under the
+  // same fresh roster and deadline checks. The caller must have taken pilot_id
+  // from the pilot's own connection. The round becomes active once both pilots
+  // and the server world are ready, in any order.
+  HostResult acknowledge_pilot_loaded(sdlfe::EnetTransport& transport, uint64_t generation,
+                                      uint32_t pilot_id, TimePoint now);
+
   // Aborts a loading round back to lobby on server load failure for the
   // matching generation without automatic retry.
   HostResult fail_loading(uint64_t generation);
@@ -89,6 +96,9 @@ class RoundHost {
   };
 
   RosterSnapshot take_roster_snapshot(sdlfe::EnetTransport& transport) const;
+  HostResult check_loading_signal(sdlfe::EnetTransport& transport, uint64_t generation,
+                                  TimePoint now);
+  HostResult finish_loading_signal(Result match_result);
   bool is_load_deadline_expired(TimePoint now) const;
   void clear_host_round_state();
   static HostResult map_match_result(Result result);

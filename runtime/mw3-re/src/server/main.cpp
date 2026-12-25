@@ -285,6 +285,9 @@ int main(int argc, char* argv[]) {
   options.port = config.port;
   options.discovery_port = -1;
   options.dedicated_match_reason = map_eligibility_to_wire_reason(host_decision.cause);
+#ifdef MW3_DEDICATED_WORLD_DEV
+  options.dedicated_rounds = config.world_check;
+#endif
 
   sdlfe::EnetTransport server(options);
   if (!server.ok() || server.port() != config.port) {
@@ -347,7 +350,7 @@ int main(int argc, char* argv[]) {
 
 #ifdef MW3_DEDICATED_WORLD_DEV
   if (world_check) {
-    world_check->shutdown();
+    world_check->shutdown(server);
   }
 #endif
   server.close();

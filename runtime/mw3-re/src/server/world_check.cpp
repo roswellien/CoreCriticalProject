@@ -23,6 +23,7 @@
 #endif
 
 #include "frontend/sdl/net_enet.h"
+#include "mech3/mp_stock.h"
 #include "server/preflight.h"
 
 namespace mw3server {
@@ -43,6 +44,17 @@ const char* abort_reason_text(HostResult result) {
       return "session_lost";
     default:
       return "aborted";
+  }
+}
+
+znet::DedicatedRoundEnd abort_round_end(HostResult result) {
+  switch (result) {
+    case HostResult::kAbortedRosterChanged:
+      return znet::DedicatedRoundEnd::kPilotLeft;
+    case HostResult::kLoadDeadlineExpired:
+      return znet::DedicatedRoundEnd::kDeadline;
+    default:
+      return znet::DedicatedRoundEnd::kServerWorldFailed;
   }
 }
 
@@ -194,9 +206,14 @@ CommandPollResult PipeCommandReader::poll() {
         if (!line_buf_.empty() && line_buf_.back() == '\r') {
           line_buf_.pop_back();
         }
-        const bool is_load = (line_buf_ == "load");
+        CommandPollResult command = CommandPollResult::kInvalid;
+        if (line_buf_ == "load") {
+          command = CommandPollResult::kLoad;
+        } else if (line_buf_ == "unload") {
+          command = CommandPollResult::kUnload;
+        }
         line_buf_.clear();
-        return is_load ? CommandPollResult::kLoad : CommandPollResult::kInvalid;
+        return command;
       }
 
       if (discarding_oversized_) {
@@ -262,87 +279,135 @@ std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(const std::st
 }
 
 bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& out) {
-  const RoundHost::TimePoint now = RoundHost::Clock::now();
-
-  // 1. Sync membership after EnetTransport::service() and abort promptly on
-  // session loss, roster change, or 60-second loading deadline expiry.
-  const Phase phase_before_sync = round_host_.match().phase();
-  const uint64_t generation_before_sync = round_host_.match().generation();
-  const HostResult sync_result = round_host_.sync_membership(transport, now);
-  if (phase_before_sync == Phase::kLoading && sync_result != HostResult::kOk) {
-    world_process_.cancel();
-    awaiting_idle_ = true;
-    emit_line(out, "World Aborted " + std::to_string(generation_before_sync) + " " +
-                       abort_reason_text(sync_result));
-  }
-
-  // 2. Poll the supervised child nonblockingly.
-  const WorldProcessState proc_state = world_process_.poll();
-  if (proc_state == WorldProcessState::kFailed) {
-    const uint64_t failed_gen = round_host_.match().phase() == Phase::kLoading
-                                    ? round_host_.match().generation()
-                                    : 0;
-    if (failed_gen != 0) {
-      round_host_.fail_loading(failed_gen);
-      emit_line(out, "World Failed " + std::to_string(failed_gen) + " child_failed");
-    }
-    world_process_.cancel();
-    awaiting_idle_ = true;
-  } else if (proc_state == WorldProcessState::kReady) {
-    const WorldReadyReply* reply = world_process_.ready_reply();
-    const uint64_t expected_gen = round_host_.match().generation();
-    if (reply == nullptr || round_host_.match().phase() != Phase::kLoading ||
-        reply->generation != expected_gen) {
-      if (round_host_.match().phase() == Phase::kLoading) {
-        round_host_.fail_loading(expected_gen);
-        emit_line(out, "World Failed " + std::to_string(expected_gen) + " ready_mismatch");
-      }
-      world_process_.cancel();
-      awaiting_idle_ = true;
-    } else {
-      const RoundHost::TimePoint ready_now = RoundHost::Clock::now();
-      const HostResult pre_ready_sync = round_host_.sync_membership(transport, ready_now);
-      if (pre_ready_sync != HostResult::kOk) {
-        world_process_.cancel();
-        awaiting_idle_ = true;
-        emit_line(out, "World Aborted " + std::to_string(expected_gen) + " " +
-                           abort_reason_text(pre_ready_sync));
-      } else {
-        const std::array<uint32_t, 2> bound = round_host_.match().bound_pilots();
-        const bool pilots_match =
-            reply->pilots[0].pilot_id == bound[0] && reply->pilots[1].pilot_id == bound[1];
-        const HostResult ready_result =
-            pilots_match ? round_host_.mark_world_ready(transport, reply->generation, ready_now)
-                         : HostResult::kInvalidRoster;
-        if (ready_result == HostResult::kOk) {
-          // Print verified ready result, then immediately cancel and return to
-          // lobby with no real pilot acks or wire activation.
-          emit_line(out, format_ready_line(*reply));
-          round_host_.cancel_round(reply->generation);
-          world_process_.cancel();
-          awaiting_idle_ = true;
-        } else if (ready_result == HostResult::kAbortedRosterChanged ||
-                   ready_result == HostResult::kAbortedSessionLost ||
-                   ready_result == HostResult::kRosterEnumerationFailed ||
-                   ready_result == HostResult::kLoadDeadlineExpired) {
-          world_process_.cancel();
-          awaiting_idle_ = true;
-          emit_line(out, "World Aborted " + std::to_string(expected_gen) + " " +
-                             abort_reason_text(ready_result));
-        } else {
-          if (round_host_.match().phase() == Phase::kLoading) {
-            round_host_.fail_loading(expected_gen);
-          }
-          world_process_.cancel();
-          awaiting_idle_ = true;
-          emit_line(out, "World Failed " + std::to_string(expected_gen) + " ready_rejected");
-        }
-      }
-    }
-  }
-
+  check_membership(transport, out);
+  check_world(transport, out);
+  take_load_results(transport, out);
+  announce_active_round(transport, out);
   emit_idle_if_ready(out);
+  return handle_commands(transport, out);
+}
 
+bool WorldCheckSupervisor::is_round_running() const {
+  const Phase phase = round_host_.match().phase();
+  return phase == Phase::kLoading || phase == Phase::kActive;
+}
+
+// Session loss, a roster change or the 60-second loading deadline.
+void WorldCheckSupervisor::check_membership(sdlfe::EnetTransport& transport, std::ostream& out) {
+  const bool was_running = is_round_running();
+  const uint64_t generation = round_host_.match().generation();
+  const HostResult sync_result = round_host_.sync_membership(transport, RoundHost::Clock::now());
+  if (was_running && sync_result != HostResult::kOk) {
+    end_aborted_round(transport, out, generation, sync_result);
+  }
+}
+
+// Polls the supervised child without blocking. It stays loaded once ready, so
+// this also notices a world that dies during an active round.
+void WorldCheckSupervisor::check_world(sdlfe::EnetTransport& transport, std::ostream& out) {
+  const WorldProcessState state = world_process_.poll();
+  const bool has_failed = state == WorldProcessState::kFailed;
+  const bool is_ready = state == WorldProcessState::kReady;
+  if (!has_failed && !is_ready) {
+    return;
+  }
+
+  if (!is_round_running()) {
+    world_process_.cancel();
+    awaiting_idle_ = true;
+    return;
+  }
+
+  const Match& match = round_host_.match();
+  const uint64_t generation = match.generation();
+  if (has_failed) {
+    end_round(transport, out, generation, "Failed", "child_failed",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+    return;
+  }
+  if (match.world_ready()) {
+    return;
+  }
+
+  const WorldReadyReply* reply = world_process_.ready_reply();
+  if (reply == nullptr || reply->generation != generation) {
+    end_round(transport, out, generation, "Failed", "ready_mismatch",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+    return;
+  }
+  const std::array<uint32_t, 2> bound = match.bound_pilots();
+  const bool pilots_match =
+      reply->pilots[0].pilot_id == bound[0] && reply->pilots[1].pilot_id == bound[1];
+  if (!pilots_match) {
+    end_round(transport, out, generation, "Failed", "ready_rejected",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+    return;
+  }
+  const HostResult ready_result =
+      round_host_.mark_world_ready(transport, generation, RoundHost::Clock::now());
+  if (ready_result != HostResult::kOk) {
+    end_aborted_round(transport, out, generation, ready_result);
+    return;
+  }
+  emit_line(out, format_ready_line(*reply));
+}
+
+void WorldCheckSupervisor::take_load_results(sdlfe::EnetTransport& transport, std::ostream& out) {
+  znet::DedicatedLoadResult result;
+  while (transport.receive_load_result(&result)) {
+    // A late result for a round that is over only means that its pilot has
+    // finished loading; the transport has already noted that.
+    const Match& match = round_host_.match();
+    const bool is_current =
+        match.phase() == Phase::kLoading && result.generation == match.generation();
+    if (!is_current) {
+      continue;
+    }
+    if (result.outcome != znet::DedicatedLoadOutcome::kLoaded) {
+      end_round(transport, out, result.generation, "Failed", "client_failed",
+                znet::DedicatedRoundEnd::kPilotLoadFailed);
+      continue;
+    }
+    const HostResult load_result = round_host_.acknowledge_pilot_loaded(
+        transport, result.generation, result.pilot_id, RoundHost::Clock::now());
+    if (load_result != HostResult::kOk) {
+      end_aborted_round(transport, out, result.generation, load_result);
+    }
+  }
+}
+
+void WorldCheckSupervisor::announce_active_round(sdlfe::EnetTransport& transport,
+                                                 std::ostream& out) {
+  const uint64_t generation = round_host_.match().generation();
+  const bool is_newly_active =
+      round_host_.match().phase() == Phase::kActive && generation != announced_generation_;
+  if (!is_newly_active) {
+    return;
+  }
+  announced_generation_ = generation;
+  transport.send_round_active(generation);
+  emit_line(out, "Round Active " + std::to_string(generation));
+}
+
+void WorldCheckSupervisor::end_round(sdlfe::EnetTransport& transport, std::ostream& out,
+                                     uint64_t generation, std::string_view event,
+                                     std::string_view detail, znet::DedicatedRoundEnd reason) {
+  round_host_.cancel_round(generation);  // refused, harmlessly, if RoundHost already aborted it
+  world_process_.cancel();
+  awaiting_idle_ = true;
+  transport.send_round_ended(generation, reason);
+  std::string line = "World ";
+  line.append(event).append(" ").append(std::to_string(generation)).append(" ").append(detail);
+  emit_line(out, line);
+}
+
+void WorldCheckSupervisor::end_aborted_round(sdlfe::EnetTransport& transport, std::ostream& out,
+                                             uint64_t generation, HostResult result) {
+  end_round(transport, out, generation, "Aborted", abort_reason_text(result),
+            abort_round_end(result));
+}
+
+bool WorldCheckSupervisor::handle_commands(sdlfe::EnetTransport& transport, std::ostream& out) {
   // Drain all complete lines already read. Never let excess commands become
   // eligible after another service tick changes the roster or reaps a child.
   // The reader bounds total work even while discarding a multi-tick burst.
@@ -373,6 +438,8 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
     }
     if (cmd == CommandPollResult::kLoad) {
       handle_load_command(transport, out);
+    } else if (cmd == CommandPollResult::kUnload) {
+      handle_unload_command(transport, out);
     }
   }
 
@@ -382,8 +449,13 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
 void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
                                                std::ostream& out) {
   if (world_process_.running() || world_process_.state() != WorldProcessState::kIdle ||
-      awaiting_idle_ || round_host_.match().phase() != Phase::kLobby) {
+      awaiting_idle_ || round_host_.match().phase() != Phase::kLobby ||
+      transport.load_result_owed()) {
     emit_line(out, "World Rejected busy");
+    return;
+  }
+  if (!transport.all_players_support_rounds()) {
+    emit_line(out, "World Rejected client_unsupported");
     return;
   }
 
@@ -406,6 +478,25 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
   awaiting_idle_ = true;
   emit_line(out, "World Loading " + std::to_string(generation) + " " + std::to_string(pilots[0]) +
                      " " + std::to_string(pilots[1]));
+
+  znet::DedicatedRoundLoad load;
+  load.generation = generation;
+  load.map_key = static_cast<uint32_t>(mech3::kStockMpMaps[0].world_key);  // kFixedWorldMap
+  load.pilot_ids = pilots;
+  if (!transport.send_round_load(load)) {
+    end_round(transport, out, generation, "Failed", "send_failed",
+              znet::DedicatedRoundEnd::kServerWorldFailed);
+  }
+}
+
+void WorldCheckSupervisor::handle_unload_command(sdlfe::EnetTransport& transport,
+                                                 std::ostream& out) {
+  if (!is_round_running()) {
+    emit_line(out, "World Rejected no_round");
+    return;
+  }
+  end_round(transport, out, round_host_.match().generation(), "Ended", "operator",
+            znet::DedicatedRoundEnd::kOperator);
 }
 
 void WorldCheckSupervisor::emit_idle_if_ready(std::ostream& out) {
@@ -417,7 +508,12 @@ void WorldCheckSupervisor::emit_idle_if_ready(std::ostream& out) {
   }
 }
 
-void WorldCheckSupervisor::shutdown() {
+void WorldCheckSupervisor::shutdown(sdlfe::EnetTransport& transport) {
+  // Told before the cleanup, which can wait a few seconds for the child.
+  if (is_round_running()) {
+    transport.send_round_ended(round_host_.match().generation(),
+                               znet::DedicatedRoundEnd::kServerStopping);
+  }
   world_process_.cleanup();
   round_host_.reset_host();
   awaiting_idle_ = false;

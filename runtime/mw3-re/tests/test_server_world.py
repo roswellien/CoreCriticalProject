@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
-import ctypes, math, os, queue, shutil, socket, subprocess, sys, tempfile, threading, time
+import ctypes, math, os, queue, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 SHORT_S, READY_S, DEADLINE_S, MIN_DEADLINE_S, PERSIST_S = 10.0, 35.0, 75.0, 55.0, 0.35
+# ENet drops a silent peer after 5 to 30 seconds by default, and after 75 while it loads.
+LOADING_SILENCE_S, ACTIVE_SILENCE_S, DEFAULT_DROP_S = 45, 40, 38.0
+MAP_KEY = 0x100  # c1mp1
+# DedicatedRoundEnd in znet_session.h
+OPERATOR, PILOT_LEFT, PILOT_LOAD_FAILED, SERVER_WORLD_FAILED, DEADLINE, SERVER_STOPPING = range(1, 7)
 
 
 def free_port() -> int:
@@ -135,7 +140,7 @@ class ManagedProcess:
         deadline = time.monotonic() + timeout_s
         while (rem := deadline - time.monotonic()) > 0:
             line = self.read_line(timeout_s=rem)
-            assert not (no_ready and line.startswith("World Ready ")), f"Unexpected ready: {line!r}"
+            assert not (no_ready and line.startswith(("World Ready ", "Round Active "))), f"Unexpected ready: {line!r}"
             if line.startswith(prefix):
                 return line
         raise AssertionError(f"Timeout for {prefix!r}; out={self.stdout_lines!r}")
@@ -206,11 +211,66 @@ def world_args(port: int, root: Path) -> list[str]:
     return ["--bind", "127.0.0.1", "--port", str(port), "--max-players", "2", "--world-check", str(root)]
 
 
-def start_stalled(srv: ManagedProcess, ids: set[int], scratch: Path, seen: set[int]) -> tuple[int, int]:
-    srv.send("load")
-    gen, _ = parse_loading(srv.read_line(), ids)
+def start_round(srv: ManagedProcess, peers: dict[int, ManagedProcess]) -> tuple[int, tuple[int, int]]:
+    """Loads a round and waits until both peers have been told to load it."""
+    deadline = time.monotonic() + SHORT_S
+    while True:
+        srv.send("load")
+        line = srv.read_line()
+        # A result sent just before may still be on its way.
+        if line != "World Rejected busy" or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+    gen, pilots = parse_loading(line, set(peers))
+    for peer in peers.values():
+        assert peer.read_line() == f"Round Load {gen} {MAP_KEY} {pilots[0]} {pilots[1]}"
+    return gen, pilots
+
+
+def activate(srv: ManagedProcess, early: ManagedProcess, late: ManagedProcess, peers: dict[int, ManagedProcess]) -> int:
+    """One pilot confirms before the world is ready and the other after it."""
+    gen, pilots = start_round(srv, peers)
+    early.send("loaded")
+    verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+    srv.assert_quiet(PERSIST_S)  # one result is not enough
+    late.send("loaded")
+    assert srv.read_line() == f"Round Active {gen}"
+    for peer in peers.values():
+        assert peer.read_line() == f"Round Active {gen}"
+    return gen
+
+
+def expect_ended(peers: list[ManagedProcess], gen: int, reason: int) -> None:
+    for peer in peers:
+        assert peer.read_line() == f"Round Ended {gen} {reason}"
+
+
+def find_world_child(server_pid: int) -> int:
+    """The mw3world process that this server started; never any other."""
+    if os.name == "nt":
+        query = f"(Get-CimInstance Win32_Process -Filter \"ParentProcessId={server_pid} AND Name='mw3world.exe'\").ProcessId"
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, timeout=30, check=True)
+        pids = [int(word) for word in out.stdout.split()]
+    else:
+        pids = []
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                name, fields = stat.read_text("utf-8", "replace").rsplit(")", 1)
+            except OSError:
+                continue
+            if name.endswith("(mw3world") and int(fields.split()[1]) == server_pid:
+                pids.append(int(stat.parent.name))
+    assert len(pids) == 1, f"Expected one mw3world under {server_pid}: {pids}"
+    return pids[0]
+
+
+def start_stalled(srv: ManagedProcess, peers: dict[int, ManagedProcess], scratch: Path, seen: set[int]) -> tuple[int, int]:
+    """A world that never becomes ready, with both pilots already loaded."""
+    gen, _ = start_round(srv, peers)
     pid = wait_stall_pid(scratch, seen)
     seen.add(pid)
+    for peer in peers.values():
+        peer.send("loaded")
     return gen, pid
 
 
@@ -257,13 +317,18 @@ def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: P
                     for _ in range(8):
                         assert srv.read_line() == "World Rejected invalid_command"
                     assert srv.read_line() == "World Rejected command_limit"
-                last_gen = 0
-                for _ in range(2):
-                    srv.send("load")
-                    gen, pilots = parse_loading(srv.read_line(), {id1, id2})
+                srv.send("unload")
+                assert srv.read_line() == "World Rejected no_round"
+                peers, last_gen = {id1: p1, id2: p2}, 0
+                for early, late in ((p1, p2), (p2, p1)):
+                    gen = activate(srv, early, late, peers)
                     assert gen > last_gen
                     last_gen = gen
-                    verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+                    srv.send("load")
+                    assert srv.read_line() == "World Rejected busy"
+                    srv.send("unload")
+                    assert srv.read_line() == f"World Ended {gen} operator"
+                    expect_ended([p1, p2], gen, OPERATOR)
                     assert srv.read_line() == "World Idle"
                 p2.send("leave")
                 assert p2.wait_exit() == 0 and srv.read_line() == "Players 1/2"
@@ -275,6 +340,119 @@ def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: P
         assert srv.proc is not None and srv.proc.poll() is None
         srv.close_stdin()
         assert srv.wait_exit() == 0 and srv.stderr_lines == []
+
+
+def test_round_ends(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "ends_tmp")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2" and srv.proc is not None
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1:
+            id1 = parse_joined(p1.read_line())
+            assert srv.read_line() == "Players 1/2"
+
+            # A released client stays in the lobby; the load is refused.
+            with ManagedProcess(peer_bin, [str(port), "Old", "v1"], work_dir) as old:
+                parse_joined(old.read_line())
+                assert srv.read_line() == "Players 2/2"
+                srv.send("load")
+                assert srv.read_line() == "World Rejected client_unsupported"
+                srv.assert_quiet(PERSIST_S)
+                assert old.proc and old.proc.poll() is None and p1.proc and p1.proc.poll() is None
+                old.send("leave")
+                assert old.wait_exit() == 0 and old.stdout_lines[1:] == []
+                assert srv.read_line() == "Players 1/2"
+
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                peers = {id1: p1, parse_joined(p2.read_line()): p2}
+                assert srv.read_line() == "Players 2/2"
+
+                # One pilot fails while the other is still loading.
+                gen, _ = start_round(srv, peers)
+                p1.send("failed")
+                assert srv.wait_prefix("World Failed ") == f"World Failed {gen} client_failed"
+                expect_ended([p1, p2], gen, PILOT_LOAD_FAILED)
+                assert srv.read_line() == "World Idle"
+                srv.send("load")
+                assert srv.read_line() == "World Rejected busy"
+                p2.send("loaded")
+
+                # The operator gives up while both are still loading.
+                gen, _ = start_round(srv, peers)
+                srv.send("unload")
+                assert srv.wait_prefix("World Ended ") == f"World Ended {gen} operator"
+                expect_ended([p1, p2], gen, OPERATOR)
+                assert srv.read_line() == "World Idle"
+                p1.send("loaded")
+                p2.send("loaded")
+
+                # The world dies while the round is active.
+                gen = activate(srv, p1, p2, peers)
+                world_pid = find_world_child(srv.proc.pid)
+                os.kill(world_pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+                assert srv.read_line() == f"World Failed {gen} child_failed"
+                expect_ended([p1, p2], gen, SERVER_WORLD_FAILED)
+                assert srv.read_line() == "World Idle" and wait_pid_exit(world_pid)
+
+                # A pilot leaves while loading.
+                gen, _ = start_round(srv, peers)
+                p2.send("leave")
+                assert p2.wait_exit() == 0
+                assert srv.wait_prefix("World Aborted ", no_ready=True) == f"World Aborted {gen} roster_changed"
+                expect_ended([p1], gen, PILOT_LEFT)
+                assert srv.read_line() == "World Idle"
+                p1.send("loaded")
+
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                peers = {id1: p1, parse_joined(p2.read_line()): p2}
+                assert srv.read_line() == "Players 2/2"
+                gen = activate(srv, p2, p1, peers)
+                p2.send("leave")
+                assert p2.wait_exit() == 0 and srv.read_line() == "Players 1/2"
+                assert srv.read_line() == f"World Aborted {gen} roster_changed"
+                expect_ended([p1], gen, PILOT_LEFT)
+                assert srv.read_line() == "World Idle"
+
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                peers = {id1: p1, parse_joined(p2.read_line()): p2}
+                assert srv.read_line() == "Players 2/2"
+                gen = activate(srv, p1, p2, peers)
+                world_pid = find_world_child(srv.proc.pid)
+                srv.close_stdin()
+                expect_ended([p1, p2], gen, SERVER_STOPPING)
+                assert srv.wait_exit() == 0 and srv.stderr_lines == [] and wait_pid_exit(world_pid)
+                assert p1.wait_exit() == 0 and p2.wait_exit() == 0
+
+
+def test_silent_peers(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "silent_tmp")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with ManagedProcess(peer_bin, [str(port), "Prompt"], work_dir) as prompt:
+            with ManagedProcess(peer_bin, [str(port), "Slow"], work_dir) as slow:
+                peers = {parse_joined(prompt.read_line()): prompt, parse_joined(slow.read_line()): slow}
+                srv.wait_prefix("Players 2/2")
+
+                # A client busy loading answers nothing for longer than ENet's own limit.
+                gen, pilots = start_round(srv, peers)
+                started = time.monotonic()
+                prompt.send("loaded")
+                slow.send(f"silent {LOADING_SILENCE_S}")
+                slow.send("loaded")
+                verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+                assert srv.read_line(timeout_s=LOADING_SILENCE_S + SHORT_S) == f"Round Active {gen}"
+                assert time.monotonic() - started >= LOADING_SILENCE_S - 1
+                for peer in peers.values():
+                    assert peer.read_line() == f"Round Active {gen}"
+
+                # The limits are back to normal afterwards. Tried on the other pilot, because
+                # ENet's retry delay stays long for a while after a long silence.
+                started = time.monotonic()
+                prompt.send(f"silent {ACTIVE_SILENCE_S}")
+                assert srv.read_line(timeout_s=DEFAULT_DROP_S) == "Players 1/2"
+                print(f"silent pilot dropped after {time.monotonic() - started:.1f} s")
+                assert srv.read_line() == f"World Aborted {gen} roster_changed"
+                expect_ended([slow], gen, PILOT_LEFT)
+                assert srv.read_line() == "World Idle"
 
 
 def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
@@ -295,25 +473,27 @@ def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
             with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
                 id2 = parse_joined(p2.read_line())
                 assert srv.read_line() == "Players 2/2"
-                gen1, pid1 = start_stalled(srv, {id1, id2}, scratch_a, seen)
+                gen1, pid1 = start_stalled(srv, {id1: p1, id2: p2}, scratch_a, seen)
                 assert_full(peer_bin, port, "Charlie", work_dir)
                 p2.send("leave")
                 assert p2.wait_exit() == 0
                 assert srv.wait_prefix("World Aborted ", no_ready=True) == f"World Aborted {gen1} roster_changed"
                 srv.wait_prefix("World Idle", no_ready=True)
                 assert wait_pid_exit(pid1)
+                expect_ended([p1], gen1, PILOT_LEFT)
             with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2_new:
                 id2_new = parse_joined(p2_new.read_line())
                 assert id2_new not in (id1, id2)
                 srv.wait_prefix("Players 2/2", no_ready=True)
                 t0 = time.monotonic()
-                gen2, pid2 = start_stalled(srv, {id1, id2_new}, scratch_a, seen)
+                gen2, pid2 = start_stalled(srv, {id1: p1, id2_new: p2_new}, scratch_a, seen)
                 assert gen2 > gen1
                 ab = srv.wait_prefix("World Aborted ", timeout_s=DEADLINE_S, no_ready=True)
                 assert ab == f"World Aborted {gen2} deadline_expired" and time.monotonic() - t0 >= MIN_DEADLINE_S
+                expect_ended([p1, p2_new], gen2, DEADLINE)
                 srv.wait_prefix("World Idle", no_ready=True)
                 assert wait_pid_exit(pid2)
-                gen3, pid3 = start_stalled(srv, {id1, id2_new}, scratch_a, seen)
+                gen3, pid3 = start_stalled(srv, {id1: p1, id2_new: p2_new}, scratch_a, seen)
                 assert gen3 > gen2
                 srv.close_stdin()
                 assert srv.wait_exit() == 0 and srv.stderr_lines == [] and wait_pid_exit(pid3)
@@ -325,7 +505,7 @@ def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
             with ManagedProcess(peer_bin, [str(port_b), "Bravo"], work_dir) as p2:
                 id1, id2 = parse_joined(p1.read_line()), parse_joined(p2.read_line())
                 srv.wait_prefix("Players 2/2")
-                _, stalled_pid = start_stalled(srv, {id1, id2}, scratch_b, set())
+                _, stalled_pid = start_stalled(srv, {id1: p1, id2: p2}, scratch_b, set())
                 assert is_pid_alive(stalled_pid) and srv.proc is not None
                 srv.proc.kill()
                 srv.proc.wait(timeout=SHORT_S)
@@ -344,6 +524,8 @@ def main(argv: list[str]) -> int:
         work_dir.mkdir(parents=True, exist_ok=True)
         test_cli(normal_srv, dev_srv, game_root, work_dir)
         test_real_cycles(dev_srv, peer_bin, game_root, work_dir)
+        test_round_ends(dev_srv, peer_bin, game_root, work_dir)
+        test_silent_peers(dev_srv, peer_bin, game_root, work_dir)
         test_staged_stall(dev_srv, peer_bin, game_root, work_dir)
     print("PASS: test_server_world")
     return 0

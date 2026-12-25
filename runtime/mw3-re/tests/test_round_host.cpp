@@ -539,3 +539,80 @@ TEST(round_host_generation_exhaustion_refuses_new_load_without_mutating_state) {
   beta.transport->close();
   server.transport->close();
 }
+
+TEST(round_host_activates_only_when_the_world_and_both_pilots_are_ready) {
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Activation")));
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  const uint32_t alpha_id = alpha.transport->create_player("Alpha", "Alpha");
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  const uint32_t beta_id = beta.transport->create_player("Beta", "Beta");
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  RoundHost host;
+  RoundHost::TimePoint start = RoundHost::Clock::now();
+  const auto just_in_time = [&] { return start + std::chrono::seconds(59); };
+  const auto acknowledge = [&](uint64_t generation, uint32_t pilot_id) {
+    return host.acknowledge_pilot_loaded(*server.transport, generation, pilot_id, just_in_time());
+  };
+  const auto world_ready = [&](uint64_t generation) {
+    return host.mark_world_ready(*server.transport, generation, just_in_time());
+  };
+  EXPECT(acknowledge(1, alpha_id) == HostResult::kInvalidPhase);
+
+  // Every order of the three signals activates on the third, never earlier.
+  const uint32_t kWorld = 0;
+  const std::vector<std::vector<uint32_t>> orders = {
+      {kWorld, alpha_id, beta_id}, {alpha_id, kWorld, beta_id}, {beta_id, alpha_id, kWorld}};
+  uint64_t generation = 0;
+  for (const std::vector<uint32_t>& order : orders) {
+    EXPECT(host.request_load(*server.transport, start) == HostResult::kOk);
+    ++generation;
+    EXPECT(acknowledge(generation + 1, alpha_id) == HostResult::kStaleGeneration);
+    EXPECT(acknowledge(generation - 1, alpha_id) == HostResult::kStaleGeneration);
+    EXPECT(acknowledge(generation, 0) == HostResult::kInvalidRoster);
+    EXPECT(acknowledge(generation, beta_id + 1) == HostResult::kInvalidRoster);
+    for (uint32_t signal : order) {
+      EXPECT(host.match().phase() == Phase::kLoading && host.has_load_deadline());
+      const bool is_world = signal == kWorld;
+      EXPECT((is_world ? world_ready(generation) : acknowledge(generation, signal)) ==
+             HostResult::kOk);
+      if (host.match().phase() == Phase::kLoading) {
+        EXPECT((is_world ? world_ready(generation) : acknowledge(generation, signal)) ==
+               HostResult::kAlreadyAcknowledged);
+      }
+    }
+    EXPECT(host.match().phase() == Phase::kActive && !host.has_load_deadline());
+
+    // The loading deadline does not apply to an active round.
+    EXPECT(host.sync_membership(*server.transport, start + std::chrono::seconds(600)) ==
+           HostResult::kOk);
+    EXPECT(host.match().phase() == Phase::kActive);
+    EXPECT(host.cancel_round(generation) == HostResult::kOk);
+    EXPECT(acknowledge(generation, alpha_id) == HostResult::kInvalidPhase);
+  }
+
+  // A result at the deadline is too late, even as the last one missing.
+  EXPECT(host.request_load(*server.transport, start) == HostResult::kOk);
+  ++generation;
+  EXPECT(world_ready(generation) == HostResult::kOk);
+  EXPECT(acknowledge(generation, alpha_id) == HostResult::kOk);
+  EXPECT(host.acknowledge_pilot_loaded(*server.transport, generation, beta_id,
+                                       start + RoundHost::kLoadTimeout) ==
+         HostResult::kLoadDeadlineExpired);
+  EXPECT(host.match().phase() == Phase::kLobby);
+
+  // So is one that arrives together with the other pilot's departure.
+  EXPECT(host.request_load(*server.transport, start) == HostResult::kOk);
+  ++generation;
+  EXPECT(world_ready(generation) == HostResult::kOk);
+  EXPECT(acknowledge(generation, alpha_id) == HostResult::kOk);
+  alpha.transport->close();
+  EXPECT(pump_until({&server, &beta}, [&] { return roster_count(*server.transport) == 1; }));
+  EXPECT(acknowledge(generation, beta_id) == HostResult::kAbortedRosterChanged);
+  EXPECT(host.match().phase() == Phase::kLobby);
+}

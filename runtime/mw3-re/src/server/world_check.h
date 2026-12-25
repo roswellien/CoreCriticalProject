@@ -6,7 +6,9 @@
 #include <iosfwd>
 #include <memory>
 #include <string>
+#include <string_view>
 
+#include "gamez/znetwork/znet_session.h"
 #include "server/round_host.h"
 #include "server/world_process.h"
 
@@ -19,13 +21,14 @@ namespace mw3server {
 enum class CommandPollResult : uint8_t {
   kNone = 0,
   kLoad,
+  kUnload,
   kInvalid,
   kEof,
 };
 
 // Nonblocking line reader for a redirected stdin pipe. Accepts only exact
-// "load\n" or "load\r\n" commands, caps work per tick, discards oversized lines
-// without unbounded allocation, and reports EOF without stalling ENet.
+// "load" and "unload" lines (LF or CRLF), caps work per tick, discards oversized
+// lines without unbounded allocation, and reports EOF without stalling ENet.
 class PipeCommandReader {
  public:
   static constexpr size_t kMaxLineBytes = 64;
@@ -77,24 +80,42 @@ class WorldCheckSupervisor {
                                                       std::string* error);
 
   // Runs one nonblocking supervision tick after EnetTransport::service():
-  // syncs membership, polls the child, handles verified readiness/abort/fail,
-  // and polls bounded stdin commands. Returns false when stdin reaches EOF.
+  // syncs membership, polls the child, takes the pilots' load results, tells
+  // the pilots when the round is active or over, and polls bounded stdin
+  // commands. Returns false when stdin reaches EOF.
   bool tick(sdlfe::EnetTransport& transport, std::ostream& out);
 
-  // Bounded synchronous cleanup for server shutdown: terminates/reaps any
-  // active child and resets RoundHost before EnetTransport::close().
-  void shutdown();
+  // Bounded synchronous cleanup for server shutdown: tells the pilots of a
+  // running round, terminates/reaps any active child and resets RoundHost.
+  // Call before EnetTransport::close().
+  void shutdown(sdlfe::EnetTransport& transport);
 
  private:
   WorldCheckSupervisor() = default;
 
+  // One tick's steps, in order.
+  void check_membership(sdlfe::EnetTransport& transport, std::ostream& out);
+  void check_world(sdlfe::EnetTransport& transport, std::ostream& out);
+  void take_load_results(sdlfe::EnetTransport& transport, std::ostream& out);
+  void announce_active_round(sdlfe::EnetTransport& transport, std::ostream& out);
+  bool handle_commands(sdlfe::EnetTransport& transport, std::ostream& out);
+
+  bool is_round_running() const;
+  // Every end of a started round goes through here: cancels the round and the
+  // child, tells the pilots and prints "World <event> <generation> <detail>".
+  void end_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
+                 std::string_view event, std::string_view detail, znet::DedicatedRoundEnd reason);
+  void end_aborted_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
+                         HostResult result);
   void handle_load_command(sdlfe::EnetTransport& transport, std::ostream& out);
+  void handle_unload_command(sdlfe::EnetTransport& transport, std::ostream& out);
   void emit_idle_if_ready(std::ostream& out);
 
   std::filesystem::path game_root_;
   RoundHost round_host_;
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
+  uint64_t announced_generation_ = 0;  // the last round reported active
   bool awaiting_idle_ = false;
   bool draining_burst_ = false;
 };

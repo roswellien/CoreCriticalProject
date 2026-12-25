@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -32,6 +34,7 @@ namespace {
 constexpr uint32_t kServiceTimeoutMs = 10;
 constexpr int kMaxPacketsPerTick = 64;
 constexpr std::chrono::seconds kMaxPeerLifetime{180};
+constexpr std::chrono::seconds kMaxAnswerWait{5};
 constexpr std::chrono::seconds kMaxStallLifetime{90};
 constexpr size_t kMaxCommandLineBytes = 64;
 constexpr size_t kMaxCommandReadBytesPerTick = 256;
@@ -109,7 +112,7 @@ int run_stall_fixture() {
   return 1;
 }
 
-class OptionalPipeLeaveWatcher {
+class OptionalPipeCommandReader {
  public:
   void init() {
 #if defined(_WIN32)
@@ -129,9 +132,10 @@ class OptionalPipeLeaveWatcher {
 #endif
   }
 
-  // Returns true when the test harness requests leave via command or pipe EOF.
-  bool should_leave() {
-    if (!active_) return false;
+  // Reads what the harness has written. False once the pipe is closed, which
+  // also means leave.
+  bool read_commands(std::deque<std::string>* commands) {
+    if (!active_) return true;
 
     char buf[kMaxCommandReadBytesPerTick] = {};
     size_t bytes_read = 0;
@@ -139,27 +143,24 @@ class OptionalPipeLeaveWatcher {
     const HANDLE stdin_handle = ::GetStdHandle(STD_INPUT_HANDLE);
     DWORD available = 0;
     if (!::PeekNamedPipe(stdin_handle, nullptr, 0, nullptr, &available, nullptr)) {
-      return true;
+      return false;
     }
     if (available == 0) {
-      return false;
+      return true;
     }
     const DWORD to_read = static_cast<DWORD>(std::min<size_t>(available, sizeof(buf)));
     DWORD actual = 0;
     if (!::ReadFile(stdin_handle, buf, to_read, &actual, nullptr) || actual == 0) {
-      return true;
+      return false;
     }
     bytes_read = static_cast<size_t>(actual);
 #else
     const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
     if (n == 0) {
-      return true;
+      return false;
     }
     if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-        return false;
-      }
-      return true;
+      return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
     }
     bytes_read = static_cast<size_t>(n);
 #endif
@@ -171,9 +172,7 @@ class OptionalPipeLeaveWatcher {
           if (!line_.empty() && line_.back() == '\r') {
             line_.pop_back();
           }
-          if (line_ == "leave" || line_ == "quit") {
-            return true;
-          }
+          commands->push_back(line_);
         }
         line_.clear();
         discarding_ = false;
@@ -187,7 +186,7 @@ class OptionalPipeLeaveWatcher {
       }
       line_.push_back(ch);
     }
-    return false;
+    return true;
   }
 
  private:
@@ -196,6 +195,54 @@ class OptionalPipeLeaveWatcher {
   std::string line_;
 };
 
+// Prints each change of the round once. The transport keeps only the latest
+// status, so a load that ends within one tick shows as both lines.
+class RoundReporter {
+ public:
+  void report(const znet::DedicatedRoundStatus& status) {
+    // No round yet, or a lost session, which forgets the round.
+    if (status.phase == znet::DedicatedRoundPhase::kNone) return;
+    const znet::DedicatedRoundLoad& load = status.load;
+    if (load.generation != generation_) {
+      generation_ = load.generation;
+      phase_ = znet::DedicatedRoundPhase::kLoading;
+      std::cout << "Round Load " << generation_ << " " << load.map_key << " " << load.pilot_ids[0]
+                << " " << load.pilot_ids[1] << "\n"
+                << std::flush;
+    }
+    if (status.phase == phase_) return;
+    phase_ = status.phase;
+    if (phase_ == znet::DedicatedRoundPhase::kActive) {
+      std::cout << "Round Active " << generation_ << "\n" << std::flush;
+    } else if (phase_ == znet::DedicatedRoundPhase::kEnded) {
+      std::cout << "Round Ended " << generation_ << " "
+                << static_cast<unsigned>(status.end_reason) << "\n"
+                << std::flush;
+    }
+  }
+
+ private:
+  uint64_t generation_ = 0;
+  znet::DedicatedRoundPhase phase_ = znet::DedicatedRoundPhase::kNone;
+};
+
+// Runs one scripted command; false to leave. "loaded" and "failed" are only
+// the harness's words: this peer never loads a map.
+bool run_command(const std::string& command, sdlfe::EnetTransport* client) {
+  const uint64_t generation = client->round_status().load.generation;
+  if (command == "leave" || command == "quit") return false;
+  if (command == "loaded") {
+    client->send_load_result(generation, znet::DedicatedLoadOutcome::kLoaded);
+  } else if (command == "failed") {
+    client->send_load_result(generation, znet::DedicatedLoadOutcome::kLoadFailed);
+  } else if (command.rfind("silent ", 0) == 0) {
+    // Like a game client busy loading on its only thread: no network at all.
+    const int seconds = std::atoi(command.c_str() + 7);
+    std::this_thread::sleep_for(std::chrono::seconds(std::clamp(seconds, 1, 60)));
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -203,8 +250,10 @@ int main(int argc, char* argv[]) {
     return run_stall_fixture();
   }
 
-  if (argc != 3 || argv[1] == nullptr || argv[2] == nullptr) {
-    std::cerr << "Usage: server_world_peer PORT NAME\n";
+  // "v1" makes this a released client, which knows no round messages.
+  const bool is_old_client = argc == 4 && std::string_view(argv[3]) == "v1";
+  if ((argc != 3 && !is_old_client) || argv[1] == nullptr || argv[2] == nullptr) {
+    std::cerr << "Usage: server_world_peer PORT NAME [v1]\n";
     return 1;
   }
 
@@ -227,6 +276,7 @@ int main(int argc, char* argv[]) {
   options.port = 0;
   options.discovery_port = -1;
   options.dedicated_client = true;
+  options.dedicated_rounds = !is_old_client;
 
   sdlfe::EnetTransport client(options);
   if (!client.ok()) {
@@ -259,14 +309,29 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  // "Joined" also promises that the server knows this client's match protocol,
+  // so a load right after it is judged on the answer.
+  const auto answer_deadline = std::chrono::steady_clock::now() + kMaxAnswerWait;
+  while (!client.match_availability().answered) {
+    if (std::chrono::steady_clock::now() >= answer_deadline) {
+      std::cerr << "No match availability answer\n";
+      client.close();
+      return 1;
+    }
+    client.service(kServiceTimeoutMs);
+  }
   std::cout << "Joined " << player_id << "\n" << std::flush;
 
-  OptionalPipeLeaveWatcher leave_watcher;
-  leave_watcher.init();
+  OptionalPipeCommandReader command_reader;
+  command_reader.init();
 
   const auto deadline = std::chrono::steady_clock::now() + kMaxPeerLifetime;
+  std::deque<std::string> commands;
+  RoundReporter round_reporter;
   bool session_lost = false;
-  while (!g_stop_requested && !session_lost && std::chrono::steady_clock::now() < deadline) {
+  bool leaving = false;
+  while (!g_stop_requested && !session_lost && !leaving &&
+         std::chrono::steady_clock::now() < deadline) {
     client.service(kServiceTimeoutMs);
     for (int i = 0; i < kMaxPacketsPerTick; ++i) {
       znet::Packet packet;
@@ -276,8 +341,11 @@ int main(int argc, char* argv[]) {
         break;
       }
     }
-    if (leave_watcher.should_leave()) {
-      break;
+    round_reporter.report(client.round_status());
+    leaving = !command_reader.read_commands(&commands);
+    while (!leaving && !commands.empty()) {
+      leaving = !run_command(commands.front(), &client);
+      commands.pop_front();
     }
   }
 

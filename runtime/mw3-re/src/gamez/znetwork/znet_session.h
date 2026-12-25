@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -119,6 +120,57 @@ struct MatchAvailability {
   bool answered = false;
   uint8_t supported_protocol = 0;  // 0 means unsupported
   MatchAvailabilityReason reason = MatchAvailabilityReason::kUnknown;
+};
+
+// Dedicated rounds (ours, match protocol 2; development servers only). The
+// server asks both pilots to load a map, each answers for itself, and the
+// server says when the round is active and why it ended. Every message carries
+// the server's round generation so one from an earlier round never counts.
+struct DedicatedRoundLoad {
+  uint64_t generation = 0;
+  uint32_t map_key = 0;  // a StockMpMap's world_key
+  std::array<uint32_t, 2> pilot_ids = {};
+};
+
+// A pilot's own load result (wire values 1..4; 0 = not answered yet).
+enum class DedicatedLoadOutcome : uint8_t {
+  kNone = 0,
+  kLoaded = 1,
+  kLoadFailed = 2,
+  kWrongMap = 3,
+  kModsActive = 4,
+};
+
+struct DedicatedLoadResult {
+  uint32_t pilot_id = 0;  // from the connection, never from the message
+  uint64_t generation = 0;
+  DedicatedLoadOutcome outcome = DedicatedLoadOutcome::kNone;
+};
+
+// Why a round ended (wire values 1..6; 0 = it has not).
+enum class DedicatedRoundEnd : uint8_t {
+  kNone = 0,
+  kOperator = 1,
+  kPilotLeft = 2,
+  kPilotLoadFailed = 3,
+  kServerWorldFailed = 4,
+  kDeadline = 5,
+  kServerStopping = 6,
+};
+
+enum class DedicatedRoundPhase : uint8_t {
+  kNone = 0,
+  kLoading,
+  kActive,
+  kEnded,
+};
+
+// The latest round as a client knows it.
+struct DedicatedRoundStatus {
+  DedicatedRoundPhase phase = DedicatedRoundPhase::kNone;
+  DedicatedRoundLoad load;
+  DedicatedLoadOutcome result = DedicatedLoadOutcome::kNone;  // what this client answered
+  DedicatedRoundEnd end_reason = DedicatedRoundEnd::kNone;
 };
 
 // The platform's side: one machine's place in a session.
