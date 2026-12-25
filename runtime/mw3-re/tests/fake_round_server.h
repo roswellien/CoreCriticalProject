@@ -47,7 +47,8 @@ struct FakeRoundServer : znet::Transport {
   znet::MatchAvailability match_availability() const override { return availability; }
   znet::DedicatedRoundStatus round_status() const override { return status; }
   bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome) override {
-    if (generation != status.load.generation || status.result != znet::DedicatedLoadOutcome::kNone) {
+    const bool is_answered = status.result != znet::DedicatedLoadOutcome::kNone;
+    if (generation != status.load.generation || is_answered) {
       return false;
     }
     status.result = outcome;

@@ -115,7 +115,8 @@ struct RoundProgram {
     mech3::missions() = mech3::Missions{};
     mech3::mech_types_forget();
     mech3::options() = mech3::Options{};
-    mech3::mods_menu_reopen() = false;  // an editor test asks for the MODS screen at the next main menu
+    // An editor test asks for the MODS screen at the next main menu.
+    mech3::mods_menu_reopen() = false;
   }
 
   void join() {
@@ -196,6 +197,16 @@ struct RoundProgram {
   static constexpr uint32_t kMultiplayerButton = 0x1173c;  // app_states.cpp's kButtonMulti
 };
 
+// What the pilot chose the last time they hosted a match, kept in their file.
+void choose_hosting_rules() {
+  mech3::MultiplayerGame* rules = mech3::current_pilot()->multiplayer();
+  rules->x70 = 10, rules->x74 = 20.0f, rules->x90 = 1, rules->x94 = 2;
+}
+bool has_hosting_rules() {
+  const mech3::MultiplayerGame* rules = mech3::current_pilot()->multiplayer();
+  return rules->x70 == 10 && rules->x74 == 20.0f && rules->x90 == 1 && rules->x94 == 2;
+}
+
 constexpr const char* kIdleLine = "Waiting for the server to start a round.";
 constexpr const char* kWaitingLine = "Loaded. Waiting for the other pilot.";
 }  // namespace
@@ -212,6 +223,7 @@ TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
     EXPECT(game.lobby()->start_pending == 0);
     // A map this client does not play is refused from the lobby.
     server.begin(1, kC2mp1);
+    choose_hosting_rules();
   });
   game.then("refused map", [&] { return server.answers.size() == 1; }, [&] {
     EXPECT(server.answers.back() == DedicatedLoadOutcome::kWrongMap && game.engine->loads == 0);
@@ -237,6 +249,7 @@ TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
     game.then("back", game.lobby_says("Round ended by the server."), [&game, &server, round] {
       EXPECT(game.engine->loads == round && game.engine->cleanups == round);
       EXPECT(znet::is_dedicated_session() && mech3::missions().done == 0);
+      EXPECT(has_hosting_rules());
       server.begin(static_cast<uint64_t>(round) + 2);
       if (round == 2) {
         // The third round ends while this client is still loading.

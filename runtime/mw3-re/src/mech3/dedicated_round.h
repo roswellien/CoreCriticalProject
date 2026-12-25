@@ -38,7 +38,8 @@ struct RoundLoadCheck {
   int32_t folder_index = -1;
   int32_t map_number = 0;
 };
-znet::DedicatedLoadOutcome judge_round_load(const RoundLoadCheck& check, uint32_t requested_map_key);
+znet::DedicatedLoadOutcome judge_round_load(const RoundLoadCheck& check,
+                                            uint32_t requested_map_key);
 
 const char* round_end_text(znet::DedicatedRoundEnd reason);
 

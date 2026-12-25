@@ -12,6 +12,7 @@
 #include "mech3/dedicated_round.h"
 #include "mech3/mech_reader.h"
 #include "mech3/mission.h"
+#include "mech3/mp_lobby.h"
 #include "upgrades/sounds/menu_sounds.h"
 
 #pragma STDC FP_CONTRACT OFF
@@ -551,6 +552,7 @@ void BriefingScreen::end_dedicated_round(bool leave_server) {
   // The original's cleanup skips a mission that failed to load, and leaves it
   // marked done: the next briefing would then look loaded before its load.
   missions().done = 0;
+  restore_rules_after_dedicated_round();  // after the cleanup, which still reads the round's map
   if (leave_server) {
     dedicated_round_forget();
     e.network_set(0);

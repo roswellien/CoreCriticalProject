@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <iterator>
+#include <optional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,9 +79,9 @@ void add_wrapped(ChatLog& log, std::string text) {
   constexpr size_t kLineLength = 38;  // the most letters that fit the chat's width
   while (text.size() > kLineLength) {
     const size_t space = text.rfind(' ', kLineLength);
-    if (space == std::string::npos) break;
-    log.add(text.substr(0, space).c_str());
-    text.erase(0, space + 1);
+    const bool has_space = space != std::string::npos;
+    log.add(text.substr(0, has_space ? space : kLineLength).c_str());
+    text.erase(0, has_space ? space + 1 : kLineLength);
   }
   log.add(text.c_str());
 }
@@ -619,9 +620,12 @@ void LobbyScreen::update(float dt) {
   }
   if (dedicated_lobby()) {
     start_pending = 0;
-    if (const StockMpMap* map = game ? dedicated_round_poll_lobby() : nullptr) {
-      start_dedicated_round(*map);
-      return;
+    if (game) {
+      const StockMpMap* map = dedicated_round_poll_lobby();
+      if (map) {
+        start_dedicated_round(*map);
+        return;
+      }
     }
     if (g_lobby_dirty) {
       refresh_lists();
@@ -1370,10 +1374,35 @@ void LobbyScreen::start() {
   e.replace_state(6);  // 0x0049ca80: the Load state
 }
 
+namespace {
+// The pilot's own choices from the last match they hosted. They are kept in the
+// pilot's file, and a round borrows their place for its map and limits.
+struct HostingRules {
+  int32_t kill_limit = 0;    // MultiplayerGame::x70
+  float time_limit = 0.0f;   // x74
+  int32_t folder_index = 0;  // x90
+  int32_t map_number = 0;    // x94
+};
+std::optional<HostingRules> g_rules_before_round;
+}  // namespace
+
+void restore_rules_after_dedicated_round() {
+  Pilot* pilot = current_pilot();
+  MultiplayerGame* game = pilot ? pilot->multiplayer() : nullptr;
+  if (game && g_rules_before_round) {
+    game->x70 = g_rules_before_round->kill_limit;
+    game->x74 = g_rules_before_round->time_limit;
+    game->x90 = g_rules_before_round->folder_index;
+    game->x94 = g_rules_before_round->map_number;
+  }
+  g_rules_before_round.reset();
+}
+
 // The server's world has no limits, so neither has this one (100 in the lobby's
 // lists means none). Unlike start(), no peer-to-peer game is set up.
 void LobbyScreen::start_dedicated_round(const StockMpMap& map) {
   constexpr float kNoTimeLimit = 100.0f;
+  g_rules_before_round = HostingRules{game->x70, game->x74, game->x90, game->x94};
   game->x70 = 0x7fffffff;
   game->x74 = kNoTimeLimit;
   game->x90 = map.folder_index;

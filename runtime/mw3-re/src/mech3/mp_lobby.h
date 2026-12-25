@@ -251,4 +251,7 @@ LobbyScreen* lobby_screen();
 extern uint8_t g_lobby_dirty;
 extern uint8_t g_lobby_back;
 
+// Ours: gives the pilot back the hosting rules that start_dedicated_round replaced.
+void restore_rules_after_dedicated_round();
+
 }  // namespace mech3
