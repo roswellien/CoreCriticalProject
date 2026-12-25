@@ -746,6 +746,14 @@ bool EnetTransport::send_load_result(uint64_t generation, znet::DedicatedLoadOut
   return true;
 }
 
+void EnetTransport::answer_while_loading_round() {
+  // The round itself may be over already: this client loads until it answers.
+  const znet::DedicatedRoundStatus status = round_status();
+  const bool owes_result = status.phase != znet::DedicatedRoundPhase::kNone &&
+                           status.result == znet::DedicatedLoadOutcome::kNone;
+  if (owes_result) impl_->service(0);
+}
+
 void EnetTransport::Impl::extend_timeout(ENetPeer* peer) {
   std::vector<ENetPeer*>& waiting = rounds.restore_timeouts;
   waiting.erase(std::remove(waiting.begin(), waiting.end(), peer), waiting.end());

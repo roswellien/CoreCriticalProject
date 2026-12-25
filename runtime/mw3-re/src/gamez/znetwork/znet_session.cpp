@@ -217,6 +217,12 @@ bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcom
   return s.transport->send_load_result(generation, outcome);
 }
 
+void answer_while_loading_dedicated_round() {
+  const Session& s = session();
+  if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) return;
+  s.transport->answer_while_loading_round();
+}
+
 // Mech3.exe 1.2 @ 0x005888a0: SendEx from the local player, DPSEND_GUARANTEED
 // when asked, DPSEND_ASYNC when the provider allows ([0x00730765]); a failure
 // other than DPERR_PENDING goes to the error report (0x0058a880, line 0x1d9).

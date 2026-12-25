@@ -2026,6 +2026,22 @@ TEST(net_enet_dedicated_rounds_reach_the_game_through_znet) {
   EXPECT(phase_is(RoundPhase::kActive));
   server.t->send_round_ended(7, RoundEnd::kOperator);
   EXPECT(phase_is(RoundPhase::kEnded));
+
+  // In the middle of a load the game only answers the network, and only then.
+  const auto answer_only = [&](const std::function<bool()>& done) {
+    for (int i = 0; i < 200 && !done(); ++i) {
+      server.t->service(1);
+      znet::answer_while_loading_dedicated_round();
+    }
+    return done();
+  };
+  EXPECT(other.t->send_load_result(7, LoadOutcome::kLoaded));
+  EXPECT(pump({&server, &game, &other}, [&] { return !server.t->load_result_owed(); }));
+  EXPECT(server.t->send_round_load({8, kRoundMapKey, {znet::local_id(), other_id}}));
+  EXPECT(!answer_only([&] { return znet::dedicated_round_status().load.generation == 8; }));
+  EXPECT(phase_is(RoundPhase::kLoading));
+  server.t->send_round_ended(8, RoundEnd::kPilotLeft);
+  EXPECT(answer_only([&] { return znet::dedicated_round_status().phase == RoundPhase::kEnded; }));
   znet::close_session();
   EXPECT(znet::dedicated_round_status().phase == RoundPhase::kNone);
   znet::shutdown();
