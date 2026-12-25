@@ -3043,7 +3043,17 @@ private:
           if (skyEyeValid) {
             const auto &e =
                 draw.sun_tl && !draw.sky ? draw.sun_tl->camera_world : skyEye;
-            u.sky_eye = {e[3], e[7], e[11], 1};
+            // sky_eye.w: 0 = invalid eye, 1 = valid MainWorld, 2 = valid other
+            // views including WorldZoom (app_hud.cpp also uses WorldZoom for the
+            // HUD damage diagram, not only optical zoom). Existing fog/sky checks
+            // keep > 0.5; headlightBeamScatter limits the enhanced curve to 1.
+            const bool main_world =
+                draw.producer_view.present &&
+                draw.producer_view.record_version ==
+                    ::platform::kProducerViewRecordVersion &&
+                draw.producer_view.purpose ==
+                    ::platform::ProducerPurpose::MainWorld;
+            u.sky_eye = {e[3], e[7], e[11], main_world ? 1.f : 2.f};
           }
           if (draw.sky)
             u.extra[3] = 1.f + float(draw.sky);
