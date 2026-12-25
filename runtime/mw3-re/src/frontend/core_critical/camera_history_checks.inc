@@ -179,6 +179,77 @@ void check_drawn_camera_history() {
     complete(frame.finish());
     require(history.pairs().at(main).valid(), "camera-transition delayed the second valid frame");
   }
+#ifndef MW3_PACKAGE_BUILD
+  // Strong exception guarantee: an allocation failure while building the next
+  // pair map after prior live pairs and >=2 pending views must preserve clock,
+  // prior pairs, pending views, and reset fields, and retrying the same
+  // prepared packet must succeed.
+  {
+    DrawnFrame strong_frame;
+    History strong_history;
+    for (unsigned number = 1; number <= 2; ++number) {
+      strong_frame.begin(42, 1);
+      strong_frame.observe(camera_history_fixture(0, number + 0.25f));
+      strong_frame.observe(camera_history_fixture(1, 10.f + number));
+      const auto packet = strong_frame.finish();
+      observe_packet(strong_history, packet, 7, 8, {32, 32, 32, 32, 16, 16});
+      strong_history.complete(packet.frame, 7);
+    }
+    require(strong_history.completed_frame() == 2 && strong_history.pairs().size() == 2 &&
+                strong_history.pairs().at(main).valid() &&
+                strong_history.pairs().at(zoom).valid() &&
+                strong_history.last_reset() == Reset::none,
+            "camera-strong-guarantee fixture did not establish live pairs");
+
+    strong_frame.begin(42, 1);
+    strong_frame.observe(camera_history_fixture(0, 3.25f));
+    strong_frame.observe(camera_history_fixture(1, 13.f));
+    const auto packet3 = strong_frame.prepare();
+    observe_packet(strong_history, packet3, 7, 8, {32, 32, 32, 32, 16, 16});
+    require(strong_history.pending(), "camera-strong-guarantee did not stage pending views");
+
+    bool alloc_failed = false;
+    {
+      detail::ScopedPairAllocFail fail_second_pair(2);
+      try {
+        strong_history.complete(packet3.frame, 7);
+      } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+      }
+    }
+    require(alloc_failed, "camera-strong-guarantee did not hit injected allocation failure");
+    require(strong_history.completed_frame() == 2,
+            "camera-strong-guarantee advanced clock on failed completion");
+    require(strong_history.pending(),
+            "camera-strong-guarantee cleared pending views on failed completion");
+    require(strong_history.last_reset() == Reset::none &&
+                std::strcmp(strong_history.disagreement(), "none") == 0,
+            "camera-strong-guarantee altered reset fields on failed completion");
+    require(strong_history.pairs().size() == 2 &&
+                strong_history.pairs().at(main).valid() &&
+                strong_history.pairs().at(main).current->frame == 2 &&
+                std::bit_cast<float>(strong_history.pairs().at(main).current->camera[9]) == 2.25f &&
+                strong_history.pairs().at(zoom).valid() &&
+                strong_history.pairs().at(zoom).current->frame == 2 &&
+                std::bit_cast<float>(strong_history.pairs().at(zoom).current->camera[9]) == 12.f,
+            "camera-strong-guarantee lost prior live pairs on failed completion");
+
+    // Retrying the exact same prepared packet must now succeed cleanly.
+    observe_packet(strong_history, packet3, 7, 8, {32, 32, 32, 32, 16, 16});
+    strong_history.complete(packet3.frame, 7);
+    strong_frame.commit();
+    require(strong_history.completed_frame() == 3 && !strong_history.pending() &&
+                strong_history.last_reset() == Reset::none &&
+                strong_history.pairs().size() == 2 &&
+                strong_history.pairs().at(main).valid() &&
+                strong_history.pairs().at(main).previous->frame == 2 &&
+                std::bit_cast<float>(strong_history.pairs().at(main).current->camera[9]) == 3.25f &&
+                strong_history.pairs().at(zoom).valid() &&
+                strong_history.pairs().at(zoom).previous->frame == 2 &&
+                std::bit_cast<float>(strong_history.pairs().at(zoom).current->camera[9]) == 13.f,
+            "camera-strong-guarantee retry of same prepared packet did not succeed");
+  }
+#endif
   std::fprintf(stderr, "camera-history: drawn clock, owned worker packet and reset controls passed\n");
 }
 
@@ -193,9 +264,13 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
   local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
 #ifdef MW3_PACKAGE_BUILD
   require(!cc_mw3_re::configure_bridge(backend).temporal_inputs, "camera-package enabled diagnostics");
+  zcls::interp::set_camera_history_enabled(true);
+  require(!zcls::interp::camera_history_enabled(), "camera-package setter enabled interp history");
   return;
 #else
   require(cc_mw3_re::configure_bridge(backend).temporal_inputs, "camera-dev control is forced off");
+  require(!zcls::interp::camera_history_enabled(),
+          "camera-bridge interp history was enabled before renderer creation");
   const auto benchmark_output = std::filesystem::temp_directory_path() /
       ("mw3-camera-history-" + std::to_string(SDL_GetTicksNS()));
   sdlfe::benchmark::Run benchmark({}, 0, 32, 32, benchmark_output, {});
@@ -204,6 +279,8 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
   require(!cc_mw3_re::configure_bridge(backend, {}, scored).temporal_inputs,
           "camera-benchmark enabled diagnostics");
   auto renderer = make_check_renderer(window, backend);
+  require(zcls::interp::camera_history_enabled(),
+          "camera-bridge did not enable interp history for active temporal renderer");
   renderer->set_viewport(0, 0, 32, 32);
   for (unsigned number = 1; number <= 3; ++number) {
     renderer->begin_drawn_frame(42, (3U << 16) | 1U);
@@ -483,6 +560,61 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     }
     std::fprintf(stderr, "camera-bridge-gating: target-unusable-stale-handles (%s) passed\n",
                  threaded_checks ? "render-thread" : "inline");
+    // B2b: independently verify mission_targets_unusable_ inside
+    // can_complete_drawn_frame without masking by zero resident dimensions or
+    // empty prior pairs.
+    {
+      auto unusable_guard = make_check_renderer(window, backend);
+      unusable_guard->set_viewport(0, 0, 32, 32);
+      unusable_guard->begin_drawn_frame(42, 1);
+      unusable_guard->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+      unusable_guard->clear(true, 0, 0, 0);
+      quad(*unusable_guard, 4, 28, .5f, 0xffe08040);
+      unusable_guard->end_scene();
+      unusable_guard->end_drawn_frame(true);
+      const auto before_unusable = unusable_guard->camera_history_state().completed_frame();
+      require(before_unusable == 1 && unusable_guard->camera_history_state().pairs().size() == 1 &&
+                  cc_mw3_re::testing::mission_target_test_state(*unusable_guard).has_usable_targets,
+              "camera-unusable-guard fixture did not establish usable targets and live pair");
+
+      unusable_guard->begin_drawn_frame(42, 1);
+      unusable_guard->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+      unusable_guard->clear(true, 0, 0, 0);
+      quad(*unusable_guard, 4, 28, .5f, 0xffe08040);
+      unusable_guard->end_scene();
+      cc_mw3_re::testing::set_mission_targets_unusable_for_test(*unusable_guard, true);
+      require(!unusable_guard->wants_drawn_camera(),
+              "camera-unusable-guard still wanted camera with unusable flag set");
+      require(!unusable_guard->camera_history_state().pairs().empty() &&
+                  cc_mw3_re::testing::mission_target_test_state(*unusable_guard).has_usable_targets,
+              "camera-unusable-guard seam did not preserve live pairs and usable backend targets");
+      unusable_guard->end_drawn_frame(true);
+      require(unusable_guard->camera_history_state().completed_frame() == before_unusable &&
+                  unusable_guard->camera_history_state().pairs().empty(),
+              "camera-unusable-guard allowed completion while mission_targets_unusable_ was set");
+
+      cc_mw3_re::testing::set_mission_targets_unusable_for_test(*unusable_guard, false);
+      for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+        unusable_guard->begin_drawn_frame(42, 1);
+        unusable_guard->capture_drawn_camera(camera_history_fixture(0, 0.75f + recovery * 0.25f));
+        unusable_guard->clear(true, 0, 0, 0);
+        quad(*unusable_guard, 4, 28, .5f, 0xffe08040);
+        unusable_guard->end_scene();
+        unusable_guard->end_drawn_frame(true);
+        const auto state = unusable_guard->camera_history_state();
+        require(state.completed_frame() == before_unusable + recovery && state.pairs().size() == 1,
+                "camera-unusable-guard recovery lost clock alignment");
+        const auto& pair = state.pairs().begin()->second;
+        require(pair.current &&
+                    (recovery == 1
+                         ? (!pair.valid() && pair.reset == Reset::transition &&
+                            state.last_reset() == Reset::transition)
+                         : (pair.valid() && pair.previous->frame == before_unusable + 1)),
+                "camera-unusable-guard did not recover on the second valid frame");
+      }
+      std::fprintf(stderr, "camera-bridge-gating: target-unusable-direct-predicate (%s) passed\n",
+                   threaded_checks ? "render-thread" : "inline");
+    }
   }
   // B3: producer failure (mid-draw and start gating) and recovery after reset.
   {
@@ -593,6 +725,92 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
                    threaded_checks ? "render-thread" : "inline");
     }
   }
+  // B5: resident_frontend_ completion guard. Drawing an actual frontend canvas,
+  // turning frontend scope off, and running a draw-less capture/end must not
+  // advance the clock until an actual mission draw ensures a mission extent.
+  {
+    auto frontend_resident = make_check_renderer(window, backend);
+    frontend_resident->set_viewport(0, 0, 32, 32);
+    frontend_resident->set_frontend_canvas(true);
+    frontend_resident->clear(true, 0, 0, 0);
+    quad(*frontend_resident, 4, 28, .5f, 0xffe08040);
+    frontend_resident->end_scene();
+    const auto canvas_state = cc_mw3_re::testing::mission_target_test_state(*frontend_resident);
+    require(canvas_state.frontend_canvas && canvas_state.has_usable_targets,
+            "camera-resident-frontend fixture did not establish a resident frontend canvas");
+    frontend_resident->set_frontend_canvas(false);
+    frontend_resident->begin_drawn_frame(42, 1);
+    frontend_resident->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+    frontend_resident->end_drawn_frame(true);
+    require(frontend_resident->camera_history_state().completed_frame() == 0 &&
+                frontend_resident->camera_history_state().pairs().empty(),
+            "camera-resident-frontend draw-less end advanced history against frontend target");
+    for (unsigned recovery = 1; recovery <= 2; ++recovery) {
+      frontend_resident->begin_drawn_frame(42, 1);
+      frontend_resident->capture_drawn_camera(camera_history_fixture(0, 0.5f + recovery * 0.25f));
+      frontend_resident->clear(true, 0, 0, 0);
+      quad(*frontend_resident, 4, 28, .5f, 0xffe08040);
+      frontend_resident->end_scene();
+      frontend_resident->end_drawn_frame(true);
+      const auto state = frontend_resident->camera_history_state();
+      require(state.completed_frame() == recovery && state.pairs().size() == 1,
+              "camera-resident-frontend recovery lost clock alignment");
+      const auto& pair = state.pairs().begin()->second;
+      require(!cc_mw3_re::testing::mission_target_test_state(*frontend_resident).frontend_canvas,
+              "camera-resident-frontend mission draw kept frontend canvas resident");
+      require(pair.current &&
+                  (recovery == 1
+                       ? (!pair.valid() && pair.reset == Reset::transition &&
+                          state.last_reset() == Reset::transition)
+                       : (pair.valid() && pair.previous->frame == 1)),
+              "camera-resident-frontend did not recover on the second valid mission frame");
+    }
+    std::fprintf(stderr, "camera-bridge-gating: resident-frontend (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
+  // Null-renderer guard in reset_drawn_camera_history: must not dereference a
+  // null backend while still invalidating the producer's drawn_camera_frame_.
+  {
+    auto null_reset = make_check_renderer(window, backend);
+    null_reset->set_viewport(0, 0, 32, 32);
+    for (unsigned number = 1; number <= 2; ++number) {
+      null_reset->begin_drawn_frame(42, 1);
+      null_reset->capture_drawn_camera(camera_history_fixture(0, number * 0.25f));
+      null_reset->clear(true, 0, 0, 0);
+      quad(*null_reset, 4, 28, .5f, 0xffe08040);
+      null_reset->end_scene();
+      null_reset->end_drawn_frame(true);
+    }
+    require(null_reset->camera_history_state().completed_frame() == 2 &&
+                null_reset->camera_history_state().pairs().size() == 1 &&
+                null_reset->camera_history_state().pairs().begin()->second.valid(),
+            "camera-null-reset fixture did not establish a valid pair");
+    cc_mw3_re::testing::reset_drawn_camera_history_with_null_backend_for_test(*null_reset);
+    null_reset->begin_drawn_frame(42, 1);
+    null_reset->capture_drawn_camera(camera_history_fixture(0, 0.75f));
+    null_reset->clear(true, 0, 0, 0);
+    quad(*null_reset, 4, 28, .5f, 0xffe08040);
+    null_reset->end_scene();
+    null_reset->end_drawn_frame(true);
+    const auto after_reset = null_reset->camera_history_state();
+    require(after_reset.completed_frame() == 3 && after_reset.pairs().size() == 1 &&
+                after_reset.pairs().begin()->second.current &&
+                !after_reset.pairs().begin()->second.valid() &&
+                after_reset.pairs().begin()->second.reset == Reset::transition &&
+                after_reset.last_reset() == Reset::transition,
+            "camera-null-reset did not preserve producer invalidation");
+    null_reset->begin_drawn_frame(42, 1);
+    null_reset->capture_drawn_camera(camera_history_fixture(0, 1.0f));
+    null_reset->clear(true, 0, 0, 0);
+    quad(*null_reset, 4, 28, .5f, 0xffe08040);
+    null_reset->end_scene();
+    null_reset->end_drawn_frame(true);
+    require(null_reset->camera_history_state().completed_frame() == 4 &&
+                null_reset->camera_history_state().pairs().begin()->second.valid(),
+            "camera-null-reset did not recover pairing on the following frame");
+    std::fprintf(stderr, "camera-bridge-gating: null-renderer-reset (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
   // C: exception before submission (flush) and before History::complete, both
   // inline and on the render thread, leaving an abortable scope and aligned clocks.
   {
@@ -657,18 +875,22 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       }
       require(threw && observer.hits == 1,
               "camera-fault did not throw at the injected completion boundary");
-      require(fault_renderer->camera_history_state().completed_frame() == before_fault,
-              "camera-fault advanced History clock before completion");
+      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
+                  !fault_renderer->camera_history_state().pairs().empty(),
+              "camera-fault advanced History clock or dropped prior pairs before present");
+      // Call present() BEFORE abort(false): end_drawn_frame must have cleared
+      // temporal_frame_since_present_ at entry so present() resets stale pairs
+      // without advancing the clock.
+      fault_renderer->present();
+      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
+                  fault_renderer->camera_history_state().pairs().empty(),
+              "camera-fault present before abort did not clear prior pairs or changed clock");
       // Destructor-equivalent abort(false) must succeed without double-finish
-      // and discard history while keeping producer and consumer clocks aligned.
+      // and keep producer and consumer clocks aligned.
       fault_renderer->end_drawn_frame(false);
       require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
                   fault_renderer->camera_history_state().pairs().empty(),
               "camera-fault abort(false) advanced History or retained pairs");
-      fault_renderer->present();
-      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
-                  fault_renderer->camera_history_state().pairs().empty(),
-              "camera-fault present after abort did not keep history empty");
       uninstall.target = nullptr;
       require(cc_mw3_re::testing::observe_producer_views(*fault_renderer, nullptr),
               "camera-fault could not uninstall producer observer");
@@ -690,12 +912,16 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
                    threaded_checks ? "render-thread" : "inline");
     }
   }
+  renderer.reset();
 #endif
   // Unusable camera sidecars must leave the off path's read-back pixels intact.
   local_light_test_env("MW34_TEMPORAL_INPUTS", "0");
+  require(!zcls::interp::camera_history_enabled(),
+          "camera-off interp history stayed enabled after temporal renderers destroyed");
   std::array<std::vector<std::uint32_t>, 2> images;
   for (unsigned sidecars = 0; sidecars < 2; ++sidecars) {
     auto off = make_check_renderer(window, backend);
+    require(!zcls::interp::camera_history_enabled(), "camera-off renderer enabled interp history");
     off->set_viewport(0, 0, 32, 32);
     if (sidecars) {
       off->begin_drawn_frame(42, 1);

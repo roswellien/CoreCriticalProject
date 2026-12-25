@@ -126,6 +126,35 @@ private:
   std::fenv_t saved_;
 };
 
+std::atomic<std::size_t> &active_camera_history_renderers() {
+  static std::atomic<std::size_t> count{0};
+  return count;
+}
+
+class CameraHistoryEnableScope {
+public:
+  explicit CameraHistoryEnableScope(bool enable) {
+#ifndef MW3_PACKAGE_BUILD
+    if (enable) {
+      active_ = true;
+      if (active_camera_history_renderers().fetch_add(1) == 0)
+        zcls::interp::set_camera_history_enabled(true);
+    }
+#else
+    (void)enable;
+#endif
+  }
+  ~CameraHistoryEnableScope() {
+    if (active_ && active_camera_history_renderers().fetch_sub(1) == 1)
+      zcls::interp::set_camera_history_enabled(false);
+  }
+  CameraHistoryEnableScope(const CameraHistoryEnableScope &) = delete;
+  CameraHistoryEnableScope &operator=(const CameraHistoryEnableScope &) = delete;
+
+private:
+  bool active_{};
+};
+
 
 // One process-local, opt-in run. Fixed storage prevents diagnostic tracking or
 // formatting from growing with scene size. It owns no native source pointers.
@@ -576,6 +605,7 @@ public:
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
+        camera_history_scope_(bridge_config_.temporal_inputs && !benchmark_run_),
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
@@ -985,7 +1015,10 @@ public:
            !frontend_canvas_scope_ && !lab_preview_lighting_;
   }
   bool can_complete_drawn_frame() const {
-    return can_capture_drawn_camera() && !reset_pending_ &&
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_ &&
+           !reset_pending_ && !resident_frontend_ &&
            resident_width_ != 0 && resident_height_ != 0 && renderer_ != nullptr;
   }
   bool wants_drawn_camera() const override {
@@ -1072,9 +1105,23 @@ public:
     if (!bridge_config_.temporal_inputs) return;
     VisualFloatScope preserve;
     drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+    if (!renderer_) return;
     submit_renderer_step([this] {
       renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
     });
+  }
+  void set_mission_targets_unusable_for_test(bool unusable) {
+    mission_targets_unusable_ = unusable;
+  }
+  void reset_drawn_camera_history_with_null_backend_for_test() {
+    drain();
+    auto saved = std::move(renderer_);
+    struct Restore {
+      std::unique_ptr<vk::Renderer> &slot;
+      std::unique_ptr<vk::Renderer> saved;
+      ~Restore() { slot = std::move(saved); }
+    } restore{renderer_, std::move(saved)};
+    reset_drawn_camera_history();
   }
   mw34::temporal::History camera_history_state() override {
     if (worker_) worker_->drain();
@@ -5286,6 +5333,7 @@ private:
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};
+  CameraHistoryEnableScope camera_history_scope_;
   std::optional<double> benchmark_time_;
   sdlfe::benchmark::EffectCounts benchmark_effects_;
   uint64_t benchmark_swapchain_{};
@@ -5824,6 +5872,12 @@ MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer) 
           backend.raster_height(),
           backend.target_generation(),
           backend.zoom_vram_stats().target_allocations};
+}
+void set_mission_targets_unusable_for_test(VulkanFrameRenderer &renderer, bool unusable) {
+  preload_impl(renderer).set_mission_targets_unusable_for_test(unusable);
+}
+void reset_drawn_camera_history_with_null_backend_for_test(VulkanFrameRenderer &renderer) {
+  preload_impl(renderer).reset_drawn_camera_history_with_null_backend_for_test();
 }
 CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer) {
   auto &backend = preload_impl(renderer).backend_for_test();

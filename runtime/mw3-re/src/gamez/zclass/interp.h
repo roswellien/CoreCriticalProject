@@ -19,6 +19,10 @@ namespace zcls {
 struct Node;
 
 namespace interp {
+// Host-only opt-in for recording-time camera cut detection (defaults off).
+// Package builds keep this disabled regardless of caller requests.
+void set_camera_history_enabled(bool enabled);
+bool camera_history_enabled();
 // Observes interpolation provenance without deriving or changing guest FP state.
 std::uint64_t camera_history_epoch(const Node* node);
 

@@ -6,9 +6,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <new>
 #include <stdexcept>
+#include <type_traits>
 
 namespace mw34::temporal {
 inline bool enabled(bool configured = false) { return configured; }
@@ -138,9 +141,54 @@ struct Pair {
   Reset reset{Reset::first};
   bool valid() const { return current && previous && reset == Reset::none; }
 };
+#ifndef MW3_PACKAGE_BUILD
+namespace detail {
+inline std::size_t &pair_alloc_fail_countdown() noexcept {
+  thread_local std::size_t countdown = 0;
+  return countdown;
+}
+struct ScopedPairAllocFail {
+  std::size_t previous{};
+  explicit ScopedPairAllocFail(std::size_t fail_on_allocation) noexcept
+      : previous(pair_alloc_fail_countdown()) {
+    pair_alloc_fail_countdown() = fail_on_allocation;
+  }
+  ~ScopedPairAllocFail() { pair_alloc_fail_countdown() = previous; }
+  ScopedPairAllocFail(const ScopedPairAllocFail &) = delete;
+  ScopedPairAllocFail &operator=(const ScopedPairAllocFail &) = delete;
+};
+} // namespace detail
+#endif
+template <class T> struct PairAllocator {
+  using value_type = T;
+  using is_always_equal = std::true_type;
+  PairAllocator() noexcept = default;
+  template <class U> PairAllocator(const PairAllocator<U> &) noexcept {}
+  T *allocate(std::size_t count) {
+#ifndef MW3_PACKAGE_BUILD
+    auto &countdown = detail::pair_alloc_fail_countdown();
+    if (countdown > 0 && --countdown == 0)
+      throw std::bad_alloc();
+#endif
+    return std::allocator<T>{}.allocate(count);
+  }
+  void deallocate(T *pointer, std::size_t count) noexcept {
+    std::allocator<T>{}.deallocate(pointer, count);
+  }
+  template <class U>
+  bool operator==(const PairAllocator<U> &) const noexcept {
+    return true;
+  }
+  template <class U>
+  bool operator!=(const PairAllocator<U> &) const noexcept {
+    return false;
+  }
+};
 class History {
+  using PairMap =
+      std::map<View, Pair, std::less<View>, PairAllocator<std::pair<const View, Pair>>>;
   std::map<View, std::shared_ptr<const Snapshot>> pending_, completed_;
-  std::map<View, Pair> pairs_;
+  PairMap pairs_;
   std::uint64_t last_frame_{};
   Reset pending_reset_{Reset::none}, next_reset_{Reset::first},
       last_reset_{Reset::first};
@@ -217,47 +265,59 @@ public:
     if (frame <= last_frame_)
       throw std::runtime_error(
           "Camera history completion is duplicate or out of order");
-    if (frame != last_frame_ + 1)
-      invalidate(Reset::sequence);
-    last_frame_ = frame;
-    pairs_.clear();
-    if (!flipped_target)
-      invalidate(Reset::non_flip);
+    const bool sequence_gap = frame != last_frame_ + 1;
+    const bool non_flip = !flipped_target;
     bool wrong_target = false;
-    for (const auto &[view, snapshot] : pending_)
-      wrong_target |= snapshot->target != flipped_target;
-    if (wrong_target)
-      invalidate(Reset::wrong_target);
-    if (pending_reset_ != Reset::none || pending_.empty()) {
+    if (!sequence_gap && !non_flip) {
+      for (const auto &[view, snapshot] : pending_)
+        wrong_target |= snapshot->target != flipped_target;
+    }
+    if (sequence_gap || non_flip || wrong_target ||
+        pending_reset_ != Reset::none || pending_.empty()) {
+      if (sequence_gap)
+        invalidate(Reset::sequence);
+      if (non_flip)
+        invalidate(Reset::non_flip);
+      if (wrong_target)
+        invalidate(Reset::wrong_target);
+      last_frame_ = frame;
+      pairs_.clear();
       completed_.clear();
       next_reset_ =
           pending_reset_ == Reset::none ? Reset::missing : pending_reset_;
       last_reset_ = next_reset_;
-    } else {
-      for (const auto &[view, snapshot] : pending_) {
-        Pair pair{snapshot, {}, next_reset_};
-        const auto previous = completed_.find(view);
-        if (previous != completed_.end()) {
-          if (previous->second->frame + 1 == frame &&
-              snapshot->compatible(*previous->second) && !snapshot->cut_from(*previous->second)) {
-            pair.previous = previous->second;
-            pair.reset = Reset::none;
-          } else
-            pair.reset = Reset::changed;
-        } else if (!completed_.empty())
-          pair.reset = Reset::missing;
-        pairs_.emplace(view, std::move(pair));
-      }
-      completed_ = std::move(pending_);
-      next_reset_ = Reset::first;
-      last_reset_ = Reset::none;
-      for (const auto &[view, pair] : pairs_)
-        if (!pair.valid()) {
-          last_reset_ = pair.reset;
-          break;
-        }
+      pending_.clear();
+      pending_reset_ = Reset::none;
+      return;
     }
+    // Stage all throwing pair-map insertions before mutating existing state.
+    PairMap next_pairs;
+    Reset next_last_reset = Reset::none;
+    for (const auto &[view, snapshot] : pending_) {
+      Pair pair{snapshot, {}, next_reset_};
+      const auto previous = completed_.find(view);
+      if (previous != completed_.end()) {
+        if (previous->second->frame + 1 == frame &&
+            snapshot->compatible(*previous->second) &&
+            !snapshot->cut_from(*previous->second)) {
+          pair.previous = previous->second;
+          pair.reset = Reset::none;
+        } else {
+          pair.reset = Reset::changed;
+        }
+      } else if (!completed_.empty()) {
+        pair.reset = Reset::missing;
+      }
+      if (next_last_reset == Reset::none && !pair.valid())
+        next_last_reset = pair.reset;
+      next_pairs.emplace(view, std::move(pair));
+    }
+    last_frame_ = frame;
+    pairs_.swap(next_pairs);
+    completed_.swap(pending_);
     pending_.clear();
+    next_reset_ = Reset::first;
+    last_reset_ = next_last_reset;
     pending_reset_ = Reset::none;
   }
 };

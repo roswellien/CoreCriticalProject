@@ -215,6 +215,12 @@ struct MissionTargetTestState {
   std::uint64_t target_allocations{};
 };
 MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer);
+// Checks only (#107): toggles only mission_targets_unusable_ without clearing
+// resident targets or prior camera history pairs.
+void set_mission_targets_unusable_for_test(VulkanFrameRenderer &renderer, bool unusable);
+// Checks only (#107): calls reset_drawn_camera_history() while the backend
+// pointer is temporarily null, preserving producer invalidation.
+void reset_drawn_camera_history_with_null_backend_for_test(VulkanFrameRenderer &renderer);
 struct CanopyGpuTestState {
   std::uint64_t compute_dispatches{};
   std::uint64_t texture_uploads{};
