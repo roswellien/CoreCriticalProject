@@ -24,6 +24,7 @@
 #define VK_NO_PROTOTYPES
 #include "buffer_reserve.hpp"
 #include "camera_history.hpp"
+#include "drawn_camera_frame.hpp"
 #include "d3d_scene_frag.h"
 #include "soft_scene_frag.h"
 #include "d3d_scene_vert.h"
@@ -279,6 +280,8 @@ struct Draw {
   std::shared_ptr<const std::vector<std::array<float, 4>>> raw_fog{};
   unsigned char sky{};
   std::shared_ptr<const mw34::sun::Tl> sky_view{};
+  // Left empty by the native producer. Keep the slot so the off path retains
+  // its existing Draw size, packet byte accounting and staging boundaries.
   std::shared_ptr<const mw34::temporal::Snapshot> camera_view{};
   unsigned detail_role{};
   bool native_sky{};
@@ -479,11 +482,15 @@ public:
     return swapchain && swapchain_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
   }
   mw34::temporal::History camera_history;
+  bool temporal_world_written_{};
   void invalidate_camera_history(mw34::temporal::Reset reason) {
-    if (bridge_config.temporal_inputs)
+    if (bridge_config.temporal_inputs) {
       camera_history.invalidate(reason);
+      if (reason == mw34::temporal::Reset::transition)
+        temporal_world_written_ = false;
+    }
   }
-  void complete_camera_history(std::uint64_t frame, unsigned target,
+  void complete_camera_history(std::uint64_t frame, std::uintptr_t target,
                                const char *admission = "none") {
     if (!bridge_config.temporal_inputs)
       return;
@@ -491,8 +498,11 @@ public:
     unsigned valid = 0, mode_mask = 0;
     for (const auto &[view, pair] : camera_history.pairs()) {
       valid += pair.valid();
-      if (pair.current && pair.current->mode < 32)
-        mode_mask |= 1U << pair.current->mode;
+      if (pair.current) {
+        const unsigned camera_mode = pair.current->mode & 0xffffU;
+        if (camera_mode < 32)
+          mode_mask |= 1U << camera_mode;
+      }
     }
     MW3_LOG(I,
                  "Camera history frame=%llu views=%zu pairs=%u mode_mask=%x "
@@ -501,6 +511,48 @@ public:
                  valid, mode_mask,
                  mw34::temporal::name(camera_history.last_reset()), admission,
                  camera_history.disagreement());
+    // The line above is repeat-limited, so a reset or a zoom view appearing
+    // mid-mission may not show. Report every change of state, unthrottled, so
+    // a live run shows where history broke and where it recovered.
+    const CameraHistoryLogState state{camera_history.pairs().size(), valid,
+                                      camera_history.last_reset()};
+    if (state != last_camera_history_log_) {
+      ::sdlfe::log::line(::sdlfe::log::Level::info,
+                         "Camera history change frame=%llu views=%zu pairs=%u reset=%s\n",
+                         (unsigned long long)frame, state.views, state.valid_pairs,
+                         mw34::temporal::name(state.reset));
+      last_camera_history_log_ = state;
+    }
+  }
+  struct CameraHistoryLogState {
+    std::size_t views{};
+    unsigned valid_pairs{};
+    mw34::temporal::Reset reset{mw34::temporal::Reset::first};
+    bool operator==(const CameraHistoryLogState &) const = default;
+  };
+  CameraHistoryLogState last_camera_history_log_{};
+  void complete_drawn_camera_frame(const mw34::temporal::DrawnFrame::Packet& packet) {
+    if (!bridge_config.temporal_inputs) return;
+    // World rendering can still own the swapped reduced attachments at this
+    // boundary. History describes the output identity regardless of that phase.
+    const auto target = (std::uintptr_t)(reduced_world_active ? worldColor.image : colorImage.image);
+    const auto attachment = (std::uintptr_t)(reduced_world_active ? worldDepth.image : depthImage.image);
+    const auto samples = sample_grid();
+    // rw/rh include SSAA samples; output pixels are the resolved extent.
+    const unsigned output_width = (reduced_world_active ? alternate_width : rw) / samples.x;
+    const unsigned output_height = (reduced_world_active ? alternate_height : rh) / samples.y;
+    unsigned internal_width = rw;
+    unsigned internal_height = rh;
+    if (worldColor.image && !reduced_world_active) {
+      internal_width = alternate_width;
+      internal_height = alternate_height;
+    }
+    mw34::temporal::observe_packet(camera_history, packet, target, attachment,
+        {width, height, output_width, output_height, internal_width, internal_height});
+    // One completion after the whole blended draw, independent of scene,
+    // packet and local-light batching. No native memory is read here.
+    complete_camera_history(packet.frame, target, "drawn-frame");
+    temporal_world_written_ = false;
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
       combined_draws{};
@@ -2501,7 +2553,7 @@ public:
         // normal frame initialization. Partial/interleaved fills are
         // unsupported temporal writes and poison this frame.
         bool initial_clear =
-            !camera_history.pending() && s.draws.empty() && !s.clears.empty();
+            !temporal_world_written_ && s.draws.empty() && !s.clears.empty();
         for (const auto &clear : s.clears) {
           initial_clear &=
               clear.flags && !(clear.flags & ~3U) && clear.rects.size() == 1;
@@ -2516,31 +2568,12 @@ public:
         if (!initial_clear)
           camera_history.invalidate(mw34::temporal::Reset::external_write);
       }
-      for (const auto &draw : s.draws) {
-        // P2 history belongs to admitted static scenery. Cockpit/effect
-        // projections sharing a camera address are not that world view.
-        if (!draw.camera_view || !draw.model || !draw.model->world)
-          continue;
-        if (draw.camera_view->projection != draw.model->projection) {
-          camera_history.invalidate(mw34::temporal::Reset::invalid);
-          continue;
-        }
-        auto snapshot =
-            std::make_shared<mw34::temporal::Snapshot>(*draw.camera_view);
-        const unsigned output_width =
-            reduced_world_active ? alternate_width : rw;
-        const unsigned output_height =
-            reduced_world_active ? alternate_height : rh;
-        const unsigned world_width =
-            worldColor.image ? (reduced_world_active ? rw : alternate_width)
-                             : rw;
-        const unsigned world_height =
-            worldColor.image ? (reduced_world_active ? rh : alternate_height)
-                             : rh;
-        snapshot->sizes = {s.width,       s.height,    output_width,
-                           output_height, world_width, world_height};
-        camera_history.observe(std::move(snapshot));
-      }
+      // Camera samples arrive in a separate owned frame packet. Per-draw
+      // observation cannot distinguish a blended frame from its many scenes.
+      for (const auto& draw : s.draws)
+        temporal_world_written_ |= draw.producer_view.present &&
+            (draw.producer_view.purpose == ::platform::ProducerPurpose::MainWorld ||
+             draw.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom);
     }
     apply_atmosphere(s, lighting_settings);
     capture_range_backdrops(s, upload_in, readback_out);

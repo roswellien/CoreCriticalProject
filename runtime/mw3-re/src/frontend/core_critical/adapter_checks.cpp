@@ -5,6 +5,7 @@
 
 #include "frontend/sdl/sdl_child.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/arena_benchmark.h"
 #include "frontend/sdl/sun_test_option.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/camera.h"
@@ -8116,7 +8117,10 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
   std::fprintf(stderr, "check_frame_renderer_menu_handoff: passed\n");
 }
 
+#include "camera_history_checks.inc"
+
 int main(int argc, char **argv) {
+  bool camera_history_check = false;
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool geometry_check = false, ultrawide_check = false;
@@ -8128,6 +8132,8 @@ int main(int argc, char **argv) {
     const std::string_view option(argv[i]);
     if (option == "--render-thread")
       threaded_checks = true;
+    else if (option == "--camera-history")
+      camera_history_check = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
     else if (option == "--lens-flare")
@@ -8192,6 +8198,7 @@ int main(int argc, char **argv) {
                                       (native_wsi ? SDL_WINDOW_VULKAN : 0));
   int result = 0;
   try {
+    check_drawn_camera_history();
     check_local_light_core();
     check_soft_sprite_edges();
     check_missile_exhaust();
@@ -8278,7 +8285,9 @@ int main(int argc, char **argv) {
     const auto backend = native_wsi
                              ? sdlfe::RendererBackend::core_critical_wsi
                              : sdlfe::RendererBackend::core_critical_dxgi;
-    if (lens_flare_check) {
+    if (camera_history_check) {
+      check_drawn_camera_bridge(window, backend);
+    } else if (lens_flare_check) {
       check_lens_flare_policy();
       check_lens_flare_depth();
       check_lens_flare_host(window, backend);

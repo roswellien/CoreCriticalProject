@@ -1830,6 +1830,20 @@ int render_world(Node* camera_node, int32_t after) {
   horizon_follow();
   zmod::set_camera(g_walk.camera);
   producer_view.begin_emission();
+  if (auto* renderer = zvid::render3d(); renderer && renderer->wants_drawn_camera()) {
+    // This is the world walk's effective camera, after native/aspect/zoom
+    // setup and before restore can replace the blended state. Subtree/MFD,
+    // cockpit and batch draws deliberately have no camera-history hook.
+    platform::DrawnCamera captured;
+    captured.view = zvid::capture_producer_view();
+    captured.context = reinterpret_cast<std::uintptr_t>(world);
+    captured.node = reinterpret_cast<std::uintptr_t>(camera_node);
+    captured.data = reinterpret_cast<std::uintptr_t>(cam);
+    captured.window = reinterpret_cast<std::uintptr_t>(cam->nodes[1]);
+    std::memcpy(captured.inverse.data(), zmth::view().view.m, sizeof(zmth::view().view.m));
+    captured.cut_epoch = interp::camera_history_epoch(camera_node);
+    renderer->capture_drawn_camera(captured);
+  }
   zmod::world_update_lights(world);
   if (g_hooks.world_sounds && !interp::photo_drawing()) g_hooks.world_sounds(g_hooks.ctx, world);
   if (zmod::shadows_on()) {

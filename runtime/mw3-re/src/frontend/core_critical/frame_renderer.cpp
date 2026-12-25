@@ -126,6 +126,35 @@ private:
   std::fenv_t saved_;
 };
 
+std::atomic<std::size_t> &active_camera_history_renderers() {
+  static std::atomic<std::size_t> count{0};
+  return count;
+}
+
+class CameraHistoryEnableScope {
+public:
+  explicit CameraHistoryEnableScope(bool enable) {
+#ifndef MW3_PACKAGE_BUILD
+    if (enable) {
+      active_ = true;
+      if (active_camera_history_renderers().fetch_add(1) == 0)
+        zcls::interp::set_camera_history_enabled(true);
+    }
+#else
+    (void)enable;
+#endif
+  }
+  ~CameraHistoryEnableScope() {
+    if (active_ && active_camera_history_renderers().fetch_sub(1) == 1)
+      zcls::interp::set_camera_history_enabled(false);
+  }
+  CameraHistoryEnableScope(const CameraHistoryEnableScope &) = delete;
+  CameraHistoryEnableScope &operator=(const CameraHistoryEnableScope &) = delete;
+
+private:
+  bool active_{};
+};
+
 
 // One process-local, opt-in run. Fixed storage prevents diagnostic tracking or
 // formatting from growing with scene size. It owns no native source pointers.
@@ -576,6 +605,7 @@ public:
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
+        camera_history_scope_(bridge_config_.temporal_inputs && !benchmark_run_),
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
@@ -978,6 +1008,124 @@ public:
     producer_observer_ = observer;
     renderer_->producer_view_observer = observer;
     return true;
+  }
+  bool can_capture_drawn_camera() const {
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_;
+  }
+  bool can_complete_drawn_frame() const {
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_ &&
+           !reset_pending_ && !resident_frontend_ &&
+           resident_width_ != 0 && resident_height_ != 0 && renderer_ != nullptr;
+  }
+  bool wants_drawn_camera() const override {
+    return can_capture_drawn_camera() && drawn_camera_frame_.active();
+  }
+  void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
+    if (!bridge_config_.temporal_inputs) return;
+    drawn_camera_frame_.begin(controller, mode);
+  }
+  void capture_drawn_camera(const ::platform::DrawnCamera& camera) override {
+    if (wants_drawn_camera()) drawn_camera_frame_.observe(camera);
+  }
+  void end_drawn_frame(bool drawn = true) override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    temporal_frame_since_present_ = false;
+    // Finish packets before the completion job, including locally staged light
+    // packets. Re-evaluate after flushing because flush/extent checks may
+    // poison mission targets or producer state.
+    if (drawn && can_capture_drawn_camera()) {
+      flush();
+      complete_local_light_packets();
+    }
+    const bool effective_drawn = drawn && can_complete_drawn_frame();
+    if (!effective_drawn) {
+      (void)drawn_camera_frame_.abort();
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      if (renderer_) {
+        const auto discard = [this]() -> std::exception_ptr {
+          try {
+            renderer_->camera_history.discard();
+            renderer_->temporal_world_written_ = false;
+            return {};
+          } catch (...) {
+            return std::current_exception();
+          }
+        };
+        const auto failure = worker_ ? worker_->call(discard) : discard();
+        if (failure)
+          std::rethrow_exception(failure);
+      }
+      return;
+    }
+    // Prepare without advancing the producer clock so an exception before
+    // History::complete leaves the active scope abortable and both clocks
+    // aligned. Run synchronously on the worker when enabled so a diagnostic
+    // completion error is reported to this caller without killing the worker.
+    const auto packet = drawn_camera_frame_.prepare();
+    bool completed = false;
+    const auto complete = [this, &packet, &completed]() -> std::exception_ptr {
+      try {
+        VisualFloatScope preserve_worker_fp;
+        if (producer_observer_) {
+          testing::ProducerViewObservation observation{};
+          observation.stage = testing::ProducerViewStage::camera_history_complete;
+          observation.packet = packet.frame;
+          producer_observer_->producer(observation);
+        }
+        if (!renderer_->has_usable_targets()) {
+          renderer_->camera_history.discard();
+          renderer_->temporal_world_written_ = false;
+          completed = false;
+          return {};
+        }
+        renderer_->complete_drawn_camera_frame(packet);
+        completed = true;
+        return {};
+      } catch (...) {
+        return std::current_exception();
+      }
+    };
+    const auto failure = worker_ ? worker_->call(complete) : complete();
+    if (failure)
+      std::rethrow_exception(failure);
+    if (!completed) {
+      (void)drawn_camera_frame_.abort();
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      return;
+    }
+    drawn_camera_frame_.commit();
+    temporal_frame_since_present_ = true;
+  }
+  void reset_drawn_camera_history() override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+    if (!renderer_) return;
+    submit_renderer_step([this] {
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    });
+  }
+  void set_mission_targets_unusable_for_test(bool unusable) {
+    mission_targets_unusable_ = unusable;
+  }
+  void reset_drawn_camera_history_with_null_backend_for_test() {
+    drain();
+    auto saved = std::move(renderer_);
+    struct Restore {
+      std::unique_ptr<vk::Renderer> &slot;
+      std::unique_ptr<vk::Renderer> saved;
+      ~Restore() { slot = std::move(saved); }
+    } restore{renderer_, std::move(saved)};
+    reset_drawn_camera_history();
+  }
+  mw34::temporal::History camera_history_state() override {
+    if (worker_) worker_->drain();
+    return renderer_->camera_history;
   }
   ::platform::ProducerViewRestoreToken exchange_producer_view(
       const ::platform::ProducerView& view) override {
@@ -1703,6 +1851,7 @@ public:
       }
     }
     frontend_canvas_scope_ = active;
+    if (active) reset_drawn_camera_history();
     scene_.frontend_canvas = active;
     if (scene_.order.empty()) {
       scene_.width = 0;
@@ -2183,6 +2332,7 @@ public:
     if (lab_preview_lighting_ == on)
       return;
     lab_preview_lighting_ = on;
+    reset_drawn_camera_history();
     if (!renderer_)
       return;
     // Queued draws were recorded under the previous lighting; submit them first,
@@ -3236,6 +3386,8 @@ private:
     renderer_->reset_gameplay_world();
   }
   void clear_producer_work(bool failed) noexcept {
+    temporal_frame_since_present_ = false;
+    try { reset_drawn_camera_history(); } catch (...) {}
     const auto previous_view = producer_view_;
     scene_ = {};
     pending_local_packets_.clear();
@@ -4211,6 +4363,7 @@ private:
 
   void initialize_renderer() {
     forget_hud();
+    const bool replacing_renderer = bool(renderer_);
     if (renderer_) {
       // A normal scene reset retires the old device's owner on the producer.
       // Never turn a failed editor/device lifetime into automatic recovery.
@@ -4240,6 +4393,12 @@ private:
         // even when the original models stay on the CPU path.
         geometry_mode_ != cc::geometry::Mode::legacy || !terrain_detail_.empty(),
         bridge_config_);
+    if (bridge_config_.temporal_inputs && replacing_renderer) {
+      // Device recreation can happen after begin_drawn_frame. Retain only the
+      // producer's completed clock, never snapshots containing old GPU handles.
+      renderer_->camera_history = mw34::temporal::History{drawn_camera_frame_.completed_frame()};
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    }
     renderer_->set_health_session(health_session_);
 #ifndef MW3_PACKAGE_BUILD
     renderer_->set_optional_upload_cap_bytes(dev_zoom_cap_bytes_);
@@ -5174,6 +5333,7 @@ private:
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};
+  CameraHistoryEnableScope camera_history_scope_;
   std::optional<double> benchmark_time_;
   sdlfe::benchmark::EffectCounts benchmark_effects_;
   uint64_t benchmark_swapchain_{};
@@ -5269,6 +5429,8 @@ private:
   unsigned texture_limit_{}, resident_width_{}, resident_height_{};
   bool resident_frontend_{false}, resident_mission_targets_{false};
   bool frontend_canvas_scope_{false};
+  mw34::temporal::DrawnFrame drawn_camera_frame_;
+  bool temporal_frame_since_present_{};
   struct FailedResizeExtent {
     unsigned width{0};
     unsigned height{0};
@@ -5418,7 +5580,11 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
   if (assets.benchmark_run && config.world_scale_percent != 100)
     throw std::runtime_error("Benchmark requires --cc-world-scale 100");
+#ifdef MW3_PACKAGE_BUILD
   config.temporal_inputs = false;
+#else
+  if (assets.benchmark_run) config.temporal_inputs = false;
+#endif
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
   config.render_thread = assets.render_thread;
@@ -5706,6 +5872,12 @@ MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer) 
           backend.raster_height(),
           backend.target_generation(),
           backend.zoom_vram_stats().target_allocations};
+}
+void set_mission_targets_unusable_for_test(VulkanFrameRenderer &renderer, bool unusable) {
+  preload_impl(renderer).set_mission_targets_unusable_for_test(unusable);
+}
+void reset_drawn_camera_history_with_null_backend_for_test(VulkanFrameRenderer &renderer) {
+  preload_impl(renderer).reset_drawn_camera_history_with_null_backend_for_test();
 }
 CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer) {
   auto &backend = preload_impl(renderer).backend_for_test();
