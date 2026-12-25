@@ -29,6 +29,7 @@
 #include "gamez/zweapon/zwep_init.h"
 #include "mech3/app_mech.h"
 #include "mech3/mech.h"
+#include "mech3/missile_exhaust.h"
 #include "mech3/replay_puppet.h"
 #include "mech3/replay_run.h"
 #include "mech3/sound_extra.h"
@@ -306,6 +307,7 @@ struct Replay3dView::State {
   // The shots in flight, by (shooter, weapon, nth of that pair) and round id.
   std::map<std::string, LiveBeam> live_beams;
   std::map<int, LiveRound> live_rounds;
+  std::vector<mech3::ReplayRocket> replay_rockets;
   std::set<zeff::AnimDef*> impact_animations;
 
   // Lets go of every held key, the mouse look and a seek drag, for when the
@@ -321,6 +323,7 @@ struct Replay3dView::State {
   void sync_shots(float dt);
   void sync_beams(float dt);
   void sync_rounds();
+  void publish_replay_rockets();
   bool make_round(zwep::WeaponDef* def, LiveRound* made);
   void free_round(LiveRound& r);
   void start_effects(const Event& e);
@@ -370,7 +373,12 @@ Replay3dView::Replay3dView(const mech3::replay::ReplayRun& run, FrameRenderer* r
 // The beams and rounds in flight are not freed here: their nodes are in the
 // mission's world, which a replay leaves to the process's end (mw3_main.cpp,
 // after app.run), so freeing them now would touch a world being torn down.
-Replay3dView::~Replay3dView() = default;
+Replay3dView::~Replay3dView() {
+  if (s_) {
+    mech3::clear_replay_rockets(s_->replay_rockets);
+    s_->replay_rockets.clear();
+  }
+}
 
 bool Replay3dView::ready(std::string* message) const {
   if (s_->script_read) return true;
@@ -419,6 +427,7 @@ bool Replay3dView::advance_lists() const {
 
 bool Replay3dView::before_lists(bool quit_box_open) {
   State& s = *s_;
+  s.publish_replay_rockets();
   if (auto* run = s.benchmark_run) {
     if (s.startup_frame && !run->failed()) {
       // Present the initial pose and camera once outside the scoring epoch.
@@ -447,6 +456,7 @@ bool Replay3dView::before_lists(bool quit_box_open) {
       }
     }
     if (run->failed()) {
+      mech3::clear_replay_rockets(s.replay_rockets);
       s.request_quit();
       return false;
     }
@@ -457,6 +467,7 @@ bool Replay3dView::before_lists(bool quit_box_open) {
         return run->take_strict_present();
       });
       if (!tick || run->failed()) {
+        mech3::clear_replay_rockets(s.replay_rockets);
         s.request_quit();
         return false;
       }
@@ -467,6 +478,7 @@ bool Replay3dView::before_lists(bool quit_box_open) {
     }
     const double elapsed = run->elapsed();
     if (elapsed >= run->scene.end()) {
+      mech3::clear_replay_rockets(s.replay_rockets);
       run->finish_window();
       s.request_quit();
       return false;
@@ -503,7 +515,9 @@ void Replay3dView::after_lists() {
   }
   mech3::mech_set_game_time(s.clock.t);
   if (!s.started) return;
+  s.replay_rockets.clear();
   s.pose();
+  s.publish_replay_rockets();
   if (s.benchmark_run && s.benchmark_run->armed()) {
     for (auto anim = s.impact_animations.begin(); anim != s.impact_animations.end();) {
       if (!zeff::anim_is_playing(*anim)) anim = s.impact_animations.erase(anim);
@@ -516,6 +530,8 @@ void Replay3dView::after_lists() {
 }
 
 void Replay3dView::after_frame() {
+  mech3::clear_replay_rockets(s_->replay_rockets);
+  s_->replay_rockets.clear();
   if (s_->saved_timer) {
     ztimer::state() = *s_->saved_timer;
     mech3::sync_frame_step(s_->saved_timer->dt, s_->saved_timer->total_scaled);
@@ -664,6 +680,21 @@ bool Replay3dView::State::make_round(zwep::WeaponDef* def, LiveRound* made) {
 }
 
 // Rounds have the log's id; each is moved to its logged spot.
+// Bind the preceding round animations before puffer ticks and the current
+// round nodes after posing them for the draw.
+void Replay3dView::State::publish_replay_rockets() {
+  replay_rockets.clear();
+  for (const auto& [id, r] : live_rounds) {
+    if (!r.def || !mech3::is_rocket_key(r.def->key)) continue;
+    replay_rockets.push_back({static_cast<uint64_t>(id) + 1,
+                                static_cast<zcls::Node*>(r.node),
+                                static_cast<const zeff::AnimDef*>(r.flyout_anim),
+                                static_cast<const zeff::AnimDef*>(r.attached_anim),
+                                static_cast<const zeff::AnimDef*>(r.model_anim)});
+  }
+  mech3::set_replay_rockets(&replay_rockets);
+}
+
 void Replay3dView::State::sync_rounds() {
   zwep::RunHooks& rh = zwep::run_hooks();
   for (auto& [id, r] : live_rounds) r.seen = false;
