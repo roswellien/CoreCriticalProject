@@ -73,6 +73,18 @@ void clear_dedicated_status(LobbyScreen& lobby) {
   lobby.chat_log.clear_log();
 }
 
+// Adds text to the chat, which doesn't wrap, as lines split between words.
+void add_wrapped(ChatLog& log, std::string text) {
+  constexpr size_t kLineLength = 38;  // the most letters that fit the chat's width
+  while (text.size() > kLineLength) {
+    const size_t space = text.rfind(' ', kLineLength);
+    if (space == std::string::npos) break;
+    log.add(text.substr(0, space).c_str());
+    text.erase(0, space + 1);
+  }
+  log.add(text.c_str());
+}
+
 void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
   if (!znet::is_dedicated_session()) return;
   const std::string current = dedicated_status_text();
@@ -80,7 +92,7 @@ void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
   const bool unchanged = same_screen && g_dedicated_status.shown == current;
   if (!force && unchanged) return;
   clear_dedicated_status(lobby);
-  lobby.chat_log.add(current.c_str());
+  add_wrapped(lobby.chat_log, current);
   g_dedicated_status.screen = &lobby;
   g_dedicated_status.shown = current;
 }

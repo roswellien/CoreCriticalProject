@@ -21,8 +21,9 @@ namespace mech3 {
 namespace {
 // DIK codes the frame reads (0x00406440).
 constexpr int32_t kKeyL = 0x26, kKeyM = 0x32, kKeySpace = 0x39, kKeyS = 0x1f;
-// Ours: a dedicated round's line, in the 640x480 screen, above the buttons.
-constexpr int32_t kRoundTextX = 200, kRoundTextY = 400;
+// Ours: a dedicated round's line, in the 640x480 screen, below the place where
+// the lobby's JOIN leaves the pointer.
+constexpr int32_t kRoundTextX = 200, kRoundTextY = 430;
 }  // namespace
 
 int32_t& briefing_reached() {
@@ -381,7 +382,6 @@ void BriefingScreen::update(float dt) {
     end_dedicated_round(false);
     return;
   }
-  const bool is_round_held = dedicated_round_is_held();
   script.step(dt);
   set_loaded(e.missions_loaded());
   float v = bar.value;
@@ -390,12 +390,12 @@ void BriefingScreen::update(float dt) {
   else if (v < 0.0f) v = 0.0f;
   if (loaded) v = 1.0f;
   bar.set_value(v);
-  if (loaded && is_round_held) {
+  if (loaded && dedicated_round_is_held()) {
     round_text.set_text("%s", dedicated_round_waiting_text());
     round_text.show_for(-1.0f);
   }
   Window::update(dt);
-  if (loaded && !is_round_held) {
+  if (loaded) {
     if (e.key_state(kKeyL) & 3) launch_btn.on_left_up();
     if (e.key_state(kKeyM) & 3) lab_btn.on_left_up();
   }

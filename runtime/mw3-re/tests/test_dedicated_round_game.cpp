@@ -144,8 +144,15 @@ struct RoundProgram {
   }
   std::string lobby_line() const {
     const mech3::LobbyScreen* screen_now = lobby();
-    if (!screen_now || screen_now->chat_log.history.empty()) return {};
-    return screen_now->chat_log.history.back();
+    if (!screen_now) return {};
+    std::string text;
+    for (const std::string& line : screen_now->chat_log.history) {
+      EXPECT(line.size() <= 38);  // what fits the chat's width
+      if (line.find_first_not_of(' ') == std::string::npos) continue;  // the empty log's own
+      if (!text.empty()) text += ' ';
+      text += line;
+    }
+    return text;
   }
   std::function<bool()> lobby_says(const std::string& text) {
     return [this, text] { return lobby_line() == text; };
