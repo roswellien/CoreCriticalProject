@@ -41,6 +41,8 @@ static unsigned leading_full_clear(const Scene &scene) {
   return scene.has_depth ? cleared : 0;
 }
 void destroy_world_target() {
+  if (bridge_config.temporal_inputs)
+    destroy_temporal_targets();
   frame_has_reduced_world = false;
   destroy_range_backdrops();
   for (auto &snapshot : zoom_main_depths_) {

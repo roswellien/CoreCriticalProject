@@ -57,6 +57,11 @@ struct Node {                      // 0xd4-byte pool slot
   // mech root looks the same by asset and parent, so the flag tells them apart.
   // Never copied by copy_node_base: a clone is not the loaded cockpit.
   bool loaded_as_cockpit = false;
+  // Ours (#107): host-only static-scenery provenance for FidelityFX P2b. Set
+  // only at ZBD world-load time on rigid authored partition-cell subtrees;
+  // retired on any runtime transform/model/link/action mutation. Never
+  // serialized in raw[] or copied by copy_node_base().
+  bool temporal_static_scenery = false;
   uint32_t source_model_vertices = 0;
   int32_t prepared_skin_index = 0; // Host-only per-instance visual selection.
   std::uint64_t fixture_life = 0; // Never serialized or copied by copy_node_base.
@@ -100,6 +105,7 @@ void fixture_pool_retire();
 void fixture_load_retire();
 void fixture_source_changed(Node* node);
 void fixture_transform_changed(Node* node);
+void mark_world_static_scenery(Node* world);
 void fixture_source_refresh(Node* node);
 std::optional<FixtureNodeProof> fixture_source_proof(std::uint64_t life);
 std::optional<FixtureVehicleProof> fixture_vehicle_proof(std::uint64_t root);

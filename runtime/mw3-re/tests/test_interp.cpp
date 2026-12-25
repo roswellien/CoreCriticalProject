@@ -25,6 +25,7 @@
 #include "mech3/app_states.h"
 #include "mech3/fixed_step.h"
 #include "gamez/zutil/ztimer.h"
+#include "frontend/core_critical/renderer/temporal_math.hpp"
 
 // #485 (docs/fixed-step.md): frames drawn between simulation steps blend each
 // moved node, and the simulation only ever sees the exact transforms.
@@ -1569,6 +1570,55 @@ TEST(interp_camera_record_preserves_guest_fp) {
   }
   zcls::interp::clear();
   zcls::node_destroy(camera);
+}
+
+TEST(temporal_inputs_halton_and_motion_oracle) {
+  using namespace mw34::temporal;
+  // Phase length = ceil(8 * (output_width / internal_width)^2).
+  EXPECT(jitter_phase_count(1920, 1920) == 8u);
+  EXPECT(jitter_phase_count(1280, 1920) == 18u);
+  EXPECT(jitter_phase_count(1286, 1920) == 18u);
+  EXPECT(jitter_phase_count(960, 1920) == 32u);
+  EXPECT(jitter_phase_count(3840, 1920) == 2u);
+
+  const auto j0 = halton_jitter(0, 8);
+  const auto j1 = halton_jitter(1, 8);
+  const auto j8 = halton_jitter(8, 8);
+  EXPECT(std::fabs(j0[0] - 0.0f) < 1e-6f && std::fabs(j0[1] - (1.0f / 3.0f - 0.5f)) < 1e-6f);
+  EXPECT(std::fabs(j1[0] - (-0.25f)) < 1e-6f && std::fabs(j1[1] - (2.0f / 3.0f - 0.5f)) < 1e-6f);
+  EXPECT(j8 == j0);
+
+  const std::array<float, 4> proj{60.0f, -60.0f, 40.0f, 30.0f};
+  auto make_c2w = [](float ex, float ey, float ez, float yaw) {
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    return std::array<float, 12>{c, 0.f, -s, 0.f, 1.f, 0.f, s, 0.f, c, ex, ey, ez};
+  };
+  auto make_w2c = [](float ex, float ey, float ez, float yaw) {
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    return std::array<float, 12>{c, 0.f, s, 0.f, 1.f, 0.f, -s, 0.f, c,
+                                 -(ex * c - ez * s), -ey, -(ex * s + ez * c)};
+  };
+
+  // Static camera with nonzero jitter must produce exact zero motion.
+  {
+    const auto params = compose_view_motion_params(
+        make_c2w(1.0f, 0.0f, 0.0f, 0.0f), make_w2c(1.0f, 0.0f, 0.0f, 0.0f),
+        proj, proj, 1.0f, 500.0f, j1);
+    const auto sample = evaluate_camera_motion(params, 40, 30, 1.0f / 20.0f);
+    EXPECT(sample.valid && std::fabs(sample.dx) < 1e-5f && std::fabs(sample.dy) < 1e-5f);
+  }
+  // Camera moving +2m right along +X: static point at Z=20 shifts left in screen,
+  // so prev - curr motion is +fx_int * 2 / 20 = +60 * 0.1 = +6.0 internal pixels.
+  {
+    const auto params = compose_view_motion_params(
+        make_c2w(2.0f, 0.0f, 0.0f, 0.0f), make_w2c(0.0f, 0.0f, 0.0f, 0.0f),
+        proj, proj, 1.0f, 500.0f, j1);
+    const auto sample = evaluate_camera_motion(params, 40, 30, 1.0f / 20.0f);
+    EXPECT(sample.valid && std::fabs(sample.dx - 6.0f) < 1e-4f && std::fabs(sample.dy) < 1e-4f);
+    // Zero depth (sky/cleared) and depth beyond far_clip must be invalid.
+    EXPECT(!evaluate_camera_motion(params, 40, 30, 0.0f).valid);
+    EXPECT(!evaluate_camera_motion(params, 40, 30, 1.0f / 600.0f).valid);
+  }
 }
 
 // Camera history cut detection defaults off and is short-circuited when disabled:

@@ -235,6 +235,18 @@ struct CanopyGpuTestState {
   bool device_local{};
 };
 CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer);
+struct TemporalInputsTestReadback {
+  unsigned width{}, height{};
+  bool allocated{};
+  std::uint64_t allocation_count{};
+  std::uint32_t depth_layout{};
+  std::uint32_t motion_layout{};
+  std::uint32_t validity_layout{};
+  std::vector<float> depth;
+  std::vector<std::array<float, 2>> motion;
+  std::vector<std::uint8_t> validity;
+};
+TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer);
 } // namespace testing
 
 } // namespace cc_mw3_re

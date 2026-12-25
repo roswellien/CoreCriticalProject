@@ -665,7 +665,10 @@ int32_t render_lod(Node* node, int32_t mode) {
         g_walk.overlay = 1;
         zmod::set_overlay(1);
       }
+      const bool previous_lod_static = zmod::draw_state().static_world_walk;
+      if (scaled && previous_lod_static) zmod::draw_state().static_world_walk = false;
       for (int32_t i = 0; i < node->child_count(); ++i) render_node(node->children[i], node->child_count());
+      if (scaled && previous_lod_static) zmod::draw_state().static_world_walk = true;
       if (scaled) zmth::pop();
       if (faded) pop_opacity();
       if (caster) zmod::set_shadows(saved);
@@ -1262,6 +1265,26 @@ void render_node(Node* node, int32_t siblings) {
   if ((nu(node, 0x2c) & 0x20) && g_walk.pre) g_walk.pre(node);
   const bool horizon = !zvid::draw_state().native_sky && is_walk_sky_node(node);
   const bool previous_sky = horizon && zvid::set_native_sky(true);
+  const bool previous_static = zmod::draw_state().static_world_walk;
+  // A morph-capable model is unknown even at factor zero: returning to zero
+  // does not supply its previous deformation. Retire transient actions/types
+  // permanently too, rather than accidentally re-admitting them one frame
+  // after motion stops. The off path never reads these model fields.
+  if (previous_static && node->temporal_static_scenery &&
+      (horizon || node->action != nullptr ||
+       (node->cls() != 5 && node->cls() != 6 && node->cls() != 11) ||
+       (node->model && (node->model->count(0) != 0 ||
+                        (node->model->header[8] & 8U) != 0 ||
+                        node->model->count(0x20) != 0))))
+    node->temporal_static_scenery = false;
+  // Only unmutated authored ZBD partition subtrees (classes 5/6/11) stay
+  // static. Clearing on any non-static, moved, runtime-linked, animated, or
+  // horizon ancestor automatically invalidates all descendants. When temporal
+  // inputs are off, previous_static is already false so this short-circuits.
+  if (previous_static &&
+      (horizon || !node->temporal_static_scenery || node->action != nullptr ||
+       (node->cls() != 5 && node->cls() != 6 && node->cls() != 11)))
+    zmod::draw_state().static_world_walk = false;
   switch (node->cls()) {
     case 1: render_camera(node, siblings); break;
     case 5: render_object3d(node, siblings); break;
@@ -1273,6 +1296,7 @@ void render_node(Node* node, int32_t siblings) {
     case 11: render_switch(node, siblings); break;
     default: std::fprintf(stderr, "Unrecognized node rendering type: %s\n", node->name()); break;
   }
+  if (previous_static) zmod::draw_state().static_world_walk = true;
   if (horizon) zvid::set_native_sky(previous_sky);
   if ((nu(node, 0x2c) & 0x40) && g_walk.post) g_walk.post(node);
 }
@@ -1491,7 +1515,23 @@ int render_cells(Node* world, Node* camera_node, Camera* cam) {
           if (p.nodes[i]->flags() & 0x8000) render_node(p.nodes[i], count);
         continue;
       }
-      for (int32_t i = 0; i < count; ++i) render_node(p.nodes[i], count);
+      {
+        auto* renderer = zvid::render3d();
+        const bool track_static =
+            renderer && renderer->wants_drawn_camera() && !interp::photo_drawing();
+        struct StaticWorldWalkScope {
+          bool active;
+          bool previous;
+          explicit StaticWorldWalkScope(bool enable)
+              : active(enable), previous(zmod::draw_state().static_world_walk) {
+            if (active) zmod::draw_state().static_world_walk = true;
+          }
+          ~StaticWorldWalkScope() {
+            if (active) zmod::draw_state().static_world_walk = previous;
+          }
+        } static_scope(track_static);
+        for (int32_t i = 0; i < count; ++i) render_node(p.nodes[i], count);
+      }
       // Fade entries (0x44 each; none in the files): node, matrix, near and
       // far on the squared distance (0x0051dfa0 returns it squared), factor.
       const int32_t fades = p.get<int32_t>(0x40);

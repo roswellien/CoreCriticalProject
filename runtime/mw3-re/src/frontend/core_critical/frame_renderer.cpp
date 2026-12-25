@@ -1049,8 +1049,7 @@ public:
       if (renderer_) {
         const auto discard = [this]() -> std::exception_ptr {
           try {
-            renderer_->camera_history.discard();
-            renderer_->temporal_world_written_ = false;
+            renderer_->discard_drawn_camera_frame();
             return {};
           } catch (...) {
             return std::current_exception();
@@ -1078,8 +1077,7 @@ public:
           producer_observer_->producer(observation);
         }
         if (!renderer_->has_usable_targets()) {
-          renderer_->camera_history.discard();
-          renderer_->temporal_world_written_ = false;
+          renderer_->discard_drawn_camera_frame();
           completed = false;
           return {};
         }
@@ -2949,9 +2947,11 @@ public:
   void begin_gameplay_world() override {
     if (mission_targets_unusable_)
       return;
-    // Reduced world rendering needs the boundary in every lighting mode.
-    // At 100% only flare composition defers implicit FXAA past the tint.
-    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100)
+    // Reduced world rendering and temporal inputs need the gameplay boundary
+    // in every lighting mode. At 100% with temporal off, only flare composition
+    // defers implicit FXAA past the tint.
+    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100 &&
+        !bridge_config_.temporal_inputs)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -3899,6 +3899,16 @@ private:
                             ? 2 | diffuse
                             : (state.alpha_modulate ? 4 : 2) | texture;
     draw.scissor = producer_scissor(hud);
+    draw.static_scenery =
+        bridge_config_.temporal_inputs && state.static_scenery && !hud && !depth_only &&
+        !state.native_sky && !state.sharp && !state.blend && !state.multiply &&
+        !state.additive && !state.brighten && !state.subtract && !state.depth_always &&
+        state.depth_write && !state.alpha_modulate && !draw.height_binding &&
+        !(draw.push.mode[0] & 32U) &&
+        state.effect_sprite.kind == ::platform::EffectSpriteKind::None &&
+        producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom);
     if (native_ground_draw_eligible(state, hud, depth_only, geometry_debug_,
                                     primitive == Primitive::kPoints)) {
       apply_fixture_observation(draw, deferred_fixture_observation(state.texture));
@@ -3940,6 +3950,7 @@ private:
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
           !previous.canopy_glass && !draw.canopy_glass &&
+          (!bridge_config_.temporal_inputs || previous.static_scenery == draw.static_scenery) &&
           previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
@@ -5582,8 +5593,16 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     throw std::runtime_error("Benchmark requires --cc-world-scale 100");
 #ifdef MW3_PACKAGE_BUILD
   config.temporal_inputs = false;
+  config.temporal_jitter = false;
+  config.temporal_dump_frames.clear();
+  config.temporal_dump_dir.clear();
 #else
-  if (assets.benchmark_run) config.temporal_inputs = false;
+  if (assets.benchmark_run) {
+    config.temporal_inputs = false;
+    config.temporal_jitter = false;
+    config.temporal_dump_frames.clear();
+    config.temporal_dump_dir.clear();
+  }
 #endif
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
@@ -5893,6 +5912,20 @@ CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer) {
           probe.film_texels,
           probe.film_sum,
           probe.device_local};
+}
+TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  auto rb = backend.temporal_inputs_readback_for_test();
+  return {rb.width,
+          rb.height,
+          rb.allocated,
+          rb.allocation_count,
+          static_cast<std::uint32_t>(rb.depth_layout),
+          static_cast<std::uint32_t>(rb.motion_layout),
+          static_cast<std::uint32_t>(rb.validity_layout),
+          std::move(rb.depth),
+          std::move(rb.motion),
+          std::move(rb.validity)};
 }
 
 struct RigidCaptureTestAccess {

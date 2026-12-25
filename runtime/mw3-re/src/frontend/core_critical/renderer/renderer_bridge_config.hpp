@@ -1,11 +1,14 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cc_mw3_re {
@@ -96,6 +99,9 @@ struct RendererBridgeConfig {
 
   // Temporal
   bool temporal_inputs{false};
+  bool temporal_jitter{false};
+  std::vector<std::uint64_t> temporal_dump_frames;
+  std::string temporal_dump_dir;
 
   // Diagnostics / Debug (read-only diagnostic env overrides)
   bool vk_validation{false};
@@ -113,6 +119,40 @@ struct RendererBridgeConfig {
   unsigned test_vram_budget_mb{0};  // MW3_TEST_VRAM_BUDGET_MB: the health budget for device-local heaps
   unsigned test_fail_alloc{0};      // MW3_TEST_FAIL_ALLOC: failed play texture allocations to inject
   bool test_device_lost{false};     // MW3_TEST_DEVICE_LOST: hang the GPU 30 s into the first mission
+
+  static std::vector<std::uint64_t> parse_temporal_dump_frames(std::string_view value) {
+    if (value.empty())
+      throw std::runtime_error(
+          "Invalid MW34_TEMPORAL_DUMP: expected nonempty comma-separated unsigned frame list");
+    constexpr std::uint64_t kMaxFrame = (std::numeric_limits<std::uint64_t>::max)();
+    std::vector<std::uint64_t> frames;
+    std::size_t cursor = 0;
+    while (true) {
+      const std::size_t segment_begin = cursor;
+      while (cursor < value.size() && value[cursor] != ',')
+        ++cursor;
+      if (segment_begin == cursor)
+        throw std::runtime_error(
+            "Invalid MW34_TEMPORAL_DUMP: empty frame segment");
+      std::uint64_t frame = 0;
+      for (std::size_t i = segment_begin; i != cursor; ++i) {
+        const char ch = value[i];
+        if (ch < '0' || ch > '9')
+          throw std::runtime_error(
+              "Invalid MW34_TEMPORAL_DUMP: frames must be unsigned decimal integers");
+        const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+        if (frame > (kMaxFrame - digit) / 10u)
+          throw std::runtime_error(
+              "Invalid MW34_TEMPORAL_DUMP: frame number overflows uint64");
+        frame = frame * 10u + digit;
+      }
+      frames.push_back(frame);
+      if (cursor == value.size())
+        break;
+      ++cursor;
+    }
+    return frames;
+  }
 
   static RendererBridgeConfig from_diagnostic_env(bool include_local_lights = true,
                                                    bool include_sun_shadows = true) {
@@ -187,11 +227,18 @@ struct RendererBridgeConfig {
         cfg.detail_fixed_time = val;
     }
 #ifndef MW3_PACKAGE_BUILD
-    if (const char *v = std::getenv("MW34_TEMPORAL_INPUTS")) {
-      if (std::strcmp(v, "1") == 0)
-        cfg.temporal_inputs = true;
-      else if (std::strcmp(v, "0") == 0)
-        cfg.temporal_inputs = false;
+    cfg.temporal_inputs = read_env_bool("MW34_TEMPORAL_INPUTS", false);
+    cfg.temporal_jitter = read_env_bool("MW34_TEMPORAL_JITTER", false);
+    if (cfg.temporal_jitter && !cfg.temporal_inputs)
+      throw std::runtime_error(
+          "MW34_TEMPORAL_JITTER requires MW34_TEMPORAL_INPUTS");
+    if (const char *dump_value = std::getenv("MW34_TEMPORAL_DUMP")) {
+      cfg.temporal_dump_frames = parse_temporal_dump_frames(dump_value);
+      if (!cfg.temporal_inputs)
+        throw std::runtime_error(
+            "MW34_TEMPORAL_DUMP requires MW34_TEMPORAL_INPUTS");
+      if (const char *dir = std::getenv("MW34_TEMPORAL_DUMP_DIR"))
+        cfg.temporal_dump_dir = dir;
     }
 #endif
     if (const char *v = std::getenv("MW34_BUFFER_RESERVE")) {

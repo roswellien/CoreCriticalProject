@@ -1,0 +1,1594 @@
+// FidelityFX P2b temporal inputs GPU and analytic oracle checks (#107).
+// Authored fixtures only; no game installation or original media required.
+#include "gamez/zclass/window.h"
+
+namespace {
+
+struct TemporalEnvGuard {
+  std::optional<std::string> inputs, jitter, dump, dump_dir;
+  TemporalEnvGuard() {
+    if (const char *v = std::getenv("MW34_TEMPORAL_INPUTS"))
+      inputs = v;
+    if (const char *v = std::getenv("MW34_TEMPORAL_JITTER"))
+      jitter = v;
+    if (const char *v = std::getenv("MW34_TEMPORAL_DUMP"))
+      dump = v;
+    if (const char *v = std::getenv("MW34_TEMPORAL_DUMP_DIR"))
+      dump_dir = v;
+  }
+  ~TemporalEnvGuard() {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", inputs ? inputs->c_str() : nullptr);
+    local_light_test_env("MW34_TEMPORAL_JITTER", jitter ? jitter->c_str() : nullptr);
+    local_light_test_env("MW34_TEMPORAL_DUMP", dump ? dump->c_str() : nullptr);
+    local_light_test_env("MW34_TEMPORAL_DUMP_DIR", dump_dir ? dump_dir->c_str() : nullptr);
+  }
+};
+
+// Build an authored DrawnCamera for a camera at world position `eye` rotated by
+// `yaw_rad` around +Y (right-handed, looking toward +Z when yaw = 0).
+platform::DrawnCamera temporal_camera_fixture(unsigned role, std::array<float, 3> eye,
+                                              float yaw_rad, int canvas_w, int canvas_h,
+                                              platform::ProducerRect camera_rect) {
+  platform::DrawnCamera cam{};
+  cam.context = 0x100000001ULL;
+  cam.node = 0x200000001ULL + role;
+  cam.data = 0x300000001ULL + role;
+  cam.window = 0x400000001ULL + role;
+  cam.view.present = true;
+  cam.view.purpose = role ? platform::ProducerPurpose::WorldZoom
+                          : platform::ProducerPurpose::MainWorld;
+  cam.view.producer_generation = 1 + role;
+  cam.view.mission_epoch = 1;
+  cam.view.projection.near_z = 1.0f;
+  cam.view.projection.far_z = 500.0f;
+  // Standard MW3 convention: fx > 0 (X right), fy < 0 (Y down on screen, +Y up in camera).
+  const float fx = float(camera_rect.width) * 0.75f;
+  const float fy = -float(camera_rect.height) * 0.75f;
+  cam.view.projection.fx = fx;
+  cam.view.projection.fy = fy;
+  cam.view.projection.fx_near = fx / cam.view.projection.near_z;
+  cam.view.projection.fy_near = fy / cam.view.projection.near_z;
+  cam.view.projection.cx = float(camera_rect.x) + float(camera_rect.width) * 0.5f;
+  cam.view.projection.cy = float(camera_rect.y) + float(camera_rect.height) * 0.5f;
+  cam.view.canvas_available = true;
+  cam.view.canvas = {0, 0, canvas_w, canvas_h};
+  cam.view.camera_rect_available = true;
+  cam.view.camera_rect = camera_rect;
+
+  // GameZ row-vector camera-to-world:
+  // row 0 = right = (cos, 0, -sin), row 1 = up = (0, 1, 0), row 2 = fwd = (sin, 0, cos),
+  // row 3 = eye.
+  const float c = std::cos(yaw_rad);
+  const float s = std::sin(yaw_rad);
+  const float c2w[12] = {c, 0.f, -s, 0.f, 1.f, 0.f, s, 0.f, c, eye[0], eye[1], eye[2]};
+  std::memcpy(cam.view.camera, c2w, sizeof(c2w));
+  // Inverse (world-to-camera): R^T, translation = -eye * R^T.
+  const float w2c[12] = {
+      c,
+      0.f,
+      s,
+      0.f,
+      1.f,
+      0.f,
+      -s,
+      0.f,
+      c,
+      -(eye[0] * c - eye[2] * s),
+      -eye[1],
+      -(eye[0] * s + eye[2] * c),
+  };
+  for (unsigned i = 0; i < 12; ++i)
+    cam.inverse[i] = std::bit_cast<std::uint32_t>(w2c[i]);
+  return cam;
+}
+
+// Project a world-space point through an authored DrawnCamera into guest TL
+// coordinates (sx, sy, sz = near / z_cam).
+bool project_world_point(const platform::DrawnCamera &cam, std::array<double, 3> world,
+                         platform::TLVertex &out, uint32_t color) {
+  double w2c[12]{};
+  for (unsigned i = 0; i < 12; ++i)
+    w2c[i] = double(std::bit_cast<float>(cam.inverse[i]));
+  const double cx = world[0] * w2c[0] + world[1] * w2c[3] + world[2] * w2c[6] + w2c[9];
+  const double cy = world[0] * w2c[1] + world[1] * w2c[4] + world[2] * w2c[7] + w2c[10];
+  const double cz = world[0] * w2c[2] + world[1] * w2c[5] + world[2] * w2c[8] + w2c[11];
+  if (!(cz > double(cam.view.projection.near_z)))
+    return false;
+  const double sz = double(cam.view.projection.near_z) / cz;
+  out.sx = float(double(cam.view.projection.fx) * cx / cz + double(cam.view.projection.cx));
+  out.sy = float(double(cam.view.projection.fy) * cy / cz + double(cam.view.projection.cy));
+  out.sz = float(sz);
+  out.rhw = float(sz);
+  out.diffuse = color;
+  out.specular = 0xff000000u;
+  out.tu = 0.f;
+  out.tv = 0.f;
+  return true;
+}
+
+// Draw a large world-space plane at Z = world_z (spanning X in [-80, 80], Y in [-80, 80])
+// projected through `cam` under its ProducerView scope.
+void draw_world_plane(platform::Render3D &renderer, const platform::DrawnCamera &cam,
+                      double world_z, uint32_t color, bool static_scenery) {
+  const std::array<std::array<double, 3>, 4> corners{{
+      {-80.0, 80.0, world_z},
+      {80.0, 80.0, world_z},
+      {80.0, -80.0, world_z},
+      {-80.0, -80.0, world_z},
+  }};
+  platform::TLVertex verts[4]{};
+  for (unsigned i = 0; i < 4; ++i)
+    require(project_world_point(cam, corners[i], verts[i], color),
+            "temporal-plane corner fell behind near plane");
+  auto token = renderer.exchange_producer_view(cam.view);
+  platform::DrawState state{};
+  state.depth_write = true;
+  state.depth_always = false;
+  state.static_scenery = static_scenery;
+  renderer.draw(platform::Primitive::kFan, verts, 4, state);
+  renderer.restore_producer_view(token);
+}
+
+// Independent double-precision ray-plane oracle for Z = world_z.
+// Does not call production temporal_inputs.hpp motion math.
+struct RayPlaneOracle {
+  double expected_depth{};
+  double expected_dx{};
+  double expected_dy{};
+  bool valid{};
+};
+
+RayPlaneOracle ray_plane_oracle(const platform::DrawnCamera &prev_cam,
+                                const platform::DrawnCamera &curr_cam,
+                                unsigned px, unsigned py,
+                                unsigned internal_w, unsigned internal_h,
+                                std::array<float, 2> curr_jitter,
+                                double world_z) {
+  const double sx = double(internal_w) / double(curr_cam.view.canvas.width);
+  const double sy = double(internal_h) / double(curr_cam.view.canvas.height);
+  const double fx_c = double(curr_cam.view.projection.fx) * sx;
+  const double fy_c = double(curr_cam.view.projection.fy) * sy;
+  const double cx_c = (double(curr_cam.view.projection.cx) - curr_cam.view.canvas.x) * sx;
+  const double cy_c = (double(curr_cam.view.projection.cy) - curr_cam.view.canvas.y) * sy;
+
+  const double u_curr = double(px) + 0.5 - double(curr_jitter[0]);
+  const double v_curr = double(py) + 0.5 - double(curr_jitter[1]);
+  // Ray in current camera space: (rx, ry, 1) * z_cam.
+  const double rx = (u_curr - cx_c) / fx_c;
+  const double ry = (v_curr - cy_c) / fy_c;
+  const double *c2w_f = nullptr;
+  (void)c2w_f;
+  double c2w[12]{};
+  for (unsigned i = 0; i < 12; ++i)
+    c2w[i] = double(curr_cam.view.camera[i]);
+  // World ray origin = (c2w[9], c2w[10], c2w[11]), direction = rx*row0 + ry*row1 + row2.
+  const double dir_x = rx * c2w[0] + ry * c2w[3] + c2w[6];
+  const double dir_y = rx * c2w[1] + ry * c2w[4] + c2w[7];
+  const double dir_z = rx * c2w[2] + ry * c2w[5] + c2w[8];
+  if (std::abs(dir_z) < 1e-9)
+    return {};
+  const double z_cam = (world_z - c2w[11]) / dir_z;
+  if (!(z_cam > double(curr_cam.view.projection.near_z)))
+    return {};
+  const double wx = c2w[9] + dir_x * z_cam;
+  const double wy = c2w[10] + dir_y * z_cam;
+  const double wz = world_z;
+
+  double prev_w2c[12]{};
+  for (unsigned i = 0; i < 12; ++i)
+    prev_w2c[i] = double(std::bit_cast<float>(prev_cam.inverse[i]));
+  const double px_cam = wx * prev_w2c[0] + wy * prev_w2c[3] + wz * prev_w2c[6] + prev_w2c[9];
+  const double py_cam = wx * prev_w2c[1] + wy * prev_w2c[4] + wz * prev_w2c[7] + prev_w2c[10];
+  const double pz_cam = wx * prev_w2c[2] + wy * prev_w2c[5] + wz * prev_w2c[8] + prev_w2c[11];
+  if (!(pz_cam > 0.0))
+    return {};
+
+  const double fx_p = double(prev_cam.view.projection.fx) * sx;
+  const double fy_p = double(prev_cam.view.projection.fy) * sy;
+  const double cx_p = (double(prev_cam.view.projection.cx) - prev_cam.view.canvas.x) * sx;
+  const double cy_p = (double(prev_cam.view.projection.cy) - prev_cam.view.canvas.y) * sy;
+  const double u_prev = fx_p * px_cam / pz_cam + cx_p;
+  const double v_prev = fy_p * py_cam / pz_cam + cy_p;
+  return {double(curr_cam.view.projection.near_z) / z_cam, u_prev - u_curr, v_prev - v_curr, true};
+}
+
+void check_temporal_controls() {
+  TemporalEnvGuard guard;
+  local_light_test_env("MW34_TEMPORAL_INPUTS", nullptr);
+  local_light_test_env("MW34_TEMPORAL_JITTER", nullptr);
+  local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
+  local_light_test_env("MW34_TEMPORAL_DUMP_DIR", nullptr);
+  {
+    const auto cfg = cc_mw3_re::configure_bridge();
+    require(!cfg.temporal_inputs && !cfg.temporal_jitter &&
+                cfg.temporal_dump_frames.empty() && cfg.temporal_dump_dir.empty(),
+            "temporal controls must default off");
+  }
+  // MW34_TEMPORAL_DUMP_DIR must not be captured when MW34_TEMPORAL_DUMP is unset.
+  local_light_test_env("MW34_TEMPORAL_DUMP_DIR", "ignored-without-dump");
+  {
+    const auto cfg = cc_mw3_re::configure_bridge();
+    require(cfg.temporal_dump_frames.empty() && cfg.temporal_dump_dir.empty(),
+            "MW34_TEMPORAL_DUMP_DIR was captured without MW34_TEMPORAL_DUMP");
+  }
+  local_light_test_env("MW34_TEMPORAL_DUMP_DIR", nullptr);
+#ifdef MW3_PACKAGE_BUILD
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+  local_light_test_env("MW34_TEMPORAL_DUMP", "0,2");
+  local_light_test_env("MW34_TEMPORAL_DUMP_DIR", "pkg-dump-dir");
+  const auto pkg = cc_mw3_re::configure_bridge();
+  require(!pkg.temporal_inputs && !pkg.temporal_jitter &&
+              pkg.temporal_dump_frames.empty() && pkg.temporal_dump_dir.empty(),
+          "package build must force temporal inputs, jitter, and dump controls off");
+#else
+  // Dependency violation: jitter without temporal inputs must fail visibly.
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "0");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+  bool rejected_dep = false;
+  try {
+    (void)cc_mw3_re::configure_bridge();
+  } catch (const std::runtime_error &) {
+    rejected_dep = true;
+  }
+  require(rejected_dep, "MW34_TEMPORAL_JITTER=1 without MW34_TEMPORAL_INPUTS=1 was accepted");
+
+  // Dependency violation: dump without temporal inputs must fail visibly.
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "0");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+  local_light_test_env("MW34_TEMPORAL_DUMP", "1");
+  bool rejected_dump_dep = false;
+  try {
+    (void)cc_mw3_re::configure_bridge();
+  } catch (const std::runtime_error &) {
+    rejected_dump_dep = true;
+  }
+  require(rejected_dump_dep, "MW34_TEMPORAL_DUMP without MW34_TEMPORAL_INPUTS=1 was accepted");
+  local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
+
+  // Malformed jitter value must fail visibly.
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "yes");
+  bool rejected_bad_jitter = false;
+  try {
+    (void)cc_mw3_re::configure_bridge();
+  } catch (const std::runtime_error &) {
+    rejected_bad_jitter = true;
+  }
+  require(rejected_bad_jitter, "malformed MW34_TEMPORAL_JITTER was accepted");
+
+  // Malformed temporal inputs value must fail visibly.
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "2");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+  bool rejected_bad_inputs = false;
+  try {
+    (void)cc_mw3_re::configure_bridge();
+  } catch (const std::runtime_error &) {
+    rejected_bad_inputs = true;
+  }
+  require(rejected_bad_inputs, "malformed MW34_TEMPORAL_INPUTS was accepted");
+
+  // Empty MW34_TEMPORAL_DUMP must fail visibly; exercise the production parser
+  // directly because Windows _putenv_s(name, "") unsets the variable.
+  bool rejected_empty_dump = false;
+  try {
+    (void)cc_mw3_re::RendererBridgeConfig::parse_temporal_dump_frames("");
+  } catch (const std::runtime_error &) {
+    rejected_empty_dump = true;
+  }
+  require(rejected_empty_dump, "empty MW34_TEMPORAL_DUMP value was accepted");
+
+  // Nonempty malformed MW34_TEMPORAL_DUMP values (empty segments, sign,
+  // whitespace, trailing junk, hex, uint64 overflow) must fail visibly.
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+  for (const char *bad_dump :
+       {",", "1,", ",1", "1,,2", "-1", "+1", " 1", "1 ", "1, 2", "1a", "0x10",
+        "18446744073709551616", "99999999999999999999999"}) {
+    local_light_test_env("MW34_TEMPORAL_DUMP", bad_dump);
+    bool rejected_bad_dump = false;
+    try {
+      (void)cc_mw3_re::configure_bridge();
+    } catch (const std::runtime_error &) {
+      rejected_bad_dump = true;
+    }
+    require(rejected_bad_dump, "malformed MW34_TEMPORAL_DUMP value was accepted");
+  }
+
+  // Valid dev combination (including frame 0 and uint64 max) and benchmark suppression.
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+  local_light_test_env("MW34_TEMPORAL_DUMP", "0,2,18446744073709551615");
+  local_light_test_env("MW34_TEMPORAL_DUMP_DIR", "custom-dump-dir");
+  const auto dev = cc_mw3_re::configure_bridge();
+  const std::vector<std::uint64_t> expected_dump_frames{
+      0ULL, 2ULL, (std::numeric_limits<std::uint64_t>::max)()};
+  require(dev.temporal_inputs && dev.temporal_jitter &&
+              dev.temporal_dump_frames == expected_dump_frames &&
+              dev.temporal_dump_dir == "custom-dump-dir",
+          "valid temporal dev controls did not parse as expected");
+  const auto benchmark_output = std::filesystem::temp_directory_path() /
+      ("mw3-temporal-bench-" + std::to_string(SDL_GetTicksNS()));
+  sdlfe::benchmark::Run benchmark({}, 0, 64, 64, benchmark_output, {});
+  sdlfe::CoreCriticalAssets scored;
+  scored.benchmark_run = &benchmark;
+  const auto bench = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_dxgi, {}, scored);
+  require(!bench.temporal_inputs && !bench.temporal_jitter &&
+              bench.temporal_dump_frames.empty() && bench.temporal_dump_dir.empty(),
+          "benchmark run must force temporal inputs, jitter, and dump controls off");
+#endif
+  std::fprintf(stderr, "temporal-inputs: controls and dependency rejection passed\n");
+}
+
+void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
+  check_temporal_controls();
+#ifdef MW3_PACKAGE_BUILD
+  return;
+#else
+  TemporalEnvGuard guard;
+  // Clear external dump controls so normal fixtures never write dump files.
+  local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
+  local_light_test_env("MW34_TEMPORAL_DUMP_DIR", nullptr);
+  constexpr int kWidth = 96;
+  constexpr int kHeight = 64;
+  require(SDL_SetWindowSize(window, kWidth, kHeight) && SDL_SyncWindow(window), SDL_GetError());
+
+  // Exercise a real depth write outside the ownership replay. Such unsupported
+  // coverage must never inherit a stale static owner, even with a valid pair.
+  {
+    cc_mw3_re::RendererBridgeConfig config;
+    config.temporal_inputs = true;
+    mw34::vkscene::Renderer direct(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                   {}, {1, 1, 1, false}, false, {}, false, config);
+    mw34::vkscene::Scene scene{};
+    scene.width = kWidth;
+    scene.height = kHeight;
+    scene.has_depth = true;
+    mw34::vkscene::Clear clear{};
+    clear.flags = 3;
+    clear.color[3] = 1.f;
+    clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
+    scene.clears.push_back(clear);
+    scene.order.push_back({true, 0});
+    const platform::TLVertex vertices[3]{
+        {-100.f, -100.f, .05f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+        {400.f, -100.f, .05f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+        {-100.f, 400.f, .05f, 1.f, 0xffffffffu, 0, 0.f, 0.f}};
+    scene.vertices.resize(sizeof(vertices));
+    std::memcpy(scene.vertices.data(), vertices, sizeof(vertices));
+    const auto cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f,
+                                              kWidth, kHeight, {0, 0, kWidth, kHeight});
+    mw34::vkscene::Draw draw{};
+    draw.count = 3;
+    draw.texture = -1;
+    draw.key.zenable = draw.key.zwrite = draw.key.cull = 1;
+    draw.key.zfunc = 7;
+    draw.push.target[0] = float(kWidth);
+    draw.push.target[1] = float(kHeight);
+    draw.scissor = {{0, 0}, {kWidth, kHeight}};
+    draw.producer_view = cam.view;
+    draw.static_scenery = true;
+    scene.draws.push_back(draw);
+    scene.order.push_back({false, 0});
+    mw34::temporal::DrawnFrame frame;
+    for (unsigned number = 1; number <= 5; ++number) {
+      frame.begin(42, 1);
+      frame.observe(cam);
+      direct.begin_gameplay_world();
+      direct.render(scene, false, false);
+      if (number == 5) {
+        auto unknown_alpha = scene;
+        unknown_alpha.clears.clear();
+        unknown_alpha.order = {{false, 0}};
+        unknown_alpha.draws[0].static_scenery = false;
+        unknown_alpha.draws[0].push.mode[0] = 32U | 128U;
+        unknown_alpha.draws[0].push.mode[3] = 5U | (128U << 8);
+        auto alpha_vertices = std::array{vertices[0], vertices[1], vertices[2]};
+        for (auto &vertex : alpha_vertices) {
+          vertex.sz = .2f;
+          vertex.diffuse = 0x00ffffffu;
+        }
+        std::memcpy(unknown_alpha.vertices.data(), alpha_vertices.data(), sizeof(vertices));
+        direct.render(unknown_alpha, false, false);
+      }
+      if (number == 3) {
+        auto unsupported = scene;
+        unsupported.hud = true; // Deliberately bypass the world replay.
+        unsupported.draws.clear();
+        unsupported.vertices.clear();
+        unsupported.order.resize(1);
+        unsupported.clears[0].flags = 2;
+        unsupported.clears[0].z = .2f;
+        direct.render(unsupported, false, false);
+      }
+      direct.end_gameplay_world();
+      if (number == 2) {
+        // P1's boundary, rather than a material's sharp/HUD classification,
+        // seals both depth and ownership against later output-target writes.
+        auto unclassified_overlay = scene;
+        unclassified_overlay.draws.clear();
+        unclassified_overlay.vertices.clear();
+        unclassified_overlay.order.resize(1);
+        unclassified_overlay.clears[0].flags = 2;
+        unclassified_overlay.clears[0].z = .9f;
+        direct.render(unclassified_overlay, false, false);
+      }
+      const auto packet = frame.prepare();
+      if (number == 4) {
+        direct.temporal_dispatch_probe_for_test = [] { throw std::bad_alloc{}; };
+        bool failed = false;
+        try { direct.complete_drawn_camera_frame(packet); }
+        catch (const std::bad_alloc &) { failed = true; }
+        require(failed && direct.camera_history.completed_frame() == 3 &&
+                    direct.camera_history.pairs().begin()->second.current->frame == 3,
+                "temporal dispatch failure consumed the drawn-frame clock or replaced pairs");
+        direct.temporal_dispatch_probe_for_test = nullptr;
+      }
+      direct.complete_drawn_camera_frame(packet);
+      frame.commit();
+      const auto rb = direct.temporal_inputs_readback_for_test();
+      const auto pixel = std::size_t(kHeight / 2) * kWidth + kWidth / 2;
+      if (number == 2)
+        require(rb.depth[pixel] == .05f && rb.validity[pixel] == 255,
+                "post-world unclassified draw contaminated temporal ownership or depth");
+      if (number == 4)
+        require(rb.validity[pixel] == 255,
+                "temporal direct fixture failed to recover valid static depth");
+      if (number == 3)
+        require(direct.camera_history.pairs().begin()->second.valid() &&
+                    rb.depth[pixel] == .2f && rb.validity[pixel] == 0,
+                "actual/replayed depth disagreement inherited a stale static owner");
+      if (number == 5)
+        require(rb.depth[pixel] == .05f && rb.validity[pixel] == 0,
+                "unsupported alpha footprint inherited static validity");
+    }
+
+    // A real admitted height binding uses fragment depth that geometric replay
+    // cannot prove occluded. Even behind static depth its projected footprint
+    // is conservatively invalid, while pixels outside it remain usable.
+    auto relief = pom_checks::fixture(pom_checks::Route::model, pom_checks::Height::constant);
+    relief.scene.pom_diagnostic_mode = 0;
+    relief.scene.pom_raw_readback = false;
+    mw34::sun::Settings lighting;
+    lighting.enabled = lighting.normals = true;
+    auto relief_config = config;
+    relief_config.parallax_materials = true;
+    relief_config.parallax_quality = 2;
+    relief_config.temporal_jitter = true;
+    mw34::vkscene::Renderer relief_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                            {}, {1, 1, 1, false}, true, lighting,
+                                            true, relief_config);
+    auto foreground = scene;
+    foreground.width = foreground.height = 32;
+    foreground.clears[0].rects = {{{0, 0}, {32, 32}}};
+    foreground.draws[0].scissor = {{0, 0}, {32, 32}};
+    foreground.draws[0].push.target[0] = foreground.draws[0].push.target[1] = 32;
+    auto foreground_vertices = std::array{vertices[0], vertices[1], vertices[2]};
+    for (auto &vertex : foreground_vertices) vertex.sz = .5f;
+    std::memcpy(foreground.vertices.data(), foreground_vertices.data(), sizeof(vertices));
+    auto relief_cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, 32, 32, {0, 0, 32, 32});
+    relief_cam.view.projection.fx = relief_cam.view.projection.fx_near = 16;
+    relief_cam.view.projection.fy = relief_cam.view.projection.fy_near = 16;
+    foreground.draws[0].producer_view = relief.scene.draws[0].producer_view = relief_cam.view;
+    mw34::temporal::DrawnFrame relief_frame;
+    for (unsigned number = 1; number <= 2; ++number) {
+      relief_frame.begin(42, 1);
+      relief_frame.observe(relief_cam);
+      relief_renderer.begin_gameplay_world();
+      relief_renderer.render(foreground, false, false);
+      relief_renderer.render(relief.scene, false, false);
+      relief_renderer.end_gameplay_world();
+      relief_renderer.complete_drawn_camera_frame(relief_frame.prepare());
+      relief_frame.commit();
+    }
+    const auto relief_rb = relief_renderer.temporal_inputs_readback_for_test();
+    require(relief_renderer.height_uploads > 0 && relief_rb.depth[16u * 32u + 16u] == .5f &&
+                relief_rb.validity[16u * 32u + 16u] == 0 && relief_rb.validity[2u * 32u + 2u] == 255,
+            "unsupported displacement footprint relied on geometric occlusion or wiped the view");
+    for (auto route : {pom_checks::Route::model, pom_checks::Route::world,
+                       pom_checks::Route::tl, pom_checks::Route::native}) {
+      auto known = pom_checks::fixture(route, pom_checks::Height::constant);
+      known.scene.pom_diagnostic_mode = 0;
+      known.scene.pom_raw_readback = false;
+      known.scene.draws[0].height_binding.reset();
+      known.scene.draws[0].producer_view = relief_cam.view;
+      known.scene.clears = foreground.clears;
+      known.scene.order.insert(known.scene.order.begin(), {true, 0});
+      for (bool is_static : {true, false}) {
+        known.scene.draws[0].static_scenery = is_static;
+        relief_frame.begin(42, 1);
+        relief_frame.observe(relief_cam);
+        relief_renderer.begin_gameplay_world();
+        relief_renderer.render(known.scene, false, false);
+        relief_renderer.end_gameplay_world();
+        relief_renderer.complete_drawn_camera_frame(relief_frame.prepare());
+        relief_frame.commit();
+        const auto rb = relief_renderer.temporal_inputs_readback_for_test();
+        const auto pixel = 16u * 32u + 16u;
+        require(rb.depth[pixel] > 0 && rb.validity[pixel] == (is_static ? 255 : 0) &&
+                    std::abs(rb.motion[pixel][0]) < 1e-4f &&
+                    std::abs(rb.motion[pixel][1]) < 1e-4f,
+                "world shader route lost static validity or admitted an unknown draw");
+      }
+    }
+    std::fprintf(stderr, "temporal-inputs: depth disagreement and dispatch rollback passed\n");
+  }
+
+  // 1. Temporal OFF: zero temporal allocations, unchanged draw receipts/TL
+  // combine grouping, and byte-identical color output.
+  struct TemporalOffBatchObserver : public cc_mw3_re::testing::ProducerViewObserver {
+    struct Receipt {
+      std::size_t scene_draws{};
+      unsigned first{}, count{}, logical_draws{};
+      bool combined{};
+    };
+    std::vector<Receipt> appends;
+    std::array<Receipt, 16> backend_groups{};
+    std::atomic<std::size_t> backend_count{0};
+    void producer(const cc_mw3_re::testing::ProducerViewObservation &obs) override {
+      if (obs.stage == cc_mw3_re::testing::ProducerViewStage::append)
+        appends.push_back({obs.scene_draws, obs.first, obs.count, obs.logical_draws, obs.combined});
+    }
+    void backend(const cc_mw3_re::testing::ProducerViewObservation &obs) noexcept override {
+      if (obs.stage != cc_mw3_re::testing::ProducerViewStage::backend_group)
+        return;
+      const auto slot = backend_count.fetch_add(1, std::memory_order_relaxed);
+      if (slot < backend_groups.size())
+        backend_groups[slot] = {obs.scene_draws, obs.first, obs.count, obs.logical_draws,
+                                obs.combined};
+    }
+  };
+  auto run_temporal_off_case = [&](const char *env_val, bool first_static,
+                                   std::vector<uint32_t> &pixels,
+                                   TemporalOffBatchObserver &observer) {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", env_val);
+    local_light_test_env("MW34_TEMPORAL_JITTER", env_val);
+    auto renderer = make_check_renderer(window, backend);
+    require(cc_mw3_re::testing::observe_producer_views(*renderer, &observer),
+            "temporal-off failed to attach producer view observer");
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+    const auto cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight,
+                                             {0, 0, kWidth, kHeight});
+    renderer->begin_drawn_frame(42, 1);
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 10, 20, 30);
+    renderer->begin_scene();
+    {
+      auto token = renderer->exchange_producer_view(cam.view);
+      platform::DrawState st_a{};
+      st_a.depth_write = true;
+      st_a.static_scenery = first_static;
+      quad(*renderer, 4.f, 44.f, 0.25f, 0xff4488ccu, st_a);
+      platform::DrawState st_b{};
+      st_b.depth_write = true;
+      st_b.static_scenery = false;
+      quad(*renderer, 48.f, 92.f, 0.25f, 0xff4488ccu, st_b);
+      renderer->restore_producer_view(token);
+    }
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    renderer->end_drawn_frame(true);
+    const auto rb = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+    require(!rb.allocated && rb.allocation_count == 0,
+            "temporal-off allocated temporal GPU targets");
+    int w = 0, h = 0;
+    require(renderer->read_back(&pixels, &w, &h) && w == kWidth && h == kHeight,
+            "temporal-off readback failed");
+    cc_mw3_re::testing::observe_producer_views(*renderer, nullptr);
+  };
+  std::vector<uint32_t> off_pixels_a, off_pixels_b;
+  TemporalOffBatchObserver obs_mixed, obs_baseline;
+  run_temporal_off_case("0", true, off_pixels_a, obs_mixed);
+  run_temporal_off_case(nullptr, false, off_pixels_b, obs_baseline);
+  require(off_pixels_a == off_pixels_b, "temporal-off color output differed from default");
+  require(obs_mixed.appends.size() == obs_baseline.appends.size() &&
+              !obs_mixed.appends.empty() && obs_mixed.appends.back().scene_draws == 1 &&
+              obs_mixed.appends.back().count == 12 &&
+              obs_mixed.appends.back().count == obs_baseline.appends.back().count,
+          "temporal-off static_scenery altered producer draw batching");
+  const std::size_t bg_a = obs_mixed.backend_count.load();
+  const std::size_t bg_b = obs_baseline.backend_count.load();
+  require(bg_a == 1 && bg_a == bg_b &&
+              obs_mixed.backend_groups[0].count == obs_baseline.backend_groups[0].count &&
+              obs_mixed.backend_groups[0].logical_draws ==
+                  obs_baseline.backend_groups[0].logical_draws,
+          "temporal-off static_scenery altered backend TL combine receipts");
+  std::fprintf(stderr,
+               "temporal-inputs: temporal-off zero-alloc, batching, and byte-identical passed\n");
+
+  // 2. Direct GPU Halton(2,3) viewport jitter shift oracle: a sharp vertical
+  // edge placed at pixel center x = 48.5 must cover pixel 48 at phase 1
+  // (jx = -0.25 -> edge at 48.25 < 48.5) and miss pixel 48 at phase 2
+  // (jx = +0.25 -> edge at 48.75 > 48.5), while the guest camera stays unchanged.
+  local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+  local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+  {
+    auto renderer = make_check_renderer(window, backend);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+    const auto cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight,
+                                             {0, 0, kWidth, kHeight});
+    std::array<bool, 3> pixel48_lit{};
+    std::array<bool, 3> row32_lit{};
+    std::array<bool, 3> overlay_lit{};
+    for (unsigned phase = 0; phase < 3; ++phase) {
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      {
+        auto token = renderer->exchange_producer_view(cam.view);
+        platform::DrawState st{};
+        st.depth_write = true;
+        st.static_scenery = true;
+        const platform::TLVertex edge_quad[4] = {
+            {48.5f, 0.f, 0.5f, 1.f, 0xffffffffu, 0xff000000u, 0.f, 0.f},
+            {float(kWidth), 0.f, 0.5f, 1.f, 0xffffffffu, 0xff000000u, 1.f, 0.f},
+            {float(kWidth), float(kHeight), 0.5f, 1.f, 0xffffffffu, 0xff000000u, 1.f, 1.f},
+            {48.5f, float(kHeight), 0.5f, 1.f, 0xffffffffu, 0xff000000u, 0.f, 1.f}};
+        renderer->draw(platform::Primitive::kFan, edge_quad, 4, st);
+        const platform::TLVertex horizontal_edge[4] = {
+            {0.f, 32.5f, 0.5f, 1.f, 0xffffffffu, 0xff000000u, 0.f, 0.f},
+            {40.f, 32.5f, 0.5f, 1.f, 0xffffffffu, 0xff000000u, 1.f, 0.f},
+            {40.f, float(kHeight), 0.5f, 1.f, 0xffffffffu, 0xff000000u, 1.f, 1.f},
+            {0.f, float(kHeight), 0.5f, 1.f, 0xffffffffu, 0xff000000u, 0.f, 1.f}};
+        renderer->draw(platform::Primitive::kFan, horizontal_edge, 4, st);
+        renderer->restore_producer_view(token);
+      }
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      renderer->begin_scene();
+      {
+        // Deliberately retain MainWorld metadata and avoid the sharp material
+        // hint. The closed world phase must still keep this overlay unjittered.
+        auto token = renderer->exchange_producer_view(cam.view);
+        platform::DrawState overlay{};
+        const platform::TLVertex v[4] = {
+            {12.4f, 8.f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+            {20.f, 8.f, .5f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+            {20.f, 20.f, .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+            {12.4f, 20.f, .5f, 1.f, 0xffffffffu, 0, 0.f, 1.f}};
+        renderer->draw(platform::Primitive::kFan, v, 4, overlay);
+        renderer->restore_producer_view(token);
+      }
+      renderer->end_scene();
+      renderer->end_drawn_frame(true);
+      std::vector<uint32_t> color;
+      int cw = 0, ch = 0;
+      require(renderer->read_back(&color, &cw, &ch) && cw == kWidth && ch == kHeight,
+              "jitter edge readback failed");
+      pixel48_lit[phase] = (color[32u * kWidth + 48u] & 0x00ffffffu) == 0x00ffffffu;
+      row32_lit[phase] = (color[32u * kWidth + 16u] & 0x00ffffffu) == 0x00ffffffu;
+      overlay_lit[phase] = (color[12u * kWidth + 12u] & 0x00ffffffu) == 0x00ffffffu;
+    }
+    require(pixel48_lit[1] && !pixel48_lit[2],
+            "Halton viewport jitter did not shift world rasterization by expected sign/magnitude");
+    require(row32_lit[0] && !row32_lit[1] && row32_lit[2],
+            "Halton Y viewport jitter did not shift world rasterization down/up as expected");
+    require(overlay_lit[0] && overlay_lit[1] && overlay_lit[2],
+            "post-world unclassified overlay inherited world jitter");
+    std::fprintf(stderr, "temporal-inputs: GPU Halton edge-shift oracle passed\n");
+  }
+
+  // 3. Analytic ray-plane depth + motion oracle at 50%, 67%, and 100% scale,
+  // with camera XYZ translation + yaw rotation and Halton jitter ON.
+  for (unsigned scale_percent : {100u, 67u, 50u}) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.world_scale_percent = scale_percent;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+    const unsigned expected_iw =
+        scale_percent == 100u ? unsigned(kWidth)
+                              : std::max(1u, unsigned(std::uint64_t(kWidth) * scale_percent / 100u));
+    const unsigned expected_ih =
+        scale_percent == 100u ? unsigned(kHeight)
+                              : std::max(1u, unsigned(std::uint64_t(kHeight) * scale_percent / 100u));
+    const std::uint32_t expected_phase_count =
+        mw34::temporal::jitter_phase_count(expected_iw, unsigned(kWidth));
+
+    const auto cam1 = temporal_camera_fixture(0, {1.5f, -0.5f, 0.0f}, 0.0f, kWidth, kHeight,
+                                              {0, 0, kWidth, kHeight});
+    const auto cam2 = temporal_camera_fixture(0, {2.75f, 0.25f, 1.25f}, 0.08f, kWidth, kHeight,
+                                              {0, 0, kWidth, kHeight});
+    // Frame 1: seeds history at phase 0; no valid pair yet -> whole view invalid.
+    {
+      auto cam1_copy = cam1;
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam1_copy);
+      // Verify guest camera input is unchanged after capture.
+      require(std::memcmp(cam1_copy.view.camera, cam1.view.camera, sizeof(cam1.view.camera)) == 0 &&
+                  cam1_copy.view.projection.cx == cam1.view.projection.cx &&
+                  cam1_copy.view.projection.cy == cam1.view.projection.cy,
+              "temporal capture mutated guest camera");
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      draw_world_plane(*renderer, cam1, 20.0, 0xff306090u, true);
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      // Draw a HUD overlay AFTER end_gameplay_world() to verify world depth/mask
+      // were captured before HUD.
+      renderer->begin_scene();
+      platform::DrawState hud_state{};
+      hud_state.sharp = true;
+      hud_state.depth_always = true;
+      hud_state.depth_write = true;
+      quad(*renderer, 0, float(kWidth), 0.99f, 0xff00ff00u, hud_state);
+      renderer->end_scene();
+      renderer->end_drawn_frame(true);
+
+      const auto hist = renderer->camera_history_state();
+      require(hist.pairs().size() == 1, "temporal frame 1 missing main camera");
+      const auto &pair1 = hist.pairs().begin()->second;
+      require(!pair1.valid() && pair1.current && pair1.current->jitter_phase == 0 &&
+                  pair1.current->jitter_phase_count == expected_phase_count,
+              "temporal frame 1 did not record phase 0 and expected phase count");
+      const auto expected_j0 = mw34::temporal::halton_jitter(0, expected_phase_count);
+      require(pair1.current->jitter == expected_j0,
+              "temporal frame 1 snapshot jitter did not match Halton phase 0");
+      const auto rb1 = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+      require(rb1.allocated && rb1.width == expected_iw && rb1.height == expected_ih,
+              "temporal frame 1 targets did not match internal resolution");
+      require(rb1.depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                  rb1.motion_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                  rb1.validity_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              "temporal frame 1 outputs did not finish in shader-read-only layout");
+      for (std::size_t i = 0; i < rb1.validity.size(); ++i)
+        require(rb1.validity[i] == 0 && rb1.motion[i][0] == 0.f && rb1.motion[i][1] == 0.f,
+                "temporal frame 1 without prior pair produced nonzero validity or motion");
+    }
+
+    // Frame 2: valid two-camera pair with translation + yaw rotation at phase 1.
+    {
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam2);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      draw_world_plane(*renderer, cam2, 20.0, 0xff306090u, true);
+      renderer->end_scene();
+      // Second EndScene in the same drawn frame must NOT advance jitter phase.
+      renderer->begin_scene();
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      // HUD draw overwriting depth at 0.99 after end_gameplay_world must NOT
+      // contaminate temporal_depth.
+      renderer->begin_scene();
+      platform::DrawState hud_state{};
+      hud_state.sharp = true;
+      hud_state.depth_always = true;
+      hud_state.depth_write = true;
+      quad(*renderer, 0, float(kWidth), 0.99f, 0xff00ff00u, hud_state);
+      renderer->end_scene();
+      renderer->end_drawn_frame(true);
+
+      const auto hist = renderer->camera_history_state();
+      const auto &pair2 = hist.pairs().begin()->second;
+      require(pair2.valid() && pair2.current->jitter_phase == 1 &&
+                  pair2.current->jitter_phase_count == expected_phase_count,
+              "temporal frame 2 did not advance jitter phase once");
+      const auto expected_j1 = mw34::temporal::halton_jitter(1, expected_phase_count);
+      require(pair2.current->jitter == expected_j1,
+              "temporal frame 2 snapshot jitter did not match Halton phase 1");
+
+      const auto rb2 = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+      require(rb2.width == expected_iw && rb2.height == expected_ih,
+              "temporal frame 2 dimensions mismatch");
+      // Verify interior pixels against independent double-precision ray-plane oracle.
+      unsigned checked = 0;
+      for (unsigned py = 4; py + 4 < expected_ih; py += 4) {
+        for (unsigned px = 4; px + 4 < expected_iw; px += 4) {
+          const auto oracle = ray_plane_oracle(cam1, cam2, px, py, expected_iw, expected_ih,
+                                               expected_j1, 20.0);
+          require(oracle.valid, "ray-plane oracle unexpectedly invalid");
+          const std::size_t idx = std::size_t(py) * expected_iw + px;
+          require(std::abs(double(rb2.depth[idx]) - oracle.expected_depth) < 2e-4,
+                  "temporal depth mismatch against ray-plane oracle (or HUD leaked into depth)");
+          require(rb2.validity[idx] == 255, "static scenery pixel marked invalid");
+          require(std::abs(double(rb2.motion[idx][0]) - oracle.expected_dx) < 2e-2 &&
+                      std::abs(double(rb2.motion[idx][1]) - oracle.expected_dy) < 2e-2,
+                  "temporal camera motion mismatch against independent ray-plane oracle");
+          ++checked;
+        }
+      }
+      require(checked >= 20, "temporal oracle checked too few pixels");
+    }
+
+    // Frame 3: moving/unknown depth-writing AND non-depth-writing/effect
+    // occluders in front invalidate their footprint; moving/unknown draws
+    // behind static foreground fail depth test and leave static pixels valid.
+    {
+      const auto cam3 = temporal_camera_fixture(0, {3.0f, 0.25f, 1.25f}, 0.08f, kWidth, kHeight,
+                                                {0, 0, kWidth, kHeight});
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam3);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      // Static plane at Z = 20 (depth = 0.05) across full screen.
+      draw_world_plane(*renderer, cam3, 20.0, 0xff306090u, true);
+      {
+        auto token = renderer->exchange_producer_view(cam3.view);
+        auto rect_quad = [&](float x0, float y0, float x1, float y1, float sz, uint32_t color,
+                             const platform::DrawState &st) {
+          const platform::TLVertex v[4] = {
+              {x0, y0, sz, 1.f, color, 0xff000000u, 0.f, 0.f},
+              {x1, y0, sz, 1.f, color, 0xff000000u, 1.f, 0.f},
+              {x1, y1, sz, 1.f, color, 0xff000000u, 1.f, 1.f},
+              {x0, y1, sz, 1.f, color, 0xff000000u, 0.f, 1.f}};
+          renderer->draw(platform::Primitive::kFan, v, 4, st);
+        };
+        platform::DrawState moving_state{};
+        moving_state.depth_write = true;
+        moving_state.static_scenery = false;
+        // Nearer depth-writing moving/unknown quad at center [36..60, 20..44], depth 0.2.
+        rect_quad(36.f, 20.f, 60.f, 44.f, 0.2f, 0xffff2020u, moving_state);
+        // Farther depth-writing moving quad at top-left [4..24, 4..24], depth 0.02 -> occluded!
+        rect_quad(4.f, 4.f, 24.f, 24.f, 0.02f, 0xff20ff20u, moving_state);
+        // Static foreground quad at bottom-right [68..90, 38..58] at depth 0.1 (z = 10).
+        platform::DrawState static_fg{};
+        static_fg.depth_write = true;
+        static_fg.static_scenery = true;
+        rect_quad(68.f, 38.f, 90.f, 58.f, 0.1f, 0xff40a0c0u, static_fg);
+        // Unknown non-depth-writing blended/effect draw:
+        platform::DrawState effect_state{};
+        effect_state.blend = true;
+        effect_state.depth_write = false;
+        effect_state.static_scenery = false;
+        // (a) Farther than static foreground (depth 0.03 < 0.1) -> occluded, must NOT wipe static!
+        rect_quad(68.f, 38.f, 90.f, 58.f, 0.03f, 0x80ff8000u, effect_state);
+        // (b) Nearer than static background at bottom-left [6..26, 38..58] (depth 0.25 > 0.05)
+        //     -> visible foreground effect, must invalidate its footprint without altering depth
+        //     or wiping surrounding static pixels.
+        rect_quad(6.f, 38.f, 26.f, 58.f, 0.25f, 0x80ffff00u, effect_state);
+        renderer->restore_producer_view(token);
+      }
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+
+      const auto rb3 = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+      const auto sample_at = [&](float norm_x, float norm_y) {
+        const unsigned px = std::min(expected_iw - 1u, unsigned(norm_x * float(expected_iw)));
+        const unsigned py = std::min(expected_ih - 1u, unsigned(norm_y * float(expected_ih)));
+        return std::size_t(py) * expected_iw + px;
+      };
+      // Center: nearer depth-writing moving occluder -> invalid + depth 0.2.
+      const std::size_t center_idx = sample_at(0.5f, 0.5f);
+      require(rb3.validity[center_idx] == 0 && rb3.motion[center_idx][0] == 0.f &&
+                  rb3.motion[center_idx][1] == 0.f,
+              "nearer moving occluder did not invalidate static depth pixels");
+      require(std::abs(rb3.depth[center_idx] - 0.2f) < 1e-4f,
+              "nearer moving occluder depth not captured in temporal depth");
+      // Top-left: occluded farther depth-writing moving draw -> static stays valid.
+      const std::size_t tl_idx = sample_at(14.f / float(kWidth), 14.f / float(kHeight));
+      require(rb3.validity[tl_idx] == 255,
+              "occluded farther moving draw wrongly invalidated static terrain pixel");
+      // Bottom-right: static foreground blocking farther unknown non-depth-writing draw -> valid!
+      const std::size_t br_idx = sample_at(79.f / float(kWidth), 48.f / float(kHeight));
+      require(rb3.validity[br_idx] == 255 && std::abs(rb3.depth[br_idx] - 0.1f) < 1e-4f,
+              "occluded farther unknown non-depth-writing draw wrongly invalidated static foreground");
+      // Bottom-left: nearer unknown non-depth-writing effect draw -> footprint invalid, depth
+      // remains the underlying plane, whose camera depth changes with the pose.
+      const std::size_t bl_idx = sample_at(16.f / float(kWidth), 48.f / float(kHeight));
+      require(rb3.validity[bl_idx] == 0 && rb3.motion[bl_idx][0] == 0.f &&
+                  rb3.motion[bl_idx][1] == 0.f,
+              "nearer unknown non-depth-writing draw did not invalidate its visible footprint");
+      const auto underlying_plane = ray_plane_oracle(
+          cam2, cam3, unsigned(bl_idx % expected_iw), unsigned(bl_idx / expected_iw),
+          expected_iw, expected_ih, mw34::temporal::halton_jitter(2, expected_phase_count), 20.0);
+      require(underlying_plane.valid &&
+                  std::abs(double(rb3.depth[bl_idx]) - underlying_plane.expected_depth) < 2e-4,
+              "non-depth-writing effect draw unexpectedly overwrote temporal depth");
+      // Top-right: untouched static background outside all unknown footprints -> stays valid!
+      const std::size_t tr_idx = sample_at(79.f / float(kWidth), 14.f / float(kHeight));
+      require(rb3.validity[tr_idx] == 255,
+              "unknown non-depth-writing draw wiped static pixels outside its footprint");
+    }
+
+    // Frame 4: reset invalidates whole frame and restarts jitter phase to 0.
+    {
+      renderer->reset_drawn_camera_history();
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam2);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      draw_world_plane(*renderer, cam2, 20.0, 0xff306090u, true);
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+
+      const auto hist = renderer->camera_history_state();
+      const auto &pair_reset = hist.pairs().begin()->second;
+      require(!pair_reset.valid() && pair_reset.current->jitter_phase == 0,
+              "reset did not restart jitter phase to 0");
+      const auto rb_reset = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+      for (std::size_t i = 0; i < rb_reset.validity.size(); ++i)
+        require(rb_reset.validity[i] == 0 && rb_reset.motion[i][0] == 0.f &&
+                    rb_reset.motion[i][1] == 0.f,
+                "post-reset frame emitted valid motion");
+    }
+    std::fprintf(stderr, "temporal-inputs: %u%% scale ray-plane, overlap, and reset passed\n",
+                 scale_percent);
+  }
+
+  // 3. Main + Zoom separate cameras/jitter/history + Resize lifecycle.
+  {
+    auto renderer = make_check_renderer(window, backend);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+    const platform::ProducerRect main_rect{0, 0, kWidth, kHeight};
+    const platform::ProducerRect zoom_rect{kWidth / 2, 0, kWidth / 2, kHeight / 2};
+    const auto main1 = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto main2 = temporal_camera_fixture(0, {2.0f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto zoom1 = temporal_camera_fixture(1, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+    const auto zoom2 = temporal_camera_fixture(1, {-3.0f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+
+    auto run_main_and_zoom = [&](const platform::DrawnCamera &m, const platform::DrawnCamera &z) {
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(m);
+      renderer->capture_drawn_camera(z);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      draw_world_plane(*renderer, m, 20.0, 0xff306090u, true);
+      renderer->end_scene();
+      renderer->begin_scene();
+      renderer->clear_depth_rect(zoom_rect.x, zoom_rect.y, zoom_rect.x + zoom_rect.width,
+                                 zoom_rect.y + zoom_rect.height);
+      draw_world_plane(*renderer, z, 20.0, 0xff906030u, true);
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+    };
+    run_main_and_zoom(main1, zoom1);
+    run_main_and_zoom(main2, zoom2);
+
+    const auto hist = renderer->camera_history_state();
+    require(hist.pairs().size() == 2, "main+zoom did not produce two view pairs");
+    const auto rb = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+    const auto j1 = mw34::temporal::halton_jitter(1, 8);
+    // Pixel in main-only region (bottom-left): X = 16, Y = 48 -> positive motion_x (+2m camera right)
+    const auto main_oracle = ray_plane_oracle(main1, main2, 16, 48, kWidth, kHeight, j1, 20.0);
+    const std::size_t main_idx = 48u * kWidth + 16u;
+    require(rb.validity[main_idx] == 255 &&
+                std::abs(double(rb.motion[main_idx][0]) - main_oracle.expected_dx) < 2e-2 &&
+                rb.motion[main_idx][0] > 1.0f,
+            "main-view pixel motion did not match main camera");
+    // Pixel in zoom region (top-right): X = 72, Y = 16 -> negative motion_x (-3m zoom camera left)
+    const auto zoom_oracle = ray_plane_oracle(zoom1, zoom2, 72, 16, kWidth, kHeight, j1, 20.0);
+    const std::size_t zoom_idx = 16u * kWidth + 72u;
+    require(rb.validity[zoom_idx] == 255 &&
+                std::abs(double(rb.motion[zoom_idx][0]) - zoom_oracle.expected_dx) < 2e-2 &&
+                rb.motion[zoom_idx][0] < -1.0f,
+            "zoom-view pixel motion used main camera instead of zoom camera");
+
+    // Resize: temporal targets release and reallocate at new size; first frame invalid + phase 0.
+    const auto allocs_before = rb.allocation_count;
+    constexpr int kResizeW = 64, kResizeH = 48;
+    require(SDL_SetWindowSize(window, kResizeW, kResizeH) && SDL_SyncWindow(window),
+            SDL_GetError());
+    renderer->set_viewport(0, 0, kResizeW, kResizeH);
+    const auto rcam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kResizeW, kResizeH,
+                                              {0, 0, kResizeW, kResizeH});
+    renderer->begin_drawn_frame(42, 1);
+    renderer->capture_drawn_camera(rcam);
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 0, 0, 0);
+    renderer->begin_scene();
+    draw_world_plane(*renderer, rcam, 20.0, 0xff306090u, true);
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    renderer->end_drawn_frame(true);
+
+    const auto rb_resized = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+    require(rb_resized.width == unsigned(kResizeW) && rb_resized.height == unsigned(kResizeH) &&
+                rb_resized.allocation_count > allocs_before,
+            "resize did not recreate temporal targets at new resolution");
+    const auto hist_resized = renderer->camera_history_state();
+    require(hist_resized.pairs().size() == 1 && !hist_resized.pairs().begin()->second.valid() &&
+                hist_resized.pairs().begin()->second.current->jitter_phase == 0,
+            "resize did not invalidate history and reset jitter phase to 0");
+    std::fprintf(stderr, "temporal-inputs: main+zoom separation and resize (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
+
+  // 4. Native producer classification check: exercises actual zcls::render_cells
+  // -> zcls::render_node -> zmod::draw_model -> zvid::draw_state().static_scenery
+  // and zmod::current_model_context() (never manually setting static_scenery)
+  // for authored terrain/scenery, runtime-linked moving cell nodes, moved static
+  // ancestors, world children, and temporal-OFF baseline cell-walk gating.
+  {
+    require(SDL_SetWindowSize(window, kWidth, kHeight) && SDL_SyncWindow(window), SDL_GetError());
+    struct NativeStateGuard {
+      zmth::MatrixStack stack = zmth::matrix_stack();
+      zmth::View view = zmth::view();
+      zmth::Projection projection = zmth::projection();
+      std::unique_ptr<zcls::SceneWalk> scene =
+          std::make_unique<zcls::SceneWalk>(zcls::scene_walk());
+      zmod::WalkState model_walk = zmod::walk_state();
+      zmod::Lighting lighting = zmod::lighting();
+      zmod::LightList lights = zmod::light_list();
+      zmod::Zones zones = zmod::zones();
+      zmod::ViewPolygon polygon = zmod::view_polygon();
+      ~NativeStateGuard() {
+        zmth::matrix_stack() = stack;
+        zmth::view() = view;
+        zmth::projection() = projection;
+        zcls::scene_walk() = *scene;
+        zmod::walk_state() = model_walk;
+        zmod::lighting() = lighting;
+        zmod::light_list() = lights;
+        zmod::zones() = zones;
+        zmod::view_polygon() = polygon;
+      }
+    } native_state;
+    zcls::Node *world = zcls::world_create();
+    zcls::Node *cam_node = zcls::camera_create();
+    zcls::Node *window_node = zcls::window_create();
+    zcls::Node *static_terrain = zcls::object3d_create();
+    zcls::Node *static_parent = zcls::object3d_create();
+    zcls::Node *static_child = zcls::object3d_create();
+    zcls::Node *runtime_cell_node = zcls::object3d_create();
+    zcls::Node *world_child_node = zcls::object3d_create();
+    require(world && cam_node && window_node && static_terrain && static_parent && static_child &&
+                runtime_cell_node && world_child_node,
+            "native producer temporal check failed to allocate zcls nodes");
+
+    // Minimal valid 1-triangle strip model (type 0, opaque, untextured) so
+    // zmod::draw_model runs its full classification and invokes draw_table().flat.
+    float verts[9] = {-2.f, -2.f, -20.f, 2.f, -2.f, -20.f, 0.f, 2.f, -20.f};
+    uint32_t indices[3] = {0, 1, 2};
+    float poly_colors[9] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
+    zmod::Material mat{};
+    mat.alpha = 255;
+    mat.flags = 0;
+    mat.r = mat.g = mat.b = 200.f;
+    zmod::Polygon poly{};
+    poly.flags = 3u | 0x400u; // 3-vertex strip -> bypasses backface culling
+    poly.vertex_indices = indices;
+    poly.colors = poly_colors;
+    poly.material = &mat;
+    zmod::Model model{};
+    std::memset(model.header, 0, sizeof(model.header));
+    const uint32_t one = 1u, three = 3u;
+    std::memcpy(model.header + 0x10, &one, 4);
+    std::memcpy(model.header + 0x14, &three, 4);
+    model.polygons = &poly;
+    model.vertices = verts;
+
+    auto init_box = [&](zcls::Node *n) {
+      const float box[6] = {-5.f, -5.f, -25.f, 5.f, 5.f, -15.f};
+      std::memcpy(n->raw + 0x74, box, sizeof(box));
+      n->set_flags(n->flags() | 0x100u);
+      n->model = &model;
+    };
+    init_box(static_terrain);
+    init_box(static_parent);
+    init_box(static_child);
+    init_box(runtime_cell_node);
+    init_box(world_child_node);
+
+    zcls::world_set_origin(world, -100.f, 100.f);
+    zcls::world_set_size(world, 200.f, -200.f);
+    zcls::world_make_grid(world, 200.f, -200.f);
+    auto *wdata = static_cast<zcls::World *>(world->data);
+    zcls::Partition &cell = wdata->rows[0][0];
+    cell.put<uint32_t>(4, 1u); // visible area mask
+    const float cell_centre[3] = {0.f, 0.f, -20.f};
+    std::memcpy(cell.floats(0x28), cell_centre, sizeof(cell_centre));
+    cell.put<float>(0x34, 200.f);
+
+    // Link authored cell hierarchy BEFORE mark_world_static_scenery (simulating ZBD load).
+    zcls::object3d_add_child(static_parent, static_child);
+    zcls::world_link(world, static_terrain, 0, 0);
+    zcls::world_link(world, static_parent, 0, 0);
+    // World direct child (outside cells) is never static scenery.
+    zcls::world_link(world, world_child_node, -1, -1);
+    zcls::mark_world_static_scenery(world);
+    require(!static_terrain->temporal_static_scenery &&
+                !static_parent->temporal_static_scenery && !static_child->temporal_static_scenery,
+            "temporal-off load hook recorded static scenery metadata");
+
+    zcls::camera_set_world(cam_node, world);
+    // set_camera publishes the model culling camera only with a usable window.
+    // The direct render_scene fixture does not run render_world's setup.
+    zcls::window_set_size(window_node, kWidth, kHeight);
+    zcls::camera_set_window(cam_node, window_node);
+    zcls::camera_set_clip(cam_node, 1.0f, 500.0f);
+    zcls::camera_set_fov_angles(cam_node, 1.0f, 1.0f);
+    zcls::camera_set_position(cam_node, 0.f, 0.f, 0.f);
+    {
+      zmth::Mat34 cam_mat{};
+      zmth::push(&cam_mat);
+      zcls::camera_update(cam_node);
+      zmth::pop();
+    }
+
+    struct NativeWalkGuard {
+      platform::Render3D *prev_render = zvid::render3d();
+      decltype(zmod::walk_state().draw) prev_walk_draw = zmod::walk_state().draw;
+      zmod::DrawTable prev_table = zmod::draw_table();
+      int32_t prev_hse = zcls::scene_walk().hidden_surface;
+      zcls::Camera *prev_cam = zcls::scene_walk().camera;
+      zmod::DrawState prev_mod_state = zmod::draw_state();
+      platform::DrawState prev_vid_state = zvid::draw_state();
+      zmth::Projection prev_proj = zmth::projection();
+      zcls::Node *world{};
+      zcls::Node *cam{};
+      zcls::Node *window{};
+      zcls::Node *n0{}, *n1{}, *n2{}, *n3{}, *n4{};
+      ~NativeWalkGuard() {
+        zvid::set_render3d(prev_render);
+        zmod::walk_state().draw = prev_walk_draw;
+        zmod::draw_table() = prev_table;
+        zcls::scene_walk().hidden_surface = prev_hse;
+        zcls::scene_walk().camera = prev_cam;
+        zmod::draw_state() = prev_mod_state;
+        zvid::draw_state() = prev_vid_state;
+        zmth::projection() = prev_proj;
+        for (zcls::Node *n : {n0, n1, n2, n3, n4})
+          if (n) n->model = nullptr;
+        if (world && n0) zcls::world_remove_child(world, n0);
+        if (world && n1) zcls::world_remove_child(world, n1);
+        if (n1 && n2) zcls::object3d_remove_child(n1, n2);
+        if (world && n3) zcls::world_remove_child(world, n3);
+        if (world && n4) zcls::world_remove_child(world, n4);
+        for (zcls::Node *n : {n0, n2, n1, n3, n4, cam, window, world})
+          if (n) zcls::node_delete(n);
+      }
+    } native_guard{};
+    native_guard.world = world;
+    native_guard.cam = cam_node;
+    native_guard.window = window_node;
+    native_guard.n0 = static_terrain;
+    native_guard.n1 = static_parent;
+    native_guard.n2 = static_child;
+    native_guard.n3 = runtime_cell_node;
+    native_guard.n4 = world_child_node;
+
+    struct ProducerCapture {
+      zcls::Node *active_node{};
+      std::unordered_map<const zcls::Node *, std::pair<bool, bool>> seen;
+      cc_mw3_re::VulkanFrameRenderer *gpu_renderer{};
+      const platform::DrawnCamera *gpu_cam{};
+      std::unordered_map<const zcls::Node *, std::array<float, 4>> rects;
+    } capture;
+
+    static ProducerCapture *g_capture = nullptr;
+    g_capture = &capture;
+    zmod::walk_state().draw = [](zcls::Node *node, uint32_t) {
+      g_capture->active_node = node;
+      zmod::draw_model(node, 0);
+      g_capture->active_node = nullptr;
+      return int32_t{0};
+    };
+    zmod::draw_table().ctx = &capture;
+    zmod::draw_table().flat = [](void *ctx, uint32_t, int32_t, int32_t, int32_t, int32_t) {
+      auto *cap = static_cast<ProducerCapture *>(ctx);
+      const bool tl_static = zvid::draw_state().static_scenery;
+      const bool geom_static =
+          cap->active_node ? zmod::current_model_context(*cap->active_node).static_scenery : false;
+      cap->seen[cap->active_node] = {tl_static, geom_static};
+      if (cap->gpu_renderer && cap->gpu_cam) {
+        auto it = cap->rects.find(cap->active_node);
+        if (it != cap->rects.end()) {
+          const auto &r = it->second;
+          auto token = cap->gpu_renderer->exchange_producer_view(cap->gpu_cam->view);
+          platform::DrawState st{};
+          st.depth_write = true;
+          // Feed the EXACT producer-classified static_scenery from zmod::draw_model!
+          st.static_scenery = tl_static;
+          const platform::TLVertex v[4] = {
+              {r[0], r[1], 0.05f, 1.f, 0xff4080c0u, 0xff000000u, 0.f, 0.f},
+              {r[2], r[1], 0.05f, 1.f, 0xff4080c0u, 0xff000000u, 1.f, 0.f},
+              {r[2], r[3], 0.05f, 1.f, 0xff4080c0u, 0xff000000u, 1.f, 1.f},
+              {r[0], r[3], 0.05f, 1.f, 0xff4080c0u, 0xff000000u, 0.f, 1.f}};
+          cap->gpu_renderer->draw(platform::Primitive::kFan, v, 4, st);
+          cap->gpu_renderer->restore_producer_view(token);
+        }
+      }
+    };
+
+    auto run_native_walk = [&](platform::Render3D *r) {
+      capture.seen.clear();
+      zvid::set_render3d(r);
+      zmod::draw_state().static_world_walk = false;
+      zvid::draw_state().static_scenery = false;
+      zcls::scene_walk().hidden_surface = 0;
+      zcls::scene_walk().camera = static_cast<zcls::Camera *>(cam_node->data);
+      zmod::set_camera(zcls::scene_walk().camera);
+      require(zmod::walk_state().camera == zcls::scene_walk().camera,
+              "native fixture failed to publish its model culling camera");
+      zmth::set_projection(0.f, 0.f, float(kWidth) * 0.5f, float(kHeight) * 0.5f, 1.0f, 1.0f,
+                           1.0f, 500.0f);
+      zmod::draw_state().clip.mask = 0;
+      zmod::draw_state().clip.near_z = 1.0f;
+      zmod::draw_state().clip.far_z = 500.0f;
+      zmod::zone_reset(zmod::zones().list);
+      zmth::Mat34 root_mat{};
+      zmth::push(&root_mat);
+      zmth::load_identity();
+      zcls::render_scene(world, cam_node, static_cast<zcls::Camera *>(cam_node->data));
+      zmth::pop();
+      require(!zmod::draw_state().static_world_walk && !zvid::draw_state().static_scenery,
+              "native walk left static_world_walk or static_scenery dirty");
+    };
+
+    // (a) Temporal OFF: native cell walk keeps static_world_walk false for every node.
+    {
+      local_light_test_env("MW34_TEMPORAL_INPUTS", "0");
+      local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+      auto off_renderer = make_check_renderer(window, backend);
+      run_native_walk(off_renderer.get());
+      require(capture.seen.count(static_terrain) && !capture.seen[static_terrain].first &&
+                  !capture.seen[static_terrain].second,
+              "temporal-off native walk classified static terrain instead of staying baseline");
+    }
+
+    // (b) Temporal ON: authored static terrain & unmoved parent/child admitted;
+    // runtime-linked cell node & world child rejected.
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+    auto on_renderer = make_check_renderer(window, backend);
+    on_renderer->set_viewport(0, 0, kWidth, kHeight);
+    zcls::mark_world_static_scenery(world);
+    // Runtime-linked moving nodes in the same cell must not acquire the
+    // authored terrain label from the earlier load boundary.
+    zcls::world_link(world, runtime_cell_node, 0, 0);
+    on_renderer->begin_drawn_frame(42, 1);
+    run_native_walk(on_renderer.get());
+    on_renderer->end_drawn_frame(false);
+    require(capture.seen[static_terrain] == std::pair(true, true),
+            "authored ZBD static terrain node was not admitted by native producer");
+    require(capture.seen[static_parent] == std::pair(true, true) &&
+                capture.seen[static_child] == std::pair(true, true),
+            "unmoved authored static parent/child were not admitted by native producer");
+    require(capture.seen[runtime_cell_node] == std::pair(false, false),
+            "runtime-linked moving class-5 node in cell was wrongly classified as static");
+    require(capture.seen[world_child_node] == std::pair(false, false),
+            "world direct child node was wrongly classified as static");
+
+    // (c) Move static_parent via object3d_set_translation -> retires static_parent AND
+    // invalidates descendant static_child during render_node traversal; verify end-to-end
+    // on GPU validity readback across 4 quadrants fed directly from native draw_model.
+    zcls::object3d_set_translation(static_parent, 1.5f, 0.f, 0.f);
+    capture.rects[static_terrain] = {4.f, 4.f, 44.f, 28.f};      // top-left: static -> VALID
+    capture.rects[static_child] = {52.f, 4.f, 92.f, 28.f};       // top-right: moved ancestor -> INVALID
+    capture.rects[runtime_cell_node] = {4.f, 36.f, 44.f, 60.f};  // bottom-left: runtime cell -> INVALID
+    capture.rects[world_child_node] = {52.f, 36.f, 92.f, 60.f};  // bottom-right: world child -> INVALID
+
+    const auto ncam1 = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight,
+                                               {0, 0, kWidth, kHeight});
+    const auto ncam2 = temporal_camera_fixture(0, {2.0f, 0.f, 0.f}, 0.f, kWidth, kHeight,
+                                               {0, 0, kWidth, kHeight});
+    auto run_native_gpu_frame = [&](const platform::DrawnCamera &c) {
+      capture.gpu_renderer = on_renderer.get();
+      capture.gpu_cam = &c;
+      on_renderer->begin_drawn_frame(42, 1);
+      on_renderer->capture_drawn_camera(c);
+      on_renderer->begin_gameplay_world();
+      on_renderer->clear(true, 0, 0, 0);
+      on_renderer->begin_scene();
+      run_native_walk(on_renderer.get());
+      on_renderer->end_scene();
+      on_renderer->end_gameplay_world();
+      on_renderer->end_drawn_frame(true);
+      capture.gpu_renderer = nullptr;
+      capture.gpu_cam = nullptr;
+    };
+    run_native_gpu_frame(ncam1);
+    run_native_gpu_frame(ncam2);
+
+    require(capture.seen[static_terrain] == std::pair(true, true),
+            "unmutated static terrain lost static classification after sibling moved");
+    require(capture.seen[static_parent] == std::pair(false, false) &&
+                capture.seen[static_child] == std::pair(false, false),
+            "moved static ancestor did not invalidate itself and its child");
+    require(capture.seen[runtime_cell_node] == std::pair(false, false),
+            "runtime-linked cell node became static");
+
+    const auto rb_native = cc_mw3_re::testing::temporal_inputs_readback(*on_renderer);
+    require(rb_native.validity[16u * kWidth + 24u] == 255,
+            "native-classified static terrain quadrant was invalid on GPU readback");
+    require(rb_native.validity[16u * kWidth + 72u] == 0,
+            "moved-ancestor static child quadrant remained valid on GPU readback");
+    require(rb_native.validity[48u * kWidth + 24u] == 0,
+            "runtime-linked class-5 cell node quadrant was valid on GPU readback");
+    require(rb_native.validity[48u * kWidth + 72u] == 0,
+            "world direct child quadrant was valid on GPU readback");
+    // Factor zero must not turn a morph-capable source into static scenery;
+    // after capability disappears there is still no previous deformation.
+    model.header[8] |= 8U;
+    std::memcpy(model.header + 0x1c, &one, sizeof(one));
+    run_native_gpu_frame(ncam2);
+    require(capture.seen[static_terrain] == std::pair(false, false) &&
+                !static_terrain->temporal_static_scenery &&
+                cc_mw3_re::testing::temporal_inputs_readback(*on_renderer)
+                        .validity[16u * kWidth + 24u] == 0,
+            "zero-factor morph-capable scenery was admitted as static");
+    model.header[8] &= ~8U;
+    const uint32_t zero = 0;
+    std::memcpy(model.header + 0x1c, &zero, sizeof(zero));
+    run_native_gpu_frame(ncam2);
+    require(capture.seen[static_terrain] == std::pair(false, false) &&
+                cc_mw3_re::testing::temporal_inputs_readback(*on_renderer)
+                        .validity[16u * kWidth + 24u] == 0,
+            "retired deformation source was re-admitted without object history");
+    g_capture = nullptr;
+    std::fprintf(stderr, "temporal-inputs: native producer classification and ancestor move passed\n");
+  }
+
+  // 5. Diagnostic temporal dump: requested frames write all 9 files per active
+  // view (main/zoom) with per-view owner filtering, exact raw float sizes,
+  // PNG signatures, and JSON headers; unrequested frames and stale views are
+  // omitted; history-invalid frames dump zero validity/motion; IO failures
+  // surface visibly.
+  {
+    struct ScopedTempDir {
+      std::filesystem::path path;
+      explicit ScopedTempDir(std::filesystem::path p) : path(std::move(p)) {
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
+        require(!ec && std::filesystem::is_directory(path),
+                "failed to create temporal dump test directory");
+      }
+      ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+      }
+    };
+    ScopedTempDir dump_dir(std::filesystem::temp_directory_path() /
+                           ("mw3-temporal-dump-" + std::to_string(SDL_GetTicksNS()) + "-" +
+                            (threaded_checks ? "rt" : "inline")));
+    const std::string dump_dir_str = dump_dir.path.string();
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+    local_light_test_env("MW34_TEMPORAL_DUMP", "1,2,4");
+    local_light_test_env("MW34_TEMPORAL_DUMP_DIR", dump_dir_str.c_str());
+
+    require(SDL_SetWindowSize(window, kWidth, kHeight) && SDL_SyncWindow(window), SDL_GetError());
+    auto renderer = make_check_renderer(window, backend);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+
+    const platform::ProducerRect main_rect{0, 0, kWidth, kHeight};
+    const platform::ProducerRect zoom_rect{kWidth / 2, 0, kWidth / 2, kHeight / 2};
+    const auto main1 = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto main2 = temporal_camera_fixture(0, {2.0f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto main3 = temporal_camera_fixture(0, {3.0f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto main4 = temporal_camera_fixture(0, {4.0f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto zoom1 = temporal_camera_fixture(1, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+    const auto zoom2 = temporal_camera_fixture(1, {-3.0f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+    const auto zoom3 = temporal_camera_fixture(1, {-4.0f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+
+    auto run_dump_frame = [&](const platform::DrawnCamera &m, const platform::DrawnCamera *z) {
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(m);
+      if (z)
+        renderer->capture_drawn_camera(*z);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      draw_world_plane(*renderer, m, 20.0, 0xff306090u, true);
+      renderer->end_scene();
+      if (z) {
+        renderer->begin_scene();
+        renderer->clear_depth_rect(zoom_rect.x, zoom_rect.y, zoom_rect.x + zoom_rect.width,
+                                   zoom_rect.y + zoom_rect.height);
+        draw_world_plane(*renderer, *z, 20.0, 0xff906030u, true);
+        renderer->end_scene();
+      }
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+      // Drain render worker before inspecting written files on disk.
+      (void)renderer->camera_history_state();
+    };
+
+    run_dump_frame(main1, &zoom1); // frame 1: requested, history invalid (first)
+    run_dump_frame(main2, &zoom2); // frame 2: requested, history valid (main + zoom)
+    run_dump_frame(main3, &zoom3); // frame 3: unrequested
+    run_dump_frame(main4, nullptr); // frame 4: requested, main only (zoom absent/stale)
+
+    auto read_bytes = [](const std::filesystem::path &p) {
+      std::ifstream in(p, std::ios::binary);
+      require(bool(in), "expected temporal dump file missing or unreadable");
+      return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                       std::istreambuf_iterator<char>());
+    };
+    auto read_text = [](const std::filesystem::path &p) {
+      std::ifstream in(p, std::ios::binary);
+      require(bool(in), "expected temporal dump json missing or unreadable");
+      return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto check_png_sig = [&](const std::filesystem::path &p) {
+      const auto bytes = read_bytes(p);
+      static constexpr std::array<std::uint8_t, 8> kPngSig{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+      require(bytes.size() > 32 && std::equal(kPngSig.begin(), kPngSig.end(), bytes.begin()),
+              "temporal dump PNG missing valid PNG signature");
+    };
+    constexpr std::size_t kPixels = std::size_t(kWidth) * kHeight;
+    auto check_view_set = [&](std::uint64_t frame_num, const char *view_name, bool expect_valid,
+                              const char *expect_reset) {
+      const std::string stem =
+          "temporal-" + std::to_string(frame_num) + "-" + std::string(view_name) + "-";
+      for (const char *plane : {"validity", "motion", "depth"}) {
+        check_png_sig(dump_dir.path / (stem + plane + ".png"));
+        const std::string json = read_text(dump_dir.path / (stem + plane + ".json"));
+        require(json.find("\"frame\": " + std::to_string(frame_num)) != std::string::npos,
+                "temporal dump json missing expected frame");
+        require(json.find(std::string("\"view\": \"") + view_name + "\"") != std::string::npos,
+                "temporal dump json missing expected view");
+        require(json.find("\"width\": 96") != std::string::npos &&
+                    json.find("\"height\": 64") != std::string::npos,
+                "temporal dump json missing expected dimensions");
+        require(json.find("\"byte_order\": \"little_endian\"") != std::string::npos &&
+                    json.find("\"depth_scope\": \"shared_composited_full_extent\"") !=
+                        std::string::npos &&
+                    json.find("\"depth_convention\":") != std::string::npos &&
+                    json.find("\"jitter_x\":") != std::string::npos &&
+                    json.find("\"jitter_y\":") != std::string::npos,
+                "temporal dump json missing required metadata keys");
+        require(json.find(std::string("\"history_pair_valid\": ") +
+                          (expect_valid ? "true" : "false")) != std::string::npos,
+                "temporal dump json history_pair_valid mismatch");
+        require(json.find(std::string("\"reset_reason\": \"") + expect_reset + "\"") !=
+                    std::string::npos,
+                "temporal dump json reset_reason mismatch");
+        if (std::strcmp(plane, "validity") == 0) {
+          require(json.find("\"format\": \"R32_SFLOAT\"") != std::string::npos &&
+                      json.find("\"source_format\": \"VK_FORMAT_R8_UNORM\"") != std::string::npos,
+                  "temporal dump validity json format mismatch");
+        } else if (std::strcmp(plane, "motion") == 0) {
+          require(json.find("\"format\": \"RG32_SFLOAT\"") != std::string::npos &&
+                      json.find("\"source_format\": \"VK_FORMAT_R32G32_SFLOAT\"") !=
+                          std::string::npos &&
+                      json.find("\"motion_convention\":") != std::string::npos,
+                  "temporal dump motion json format or convention mismatch");
+        } else {
+          require(json.find("\"format\": \"R32_SFLOAT\"") != std::string::npos &&
+                      json.find("\"source_format\": \"VK_FORMAT_R32_SFLOAT\"") !=
+                          std::string::npos,
+                  "temporal dump depth json format mismatch");
+        }
+      }
+      require(std::filesystem::file_size(dump_dir.path / (stem + "validity.bin")) ==
+                  kPixels * sizeof(float),
+              "temporal dump validity.bin byte size mismatch");
+      require(std::filesystem::file_size(dump_dir.path / (stem + "motion.bin")) ==
+                  kPixels * 2u * sizeof(float),
+              "temporal dump motion.bin byte size mismatch");
+      require(std::filesystem::file_size(dump_dir.path / (stem + "depth.bin")) ==
+                  kPixels * sizeof(float),
+              "temporal dump depth.bin byte size mismatch");
+    };
+
+    check_view_set(1, "main", false, "transition");
+    check_view_set(1, "zoom", false, "transition");
+    check_view_set(2, "main", true, "none");
+    check_view_set(2, "zoom", true, "none");
+    check_view_set(4, "main", true, "none");
+
+    // Frame 1 (invalid history): validity and motion binaries must be all zero.
+    for (const char *view_name : {"main", "zoom"}) {
+      const std::string stem = std::string("temporal-1-") + view_name + "-";
+      const auto vbytes = read_bytes(dump_dir.path / (stem + "validity.bin"));
+      std::vector<float> vvals(kPixels);
+      std::memcpy(vvals.data(), vbytes.data(), vbytes.size());
+      for (float v : vvals)
+        require(v == 0.0f, "history-invalid dump wrote nonzero validity");
+      const auto mbytes = read_bytes(dump_dir.path / (stem + "motion.bin"));
+      std::vector<std::array<float, 2>> mvals(kPixels);
+      std::memcpy(mvals.data(), mbytes.data(), mbytes.size());
+      for (const auto &mv : mvals)
+        require(mv[0] == 0.0f && mv[1] == 0.0f, "history-invalid dump wrote nonzero motion");
+    }
+
+    // Frame 2 (valid main + zoom): verify owner-mask isolation per view and shared depth.
+    {
+      const std::size_t main_idx = 48u * kWidth + 16u;
+      const std::size_t zoom_idx = 16u * kWidth + 72u;
+      auto load_f32 = [&](const std::string &name) {
+        const auto bytes = read_bytes(dump_dir.path / name);
+        std::vector<float> out(kPixels);
+        std::memcpy(out.data(), bytes.data(), bytes.size());
+        return out;
+      };
+      auto load_rg32 = [&](const std::string &name) {
+        const auto bytes = read_bytes(dump_dir.path / name);
+        std::vector<std::array<float, 2>> out(kPixels);
+        std::memcpy(out.data(), bytes.data(), bytes.size());
+        return out;
+      };
+      const auto main_val = load_f32("temporal-2-main-validity.bin");
+      const auto main_mot = load_rg32("temporal-2-main-motion.bin");
+      const auto main_dep = load_f32("temporal-2-main-depth.bin");
+      const auto zoom_val = load_f32("temporal-2-zoom-validity.bin");
+      const auto zoom_mot = load_rg32("temporal-2-zoom-motion.bin");
+      const auto zoom_dep = load_f32("temporal-2-zoom-depth.bin");
+
+      require(main_val[main_idx] == 1.0f && main_val[zoom_idx] == 0.0f,
+              "main dump validity did not isolate main owner role");
+      require(main_mot[main_idx][0] > 1.0f && main_mot[zoom_idx][0] == 0.0f &&
+                  main_mot[zoom_idx][1] == 0.0f,
+              "main dump motion did not isolate main owner role");
+      require(zoom_val[zoom_idx] == 1.0f && zoom_val[main_idx] == 0.0f,
+              "zoom dump validity did not isolate zoom owner role");
+      require(zoom_mot[zoom_idx][0] < -1.0f && zoom_mot[main_idx][0] == 0.0f &&
+                  zoom_mot[main_idx][1] == 0.0f,
+              "zoom dump motion did not isolate zoom owner role");
+      require(main_dep == zoom_dep && main_dep[main_idx] > 0.01f && main_dep[zoom_idx] > 0.01f,
+              "main and zoom depth dumps did not match shared composited depth");
+    }
+
+    // No unrequested frame (frame 3) and no stale zoom on frame 4; exact file count 5*9 = 45.
+    require(!std::filesystem::exists(dump_dir.path / "temporal-3-main-validity.bin") &&
+                !std::filesystem::exists(dump_dir.path / "temporal-3-zoom-validity.bin"),
+            "unrequested frame 3 produced temporal dump files");
+    require(!std::filesystem::exists(dump_dir.path / "temporal-4-zoom-validity.bin") &&
+                !std::filesystem::exists(dump_dir.path / "temporal-4-zoom-validity.png"),
+            "stale zoom view produced temporal dump files on frame 4");
+    std::size_t file_count = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dump_dir.path)) {
+      (void)entry;
+      ++file_count;
+    }
+    require(file_count == 45u, "unexpected file count in temporal dump output directory");
+
+    // Dump IO failure (output dir path points to an existing regular file) must fail visibly.
+    {
+      const auto blocking_file = dump_dir.path / "not-a-directory";
+      {
+        std::ofstream f(blocking_file, std::ios::binary);
+        f << "block";
+      }
+      cc_mw3_re::RendererBridgeConfig fail_cfg;
+      fail_cfg.temporal_inputs = true;
+      fail_cfg.temporal_dump_frames = {1};
+      fail_cfg.temporal_dump_dir = blocking_file.string();
+      mw34::vkscene::Renderer fail_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                            {1, 1, 1, false}, false, {}, false, fail_cfg);
+      mw34::vkscene::Scene scene{};
+      scene.width = kWidth;
+      scene.height = kHeight;
+      scene.has_depth = true;
+      mw34::vkscene::Clear clear{};
+      clear.flags = 3;
+      clear.color[3] = 1.f;
+      clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
+      scene.clears.push_back(clear);
+      scene.order.push_back({true, 0});
+      mw34::temporal::DrawnFrame fail_frame;
+      fail_frame.begin(42, 1);
+      fail_frame.observe(main1);
+      fail_renderer.begin_gameplay_world();
+      fail_renderer.render(scene, false, false);
+      fail_renderer.end_gameplay_world();
+      bool dump_failed_visibly = false;
+      try {
+        fail_renderer.complete_drawn_camera_frame(fail_frame.prepare());
+      } catch (const std::runtime_error &) {
+        dump_failed_visibly = true;
+      }
+      require(dump_failed_visibly, "temporal dump failure did not throw visibly");
+      require(fail_renderer.camera_history.completed_frame() == fail_frame.completed_frame() &&
+                  fail_renderer.camera_history.pairs().empty(),
+              "temporal dump IO failure consumed the drawn-frame clock or camera pairs");
+      require(std::filesystem::remove(blocking_file), "failed to remove dump IO fault fixture");
+      fail_renderer.complete_drawn_camera_frame(fail_frame.prepare());
+      fail_frame.commit();
+      require(fail_renderer.camera_history.completed_frame() == fail_frame.completed_frame() &&
+                  fail_frame.completed_frame() == 1 &&
+                  std::filesystem::exists(blocking_file / "temporal-1-main-validity.json"),
+              "temporal dump retry did not complete the original drawn frame");
+    }
+
+    local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
+    local_light_test_env("MW34_TEMPORAL_DUMP_DIR", nullptr);
+    std::fprintf(stderr, "temporal-inputs: diagnostic dump (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
+#endif
+}
+
+} // namespace

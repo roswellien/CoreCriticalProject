@@ -95,6 +95,9 @@ struct DrawState {
   FlareSpriteDiagnostic flare_diagnostic{};
   EffectSprite effect_sprite{};  // ours (#895)
   DrawQueue queue = DrawQueue::Immediate;
+  // Ours (#107): positively identified static native terrain/scenery from the
+  // non-wrapped world partition walk. Moving/unknown/effect draws stay false.
+  bool static_scenery = false;
 };
 
 // A synchronous model-producer view, valid until end_model_draw(). Matrices use
@@ -116,6 +119,9 @@ struct ModelDrawContext {
   // model. Only drawn, never read by the simulation, so the GPU path may take
   // them even when the original models stay on the CPU path (legacy mode).
   bool draw_only_detail = false;
+  // Ours (#107): true only for ordinary rigid static terrain/scenery walked
+  // from non-wrapped world partition cells (never moving/animated/sky/fade).
+  bool static_scenery = false;
 };
 
 // Ours (#971): one native texture of the live cockpit, copied by value from

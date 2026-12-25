@@ -419,6 +419,10 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
     context.second_pass = draw_state().second_pass != 0;
     context.source_vertices = model ? model->count(0x14) : 0;
     context.source_polygons = model ? model->count(0x10) : 0;
+    context.static_scenery = draw_state().static_world_walk && node.temporal_static_scenery &&
+                             !zvid::draw_state().native_sky && context.ordinary &&
+                             !context.morphing && !context.overlay && !context.second_pass &&
+                             context.opacity == 1.0f;
     return context;
 }
 

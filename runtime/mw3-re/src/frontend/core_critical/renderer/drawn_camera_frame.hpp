@@ -110,12 +110,26 @@ inline Snapshot snapshot(const platform::DrawnCamera& camera,
       rectangle.width > 0 && rectangle.height > 0)
     result.viewport_rect = {unsigned(rectangle.x), unsigned(rectangle.y),
                             unsigned(rectangle.width), unsigned(rectangle.height)};
+  const auto& canvas = camera.view.canvas;
+  if (camera.view.canvas_available && canvas.x >= 0 && canvas.y >= 0 &&
+      canvas.width > 0 && canvas.height > 0)
+    result.canvas_rect = {unsigned(canvas.x), unsigned(canvas.y),
+                          unsigned(canvas.width), unsigned(canvas.height)};
+  else
+    result.canvas_rect = result.viewport_rect;
   return result;
 }
 
+struct AppliedJitter {
+  std::array<float, 2> offset{};
+  std::uint32_t phase{};
+  std::uint32_t phase_count{};
+};
+
 inline void observe_packet(History& history, const DrawnFrame::Packet& packet,
                             std::uintptr_t target, std::uintptr_t attachment,
-                            const std::array<unsigned, 6>& sizes) {
+                            const std::array<unsigned, 6>& sizes,
+                            const std::array<AppliedJitter, 2>& jitter = {}) {
   if (packet.reset != Reset::none)
     history.invalidate(packet.reset);
   if (!packet.views[0] && (packet.reset == Reset::none || packet.reset == Reset::transition))
@@ -126,6 +140,9 @@ inline void observe_packet(History& history, const DrawnFrame::Packet& packet,
     current.target = target;
     current.attachment = attachment;
     current.sizes = sizes;
+    current.jitter = jitter[role].offset;
+    current.jitter_phase = jitter[role].phase;
+    current.jitter_phase_count = jitter[role].phase_count;
     history.observe(std::make_shared<const Snapshot>(std::move(current)));
   }
 }
