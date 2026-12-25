@@ -103,8 +103,27 @@ inline float fog_amount(const Fog &fog, float distance, float height) {
     return fog_amount(fog_factors(fog, distance, height));
 }
 
+enum class FallbackReason : std::uint8_t {
+    other,
+    points,
+    sky,
+    facade,
+    lights,
+    active_morph,
+    overlay,
+    second_pass,
+    opacity,
+    scroll,
+    material,
+    far_plane,
+    renderer,
+    count
+};
+
 struct Statistics {
     std::uint64_t submitted_models{}, skipped_vertices{}, skipped_polygons{}, unsupported_models{};
+    std::uint64_t inactive_morph_models{};
+    std::array<std::uint64_t, std::size_t(FallbackReason::count)> unsupported_by_reason{};
     std::uint64_t cpu_draw_calls{};
     std::uint64_t cockpit_batches{}; // Ours (#971): HD cockpit draws, decals included.
 };

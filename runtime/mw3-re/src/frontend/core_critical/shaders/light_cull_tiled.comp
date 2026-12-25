@@ -6,6 +6,7 @@ layout(local_size_x = 64) in;
 const uint kCapacity = 192u;  // mw34::effects::capacity
 const uint kLanes = 64u;
 const uint kLightsPerLane = kCapacity / kLanes;
+const uint kMaskWords = (kCapacity + 31u) / 32u;
 const uint kWordsPerTile = kCapacity + 1u;  // the count, then the indices
 struct Light {
   vec4 start;
@@ -30,7 +31,7 @@ layout(set = 0, binding = 1, std140) uniform CullView {
 view;
 layout(set = 0, binding = 2, std430) buffer TileLists { uint words[]; }
 tiles;
-shared uint flags[192];
+shared uint hitMask[kMaskWords];
 bool intersects(vec3 n, vec3 center, float radius) { return dot(n, center) >= -radius * length(n); }
 // Whether light `index` can reach the tile spanning raster pixels lo..hi.
 bool lightReachesTile(uint index, vec2 lo, vec2 hi) {
@@ -61,21 +62,59 @@ bool lightReachesTile(uint index, vec2 lo, vec2 hi) {
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uvec2 tile = gl_WorkGroupID.xy;
+  uint base = (tile.y * view.extent.z + tile.x) * kWordsPerTile;
+  uint lightCount = 0u;
+  if (effects.params.x > 0.0) {
+    lightCount = uint(min(effects.params.x, float(kCapacity)));
+  }
+  if (lightCount == 0u) {
+    if (lane == 0u) {
+      tiles.words[base] = 0u;
+    }
+    return;
+  }
+  // Only the 32-light bitmask words covering active lights are cleared or read.
+  uint activeWords = (lightCount + 31u) >> 5u;
+  if (lane < activeWords) {
+    hitMask[lane] = 0u;
+  }
+  memoryBarrierShared();
+  barrier();
   vec2 lo = vec2(tile * 16u);
   vec2 hi = vec2(min((tile + 1u) * 16u, view.extent.xy));
-  uint lightCount = uint(effects.params.x);
-  // Lane L tests lights L, L + 64 and L + 128.
-  for (uint k = 0u; k < kLightsPerLane; ++k) {
-    uint index = lane + k * kLanes;
-    flags[index] = index < lightCount && lightReachesTile(index, lo, hi) ? 1u : 0u;
+  // Lane L tests active lights L, L + 64 and L + 128.
+  uint hitBits = 0u;
+  for (uint index = lane; index < lightCount; index += kLanes) {
+    if (lightReachesTile(index, lo, hi)) {
+      hitBits |= 1u << (index >> 6u);
+      atomicOr(hitMask[index >> 5u], 1u << (index & 31u));
+    }
   }
+  memoryBarrierShared();
   barrier();
+  // Compact hits in ascending light order: each hitting lane counts prior set bits.
+  if (hitBits != 0u) {
+    uint nextWord = 0u;
+    uint prior = 0u;
+    for (uint k = 0u; k < kLightsPerLane; ++k) {
+      if ((hitBits & (1u << k)) != 0u) {
+        uint index = lane + k * kLanes;
+        uint word = index >> 5u;
+        while (nextWord < word) {
+          prior += uint(bitCount(hitMask[nextWord]));
+          ++nextWord;
+        }
+        uint bit = index & 31u;
+        uint outIndex = prior + uint(bitCount(hitMask[word] & ((1u << bit) - 1u)));
+        tiles.words[base + 1u + outIndex] = index;
+      }
+    }
+  }
   if (lane == 0u) {
-    uint base = (tile.y * view.extent.z + tile.x) * kWordsPerTile;
     uint count = 0u;
-    for (uint i = 0u; i < kCapacity; ++i)
-      if (flags[i] != 0u)
-        tiles.words[base + 1u + count++] = i;
+    for (uint w = 0u; w < activeWords; ++w) {
+      count += uint(bitCount(hitMask[w]));
+    }
     // Safe negative control replaces only this count with zero.
     tiles.words[base] = count;
   }

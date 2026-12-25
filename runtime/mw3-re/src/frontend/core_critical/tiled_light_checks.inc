@@ -769,6 +769,49 @@ void check_tiled_gpu() {
   verify(views, lights);
   lights.params[0] = 0;
   verify(views, lights);
+  // Compaction boundaries: 32-bit mask words, 64-lane bands, sparse hits,
+  // full -> low count transition and zero-count contract with populated slots.
+  {
+    const effects::Light miss{{0, 0, -5, .1f}, {0, 0, -5, 0}, {1, 1, 1, 1}};
+    const std::array<effects::Light, 3> hits{{
+        {{-4, 0, 8, .8f}, {-4, 0, 8, 0}, {1, 1, 1, 1}},
+        {{4, 0, 8, 1}, {0, 0, -1, 2}, {1, 1, 1, 1}},
+        {{-3, -2, 5, .2f}, {3, 2, 5, 1}, {1, 1, 1, 1}},
+    }};
+    effects::Uniform sparse{};
+    for (auto &l : sparse.lights)
+      l = miss;
+    const std::array<unsigned, 14> active_slots{0,  31, 32,  62,  63,  64,  95,
+                                                96, 126, 127, 128, 159, 160, 191};
+    for (size_t i = 0; i < active_slots.size(); ++i)
+      sparse.lights[active_slots[i]] = hits[i % hits.size()];
+    for (unsigned count : {63u, 64u, 65u, 127u, 128u, 129u, unsigned(effects::capacity)}) {
+      sparse.params[0] = float(count);
+      const auto sparse_cov = verify(views, sparse);
+      require(sparse_cov[0] > 0 && sparse_cov[1] > 0,
+              "Sparse tiled compaction fixture did not exercise populated and empty tiles");
+    }
+    effects::Uniform transition{};
+    for (auto &l : transition.lights)
+      l = hits[0];
+    transition.lights[1] = miss;
+    transition.lights[3] = hits[1];
+    transition.lights[4] = hits[2];
+    transition.params[0] = float(effects::capacity);
+    const auto full_cov = verify(views, transition);
+    require(full_cov[0] > 0 && full_cov[1] > 0,
+            "Full-capacity tiled transition fixture did not exercise culling");
+    for (unsigned low_count : {5u, 1u}) {
+      transition.params[0] = float(low_count);
+      const auto low_cov = verify(views, transition);
+      require(low_cov[0] > 0 && low_cov[1] > 0,
+              "Full-to-low tiled transition did not preserve exact culling");
+    }
+    transition.params[0] = 0;
+    const auto zero_cov = verify(views, transition);
+    require(zero_cov[0] == 0 && zero_cov[1] > 0,
+            "Zero-count tiled transition retained stale light counts");
+  }
   verify(
       std::vector<tiled::View>{tiled::make_view(identity, {32, -32, 32, 24}, 1, 100, 5120, 2160)},
       lights);
