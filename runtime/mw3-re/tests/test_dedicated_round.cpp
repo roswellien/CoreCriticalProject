@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "check.h"
+#include "fake_round_server.h"
 #include "gamez/znetwork/znet_session.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/mods.h"
@@ -16,54 +17,9 @@ using znet::DedicatedLoadOutcome;
 using znet::DedicatedRoundEnd;
 using znet::DedicatedRoundPhase;
 
-constexpr uint32_t kC1mp1 = 0x100;
-constexpr uint32_t kC2mp1 = 0x101;
-
-// A server's side of a dedicated session, driven by the test.
-struct RoundTransport : znet::Transport {
-  znet::DedicatedRoundStatus status;
-  znet::MatchAvailability availability{true, 2, znet::MatchAvailabilityReason::kUnknown};
-  std::vector<DedicatedLoadOutcome> answers;
-
-  void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
-    status = znet::DedicatedRoundStatus{};
-    status.phase = DedicatedRoundPhase::kLoading;
-    status.load.generation = generation;
-    status.load.map_key = map_key;
-  }
-  void end(DedicatedRoundEnd reason) {
-    status.phase = DedicatedRoundPhase::kEnded;
-    status.end_reason = reason;
-  }
-  // As EnetTransport does it: the round and the protocol are gone at once.
-  void lose_server() {
-    status = znet::DedicatedRoundStatus{};
-    availability = znet::MatchAvailability{};
-    znet::session().session_lost = true;
-  }
-
-  bool host(const znet::SessionDesc&) override { return false; }
-  bool join(const std::string&) override { return true; }
-  uint32_t create_player(const std::string&, const std::string&) override { return 2; }
-  void close() override {}
-  bool send(uint32_t, const void*, size_t, bool, uint32_t*) override { return false; }
-  bool receive(znet::Packet*) override { return false; }
-  znet::SessionMode session_mode() const override { return znet::SessionMode::kDedicatedServer; }
-  znet::MatchAvailability match_availability() const override { return availability; }
-  znet::DedicatedRoundStatus round_status() const override { return status; }
-  bool send_load_result(uint64_t generation, DedicatedLoadOutcome outcome) override {
-    if (generation != status.load.generation || status.result != DedicatedLoadOutcome::kNone) {
-      return false;
-    }
-    status.result = outcome;
-    answers.push_back(outcome);
-    return true;
-  }
-};
-
 // A joined dedicated session; everything global is put back at the end.
 struct RoundSession {
-  RoundTransport server;
+  FakeRoundServer server;
   uint64_t mods_before = mech3::mods_identity().mp_hash;
   RoundSession() {
     mech3::mods_identity().mp_hash = 0;
@@ -121,7 +77,7 @@ TEST(dedicated_round_only_the_requested_loaded_map_counts) {
 
 TEST(dedicated_round_load_hold_and_return_once) {
   RoundSession session;
-  RoundTransport& server = session.server;
+  FakeRoundServer& server = session.server;
   EXPECT(mech3::dedicated_round_poll_lobby() == nullptr && !mech3::dedicated_round_is_held());
   EXPECT(mech3::dedicated_round_lobby_line() == "Waiting for the server to start a round.");
 
@@ -151,7 +107,7 @@ TEST(dedicated_round_load_hold_and_return_once) {
 
 TEST(dedicated_round_every_load_is_answered_once) {
   RoundSession session;
-  RoundTransport& server = session.server;
+  FakeRoundServer& server = session.server;
   const auto refused = [&](DedicatedLoadOutcome outcome) {
     const size_t before = server.answers.size();
     EXPECT(mech3::dedicated_round_poll_lobby() == nullptr);
@@ -187,7 +143,7 @@ TEST(dedicated_round_every_load_is_answered_once) {
 
 TEST(dedicated_round_failed_load_returns_with_its_reason) {
   RoundSession session;
-  RoundTransport& server = session.server;
+  FakeRoundServer& server = session.server;
   server.begin(1);
   EXPECT(mech3::dedicated_round_poll_lobby() != nullptr);
   mech3::dedicated_round_note_load_failure("no such world");
@@ -205,7 +161,7 @@ TEST(dedicated_round_failed_load_returns_with_its_reason) {
 
 TEST(dedicated_round_returns_when_its_round_is_gone) {
   RoundSession session;
-  RoundTransport& server = session.server;
+  FakeRoundServer& server = session.server;
   // Ended while loading: still answered, then left.
   server.begin(1);
   EXPECT(mech3::dedicated_round_poll_lobby() != nullptr);
@@ -248,7 +204,7 @@ TEST(dedicated_round_runs_unfocused_only_with_rounds) {
   mech3::dedicated_round_forget();
   EXPECT(!mech3::dedicated_round_runs_unfocused());
   RoundSession session;
-  RoundTransport& server = session.server;
+  FakeRoundServer& server = session.server;
   // A lobby-only server, and its loss: as before rounds existed.
   server.availability = {true, 1, znet::MatchAvailabilityReason::kUnknown};
   EXPECT(!mech3::dedicated_round_runs_unfocused());

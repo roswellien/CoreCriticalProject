@@ -1,4 +1,5 @@
 #include "mech3/mp_lobby.h"
+#include "mech3/dedicated_round.h"
 #include "mech3/mp_stock.h"
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/mods/mp_mods.h"
@@ -41,12 +42,14 @@ int32_t g_order_next = 1;        // [0x005e7920]
 
 struct DedicatedStatusState {
   const LobbyScreen* screen = nullptr;
-  bool shown = false;
-  znet::MatchAvailability last{};
+  std::string shown;  // the status line on the screen, empty when none is
 };
 DedicatedStatusState g_dedicated_status;
 
-const char* dedicated_status_text(const znet::MatchAvailability& avail) {
+std::string dedicated_status_text() {
+  const std::string round_line = dedicated_round_lobby_line();
+  if (!round_line.empty()) return round_line;
+  const znet::MatchAvailability avail = znet::dedicated_match_availability();
   if (!avail.answered) {
     return "Lobby only. Status unknown.";
   }
@@ -72,18 +75,14 @@ void clear_dedicated_status(LobbyScreen& lobby) {
 
 void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
   if (!znet::is_dedicated_session()) return;
-  const znet::MatchAvailability current = znet::dedicated_match_availability();
+  const std::string current = dedicated_status_text();
   const bool same_screen = g_dedicated_status.screen == &lobby;
-  const bool unchanged = same_screen && g_dedicated_status.shown &&
-                         g_dedicated_status.last.answered == current.answered &&
-                         g_dedicated_status.last.supported_protocol == current.supported_protocol &&
-                         g_dedicated_status.last.reason == current.reason;
+  const bool unchanged = same_screen && g_dedicated_status.shown == current;
   if (!force && unchanged) return;
   clear_dedicated_status(lobby);
-  lobby.chat_log.add(dedicated_status_text(current));
+  lobby.chat_log.add(current.c_str());
   g_dedicated_status.screen = &lobby;
-  g_dedicated_status.shown = true;
-  g_dedicated_status.last = current;
+  g_dedicated_status.shown = current;
 }
 
 void set_labels(ztwod::Control& c, const char* text) {  // 0x00495240
@@ -156,6 +155,7 @@ void handle_session_lost(LobbyScreen& lobby) {
   lobby.chat_edit.set_focus(0);
   clear_dedicated_status(lobby);
   restore_lobby_controls(lobby);
+  dedicated_round_forget();
   znet::close_session();
   lobby.cursor_obj.erase();
   e.message_box_plain(0x30, 0x2a8,
@@ -607,6 +607,10 @@ void LobbyScreen::update(float dt) {
   }
   if (dedicated_lobby()) {
     start_pending = 0;
+    if (const StockMpMap* map = game ? dedicated_round_poll_lobby() : nullptr) {
+      start_dedicated_round(*map);
+      return;
+    }
     if (g_lobby_dirty) {
       refresh_lists();
       refresh_buttons();
@@ -685,6 +689,7 @@ void LobbyScreen::on_button(int32_t id, int32_t a, int32_t b) {
       clear_dedicated_status(*this);
       restore_lobby_controls(*this);
       handlers(false);
+      dedicated_round_forget();
       e.pop_state(1);
       e.network_set(0);
       g_lobby_dirty = 0;
@@ -1351,6 +1356,26 @@ void LobbyScreen::start() {
   program_net_lobby(net_lobby_access());
   e.pop_state(0);
   e.replace_state(6);  // 0x0049ca80: the Load state
+}
+
+// The server's world has no limits, so neither has this one (100 in the lobby's
+// lists means none). Unlike start(), no peer-to-peer game is set up.
+void LobbyScreen::start_dedicated_round(const StockMpMap& map) {
+  constexpr float kNoTimeLimit = 100.0f;
+  game->x70 = 0x7fffffff;
+  game->x74 = kNoTimeLimit;
+  game->x90 = map.folder_index;
+  game->x94 = map.map_number;
+  std::vector<std::string> roster;
+  for (int32_t i = 0; i < players_list.item_count(); ++i) {
+    roster.emplace_back(players_list.items[static_cast<size_t>(i)]->text);
+  }
+  game->set_roster(roster);
+  handlers(false);
+  program_net_clock(0.0f, false);
+  Engine& e = engine();
+  e.pop_state(0);
+  e.replace_state(6);  // the Load state, as start() enters it
 }
 
 // Mech3.exe 1.2 @ 0x0049bcb0: the host's places for its players; then our

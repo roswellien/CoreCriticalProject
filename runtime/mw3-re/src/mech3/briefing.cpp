@@ -9,7 +9,9 @@
 #include "gamez/ztwod/twod_host.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/zvideo/zvid_format.h"
+#include "mech3/dedicated_round.h"
 #include "mech3/mech_reader.h"
+#include "mech3/mission.h"
 #include "upgrades/sounds/menu_sounds.h"
 
 #pragma STDC FP_CONTRACT OFF
@@ -19,6 +21,8 @@ namespace mech3 {
 namespace {
 // DIK codes the frame reads (0x00406440).
 constexpr int32_t kKeyL = 0x26, kKeyM = 0x32, kKeySpace = 0x39, kKeyS = 0x1f;
+// Ours: a dedicated round's line, in the 640x480 screen, above the buttons.
+constexpr int32_t kRoundTextX = 200, kRoundTextY = 400;
 }  // namespace
 
 int32_t& briefing_reached() {
@@ -312,6 +316,10 @@ BriefingScreen::BriefingScreen(Engine& e, const char* name, bool draw_now)
   const float h = static_cast<float>(version.text_height() + 3);
   version.set_pos(static_cast<int32_t>(640.0f - w), static_cast<int32_t>(480.0f - h));
   add(&version);
+  round_text.set_font(ztwod::host().font_find("ia_small_green"));
+  round_text.set_pos(kRoundTextX, kRoundTextY);
+  round_text.hide();
+  add(&round_text);
   if (section) {
     bind_button(&bar, "TRANSPORT_PROGRESS");
     read_script(section);
@@ -369,6 +377,11 @@ BriefingScreen::~BriefingScreen() {
 // zfix's per_second, 0.15 a second (0.005 at 30 fps).
 void BriefingScreen::update(float dt) {
   Engine& e = engine();
+  if (dedicated_round_take_return()) {
+    end_dedicated_round(false);
+    return;
+  }
+  const bool is_round_held = dedicated_round_is_held();
   script.step(dt);
   set_loaded(e.missions_loaded());
   float v = bar.value;
@@ -377,8 +390,12 @@ void BriefingScreen::update(float dt) {
   else if (v < 0.0f) v = 0.0f;
   if (loaded) v = 1.0f;
   bar.set_value(v);
+  if (loaded && is_round_held) {
+    round_text.set_text("%s", dedicated_round_waiting_text());
+    round_text.show_for(-1.0f);
+  }
   Window::update(dt);
-  if (loaded) {
+  if (loaded && !is_round_held) {
     if (e.key_state(kKeyL) & 3) launch_btn.on_left_up();
     if (e.key_state(kKeyM) & 3) lab_btn.on_left_up();
   }
@@ -432,6 +449,7 @@ void BriefingScreen::set_loaded(bool on) {
   if ((loaded != 0) == on) return;
   Engine& e = engine();
   bool lab = on, abort_on = on, replay = on, salvage = false, auto_launch = false;
+  bool launch_on = on;
   switch (e.game_kind()) {
     case kMechLab:
       salvage = on;
@@ -456,6 +474,15 @@ void BriefingScreen::set_loaded(bool on) {
       abort_btn.hide();
       lab = abort_on = replay = false;
       auto_launch = on;
+      if (dedicated_round_is_held()) {  // ours: no launch, only a way out of the server
+        auto_launch = launch_on = false;
+        launch_btn.hide();
+        if (on) {
+          abort_on = true;
+          abort_btn.show_for(-1.0f);
+          for (ztwod::Text* help : abort_btn.help) help->set_text_plain("Leave the server");
+        }
+      }
       break;
     case kTraining:
       salvage_btn.hide();
@@ -468,7 +495,7 @@ void BriefingScreen::set_loaded(bool on) {
   if (on) cursor_obj.show_for(-1.0f);  // 0x00409a90
   else cursor_obj.hide();
   abort_btn.enable(abort_on);
-  launch_btn.enable(on);
+  launch_btn.enable(launch_on);
   lab_btn.enable(lab);
   salvage_btn.enable(salvage);
   replay_btn.enable(replay);
@@ -482,6 +509,10 @@ void BriefingScreen::set_loaded(bool on) {
 // salvage merged, the mission unloaded, back to the main menu.
 void BriefingScreen::abort() {
   if (!loaded) return;
+  if (dedicated_round_is_held()) {
+    end_dedicated_round(true);
+    return;
+  }
   Engine& e = engine();
   e.pilot_record_mission(e.pilot(), 0);
   if (e.game_kind() == kCampaign) e.campaign_merge_salvage();
@@ -492,6 +523,7 @@ void BriefingScreen::abort() {
 // Mech3.exe 1.2 @ 0x00404f70. A campaign with salvage not looked at asks
 // first (messages 0x1e0, 0x1e1); a failed launch goes back to the main menu.
 void BriefingScreen::launch() {
+  if (dedicated_round_is_held()) return;  // ours: no mech and no peer-to-peer game
   Engine& e = engine();
   const int32_t kind = e.game_kind();
   if (kind == kCampaign) {
@@ -508,6 +540,22 @@ void BriefingScreen::launch() {
   } else {
     e.replace_state(5);
   }
+}
+
+// The main menu state opens the lobby again by itself while the network is up,
+// as it does after an ordinary multiplayer game.
+void BriefingScreen::end_dedicated_round(bool leave_server) {
+  Engine& e = engine();
+  script.stop(e);
+  e.mission_cleanup(1);
+  // The original's cleanup skips a mission that failed to load, and leaves it
+  // marked done: the next briefing would then look loaded before its load.
+  missions().done = 0;
+  if (leave_server) {
+    dedicated_round_forget();
+    e.network_set(0);
+  }
+  e.replace_state(2);
 }
 
 // Inline in 0x00405230: SOUND ("voice" ... MARKERS ((name (..) ...) ...)):

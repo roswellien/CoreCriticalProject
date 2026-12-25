@@ -83,6 +83,7 @@
 #include "mech3/zai_target.h"
 #include "mech3/zai_valve.h"
 #include "mech3/app.h"
+#include "mech3/dedicated_round.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_hud.h"
 #include "mech3/hud.h"
@@ -2693,7 +2694,11 @@ void GameEngine::missions_start(uint32_t list) {
   if (m.failed) {
     std::fprintf(stderr, "mw3: the mission load failed\n");
     // FIX (bug): the exe's report is empty, so a failed load went back to the briefing without a word.
-    if (may_ask || on_message_box)
+    // A dedicated round tells the player in the lobby instead: a box here would
+    // keep this client from answering the server.
+    if (dedicated_round_is_held())
+      dedicated_round_note_load_failure(m.failed_why);
+    else if (may_ask || on_message_box)
       message_box_plain(0, 0x1e0, "This mission could not be loaded: " + (m.failed_why.empty() ? std::string("its files are incomplete") : m.failed_why) +
                                       ". Your game files may be damaged or incomplete: install them again from your disc (the launcher's GAME FILES).");
   }
@@ -2738,6 +2743,9 @@ void GameEngine::missions_start(uint32_t list) {
     }
     app().replace(app().state(5), 0);
   }
+  // Last, so that a "loaded" answer covers the renderer's work above too.
+  dedicated_round_finish_load({m.loaded != 0, m.failed != 0, static_cast<int32_t>(launch_.index),
+                               static_cast<int32_t>(launch_.number)});
 }
 
 // 0x004a8cd0 and 0x004d5ca0: the ports (mech3/sensors).
