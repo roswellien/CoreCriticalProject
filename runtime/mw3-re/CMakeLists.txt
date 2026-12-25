@@ -362,6 +362,7 @@ add_library(mw3core STATIC
   src/mech3/action_menu.cpp
   src/mech3/mp_connect.cpp
   src/mech3/mp_lobby.cpp
+  src/mech3/dedicated_round.cpp
   src/mech3/chat_panel.cpp
   src/mech3/cheats.cpp
   src/mech3/briefing.cpp
@@ -1045,7 +1046,8 @@ if(NOT EMSCRIPTEN)
     tests/test_net_enet.cpp
     tests/test_server_preflight.cpp
     tests/test_server_match.cpp
-    tests/test_round_host.cpp)
+    tests/test_round_host.cpp
+    tests/test_dedicated_round.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
   if(MW3_DEDICATED_WORLD_DEV)
     target_sources(mw3tests PRIVATE
