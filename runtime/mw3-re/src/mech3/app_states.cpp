@@ -514,12 +514,9 @@ void CoreState::run_fixed_steps() {
   Engine& en = e();
   ztimer::State& timer = ztimer::state();
   const ztimer::State frame_clock = timer;
-  // The clock's whole nanoseconds when the frame's time is its raw time (no
-  // one-frame scale, not capped), so the steps owed add up exactly (BT-47's
-  // counter); a scaled or capped frame is counted from its dt as before.
-  const bool raw_time = frame_clock.raw_ns != 0 && frame_clock.dt == frame_clock.raw_dt;
-  const int steps = raw_time ? mission_fixed_step().feed_ns(frame_clock.raw_ns)
-                             : mission_fixed_step().feed(frame_clock.dt);
+  // #1164: the timer's own dt (from whole milliseconds), never raw_ns, which
+  // would run some steps on an earlier drawn frame and sample input early.
+  const int steps = mission_fixed_step().feed(frame_clock.dt);
   cc_mw3_re::frame_trace::ScopedEvent steps_ev(
       cc_mw3_re::frame_trace::EventKind::Simulation, false,
       cc_mw3_re::frame_trace::active_recorder(), kTraceSimFixedSteps,
