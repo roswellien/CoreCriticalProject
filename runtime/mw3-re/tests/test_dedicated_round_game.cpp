@@ -18,6 +18,7 @@
 #include "mech3/briefing.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/mainmenu.h"
+#include "mech3/mods_menu.h"
 #include "mech3/mp_lobby.h"
 #include "mech3/mp_version.h"
 #include "mech3/options.h"
@@ -114,6 +115,7 @@ struct RoundProgram {
     mech3::missions() = mech3::Missions{};
     mech3::mech_types_forget();
     mech3::options() = mech3::Options{};
+    mech3::mods_menu_reopen() = false;  // an editor test asks for the MODS screen at the next main menu
   }
 
   void join() {
