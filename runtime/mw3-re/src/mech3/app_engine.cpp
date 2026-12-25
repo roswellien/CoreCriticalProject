@@ -20,6 +20,7 @@
 #include "mech3/patch12.h"
 #include "mech3/app.h"
 #include "mech3/app_states.h"
+#include "mech3/dedicated_round.h"
 #include "mech3/fixed_step.h"
 #include "mech3/hud.h"
 #include "mech3/message_panel.h"
@@ -1345,7 +1346,11 @@ void GameEngine::shadows_reset() { shade_apply(); }  // 0x004e6900: the option a
 
 namespace mech3 {
 // W45: a network game in play runs on while the window is inactive (FIX (A)).
-bool GameEngine::run_while_inactive() { return program_net_running(); }
+// So does a dedicated server's session with rounds: of two clients on one
+// computer at least one is unfocused, and it must still answer a load.
+bool GameEngine::run_while_inactive() {
+  return program_net_running() || dedicated_round_runs_unfocused();
+}
 void program_app_pause(bool on) {
   if (Mech3App* a = app_if_any()) on ? a->deactivate() : a->activate();
 }
