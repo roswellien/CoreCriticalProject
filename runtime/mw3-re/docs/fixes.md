@@ -566,10 +566,10 @@ Noted but not yet ported:
   health display switch `MW3_TEST_VRAM_BUDGET_MB` unchanged.
   Use `MW3_TEST_ZOOM_STATS=1` to compare zoom transitions, target allocations
   and denied uploads. Neither switch changes saved settings.
-  On an RX 9070 at 1280×960, threaded C1M3 with all six packs completed ten
-  cycles both uncapped and at 2600 MiB. The cap denied two optional uploads.
-  Both runs held at 17 target allocations. Confirmation on the reported
-  6 GB RTX 3060 Laptop remains pending.
+  On an RX 9070, threaded C1M3 with 2x supersampling and all six packs
+  completed ten cycles both uncapped and at 2600 MiB. The cap denied two
+  optional uploads. Both runs held at 21 target allocations. Confirmation on
+  the reported 6 GB RTX 3060 Laptop remains pending.
 
 ## Original bugs still to fix
 
