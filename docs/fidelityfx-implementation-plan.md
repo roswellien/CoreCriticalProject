@@ -309,11 +309,12 @@ flowchart LR
   (skinned, morph-capable, cycling, legacy/TL) uses normal depth testing so
   visible coverage stays invalid without invalidating foreground it is occluded
   behind; any future true fragment-depth displacement requires matching
-  depth/ownership reconstruction before admission. Admitted rigid POM draws carry
-  a flat exact-float per-frame object ID (`prevWorldPos.w >= 2`) validated at
-  motion compute dispatch against `ModelHistory` pending unambiguous state across
-  all scene flushes in the drawn frame, so later hidden or multi-flush same-key
-  conflicts reject only the affected POM pixels without disturbing unrelated draws.
+  depth/ownership reconstruction before admission. Every admitted moving GPU draw
+  (rigid, skinned and rigid POM) carries a flat exact-float per-frame object ID
+  (`prevWorldPos.w >= 2`) validated at motion compute dispatch against `ModelHistory`
+  pending unambiguous state across all scene flushes in the drawn frame, so later
+  hidden or multi-flush same-key conflicts reject only the affected object's pixels
+  without disturbing unrelated draws.
   Unknown/effect/blended foreground draws conservatively invalidate occluded moving
   pixels; occluded background draws do not disturb visible moving pixels. Main and zoom
   views stay independent; photo mode, Mech Lab, menus, and cuts reset history. Live

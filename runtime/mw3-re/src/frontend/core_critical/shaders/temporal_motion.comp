@@ -11,8 +11,8 @@
 //   192/255 = WorldZoom moving GPU model (role 1, object prevWorldTex),
 //         0 = invalid.
 // - prevWorldTex: RGBA32_SFLOAT perspective-interpolated previous world
-//   position (xyz) and validity/tag (w = 1.0 for non-POM moving GPU models,
-//   w >= 2.0 exact integer float per-frame POM object ID validated via
+//   position (xyz) and per-frame object ID (w >= 2.0, an exact integer float
+//   assigned to every admitted moving GPU model and validated via
 //   TemporalObjectValidity binding 7) for winning moving GPU models.
 // - motionOut: RG32_SFLOAT, previous - current unjittered pixel coordinates in
 //   internal pixel units (X right, Y down).
