@@ -36272,7 +36272,7 @@ TEST(zoom_vram_options_menu_rejection_and_pause_resume_keep_accepted_mode) {
   EXPECT(box_count == 1);
 }
 
-TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_autolaunch) {
+TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_loadout_change) {
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -36303,7 +36303,8 @@ TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_autolaunch
   bool score_unchanged = false;
   bool slot_mech_unchanged = false;
   bool store_unchanged = false;
-  bool menu_canvas_restored = false;
+  bool played_in_distinct_mode = false;
+  bool menu_mode_restored_before_warning = false;
   bool photo_inactive = false;
   bool targets_cleared_after_recovery = false;
   {
@@ -36311,11 +36312,15 @@ TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_autolaunch
     engine.quiet = true;
     engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
       ++box_count;
+      // The warning needs the menu mode before the briefing sets it again.
+      menu_mode_restored_before_warning = (engine.vmode() == engine.menu_vmode());
       return 1;
     };
     mech3::Mech3App app(&engine);
     mech3::set_app(&app);
     EXPECT(app.init_instance());
+    // The default gameplay mode equals the menu's, which would hide a missing restore.
+    engine.set_in_game_vmode(6);
     int stage = 0;
     int idle_load_frames = 0;
     int32_t op_before = -1, mission_before = -1, score_before = -1, slot_mech_before = -1;
@@ -36348,6 +36353,7 @@ TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_autolaunch
           slot_mech_before = c->slot.mech;
           store_before = c->store.items.size();
         }
+        played_in_distinct_mode = (engine.vmode() == 6 && engine.menu_vmode() != 6);
         stage = 4;
         // Signal unusable prior targets through platform::Render3D so the test
         // exercises the real renderer-to-engine refusal and recovery path.
@@ -36355,12 +36361,11 @@ TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_autolaunch
       } else if (stage == 4) {
         mech3::BriefingScreen* b = mech3::briefing_screen();
         if (!b || app.current() != &mech3::states().load || !b->loaded) return;
-        if (++idle_load_frames < 3) return;  // verify automatic launch stays suppressed
+        if (++idle_load_frames < 3) return;  // the briefing must stay open
         stage = 5;
         reentered_load_cleanly = (app.current() == &mech3::states().load &&
                                   b->launch_btn.enabled != 0 &&
                                   mech3::mech_mission_player() == nullptr);
-        menu_canvas_restored = (engine.vmode() == engine.menu_vmode());
         photo_inactive = (mech3::states().core.photo_mode.state() ==
                           mech3::PhotoMode::State::kInactive);
         targets_cleared_after_recovery =
@@ -36393,13 +36398,14 @@ TEST(zoom_vram_unusable_targets_reenters_load_state_without_defeat_or_autolaunch
   EXPECT(score_unchanged);
   EXPECT(slot_mech_unchanged);
   EXPECT(store_unchanged);
-  EXPECT(menu_canvas_restored);
+  EXPECT(played_in_distinct_mode);
+  EXPECT(menu_mode_restored_before_warning);
   EXPECT(photo_inactive);
   EXPECT(targets_cleared_after_recovery);
   EXPECT(gpu.draw_calls_while_unusable == 0);
   EXPECT(gpu.present_calls_while_unusable == 0);
   EXPECT(gpu.unload_calls >= 1);
-  EXPECT(box_count >= 1);
+  EXPECT(box_count == 1);
 }
 
 TEST(zoom_vram_three_mission_reloads_with_resize_rejection_and_recovery) {
@@ -36792,7 +36798,6 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   // or corrupting campaign state, and shows exact kMissionVramWarning once.
   bool interactive_recovered = false;
   bool interactive_campaign_intact = false;
-  bool interactive_menu_restored = false;
   bool interactive_never_ran_core = true;
   bool interactive_not_exited = false;
   std::vector<std::string> interactive_plain_boxes;
@@ -36868,7 +36873,6 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
         stage = 4;
         interactive_recovered =
             (b->launch_btn.enabled != 0 && mech3::mech_mission_player() == nullptr);
-        interactive_menu_restored = (engine.vmode() == engine.menu_vmode());
         interactive_not_exited = !engine.mission_launch_refused_exit();
         if (auto* c = mech3::current_pilot() ? mech3::current_pilot()->campaign() : nullptr) {
           interactive_campaign_intact =
@@ -36889,7 +36893,6 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   }
   EXPECT(interactive_recovered);
   EXPECT(interactive_campaign_intact);
-  EXPECT(interactive_menu_restored);
   EXPECT(interactive_never_ran_core);
   EXPECT(interactive_not_exited);
   EXPECT(interactive_plain_boxes.size() == 1);
@@ -36971,7 +36974,8 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
   // VRAM OOM (no VRAM dialog, no mission_launch_refused_exit, no gameplay start).
   bool non_oom_no_core = true;
   bool non_oom_not_vram_exit = false;
-  bool non_oom_menu_restored = false;
+  bool non_oom_failure_injected = false;
+  bool non_oom_returned_to_main_menu = false;
   bool non_oom_no_mech = false;
   int non_oom_boxes = 0;
   std::vector<std::string> non_oom_plain_boxes;
@@ -37033,8 +37037,9 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
     pump.stop = [&] { return reached_main; };
     pump.limit = 1000;
     app.run(pump);
+    non_oom_failure_injected = !engine.fail_once;
+    non_oom_returned_to_main_menu = reached_main;
     non_oom_not_vram_exit = !engine.mission_launch_refused_exit();
-    non_oom_menu_restored = (engine.vmode() == engine.menu_vmode());
     non_oom_no_mech = (mech3::mech_mission_player() == nullptr);
     engine.mission_cleanup(1);
     app.stop_game();
@@ -37042,9 +37047,10 @@ TEST(zoom_vram_core_enter_gameplay_mode_failure_recovery) {
     mech3::set_app(nullptr);
   }
   zfix::options().any_resolution = saved_any_res;
+  EXPECT(non_oom_failure_injected);
+  EXPECT(non_oom_returned_to_main_menu);
   EXPECT(non_oom_no_core);
   EXPECT(non_oom_not_vram_exit);
-  EXPECT(non_oom_menu_restored);
   EXPECT(non_oom_no_mech);
   EXPECT(non_oom_boxes == 0);
   EXPECT(non_oom_plain_boxes.empty());
