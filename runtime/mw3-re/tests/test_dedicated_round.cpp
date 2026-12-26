@@ -184,7 +184,7 @@ TEST(dedicated_round_restarted_server_counts_from_one_again) {
   EXPECT(mech3::dedicated_round_take_return());
   EXPECT(mech3::dedicated_round_poll_lobby() == nullptr);
   mech3::dedicated_round_forget();  // the lobby, once it has shown the loss
-  session.server.availability = {true, 2, znet::MatchAvailabilityReason::kUnknown};
+  session.server.availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
   session.join();
   session.load_and_finish(1);
   EXPECT(session.server.answers.size() == 2);
@@ -213,7 +213,7 @@ TEST(dedicated_round_runs_unfocused_only_with_rounds) {
 
   // The lobby alone must notice the agreement: nothing asks about focus while
   // the window has it.
-  server.availability = {true, 2, znet::MatchAvailabilityReason::kUnknown};
+  server.availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
   session.join();
   mech3::dedicated_round_poll_lobby();
   server.lose_server();

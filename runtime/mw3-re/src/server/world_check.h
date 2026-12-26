@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -80,9 +81,9 @@ class WorldCheckSupervisor {
                                                       std::string* error);
 
   // Runs one nonblocking supervision tick after EnetTransport::service():
-  // syncs membership, polls the child, takes the pilots' load results, tells
-  // the pilots when the round is active or over, and polls bounded stdin
-  // commands. Returns false when stdin reaches EOF.
+  // checks the session, follows pilots that go and come, polls the child, takes
+  // the pilots' load results, tells the pilots when the round is active or
+  // over, and polls bounded stdin commands. Returns false when stdin reaches EOF.
   bool tick(sdlfe::EnetTransport& transport, std::ostream& out);
 
   // Bounded synchronous cleanup for server shutdown: tells the pilots of a
@@ -94,7 +95,8 @@ class WorldCheckSupervisor {
   WorldCheckSupervisor() = default;
 
   // One tick's steps, in order.
-  void check_membership(sdlfe::EnetTransport& transport, std::ostream& out);
+  void check_session(sdlfe::EnetTransport& transport, std::ostream& out);
+  void take_place_changes(sdlfe::EnetTransport& transport, std::ostream& out);
   void check_world(sdlfe::EnetTransport& transport, std::ostream& out);
   void take_load_results(sdlfe::EnetTransport& transport, std::ostream& out);
   void announce_active_round(sdlfe::EnetTransport& transport, std::ostream& out);
@@ -115,6 +117,7 @@ class WorldCheckSupervisor {
   RoundHost round_host_;
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
+  std::array<uint32_t, 2> world_pilots_ = {};  // the ids the child was started with
   uint64_t announced_generation_ = 0;  // the last round reported active
   bool awaiting_idle_ = false;
   bool draining_burst_ = false;

@@ -12,7 +12,7 @@ constexpr uint32_t kC2mp1 = 0x101;
 // A server's side of a dedicated session, driven by the test.
 struct FakeRoundServer : znet::Transport {
   znet::DedicatedRoundStatus status;
-  znet::MatchAvailability availability{true, 2, znet::MatchAvailabilityReason::kUnknown};
+  znet::MatchAvailability availability{true, 3, znet::MatchAvailabilityReason::kUnknown};
   std::vector<znet::DedicatedLoadOutcome> answers;
   std::function<void()> on_answer;  // the moment an answer is sent, unset: nothing
   int game_messages_sent = 0;

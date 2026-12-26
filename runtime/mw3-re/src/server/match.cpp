@@ -61,7 +61,7 @@ Result Match::begin_loading(const std::vector<uint32_t>& pilot_ids) {
 }
 
 Result Match::acknowledge_pilot_loaded(uint64_t generation, uint32_t pilot_id) {
-  if (phase_ != Phase::kLoading) {
+  if (!is_loading_or_active()) {
     return Result::kInvalidPhase;
   }
 
@@ -76,6 +76,10 @@ Result Match::acknowledge_pilot_loaded(uint64_t generation, uint32_t pilot_id) {
   PilotSlot* slot = find_pilot_slot(pilot_id);
   if (slot == nullptr) {
     return Result::kUnknownPilot;
+  }
+
+  if (slot->departed) {
+    return Result::kAlreadyDeparted;
   }
 
   if (slot->loaded) {
@@ -105,6 +109,19 @@ Result Match::mark_world_ready(uint64_t generation) {
   return Result::kOk;
 }
 
+Result Match::activate_without_pilots(uint64_t generation) {
+  if (phase_ != Phase::kLoading || !world_ready_) {
+    return Result::kInvalidPhase;
+  }
+
+  if (!is_current_generation(generation)) {
+    return Result::kStaleGeneration;
+  }
+
+  phase_ = Phase::kActive;
+  return Result::kOk;
+}
+
 Result Match::fail_loading(uint64_t generation) {
   if (phase_ != Phase::kLoading) {
     return Result::kInvalidPhase;
@@ -119,8 +136,7 @@ Result Match::fail_loading(uint64_t generation) {
 }
 
 Result Match::cancel_round(uint64_t generation) {
-  const bool is_cancellable_phase = (phase_ == Phase::kLoading || phase_ == Phase::kActive);
-  if (!is_cancellable_phase) {
+  if (!is_loading_or_active()) {
     return Result::kInvalidPhase;
   }
 
@@ -148,6 +164,10 @@ Result Match::validate_input(uint64_t generation, uint32_t pilot_id, uint64_t se
   const PilotSlot* slot = find_pilot_slot(pilot_id);
   if (slot == nullptr) {
     return Result::kUnknownPilot;
+  }
+
+  if (slot->departed) {
+    return Result::kAlreadyDeparted;
   }
 
   if (sequence == 0) {
@@ -273,19 +293,52 @@ Result Match::record_pilot_departure(uint64_t generation, uint32_t pilot_id) {
     return Result::kUnknownPilot;
   }
 
-  if (phase_ == Phase::kLoading || phase_ == Phase::kActive) {
-    clear_transient_state();
-    return Result::kOk;
-  }
-
   if (slot->departed) {
     return Result::kAlreadyDeparted;
   }
 
   slot->departed = true;
-  if (all_pilots_departed()) {
+  slot->loaded = false;
+  if (phase_ == Phase::kCompleted && all_pilots_departed()) {
     clear_transient_state();
   }
+  return Result::kOk;
+}
+
+Result Match::record_pilot_return(uint64_t generation, uint32_t pilot_id) {
+  return replace_departed_pilot(generation, pilot_id, pilot_id);
+}
+
+Result Match::replace_departed_pilot(uint64_t generation, uint32_t departed_id,
+                                     uint32_t new_id) {
+  if (!is_loading_or_active()) {
+    return Result::kInvalidPhase;
+  }
+
+  if (!is_current_generation(generation)) {
+    return Result::kStaleGeneration;
+  }
+
+  if (departed_id == 0 || new_id == 0) {
+    return Result::kInvalidPilotId;
+  }
+
+  PilotSlot* slot = find_pilot_slot(departed_id);
+  if (slot == nullptr) {
+    return Result::kUnknownPilot;
+  }
+
+  if (!slot->departed) {
+    return Result::kNotDeparted;
+  }
+
+  const bool is_other_pilots_id = new_id != departed_id && find_pilot_slot(new_id) != nullptr;
+  if (is_other_pilots_id) {
+    return Result::kDuplicatePilotId;
+  }
+
+  *slot = PilotSlot{};
+  slot->id = new_id;
   return Result::kOk;
 }
 
@@ -354,6 +407,10 @@ bool Match::is_current_generation(uint64_t generation) const {
   return generation != 0 && generation == current_generation_;
 }
 
+bool Match::is_loading_or_active() const {
+  return phase_ == Phase::kLoading || phase_ == Phase::kActive;
+}
+
 Match::PilotSlot* Match::find_pilot_slot(uint32_t pilot_id) {
   if (pilot_id == 0) {
     return nullptr;
@@ -378,15 +435,6 @@ const Match::PilotSlot* Match::find_pilot_slot(uint32_t pilot_id) const {
   return nullptr;
 }
 
-bool Match::all_pilots_loaded() const {
-  for (const PilotSlot& slot : pilots_) {
-    if (slot.id == 0 || !slot.loaded) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool Match::all_pilots_departed() const {
   for (const PilotSlot& slot : pilots_) {
     if (slot.id == 0 || !slot.departed) {
@@ -397,7 +445,7 @@ bool Match::all_pilots_departed() const {
 }
 
 void Match::maybe_activate() {
-  if (phase_ == Phase::kLoading && world_ready_ && all_pilots_loaded()) {
+  if (phase_ == Phase::kLoading && world_ready_ && loaded_pilot_count() > 0) {
     phase_ = Phase::kActive;
   }
 }

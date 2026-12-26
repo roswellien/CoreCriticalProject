@@ -205,28 +205,32 @@ def run_client_dies(setup: Setup, while_loading: bool) -> str:
                 dying.expect(rf"round {generation}: loading map")
             else:
                 finish_load(server, [staying, dying], generation)
-            lines_before = len(server.log)
             dying.kill()
             died_at = time.monotonic()
             # Slow to look up, so after the kill: the load must not finish first.
-            # The server's world stays up until the round ends.
             world = find_world_child(server.proc.pid)
             died_loading = "load returned" not in dying.whole_log()
             assert died_loading == while_loading, "the client died at the wrong moment"
-        ended = server.expect(r"^World (?:Failed|Aborted) \d+ (\w+)", DEAD_CLIENT_S).group(1)
-        ended_after = time.monotonic() - died_at
-        assert ended == "roster_changed", ended
-        assert ended_after < DEAD_CLIENT_S, f"noticed only after {ended_after:.0f} s"
-        server.expect(r"^World Idle$", 15)
+        server.expect(rf"^Pilot Away {generation} \d+$", DEAD_CLIENT_S)
+        noticed_after = time.monotonic() - died_at
+        assert noticed_after < DEAD_CLIENT_S, f"noticed only after {noticed_after:.0f} s"
+
+        # The round goes on for the one who is left, in the same world.
+        if while_loading:
+            staying.expect(rf"round {generation}: answered loaded$", ROUND_S)
+            if f"Round Active {generation}" not in server.log:
+                server.expect(rf"^Round Active {generation}$", 5)
+        time.sleep(3.0)
+        assert "returning to the lobby" not in staying.whole_log(), "the round ended"
+        assert find_world_child(server.proc.pid) == world
+        unload(server, [staying], generation)
         assert wait_pid_exit(world), "mw3world is still running"
-        expect_back_in_lobby([staying], generation)
-        # The slot is free once the network has given the dead client up.
-        if "Players 1/2" not in server.log[lines_before:]:
-            server.expect(r"^Players 1/2$", 5)
+
+        # With the round over, the dead client's place is free for anybody.
         with setup.joining_client("set") as newcomer:
             server.expect(r"^Players 2/2$", JOIN_S)
             again = play_round(server, [staying, newcomer])
-        return f"{ended} after {ended_after:.0f} s; then {again}"
+        return f"noticed after {noticed_after:.0f} s, round went on; then {again}"
 
 
 def run_server_restarts(setup: Setup) -> str:
