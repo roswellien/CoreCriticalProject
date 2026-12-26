@@ -4356,6 +4356,14 @@ public:
   }
 #include "prepared_skinning_probe.inc"
   [[nodiscard]] bool tiled_lists_device_local() const { return tiledLists.device_local; }
+  // For checks: how many memory heaps a working buffer can be placed in (#1214).
+  [[nodiscard]] std::size_t cpu_reachable_heaps() const {
+    std::set<unsigned> heaps;
+    for (unsigned i = 0; i < memory.memoryTypeCount; ++i)
+      if (cpu_reachable(memory.memoryTypes[i].propertyFlags))
+        heaps.insert(memory.memoryTypes[i].heapIndex);
+    return heaps.size();
+  }
   // The frontend drains its render worker before updating this CPU snapshot.
   // Diagnostic readback uses the same producer and synchronization as rendering.
   std::vector<std::vector<uint32_t>> probe_tiled_lists(const std::vector<mw34::tiled::View> &views,
@@ -7894,6 +7902,45 @@ private:
         return true;
     return false;
   }
+  // Memory the CPU can write directly, without explicit flushes.
+  static bool cpu_reachable(VkMemoryPropertyFlags flags) {
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    // These AMD types may only be used with a device feature we don't enable.
+    const VkMemoryPropertyFlags needs_feature = VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
+                                                VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    return (flags & visible) == visible && !(flags & needs_feature);
+  }
+  // Allocates a working buffer's memory. #1214: when the preferred heap was full
+  // during play, the failure ended the game. Now any other heap the CPU can reach
+  // is used instead: slower to use, but the frame is still drawn. The buffer stays
+  // there until it has to grow. Nothing is freed here, because callers may already
+  // be recording this frame's commands.
+  void allocate_working_memory(const VkMemoryRequirements &requirements,
+                               VkMemoryAllocateInfo &allocation, VkDeviceMemory &output) {
+    const auto allocate_preferred = [&] {
+      if (!preload_active_ &&
+          take_play_fault(preload_fault_.fail_next_working_buffer_allocations))
+        return static_cast<VkResult>(preload_fault_.injected_result);
+      return allocate_memory(device, &allocation, nullptr, &output);
+    };
+    VkResult result = allocate_preferred();
+    const bool heap_is_full =
+        result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (heap_is_full && !preload_active_) {
+      note_allocation_failure("working buffer", allocation.allocationSize);
+      const unsigned full_heap = memory.memoryTypes[allocation.memoryTypeIndex].heapIndex;
+      for (unsigned i = 0; i < memory.memoryTypeCount && result != VK_SUCCESS; ++i) {
+        const bool allowed = (requirements.memoryTypeBits & (1U << i)) != 0;
+        if (!allowed || !cpu_reachable(memory.memoryTypes[i].propertyFlags) ||
+            memory.memoryTypes[i].heapIndex == full_heap)
+          continue;
+        allocation.memoryTypeIndex = i;
+        result = allocate_memory(device, &allocation, nullptr, &output);
+      }
+    }
+    check_allocation(result, "buffer memory");
+  }
   // Grow-only staging allocation. Callers must finish earlier uses before
   // growth destroys the old buffer. Reuse assumes the buffer keeps its original
   // usage role.
@@ -7934,8 +7981,7 @@ private:
                   has_type(requirements, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
               ? type(requirements, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
               : type(requirements, visible);
-      check_allocation(allocate_memory(device, &allocation, nullptr, &replacement.memory),
-                       "buffer memory");
+      allocate_working_memory(requirements, allocation, replacement.memory);
       check_allocation(f.vkBindBufferMemory(device, replacement.buffer, replacement.memory, 0),
                        "bind buffer");
       check_allocation(f.vkMapMemory(device, replacement.memory, 0, VK_WHOLE_SIZE, 0,
@@ -7991,11 +8037,10 @@ private:
       allocation.memoryTypeIndex = has_type(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
                                        ? type(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
                                        : type(requirements, visible);
+      allocate_working_memory(requirements, allocation, replacement.memory);
       replacement.device_local =
           (memory.memoryTypes[allocation.memoryTypeIndex].propertyFlags &
            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-      check_allocation(allocate_memory(device, &allocation, nullptr, &replacement.memory),
-                       "buffer memory");
       check_allocation(f.vkBindBufferMemory(device, replacement.buffer, replacement.memory, 0),
                        "bind buffer");
       replacement.size = size;
