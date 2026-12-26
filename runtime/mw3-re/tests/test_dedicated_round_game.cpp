@@ -120,7 +120,7 @@ struct RoundProgram {
   }
 
   void join() {
-    server.availability = {true, 2, znet::MatchAvailabilityReason::kUnknown};
+    server.availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
     EXPECT(znet::join_session("test", "Beta") && znet::is_dedicated_session());
     EXPECT(engine->run_while_inactive());
   }

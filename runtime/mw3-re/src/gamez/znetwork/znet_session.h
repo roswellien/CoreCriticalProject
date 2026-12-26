@@ -122,14 +122,21 @@ struct MatchAvailability {
   MatchAvailabilityReason reason = MatchAvailabilityReason::kUnknown;
 };
 
-// Dedicated rounds (ours, match protocol 2; development servers only). The
-// server asks both pilots to load a map, each answers for itself, and the
+// Proves that a returning client is the pilot whose connection was lost: names
+// can be copied, so they prove nothing. Random, and different for each pilot
+// and round. All zeros means none.
+using DedicatedReturnKey = std::array<uint8_t, 16>;
+
+// Dedicated rounds (ours, match protocol 3; development servers only). The
+// server asks each pilot to load a map, each answers for itself, and the
 // server says when the round is active and why it ended. Every message carries
 // the server's round generation so one from an earlier round never counts.
+// A round has two places and goes on when their pilots lose the connection.
 struct DedicatedRoundLoad {
   uint64_t generation = 0;
   uint32_t map_key = 0;  // a StockMpMap's world_key
   std::array<uint32_t, 2> pilot_ids = {};
+  DedicatedReturnKey return_key = {};  // the receiving pilot's own; the host makes it
 };
 
 // A pilot's own load result (wire values 1..4; 0 = not answered yet).
@@ -145,6 +152,21 @@ struct DedicatedLoadResult {
   uint32_t pilot_id = 0;  // from the connection, never from the message
   uint64_t generation = 0;
   DedicatedLoadOutcome outcome = DedicatedLoadOutcome::kNone;
+};
+
+// What happened to one of the running round's two places, for the server.
+enum class DedicatedPlaceEvent : uint8_t {
+  kPilotAway,      // its connection is gone
+  kPilotReturned,  // it is back, and has been sent the load again
+  kPlaceOpen,      // the pilot quit, or was away for too long
+  kPlaceTaken,     // a new pilot has it now, and has been sent the load
+};
+
+struct DedicatedPlaceChange {
+  DedicatedPlaceEvent event = DedicatedPlaceEvent::kPilotAway;
+  uint64_t generation = 0;
+  uint32_t pilot_id = 0;
+  uint32_t previous_pilot_id = 0;  // kPlaceTaken only
 };
 
 // Why a round ended (wire values 1..6; 0 = it has not).

@@ -1597,6 +1597,7 @@ std::vector<uint8_t> load_frame(uint64_t generation, uint32_t first_pilot, uint3
   fields.u32(kRoundMapKey);
   fields.u32(first_pilot);
   fields.u32(second_pilot);
+  for (uint8_t i = 1; i <= 16; ++i) fields.u8(i);  // the return key
   return round_frame(20, 1, generation, fields.bytes);
 }
 
@@ -1721,7 +1722,7 @@ TEST(net_enet_dedicated_rounds_need_the_option_at_both_ends) {
     }));
 
     const bool supported = c.host_offers && c.client_offers;
-    EXPECT(a.t->match_availability().supported_protocol == (supported ? 2 : 0));
+    EXPECT(a.t->match_availability().supported_protocol == (supported ? 3 : 0));
     EXPECT(server.t->all_players_support_rounds() == supported);
     EXPECT(server.t->send_round_load({7, kRoundMapKey, {id_a, id_b}}) == supported);
     EXPECT(server.t->load_result_owed() == supported);
@@ -1835,7 +1836,7 @@ TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
   EXPECT(a.t->join(at(*server.t)));
   const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
   RawPeer raw;
-  const uint32_t id_raw = admit_raw_pilot(&server, &raw, 2);
+  const uint32_t id_raw = admit_raw_pilot(&server, &raw, 3);
   EXPECT(id_a != 0 && id_raw != 0);
   EXPECT(pump({&server, &a}, [&] { return a.t->match_availability().answered; }));
 
@@ -1865,14 +1866,14 @@ TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
   pump_raw(&server, &raw, [] { return false; });
   EXPECT(!got_result());
 
-  // One pilot on protocol 1 blocks the load for both. Its result is ignored,
+  // One pilot on an earlier protocol blocks the load for both. Its result is ignored,
   // and so is one from a peer that was never admitted.
   Machine old_server(round_host_options());
   EXPECT(old_server.t->host_dedicated(round_desc()));
   RawPeer new_pilot, old_pilot, stranger;
-  const uint32_t id_new = admit_raw_pilot(&old_server, &new_pilot, 2);
+  const uint32_t id_new = admit_raw_pilot(&old_server, &new_pilot, 3);
   EXPECT(id_new != 0 && old_server.t->all_players_support_rounds());
-  const uint32_t id_old = admit_raw_pilot(&old_server, &old_pilot, 1, "OldPilot");
+  const uint32_t id_old = admit_raw_pilot(&old_server, &old_pilot, 2, "OldPilot");
   EXPECT(id_old != 0 && !old_server.t->all_players_support_rounds());
   EXPECT(!old_server.t->send_round_load({generation, kRoundMapKey, {id_new, id_old}}));
   EXPECT(!old_server.t->load_result_owed());
@@ -1893,19 +1894,20 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   EXPECT(server.admit(&client));
   const auto settle = [&] { server.settle(&client); };
   settle();
-  EXPECT(server.requested_protocol == 2);
+  EXPECT(server.requested_protocol == 3);
 
-  // Before the server agrees to protocol 2, and for answers it never asked for.
+  // Before the server agrees to protocol 3, and for answers it never asked for.
   fake_server.send_reliable(load_frame(3, 1, 2));
   fake_server.send_reliable({19, 1, 1, 0});
-  fake_server.send_reliable({19, 1, 3, 0});
-  fake_server.send_reliable({19, 1, 2, 1});
+  fake_server.send_reliable({19, 1, 2, 0});
+  fake_server.send_reliable({19, 1, 4, 0});
+  fake_server.send_reliable({19, 1, 3, 1});
   settle();
   EXPECT(client.t->round_status().phase == RoundPhase::kNone);
   EXPECT(!client.t->match_availability().answered);
-  fake_server.send_reliable({19, 1, 2, 0});
+  fake_server.send_reliable({19, 1, 3, 0});
   settle();
-  EXPECT(client.t->match_availability().supported_protocol == 2);
+  EXPECT(client.t->match_availability().supported_protocol == 3);
 
   struct BadFrame {
     const char* what;
@@ -1918,6 +1920,8 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   long_load.push_back(0);
   std::vector<uint8_t> other_version = load_frame(3, 1, 2);
   other_version[1] = 2;
+  std::vector<uint8_t> no_key = load_frame(3, 1, 2);
+  std::fill(no_key.end() - 16, no_key.end(), uint8_t{0});
   const auto expect_ignored = [&](const std::vector<BadFrame>& frames, RoundPhase phase,
                                   uint64_t generation) {
     for (const BadFrame& bad : frames) {
@@ -1933,6 +1937,7 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   expect_ignored({{"short load", 0, short_load},
                   {"long load", 0, long_load},
                   {"load version", 0, other_version},
+                  {"load without a return key", 0, no_key},
                   {"load generation 0", 0, load_frame(0, 1, 2)},
                   {"load without this client", 0, load_frame(3, 2, 3)},
                   {"load with one pilot twice", 0, load_frame(3, 1, 1)},
@@ -1983,7 +1988,7 @@ TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
     Machine client(options);
     EXPECT(server.admit(&client));
     server.settle(&client);
-    server.link.send_reliable({19, 1, 2, 0});
+    server.link.send_reliable({19, 1, 3, 0});
     server.settle(&client);
     if (phase != RoundPhase::kNone) server.link.send_reliable(load_frame(3, 1, 2));
     server.settle(&client);
@@ -2055,7 +2060,8 @@ TEST(net_enet_dedicated_rounds_server_drops_only_the_silent_client) {
     run_server_for(kTestSilenceMs, alpha);
     EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_a));
 
-    // A newcomer in Beta's place has had no round, so its silence is allowed.
+    // After the round, a newcomer in Beta's place has had no round. Its silence is allowed.
+    server.t->send_round_ended(1, RoundEnd::kOperator);
     Machine newcomer(round_client_options(&server));
     EXPECT(newcomer.t->join(at(*server.t)));
     const uint32_t newcomer_id = newcomer.t->create_player("Gamma", "Gamma");
@@ -2063,6 +2069,109 @@ TEST(net_enet_dedicated_rounds_server_drops_only_the_silent_client) {
     run_server_for(kTestSilenceMs * 3 / 2, alpha);
     EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, newcomer_id));
   }
+}
+
+// The connection of a pilot ends in every way it can, and the round goes on.
+TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
+  NetOptions host_options = round_host_options();
+  host_options.dedicated_silence_timeout_ms = kTestSilenceMs;
+  Machine server(host_options);
+  EXPECT(server.t->host_dedicated(round_desc()));
+  const std::string address = at(*server.t);
+  Machine a(round_client_options(&server));
+  EXPECT(a.t->join(address));
+  const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+  auto b = std::make_unique<Machine>(round_client_options(&server));
+  EXPECT(b->t->join(address));
+  const uint32_t id_b = b->t->create_player("Beta", "Beta");
+  const auto run = [&](Machine* pilot, const std::function<bool()>& done) {
+    return pilot != nullptr ? pump({&server, &a, pilot}, done) : pump({&server, &a}, done);
+  };
+  const auto is_loading = [](Machine* pilot) {
+    return pilot->t->round_status().phase == RoundPhase::kLoading;
+  };
+  EXPECT(run(b.get(), [&] {
+    return a.t->match_availability().answered && b->t->match_availability().answered;
+  }));
+  EXPECT(server.t->send_round_load({5, kRoundMapKey, {id_a, id_b}}));
+  EXPECT(run(b.get(), [&] { return is_loading(&a) && is_loading(b.get()); }));
+  const znet::DedicatedReturnKey beta_key = b->t->round_status().load.return_key;
+  EXPECT(beta_key != a.t->round_status().load.return_key);
+  EXPECT(a.t->send_load_result(5, LoadOutcome::kLoaded));
+
+  using PlaceEvent = znet::DedicatedPlaceEvent;
+  const auto next_change_is = [&](Machine* pilot, PlaceEvent event, uint32_t pilot_id,
+                                  uint32_t previous_id = 0) {
+    znet::DedicatedPlaceChange change;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kTestSilenceMs * 3);
+    bool has_change = false;
+    while (!has_change && std::chrono::steady_clock::now() < deadline) {
+      run(pilot, [&] { return has_change = server.t->receive_place_change(&change); });
+    }
+    return has_change && change.event == event && change.generation == 5 &&
+           change.pilot_id == pilot_id && change.previous_pilot_id == previous_id;
+  };
+  const auto beta_returns = [&] {
+    auto returned = std::make_unique<Machine>(round_client_options(&server));
+    EXPECT(returned->t->rejoin(address, beta_key));
+    EXPECT(returned->t->create_player("Beta", "Beta") == id_b);
+    return returned;
+  };
+
+  // Beta has loaded, and its answer waits here when its connection is replaced:
+  // the answer must not count for the new one.
+  EXPECT(b->t->send_load_result(5, LoadOutcome::kLoaded));
+  EXPECT(run(b.get(), [&] { return !server.t->load_result_owed(); }));
+  auto second_b = beta_returns();
+  EXPECT(next_change_is(second_b.get(), PlaceEvent::kPilotAway, id_b));
+  EXPECT(next_change_is(second_b.get(), PlaceEvent::kPilotReturned, id_b));
+  EXPECT(run(second_b.get(), [&] { return is_loading(second_b.get()); }));
+  EXPECT(second_b->t->round_status().load.generation == 5);
+  EXPECT(second_b->t->round_status().load.return_key == beta_key);
+  znet::DedicatedLoadResult result;
+  EXPECT(server.t->receive_load_result(&result) && result.pilot_id == id_a);
+  EXPECT(!server.t->receive_load_result(&result));
+  EXPECT(pump({b.get()}, [&] { return b->has_event(znet::kSysSessionLost, 0); }));
+
+  // The active round reaches it once it has loaded.
+  server.t->send_round_active(5);
+  EXPECT(run(second_b.get(), [&] {
+    return a.t->round_status().phase == RoundPhase::kActive;
+  }));
+  EXPECT(is_loading(second_b.get()));
+  EXPECT(second_b->t->send_load_result(5, LoadOutcome::kLoaded));
+  EXPECT(run(second_b.get(), [&] { return server.t->receive_load_result(&result); }));
+  server.t->send_round_active(5);
+  EXPECT(run(second_b.get(), [&] {
+    return second_b->t->round_status().phase == RoundPhase::kActive;
+  }));
+
+  // It falls silent. Its place is held, so nobody else gets in, and it returns.
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_b));
+  EXPECT(a.t->round_status().phase == RoundPhase::kActive);
+  Machine stranger(round_client_options(&server));
+  EXPECT(!stranger.t->join(address));
+  EXPECT(stranger.t->last_refusal() == znet::RefusalReason::kFull);
+  auto third_b = beta_returns();
+  EXPECT(next_change_is(third_b.get(), PlaceEvent::kPilotReturned, id_b));
+
+  // It quits, and a stranger takes the place, but not the identity.
+  third_b->t->close();
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_b));
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPlaceOpen, id_b));
+  EXPECT(stranger.t->join(address));
+  const uint32_t id_c = stranger.t->create_player("Gamma", "Gamma");
+  EXPECT(id_c != 0 && id_c != id_a && id_c != id_b);
+  EXPECT(next_change_is(&stranger, PlaceEvent::kPlaceTaken, id_c, id_b));
+  EXPECT(run(&stranger, [&] { return is_loading(&stranger); }));
+  const znet::DedicatedRoundLoad load = stranger.t->round_status().load;
+  EXPECT(load.pilot_ids[0] == id_a && load.pilot_ids[1] == id_c && load.return_key != beta_key);
+  server.t->send_round_ended(5, RoundEnd::kOperator);
+  EXPECT(run(&stranger, [&] {
+    return stranger.t->round_status().phase == RoundPhase::kEnded &&
+           a.t->round_status().phase == RoundPhase::kEnded;
+  }));
 }
 
 // The game reads its round through znet, never through the transport itself.

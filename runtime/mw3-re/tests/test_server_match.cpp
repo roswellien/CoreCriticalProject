@@ -27,6 +27,8 @@ using znet::Transport;
 
 constexpr uint64_t kMaxGeneration = std::numeric_limits<uint64_t>::max();
 constexpr uint64_t kMaxSequence = std::numeric_limits<uint64_t>::max();
+constexpr DedicatedSession::PeerExit kLost = DedicatedSession::PeerExit::kLost;
+constexpr DedicatedSession::PeerExit kQuit = DedicatedSession::PeerExit::kQuit;
 constexpr uint64_t kMaxTick = std::numeric_limits<uint64_t>::max();
 
 void activate_round(Match& match, uint32_t first_pilot, uint32_t second_pilot) {
@@ -844,7 +846,7 @@ TEST(server_match_dedicated_session_admission_disconnect_and_slot_reuse) {
   EXPECT(match.validate_input(round1, session.peer_player_id(peer_c), 1) ==
          Result::kInvalidPilotId);
   EXPECT(match.admit_input(round1, session.peer_player_id(peer_c), 1) == Result::kInvalidPilotId);
-  EXPECT(session.on_disconnect(peer_c) == 0);
+  EXPECT(session.on_disconnect(peer_c, kLost, 300) == 0);
   EXPECT(session.pending_count() == 0);
   EXPECT(session.admitted_count() == 2);
 
@@ -857,7 +859,7 @@ TEST(server_match_dedicated_session_admission_disconnect_and_slot_reuse) {
 
   // Beta disconnects after completion: frozen result remains while Alpha is still connected,
   // and another peer can reconnect under the reused name "Beta" with a fresh pilot ID.
-  const uint32_t departed_b = session.on_disconnect(peer_b);
+  const uint32_t departed_b = session.on_disconnect(peer_b, kLost, 300);
   EXPECT(departed_b == id_b);
   EXPECT(!session.is_admitted_peer(peer_b));
   EXPECT(session.peer_player_id(peer_b) == 0);
@@ -884,7 +886,7 @@ TEST(server_match_dedicated_session_admission_disconnect_and_slot_reuse) {
   EXPECT(match.phase() == Phase::kCompleted);
 
   // Alpha departs, clearing the completed round back to lobby; peer_c rejoins as "Alpha".
-  const uint32_t departed_a = session.on_disconnect(peer_a);
+  const uint32_t departed_a = session.on_disconnect(peer_a, kLost, 300);
   EXPECT(departed_a == id_a);
   EXPECT(match.record_pilot_departure(round1, departed_a) == Result::kOk);
   EXPECT(match.phase() == Phase::kLobby);
@@ -920,17 +922,175 @@ TEST(server_match_dedicated_session_admission_disconnect_and_slot_reuse) {
   EXPECT(match.last_input_sequence(id_d) == 0);
 
   // The round survives a disconnect; draining all peers leaves the host active.
-  const uint32_t departed_d = session.on_disconnect(peer_d);
+  const uint32_t departed_d = session.on_disconnect(peer_d, kLost, 300);
   EXPECT(departed_d == id_d);
   EXPECT(match.record_pilot_departure(round2, departed_d) == Result::kOk);
   EXPECT(match.phase() == Phase::kActive);
   EXPECT(!match.has_result());
 
-  EXPECT(session.on_disconnect(peer_c) == id_c);
+  EXPECT(session.on_disconnect(peer_c, kLost, 300) == id_c);
   EXPECT(session.active());
   EXPECT(session.admitted_count() == 0);
   EXPECT(session.pending_count() == 0);
   EXPECT(session.roster().empty());
+}
+
+// A two-pilot session with a running round. Alpha and Beta are pilots 1 and 2.
+struct RunningRound {
+  static constexpr uint32_t kHoldMs = 1000;
+  DedicatedSession session;
+  int peers[8] = {};
+  znet::DedicatedReturnKey alpha_key = {}, beta_key = {};
+
+  RunningRound() {
+    SessionDesc desc;
+    desc.name = "Places";
+    desc.max_players = 2;
+    EXPECT(session.open(desc, 5000, kHoldMs));
+    EXPECT(admit(0, "Alpha") == 1 && admit(1, "Beta") == 2);
+    EXPECT(session.begin_round_load({7, 0x100, {1, 2}}));
+    alpha_key = session.round_load_for(&peers[0]).return_key;
+    beta_key = session.round_load_for(&peers[1]).return_key;
+  }
+
+  // The refusal, or kNone and the peer's id in peer_player_id.
+  RefusalReason join(int peer, const std::string& name, const znet::DedicatedReturnKey& key = {}) {
+    EXPECT(session.on_connect(&peers[peer], 100));
+    const RefusalReason hello = session.on_hello(&peers[peer], kDedicatedBaseProtocol, true,
+                                                 kDedicatedProtocolVersion, key);
+    const RefusalReason refusal =
+        hello != RefusalReason::kNone ? hello
+                                      : session.on_register(&peers[peer], name, name).refusal;
+    if (refusal != RefusalReason::kNone) session.on_disconnect(&peers[peer], kLost, 100);
+    return refusal;
+  }
+  uint32_t admit(int peer, const std::string& name, const znet::DedicatedReturnKey& key = {}) {
+    EXPECT(join(peer, name, key) == RefusalReason::kNone);
+    EXPECT(session.on_match_query(&peers[peer], sdlfe::kDedicatedRoundProtocolVersion));
+    return session.peer_player_id(&peers[peer]);
+  }
+  void leave(int peer, DedicatedSession::PeerExit exit, uint32_t now_ms) {
+    session.on_disconnect(&peers[peer], exit, now_ms);
+  }
+  // The changes since the last call, each as "event pilot previous".
+  std::string changes() {
+    std::string text;
+    znet::DedicatedPlaceChange change;
+    while (session.receive_place_change(&change)) {
+      EXPECT(change.generation == 7);
+      const char* const names[] = {"away", "returned", "open", "taken"};
+      text += std::string(names[static_cast<int>(change.event)]) + " " +
+              std::to_string(change.pilot_id) + " " + std::to_string(change.previous_pilot_id) +
+              ";";
+    }
+    return text;
+  }
+};
+
+TEST(server_match_dedicated_session_holds_the_place_of_a_lost_pilot) {
+  RunningRound round;
+  DedicatedSession& session = round.session;
+  EXPECT(round.alpha_key != round.beta_key);
+  EXPECT(round.alpha_key != znet::DedicatedReturnKey{});
+  EXPECT(round.beta_key != znet::DedicatedReturnKey{});
+  EXPECT(round.changes().empty());
+
+  round.leave(1, kLost, 5000);
+  EXPECT(round.changes() == "away 2 0;");
+  EXPECT(session.admitted_count() == 1);
+
+  // Neither a stranger, nor the pilot's name, nor a wrong key gets the place.
+  znet::DedicatedReturnKey wrong_key = round.beta_key;
+  wrong_key.back() ^= 1;
+  EXPECT(round.join(2, "Gamma") == RefusalReason::kFull);
+  EXPECT(round.join(2, "Beta") == RefusalReason::kFull);
+  EXPECT(round.join(2, "Beta", wrong_key) == RefusalReason::kFull);
+  EXPECT(round.changes().empty());
+
+  // The key does, whatever name comes with it, and the pilot is the same one.
+  EXPECT(round.admit(3, "Somebody", round.beta_key) == 2);
+  EXPECT(session.roster().size() == 2 && session.roster()[1].short_name == "Beta");
+  EXPECT(session.join_round(&round.peers[3]));
+  EXPECT(!session.join_round(&round.peers[3]));  // once for each connection
+  EXPECT(round.changes() == "returned 2 0;");
+  const znet::DedicatedRoundLoad load = session.round_load_for(&round.peers[3]);
+  EXPECT(load.generation == 7 && load.map_key == 0x100);
+  EXPECT(load.pilot_ids[0] == 1 && load.pilot_ids[1] == 2 && load.return_key == round.beta_key);
+  EXPECT(session.accept_load_result(&round.peers[3], 7));
+
+  // Both pilots may be away at once. The places wait, but not for ever.
+  round.leave(3, kLost, 6000);
+  round.leave(0, kLost, 6500);
+  EXPECT(session.admitted_count() == 0);
+  session.open_expired_places(6999);
+  EXPECT(round.changes() == "away 2 0;away 1 0;");
+  session.open_expired_places(7000);
+  session.open_expired_places(7001);
+  EXPECT(round.changes() == "open 2 0;");
+  EXPECT(round.admit(4, "Alpha", round.alpha_key) == 1);
+}
+
+TEST(server_match_dedicated_session_gives_an_open_place_to_the_first_who_asks) {
+  // A pilot that quits opens its place at once.
+  RunningRound round;
+  DedicatedSession& session = round.session;
+  round.leave(1, kQuit, 5000);
+  EXPECT(round.changes() == "away 2 0;open 2 0;");
+  EXPECT(round.admit(2, "Beta") == 3);  // its name is free too, but not its id
+  EXPECT(session.join_round(&round.peers[2]));
+  EXPECT(round.changes() == "taken 3 2;");
+  const znet::DedicatedRoundLoad load = session.round_load_for(&round.peers[2]);
+  EXPECT(load.pilot_ids[0] == 1 && load.pilot_ids[1] == 3);
+  EXPECT(load.return_key != round.beta_key && load.return_key != znet::DedicatedReturnKey{});
+  // The old key is worth nothing now.
+  EXPECT(round.join(3, "Beta", round.beta_key) == RefusalReason::kFull);
+
+  // Until somebody takes the open place, its last pilot can have it back.
+  RunningRound late;
+  late.leave(1, kLost, 5000);
+  late.session.open_expired_places(5000 + RunningRound::kHoldMs);
+  EXPECT(late.changes() == "away 2 0;open 2 0;");
+  EXPECT(late.admit(2, "Beta", late.beta_key) == 2);
+  EXPECT(late.session.join_round(&late.peers[2]));
+  EXPECT(late.changes() == "returned 2 0;");
+}
+
+TEST(server_match_dedicated_session_lets_a_pilot_replace_its_own_connection) {
+  RunningRound round;
+  DedicatedSession& session = round.session;
+  EXPECT(session.on_connect(&round.peers[2], 100));
+  EXPECT(session.on_hello(&round.peers[2], kDedicatedBaseProtocol, true,
+                          kDedicatedProtocolVersion, round.beta_key) == RefusalReason::kNone);
+  const DedicatedSession::RegisterResult result =
+      session.on_register(&round.peers[2], "Beta", "Beta");
+  EXPECT(result.refusal == RefusalReason::kNone && result.member.id == 2);
+  EXPECT(result.replaced_peer == &round.peers[1]);
+  EXPECT(!session.is_admitted_peer(&round.peers[1]) && session.admitted_count() == 2);
+  EXPECT(session.on_match_query(&round.peers[2], sdlfe::kDedicatedRoundProtocolVersion));
+  EXPECT(session.join_round(&round.peers[2]));
+  EXPECT(round.changes() == "away 2 0;returned 2 0;");
+  // The late end of the old connection changes nothing.
+  EXPECT(session.on_disconnect(&round.peers[1], kLost, 9000) == 0);
+  EXPECT(round.changes().empty() && session.admitted_count() == 2);
+}
+
+TEST(server_match_dedicated_session_forgets_places_and_keys_with_the_round) {
+  RunningRound round;
+  DedicatedSession& session = round.session;
+  round.leave(1, kLost, 5000);
+  session.end_round(6);
+  EXPECT(round.join(2, "Gamma") == RefusalReason::kFull);  // another round's end
+  session.end_round(7);
+  round.changes();
+  EXPECT(round.admit(2, "Beta", round.beta_key) == 3);  // an ordinary newcomer
+  EXPECT(!session.join_round(&round.peers[2]));
+  EXPECT(round.changes().empty());
+
+  // The next round has new keys.
+  EXPECT(session.accept_load_result(&round.peers[0], 7));
+  EXPECT(session.begin_round_load({8, 0x100, {1, 3}}));
+  EXPECT(session.round_load_for(&round.peers[0]).return_key != round.alpha_key);
+  EXPECT(!session.begin_round_load({9, 0x100, {1, 3}}));
 }
 
 TEST(server_match_dedicated_session_close_reopen_reuses_ids_with_new_generation) {

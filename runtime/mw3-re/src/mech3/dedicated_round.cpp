@@ -11,7 +11,7 @@ namespace {
 using znet::DedicatedLoadOutcome;
 using znet::DedicatedRoundPhase;
 
-constexpr uint8_t kRoundMatchProtocol = 2;
+constexpr uint8_t kRoundMatchProtocol = 3;
 // The one map a dedicated round can load so far (c1mp1).
 constexpr uint32_t kRoundMapKey = 0x100;
 

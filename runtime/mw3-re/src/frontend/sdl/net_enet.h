@@ -40,10 +40,13 @@ struct NetOptions {
   // other for this long gives it up. Clients answer even while loading, with
   // gaps of about a second at most.
   uint32_t dedicated_silence_timeout_ms = 15000;
+  // How long a dedicated host keeps a round's place for a pilot whose
+  // connection was lost, before a new pilot may take it.
+  uint32_t dedicated_place_hold_ms = 120000;
   // Dedicated host match availability refusal reason (safe lobby-only default).
   znet::MatchAvailabilityReason dedicated_match_reason =
       znet::MatchAvailabilityReason::kSimulationUnavailable;
-  // Offer (client) or accept (dedicated host) match protocol 2, the round
+  // Offer (client) or accept (dedicated host) match protocol 3, the round
   // messages. Off everywhere except development servers and their clients.
   bool dedicated_rounds = false;
 };
@@ -59,6 +62,10 @@ class EnetTransport : public znet::Transport {
   bool host(const znet::SessionDesc& desc) override;
   bool host_dedicated(const znet::SessionDesc& desc);
   bool join(const std::string& address) override;  // "host[:port]"
+  // Joins a dedicated server as a pilot of its running round again. The key is
+  // the one that came with that round's load (round_status). If the server no
+  // longer knows it, this is an ordinary join.
+  bool rejoin(const std::string& address, const znet::DedicatedReturnKey& return_key);
   uint32_t create_player(const std::string& short_name, const std::string& long_name) override;
   znet::SessionDesc session_desc() const override;
   bool set_session_desc(const znet::SessionDesc& desc) override;
@@ -77,8 +84,14 @@ class EnetTransport : public znet::Transport {
   // A connected pilot has not answered its last load yet, even if that round
   // is over: it may still be loading and cannot take another.
   bool load_result_owed() const;
-  // Sends the load to both named pilots, or to neither.
+  // Sends the load to both named pilots, or to neither. From then until
+  // send_round_ended, a pilot that returns or takes an open place is sent it
+  // too, with its own return key.
   bool send_round_load(const znet::DedicatedRoundLoad& load);
+  // The next change to the running round's places, false when none.
+  bool receive_place_change(znet::DedicatedPlaceChange* out);
+  // To every pilot of the round. One that has not loaded yet ignores it, so it
+  // must be sent again after a later result.
   void send_round_active(uint64_t generation);
   void send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason);
   // The next pilot's result, false when none. A result for a round that is
