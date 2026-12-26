@@ -1,5 +1,6 @@
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_draw.h"
@@ -1447,6 +1448,85 @@ int main() try {
         std::feclearexcept(FE_ALL_EXCEPT);
         zvid::set_render3d(nullptr);
         std::cout << "Raw rigid source extraction, cache isolation and preflight checks pass\n";
+    }
+    // Temporal-only cycling-material rejection: material.cycle (even without
+    // flags & 4) keeps rigid_source_supported() true for default GPU rendering,
+    // while conservatively rejecting both static_scenery and P3a temporal.valid.
+    {
+        FarState guard;
+        struct HistoryEnableGuard {
+            bool prev = zcls::interp::camera_history_enabled();
+            ~HistoryEnableGuard() { zcls::interp::set_camera_history_enabled(prev); }
+        } history_guard;
+        float pos[]{-1.f, -1.f, 3.f, 1.f, -1.f, 3.f, 0.f, 1.f, 3.f};
+        uint32_t idx[]{0, 1, 2};
+        zmod::Cycle cycle{};
+        zmod::Material mat{};
+        mat.alpha = 255;
+        mat.flags = 0;
+        mat.r = 255.f;
+        zmod::Polygon poly{};
+        poly.flags = 3u;
+        poly.vertex_indices = idx;
+        poly.material = &mat;
+        zmod::Model cyc_model{};
+        cyc_model.vertices = pos;
+        cyc_model.polygons = &poly;
+        const uint32_t one = 1u, three = 3u;
+        std::memcpy(cyc_model.header + 0x10, &one, 4);
+        std::memcpy(cyc_model.header + 0x14, &three, 4);
+
+        zcls::Node cyc_node{};
+        cyc_node.model = &cyc_model;
+        cyc_node.fixture_life = 77u;
+        cyc_node.temporal_static_scenery = true;
+        zmth::Mat34 world_m{};
+        zmth::Mat34 cam_m{};
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[0] = &world_m;
+        zmth::matrix_stack().slot[1] = &cam_m;
+        zmod::draw_state().overlay = 0;
+        zmod::draw_state().second_pass = 0;
+        zmod::draw_state().opacity = 1.f;
+        zvid::set_native_sky(false);
+
+        // Temporal OFF: default context stays false and does not touch polygons.
+        zcls::interp::set_camera_history_enabled(false);
+        zmod::draw_state().static_world_walk = false;
+        mat.cycle = &cycle;
+        require(zmod::rigid_source_supported(cyc_model, {false, false, 1.f}),
+                "Cycling material without flags&4 broke default rigid_source_supported");
+        const auto off_ctx = zmod::current_model_context(cyc_node);
+        require(!off_ctx.static_scenery && !off_ctx.temporal.valid,
+                "Temporal-off context unexpectedly enabled static_scenery or temporal.valid");
+
+        // Temporal ON: clean material is admitted for both static and moving.
+        zcls::interp::set_camera_history_enabled(true);
+        zmod::draw_state().static_world_walk = true;
+        mat.cycle = nullptr;
+        const auto clean_ctx = zmod::current_model_context(cyc_node);
+        require(clean_ctx.static_scenery,
+                "Clean rigid model was rejected from static_scenery");
+#ifndef MW3_PACKAGE_BUILD
+        require(clean_ctx.temporal.valid,
+                "Clean rigid model was rejected from P3a moving temporal eligibility");
+#endif
+        // Live cycle pointer without flags&4: GPU source still supported, but
+        // temporal static and moving eligibility both reject conservatively.
+        mat.cycle = &cycle;
+        require(zmod::rigid_source_supported(cyc_model, {false, false, 1.f}),
+                "Cycling material check altered rigid_source_supported");
+        const auto cyc_ctx = zmod::current_model_context(cyc_node);
+        require(!cyc_ctx.static_scenery && !cyc_ctx.temporal.valid,
+                "Cycling material (material.cycle != nullptr) was admitted for temporal motion");
+
+        // flags&4 alone also rejected in temporal context.
+        mat.cycle = nullptr;
+        mat.flags = 4u;
+        const auto flag_ctx = zmod::current_model_context(cyc_node);
+        require(!flag_ctx.static_scenery && !flag_ctx.temporal.valid,
+                "Cycling material (flags & 4) was admitted for temporal motion");
+        std::cout << "Temporal cycling-material rejection check passed\n";
     }
     return 0;
 } catch (const std::exception &error) {

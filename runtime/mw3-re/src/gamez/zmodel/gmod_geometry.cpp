@@ -62,6 +62,22 @@ bool raw_polygon_supported(const Polygon &polygon) noexcept {
     return true;
 }
 
+// Temporal-only conservative whole-model check: animated/cycling materials
+// (flags & 4 or a live cycle pointer) cannot claim camera-only static or rigid
+// moving motion. Called only when temporal static analysis or camera history is
+// active, never on the temporal-off path, without altering raw_polygon_supported().
+bool model_has_cycling_material(const Model &model) noexcept {
+    if (!model.polygons)
+        return false;
+    const std::uint32_t polygon_count = model.count(0x10);
+    for (std::uint32_t index = 0; index < polygon_count; ++index) {
+        const auto *material = model.polygons[index].material;
+        if (material && ((material->flags & 4u) != 0 || material->cycle != nullptr))
+            return true;
+    }
+    return false;
+}
+
 bool source_supported(Model &model) {
     const RigidGeometryEligibility eligibility{
         draw_state().overlay != 0, draw_state().second_pass != 0, draw_state().opacity};
@@ -436,7 +452,7 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
         // with morph vertices (+0x1c) or the morph flag is unsafe even at factor 0.
         const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
         context.static_scenery = !morph_capable && model->count(0x20) == 0 && scroll_u == 0.f &&
-                                 scroll_v == 0.f;
+                                 scroll_v == 0.f && !model_has_cycling_material(*model);
     }
     if (zcls::interp::camera_history_enabled()) {
         // FidelityFX P3a (#1199): capture stable monotonic node/source identity
@@ -450,7 +466,7 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
             std::memcpy(&scroll_v, model->header + 0x2c, sizeof(scroll_v));
             const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
             model_rigid = !morph_capable && model->count(0x20) == 0 && scroll_u == 0.f &&
-                          scroll_v == 0.f;
+                          scroll_v == 0.f && !model_has_cycling_material(*model);
         }
         if (model_rigid && (node.fixture_life != 0 || node.serial != 0)) {
             context.temporal.node_life = node.fixture_life;

@@ -327,6 +327,166 @@ void check_temporal_controls() {
 #ifndef MW3_PACKAGE_BUILD
 void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend backend,
                                    std::string_view selected_case);
+
+struct OffCommandSummary {
+  unsigned begin_cmd{}, end_cmd{}, queue_submit{};
+  unsigned begin_render_pass{}, end_render_pass{};
+  unsigned set_viewport{}, nonzero_viewport{}, set_scissor{};
+  unsigned bind_graphics_pipeline{}, bind_compute_pipeline{};
+  unsigned clear_attachments{}, draw{}, draw_vertex_sum{};
+  unsigned dispatch{}, pipeline_barrier{};
+  unsigned copy_image_to_buffer{}, copy_buffer_to_image{}, clear_color_image{};
+  VkViewport last_viewport{};
+};
+
+struct ScopedCommandBaselineProbe {
+  static inline ScopedCommandBaselineProbe *active = nullptr;
+  mw34::vkscene::Renderer::CommandDispatchTableForTest slots{};
+  PFN_vkBeginCommandBuffer orig_begin_cmd{};
+  PFN_vkEndCommandBuffer orig_end_cmd{};
+  PFN_vkCmdBeginRenderPass orig_begin_rp{};
+  PFN_vkCmdEndRenderPass orig_end_rp{};
+  PFN_vkCmdSetViewport orig_set_vp{};
+  PFN_vkCmdSetScissor orig_set_sc{};
+  PFN_vkCmdBindPipeline orig_bind_pipe{};
+  PFN_vkCmdClearAttachments orig_clear_att{};
+  PFN_vkCmdDraw orig_draw{};
+  PFN_vkCmdDispatch orig_dispatch{};
+  PFN_vkCmdPipelineBarrier orig_barrier{};
+  PFN_vkCmdCopyImageToBuffer orig_copy_i2b{};
+  PFN_vkCmdCopyBufferToImage orig_copy_b2i{};
+  PFN_vkCmdClearColorImage orig_clear_img{};
+  PFN_vkQueueSubmit orig_submit{};
+  OffCommandSummary summary{};
+
+  static VKAPI_ATTR VkResult VKAPI_CALL wrap_begin_cmd(
+      VkCommandBuffer cb, const VkCommandBufferBeginInfo *info) {
+    ++active->summary.begin_cmd;
+    return active->orig_begin_cmd(cb, info);
+  }
+  static VKAPI_ATTR VkResult VKAPI_CALL wrap_end_cmd(VkCommandBuffer cb) {
+    ++active->summary.end_cmd;
+    return active->orig_end_cmd(cb);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_begin_rp(
+      VkCommandBuffer cb, const VkRenderPassBeginInfo *info, VkSubpassContents contents) {
+    ++active->summary.begin_render_pass;
+    active->orig_begin_rp(cb, info, contents);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_end_rp(VkCommandBuffer cb) {
+    ++active->summary.end_render_pass;
+    active->orig_end_rp(cb);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_set_vp(
+      VkCommandBuffer cb, uint32_t first, uint32_t count, const VkViewport *vps) {
+    ++active->summary.set_viewport;
+    for (uint32_t i = 0; i < count; ++i)
+      if (vps[i].x != 0.f || vps[i].y != 0.f)
+        ++active->summary.nonzero_viewport;
+    if (count > 0 && vps)
+      active->summary.last_viewport = vps[0];
+    active->orig_set_vp(cb, first, count, vps);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_set_sc(
+      VkCommandBuffer cb, uint32_t first, uint32_t count, const VkRect2D *scs) {
+    ++active->summary.set_scissor;
+    active->orig_set_sc(cb, first, count, scs);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_bind_pipe(
+      VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
+      ++active->summary.bind_compute_pipeline;
+    else
+      ++active->summary.bind_graphics_pipeline;
+    active->orig_bind_pipe(cb, bp, p);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_clear_att(
+      VkCommandBuffer cb, uint32_t att_count, const VkClearAttachment *atts,
+      uint32_t rect_count, const VkClearRect *rects) {
+    ++active->summary.clear_attachments;
+    active->orig_clear_att(cb, att_count, atts, rect_count, rects);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_draw(
+      VkCommandBuffer cb, uint32_t vcount, uint32_t icount, uint32_t firstv, uint32_t firsti) {
+    ++active->summary.draw;
+    active->summary.draw_vertex_sum += vcount;
+    active->orig_draw(cb, vcount, icount, firstv, firsti);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_dispatch(
+      VkCommandBuffer cb, uint32_t gx, uint32_t gy, uint32_t gz) {
+    ++active->summary.dispatch;
+    active->orig_dispatch(cb, gx, gy, gz);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_barrier(
+      VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+      VkDependencyFlags flags, uint32_t mbc, const VkMemoryBarrier *mbs,
+      uint32_t bmbc, const VkBufferMemoryBarrier *bmbs,
+      uint32_t imbc, const VkImageMemoryBarrier *imbs) {
+    ++active->summary.pipeline_barrier;
+    active->orig_barrier(cb, src, dst, flags, mbc, mbs, bmbc, bmbs, imbc, imbs);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_copy_i2b(
+      VkCommandBuffer cb, VkImage img, VkImageLayout layout, VkBuffer buf,
+      uint32_t count, const VkBufferImageCopy *regions) {
+    ++active->summary.copy_image_to_buffer;
+    active->orig_copy_i2b(cb, img, layout, buf, count, regions);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_copy_b2i(
+      VkCommandBuffer cb, VkBuffer buf, VkImage img, VkImageLayout layout,
+      uint32_t count, const VkBufferImageCopy *regions) {
+    ++active->summary.copy_buffer_to_image;
+    active->orig_copy_b2i(cb, buf, img, layout, count, regions);
+  }
+  static VKAPI_ATTR void VKAPI_CALL wrap_clear_img(
+      VkCommandBuffer cb, VkImage img, VkImageLayout layout, const VkClearColorValue *color,
+      uint32_t count, const VkImageSubresourceRange *ranges) {
+    ++active->summary.clear_color_image;
+    active->orig_clear_img(cb, img, layout, color, count, ranges);
+  }
+  static VKAPI_ATTR VkResult VKAPI_CALL wrap_submit(
+      VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence f) {
+    ++active->summary.queue_submit;
+    return active->orig_submit(q, count, submits, f);
+  }
+
+  explicit ScopedCommandBaselineProbe(mw34::vkscene::Renderer &r)
+      : slots(r.command_dispatch_for_test()) {
+    active = this;
+    orig_begin_cmd = std::exchange(*slots.begin_command_buffer, &wrap_begin_cmd);
+    orig_end_cmd = std::exchange(*slots.end_command_buffer, &wrap_end_cmd);
+    orig_begin_rp = std::exchange(*slots.cmd_begin_render_pass, &wrap_begin_rp);
+    orig_end_rp = std::exchange(*slots.cmd_end_render_pass, &wrap_end_rp);
+    orig_set_vp = std::exchange(*slots.cmd_set_viewport, &wrap_set_vp);
+    orig_set_sc = std::exchange(*slots.cmd_set_scissor, &wrap_set_sc);
+    orig_bind_pipe = std::exchange(*slots.cmd_bind_pipeline, &wrap_bind_pipe);
+    orig_clear_att = std::exchange(*slots.cmd_clear_attachments, &wrap_clear_att);
+    orig_draw = std::exchange(*slots.cmd_draw, &wrap_draw);
+    orig_dispatch = std::exchange(*slots.cmd_dispatch, &wrap_dispatch);
+    orig_barrier = std::exchange(*slots.cmd_pipeline_barrier, &wrap_barrier);
+    orig_copy_i2b = std::exchange(*slots.cmd_copy_image_to_buffer, &wrap_copy_i2b);
+    orig_copy_b2i = std::exchange(*slots.cmd_copy_buffer_to_image, &wrap_copy_b2i);
+    orig_clear_img = std::exchange(*slots.cmd_clear_color_image, &wrap_clear_img);
+    orig_submit = std::exchange(*slots.queue_submit, &wrap_submit);
+  }
+  ~ScopedCommandBaselineProbe() {
+    *slots.begin_command_buffer = orig_begin_cmd;
+    *slots.end_command_buffer = orig_end_cmd;
+    *slots.cmd_begin_render_pass = orig_begin_rp;
+    *slots.cmd_end_render_pass = orig_end_rp;
+    *slots.cmd_set_viewport = orig_set_vp;
+    *slots.cmd_set_scissor = orig_set_sc;
+    *slots.cmd_bind_pipeline = orig_bind_pipe;
+    *slots.cmd_clear_attachments = orig_clear_att;
+    *slots.cmd_draw = orig_draw;
+    *slots.cmd_dispatch = orig_dispatch;
+    *slots.cmd_pipeline_barrier = orig_barrier;
+    *slots.cmd_copy_image_to_buffer = orig_copy_i2b;
+    *slots.cmd_copy_buffer_to_image = orig_copy_b2i;
+    *slots.cmd_clear_color_image = orig_clear_img;
+    *slots.queue_submit = orig_submit;
+    active = nullptr;
+  }
+};
 #endif
 
 void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
@@ -486,8 +646,10 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         } else if (number != 4) {
           safe.render(scene, false, false);
           if (number == 3 && scale < 100) {
-            // Force readback promotion BEFORE end_gameplay_world. Overwrite
-            // output depth afterwards so a late capture is visibly wrong.
+            // Force readback promotion BEFORE end_gameplay_world while the
+            // temporal world is still open. Follow with a later world draw so
+            // we prove mid-world promotion poisons the entire frame instead of
+            // keeping partial internal mask/depth.
             auto overlay = scene;
             overlay.hud = true;
             overlay.draws.clear();
@@ -497,6 +659,10 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
             overlay.color.resize(kWidth * kHeight);
             overlay.depth.resize(kWidth * kHeight);
             safe.render(overlay, false, true);
+            auto late_world = scene;
+            late_world.clears.clear();
+            late_world.order = {{false, 0}};
+            safe.render(late_world, false, false);
           }
         }
         safe.end_gameplay_world();
@@ -515,17 +681,393 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                       !safe.camera_history.pairs().begin()->second.valid(),
                   "uncaptured frame retained a valid view/history pair");
         }
-        if (number == 3)
-          require(rb.depth[center] == .05f && rb.validity[center] == 255,
-                  "early promotion failed to preserve internal world depth and ownership");
+        if (number == 3) {
+          if (scale < 100) {
+            require(safe.camera_history.pairs().empty() &&
+                        safe.camera_history.last_reset() ==
+                            mw34::temporal::Reset::external_write,
+                    "mid-world promotion failed to poison frame with Reset::external_write");
+            require(std::all_of(rb.depth.begin(), rb.depth.end(), [](float z) { return z == 0.f; }) &&
+                        std::all_of(rb.owner_mask.begin(), rb.owner_mask.end(), [](auto v) { return v == 0; }) &&
+                        std::all_of(rb.validity.begin(), rb.validity.end(), [](auto v) { return v == 0; }) &&
+                        std::all_of(rb.motion.begin(), rb.motion.end(), [](auto v) { return v[0] == 0 && v[1] == 0; }),
+                    "mid-world promotion retained partial temporal depth/owner/validity/motion");
+          } else {
+            require(rb.depth[center] == .05f && rb.validity[center] == 255,
+                    "100% scale frame 3 unexpectedly lost valid static depth");
+          }
+        }
         if (number == 5)
           require(!safe.camera_history.pairs().begin()->second.valid(),
-                  "uncaptured frame seeded next-frame history");
+                  "uncaptured or poisoned frame seeded next-frame history");
         if (number == 6)
-          require(rb.validity[center] == 255, "capture history failed to recover");
+          require(rb.depth[center] == .05f && rb.validity[center] == 255,
+                  "normal end_gameplay_world promotion failed to recover valid history");
       }
     }
-    std::fprintf(stderr, "temporal-inputs: uncaptured clear, invalid history, and early promotion passed\n");
+    std::fprintf(stderr, "temporal-inputs: uncaptured clear, invalid history, and mid-world promotion poison passed\n");
+
+    // Color-only clear replay (flags & 1 without depth clear): clears owner
+    // mask and prev_pos over the cleared rect while preserving owner depth
+    // (later farther draw stays occluded, nearer draw passes, unaffected region
+    // retains static validity).
+    {
+      mw34::vkscene::Renderer clear_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                             {}, {1, 1, 1, false}, false, {}, false, config);
+      mw34::temporal::DrawnFrame clear_frame;
+      auto make_quad_verts = [](float x0, float y0, float x1, float y1, float sz,
+                                uint32_t color) {
+        return std::array<platform::TLVertex, 6>{{
+            {x0, y0, sz, 1.f, color, 0, 0.f, 0.f},
+            {x1, y0, sz, 1.f, color, 0, 1.f, 0.f},
+            {x1, y1, sz, 1.f, color, 0, 1.f, 1.f},
+            {x0, y0, sz, 1.f, color, 0, 0.f, 0.f},
+            {x1, y1, sz, 1.f, color, 0, 1.f, 1.f},
+            {x0, y1, sz, 1.f, color, 0, 0.f, 1.f},
+        }};
+      };
+      const auto base_q = make_quad_verts(0.f, 0.f, float(kWidth), float(kHeight), .2f, 0xff4080c0u);
+      const auto far_q = make_quad_verts(8.f, 8.f, 40.f, 56.f, .05f, 0xff20ff20u);
+      const auto near_q = make_quad_verts(8.f, 8.f, 24.f, 24.f, .5f, 0xffff4040u);
+      mw34::vkscene::Scene clear_scene{};
+      clear_scene.width = kWidth;
+      clear_scene.height = kHeight;
+      clear_scene.has_depth = true;
+      clear_scene.vertices.resize(sizeof(base_q) + sizeof(far_q) + sizeof(near_q));
+      std::memcpy(clear_scene.vertices.data(), base_q.data(), sizeof(base_q));
+      std::memcpy(clear_scene.vertices.data() + sizeof(base_q), far_q.data(), sizeof(far_q));
+      std::memcpy(clear_scene.vertices.data() + sizeof(base_q) + sizeof(far_q), near_q.data(),
+                  sizeof(near_q));
+      mw34::vkscene::Clear full_clear{};
+      full_clear.flags = 3;
+      full_clear.color[3] = 1.f;
+      full_clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
+      mw34::vkscene::Clear color_only_rect{};
+      color_only_rect.flags = 1; // Color-only clear on left half.
+      color_only_rect.color[0] = 0.25f;
+      color_only_rect.color[3] = 1.f;
+      color_only_rect.rects.push_back({{0, 0}, {kWidth / 2, kHeight}});
+      clear_scene.clears = {full_clear, color_only_rect};
+      auto make_static_draw = [&](unsigned first) {
+        mw34::vkscene::Draw d = draw;
+        d.first = first;
+        d.count = 6;
+        d.static_scenery = true;
+        return d;
+      };
+      clear_scene.draws = {make_static_draw(0), make_static_draw(6), make_static_draw(12)};
+      for (unsigned number = 1; number <= 2; ++number) {
+        clear_scene.order = {{true, 0}, {false, 0}};
+        if (number == 2) {
+          clear_scene.order.push_back({true, 1});
+          clear_scene.order.push_back({false, 1});
+          clear_scene.order.push_back({false, 2});
+        }
+        clear_frame.begin(42, 1);
+        clear_frame.observe(cam);
+        clear_renderer.begin_gameplay_world(true);
+        clear_renderer.render(clear_scene, false, false);
+        clear_renderer.end_gameplay_world();
+        clear_renderer.complete_drawn_camera_frame(clear_frame.prepare());
+        clear_frame.commit();
+      }
+      const auto rb_clear = clear_renderer.temporal_inputs_readback_for_test();
+      const auto cleared_occluded = std::size_t(32) * kWidth + 32;
+      const auto cleared_nearer = std::size_t(16) * kWidth + 16;
+      const auto unaffected_right = std::size_t(32) * kWidth + 72;
+      require(rb_clear.validity[cleared_occluded] == 0 &&
+                  rb_clear.owner_mask[cleared_occluded] == 0 &&
+                  rb_clear.depth[cleared_occluded] == .2f,
+              "color-only clear failed to invalidate owner or failed to preserve owner depth");
+      require(rb_clear.validity[cleared_nearer] == 255 &&
+                  rb_clear.owner_mask[cleared_nearer] == 128 &&
+                  rb_clear.depth[cleared_nearer] == .5f,
+              "nearer static draw over color-only cleared rect did not pass preserved depth test");
+      require(rb_clear.validity[unaffected_right] == 255 &&
+                  rb_clear.owner_mask[unaffected_right] == 128 &&
+                  rb_clear.depth[unaffected_right] == .2f,
+              "color-only rect clear disturbed unaffected static region");
+      std::fprintf(stderr, "temporal-inputs: color-only rect clear and preserved depth passed\n");
+    }
+
+    // Readback scenes (readback_out = true) must receive zero jitter even at
+    // 100% scale (output == internal), where mid-world promotion cannot occur.
+    {
+      auto rb_jitter_cfg = config;
+      rb_jitter_cfg.world_scale_percent = 100u;
+      rb_jitter_cfg.temporal_jitter = true;
+      auto rb_unjitter_cfg = config;
+      rb_unjitter_cfg.world_scale_percent = 100u;
+      rb_unjitter_cfg.temporal_jitter = false;
+      mw34::vkscene::Renderer jittered_rb(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                          {}, {1, 1, 1, false}, false, {}, false, rb_jitter_cfg);
+      mw34::vkscene::Renderer baseline_rb(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                          {}, {1, 1, 1, false}, false, {}, false, rb_unjitter_cfg);
+      mw34::vkscene::Renderer control_no_rb(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                            {}, {1, 1, 1, false}, false, {}, false, rb_jitter_cfg);
+      const platform::TLVertex edge_tris[12]{
+          // Vertical edge at x = 48.5 (phase 1 jx=-0.25 covers pixel 48, phase 2 jx=+0.25 misses)
+          {48.5f, 0.f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {float(kWidth), 0.f, .5f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+          {float(kWidth), float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {48.5f, 0.f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {float(kWidth), float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {48.5f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+          // Horizontal edge at y = 32.5
+          {0.f, 32.5f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {40.f, 32.5f, .5f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+          {40.f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {0.f, 32.5f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {40.f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {0.f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+      };
+      auto make_edge_scene = [&](bool allocate_rb) {
+        mw34::vkscene::Scene s{};
+        s.width = kWidth;
+        s.height = kHeight;
+        s.has_depth = true;
+        s.clears.push_back(clear);
+        s.order.push_back({true, 0});
+        s.vertices.resize(sizeof(edge_tris));
+        std::memcpy(s.vertices.data(), edge_tris, sizeof(edge_tris));
+        mw34::vkscene::Draw d = draw;
+        d.first = 0;
+        d.count = 12;
+        d.static_scenery = true;
+        s.draws.push_back(d);
+        s.order.push_back({false, 0});
+        if (allocate_rb) {
+          s.color.resize(std::size_t(kWidth) * kHeight);
+          s.depth.resize(std::size_t(kWidth) * kHeight);
+        }
+        return s;
+      };
+      auto base_scene = make_edge_scene(true);
+      mw34::temporal::DrawnFrame base_frame, rb_frame, ctrl_frame;
+      base_frame.begin(42, 1);
+      base_frame.observe(cam);
+      baseline_rb.begin_gameplay_world(true);
+      baseline_rb.render(base_scene, false, true);
+      baseline_rb.end_gameplay_world();
+      baseline_rb.complete_drawn_camera_frame(base_frame.prepare());
+      base_frame.commit();
+
+      std::array<bool, 3> ctrl_pixel48{};
+      for (unsigned phase = 0; phase < 3; ++phase) {
+        auto rb_scene = make_edge_scene(true);
+        rb_frame.begin(42, 1);
+        rb_frame.observe(cam);
+        jittered_rb.begin_gameplay_world(true);
+        jittered_rb.render(rb_scene, false, true);
+        jittered_rb.end_gameplay_world();
+        jittered_rb.complete_drawn_camera_frame(rb_frame.prepare());
+        rb_frame.commit();
+        require(rb_scene.color == base_scene.color && rb_scene.depth == base_scene.depth,
+                "readback_out=true scene received jitter at 100% scale");
+
+        auto ctrl_scene = make_edge_scene(false);
+        ctrl_frame.begin(42, 1);
+        ctrl_frame.observe(cam);
+        control_no_rb.begin_gameplay_world(true);
+        control_no_rb.render(ctrl_scene, false, false);
+        control_no_rb.end_gameplay_world();
+        control_no_rb.complete_drawn_camera_frame(ctrl_frame.prepare());
+        ctrl_frame.commit();
+        auto fetch_scene = make_edge_scene(true);
+        control_no_rb.fetch_resident(fetch_scene);
+        ctrl_pixel48[phase] = fetch_scene.color[std::size_t(32) * kWidth + 48] == 0xffffu;
+      }
+      require(ctrl_pixel48[1] && !ctrl_pixel48[2],
+              "readback jitter control did not observe active jitter when readback_out=false");
+      std::fprintf(stderr, "temporal-inputs: readback_out zero-jitter exclusion at 100%% scale passed\n");
+
+      // The flare sky-depth replay consumes the same scene and must obey its
+      // readback exclusion too. Count actual viewport commands after warmup.
+      auto sky_config = rb_jitter_cfg;
+      sky_config.lens_flare = true;
+      for (bool readback : {false, true}) {
+        mw34::vkscene::Renderer sky_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                            {}, {1, 1, 1, false}, false, {}, false, sky_config);
+        sky_renderer.set_lens_flare_sky(true);
+        mw34::temporal::DrawnFrame sky_frame;
+        auto sky_scene = make_edge_scene(true);
+        sky_scene.draws[0].native_sky = true;
+        for (unsigned number = 1; number <= 2; ++number) {
+          sky_frame.begin(42, 1);
+          sky_frame.observe(cam);
+          sky_renderer.begin_gameplay_world(true);
+          if (number == 1) {
+            sky_renderer.render(sky_scene, false, false);
+          } else {
+            ScopedCommandBaselineProbe probe(sky_renderer);
+            sky_renderer.render(sky_scene, false, readback);
+            require(probe.summary.begin_render_pass >= 3u,
+                    "readback sky jitter fixture failed to exercise auxiliary sky replay");
+            std::fprintf(stderr, "readback sky replay: readback=%d passes=%u viewports=%u nonzero=%u\n",
+                         int(readback), probe.summary.begin_render_pass,
+                         probe.summary.set_viewport, probe.summary.nonzero_viewport);
+            if (readback)
+              require(probe.summary.nonzero_viewport == 0u,
+                      "readback sky-depth replay received jitter");
+            else
+              require(probe.summary.nonzero_viewport > 0u,
+                      "non-readback sky-depth replay control lost jitter");
+          }
+          sky_renderer.end_gameplay_world();
+          sky_renderer.complete_drawn_camera_frame(sky_frame.prepare());
+          sky_frame.commit();
+        }
+      }
+      std::fprintf(stderr, "temporal-inputs: readback sky replay zero-jitter and control passed\n");
+    }
+
+    // Mid-world promotion at reduced scale with jitter ON must stop jitter for
+    // subsequent draws in the same frame and poison history with external_write.
+    {
+      auto promo_cfg = config;
+      promo_cfg.world_scale_percent = 75u;
+      promo_cfg.temporal_jitter = true;
+      auto unjitter_cfg = config;
+      unjitter_cfg.world_scale_percent = 100u;
+      unjitter_cfg.temporal_jitter = false;
+      auto ctrl_cfg = config;
+      ctrl_cfg.world_scale_percent = 100u;
+      ctrl_cfg.temporal_jitter = true;
+      mw34::vkscene::Renderer promo_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                             {}, {1, 1, 1, false}, false, {}, false, promo_cfg);
+      mw34::vkscene::Renderer unjitter_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                                {}, {1, 1, 1, false}, false, {}, false, unjitter_cfg);
+      mw34::vkscene::Renderer ctrl_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                            {}, {1, 1, 1, false}, false, {}, false, ctrl_cfg);
+      const platform::TLVertex post_promo_edge[12]{
+          // Vertical edge at x = 48.5
+          {48.5f, 0.f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {float(kWidth), 0.f, .5f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+          {float(kWidth), float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {48.5f, 0.f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {float(kWidth), float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {48.5f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+          // Horizontal top edge at y = 32.5 (phase 1 jy = +1/6 uncovers row 32)
+          {0.f, 32.5f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {40.f, 32.5f, .5f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+          {40.f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {0.f, 32.5f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+          {40.f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+          {0.f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+      };
+      mw34::vkscene::Scene edge_scene{};
+      edge_scene.width = kWidth;
+      edge_scene.height = kHeight;
+      edge_scene.has_depth = true;
+      edge_scene.clears.push_back(clear);
+      edge_scene.order.push_back({true, 0});
+      edge_scene.vertices.resize(sizeof(post_promo_edge));
+      std::memcpy(edge_scene.vertices.data(), post_promo_edge, sizeof(post_promo_edge));
+      mw34::vkscene::Draw edge_draw = draw;
+      edge_draw.first = 0;
+      edge_draw.count = 12;
+      edge_draw.static_scenery = true;
+      edge_scene.draws.push_back(edge_draw);
+      edge_scene.order.push_back({false, 0});
+
+      auto unjitter_ref = edge_scene;
+      unjitter_ref.color.resize(std::size_t(kWidth) * kHeight);
+      unjitter_ref.depth.resize(std::size_t(kWidth) * kHeight);
+      unjitter_renderer.begin_gameplay_world(false);
+      unjitter_renderer.render(unjitter_ref, false, true);
+      unjitter_renderer.end_gameplay_world();
+
+      // Positive control: active phase-1 jitter (jx = -0.25, jy = +1/6) at
+      // output size changes the rendered edge relative to unjitter_ref.
+      auto ctrl_edge_scene = edge_scene;
+      mw34::temporal::DrawnFrame ctrl_frame;
+      ctrl_frame.begin(42, 1);
+      ctrl_frame.observe(cam);
+      ctrl_renderer.begin_gameplay_world(true);
+      ctrl_renderer.render(scene, false, false);
+      ctrl_renderer.end_gameplay_world();
+      ctrl_renderer.complete_drawn_camera_frame(ctrl_frame.prepare());
+      ctrl_frame.commit();
+      ctrl_frame.begin(42, 1);
+      ctrl_frame.observe(cam);
+      ctrl_renderer.begin_gameplay_world(true);
+      ctrl_renderer.render(ctrl_edge_scene, false, false);
+      ctrl_renderer.end_gameplay_world();
+      ctrl_renderer.complete_drawn_camera_frame(ctrl_frame.prepare());
+      ctrl_frame.commit();
+      mw34::vkscene::Scene ctrl_fetch{};
+      ctrl_fetch.width = kWidth;
+      ctrl_fetch.height = kHeight;
+      ctrl_fetch.color.resize(std::size_t(kWidth) * kHeight);
+      ctrl_fetch.depth.resize(std::size_t(kWidth) * kHeight);
+      ctrl_renderer.fetch_resident(ctrl_fetch);
+      require(ctrl_fetch.color != unjitter_ref.color,
+              "post-promotion jitter positive control did not observe active phase-1 jitter");
+
+      // Late post-promotion world draw issues no full clear so it renders onto
+      // the promoted output target (already cleared to black by mid_rb) instead
+      // of re-entering the reduced internal target.
+      edge_scene.clears.clear();
+      edge_scene.order = {{false, 0}};
+
+      mw34::temporal::DrawnFrame promo_frame;
+      // Frame 1 advances jitter to phase 1 (jx = -0.25, jy = +1/6).
+      promo_frame.begin(42, 1);
+      promo_frame.observe(cam);
+      promo_renderer.begin_gameplay_world(true);
+      promo_renderer.render(scene, false, false);
+      promo_renderer.end_gameplay_world();
+      promo_renderer.complete_drawn_camera_frame(promo_frame.prepare());
+      promo_frame.commit();
+
+      // Frame 2: start reduced world, trigger mid-world readback promotion
+      // (with full clear to black on the promoted output target), then render
+      // the clear-less late edge_scene at output size before end_gameplay_world().
+      promo_frame.begin(42, 1);
+      promo_frame.observe(cam);
+      promo_renderer.begin_gameplay_world(true);
+      promo_renderer.render(scene, false, false);
+      auto mid_rb = scene;
+      mid_rb.hud = true;
+      mid_rb.draws.clear();
+      mid_rb.order.resize(1);
+      mid_rb.color.resize(std::size_t(kWidth) * kHeight);
+      mid_rb.depth.resize(std::size_t(kWidth) * kHeight);
+      promo_renderer.render(mid_rb, false, true);
+      promo_renderer.render(edge_scene, false, false);
+      promo_renderer.end_gameplay_world();
+      promo_renderer.complete_drawn_camera_frame(promo_frame.prepare());
+      promo_frame.commit();
+
+      mw34::vkscene::Scene post_fetch{};
+      post_fetch.width = kWidth;
+      post_fetch.height = kHeight;
+      post_fetch.color.resize(std::size_t(kWidth) * kHeight);
+      post_fetch.depth.resize(std::size_t(kWidth) * kHeight);
+      promo_renderer.fetch_resident(post_fetch);
+      require(post_fetch.color == unjitter_ref.color &&
+                  post_fetch.color[std::size_t(16) * kWidth + 16] == 0x0000u &&
+                  post_fetch.color[std::size_t(48) * kWidth + 64] == 0xffffu,
+              "post-promotion draw in poisoned frame still received jitter");
+      const auto promo_rb = promo_renderer.temporal_inputs_readback_for_test();
+      const auto promo_int_w = (kWidth * 75u + 50u) / 100u;
+      const auto promo_int_h = (kHeight * 75u + 50u) / 100u;
+      require(promo_rb.width == promo_int_w && promo_rb.height == promo_int_h &&
+                  std::all_of(promo_rb.depth.begin(), promo_rb.depth.end(),
+                              [](float z) { return z == 0.f; }) &&
+                  std::all_of(promo_rb.owner_mask.begin(), promo_rb.owner_mask.end(),
+                              [](auto v) { return v == 0; }) &&
+                  std::all_of(promo_rb.validity.begin(), promo_rb.validity.end(),
+                              [](auto v) { return v == 0; }) &&
+                  std::all_of(promo_rb.motion.begin(), promo_rb.motion.end(),
+                              [](auto v) { return v[0] == 0 && v[1] == 0; }),
+              "poisoned jitter frame retained internal temporal depth/owner/validity/motion");
+      require(promo_renderer.camera_history.pairs().empty() &&
+                  promo_renderer.camera_history.last_reset() ==
+                      mw34::temporal::Reset::external_write,
+              "poisoned jitter frame failed to record Reset::external_write");
+      std::fprintf(stderr, "temporal-inputs: mid-world promotion stops jitter for remainder of frame passed\n");
+    }
 
     // A real admitted height binding uses fragment depth that geometric replay
     // cannot prove occluded. Even behind static depth its projected footprint
@@ -679,6 +1221,125 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
           "temporal-off static_scenery altered backend TL combine receipts");
   std::fprintf(stderr,
                "temporal-inputs: temporal-off zero-alloc, batching, and byte-identical passed\n");
+
+  // 1b. Independent fixed command-summary baseline when temporal is off:
+  // Wraps actual Vulkan dispatch pointers via Renderer::command_dispatch_for_test()
+  // (zero hot-path instrumentation) on a steady-state direct Renderer frame and
+  // asserts exact hard-coded command counts, viewport arguments, and fixed pixels.
+  {
+    cc_mw3_re::RendererBridgeConfig off_cfg{};
+    off_cfg.temporal_inputs = false;
+    off_cfg.temporal_jitter = false;
+    mw34::vkscene::Renderer direct_off(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                       {}, {1, 1, 1, false}, false, {}, false, off_cfg);
+    const auto off_cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f,
+                                                 kWidth, kHeight, {0, 0, kWidth, kHeight});
+    const platform::TLVertex two_quads[12]{
+        {4.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+        {44.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+        {44.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+        {4.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+        {44.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+        {4.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+        {48.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+        {92.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+        {92.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+        {48.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+        {92.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+        {48.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+    };
+    mw34::vkscene::Scene off_scene{};
+    off_scene.width = kWidth;
+    off_scene.height = kHeight;
+    off_scene.has_depth = true;
+    mw34::vkscene::Clear off_clear{};
+    off_clear.flags = 3;
+    off_clear.color[3] = 1.f;
+    off_clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
+    off_scene.clears.push_back(off_clear);
+    off_scene.order.push_back({true, 0});
+    off_scene.vertices.resize(sizeof(two_quads));
+    std::memcpy(off_scene.vertices.data(), two_quads, sizeof(two_quads));
+    mw34::vkscene::Draw off_d0{};
+    off_d0.first = 0;
+    off_d0.count = 6;
+    off_d0.texture = -1;
+    off_d0.key.zenable = off_d0.key.zwrite = off_d0.key.cull = 1;
+    off_d0.key.zfunc = 7;
+    off_d0.push.target[0] = float(kWidth);
+    off_d0.push.target[1] = float(kHeight);
+    off_d0.scissor = {{0, 0}, {kWidth, kHeight}};
+    off_d0.producer_view = off_cam.view;
+    off_d0.static_scenery = true;
+    mw34::vkscene::Draw off_d1 = off_d0;
+    off_d1.first = 6;
+    off_d1.static_scenery = false;
+    off_scene.draws = {off_d0, off_d1};
+    off_scene.order.push_back({false, 0});
+    off_scene.order.push_back({false, 1});
+
+    mw34::temporal::DrawnFrame off_frame;
+    // Frame 1: warm up device, targets, initial layout transitions, and pipeline cache.
+    off_frame.begin(42, 1);
+    off_frame.observe(off_cam);
+    direct_off.begin_gameplay_world(true);
+    direct_off.render(off_scene, false, false);
+    direct_off.end_gameplay_world();
+    direct_off.complete_drawn_camera_frame(off_frame.prepare());
+    off_frame.commit();
+
+    // Frame 2: steady-state command-summary capture against fixed baseline.
+    OffCommandSummary actual{};
+    {
+      ScopedCommandBaselineProbe probe(direct_off);
+      off_frame.begin(42, 1);
+      off_frame.observe(off_cam);
+      direct_off.begin_gameplay_world(true);
+      direct_off.render(off_scene, false, false);
+      direct_off.end_gameplay_world();
+      direct_off.complete_drawn_camera_frame(off_frame.prepare());
+      off_frame.commit();
+      actual = probe.summary;
+    }
+    require(actual.begin_cmd == 1u && actual.end_cmd == 1u && actual.queue_submit == 1u,
+            "temporal-off steady-state frame submitted extra command buffers");
+    require(actual.begin_render_pass == 1u && actual.end_render_pass == 1u,
+            "temporal-off steady-state frame recorded extra render passes");
+    require(actual.set_viewport == 1u &&
+                actual.last_viewport.x == 0.f && actual.last_viewport.y == 0.f &&
+                actual.last_viewport.width == float(kWidth) &&
+                actual.last_viewport.height == float(kHeight) &&
+                actual.last_viewport.minDepth == 0.f && actual.last_viewport.maxDepth == 1.f,
+            "temporal-off steady-state frame emitted extra or shifted viewport commands");
+    require(actual.set_scissor == 1u && actual.bind_graphics_pipeline == 1u &&
+                actual.bind_compute_pipeline == 0u && actual.clear_attachments == 1u &&
+                actual.draw == 1u && actual.draw_vertex_sum == 12u,
+            "temporal-off steady-state frame altered pipeline/draw/combine command counts");
+    require(actual.dispatch == 0u && actual.pipeline_barrier == 2u &&
+                actual.copy_image_to_buffer == 0u && actual.copy_buffer_to_image == 0u &&
+                actual.clear_color_image == 0u,
+            "temporal-off steady-state frame emitted extra barriers, copies, clears, or dispatches");
+    const auto off_rb = direct_off.temporal_inputs_readback_for_test();
+    require(!off_rb.allocated && off_rb.allocation_count == 0u,
+            "temporal-off direct baseline allocated temporal targets");
+
+    // Fixed pixel fixture check (outside command probe).
+    mw34::vkscene::Scene pixel_rb{};
+    pixel_rb.width = kWidth;
+    pixel_rb.height = kHeight;
+    pixel_rb.color.resize(std::size_t(kWidth) * kHeight);
+    pixel_rb.depth.resize(std::size_t(kWidth) * kHeight);
+    direct_off.fetch_resident(pixel_rb);
+    require(pixel_rb.color[std::size_t(2) * kWidth + 2] == 0x0000u &&
+                pixel_rb.depth[std::size_t(2) * kWidth + 2] == 0u &&
+                pixel_rb.color[std::size_t(32) * kWidth + 24] == 0xffffu &&
+                pixel_rb.depth[std::size_t(32) * kWidth + 24] > 0u &&
+                pixel_rb.color[std::size_t(32) * kWidth + 46] == 0x0000u &&
+                pixel_rb.color[std::size_t(32) * kWidth + 70] == 0xffffu &&
+                pixel_rb.depth[std::size_t(32) * kWidth + 70] > 0u,
+            "temporal-off fixed pixel fixture mismatch");
+    std::fprintf(stderr, "temporal-inputs: temporal-off fixed command-summary and pixel baseline passed\n");
+  }
 
   // Photo-style rendering opens a world without begin/end_drawn_frame.
   // A horizontal pixel-centre edge exposes phase-0's vertical jitter.
@@ -1444,6 +2105,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       poly.priority = kind == 2 ? 1 : 0;
       run_native_gpu_frame(ncam2);
       require(!capture.seen[static_terrain].first &&
+                  (kind == 2 || !capture.seen[static_terrain].second) &&
                   cc_mw3_re::testing::temporal_inputs_readback(*on_renderer)
                           .validity[16u * kWidth + 24u] == 0,
               "cycling/priority-biased authored polygon was admitted as static");

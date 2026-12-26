@@ -1,3 +1,5 @@
+#include <cfenv>
+
 // Authored camera inputs: no game installation or original data is needed.
 platform::DrawnCamera camera_history_fixture(unsigned role = 0, float x = 0) {
   platform::DrawnCamera camera;
@@ -38,8 +40,15 @@ void check_drawn_camera_history() {
     frame.begin(42, 1);
     auto camera = camera_history_fixture(0, number * .25f);
     frame.observe(camera);
-    frame.observe(camera_history_fixture(0, 999));  // an auxiliary walk cannot replace the main view
-    if (number != 3) frame.observe(camera_history_fixture(1, 10 + number));
+    frame.observe(camera);  // identical repeat of the same role is accepted
+    auto auxiliary = camera_history_fixture(0, 999);
+    auxiliary.view.purpose = platform::ProducerPurpose::Original;
+    frame.observe(auxiliary);  // an auxiliary walk cannot replace or poison the main view
+    if (number != 3) {
+      auto zoom_cam = camera_history_fixture(1, 10 + number);
+      frame.observe(zoom_cam);
+      frame.observe(zoom_cam);  // identical zoom repeat is accepted
+    }
     require(history.completed_frame() == number - 1, "camera-clock advanced during a world walk");
     auto packet = frame.finish();
     camera.view.camera[9] = 999;  // neither the collector nor the worker may borrow this storage
@@ -142,6 +151,80 @@ void check_drawn_camera_history() {
   complete(frame.finish());
   require(history.last_reset() == Reset::missing && history.pairs().empty(),
           "camera-missing frame retained valid history");
+
+  // Duplicate same-role world walks with any semantic disagreement must
+  // invalidate the entire frame with Reset::ambiguous (for both main and zoom).
+  for (unsigned role : {0u, 1u}) {
+    const auto check_ambiguous = [&](const char* name,
+                                     const std::function<void(platform::DrawnCamera&)>& mutate) {
+      DrawnFrame dup_frame;
+      History dup_history;
+      dup_frame.begin(42, 1);
+      auto first_main = camera_history_fixture(0, 1.f);
+      auto first_zoom = camera_history_fixture(1, 10.f);
+      dup_frame.observe(first_main);
+      if (role == 1u) dup_frame.observe(first_zoom);
+      auto conflicting = role == 0u ? first_main : first_zoom;
+      mutate(conflicting);
+      dup_frame.observe(conflicting);
+      auto packet = dup_frame.finish();
+      observe_packet(dup_history, packet, 7, 8, {32, 32, 32, 32, 16, 16});
+      dup_history.complete(packet.frame, 7);
+      require(dup_history.pairs().empty() && dup_history.last_reset() == Reset::ambiguous, name);
+    };
+    check_ambiguous("duplicate-context", [](auto& c) { ++c.context; });
+    check_ambiguous("duplicate-node", [](auto& c) { ++c.node; });
+    check_ambiguous("duplicate-data", [](auto& c) { ++c.data; });
+    check_ambiguous("duplicate-window", [](auto& c) { ++c.window; });
+    check_ambiguous("duplicate-camera", [](auto& c) { c.view.camera[9] = 999.f; });
+    check_ambiguous("duplicate-inverse",
+                    [](auto& c) { c.inverse[9] = std::bit_cast<std::uint32_t>(-999.f); });
+    check_ambiguous("duplicate-projection", [](auto& c) { c.view.projection.fx *= 2.f; });
+    check_ambiguous("duplicate-projection-near-scale",
+                    [](auto& c) { c.view.projection.fx_near = 2.f; });
+    check_ambiguous("duplicate-clip-near", [](auto& c) { c.view.clip_near = 2.f; });
+    check_ambiguous("duplicate-camera-rect", [](auto& c) { --c.view.camera_rect.width; });
+    check_ambiguous("duplicate-canvas-rect", [](auto& c) {
+      c.view.canvas_available = true;
+      c.view.canvas = {0, 0, 16, 16};
+    });
+    check_ambiguous("duplicate-mission-epoch", [](auto& c) { ++c.view.mission_epoch; });
+    check_ambiguous("duplicate-cut-epoch", [](auto& c) { ++c.cut_epoch; });
+
+    auto zero_camera = camera_history_fixture(role);
+    zero_camera.view.projection.cx = 0.f;
+    DrawnFrame zero_frame;
+    zero_frame.begin(42, 1);
+    zero_frame.observe(zero_camera);
+    zero_camera.view.projection.cx = -0.f;
+    zero_frame.observe(zero_camera);
+    require(zero_frame.finish().reset == Reset::ambiguous,
+            "duplicate projection comparison lost signed-zero bits");
+
+    // Even invalid captured values must not perform arithmetic on the guest
+    // thread. History's finite check can reject them after collection.
+    for (int rounding : {FE_DOWNWARD, FE_UPWARD}) {
+      auto nonfinite = camera_history_fixture(role);
+      nonfinite.view.projection.fx = std::bit_cast<float>(0x7f800001u);
+      DrawnFrame nonfinite_frame;
+      nonfinite_frame.begin(42, 1);
+      std::fenv_t saved;
+      require(std::feholdexcept(&saved) == 0, "cannot preserve duplicate-camera FP fixture");
+      const bool rounding_set = std::fesetround(rounding) == 0;
+      std::feraiseexcept(FE_DIVBYZERO);
+      const int before = std::fetestexcept(FE_ALL_EXCEPT);
+      nonfinite_frame.observe(nonfinite);
+      nonfinite_frame.observe(nonfinite);
+      const int after = std::fetestexcept(FE_ALL_EXCEPT);
+      const int after_rounding = std::fegetround();
+      const bool restored = std::fesetenv(&saved) == 0;
+      require(restored && rounding_set && before == after && after_rounding == rounding,
+              "duplicate projection comparison changed guest FP state");
+      require(nonfinite_frame.finish().reset == Reset::none,
+              "identical nonfinite capture was treated as an ambiguous walk");
+    }
+  }
+  std::fprintf(stderr, "camera-reset: duplicate same-role ambiguity passed\n");
   frame.begin(42, 1);
   frame.observe(camera_history_fixture());
   const auto before_abort = history.completed_frame();

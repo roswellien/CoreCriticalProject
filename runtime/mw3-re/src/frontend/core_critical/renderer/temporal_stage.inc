@@ -18,6 +18,7 @@ struct TemporalJitterViewState {
 
 std::array<TemporalJitterViewState, 2> temporal_jitter_{};
 bool temporal_world_open_{false};
+bool temporal_frame_poisoned_{false};
 bool temporal_depth_captured_this_frame_{false};
 bool temporal_mask_initialized_this_frame_{false};
 
@@ -119,10 +120,11 @@ std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
   return state.applied_offset;
 }
 
-std::array<float, 2> temporal_jitter_for_draw(const Scene &s, const Draw &d) noexcept {
-  if (!bridge_config.temporal_jitter || !temporal_world_open_ || s.hud || s.frontend_canvas ||
-      s.guest_surface_write || d.depth_only || d.wet_pass || d.canopy_glass ||
-      d.effects_color || !d.producer_view.present)
+std::array<float, 2> temporal_jitter_for_draw(const Scene &s, const Draw &d,
+                                              bool readback_out) noexcept {
+  if (!bridge_config.temporal_jitter || !temporal_world_open_ || temporal_frame_poisoned_ ||
+      readback_out || s.hud || s.frontend_canvas || s.guest_surface_write || d.depth_only ||
+      d.wet_pass || d.canopy_glass || d.effects_color || !d.producer_view.present)
     return {0.f, 0.f};
   if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
     return latch_temporal_jitter_for_role(0);
@@ -133,7 +135,7 @@ std::array<float, 2> temporal_jitter_for_draw(const Scene &s, const Draw &d) noe
 
 std::array<mw34::temporal::AppliedJitter, 2> current_applied_temporal_jitter() noexcept {
   std::array<mw34::temporal::AppliedJitter, 2> out{};
-  if (!bridge_config.temporal_jitter)
+  if (!bridge_config.temporal_jitter || temporal_frame_poisoned_)
     return out;
   for (unsigned role = 0; role < 2; ++role) {
     // If a view was captured in the frame packet without emitting any jittered
@@ -884,7 +886,8 @@ void record_temporal_mask_pass(const Scene &s,
                                const std::vector<VkDescriptorSet> &skin_sets,
                                VkDescriptorSet sunSet,
                                const std::vector<unsigned> &visibility_flags,
-                               const TemporalObjectPrep &temporal_objects) {
+                               const TemporalObjectPrep &temporal_objects,
+                               bool readback_out) {
   if (!bridge_config.temporal_inputs || !temporal_mask_framebuffer_ ||
       rw != temporal_extent_.width || rh != temporal_extent_.height)
     return;
@@ -969,20 +972,26 @@ void record_temporal_mask_pass(const Scene &s,
     const auto &o = s.order[orderAt];
     if (o.clear) {
       const auto &c = s.clears[o.index];
-      if ((c.flags & 2u) && s.has_depth) {
+      const bool clear_color = (c.flags & 1u) != 0u;
+      const bool clear_depth = (c.flags & 2u) != 0u && s.has_depth;
+      if (clear_color || clear_depth) {
         VkClearAttachment at[3]{};
+        unsigned at_count = 2u;
         at[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         at[0].colorAttachment = 0;
         at[1].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         at[1].colorAttachment = 1;
-        at[2].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        at[2].clearValue.depthStencil.depth = c.z;
+        if (clear_depth) {
+          at[2].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+          at[2].clearValue.depthStencil.depth = c.z;
+          at_count = 3u;
+        }
         std::vector<VkClearRect> rects;
         rects.reserve(c.rects.size());
         for (const auto &r : c.rects)
           rects.push_back({scaled(r), 0, 1});
         if (!rects.empty())
-          f.vkCmdClearAttachments(cmd, 3, at, unsigned(rects.size()), rects.data());
+          f.vkCmdClearAttachments(cmd, at_count, at, unsigned(rects.size()), rects.data());
       }
       continue;
     }
@@ -1000,7 +1009,7 @@ void record_temporal_mask_pass(const Scene &s,
     if (d.depth_only && (!d.key.zenable || !d.key.zwrite))
       continue;
 
-    const auto draw_jitter = temporal_jitter_for_draw(s, d);
+    const auto draw_jitter = temporal_jitter_for_draw(s, d, readback_out);
     if (draw_jitter != current_jitter) {
       current_jitter = draw_jitter;
       vp.x = draw_jitter[0];
@@ -1121,7 +1130,7 @@ void record_temporal_mask_pass(const Scene &s,
 }
 
 void capture_temporal_depth() {
-  if (!bridge_config.temporal_inputs || !temporal_world_open_ ||
+  if (!bridge_config.temporal_inputs || !temporal_world_open_ || temporal_frame_poisoned_ ||
       !temporal_mask_initialized_this_frame_ || !depthImage.image || target_frontend)
     return;
   if (!reduced_world_active && output_images_undefined)
@@ -1217,7 +1226,9 @@ void dispatch_temporal_motion() {
   settle();
 
   if (!temporal_depth_captured_this_frame_)
-    camera_history.reject_completed_frame(mw34::temporal::Reset::missing);
+    camera_history.reject_completed_frame(
+        temporal_frame_poisoned_ ? mw34::temporal::Reset::external_write
+                                 : mw34::temporal::Reset::missing);
 
   mw34::temporal::TemporalMotionUniform ubo{};
   ubo.extent = {internal.width, internal.height, 0u, 0u};

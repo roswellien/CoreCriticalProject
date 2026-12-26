@@ -427,13 +427,20 @@ TEST(interp_the_step_camera_is_not_blended_from_before_the_window_opened) {
   zcls::interp::apply(0.5f);
   EXPECT(camera_x(zoom) == 2.0f);
   zcls::interp::restore();
-  const auto before_reopen = zcls::interp::camera_history_epoch(zoom);
-  g_zoom_shows = false;
-  zoom_step(3.0f);
-  g_zoom_shows = true;
-  zoom_step(3.1f);
-  // There was no closed-window draw to remove the previous zoom snapshot.
-  EXPECT(zcls::interp::camera_history_epoch(zoom) > before_reopen);
+  {
+    CameraHistoryEnableScope enable_camera_history(true);
+    const auto before_reopen = zcls::interp::camera_history_epoch(zoom);
+    g_zoom_shows = false;
+    zoom_step(3.0f);
+    g_zoom_shows = true;
+    zoom_step(3.1f);
+    // There was no closed-window draw to remove the previous zoom snapshot.
+    if (kCameraHistoryAvailable) {
+      EXPECT(zcls::interp::camera_history_epoch(zoom) > before_reopen);
+    } else {
+      EXPECT(zcls::interp::camera_history_epoch(zoom) == before_reopen);
+    }
+  }
   zcls::interp::set_step_camera({});
   zcls::interp::clear();
   zcls::node_destroy(zoom);
@@ -1365,26 +1372,103 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
 
   // PhotoDrawScope must restore temporary apply-time epoch increments caused by
   // an outside-step camera move, both on normal exit and on exception unwind.
-  zcls::interp::clear();
-  zcls::camera_set_rotation(camera, 0.f, 0.f, 0.f);
-  zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
-  zcls::interp::record();
-  const auto before_outside_move = zcls::interp::camera_history_epoch(camera);
-  zcls::camera_set_position(camera, 5.f, 2.f, 3.f);  // moved outside a step
   {
-    zcls::interp::PhotoDrawScope photo(.5f);
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move + 1);
+    CameraHistoryEnableScope enable_camera_history(true);
+    zcls::interp::clear();
+    zcls::camera_set_rotation(camera, 0.f, 0.f, 0.f);
+    zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
+    zcls::interp::record();
+    const auto before_outside_move = zcls::interp::camera_history_epoch(camera);
+    zcls::camera_set_position(camera, 5.f, 2.f, 3.f);  // moved outside a step
+    {
+      zcls::interp::PhotoDrawScope photo(.5f);
+      EXPECT(zcls::interp::camera_history_epoch(camera) ==
+             before_outside_move + unsigned(kCameraHistoryAvailable));
+    }
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
+    try {
+      zcls::interp::PhotoDrawScope photo(.5f);
+      EXPECT(kCameraHistoryAvailable
+                 ? zcls::interp::camera_history_epoch(camera) > before_outside_move
+                 : zcls::interp::camera_history_epoch(camera) == before_outside_move);
+      throw std::runtime_error("authored photo draw failure");
+    } catch (const std::runtime_error&) {}
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
+    zcls::interp::apply(.5f);
+    EXPECT(kCameraHistoryAvailable
+               ? zcls::interp::camera_history_epoch(camera) > before_outside_move
+               : zcls::interp::camera_history_epoch(camera) == before_outside_move);
+    zcls::interp::restore();
+
+    // Deterministic node/data reuse: forgetting and re-recording the exact same
+    // camera node/data (and clearing/re-recording) must issue strictly higher
+    // monotonic epochs, propagated through real render_world() MainWorld/WorldZoom.
+    zcls::interp::clear();
+    zcls::camera_set_rotation(camera, 0.f, 0.f, 0.f);
+    zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
+    zcls::interp::record();
+    const auto epoch_first = zcls::interp::camera_history_epoch(camera);
+    receiver.cameras.clear();
+    zcls::interp::apply(1.f);
+    for (auto purpose : {platform::ProducerPurpose::MainWorld, platform::ProducerPurpose::WorldZoom}) {
+      zvid::ProducerPurposeScope scope(purpose);
+      EXPECT(zcls::render_world(camera, 0) == 0);
+    }
+    zcls::interp::restore();
+    EXPECT(receiver.cameras.size() == 2);
+    if (receiver.cameras.size() == 2) {
+      EXPECT(receiver.cameras[0].view.purpose == platform::ProducerPurpose::MainWorld);
+      EXPECT(receiver.cameras[1].view.purpose == platform::ProducerPurpose::WorldZoom);
+      EXPECT(receiver.cameras[0].cut_epoch == epoch_first);
+      EXPECT(receiver.cameras[1].cut_epoch == epoch_first);
+    }
+
+    zcls::interp::forget(camera);
+    EXPECT(zcls::interp::camera_history_epoch(camera) == 0);
+    zcls::interp::record();
+    const auto epoch_after_forget = zcls::interp::camera_history_epoch(camera);
+    EXPECT(kCameraHistoryAvailable ? epoch_after_forget > epoch_first
+                                   : epoch_after_forget == 1);
+
+    receiver.cameras.clear();
+    zcls::interp::apply(1.f);
+    {
+      zvid::ProducerPurposeScope scope(platform::ProducerPurpose::MainWorld);
+      EXPECT(zcls::render_world(camera, 0) == 0);
+    }
+    zcls::interp::restore();
+    EXPECT(receiver.cameras.size() == 1 && receiver.cameras[0].cut_epoch == epoch_after_forget);
+
+    zcls::interp::clear();
+    zcls::interp::record();
+    const auto epoch_after_clear = zcls::interp::camera_history_epoch(camera);
+    EXPECT(kCameraHistoryAvailable ? epoch_after_clear > epoch_after_forget
+                                   : epoch_after_clear == 1);
+
+    // Off-counter advancement guard: disabled record/cut/apply/forget/clear must
+    // never advance the global monotonic camera epoch counter.
+    {
+      CameraHistoryEnableScope disabled_guard(false);
+      zcls::interp::clear();
+      zcls::camera_set_position(camera, 1.f, 2.f, 3.f);
+      zcls::interp::record();
+      EXPECT(zcls::interp::camera_history_epoch(camera) == 1);
+      zcls::camera_set_position(camera, 100.f, 2.f, 3.f);
+      zcls::interp::record();
+      EXPECT(zcls::interp::camera_history_epoch(camera) == 1);
+      zcls::camera_set_position(camera, 105.f, 2.f, 3.f);
+      zcls::interp::apply(.5f);
+      EXPECT(zcls::interp::camera_history_epoch(camera) == 1);
+      zcls::interp::restore();
+      zcls::interp::forget(camera);
+      zcls::interp::record();
+      EXPECT(zcls::interp::camera_history_epoch(camera) == 1);
+    }
+    zcls::interp::clear();
+    zcls::interp::record();
+    EXPECT(zcls::interp::camera_history_epoch(camera) ==
+           epoch_after_clear + unsigned(kCameraHistoryAvailable));
   }
-  EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
-  try {
-    zcls::interp::PhotoDrawScope photo(.5f);
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move + 1);
-    throw std::runtime_error("authored photo draw failure");
-  } catch (const std::runtime_error&) {}
-  EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
-  zcls::interp::apply(.5f);
-  EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move + 1);
-  zcls::interp::restore();
   zvid::set_render3d(previous_receiver);
   zcls::interp::clear();
   zmod::retire_world_lights(static_cast<zcls::World*>(world->data));

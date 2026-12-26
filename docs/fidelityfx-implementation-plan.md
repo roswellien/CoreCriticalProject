@@ -168,12 +168,32 @@ flowchart LR
 - **Jitter.** Render-only Halton(2, 3) centered at 0 in `[-0.5, +0.5)` internal
   pixel units, phase length `ceil(8 * (output_width / internal_width)^2)`.
   Applied via dynamic Vulkan viewport offset (`+jx, +jy`) to world rasterization
-  only (never guest camera, culling, HUD, frontend canvas, or full-screen passes).
+  only (never guest camera, culling, HUD, frontend canvas, readback scenes
+  `readback_out = true`, poisoned frames, or full-screen passes). Readback
+  exclusion also applies to ownership and lens-flare sky-depth replays; every
+  jitter consumer receives the scene's explicit readback flag.
   P1's world boundary seals jitter and ownership even if a later overlay retains
   world producer metadata or has no sharp/HUD material hint.
   Advances once per completed drawn frame per view (main and zoom independently)
   and restarts at phase 0 on any reset or size change. Applied jitter is recorded
   in each `mw34::temporal::Snapshot`.
+- **Mid-world promotion, duplicate walks, and camera epochs.** A mid-world
+  promotion from reduced internal resolution to the output target while the
+  temporal world is still open (`select_world_target(false)` before
+  `end_gameplay_world()`) poisons the entire frame with `Reset::external_write`,
+  stops jitter and temporal mask/depth capture for the remainder of the frame,
+  and prevents completion from reseeding valid history (normal
+  `end_gameplay_world()` promotion after the world closes is unaffected).
+  `DrawnFrame::observe()` ignores auxiliary (`ProducerPurpose::Original`) walks,
+  accepts an identical repeat of the same world-view role, and invalidates the
+  frame with `Reset::ambiguous` on any semantic snapshot disagreement (identity,
+  camera, inverse, projection, rect, or epoch). Camera and all 21 captured
+  projection floats compare by bits, preserving signed zero, NaN payloads, and
+  guest FP state; walk generation and draw-material fog are not camera identity.
+  Native camera cut/incarnation
+  epochs in `zcls::interp` draw from one process-wide monotonic counter that is
+  never reset by `clear()` or `forget()` and advances only when camera history
+  is enabled.
 - **Depth.** Dedicated internal-resolution `VK_FORMAT_R32_SFLOAT` copy captured
   in `Renderer::end_gameplay_world()` before P1 promotion and before 2D HUD
   draws. D32 attachment floats transfer through a private buffer without
@@ -197,7 +217,10 @@ flowchart LR
   view. A private D32 depth replay and R8 ownership image track winning coverage;
   sampled actual depth must exactly equal replayed depth before an owner is
   admitted, so unsupported fragment-depth displacement cannot inherit a stale
-  static label. Unknown alpha paths invalidate whole projected triangles rather
+  static label. Color-only clears (`flags & 1`) clear ownership and previous-world
+  attachments over the cleared rects without altering ownership depth; depth
+  clears (`flags & 2` with `has_depth`) clear ownership, previous-world, and
+  ownership depth. Unknown alpha paths invalidate whole projected triangles rather
   than trusting their replayed discard. POM footprints also bypass geometric
   occlusion for invalidation (without writing ownership depth), since fragment
   displacement can cross foreground or tie its depth. This can invalidate
@@ -206,6 +229,11 @@ flowchart LR
   motion, and reactive masks remain P3; FSR dispatch remains P4.
   Morph-capable models remain unknown even at factor zero; transient action,
   model-type and deformation rejection retires provenance until the next load.
+  Models with cycling materials (`flags & 4` or non-null `material.cycle`) are
+  conservatively rejected whole-model from both static scenery and P3a moving
+  GPU-model temporal eligibility (only checked when temporal history or static
+  analysis is active, leaving `raw_polygon_supported()` and default GPU rendering
+  unchanged).
 - **Completion and next stages.** Camera pairs and their drawn-frame clock roll
   back if temporal dispatch or a requested diagnostic dump fails; the same drawn
   frame can be retried after correcting the dump output path. Discontinuities

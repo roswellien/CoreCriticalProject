@@ -146,11 +146,20 @@ void select_world_target(bool reduced, bool discard,
                          WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
   if (!worldColor.image || reduced == reduced_world_active)
     return;
-  // Early readback/guest writes may promote before end_gameplay_world.
-  // Preserve the internal raster while it is still the live depth target.
-  if (!reduced && temporal_world_open_ && temporal_mask_initialized_this_frame_ &&
-      !temporal_depth_captured_this_frame_)
-    capture_temporal_depth();
+  // Mid-world promotion (for example readback_out or guest_surface_write)
+  // switches to the output target while the gameplay world is still open.
+  // Subsequent draws would escape internal-resolution mask/depth capture, so
+  // poison the entire frame instead of keeping partial temporal inputs.
+  // Normal end_gameplay_world() closes temporal_world_open_ before promoting.
+  if (!reduced && bridge_config.temporal_inputs && temporal_world_open_) {
+    temporal_frame_poisoned_ = true;
+    temporal_world_open_ = false;
+    temporal_depth_captured_this_frame_ = false;
+    temporal_mask_initialized_this_frame_ = false;
+    camera_history.invalidate(mw34::temporal::Reset::external_write);
+    model_history.clear();
+    reset_temporal_jitter();
+  }
   settle();
   if (!discard) {
     check(f.vkResetCommandPool(device, commandPool, 0),
