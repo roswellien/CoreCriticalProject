@@ -3745,9 +3745,13 @@ private:
               : 0.0f;
       for (const auto &item : effects_reflection_draws) {
         const auto &src_draw = s.draws[item.draw_index];
-        const auto jitter = temporal_jitter_for_draw(s, src_draw);
-        const VkViewport replay_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
-        f.vkCmdSetViewport(cmd, 0, 1, &replay_viewport);
+        // Only re-set the viewport under jitter, so the default command stream
+        // stays exactly as it is on develop.
+        if (bridge_config.temporal_jitter) {
+          const auto jitter = temporal_jitter_for_draw(s, src_draw);
+          const VkViewport replay_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
+          f.vkCmdSetViewport(cmd, 0, 1, &replay_viewport);
+        }
         PipelineKey replay_key = src_draw.key;
         replay_key.blend = 0;
         replay_key.zwrite = 0;

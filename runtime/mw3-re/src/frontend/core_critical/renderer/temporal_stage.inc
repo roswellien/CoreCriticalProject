@@ -949,7 +949,7 @@ void dispatch_temporal_motion() {
                 ? VK_ACCESS_SHADER_READ_BIT
                 : temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                     ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0,
-            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                 : temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
@@ -962,7 +962,8 @@ void dispatch_temporal_motion() {
                 ? VK_ACCESS_SHADER_READ_BIT
                 : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                     ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0,
-            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                 : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
