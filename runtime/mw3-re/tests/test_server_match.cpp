@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -986,6 +987,23 @@ struct RunningRound {
     return text;
   }
 };
+
+// A bad random source shows itself by zeros. By chance, a sound one would give
+// a word of zeros in one of 250,000 runs of this test.
+TEST(server_match_dedicated_session_return_keys_are_random) {
+  int zero_words = 0;
+  for (int i = 0; i < 2000; ++i) {
+    const RunningRound round;
+    for (const znet::DedicatedReturnKey& key : {round.alpha_key, round.beta_key}) {
+      for (size_t at = 0; at < key.size(); at += 4) {
+        if (std::all_of(&key[at], &key[at] + 4, [](uint8_t byte) { return byte == 0; })) {
+          ++zero_words;
+        }
+      }
+    }
+  }
+  EXPECT(zero_words == 0);
+}
 
 TEST(server_match_dedicated_session_holds_the_place_of_a_lost_pilot) {
   RunningRound round;
