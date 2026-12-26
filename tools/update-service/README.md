@@ -16,11 +16,31 @@ The installed `online-updates.json` contains the approved HTTPS origin and
 channel. It is separate from the existing strict `update-trust.json`. Catalogs
 and individual packages use installed trusted RSA public keys; fetching an
 unknown key from the feed is not supported. The catalog signature covers exact
-decoded payload bytes. Each entry identifies a product, numeric/public version,
-release sequence, minimum launcher, contract, metadata and payload hashes/sizes,
-and exact filenames. Initial delivery supports Windows x64, the promoted
-playtest channel, launcher-inno-v1 and precompiled MW3 mw3-local-runtime-v1.
-It does not enroll users in unpromoted experiments or implement other games.
+decoded payload bytes. Each entry identifies a product, numeric/public version, release sequence,
+minimum launcher, contract, metadata and payload hashes/sizes, and exact
+filenames. Delivery supports Windows x64 on the promoted `playtest` channel:
+
+- **Legacy route** (`/channels/playtest/catalog.json`, R2 key
+  `online-updates/catalogs/playtest/catalog.json`, archive
+  `online-updates/catalogs/playtest/<sequence>.json`): serves `launcher-inno-v1`
+  and legacy `mw3-local-runtime-v1`. Keep this route unchanged for older
+  launchers and the announcement feed.
+- **MW3-RE route** (`/channels/playtest/mw3-re/catalog.json`, R2 key
+  `online-updates/catalogs/playtest/mw3-re/catalog.json`, archive
+  `online-updates/catalogs/playtest/mw3-re/<sequence>.json`): serves
+  `launcher-inno-v1` (>= 1.0.73) paired with `mw3-re-runtime-v1` (requiring
+  `minimum_launcher_version >= 1.0.73`). Selected only by eligible marked MW3-RE
+  installations when `online-updates.json` supplies an explicit
+  `mw3_re_catalog_url` on the same approved origin and exact path. Without
+  `mw3_re_catalog_url`, MW3-RE installations keep launcher-only discovery on the
+  legacy route and local signed import; a legacy runtime is never offered to
+  MW3-RE.
+
+Both catalogs sign `channel: "playtest"` and share one globally increasing
+catalog sequence across feed transitions. Reserve distinct public numeric game
+versions for MW3-RE runtimes so immutable `/mw3/<version>/` objects never
+collide with legacy runtime versions. It does not enroll users in unpromoted
+experiments or implement other games.
 
 The client rejects expired/future catalogs, older/conflicting catalog sequences,
 unapproved hosts, redirects, unsupported targets/contracts and package/catalog
@@ -60,10 +80,24 @@ a player's game. Whole-launcher transactional rollback is not implemented.
    remain on the publishing machine, outside release inputs.
 4. Download all four objects through the actual public endpoint; verify their
    full sizes/SHA-256 and resumed ranges. Run an actual installed upgrade check.
-5. Archive the signed catalog under its sequence, then promote its single
-   `online-updates/catalogs/playtest/catalog.json` object last. Verify the public
-   readback and client discovery. Catalog responses use no-store/revalidation;
-   immutable artifacts use long-lived caching. Retain old catalog evidence.
+5. Archive the signed catalog under its sequence, then promote its live feed
+   object last (`online-updates/catalogs/playtest/catalog.json` for legacy, or
+   `online-updates/catalogs/playtest/mw3-re/catalog.json` for MW3-RE). Verify
+   the public readback and client discovery. Catalog responses use
+   no-store/revalidation; immutable artifacts use long-lived caching. Retain old
+   catalog evidence.
+
+### MW3-RE feed rollout order
+
+1. Deploy `worker.mjs` with `/channels/playtest/mw3-re/catalog.json` allowlisted
+   in `PUBLIC_OBJECTS` alongside the existing `/channels/playtest/catalog.json`.
+2. Build, upload, verify and promote the initial MW3-RE catalog at
+   `/channels/playtest/mw3-re/catalog.json` using a sequence strictly higher
+   than the live legacy catalog and a distinct public game version.
+3. Only after the MW3-RE feed is live and verified, ship a compatible launcher
+   release (>= 1.0.73) whose `online-updates.json` adds `mw3_re_catalog_url`.
+4. Keep the legacy catalog and existing announcement feed on
+   `/channels/playtest/catalog.json` so older launchers continue to self-update.
 
 Catalogs expire **30 days** after issuance. Publish a freshly signed catalog
 with a higher catalog sequence before expiry, even if product versions have not
@@ -71,7 +105,8 @@ changed. Expiry/offline errors never block playing an installed game. No
 automatic catalog-renewal job has been created.
 
 Fixture checks: `dotnet run --project tools/mw3-remaster-launcher-tests/LauncherChecks.csproj
- -c Release -- --online-updates-only` and `node --test tools/update-service/worker.test.mjs`.
+ -c Release -- --online-updates-only`, `node --test tools/update-service/worker.test.mjs`,
+and `python -m unittest tools/update-service/test_build_catalog.py`.
 Real release checks and scope are recorded in
 [the 1.0.38 release record](../../docs/archive/playtest-release-1.0.38-2026-10-25.md).
 

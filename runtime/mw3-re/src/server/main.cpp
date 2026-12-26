@@ -2,11 +2,17 @@
 #include <csignal>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include "frontend/sdl/net_enet.h"
+#include "mech3/mp_stock.h"
 #include "mech3/mp_version.h"
+#include "server/preflight.h"
+#ifdef MW3_DEDICATED_WORLD_DEV
+#include "server/world_check.h"
+#endif
 
 namespace {
 
@@ -25,14 +31,29 @@ void handle_stop_signal(int /*signal_number*/) {
 }
 
 void print_usage(std::ostream& out, const char* program_name) {
-  out << "Usage: " << program_name
-      << " [--bind IPV4] [--port PORT] [--max-players LIMIT]\n"
+  out << "Usage:\n"
+      << "  " << program_name << " [--bind IPV4] [--port PORT] [--max-players LIMIT]\n"
+      << "  " << program_name << " --check-content DIR\n"
       << "Options:\n"
       << "  --bind IPV4          Unicast IPv4 address (default: " << kDefaultBind << ")\n"
       << "  --port PORT          UDP port 1..65535 (default: " << kDefaultPort << ")\n"
       << "  --max-players LIMIT  Player limit " << kMinMaxPlayers << ".." << kMaxMaxPlayers
       << " (default: " << kDefaultMaxPlayers << ")\n"
+      << "  --check-content DIR  Offline stock reader presence check (exclusive)\n"
       << "  --help               Show this help text\n";
+}
+
+znet::MatchAvailabilityReason map_eligibility_to_wire_reason(
+    mw3server::MatchEligibilityCause cause) {
+  switch (cause) {
+    case mw3server::MatchEligibilityCause::kMissingInputs:
+      return znet::MatchAvailabilityReason::kMissingInputs;
+    case mw3server::MatchEligibilityCause::kIncompatibleRequirements:
+      return znet::MatchAvailabilityReason::kIncompatibleProtocol;
+    case mw3server::MatchEligibilityCause::kSimulationUnavailable:
+      return znet::MatchAvailabilityReason::kSimulationUnavailable;
+  }
+  return znet::MatchAvailabilityReason::kSimulationUnavailable;
 }
 
 bool parse_strict_uint(std::string_view text, uint32_t low, uint32_t high, uint32_t* out) {
@@ -82,6 +103,12 @@ struct ServerConfig {
   uint16_t port = kDefaultPort;
   uint32_t max_players = kDefaultMaxPlayers;
   bool show_help = false;
+  bool check_content = false;
+  std::string check_content_dir;
+#ifdef MW3_DEDICATED_WORLD_DEV
+  bool world_check = false;
+  std::string world_check_root;
+#endif
 };
 
 bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error) {
@@ -89,10 +116,31 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     config->show_help = true;
     return true;
   }
+  if (argc >= 2 && std::string_view(argv[1]) == "--check-content") {
+    if (argc == 2) {
+      *error = "Missing value for option: --check-content";
+      return false;
+    }
+    if (argc > 3) {
+      *error = "--check-content cannot be combined with other options";
+      return false;
+    }
+    const std::string_view dir(argv[2]);
+    if (dir.empty()) {
+      *error = "Empty directory for option: --check-content";
+      return false;
+    }
+    config->check_content = true;
+    config->check_content_dir = std::string(dir);
+    return true;
+  }
 
   bool bind_set = false;
   bool port_set = false;
   bool max_players_set = false;
+#ifdef MW3_DEDICATED_WORLD_DEV
+  bool world_check_set = false;
+#endif
 
   for (int i = 1; i < argc; i += 2) {
     const std::string_view option(argv[i]);
@@ -100,9 +148,16 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       *error = "--help cannot be combined with other options";
       return false;
     }
+    if (option == "--check-content") {
+      *error = "--check-content cannot be combined with other options";
+      return false;
+    }
 
-    const bool is_known =
-        option == "--bind" || option == "--port" || option == "--max-players";
+    const bool is_known = option == "--bind" || option == "--port" || option == "--max-players"
+#ifdef MW3_DEDICATED_WORLD_DEV
+                          || option == "--world-check"
+#endif
+        ;
     if (!is_known) {
       *error = "Unknown option: " + std::string(option);
       return false;
@@ -149,7 +204,35 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       config->max_players = parsed_limit;
       max_players_set = true;
     }
+#ifdef MW3_DEDICATED_WORLD_DEV
+    else if (option == "--world-check") {
+      if (world_check_set) {
+        *error = "Duplicate option: --world-check";
+        return false;
+      }
+      if (value.empty()) {
+        *error = "Empty directory for option: --world-check";
+        return false;
+      }
+      config->world_check = true;
+      config->world_check_root = std::string(value);
+      world_check_set = true;
+    }
+#endif
   }
+
+#ifdef MW3_DEDICATED_WORLD_DEV
+  if (config->world_check) {
+    if (!bind_set || config->bind_ip != "127.0.0.1") {
+      *error = "--world-check requires explicit --bind 127.0.0.1";
+      return false;
+    }
+    if (!max_players_set || config->max_players != 2) {
+      *error = "--world-check requires explicit --max-players 2";
+      return false;
+    }
+  }
+#endif
 
   return true;
 }
@@ -169,11 +252,42 @@ int main(int argc, char* argv[]) {
     std::cout << std::flush;
     return 0;
   }
+  if (config.check_content) {
+    const mw3server::ContentInspectionResult inspection =
+        mw3server::inspect_stock_content(config.check_content_dir);
+    std::cout << mw3server::format_content_inspection_report(inspection) << std::flush;
+    return inspection.complete ? 0 : 1;
+  }
+
+#ifdef MW3_DEDICATED_WORLD_DEV
+  std::unique_ptr<mw3server::WorldCheckSupervisor> world_check;
+  if (config.world_check) {
+    world_check = mw3server::WorldCheckSupervisor::create(config.world_check_root, &error);
+    if (!world_check) {
+      std::cerr << error << "\n";
+      return 1;
+    }
+  }
+#endif
+
+  // Ordinary hosting requires no local content root and reports simulation
+  // unavailable (an unconfigured host has no evidence that files are missing).
+  mw3server::MatchEligibilityInput host_eligibility_input;
+  host_eligibility_input.map_world_key = mech3::kStockMpMaps[0].world_key;
+  host_eligibility_input.max_players = config.max_players;
+  host_eligibility_input.requirements_compatible = true;
+  host_eligibility_input.stock_inputs_present = true;
+  const mw3server::MatchEligibilityDecision host_decision =
+      mw3server::evaluate_match_eligibility(host_eligibility_input);
 
   sdlfe::NetOptions options;
   options.bind = config.bind_ip;
   options.port = config.port;
   options.discovery_port = -1;
+  options.dedicated_match_reason = map_eligibility_to_wire_reason(host_decision.cause);
+#ifdef MW3_DEDICATED_WORLD_DEV
+  options.dedicated_rounds = config.world_check;
+#endif
 
   sdlfe::EnetTransport server(options);
   if (!server.ok() || server.port() != config.port) {
@@ -198,6 +312,9 @@ int main(int argc, char* argv[]) {
   std::signal(SIGTERM, handle_stop_signal);
 #ifdef SIGBREAK
   std::signal(SIGBREAK, handle_stop_signal);
+#endif
+#ifdef SIGPIPE
+  std::signal(SIGPIPE, SIG_IGN);
 #endif
 
   std::cout << "Listening " << config.bind_ip << ":" << config.port << " 0/" << config.max_players
@@ -224,8 +341,18 @@ int main(int argc, char* argv[]) {
         std::cout << "Players " << occupancy << "/" << config.max_players << "\n" << std::flush;
       }
     }
+#ifdef MW3_DEDICATED_WORLD_DEV
+    if (world_check && !world_check->tick(server, std::cout)) {
+      break;
+    }
+#endif
   }
 
+#ifdef MW3_DEDICATED_WORLD_DEV
+  if (world_check) {
+    world_check->shutdown(server);
+  }
+#endif
   server.close();
   return 0;
 }

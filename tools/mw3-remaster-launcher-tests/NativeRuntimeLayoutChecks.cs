@@ -205,6 +205,7 @@ static class NativeRuntimeLayoutChecks
             File.WriteAllText(manifestPath, baseJson);
             CheckLegacyProfileRouting(root);
             CheckMw3ReIntegrityContract();
+            CheckMw3ReUpdateLayout();
             Console.WriteLine("MW3-RE stage A installed-descriptor engine routing checks passed.");
         }
         finally { Directory.Delete(app, true); }
@@ -281,6 +282,7 @@ static class NativeRuntimeLayoutChecks
             CheckVsyncProjection(root, descriptor);
             CheckMechNormalMapsProjection(root, descriptor);
             CheckMissileExhaustProjection(root, descriptor);
+            CheckOptionalEffectsContractAndProjection(root, descriptor);
             foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
             {
                 var candidate = descriptor.DeepClone().AsObject();
@@ -1277,6 +1279,215 @@ static class NativeRuntimeLayoutChecks
         finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
     }
 
+    private static void CheckOptionalEffectsContractAndProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        var resourcesDir = Path.Combine(root, "resources");
+        var sheetsDir = Path.Combine(resourcesDir, "blast-sheets");
+        var dataRoot = Path.GetFullPath(Path.Combine(root, "..", "optional-effects-data"));
+        try
+        {
+            var defaults = new LauncherSettings();
+            if (defaults.EnhancedExplosions || defaults.WorldRain || defaults.CanopyDrops)
+                throw new Exception("Optional effects must default off in LauncherSettings.");
+
+            // Missing capabilities on base descriptor.
+            var baseContract = Mw3ReRuntimeContract.ReadStructure(root);
+            if (baseContract.SupportsEnhancedExplosions || baseContract.SupportsWorldRain ||
+                baseContract.SupportsCanopyDrops || baseContract.FindVerifiedBlastSheetsDirectory() != null)
+                throw new Exception("Base runtime without optional effect capabilities reported support.");
+
+            // Legacy default settings on unsupported runtime must keep legacy preview key set.
+            var legacyOptions = NativeGameRunner.PlanningOptionsForSettings(defaults, baseContract, 800,
+                Array.Empty<string>(), Array.Empty<string>(), null);
+            var legacyJson = Mw3ReLaunchRequest.Create(baseContract, legacyOptions, "D:/Original MW3",
+                dataRoot, "effects-legacy");
+            var legacyPreview = JsonNode.Parse(legacyJson)!["preview"]!.AsObject();
+            foreach (var key in new[]
+            {
+                "enhanced_explosions", "supports_enhanced_explosions", "blast_sheets",
+                "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops"
+            })
+                if (legacyPreview.ContainsKey(key))
+                    throw new Exception("Unsupported runtime with default settings emitted new preview key: " + key);
+
+            // Unknown capability versions must not be accepted as supported.
+            var unknownVersions = descriptor.DeepClone().AsObject();
+            unknownVersions["capabilities"]!["enhanced-explosions"] = new JsonArray(2);
+            unknownVersions["capabilities"]!["world-rain"] = new JsonArray(2);
+            unknownVersions["capabilities"]!["canopy-drops"] = new JsonArray(2);
+            File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(unknownVersions));
+            var unknownContract = Mw3ReRuntimeContract.ReadStructure(root);
+            if (unknownContract.SupportsEnhancedExplosions || unknownContract.SupportsWorldRain ||
+                unknownContract.SupportsCanopyDrops)
+                throw new Exception("Unknown capability versions were treated as supported.");
+
+            // Partial weather capabilities resolve independently.
+            var rainOnly = descriptor.DeepClone().AsObject();
+            rainOnly["capabilities"]!["world-rain"] = new JsonArray(1);
+            File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(rainOnly));
+            var rainOnlyContract = Mw3ReRuntimeContract.ReadStructure(root);
+            if (!rainOnlyContract.SupportsWorldRain || rainOnlyContract.SupportsCanopyDrops)
+                throw new Exception("Partial world-rain capability did not resolve independently.");
+
+            var canopyOnly = descriptor.DeepClone().AsObject();
+            canopyOnly["capabilities"]!["canopy-drops"] = new JsonArray(1);
+            File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(canopyOnly));
+            var canopyOnlyContract = Mw3ReRuntimeContract.ReadStructure(root);
+            if (canopyOnlyContract.SupportsWorldRain || !canopyOnlyContract.SupportsCanopyDrops)
+                throw new Exception("Partial canopy-drops capability did not resolve independently.");
+
+            // Build valid synthetic explosion resources inside the selected runtime.
+            Directory.CreateDirectory(sheetsDir);
+            byte[] MakeSheet(uint rows = 8)
+            {
+                using var stream = new MemoryStream();
+                using var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true);
+                writer.Write("MW3H"u8);
+                writer.Write(8u); writer.Write(rows);
+                writer.Write(0.0f); writer.Write(0.0f); writer.Write(1.0f); writer.Write(1.0f);
+                for (var pixel = 0; pixel < 8 * rows; pixel++) writer.Write(0xFF302010u);
+                return stream.ToArray();
+            }
+            byte[] MakeEffectCatalog()
+            {
+                using var stream = new MemoryStream();
+                using var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true);
+                writer.Write("MWFX1\0\0\0"u8);
+                writer.Write(1u);
+                writer.Write(64u); writer.Write(64u); writer.Write(1u); writer.Write(6u);
+                writer.Write(0x1002ul);
+                writer.Write(45.0f); writer.Write(4.0f); writer.Write(0.5f);
+                writer.Write(1.0f); writer.Write(0.8f); writer.Write(0.3f);
+                return stream.ToArray();
+            }
+
+            var supported = descriptor.DeepClone().AsObject();
+            var supportedDeps = supported["dependencies"]!.AsArray();
+            var supportedFiles = supported["files"]!.AsObject();
+            var sheetBytes = MakeSheet();
+            foreach (var relative in Mw3ReRuntimeContract.RequiredBlastSheetFiles)
+            {
+                var fullPath = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+                var bytes = relative.EndsWith("/flames_burning.mw3h", StringComparison.Ordinal) ? MakeSheet(4) : sheetBytes;
+                File.WriteAllBytes(fullPath, bytes);
+                supportedDeps.Add(relative);
+                supportedFiles[relative] = new JsonObject
+                {
+                    ["bytes"] = bytes.Length,
+                    ["sha256"] = Convert.ToHexString(SHA256.HashData(bytes))
+                };
+            }
+            var catalogBytes = MakeEffectCatalog();
+            var catalogPath = Path.Combine(resourcesDir, "stock-effect-lights.bin");
+            File.WriteAllBytes(catalogPath, catalogBytes);
+            supportedDeps.Add(Mw3ReRuntimeContract.StockEffectCatalogRelativePath);
+            supportedFiles[Mw3ReRuntimeContract.StockEffectCatalogRelativePath] = new JsonObject
+            {
+                ["bytes"] = catalogBytes.Length,
+                ["sha256"] = Convert.ToHexString(SHA256.HashData(catalogBytes))
+            };
+            supported["capabilities"]!["enhanced-explosions"] = new JsonArray(1);
+            supported["capabilities"]!["world-rain"] = new JsonArray(1);
+            supported["capabilities"]!["canopy-drops"] = new JsonArray(1);
+
+            // Missing one declared sheet keeps SupportsEnhancedExplosions false.
+            var missingSheet = supported.DeepClone().AsObject();
+            var omittedSheet = Mw3ReRuntimeContract.RequiredBlastSheetFiles[0];
+            missingSheet["files"]!.AsObject().Remove(omittedSheet);
+            missingSheet["dependencies"] = new JsonArray(missingSheet["dependencies"]!.AsArray()
+                .Where(item => item!.GetValue<string>() != omittedSheet)
+                .Select(item => (JsonNode?)JsonValue.Create(item!.GetValue<string>())).ToArray());
+            File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(missingSheet));
+            var incompleteContract = Mw3ReRuntimeContract.ReadStructure(root);
+            if (incompleteContract.SupportsEnhancedExplosions ||
+                incompleteContract.FindVerifiedBlastSheetsDirectory() != null)
+                throw new Exception("Runtime missing a blast sheet reported enhanced explosions support.");
+
+            // Corrupted declared blast sheet is rejected by ReadStructure integrity checks.
+            File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(supported));
+            var firstSheetFull = Path.Combine(root, omittedSheet.Replace('/', Path.DirectorySeparatorChar));
+            var corruptedSheet = sheetBytes.ToArray();
+            corruptedSheet[^1] ^= 0xFF;
+            File.WriteAllBytes(firstSheetFull, corruptedSheet);
+            Reject(() => Mw3ReRuntimeContract.ReadStructure(root));
+            File.WriteAllBytes(firstSheetFull, sheetBytes);
+
+            // Full supported contract resolves all capabilities and verified paths.
+            var fullContract = Mw3ReRuntimeContract.ReadStructure(root);
+            if (!fullContract.SupportsEnhancedExplosions || !fullContract.SupportsWorldRain ||
+                !fullContract.SupportsCanopyDrops ||
+                fullContract.FindVerifiedBlastSheetsDirectory() != Path.GetFullPath(sheetsDir) ||
+                fullContract.StockEffectCatalogPath != Path.GetFullPath(catalogPath))
+                throw new Exception("Supported runtime contract did not resolve optional effect capabilities or paths.");
+
+            // All eight combinations on supported runtime with zero environment packs and DynamicLighting off.
+            foreach (var explosions in new[] { false, true })
+            foreach (var rain in new[] { false, true })
+            foreach (var drops in new[] { false, true })
+            {
+                var settings = new LauncherSettings
+                {
+                    DynamicLighting = false,
+                    EnhancedExplosions = explosions,
+                    WorldRain = rain,
+                    CanopyDrops = drops
+                };
+                var options = NativeGameRunner.PlanningOptionsForSettings(settings, fullContract, 800,
+                    Array.Empty<string>(), Array.Empty<string>(), null);
+                var json = Mw3ReLaunchRequest.Create(fullContract, options, "D:/Original MW3",
+                    dataRoot, "effects-combo");
+                var planned = RunMw3RePlanner(json);
+                var argv = planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
+                if (!planned["ok"]!.GetValue<bool>() ||
+                    argv.Contains("--cc-effect-lights") || argv.Contains("--cc-fixture-lights"))
+                    throw new Exception("Optional effects enabled dynamic effect/fixture lights while lighting was off.");
+                if (argv.Contains("--cc-enhanced-explosions") != explosions ||
+                    argv.Contains("--cc-blast-sheets") != explosions)
+                    throw new Exception("Enhanced explosions flags did not match requested choice.");
+                if (explosions &&
+                    (argv[argv.IndexOf("--cc-enhanced-explosions") + 1] != Path.GetFullPath(catalogPath) ||
+                     argv[argv.IndexOf("--cc-blast-sheets") + 1] != Path.GetFullPath(sheetsDir)))
+                    throw new Exception("Enhanced explosions did not emit verified stock catalog and blast sheets.");
+                if (!argv.Contains("--cc-world-rain") ||
+                    argv[argv.IndexOf("--cc-world-rain") + 1] != (rain ? "1" : "0"))
+                    throw new Exception("World rain flag did not match requested choice.");
+                var expectedDrops = rain && drops ? "1" : "0";
+                if (!argv.Contains("--cc-canopy-drops") ||
+                    argv[argv.IndexOf("--cc-canopy-drops") + 1] != expectedDrops)
+                    throw new Exception("Canopy drops flag was not masked properly when weather was off.");
+            }
+
+            // Unsupported runtime with all three requested omits all flags and reports skipped_features.
+            var allOn = new LauncherSettings
+            {
+                EnhancedExplosions = true, WorldRain = true, CanopyDrops = true
+            };
+            var unsupportedOptions = NativeGameRunner.PlanningOptionsForSettings(allOn, baseContract, 800,
+                Array.Empty<string>(), Array.Empty<string>(), null);
+            var unsupportedPlan = RunMw3RePlanner(Mw3ReLaunchRequest.Create(baseContract, unsupportedOptions,
+                "D:/Original MW3", dataRoot, "effects-unsupported"));
+            var unsupportedArgv = unsupportedPlan["argv"]!.AsArray()
+                .Select(value => value!.GetValue<string>()).ToList();
+            if (unsupportedArgv.Contains("--cc-enhanced-explosions") ||
+                unsupportedArgv.Contains("--cc-blast-sheets") ||
+                unsupportedArgv.Contains("--cc-world-rain") ||
+                unsupportedArgv.Contains("--cc-canopy-drops"))
+                throw new Exception("Unsupported runtime received optional effect flags.");
+            var skippedFeatures = unsupportedPlan["skipped_features"]!.AsArray()
+                .Select(item => item!["feature"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+            if (!skippedFeatures.Contains("enhanced_explosions") ||
+                !skippedFeatures.Contains("world_rain") ||
+                !skippedFeatures.Contains("canopy_drops"))
+                throw new Exception("Unsupported runtime did not explain unavailable optional effects.");
+        }
+        finally
+        {
+            if (Directory.Exists(resourcesDir)) Directory.Delete(resourcesDir, true);
+            File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor));
+        }
+    }
+
     /// <summary>The saved Load Cache choice reaches the child environment and nothing else.</summary>
     private static void CheckLoadCacheSwitch(LauncherSettings settings, Mw3ReRuntimeContract contract,
         string dataRoot, string ui, string mechs, string map, string shared)
@@ -1489,6 +1700,77 @@ static class NativeRuntimeLayoutChecks
 
     private static string WithManifestFields(string baseJson, params string[] fields) =>
         fields.Length == 0 ? baseJson : baseJson[..^1] + "," + string.Join(",", fields) + "}";
+
+    private static void CheckMw3ReUpdateLayout()
+    {
+        foreach (var valid in new[] { "0.1.0", "1.0.73", "2.10.5" })
+            if (!Mw3ReUpdateLayout.TryParseStrictVersion(valid, out _))
+                throw new Exception("Valid strict MW3-RE version was rejected: " + valid);
+        foreach (var invalid in new[] { "", "1.0", "1.0.73.0", "1.0.73\n", "1.0.73\r\n", " 1.0.73", "v1.0.73", "01.0.73", "1.0.73-preview" })
+            if (Mw3ReUpdateLayout.TryParseStrictVersion(invalid, out _))
+                throw new Exception("Invalid MW3-RE version was accepted: " + invalid);
+        var bomVersion = new byte[] { 0xef, 0xbb, 0xbf }.Concat(Encoding.ASCII.GetBytes("1.0.73")).ToArray();
+        if (Mw3ReUpdateLayout.TryParseStrictVersionBytes(bomVersion, out _))
+            throw new Exception("UTF-8 BOM version marker was accepted.");
+
+        var app = Path.Combine(Path.GetTempPath(), "MW3 re-layout-" + Guid.NewGuid().ToString("N"));
+        var bundledRoot = Path.Combine(app, NativeGameRunner.RuntimeFolder);
+        Directory.CreateDirectory(Path.Combine(bundledRoot, "bin"));
+        try
+        {
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"), Path.Combine(bundledRoot, "bin", "mw3.exe"));
+            File.WriteAllText(Path.Combine(bundledRoot, "profile.json"),
+                """{"schema_version":1,"engine":"mw3-re","purpose":"planning-defaults","options":{"renderer":"vulkan-wsi","width":1280,"height":720,"aa":"fxaa","af":16,"window_mode":"windowed","render_thread":true,"lighting":"off"}}""");
+            JsonObject PinEntry(string relative)
+            {
+                var bytes = File.ReadAllBytes(Path.Combine(bundledRoot, relative));
+                return new JsonObject { ["bytes"] = bytes.Length, ["sha256"] = Convert.ToHexString(SHA256.HashData(bytes)) };
+            }
+            var baseDescriptor = new JsonObject
+            {
+                ["schema_version"] = 2,
+                ["engine"] = "mw3-re",
+                ["roles"] = new JsonObject { ["executable"] = "bin/mw3.exe", ["profile"] = "profile.json" },
+                ["dependencies"] = new JsonArray(),
+                ["files"] = new JsonObject { ["bin/mw3.exe"] = PinEntry("bin/mw3.exe"), ["profile.json"] = PinEntry("profile.json") },
+                ["provenance"] = new JsonObject { ["source_commit"] = new string('b', 40), ["build_id"] = "premarker", ["builder"] = "fixture" },
+                ["capabilities"] = new JsonObject()
+            };
+            var runtimeJsonPath = Path.Combine(bundledRoot, "runtime.json");
+            File.WriteAllText(runtimeJsonPath, GameRunner.SerializeLaunchProfile(baseDescriptor));
+
+            // Unknown pre-marker bundle remains playable (contract loads) but requires full installer for updates.
+            var unknown = Mw3ReUpdateLayout.TryReadBundled(app)
+                ?? throw new Exception("Unknown pre-marker MW3-RE bundle was not readable.");
+            if (unknown.Version != null || Mw3ReUpdateLayout.CanUseRuntimeUpdates(app))
+                throw new Exception("Unknown pre-marker MW3-RE bundle unexpectedly allowed updates.");
+
+            // An unpinned metadata/runtime-version.txt file must not be trusted.
+            Directory.CreateDirectory(Path.Combine(bundledRoot, "metadata"));
+            File.WriteAllBytes(Path.Combine(bundledRoot, "metadata", "runtime-version.txt"), Encoding.ASCII.GetBytes("1.0.73"));
+            if (Mw3ReUpdateLayout.TryReadBundled(app)?.Version != null || Mw3ReUpdateLayout.CanUseRuntimeUpdates(app))
+                throw new Exception("Unpinned metadata/runtime-version.txt was trusted.");
+
+            // Recognized pre-marker bundle via exact runtime.json SHA-256 mapping.
+            var runtimeSha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(runtimeJsonPath))).ToLowerInvariant();
+            var knownHashes = new Dictionary<string, Version>(StringComparer.OrdinalIgnoreCase) { [runtimeSha] = new Version(1, 0, 72) };
+            var recognized = Mw3ReUpdateLayout.TryReadBundled(app, knownHashes);
+            if (recognized?.Version != new Version(1, 0, 72) || !Mw3ReUpdateLayout.CanUseRuntimeUpdates(app, knownHashes))
+                throw new Exception("Recognized pre-marker MW3-RE bundle was not matched by exact runtime.json hash.");
+
+            // Pinned metadata/runtime-version.txt identifies the bundled version directly.
+            var marked = baseDescriptor.DeepClone().AsObject();
+            marked["dependencies"] = new JsonArray(Mw3ReUpdateLayout.RuntimeVersionMarker);
+            marked["files"]![Mw3ReUpdateLayout.RuntimeVersionMarker] = PinEntry(Mw3ReUpdateLayout.RuntimeVersionMarker);
+            File.WriteAllText(runtimeJsonPath, GameRunner.SerializeLaunchProfile(marked));
+            var versioned = Mw3ReUpdateLayout.TryReadBundled(app);
+            if (versioned?.Version != new Version(1, 0, 73) || !versioned.HasVersionMarker || !Mw3ReUpdateLayout.CanUseRuntimeUpdates(app))
+                throw new Exception("Pinned MW3-RE runtime version marker was not recognized.");
+
+            Console.WriteLine("MW3-RE update layout checks passed: strict version marker, recognized and unknown pre-marker bundles.");
+        }
+        finally { Directory.Delete(app, true); }
+    }
 
     private static void CheckLegacyProfileRouting(string root)
     {

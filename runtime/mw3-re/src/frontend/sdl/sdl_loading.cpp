@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdio>
 
+#include "gamez/znetwork/znet_session.h"
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -104,6 +106,8 @@ void LoadingDisplay::update(const platform::loading::Progress& progress) {
     set_ready_status("");
     return;
   }
+  // A dedicated server gives up a client that is silent for too long.
+  znet::answer_while_loading_dedicated_round();
   std::string status = progress.text;
   if (progress.percent >= 0) status += " (" + std::to_string(progress.percent) + "%)";
   set_ready_status(status);

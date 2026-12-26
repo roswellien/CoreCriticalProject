@@ -359,6 +359,8 @@ class ReleaseToolsTests(unittest.TestCase):
                 names = set(package.namelist())
                 manifest = json.loads(builder.MANIFEST.read_text())
                 self.assertEqual(names, set(manifest["files"]) | {"PACKAGE-CONTENTS.json"})
+                self.assertIn("games/mw3/mod-tools/studio_bridge.py", names)
+                self.assertIn("games/mw3/mod-tools/studio_bridge_mech.py", names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
                                      or name.endswith((".exe", ".dll", ".zbd", "game_assets_3d.json"))
                                      for name in names))

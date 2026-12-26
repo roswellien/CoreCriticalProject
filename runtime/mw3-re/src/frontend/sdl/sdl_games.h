@@ -76,13 +76,13 @@ std::string game_folder_in(const std::string& picked, u::Game g);
 // (its program can go in) and as this game's. One holding anything else without the marks is never written to.
 bool claim_game_folder(const std::string& dir, u::Game g, std::string* error);
 
-// A kit game's answer to `bin --status` (re-setup-kit's launcher contract: one JSON object, exit 0, nothing on
+// A kit game's answer to `bin --status` (re-kit's launcher contract: one JSON object, exit 0, nothing on
 // screen; MechWarrior 1 Rebuild first): false when it did not answer in time or its answer is not one.
 bool kit_status(const std::string& bin, rekit::Status* out, const std::vector<std::string>& more = {});  // more: after --status
 // A game's id in its --status ("mech3", "mech3-pm", ...), "" when the launcher knows none (b5: --with names them).
 const char* kit_id(upgrades::update::Game g);
 
-// A kit game's setup on the launcher's screens (its status says `setup`; re-setup-kit's rekit/sdl/setup_serve.h): runs
+// A kit game's setup on the launcher's screens (its status says `setup`; re-kit's rekit/sdl/setup_serve.h): runs
 // `bin --setup <args>` and follows its lines. `seconds` 0: as long as it takes. False: no answer (why in `out`'s
 // summary). A stopped one is told to stop and, after a wait, ended. `each` (optional) gets every line before the
 // answer, in order: --copies' rows (progress sees only the latest line of a read).

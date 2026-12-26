@@ -67,6 +67,77 @@ class ExamplePacks(unittest.TestCase):
                         json_schema_subset.find_violations(registry, hud_registry_schema), []
                     )
 
+    def test_pending_layout_example_matches_the_registry_version_2_schema(self) -> None:
+        # The pack checker reads registry version 1 only until HUD plan task 3 adds
+        # version 2, so this example sits in pending/ and is checked against the
+        # schemas directly. Task 3 moves it into valid/.
+        manifest_schema = read_json(SCHEMAS / "pack-manifest-v3.schema.json")
+        hud_binding_schema = {"$ref": "#/$defs/hud_visual", "$defs": manifest_schema["$defs"]}
+        registry_schema = read_json(SCHEMAS / "hud-registry-v2.schema.json")
+        folder = EXAMPLES / "pending" / "hud-named-layout"
+        manifest = read_json(folder / "pack.json")
+        self.assertEqual(json_schema_subset.find_violations(manifest, manifest_schema), [])
+        self.assertEqual(fill_file_table.build_file_table(folder, manifest["files"]),
+                         manifest["files"])
+        (binding,) = manifest["visuals"]
+        self.assertEqual(json_schema_subset.find_violations(binding, hud_binding_schema), [])
+        registry = read_json(folder / binding["files"]["registry"])
+        self.assertEqual(json_schema_subset.find_violations(registry, registry_schema), [])
+
+        self.assertTrue(registry["pieces"])
+        self.assertNotIn("artwork", registry)
+
+        base = EXAMPLES / "valid" / "hud-named-artwork"
+        artwork_entries = read_json(base / "ui/hud.json")["artwork"]
+        selected = [entry for entry in artwork_entries if entry["name"] == "heat/meter"]
+        self.assertEqual(len(selected), 1)
+
+        combined = dict(registry, artwork=selected)
+        self.assertEqual(json_schema_subset.find_violations(combined, registry_schema), [])
+
+        table = read_json(base / "pack.json")["files"]
+        image = selected[0]["image"]
+        self.assertEqual(table[image]["format"], "MW3H-v1")
+        self.assertEqual(fill_file_table.build_file_table(base, table)[image], table[image])
+
+    def test_registry_version_2_schema_rejects_what_it_can_express(self) -> None:
+        registry_schema = read_json(SCHEMAS / "hud-registry-v2.schema.json")
+
+        def violations(pieces: list[Any], **extra: Any) -> list[str]:
+            registry = {"schema_version": 2, "profile": "modular-hud-v1", "pieces": pieces}
+            registry.update(extra)
+            found = json_schema_subset.find_violations(registry, registry_schema)
+            return sorted({violation.keyword for violation in found})
+
+        self.assertEqual(violations([{"name": "heat", "offset": [640, -640]}]), [])
+        self.assertEqual(violations([{"name": "heat", "scale": 0.5}]), [])
+        self.assertEqual(violations([{"name": "heat", "scale": 2}]), [])
+        cases = [
+            ([{"name": "radar", "hide": True}], "enum"),  # reserved for a later version
+            ([{"name": "reticle", "scale": 1.5}], "enum"),
+            ([{"name": "heat", "hide": False}], "const"),
+            ([{"name": "heat", "offset": [641, 0]}], "maximum"),
+            ([{"name": "heat", "offset": [0, -641]}], "minimum"),
+            ([{"name": "heat", "offset": [1.5, 0]}], "type"),
+            ([{"name": "heat", "offset": [1]}], "minItems"),
+            ([{"name": "heat", "scale": 2.0625}], "maximum"),
+            ([{"name": "heat", "scale": 0.4375}], "minimum"),
+            ([{"name": "heat", "anchor_y": "center"}], "enum"),
+            ([{"name": "heat", "tint": "#C0FFD0"}], "pattern"),
+            ([{"name": "heat", "tint": "#c0ffd0\n"}], "pattern"),
+            ([{"name": "heat", "rotate": 90}], "additionalProperties"),
+            ([{"name": "heat", "hide": True}] * 9, "maxItems"),
+        ]
+        for pieces, keyword in cases:
+            with self.subTest(pieces=pieces[0], keyword=keyword):
+                self.assertIn(keyword, violations(pieces))
+        with self.subTest(field="elements"):
+            self.assertIn("additionalProperties",
+                          violations([{"name": "heat", "hide": True}], elements=[]))
+        with self.subTest(field="schema_version"):
+            self.assertIn("const",
+                          violations([{"name": "heat", "hide": True}], schema_version=1))
+
     def test_each_broken_pack_breaks_only_its_own_rule(self) -> None:
         for name, entry in self.expected["broken"].items():
             with self.subTest(pack=name):
@@ -97,6 +168,26 @@ class ExamplePacks(unittest.TestCase):
         report["sources"][1]["problems"][0]["severity"] = "fatal"
         keywords = [v.keyword for v in json_schema_subset.find_violations(report, schema)]
         self.assertEqual(keywords, ["enum"])
+
+    def test_piece_winner_states(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        item = dict(schema["$defs"]["hud"]["properties"]["pieces"]["items"])
+        item["$defs"] = schema["$defs"]
+        winner = {"pack_id": "abc", "binding": "game:mw3/ui/1"}
+        candidate = dict(winner, valid=True, selected=True, reason="available")
+        for state in ("inventory", "original", "native", "selected", "unsupported"):
+            with self.subTest(state=state):
+                row = {"key": "heat", "name": "hud/piece/heat", "state": state,
+                       "candidates": [candidate]}
+                self.assertEqual(json_schema_subset.find_violations(row, item), [])
+                violations = json_schema_subset.find_violations(dict(row, winner=winner), item)
+                expected = [] if state in ("selected", "unsupported") else ["enum"]
+                self.assertEqual([v.keyword for v in violations], expected)
+        with self.subTest(case="winner without candidates"):
+            row = {"key": "heat", "name": "hud/piece/heat", "state": "selected",
+                   "candidates": [], "winner": winner}
+            violations = json_schema_subset.find_violations(row, item)
+            self.assertEqual([v.keyword for v in violations], ["minItems"])
 
     def test_example_skin_lod_report_matches_its_schema_and_bindings(self) -> None:
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")

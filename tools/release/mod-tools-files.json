@@ -51,6 +51,7 @@
     "games/mw3/mod-tools/pack_builder.py",
     "games/mw3/mod-tools/pack_checker.py",
     "games/mw3/mod-tools/studio_bridge.py",
+    "games/mw3/mod-tools/studio_bridge_mech.py",
     "tools/packs/check_pack.py",
     "tools/packs/fill_file_table.py",
     "tools/packs/json_schema_subset.py",

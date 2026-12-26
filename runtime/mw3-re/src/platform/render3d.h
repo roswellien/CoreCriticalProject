@@ -11,6 +11,7 @@
 #include <utility>
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
+#include "platform/drawn_camera.h"
 
 namespace cc::geometry {
 class DetailSlot;  // ours (#1003): renderer/geometry/terrain_detail.hpp
@@ -46,10 +47,12 @@ struct FlareSpriteDiagnostic {
 };
 
 // Ours (#895): what an effect sprite is, for the Core Critical renderer's
-// missile exhaust. None for every other draw. BlastFire and BlastSmoke (#939)
-// are the modern big blast's particles: fire adds light, smoke is blended.
-// BlastSheet (#939): a frame of an explosion flipbook sheet, blended over the scene.
-enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet };
+// missile exhaust and (#997) world rain. None for every other draw. BlastFire and
+// BlastSmoke (#939) are the modern big blast's particles: fire adds light, smoke is
+// blended. BlastSheet (#939): a frame of an explosion flipbook sheet.
+enum class EffectSpriteKind : uint8_t {
+  None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet, Rain
+};
 struct EffectSprite {
   EffectSpriteKind kind = EffectSpriteKind::None;
   float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
@@ -92,6 +95,9 @@ struct DrawState {
   FlareSpriteDiagnostic flare_diagnostic{};
   EffectSprite effect_sprite{};  // ours (#895)
   DrawQueue queue = DrawQueue::Immediate;
+  // Ours (#107): positively identified static native terrain/scenery from the
+  // non-wrapped world partition walk. Moving/unknown/effect draws stay false.
+  bool static_scenery = false;
 };
 
 // A synchronous model-producer view, valid until end_model_draw(). Matrices use
@@ -113,6 +119,9 @@ struct ModelDrawContext {
   // model. Only drawn, never read by the simulation, so the GPU path may take
   // them even when the original models stay on the CPU path (legacy mode).
   bool draw_only_detail = false;
+  // Ours (#107): true only for ordinary rigid static terrain/scenery walked
+  // from non-wrapped world partition cells (never moving/animated/sky/fade).
+  bool static_scenery = false;
 };
 
 // Ours (#971): one native texture of the live cockpit, copied by value from
@@ -281,6 +290,12 @@ class Render3D {
   virtual void reset_producer_work() noexcept {}
   virtual void begin_gameplay_world() {}
   virtual void end_gameplay_world() {}
+  // Development-only camera sidecars; all original rendering stays synchronous.
+  virtual bool wants_drawn_camera() const { return false; }
+  virtual void begin_drawn_frame(std::uintptr_t, std::uint32_t) {}
+  virtual void capture_drawn_camera(const DrawnCamera&) {}
+  virtual void end_drawn_frame(bool = true) {}
+  virtual void reset_drawn_camera_history() {}
   virtual void capture_zoom_flare_depth(bool /*before_zoom*/, const ProducerRect&) {}
   virtual bool enhanced_campaign_lighting() const noexcept { return false; }
   // Typed mission-change callback from the native missions object. The
@@ -372,6 +387,53 @@ class Render3D {
   // and ready to draw as BlastSheet sprites (#939). Without them the modern
   // blast draws its own procedural puffs.
   virtual bool blast_sheets_ready() { return false; }
+  // Ours (#997): whether the game should draw the world rain (mech3/world_rain)
+  // in place of the original screen streaks. Off by default: other renderers
+  // see the original rain.
+  virtual bool wants_world_rain() const { return false; }
+  // The rain strength (0..1) the renderer's campaign table gives the mission
+  // now loaded; a positive value overrides the mission's own rain strength.
+  virtual float campaign_rain_intensity() const { return 0.0f; }
+  // The rain falling now (0..1)
+  // at the game's scaled clock in seconds, once per world render while the
+  // world rain is wanted; the renderer lets surfaces wet and dry from it.
+  virtual void world_rain_frame(float /*intensity*/, float /*seconds*/) {}
+  // The water on the cockpit glass this frame (mech3/world_rain's canopy
+  // field) in RGBA8. R and G locate the texel relative to the bead centre,
+  // B holds mist and trails, and A encodes the radius. The glass polygon the game
+  // queues afterwards (EffectSpriteKind::Rain, u kCanopyFieldU..+1) is drawn
+  // with it, refracting the scene drawn before it.
+  virtual void canopy_field(const uint8_t* /*rgba*/, int /*width*/, int /*height*/) {}
+  // Ours (#1148): small weather/motion/time/reset payload for GPU-simulated
+  // cockpit glass water. When wants_gpu_canopy_drops() is true, the game side
+  // sends only this payload instead of stepping, rasterizing or uploading
+  // CanopyField on the CPU.
+  struct CanopyUpdate {
+    float dt = 0.0f;           // seconds to advance this update (0 if no step due)
+    float intensity = 0.0f;    // rain hitting the glass (0..1; 0 under cover)
+    float forward = 0.0f;      // mech forward speed (m/s)
+    float turn = 0.0f;         // camera turn rate (rad/s, positive right)
+    float aspect = 2.4f;       // view width / height (sets field height)
+    uint32_t reset = 0;        // nonzero to clear drops and film (mission start / clock rewind)
+    uint32_t seed = 0x9e3779b9U;
+    uint32_t step_index = 0;   // monotonic step counter for deterministic per-step RNG
+  };
+  virtual bool wants_gpu_canopy_drops() const { return false; }
+  virtual void canopy_update(const CanopyUpdate& /*update*/) {}
+  // Whether the game should simulate and draw the cockpit glass water at all.
+  // Off by default and off unless the launch asks: when off, the canopy field
+  // is never stepped, rendered or uploaded and no glass polygon is queued.
+  virtual bool wants_canopy_drops() const { return false; }
+  // The camera of the view whose world rain is being queued: rows 0..2 of
+  // the world-to-view rotation (world axis k in view space is row k) then the
+  // eye in the world. The wet screen pass (mech3/world_rain kWetScreenU) uses
+  // it to find each pixel's place in the world.
+  virtual void world_rain_camera(const float /*rows_and_eye*/[12]) {}
+  // The lightning's light this frame (mech3/world_rain lightning_at): 0 none,
+  // up to about 1.5 at a near strike's peak, from `azimuth` and `elevation`
+  // in degrees (the sun's convention). The renderer lights the world, its
+  // shadows and the sky with it for that moment.
+  virtual void world_lightning(float /*flash*/, float /*azimuth*/, float /*elevation*/) {}
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {

@@ -31,7 +31,20 @@ closure and pinned planning defaults. The observation records the x86 compiler
 and linker identities and hashes; the helper must pass PE32 and x86 dependency
 checks before it is pinned beside `mw3.exe` in `runtime.json`.
 SDL3_sound's Zlib license is included under `licenses/sdl3-sound/`; the recipe
-hashes its selected SDK files and pins the staged DLL in `runtime.json`. It stops
+hashes its selected SDK files and pins the staged DLL in `runtime.json`.
+The recipe also requires `--explosion-resources` (an external directory outside
+Git containing `blast-sheets/*.mw3h` and `stock-effect-lights.bin`, verified
+against the reviewed pins and binary contracts in `explosion_resources.py`) and
+`--runtime-version` (an ASCII numeric game version such as `1.2.3`, pinned
+without a trailing newline in `metadata/runtime-version.txt`). It stages
+`resources/blast-sheets/*.mw3h`, `resources/stock-effect-lights.bin`,
+`resources/stock-headlights.bin` and `metadata/runtime-version.txt`, and
+declares `enhanced-explosions` v1 only when the complete bundle and opt-in
+support in both the selected source and built `mw3.exe` are verified. Both the
+full install (`NativePreviewIncluded`) and upgrade-only
+(`NativePreviewUpgradeOnly`) paths in `tools/mw3-remaster-launcher/installer.iss`
+use `recursesubdirs` over `NativePreview\*`, so they consume all pinned files
+under `resources/` and `metadata/`. It stops
 on missing prerequisites; it never downloads dependencies or installs, activates
 or runs the payload.
 The pinned witness records local pre/post observations, not authenticated source

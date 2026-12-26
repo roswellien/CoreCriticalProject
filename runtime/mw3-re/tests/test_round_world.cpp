@@ -1,0 +1,309 @@
+#include "server/round_world.h"
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "check.h"
+#include "gamez/zreader/zreader.h"
+#include "gamez/zsound/zsnd.h"
+#include "gamez/zutil/zutl_path.h"
+#include "mech3/mech.h"
+#include "mech3/mech_build.h"
+#include "mech3/mech_control.h"
+#include "mech3/mission_launch.h"
+#include "mech3/turret.h"
+#include "mech3/veh_basic_object.h"
+
+namespace {
+
+// Compare hook identities without calling a callback after its engine has gone.
+struct WorldHooks {
+  WorldHooks() {
+    mech3::set_veh_basic_hooks(nullptr);
+    mech3::tur::set_turret_hooks(nullptr);
+    vehicles = &mech3::veh_basic_hooks();
+    turrets = &mech3::tur::turret_hooks();
+  }
+
+  void check(bool loaded) const {
+    EXPECT((zsnd::state().queue != nullptr) == loaded);
+    EXPECT((zsnd::hooks().output != nullptr) == loaded);
+    EXPECT((zsnd::state().initialized != 0) == loaded);
+    if (!loaded) EXPECT(!zrdr::state().archives_created);
+    EXPECT((&mech3::veh_basic_hooks() != vehicles) == loaded);
+    EXPECT((&mech3::tur::turret_hooks() != turrets) == loaded);
+  }
+
+  mech3::VehBasicHooks* vehicles;
+  mech3::tur::TurretHooks* turrets;
+};
+
+struct MountGuard {
+  zutl::Mounts saved = zutl::mounts();
+  ~MountGuard() { zutl::mounts() = saved; }
+};
+
+bool have_local_mw3() {
+  std::error_code ec;
+  return std::filesystem::is_regular_file(std::filesystem::path(MW3_GAME_DIR) / "Mech3Msg.dll",
+                                          ec);
+}
+
+std::filesystem::path make_scratch_dir(const char* name) {
+  const std::filesystem::path dir = std::filesystem::path(MW3_TEST_TMP) / name;
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  return dir;
+}
+
+float distance_sq(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+  const float dx = a[0] - b[0];
+  const float dy = a[1] - b[1];
+  const float dz = a[2] - b[2];
+  return dx * dx + dy * dy + dz * dz;
+}
+
+}  // namespace
+
+TEST(round_world_rejects_invalid_roster_and_paths) {
+  MountGuard guard;
+  zutl::mounts() = zutl::Mounts{};
+  const std::filesystem::path fake_game = make_scratch_dir("rw_fake_game");
+  const std::filesystem::path scratch = make_scratch_dir("rw_invalid_scratch");
+
+  mw3server::RoundWorld world;
+
+  mw3server::RoundWorldConfig empty_roster;
+  empty_roster.game_dir = fake_game;
+  empty_roster.scratch_dir = scratch;
+  EXPECT(world.load(empty_roster) == mw3server::WorldResult::kInvalidRoster);
+  EXPECT(!world.is_loaded());
+
+  mw3server::RoundWorldConfig single_pilot = empty_roster;
+  single_pilot.pilot_ids = {1};
+  EXPECT(world.load(single_pilot) == mw3server::WorldResult::kInvalidRoster);
+
+  mw3server::RoundWorldConfig zero_pilot = empty_roster;
+  zero_pilot.pilot_ids = {0, 2};
+  EXPECT(world.load(zero_pilot) == mw3server::WorldResult::kInvalidRoster);
+
+  mw3server::RoundWorldConfig duplicate_pilots = empty_roster;
+  duplicate_pilots.pilot_ids = {42, 42};
+  EXPECT(world.load(duplicate_pilots) == mw3server::WorldResult::kInvalidRoster);
+
+  mw3server::RoundWorldConfig missing_game_dir;
+  missing_game_dir.game_dir = fake_game / "does_not_exist";
+  missing_game_dir.scratch_dir = scratch;
+  missing_game_dir.pilot_ids = {10, 20};
+  EXPECT(world.load(missing_game_dir) == mw3server::WorldResult::kInvalidGameDir);
+
+  mw3server::RoundWorldConfig scratch_same_as_game;
+  scratch_same_as_game.game_dir = fake_game;
+  scratch_same_as_game.scratch_dir = fake_game;
+  scratch_same_as_game.pilot_ids = {10, 20};
+  EXPECT(world.load(scratch_same_as_game) == mw3server::WorldResult::kInvalidScratchDir);
+
+  mw3server::RoundWorldConfig game_in_scratch = scratch_same_as_game;
+  game_in_scratch.scratch_dir = fake_game.parent_path();
+  EXPECT(world.load(game_in_scratch) == mw3server::WorldResult::kInvalidScratchDir);
+  EXPECT(!world.is_loaded());
+
+  mw3server::RoundWorldConfig scratch_in_fake_game;
+  scratch_in_fake_game.game_dir = fake_game;
+  scratch_in_fake_game.scratch_dir = fake_game / "nested_scratch";
+  scratch_in_fake_game.pilot_ids = {10, 20};
+  EXPECT(world.load(scratch_in_fake_game) == mw3server::WorldResult::kInvalidScratchDir);
+  {
+    std::error_code ec;
+    EXPECT(!std::filesystem::exists(fake_game / "nested_scratch", ec));
+  }
+
+#if defined(_WIN32)
+  {
+    std::string upper_game = fake_game.u8string();
+    for (char& ch : upper_game) {
+      if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    mw3server::RoundWorldConfig scratch_case_alias;
+    scratch_case_alias.game_dir = fake_game;
+    scratch_case_alias.scratch_dir = std::filesystem::u8path(upper_game) / "nested_case_scratch";
+    scratch_case_alias.pilot_ids = {10, 20};
+    EXPECT(world.load(scratch_case_alias) == mw3server::WorldResult::kInvalidScratchDir);
+    std::error_code ec;
+    EXPECT(!std::filesystem::exists(fake_game / "nested_case_scratch", ec));
+  }
+#endif
+
+  if (have_local_mw3()) {
+    mw3server::RoundWorldConfig scratch_in_game;
+    scratch_in_game.game_dir = MW3_GAME_DIR;
+    scratch_in_game.scratch_dir = std::filesystem::path(MW3_GAME_DIR) / "nested_scratch";
+    scratch_in_game.pilot_ids = {10, 20};
+    EXPECT(world.load(scratch_in_game) == mw3server::WorldResult::kInvalidScratchDir);
+  }
+
+  EXPECT(mech3::mechs_alive() == 0);
+  EXPECT(!zutl::exists("Mech3Msg.dll"));
+}
+
+TEST(round_world_fails_closed_on_missing_content) {
+  MountGuard guard;
+  zutl::mounts() = zutl::Mounts{};
+  const std::filesystem::path empty_game = make_scratch_dir("rw_missing_content_game");
+  const std::filesystem::path scratch = make_scratch_dir("rw_missing_content_scratch");
+
+  mw3server::RoundWorld world;
+  mw3server::RoundWorldConfig config;
+  config.game_dir = empty_game;
+  config.scratch_dir = scratch;
+  config.pilot_ids = {11, 22};
+
+  const mw3server::WorldResult result = world.load(config);
+  EXPECT(result == mw3server::WorldResult::kMissingContent);
+  EXPECT(!world.is_loaded());
+  EXPECT(world.pilots().empty());
+  EXPECT(!world.last_error().empty());
+  EXPECT(mech3::mechs_alive() == 0);
+  EXPECT(!zutl::exists("Mech3Msg.dll"));
+
+  // Missing and empty c1 reader files must also be rejected before engine init.
+  auto write_bytes = [](const std::filesystem::path& path, const char* data, size_t size) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (size > 0) out.write(data, static_cast<std::streamsize>(size));
+  };
+  write_bytes(empty_game / "Mech3Msg.dll", "stub", 4);
+  write_bytes(empty_game / "zbd" / "reader.zbd", "stub", 4);
+  write_bytes(empty_game / "zbd" / "c1" / "reader.zbd", "stub", 4);
+
+  EXPECT(world.load(config) == mw3server::WorldResult::kMissingContent);
+  EXPECT(!world.is_loaded());
+
+  write_bytes(empty_game / "zbd" / "c1" / "readermp1.zbd", "", 0);
+  EXPECT(world.load(config) == mw3server::WorldResult::kMissingContent);
+  EXPECT(!world.is_loaded());
+  EXPECT(mech3::mechs_alive() == 0);
+  EXPECT(!zutl::exists("Mech3Msg.dll"));
+}
+
+TEST(round_world_two_loads_and_unloads_same_process) {
+  WorldHooks hooks;
+  EXPECT(have_local_mw3());
+  if (!have_local_mw3()) return;
+
+  MountGuard guard;
+  zutl::mounts() = zutl::Mounts{};
+  EXPECT(!zutl::exists("Mech3Msg.dll"));
+
+  const uint32_t rosters[2][2] = {{101, 202}, {303, 404}};
+  const char* scratch_names[2] = {"rw_load_one", "rw_load_two"};
+
+  for (int run = 0; run < 2; ++run) {
+    mw3server::RoundWorld world;
+    mw3server::RoundWorldConfig config;
+    config.game_dir = MW3_GAME_DIR;
+    config.scratch_dir = make_scratch_dir(scratch_names[run]);
+    config.pilot_ids = {rosters[run][0], rosters[run][1]};
+
+    const mw3server::WorldResult result = world.load(config);
+    EXPECT(result == mw3server::WorldResult::kOk);
+    hooks.check(true);
+    EXPECT(world.is_loaded());
+    EXPECT(world.pilots().size() == 2);
+
+    if (world.pilots().size() == 2) {
+      const mw3server::SpawnedPilot& first = world.pilots()[0];
+      const mw3server::SpawnedPilot& second = world.pilots()[1];
+
+      EXPECT(first.pilot_id == rosters[run][0]);
+      EXPECT(second.pilot_id == rosters[run][1]);
+      EXPECT(first.mech != nullptr && second.mech != nullptr);
+      EXPECT(first.mech != second.mech);
+
+      if (first.mech && second.mech) {
+        EXPECT(first.mech->active && first.mech->collides && !first.mech->remote);
+        EXPECT(second.mech->active && second.mech->collides && !second.mech->remote);
+        EXPECT(first.mech->controls != nullptr && second.mech->controls != nullptr);
+        EXPECT(first.mech->controls != second.mech->controls);
+        EXPECT(dynamic_cast<mech3::AiControls*>(first.mech->controls) == nullptr);
+        EXPECT(dynamic_cast<mech3::AiControls*>(second.mech->controls) == nullptr);
+        EXPECT(dynamic_cast<mech3::PlayerControls*>(first.mech->controls) == nullptr);
+        EXPECT(dynamic_cast<mech3::PlayerControls*>(second.mech->controls) == nullptr);
+
+        // Verify stock FFA opponent team/allies/enemies masks on both mechs.
+        EXPECT(first.mech->team == 1u);
+        EXPECT(first.mech->allies == 1u);
+        EXPECT(first.mech->enemies == ~1u);
+        EXPECT(second.mech->team == 2u);
+        EXPECT(second.mech->allies == 2u);
+        EXPECT(second.mech->enemies == ~2u);
+        EXPECT((first.mech->enemies & second.mech->team) != 0u);
+        EXPECT((second.mech->enemies & first.mech->team) != 0u);
+        EXPECT((first.mech->allies & second.mech->team) == 0u);
+        EXPECT((second.mech->allies & first.mech->team) == 0u);
+      }
+
+      EXPECT(distance_sq(first.spawn_position, second.spawn_position) > 1.0f);
+      EXPECT(mech3::world().mission_player == nullptr);
+      EXPECT(mech3::world().player == nullptr);
+      EXPECT(mech3::launched_mech() == nullptr);
+      EXPECT(mech3::mechs_alive() == 2);
+      EXPECT(zutl::exists("Mech3Msg.dll"));
+
+      std::printf(
+          "  round_world run %d: pilot %u at (%.2f, %.2f, %.2f) yaw=%.2f; "
+          "pilot %u at (%.2f, %.2f, %.2f) yaw=%.2f\n",
+          run, static_cast<unsigned>(first.pilot_id), first.spawn_position[0],
+          first.spawn_position[1], first.spawn_position[2], first.spawn_yaw,
+          static_cast<unsigned>(second.pilot_id), second.spawn_position[0],
+          second.spawn_position[1], second.spawn_position[2], second.spawn_yaw);
+    }
+
+    world.unload();
+    EXPECT(!world.is_loaded());
+    EXPECT(world.pilots().empty());
+    hooks.check(false);
+    EXPECT(mech3::mechs_alive() == 0);
+    EXPECT(!zutl::exists("Mech3Msg.dll"));
+  }
+}
+
+TEST(round_world_failure_after_first_spawn_cleans_up) {
+  WorldHooks hooks;
+  EXPECT(have_local_mw3());
+  if (!have_local_mw3()) return;
+
+  MountGuard guard;
+  zutl::mounts() = zutl::Mounts{};
+  EXPECT(!zutl::exists("Mech3Msg.dll"));
+
+  bool hook_called = false;
+  int32_t mechs_at_hook = -1;
+
+  mw3server::RoundWorld world;
+  mw3server::RoundWorldConfig config;
+  config.game_dir = MW3_GAME_DIR;
+  config.scratch_dir = make_scratch_dir("rw_fail_after_first_spawn");
+  config.pilot_ids = {501, 502};
+  config.after_first_spawn_hook = [&] {
+    hooks.check(true);
+    hook_called = true;
+    mechs_at_hook = mech3::mechs_alive();
+    return false;
+  };
+
+  const mw3server::WorldResult result = world.load(config);
+  EXPECT(result == mw3server::WorldResult::kMechSpawnFailed);
+  EXPECT(hook_called);
+  EXPECT(mechs_at_hook == 1);
+  EXPECT(!world.is_loaded());
+  EXPECT(world.pilots().empty());
+  hooks.check(false);
+  EXPECT(mech3::mechs_alive() == 0);
+  EXPECT(!zutl::exists("Mech3Msg.dll"));
+}

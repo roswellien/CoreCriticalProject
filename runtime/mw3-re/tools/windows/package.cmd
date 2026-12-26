@@ -145,7 +145,7 @@ mkdir "%DIST%\licenses\rmlui"
 copy /y third_party\rmlui\LICENSE.txt "%DIST%\licenses\rmlui\" >nul || exit /b 1
 copy /y third_party\rmlui\Include\RmlUi\Core\Containers\LICENSE.txt "%DIST%\licenses\rmlui\LICENSE-containers.txt" >nul || exit /b 1
 mkdir "%DIST%\licenses\miniz"
-copy /y extern\re-setup-kit\third_party\miniz\LICENSE "%DIST%\licenses\miniz\" >nul || exit /b 1
+copy /y extern\re-kit\third_party\miniz\LICENSE "%DIST%\licenses\miniz\" >nul || exit /b 1
 
 rem Every DLL the programs load is in the folder or part of Windows; no game file is.
 set PMCHECK=
@@ -157,7 +157,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\windows\check_dist.ps1
 
 rem The record of the folder's files for the in-game menu's CHECK MY FILES (the kit's files_manifest.ps1: no Python
 rem here), before the zip and the setup are made from it; the setup's own uninstaller is not in it.
-powershell -NoProfile -ExecutionPolicy Bypass -File extern\re-setup-kit\tools\files_manifest.ps1 "%DIST%" || exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File extern\re-kit\tools\files_manifest.ps1 "%DIST%" || exit /b 1
 if not defined MW3_PKG_LAUNCHER_ONLY findstr /l /c:"  setup-kit-settings.json" "%DIST%\rebuild-files.sha256" >nul || (echo the record does not list setup-kit-settings.json & exit /b 1)
 if not defined MW3_PKG_LAUNCHER_ONLY findstr /l /c:"  badge_mw3.png" "%DIST%\rebuild-files.sha256" >nul || (echo the record does not list badge_mw3.png & exit /b 1)
 tar -a -c -f "build-win\dist\%NAME%.zip" -C build-win\dist "%NAME%" || exit /b 1

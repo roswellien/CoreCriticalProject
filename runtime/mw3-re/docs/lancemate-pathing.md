@@ -112,9 +112,11 @@ that, the exe's follow for 10 s (as W17's give-up).
 - Ground query 2.7 to 2.8 us, a 25 m segment query 4.5 to 6.8 us (this
   Mac, 20000 each).
 - A tile: 4096 cells x (1 ground probe + 4 segments) = about 120 ms. Built
-  across frames: at most 2 ms of building a frame (about 70 cells), so a
-  tile in about 60 frames (2 s at 30 fps); the lancemate keeps the exe's
-  walk (and W17/W27) meanwhile. c1m2's area (2.1 x 1.4 km) is about 45
+  across updates, 768 places an update (once a step under the fixed clock,
+  once a frame without it, as before): on c3m1 about 2.0 ms an update on
+  average, 4.9 ms at worst (BT-51), so a tile in about 11 updates and a batch
+  of 9 in about 3.1 s of game time under the clock; the lancemate keeps the
+  exe's walk (and W17/W27) meanwhile. c1m2's area (2.1 x 1.4 km) is about 45
   tiles, 5 s of building in all if every one is needed, in practice the
   few along the lance's way.
 - Memory: a cell is 4 bytes (height as a 16-bit value, flags, clearance):
@@ -279,9 +281,9 @@ z -1390..-1354, y -88.5 joins nothing at mission start (333 cells), and its
 pieces move in play by triggers these tests do not fire. The grid sees the strip
 and the world watch rebuilds on a move (unit tested on a door), but a lancemate
 following the player up onto it is for a playtest. Cost in a Release build: the
-worst search in these runs 16.8 ms, the median under 3 ms; building 768 places a
-frame about 2 ms (a tile in 11 frames; by work, not time, so a mission plays the
-same each run); the 9 tiles at the start 0.2 to 0.45 s, now promised (below). A failed search over the
+worst search in these runs 16.8 ms, the median under 3 ms; building 768 places an
+update about 2 ms on average, 4.9 ms at worst on c3m1 (a tile in 11 updates, a step under the fixed clock and a
+frame without it; by work, not time, so a mission plays the same each run); the 9 tiles at the start 0.2 to 0.45 s, now promised (below). A failed search over the
 widest window would cost 344 ms at once in Release, so a search runs over frames
 (`PathSearch`, 3000 cells a frame shared by all pilots): the same one has a worst
 frame of 4.0 ms over 99 frames, and backs off 5 to 60 s when it finds none.

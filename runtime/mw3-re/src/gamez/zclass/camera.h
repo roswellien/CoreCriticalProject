@@ -169,6 +169,10 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
 // its light (first hit, kind 0x40000 left out) meets something.
 int camera_draw_flares(Camera* camera, int32_t from);
 int render_world(Node* camera_node, int32_t after);  // 0x004f7030 ECX camera node, EDX
+// Ours (#997): the camera whose world render is running the puffer step
+// (WorldRenderHooks::puffers), null outside it. Read only, so effects drawn
+// there can tell the player's own view from the zoom window's.
+Node* puffer_step_camera();
 
 // Ours (#485, docs/fixed-step.md): the part of render_world's set-up that the
 // simulation reads afterward, without drawing: the camera's matrices and world

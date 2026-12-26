@@ -14,7 +14,7 @@
 namespace zutl_zip {
 
 // Raw deflate, ZIP's CRC-32 and the ZIP reader live in the shared setup kit since 2026-11-21
-// (extern/re-setup-kit, rekit/zip.h); the port's names kept.
+// (extern/re-kit, rekit/zip.h); the port's names kept.
 using rekit::inflate_raw;
 using rekit::Zip;
 using rekit::zip_crc;

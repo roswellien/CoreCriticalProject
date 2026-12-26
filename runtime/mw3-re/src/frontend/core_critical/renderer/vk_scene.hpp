@@ -24,6 +24,11 @@
 #define VK_NO_PROTOTYPES
 #include "buffer_reserve.hpp"
 #include "camera_history.hpp"
+#include "drawn_camera_frame.hpp"
+#include "temporal_dump.hpp"
+#include "temporal_inputs.hpp"
+#include "temporal_mask_frag.h"
+#include "temporal_motion_comp.h"
 #include "d3d_scene_frag.h"
 #include "soft_scene_frag.h"
 #include "d3d_scene_vert.h"
@@ -46,6 +51,9 @@
 #include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "canopy_film_comp.h"
+#include "canopy_sim_comp.h"
+#include "canopy_render_comp.h"
 #include "test_gpu_hang_comp.h"
 #include "prepared_skinning_check_comp.h"
 #include "menu_ripple_frag.h"
@@ -76,7 +84,6 @@
 #include "texture_staging.hpp"
 #include "tiled_light_stage.inc"
 #include "world_binding.hpp"
-#include "world_coverage_frag.h"
 #include "world_fast_binding.hpp"
 #include "world_scene_vert.h"
 #include "vk_frame_trace.hpp"
@@ -277,6 +284,8 @@ struct Draw {
   std::shared_ptr<const std::vector<std::array<float, 4>>> raw_fog{};
   unsigned char sky{};
   std::shared_ptr<const mw34::sun::Tl> sky_view{};
+  // Left empty by the native producer. Keep the slot so the off path retains
+  // its existing Draw size, packet byte accounting and staging boundaries.
   std::shared_ptr<const mw34::temporal::Snapshot> camera_view{};
   unsigned detail_role{};
   bool native_sky{};
@@ -302,13 +311,22 @@ struct Draw {
   // just before this draw, so its shader can show the world bent through the
   // water on the glass.
   bool scene_color{};
+  // Ours (#1148): bind the GPU-simulated canopy water field texture at set 0
+  // binding 0 instead of a CPU-uploaded texture slot.
+  bool canopy_glass{};
   // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
   // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
   // wetness, puddles and rain clock it draws with.
   bool wet_pass{};
-  // The effects reflection pass: the scene colour is copied again just
-  // before it (after every effect), into the second copy.
+  // Ours (#1074): what this world TL sprite contributes to the isolated wet
+  // effects reflection source mask (None, Light, or Fire).
+  mw34::world_rain::EffectsReflectionSource effects_reflection_source{
+      mw34::world_rain::EffectsReflectionSource::None};
+  // The effects reflection pass: replays eligible effects into effectsColor
+  // and adds their reflections over the wet surfaces.
   bool effects_color{};
+  // Ours (#107): positively identified static native terrain/scenery.
+  bool static_scenery{};
   std::array<float, 12> wet_camera{};
   std::array<float, 4> wet_state{};
 };
@@ -343,6 +361,8 @@ struct Scene {
   float world_rain_clock{};
   // The lightning's light: flash (0 none), azimuth and elevation in degrees.
   std::array<float, 3> lightning{};
+  // Ours (#1148): immutable cockpit canopy droplet update for GPU compute.
+  mw34::world_rain::CanopySceneUpdate canopy_update{};
   // Private authored-fixture capture. Mode 1 packs the actual fragment UV in
   // four raw bytes; production guest color remains the ordinary RGB565 copy.
   unsigned pom_diagnostic_mode{};
@@ -438,6 +458,12 @@ public:
           "Vulkan surface creation and destruction must have one owner");
     if (surface_source.create && surface_source.extensions.empty())
       throw std::runtime_error("Vulkan surface requires instance extensions");
+    if (bridge_config.temporal_jitter && !bridge_config.temporal_inputs)
+      throw std::runtime_error(
+          "MW34_TEMPORAL_JITTER requires MW34_TEMPORAL_INPUTS");
+    if (!bridge_config.temporal_dump_frames.empty() && !bridge_config.temporal_inputs)
+      throw std::runtime_error(
+          "MW34_TEMPORAL_DUMP requires MW34_TEMPORAL_INPUTS");
     if ((quality.samples_x != 1 && quality.samples_x != 2) ||
         (quality.samples_y != 1 && quality.samples_y != 2) ||
         (quality.samples_x == 1 && quality.samples_y != 1) ||
@@ -468,20 +494,44 @@ public:
     return swapchain && swapchain_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
   }
   mw34::temporal::History camera_history;
-  void invalidate_camera_history(mw34::temporal::Reset reason) {
-    if (bridge_config.temporal_inputs)
-      camera_history.invalidate(reason);
+  bool temporal_world_written_{};
+  void discard_drawn_camera_frame() {
+    camera_history.discard();
+    reset_temporal_jitter();
+    temporal_world_open_ = false;
+    temporal_world_written_ = false;
+    temporal_depth_captured_this_frame_ = false;
+    temporal_mask_initialized_this_frame_ = false;
   }
-  void complete_camera_history(std::uint64_t frame, unsigned target,
+  auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
+  void (*temporal_dispatch_probe_for_test)(){};
+  void invalidate_camera_history(mw34::temporal::Reset reason) {
+    if (bridge_config.temporal_inputs) {
+      camera_history.invalidate(reason);
+      reset_temporal_jitter();
+      if (reason == mw34::temporal::Reset::transition) {
+        temporal_world_written_ = false;
+        temporal_depth_captured_this_frame_ = false;
+        temporal_mask_initialized_this_frame_ = false;
+      }
+    }
+  }
+  void complete_camera_history(std::uint64_t frame, std::uintptr_t target,
                                const char *admission = "none") {
     if (!bridge_config.temporal_inputs)
       return;
     camera_history.complete(frame, target);
+    log_camera_history(frame, admission);
+  }
+  void log_camera_history(std::uint64_t frame, const char *admission) {
     unsigned valid = 0, mode_mask = 0;
     for (const auto &[view, pair] : camera_history.pairs()) {
       valid += pair.valid();
-      if (pair.current && pair.current->mode < 32)
-        mode_mask |= 1U << pair.current->mode;
+      if (pair.current) {
+        const unsigned camera_mode = pair.current->mode & 0xffffU;
+        if (camera_mode < 32)
+          mode_mask |= 1U << camera_mode;
+      }
     }
     MW3_LOG(I,
                  "Camera history frame=%llu views=%zu pairs=%u mode_mask=%x "
@@ -490,6 +540,95 @@ public:
                  valid, mode_mask,
                  mw34::temporal::name(camera_history.last_reset()), admission,
                  camera_history.disagreement());
+    // The line above is repeat-limited, so a reset or a zoom view appearing
+    // mid-mission may not show. Report every change of state, unthrottled, so
+    // a live run shows where history broke and where it recovered.
+    const CameraHistoryLogState state{camera_history.pairs().size(), valid,
+                                      camera_history.last_reset()};
+    if (state != last_camera_history_log_) {
+      ::sdlfe::log::line(::sdlfe::log::Level::info,
+                         "Camera history change frame=%llu views=%zu pairs=%u reset=%s\n",
+                         (unsigned long long)frame, state.views, state.valid_pairs,
+                         mw34::temporal::name(state.reset));
+      last_camera_history_log_ = state;
+    }
+  }
+  struct CameraHistoryLogState {
+    std::size_t views{};
+    unsigned valid_pairs{};
+    mw34::temporal::Reset reset{mw34::temporal::Reset::first};
+    bool operator==(const CameraHistoryLogState &) const = default;
+  };
+  CameraHistoryLogState last_camera_history_log_{};
+  struct TemporalJitterLogState {
+    bool observed{false};
+    bool enabled{false};
+    std::uint32_t phase_count{0};
+    bool operator==(const TemporalJitterLogState &) const = default;
+  };
+  TemporalJitterLogState last_temporal_jitter_log_{};
+  void log_temporal_jitter_state(std::uint64_t frame) {
+    const bool jitter_on = bridge_config.temporal_jitter;
+    std::uint32_t phase_count = 0;
+    if (jitter_on) {
+      const auto internal = internal_world_extent();
+      const auto output = output_world_extent();
+      phase_count = mw34::temporal::jitter_phase_count(internal.width, output.width);
+    }
+    const TemporalJitterLogState state{true, jitter_on, phase_count};
+    if (state != last_temporal_jitter_log_) {
+      ::sdlfe::log::line(
+          ::sdlfe::log::Level::info,
+          "Temporal jitter state frame=%llu enabled=%s phase_count=%u\n",
+          (unsigned long long)frame, jitter_on ? "on" : "off", phase_count);
+      last_temporal_jitter_log_ = state;
+    }
+  }
+  void complete_drawn_camera_frame(const mw34::temporal::DrawnFrame::Packet& packet) {
+    if (!bridge_config.temporal_inputs) return;
+    // World rendering can still own the swapped reduced attachments at this
+    // boundary. History describes the output identity regardless of that phase.
+    const auto target = (std::uintptr_t)(reduced_world_active ? worldColor.image : colorImage.image);
+    const auto attachment = (std::uintptr_t)(reduced_world_active ? worldDepth.image : depthImage.image);
+    const auto samples = sample_grid();
+    // rw/rh include SSAA samples; output pixels are the resolved extent.
+    const unsigned output_width = (reduced_world_active ? alternate_width : rw) / samples.x;
+    const unsigned output_height = (reduced_world_active ? alternate_height : rh) / samples.y;
+    unsigned internal_width = rw;
+    unsigned internal_height = rh;
+    if (worldColor.image && !reduced_world_active) {
+      internal_width = alternate_width;
+      internal_height = alternate_height;
+    }
+    const auto applied_jitter = current_applied_temporal_jitter();
+    // Dispatch and diagnostic IO can fail after pair construction. Keep the
+    // drawn-frame clock transactional with the producer, which commits on return.
+    auto saved_history = camera_history;
+    const auto saved_log = last_camera_history_log_;
+    const auto saved_jitter_log = last_temporal_jitter_log_;
+    try {
+      mw34::temporal::observe_packet(camera_history, packet, target, attachment,
+          {width, height, output_width, output_height, internal_width, internal_height},
+          applied_jitter);
+      // One completion after the whole blended draw, independent of scene,
+      // packet and local-light batching. No native memory is read here.
+      camera_history.complete(packet.frame, target);
+      if (temporal_dispatch_probe_for_test) temporal_dispatch_probe_for_test();
+      dispatch_temporal_motion();
+      dump_temporal_frame_if_requested(packet.frame);
+      log_camera_history(packet.frame, "drawn-frame");
+      log_temporal_jitter_state(packet.frame);
+    } catch (...) {
+      camera_history = std::move(saved_history);
+      last_camera_history_log_ = saved_log;
+      last_temporal_jitter_log_ = saved_jitter_log;
+      throw;
+    }
+    advance_temporal_jitter_after_frame();
+    temporal_world_open_ = false;
+    temporal_world_written_ = false;
+    temporal_depth_captured_this_frame_ = false;
+    temporal_mask_initialized_this_frame_ = false;
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
       combined_draws{};
@@ -1547,9 +1686,15 @@ public:
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
   enum class WorldPromotionReason { world_phase, other };
-  void begin_gameplay_world() {
+  void begin_gameplay_world(bool temporal_active = false) {
     world_start_target_allocs_ = target_allocation_count_;
     zoom_captured_this_frame_ = false;
+    if (bridge_config.temporal_inputs) {
+      // Photo rendering has a world boundary but no drawn-camera frame.
+      temporal_world_open_ = temporal_active;
+      temporal_depth_captured_this_frame_ = false;
+      temporal_mask_initialized_this_frame_ = false;
+    }
     if (world_scale_percent() < 100)
       reduced_world_phase_ = ReducedWorldPhase::world;
     if (!bridge_config.lens_flare)
@@ -1564,11 +1709,16 @@ public:
       ++zoom_close_transitions_;
       log_zoom_vram_stats("zoom_close");
     }
+    if (bridge_config.temporal_inputs && temporal_world_open_) {
+      // Capture internal-resolution world depth before P1 promotion swaps
+      // targets and before 2D HUD draws overwrite output depth at 100% scale.
+      capture_temporal_depth();
+      temporal_world_open_ = false;
+    }
     if (reduced_world_phase_ == ReducedWorldPhase::world) {
       // An early promotion can leave FXAA pending on the output pair.
       // Flare-on FXAA stays with the gameplay phase transition below.
-      if (!legacy_world_reconstruction_for_test_)
-        finish_world(WorldPromotionReason::world_phase);
+      finish_world(WorldPromotionReason::world_phase);
       reduced_world_phase_ = ReducedWorldPhase::after;
     }
     if (gameplay_phase_ != GameplayPhase::world)
@@ -1577,6 +1727,7 @@ public:
     finish_world();
   }
   void reset_gameplay_world() noexcept {
+    temporal_world_open_ = false;
     // A discarded 100% frame leaves its partly drawn output in place. Use the
     // ordinary promotion to do the same at reduced scale, with no separate
     // layout handling to get wrong when end_gameplay_world was never reached.
@@ -1870,7 +2021,9 @@ public:
       mission_heap_budget_active_ = false;
   }
   void release_prepared_mission_targets() noexcept {
-    if (speculative_mission_targets_ || retained_mission_targets_) {
+    const bool has_canopy_state =
+        canopy_field_tex_.image != VK_NULL_HANDLE || canopy_drops_a_.buffer != VK_NULL_HANDLE;
+    if (speculative_mission_targets_ || retained_mission_targets_ || has_canopy_state) {
       if (device)
         (void)vk_trace_.wait_device_idle(trace::WaitKind::DeviceWaitIdleTargetResize,
                                          [&] { return f.vkDeviceWaitIdle(device); });
@@ -1882,6 +2035,8 @@ public:
         destroy_target_set(*retained_mission_targets_);
         retained_mission_targets_.reset();
       }
+      if (has_canopy_state)
+        destroy_canopy_state();
     }
     if (!active_mission_targets_)
       mission_heap_budget_active_ = false;
@@ -1938,6 +2093,55 @@ public:
       }
     }
   }
+  std::array<std::uint64_t, 64> hud_keys_;
+  std::uint32_t hud_count_ = 0;
+  std::uint64_t hud_id_ = 0;
+  bool hud_protected(std::uint64_t key) const noexcept {
+    for (std::uint32_t i = 0; i < hud_count_; ++i) {
+      if (hud_keys_[i] == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void retire_hud(std::uint64_t id) {
+    if (id == 0 || id != hud_id_) {
+      return;
+    }
+    settle();
+    hud_id_ = 0;
+    hud_count_ = 0;
+  }
+
+  bool reserve_hud(std::uint64_t id, const std::vector<TextureRef> &references) noexcept {
+    if (preload_active_ || id == 0 || hud_id_ != 0 || references.empty() ||
+        references.size() > hud_keys_.size() || !texUpload.buffer || !texUpload.mapped) {
+      return false;
+    }
+    VkDeviceSize remaining = texUpload.size;
+    for (const auto &r : references) {
+      if (!r.width || !r.height || r.width > remaining / 4 / r.height) {
+        return false;
+      }
+      remaining -= VkDeviceSize(r.width) * r.height * 4;
+      if (textures_awaiting_pixels_.count(r.key) || texture_retry_at_.count(r.key)) {
+        return false;
+      }
+      auto it = textures.find(r.key);
+      if (it == textures.end() || !it->second.image || it->second.width != r.width ||
+          it->second.height != r.height || it->second.pack != mw34::texture_staging::Pack16::none) {
+        return false;
+      }
+    }
+    hud_id_ = id;
+    hud_count_ = 0;
+    for (const auto &r : references) {
+      hud_keys_[hud_count_++] = r.key;
+    }
+    return true;
+  }
+
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       cc_mw3_re::frame_trace::ScopedEvent canvas_trace(
           cc_mw3_re::frame_trace::EventKind::Scope, false,
@@ -2061,7 +2265,7 @@ public:
   // Failed DXGI/WSI presents and world-target destruction discard that pending work.
   std::uint64_t reduced_world_frames{};
   std::uint64_t reduced_world_scenes{}, world_promotions{}, world_phase_promotions{},
-      other_promotions{}, coverage_scenes{}, coverage_draws{};
+      other_promotions{};
   // Times a set of range backdrop images was destroyed, by a target resize or teardown.
   // It must not grow from frame to frame while the target sizes stay the same.
   std::uint64_t range_backdrop_releases{};
@@ -2438,7 +2642,7 @@ public:
         // normal frame initialization. Partial/interleaved fills are
         // unsupported temporal writes and poison this frame.
         bool initial_clear =
-            !camera_history.pending() && s.draws.empty() && !s.clears.empty();
+            !temporal_world_written_ && s.draws.empty() && !s.clears.empty();
         for (const auto &clear : s.clears) {
           initial_clear &=
               clear.flags && !(clear.flags & ~3U) && clear.rects.size() == 1;
@@ -2453,40 +2657,16 @@ public:
         if (!initial_clear)
           camera_history.invalidate(mw34::temporal::Reset::external_write);
       }
-      // Observe only this original submission. Internal shading/coverage
-      // replays never pass through this entry point.
-      for (const auto &draw : s.draws) {
-        // P2 history belongs to admitted static scenery. Cockpit/effect
-        // projections sharing a camera address are not that world view.
-        if (!draw.camera_view || !draw.model || !draw.model->world)
-          continue;
-        if (draw.camera_view->projection != draw.model->projection) {
-          camera_history.invalidate(mw34::temporal::Reset::invalid);
-          continue;
-        }
-        auto snapshot =
-            std::make_shared<mw34::temporal::Snapshot>(*draw.camera_view);
-        const unsigned output_width =
-            reduced_world_active ? alternate_width : rw;
-        const unsigned output_height =
-            reduced_world_active ? alternate_height : rh;
-        const unsigned world_width =
-            worldColor.image ? (reduced_world_active ? rw : alternate_width)
-                             : rw;
-        const unsigned world_height =
-            worldColor.image ? (reduced_world_active ? rh : alternate_height)
-                             : rh;
-        snapshot->sizes = {s.width,       s.height,    output_width,
-                           output_height, world_width, world_height};
-        camera_history.observe(std::move(snapshot));
-      }
+      // Camera samples arrive in a separate owned frame packet. Per-draw
+      // observation cannot distinguish a blended frame from its many scenes.
+      for (const auto& draw : s.draws)
+        temporal_world_written_ |= draw.producer_view.present &&
+            (draw.producer_view.purpose == ::platform::ProducerPurpose::MainWorld ||
+             draw.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom);
     }
     apply_atmosphere(s, lighting_settings);
     capture_range_backdrops(s, upload_in, readback_out);
-    if (can_reconstruct_world(s, upload_in, readback_out))
-      render_reconstructed_world(s);
-    else
-      render_scene(s, upload_in, readback_out);
+    render_scene(s, upload_in, readback_out);
     // With MW3_CC_RESOURCE_TIMING=1, the texture memory line every 3 s of play (#518).
     if (texture_memory_report_gate_.should_report(gpu_resource_timing_.enabled,
                                                   std::chrono::steady_clock::now(),
@@ -2496,7 +2676,6 @@ public:
 
 private:
   bool frame_has_reduced_world{};
-  bool legacy_world_reconstruction_for_test_ = false;
   void count_reduced_world_frame() {
     if (frame_has_reduced_world) {
       ++reduced_world_frames;
@@ -2509,35 +2688,8 @@ private:
       init();
     if (needs_target_update(s.width, s.height, s.frontend_canvas))
       target(s.width, s.height, s.frontend_canvas);
-    const bool select_scene_target = !recording_backdrop && worldColor.image &&
-        reconstruction_stage == ReconstructionStage::normal;
-    if (select_scene_target && legacy_world_reconstruction_for_test_) {
-      // A depth-only frame may retain full-resolution HUD color. Reduce
-      // only when a full color clear replaces every retained pixel.
-      const auto cleared = leading_full_clear(s);
-      if (gameplay_phase_ == GameplayPhase::implicit &&
-          !s.hud && !reduced_world_active && !s.draws.empty() &&
-          fxaa_enabled() && !retained_color_warning) {
-        MW3_LOG(
-            I,
-            "World resolution: non-reconstructed submissions retain output "
-            "resolution; "
-            "world FXAA applies separately to reconstructed opaque batches\n");
-        retained_color_warning = true;
-      }
-      const bool restart = !s.hud && !s.frontend_canvas && (cleared & 1);
-      if (restart)
-        quality_world_dirty = false;
-      // An imported guest image can contain UI or software-rendered
-      // pixels. Preserve its full output resolution unless this same
-      // submission proves a complete color replacement with a clear.
-      if (s.hud || s.guest_surface_write || readback_out || s.frontend_canvas ||
-          (upload_in && !restart))
-        select_world_target(false, false, WorldPromotionReason::other);
-      else if (restart)
-        select_world_target(true, upload_in, WorldPromotionReason::other);
-      settle();
-    } else if (select_scene_target) {
+    const bool select_scene_target = !recording_backdrop && worldColor.image;
+    if (select_scene_target) {
       const bool inside_gameplay_world = reduced_world_phase_ == ReducedWorldPhase::world;
       const bool must_use_output_target =
           !inside_gameplay_world || s.guest_surface_write || readback_out || s.frontend_canvas;
@@ -2768,21 +2920,7 @@ private:
     const ShadowFrame *shadowFrame = &localShadowFrame;
     mw34::effects::Uniform localFixtureLights{};
     const mw34::effects::Uniform *fixtureLights = &localFixtureLights;
-    if (world_scene_prepared) {
-      if (!world_shadow_scene)
-        throw std::runtime_error(
-            "Reconstructed scene is missing its shadow source");
-      if (!world_shadow_inputs_ready) {
-        world_shadow_frame = prepare_shadow(*world_shadow_scene, environment);
-        // Batching owns the captured vertices and texture references while the
-        // source scene retains every draw needed to prepare shared shadow maps.
-        world_fixture_lights =
-            prepare_fixture_shadows(*world_shadow_scene, bound, s.textures, s.vertices);
-        world_shadow_inputs_ready = true;
-      }
-      shadowFrame = &world_shadow_frame;
-      fixtureLights = &world_fixture_lights;
-    } else if (!recording_backdrop) {
+    if (!recording_backdrop) {
       localShadowFrame = prepare_shadow(s, environment);
       localFixtureLights = prepare_fixture_shadows(s, bound, s.textures, s.vertices);
     }
@@ -3050,6 +3188,16 @@ private:
     }
     emission_draw_records += s.draws.size();
     emission_payloads += s.emissions.size();
+    const auto canopy_prep = prepare_canopy(s);
+    const bool temporal_world_scene =
+        bridge_config.temporal_inputs && temporal_world_open_ && !recording_backdrop && !s.hud &&
+        !s.frontend_canvas && !s.guest_surface_write && s.has_depth &&
+        !target_frontend;
+    if (temporal_world_scene) {
+      const auto internal = internal_world_extent();
+      if (rw == internal.width && rh == internal.height)
+        ensure_temporal_targets(internal.width, internal.height);
+    }
     // Descriptor sets: one per distinct (texture, sampler).
     const auto descriptor_count = material_descriptor_capacity(s.draws.size(), fixtureFrameCasters.size());
     if (descriptorCapacity < descriptor_count - 63)
@@ -3066,7 +3214,9 @@ private:
             "Scene albedo texture slot out of range: draw=" +
             std::to_string(i) + " slot=" + std::to_string(d.texture) +
             " textures=" + std::to_string(bound.size()));
-      Tex *t = d.texture >= 0 ? bound[size_t(d.texture)] : &white;
+      Tex *t = d.canopy_glass && canopy_field_tex_.view
+                   ? &canopy_field_tex_
+                   : (d.texture >= 0 ? bound[size_t(d.texture)] : &white);
       const unsigned backdrop = range_backdrop(s, d);
       if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops()[backdrop-1].resident ? (1U << 14) : 0U);
       auto &sets = material_sets[backdrop];
@@ -3094,14 +3244,6 @@ private:
         w.dstBinding = 2;
         w.pImageInfo = &sky;
         f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
-        if (reconstruction_stage == ReconstructionStage::coverage) {
-          VkDescriptorImageInfo reconstructed{
-              sampler(3U | (3U << 4) | (3U << 8)), reconstructedColor.view,
-              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-          w.dstBinding = 1;
-          w.pImageInfo = &reconstructed;
-          f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
-        }
         it = sets.emplace(std::make_pair(t, d.sampler), set).first;
       }
       drawSets[i] = it->second;
@@ -3262,6 +3404,7 @@ private:
     scene_trace.on_cmd_began(cmd);
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
+    record_canopy(s, canopy_prep);
     if (profile_queries) {
       f.vkCmdResetQueryPool(cmd, profile_queries, 0, 2);
       f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -3404,7 +3547,7 @@ private:
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
     const bool defer_reduced_world_fxaa =
-        !legacy_world_reconstruction_for_test_ && worldColor.image &&
+        worldColor.image &&
         reduced_world_phase_ == ReducedWorldPhase::world;
     // Guest writes need AA before adding full-resolution UI to a promoted
     // reduced world (a5cdd3428). After a discard, leave AA pending just as at
@@ -3417,12 +3560,10 @@ private:
       record_fxaa();
       scene_trace.on_inline_quality_end(cmd);
     }
-    if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
+    if (!recording_backdrop) {
       if (shadowFrame->active && !shadowFrame->reused)
         record_shadow(*shadowFrame);
       record_fixture_shadows(*fixtureLights);
-      if (world_scene_prepared)
-        world_shadow_recorded = true;
     }
     // Unlit draws always have the soft-edge depth copy bound, so it must be in
     // a readable layout even before its first copy (#892).
@@ -3462,7 +3603,7 @@ private:
     // Soft sprite edges (#892): only the ordinary full-resolution world pass
     // has a depth copy that matches what it draws.
     const bool soft_edges_possible = softDepthSet && !recording_backdrop &&
-        reconstruction_stage == ReconstructionStage::normal && s.has_depth && !s.hud &&
+        s.has_depth && !s.hud &&
         !s.frontend_canvas && !s.guest_surface_write;
     bool soft_depth_current = false; // the copy holds every depth written so far
     unsigned soft_depth_copies = 0;
@@ -3515,9 +3656,23 @@ private:
       ++soft_depth_copy_count;
     };
     // Ours (#997): the scene's colour so far, for the world rain's cockpit
-    // glass to refract. Once per scene, just before the glass draw.
+    // glass to refract and for saving the displayed scene around the isolated
+    // effects reflection replay (#1074).
     bool scene_color_copied = false;
-    bool effects_color_copied = false;
+    const auto sync_depth_across_split = [&] {
+      // renderPass declares no subpass dependencies, so order depth writes
+      // before a split against depth reads/writes in the resumed pass.
+      barrier(depthImage.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_IMAGE_ASPECT_DEPTH_BIT);
+    };
     const auto copy_color_into = [&](Image &target, VkImageLayout &layout) {
       f.vkCmdEndRenderPass(cmd);
       barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -3544,6 +3699,7 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      sync_depth_across_split();
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
     };
@@ -3552,17 +3708,126 @@ private:
       scene_color_copied = true;
       ++scene_color_copy_count;
     };
-    // The wet screen pass's effects reflection (#997) reflects the light the
-    // effects added: the scene just after the wet pass is kept in the second
-    // copy, and the first copy is taken again once every effect is drawn.
-    bool wet_pass_drawn = false;
-    const auto copy_after_wet_pass = [&] { copy_color_into(effectsColorImage, effectsColorLayout); };
-    const auto copy_after_effects = [&] {
-      copy_color_into(sceneColorImage, sceneColorLayout);
-      effects_color_copied = true;
+    // Ours (#1074): isolated wet effects reflection source collection.
+    // Armed after the main-world wet base pass and consumed (or skipped when
+    // empty) at the effects reflection pass, never crossing clears or views.
+    struct EffectsReflectionDraw {
+      unsigned draw_index;
+      unsigned vertex_count;
+      TlPush push;
+      mw34::world_rain::EffectsReflectionSource source;
+    };
+    mw34::world_rain::EffectsReflectionGate effects_reflection_gate{};
+    std::vector<EffectsReflectionDraw> effects_reflection_draws;
+    const auto build_effects_reflection_mask = [&](const ::platform::ProducerView &pass_view) {
+      // Save the actual current displayed scene into sceneColorImage, clear
+      // only the colour attachment to transparent black, replay the collected
+      // eligible TL sprites depth-tested without depth writes or blending,
+      // capture that isolated RGBA mask into effectsColorImage, then restore
+      // the exact original scene from sceneColorImage before resuming.
+      copy_scene_color();
+      VkClearAttachment clear_color{};
+      clear_color.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      clear_color.colorAttachment = 0;
+      clear_color.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      VkClearRect clear_rect{{{0, 0}, {rw, rh}}, 0, 1};
+      f.vkCmdClearAttachments(cmd, 1, &clear_color, 1, &clear_rect);
+
+      f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+      if (boundVertices != vertexBuffer.buffer) {
+        f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
+        boundVertices = vertexBuffer.buffer;
+      }
+      bind_soft_edge_set();
+      const float fallback_near =
+          (pass_view.projection.near_z > 0.0f && std::isfinite(pass_view.projection.near_z))
+              ? pass_view.projection.near_z
+              : 0.0f;
+      for (const auto &item : effects_reflection_draws) {
+        const auto &src_draw = s.draws[item.draw_index];
+        // Only re-set the viewport under jitter, so the default command stream
+        // stays exactly as it is on develop.
+        if (bridge_config.temporal_jitter) {
+          const auto jitter = temporal_jitter_for_draw(s, src_draw);
+          const VkViewport replay_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
+          f.vkCmdSetViewport(cmd, 0, 1, &replay_viewport);
+        }
+        PipelineKey replay_key = src_draw.key;
+        replay_key.blend = 0;
+        replay_key.zwrite = 0;
+        const VkPipeline replay_pipeline =
+            pipeline(replay_key, false, false, false, false,
+                     (src_draw.push.mode[3] & 0x80000000U) != 0);
+        f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, replay_pipeline);
+        f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0,
+                                  1, &drawSets[item.draw_index], 0, nullptr);
+        const VkRect2D sc = scaled(src_draw.scissor);
+        f.vkCmdSetScissor(cmd, 0, 1, &sc);
+        TlPush replay_push = item.push;
+        replay_push.soft_edge[3] =
+            item.source == mw34::world_rain::EffectsReflectionSource::Fire ? -2.0f : -1.0f;
+        if (!(replay_push.soft_edge[0] > 0.0f && std::isfinite(replay_push.soft_edge[0]))) {
+          const float draw_near = src_draw.producer_view.projection.near_z;
+          replay_push.soft_edge[0] =
+              (draw_near > 0.0f && std::isfinite(draw_near)) ? draw_near : fallback_near;
+        }
+        const bool is_additive = src_draw.key.src == 2 && src_draw.key.dst == 2;
+        replay_push.wet_camera1[0] = is_additive ? 1.0f : 0.0f;
+        f.vkCmdPushConstants(cmd, pipelineLayout,
+                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                             0, sizeof(replay_push), &replay_push);
+        f.vkCmdDraw(cmd, item.vertex_count, 1, src_draw.first, 0);
+      }
+
+      f.vkCmdEndRenderPass(cmd);
+      // Capture isolated RGBA mask from colorImage into effectsColorImage.
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(effectsColorImage.image, effectsColorLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      VkImageCopy region{};
+      region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.extent = {rw, rh, 1};
+      f.vkCmdCopyImage(cmd, colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       effectsColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      barrier(effectsColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      effectsColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+      // Restore the exact original scene from sceneColorImage back into colorImage.
+      barrier(sceneColorImage.image, sceneColorLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      f.vkCmdCopyImage(cmd, sceneColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      barrier(sceneColorImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      sceneColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      barrier(colorImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_IMAGE_ASPECT_COLOR_BIT);
+      sync_depth_across_split();
+      f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+      f.vkCmdSetViewport(cmd, 0, 1, &vp);
     };
     const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
-        reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
+        rgba && s.has_depth &&
         !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
     std::vector<FlareSkyDraw> flare_sky_draws;
     std::uint64_t flare_sky_generation = 0;
@@ -3578,6 +3843,10 @@ private:
           left.key.packed() != right.key.packed() ||
           left.native_sky != right.native_sky || left.sky != right.sky ||
           left.depth_only != right.depth_only ||
+          left.canopy_glass != right.canopy_glass ||
+          left.scene_color != right.scene_color ||
+          (bridge_config.temporal_inputs && left.static_scenery != right.static_scenery) ||
+          left.effects_reflection_source != right.effects_reflection_source ||
           !::platform::same_producer_view_bits(left.producer_view, right.producer_view) ||
           drawSets[a] != drawSets[b] ||
           !mw34::materials::same_height_binding(left.height_binding, right.height_binding) ||
@@ -3594,9 +3863,12 @@ private:
     };
     // Draw and clear indices refer to separate arrays, but their ordering is
     // shared.
+    std::array<float, 2> current_vp_jitter{0.f, 0.f};
     for (size_t orderAt = 0; orderAt < s.order.size(); ++orderAt) {
       const auto &o = s.order[orderAt];
       if (o.clear) {
+        effects_reflection_gate.on_clear();
+        effects_reflection_draws.clear();
         const auto &c = s.clears[o.index];
         std::vector<VkClearAttachment> at;
         if (c.flags & 1) {
@@ -3656,30 +3928,52 @@ private:
       // fogged ones through the lit shader; both shaders fade them.
       bool soft_edge = !model && soft_edges_possible &&
                        (d.push.mode[0] & mw34::soft_edges::kSoftEdgeFlag) != 0;
+      if (d.effects_color) {
+        const bool soft_edges_ready =
+            soft_edge && sceneColorImage.image && effectsColorImage.image &&
+            (soft_depth_current ||
+             soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene);
+        if (!effects_reflection_gate.should_run_effects_pass(soft_edges_ready, view)) {
+          effects_reflection_gate.reset();
+          effects_reflection_draws.clear();
+          continue;
+        }
+      }
       if (soft_edge && !soft_depth_current) {
-        if (soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene)
+        if (soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene) {
           copy_soft_depth();
-        else
+          current_vp_jitter = {0.f, 0.f};
+        } else
           soft_edge = false;
       }
       // Ours (#997): the glass refracts what was drawn before it. Without the
       // copy (no soft edges possible) its shader shows only a faint film.
       // The wet pass sampled the scene before the rain. Refresh it for the glass.
-      if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass))
+      if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass)) {
         copy_scene_color();
-      // Without the wet pass's copy there is nothing to compare with: no
-      // effects reflection this scene.
-      if (d.effects_color && !(soft_edge && effectsColorImage.image && wet_pass_drawn))
-        continue;
-      if (d.effects_color && !effects_color_copied)
-        copy_after_effects();
+        current_vp_jitter = {0.f, 0.f};
+      }
+      if (d.effects_color) {
+        if (!soft_edge) {
+          effects_reflection_gate.reset();
+          effects_reflection_draws.clear();
+          continue;
+        }
+        build_effects_reflection_mask(view);
+        current_vp_jitter = {0.f, 0.f};
+      }
+      if (bridge_config.temporal_jitter && !recording_backdrop) {
+        const auto draw_jitter = temporal_jitter_for_draw(s, d);
+        if (draw_jitter != current_vp_jitter) {
+          current_vp_jitter = draw_jitter;
+          VkViewport jitter_vp{draw_jitter[0], draw_jitter[1], float(rw), float(rh), 0, 1};
+          f.vkCmdSetViewport(cmd, 0, 1, &jitter_vp);
+        }
+      }
       // Any depth this draw writes is missing from the copy until the next one.
       if (d.key.zenable && d.key.zwrite)
         soft_depth_current = false;
-      // Opaque reduced shading supplies surface RGB. Its full-resolution replay
-      // makes the single coverage/depth decision for each output sample.
-      const unsigned radial_far = reconstruction_stage != ReconstructionStage::shading &&
-          uses_world_range(s, d) ? bridge_config.draw_distance : 0;
+      const unsigned radial_far = uses_world_range(s, d) ? bridge_config.draw_distance : 0;
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
@@ -3711,6 +4005,8 @@ private:
         const VkRect2D sc = scaled(d.scissor);
         f.vkCmdSetScissor(cmd, 0, 1, &sc);
       }
+      TlPush submitted_tl{};
+      bool has_submitted_tl = false;
       if (model) {
         const auto &i = *d.model;
         const auto &b = model_buffers.at(i.geometry->key);
@@ -3822,6 +4118,8 @@ private:
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
                              0, sizeof(tl), &tl);
+        submitted_tl = tl;
+        has_submitted_tl = true;
         if (capture_flare_sky && (d.native_sky || d.sky == 1 || d.sky == 2) &&
             d.key.zenable && d.key.zwrite &&
             view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
@@ -3836,19 +4134,38 @@ private:
       else
         f.vkCmdDraw(cmd, vertexCount, 1,
                     d.model && d.model->world ? 0 : d.first, 0);
-      if (d.wet_pass && !d.effects_color && soft_edge && effectsColorImage.image && !wet_pass_drawn) {
-        copy_after_wet_pass();
-        wet_pass_drawn = true;
+      if (d.wet_pass && !d.effects_color) {
+        effects_reflection_draws.clear();
+        if (soft_edge && sceneColorImage.image && effectsColorImage.image && !s.hud)
+          effects_reflection_gate.arm(view);
+        else
+          effects_reflection_gate.reset();
+      } else if (d.effects_color) {
+        effects_reflection_gate.reset();
+        effects_reflection_draws.clear();
+      } else if (effects_reflection_gate.active) {
+        if (view.present &&
+            (!mw34::world_rain::EffectsReflectionGate::is_main_world_view(view) ||
+             view.producer_generation != effects_reflection_gate.producer_generation)) {
+          effects_reflection_gate.reset();
+          effects_reflection_draws.clear();
+        } else if (has_submitted_tl &&
+                   effects_reflection_gate.can_collect(model, s.hud, view,
+                                                       d.effects_reflection_source)) {
+          effects_reflection_draws.push_back(
+              {o.index, vertexCount, submitted_tl, d.effects_reflection_source});
+          effects_reflection_gate.note_collected();
+        }
       }
-      if (reconstruction_stage == ReconstructionStage::coverage)
-        coverage_draws += logicalDraws;
-      else if (!recording_backdrop) {
+      if (!recording_backdrop) {
         draws += logicalDraws;
         ++submitted_draws;
         combined_draws += logicalDraws - 1;
       }
     }
     f.vkCmdEndRenderPass(cmd);
+    if (temporal_world_scene)
+      record_temporal_mask_pass(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags);
     if (!flare_sky_draws.empty())
       record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
                              drawSets, drawNormalSets, sunSet);
@@ -3920,7 +4237,7 @@ private:
     }
     profile_queries_pending = profile_queries != VK_NULL_HANDLE;
     if (!recording_backdrop) fixture_atlas_submitted();
-    if (reconstruction_stage != ReconstructionStage::coverage && !recording_backdrop)
+    if (!recording_backdrop)
       ++scenes;
     if (readback_out) {
       check(vk_trace_.wait_fence(
@@ -4920,7 +5237,6 @@ private:
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
   // Palette bones uploaded by the last scene render, including the identity bone at index 0.
-  // A reconstructed world renders in batches; this holds the last batch's count.
   std::size_t frame_skin_bones_{};
 #include "fixture_shadow_stage.inc"
   Image colorImage, depthImage;
@@ -5805,8 +6121,10 @@ private:
       const bool held_by_preload =
           std::any_of(pending_preload_textures_.begin(), pending_preload_textures_.end(),
                       [key = key](const PendingPreloadTexture &p) { return p.key == key; });
-      if (!old_enough || held_by_preload)
-        continue;
+      // Protected key excluded from eviction to ensure whole-block reclaim logic.
+      if (!old_enough || held_by_preload || hud_protected(key)) {
+          continue;
+      }
       old_keys.push_back(key);
       if (preload_memory_blocks_.count(texture.memory))
         ++old_in_block[texture.memory];
@@ -6302,12 +6620,6 @@ public:
     preload_batch_submissions_ = preload_peak_pending_ = 0;
     preload_peak_bytes_ = 0;
   }
-  // The reduced world target follows the gameplay boundary and the game cannot reach
-  // coverage replay (issue #925). Checks covering the old reconstruction path set this
-  // until that path is removed in a follow-up.
-  void set_legacy_world_reconstruction_for_test(bool enabled) {
-    legacy_world_reconstruction_for_test_ = enabled;
-  }
   void set_preload_batch_cap_for_test(VkDeviceSize bytes) {
     if (preload_active_ || preload_pending_count() || bytes < 4 || bytes > kPreloadBatchCap)
       throw std::runtime_error("Invalid test preload batch cap");
@@ -6777,7 +7089,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+            (!(effects_settings.enabled || bridge_config.lens_flare ||
+               bridge_config.canopy_drops || bridge_config.temporal_inputs) ||
              (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
@@ -6865,6 +7178,16 @@ private:
       if (!supported.shaderClipDistance)
         throw std::runtime_error("GPU geometry requires shaderClipDistance");
       enabled.shaderClipDistance = VK_TRUE;
+    }
+    if (bridge_config.temporal_inputs) {
+      // The temporal compute shader declares StorageImageExtendedFormats for
+      // its rg32f motion and r8 validity writes. Format support alone does not
+      // enable this shader capability on the logical device.
+      VkPhysicalDeviceFeatures supported{};
+      f.vkGetPhysicalDeviceFeatures(gpu, &supported);
+      if (!supported.shaderStorageImageExtendedFormats)
+        throw std::runtime_error("Temporal inputs require extended storage image formats");
+      enabled.shaderStorageImageExtendedFormats = VK_TRUE;
     }
     dci.pEnabledFeatures = &enabled;
     if (anisotropy() > 1) {
@@ -7175,6 +7498,8 @@ private:
     const VkDescriptorSetLayoutBinding bindings[scene_texture_bindings]{
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
          VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        // Unused since coverage replay was removed. Keep binding 1 so the set
+        // layout used by every 100% pipeline stays unchanged.
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
          VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -7291,9 +7616,6 @@ private:
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
     softFrag = module(soft_scene_frag_spv, sizeof(soft_scene_frag_spv));
-    if (world_scale_percent() < 100)
-      coverageFrag =
-          module(world_coverage_frag_spv, sizeof(world_coverage_frag_spv));
     if (gpu_models()) {
       modelVert = module(model_scene_vert_spv, sizeof(model_scene_vert_spv));
       worldVert = module(world_scene_vert_spv, sizeof(world_scene_vert_spv));
@@ -7360,6 +7682,8 @@ private:
     }
     if (fxaa_enabled())
       init_quality();
+    if (bridge_config.canopy_drops)
+      init_canopy();
     const auto grid = sample_grid();
     const char *aa_name = "AA off";
     if (fxaa_enabled())
@@ -8018,8 +8342,6 @@ private:
     const std::uint64_t key =
         k.packed() | (model ? (1ULL << 57) : 0ULL) |
         (world ? (1ULL << 58) : 0ULL) | (lit ? (1ULL << 59) : 0ULL) |
-        (reconstruction_stage == ReconstructionStage::coverage ? (1ULL << 60)
-                                                               : 0ULL) |
         (native_geometry ? (1ULL << 61) : 0ULL) |
         (clockwise_front ? (1ULL << 62) : 0ULL);
     auto it = pipelines.find(key);
@@ -8038,8 +8360,6 @@ private:
                             : (model ? sunModelVert : sunTlVert)))
               : (i ? (model ? frag : softFrag)
                    : (world ? worldVert : (model ? modelVert : vert)));
-      if (i && reconstruction_stage == ReconstructionStage::coverage)
-        st[i].module = coverageFrag;
       if (!i && native_geometry)
         st[i].module = nativeGeometryVert;
       st[i].pName = "main";
@@ -8580,12 +8900,6 @@ private:
         trace::WaitKind::DeviceWaitIdleShutdown,
         [&] { return f.vkDeviceWaitIdle(device); });
     (void)shutdown_idle_result;
-    if (coverage_scenes)
-      MW3_LOG(
-          I,
-          "World reconstruction: %llu opaque scenes, %llu coverage draws\n",
-          (unsigned long long)coverage_scenes,
-          (unsigned long long)coverage_draws);
     collect_profile_queries();
     if (profile_queries) {
       MW3_LOG(I,
@@ -8611,6 +8925,8 @@ private:
     log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
+    destroy_canopy();
+    destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -8621,8 +8937,6 @@ private:
       f.vkDestroyShaderModule(device, qualityVert, nullptr);
     if (qualityFrag)
       f.vkDestroyShaderModule(device, qualityFrag, nullptr);
-    if (coverageFrag)
-      f.vkDestroyShaderModule(device, coverageFrag, nullptr);
     for (auto &[key, b] : model_buffers)
       for (Buffer *p : {&b.local, &b.staging, &b.indices, &b.index_staging}) {
         if (p->buffer)
@@ -8679,17 +8993,15 @@ private:
         release_memory(device, b->memory, nullptr);
       }
     if (worldColor.image || reduced_world_frames || reduced_world_scenes ||
-        world_promotions || coverage_scenes) {
+        world_promotions) {
       MW3_LOG(I,
                    "World resolution: reduced frames %llu, reduced scenes %llu, "
-                   "promotions %llu, world-phase promotions %llu, other promotions %llu, "
-                   "coverage replays %llu\n",
+                   "promotions %llu, world-phase promotions %llu, other promotions %llu\n",
                    (unsigned long long)reduced_world_frames,
                    (unsigned long long)reduced_world_scenes,
                    (unsigned long long)world_promotions,
                    (unsigned long long)world_phase_promotions,
-                   (unsigned long long)other_promotions,
-                   (unsigned long long)coverage_scenes);
+                   (unsigned long long)other_promotions);
     }
     if (speculative_mission_targets_) {
       destroy_target_set(*speculative_mission_targets_);
@@ -8781,8 +9093,10 @@ private:
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
+#include "canopy_drops_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
+#include "temporal_stage.inc"
   // Move-only bundle of per-target Vulkan resources and layout/content flags
   // staged and swapped atomically under device idle.
   struct TargetSet {
@@ -8814,8 +9128,8 @@ private:
     Image colorImage{}, depthImage{}, softDepthImage{}, sceneColorImage{}, effectsColorImage{};
     Image colorLo{}, depthLo{}, qualitySource{}, menuRippleSource{};
     VkFramebuffer framebuffer{};
-    Image worldColor{}, worldDepth{}, reconstructedColor{};
-    VkFramebuffer worldFramebuffer{}, reconstructionFramebuffer{};
+    Image worldColor{}, worldDepth{};
+    VkFramebuffer worldFramebuffer{};
     std::array<RangeBackdropSet, 2> range_backdrop_sets{};
     std::array<FlareSkyTarget, 2> flare_sky_targets{};
     std::array<ZoomDepthSnapshot, 2> zoom_main_depths{}, zoom_pass_depths{};
@@ -8869,9 +9183,7 @@ private:
       framebuffer = std::exchange(other.framebuffer, VK_NULL_HANDLE);
       worldColor = std::exchange(other.worldColor, {});
       worldDepth = std::exchange(other.worldDepth, {});
-      reconstructedColor = std::exchange(other.reconstructedColor, {});
       worldFramebuffer = std::exchange(other.worldFramebuffer, VK_NULL_HANDLE);
-      reconstructionFramebuffer = std::exchange(other.reconstructionFramebuffer, VK_NULL_HANDLE);
       range_backdrop_sets = std::exchange(other.range_backdrop_sets, {});
       flare_sky_targets = std::exchange(other.flare_sky_targets, {});
       zoom_main_depths = std::exchange(other.zoom_main_depths, {});
@@ -8910,13 +9222,11 @@ private:
       destroy_range_image(snapshot.depth);
       snapshot.extent = {};
     }
-    if (set.reconstructionFramebuffer)
-      f.vkDestroyFramebuffer(device, set.reconstructionFramebuffer, nullptr);
     if (set.worldFramebuffer)
       f.vkDestroyFramebuffer(device, set.worldFramebuffer, nullptr);
     if (set.framebuffer)
       f.vkDestroyFramebuffer(device, set.framebuffer, nullptr);
-    for (Image *i : {&set.reconstructedColor, &set.worldColor, &set.worldDepth,
+    for (Image *i : {&set.worldColor, &set.worldDepth,
                      &set.colorImage, &set.depthImage, &set.softDepthImage,
                      &set.sceneColorImage, &set.effectsColorImage, &set.colorLo,
                      &set.depthLo, &set.qualitySource, &set.menuRippleSource})
@@ -8966,13 +9276,15 @@ private:
     std::swap(framebuffer, set.framebuffer);
     std::swap(worldColor, set.worldColor);
     std::swap(worldDepth, set.worldDepth);
-    std::swap(reconstructedColor, set.reconstructedColor);
     std::swap(worldFramebuffer, set.worldFramebuffer);
-    std::swap(reconstructionFramebuffer, set.reconstructionFramebuffer);
     std::swap(range_backdrop_sets, set.range_backdrop_sets);
     std::swap(flare_sky_targets_, set.flare_sky_targets);
     std::swap(zoom_main_depths_, set.zoom_main_depths);
     std::swap(zoom_pass_depths_, set.zoom_pass_depths);
+    if (bridge_config.temporal_inputs) {
+      destroy_temporal_targets();
+      reset_temporal_jitter();
+    }
   }
   void warm_target_descriptors() {
     (void)sampler((3U << 4) | (3U << 8));
@@ -9156,7 +9468,8 @@ private:
           VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::resize);
     image(dst.sceneColorImage.image, dst.sceneColorImage.memory,
           dst.sceneColorImage.view, next_rw, next_rh, color_format,
-          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              VK_IMAGE_USAGE_SAMPLED_BIT,
           VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
     image(dst.effectsColorImage.image, dst.effectsColorImage.memory,
           dst.effectsColorImage.view, next_rw, next_rh, color_format,
@@ -9178,28 +9491,9 @@ private:
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::resize);
     }
-    if (config.world_scale_percent < 100 && !coverageFrag) {
-      VkShaderModuleCreateInfo mi{};
-      mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-      mi.codeSize = sizeof(world_coverage_frag_spv);
-      mi.pCode = world_coverage_frag_spv;
-      VkShaderModule module{};
-      try {
-        check_allocation(f.vkCreateShaderModule(device, &mi, nullptr, &module),
-                         "shader module");
-      } catch (const PreloadAllocationFailure &failure) {
-        last_target_failure_ = make_target_failure_snapshot(
-            TargetFaultKind::resize, "shader module", next_rw, next_rh,
-            false, 0, false, 0);
-        last_target_failure_.vk_result = failure.result;
-        throw;
-      }
-      coverageFrag = module;
-    }
     create_world_target_into(dst.worldColor, dst.worldDepth, dst.worldFramebuffer,
-                             dst.reconstructedColor, dst.reconstructionFramebuffer,
                              dst.alternate_width, dst.alternate_height,
-                             dst.depthImage.view, next_rw, next_rh, w, h, frontend,
+                             next_rw, next_rh, w, h, frontend,
                              config.world_scale_percent, config.samples_x,
                              config.samples_y, extra_depth_usage);
     try {

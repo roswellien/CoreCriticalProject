@@ -110,12 +110,12 @@ void check_gameplay_world_promotion() {
     };
     struct WorldCounters {
         std::uint64_t reduced_world_scenes, world_promotions, world_phase_promotions;
-        std::uint64_t other_promotions, coverage_scenes;
+        std::uint64_t other_promotions;
         bool operator==(const WorldCounters&) const = default;
     };
     const auto counters = [](const vk::Renderer &renderer) {
         return WorldCounters{renderer.reduced_world_scenes, renderer.world_promotions,
-            renderer.world_phase_promotions, renderer.other_promotions, renderer.coverage_scenes};
+            renderer.world_phase_promotions, renderer.other_promotions};
     };
     const auto inside_rect = [](const VkRect2D &rect, unsigned x, unsigned y, int inset) {
         return int(x) >= rect.offset.x + inset && int(y) >= rect.offset.y + inset &&
@@ -403,8 +403,7 @@ void check_gameplay_world_promotion() {
         require_case(renderer.reduced_world_scenes == before.reduced_world_scenes + 4 &&
                      renderer.world_promotions == before.world_promotions + 1 &&
                      renderer.world_phase_promotions == before.world_phase_promotions + 1 &&
-                     renderer.other_promotions == before.other_promotions &&
-                     renderer.coverage_scenes == before.coverage_scenes,
+                     renderer.other_promotions == before.other_promotions,
                      "Gameplay world was not promoted exactly once");
         require_case(renderer.fxaa_passes == fxaa_before + 1,
                      "Reduced world was not filtered exactly once");
@@ -420,8 +419,7 @@ void check_gameplay_world_promotion() {
         renderer.reset_gameplay_world();
         require_case(renderer.reduced_world_scenes == after_frame.reduced_world_scenes + 4 &&
                      renderer.world_phase_promotions == after_frame.world_phase_promotions + 1 &&
-                     renderer.other_promotions == after_frame.other_promotions &&
-                     renderer.coverage_scenes == after_frame.coverage_scenes,
+                     renderer.other_promotions == after_frame.other_promotions,
                      "A second gameplay world was not promoted exactly once");
         require_case(renderer.range_backdrop_releases == backdrop_releases,
                      "Range backdrop images were recreated between frames");

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
 using System.Text.Json;
 
 namespace MW3RemasterLauncher.Core;
@@ -15,22 +16,31 @@ public sealed class OnlineUpdateService : IDisposable
     private readonly string _game;
     private readonly string _dataRoot;
     private readonly OnlineUpdateConfiguration _config;
+    private readonly OnlineUpdateConfiguration _activeConfig;
+    private readonly bool _isMw3Re;
+    private readonly bool _usesMw3ReFeed;
     private readonly RuntimeUpdateTrust _trust;
     private readonly OnlineUpdateDownloader _downloader;
     private readonly string _workflow;
     public VerifiedReleaseCatalog? Catalog { get; private set; }
     public IReadOnlyList<PlannedOnlineUpdate> Available { get; private set; } = Array.Empty<PlannedOnlineUpdate>();
     public string Channel => _config.Channel;
+    public string ActiveCatalogUrl => _activeConfig.CatalogUrl;
     public string PendingFile => Path.Combine(_workflow, "pending.json");
 
-    public OnlineUpdateService(string application, string game, string? dataRoot = null)
+    public OnlineUpdateService(string application, string game, string? dataRoot = null,
+        HttpMessageHandler? handler = null)
     {
         _application = Path.TrimEndingDirectorySeparator(Path.GetFullPath(application));
         _game = game;
         _dataRoot = dataRoot ?? LauncherPaths.DataRoot;
         _config = OnlineUpdateConfiguration.Read(_application);
+        _isMw3Re = NativeGameRunner.UsesBundledMw3Re(_application);
+        _usesMw3ReFeed = _isMw3Re && _config.Mw3ReCatalogUrl != null &&
+            Mw3ReUpdateLayout.CanUseRuntimeUpdates(_application);
+        _activeConfig = _usesMw3ReFeed ? _config with { CatalogUrl = _config.Mw3ReCatalogUrl! } : _config;
         _trust = RuntimeUpdates.ReadTrust(_application);
-        _downloader = new(_application, _config, _dataRoot);
+        _downloader = new(_application, _activeConfig, _dataRoot, handler: handler);
         _workflow = Path.Combine(_downloader.Store, _config.Channel);
         PackStorage.EnsureNoLinks(_workflow);
         Directory.CreateDirectory(_workflow);
@@ -219,9 +229,21 @@ public sealed class OnlineUpdateService : IDisposable
     public static string InstalledRuntimeVersion(string application, string? dataRoot = null, bool bundled = false)
     {
         if (NativeGameRunner.UsesBundledMw3Re(application))
-            return new NativeGameRunner(application, dataRoot).FindRuntimeRoot() == null
+        {
+            if (bundled)
+            {
+                var bundledRuntime = Mw3ReUpdateLayout.TryReadBundled(application);
+                return bundledRuntime == null
+                    ? "MW3-RE missing (repair the installation)"
+                    : bundledRuntime.Version?.ToString()
+                        ?? "MW3-RE (bundled; full installer required for updates)";
+            }
+            var resolved = Mw3ReUpdateLayout.ResolveRuntime(application, dataRoot, gateHeld: false, allowRetire: false);
+            return resolved == null
                 ? "MW3-RE missing (repair the installation)"
-                : "MW3-RE (bundled with Core Critical)";
+                : resolved.Version?.ToString()
+                    ?? "MW3-RE (bundled; full installer required for updates)";
+        }
 
         var root = bundled ? Path.Combine(application, "Runtime") :
             RuntimeUpdates.SelectedRoot(application, dataRoot) ?? Path.Combine(application, "Runtime");
@@ -236,13 +258,22 @@ public sealed class OnlineUpdateService : IDisposable
         var launcher = new LauncherUpdates(_application, _trust, _dataRoot);
         var products = new List<InstalledUpdateProduct> { new(GameCatalog.LauncherId,
             typeof(OnlineUpdateService).Assembly.GetName().Version!.ToString(3), launcher.InstalledSequence) };
-        // This catalog's MW3 package installs the legacy runtime, not the bundled MW3-RE engine.
-        if (!NativeGameRunner.UsesBundledMw3Re(_application) && GameValidator.Validate(_game).IsValid)
+        if (!GameValidator.Validate(_game).IsValid) return products;
+        if (_isMw3Re)
         {
-            var runtime = InstalledRuntimeVersion(_application, _dataRoot);
-            if (runtime == "not installed") runtime = "0.0.0";
-            products.Add(new(GameCatalog.Mw3, runtime, new RuntimeUpdates(_application, _trust, _dataRoot).State().HighestSequence));
+            if (!_usesMw3ReFeed) return products;
+            var reRuntime = InstalledRuntimeVersion(_application, _dataRoot);
+            if (!Mw3ReUpdateLayout.TryParseStrictVersion(reRuntime, out _)) return products;
+            products.Add(new(GameCatalog.Mw3, reRuntime,
+                new RuntimeUpdates(_application, _trust, _dataRoot).State().HighestSequence,
+                Mw3ReUpdateLayout.PreparationContract));
+            return products;
         }
+        var runtime = InstalledRuntimeVersion(_application, _dataRoot);
+        if (runtime == "not installed") runtime = "0.0.0";
+        products.Add(new(GameCatalog.Mw3, runtime,
+            new RuntimeUpdates(_application, _trust, _dataRoot).State().HighestSequence,
+            "mw3-local-runtime-v1"));
         return products;
     }
 
@@ -258,7 +289,7 @@ public sealed class OnlineUpdateService : IDisposable
         var path = Path.Combine(_workflow, "catalog-watermark.json");
         var watermark = File.Exists(path) ? Read<CatalogWatermark>(path) : new(0, "");
         var envelope = await _downloader.FetchCatalogAsync(cancellation);
-        var catalog = ReleaseCatalog.Verify(envelope, _trust, _config, DateTimeOffset.UtcNow, watermark.Sequence, watermark.Hash);
+        var catalog = ReleaseCatalog.Verify(envelope, _trust, _activeConfig, DateTimeOffset.UtcNow, watermark.Sequence, watermark.Hash);
         var plan = OnlineUpdatePlanner.Plan(catalog, typeof(OnlineUpdateService).Assembly.GetName().Version!, Installed());
         Write(path, new CatalogWatermark(catalog.Document.Sequence, catalog.PayloadSha256));
         Catalog = catalog; Available = plan;
@@ -275,22 +306,51 @@ public sealed class OnlineUpdateService : IDisposable
         return plan;
     }
 
+    private void ClearStaleRuntimeProduct(PendingOnlineUpdates plan)
+    {
+        var remaining = plan.Products.Where(product => product != GameCatalog.Mw3).ToArray();
+        if (remaining.Length == 0) File.Delete(PendingFile);
+        else Write(PendingFile, plan with { Products = remaining });
+    }
+
     private OnlineRelease[] RevalidatePending(PendingOnlineUpdates plan)
     {
         if (Catalog == null) throw new InvalidOperationException("Check for updates before continuing.");
-        if (NativeGameRunner.UsesBundledMw3Re(_application) && plan.Products.Contains(GameCatalog.Mw3))
-            throw new InvalidDataException("This saved plan targets the previous MW3 runtime. Select a current launcher update instead.");
-        var saved = ReleaseCatalog.Verify(Convert.FromBase64String(plan.CatalogEnvelope), _trust, _config, DateTimeOffset.UtcNow);
+        var saved = ReleaseCatalog.Verify(Convert.FromBase64String(plan.CatalogEnvelope), _trust, _activeConfig, DateTimeOffset.UtcNow);
         var releases = new List<OnlineRelease>();
-        foreach (var product in plan.Products)
+        foreach (var product in plan.Products.OrderBy(p => p == GameCatalog.LauncherId ? 0 : 1))
         {
-            var old = saved.Document.Releases.Single(r => r.ProductId == product);
+            var old = saved.Document.Releases.SingleOrDefault(r => r.ProductId == product);
             var current = Catalog.Document.Releases.SingleOrDefault(r => r.ProductId == product);
-            if (current == null || current.Sequence != old.Sequence || current.Metadata != old.Metadata || current.Payload != old.Payload)
-                throw new InvalidDataException("This saved update is no longer the promoted release. Check for updates and select the current release.");
-            releases.Add(current);
+            if (product == GameCatalog.LauncherId)
+            {
+                if (old == null || current == null || current.Contract != old.Contract ||
+                    current.Version != old.Version || current.Sequence != old.Sequence ||
+                    current.Metadata != old.Metadata || current.Payload != old.Payload)
+                    throw new InvalidDataException("This saved update is no longer the promoted release. Check for updates and select the current release.");
+                releases.Add(current);
+                continue;
+            }
+            var expectedContract = ReleaseCatalog.RuntimeContractFor(_isMw3Re);
+            var runningLauncher = typeof(OnlineUpdateService).Assembly.GetName().Version!;
+            var plannedLauncher = releases.SingleOrDefault(r => r.ProductId == GameCatalog.LauncherId);
+            var effectiveLauncher = plannedLauncher != null && Version.Parse(plannedLauncher.NumericVersion) > runningLauncher
+                ? Version.Parse(plannedLauncher.NumericVersion) : runningLauncher;
+            var matchesFeed = (!_isMw3Re || _usesMw3ReFeed) && old != null && current != null &&
+                old.Contract == expectedContract && current.Contract == expectedContract &&
+                current.Sequence == old.Sequence && current.Version == old.Version &&
+                current.NumericVersion == old.NumericVersion &&
+                current.MinimumLauncherVersion == old.MinimumLauncherVersion &&
+                current.Metadata == old.Metadata && current.Payload == old.Payload &&
+                OnlineUpdatePlanner.RequiredLauncherVersion(current) <= effectiveLauncher;
+            if (!matchesFeed)
+            {
+                ClearStaleRuntimeProduct(plan);
+                throw new InvalidDataException("The saved runtime update no longer matches the current update feed or engine and was cleared. Check for updates to select a current release.");
+            }
+            releases.Add(current!);
         }
-        return releases.OrderBy(r => r.ProductId == GameCatalog.LauncherId ? 0 : 1).ToArray();
+        return releases.ToArray();
     }
 
     public async Task DownloadAsync(string[]? products, IProgress<UpdateTransferProgress>? progress, CancellationToken cancellation)
@@ -306,7 +366,7 @@ public sealed class OnlineUpdateService : IDisposable
                 throw new InvalidDataException("Select an available compatible update first.");
             // Include a required launcher transaction if the user selected its dependent runtime.
             var selected = Available.Where(p => products.Contains(p.Release.ProductId)).ToList();
-            if (selected.Any(p => Version.Parse(p.Release.MinimumLauncherVersion) > typeof(OnlineUpdateService).Assembly.GetName().Version))
+            if (selected.Any(p => OnlineUpdatePlanner.RequiredLauncherVersion(p.Release) > typeof(OnlineUpdateService).Assembly.GetName().Version))
             {
                 var launcher = Available.SingleOrDefault(p => p.Release.ProductId == GameCatalog.LauncherId && p.BlockedReason == null)
                     ?? throw new InvalidDataException("Install the current full launcher installer first.");

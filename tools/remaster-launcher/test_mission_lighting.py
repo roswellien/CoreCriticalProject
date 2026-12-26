@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 from mission_lighting import FIELDS, MISSIONS, encode, validate, apply_training
@@ -159,6 +160,9 @@ class MissionLightingTests(unittest.TestCase):
             root = Path(temporary)
             packs, profile, host, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
             result = build(packs, profile, root / 'output', '1.10.0')
+            self.assertEqual(result[0]['container'], 'zip')
+            catalog = json.loads((root/'output/packs.json').read_text())
+            self.assertEqual(catalog['packs'][0]['container'], 'zip')
             installed=root/'installed'
             self.assertEqual(Path(result[0]['path']).name, 'operation1-textures-1.10.0.mw3pack')
             with zipfile.ZipFile(result[0]['path']) as archive:
@@ -297,6 +301,83 @@ class MissionLightingTests(unittest.TestCase):
             packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '01.02.01'})
             result = build(packs, profile, root / 'output', '1.3.0')
             self.assertEqual(len(result), 1)
+
+    def use_valid_texture_bank(self, pack):
+        import hashlib
+        import os
+        import test_pack_store
+        # The store writer splits real texture banks and refuses the fixture's
+        # 24-byte placeholder.
+        bank = test_pack_store.make_bank([
+            ('Alpha', os.urandom(test_pack_store.ENTRY_SIZE)),
+            ('Bravo', os.urandom(test_pack_store.ENTRY_SIZE)),
+        ])
+        bank_path = pack / 'environment/bank.bin'
+        bank_path.write_bytes(bank)
+        manifest_path = pack / 'pack.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['files']['environment/bank.bin']['bytes'] = len(bank)
+        manifest['files']['environment/bank.bin']['sha256'] = hashlib.sha256(bank).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+
+    def test_repackaged_store_pack_matches_zip_pack(self):
+        import pack_store
+        import repackage_environment_lighting
+        from repackage_environment_lighting import build
+        if not repackage_environment_lighting.store_container_available():
+            self.skipTest('The store container needs compression.zstd (Python 3.14)')
+        for operation, source_version in (('operation1', '1.2.1'), ('training', '1.1.4')):
+            with self.subTest(operation=operation):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    packs, profile, _, _ = self.repackage_fixture(root, {operation: source_version})
+                    self.use_valid_texture_bank(packs[0])
+                    zip_result = build(packs, profile, root / 'zip-output', '1.10.0')
+                    store_result = build(packs, profile, root / 'store-output', '1.10.0',
+                                         container='store')
+                    zip_path = Path(zip_result[0]['path'])
+                    store_path = Path(store_result[0]['path'])
+                    self.assertTrue(pack_store.is_store(store_path))
+                    self.assertFalse(pack_store.is_store(zip_path))
+                    pack_store.read_store(store_path)
+                    with zipfile.ZipFile(zip_path) as zip_archive:
+                        with zipfile.ZipFile(store_path) as store_archive:
+                            zip_manifest_bytes = zip_archive.read('pack.json')
+                            self.assertEqual(store_archive.read('pack.json'), zip_manifest_bytes)
+                            manifest = json.loads(zip_manifest_bytes)
+                            for packed_path in manifest['files']:
+                                stored_bytes = pack_store.read_file(store_archive, packed_path)
+                                zipped_bytes = zip_archive.read(packed_path)
+                                self.assertEqual(stored_bytes, zipped_bytes)
+                    self.assertEqual(store_result[0]['container'], 'store')
+                    store_catalog = json.loads((root / 'store-output/packs.json').read_text())['packs']
+                    self.assertEqual(store_catalog, store_result)
+                    self.assertEqual({path.name for path in (root / 'store-output').iterdir()},
+                                     {operation + '-textures-1.10.0.mw3pack', 'packs.json'})
+
+    def test_repackage_rejects_unusable_container_before_writing(self):
+        import repackage_environment_lighting
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            with self.subTest(case='unknown container'):
+                with self.assertRaises(ValueError) as caught:
+                    build(packs, profile, root / 'output', '1.3.0', container='tar')
+                self.assertIn('Unknown pack container', str(caught.exception))
+                self.assertFalse((root / 'output').exists())
+            with self.subTest(case='store without zstd'):
+                with mock.patch.object(repackage_environment_lighting, 'store_container_available',
+                                       return_value=False):
+                    with self.assertRaises(ValueError) as caught:
+                        build(packs, profile, root / 'output', '1.3.0', container='store')
+                self.assertIn('needs Python 3.14', str(caught.exception))
+                self.assertFalse((root / 'output').exists())
+            with self.subTest(case='availability check without the zstd module'):
+                # A None entry in sys.modules makes `from compression import zstd` raise
+                # ImportError, as on a Python older than 3.14.
+                with mock.patch.dict(sys.modules, {'compression': None}):
+                    self.assertFalse(repackage_environment_lighting.store_container_available())
 
     @unittest.skipUnless(sys.platform=='win32','Uses the actual installed PowerShell resolver')
     def test_training_catalog_reaches_shared_resolver(self):

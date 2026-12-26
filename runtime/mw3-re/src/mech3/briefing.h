@@ -165,6 +165,9 @@ class BriefingScreen : public MenuScreen {
 
   void set_loaded(bool loaded);      // 0x00408ef0: the buttons for the game, once the load ends
   void abort();                      // 0x00405050
+  // Ours (dedicated rounds): the arena unloaded, then the lobby again, or the
+  // main menu when the player leaves the server.
+  void end_dedicated_round(bool leave_server);
   void launch();                     // 0x00404f70
   void progress(float f) { target = f; }  // 0x004050d0 on [0x005f4c80]
   void log(const char* s);           // 0x00405120 on [0x005f4c80]: a line in the debug lines
@@ -184,6 +187,7 @@ class BriefingScreen : public MenuScreen {
   ShellSlider bar;                   // +0x11234  TRANSPORT_PROGRESS (a click moves it)
   ztwod::TextBox lines{0x19};        // +0x113bc  the load's lines, shown with the app's +0x1ba
   HelpButton abort_btn, launch_btn, lab_btn, replay_btn, salvage_btn, loading;  // +0x11884, 0x17c each
+  ztwod::Text round_text;            // ours: a dedicated round's state while the briefing holds
   ztwod::Text version;               // +0x1216c  "<message 7> <version>", at the bottom right
   ShellButton realloc_ok;            // +0x12638  REALLOC_OK (7)
   StoreList realloc_list;            // +0x12790  REALLOC_LIST (what did not fit)

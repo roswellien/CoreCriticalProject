@@ -5,8 +5,10 @@ namespace MW3RemasterLauncher.Core;
 
 /// <summary>Installed delivery policy. Keys remain in the existing strict update-trust.json.</summary>
 public sealed record OnlineUpdateConfiguration(int SchemaVersion, string CatalogUrl, string Channel,
-    string DeliveryPolicy, string[] ApprovedHosts, string? BrokerUrl = null)
+    string DeliveryPolicy, string[] ApprovedHosts, string? BrokerUrl = null,
+    string? Mw3ReCatalogUrl = null)
 {
+    public string ExpectedMw3ReCatalogPath => "/channels/" + Channel + "/mw3-re/catalog.json";
     public static OnlineUpdateConfiguration Read(string application, string filename = "online-updates.json")
     {
         var path = Path.Combine(application, PackStorage.ValidateId(filename));
@@ -29,7 +31,17 @@ public sealed record OnlineUpdateConfiguration(int SchemaVersion, string Catalog
             ApprovedHosts.Distinct(StringComparer.OrdinalIgnoreCase).Count() != ApprovedHosts.Length ||
             ApprovedHosts.Any(host => Uri.CheckHostName(host) != UriHostNameType.Dns))
             throw new InvalidDataException("Invalid approved update hosts.");
-        Destination(CatalogUrl);
+        var catalogUri = Destination(CatalogUrl);
+        if (Mw3ReCatalogUrl != null)
+        {
+            var mw3ReUri = Destination(Mw3ReCatalogUrl);
+            var expectedPath = ExpectedMw3ReCatalogPath;
+            if (!string.Equals(mw3ReUri.IdnHost, catalogUri.IdnHost, StringComparison.OrdinalIgnoreCase) ||
+                mw3ReUri.Query.Length != 0 ||
+                !string.Equals(mw3ReUri.AbsolutePath, expectedPath, StringComparison.Ordinal) ||
+                !string.Equals(mw3ReUri.PathAndQuery, expectedPath, StringComparison.Ordinal))
+                throw new InvalidDataException("MW3-RE catalog address must use the same approved origin and exact catalog path.");
+        }
         if (DeliveryPolicy == "private-broker-v1" && string.IsNullOrWhiteSpace(BrokerUrl))
             throw new InvalidDataException("Private updates require a configured sign-in service.");
         if (BrokerUrl != null) Destination(BrokerUrl);

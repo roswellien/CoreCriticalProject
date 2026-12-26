@@ -14,7 +14,7 @@
 // player's install is never written.
 namespace mech3 {
 
-// The InstallShield 5 reader lives in the shared setup kit since 2026-11-21 (extern/re-setup-kit,
+// The InstallShield 5 reader lives in the shared setup kit since 2026-11-21 (extern/re-kit,
 // rekit/installshield.h); the port's names kept.
 using PatchEntry = rekit::CabFile;
 using rekit::CabRead;

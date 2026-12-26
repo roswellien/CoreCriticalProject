@@ -231,6 +231,8 @@ void PhotoMode::hold_clock() {
     const double wall_seconds =
         static_cast<double>(ztimer::ticks_ms()) * static_cast<double>(0.001f);
     timer.prev_s = timer.now_s = static_cast<float>(wall_seconds);
+    // Ours (#766): the nanosecond count too, so raw_ns does not cover the time photo mode was held.
+    ztimer::rebase_ns();
     timer.total_scaled = snapshot_->timer.total_scaled;
     timer.total_raw = snapshot_->timer.total_raw;
     timer.dt = timer.raw_dt = 0;

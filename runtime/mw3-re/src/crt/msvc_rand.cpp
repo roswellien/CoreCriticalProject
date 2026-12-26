@@ -5,10 +5,14 @@ namespace crt {
 namespace {
 // MSVCRT keeps one seed per thread; the game draws from its main thread only.
 uint32_t g_seed = 1;
-// Ours (#485): the drawn frame's own state, and whether it is in use.
+// Ours (#485): the drawn frame's own state, and whether it is in use. Upstream's
+// fixed clock (BT-47) selects the same second stream through rand_draw_stream().
 uint32_t g_drawn_frame_seed = 1;
 bool g_in_drawn_frame = false;
 }  // namespace
+
+bool& rand_draw_stream() { return g_in_drawn_frame; }
+uint32_t rand_state() { return g_seed; }
 
 std::optional<uint32_t>& rand_fixed_seed() {
   static std::optional<uint32_t> s;

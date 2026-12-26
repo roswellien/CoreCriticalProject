@@ -7,8 +7,16 @@
 // where it touches a surface.
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 
+#include "canopy_drops.hpp"
+#include "platform/blast_sheets.h"
+#include "platform/producer_view.h"
+#include "platform/render3d.h"
+#include "soft_sprite_edges.hpp"
 #include "sun_lighting.hpp"
 
 namespace mw34::world_rain {
@@ -144,5 +152,147 @@ inline constexpr float kGroundPorosity = 0.65f;
 inline float material_porosity(float roughness, float metallic) {
   return std::clamp(roughness * (1.0f - metallic) * 1.1f, 0.1f, 0.9f);
 }
+
+// What a world TL sprite contributes to the isolated wet effects reflection
+// mask (#1074). Light covers combat flashes, beams, explosions, exhaust and
+// lightning (full reach); Fire covers persistent flames (faded to nearby
+// puddles and rejected off the reflected ray).
+enum class EffectsReflectionSource : std::uint8_t {
+  None = 0,
+  Light = 1,
+  Fire = 2,
+};
+
+// Stock MWFX1 kind 6 covers both persistent fires (smaller radius) and big
+// explosions (larger radius); radii up to this threshold classify as Fire.
+inline constexpr float kFireCatalogMaxRadius = 36.0f;
+
+struct EffectsReflectionSprite {
+  bool hud{};
+  bool sharp{};
+  bool depth_only{};
+  bool blend{};
+  bool depth_write{};
+  bool multiply{};
+  bool brighten{};
+  bool subtract{};
+  ::platform::EffectSprite effect_sprite{};
+  float first_u{};
+  std::string_view texture_name{};
+  unsigned catalog_kind{};  // MWFX1 emitter kind (1..6), 0 when catalog absent
+  float catalog_radius{};   // MWFX1 emitter radius, 0 when catalog absent
+};
+
+inline EffectsReflectionSource effects_reflection_source(const EffectsReflectionSprite &sprite) {
+  const bool special_blend = sprite.multiply || sprite.brighten || sprite.subtract;
+  if (sprite.hud || sprite.sharp || sprite.depth_only || !sprite.blend || sprite.depth_write ||
+      special_blend)
+    return EffectsReflectionSource::None;
+
+  switch (sprite.effect_sprite.kind) {
+    case ::platform::EffectSpriteKind::Rain: {
+      const bool is_lightning_bolt =
+          sprite.first_u >= kBoltU && sprite.first_u < kBoltU + 2.0f;
+      return is_lightning_bolt ? EffectsReflectionSource::Light : EffectsReflectionSource::None;
+    }
+    case ::platform::EffectSpriteKind::MissileExhaust:
+    case ::platform::EffectSpriteKind::BlastFire:
+      return EffectsReflectionSource::Light;
+    case ::platform::EffectSpriteKind::BlastSmoke:
+    case ::platform::EffectSpriteKind::MissileTrail:
+      return EffectsReflectionSource::None;
+    case ::platform::EffectSpriteKind::BlastSheet: {
+      if (sprite.effect_sprite.sheet >= ::platform::kBlastSheetCount)
+        return EffectsReflectionSource::None;
+      const auto sheet = static_cast<::platform::BlastSheet>(sprite.effect_sprite.sheet);
+      switch (sheet) {
+        case ::platform::BlastSheet::FireballRadial:
+        case ::platform::BlastSheet::FireballDome:
+        case ::platform::BlastSheet::ReactorMushroom:
+          return EffectsReflectionSource::Light;
+        case ::platform::BlastSheet::FlamesBurning:
+          return EffectsReflectionSource::Fire;
+        case ::platform::BlastSheet::SmokeBillow:
+        case ::platform::BlastSheet::SmokeWisp:
+        case ::platform::BlastSheet::DustBurst:
+          return EffectsReflectionSource::None;
+      }
+      return EffectsReflectionSource::None;
+    }
+    case ::platform::EffectSpriteKind::None:
+      break;
+  }
+
+  if (sprite.catalog_kind >= 1U && sprite.catalog_kind <= 5U)
+    return EffectsReflectionSource::Light;
+  if (sprite.catalog_kind == 6U) {
+    const bool is_persistent_fire =
+        std::isfinite(sprite.catalog_radius) && sprite.catalog_radius <= kFireCatalogMaxRadius;
+    return is_persistent_fire ? EffectsReflectionSource::Fire : EffectsReflectionSource::Light;
+  }
+  if (sprite.catalog_kind != 0U)
+    return EffectsReflectionSource::None;
+
+  // Fallback when no MWFX1 catalog entry is available: match known emissive
+  // effect texture name prefixes case-insensitively.
+  if (mw34::soft_edges::starts_with_lowercase(sprite.texture_name, "fire_f"))
+    return EffectsReflectionSource::Fire;
+  constexpr std::array<std::string_view, 17> kLightPrefixes{
+      "beamblue",      "beamgrn",       "beamred",        "gausmuz",     "ppcmuz",
+      "macblst",       "ppc_trail",     "gaustrail",      "impact",      "mgun_impact",
+      "laser_impact_", "green_exp",     "blue_starburst", "red_starburst", "nuke",
+      "spark_part",    "ric_yellow"};
+  for (const auto prefix : kLightPrefixes)
+    if (mw34::soft_edges::starts_with_lowercase(sprite.texture_name, prefix))
+      return EffectsReflectionSource::Light;
+  return EffectsReflectionSource::None;
+}
+
+// Tracks a single scene's valid wet-base -> wet-effects collection interval (#1074).
+// Armed only after a main-world wet base pass is submitted and reset on clears,
+// view/generation changes, or consumption so quiet frames skip all copies and
+// stale frames never leak sources.
+struct EffectsReflectionGate {
+  bool active{};
+  std::uint64_t producer_generation{};
+  std::size_t collected_count{};
+
+  static bool is_main_world_view(const ::platform::ProducerView &view) noexcept {
+    return view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
+           view.producer_generation != 0;
+  }
+
+  void reset() noexcept {
+    active = false;
+    producer_generation = 0;
+    collected_count = 0;
+  }
+
+  void on_clear() noexcept { reset(); }
+
+  bool arm(const ::platform::ProducerView &view) noexcept {
+    reset();
+    if (!is_main_world_view(view))
+      return false;
+    active = true;
+    producer_generation = view.producer_generation;
+    return true;
+  }
+
+  bool can_collect(bool is_model, bool is_hud, const ::platform::ProducerView &view,
+                   EffectsReflectionSource source) const noexcept {
+    if (!active || is_model || is_hud || source == EffectsReflectionSource::None)
+      return false;
+    return is_main_world_view(view) && view.producer_generation == producer_generation;
+  }
+
+  void note_collected() noexcept { ++collected_count; }
+
+  bool should_run_effects_pass(bool soft_edges_ready,
+                               const ::platform::ProducerView &view) const noexcept {
+    return active && soft_edges_ready && collected_count > 0 && is_main_world_view(view) &&
+           view.producer_generation == producer_generation;
+  }
+};
 
 }  // namespace mw34::world_rain

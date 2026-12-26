@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -134,6 +135,42 @@ TEST(found_worlds_by_their_files) {
   EXPECT(mech3::found_worlds(m)[1].reads_from == "C2");
   put(m + "/json.gs", "set DB json\n");  // its own
   EXPECT(mech3::found_worlds(m)[1].reads_from.empty());
+}
+
+// The strict rule for a campaign mission's archive (docs/packs/contracts.md, contract 3, Missions): readerm<n>.zbd
+// in any case, n from 1 to 99 in ASCII digits with no leading zero. Anything else has no number.
+TEST(found_worlds_mission_file_number_is_strict) {
+  for (int number = 1; number <= 99; ++number) {
+    const std::string file = "readerm" + std::to_string(number) + ".zbd";
+    const std::optional<int> got = mech3::mission_file_number(file);
+    if (got != number) std::printf("  refused or misread: %s\n", file.c_str());
+    EXPECT(got == number);
+  }
+  EXPECT(mech3::mission_file_number("ReaderM7.ZBD") == 7 && mech3::mission_file_number("READERM42.zbd") == 42);
+
+  const std::vector<std::string> refused = {
+      "readerm0.zbd", "readerm00.zbd", "readerm01.zbd", "readerm099.zbd", "readerm100.zbd",
+      "readerm123456789012345678901234567890.zbd",  // no integer type holds it: refused, not wrapped round
+      "readerm+1.zbd", "readerm-1.zbd", "readerm 1.zbd", "readerm1 .zbd", "readerm\t1.zbd", " readerm1.zbd", "readerm1.zbd ",
+      "readerm1.zbd\n", "readerm0x1.zbd", "readerm1.0.zbd",
+      "readerm\xD9\xA1.zbd",      // U+0661, the Arabic digit one
+      "readerm\xEF\xBC\x91.zbd",  // U+FF11, the fullwidth digit one
+      std::string("readerm1.zbd\0x", 14),  // a zero byte does not end the name
+      "readerm1.zbd.bak", "readerm1.zbd.entries", "readerm1.zip", "readerm1", "readerm.zbd", "readermx.zbd",
+      "readermp1.zbd", "readeria1.zbd", "reader1.zbd", "reader.zbd", "xreaderm1.zbd", "zbd/readerm1.zbd", ""};
+  for (const std::string& file : refused) {
+    const std::optional<int> got = mech3::mission_file_number(file);
+    if (got) std::printf("  taken as mission %d: \"%s\"\n", *got, file.c_str());
+    EXPECT(!got.has_value());
+  }
+}
+
+// IMPORT's own rule is looser on purpose and stays as it was: the strict one is not for found_worlds.
+TEST(found_worlds_import_keeps_its_looser_numbers) {
+  const std::string m = tmp("found_worlds_loose_numbers");
+  for (const char* f : {"zbd/coast/gamez.zbd", "zbd/coast/readerm02.zbd", "zbd/coast/readerm100.zbd"}) put(fs::path(m) / f, "x");
+  const std::vector<mech3::FoundWorld> w = mech3::found_worlds(m);
+  EXPECT(w.size() == 1 && w[0].missions == std::vector<int>({2, 100}));
 }
 
 // interp.zbd's directory: the game's own lists its 44 scripts; a file that is not one, or whose count it cannot

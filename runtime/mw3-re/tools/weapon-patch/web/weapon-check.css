@@ -64,3 +64,42 @@
 .wcheck .gc-chip { font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 1px 8px; border-radius: 4px;
                    border: 1px solid var(--line); color: var(--muted); }
 .wcheck .gc-chip.gc-on { border-color: var(--accent); color: var(--accent2); }
+.wcheck .ge-form { margin-top: 14px; padding: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.wcheck .ge-row { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
+.wcheck .ge-label { font-weight: 600; }
+.wcheck .ge-input { width: 100%; min-height: 0; font: inherit; resize: none; }
+.wcheck .ge-refused { border-color: var(--wc-bad); }
+.wcheck .ge-choices { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.wcheck .ge-out { margin-top: 18px; }
+.wcheck .ge-change .wc-where { margin-top: 4px; }
+.ge-how { margin: 12px 0 24px; }
+.ge-how summary { cursor: pointer; color: var(--link); }
+/* The turret table (turret-edit.js). */
+.wcheck .te-scroll { overflow-x: auto; margin: 12px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.wcheck .te-table { border-collapse: collapse; width: 100%; font-size: 14px; }
+.wcheck .te-table th { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); color: var(--accent2);
+                       white-space: nowrap; cursor: help; font-weight: 600; }
+.wcheck .te-table td { padding: 4px 6px; border-top: 1px solid var(--line); vertical-align: top; }
+.wcheck .te-table tr.te-notes td { border-top: 0; padding-top: 0; }
+.wcheck .te-name, .wcheck .te-weapon, .wcheck .te-brief { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.wcheck .te-name { white-space: nowrap; color: #fff; }
+.wcheck .te-weapon { color: var(--muted); }
+.wcheck .te-box { width: 7ch; background: var(--code); color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+                  padding: 3px 5px; font: 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.wcheck .te-box.te-changed { border-color: var(--accent); }
+.wcheck .te-box.te-bad { border-color: var(--wc-bad); background: rgba(255, 143, 122, .12); }
+.wcheck .te-edited .te-name { color: var(--accent2); }
+.wcheck .te-rest summary { cursor: pointer; color: var(--link); }
+.wcheck .te-brief { max-width: 46ch; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.wcheck .te-msg { font-size: 14px; margin: 2px 0 6px; }
+.wcheck .te-error { color: var(--wc-bad); }
+.wcheck .te-warning { color: var(--wc-warn); }
+.wcheck .te-note { color: var(--muted); }
+.wcheck .te-blocked { border-color: var(--wc-bad); }
+.wcheck .wc-btn:disabled { opacity: .45; cursor: not-allowed; }
+.wcheck .te-legend { margin-top: 12px; }
+.wcheck .me-already { margin: 12px 0; padding: 4px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.wcheck .me-already h3, .wcheck h3.display { margin: 14px 0 4px; font-size: 18px; }
+.wcheck .te-name[data-was]::after { content: ' ' attr(data-was); margin-left: 6px; color: var(--muted); font-style: italic; font-size: 12px; }
+.wcheck .me-list { columns: 3 14ch; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.wcheck .me-all { display: block; margin: 8px 0; color: var(--muted); font-size: 14px; cursor: pointer; }

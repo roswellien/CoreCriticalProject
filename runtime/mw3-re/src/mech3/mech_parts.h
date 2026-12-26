@@ -264,6 +264,9 @@ class Torso : public MechPart {
   void set_cockpit(bool on);
   // The look keys' and the controls' calls on the torso (docs/look.md).
   void set_pitch_lock(bool on);          // 0x00464ac0: [0x005e4f28] (1) and on
+  // Ours (BT-50): the yaw and pitch the next step reaches from the player's `dyaw`, `dpitch` (radians), as
+  // 0x00464e80's steer takes them; false while it would not (the AI's aim, the absolute inputs, centring).
+  bool preview_angles(Mech& m, float dyaw, float dpitch, float* y, float* p) const;
   void hold_view(bool on);               // 0x00464c90: on, the view (+0xa4) taken from the turn, the look zeroed
   bool set_aim(const Vec3* dir, Vec3* out, bool local);  // 0x00465ea0: false when clamped; null: the aim off
   void aim_ahead(bool local);            // 0x00465f20 with (0, 0, -1)
