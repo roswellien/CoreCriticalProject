@@ -153,10 +153,10 @@ TEST(server_match_activates_after_both_pilots_then_world_ready) {
   EXPECT(match.generation() == 1);
 
   EXPECT(match.mark_world_ready(1) == Result::kInvalidPhase);
-  EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kInvalidPhase);
+  EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kAlreadyAcknowledged);
 }
 
-TEST(server_match_activates_after_world_ready_then_pilots_and_interleaved) {
+TEST(server_match_activates_with_the_first_pilot_and_lets_the_second_join) {
   Match match;
 
   // World ready first, then pilots in reverse slot order.
@@ -169,12 +169,13 @@ TEST(server_match_activates_after_world_ready_then_pilots_and_interleaved) {
   EXPECT(match.phase() == Phase::kLoading);
 
   EXPECT(match.acknowledge_pilot_loaded(1, 202) == Result::kOk);
-  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.phase() == Phase::kActive);
   EXPECT(match.acknowledge_pilot_loaded(1, 202) == Result::kAlreadyAcknowledged);
-  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.loaded_pilot_count() == 1);
 
   EXPECT(match.acknowledge_pilot_loaded(1, 101) == Result::kOk);
   EXPECT(match.phase() == Phase::kActive);
+  EXPECT(match.loaded_pilot_count() == 2);
 
   // Explicit cancellation returns cleanly to lobby while retaining the generation high-water mark.
   EXPECT(match.cancel_round(1) == Result::kOk);
@@ -191,9 +192,73 @@ TEST(server_match_activates_after_world_ready_then_pilots_and_interleaved) {
   EXPECT(match.acknowledge_pilot_loaded(2, 101) == Result::kOk);
   EXPECT(match.phase() == Phase::kLoading);
   EXPECT(match.mark_world_ready(2) == Result::kOk);
-  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.phase() == Phase::kActive);
   EXPECT(match.acknowledge_pilot_loaded(2, 202) == Result::kOk);
   EXPECT(match.phase() == Phase::kActive);
+}
+
+TEST(server_match_starts_without_pilots_only_when_its_world_is_ready) {
+  Match match;
+  EXPECT(match.activate_without_pilots(1) == Result::kInvalidPhase);
+  EXPECT(match.begin_loading({11, 22}) == Result::kOk);
+  EXPECT(match.activate_without_pilots(1) == Result::kInvalidPhase);
+  EXPECT(match.mark_world_ready(1) == Result::kOk);
+  EXPECT(match.activate_without_pilots(2) == Result::kStaleGeneration);
+  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.activate_without_pilots(1) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive && match.loaded_pilot_count() == 0);
+  EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kOk);
+}
+
+TEST(server_match_goes_on_through_departures_returns_and_replacements) {
+  Match match;
+  for (const bool is_active : {false, true}) {
+    EXPECT(match.begin_loading({11, 22}) == Result::kOk);
+    const uint64_t round = match.generation();
+    const Phase phase = is_active ? Phase::kActive : Phase::kLoading;
+    EXPECT(match.acknowledge_pilot_loaded(round, 11) == Result::kOk);
+    EXPECT(match.acknowledge_pilot_loaded(round, 22) == Result::kOk);
+    if (is_active) {
+      EXPECT(match.mark_world_ready(round) == Result::kOk);
+      EXPECT(match.admit_input(round, 11, 50) == Result::kOk);
+      EXPECT(match.admit_input(round, 22, 70) == Result::kOk);
+      EXPECT(match.advance_tick(round) == Result::kOk);
+    }
+
+    // Everybody is gone, and the round is still there.
+    EXPECT(match.record_pilot_return(round, 11) == Result::kNotDeparted);
+    EXPECT(match.record_pilot_departure(round, 11) == Result::kOk);
+    EXPECT(match.record_pilot_departure(round, 11) == Result::kAlreadyDeparted);
+    EXPECT(match.record_pilot_departure(round, 22) == Result::kOk);
+    EXPECT(match.phase() == phase && match.generation() == round);
+    EXPECT(match.departed_pilot_count() == 2 && match.loaded_pilot_count() == 0);
+    EXPECT(match.acknowledge_pilot_loaded(round, 11) == Result::kAlreadyDeparted);
+    if (is_active) {
+      EXPECT(match.admit_input(round, 11, 51) == Result::kAlreadyDeparted);
+      EXPECT(match.advance_tick(round) == Result::kOk && match.tick() == 2);
+    }
+
+    // One pilot returns to its own place and loads again.
+    EXPECT(match.record_pilot_return(round + 1, 11) == Result::kStaleGeneration);
+    EXPECT(match.record_pilot_return(round, 99) == Result::kUnknownPilot);
+    EXPECT(match.record_pilot_return(round, 11) == Result::kOk);
+    EXPECT(!match.is_pilot_departed(11) && !match.is_pilot_loaded(11));
+    EXPECT(match.acknowledge_pilot_loaded(round, 11) == Result::kOk);
+    if (is_active) EXPECT(match.admit_input(round, 11, 1) == Result::kOk);
+
+    // A new pilot takes the other place; the old id is unknown from then on.
+    EXPECT(match.replace_departed_pilot(round, 11, 33) == Result::kNotDeparted);
+    EXPECT(match.replace_departed_pilot(round, 22, 0) == Result::kInvalidPilotId);
+    EXPECT(match.replace_departed_pilot(round, 22, 11) == Result::kDuplicatePilotId);
+    EXPECT(match.replace_departed_pilot(round, 22, 33) == Result::kOk);
+    const std::array<uint32_t, Match::kRequiredPilotCount> expected_pilots = {11, 33};
+    EXPECT(match.bound_pilots() == expected_pilots);
+    EXPECT(match.record_pilot_return(round, 22) == Result::kUnknownPilot);
+    EXPECT(match.acknowledge_pilot_loaded(round, 33) == Result::kOk);
+    EXPECT(match.phase() == phase);
+    EXPECT(match.cancel_round(round) == Result::kOk);
+    EXPECT(match.record_pilot_return(round, 11) == Result::kInvalidPhase);
+  }
 }
 
 TEST(server_match_fail_loading_before_and_after_client_readiness) {
@@ -571,7 +636,7 @@ TEST(server_match_departures_in_each_state_and_duplicate_post_completion) {
   // Lobby: departure is rejected without state change.
   EXPECT(match.record_pilot_departure(1, 11) == Result::kInvalidPhase);
 
-  // Loading: unrelated and stale departures are ignored; bound departure aborts without victory.
+  // Loading: unrelated and stale departures are ignored; a bound one leaves the round loading.
   EXPECT(match.begin_loading({11, 22}) == Result::kOk);
   EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kOk);
   EXPECT(match.record_pilot_departure(0, 11) == Result::kStaleGeneration);
@@ -581,13 +646,13 @@ TEST(server_match_departures_in_each_state_and_duplicate_post_completion) {
   EXPECT(match.phase() == Phase::kLoading);
 
   EXPECT(match.record_pilot_departure(1, 22) == Result::kOk);
-  EXPECT(match.phase() == Phase::kLobby);
-  EXPECT(match.generation() == 0);
-  EXPECT(match.high_water_generation() == 1);
+  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.generation() == 1);
   EXPECT(!match.has_result());
-  EXPECT(match.bound_pilot_count() == 0);
+  EXPECT(match.bound_pilot_count() == 2);
+  EXPECT(match.cancel_round(1) == Result::kOk);
 
-  // Active: unrelated and stale departures are ignored; bound departure aborts without victory.
+  // Active: unrelated and stale departures are ignored; a bound one gives nobody the victory.
   activate_round(match, 11, 22);
   EXPECT(match.generation() == 2);
   EXPECT(match.admit_input(2, 11, 4) == Result::kOk);
@@ -597,12 +662,11 @@ TEST(server_match_departures_in_each_state_and_duplicate_post_completion) {
   EXPECT(match.phase() == Phase::kActive);
 
   EXPECT(match.record_pilot_departure(2, 11) == Result::kOk);
-  EXPECT(match.phase() == Phase::kLobby);
-  EXPECT(match.generation() == 0);
-  EXPECT(match.high_water_generation() == 2);
+  EXPECT(match.phase() == Phase::kActive);
+  EXPECT(match.generation() == 2);
   EXPECT(!match.has_result());
-  EXPECT(match.tick() == 0);
-  EXPECT(match.last_input_sequence(11) == 0);
+  EXPECT(match.tick() == 1);
+  EXPECT(match.cancel_round(2) == Result::kOk);
 
   // Completed: retain frozen result across unrelated, stale, first, and duplicate departures;
   // clear only when the last distinct bound pilot departs.
@@ -855,11 +919,11 @@ TEST(server_match_dedicated_session_admission_disconnect_and_slot_reuse) {
   EXPECT(match.admit_input(round1, session.peer_player_id(peer_d), 1) == Result::kStaleGeneration);
   EXPECT(match.last_input_sequence(id_d) == 0);
 
-  // Mid-round disconnect aborts to lobby without victory; draining all peers leaves host active.
+  // The round survives a disconnect; draining all peers leaves the host active.
   const uint32_t departed_d = session.on_disconnect(peer_d);
   EXPECT(departed_d == id_d);
   EXPECT(match.record_pilot_departure(round2, departed_d) == Result::kOk);
-  EXPECT(match.phase() == Phase::kLobby);
+  EXPECT(match.phase() == Phase::kActive);
   EXPECT(!match.has_result());
 
   EXPECT(session.on_disconnect(peer_c) == id_c);

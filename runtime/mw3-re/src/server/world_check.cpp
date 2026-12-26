@@ -35,8 +35,6 @@ void emit_line(std::ostream& out, std::string_view line) {
 
 const char* abort_reason_text(HostResult result) {
   switch (result) {
-    case HostResult::kAbortedRosterChanged:
-      return "roster_changed";
     case HostResult::kLoadDeadlineExpired:
       return "deadline_expired";
     case HostResult::kAbortedSessionLost:
@@ -49,8 +47,6 @@ const char* abort_reason_text(HostResult result) {
 
 znet::DedicatedRoundEnd abort_round_end(HostResult result) {
   switch (result) {
-    case HostResult::kAbortedRosterChanged:
-      return znet::DedicatedRoundEnd::kPilotLeft;
     case HostResult::kLoadDeadlineExpired:
       return znet::DedicatedRoundEnd::kDeadline;
     default:
@@ -296,7 +292,7 @@ bool WorldCheckSupervisor::is_round_running() const {
 void WorldCheckSupervisor::check_membership(sdlfe::EnetTransport& transport, std::ostream& out) {
   const bool was_running = is_round_running();
   const uint64_t generation = round_host_.match().generation();
-  const HostResult sync_result = round_host_.sync_membership(transport, RoundHost::Clock::now());
+  const HostResult sync_result = round_host_.sync_session(transport, RoundHost::Clock::now());
   if (was_running && sync_result != HostResult::kOk) {
     end_aborted_round(transport, out, generation, sync_result);
   }
