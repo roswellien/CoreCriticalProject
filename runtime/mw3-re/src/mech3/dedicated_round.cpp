@@ -202,6 +202,12 @@ void dedicated_round_finish_load(const RoundLoadCheck& check) {
   answer_load(g_round.started_generation, outcome);
 }
 
+void dedicated_round_give_up(const std::string& reason) {
+  if (g_round.step != Step::kWaiting || !g_round.has_loaded) return;
+  g_round.has_loaded = false;
+  keep_own_reason(g_round.started_generation, reason);
+}
+
 bool dedicated_round_take_return() {
   remember_session_has_rounds();
   if (g_round.step != Step::kWaiting) return false;

@@ -378,6 +378,11 @@ BriefingScreen::~BriefingScreen() {
 // zfix's per_second, 0.15 a second (0.005 at 30 fps).
 void BriefingScreen::update(float dt) {
   Engine& e = engine();
+  // Ours (#1077): nothing is presented once the gameplay views are lost, and a
+  // held round never reaches CoreState, which recovers from that elsewhere.
+  if (e.mission_targets_unusable()) {
+    dedicated_round_give_up("This game ran out of video memory.");
+  }
   if (dedicated_round_take_return()) {
     end_dedicated_round(false);
     return;

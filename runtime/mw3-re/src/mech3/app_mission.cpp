@@ -3067,7 +3067,12 @@ void GameEngine::missions_start(uint32_t list) {
     if (mission_renderer_refused_ && admission == platform::MissionAdmission::kOutOfVideoMemory) {
       std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
       const bool noninteractive = !may_ask && (launch_.auto_launch || !on_message_box);
-      if (noninteractive) {
+      if (dedicated_round_is_held()) {
+        // As for a failed load above: the lobby tells the player, and the client stays in the
+        // session for the next round.
+        mission_renderer_warning_pending_ = false;
+        dedicated_round_note_load_failure("there is not enough video memory");
+      } else if (noninteractive) {
         mission_renderer_warning_pending_ = false;
         mission_launch_refused_exit_ = true;
       }
@@ -3105,7 +3110,8 @@ void GameEngine::missions_start(uint32_t list) {
     app().replace(app().state(5), 0);
   }
   // Last, so that a "loaded" answer covers the renderer's work above too.
-  dedicated_round_finish_load({m.loaded != 0, m.failed != 0, static_cast<int32_t>(launch_.index),
+  const bool has_load_failed = m.failed != 0 || mission_renderer_refused_;
+  dedicated_round_finish_load({m.loaded != 0, has_load_failed, static_cast<int32_t>(launch_.index),
                                static_cast<int32_t>(launch_.number)});
 }
 
