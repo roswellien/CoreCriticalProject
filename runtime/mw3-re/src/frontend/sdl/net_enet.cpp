@@ -1253,7 +1253,16 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
     if (res.replaced_peer != nullptr) {
       ENetPeer* old_peer = static_cast<ENetPeer*>(res.replaced_peer);
       forget_connection(old_peer, res.member.id);
-      enet_peer_disconnect_now(old_peer, kPlaceTakenOver);
+      // A game restarted on the same port cannot tell its dead predecessor's
+      // disconnect from its own: ENet numbers both connections alike. Nobody
+      // is left at the old one, so it ends without a word.
+      const bool has_same_address = old_peer->address.host == from->address.host &&
+                                    old_peer->address.port == from->address.port;
+      if (has_same_address) {
+        enet_peer_reset(old_peer);
+      } else {
+        enet_peer_disconnect_now(old_peer, kPlaceTakenOver);
+      }
       player_gone(res.member.id);
     }
     Writer id_frame;

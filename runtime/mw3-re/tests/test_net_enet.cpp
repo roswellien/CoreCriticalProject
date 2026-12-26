@@ -1,6 +1,7 @@
 // The ENet transport in one process (docs/multiplayer-port.md, piece 4):
 // three machines on 127.0.0.1, each on a port the system picks (parallel
 // runs never meet; loopback only, no firewall prompt), pumped in turn.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -2289,6 +2290,43 @@ TEST(net_enet_dedicated_client_does_not_fight_over_its_place) {
   EXPECT(round.client->t->last_refusal() == znet::RefusalReason::kPlaceTakenOver);
   EXPECT(!round.client->t->start_return(round.ticket));
   EXPECT(second_game.t->local_player_id() == round.client_id);
+}
+
+// A game crashes and is started again before the server has missed it. Games use
+// a fixed port, so the new one has the old one's address.
+TEST(net_enet_dedicated_client_restarted_on_its_port_gets_its_place) {
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  auto crashing = std::make_unique<RawPeer>();
+  const uint32_t pilot_id = admit_raw_pilot(&server, crashing.get(), 3);
+  Machine other(round_client_options(&server));
+  EXPECT(other.t->join(at(*server.t)));
+  const uint32_t other_id = other.t->create_player("Other", "Other");
+  EXPECT(pump({&server, &other}, [&] { return other.t->match_availability().answered; }));
+  EXPECT(pilot_id != 0 && server.t->send_round_load({1, kRoundMapKey, {pilot_id, other_id}}));
+  const auto has_load = [&] {
+    return !crashing->received.empty() && crashing->received.back()[0] == 20;
+  };
+  pump_raw(&server, crashing.get(), has_load);
+  EXPECT(has_load());
+  if (!has_load()) return;
+  const std::vector<uint8_t> load = crashing->received.back();
+  znet::DedicatedReturnKey key;
+  std::copy(load.end() - key.size(), load.end(), key.begin());  // the frame's last field
+
+  ENetAddress old_address{};
+  EXPECT(enet_socket_get_address(crashing->host->socket, &old_address) == 0);
+  crashing.reset();  // says nothing to the server
+  NetOptions options = round_client_options(&server);
+  options.port = old_address.port;
+  Machine restarted(options);
+  EXPECT(restarted.t->port() == old_address.port);
+  EXPECT(restarted.t->rejoin(at(*server.t), key));
+  EXPECT(restarted.t->create_player("RawPilot", "RawPilot") == pilot_id);
+  EXPECT(pump({&server, &other, &restarted}, [&] {
+    return restarted.t->round_status().phase == RoundPhase::kLoading;
+  }));
+  EXPECT(restarted.t->round_status().load.return_key == key);
 }
 
 TEST(net_enet_dedicated_client_is_a_newcomer_after_its_round) {
