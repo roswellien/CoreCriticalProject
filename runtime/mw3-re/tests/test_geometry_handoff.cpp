@@ -1,5 +1,8 @@
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
+#include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
+#include "gamez/zclass/object3d.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_draw.h"
@@ -1447,6 +1450,235 @@ int main() try {
         std::feclearexcept(FE_ALL_EXCEPT);
         zvid::set_render3d(nullptr);
         std::cout << "Raw rigid source extraction, cache isolation and preflight checks pass\n";
+    }
+    // Temporal-only cycling-material rejection: material.cycle (even without
+    // flags & 4) keeps rigid_source_supported() true for default GPU rendering,
+    // while conservatively rejecting both static_scenery and P3a temporal.valid.
+    {
+        FarState guard;
+        struct HistoryEnableGuard {
+            bool prev = zcls::interp::camera_history_enabled();
+            ~HistoryEnableGuard() { zcls::interp::set_camera_history_enabled(prev); }
+        } history_guard;
+        float pos[]{-1.f, -1.f, 3.f, 1.f, -1.f, 3.f, 0.f, 1.f, 3.f};
+        uint32_t idx[]{0, 1, 2};
+        zmod::Cycle cycle{};
+        zmod::Material mat{};
+        mat.alpha = 255;
+        mat.flags = 0;
+        mat.r = 255.f;
+        zmod::Polygon poly{};
+        poly.flags = 3u;
+        poly.vertex_indices = idx;
+        poly.material = &mat;
+        zmod::Model cyc_model{};
+        cyc_model.vertices = pos;
+        cyc_model.polygons = &poly;
+        const uint32_t one = 1u, three = 3u;
+        std::memcpy(cyc_model.header + 0x10, &one, 4);
+        std::memcpy(cyc_model.header + 0x14, &three, 4);
+
+        zcls::Node cyc_node{};
+        cyc_node.model = &cyc_model;
+        cyc_node.fixture_life = 77u;
+        cyc_node.temporal_static_scenery = true;
+        zmth::Mat34 world_m{};
+        zmth::Mat34 cam_m{};
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[0] = &world_m;
+        zmth::matrix_stack().slot[1] = &cam_m;
+        zmod::draw_state().overlay = 0;
+        zmod::draw_state().second_pass = 0;
+        zmod::draw_state().opacity = 1.f;
+        zvid::set_native_sky(false);
+
+        // Temporal OFF: default context stays false and does not touch polygons.
+        zcls::interp::set_camera_history_enabled(false);
+        zmod::draw_state().static_world_walk = false;
+        mat.cycle = &cycle;
+        require(zmod::rigid_source_supported(cyc_model, {false, false, 1.f}),
+                "Cycling material without flags&4 broke default rigid_source_supported");
+        const auto off_ctx = zmod::current_model_context(cyc_node);
+        require(!off_ctx.static_scenery && !off_ctx.temporal.valid,
+                "Temporal-off context unexpectedly enabled static_scenery or temporal.valid");
+
+        // Temporal ON: clean material is admitted for both static and moving.
+        zcls::interp::set_camera_history_enabled(true);
+        zmod::draw_state().static_world_walk = true;
+        mat.cycle = nullptr;
+        const auto clean_ctx = zmod::current_model_context(cyc_node);
+        require(clean_ctx.static_scenery,
+                "Clean rigid model was rejected from static_scenery");
+#ifndef MW3_PACKAGE_BUILD
+        require(clean_ctx.temporal.valid,
+                "Clean rigid model was rejected from P3a moving temporal eligibility");
+#endif
+        // Live cycle pointer without flags&4: GPU source still supported, but
+        // temporal static and moving eligibility both reject conservatively.
+        mat.cycle = &cycle;
+        require(zmod::rigid_source_supported(cyc_model, {false, false, 1.f}),
+                "Cycling material check altered rigid_source_supported");
+        const auto cyc_ctx = zmod::current_model_context(cyc_node);
+        require(!cyc_ctx.static_scenery && !cyc_ctx.temporal.valid,
+                "Cycling material (material.cycle != nullptr) was admitted for temporal motion");
+
+        // flags&4 alone also rejected in temporal context.
+        mat.cycle = nullptr;
+        mat.flags = 4u;
+        const auto flag_ctx = zmod::current_model_context(cyc_node);
+        require(!flag_ctx.static_scenery && !flag_ctx.temporal.valid,
+                "Cycling material (flags & 4) was admitted for temporal motion");
+        std::cout << "Temporal cycling-material rejection check passed\n";
+    }
+    // P3a appearance vs structural motion-source revision continuity check.
+    {
+        FarState guard;
+        struct HistoryEnableGuard {
+            bool prev = zcls::interp::camera_history_enabled();
+            ~HistoryEnableGuard() { zcls::interp::set_camera_history_enabled(prev); }
+        } history_guard;
+        zcls::Object3d obj_data{};
+        zcls::Node node{};
+        node.put<int32_t>(0x34, 5);
+        node.data = &obj_data;
+        struct NodeRetireGuard {
+            zcls::Node *node{};
+            ~NodeRetireGuard() {
+                if (node)
+                    zcls::fixture_source_retire(node);
+            }
+        } retire_guard{&node};
+        zcls::fixture_source_begin(&node);
+        const std::uint64_t life1 = node.fixture_life;
+        require(life1 != 0, "P3a appearance check failed to register fixture_life");
+
+        // Temporal OFF: motion-source revision query must return nullopt without allocation.
+        zcls::interp::set_camera_history_enabled(false);
+        require(!zcls::fixture_motion_source_revision(life1).has_value(),
+                "fixture_motion_source_revision returned a value while camera history was off");
+
+#ifndef MW3_PACKAGE_BUILD
+        zcls::interp::set_camera_history_enabled(true);
+        const auto p0 = zcls::fixture_source_proof(life1);
+        const auto m0 = zcls::fixture_motion_source_revision(life1);
+        require(p0.has_value() && m0.has_value() && *m0 == p0->source_revision,
+                "fixture_motion_source_revision did not seed from proof.source_revision");
+
+        float pos[]{-1.f, -1.f, 3.f, 1.f, -1.f, 3.f, 0.f, 1.f, 3.f};
+        uint32_t idx[]{0, 1, 2};
+        zmod::Material mat{};
+        mat.alpha = 255;
+        mat.flags = 0;
+        mat.r = 255.f;
+        zmod::Polygon poly{};
+        poly.flags = 3u;
+        poly.vertex_indices = idx;
+        poly.material = &mat;
+        zmod::Model model{};
+        model.vertices = pos;
+        model.polygons = &poly;
+        const uint32_t one = 1u, three = 3u;
+        std::memcpy(model.header + 0x10, &one, 4);
+        std::memcpy(model.header + 0x14, &three, 4);
+        node.model = &model;
+
+        zmth::Mat34 world_m{};
+        zmth::Mat34 cam_m{};
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[0] = &world_m;
+        zmth::matrix_stack().slot[1] = &cam_m;
+        zmod::draw_state().overlay = 0;
+        zmod::draw_state().second_pass = 0;
+        zmod::draw_state().opacity = 1.f;
+        zvid::set_native_sky(false);
+
+        const auto ctx0 = zmod::current_model_context(node);
+        require(ctx0.temporal.valid && ctx0.temporal.source_revision == *m0,
+                "current_model_context did not use initial motion_source_revision");
+
+        // Actual 3 HUD MFD tint calls: original proof advances +3, motion revision stays stable.
+        const float tint_rgb[3]{0.2f, 0.8f, 0.3f};
+        require(zcls::object3d_set_blend(&node, tint_rgb, 0.5f) == 0 &&
+                    zcls::object3d_use_blend(&node, 1) == 0 &&
+                    zcls::object3d_use_blend(&node, 0) == 0,
+                "HUD tint Object3d blend setters failed");
+        const auto p1 = zcls::fixture_source_proof(life1);
+        const auto m1 = zcls::fixture_motion_source_revision(life1);
+        const auto ctx1 = zmod::current_model_context(node);
+        require(p1.has_value() && p1->source_revision == p0->source_revision + 3 &&
+                    m1.has_value() && *m1 == *m0 && ctx1.temporal.valid &&
+                    ctx1.temporal.source_revision == *m0,
+                "HUD tint calls invalidated motion_source_revision or broke proof.source_revision");
+
+        // Idempotent set_camera_history_enabled(true) must preserve the existing
+        // motion counter rather than resetting and reseeding from proof.source_revision.
+        zcls::interp::set_camera_history_enabled(true);
+        const auto m_idem = zcls::fixture_motion_source_revision(life1);
+        const auto ctx_idem = zmod::current_model_context(node);
+        require(m_idem.has_value() && *m_idem == *m0 && *m_idem != p1->source_revision &&
+                    ctx_idem.temporal.valid && ctx_idem.temporal.source_revision == *m0,
+                "Idempotent set_camera_history_enabled(true) unexpectedly reseeded motion revision");
+
+        // Opacity setters also advance proof.source_revision without breaking motion continuity.
+        require(zcls::object3d_set_opacity(&node, 1.0f) == 0 &&
+                    zcls::object3d_use_opacity(&node, 0) == 0,
+                "Object3d opacity setters failed");
+        const auto p_op = zcls::fixture_source_proof(life1);
+        const auto m_op = zcls::fixture_motion_source_revision(life1);
+        require(p_op.has_value() && p_op->source_revision == p1->source_revision + 2 &&
+                    m_op.has_value() && *m_op == *m0,
+                "Opacity setters invalidated motion_source_revision or broke proof.source_revision");
+
+        // Structural fixture_source_changed advances both proof and motion revision.
+        zcls::fixture_source_changed(&node);
+        const auto p2 = zcls::fixture_source_proof(life1);
+        const auto m2 = zcls::fixture_motion_source_revision(life1);
+        const auto ctx2 = zmod::current_model_context(node);
+        require(p2.has_value() && p2->source_revision == p_op->source_revision + 1 &&
+                    m2.has_value() && *m2 == *m0 + 1 && ctx2.temporal.valid &&
+                    ctx2.temporal.source_revision == *m2,
+                "Structural fixture_source_changed did not advance motion_source_revision");
+
+        // Disable history, perform structural + appearance edits while off, then
+        // re-enable: off query must return nullopt and re-enable must reseed to
+        // the exact current proof.source_revision (not the prior motion counter).
+        zcls::interp::set_camera_history_enabled(false);
+        require(!zcls::fixture_motion_source_revision(life1).has_value(),
+                "fixture_motion_source_revision returned a value after disabling history");
+        zcls::fixture_source_changed(&node);
+        require(zcls::object3d_set_blend(&node, tint_rgb, 0.25f) == 0 &&
+                    zcls::object3d_use_blend(&node, 1) == 0 &&
+                    zcls::object3d_use_blend(&node, 0) == 0,
+                "Appearance setters failed while camera history was disabled");
+        const auto p_off = zcls::fixture_source_proof(life1);
+        require(p_off.has_value() && p_off->source_revision == p2->source_revision + 4 &&
+                    !zcls::fixture_motion_source_revision(life1).has_value(),
+                "Off-path edits did not advance proof.source_revision or returned motion revision");
+
+        zcls::interp::set_camera_history_enabled(true);
+        const auto m_reseeded = zcls::fixture_motion_source_revision(life1);
+        const auto ctx_reseeded = zmod::current_model_context(node);
+        require(m_reseeded.has_value() && *m_reseeded == p_off->source_revision &&
+                    *m_reseeded != *m2 && *m_reseeded != *m2 + 1 && ctx_reseeded.temporal.valid &&
+                    ctx_reseeded.temporal.source_revision == p_off->source_revision,
+                "Re-enabling camera history did not reseed motion revision from current proof");
+
+        // Retire and re-register at the exact same Node address: new life cannot reuse old value.
+        zcls::fixture_source_retire(&node);
+        require(!zcls::fixture_motion_source_revision(life1).has_value(),
+                "Retired life still returned a motion_source_revision");
+        zcls::fixture_source_begin(&node);
+        const std::uint64_t life2 = node.fixture_life;
+        const auto p_new = zcls::fixture_source_proof(life2);
+        const auto m_new = zcls::fixture_motion_source_revision(life2);
+        const auto ctx_new = zmod::current_model_context(node);
+        require(life2 != 0 && life2 != life1 && p_new.has_value() && p_new->source_revision == 1 &&
+                    m_new.has_value() && *m_new == 1 && *m_new != *m_reseeded &&
+                    ctx_new.temporal.valid && ctx_new.temporal.node_life == life2 &&
+                    ctx_new.temporal.source_revision == 1,
+                "Same-address re-registered node reused stale motion_source_revision");
+#endif
+        std::cout << "Temporal appearance vs motion-source revision check passed\n";
     }
     return 0;
 } catch (const std::exception &error) {

@@ -127,6 +127,13 @@ struct CameraRecord {
 std::unordered_map<const Node*, CameraRecord> g_cameras;
 std::vector<Node*> g_blended_cameras;
 bool g_camera_history_enabled = false;
+// Process-wide monotonic epoch for enabled camera history incarnations and cuts.
+// Never reset in clear()/forget() so reused node/data slots cannot collide.
+std::uint64_t g_next_camera_history_epoch = 1;
+
+std::uint64_t next_camera_history_epoch() noexcept {
+  return ++g_next_camera_history_epoch;
+}
 
 #if defined(_MSC_VER)
 #define MW3_INTERP_NOINLINE __declspec(noinline)
@@ -213,11 +220,17 @@ void record_camera(Node* node) {
     g_cameras.erase(node);
     return;
   }
-  CameraRecord& r = g_cameras[node];
+  // try_emplace avoids per-frame node allocation on existing keys (unlike
+  // emplace, which may allocate and discard a node before checking presence).
+  auto [it, inserted] = g_cameras.try_emplace(node);
+  CameraRecord& r = it->second;
+  if (inserted && g_camera_history_enabled)
+    r.history_epoch = next_camera_history_epoch();
   r.pass = g_pass;
   r.previous = (r.blended || !r.has_previous) ? now : r.current;
   r.current = now;
-  if (g_camera_history_enabled && is_camera_cut(r.previous, r.current)) ++r.history_epoch;
+  if (g_camera_history_enabled && is_camera_cut(r.previous, r.current))
+    r.history_epoch = next_camera_history_epoch();
   r.has_previous = true;
   r.blended = false;
 }
@@ -232,7 +245,8 @@ void apply_camera(Node* node, float alpha) {
     // Debug and arena cameras moved during a draw keep their pose across
     // restore_cameras(), so the next draw hits this mismatch and performs a
     // conservative once-per-step history reset until the following record().
-    ++r.history_epoch;
+    if (g_camera_history_enabled)
+      r.history_epoch = next_camera_history_epoch();
     r.has_previous = false;
     return;
   }
@@ -552,10 +566,13 @@ void set_step_camera(StepCamera step_camera) { g_step_camera = step_camera; }
 void set_camera_history_enabled(bool enabled) {
 #ifdef MW3_PACKAGE_BUILD
   (void)enabled;
-  g_camera_history_enabled = false;
+  const bool effective_enabled = false;
 #else
-  g_camera_history_enabled = enabled;
+  const bool effective_enabled = enabled;
 #endif
+  if (effective_enabled != g_camera_history_enabled)
+    fixture_motion_source_reset();
+  g_camera_history_enabled = effective_enabled;
 }
 
 bool camera_history_enabled() { return g_camera_history_enabled; }
@@ -610,7 +627,8 @@ void prepare_cameras() {
     if (found != g_cameras.end()) {
       found->second.has_previous = false;  // this step's `record` takes both ends
       // Several simulation steps may close and reopen zoom without a draw.
-      ++found->second.history_epoch;
+      if (g_camera_history_enabled)
+        found->second.history_epoch = next_camera_history_epoch();
     }
   }
   g_step_camera_placed_last = placed ? steps_place : nullptr;

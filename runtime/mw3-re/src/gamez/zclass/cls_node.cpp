@@ -40,6 +40,10 @@ uint32_t draw_frame() { return zfix::fixed_clock_on() ? g_frames.drawn : g_frame
 namespace {
 std::uint64_t g_fixture_next_life = 1, g_fixture_pool = 1, g_fixture_load = 1;
 std::map<std::uint64_t, FixtureNodeProof> g_fixture_nodes;
+// Lazily allocated only when camera history is enabled and a valid registered
+// life is queried; tracks structural motion-source continuity separately from
+// appearance-only mutations (opacity/blend tint).
+std::unique_ptr<std::map<std::uint64_t, std::uint64_t>> g_fixture_motion_revisions;
 std::map<std::uint64_t, FixtureVehicleProof> g_fixture_vehicles;
 std::map<const void*, std::uint64_t> g_fixture_owners;
 std::array<std::uint64_t, 64> g_fixture_walk{};
@@ -78,6 +82,7 @@ void fixture_source_begin(Node* node) {
 void fixture_source_retire(Node* node) {
   if (!node || !node->fixture_life) return;
   g_fixture_nodes.erase(node->fixture_life);
+  if (g_fixture_motion_revisions) g_fixture_motion_revisions->erase(node->fixture_life);
   g_fixture_vehicles.erase(node->fixture_life);
   for (auto it = g_fixture_owners.begin(); it != g_fixture_owners.end();) {
     if (it->second == node->fixture_life) it = g_fixture_owners.erase(it);
@@ -88,16 +93,30 @@ void fixture_source_retire(Node* node) {
 void fixture_pool_retire() {
   ++g_fixture_pool;
   g_fixture_nodes.clear();
+  g_fixture_motion_revisions.reset();
   g_fixture_vehicles.clear();
   g_fixture_owners.clear();
 }
 void fixture_load_retire() {
   ++g_fixture_load;
   g_fixture_nodes.clear();
+  g_fixture_motion_revisions.reset();
   g_fixture_vehicles.clear();
   g_fixture_owners.clear();
 }
 void fixture_source_changed(Node* node) {
+  if (auto* proof = fixture_mutable(node)) {
+    ++proof->source_revision;
+    if (g_fixture_motion_revisions) {
+      if (auto it = g_fixture_motion_revisions->find(proof->life); it != g_fixture_motion_revisions->end())
+        ++it->second;
+    }
+  }
+  fixture_source_refresh(node);
+}
+void fixture_appearance_changed(Node* node) {
+  // Appearance-only mutations (opacity/blend tint) alter shading without
+  // changing vertex correspondence, so advance fixture proof revision only.
   if (auto* proof = fixture_mutable(node)) ++proof->source_revision;
   fixture_source_refresh(node);
 }
@@ -145,6 +164,15 @@ std::optional<FixtureNodeProof> fixture_source_proof(std::uint64_t life) {
   if (found == g_fixture_nodes.end()) return std::nullopt;
   return found->second;
 }
+std::optional<std::uint64_t> fixture_motion_source_revision(std::uint64_t life) {
+  if (!interp::camera_history_enabled()) return std::nullopt;
+  auto found = g_fixture_nodes.find(life);
+  if (found == g_fixture_nodes.end()) return std::nullopt;
+  if (!g_fixture_motion_revisions)
+    g_fixture_motion_revisions = std::make_unique<std::map<std::uint64_t, std::uint64_t>>();
+  return g_fixture_motion_revisions->emplace(life, found->second.source_revision).first->second;
+}
+void fixture_motion_source_reset() noexcept { g_fixture_motion_revisions.reset(); }
 std::optional<FixtureVehicleProof> fixture_vehicle_proof(std::uint64_t root) {
   auto found = g_fixture_vehicles.find(root);
   if (found == g_fixture_vehicles.end()) return std::nullopt;

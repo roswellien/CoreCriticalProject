@@ -104,10 +104,15 @@ void fixture_source_retire(Node* node);
 void fixture_pool_retire();
 void fixture_load_retire();
 void fixture_source_changed(Node* node);
+// Appearance-only mutations (opacity/blend tint) advance FixtureNodeProof::source_revision
+// for fixture consumers without invalidating temporal motion-source continuity.
+void fixture_appearance_changed(Node* node);
 void fixture_transform_changed(Node* node);
 void mark_world_static_scenery(Node* world);
 void fixture_source_refresh(Node* node);
 std::optional<FixtureNodeProof> fixture_source_proof(std::uint64_t life);
+std::optional<std::uint64_t> fixture_motion_source_revision(std::uint64_t life);
+void fixture_motion_source_reset() noexcept;
 std::optional<FixtureVehicleProof> fixture_vehicle_proof(std::uint64_t root);
 void fixture_vehicle_register(const void* owner, Node* root, bool active, const float* pose);
 void fixture_vehicle_unregister(const void* owner);

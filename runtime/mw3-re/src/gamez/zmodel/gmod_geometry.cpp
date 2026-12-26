@@ -1,6 +1,7 @@
 #include "gamez/zmodel/gmod_geometry.h"
 
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_draw.h"
@@ -59,6 +60,22 @@ bool raw_polygon_supported(const Polygon &polygon) noexcept {
             return false;
     }
     return true;
+}
+
+// Temporal-only conservative whole-model check: animated/cycling materials
+// (flags & 4 or a live cycle pointer) cannot claim camera-only static or rigid
+// moving motion. Called only when temporal static analysis or camera history is
+// active, never on the temporal-off path, without altering raw_polygon_supported().
+bool model_has_cycling_material(const Model &model) noexcept {
+    if (!model.polygons)
+        return false;
+    const std::uint32_t polygon_count = model.count(0x10);
+    for (std::uint32_t index = 0; index < polygon_count; ++index) {
+        const auto *material = model.polygons[index].material;
+        if (material && ((material->flags & 4u) != 0 || material->cycle != nullptr))
+            return true;
+    }
+    return false;
 }
 
 bool source_supported(Model &model) {
@@ -435,7 +452,54 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
         // with morph vertices (+0x1c) or the morph flag is unsafe even at factor 0.
         const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
         context.static_scenery = !morph_capable && model->count(0x20) == 0 && scroll_u == 0.f &&
-                                 scroll_v == 0.f;
+                                 scroll_v == 0.f && !model_has_cycling_material(*model);
+    }
+    if (zcls::interp::camera_history_enabled()) {
+        // FidelityFX P3a (#1199): capture stable monotonic node/source identity
+        // only when temporal inputs are enabled so off-path rendering incurs
+        // zero extra map lookups or floating-point reads.
+        using Reject = platform::ModelDrawContext::TemporalRejectReason;
+        context.temporal.node_name = node.name();
+        context.temporal.model_ptr = reinterpret_cast<std::uintptr_t>(model);
+        context.temporal.cockpit = node.loaded_as_cockpit;
+        Reject reject_reason = Reject::None;
+        if (zvid::draw_state().native_sky) {
+            reject_reason = Reject::Sky;
+        } else if (context.opacity != 1.0f) {
+            reject_reason = Reject::Blended;
+        } else if (context.morphing) {
+            reject_reason = Reject::Morphing;
+        } else if (context.overlay || context.second_pass) {
+            reject_reason = Reject::Overlay;
+        } else if (model) {
+            float scroll_u{}, scroll_v{};
+            std::memcpy(&scroll_u, model->header + 0x28, sizeof(scroll_u));
+            std::memcpy(&scroll_v, model->header + 0x2c, sizeof(scroll_v));
+            const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
+            if (morph_capable || model->count(0x20) != 0)
+                reject_reason = Reject::Morphing;
+            else if (scroll_u != 0.f || scroll_v != 0.f || model_has_cycling_material(*model))
+                reject_reason = Reject::Cycling;
+        }
+        if (reject_reason == Reject::None && node.fixture_life == 0 && node.serial == 0)
+            reject_reason = Reject::NoLifetime;
+        context.temporal.reject_reason = reject_reason;
+        if (reject_reason == Reject::None) {
+            context.temporal.node_life = node.fixture_life;
+            context.temporal.node_serial = node.serial;
+            context.temporal.prepared_skin = node.prepared_skin_index;
+            if (const auto proof = zcls::fixture_source_proof(node.fixture_life)) {
+                // Appearance-only mutations (opacity/blend tint) advance proof.source_revision
+                // without changing vertex correspondence; fractional opacity is still rejected
+                // above and colour reactivity remains P3b.
+                context.temporal.source_revision =
+                    zcls::fixture_motion_source_revision(node.fixture_life)
+                        .value_or(proof->source_revision);
+                context.temporal.load_epoch =
+                    proof->load_epoch ^ (proof->pool_epoch * 0x9e3779b97f4a7c15ULL);
+            }
+            context.temporal.valid = true;
+        }
     }
     return context;
 }

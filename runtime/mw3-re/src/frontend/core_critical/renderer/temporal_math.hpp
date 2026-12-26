@@ -54,18 +54,21 @@ struct ViewMotionParams {
   std::array<float, 4> curr_to_prev0{};
   std::array<float, 4> curr_to_prev1{};
   std::array<float, 4> curr_to_prev2{};
+  std::array<float, 4> prev_world_to_cam0{};
+  std::array<float, 4> prev_world_to_cam1{};
+  std::array<float, 4> prev_world_to_cam2{};
   std::array<float, 4> curr_proj{};     // fx_int, fy_int, cx_int, cy_int
   std::array<float, 4> prev_proj{};     // fx_int, fy_int, cx_int, cy_int
   std::array<float, 4> params{};        // near_z, far_clip, jitter_x, jitter_y
   std::array<std::uint32_t, 4> flags{}; // valid_pair, 0, 0, 0
 };
-static_assert(sizeof(ViewMotionParams) == 112);
+static_assert(sizeof(ViewMotionParams) == 160);
 
 struct TemporalMotionUniform {
   std::array<std::uint32_t, 4> extent{}; // internal_width, internal_height, 0, 0
   ViewMotionParams views[2]{};
 };
-static_assert(sizeof(TemporalMotionUniform) == 240);
+static_assert(sizeof(TemporalMotionUniform) == 336);
 
 // Composes prev_world_to_camera * curr_camera_to_world (both in GameZ
 // row-vector 4x3 layout) in double precision into 3x4 dot-product rows so
@@ -106,6 +109,9 @@ inline ViewMotionParams compose_view_motion_params(
     out.curr_to_prev0[i] = float(m[0][i]);
     out.curr_to_prev1[i] = float(m[1][i]);
     out.curr_to_prev2[i] = float(m[2][i]);
+    out.prev_world_to_cam0[i] = float(b[i][0]);
+    out.prev_world_to_cam1[i] = float(b[i][1]);
+    out.prev_world_to_cam2[i] = float(b[i][2]);
   }
   out.curr_proj = curr_proj;
   out.prev_proj = prev_proj;
@@ -139,6 +145,40 @@ inline PixelMotionSample evaluate_camera_motion(const ViewMotionParams &view,
                         double(view.curr_to_prev1[2]) * z_curr + double(view.curr_to_prev1[3]);
   const double prev_z = double(view.curr_to_prev2[0]) * cx + double(view.curr_to_prev2[1]) * cy +
                         double(view.curr_to_prev2[2]) * z_curr + double(view.curr_to_prev2[3]);
+  if (!(prev_z > 0.0) || !std::isfinite(prev_z))
+    return {};
+  const double prev_u = double(view.prev_proj[0]) * prev_x / prev_z + double(view.prev_proj[2]);
+  const double prev_v = double(view.prev_proj[1]) * prev_y / prev_z + double(view.prev_proj[3]);
+  const double dx = prev_u - curr_u;
+  const double dy = prev_v - curr_v;
+  if (!std::isfinite(dx) || !std::isfinite(dy))
+    return {};
+  return {float(dx), float(dy), true};
+}
+
+// CPU reference matching temporal_motion.comp's moving-object branch.
+inline PixelMotionSample evaluate_object_motion(const ViewMotionParams &view,
+                                                unsigned px, unsigned py,
+                                                std::array<float, 3> prev_world) noexcept {
+  if (!view.flags[0])
+    return {};
+  for (float coord : prev_world)
+    if (!std::isfinite(coord))
+      return {};
+  const double curr_u = double(px) + 0.5 - double(view.params[2]);
+  const double curr_v = double(py) + 0.5 - double(view.params[3]);
+  const double prev_x = double(view.prev_world_to_cam0[0]) * double(prev_world[0]) +
+                        double(view.prev_world_to_cam0[1]) * double(prev_world[1]) +
+                        double(view.prev_world_to_cam0[2]) * double(prev_world[2]) +
+                        double(view.prev_world_to_cam0[3]);
+  const double prev_y = double(view.prev_world_to_cam1[0]) * double(prev_world[0]) +
+                        double(view.prev_world_to_cam1[1]) * double(prev_world[1]) +
+                        double(view.prev_world_to_cam1[2]) * double(prev_world[2]) +
+                        double(view.prev_world_to_cam1[3]);
+  const double prev_z = double(view.prev_world_to_cam2[0]) * double(prev_world[0]) +
+                        double(view.prev_world_to_cam2[1]) * double(prev_world[1]) +
+                        double(view.prev_world_to_cam2[2]) * double(prev_world[2]) +
+                        double(view.prev_world_to_cam2[3]);
   if (!(prev_z > 0.0) || !std::isfinite(prev_z))
     return {};
   const double prev_u = double(view.prev_proj[0]) * prev_x / prev_z + double(view.prev_proj[2]);

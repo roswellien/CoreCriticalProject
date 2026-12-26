@@ -27,7 +27,10 @@
 #include "drawn_camera_frame.hpp"
 #include "temporal_dump.hpp"
 #include "temporal_inputs.hpp"
+#include "temporal_model_history.hpp"
 #include "temporal_mask_frag.h"
+#include "temporal_model_vert.h"
+#include "temporal_object_mask_frag.h"
 #include "temporal_motion_comp.h"
 #include "d3d_scene_frag.h"
 #include "soft_scene_frag.h"
@@ -216,6 +219,9 @@ struct ModelInstance {
   std::shared_ptr<const cc::geometry::Resource> source;
   std::array<float, 4> geometry_fog0{}, geometry_fog1{};
   float geometry_near{};
+  // Ours (#1199): development-only stable identity for FidelityFX P3a moving
+  // GPU model motion. Null when MW34_TEMPORAL_INPUTS is off.
+  std::shared_ptr<const mw34::temporal::ModelObjectKey> temporal_identity{};
 };
 // The view a GPU model draw was recorded with, as the camera-to-world rows a
 // TL draw carries in Tl::camera_world. Haze and sky shading take the eye
@@ -284,9 +290,9 @@ struct Draw {
   std::shared_ptr<const std::vector<std::array<float, 4>>> raw_fog{};
   unsigned char sky{};
   std::shared_ptr<const mw34::sun::Tl> sky_view{};
-  // Left empty by the native producer. Keep the slot so the off path retains
-  // its existing Draw size, packet byte accounting and staging boundaries.
-  std::shared_ptr<const mw34::temporal::Snapshot> camera_view{};
+  // Reuse the retired camera-snapshot slot for dump-only attribution. Leaving
+  // it null otherwise preserves Draw/Scene sizes and off-path staging boundaries.
+  std::shared_ptr<mw34::temporal::TemporalDrawDiag> temporal_diag{};
   unsigned detail_role{};
   bool native_sky{};
   std::uint64_t shadow_source{};
@@ -494,25 +500,65 @@ public:
     return swapchain && swapchain_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
   }
   mw34::temporal::History camera_history;
+  mw34::temporal::ModelHistory model_history;
   bool temporal_world_written_{};
   void discard_drawn_camera_frame() {
     camera_history.discard();
+    model_history.clear();
     reset_temporal_jitter();
     temporal_world_open_ = false;
+    temporal_frame_poisoned_ = false;
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_object_registry();
+    reset_temporal_frame_diagnostics();
   }
   auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
   void (*temporal_dispatch_probe_for_test)(){};
+#ifndef MW3_PACKAGE_BUILD
+  struct CommandDispatchTableForTest {
+    PFN_vkBeginCommandBuffer *begin_command_buffer{};
+    PFN_vkEndCommandBuffer *end_command_buffer{};
+    PFN_vkCmdBeginRenderPass *cmd_begin_render_pass{};
+    PFN_vkCmdEndRenderPass *cmd_end_render_pass{};
+    PFN_vkCmdSetViewport *cmd_set_viewport{};
+    PFN_vkCmdSetScissor *cmd_set_scissor{};
+    PFN_vkCmdBindPipeline *cmd_bind_pipeline{};
+    PFN_vkCmdClearAttachments *cmd_clear_attachments{};
+    PFN_vkCmdDraw *cmd_draw{};
+    PFN_vkCmdDispatch *cmd_dispatch{};
+    PFN_vkCmdPipelineBarrier *cmd_pipeline_barrier{};
+    PFN_vkCmdCopyImageToBuffer *cmd_copy_image_to_buffer{};
+    PFN_vkCmdCopyBufferToImage *cmd_copy_buffer_to_image{};
+    PFN_vkCmdClearColorImage *cmd_clear_color_image{};
+    PFN_vkQueueSubmit *queue_submit{};
+  };
+  CommandDispatchTableForTest command_dispatch_for_test() noexcept {
+    return {
+        &f.vkBeginCommandBuffer,     &f.vkEndCommandBuffer,
+        &f.vkCmdBeginRenderPass,     &f.vkCmdEndRenderPass,
+        &f.vkCmdSetViewport,         &f.vkCmdSetScissor,
+        &f.vkCmdBindPipeline,        &f.vkCmdClearAttachments,
+        &f.vkCmdDraw,                &f.vkCmdDispatch,
+        &f.vkCmdPipelineBarrier,     &f.vkCmdCopyImageToBuffer,
+        &f.vkCmdCopyBufferToImage,   &f.vkCmdClearColorImage,
+        &f.vkQueueSubmit,
+    };
+  }
+#endif
   void invalidate_camera_history(mw34::temporal::Reset reason) {
     if (bridge_config.temporal_inputs) {
       camera_history.invalidate(reason);
+      model_history.clear();
+      reset_temporal_object_registry();
       reset_temporal_jitter();
       if (reason == mw34::temporal::Reset::transition) {
+        temporal_frame_poisoned_ = false;
         temporal_world_written_ = false;
         temporal_depth_captured_this_frame_ = false;
         temporal_mask_initialized_this_frame_ = false;
+        reset_temporal_frame_diagnostics();
       }
     }
   }
@@ -607,6 +653,9 @@ public:
     const auto saved_log = last_camera_history_log_;
     const auto saved_jitter_log = last_temporal_jitter_log_;
     try {
+      if (temporal_frame_poisoned_) {
+        invalidate_camera_history(mw34::temporal::Reset::external_write);
+      }
       mw34::temporal::observe_packet(camera_history, packet, target, attachment,
           {width, height, output_width, output_height, internal_width, internal_height},
           applied_jitter);
@@ -625,10 +674,23 @@ public:
       throw;
     }
     advance_temporal_jitter_after_frame();
+    {
+      std::array<bool, 2> view_has_current{false, false};
+      if (temporal_depth_captured_this_frame_ && !temporal_frame_poisoned_) {
+        for (const auto &[view, pair] : camera_history.pairs()) {
+          if (view.role < 2u && pair.current && pair.current->frame == packet.frame)
+            view_has_current[view.role] = true;
+        }
+      }
+      model_history.commit(packet.frame, view_has_current);
+    }
     temporal_world_open_ = false;
+    temporal_frame_poisoned_ = false;
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_object_registry();
+    reset_temporal_frame_diagnostics();
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
       combined_draws{};
@@ -1692,8 +1754,15 @@ public:
     if (bridge_config.temporal_inputs) {
       // Photo rendering has a world boundary but no drawn-camera frame.
       temporal_world_open_ = temporal_active;
+      temporal_frame_poisoned_ = false;
       temporal_depth_captured_this_frame_ = false;
       temporal_mask_initialized_this_frame_ = false;
+      for (auto &state : temporal_jitter_) {
+        state.latched_this_frame = false;
+        state.unjittered_readback_this_frame = false;
+      }
+      reset_temporal_object_registry();
+      reset_temporal_frame_diagnostics();
     }
     if (world_scale_percent() < 100)
       reduced_world_phase_ = ReducedWorldPhase::world;
@@ -1709,7 +1778,7 @@ public:
       ++zoom_close_transitions_;
       log_zoom_vram_stats("zoom_close");
     }
-    if (bridge_config.temporal_inputs && temporal_world_open_) {
+    if (bridge_config.temporal_inputs && temporal_world_open_ && !temporal_frame_poisoned_) {
       // Capture internal-resolution world depth before P1 promotion swaps
       // targets and before 2D HUD draws overwrite output depth at 100% scale.
       capture_temporal_depth();
@@ -2634,9 +2703,13 @@ public:
       throw std::runtime_error("POM raw capture requires linear RGBA8, single sample and readback");
     if (bridge_config.temporal_inputs) {
       if (s.frontend_canvas)
-        camera_history.invalidate(mw34::temporal::Reset::transition);
-      if (upload_in && !(leading_full_clear(s) & 1))
-        camera_history.invalidate(mw34::temporal::Reset::external_write);
+        invalidate_camera_history(mw34::temporal::Reset::transition);
+      if (upload_in && !(leading_full_clear(s) & 1)) {
+        if (temporal_world_open_)
+          poison_temporal_frame(mw34::temporal::Reset::external_write);
+        else
+          invalidate_camera_history(mw34::temporal::Reset::external_write);
+      }
       if (s.guest_surface_write) {
         // A complete clear before this frame's first world draw is
         // normal frame initialization. Partial/interleaved fills are
@@ -2654,8 +2727,12 @@ public:
                              rectangle.extent.height == s.height;
           }
         }
-        if (!initial_clear)
-          camera_history.invalidate(mw34::temporal::Reset::external_write);
+        if (!initial_clear) {
+          if (temporal_world_open_)
+            poison_temporal_frame(mw34::temporal::Reset::external_write);
+          else
+            invalidate_camera_history(mw34::temporal::Reset::external_write);
+        }
       }
       // Camera samples arrive in a separate owned frame packet. Per-draw
       // observation cannot distinguish a blended frame from its many scenes.
@@ -3189,14 +3266,22 @@ private:
     emission_draw_records += s.draws.size();
     emission_payloads += s.emissions.size();
     const auto canopy_prep = prepare_canopy(s);
+    if (bridge_config.temporal_inputs && bridge_config.temporal_jitter && temporal_world_open_ &&
+        !temporal_frame_poisoned_ && !recording_backdrop && !s.hud && !s.frontend_canvas &&
+        !s.guest_surface_write && !target_frontend) {
+      check_temporal_jitter_scene_mix(s, readback_out);
+    }
     const bool temporal_world_scene =
-        bridge_config.temporal_inputs && temporal_world_open_ && !recording_backdrop && !s.hud &&
-        !s.frontend_canvas && !s.guest_surface_write && s.has_depth &&
-        !target_frontend;
+        bridge_config.temporal_inputs && temporal_world_open_ && !temporal_frame_poisoned_ &&
+        !recording_backdrop && !s.hud && !s.frontend_canvas && !s.guest_surface_write &&
+        s.has_depth && !target_frontend;
+    TemporalObjectPrep temporal_objects{};
     if (temporal_world_scene) {
       const auto internal = internal_world_extent();
-      if (rw == internal.width && rh == internal.height)
+      if (rw == internal.width && rh == internal.height) {
         ensure_temporal_targets(internal.width, internal.height);
+        temporal_objects = prepare_temporal_objects(s, skin_offsets);
+      }
     }
     // Descriptor sets: one per distinct (texture, sampler).
     const auto descriptor_count = material_descriptor_capacity(s.draws.size(), fixtureFrameCasters.size());
@@ -3748,7 +3833,7 @@ private:
         // Only re-set the viewport under jitter, so the default command stream
         // stays exactly as it is on develop.
         if (bridge_config.temporal_jitter) {
-          const auto jitter = temporal_jitter_for_draw(s, src_draw);
+          const auto jitter = temporal_jitter_for_draw(s, src_draw, readback_out);
           const VkViewport replay_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
           f.vkCmdSetViewport(cmd, 0, 1, &replay_viewport);
         }
@@ -3963,7 +4048,7 @@ private:
         current_vp_jitter = {0.f, 0.f};
       }
       if (bridge_config.temporal_jitter && !recording_backdrop) {
-        const auto draw_jitter = temporal_jitter_for_draw(s, d);
+        const auto draw_jitter = temporal_jitter_for_draw(s, d, readback_out);
         if (draw_jitter != current_vp_jitter) {
           current_vp_jitter = draw_jitter;
           VkViewport jitter_vp{draw_jitter[0], draw_jitter[1], float(rw), float(rh), 0, 1};
@@ -4165,10 +4250,11 @@ private:
     }
     f.vkCmdEndRenderPass(cmd);
     if (temporal_world_scene)
-      record_temporal_mask_pass(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags);
+      record_temporal_mask_pass(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags,
+                                temporal_objects, readback_out);
     if (!flare_sky_draws.empty())
       record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
-                             drawSets, drawNormalSets, sunSet);
+                             drawSets, drawNormalSets, sunSet, readback_out);
     if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
