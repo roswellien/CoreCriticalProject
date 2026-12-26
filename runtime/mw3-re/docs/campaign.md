@@ -22,7 +22,7 @@ Core (the mission) ... the end screen 0x00491bf0 (mission-frame.md):
 Win State 0x006099a0 (enter 0x0047ac20): results kept, the next mission
   saved (0x00478f10(1)), the debriefing screen 0x0047b430
 debriefing CONTINUE (0x0047d030(0)):
-  campaign won (Op 4 Mission 6)  -> Win Movie State 0x00608be8 (fmv "c4win"),
+  campaign won (Op 4 Mission 6)  -> (ours: unload(1), section 3) Win Movie State 0x00608be8 (fmv "c4win"),
                                     then Main with the credits flag [0x00608e4e]
   mission passed                 -> unload(0), Replace with Load: the next briefing
   mission failed / cheated       -> lancemates reset, unload, Replace with Load:
@@ -313,8 +313,8 @@ constructor 0x0047a960, vtable 0x005c3958; `WinMovieState`): enter
 says; update (0x0047aa50), once it is over or there is none, sets the
 app's credits flag [0x00608e4e] (+0x1c6) and replaces the state with Main
 (state 2), whose enter presses Credits once; leave (0x0047aac0) frees the
-movie. The mission stays loaded through it (CONTINUE does no cleanup
-there). zFMV is not ported, so no movie plays: the Win Movie State gives
+movie. In the exe the mission stays loaded through it (CONTINUE does no
+cleanup there); ours cleans it up first (docs/fixes.md, #1202). zFMV is not ported, so no movie plays: the Win Movie State gives
 Main at its first update.
 
 ## 4. The campaign's progress
