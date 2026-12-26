@@ -639,6 +639,8 @@ int32_t render_lod(Node* node, int32_t mode) {
       const float t = (d->get<float>(0xc) - d->get<float>(0x4c)) * distance_scale_squared;
       const float far_squared = d->get<float>(0xc) * distance_scale_squared;
       const float d2 = g_walk.lod[g_walk.lod_level].d2;
+      // Capability is unsafe even when this LoD currently selects factor zero.
+      if (zmod::draw_state().static_world_walk) node->temporal_static_scenery = false;
       g_walk.morph = 1;
       g_walk.morph_factor = t < d2 ? (d2 - t) / (far_squared - t) : 0.0f;
     }
@@ -666,9 +668,10 @@ int32_t render_lod(Node* node, int32_t mode) {
         zmod::set_overlay(1);
       }
       const bool previous_lod_static = zmod::draw_state().static_world_walk;
-      if (scaled && previous_lod_static) zmod::draw_state().static_world_walk = false;
+      if ((scaled || g_walk.morph) && previous_lod_static)
+        zmod::draw_state().static_world_walk = false;
       for (int32_t i = 0; i < node->child_count(); ++i) render_node(node->children[i], node->child_count());
-      if (scaled && previous_lod_static) zmod::draw_state().static_world_walk = true;
+      if (previous_lod_static) zmod::draw_state().static_world_walk = true;
       if (scaled) zmth::pop();
       if (faded) pop_opacity();
       if (caster) zmod::set_shadows(saved);
@@ -1274,6 +1277,7 @@ void render_node(Node* node, int32_t siblings) {
       (horizon || node->action != nullptr ||
        (node->cls() != 5 && node->cls() != 6 && node->cls() != 11) ||
        (node->model && (node->model->count(0) != 0 ||
+                        node->model->count(0x1c) != 0 ||
                         (node->model->header[8] & 8U) != 0 ||
                         node->model->count(0x20) != 0))))
     node->temporal_static_scenery = false;

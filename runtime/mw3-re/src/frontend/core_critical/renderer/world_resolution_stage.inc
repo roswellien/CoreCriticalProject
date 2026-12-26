@@ -146,6 +146,11 @@ void select_world_target(bool reduced, bool discard,
                          WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
   if (!worldColor.image || reduced == reduced_world_active)
     return;
+  // Early readback/guest writes may promote before end_gameplay_world.
+  // Preserve the internal raster while it is still the live depth target.
+  if (!reduced && temporal_world_open_ && temporal_mask_initialized_this_frame_ &&
+      !temporal_depth_captured_this_frame_)
+    capture_temporal_depth();
   settle();
   if (!discard) {
     check(f.vkResetCommandPool(device, commandPool, 0),

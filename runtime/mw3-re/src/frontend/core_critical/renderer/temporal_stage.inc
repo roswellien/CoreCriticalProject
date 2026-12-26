@@ -368,11 +368,11 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
           VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
     ensure(temporal_depth_transfer_, VkDeviceSize(w) * h * sizeof(float),
            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    VkImageUsageFlags owner_mask_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                         VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (!bridge_config.temporal_dump_frames.empty())
-      owner_mask_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    // Diagnostic and authored-test readbacks both inspect ownership bytes.
+    const VkImageUsageFlags owner_mask_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                              VK_IMAGE_USAGE_SAMPLED_BIT;
     image(temporal_owner_mask_.image, temporal_owner_mask_.memory, temporal_owner_mask_.view, w, h,
           VK_FORMAT_R8_UNORM, owner_mask_usage,
           VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
@@ -584,7 +584,7 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
 unsigned temporal_owner_mode_for_draw(const Draw &d) const noexcept {
   if (!d.static_scenery || !d.key.zenable || !d.key.zwrite || d.depth_only || d.native_sky ||
       d.sky == 1 || d.sky == 2 || d.prepared_model || d.height_binding || d.wet_pass ||
-      d.canopy_glass || d.effects_color || !d.producer_view.present)
+      d.canopy_glass || d.effects_color || d.detail_role || !d.producer_view.present)
     return 0u;
   if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
     return 1u;
@@ -808,7 +808,8 @@ void record_temporal_mask_pass(const Scene &s,
 }
 
 void capture_temporal_depth() {
-  if (!bridge_config.temporal_inputs || !depthImage.image || target_frontend)
+  if (!bridge_config.temporal_inputs || !temporal_world_open_ ||
+      !temporal_mask_initialized_this_frame_ || !depthImage.image || target_frontend)
     return;
   if (!reduced_world_active && output_images_undefined)
     return;
@@ -902,6 +903,9 @@ void dispatch_temporal_motion() {
     return;
   settle();
 
+  if (!temporal_depth_captured_this_frame_)
+    camera_history.reject_completed_frame(mw34::temporal::Reset::missing);
+
   mw34::temporal::TemporalMotionUniform ubo{};
   ubo.extent = {internal.width, internal.height, 0u, 0u};
   for (const auto &[view, pair] : camera_history.pairs()) {
@@ -916,31 +920,54 @@ void dispatch_temporal_motion() {
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(f.vkBeginCommandBuffer(cmd, &bi), "begin temporal motion");
 
-  if (temporal_depth_layout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-    barrier(temporal_depth_.image, temporal_depth_layout_,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+  if (!temporal_depth_captured_this_frame_) {
+    // Every exposed input belongs to this frame, including first allocation
+    // and diagnostic readback. UNDEFINED and prior-frame depth are not inputs.
+    barrier(temporal_depth_.image, temporal_depth_layout_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            temporal_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_ACCESS_SHADER_READ_BIT : 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            temporal_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkClearColorValue zero{};
+    const VkImageSubresourceRange full{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    f.vkCmdClearColorImage(cmd, temporal_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           &zero, 1, &full);
+    barrier(temporal_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT);
     temporal_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }
-  if (!temporal_mask_initialized_this_frame_) {
+  if (!temporal_mask_initialized_this_frame_ || !temporal_depth_captured_this_frame_) {
     barrier(temporal_owner_mask_.image, temporal_owner_mask_layout_,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 ? VK_ACCESS_SHADER_READ_BIT
-                : 0,
+                : temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                    ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                : temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                    ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                    : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                ? VK_ACCESS_SHADER_READ_BIT : 0,
+                ? VK_ACCESS_SHADER_READ_BIT
+                : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                    : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
             VK_IMAGE_ASPECT_DEPTH_BIT);
     VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -973,12 +1000,14 @@ void dispatch_temporal_motion() {
     temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }
 
-  barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
-          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
-  temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  if (temporal_owner_depth_layout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
 
   for (auto [img, layout_ptr] : {std::pair{temporal_motion_.image, &temporal_motion_layout_state_},
                                  std::pair{temporal_validity_.image, &temporal_validity_layout_}}) {

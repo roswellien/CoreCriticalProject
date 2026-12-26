@@ -234,6 +234,17 @@ public:
     pending_reset_ = reason;
     next_reset_ = reason;
   }
+  // Keep the current snapshots for diagnostic dumps, but do not let a frame
+  // without captured world depth seed the next frame's reprojection history.
+  void reject_completed_frame(Reset reason) noexcept {
+    completed_.clear();
+    for (auto &[view, pair] : pairs_) {
+      pair.previous.reset();
+      pair.reset = reason;
+    }
+    next_reset_ = reason;
+    last_reset_ = reason;
+  }
   void observe(std::shared_ptr<const Snapshot> snapshot) {
     if (pending_reset_ != Reset::none)
       return;

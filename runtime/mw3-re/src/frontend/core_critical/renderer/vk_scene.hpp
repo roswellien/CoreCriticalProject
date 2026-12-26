@@ -503,7 +503,7 @@ public:
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
   }
-  auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(); }
+  auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
   void (*temporal_dispatch_probe_for_test)(){};
   void invalidate_camera_history(mw34::temporal::Reset reason) {
     if (bridge_config.temporal_inputs) {
@@ -625,6 +625,7 @@ public:
       throw;
     }
     advance_temporal_jitter_after_frame();
+    temporal_world_open_ = false;
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
@@ -1685,11 +1686,12 @@ public:
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
   enum class WorldPromotionReason { world_phase, other };
-  void begin_gameplay_world() {
+  void begin_gameplay_world(bool temporal_active = false) {
     world_start_target_allocs_ = target_allocation_count_;
     zoom_captured_this_frame_ = false;
     if (bridge_config.temporal_inputs) {
-      temporal_world_open_ = true;
+      // Photo rendering has a world boundary but no drawn-camera frame.
+      temporal_world_open_ = temporal_active;
       temporal_depth_captured_this_frame_ = false;
       temporal_mask_initialized_this_frame_ = false;
     }
@@ -3743,6 +3745,9 @@ private:
               : 0.0f;
       for (const auto &item : effects_reflection_draws) {
         const auto &src_draw = s.draws[item.draw_index];
+        const auto jitter = temporal_jitter_for_draw(s, src_draw);
+        const VkViewport replay_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
+        f.vkCmdSetViewport(cmd, 0, 1, &replay_viewport);
         PipelineKey replay_key = src_draw.key;
         replay_key.blend = 0;
         replay_key.zwrite = 0;

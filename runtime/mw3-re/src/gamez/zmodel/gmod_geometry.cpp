@@ -423,6 +423,20 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
                              !zvid::draw_state().native_sky && context.ordinary &&
                              !context.morphing && !context.overlay && !context.second_pass &&
                              context.opacity == 1.0f;
+    if (context.static_scenery && model) {
+        // Model lights have animated effect contracts; scrolling surfaces need
+        // reactive coverage rather than camera-only motion. Keep the off path
+        // free of these additional floating-point reads/comparisons.
+        float scroll_u{}, scroll_v{};
+        std::memcpy(&scroll_u, model->header + 0x28, sizeof(scroll_u));
+        std::memcpy(&scroll_v, model->header + 0x2c, sizeof(scroll_v));
+        // Morph capability is tested here rather than in context.morphing, which
+        // the default renderer reads and must keep its develop meaning. A model
+        // with morph vertices (+0x1c) or the morph flag is unsafe even at factor 0.
+        const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
+        context.static_scenery = !morph_capable && model->count(0x20) == 0 && scroll_u == 0.f &&
+                                 scroll_v == 0.f;
+    }
     return context;
 }
 

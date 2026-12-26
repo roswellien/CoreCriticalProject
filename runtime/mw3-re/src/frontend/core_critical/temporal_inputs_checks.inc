@@ -1,6 +1,8 @@
 // FidelityFX P2b temporal inputs GPU and analytic oracle checks (#107).
 // Authored fixtures only; no game installation or original media required.
 #include "gamez/zclass/window.h"
+#include "gamez/zclass/lod.h"
+#include "gamez/zgeometry/zgeo_model.h"
 
 namespace {
 
@@ -372,11 +374,13 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     scene.draws.push_back(draw);
     scene.order.push_back({false, 0});
     mw34::temporal::DrawnFrame frame;
-    for (unsigned number = 1; number <= 5; ++number) {
+    for (unsigned number = 1; number <= 7; ++number) {
       frame.begin(42, 1);
       frame.observe(cam);
-      direct.begin_gameplay_world();
-      direct.render(scene, false, false);
+      direct.begin_gameplay_world(frame.active());
+      auto surface_scene = scene;
+      if (number >= 6) surface_scene.draws[0].detail_role = number - 5;
+      direct.render(surface_scene, false, false);
       if (number == 5) {
         auto unknown_alpha = scene;
         unknown_alpha.clears.clear();
@@ -442,7 +446,74 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       if (number == 5)
         require(rb.depth[pixel] == .05f && rb.validity[pixel] == 0,
                 "unsupported alpha footprint inherited static validity");
+      if (number >= 6)
+        require(rb.depth[pixel] == .05f && rb.validity[pixel] == 0,
+                "animated detail-role surface inherited static validity");
     }
+
+    for (unsigned scale : {100u, 75u}) {
+      auto safe_config = config;
+      safe_config.world_scale_percent = scale;
+      mw34::vkscene::Renderer safe(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                   {}, {1, 1, 1, false}, false, {}, false, safe_config);
+      mw34::temporal::DrawnFrame safe_frame;
+      const auto internal_width = (kWidth * scale + 50u) / 100u;
+      const auto internal_height = (kHeight * scale + 50u) / 100u;
+      const auto center = std::size_t(internal_height / 2) * internal_width + internal_width / 2;
+      for (unsigned number = 1; number <= 6; ++number) {
+        safe_frame.begin(42, 1);
+        safe_frame.observe(cam);
+        safe.begin_gameplay_world(safe_frame.active());
+        if (number == 1) {
+          // Create output attachments, but never record a gameplay world.
+          auto hud = scene;
+          hud.hud = true;
+          hud.draws.clear();
+          hud.order.resize(1);
+          safe.render(hud, false, false);
+        } else if (number != 4) {
+          safe.render(scene, false, false);
+          if (number == 3 && scale < 100) {
+            // Force readback promotion BEFORE end_gameplay_world. Overwrite
+            // output depth afterwards so a late capture is visibly wrong.
+            auto overlay = scene;
+            overlay.hud = true;
+            overlay.draws.clear();
+            overlay.order.resize(1);
+            overlay.clears[0].flags = 2;
+            overlay.clears[0].z = .9f;
+            overlay.color.resize(kWidth * kHeight);
+            overlay.depth.resize(kWidth * kHeight);
+            safe.render(overlay, false, true);
+          }
+        }
+        safe.end_gameplay_world();
+        safe.complete_drawn_camera_frame(safe_frame.prepare());
+        safe_frame.commit();
+        const auto rb = safe.temporal_inputs_readback_for_test();
+        require(rb.width == internal_width && rb.height == internal_height,
+                "uncaptured/promotion check has wrong internal extent");
+        if (number == 1 || number == 4) {
+          require(std::all_of(rb.depth.begin(), rb.depth.end(), [](float z) { return z == 0.f; }) &&
+                      std::all_of(rb.owner_mask.begin(), rb.owner_mask.end(), [](auto v) { return v == 0; }) &&
+                      std::all_of(rb.validity.begin(), rb.validity.end(), [](auto v) { return v == 0; }) &&
+                      std::all_of(rb.motion.begin(), rb.motion.end(), [](auto v) { return v[0] == 0 && v[1] == 0; }),
+                  "uncaptured frame exposed undefined/stale depth, owner, validity, or motion");
+          require(!safe.camera_history.pairs().empty() &&
+                      !safe.camera_history.pairs().begin()->second.valid(),
+                  "uncaptured frame retained a valid view/history pair");
+        }
+        if (number == 3)
+          require(rb.depth[center] == .05f && rb.validity[center] == 255,
+                  "early promotion failed to preserve internal world depth and ownership");
+        if (number == 5)
+          require(!safe.camera_history.pairs().begin()->second.valid(),
+                  "uncaptured frame seeded next-frame history");
+        if (number == 6)
+          require(rb.validity[center] == 255, "capture history failed to recover");
+      }
+    }
+    std::fprintf(stderr, "temporal-inputs: uncaptured clear, invalid history, and early promotion passed\n");
 
     // A real admitted height binding uses fragment depth that geometric replay
     // cannot prove occluded. Even behind static depth its projected footprint
@@ -475,7 +546,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     for (unsigned number = 1; number <= 2; ++number) {
       relief_frame.begin(42, 1);
       relief_frame.observe(relief_cam);
-      relief_renderer.begin_gameplay_world();
+      relief_renderer.begin_gameplay_world(true);
       relief_renderer.render(foreground, false, false);
       relief_renderer.render(relief.scene, false, false);
       relief_renderer.end_gameplay_world();
@@ -499,7 +570,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         known.scene.draws[0].static_scenery = is_static;
         relief_frame.begin(42, 1);
         relief_frame.observe(relief_cam);
-        relief_renderer.begin_gameplay_world();
+        relief_renderer.begin_gameplay_world(true);
         relief_renderer.render(known.scene, false, false);
         relief_renderer.end_gameplay_world();
         relief_renderer.complete_drawn_camera_frame(relief_frame.prepare());
@@ -596,6 +667,43 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
           "temporal-off static_scenery altered backend TL combine receipts");
   std::fprintf(stderr,
                "temporal-inputs: temporal-off zero-alloc, batching, and byte-identical passed\n");
+
+  // Photo-style rendering opens a world without begin/end_drawn_frame.
+  // A horizontal pixel-centre edge exposes phase-0's vertical jitter.
+  std::vector<uint32_t> photo_baseline;
+  for (const char* enabled : {"0", "1"}) {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", enabled);
+    local_light_test_env("MW34_TEMPORAL_JITTER", enabled);
+    auto photo = make_check_renderer(window, backend);
+    photo->set_viewport(0, 0, kWidth, kHeight);
+    const auto camera = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight,
+                                                 {0, 0, kWidth, kHeight});
+    photo->begin_gameplay_world();
+    photo->clear(true, 0, 0, 0);
+    photo->begin_scene();
+    auto token = photo->exchange_producer_view(camera.view);
+    platform::DrawState state{};
+    state.depth_write = state.static_scenery = true;
+    const platform::TLVertex edge[4] = {
+        {0.f, 32.5f, .5f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
+        {float(kWidth), 32.5f, .5f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
+        {float(kWidth), float(kHeight), .5f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
+        {0.f, float(kHeight), .5f, 1.f, 0xffffffffu, 0, 0.f, 1.f}};
+    photo->draw(platform::Primitive::kFan, edge, 4, state);
+    photo->restore_producer_view(token);
+    photo->end_scene();
+    photo->end_gameplay_world();
+    const auto inputs = cc_mw3_re::testing::temporal_inputs_readback(*photo);
+    require(!inputs.allocated && inputs.allocation_count == 0,
+            "photo mode ran temporal mask/capture passes without a drawn frame");
+    std::vector<uint32_t> pixels;
+    int width{}, height{};
+    require(photo->read_back(&pixels, &width, &height) && width == kWidth && height == kHeight,
+            "photo-mode pixel readback failed");
+    if (*enabled == '0') photo_baseline = pixels;
+    else require(pixels == photo_baseline, "photo mode received phase-0 jitter");
+  }
+  std::fprintf(stderr, "temporal-inputs: photo mode unjittered with zero temporal passes passed\n");
 
   // 2. Direct GPU Halton(2,3) viewport jitter shift oracle: a sharp vertical
   // edge placed at pixel center x = 48.5 must cover pixel 48 at phase 1
@@ -1151,6 +1259,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     struct ProducerCapture {
       zcls::Node *active_node{};
       std::unordered_map<const zcls::Node *, std::pair<bool, bool>> seen;
+      std::unordered_map<const zcls::Node *, bool> walk_static;
+      std::unordered_map<const zcls::Node *, std::vector<bool>> polygon_static;
       cc_mw3_re::VulkanFrameRenderer *gpu_renderer{};
       const platform::DrawnCamera *gpu_cam{};
       std::unordered_map<const zcls::Node *, std::array<float, 4>> rects;
@@ -1160,6 +1270,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     g_capture = &capture;
     zmod::walk_state().draw = [](zcls::Node *node, uint32_t) {
       g_capture->active_node = node;
+      g_capture->walk_static[node] = zmod::draw_state().static_world_walk;
       zmod::draw_model(node, 0);
       g_capture->active_node = nullptr;
       return int32_t{0};
@@ -1171,6 +1282,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       const bool geom_static =
           cap->active_node ? zmod::current_model_context(*cap->active_node).static_scenery : false;
       cap->seen[cap->active_node] = {tl_static, geom_static};
+      cap->polygon_static[cap->active_node].push_back(tl_static);
       if (cap->gpu_renderer && cap->gpu_cam) {
         auto it = cap->rects.find(cap->active_node);
         if (it != cap->rects.end()) {
@@ -1193,6 +1305,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
 
     auto run_native_walk = [&](platform::Render3D *r) {
       capture.seen.clear();
+      capture.walk_static.clear();
+      capture.polygon_static.clear();
       zvid::set_render3d(r);
       zmod::draw_state().static_world_walk = false;
       zvid::draw_state().static_scenery = false;
@@ -1298,9 +1412,50 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
             "runtime-linked class-5 cell node quadrant was valid on GPU readback");
     require(rb_native.validity[48u * kWidth + 72u] == 0,
             "world direct child quadrant was valid on GPU readback");
+    // Every animated surface remains invalid while the native authored node
+    // and neighboring ordinary polygons retain their independent provenance.
+    for (int axis : {0x28, 0x2c}) {
+      const float rate = .125f;
+      std::memcpy(model.header + axis, &rate, sizeof(rate));
+      run_native_gpu_frame(ncam2);
+      require(capture.seen[static_terrain] == std::pair(false, false) &&
+                  cc_mw3_re::testing::temporal_inputs_readback(*on_renderer)
+                          .validity[16u * kWidth + 24u] == 0,
+              "UV-scrolling authored surface was admitted as static");
+      const float zero_rate = 0.f;
+      std::memcpy(model.header + axis, &zero_rate, sizeof(zero_rate));
+    }
+    zmod::Cycle cycle{};
+    for (unsigned kind = 0; kind < 3; ++kind) {
+      mat.flags = kind == 0 ? 4 : 0;
+      mat.cycle = kind == 1 ? &cycle : nullptr;
+      poly.priority = kind == 2 ? 1 : 0;
+      run_native_gpu_frame(ncam2);
+      require(!capture.seen[static_terrain].first &&
+                  cc_mw3_re::testing::temporal_inputs_readback(*on_renderer)
+                          .validity[16u * kWidth + 24u] == 0,
+              "cycling/priority-biased authored polygon was admitted as static");
+    }
+    poly.priority = 0;
+    mat.flags = 0;
+    mat.cycle = nullptr;
+    zmod::Material animated = mat;
+    animated.flags = 4;
+    zmod::Polygon siblings[2] = {poly, poly};
+    siblings[0].material = &animated;
+    model.polygons = siblings;
+    const uint32_t two = 2;
+    std::memcpy(model.header + 0x10, &two, sizeof(two));
+    run_native_gpu_frame(ncam2);
+    require(capture.polygon_static[static_terrain] == std::vector<bool>({false, true}),
+            "invalid polygon leaked temporal classification into its static sibling");
+    model.polygons = &poly;
+    std::memcpy(model.header + 0x10, &one, sizeof(one));
+    std::fprintf(stderr, "temporal-inputs: native UV-scroll/cycle/priority invalidation passed\n");
+
     // Factor zero must not turn a morph-capable source into static scenery;
     // after capability disappears there is still no previous deformation.
-    model.header[8] |= 8U;
+    require(!(model.header[8] & 8U), "factor-zero fixture already set the late morph flag");
     std::memcpy(model.header + 0x1c, &one, sizeof(one));
     run_native_gpu_frame(ncam2);
     require(capture.seen[static_terrain] == std::pair(false, false) &&
@@ -1316,8 +1471,61 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                 cc_mw3_re::testing::temporal_inputs_readback(*on_renderer)
                         .validity[16u * kWidth + 24u] == 0,
             "retired deformation source was re-admitted without object history");
+    // Exercise render_lod itself at factor zero. The child has no morph
+    // capability: the ancestor must close static_world_walk independently.
+    zcls::Node* lod = zcls::lod_create();
+    zcls::Node* lod_child = zcls::object3d_create();
+    require(lod && lod_child, "morph LoD fixture allocation failed");
+    init_box(lod_child);
+    init_box(lod);
+    lod->model = nullptr;
+    zcls::node_add_child(lod, lod_child);
+    zcls::lod_set_range2(lod, 1, 0.f); // t == far squared, hence factor zero
+    zcls::world_link(world, lod, 0, 0);
+    // A raw authored fixture has not run the loader's tree-bound calculation.
+    lod->set_flags(lod->flags() & ~0x80000u);
+    zcls::mark_world_static_scenery(world);
+    run_native_gpu_frame(ncam2);
+    const bool lod_rejected = capture.seen.count(lod_child) &&
+                              !capture.walk_static[lod_child] &&
+                              !capture.seen[lod_child].first &&
+                              !lod->temporal_static_scenery && model.morphs == nullptr;
+    zcls::lod_set_range2(lod, 0, 0.f);
+    run_native_gpu_frame(ncam2);
+    const bool lod_retired = !capture.walk_static[lod_child];
+    zcls::world_remove_child(world, lod);
+    zcls::node_remove_child(lod, lod_child);
+    lod_child->model = nullptr;
+    zcls::node_delete(lod_child);
+    zcls::node_delete(lod);
+    model.header[8] &= ~8U;
+    require(lod_rejected && lod_retired,
+            "morphing LoD factor-zero subtree remained static or was re-admitted");
+
+    // Craters already commit replacement meshes through the real node setter.
+    // Use the same commit entry point with an authored cut-result model; only
+    // allocation/release is replaced for these stack-owned fixture models.
+    zmod::Model crater_model = model;
+    struct GeometryHooksGuard {
+      zgeo::Hooks saved = zgeo::hooks();
+      ~GeometryHooksGuard() { zgeo::hooks() = saved; }
+    } geometry_hooks;
+    zgeo::hooks().model_release = [](zmod::Model*) { return 0; };
+    static_terrain->temporal_static_scenery = true;
+    zgeo::ClipSet clipped;
+    clipped.cells.push_back({{{static_terrain, &crater_model}}, &cell});
+    zgeo::commit(clipped);
+    run_native_gpu_frame(ncam2);
+    const bool crater_rejected = static_terrain->model == &crater_model &&
+        !static_terrain->temporal_static_scenery && !capture.seen[static_terrain].first &&
+        cc_mw3_re::testing::temporal_inputs_readback(*on_renderer).validity[16u * kWidth + 24u] == 0;
+    zcls::node_set_model(static_terrain, &model);
+    run_native_gpu_frame(ncam2);
+    require(crater_rejected && !static_terrain->temporal_static_scenery &&
+                !capture.seen[static_terrain].first,
+            "crater mesh commit retained or restored authored static provenance");
     g_capture = nullptr;
-    std::fprintf(stderr, "temporal-inputs: native producer classification and ancestor move passed\n");
+    std::fprintf(stderr, "temporal-inputs: native classification, morph LoD, and crater retirement passed\n");
   }
 
   // 5. Diagnostic temporal dump: requested frames write all 9 files per active
@@ -1345,7 +1553,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     const std::string dump_dir_str = dump_dir.path.string();
     local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
     local_light_test_env("MW34_TEMPORAL_JITTER", "1");
-    local_light_test_env("MW34_TEMPORAL_DUMP", "1,2,4");
+    local_light_test_env("MW34_TEMPORAL_DUMP", "1,2,4,5");
     local_light_test_env("MW34_TEMPORAL_DUMP_DIR", dump_dir_str.c_str());
 
     require(SDL_SetWindowSize(window, kWidth, kHeight) && SDL_SyncWindow(window), SDL_GetError());
@@ -1389,6 +1597,13 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     run_dump_frame(main2, &zoom2); // frame 2: requested, history valid (main + zoom)
     run_dump_frame(main3, &zoom3); // frame 3: unrequested
     run_dump_frame(main4, nullptr); // frame 4: requested, main only (zoom absent/stale)
+
+    // Requested frame 5 has a camera but no rendered world. Its dumps must
+    // expose cleared inputs and an explicitly invalid view, never frame 4.
+    renderer->begin_drawn_frame(42, 1);
+    renderer->capture_drawn_camera(main4);
+    renderer->end_drawn_frame(true);
+    (void)renderer->camera_history_state();
 
     auto read_bytes = [](const std::filesystem::path &p) {
       std::ifstream in(p, std::ios::binary);
@@ -1468,6 +1683,12 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     check_view_set(2, "main", true, "none");
     check_view_set(2, "zoom", true, "none");
     check_view_set(4, "main", true, "none");
+    check_view_set(5, "main", false, "missing");
+    for (const char* plane : {"depth", "motion", "validity"}) {
+      const auto bytes = read_bytes(dump_dir.path / (std::string("temporal-5-main-") + plane + ".bin"));
+      require(std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0; }),
+              "uncaptured requested dump exposed stale depth/motion/validity");
+    }
 
     // Frame 1 (invalid history): validity and motion binaries must be all zero.
     for (const char *view_name : {"main", "zoom"}) {
@@ -1521,7 +1742,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
               "main and zoom depth dumps did not match shared composited depth");
     }
 
-    // No unrequested frame (frame 3) and no stale zoom on frame 4; exact file count 5*9 = 45.
+    // No unrequested frame (frame 3) and no stale zoom on frame 4; exact file count 6*9 = 54.
     require(!std::filesystem::exists(dump_dir.path / "temporal-3-main-validity.bin") &&
                 !std::filesystem::exists(dump_dir.path / "temporal-3-zoom-validity.bin"),
             "unrequested frame 3 produced temporal dump files");
@@ -1533,7 +1754,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       (void)entry;
       ++file_count;
     }
-    require(file_count == 45u, "unexpected file count in temporal dump output directory");
+    require(file_count == 54u, "unexpected file count in temporal dump output directory");
 
     // Dump IO failure (output dir path points to an existing regular file) must fail visibly.
     {
@@ -1561,7 +1782,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       mw34::temporal::DrawnFrame fail_frame;
       fail_frame.begin(42, 1);
       fail_frame.observe(main1);
-      fail_renderer.begin_gameplay_world();
+      fail_renderer.begin_gameplay_world(fail_frame.active());
       fail_renderer.render(scene, false, false);
       fail_renderer.end_gameplay_world();
       bool dump_failed_visibly = false;

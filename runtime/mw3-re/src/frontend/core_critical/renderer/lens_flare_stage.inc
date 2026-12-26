@@ -195,6 +195,9 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
   f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
   for (const auto &sky_draw : sky_draws) {
     const auto &draw = scene.draws[sky_draw.index];
+    const auto jitter = temporal_jitter_for_draw(scene, draw);
+    const VkViewport sky_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
+    f.vkCmdSetViewport(cmd, 0, 1, &sky_viewport);
     const auto layout = sky_draw.lit ? modelLayout : pipelineLayout;
     const auto scissor = scaled(draw.scissor);
     f.vkCmdSetScissor(cmd, 0, 1, &scissor);

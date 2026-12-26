@@ -2960,7 +2960,10 @@ public:
     if (mission_targets_unusable_)
       return;
     pending_flare_view_.reset();
-    submit_renderer_step([this] { renderer_->begin_gameplay_world(); });
+    const bool temporal_active = drawn_camera_frame_.active();
+    submit_renderer_step([this, temporal_active] {
+      renderer_->begin_gameplay_world(temporal_active);
+    });
     gameplay_frame_ = true;
   }
 
@@ -3903,7 +3906,7 @@ private:
         bridge_config_.temporal_inputs && state.static_scenery && !hud && !depth_only &&
         !state.native_sky && !state.sharp && !state.blend && !state.multiply &&
         !state.additive && !state.brighten && !state.subtract && !state.depth_always &&
-        state.depth_write && !state.alpha_modulate && !draw.height_binding &&
+        state.depth_write && !state.alpha_modulate && !draw.height_binding && !draw.detail_role &&
         !(draw.push.mode[0] & 32U) &&
         state.effect_sprite.kind == ::platform::EffectSpriteKind::None &&
         producer_view_.present &&
