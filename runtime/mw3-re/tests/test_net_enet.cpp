@@ -479,6 +479,14 @@ struct RawPeer {
     enet_peer_send(peer, 0, pkt);
     enet_host_flush(host);
   }
+  void send_channel(uint8_t channel, const std::vector<uint8_t>& frame) {
+    if (!peer) return;
+    const enet_uint32 flags =
+        channel == 0 ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED;
+    ENetPacket* pkt = enet_packet_create(frame.data(), frame.size(), flags);
+    enet_peer_send(peer, channel, pkt);
+    enet_host_flush(host);
+  }
   void service_once() {
     if (!host) return;
     ENetEvent ev;
@@ -1166,6 +1174,1078 @@ TEST(net_enet_dedicated_znet_refusal_preserves_reason_and_rejoin) {
   EXPECT(znet::open_join(g) == znet::kOk && znet::create_player("Charlie") != 0);
   EXPECT(znet::is_dedicated_session() && znet::last_refusal() == znet::RefusalReason::kNone);
   EXPECT(znet::enum_players() == 2);
+  znet::shutdown();
+  znet::session() = znet::Session{};
+}
+
+TEST(net_enet_dedicated_match_availability_reasons_and_slot_reuse) {
+  auto verify_reason = [](znet::MatchAvailabilityReason configured,
+                          znet::MatchAvailabilityReason expected) {
+    NetOptions server_opts = loopback();
+    server_opts.dedicated_match_reason = configured;
+    Machine server(server_opts);
+    znet::SessionDesc desc;
+    desc.name = "Preflight Room";
+    desc.max_players = 2;
+    EXPECT(server.t->host_dedicated(desc));
+
+    Machine a(dedicated_client_options(&server));
+    EXPECT(a.t->join(at(*server.t)));
+    EXPECT(!a.t->match_availability().answered);
+    EXPECT(a.t->create_player("Alpha", "Alpha") != 0);
+    EXPECT(pump({&server, &a}, [&] { return a.t->match_availability().answered; }));
+    const znet::MatchAvailability avail = a.t->match_availability();
+    EXPECT(avail.answered && avail.supported_protocol == 0 && avail.reason == expected);
+  };
+
+  // Safe default, all three closed wire reasons, and sanitization of kUnknown.
+  verify_reason(NetOptions{}.dedicated_match_reason,
+                znet::MatchAvailabilityReason::kSimulationUnavailable);
+  verify_reason(znet::MatchAvailabilityReason::kMissingInputs,
+                znet::MatchAvailabilityReason::kMissingInputs);
+  verify_reason(znet::MatchAvailabilityReason::kIncompatibleProtocol,
+                znet::MatchAvailabilityReason::kIncompatibleProtocol);
+  verify_reason(znet::MatchAvailabilityReason::kSimulationUnavailable,
+                znet::MatchAvailabilityReason::kSimulationUnavailable);
+  verify_reason(znet::MatchAvailabilityReason::kUnknown,
+                znet::MatchAvailabilityReason::kSimulationUnavailable);
+
+  // Full lobby refusal and slot reuse deliver a fresh answer to the new occupant.
+  NetOptions server_opts = loopback();
+  server_opts.dedicated_match_reason = znet::MatchAvailabilityReason::kMissingInputs;
+  Machine server(server_opts);
+  znet::SessionDesc desc;
+  desc.name = "Reuse Room";
+  desc.max_players = 2;
+  EXPECT(server.t->host_dedicated(desc));
+
+  Machine a(dedicated_client_options(&server));
+  Machine b(dedicated_client_options(&server));
+  Machine c(dedicated_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)) && a.t->create_player("Alpha", "Alpha") != 0);
+  EXPECT(b.t->join(at(*server.t)) && b.t->create_player("Beta", "Beta") != 0);
+  EXPECT(pump({&server, &a, &b}, [&] {
+    return a.t->match_availability().answered && b.t->match_availability().answered;
+  }));
+
+  EXPECT(!c.t->join(at(*server.t)));
+  EXPECT(c.t->last_refusal() == znet::RefusalReason::kFull);
+  EXPECT(!c.t->match_availability().answered);
+
+  a.t->close();
+  std::vector<znet::Transport::Member> rs;
+  EXPECT(pump({&server, &a, &b}, [&] {
+    server.t->players(&rs);
+    return rs.size() == 1;
+  }));
+
+  EXPECT(c.t->join(at(*server.t)) && c.t->create_player("Charlie", "Charlie") != 0);
+  EXPECT(pump({&server, &b, &c}, [&] { return c.t->match_availability().answered; }));
+  EXPECT(c.t->match_availability().supported_protocol == 0 &&
+         c.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
+}
+
+TEST(net_enet_dedicated_match_availability_validation_and_legacy) {
+  // 1. Both legacy directions ignore kinds 18 and 19 without timeouts.
+  {
+    Machine legacy_host;
+    znet::SessionDesc desc;
+    desc.name = "Legacy Host";
+    desc.max_players = 4;
+    EXPECT(legacy_host.t->host(desc) && legacy_host.t->create_player("Host", "Host") == 1);
+
+    Machine opted_in(dedicated_client_options(&legacy_host));
+    EXPECT(opted_in.t->join(at(*legacy_host.t)) && opted_in.t->create_player("Guest", "Guest") == 2);
+    EXPECT(!opted_in.t->match_availability().answered);
+    EXPECT(!legacy_host.t->match_availability().answered);
+  }
+
+  // 2. Old dedicated server (ignores kind 18): client joins with no timeout and stays lobby-only.
+  {
+    RawPeer old_server;
+    EXPECT(old_server.host != nullptr);
+    if (!old_server.host) return;
+    NetOptions opts = loopback();
+    opts.dedicated_client = true;
+    int stage = 0;
+    bool saw_query = false;
+    opts.while_waiting = [&] {
+      old_server.service_once();
+      while (!old_server.received.empty()) {
+        const std::vector<uint8_t> frame = std::move(old_server.received.front());
+        old_server.received.erase(old_server.received.begin());
+        if (frame.empty()) continue;
+        old_server.peer = &old_server.host->peers[0];
+        if (frame[0] == 2 && stage == 0) {
+          stage = 1;
+          WireBuilder w;
+          w.u8(16);  // kDedicatedWelcome
+          w.u32(sdlfe::kDedicatedProtocolVersion);
+          w.str("Legacy Dedicated");
+          w.u32(2);
+          for (int i = 0; i < 5; ++i) w.u32(0);
+          old_server.send_reliable(w.bytes);
+        } else if (frame[0] == 4 && stage == 1) {
+          stage = 2;
+          WireBuilder id;
+          id.u8(5);
+          id.u32(1);
+          id.u32(0);
+          old_server.send_reliable(id.bytes);
+          WireBuilder roster;
+          roster.u8(17);
+          roster.u32(1);
+          roster.u32(1);
+          roster.str("Alpha");
+          roster.str("Alpha");
+          old_server.send_reliable(roster.bytes);
+        } else if (frame[0] == 18) {
+          saw_query = true;  // old server silently ignores kind 18
+        }
+      }
+    };
+    Machine client(opts);
+    const std::string addr = "127.0.0.1:" + std::to_string(old_server.host->address.port);
+    EXPECT(client.t->join(addr));
+    EXPECT(client.t->create_player("Alpha", "Alpha") == 1);
+    for (int i = 0; i < 40; ++i) {
+      client.t->service(1);
+      opts.while_waiting();
+    }
+    EXPECT(saw_query);
+    EXPECT(client.t->session_mode() == znet::SessionMode::kDedicatedServer);
+    EXPECT(!client.t->match_availability().answered);
+    EXPECT(client.t->match_availability().reason == znet::MatchAvailabilityReason::kUnknown);
+  }
+
+  // 3. Server-side guards: pre-admission, malformed, wrong channel, wrong direction, repeated query,
+  // and incompatible requested match protocol.
+  {
+    Machine server;
+    znet::SessionDesc desc;
+    desc.name = "Guard Room";
+    desc.max_players = 2;
+    EXPECT(server.t->host_dedicated(desc));
+
+    RawPeer peer;
+    EXPECT(peer.connect(server.t->port()));
+    for (int i = 0; i < 200 && !peer.connected; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.connected);
+
+    // Pre-admission before kHello: ignored, no answer, no slot allocated.
+    peer.send_reliable({18, 1, 1});
+    for (int i = 0; i < 30; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.empty());
+    std::vector<znet::Transport::Member> rs;
+    EXPECT(server.t->players(&rs) && rs.empty());
+
+    // Send kHello, then pre-admission query before kCreate: still ignored.
+    WireBuilder hello;
+    hello.u8(2);
+    hello.u32(sdlfe::kDedicatedBaseProtocol);
+    hello.u32(sdlfe::kDedicatedCapabilityMagic);
+    hello.u32(sdlfe::kDedicatedProtocolVersion);
+    peer.send_reliable(hello.bytes);
+    for (int i = 0; i < 200 && peer.received.empty(); ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 1 && peer.received[0][0] == 16);
+
+    peer.send_reliable({18, 1, 1});
+    for (int i = 0; i < 30; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 1);
+
+    // Admit peer via kCreate.
+    WireBuilder create;
+    create.u8(4);
+    create.str("RawPeer");
+    create.str("RawPeer");
+    peer.send_reliable(create.bytes);
+    for (int i = 0; i < 200 && peer.received.size() < 3; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 3);
+
+    // Malformed, wrong-channel, and wrong-direction frames after admission: all ignored.
+    peer.send_reliable({18, 1});           // too short
+    peer.send_reliable({18, 1, 1, 0});     // too long
+    peer.send_reliable({18, 2, 1});        // unknown version
+    peer.send_channel(1, {18, 1, 1});      // wrong channel
+    peer.send_reliable({19, 1, 0, 3});     // wrong direction
+    for (int i = 0; i < 40; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 3);
+
+    // Different requested protocol -> exactly one answer with reason 2 (kIncompatibleProtocol).
+    peer.send_reliable({18, 1, 2});
+    for (int i = 0; i < 200 && peer.received.size() < 4; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 4);
+    if (peer.received.size() == 4) {
+      const std::vector<uint8_t>& ans = peer.received[3];
+      EXPECT(ans.size() == 4 && ans[0] == 19 && ans[1] == 1 && ans[2] == 0 && ans[3] == 2);
+    }
+
+    // Repeated query on same connection -> ignored, no second answer.
+    peer.send_reliable({18, 1, 1});
+    for (int i = 0; i < 40; ++i) {
+      server.t->service(1);
+      peer.service_once();
+    }
+    EXPECT(peer.received.size() == 4);
+  }
+
+  // 4. Client-side guards: unsolicited, malformed, positive start flag, wrong channel, and replay.
+  {
+    RawPeer fake_server;
+    EXPECT(fake_server.host != nullptr);
+    if (!fake_server.host) return;
+    NetOptions opts = loopback();
+    opts.dedicated_client = true;
+    int stage = 0;
+    opts.while_waiting = [&] {
+      fake_server.service_once();
+      while (!fake_server.received.empty()) {
+        const std::vector<uint8_t> frame = std::move(fake_server.received.front());
+        fake_server.received.erase(fake_server.received.begin());
+        if (frame.empty()) continue;
+        fake_server.peer = &fake_server.host->peers[0];
+        if (frame[0] == 2 && stage == 0) {
+          stage = 1;
+          WireBuilder w;
+          w.u8(16);
+          w.u32(sdlfe::kDedicatedProtocolVersion);
+          w.str("Fake Ded");
+          w.u32(2);
+          for (int i = 0; i < 5; ++i) w.u32(0);
+          fake_server.send_reliable(w.bytes);
+          // Unsolicited answer before kId must be ignored.
+          fake_server.send_reliable({19, 1, 0, 1});
+        } else if (frame[0] == 4 && stage == 1) {
+          stage = 2;
+          WireBuilder id;
+          id.u8(5);
+          id.u32(1);
+          id.u32(0);
+          fake_server.send_reliable(id.bytes);
+        } else if (frame[0] == 18 && stage == 2) {
+          stage = 3;
+          // Malformed, wrong-channel, positive protocol, invalid reason, wrong-direction: all ignored.
+          fake_server.send_reliable({19, 1, 0});        // too short
+          fake_server.send_reliable({19, 1, 0, 1, 0});  // too long
+          fake_server.send_reliable({19, 2, 0, 1});     // unknown version
+          fake_server.send_reliable({19, 1, 1, 1});     // positive supported protocol rejected
+          fake_server.send_reliable({19, 1, 0, 0});     // reason 0 rejected
+          fake_server.send_reliable({19, 1, 0, 4});     // out-of-range reason rejected
+          fake_server.send_channel(1, {19, 1, 0, 3});   // wrong channel rejected
+          fake_server.send_reliable({18, 1, 1});        // wrong direction rejected
+          // First valid answer accepted; replayed answer with different reason ignored.
+          fake_server.send_reliable({19, 1, 0, 1});
+          fake_server.send_reliable({19, 1, 0, 3});
+        }
+      }
+    };
+    Machine client(opts);
+    const std::string addr = "127.0.0.1:" + std::to_string(fake_server.host->address.port);
+    EXPECT(client.t->join(addr));
+    EXPECT(!client.t->match_availability().answered);
+    EXPECT(client.t->create_player("Alpha", "Alpha") == 1);
+    for (int i = 0; i < 100 && !client.t->match_availability().answered; ++i) {
+      client.t->service(1);
+      opts.while_waiting();
+    }
+    for (int i = 0; i < 30; ++i) {
+      client.t->service(1);
+      opts.while_waiting();
+    }
+    EXPECT(client.t->match_availability().answered);
+    EXPECT(client.t->match_availability().supported_protocol == 0);
+    EXPECT(client.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
+  }
+}
+
+TEST(net_enet_dedicated_match_availability_stale_close_loss_and_reconnect) {
+  NetOptions opts_a = loopback();
+  opts_a.dedicated_match_reason = znet::MatchAvailabilityReason::kSimulationUnavailable;
+  Machine server_a(opts_a);
+  znet::SessionDesc desc;
+  desc.name = "Server A";
+  desc.max_players = 2;
+  EXPECT(server_a.t->host_dedicated(desc));
+
+  Machine* serving = &server_a;
+  NetOptions options = dedicated_client_options(serving);
+  options.while_waiting = [&serving] { serving->t->service(1), serving->drain(); };
+  Machine client(options);
+  znet::session() = znet::Session{};
+  znet::initialise(client.t.get());
+  znet::session().address = at(*server_a.t);
+  uint32_t count = 0;
+  for (int i = 0; i < 200 && count == 0; ++i) {
+    EXPECT(znet::find_games(&count) == znet::kOk);
+    server_a.t->service(1), server_a.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  znet::GameInfo g;
+  EXPECT(count == 1 && znet::game_info(0, &g));
+  g.index = 0;
+  EXPECT(znet::open_join(g) == znet::kOk && znet::create_player("Alpha") != 0);
+  for (int i = 0; i < 200 && !znet::dedicated_match_availability().answered; ++i) {
+    server_a.t->service(1), server_a.drain();
+    znet::poll(-1);
+  }
+  EXPECT(znet::dedicated_match_availability().answered);
+  EXPECT(znet::dedicated_match_availability().reason ==
+         znet::MatchAvailabilityReason::kSimulationUnavailable);
+
+  // Close clears client and znet state.
+  znet::close_session();
+  EXPECT(!znet::dedicated_match_availability().answered);
+  EXPECT(!client.t->match_availability().answered);
+
+  // Rejoin then lose server: client state clears immediately.
+  EXPECT(znet::open_join(g) == znet::kOk && znet::create_player("Alpha") != 0);
+  for (int i = 0; i < 200 && !znet::dedicated_match_availability().answered; ++i) {
+    server_a.t->service(1), server_a.drain();
+    znet::poll(-1);
+  }
+  EXPECT(znet::dedicated_match_availability().answered);
+  server_a.t->close();
+  for (int i = 0; i < 300 && !znet::session().session_lost; ++i) {
+    server_a.t->service(1), server_a.drain();
+    znet::poll(-1);
+  }
+  EXPECT(znet::session().session_lost);
+  EXPECT(!client.t->match_availability().answered);
+  EXPECT(!znet::dedicated_match_availability().answered);
+  znet::close_session();
+
+  // Failed open keeps state cleared.
+  EXPECT(znet::open_join(g) < 0);
+  EXPECT(!client.t->match_availability().answered);
+  EXPECT(!znet::dedicated_match_availability().answered);
+
+  // Reconnect to a server with a different reason receives the fresh reason.
+  NetOptions opts_b = loopback();
+  opts_b.dedicated_match_reason = znet::MatchAvailabilityReason::kMissingInputs;
+  Machine server_b(opts_b);
+  desc.name = "Server B";
+  EXPECT(server_b.t->host_dedicated(desc));
+
+  serving = &server_b;
+  EXPECT(client.t->join(at(*server_b.t)) && client.t->create_player("Beta", "Beta") != 0);
+  EXPECT(pump({&server_b, &client}, [&] { return client.t->match_availability().answered; }));
+  EXPECT(client.t->match_availability().reason == znet::MatchAvailabilityReason::kMissingInputs);
+
+  znet::shutdown();
+  znet::session() = znet::Session{};
+}
+
+namespace {
+
+using LoadOutcome = znet::DedicatedLoadOutcome;
+using RoundEnd = znet::DedicatedRoundEnd;
+using RoundPhase = znet::DedicatedRoundPhase;
+
+constexpr uint32_t kRoundMapKey = 0x100;
+
+NetOptions round_client_options(Machine* server) {
+  NetOptions o = dedicated_client_options(server);
+  o.dedicated_rounds = true;
+  return o;
+}
+
+NetOptions round_host_options() {
+  NetOptions o = loopback();
+  o.dedicated_rounds = true;
+  return o;
+}
+
+znet::SessionDesc round_desc() {
+  znet::SessionDesc desc;
+  desc.name = "Round Room";
+  desc.max_players = 2;
+  return desc;
+}
+
+// One round message on the wire: kind, version, generation, then its fields.
+std::vector<uint8_t> round_frame(uint8_t kind, uint8_t version, uint64_t generation,
+                                 const std::vector<uint8_t>& fields) {
+  std::vector<uint8_t> frame = {kind, version};
+  for (int i = 0; i < 8; ++i) frame.push_back(static_cast<uint8_t>(generation >> (8 * i)));
+  frame.insert(frame.end(), fields.begin(), fields.end());
+  return frame;
+}
+
+std::vector<uint8_t> load_frame(uint64_t generation, uint32_t first_pilot, uint32_t second_pilot) {
+  WireBuilder fields;
+  fields.u32(kRoundMapKey);
+  fields.u32(first_pilot);
+  fields.u32(second_pilot);
+  for (uint8_t i = 1; i <= 16; ++i) fields.u8(i);  // the return key
+  return round_frame(20, 1, generation, fields.bytes);
+}
+
+void pump_raw(Machine* server, RawPeer* raw, const std::function<bool()>& done) {
+  for (int i = 0; i < 200 && !done(); ++i) {
+    server->t->service(1);
+    raw->service_once();
+  }
+}
+
+// Joins a raw peer as a pilot that asks for `protocol`; its id, 0 on failure.
+uint32_t admit_raw_pilot(Machine* server, RawPeer* raw, uint8_t protocol,
+                         const std::string& name = "RawPilot") {
+  if (!raw->connect(server->t->port())) return 0;
+  pump_raw(server, raw, [&] { return raw->connected; });
+  WireBuilder hello;
+  hello.u8(2);
+  hello.u32(sdlfe::kDedicatedBaseProtocol);
+  hello.u32(sdlfe::kDedicatedCapabilityMagic);
+  hello.u32(sdlfe::kDedicatedProtocolVersion);
+  raw->send_reliable(hello.bytes);
+  WireBuilder create;
+  create.u8(4);
+  create.str(name);
+  create.str(name);
+  raw->send_reliable(create.bytes);
+  raw->send_reliable({18, 1, protocol});
+  const auto is_answered = [&] {
+    return !raw->received.empty() && raw->received.back()[0] == 19;
+  };
+  pump_raw(server, raw, is_answered);
+  if (!is_answered()) return 0;
+  for (const std::vector<uint8_t>& frame : raw->received) {
+    if (frame[0] == 5) return frame[1];  // kId, little-endian; ids are small here
+  }
+  return 0;
+}
+
+// A scripted server that admits one client as pilot 1 and records what it
+// sends. The test answers its match query itself.
+struct ScriptedRoundServer {
+  RawPeer link;
+  uint8_t requested_protocol = 0;
+  std::vector<std::vector<uint8_t>> results;
+
+  void answer() {
+    link.service_once();
+    for (const std::vector<uint8_t>& frame : link.received) {
+      link.peer = &link.host->peers[0];
+      if (frame[0] == 2) {
+        WireBuilder welcome;
+        welcome.u8(16);
+        welcome.u32(sdlfe::kDedicatedProtocolVersion);
+        welcome.str("Fake Ded");
+        welcome.u32(2);
+        for (int i = 0; i < 5; ++i) welcome.u32(0);
+        link.send_reliable(welcome.bytes);
+      } else if (frame[0] == 4) {
+        link.send_reliable({5, 1, 0, 0, 0, 0, 0, 0, 0});
+      } else if (frame[0] == 18) {
+        requested_protocol = frame[2];
+      } else if (frame[0] == 21) {
+        results.push_back(frame);
+      }
+    }
+    link.received.clear();
+  }
+  // Its client must not outlive this server.
+  NetOptions client_options() {
+    NetOptions options = loopback();
+    options.dedicated_client = true;
+    options.dedicated_rounds = true;
+    options.while_waiting = [this] { answer(); };
+    return options;
+  }
+  bool admit(Machine* client) {
+    return client->t->join("127.0.0.1:" + std::to_string(link.host->address.port)) &&
+           client->t->create_player("Alpha", "Alpha") == 1;
+  }
+  void settle(Machine* client) {
+    for (int i = 0; i < 20; ++i) client->t->service(1), client->drain(), answer();
+  }
+};
+
+// Instead of the usual 15 seconds. ENet's pings are half a second apart.
+constexpr uint32_t kTestSilenceMs = 1500;
+
+// Runs the client while its server says nothing, not even an acknowledgment.
+// True if the client gives the session up within `limit`.
+bool gives_up_on_silent_server(Machine* client, std::chrono::milliseconds limit) {
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  while (std::chrono::steady_clock::now() < deadline) {
+    client->t->service(10);
+    client->drain();
+    if (client->has_event(znet::kSysSessionLost, 0)) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(net_enet_dedicated_rounds_need_the_option_at_both_ends) {
+  struct Case {
+    bool host_offers, client_offers;
+  };
+  const Case cases[] = {{false, false}, {false, true}, {true, false}, {true, true}};
+  for (const Case& c : cases) {
+    NetOptions host_options = loopback();
+    host_options.dedicated_rounds = c.host_offers;
+    Machine server(host_options);
+    EXPECT(server.t->host_dedicated(round_desc()));
+    EXPECT(server.t->all_players_support_rounds());  // nobody is there to object
+
+    NetOptions client_options = dedicated_client_options(&server);
+    client_options.dedicated_rounds = c.client_offers;
+    Machine a(client_options), b(client_options);
+    EXPECT(a.t->join(at(*server.t)) && b.t->join(at(*server.t)));
+    const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+    const uint32_t id_b = b.t->create_player("Beta", "Beta");
+    EXPECT(pump({&server, &a, &b}, [&] {
+      return a.t->match_availability().answered && b.t->match_availability().answered;
+    }));
+
+    const bool supported = c.host_offers && c.client_offers;
+    EXPECT(a.t->match_availability().supported_protocol == (supported ? 3 : 0));
+    EXPECT(server.t->all_players_support_rounds() == supported);
+    EXPECT(server.t->send_round_load({7, kRoundMapKey, {id_a, id_b}}) == supported);
+    EXPECT(server.t->load_result_owed() == supported);
+    pump({&server, &a, &b}, [&] { return a.t->round_status().phase == RoundPhase::kLoading; });
+    const RoundPhase expected = supported ? RoundPhase::kLoading : RoundPhase::kNone;
+    EXPECT(a.t->round_status().phase == expected);
+    EXPECT(a.t->send_load_result(7, LoadOutcome::kLoaded) == supported);
+  }
+}
+
+TEST(net_enet_dedicated_rounds_load_activate_end_and_repeat) {
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  Machine a(round_client_options(&server)), b(round_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)) && b.t->join(at(*server.t)));
+  const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+  const uint32_t id_b = b.t->create_player("Beta", "Beta");
+  const std::vector<Machine*> all = {&server, &a, &b};
+  EXPECT(pump(all, [&] {
+    return a.t->match_availability().answered && b.t->match_availability().answered;
+  }));
+  const auto both_in = [&](RoundPhase phase) {
+    return pump(all, [&] {
+      return a.t->round_status().phase == phase && b.t->round_status().phase == phase;
+    });
+  };
+
+  // Loads that name nobody, a stranger or one pilot twice reach no one.
+  EXPECT(!server.t->send_round_load({1, kRoundMapKey, {id_a, id_a}}));
+  EXPECT(!server.t->send_round_load({1, kRoundMapKey, {id_a, id_b + 5}}));
+  EXPECT(!server.t->send_round_load({0, kRoundMapKey, {id_a, id_b}}));
+  EXPECT(!server.t->load_result_owed());
+
+  // The generation uses all 64 bits.
+  const uint64_t first = 0x1122334455667788u;
+  EXPECT(server.t->send_round_load({first, kRoundMapKey, {id_a, id_b}}));
+  EXPECT(!server.t->send_round_load({first + 1, kRoundMapKey, {id_a, id_b}}));  // both still owe
+  EXPECT(both_in(RoundPhase::kLoading));
+  const znet::DedicatedRoundStatus loading = a.t->round_status();
+  EXPECT(loading.load.generation == first && loading.load.map_key == kRoundMapKey);
+  EXPECT(loading.load.pilot_ids[0] == id_a && loading.load.pilot_ids[1] == id_b);
+
+  // Each result is told apart by its connection, and is given once.
+  EXPECT(!a.t->send_load_result(first + 1, LoadOutcome::kLoaded));
+  EXPECT(!a.t->send_load_result(first, LoadOutcome::kNone));
+  EXPECT(a.t->send_load_result(first, LoadOutcome::kLoaded));
+  EXPECT(!a.t->send_load_result(first, LoadOutcome::kLoaded));
+  znet::DedicatedLoadResult result;
+  EXPECT(pump(all, [&] { return server.t->receive_load_result(&result); }));
+  EXPECT(result.pilot_id == id_a && result.generation == first);
+  EXPECT(result.outcome == LoadOutcome::kLoaded && server.t->load_result_owed());
+  EXPECT(b.t->send_load_result(first, LoadOutcome::kLoaded));
+  EXPECT(pump(all, [&] { return server.t->receive_load_result(&result); }));
+  EXPECT(result.pilot_id == id_b && !server.t->load_result_owed());
+
+  server.t->send_round_active(first);
+  EXPECT(both_in(RoundPhase::kActive));
+  server.t->send_round_ended(first, RoundEnd::kOperator);
+  EXPECT(both_in(RoundPhase::kEnded));
+  EXPECT(a.t->round_status().end_reason == RoundEnd::kOperator);
+
+  // A round that ends while b is still loading: its late result only clears
+  // the way for the next load.
+  const uint64_t second = first + 1;
+  EXPECT(server.t->send_round_load({second, kRoundMapKey, {id_a, id_b}}));
+  EXPECT(both_in(RoundPhase::kLoading));
+  EXPECT(a.t->send_load_result(second, LoadOutcome::kLoadFailed));
+  EXPECT(pump(all, [&] { return server.t->receive_load_result(&result); }));
+  EXPECT(result.outcome == LoadOutcome::kLoadFailed);
+  server.t->send_round_ended(second, RoundEnd::kPilotLoadFailed);
+  EXPECT(both_in(RoundPhase::kEnded));
+  const uint64_t third = second + 1;
+  EXPECT(!server.t->send_round_load({third, kRoundMapKey, {id_a, id_b}}));
+  EXPECT(b.t->send_load_result(second, LoadOutcome::kLoaded));
+  EXPECT(pump(all, [&] { return server.t->receive_load_result(&result); }));
+  EXPECT(result.pilot_id == id_b && result.generation == second);
+  EXPECT(b.t->round_status().phase == RoundPhase::kEnded);
+  EXPECT(server.t->send_round_load({third, kRoundMapKey, {id_a, id_b}}));
+  EXPECT(both_in(RoundPhase::kLoading));
+
+  // A pilot that leaves owes nothing; a closed client forgets its round.
+  EXPECT(a.t->send_load_result(third, LoadOutcome::kLoaded));
+  b.t->close();
+  EXPECT(b.t->round_status().phase == RoundPhase::kNone);
+  EXPECT(pump({&server, &a}, [&] { return !server.t->load_result_owed(); }));
+}
+
+TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
+  const uint64_t generation = 9;
+  const uint8_t loaded = 1;
+  struct BadFrame {
+    const char* what;
+    uint8_t channel;
+    std::vector<uint8_t> frame;
+  };
+  const std::vector<BadFrame> bad_frames = {
+      {"too short", 0, round_frame(21, 1, generation, {})},
+      {"too long", 0, round_frame(21, 1, generation, {loaded, 0})},
+      {"unknown version", 0, round_frame(21, 2, generation, {loaded})},
+      {"outcome 0", 0, round_frame(21, 1, generation, {0})},
+      {"unknown outcome", 0, round_frame(21, 1, generation, {5})},
+      {"earlier generation", 0, round_frame(21, 1, generation - 1, {loaded})},
+      {"later generation", 0, round_frame(21, 1, generation + 1, {loaded})},
+      {"unreliable channel", 1, round_frame(21, 1, generation, {loaded})},
+      {"wrong direction", 0, round_frame(22, 1, generation, {1, 0})},
+  };
+
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  Machine a(round_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)));
+  const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+  RawPeer raw;
+  const uint32_t id_raw = admit_raw_pilot(&server, &raw, 3);
+  EXPECT(id_a != 0 && id_raw != 0);
+  EXPECT(pump({&server, &a}, [&] { return a.t->match_availability().answered; }));
+
+  znet::DedicatedLoadResult result;
+  const auto got_result = [&] { return server.t->receive_load_result(&result); };
+
+  // Nothing is owed before a load.
+  raw.send_reliable(round_frame(21, 1, generation, {loaded}));
+  pump_raw(&server, &raw, [] { return false; });
+  EXPECT(!got_result());
+
+  EXPECT(server.t->send_round_load({generation, kRoundMapKey, {id_a, id_raw}}));
+  for (const BadFrame& bad : bad_frames) {
+    raw.send_channel(bad.channel, bad.frame);
+    for (int i = 0; i < 20; ++i) server.t->service(1), raw.service_once();
+    const bool ignored = !got_result() && server.t->load_result_owed();
+    if (!ignored) std::printf("  accepted: %s\n", bad.what);
+    EXPECT(ignored);
+  }
+
+  // The right one counts once, for the sender's own id.
+  raw.send_reliable(round_frame(21, 1, generation, {loaded}));
+  raw.send_reliable(round_frame(21, 1, generation, {loaded}));
+  bool received = false;
+  pump_raw(&server, &raw, [&] { return received = got_result(); });
+  EXPECT(received && result.pilot_id == id_raw && result.generation == generation);
+  pump_raw(&server, &raw, [] { return false; });
+  EXPECT(!got_result());
+
+  // One pilot on an earlier protocol blocks the load for both. Its result is ignored,
+  // and so is one from a peer that was never admitted.
+  Machine old_server(round_host_options());
+  EXPECT(old_server.t->host_dedicated(round_desc()));
+  RawPeer new_pilot, old_pilot, stranger;
+  const uint32_t id_new = admit_raw_pilot(&old_server, &new_pilot, 3);
+  EXPECT(id_new != 0 && old_server.t->all_players_support_rounds());
+  const uint32_t id_old = admit_raw_pilot(&old_server, &old_pilot, 2, "OldPilot");
+  EXPECT(id_old != 0 && !old_server.t->all_players_support_rounds());
+  EXPECT(!old_server.t->send_round_load({generation, kRoundMapKey, {id_new, id_old}}));
+  EXPECT(!old_server.t->load_result_owed());
+  EXPECT(stranger.connect(old_server.t->port()));
+  pump_raw(&old_server, &stranger, [&] { return stranger.connected; });
+  old_pilot.send_reliable(round_frame(21, 1, generation, {loaded}));
+  stranger.send_reliable(round_frame(21, 1, generation, {loaded}));
+  pump_raw(&old_server, &stranger, [] { return false; });
+  EXPECT(!old_server.t->receive_load_result(&result));
+}
+
+TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
+  ScriptedRoundServer server;
+  EXPECT(server.link.host != nullptr);
+  if (!server.link.host) return;
+  RawPeer& fake_server = server.link;
+  Machine client(server.client_options());
+  EXPECT(server.admit(&client));
+  const auto settle = [&] { server.settle(&client); };
+  settle();
+  EXPECT(server.requested_protocol == 3);
+
+  // Before the server agrees to protocol 3, and for answers it never asked for.
+  fake_server.send_reliable(load_frame(3, 1, 2));
+  fake_server.send_reliable({19, 1, 1, 0});
+  fake_server.send_reliable({19, 1, 2, 0});
+  fake_server.send_reliable({19, 1, 4, 0});
+  fake_server.send_reliable({19, 1, 3, 1});
+  settle();
+  EXPECT(client.t->round_status().phase == RoundPhase::kNone);
+  EXPECT(!client.t->match_availability().answered);
+  fake_server.send_reliable({19, 1, 3, 0});
+  settle();
+  EXPECT(client.t->match_availability().supported_protocol == 3);
+
+  struct BadFrame {
+    const char* what;
+    uint8_t channel;
+    std::vector<uint8_t> frame;
+  };
+  std::vector<uint8_t> short_load = load_frame(3, 1, 2);
+  short_load.pop_back();
+  std::vector<uint8_t> long_load = load_frame(3, 1, 2);
+  long_load.push_back(0);
+  std::vector<uint8_t> other_version = load_frame(3, 1, 2);
+  other_version[1] = 2;
+  std::vector<uint8_t> no_key = load_frame(3, 1, 2);
+  std::fill(no_key.end() - 16, no_key.end(), uint8_t{0});
+  const auto expect_ignored = [&](const std::vector<BadFrame>& frames, RoundPhase phase,
+                                  uint64_t generation) {
+    for (const BadFrame& bad : frames) {
+      fake_server.send_channel(bad.channel, bad.frame);
+      settle();
+      const znet::DedicatedRoundStatus status = client.t->round_status();
+      const bool ignored = status.phase == phase && status.load.generation == generation;
+      if (!ignored) std::printf("  accepted: %s\n", bad.what);
+      EXPECT(ignored);
+    }
+  };
+
+  expect_ignored({{"short load", 0, short_load},
+                  {"long load", 0, long_load},
+                  {"load version", 0, other_version},
+                  {"load without a return key", 0, no_key},
+                  {"load generation 0", 0, load_frame(0, 1, 2)},
+                  {"load without this client", 0, load_frame(3, 2, 3)},
+                  {"load with one pilot twice", 0, load_frame(3, 1, 1)},
+                  {"load with pilot 0", 0, load_frame(3, 1, 0)},
+                  {"unreliable load", 1, load_frame(3, 1, 2)},
+                  {"active without a load", 0, round_frame(22, 1, 3, {1, 0})}},
+                 RoundPhase::kNone, 0);
+
+  fake_server.send_reliable(load_frame(3, 1, 2));
+  settle();
+  expect_ignored({{"second load while owing", 0, load_frame(4, 1, 2)},
+                  {"active before the result", 0, round_frame(22, 1, 3, {1, 0})},
+                  {"end of another round", 0, round_frame(22, 1, 2, {2, 1})},
+                  {"end without a reason", 0, round_frame(22, 1, 3, {2, 0})},
+                  {"end with an unknown reason", 0, round_frame(22, 1, 3, {2, 7})},
+                  {"unknown state", 0, round_frame(22, 1, 3, {3, 1})},
+                  {"short state", 0, round_frame(22, 1, 3, {2})},
+                  {"long state", 0, round_frame(22, 1, 3, {2, 1, 0})},
+                  {"state version", 0, round_frame(22, 2, 3, {2, 1})}},
+                 RoundPhase::kLoading, 3);
+
+  // "Active" also needs this client's own success.
+  EXPECT(client.t->send_load_result(3, LoadOutcome::kWrongMap));
+  settle();
+  EXPECT(server.results.size() == 1 && server.results[0] == round_frame(21, 1, 3, {3}));
+  expect_ignored({{"active after a failure", 0, round_frame(22, 1, 3, {1, 0})}},
+                 RoundPhase::kLoading, 3);
+
+  fake_server.send_reliable(load_frame(4, 2, 1));
+  settle();
+  EXPECT(client.t->send_load_result(4, LoadOutcome::kLoaded));
+  expect_ignored({{"active with a reason", 0, round_frame(22, 1, 4, {1, 1})},
+                  {"repeated load", 0, load_frame(4, 1, 2)}},
+                 RoundPhase::kLoading, 4);
+  fake_server.send_reliable(round_frame(22, 1, 4, {1, 0}));
+  settle();
+  EXPECT(client.t->round_status().phase == RoundPhase::kActive);
+}
+
+// In the lobby ENet's own limits hold, which are 5 seconds or more.
+TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
+  for (const RoundPhase phase : {RoundPhase::kNone, RoundPhase::kLoading, RoundPhase::kActive}) {
+    ScriptedRoundServer server;
+    EXPECT(server.link.host != nullptr);
+    if (!server.link.host) return;
+    NetOptions options = server.client_options();
+    options.dedicated_silence_timeout_ms = kTestSilenceMs;
+    Machine client(options);
+    EXPECT(server.admit(&client));
+    server.settle(&client);
+    server.link.send_reliable({19, 1, 3, 0});
+    server.settle(&client);
+    if (phase != RoundPhase::kNone) server.link.send_reliable(load_frame(3, 1, 2));
+    server.settle(&client);
+    if (phase == RoundPhase::kActive) {
+      EXPECT(client.t->send_load_result(3, LoadOutcome::kLoaded));
+      server.settle(&client);
+      server.link.send_reliable(round_frame(22, 1, 3, {1, 0}));
+      server.settle(&client);
+    }
+    EXPECT(client.t->round_status().phase == phase);
+
+    using std::chrono::milliseconds;
+    EXPECT(!gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs * 2 / 3)));
+    const bool gives_up = gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs * 2));
+    EXPECT(gives_up == (phase != RoundPhase::kNone));
+  }
+}
+
+// Beta's game dies while loading, or right after a load that kept both busy.
+TEST(net_enet_dedicated_rounds_server_drops_only_the_silent_client) {
+  for (const bool dies_while_loading : {true, false}) {
+    NetOptions host_options = round_host_options();
+    host_options.dedicated_silence_timeout_ms = kTestSilenceMs;
+    Machine server(host_options);
+    EXPECT(server.t->host_dedicated(round_desc()));
+    Machine a(round_client_options(&server)), b(round_client_options(&server));
+    EXPECT(a.t->join(at(*server.t)) && b.t->join(at(*server.t)));
+    const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+    const uint32_t id_b = b.t->create_player("Beta", "Beta");
+    const std::vector<Machine*> all = {&server, &a, &b};
+    EXPECT(pump(all, [&] {
+      return a.t->match_availability().answered && b.t->match_availability().answered;
+    }));
+    const auto run_server_for = [&](uint32_t duration_ms, const std::function<void()>& also) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(duration_ms);
+      while (std::chrono::steady_clock::now() < deadline) {
+        server.t->service(5);
+        server.drain();
+        also();
+      }
+      return server.has_event(znet::kSysDestroyPlayerOrGroup, id_b);
+    };
+    const auto nothing = [] {};
+
+    // No round yet: the silence limit does not hold in the lobby.
+    EXPECT(!run_server_for(kTestSilenceMs * 3 / 2, nothing));
+    EXPECT(server.t->send_round_load({1, kRoundMapKey, {id_a, id_b}}));
+    EXPECT(pump({&a, &b}, [&] {
+      return a.t->round_status().phase == RoundPhase::kLoading &&
+             b.t->round_status().phase == RoundPhase::kLoading;
+    }));
+    const auto alpha_loads = [&] { a.t->answer_while_loading_round(); };
+    const auto alpha_plays = [&] { a.t->service(0), a.drain(); };
+    if (!dies_while_loading) {
+      EXPECT(!run_server_for(kTestSilenceMs * 2 / 3, nothing));  // both too busy to answer
+      EXPECT(a.t->send_load_result(1, LoadOutcome::kLoaded));
+      EXPECT(b.t->send_load_result(1, LoadOutcome::kLoaded));
+      EXPECT(pump(all, [&] { return !server.t->load_result_owed(); }));
+      server.t->send_round_active(1);
+      EXPECT(pump(all, [&] { return b.t->round_status().phase == RoundPhase::kActive; }));
+    }
+
+    const std::function<void()> alpha = dies_while_loading ? std::function<void()>(alpha_loads)
+                                                           : std::function<void()>(alpha_plays);
+    EXPECT(!run_server_for(kTestSilenceMs * 2 / 3, alpha));
+    EXPECT(run_server_for(kTestSilenceMs * 2, alpha));
+    // Alpha stays, although it has been loading for longer than the limit.
+    run_server_for(kTestSilenceMs, alpha);
+    EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_a));
+
+    // After the round, a newcomer in Beta's place has had no round. Its silence is allowed.
+    server.t->send_round_ended(1, RoundEnd::kOperator);
+    Machine newcomer(round_client_options(&server));
+    EXPECT(newcomer.t->join(at(*server.t)));
+    const uint32_t newcomer_id = newcomer.t->create_player("Gamma", "Gamma");
+    EXPECT(newcomer_id != 0);
+    run_server_for(kTestSilenceMs * 3 / 2, alpha);
+    EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, newcomer_id));
+  }
+}
+
+// The connection of a pilot ends in every way it can, and the round goes on.
+TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
+  NetOptions host_options = round_host_options();
+  host_options.dedicated_silence_timeout_ms = kTestSilenceMs;
+  host_options.dedicated_place_hold_ms = kTestSilenceMs * 2;
+  Machine server(host_options);
+  EXPECT(server.t->host_dedicated(round_desc()));
+  const std::string address = at(*server.t);
+  Machine a(round_client_options(&server));
+  EXPECT(a.t->join(address));
+  const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+  auto b = std::make_unique<Machine>(round_client_options(&server));
+  EXPECT(b->t->join(address));
+  const uint32_t id_b = b->t->create_player("Beta", "Beta");
+  const auto run = [&](Machine* pilot, const std::function<bool()>& done) {
+    return pilot != nullptr ? pump({&server, &a, pilot}, done) : pump({&server, &a}, done);
+  };
+  const auto is_loading = [](Machine* pilot) {
+    return pilot->t->round_status().phase == RoundPhase::kLoading;
+  };
+  EXPECT(run(b.get(), [&] {
+    return a.t->match_availability().answered && b->t->match_availability().answered;
+  }));
+  EXPECT(server.t->send_round_load({5, kRoundMapKey, {id_a, id_b}}));
+  EXPECT(run(b.get(), [&] { return is_loading(&a) && is_loading(b.get()); }));
+  const znet::DedicatedReturnKey beta_key = b->t->round_status().load.return_key;
+  EXPECT(beta_key != a.t->round_status().load.return_key);
+  EXPECT(a.t->send_load_result(5, LoadOutcome::kLoaded));
+
+  using PlaceEvent = znet::DedicatedPlaceEvent;
+  const auto next_change_is = [&](Machine* pilot, PlaceEvent event, uint32_t pilot_id,
+                                  uint32_t previous_id = 0) {
+    znet::DedicatedPlaceChange change;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kTestSilenceMs * 3);
+    bool has_change = false;
+    while (!has_change && std::chrono::steady_clock::now() < deadline) {
+      run(pilot, [&] { return has_change = server.t->receive_place_change(&change); });
+    }
+    return has_change && change.event == event && change.generation == 5 &&
+           change.pilot_id == pilot_id && change.previous_pilot_id == previous_id;
+  };
+  const auto beta_returns = [&] {
+    auto returned = std::make_unique<Machine>(round_client_options(&server));
+    EXPECT(returned->t->rejoin(address, beta_key));
+    EXPECT(returned->t->create_player("Beta", "Beta") == id_b);
+    return returned;
+  };
+
+  // Beta has loaded, and its answer waits here when its connection is replaced:
+  // the answer must not count for the new one.
+  EXPECT(b->t->send_load_result(5, LoadOutcome::kLoaded));
+  EXPECT(run(b.get(), [&] { return !server.t->load_result_owed(); }));
+  auto second_b = beta_returns();
+  EXPECT(next_change_is(second_b.get(), PlaceEvent::kPilotAway, id_b));
+  EXPECT(next_change_is(second_b.get(), PlaceEvent::kPilotReturned, id_b));
+  EXPECT(run(second_b.get(), [&] { return is_loading(second_b.get()); }));
+  EXPECT(second_b->t->round_status().load.generation == 5);
+  EXPECT(second_b->t->round_status().load.return_key == beta_key);
+  znet::DedicatedLoadResult result;
+  EXPECT(server.t->receive_load_result(&result) && result.pilot_id == id_a);
+  EXPECT(!server.t->receive_load_result(&result));
+  EXPECT(pump({b.get()}, [&] { return b->has_event(znet::kSysSessionLost, 0); }));
+
+  // The active round reaches it once it has loaded.
+  server.t->send_round_active(5);
+  EXPECT(run(second_b.get(), [&] {
+    return a.t->round_status().phase == RoundPhase::kActive;
+  }));
+  EXPECT(is_loading(second_b.get()));
+  EXPECT(second_b->t->send_load_result(5, LoadOutcome::kLoaded));
+  EXPECT(run(second_b.get(), [&] { return server.t->receive_load_result(&result); }));
+  server.t->send_round_active(5);
+  EXPECT(run(second_b.get(), [&] {
+    return second_b->t->round_status().phase == RoundPhase::kActive;
+  }));
+
+  // It falls silent. Its place is held, so nobody else gets in, and it returns.
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_b));
+  EXPECT(a.t->round_status().phase == RoundPhase::kActive);
+  Machine stranger(round_client_options(&server));
+  EXPECT(!stranger.t->join(address));
+  EXPECT(stranger.t->last_refusal() == znet::RefusalReason::kFull);
+  auto third_b = beta_returns();
+  EXPECT(next_change_is(third_b.get(), PlaceEvent::kPilotReturned, id_b));
+
+  // It quits, and a stranger takes the place, but not the identity.
+  third_b->t->close();
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_b));
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPlaceOpen, id_b));
+  EXPECT(stranger.t->join(address));
+  const uint32_t id_c = stranger.t->create_player("Gamma", "Gamma");
+  EXPECT(id_c != 0 && id_c != id_a && id_c != id_b);
+  EXPECT(next_change_is(&stranger, PlaceEvent::kPlaceTaken, id_c, id_b));
+  EXPECT(run(&stranger, [&] { return is_loading(&stranger); }));
+  const znet::DedicatedRoundLoad load = stranger.t->round_status().load;
+  EXPECT(load.pilot_ids[0] == id_a && load.pilot_ids[1] == id_c && load.return_key != beta_key);
+
+  // It is lost and stays away, so the server opens the place by itself.
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_c));
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPlaceOpen, id_c));
+  EXPECT(a.t->round_status().phase == RoundPhase::kActive);
+}
+
+// The game reads its round through znet, never through the transport itself.
+TEST(net_enet_dedicated_rounds_reach_the_game_through_znet) {
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  Machine game(round_client_options(&server)), other(round_client_options(&server));
+  znet::session() = znet::Session{};
+  znet::initialise(game.t.get());
+  EXPECT(znet::join_session(at(*server.t), "Alpha"));
+  EXPECT(other.t->join(at(*server.t)));
+  const uint32_t other_id = other.t->create_player("Beta", "Beta");
+  EXPECT(pump({&server, &game, &other}, [&] {
+    return znet::dedicated_match_availability().answered &&
+           other.t->match_availability().answered;
+  }));
+  EXPECT(znet::dedicated_round_status().phase == RoundPhase::kNone);
+  EXPECT(!znet::send_dedicated_load_result(7, LoadOutcome::kLoaded));
+
+  const auto phase_is = [&](RoundPhase phase) {
+    return pump({&server, &game, &other},
+                [&] { return znet::dedicated_round_status().phase == phase; });
+  };
+  EXPECT(server.t->send_round_load({7, kRoundMapKey, {znet::local_id(), other_id}}));
+  EXPECT(phase_is(RoundPhase::kLoading));
+  EXPECT(znet::send_dedicated_load_result(7, LoadOutcome::kLoaded));
+  znet::DedicatedLoadResult result;
+  EXPECT(pump({&server, &game}, [&] { return server.t->receive_load_result(&result); }));
+  EXPECT(result.pilot_id == znet::local_id() && result.outcome == LoadOutcome::kLoaded);
+  server.t->send_round_active(7);
+  EXPECT(phase_is(RoundPhase::kActive));
+  server.t->send_round_ended(7, RoundEnd::kOperator);
+  EXPECT(phase_is(RoundPhase::kEnded));
+
+  // In the middle of a load the game only answers the network, and only then.
+  const auto answer_only = [&](const std::function<bool()>& done) {
+    for (int i = 0; i < 200 && !done(); ++i) {
+      server.t->service(1);
+      znet::answer_while_loading_dedicated_round();
+    }
+    return done();
+  };
+  EXPECT(other.t->send_load_result(7, LoadOutcome::kLoaded));
+  EXPECT(pump({&server, &game, &other}, [&] { return !server.t->load_result_owed(); }));
+  EXPECT(server.t->send_round_load({8, kRoundMapKey, {znet::local_id(), other_id}}));
+  EXPECT(!answer_only([&] { return znet::dedicated_round_status().load.generation == 8; }));
+  EXPECT(phase_is(RoundPhase::kLoading));
+  server.t->send_round_ended(8, RoundEnd::kPilotLeft);
+  EXPECT(answer_only([&] { return znet::dedicated_round_status().phase == RoundPhase::kEnded; }));
+  znet::close_session();
+  EXPECT(znet::dedicated_round_status().phase == RoundPhase::kNone);
+  znet::shutdown();
+
+  // A player-hosted session has no server rounds, whatever its transport says.
+  struct ClaimsRound : znet::Transport {
+    bool host(const znet::SessionDesc&) override { return true; }
+    bool join(const std::string&) override { return true; }
+    uint32_t create_player(const std::string&, const std::string&) override { return 1; }
+    void close() override {}
+    bool send(uint32_t, const void*, size_t, bool, uint32_t*) override { return true; }
+    bool receive(znet::Packet*) override { return false; }
+    znet::DedicatedRoundStatus round_status() const override {
+      znet::DedicatedRoundStatus status;
+      status.phase = RoundPhase::kLoading;
+      return status;
+    }
+    bool send_load_result(uint64_t, LoadOutcome) override { return true; }
+  } claims_round;
+  znet::session() = znet::Session{};
+  znet::initialise(&claims_round);
+  EXPECT(znet::host_session(round_desc(), "Ann") && !znet::is_dedicated_session());
+  EXPECT(znet::dedicated_round_status().phase == RoundPhase::kNone);
+  EXPECT(!znet::send_dedicated_load_result(1, LoadOutcome::kLoaded));
   znet::shutdown();
   znet::session() = znet::Session{};
 }

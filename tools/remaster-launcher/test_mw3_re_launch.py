@@ -504,9 +504,10 @@ class NativePreviewPlanTests(unittest.TestCase):
             "profile": "prepared-ui-v1", "registry": "ui/ui.json", "path_base": "pack-root"}})
         return os.path.join(self.root, name)
 
-    def lighting_environment_pack(self, name="lighting"):
-        entry = struct.pack("<IIIIQ6f", 1, 1, 1, 1, 123, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0)
-        effect = b"MWFX1\0\0\0" + (1).to_bytes(4, "little") + entry
+    def lighting_environment_pack(self, name="lighting", entries=None):
+        if entries is None:
+            entries = [struct.pack("<IIIIQ6f", 1, 1, 1, 1, 123, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0)]
+        effect = b"MWFX1\0\0\0" + len(entries).to_bytes(4, "little") + b"".join(entries)
         self.write(f"{name}/environment/effects.bin", effect)
         self.write(f"{name}/environment/environment.json", {
             "schema_version": 2, "payload_profile": "prepared-environment-v1",
@@ -1562,6 +1563,375 @@ class NativePreviewPlanTests(unittest.TestCase):
                    if item.get("feature") == "water_detail"]
         self.assertEqual(len(skipped), 1)
         self.assertEqual(skipped[0]["root"], "C:\\Runtime")
+
+    def _runtime_with_explosion_resources(self, name="effects-runtime", *, omit_sheet=None,
+                                          sheet_dimensions=None, catalog_entries=None):
+        runtime = Path(self.root, name)
+        resources = runtime / "resources"
+        sheets_dir = resources / "blast-sheets"
+        sheets_dir.mkdir(parents=True, exist_ok=True)
+        sheet_names = (
+            "dust_burst.mw3h", "fireball_dome.mw3h", "fireball_radial.mw3h",
+            "flames_burning.mw3h", "reactor_mushroom.mw3h", "smoke_billow.mw3h",
+            "smoke_wisp.mw3h",
+        )
+        overrides = sheet_dimensions or {}
+        for sheet_name in sheet_names:
+            if sheet_name == omit_sheet:
+                continue
+            default_size = (8, 4) if sheet_name == "flames_burning.mw3h" else (8, 8)
+            width, height = overrides.get(sheet_name, default_size)
+            header = struct.pack("<4sII4f", b"MW3H", width, height, 0.0, 0.0, 1.0, 1.0)
+            (sheets_dir / sheet_name).write_bytes(header + b"\x10\x20\x30\xff" * (width * height))
+        if catalog_entries is None:
+            catalog_entries = [struct.pack("<IIIIQ6f", 64, 64, 1, 6, 0x1002, 45.0, 4.0, 0.01, 1.0, 0.8, 0.3)]
+        catalog = resources / "stock-effect-lights.bin"
+        catalog.write_bytes(b"MWFX1\0\0\0" + len(catalog_entries).to_bytes(4, "little")
+                            + b"".join(catalog_entries))
+        return runtime, catalog, sheets_dir
+
+    @unittest.skipUnless(os.name == "nt", "runtime resource paths are Windows paths")
+    def test_optional_effects_all_eight_combinations_stock_without_packs(self):
+        runtime, catalog, sheets_dir = self._runtime_with_explosion_resources()
+        for explosions in (False, True):
+            for world_rain in (False, True):
+                for canopy_drops in (False, True):
+                    with self.subTest(explosions=explosions, world_rain=world_rain,
+                                      canopy_drops=canopy_drops):
+                        request = self.request(
+                            dynamic_lighting=False,
+                            environment_packs=[],
+                            stock_effect_catalog=str(catalog),
+                            blast_sheets=str(sheets_dir),
+                            enhanced_explosions=explosions,
+                            supports_enhanced_explosions=True,
+                            world_rain=world_rain,
+                            supports_world_rain=True,
+                            canopy_drops=canopy_drops,
+                            supports_canopy_drops=True,
+                        )
+                        request["runtime_root"] = str(runtime)
+                        request["executable"] = str(runtime / "bin" / "mw3.exe")
+                        result = self.plan(request)
+                        self.assertTrue(result["ok"])
+                        argv = result["argv"]
+                        # Dynamic lighting is off, so effect/fixture lights must stay off.
+                        self.assertNotIn("--cc-effect-lights", argv)
+                        self.assertNotIn("--cc-fixture-lights", argv)
+                        if explosions:
+                            self.assertEqual(argv[argv.index("--cc-enhanced-explosions") + 1],
+                                             str(catalog))
+                            self.assertEqual(argv[argv.index("--cc-blast-sheets") + 1],
+                                             str(sheets_dir))
+                        else:
+                            self.assertNotIn("--cc-enhanced-explosions", argv)
+                            self.assertNotIn("--cc-blast-sheets", argv)
+                        self.assertEqual(argv[argv.index("--cc-world-rain") + 1],
+                                         "1" if world_rain else "0")
+                        expected_drops = "1" if (world_rain and canopy_drops) else "0"
+                        self.assertEqual(argv[argv.index("--cc-canopy-drops") + 1], expected_drops)
+                        dropped_canopy = [f for f in result["skipped_features"]
+                                          if f["feature"] == "canopy_drops"]
+                        if canopy_drops and not world_rain:
+                            self.assertEqual(len(dropped_canopy), 1)
+                            self.assertIn("world weather", dropped_canopy[0]["reason"].lower())
+                        else:
+                            self.assertEqual(dropped_canopy, [])
+                        self.assertEqual(result["skipped_packs"], [])
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_blast_sheet_grid_geometry_and_aggregate_decoded_budget(self):
+        # Wrong grid geometry falls back cleanly without emitting blast flags.
+        for case, overrides in (
+            ("flames-8x8", {"flames_burning.mw3h": (8, 8)}),
+            ("dust-8x4", {"dust_burst.mw3h": (8, 4)}),
+            ("non-square", {"smoke_wisp.mw3h": (8, 16)}),
+        ):
+            with self.subTest(case=case):
+                runtime, catalog, sheets_dir = self._runtime_with_explosion_resources(
+                    f"bad-grid-{case}", sheet_dimensions=overrides)
+                request = self.request(
+                    stock_effect_catalog=str(catalog),
+                    blast_sheets=str(sheets_dir),
+                    enhanced_explosions=True,
+                    supports_enhanced_explosions=True,
+                )
+                request["runtime_root"] = str(runtime)
+                request["executable"] = str(runtime / "bin" / "mw3.exe")
+                result = self.plan(request)
+                self.assertTrue(result["ok"])
+                self.assertNotIn("--cc-enhanced-explosions", result["argv"])
+                self.assertNotIn("--cc-blast-sheets", result["argv"])
+                self.assertTrue(any(item.get("feature") == "enhanced_explosions"
+                                    for item in result["skipped_packs"]))
+
+        # Aggregate decoded byte budget (256 MiB in production; lowered here to exercise the gate).
+        runtime, catalog, sheets_dir = self._runtime_with_explosion_resources("sheet-budget")
+        request = self.request(
+            stock_effect_catalog=str(catalog),
+            blast_sheets=str(sheets_dir),
+            enhanced_explosions=True,
+            supports_enhanced_explosions=True,
+        )
+        request["runtime_root"] = str(runtime)
+        request["executable"] = str(runtime / "bin" / "mw3.exe")
+        exact_bytes = 6 * (8 * 8 * 4) + (8 * 4 * 4)
+        planner_module = importlib.import_module("mw3_re_launch")
+        with patch.object(planner_module, "_MAX_BLAST_SHEETS_DECODED_BYTES", exact_bytes):
+            within = self.plan(request)
+            self.assertIn("--cc-blast-sheets", within["argv"])
+            self.assertEqual(within["skipped_packs"], [])
+        with patch.object(planner_module, "_MAX_BLAST_SHEETS_DECODED_BYTES", exact_bytes - 1):
+            over = self.plan(request)
+            self.assertTrue(over["ok"])
+            self.assertNotIn("--cc-enhanced-explosions", over["argv"])
+            self.assertNotIn("--cc-blast-sheets", over["argv"])
+            self.assertTrue(any(item.get("feature") == "enhanced_explosions"
+                                and "budget" in item.get("reason", "").lower()
+                                for item in over["skipped_packs"]))
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_enhanced_explosions_pack_precedence_and_malformed_pack_fallback(self):
+        runtime, stock_catalog, sheets_dir = self._runtime_with_explosion_resources("pack-fallback")
+        blast_entry_14 = struct.pack("<IIIIQ6f", 64, 64, 1, 6, 0x2001, 14.0, 2.0, 0.5, 1.0, 0.7, 0.2)
+        blast_pack = self.lighting_environment_pack("blast-env", entries=[blast_entry_14])
+        blast_pack_catalog = str(Path(blast_pack, "environment", "effects.bin"))
+        plain_pack = self.environment_pack("plain-env")
+        detail_pack = self.detail_environment_pack("detail-env", ("water", "surf"))
+
+        # Valid blast-capable environment pack (including kind 6 radius 14) takes precedence over stock.
+        request = self.request(
+            dynamic_lighting=False,
+            environment_packs=[plain_pack, detail_pack, blast_pack],
+            stock_effect_catalog=str(stock_catalog),
+            blast_sheets=str(sheets_dir),
+            enhanced_explosions=True,
+            supports_enhanced_explosions=True,
+        )
+        request["runtime_root"] = str(runtime)
+        request["executable"] = str(runtime / "bin" / "mw3.exe")
+        with_pack = self.plan(request)
+        self.assertTrue(with_pack["ok"])
+        self.assertEqual(with_pack["argv"][with_pack["argv"].index("--cc-enhanced-explosions") + 1],
+                         blast_pack_catalog)
+        self.assertNotIn("--cc-effect-lights", with_pack["argv"])
+        self.assertNotIn("--cc-fixture-lights", with_pack["argv"])
+        admitted_envs = [with_pack["argv"][i + 1] for i, tok in enumerate(with_pack["argv"])
+                         if tok == "--cc-environment-pack"]
+        self.assertEqual(admitted_envs, [plain_pack, detail_pack, blast_pack])
+        self.assertEqual(with_pack["skipped_packs"], [])
+
+        # Malformed environment pack catalog is skipped (to avoid native compose failure) and falls back to stock.
+        malformed_pack = self.lighting_environment_pack("malformed-env")
+        (Path(malformed_pack) / "environment" / "effects.bin").write_bytes(b"BAD!")
+        request["preview"]["environment_packs"] = [plain_pack, malformed_pack]
+        fallback = self.plan(request)
+        self.assertTrue(fallback["ok"])
+        self.assertEqual(fallback["argv"][fallback["argv"].index("--cc-enhanced-explosions") + 1],
+                         str(stock_catalog))
+        admitted_envs = [fallback["argv"][i + 1] for i, tok in enumerate(fallback["argv"])
+                         if tok == "--cc-environment-pack"]
+        self.assertEqual(admitted_envs, [plain_pack])
+        self.assertEqual(len(fallback["skipped_packs"]), 1)
+        self.assertEqual(fallback["skipped_packs"][0]["root"], malformed_pack)
+        self.assertNotIn("feature", fallback["skipped_packs"][0])
+
+        # Malformed pack registry JSON is also skipped and falls back to stock catalog.
+        broken_json_pack = self.lighting_environment_pack("broken-json-env")
+        (Path(broken_json_pack) / "environment" / "environment.json").write_text("{not-json",
+                                                                                 encoding="utf-8")
+        request["preview"]["environment_packs"] = [broken_json_pack]
+        json_fallback = self.plan(request)
+        self.assertTrue(json_fallback["ok"])
+        self.assertEqual(
+            json_fallback["argv"][json_fallback["argv"].index("--cc-enhanced-explosions") + 1],
+            str(stock_catalog))
+        self.assertNotIn("--cc-environment-pack", json_fallback["argv"])
+        self.assertEqual(json_fallback["skipped_packs"][0]["root"], broken_json_pack)
+
+        # Dynamic lighting ON with explosions ON emits both sets independently.
+        request["preview"]["dynamic_lighting"] = True
+        request["preview"]["environment_packs"] = [blast_pack]
+        both = self.plan(request)
+        self.assertEqual(both["argv"][both["argv"].index("--cc-effect-lights") + 1], blast_pack_catalog)
+        self.assertEqual(both["argv"][both["argv"].index("--cc-fixture-lights") + 1], "1")
+        self.assertEqual(both["argv"][both["argv"].index("--cc-enhanced-explosions") + 1],
+                         blast_pack_catalog)
+        self.assertEqual(both["argv"][both["argv"].index("--cc-blast-sheets") + 1], str(sheets_dir))
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_enhanced_explosions_lighting_only_and_malformed_record_contracts(self):
+        runtime, stock_catalog, sheets_dir = self._runtime_with_explosion_resources("contract-checks")
+        lighting_only_pack = self.lighting_environment_pack("lighting-only-env")
+        lighting_only_catalog = str(Path(lighting_only_pack, "environment", "effects.bin"))
+        burning_fire_entry = struct.pack("<IIIIQ6f", 64, 64, 1, 6, 0x3001, 28.0, 2.0, 0.5, 1.0, 0.6, 0.2)
+        fire_only_pack = self.lighting_environment_pack("fire-only-env", entries=[burning_fire_entry])
+
+        # Valid lighting-only (kind 1) and burning-fire-only (kind 6, radius 28) packs cannot enable
+        # explosions alone, but stay admitted as valid environment packs and work for lighting.
+        for label, pack in (("lighting-only", lighting_only_pack), ("fire-only", fire_only_pack)):
+            with self.subTest(case=label):
+                no_stock = self.request(
+                    dynamic_lighting=True,
+                    environment_packs=[pack],
+                    blast_sheets=str(sheets_dir),
+                    enhanced_explosions=True,
+                    supports_enhanced_explosions=True,
+                )
+                no_stock["runtime_root"] = str(runtime)
+                no_stock["executable"] = str(runtime / "bin" / "mw3.exe")
+                res = self.plan(no_stock)
+                self.assertTrue(res["ok"])
+                self.assertIn("--cc-environment-pack", res["argv"])
+                self.assertEqual(res["argv"][res["argv"].index("--cc-effect-lights") + 1],
+                                 str(Path(pack, "environment", "effects.bin")))
+                self.assertNotIn("--cc-enhanced-explosions", res["argv"])
+                self.assertNotIn("--cc-blast-sheets", res["argv"])
+                self.assertTrue(any(item.get("feature") == "enhanced_explosions"
+                                    for item in res["skipped_packs"]))
+
+        # With lighting-only pack + blast-capable stock: lighting uses the pack, explosions use stock.
+        mixed = self.request(
+            dynamic_lighting=True,
+            environment_packs=[lighting_only_pack],
+            stock_effect_catalog=str(stock_catalog),
+            blast_sheets=str(sheets_dir),
+            enhanced_explosions=True,
+            supports_enhanced_explosions=True,
+        )
+        mixed["runtime_root"] = str(runtime)
+        mixed["executable"] = str(runtime / "bin" / "mw3.exe")
+        mixed_res = self.plan(mixed)
+        self.assertTrue(mixed_res["ok"])
+        self.assertIn("--cc-environment-pack", mixed_res["argv"])
+        self.assertEqual(mixed_res["argv"][mixed_res["argv"].index("--cc-effect-lights") + 1],
+                         lighting_only_catalog)
+        self.assertEqual(mixed_res["argv"][mixed_res["argv"].index("--cc-enhanced-explosions") + 1],
+                         str(stock_catalog))
+        self.assertEqual(mixed_res["skipped_packs"], [])
+
+        # Malformed MWFX1 record fields (bad kind/radius/color/NaN/duplicate key) are rejected and skipped.
+        valid_blast = struct.pack("<IIIIQ6f", 64, 64, 1, 6, 0x4001, 45.0, 2.0, 0.5, 1.0, 0.6, 0.2)
+        bad_records = {
+            "bad-kind": [struct.pack("<IIIIQ6f", 64, 64, 1, 7, 0x4002, 45.0, 2.0, 0.5, 1.0, 0.6, 0.2)],
+            "bad-radius": [struct.pack("<IIIIQ6f", 64, 64, 1, 6, 0x4003, 0.1, 2.0, 0.5, 1.0, 0.6, 0.2)],
+            "nan-radius": [struct.pack("<IIIIQ6f", 64, 64, 1, 6, 0x4004, float("nan"), 2.0, 0.5, 1.0, 0.6, 0.2)],
+            "zero-color": [struct.pack("<IIIIQ6f", 64, 64, 1, 6, 0x4005, 45.0, 2.0, 0.5, 0.0, 0.0, 0.0)],
+            "duplicate-key": [valid_blast, valid_blast],
+        }
+        for label, entries in bad_records.items():
+            with self.subTest(malformed_record=label):
+                bad_pack = self.lighting_environment_pack(f"bad-rec-{label}", entries=entries)
+                req = self.request(
+                    dynamic_lighting=False,
+                    environment_packs=[bad_pack],
+                    stock_effect_catalog=str(stock_catalog),
+                    blast_sheets=str(sheets_dir),
+                    enhanced_explosions=True,
+                    supports_enhanced_explosions=True,
+                )
+                req["runtime_root"] = str(runtime)
+                req["executable"] = str(runtime / "bin" / "mw3.exe")
+                res = self.plan(req)
+                self.assertTrue(res["ok"])
+                self.assertNotIn("--cc-environment-pack", res["argv"])
+                self.assertEqual(res["argv"][res["argv"].index("--cc-enhanced-explosions") + 1],
+                                 str(stock_catalog))
+                self.assertEqual(res["skipped_packs"][0]["root"], bad_pack)
+                self.assertNotIn("feature", res["skipped_packs"][0])
+
+        # When explosions are off, malformed effect pack keeps prior dynamic-lighting behavior.
+        bad_lighting = self.lighting_environment_pack("bad-rec-lighting-off",
+                                                      entries=bad_records["bad-kind"])
+        off_req = self.request(
+            dynamic_lighting=True,
+            environment_packs=[bad_lighting],
+            enhanced_explosions=False,
+            supports_enhanced_explosions=True,
+        )
+        off_req["runtime_root"] = str(runtime)
+        off_req["executable"] = str(runtime / "bin" / "mw3.exe")
+        off_res = self.plan(off_req)
+        self.assertTrue(off_res["ok"])
+        self.assertIn("--cc-environment-pack", off_res["argv"])
+        self.assertNotIn("--cc-effect-lights", off_res["argv"])
+        self.assertTrue(any(item.get("feature") == "effect_lights"
+                            for item in off_res["skipped_packs"]))
+
+    @unittest.skipUnless(os.name == "nt", "runtime resource paths are Windows paths")
+    def test_optional_effects_unsupported_incomplete_traversal_and_wrong_types(self):
+        runtime, stock_catalog, sheets_dir = self._runtime_with_explosion_resources("gated-runtime")
+        # Legacy request with none of the new keys stays valid and emits none of the new flags.
+        legacy = self.plan(self.request())
+        for flag in ("--cc-enhanced-explosions", "--cc-blast-sheets",
+                     "--cc-world-rain", "--cc-canopy-drops"):
+            self.assertNotIn(flag, legacy["argv"])
+
+        # Unsupported runtime omits all flags and explains requested unavailable features.
+        unsupported_req = self.request(
+            enhanced_explosions=True, supports_enhanced_explosions=False,
+            world_rain=True, supports_world_rain=False,
+            canopy_drops=True, supports_canopy_drops=False,
+        )
+        unsupported = self.plan(unsupported_req)
+        self.assertTrue(unsupported["ok"])
+        for flag in ("--cc-enhanced-explosions", "--cc-blast-sheets",
+                     "--cc-world-rain", "--cc-canopy-drops"):
+            self.assertNotIn(flag, unsupported["argv"])
+        skipped_names = {item["feature"] for item in unsupported["skipped_features"]}
+        self.assertTrue({"enhanced_explosions", "world_rain", "canopy_drops"}.issubset(skipped_names))
+
+        # Partial weather support gates rain and canopy independently.
+        rain_only = self.plan(self.request(
+            world_rain=True, supports_world_rain=True,
+            canopy_drops=True, supports_canopy_drops=False,
+        ))
+        self.assertEqual(rain_only["argv"][rain_only["argv"].index("--cc-world-rain") + 1], "1")
+        self.assertNotIn("--cc-canopy-drops", rain_only["argv"])
+        self.assertTrue(any(f["feature"] == "canopy_drops" for f in rain_only["skipped_features"]))
+
+        canopy_only = self.plan(self.request(
+            world_rain=True, supports_world_rain=False,
+            canopy_drops=True, supports_canopy_drops=True,
+        ))
+        self.assertNotIn("--cc-world-rain", canopy_only["argv"])
+        self.assertEqual(canopy_only["argv"][canopy_only["argv"].index("--cc-canopy-drops") + 1], "0")
+        self.assertTrue(any(f["feature"] == "world_rain" for f in canopy_only["skipped_features"]))
+        self.assertTrue(any(f["feature"] == "canopy_drops" for f in canopy_only["skipped_features"]))
+
+        # Incomplete blast sheets suppress enhanced explosions cleanly.
+        incomplete_runtime, incomplete_cat, incomplete_sheets = self._runtime_with_explosion_resources(
+            "incomplete-sheets", omit_sheet="smoke_wisp.mw3h")
+        incomplete_req = self.request(
+            stock_effect_catalog=str(incomplete_cat),
+            blast_sheets=str(incomplete_sheets),
+            enhanced_explosions=True, supports_enhanced_explosions=True,
+        )
+        incomplete_req["runtime_root"] = str(incomplete_runtime)
+        incomplete_req["executable"] = str(incomplete_runtime / "bin" / "mw3.exe")
+        incomplete = self.plan(incomplete_req)
+        self.assertTrue(incomplete["ok"])
+        self.assertNotIn("--cc-enhanced-explosions", incomplete["argv"])
+        self.assertNotIn("--cc-blast-sheets", incomplete["argv"])
+        self.assertTrue(any(item.get("feature") == "enhanced_explosions"
+                            for item in incomplete["skipped_packs"]))
+
+        # Runtime-root containment and traversal rejection for blast_sheets.
+        for bad_path in ("C:/Outside/blast-sheets", "C:/Runtime/../Outside/blast-sheets",
+                         "C:/Runtime", "relative/blast-sheets"):
+            with self.subTest(bad_blast_sheets=bad_path), self.assertRaises(ValueError):
+                self.plan(self.request(blast_sheets=bad_path))
+
+        # Wrong types rejected strictly.
+        for field in ("enhanced_explosions", "supports_enhanced_explosions",
+                      "world_rain", "supports_world_rain",
+                      "canopy_drops", "supports_canopy_drops"):
+            for bad in (1, 0, "true", None, [], {}):
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    self.plan(self.request(**{field: bad}))
+        for bad in (1, True, [], {}):
+            with self.subTest(blast_sheets_type=bad), self.assertRaises(ValueError):
+                self.plan(self.request(blast_sheets=bad))
 
 
 if __name__ == "__main__":

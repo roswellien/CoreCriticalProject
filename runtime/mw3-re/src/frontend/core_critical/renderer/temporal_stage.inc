@@ -1,0 +1,1217 @@
+// Included inside mw34::vkscene::Renderer. Owns FidelityFX P2b temporal inputs:
+// - Render-only Halton(2,3) per-view jitter state (main and zoom views)
+// - Internal-resolution sampled depth capture (R32_SFLOAT, reversed near/z)
+// - Depth-tested static-scenery ownership mask pass (R8_UNORM)
+// - Camera-only motion vector (RG32_SFLOAT) and validity (R8_UNORM) compute pass
+//
+// Zero allocations, pipelines, or commands are created when
+// bridge_config.temporal_inputs is false.
+
+struct TemporalJitterViewState {
+  std::uint32_t phase_index{0};
+  std::uint32_t phase_count{8};
+  std::array<float, 2> applied_offset{0.f, 0.f};
+  std::uint32_t applied_phase{0};
+  std::uint32_t applied_phase_count{0};
+  bool latched_this_frame{false};
+};
+
+std::array<TemporalJitterViewState, 2> temporal_jitter_{};
+bool temporal_world_open_{false};
+bool temporal_depth_captured_this_frame_{false};
+bool temporal_mask_initialized_this_frame_{false};
+
+VkShaderModule temporal_mask_frag_{};
+VkRenderPass temporal_mask_render_pass_{};
+std::map<std::uint64_t, VkPipeline> temporal_mask_pipelines_;
+
+VkDescriptorSetLayout temporal_motion_set_layout_{};
+VkPipelineLayout temporal_motion_layout_{};
+VkPipeline temporal_motion_pipeline_{};
+VkDescriptorPool temporal_motion_pool_{};
+VkDescriptorSet temporal_motion_set_{};
+Buffer temporal_motion_ubo_{};
+Buffer temporal_depth_transfer_{};
+
+Image temporal_depth_{};
+Image temporal_owner_mask_{};
+Image temporal_owner_depth_{};
+Image temporal_motion_{};
+Image temporal_validity_{};
+VkFramebuffer temporal_mask_framebuffer_{};
+VkExtent2D temporal_extent_{};
+VkImageLayout temporal_depth_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+VkImageLayout temporal_owner_mask_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+VkImageLayout temporal_owner_depth_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+VkImageLayout temporal_motion_layout_state_{VK_IMAGE_LAYOUT_UNDEFINED};
+VkImageLayout temporal_validity_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+bool temporal_motion_descriptor_valid_{false};
+std::uint64_t temporal_allocation_count_{0};
+
+VkExtent2D internal_world_extent() const noexcept {
+  if (worldColor.image && !reduced_world_active)
+    return {alternate_width, alternate_height};
+  return {rw, rh};
+}
+
+VkExtent2D output_world_extent() const noexcept {
+  const auto samples = sample_grid();
+  const unsigned out_w = (reduced_world_active ? alternate_width : rw) / samples.x;
+  const unsigned out_h = (reduced_world_active ? alternate_height : rh) / samples.y;
+  return {out_w, out_h};
+}
+
+void reset_temporal_jitter(int role = -1) noexcept {
+  for (int r = 0; r < 2; ++r) {
+    if (role >= 0 && role != r)
+      continue;
+    temporal_jitter_[r].phase_index = 0;
+    temporal_jitter_[r].applied_offset = {0.f, 0.f};
+    temporal_jitter_[r].applied_phase = 0;
+    temporal_jitter_[r].applied_phase_count = 0;
+    temporal_jitter_[r].latched_this_frame = false;
+  }
+}
+
+std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
+  if (!bridge_config.temporal_jitter || role >= 2)
+    return {0.f, 0.f};
+  auto &state = temporal_jitter_[role];
+  if (!state.latched_this_frame) {
+    const auto internal = internal_world_extent();
+    const auto output = output_world_extent();
+    const std::uint32_t count =
+        mw34::temporal::jitter_phase_count(internal.width, output.width);
+    if (state.phase_count != count) {
+      state.phase_index = 0;
+      state.phase_count = count;
+    }
+    state.applied_phase = state.phase_index % count;
+    state.applied_phase_count = count;
+    state.applied_offset = mw34::temporal::halton_jitter(state.applied_phase, count);
+    state.latched_this_frame = true;
+  }
+  return state.applied_offset;
+}
+
+std::array<float, 2> temporal_jitter_for_draw(const Scene &s, const Draw &d) noexcept {
+  if (!bridge_config.temporal_jitter || !temporal_world_open_ || s.hud || s.frontend_canvas ||
+      s.guest_surface_write || d.depth_only || d.wet_pass || d.canopy_glass ||
+      d.effects_color || !d.producer_view.present)
+    return {0.f, 0.f};
+  if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
+    return latch_temporal_jitter_for_role(0);
+  if (d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom)
+    return latch_temporal_jitter_for_role(1);
+  return {0.f, 0.f};
+}
+
+std::array<mw34::temporal::AppliedJitter, 2> current_applied_temporal_jitter() noexcept {
+  std::array<mw34::temporal::AppliedJitter, 2> out{};
+  if (!bridge_config.temporal_jitter)
+    return out;
+  for (unsigned role = 0; role < 2; ++role) {
+    // If a view was captured in the frame packet without emitting any jittered
+    // draw, latch its current phase so Snapshot records the active phase.
+    if (temporal_jitter_[role].latched_this_frame) {
+      out[role] = {temporal_jitter_[role].applied_offset,
+                   temporal_jitter_[role].applied_phase,
+                   temporal_jitter_[role].applied_phase_count};
+    } else {
+      const auto internal = internal_world_extent();
+      const auto output = output_world_extent();
+      const std::uint32_t count =
+          mw34::temporal::jitter_phase_count(internal.width, output.width);
+      const std::uint32_t phase = temporal_jitter_[role].phase_index % count;
+      out[role] = {mw34::temporal::halton_jitter(phase, count), phase, count};
+    }
+  }
+  return out;
+}
+
+void advance_temporal_jitter_after_frame() noexcept {
+  if (!bridge_config.temporal_jitter) {
+    reset_temporal_jitter();
+    return;
+  }
+  const auto &pairs = camera_history.pairs();
+  if (pairs.empty()) {
+    reset_temporal_jitter();
+    return;
+  }
+  for (unsigned role = 0; role < 2; ++role) {
+    auto &state = temporal_jitter_[role];
+    const mw34::temporal::Pair *found = nullptr;
+    for (const auto &[view, pair] : pairs) {
+      if (view.role == role) {
+        found = &pair;
+        break;
+      }
+    }
+    if (!found || !found->current) {
+      reset_temporal_jitter(int(role));
+      continue;
+    }
+    const std::uint32_t count =
+        found->current->jitter_phase_count ? found->current->jitter_phase_count : 8u;
+    state.phase_count = count;
+    // A mid-flight discontinuity (cut/projection change) resets the next frame
+    // back to phase 0; a first/transition frame already rendered at phase 0 so
+    // it advances cleanly to phase 1.
+    if (found->reset == mw34::temporal::Reset::changed)
+      state.phase_index = 0;
+    else
+      state.phase_index = (found->current->jitter_phase + 1u) % count;
+    state.latched_this_frame = false;
+  }
+}
+
+void init_temporal() {
+  if (!bridge_config.temporal_inputs || temporal_motion_pipeline_)
+    return;
+  unsigned count = 0;
+  f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
+  std::vector<VkQueueFamilyProperties> families(count);
+  f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families.data());
+  if (!(families.at(family).queueFlags & VK_QUEUE_COMPUTE_BIT))
+    throw std::runtime_error("Temporal inputs require a Vulkan compute queue");
+
+  VkFormatProperties depth_props{}, mask_props{}, motion_props{}, copy_props{};
+  f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_D32_SFLOAT, &depth_props);
+  f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R8_UNORM, &mask_props);
+  f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R32G32_SFLOAT, &motion_props);
+  if (!(depth_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+    throw std::runtime_error("Temporal inputs require sampled D32_SFLOAT depth");
+  f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R32_SFLOAT, &copy_props);
+  if (!(copy_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+    throw std::runtime_error("Temporal inputs require sampled R32_SFLOAT depth");
+  constexpr VkFormatFeatureFlags mask_need =
+      VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+      VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+  if ((mask_props.optimalTilingFeatures & mask_need) != mask_need)
+    throw std::runtime_error("Temporal inputs require R8_UNORM attachment/sampled/storage support");
+  constexpr VkFormatFeatureFlags motion_need =
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+  if ((motion_props.optimalTilingFeatures & motion_need) != motion_need)
+    throw std::runtime_error("Temporal inputs require R32G32_SFLOAT sampled/storage support");
+
+  try {
+    {
+      VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+      sm.codeSize = sizeof(temporal_mask_frag_spv);
+      sm.pCode = temporal_mask_frag_spv;
+      check(f.vkCreateShaderModule(device, &sm, nullptr, &temporal_mask_frag_),
+            "temporal mask fragment shader");
+    }
+    {
+      std::array<VkAttachmentDescription, 2> at{};
+      at[0].format = VK_FORMAT_R8_UNORM;
+      at[0].samples = VK_SAMPLE_COUNT_1_BIT;
+      at[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      at[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      at[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      at[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+      at[1].format = VK_FORMAT_D32_SFLOAT;
+      at[1].samples = VK_SAMPLE_COUNT_1_BIT;
+      at[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      at[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      at[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      at[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      at[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+      VkAttachmentReference cr{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+      VkAttachmentReference dr{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+      VkSubpassDescription sp{};
+      sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+      sp.colorAttachmentCount = 1;
+      sp.pColorAttachments = &cr;
+      sp.pDepthStencilAttachment = &dr;
+      VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+      rpi.attachmentCount = unsigned(at.size());
+      rpi.pAttachments = at.data();
+      rpi.subpassCount = 1;
+      rpi.pSubpasses = &sp;
+      check(f.vkCreateRenderPass(device, &rpi, nullptr, &temporal_mask_render_pass_),
+            "temporal mask render pass");
+    }
+    {
+      const std::array<VkDescriptorSetLayoutBinding, 6> bindings{{
+          {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      }};
+      VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+      sl.bindingCount = unsigned(bindings.size());
+      sl.pBindings = bindings.data();
+      check(f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &temporal_motion_set_layout_),
+            "temporal motion set layout");
+
+      VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      pl.setLayoutCount = 1;
+      pl.pSetLayouts = &temporal_motion_set_layout_;
+      check(f.vkCreatePipelineLayout(device, &pl, nullptr, &temporal_motion_layout_),
+            "temporal motion pipeline layout");
+
+      VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+      sm.codeSize = sizeof(temporal_motion_comp_spv);
+      sm.pCode = temporal_motion_comp_spv;
+      VkShaderModule comp{};
+      check(f.vkCreateShaderModule(device, &sm, nullptr, &comp),
+            "temporal motion compute shader");
+      VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+      cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+      cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+      cp.stage.module = comp;
+      cp.stage.pName = "main";
+      cp.layout = temporal_motion_layout_;
+      const VkResult r = f.vkCreateComputePipelines(device, pipelineCache, 1, &cp, nullptr,
+                                                    &temporal_motion_pipeline_);
+      f.vkDestroyShaderModule(device, comp, nullptr);
+      check(r, "temporal motion compute pipeline");
+
+      const std::array<VkDescriptorPoolSize, 3> pool_sizes{{
+          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+      }};
+      VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+      pi.maxSets = 1;
+      pi.poolSizeCount = unsigned(pool_sizes.size());
+      pi.pPoolSizes = pool_sizes.data();
+      check(f.vkCreateDescriptorPool(device, &pi, nullptr, &temporal_motion_pool_),
+            "temporal motion descriptor pool");
+
+      VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      ai.descriptorPool = temporal_motion_pool_;
+      ai.descriptorSetCount = 1;
+      ai.pSetLayouts = &temporal_motion_set_layout_;
+      check(f.vkAllocateDescriptorSets(device, &ai, &temporal_motion_set_),
+            "temporal motion descriptor set");
+    }
+  } catch (...) {
+    destroy_temporal();
+    throw;
+  }
+}
+
+void destroy_temporal_targets() noexcept {
+  if (!device)
+    return;
+  if (temporal_mask_framebuffer_)
+    f.vkDestroyFramebuffer(device, std::exchange(temporal_mask_framebuffer_, VK_NULL_HANDLE),
+                           nullptr);
+  for (Image *img : {&temporal_depth_, &temporal_owner_mask_, &temporal_owner_depth_,
+                     &temporal_motion_, &temporal_validity_})
+    destroy_range_image(*img);
+  destroy_buffer(temporal_depth_transfer_);
+  temporal_extent_ = {};
+  temporal_depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_motion_layout_state_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_validity_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_motion_descriptor_valid_ = false;
+  temporal_depth_captured_this_frame_ = false;
+  temporal_mask_initialized_this_frame_ = false;
+}
+
+void destroy_temporal() noexcept {
+  if (!device)
+    return;
+  destroy_temporal_targets();
+  destroy_buffer(temporal_motion_ubo_);
+  for (auto &[key, p] : temporal_mask_pipelines_)
+    f.vkDestroyPipeline(device, p, nullptr);
+  temporal_mask_pipelines_.clear();
+  if (temporal_mask_render_pass_)
+    f.vkDestroyRenderPass(device, std::exchange(temporal_mask_render_pass_, VK_NULL_HANDLE),
+                          nullptr);
+  if (temporal_mask_frag_)
+    f.vkDestroyShaderModule(device, std::exchange(temporal_mask_frag_, VK_NULL_HANDLE), nullptr);
+  if (temporal_motion_pool_)
+    f.vkDestroyDescriptorPool(device, std::exchange(temporal_motion_pool_, VK_NULL_HANDLE),
+                              nullptr);
+  temporal_motion_set_ = VK_NULL_HANDLE;
+  if (temporal_motion_pipeline_)
+    f.vkDestroyPipeline(device, std::exchange(temporal_motion_pipeline_, VK_NULL_HANDLE), nullptr);
+  if (temporal_motion_layout_)
+    f.vkDestroyPipelineLayout(device, std::exchange(temporal_motion_layout_, VK_NULL_HANDLE),
+                              nullptr);
+  if (temporal_motion_set_layout_)
+    f.vkDestroyDescriptorSetLayout(
+        device, std::exchange(temporal_motion_set_layout_, VK_NULL_HANDLE), nullptr);
+}
+
+void ensure_temporal_targets(unsigned w, unsigned h) {
+  if (!bridge_config.temporal_inputs || !w || !h || target_frontend)
+    return;
+  init_temporal();
+  if (temporal_depth_.image && temporal_extent_.width == w && temporal_extent_.height == h)
+    return;
+  settle();
+  destroy_temporal_targets();
+  try {
+    // The output attachment is overwritten by HUD at 100% scale, so retain a
+    // stable R32 copy for later consumers. D32 transfers carry identical float
+    // bits through a buffer; no guest 16-bit conversion or depth remap occurs.
+    image(temporal_depth_.image, temporal_depth_.memory, temporal_depth_.view, w, h,
+          VK_FORMAT_R32_SFLOAT,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+              VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
+    ensure(temporal_depth_transfer_, VkDeviceSize(w) * h * sizeof(float),
+           VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    // Diagnostic and authored-test readbacks both inspect ownership bytes.
+    const VkImageUsageFlags owner_mask_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                              VK_IMAGE_USAGE_SAMPLED_BIT;
+    image(temporal_owner_mask_.image, temporal_owner_mask_.memory, temporal_owner_mask_.view, w, h,
+          VK_FORMAT_R8_UNORM, owner_mask_usage,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
+    image(temporal_owner_depth_.image, temporal_owner_depth_.memory, temporal_owner_depth_.view, w,
+          h, VK_FORMAT_D32_SFLOAT,
+          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT, 1, nullptr, TargetFaultKind::none, false);
+    image(temporal_motion_.image, temporal_motion_.memory, temporal_motion_.view, w, h,
+          VK_FORMAT_R32G32_SFLOAT,
+          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
+    image(temporal_validity_.image, temporal_validity_.memory, temporal_validity_.view, w, h,
+          VK_FORMAT_R8_UNORM,
+          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
+    const VkImageView views[]{temporal_owner_mask_.view, temporal_owner_depth_.view};
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = temporal_mask_render_pass_;
+    fi.attachmentCount = 2;
+    fi.pAttachments = views;
+    fi.width = w;
+    fi.height = h;
+    fi.layers = 1;
+    check(f.vkCreateFramebuffer(device, &fi, nullptr, &temporal_mask_framebuffer_),
+          "temporal mask framebuffer");
+    ensure(temporal_motion_ubo_, sizeof(mw34::temporal::TemporalMotionUniform),
+           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    const VkSampler nearest_clamp = sampler((3U << 4) | (3U << 8));
+    const VkDescriptorImageInfo depth_info{nearest_clamp, temporal_depth_.view,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo mask_info{nearest_clamp, temporal_owner_mask_.view,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo owner_depth_info{nearest_clamp, temporal_owner_depth_.view,
+                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo motion_info{VK_NULL_HANDLE, temporal_motion_.view,
+                                            VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo validity_info{VK_NULL_HANDLE, temporal_validity_.view,
+                                              VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorBufferInfo ubo_info{temporal_motion_ubo_.buffer, 0,
+                                          sizeof(mw34::temporal::TemporalMotionUniform)};
+    std::array<VkWriteDescriptorSet, 6> writes{};
+    for (unsigned b = 0; b < 6; ++b) {
+      writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[b].dstSet = temporal_motion_set_;
+      writes[b].dstBinding = b;
+      writes[b].descriptorCount = 1;
+    }
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &depth_info;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &mask_info;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[2].pImageInfo = &motion_info;
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[3].pImageInfo = &validity_info;
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[4].pBufferInfo = &ubo_info;
+    writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[5].pImageInfo = &owner_depth_info;
+    f.vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
+    temporal_extent_ = {w, h};
+    temporal_motion_descriptor_valid_ = true;
+    ++temporal_allocation_count_;
+  } catch (...) {
+    destroy_temporal_targets();
+    throw;
+  }
+}
+
+VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, bool lit,
+                                  bool native_geometry, bool clockwise_front,
+                                  unsigned owner_mode) {
+  const std::uint64_t key =
+      (std::uint64_t(k.zenable) << 0) | (std::uint64_t(k.zfunc) << 8) |
+      (std::uint64_t(k.zwrite) << 16) | (std::uint64_t(k.cull) << 24) |
+      (std::uint64_t(k.points) << 32) | (model ? (1ULL << 40) : 0ULL) |
+      (world ? (1ULL << 41) : 0ULL) | (lit ? (1ULL << 42) : 0ULL) |
+      (native_geometry ? (1ULL << 43) : 0ULL) | (clockwise_front ? (1ULL << 44) : 0ULL) |
+      (std::uint64_t(owner_mode & 3U) << 45);
+  auto it = temporal_mask_pipelines_.find(key);
+  if (it != temporal_mask_pipelines_.end())
+    return it->second;
+
+  const float owner_val =
+      owner_mode == 1u ? (128.0f / 255.0f) : (owner_mode == 2u ? 1.0f : 0.0f);
+  VkSpecializationMapEntry spec_entry{0, 0, sizeof(float)};
+  VkSpecializationInfo spec_info{1, &spec_entry, sizeof(float), &owner_val};
+
+  std::array<VkPipelineShaderStageCreateInfo, 2> st{};
+  st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  st[0].module = lit ? (world ? sunWorldVert : (model ? sunModelVert : sunTlVert))
+                     : (world ? worldVert : (model ? modelVert : vert));
+  if (native_geometry)
+    st[0].module = nativeGeometryVert;
+  st[0].pName = "main";
+  st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  st[1].module = temporal_mask_frag_;
+  st[1].pName = "main";
+  st[1].pSpecializationInfo = &spec_info;
+
+  VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+  const std::array<VkVertexInputAttributeDescription, 4> va{
+      {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+       {1, 0, VK_FORMAT_R32_UINT, 16},
+       {2, 0, VK_FORMAT_R32_UINT, 20},
+       {3, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
+  const std::array<VkVertexInputBindingDescription, 2> fog_bindings{
+      {vb, {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
+  const std::array<VkVertexInputAttributeDescription, 5> fog_attributes{
+      {va[0], va[1], va[2], va[3], {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
+  const std::array<VkVertexInputAttributeDescription, 3> ma{
+      {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+       {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+       {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
+  const std::array<VkVertexInputBindingDescription, 2> wb{
+      {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 32, VK_VERTEX_INPUT_RATE_VERTEX}}};
+  const std::array<VkVertexInputAttributeDescription, 5> wa{
+      {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+       {1, 1, VK_FORMAT_R32_UINT, 16},
+       {2, 1, VK_FORMAT_R32_UINT, 20},
+       {3, 1, VK_FORMAT_R32G32_SFLOAT, 24},
+       {4, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}}};
+  const std::array<VkVertexInputBindingDescription, 3> tb{
+      {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
+       {1, 12, VK_VERTEX_INPUT_RATE_VERTEX},
+       {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
+  const std::array<VkVertexInputAttributeDescription, 6> ta{
+      {va[0], va[1], va[2], va[3], {4, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
+       {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
+  const bool lit_tl = lit && !model;
+  VkPipelineVertexInputStateCreateInfo vi{
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  vi.vertexBindingDescriptionCount = world    ? uint32_t(wb.size())
+                                     : lit_tl ? uint32_t(tb.size())
+                                     : model  ? 1u
+                                              : uint32_t(fog_bindings.size());
+  vi.pVertexBindingDescriptions = world    ? wb.data()
+                                  : lit_tl ? tb.data()
+                                  : model  ? &vb
+                                           : fog_bindings.data();
+  vi.vertexAttributeDescriptionCount = world    ? (lit ? 5u : 4u)
+                                       : model  ? 3u
+                                       : lit_tl ? uint32_t(ta.size())
+                                                : uint32_t(fog_attributes.size());
+  vi.pVertexAttributeDescriptions = world    ? wa.data()
+                                    : model  ? ma.data()
+                                    : lit_tl ? ta.data()
+                                             : fog_attributes.data();
+
+  VkPipelineInputAssemblyStateCreateInfo ia{
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                         : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  vps.viewportCount = 1;
+  vps.scissorCount = 1;
+  VkPipelineRasterizationStateCreateInfo rs{
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  rs.polygonMode = VK_POLYGON_MODE_FILL;
+  rs.lineWidth = 1;
+  rs.cullMode = k.cull == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+  rs.frontFace = clockwise_front || k.cull == 3 ? VK_FRONT_FACE_CLOCKWISE
+                                                : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+  VkPipelineMultisampleStateCreateInfo ms{
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  VkPipelineDepthStencilStateCreateInfo ds{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  ds.depthTestEnable = k.zenable;
+  ds.depthWriteEnable = k.zenable && k.zwrite;
+  ds.depthCompareOp =
+      (k.zfunc >= 1 && k.zfunc <= 8) ? VkCompareOp(k.zfunc - 1) : VK_COMPARE_OP_ALWAYS;
+  VkPipelineColorBlendAttachmentState cb{};
+  cb.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+  cb.blendEnable = VK_FALSE;
+  VkPipelineColorBlendStateCreateInfo bs{
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  bs.attachmentCount = 1;
+  bs.pAttachments = &cb;
+  const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  dy.dynamicStateCount = 2;
+  dy.pDynamicStates = dyn.data();
+
+  VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  pi.stageCount = 2;
+  pi.pStages = st.data();
+  pi.pVertexInputState = &vi;
+  pi.pInputAssemblyState = &ia;
+  pi.pViewportState = &vps;
+  pi.pRasterizationState = &rs;
+  pi.pMultisampleState = &ms;
+  pi.pDepthStencilState = &ds;
+  pi.pColorBlendState = &bs;
+  pi.pDynamicState = &dy;
+  pi.layout = (model || lit) ? modelLayout : pipelineLayout;
+  pi.renderPass = temporal_mask_render_pass_;
+  VkPipeline p{};
+  check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr, &p),
+        "temporal mask pipeline");
+  return temporal_mask_pipelines_[key] = p;
+}
+
+unsigned temporal_owner_mode_for_draw(const Draw &d) const noexcept {
+  if (!d.static_scenery || !d.key.zenable || !d.key.zwrite || d.depth_only || d.native_sky ||
+      d.sky == 1 || d.sky == 2 || d.prepared_model || d.height_binding || d.wet_pass ||
+      d.canopy_glass || d.effects_color || d.detail_role || !d.producer_view.present)
+    return 0u;
+  if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
+    return 1u;
+  if (d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom)
+    return 2u;
+  return 0u;
+}
+
+void record_temporal_mask_pass(const Scene &s,
+                               const std::vector<VkDescriptorSet> &drawSets,
+                               const std::vector<VkDescriptorSet> &drawNormalSets,
+                               const std::vector<VkDescriptorSet> &skin_sets,
+                               VkDescriptorSet sunSet,
+                               const std::vector<unsigned> &visibility_flags) {
+  if (!bridge_config.temporal_inputs || !temporal_mask_framebuffer_ ||
+      rw != temporal_extent_.width || rh != temporal_extent_.height)
+    return;
+
+  const bool first_this_frame = !temporal_mask_initialized_this_frame_;
+  const VkImageLayout prev_mask_layout =
+      first_this_frame ? temporal_owner_mask_layout_ : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  const VkImageLayout prev_depth_layout =
+      first_this_frame ? temporal_owner_depth_layout_
+                       : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  barrier(temporal_owner_mask_.image, prev_mask_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          prev_mask_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+              ? VK_ACCESS_SHADER_READ_BIT
+              : (prev_mask_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                     ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                     : 0),
+          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          prev_mask_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+              ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+              : (prev_mask_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                     ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                     : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+  barrier(temporal_owner_depth_.image, prev_depth_layout,
+          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+          prev_depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+              ? VK_ACCESS_SHADER_READ_BIT
+              : prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+              ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+              : 0,
+          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          prev_depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+              ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+              : prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+              ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+              : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT);
+  temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+  VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  rb.renderPass = temporal_mask_render_pass_;
+  rb.framebuffer = temporal_mask_framebuffer_;
+  rb.renderArea = {{0, 0}, {rw, rh}};
+  f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+
+  if (first_this_frame && !(leading_full_clear(s) & 2u)) {
+    const VkClearAttachment clears[]{{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}},
+                                     {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
+    const VkClearRect full{{{0, 0}, {rw, rh}}, 0, 1};
+    f.vkCmdClearAttachments(cmd, 2, clears, 1, &full);
+  }
+  temporal_mask_initialized_this_frame_ = true;
+
+  std::array<float, 2> current_jitter{0.f, 0.f};
+  VkViewport vp{0, 0, float(rw), float(rh), 0, 1};
+  f.vkCmdSetViewport(cmd, 0, 1, &vp);
+  VkDeviceSize zero = 0;
+  f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
+  VkBuffer boundVertices = vertexBuffer.buffer;
+
+  for (size_t orderAt = 0; orderAt < s.order.size(); ++orderAt) {
+    const auto &o = s.order[orderAt];
+    if (o.clear) {
+      const auto &c = s.clears[o.index];
+      if ((c.flags & 2u) && s.has_depth) {
+        VkClearAttachment at[2]{};
+        at[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        at[0].colorAttachment = 0;
+        at[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        at[1].clearValue.depthStencil.depth = c.z;
+        std::vector<VkClearRect> rects;
+        rects.reserve(c.rects.size());
+        for (const auto &r : c.rects)
+          rects.push_back({scaled(r), 0, 1});
+        if (!rects.empty())
+          f.vkCmdClearAttachments(cmd, 2, at, unsigned(rects.size()), rects.data());
+      }
+      continue;
+    }
+    const auto &d = s.draws[o.index];
+    if (!d.count || !d.scissor.extent.width || !d.scissor.extent.height)
+      continue;
+    if (model_skipped_this_frame(d))
+      continue;
+    // Depth-writing draws update both owner mask and owner depth. Non-depth-
+    // writing color-contributing draws (blended/additive/effects) still test
+    // against owner depth with depth writes disabled and owner_mode=0 so
+    // visible foreground unknown/effect coverage conservatively invalidates
+    // its rasterized footprint without clearing the view or wiping occluded
+    // static foreground pixels.
+    if (d.depth_only && (!d.key.zenable || !d.key.zwrite))
+      continue;
+
+    const auto draw_jitter = temporal_jitter_for_draw(s, d);
+    if (draw_jitter != current_jitter) {
+      current_jitter = draw_jitter;
+      vp.x = draw_jitter[0];
+      vp.y = draw_jitter[1];
+      f.vkCmdSetViewport(cmd, 0, 1, &vp);
+    }
+
+    const bool model = bool(d.model);
+    const bool lit = !s.hud && sun_lit(d);
+    const unsigned owner_mode = temporal_owner_mode_for_draw(d);
+    const VkPipelineLayout layout = (model || lit) ? modelLayout : pipelineLayout;
+    auto mask_key = d.key;
+    if (d.height_binding) {
+      // POM can move fragment depth across a static foreground, including an
+      // equal-depth tie. Its geometric depth cannot prove occlusion: invalidate
+      // the projected footprint without changing the ownership depth buffer.
+      mask_key.zenable = mask_key.zwrite = 0;
+    }
+    const VkPipeline mask_pipe = temporal_mask_pipeline(
+        mask_key, model, d.model && d.model->world, lit, d.model && d.model->gpu_vertices,
+        (d.push.mode[3] & 0x80000000U) != 0, owner_mode);
+    f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
+    f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+                              &drawSets[o.index], 0, nullptr);
+    if (layout == pipelineLayout)
+      bind_soft_edge_set();
+    if (lit) {
+      const auto drawSunSet = skin_sets[o.index] ? skin_sets[o.index] : sunSet;
+      const std::uint32_t offset = std::uint32_t(o.index * sunStride);
+      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &drawSunSet, 1,
+                                &offset);
+      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1,
+                                &drawNormalSets[o.index], 0, nullptr);
+    }
+    const VkRect2D sc = scaled(d.scissor);
+    f.vkCmdSetScissor(cmd, 0, 1, &sc);
+    const unsigned radial_far = uses_world_range(s, d) ? bridge_config.draw_distance : 0;
+    if (model) {
+      const auto &i = *d.model;
+      const auto &b = model_buffers.at(i.geometry->key);
+      const bool indexed = !i.geometry->indices.empty();
+      if (indexed)
+        f.vkCmdBindIndexBuffer(cmd, b.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+      if (i.world) {
+        const VkBuffer buffers[2]{b.local.buffer, vertexBuffer.buffer};
+        const VkDeviceSize offsets[2]{0, VkDeviceSize(d.first) * 32};
+        f.vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+        boundVertices = b.local.buffer;
+      } else if (boundVertices != b.local.buffer) {
+        f.vkCmdBindVertexBuffers(cmd, 0, 1, &b.local.buffer, &zero);
+        boundVertices = b.local.buffer;
+      }
+      ModelPush mp{};
+      mp.base = d.push;
+      mp.base.mode[0] |= radial_far << 16;
+      mp.base.mode[0] |= visibility_flags[o.index];
+      mp.camera = i.camera;
+      mp.base.target[2] = i.projection[0];
+      mp.base.target[3] = i.projection[5];
+      mp.projection = {i.projection[1], i.projection[2], i.projection[3], i.projection[4]};
+      if (!i.world) {
+        mp.base.factor[0] = float((i.color >> 16) & 255) / 255.f;
+        mp.base.factor[1] = float((i.color >> 8) & 255) / 255.f;
+        mp.base.factor[2] = float(i.color & 255) / 255.f;
+        mp.base.factor[3] = i.gpu_vertices ? i.geometry_near : i.diagnostic_fog_factor;
+      }
+      f.vkCmdPushConstants(cmd, layout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(ModelPush), &mp);
+      if (indexed)
+        f.vkCmdDrawIndexed(cmd, d.count, 1, d.first, 0, 0);
+      else
+        f.vkCmdDraw(cmd, d.count, 1, i.world ? 0 : d.first, 0);
+    } else {
+      f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+      if (lit) {
+        const VkBuffer buffers[2]{vertexBuffer.buffer, normalBuffer.buffer};
+        const VkDeviceSize offsets[2]{0, 0};
+        f.vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+        boundVertices = vertexBuffer.buffer;
+      } else if (boundVertices != vertexBuffer.buffer) {
+        f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
+        boundVertices = vertexBuffer.buffer;
+      }
+      TlPush tl{d.push, {}, {}, {}, {}};
+      tl.base.mode[0] |= visibility_flags[o.index];
+      tl.base.target[3] = 0;
+      const auto &view = d.producer_view;
+      if (radial_far && !d.wet_pass && view.canvas_available) {
+        const auto &p = view.projection;
+        const auto &c = view.canvas;
+        if (c.width > 0 && c.height > 0 && p.fx_near > 0 && p.fy_near > 0 && p.near_z > 0 &&
+            std::isfinite(p.near_z) && std::isfinite(p.fx_near) && std::isfinite(p.fy_near) &&
+            std::isfinite(p.cx) && std::isfinite(p.cy)) {
+          const float sx = float(s.width) / float(c.width);
+          const float sy = float(s.height) / float(c.height);
+          tl.radial_projection = {1.f / (p.fx_near * sx * radial_far),
+                                  1.f / (p.fy_near * sy * radial_far), (p.cx - c.x) * sx,
+                                  (p.cy - c.y) * sy};
+          tl.base.target[3] = p.near_z / radial_far;
+        }
+      }
+      f.vkCmdPushConstants(cmd, layout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(tl), &tl);
+      f.vkCmdDraw(cmd, d.count, 1, d.first, 0);
+    }
+  }
+  f.vkCmdEndRenderPass(cmd);
+}
+
+void capture_temporal_depth() {
+  if (!bridge_config.temporal_inputs || !temporal_world_open_ ||
+      !temporal_mask_initialized_this_frame_ || !depthImage.image || target_frontend)
+    return;
+  if (!reduced_world_active && output_images_undefined)
+    return;
+  const auto internal = internal_world_extent();
+  if (rw != internal.width || rh != internal.height)
+    return;
+  ensure_temporal_targets(internal.width, internal.height);
+  if (!temporal_depth_.image)
+    return;
+  settle();
+  check(f.vkResetCommandPool(device, commandPool, 0), "reset temporal depth pool");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(f.vkBeginCommandBuffer(cmd, &bi), "begin temporal depth copy");
+  const auto live_layout = in_attachment_layout
+                               ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                               : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  barrier(depthImage.image, live_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                               : VK_ACCESS_TRANSFER_READ_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT,
+          in_attachment_layout
+              ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
+              : VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+  barrier(temporal_depth_.image, temporal_depth_layout_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          temporal_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+              ? VK_ACCESS_SHADER_READ_BIT
+              : 0,
+          VK_ACCESS_TRANSFER_WRITE_BIT,
+          temporal_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+              ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+              : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+  VkBufferImageCopy from_depth{};
+  from_depth.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+  from_depth.imageExtent = {internal.width, internal.height, 1};
+  f.vkCmdCopyImageToBuffer(cmd, depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          temporal_depth_transfer_.buffer, 1, &from_depth);
+  VkBufferMemoryBarrier dependency{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  dependency.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  dependency.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  dependency.srcQueueFamilyIndex = dependency.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  dependency.buffer = temporal_depth_transfer_.buffer;
+  dependency.size = VK_WHOLE_SIZE;
+  f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 1, &dependency, 0, nullptr);
+  VkBufferImageCopy to_color = from_depth;
+  to_color.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  f.vkCmdCopyBufferToImage(cmd, temporal_depth_transfer_.buffer, temporal_depth_.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &to_color);
+  barrier(depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, live_layout,
+          VK_ACCESS_TRANSFER_READ_BIT,
+          in_attachment_layout
+              ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+              : VK_ACCESS_TRANSFER_READ_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT,
+          in_attachment_layout
+              ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
+              : VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT);
+  barrier(temporal_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT);
+  temporal_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  check(f.vkEndCommandBuffer(cmd), "end temporal depth copy");
+  check(f.vkResetFences(device, 1, &fence), "reset temporal depth fence");
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  check(f.vkQueueSubmit(queue, 1, &si, fence), "submit temporal depth copy");
+  scene_pending = true;
+  temporal_depth_captured_this_frame_ = true;
+}
+
+void dispatch_temporal_motion() {
+  if (!bridge_config.temporal_inputs || target_frontend)
+    return;
+  const auto internal = internal_world_extent();
+  if (!internal.width || !internal.height)
+    return;
+  if (!temporal_depth_captured_this_frame_)
+    capture_temporal_depth();
+  ensure_temporal_targets(internal.width, internal.height);
+  if (!temporal_motion_.image || !temporal_motion_descriptor_valid_)
+    return;
+  settle();
+
+  if (!temporal_depth_captured_this_frame_)
+    camera_history.reject_completed_frame(mw34::temporal::Reset::missing);
+
+  mw34::temporal::TemporalMotionUniform ubo{};
+  ubo.extent = {internal.width, internal.height, 0u, 0u};
+  for (const auto &[view, pair] : camera_history.pairs()) {
+    if (view.role < 2u && pair.valid())
+      ubo.views[view.role] =
+          mw34::temporal::build_view_motion_params(pair, internal.width, internal.height);
+  }
+  std::memcpy(temporal_motion_ubo_.mapped, &ubo, sizeof(ubo));
+
+  check(f.vkResetCommandPool(device, commandPool, 0), "reset temporal motion pool");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(f.vkBeginCommandBuffer(cmd, &bi), "begin temporal motion");
+
+  if (!temporal_depth_captured_this_frame_) {
+    // Every exposed input belongs to this frame, including first allocation
+    // and diagnostic readback. UNDEFINED and prior-frame depth are not inputs.
+    barrier(temporal_depth_.image, temporal_depth_layout_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            temporal_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_ACCESS_SHADER_READ_BIT : 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            temporal_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkClearColorValue zero{};
+    const VkImageSubresourceRange full{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    f.vkCmdClearColorImage(cmd, temporal_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           &zero, 1, &full);
+    barrier(temporal_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+    temporal_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
+  if (!temporal_mask_initialized_this_frame_ || !temporal_depth_captured_this_frame_) {
+    barrier(temporal_owner_mask_.image, temporal_owner_mask_layout_,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_ACCESS_SHADER_READ_BIT
+                : temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                    ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                : temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                    ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                    : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_ACCESS_SHADER_READ_BIT
+                : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                    : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rb.renderPass = temporal_mask_render_pass_;
+    rb.framebuffer = temporal_mask_framebuffer_;
+    rb.renderArea = {{0, 0}, {internal.width, internal.height}};
+    f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    const VkClearAttachment clears[]{{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}},
+                                     {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
+    const VkClearRect full{{{0, 0}, {internal.width, internal.height}}, 0, 1};
+    f.vkCmdClearAttachments(cmd, 2, clears, 1, &full);
+    f.vkCmdEndRenderPass(cmd);
+    temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    barrier(temporal_owner_mask_.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  } else if (temporal_owner_mask_layout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    barrier(temporal_owner_mask_.image, temporal_owner_mask_layout_,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                : 0,
+            VK_ACCESS_SHADER_READ_BIT,
+            temporal_owner_mask_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
+
+  if (temporal_owner_depth_layout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
+
+  for (auto [img, layout_ptr] : {std::pair{temporal_motion_.image, &temporal_motion_layout_state_},
+                                 std::pair{temporal_validity_.image, &temporal_validity_layout_}}) {
+    barrier(img, *layout_ptr, VK_IMAGE_LAYOUT_GENERAL,
+            *layout_ptr == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_SHADER_READ_BIT
+                                                                    : 0,
+            VK_ACCESS_SHADER_WRITE_BIT,
+            *layout_ptr == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    *layout_ptr = VK_IMAGE_LAYOUT_GENERAL;
+  }
+
+  f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, temporal_motion_pipeline_);
+  f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, temporal_motion_layout_, 0, 1,
+                            &temporal_motion_set_, 0, nullptr);
+  f.vkCmdDispatch(cmd, (internal.width + 7u) / 8u, (internal.height + 7u) / 8u, 1u);
+
+  for (auto [img, layout_ptr] : {std::pair{temporal_motion_.image, &temporal_motion_layout_state_},
+                                 std::pair{temporal_validity_.image, &temporal_validity_layout_}}) {
+    barrier(img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+    *layout_ptr = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
+
+  check(f.vkEndCommandBuffer(cmd), "end temporal motion");
+  check(f.vkResetFences(device, 1, &fence), "reset temporal motion fence");
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  check(f.vkQueueSubmit(queue, 1, &si, fence), "submit temporal motion");
+  scene_pending = true;
+}
+
+struct TemporalInputsReadback {
+  unsigned width{}, height{};
+  bool allocated{};
+  std::uint64_t allocation_count{};
+  VkImageLayout depth_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  VkImageLayout motion_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  VkImageLayout validity_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  std::vector<float> depth;
+  std::vector<std::array<float, 2>> motion;
+  std::vector<std::uint8_t> validity;
+  std::vector<std::uint8_t> owner_mask;
+};
+
+TemporalInputsReadback readback_temporal_inputs(bool include_owner_mask = false) {
+  TemporalInputsReadback out{};
+  out.allocation_count = temporal_allocation_count_;
+  out.depth_layout = temporal_depth_layout_;
+  out.motion_layout = temporal_motion_layout_state_;
+  out.validity_layout = temporal_validity_layout_;
+  if (!temporal_depth_.image || !temporal_motion_.image || !temporal_validity_.image ||
+      (include_owner_mask && !temporal_owner_mask_.image) ||
+      !temporal_extent_.width || !temporal_extent_.height)
+    return out;
+  settle();
+  const unsigned w = temporal_extent_.width;
+  const unsigned h = temporal_extent_.height;
+  out.width = w;
+  out.height = h;
+  out.allocated = true;
+
+  const VkDeviceSize pixels = VkDeviceSize(w) * h;
+  const VkDeviceSize depth_bytes = pixels * sizeof(float);
+  const VkDeviceSize motion_offset = (depth_bytes + 15u) & ~VkDeviceSize(15u);
+  const VkDeviceSize motion_bytes = pixels * 2u * sizeof(float);
+  const VkDeviceSize validity_offset = (motion_offset + motion_bytes + 15u) & ~VkDeviceSize(15u);
+  const VkDeviceSize owner_offset = (validity_offset + pixels + 15u) & ~VkDeviceSize(15u);
+  const VkDeviceSize total_bytes =
+      include_owner_mask ? (owner_offset + pixels) : (validity_offset + pixels);
+  ensure(readback, total_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+
+  check(f.vkResetCommandPool(device, commandPool, 0), "reset temporal readback pool");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(f.vkBeginCommandBuffer(cmd, &bi), "begin temporal readback");
+
+  auto to_src = [&](VkImage img, VkImageLayout layout, VkImageAspectFlags aspect) {
+    barrier(img, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_SHADER_READ_BIT : 0,
+            VK_ACCESS_TRANSFER_READ_BIT,
+            layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, aspect);
+  };
+  auto to_read = [&](VkImage img, VkImageLayout target_layout, VkImageAspectFlags aspect) {
+    barrier(img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target_layout, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, aspect);
+  };
+  to_src(temporal_depth_.image, temporal_depth_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
+  to_src(temporal_motion_.image, temporal_motion_layout_state_, VK_IMAGE_ASPECT_COLOR_BIT);
+  to_src(temporal_validity_.image, temporal_validity_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
+  if (include_owner_mask)
+    to_src(temporal_owner_mask_.image, temporal_owner_mask_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
+
+  VkBufferImageCopy dc{};
+  dc.bufferOffset = 0;
+  dc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  dc.imageExtent = {w, h, 1};
+  f.vkCmdCopyImageToBuffer(cmd, temporal_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback.buffer, 1, &dc);
+  VkBufferImageCopy mc{};
+  mc.bufferOffset = motion_offset;
+  mc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  mc.imageExtent = {w, h, 1};
+  f.vkCmdCopyImageToBuffer(cmd, temporal_motion_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback.buffer, 1, &mc);
+  VkBufferImageCopy vc{};
+  vc.bufferOffset = validity_offset;
+  vc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  vc.imageExtent = {w, h, 1};
+  f.vkCmdCopyImageToBuffer(cmd, temporal_validity_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback.buffer, 1, &vc);
+  if (include_owner_mask) {
+    VkBufferImageCopy oc{};
+    oc.bufferOffset = owner_offset;
+    oc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    oc.imageExtent = {w, h, 1};
+    f.vkCmdCopyImageToBuffer(cmd, temporal_owner_mask_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             readback.buffer, 1, &oc);
+  }
+
+  to_read(temporal_depth_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_IMAGE_ASPECT_COLOR_BIT);
+  to_read(temporal_motion_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_IMAGE_ASPECT_COLOR_BIT);
+  to_read(temporal_validity_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_IMAGE_ASPECT_COLOR_BIT);
+  temporal_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  temporal_motion_layout_state_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  temporal_validity_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  if (include_owner_mask) {
+    to_read(temporal_owner_mask_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+    temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
+
+  VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb,
+                         0, nullptr, 0, nullptr);
+  check(f.vkEndCommandBuffer(cmd), "end temporal readback");
+  check(f.vkResetFences(device, 1, &fence), "reset temporal readback fence");
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  check(f.vkQueueSubmit(queue, 1, &si, fence), "submit temporal readback");
+  check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL), "wait temporal readback");
+
+  const auto *base = static_cast<const unsigned char *>(readback.mapped);
+  out.depth.resize(std::size_t(pixels));
+  std::memcpy(out.depth.data(), base, std::size_t(depth_bytes));
+  out.motion.resize(std::size_t(pixels));
+  std::memcpy(out.motion.data(), base + motion_offset, std::size_t(motion_bytes));
+  out.validity.resize(std::size_t(pixels));
+  std::memcpy(out.validity.data(), base + validity_offset, std::size_t(pixels));
+  if (include_owner_mask) {
+    out.owner_mask.resize(std::size_t(pixels));
+    std::memcpy(out.owner_mask.data(), base + owner_offset, std::size_t(pixels));
+  }
+  return out;
+}
+
+bool temporal_dump_requested_for_frame(std::uint64_t frame) const noexcept {
+  const auto &frames = bridge_config.temporal_dump_frames;
+  return std::find(frames.begin(), frames.end(), frame) != frames.end();
+}
+
+void dump_temporal_frame_if_requested(std::uint64_t frame) {
+  if (!temporal_dump_requested_for_frame(frame))
+    return;
+  std::array<const mw34::temporal::Pair *, 2> active_views{};
+  for (const auto &[view, pair] : camera_history.pairs()) {
+    if (view.role < 2u && pair.current && pair.current->frame == frame)
+      active_views[view.role] = &pair;
+  }
+  if (!active_views[0] && !active_views[1])
+    return;
+  const auto rb = readback_temporal_inputs(/*include_owner_mask=*/true);
+  if (!rb.allocated || !rb.width || !rb.height)
+    throw std::runtime_error("Temporal dump readback unavailable for requested frame");
+  for (unsigned role = 0; role < 2u; ++role) {
+    if (!active_views[role])
+      continue;
+    mw34::temporal::TemporalDumpViewRequest req{};
+    req.frame = frame;
+    req.view_role = role;
+    req.width = rb.width;
+    req.height = rb.height;
+    req.pair = active_views[role];
+    req.depth = &rb.depth;
+    req.motion = &rb.motion;
+    req.validity = &rb.validity;
+    req.owner_mask = &rb.owner_mask;
+    mw34::temporal::write_temporal_view_dump(bridge_config.temporal_dump_dir, req);
+  }
+}

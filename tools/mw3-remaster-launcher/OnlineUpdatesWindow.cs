@@ -48,7 +48,7 @@ public sealed class OnlineUpdatesWindow : Window
         var rollback = Button("Use previous MW3 runtime");
         local.Children.Add(launcherImport);
         local.Children.Add(_discardLauncher);
-        if (!NativeGameRunner.UsesBundledMw3Re(application))
+        if (Mw3ReUpdateLayout.CanUseRuntimeUpdates(application))
         {
             local.Children.Add(runtimeImport);
             local.Children.Add(rollback);
@@ -110,7 +110,9 @@ public sealed class OnlineUpdatesWindow : Window
         runtimeImport.Click += (_, _) => { if (_operation == null) new UpdatesWindow(_application, _game) { Owner = this }.ShowDialog(); RefreshVersions(); };
         rollback.Click += async (_, _) => await Run(token => Task.Run(() =>
         {
-            new RuntimeUpdates(_application, new("", new())).Rollback();
+            var trust = NativeGameRunner.UsesBundledMw3Re(_application)
+                ? RuntimeUpdates.ReadTrust(_application) : new RuntimeUpdateTrust("", new());
+            new RuntimeUpdates(_application, trust).Rollback();
             Dispatcher.Invoke(() => { RefreshVersions(); _status.Text = "Previous MW3 runtime selected. Your settings and packs were preserved."; });
         }, token));
         Closing += (_, e) => { if (_operation != null) { e.Cancel = true; _operation.Cancel(); } };

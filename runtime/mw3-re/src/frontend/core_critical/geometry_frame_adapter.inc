@@ -195,6 +195,11 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     apply_native_geometry_admission(draw, admissions[range_index]);
     if (draw.height_binding)
       draw.surface_eye = surface_eye;
+    draw.static_scenery =
+        bridge_config_.temporal_inputs && context.static_scenery && !draw.height_binding &&
+        !geometry_debug_ && producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom);
     draw.sampler = 3U | unsigned(material.address_u) << 4 |
                    unsigned(material.address_v) << 8;
     draw.key = {0, 5, 6, 1, 7, 1, std::uint8_t(range.two_sided ? 1 : 3), 0};

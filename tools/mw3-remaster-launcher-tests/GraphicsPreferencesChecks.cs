@@ -67,6 +67,38 @@ static class GraphicsPreferencesChecks
             File.WriteAllText(savedSettingsPath, withoutExhaust.ToJsonString());
             if (!new SettingsManager(root, root).Current.MissileExhaust)
                 throw new Exception("Settings saved before the missile exhaust option must load as on.");
+            // #1049: enhanced explosions, world weather and canopy raindrops default off, persist
+            // across restart, preserve canopy drops while weather is off, and load off from legacy files.
+            if (choice.EnhancedExplosions || choice.WorldRain || choice.CanopyDrops ||
+                new LauncherSettings().EnhancedExplosions || new LauncherSettings().WorldRain ||
+                new LauncherSettings().CanopyDrops)
+                throw new Exception("Optional effects must default off.");
+            (choice with { EnhancedExplosions = true, WorldRain = true, CanopyDrops = true }).ApplyTo(settings.Current);
+            settings.Save();
+            var reloadedEffects = new SettingsManager(root, root).Current;
+            if (!reloadedEffects.EnhancedExplosions || !reloadedEffects.WorldRain || !reloadedEffects.CanopyDrops ||
+                GraphicsPreferences.From(reloadedEffects) != (choice with
+                {
+                    EnhancedExplosions = true, WorldRain = true, CanopyDrops = true
+                }))
+                throw new Exception("Optional effects did not round-trip across restart.");
+            // Turning World weather off preserves the saved Canopy raindrops choice.
+            (choice with { EnhancedExplosions = true, WorldRain = false, CanopyDrops = true }).ApplyTo(settings.Current);
+            settings.Save();
+            var weatherOff = new SettingsManager(root, root).Current;
+            if (!weatherOff.EnhancedExplosions || weatherOff.WorldRain || !weatherOff.CanopyDrops)
+                throw new Exception("Turning world weather off erased the saved canopy raindrops preference.");
+            var withoutEffects = JsonNode.Parse(File.ReadAllText(savedSettingsPath))!.AsObject();
+            withoutEffects.Remove("EnhancedExplosions");
+            withoutEffects.Remove("WorldRain");
+            withoutEffects.Remove("CanopyDrops");
+            File.WriteAllText(savedSettingsPath, withoutEffects.ToJsonString());
+            var legacyEffects = new SettingsManager(root, root).Current;
+            if (legacyEffects.EnhancedExplosions || legacyEffects.WorldRain || legacyEffects.CanopyDrops)
+                throw new Exception("Legacy settings without optional effect keys must load them as off.");
+            // Restore saved settings state for subsequent checks.
+            choice.ApplyTo(settings.Current);
+            settings.Save();
             var headlightStore=new HeadlightBindings(root);
             if(headlightStore.Load()!=new HeadlightBinding())throw new Exception("Fresh headlight settings must default to L");
             var nativeSession=Path.Combine(root,"headlight-native");

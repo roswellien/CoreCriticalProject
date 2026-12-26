@@ -36,6 +36,19 @@ struct NetOptions {
   bool dedicated_client = false;
   // Pending connection expiry for dedicated hosting (default 5 s from connect).
   uint32_t dedicated_pending_timeout_ms = 5000;
+  // From a connection's first round on, an end that hears nothing from the
+  // other for this long gives it up. Clients answer even while loading, with
+  // gaps of about a second at most.
+  uint32_t dedicated_silence_timeout_ms = 15000;
+  // How long a dedicated host keeps a round's place for a pilot whose
+  // connection was lost, before a new pilot may take it.
+  uint32_t dedicated_place_hold_ms = 120000;
+  // Dedicated host match availability refusal reason (safe lobby-only default).
+  znet::MatchAvailabilityReason dedicated_match_reason =
+      znet::MatchAvailabilityReason::kSimulationUnavailable;
+  // Offer (client) or accept (dedicated host) match protocol 3, the round
+  // messages. Off everywhere except development servers and their clients.
+  bool dedicated_rounds = false;
 };
 constexpr uint16_t kDefaultPort = 27930;
 
@@ -49,6 +62,10 @@ class EnetTransport : public znet::Transport {
   bool host(const znet::SessionDesc& desc) override;
   bool host_dedicated(const znet::SessionDesc& desc);
   bool join(const std::string& address) override;  // "host[:port]"
+  // Joins a dedicated server as a pilot of its running round again. The key is
+  // the one that came with that round's load (round_status). If the server no
+  // longer knows it, this is an ordinary join.
+  bool rejoin(const std::string& address, const znet::DedicatedReturnKey& return_key);
   uint32_t create_player(const std::string& short_name, const std::string& long_name) override;
   znet::SessionDesc session_desc() const override;
   bool set_session_desc(const znet::SessionDesc& desc) override;
@@ -59,6 +76,34 @@ class EnetTransport : public znet::Transport {
   bool is_host(uint32_t id) const override;
   znet::SessionMode session_mode() const override;
   znet::RefusalReason last_refusal() const override;
+  znet::MatchAvailability match_availability() const override;
+
+  // Dedicated rounds, the host's side. The host decides when a round starts,
+  // is active and ends; these only carry it to the pilots and back.
+  bool all_players_support_rounds() const;
+  // A connected pilot has not answered its last load yet, even if that round
+  // is over: it may still be loading and cannot take another.
+  bool load_result_owed() const;
+  // Sends the load to both named pilots, or to neither. From then until
+  // send_round_ended, a pilot that returns or takes an open place is sent it
+  // too, with its own return key.
+  bool send_round_load(const znet::DedicatedRoundLoad& load);
+  // The next change to the running round's places, false when none.
+  bool receive_place_change(znet::DedicatedPlaceChange* out);
+  // To every pilot of the round. One that has not loaded yet ignores it, so it
+  // must be sent again after a later result.
+  void send_round_active(uint64_t generation);
+  void send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason);
+  // The next pilot's result, false when none. A result for a round that is
+  // already over is returned too; the caller must compare the generation.
+  bool receive_load_result(znet::DedicatedLoadResult* out);
+
+  // Dedicated rounds, the client's side.
+  znet::DedicatedRoundStatus round_status() const override;
+  // Answers the current load, once. Allowed after the round has ended, so the
+  // server learns that this client has finished loading.
+  bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome) override;
+  void answer_while_loading_round() override;
   uint32_t create_group(const std::string& name) override;
   bool destroy_group(uint32_t group) override;
   bool add_to_group(uint32_t group, uint32_t player) override;

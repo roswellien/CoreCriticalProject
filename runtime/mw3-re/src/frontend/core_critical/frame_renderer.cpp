@@ -36,6 +36,7 @@
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/blast_tracker.hpp"
 #include "renderer/blast_sheet_images.hpp"
+#include "renderer/world_rain.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -123,6 +124,35 @@ public:
 
 private:
   std::fenv_t saved_;
+};
+
+std::atomic<std::size_t> &active_camera_history_renderers() {
+  static std::atomic<std::size_t> count{0};
+  return count;
+}
+
+class CameraHistoryEnableScope {
+public:
+  explicit CameraHistoryEnableScope(bool enable) {
+#ifndef MW3_PACKAGE_BUILD
+    if (enable) {
+      active_ = true;
+      if (active_camera_history_renderers().fetch_add(1) == 0)
+        zcls::interp::set_camera_history_enabled(true);
+    }
+#else
+    (void)enable;
+#endif
+  }
+  ~CameraHistoryEnableScope() {
+    if (active_ && active_camera_history_renderers().fetch_sub(1) == 1)
+      zcls::interp::set_camera_history_enabled(false);
+  }
+  CameraHistoryEnableScope(const CameraHistoryEnableScope &) = delete;
+  CameraHistoryEnableScope &operator=(const CameraHistoryEnableScope &) = delete;
+
+private:
+  bool active_{};
 };
 
 
@@ -575,6 +605,7 @@ public:
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
+        camera_history_scope_(bridge_config_.temporal_inputs && !benchmark_run_),
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
@@ -609,13 +640,14 @@ public:
 #endif
     initialize_renderer();
     if (assets.render_thread) {
-      worker_ = std::make_unique<RenderWorker>(8, staging::native_budget_bytes, [] {
+      constexpr std::size_t kMaxJobs = 16; // Room for one typical gameplay frame avoids producer blocking partway through the frame
+      worker_ = std::make_unique<RenderWorker>(kMaxJobs, staging::native_budget_bytes, [] {
         // Process only synchronous window messages, without consuming
         // input or reentering the game. DXGI may send one while waiting.
         cc_mw3_re::platform::pump_presentation_messages();
       });
       MW3_LOG(I,
-                   "Core Critical render worker: enabled (8 jobs, 1024 MiB)\n");
+                   "Core Critical render worker: enabled (%zu jobs, 1024 MiB)\n", kMaxJobs);
     }
     std::vector<zcls::ZbdSourceRequest> requests;
     const auto groups = ::platform::prepared::collect_material_target_sources(
@@ -977,6 +1009,122 @@ public:
     renderer_->producer_view_observer = observer;
     return true;
   }
+  bool can_capture_drawn_camera() const {
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_;
+  }
+  bool can_complete_drawn_frame() const {
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_ &&
+           !reset_pending_ && !resident_frontend_ &&
+           resident_width_ != 0 && resident_height_ != 0 && renderer_ != nullptr;
+  }
+  bool wants_drawn_camera() const override {
+    return can_capture_drawn_camera() && drawn_camera_frame_.active();
+  }
+  void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
+    if (!bridge_config_.temporal_inputs) return;
+    drawn_camera_frame_.begin(controller, mode);
+  }
+  void capture_drawn_camera(const ::platform::DrawnCamera& camera) override {
+    if (wants_drawn_camera()) drawn_camera_frame_.observe(camera);
+  }
+  void end_drawn_frame(bool drawn = true) override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    temporal_frame_since_present_ = false;
+    // Finish packets before the completion job, including locally staged light
+    // packets. Re-evaluate after flushing because flush/extent checks may
+    // poison mission targets or producer state.
+    if (drawn && can_capture_drawn_camera()) {
+      flush();
+      complete_local_light_packets();
+    }
+    const bool effective_drawn = drawn && can_complete_drawn_frame();
+    if (!effective_drawn) {
+      (void)drawn_camera_frame_.abort();
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      if (renderer_) {
+        const auto discard = [this]() -> std::exception_ptr {
+          try {
+            renderer_->discard_drawn_camera_frame();
+            return {};
+          } catch (...) {
+            return std::current_exception();
+          }
+        };
+        const auto failure = worker_ ? worker_->call(discard) : discard();
+        if (failure)
+          std::rethrow_exception(failure);
+      }
+      return;
+    }
+    // Prepare without advancing the producer clock so an exception before
+    // History::complete leaves the active scope abortable and both clocks
+    // aligned. Run synchronously on the worker when enabled so a diagnostic
+    // completion error is reported to this caller without killing the worker.
+    const auto packet = drawn_camera_frame_.prepare();
+    bool completed = false;
+    const auto complete = [this, &packet, &completed]() -> std::exception_ptr {
+      try {
+        VisualFloatScope preserve_worker_fp;
+        if (producer_observer_) {
+          testing::ProducerViewObservation observation{};
+          observation.stage = testing::ProducerViewStage::camera_history_complete;
+          observation.packet = packet.frame;
+          producer_observer_->producer(observation);
+        }
+        if (!renderer_->has_usable_targets()) {
+          renderer_->discard_drawn_camera_frame();
+          completed = false;
+          return {};
+        }
+        renderer_->complete_drawn_camera_frame(packet);
+        completed = true;
+        return {};
+      } catch (...) {
+        return std::current_exception();
+      }
+    };
+    const auto failure = worker_ ? worker_->call(complete) : complete();
+    if (failure)
+      std::rethrow_exception(failure);
+    if (!completed) {
+      (void)drawn_camera_frame_.abort();
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      return;
+    }
+    drawn_camera_frame_.commit();
+    temporal_frame_since_present_ = true;
+  }
+  void reset_drawn_camera_history() override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+    if (!renderer_) return;
+    submit_renderer_step([this] {
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    });
+  }
+  void set_mission_targets_unusable_for_test(bool unusable) {
+    mission_targets_unusable_ = unusable;
+  }
+  void reset_drawn_camera_history_with_null_backend_for_test() {
+    drain();
+    auto saved = std::move(renderer_);
+    struct Restore {
+      std::unique_ptr<vk::Renderer> &slot;
+      std::unique_ptr<vk::Renderer> saved;
+      ~Restore() { slot = std::move(saved); }
+    } restore{renderer_, std::move(saved)};
+    reset_drawn_camera_history();
+  }
+  mw34::temporal::History camera_history_state() override {
+    if (worker_) worker_->drain();
+    return renderer_->camera_history;
+  }
   ::platform::ProducerViewRestoreToken exchange_producer_view(
       const ::platform::ProducerView& view) override {
     require_producer_live();
@@ -1244,6 +1392,69 @@ public:
     native_context_.material_active = false;
   }
   bool wants_missile_exhaust() const override { return bridge_config_.missile_exhaust; }
+  // Ours (#997): the world rain, and the campaign table's rain for this mission.
+  bool wants_world_rain() const override { return bridge_config_.world_rain; }
+  bool wants_canopy_drops() const override { return bridge_config_.canopy_drops; }
+  bool wants_gpu_canopy_drops() const override { return bridge_config_.canopy_drops; }
+  float campaign_rain_intensity() const override { return campaign_rain_intensity_; }
+  // The world wets while it rains and dries after, on the game's clock: a
+  // paused or frozen clock holds it, and the zoom view's second call in the
+  // same frame adds nothing.
+  // Ours (#1148): Vulkan simulates and rasterizes cockpit droplets on the GPU;
+  // CPU canopy_field pixel uploads are intentionally unused on this backend.
+  void canopy_field(const uint8_t * /*rgba*/, int /*width*/, int /*height*/) override {}
+  void canopy_update(const ::platform::Render3D::CanopyUpdate &update) override {
+    if (!bridge_config_.canopy_drops)
+      return;
+    VisualFloatScope float_scope;
+    auto next = mw34::world_rain::sanitize_canopy_update(update);
+    if (canopy_reset_pending_) {
+      next.reset = 1u;
+      canopy_reset_pending_ = false;
+    }
+    if (pending_canopy_update_.active) {
+      next.reset = (next.reset || pending_canopy_update_.reset) ? 1u : 0u;
+      if (!update.reset)
+        next.dt = std::min(mw34::world_rain::kCanopyMaxStepSeconds,
+                           pending_canopy_update_.dt + next.dt);
+    }
+    next.active = true;
+    pending_canopy_update_ = next;
+  }
+  void world_rain_frame(float intensity, float seconds) override {
+    if (!bridge_config_.world_rain)
+      return;
+    VisualFloatScope float_scope;
+    if (rain_clock_valid_ && seconds > rain_clock_)
+      world_wetness_ = mw34::world_rain::next_wetness(world_wetness_, intensity, seconds - rain_clock_);
+    if (rain_clock_valid_ && seconds > rain_clock_)
+      world_puddles_ = mw34::world_rain::next_puddles(world_puddles_, intensity, seconds - rain_clock_);
+    // A preview for screenshots and look reviews: MW3_RAIN_PREVIEW_PUDDLES=0..1
+    // soaks the world at once and holds the puddles at that level, instead of
+    // waiting minutes of game time for them to fill.
+    if (const char *preview = std::getenv("MW3_RAIN_PREVIEW_PUDDLES")) {
+      world_puddles_ = std::clamp(float(std::atof(preview)), 0.0f, 1.0f);
+      world_wetness_ = 1.0f;
+    }
+    rain_clock_ = seconds;
+    rain_clock_valid_ = true;
+  }
+  // The lightning's light for the next scene (the main view's call; the zoom
+  // view repeats the same values).
+  void world_lightning(float flash, float azimuth, float elevation) override {
+    if (!bridge_config_.world_rain)
+      return;
+    lightning_ = {std::isfinite(flash) ? std::max(flash, 0.0f) : 0.0f, azimuth, elevation};
+  }
+  // The main view's camera for the wet screen pass; the zoom window has no pass.
+  void world_rain_camera(const float rows_and_eye[12]) override {
+    if (!bridge_config_.world_rain || !rows_and_eye)
+      return;
+    if (producer_view_.present && producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)
+      return;
+    std::copy(rows_and_eye, rows_and_eye + 12, wet_camera_.begin());
+    wet_camera_valid_ = true;
+  }
   // Ours (#895): the rocket bodies of the view being drawn. Only the main
   // world view feeds the nozzle lights; the zoom view draws the same rockets
   // again and must not light them twice.
@@ -1638,6 +1849,7 @@ public:
       }
     }
     frontend_canvas_scope_ = active;
+    if (active) reset_drawn_camera_history();
     scene_.frontend_canvas = active;
     if (scene_.order.empty()) {
       scene_.width = 0;
@@ -1706,6 +1918,7 @@ public:
   }
   vk::Renderer::MissionTargetPrepResult prepare_mission_targets_sync(
       uint32_t target_width, uint32_t target_height) {
+    forget_hud();
     struct MissionTargetPrepOutcome {
       vk::Renderer::MissionTargetPrepResult result{
           vk::Renderer::MissionTargetPrepResult::ready};
@@ -1738,6 +1951,7 @@ public:
                                            bool frontend, bool require_mission) {
     if (worker_)
       worker_->drain();
+    forget_hud();
     const auto resize = [this, next_width, next_height, frontend,
                          require_mission]() -> SyncResizeOutcome {
       try {
@@ -1885,6 +2099,7 @@ public:
   }
   void discard_pending_mission_targets() override {
     if (renderer_) {
+      forget_hud();
       const auto discard = [this] { renderer_->discard_speculative_mission_targets(); };
       if (worker_)
         worker_->call(discard);
@@ -1898,6 +2113,7 @@ public:
   void release_prepared_mission_targets_sync() {
     if (!renderer_)
       return;
+    forget_hud();
     const auto release = [this] { renderer_->release_prepared_mission_targets(); };
     if (worker_)
       worker_->call(release);
@@ -2006,6 +2222,19 @@ public:
         environment_.get(), lighting_id);
     const bool profile_active =
         campaign_enabled_ && resolved.has_profile && resolved.environment;
+    // Ours (#997): every mission starts dry, with no water on the glass.
+    world_wetness_ = 0.0f;
+    world_puddles_ = 0.0f;
+    wet_camera_valid_ = false;
+    lightning_ = {};
+    pending_canopy_update_ = {};
+    canopy_reset_pending_ = true;
+    rain_clock_valid_ = false;
+    // Ours (#997): the campaign table's rain for an outdoor mission. The world
+    // rain's own switch is the opt-in; Settings::weather_enabled is not used
+    // here, because this runtime's base settings always leave it off.
+    campaign_rain_intensity_ =
+        profile_active && !resolved.environment->is_interior ? resolved.environment->rain_intensity : 0.0f;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
     lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
@@ -2092,6 +2321,7 @@ public:
     // code between them ever queues work.
     if (worker_)
       worker_->drain();
+    forget_hud();
     if (renderer_)
       renderer_->reset_preload();
   }
@@ -2100,6 +2330,7 @@ public:
     if (lab_preview_lighting_ == on)
       return;
     lab_preview_lighting_ = on;
+    reset_drawn_camera_history();
     if (!renderer_)
       return;
     // Queued draws were recorded under the previous lighting; submit them first,
@@ -2155,6 +2386,7 @@ public:
     return shown.ground_albedo;
   }
   void reset_scene_resources() override {
+    forget_hud();
     // Clear pending preload before the empty mission callback so scene teardown
     // does not warm old mission textures right before resetting them.
     surface_normals_.preload_pending = false;
@@ -2214,6 +2446,7 @@ public:
     }
     try {
       drain();
+      forget_hud();
     } catch (const std::exception &error) {
       MW3_LOG(W, "Core Critical render worker shutdown: %s\n",
                    error.what());
@@ -2461,35 +2694,91 @@ public:
           renderer_->apply_menu_ripple(vk_pass);
   }
 
+  std::uint64_t hud_serial_ = 0;
+  std::uint64_t hud_active_ = 0;
+  std::uint64_t hud_device_ = 0;
+  bool hud_used_ = false;
+  std::vector<vk::TextureRef> hud_set_;
+
+  std::uint64_t hud_expiring_ = 0;
+  void forget_hud() {
+    hud_expiring_ = 0;
+    const auto id = std::exchange(hud_active_, 0);
+    if (!id)
+      return;
+    hud_set_.clear();
+    hud_used_ = false;
+    if (worker_)
+      worker_->call([this, id] { renderer_->retire_hud(id); });
+    else
+      renderer_->retire_hud(id);
+  }
   void prepare_canvas_textures(const std::vector<int32_t> &handles) override {
-      std::vector<vk::TextureRef> references;
-      for (const auto handle : handles) {
-          auto &entry = textures_.at(handle);
-          // The HUD and menus draw into these every frame, so they are counted
-          // apart and never stored at 16 bits (#518).
-          entry.source = vk::TextureSource::canvas;
-          references.push_back({std::uint64_t(handle) * 2 + 2,
-                                entry.version,
-                                entry.width,
-                                entry.height,
-                                vk::TexFormat::rgba8888,
-                                {},
-                                {},
-                                entry.source});
+    prepare_canvas_impl(handles, false);
+  }
+
+  void prepare_hud_textures(const std::vector<int32_t> &handles) override {
+    prepare_canvas_impl(handles, worker_ && !reset_pending_ && !mission_targets_unusable_ &&
+                                     !handles.empty() && handles.size() <= 64);
+  }
+
+  void prepare_canvas_impl(const std::vector<int32_t> &handles, bool hud) {
+    if (hud_expiring_) {
+      forget_hud();
+    }
+    std::vector<vk::TextureRef> references;
+    for (const auto handle : handles) {
+      auto &entry = textures_.at(handle);
+      // The HUD and menus draw into these every frame, so they are counted
+      // apart and never stored at 16 bits (#518).
+      entry.source = vk::TextureSource::canvas;
+      if (entry.pixels.empty() || !entry.width || !entry.height)
+        hud = false;
+      references.push_back({std::uint64_t(handle) * 2 + 2,
+                            entry.version,
+                            entry.width,
+                            entry.height,
+                            vk::TexFormat::rgba8888,
+                            {},
+                            {},
+                            entry.source});
+    }
+    // The reservation covers storage only. Content versions still flow through bind_texture.
+    if (hud && hud_active_ && hud_device_ == device_generation_ &&
+        hud_set_.size() == references.size() &&
+        std::equal(hud_set_.begin(), hud_set_.end(), references.begin(), references.end(),
+                   [](const vk::TextureRef &a, const vk::TextureRef &b) {
+                     return a.key == b.key && a.width == b.width && a.height == b.height;
+                   })) {
+      worker_->require_running();
+      hud_used_ = true;
+      return;
+    }
+    forget_hud();
+
+    const auto id = hud ? ++hud_serial_ : 0;
+    bool reserved = false;
+
+    const auto prepare = [this, id, &references, &reserved] {
+      try {
+        renderer_->prepare_canvas_textures(references);
+        reserved = id && renderer_->reserve_hud(id, references);
+        return std::exception_ptr{};
+      } catch (...) {
+        return std::current_exception();
       }
-      const auto prepare = [this, &references] {
-          // Return the failure as data: letting it escape a worker job permanently
-          // stops that worker, including the CPU compositor's subsequent uploads.
-          try {
-              renderer_->prepare_canvas_textures(references);
-              return std::exception_ptr{};
-          } catch (...) {
-              return std::current_exception();
-          }
-      };
-      const auto failure = worker_ ? worker_->call(prepare) : prepare();
-      if (failure)
-          std::rethrow_exception(failure);
+    };
+
+    const auto failure = worker_ ? worker_->call(prepare) : prepare();
+    if (failure)
+      std::rethrow_exception(failure);
+
+    if (reserved) {
+      hud_set_ = std::move(references);
+      hud_device_ = device_generation_;
+      hud_active_ = id;
+      hud_used_ = true;
+    }
   }
 
   int32_t create_texture(int width, int height, const uint8_t *rgba,
@@ -2579,6 +2868,9 @@ public:
     if (entry.scene_index != no_binding || entry.sharp_index != no_binding) {
       flush();
     }
+    if (hud_active_ && std::any_of(hud_set_.begin(), hud_set_.end(), [handle](const auto& ref) { return ref.key == std::uint64_t(handle) * 2 + 2; })) {
+      forget_hud();
+    }
     entry = {};
   }
 
@@ -2655,9 +2947,11 @@ public:
   void begin_gameplay_world() override {
     if (mission_targets_unusable_)
       return;
-    // Reduced world rendering needs the boundary in every lighting mode.
-    // At 100% only flare composition defers implicit FXAA past the tint.
-    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100)
+    // Reduced world rendering and temporal inputs need the gameplay boundary
+    // in every lighting mode. At 100% with temporal off, only flare composition
+    // defers implicit FXAA past the tint.
+    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100 &&
+        !bridge_config_.temporal_inputs)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -2666,7 +2960,10 @@ public:
     if (mission_targets_unusable_)
       return;
     pending_flare_view_.reset();
-    submit_renderer_step([this] { renderer_->begin_gameplay_world(); });
+    const bool temporal_active = drawn_camera_frame_.active();
+    submit_renderer_step([this, temporal_active] {
+      renderer_->begin_gameplay_world(temporal_active);
+    });
     gameplay_frame_ = true;
   }
 
@@ -2827,6 +3124,72 @@ public:
       append_draw(primitive, vertices, count, flame, false);
       return;
     }
+    // Ours (#997): rain drops and splashes are drawn by the shader from their
+    // UVs over the scene, blended and without writing depth, in the colour of
+    // the light around them.
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::Rain) {
+      DrawState rain = state;
+      rain.blend = true;
+      rain.additive = rain.multiply = rain.brighten = rain.subtract = rain.unsupported_blend = false;
+      rain.depth_write = rain.depth_always = false;
+      rain.fog = rain.flat = false;
+      rain.texture = -1;
+      // The cockpit glass samples the water field and asks for the scene's
+      // colour to be copied just before it.
+      // The wet screen pass reflects the scene in wet surfaces and puddles:
+      // only in the main view, once the camera is known and something is wet.
+      const bool wet_pass = count > 0 && vertices[0].tu >= mw34::world_rain::kWetScreenMarkerU;
+      if (wet_pass && (!wet_camera_valid_ || (world_wetness_ <= 0.0f && world_puddles_ <= 0.0f) ||
+                       (producer_view_.present &&
+                        producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)))
+        return;
+      const bool glass = !wet_pass && count > 0 && vertices[0].tu >= mw34::world_rain::kCanopyFieldU;
+      if (glass && !bridge_config_.canopy_drops)
+        return;
+      // The pass lies far behind everything (so the transparent sort draws it
+      // first) but covers every pixel: it does its own depth reading.
+      if (wet_pass)
+        rain.depth_always = true;
+      if (wet_pass && vertices[0].tu >= mw34::world_rain::kEffectsReflectionMarkerU) {
+        rain.additive = true;  // with blend on: ONE, ONE
+      }
+      const TLVertex *submitted = vertices;
+      TLVertex lit[5];
+      // A lightning bolt carries its own light; it is not shaded.
+      const bool bolt = count > 0 && vertices[0].tu >= mw34::world_rain::kBoltU && vertices[0].tu < mw34::world_rain::kBoltU + 2.0f;
+      if (lighting_.enabled && count <= 5 && !bolt) {
+        VisualFloatScope float_scope;
+        const auto sun = mw34::sun::uniform({}, display_lighting());
+        mw34::world_rain::RainLight light;
+        for (int c = 0; c < 3; ++c) {
+          light.sun_color[c] = sun.color[c] * sun.direction[3];  // direction.w is the strength
+          light.ambient[c] = sun.ambient[c];
+        }
+        for (int i = 0; i < count; ++i) {
+          lit[i] = vertices[i];
+          lit[i].diffuse = mw34::world_rain::lit_colour(vertices[i].diffuse, light);
+        }
+        submitted = lit;
+      }
+      append_draw(primitive, submitted, count, rain, false);
+      if (glass && !scene_.order.empty() && !scene_.order.back().clear) {
+        scene_.draws.back().scene_color = true;
+        scene_.draws.back().canopy_glass = true;
+      }
+      if (wet_pass && !scene_.order.empty() && !scene_.order.back().clear) {
+        auto &pass = scene_.draws.back();
+        // u 200 and up: the effects reflection, drawn last, adding the
+        // effects' light to the reflections over a second copy.
+        const bool effects = vertices[0].tu >= mw34::world_rain::kEffectsReflectionMarkerU;
+        pass.scene_color = !effects;
+        pass.effects_color = effects;
+        pass.wet_pass = true;
+        pass.wet_camera = wet_camera_;
+        pass.wet_state = {world_wetness_, world_puddles_,
+                          rain_clock_valid_ ? std::fmod(rain_clock_, 600.0f) : 0.0f, 0.0f};
+      }
+      return;
+    }
     // Ours (#895): a missile trail puff is shaded by the sun and its age when
     // the world is sun lit; every other sprite keeps its colours.
     TLVertex shaded[4];
@@ -2929,6 +3292,7 @@ private:
   }
 
   void begin_scene_housekeeping() {
+    prepared_.reset_poses();
     if (!scene_.draws.empty())
       flush();
     // The scene is empty here, so releasing skin slots cannot split a draw.
@@ -3025,6 +3389,8 @@ private:
     renderer_->reset_gameplay_world();
   }
   void clear_producer_work(bool failed) noexcept {
+    temporal_frame_since_present_ = false;
+    try { reset_drawn_camera_history(); } catch (...) {}
     const auto previous_view = producer_view_;
     scene_ = {};
     pending_local_packets_.clear();
@@ -3475,19 +3841,41 @@ private:
     draw.push.mode[0] = 2 | (draw.texture >= 0 ? 4 : 0) | (state.fog ? 16 : 0);
     if (sharp)
       draw.push.mode[0] |= 64;
+    std::string_view texture_name{};
+    unsigned catalog_kind = 0U;
+    float catalog_radius = 0.0f;
     // Effect sprites fade where they meet a surface (#892); vk_scene copies the
     // depth they need and drops the flag where it cannot.
     if (state.texture >= 0) {
       const auto &slot = textures_.at(std::size_t(state.texture));
+      texture_name = slot.name;
       const auto catalog_entry = local_catalog_.find(slot.surface_key);
-      const unsigned catalog_kind =
-          catalog_entry == local_catalog_.end() ? 0U : catalog_entry->second.kind;
+      if (catalog_entry != local_catalog_.end()) {
+        catalog_kind = catalog_entry->second.kind;
+        catalog_radius = catalog_entry->second.radius;
+      }
       const mw34::soft_edges::SpriteDraw sprite{
           hud,         sharp,          state.blend,    state.depth_write,
           state.additive, state.multiply, state.brighten, state.subtract,
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
+    const mw34::world_rain::EffectsReflectionSprite reflection_sprite{
+        hud,
+        sharp,
+        depth_only,
+        state.blend,
+        state.depth_write,
+        state.multiply,
+        state.brighten,
+        state.subtract,
+        state.effect_sprite,
+        vertices[0].tu,
+        texture_name,
+        catalog_kind,
+        catalog_radius};
+    draw.effects_reflection_source =
+        mw34::world_rain::effects_reflection_source(reflection_sprite);
     // The modern blast's particles (#939) share the exhaust's procedural
     // branch (their u is 4 and above) and fade where they meet a surface.
     const auto effect_kind = state.effect_sprite.kind;
@@ -3501,6 +3889,10 @@ private:
       if (effect_kind == ::platform::EffectSpriteKind::BlastFire)
         draw.push.mode[0] |= mw34::soft_edges::kSoftEdgeAdditiveFlag;
     }
+    // Rain fades into the surfaces behind it, and a splash reads the scene
+    // depth to show only where it lands (vk_scene copies the depth).
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::Rain)
+      draw.push.mode[0] |= mw34::world_rain::kRainFlag | mw34::soft_edges::kSoftEdgeFlag;
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse
@@ -3510,6 +3902,16 @@ private:
                             ? 2 | diffuse
                             : (state.alpha_modulate ? 4 : 2) | texture;
     draw.scissor = producer_scissor(hud);
+    draw.static_scenery =
+        bridge_config_.temporal_inputs && state.static_scenery && !hud && !depth_only &&
+        !state.native_sky && !state.sharp && !state.blend && !state.multiply &&
+        !state.additive && !state.brighten && !state.subtract && !state.depth_always &&
+        state.depth_write && !state.alpha_modulate && !draw.height_binding && !draw.detail_role &&
+        !(draw.push.mode[0] & 32U) &&
+        state.effect_sprite.kind == ::platform::EffectSpriteKind::None &&
+        producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom);
     if (native_ground_draw_eligible(state, hud, depth_only, geometry_debug_,
                                     primitive == Primitive::kPoints)) {
       apply_fixture_observation(draw, deferred_fixture_observation(state.texture));
@@ -3549,7 +3951,10 @@ private:
           previous.sampler == draw.sampler &&
           previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
-          previous.key.packed() == draw.key.packed() &&
+          previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
+          !previous.canopy_glass && !draw.canopy_glass &&
+          (!bridge_config_.temporal_inputs || previous.static_scenery == draw.static_scenery) &&
+          previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
           auto merged_normals =
@@ -3971,6 +4376,8 @@ private:
   }
 
   void initialize_renderer() {
+    forget_hud();
+    const bool replacing_renderer = bool(renderer_);
     if (renderer_) {
       // A normal scene reset retires the old device's owner on the producer.
       // Never turn a failed editor/device lifetime into automatic recovery.
@@ -3989,6 +4396,8 @@ private:
     ++device_generation_;
     mission_targets_admitted_ = false;
     mission_targets_device_generation_ = 0;
+    pending_canopy_update_ = {};
+    canopy_reset_pending_ = true;
     renderer_ = std::make_unique<vk::Renderer>(
         vk::Renderer::ColorTarget::rgba8, std::move(source), quality_,
         !prepared_.empty() || geometry_mode_ != cc::geometry::Mode::legacy ||
@@ -3998,6 +4407,12 @@ private:
         // even when the original models stay on the CPU path.
         geometry_mode_ != cc::geometry::Mode::legacy || !terrain_detail_.empty(),
         bridge_config_);
+    if (bridge_config_.temporal_inputs && replacing_renderer) {
+      // Device recreation can happen after begin_drawn_frame. Retain only the
+      // producer's completed clock, never snapshots containing old GPU handles.
+      renderer_->camera_history = mw34::temporal::History{drawn_camera_frame_.completed_frame()};
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    }
     renderer_->set_health_session(health_session_);
 #ifndef MW3_PACKAGE_BUILD
     renderer_->set_optional_upload_cap_bytes(dev_zoom_cap_bytes_);
@@ -4068,6 +4483,9 @@ private:
       mission_targets_device_generation_ = device_generation_;
     }
     scene_.detail_settings = surface_detail_settings();
+    scene_.world_wetness = world_wetness_;  // ours (#997)
+    scene_.world_rain_clock = rain_clock_valid_ ? std::fmod(rain_clock_, 600.0f) : 0.0f;
+    scene_.lightning = lightning_;
     {
       // Every scene start, canvas scenes included, runs here on the guest
       // thread. Converting the host clock to seconds and rebasing it raise
@@ -4533,6 +4951,7 @@ private:
       worker_->drain();
     if (reset_pending_)
       ensure_extent();
+    forget_hud();
     renderer_->begin_preload();
     struct PreloadGuard {
       vk::Renderer &renderer;
@@ -4868,6 +5287,22 @@ private:
   const bool native_wsi_;
   const vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
+  // Ours (#997): the campaign table's rain for the loaded mission (0 none),
+  // how wet the world is, and the game clock it was last advanced to.
+  float campaign_rain_intensity_ = 0.0f;
+  float world_wetness_ = 0.0f;
+  float world_puddles_ = 0.0f;
+  // The lightning's light: flash, azimuth, elevation (world_lightning).
+  std::array<float, 3> lightning_{};
+  // The main view's camera for the wet screen pass (world_rain_camera).
+  std::array<float, 12> wet_camera_{};
+  bool wet_camera_valid_ = false;
+  // Ours (#1148): pending GPU canopy droplet update attached once to the next
+  // non-HUD, non-canvas scene packet.
+  mw34::world_rain::CanopySceneUpdate pending_canopy_update_{};
+  bool canopy_reset_pending_ = true;
+  float rain_clock_ = 0.0f;
+  bool rain_clock_valid_ = false;
   bool display_hdr_ = false;
   const mw34::sun::Settings base_lighting_;
   const bool campaign_enabled_;
@@ -4912,6 +5347,7 @@ private:
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};
+  CameraHistoryEnableScope camera_history_scope_;
   std::optional<double> benchmark_time_;
   sdlfe::benchmark::EffectCounts benchmark_effects_;
   uint64_t benchmark_swapchain_{};
@@ -5007,6 +5443,8 @@ private:
   unsigned texture_limit_{}, resident_width_{}, resident_height_{};
   bool resident_frontend_{false}, resident_mission_targets_{false};
   bool frontend_canvas_scope_{false};
+  mw34::temporal::DrawnFrame drawn_camera_frame_;
+  bool temporal_frame_since_present_{};
   struct FailedResizeExtent {
     unsigned width{0};
     unsigned height{0};
@@ -5156,7 +5594,19 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
   if (assets.benchmark_run && config.world_scale_percent != 100)
     throw std::runtime_error("Benchmark requires --cc-world-scale 100");
+#ifdef MW3_PACKAGE_BUILD
   config.temporal_inputs = false;
+  config.temporal_jitter = false;
+  config.temporal_dump_frames.clear();
+  config.temporal_dump_dir.clear();
+#else
+  if (assets.benchmark_run) {
+    config.temporal_inputs = false;
+    config.temporal_jitter = false;
+    config.temporal_dump_frames.clear();
+    config.temporal_dump_dir.clear();
+  }
+#endif
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
   config.render_thread = assets.render_thread;
@@ -5444,6 +5894,41 @@ MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer) 
           backend.raster_height(),
           backend.target_generation(),
           backend.zoom_vram_stats().target_allocations};
+}
+void set_mission_targets_unusable_for_test(VulkanFrameRenderer &renderer, bool unusable) {
+  preload_impl(renderer).set_mission_targets_unusable_for_test(unusable);
+}
+void reset_drawn_camera_history_with_null_backend_for_test(VulkanFrameRenderer &renderer) {
+  preload_impl(renderer).reset_drawn_camera_history_with_null_backend_for_test();
+}
+CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  const auto probe = backend.probe_canopy_for_test();
+  return {probe.compute_dispatches,
+          backend.uploads,
+          probe.drop_count,
+          probe.field_width,
+          probe.field_height,
+          probe.render_width,
+          probe.render_height,
+          probe.bead_texels,
+          probe.film_texels,
+          probe.film_sum,
+          probe.device_local};
+}
+TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  auto rb = backend.temporal_inputs_readback_for_test();
+  return {rb.width,
+          rb.height,
+          rb.allocated,
+          rb.allocation_count,
+          static_cast<std::uint32_t>(rb.depth_layout),
+          static_cast<std::uint32_t>(rb.motion_layout),
+          static_cast<std::uint32_t>(rb.validity_layout),
+          std::move(rb.depth),
+          std::move(rb.motion),
+          std::move(rb.validity)};
 }
 
 struct RigidCaptureTestAccess {

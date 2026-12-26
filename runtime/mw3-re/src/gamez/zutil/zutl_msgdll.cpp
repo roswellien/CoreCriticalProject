@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "gamez/zutil/zutl_msg.h"
+#include "upgrades/messages/messages.h"
 
 namespace zutl {
 
@@ -154,11 +155,12 @@ int32_t get_id(const char* name) {
 }
 const char* get_text(int32_t id) {
   if (!g_dll) return nullptr;
+  const char* ours = upgrades::messages::text(id);  // ours (BT-167)
   auto it = g_dll->text.find(id);
-  if (it == g_dll->text.end()) return nullptr;
+  if (!ours && it == g_dll->text.end()) return nullptr;
   char* b = g_buffers[g_next];
   g_next = (g_next + 1) & 15;
-  std::strncpy(b, it->second.c_str(), sizeof g_buffers[0] - 1);
+  std::strncpy(b, ours ? ours : it->second.c_str(), sizeof g_buffers[0] - 1);
   b[sizeof g_buffers[0] - 1] = 0;
   return b;
 }

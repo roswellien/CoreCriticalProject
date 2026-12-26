@@ -12,6 +12,17 @@ public sealed class Mw3ReRuntimeContract
 {
     private const long MaxClosureBytes = 4L * 1024 * 1024 * 1024;
     private const int MaxPlanningProfileBytes = 2 * 1024 * 1024;
+    public const string StockEffectCatalogRelativePath = "resources/stock-effect-lights.bin";
+    public static readonly IReadOnlyList<string> RequiredBlastSheetFiles = Array.AsReadOnly(new[]
+    {
+        "resources/blast-sheets/dust_burst.mw3h",
+        "resources/blast-sheets/fireball_dome.mw3h",
+        "resources/blast-sheets/fireball_radial.mw3h",
+        "resources/blast-sheets/flames_burning.mw3h",
+        "resources/blast-sheets/reactor_mushroom.mw3h",
+        "resources/blast-sheets/smoke_billow.mw3h",
+        "resources/blast-sheets/smoke_wisp.mw3h"
+    });
     private readonly string profileRelativePath;
     private readonly long profileBytes;
     private readonly string profileSha256;
@@ -50,6 +61,41 @@ public sealed class Mw3ReRuntimeContract
 
     public bool SupportsReplacementHeadlights => Capabilities.TryGetValue("mech-headlights", out var versions) &&
         versions.Contains(2);
+    /// <summary>
+    /// The runtime declares <c>enhanced-explosions</c> v1 and carries its verified pinned blast sheets
+    /// and stock effect-light catalog (#1049, #1050).
+    /// </summary>
+    public bool SupportsEnhancedExplosions =>
+        Capabilities.TryGetValue("enhanced-explosions", out var versions) &&
+        versions.Contains(1) &&
+        FindVerifiedBlastSheetsDirectory() != null &&
+        StockEffectCatalogPath != null;
+    /// <summary>The runtime takes <c>--cc-world-rain 0|1</c> (#1039, #1049).</summary>
+    public bool SupportsWorldRain => Capabilities.TryGetValue("world-rain", out var versions) &&
+        versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-canopy-drops 0|1</c> (#1039, #1049).</summary>
+    public bool SupportsCanopyDrops => Capabilities.TryGetValue("canopy-drops", out var versions) &&
+        versions.Contains(1);
+    public string? StockEffectCatalogPath => FindDeclaredFile(StockEffectCatalogRelativePath);
+
+    /// <summary>
+    /// Return the verified blast-sheets directory inside this runtime only when every required
+    /// sheet file was declared and integrity-checked in this runtime closure.
+    /// </summary>
+    public string? FindVerifiedBlastSheetsDirectory()
+    {
+        string? directory = null;
+        foreach (var relative in RequiredBlastSheetFiles)
+        {
+            var sheetPath = FindDeclaredFile(relative);
+            if (sheetPath == null) return null;
+            var parent = Path.GetDirectoryName(sheetPath);
+            if (string.IsNullOrEmpty(parent)) return null;
+            if (directory == null) directory = parent;
+            else if (!string.Equals(directory, parent, StringComparison.OrdinalIgnoreCase)) return null;
+        }
+        return directory;
+    }
 
     private Mw3ReRuntimeContract(string root, Dictionary<string, string> roles,
         List<string> dependencies, Dictionary<string, IReadOnlyList<int>> capabilities,

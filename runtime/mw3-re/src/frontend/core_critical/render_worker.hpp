@@ -367,6 +367,14 @@ class RenderWorker {
         if (failure_) wait_ev.set_status(frame_trace::EventStatus::Failed);
         check_failure();
     }
+    void require_running() const {
+      std::lock_guard<std::mutex> lock(mutex_);
+      check_failure();
+      if (closed_) {
+        throw std::runtime_error("Render worker is closed");
+      }
+    }
+
     Statistics statistics() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return statistics_;

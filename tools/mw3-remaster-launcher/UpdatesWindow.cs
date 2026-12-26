@@ -12,6 +12,8 @@ public sealed class UpdatesWindow : Window
 {
     private readonly string _application;
     private readonly string _game;
+    private readonly bool _isMw3Re;
+    private readonly bool _eligible;
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 14, 0, 14) };
     private readonly Button _check = new() { Content = "Check for updates", Padding = new Thickness(12, 7, 12, 7) };
     private readonly Button _import = new() { Content = "Import signed update…", Padding = new Thickness(12, 7, 12, 7) };
@@ -28,6 +30,8 @@ public sealed class UpdatesWindow : Window
     {
         _application = application;
         _game = game;
+        _isMw3Re = NativeGameRunner.UsesBundledMw3Re(application);
+        _eligible = Mw3ReUpdateLayout.CanUseRuntimeUpdates(application);
         Title = "Game updates";
         Width = 650; Height = 440; MinWidth = 580; MinHeight = 400;
         Background = new SolidColorBrush(Color.FromRgb(23, 29, 27)); Foreground = Brushes.WhiteSmoke;
@@ -57,8 +61,8 @@ public sealed class UpdatesWindow : Window
         });
         _rollback.Click += async (_, _) => await Run(() =>
         {
-            // Returning to an already installed version does not require a network feed or signing key.
-            new RuntimeUpdates(_application, new("", new())).Rollback();
+            var trust = _isMw3Re ? RuntimeUpdates.ReadTrust(_application) : new RuntimeUpdateTrust("", new());
+            new RuntimeUpdates(_application, trust).Rollback();
             _status.Text = "Previous game version selected. Settings and packs were preserved.";
             return Task.CompletedTask;
         });
@@ -70,9 +74,31 @@ public sealed class UpdatesWindow : Window
             _operation?.Cancel();
             _status.Text = "Stopping preparation. The current version remains selected…";
         };
-        var state = new RuntimeUpdates(application, new("", new())).State();
-        _rollback.IsEnabled = state.Active != null;
-        _status.Text = "Selected game version: " + (state.Active ?? "current installation") + ". Check for an update or import a signed update file.";
+        if (!_eligible)
+        {
+            _check.IsEnabled = _import.IsEnabled = _install.IsEnabled = _rollback.IsEnabled = false;
+            _status.Text = Mw3ReUpdateLayout.FullInstallerUpgradeMessage;
+        }
+        else
+        {
+            try
+            {
+                var state = ReadState();
+                _rollback.IsEnabled = state.Active != null;
+                _status.Text = "Selected game version: " + (state.Active ?? "current installation") + ". Check for an update or import a signed update file.";
+            }
+            catch (Exception error)
+            {
+                _rollback.IsEnabled = false;
+                _status.Text = error.Message;
+            }
+        }
+    }
+
+    private RuntimeUpdateState ReadState()
+    {
+        var trust = _isMw3Re ? RuntimeUpdates.ReadTrust(_application) : new RuntimeUpdateTrust("", new());
+        return new RuntimeUpdates(_application, trust).State();
     }
 
     private void DescribeCandidate()
@@ -87,6 +113,7 @@ public sealed class UpdatesWindow : Window
 
     private void Import()
     {
+        if (!_eligible) { _status.Text = Mw3ReUpdateLayout.FullInstallerUpgradeMessage; return; }
         var dialog = new OpenFileDialog { Title = "Select signed update metadata", Filter = "Signed update (*.mw3update)|*.mw3update" };
         if (dialog.ShowDialog(this) != true) return;
         _candidate = null;
@@ -110,16 +137,29 @@ public sealed class UpdatesWindow : Window
         _operation = new CancellationTokenSource();
         _check.IsEnabled = _import.IsEnabled = _install.IsEnabled = _rollback.IsEnabled = false;
         _cancel.IsEnabled = true;
+        var failed = false;
         try { await action(); }
         catch (OperationCanceledException) { _status.Text = "Update cancelled. Your current version was kept."; }
-        catch (Exception error) { _status.Text = "Update could not complete: " + error.Message; }
+        catch (Exception error) { failed = true; _status.Text = "Update could not complete: " + error.Message; }
         finally
         {
             _operation.Dispose(); _operation = null; _busy = false;
-            _check.IsEnabled = _import.IsEnabled = true;
-            _rollback.IsEnabled = new RuntimeUpdates(_application, new("", new())).State().Active != null;
-            _install.IsEnabled = _candidate != null;
+            _check.IsEnabled = _import.IsEnabled = _eligible;
+            _install.IsEnabled = _eligible && _candidate != null;
             _cancel.IsEnabled = false;
+            if (_eligible)
+            {
+                try { _rollback.IsEnabled = ReadState().Active != null; }
+                catch (Exception error)
+                {
+                    _rollback.IsEnabled = false;
+                    if (!failed) _status.Text = error.Message;
+                }
+            }
+            else
+            {
+                _rollback.IsEnabled = false;
+            }
         }
     }
 }

@@ -18,6 +18,7 @@
 #include "mech3/mission.h"
 #include "mech3/mod_install.h"
 #include "upgrades/mods/campaign_entries.h"
+#include "upgrades/mods/found_worlds.h"
 #include "upgrades/mods/import_folder.h"
 #include "upgrades/mods/screen_fit.h"
 #include "upgrades/mods/mods_delete.h"
@@ -210,6 +211,22 @@ bool& mods_menu_reopen() {
   return on;
 }
 
+namespace {
+// The missions a world's folder has archives for, in number order. A set, because a disk that tells case apart
+// can hold readerm1.zbd and READERM1.zbd, which are one mission. The world's build script is not asked for: one
+// that is only in interp.zbd plays too.
+std::set<int32_t> world_mission_numbers(const std::filesystem::path& world_folder) {
+  std::set<int32_t> numbers;
+  std::error_code folder_error;  // no such folder: no missions
+  for (const auto& entry : std::filesystem::directory_iterator(world_folder, folder_error)) {
+    std::error_code entry_error;
+    if (!entry.is_regular_file(entry_error)) continue;
+    if (const auto number = mission_file_number(entry.path().filename().string())) numbers.insert(*number);
+  }
+  return numbers;
+}
+}  // namespace
+
 std::vector<ModsEditRow> mods_edit_rows(const ModInfo& m) {
   std::vector<ModsEditRow> rows;
   for (const ModCampaign& c : mod_campaigns())
@@ -222,16 +239,7 @@ std::vector<ModsEditRow> mods_edit_rows(const ModInfo& m) {
   if (!rows.empty()) return rows;
   namespace fs = std::filesystem;
   for (const std::string& w : m.worlds) {
-    std::error_code ec;
-    std::vector<int32_t> found;
-    for (const auto& f : fs::directory_iterator(fs::path(m.path) / "zbd" / w, ec)) {
-      const std::string n = f.path().filename().string();
-      int32_t k = 0;
-      char tail[8] = {};
-      if (std::sscanf(n.c_str(), "readerm%d%7s", &k, tail) == 2 && std::string(tail) == ".zbd" && k > 0) found.push_back(k);
-    }
-    std::sort(found.begin(), found.end());
-    for (int32_t k : found) rows.push_back({w, k});
+    for (int32_t number : world_mission_numbers(fs::path(m.path) / "zbd" / w)) rows.push_back({w, number});
   }
   return rows;
 }
@@ -240,16 +248,7 @@ std::vector<ModsEditRow> mods_test_rows(const ModInfo& m, const std::string& ins
   std::vector<ModsEditRow> rows = mods_edit_rows(m);
   namespace fs = std::filesystem;
   for (int32_t w = 0; w < 9; ++w) {  // the game's nine worlds (0x00484c50); a mod's come after
-    std::error_code ec;
-    std::vector<int32_t> found;
-    for (const auto& f : fs::directory_iterator(fs::path(install) / "zbd" / mission_dir(w), ec)) {
-      const std::string n = f.path().filename().string();
-      int32_t k = 0;
-      char tail[8] = {};
-      if (std::sscanf(n.c_str(), "readerm%d%7s", &k, tail) == 2 && std::string(tail) == ".zbd" && k > 0) found.push_back(k);
-    }
-    std::sort(found.begin(), found.end());
-    for (int32_t k : found) {
+    for (int32_t k : world_mission_numbers(fs::path(install) / "zbd" / mission_dir(w))) {
       bool seen = false;
       for (const ModsEditRow& r : rows) seen = seen || (crt::msvc_stricmp(r.world.c_str(), mission_dir(w)) == 0 && r.number == k);
       if (!seen) rows.push_back({mission_dir(w), k});

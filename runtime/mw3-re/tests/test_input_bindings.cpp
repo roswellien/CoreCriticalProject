@@ -1,5 +1,6 @@
 #include "check.h"
 #include "frontend/sdl/sdl_input.h"
+#include "platform/pointer_hands_off.h"
 #include "platform/sha256.hpp"
 
 #include <filesystem>
@@ -570,6 +571,9 @@ TEST(extended_sdl_input_cli_rejects_invalid_arguments_and_files) {
 // Ours (#781): photo gates must not change the existing combo/text modifier rules.
 TEST(photo_input_modifier_polling_preserves_unopened_behavior_and_release_gates) {
   const SDL_Keymod previous_modifiers = SDL_GetModState();
+  // The test runner hides the keyboard's modifiers from every test; this one sets its own.
+  const bool hands_off = platform::pointer_hands_off();
+  platform::set_pointer_hands_off(false);
   SdlInput input;
   input.photo_input_enabled = true;
   acquire(input, Input::kKeyboard);
@@ -597,6 +601,7 @@ TEST(photo_input_modifier_polling_preserves_unopened_behavior_and_release_gates)
   key(input, SDL_SCANCODE_LSHIFT, true, SDL_KMOD_LSHIFT);
   EXPECT(host.keyboard_state(keyboard) && keyboard[0x10] == 0x80);
   SDL_SetModState(previous_modifiers);
+  platform::set_pointer_hands_off(hands_off);
 }
 
 // Ours (#781): a physical pad held through photo exit cannot reopen its own gate.

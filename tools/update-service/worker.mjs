@@ -16,7 +16,9 @@ export default {
         const entry = Object.hasOwn(allowed, path) ? allowed[path] : null;
         if (!entry) return new Response("Update not found", { status: 404, headers });
         // Configuration must fail closed even if a publication script supplies an unintended object.
-        const catalog = path === "/channels/playtest/catalog.json";
+        const catalog =
+            path === "/channels/playtest/catalog.json" ||
+            path === "/channels/playtest/mw3-re/catalog.json";
         if (
             (!catalog &&
                 !/^\/(launcher|mw3)\/\d+\.\d+\.\d+\/\d+\.\d+\.\d+\.(ccupdate|mw3update|zip)$/.test(

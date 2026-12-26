@@ -76,6 +76,9 @@ public static class ReleaseCatalog
         return new(catalog, hash, envelope.ToArray());
     }
 
+    public static string RuntimeContractFor(bool isMw3Re) =>
+        isMw3Re ? Mw3ReUpdateLayout.PreparationContract : "mw3-local-runtime-v1";
+
     private static void Validate(OnlineRelease r, OnlineUpdateConfiguration config)
     {
         var launcher = r.ProductId == GameCatalog.LauncherId;
@@ -86,8 +89,17 @@ public static class ReleaseCatalog
             r.Version != r.NumericVersion || !Version.TryParse(r.MinimumLauncherVersion, out var minimum) || minimum.Build < 0 ||
             string.IsNullOrWhiteSpace(r.DisplayVersion) || r.DisplayVersion.Length > 128)
             throw new InvalidDataException("Release target, version or publication status is unsupported.");
-        if (r.Contract != (launcher ? "launcher-inno-v1" : "mw3-local-runtime-v1") || (!launcher && game!.Id != GameCatalog.Mw3))
+        var supportedContract = launcher
+            ? r.Contract == "launcher-inno-v1"
+            : game!.Id == GameCatalog.Mw3 &&
+              r.Contract is "mw3-local-runtime-v1" or Mw3ReUpdateLayout.PreparationContract;
+        if (!supportedContract)
             throw new InvalidDataException("This product does not have a supported online update installer.");
+        if (r.Contract == Mw3ReUpdateLayout.PreparationContract &&
+            (!Mw3ReUpdateLayout.TryParseStrictVersion(r.NumericVersion, out _) ||
+             !Mw3ReUpdateLayout.TryParseStrictVersion(r.MinimumLauncherVersion, out var minimumRe) ||
+             minimumRe! < Mw3ReUpdateLayout.MinimumLauncherFloor))
+            throw new InvalidDataException("MW3-RE release requires a strict numeric version and launcher 1.0.73 or newer.");
         Artifact(r.Metadata, r.Version + (launcher ? GameCatalog.LauncherUpdateExtension : game!.UpdateExtension), MaximumMetadataBytes, config);
         Artifact(r.Payload, r.Version + ".zip", MaximumPayloadBytes, config);
         if (r.ReleaseNotes == null || r.ReleaseNotes.Length > 16384 || r.Dependencies == null ||

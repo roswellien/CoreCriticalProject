@@ -1,9 +1,16 @@
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <random>
+
 #include "check.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zrender/zrndr_tint.h"
 #include "gamez/ztwod/twod_weather.h"
+#include "gamez/zutil/ztimer.h"
 #include "mech3/fixed_step.h"
+#include "platform/platform.h"
 
 // #485 (docs/fixed-step.md): the mission simulation runs whole 1/30 s steps,
 // so the same stretch of time gives the same steps however it is cut up.
@@ -52,6 +59,77 @@ TEST(fixed_step_negative_frame_time_counts_as_none) {
   mech3::FixedStep step;
   EXPECT(step.feed(-1.0) == 0);
   EXPECT(step.alpha() == 0.0f);
+}
+
+namespace {
+// The accumulator of 207f15029, the gameplay reference (#1164). A frozen copy:
+// do not update it with FixedStep, or the test below compares it with itself.
+struct ReferenceStep {
+  double pending = 0;
+  int feed(double frame_seconds) {
+    pending += std::clamp(frame_seconds, 0.0, 0.125);
+    int steps = 0;
+    while (pending >= 1.0 / 30.0 - 1e-9) {
+      pending = std::max(0.0, pending - 1.0 / 30.0);
+      ++steps;
+    }
+    return steps;
+  }
+  float alpha() const {
+    return static_cast<float>(std::clamp(pending / (1.0 / 30.0), 0.0, 1.0));
+  }
+};
+
+uint32_t float_bits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof bits);
+  return bits;
+}
+
+// Milliseconds and nanoseconds of one clock, as SDL gives them.
+struct NanosecondClock : platform::Clock {
+  uint64_t now_ns = 0;
+  uint32_t ticks_ms() override { return static_cast<uint32_t>(now_ns / 1000000u); }
+  uint64_t ticks_ns() override { return now_ns; }
+};
+}  // namespace
+
+// Which drawn frame each step runs on decides which frame's input it samples,
+// so counts must match on every frame, not only in total.
+TEST(fixed_step_matches_the_reference_on_every_frame) {
+  const ztimer::State saved_timer = ztimer::state();
+  std::mt19937 random(1164);
+  int count_differences = 0;
+  int alpha_differences = 0;
+  int steps_run = 0;
+  for (int run = 0; run < 100; ++run) {
+    ztimer::state() = ztimer::State{};
+    NanosecondClock clock;
+    clock.now_ns = 1000000000u + random() % 1000000u;  // any phase within a millisecond
+    ztimer::set_clock(&clock);
+    ztimer::init();
+    mech3::FixedStep step;
+    ReferenceStep reference;
+    for (int frame = 0; frame < 1000; ++frame) {
+      const bool hitch = random() % 200 == 0;
+      clock.now_ns += hitch ? 200000000u : 2000000u + random() % 40000000u;
+      if (random() % 300 == 0) ztimer::state().scale = 0.5f;
+      if (random() % 400 == 0) {
+        step.reset();
+        reference = ReferenceStep{};
+      }
+      ztimer::update();
+      const int expected = reference.feed(ztimer::state().dt);
+      steps_run += expected;
+      if (step.feed(ztimer::state().dt) != expected) ++count_differences;
+      if (float_bits(step.alpha()) != float_bits(reference.alpha())) ++alpha_differences;
+    }
+    ztimer::set_clock(nullptr);
+  }
+  ztimer::state() = saved_timer;
+  EXPECT(steps_run > 50000);
+  EXPECT(count_differences == 0);
+  EXPECT(alpha_differences == 0);
 }
 
 // A drawn frame's code reads the buttons as one poll for the frame would leave

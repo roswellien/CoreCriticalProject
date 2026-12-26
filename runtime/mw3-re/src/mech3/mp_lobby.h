@@ -7,6 +7,7 @@
 #include "mech3/controls_menu.h"
 #include "mech3/menu_widgets.h"
 #include "mech3/mp_connect.h"
+#include "mech3/mp_stock.h"
 
 // The multiplayer lobby (docs/multiplayer-port.md, piece 11):
 // MULTIPLAYER_HOST_DIALOG of the main menu's dialog.zrd, the Multiplayer
@@ -118,6 +119,7 @@ class LobbyScreen : public MenuScreen {
   // 0x0049a300) and the skin's (0x0049a850; the new team's dialog, piece 13,
   // calls these two).
   void start();                      // 0x0049b790
+  void start_dedicated_round(const StockMpMap& map);  // ours: a dedicated server's load
   void ready();                      // 0x0049a970
   void mech_lab();                   // 0x0049b500
   void resume();                     // 0x0049b660
@@ -248,5 +250,8 @@ class TeamScreen : public MenuScreen {
 LobbyScreen* lobby_screen();
 extern uint8_t g_lobby_dirty;
 extern uint8_t g_lobby_back;
+
+// Ours: gives the pilot back the hosting rules that start_dedicated_round replaced.
+void restore_rules_after_dedicated_round();
 
 }  // namespace mech3

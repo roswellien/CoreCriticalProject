@@ -142,6 +142,11 @@ class Recorder : public sdlfe::FrameRenderer {
   }
   bool flushed = false;
   bool allocation_fails = false;
+  unsigned hud_preflights = 0;
+  void prepare_hud_textures(const std::vector<int32_t>& handles) override {
+    ++hud_preflights;
+    prepare_canvas_textures(handles);
+  }
   bool preflight_throws = false;
   int x = 3, y = 4, w = 5, h = 6;
   bool ok() const override { return true; }
@@ -2699,6 +2704,7 @@ void stage_b_primitive_checks(const std::filesystem::path& directory) {
                   hud.frame_stats().shadow_reasons.count("texture preflight failed") == 1 &&
                   recorder.draws.empty(),
               "Preflight exception in GpuHud::finish escaped or submitted partial draws");
+      require(recorder.hud_preflights == 1, "HUD preflight route not used");
     }
 
     // Bounded reason keys (<= 32 distinct reasons + "other") and once-per-reason stderr diagnostic

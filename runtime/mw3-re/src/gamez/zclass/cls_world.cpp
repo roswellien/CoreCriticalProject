@@ -273,6 +273,9 @@ void box_cell(Node* world, int32_t* cx, float min_x, float max_x, float min_z, f
 // node list (a full one, 0x7fff, sends it to the world's own children).
 int world_link(Node* world, Node* node, int32_t x, int32_t z) {
   World* w = world_of(world);
+  // Runtime world insertion (including moving class-5 nodes placed into cells)
+  // never carries load-time static ZBD scenery provenance.
+  node->temporal_static_scenery = false;
   if (x >= 0 && z >= 0 && w->rows[z][x].get<int16_t>(0x3a) >= 0x7fff) x = z = -1;
   if (x >= 0 && z >= 0) {
     Partition& p = w->rows[z][x];

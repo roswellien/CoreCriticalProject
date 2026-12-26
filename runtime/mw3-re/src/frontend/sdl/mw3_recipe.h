@@ -1,4 +1,4 @@
-// Ours, not the exe's: MechWarrior 3's recipe for the setup kit (re-setup-kit's rekit/sdl/setup_screen.h), so mw3
+// Ours, not the exe's: MechWarrior 3's recipe for the setup kit (re-kit's rekit/sdl/setup_screen.h), so mw3
 // answers a launcher's `--setup --describe | --search | --look | --install` itself (rekit/sdl/setup_serve.h;
 // docs/launcher-split.md, a2). The finds are map_source's, the install install_from_source's, the search the start's.
 // Its extras (a3): --copies (GAME FILES' list), --add <disc> (ADD FROM MY DISC), --first-run movies.

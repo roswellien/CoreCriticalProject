@@ -602,7 +602,11 @@ bool GpuHud::finish() {
       }
     }
     if (!preflight_textures.empty()) {
-      renderer_.prepare_canvas_textures(preflight_textures);
+        if (std::all_of(commands_.begin(), commands_.end(), [](const auto& command){ return command.texture < 0 || command.sharp; })) {
+            renderer_.prepare_hud_textures(preflight_textures);
+        } else {
+            renderer_.prepare_canvas_textures(preflight_textures);
+        }
     }
   } catch (...) {
     record_shadow_reason("texture preflight failed");

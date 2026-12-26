@@ -165,7 +165,16 @@ def test_help_defaults(binary: Path, cwd: Path) -> None:
     result = run_short(binary, ["--help"], cwd)
     assert result.returncode == 0, f"--help failed: rc={result.returncode} stderr={result.stderr!r}"
     assert result.stderr == "", f"--help wrote to stderr: {result.stderr!r}"
-    for token in ("--bind", "127.0.0.1", "--port", "27930", "--max-players", "2", "--help"):
+    for token in (
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "27930",
+        "--max-players",
+        "2",
+        "--check-content",
+        "--help",
+    ):
         assert token in result.stdout, f"--help missing {token!r}: {result.stdout!r}"
 
 
@@ -209,6 +218,13 @@ def test_invalid_arguments(binary: Path, cwd: Path) -> None:
         ["--bind", "127.0.0.1."],
         ["--bind", "256.0.0.1"],
         ["--bind", "127.0.0.1:27930"],
+        ["--check-content"],
+        ["--check-content", ""],
+        ["--check-content", "dir", "--port", "27930"],
+        ["--port", "27930", "--check-content", "dir"],
+        ["--check-content", "dir", "--help"],
+        ["--check-content", "dir1", "--check-content", "dir2"],
+        ["--check-content", "dir", "extra"],
     ]
 
     for args in invalid_cases:
@@ -277,6 +293,189 @@ def test_lifecycle_conflict_and_restart(binary: Path, cwd: Path) -> list[str]:
     return limitations
 
 
+def populate_synthetic_tree(root: Path, mixed_case: bool, payload: bytes) -> None:
+    zbd_name = "ZBD" if mixed_case else "zbd"
+    folders = ("c1", "c2", "c3", "c4")
+    files = ("readermp1.zbd", "readermp2.zbd")
+    for idx, folder in enumerate(folders):
+        for fidx, filename in enumerate(files):
+            dir_part = folder.upper() if (mixed_case and idx % 2 == 0) else folder
+            file_part = "ReaderMP1.ZBD" if (mixed_case and fidx == 0) else filename
+            target = root / zbd_name / dir_part / file_part
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+
+def snapshot_tree(root: Path) -> dict[str, bytes]:
+    snap: dict[str, bytes] = {}
+    for dirpath, _, filenames in os.walk(root):
+        for name in filenames:
+            full = Path(dirpath) / name
+            if not full.is_symlink():
+                snap[str(full.relative_to(root))] = full.read_bytes()
+    return snap
+
+
+def test_check_content_offline(binary: Path, cwd: Path) -> list[str]:
+    limitations: list[str] = []
+    junk_marker = b"SYNTHETIC_JUNK_MARKER_NEVER_PRINT_54321"
+    map_ids = ("c1mp1", "c1mp2", "c2mp1", "c2mp2", "c3mp1", "c3mp2", "c4mp1", "c4mp2")
+
+    # Complete mixed-case synthetic tree run while a server already holds a port.
+    complete_root = cwd / "content_café_日本"
+    populate_synthetic_tree(complete_root, mixed_case=True, payload=junk_marker)
+    before = snapshot_tree(complete_root)
+
+    occupied_port = allocate_free_loopback_port()
+    with ManagedServer(
+        binary,
+        ["--bind", "127.0.0.1", "--port", str(occupied_port), "--max-players", "2"],
+        cwd,
+    ) as server:
+        ready = server.read_stdout_line()
+        assert ready == f"Listening 127.0.0.1:{occupied_port} 0/2"
+
+        result = run_short(binary, ["--check-content", str(complete_root)], cwd)
+        assert result.returncode == 0, (
+            f"--check-content failed: rc={result.returncode} out={result.stdout!r} "
+            f"err={result.stderr!r}"
+        )
+        assert result.stderr == "", f"--check-content wrote stderr: {result.stderr!r}"
+        for map_id in map_ids:
+            assert map_id in result.stdout, f"Missing {map_id!r} in {result.stdout!r}"
+        assert "unverified" in result.stdout.lower()
+        assert "simulation unavailable" in result.stdout.lower()
+        assert "constraints:" in result.stdout.lower()
+        assert str(complete_root) not in result.stdout
+        assert junk_marker.decode("ascii") not in result.stdout
+        assert snapshot_tree(complete_root) == before
+
+        exit_code, note = server.stop_gracefully()
+        if note is not None:
+            limitations.append(note)
+        else:
+            assert exit_code == 0
+
+    # Partial tree fails nonzero.
+    partial_root = cwd / "content_partial"
+    populate_synthetic_tree(partial_root, mixed_case=False, payload=junk_marker)
+    (partial_root / "zbd" / "c4" / "readermp2.zbd").unlink()
+    partial = run_short(binary, ["--check-content", str(partial_root)], cwd)
+    assert partial.returncode != 0, "Expected partial tree to fail nonzero"
+    assert "missing inputs" in partial.stdout.lower()
+    assert str(partial_root) not in partial.stdout
+
+    # Zero-byte file fails nonzero.
+    empty_root = cwd / "content_empty"
+    populate_synthetic_tree(empty_root, mixed_case=False, payload=junk_marker)
+    (empty_root / "zbd" / "c2" / "readermp1.zbd").write_bytes(b"")
+    empty_res = run_short(binary, ["--check-content", str(empty_root)], cwd)
+    assert empty_res.returncode != 0, "Expected zero-byte reader to fail nonzero"
+    assert "empty" in empty_res.stdout.lower()
+
+    # Symlink fails nonzero when the OS permits symlink creation.
+    link_root = cwd / "content_link"
+    populate_synthetic_tree(link_root, mixed_case=False, payload=junk_marker)
+    outside = cwd / "outside_reader.zbd"
+    outside.write_bytes(junk_marker)
+    link_target = link_root / "zbd" / "c1" / "readermp2.zbd"
+    link_target.unlink()
+    try:
+        os.symlink(outside, link_target)
+    except OSError as exc:
+        limitations.append(f"Symlink creation unavailable ({exc}); skipped CLI symlink case")
+    else:
+        link_res = run_short(binary, ["--check-content", str(link_root)], cwd)
+        assert link_res.returncode != 0, "Expected symlink reader to fail nonzero"
+        assert "link" in link_res.stdout.lower()
+
+    # Real parent link (Windows junction / POSIX symlink) to a complete synthetic
+    # game tree must be rejected across relative, absolute, trailing-slash, and
+    # dot forms, while normal relative/absolute paths to the real target succeed.
+    parent_case_dir = cwd / "content_parent_link"
+    parent_case_dir.mkdir(parents=True, exist_ok=True)
+    ancestor_target = parent_case_dir / "ancestor_target"
+    real_game = ancestor_target / "game"
+    populate_synthetic_tree(real_game, mixed_case=False, payload=junk_marker)
+    before_target = snapshot_tree(real_game)
+
+    for ok_arg, ok_cwd in (
+        ("ancestor_target/game", parent_case_dir),
+        ("./ancestor_target/game/.", parent_case_dir),
+        (str(real_game), cwd),
+    ):
+        ok_res = run_short(binary, ["--check-content", ok_arg], ok_cwd)
+        assert ok_res.returncode == 0, (
+            f"Normal path {ok_arg!r} failed: rc={ok_res.returncode} "
+            f"out={ok_res.stdout!r} err={ok_res.stderr!r}"
+        )
+
+    ancestor_link = parent_case_dir / "ancestor_link"
+    try:
+        if os.name == "nt":
+            mklink_res = subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", "ancestor_link", "ancestor_target"],
+                cwd=str(parent_case_dir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=SHORT_TIMEOUT_S,
+                check=False,
+            )
+            assert mklink_res.returncode == 0, (
+                f"Failed to create test junction: rc={mklink_res.returncode} "
+                f"out={mklink_res.stdout!r} err={mklink_res.stderr!r}"
+            )
+        else:
+            os.symlink(ancestor_target, ancestor_link, target_is_directory=True)
+
+        abs_linked_game = str(ancestor_link / "game")
+        parent_link_cases = [
+            ("ancestor_link/game", parent_case_dir),
+            ("ancestor_link/game/", parent_case_dir),
+            ("ancestor_link/game/.", parent_case_dir),
+            ("ancestor_link/game/..", parent_case_dir),
+            (abs_linked_game, cwd),
+            (abs_linked_game + os.sep, cwd),
+            (abs_linked_game + os.sep + ".", cwd),
+        ]
+        for bad_arg, bad_cwd in parent_link_cases:
+            bad_res = run_short(binary, ["--check-content", bad_arg], bad_cwd)
+            assert bad_res.returncode != 0, (
+                f"Expected parent-link path {bad_arg!r} to fail nonzero: out={bad_res.stdout!r}"
+            )
+            assert "link" in bad_res.stdout.lower(), (
+                f"Expected link rejection for {bad_arg!r}: out={bad_res.stdout!r}"
+            )
+            assert str(ancestor_link) not in bad_res.stdout
+            assert str(ancestor_target) not in bad_res.stdout
+            assert junk_marker.decode("ascii") not in bad_res.stdout
+    finally:
+        # Remove the link/junction itself without following it so temporary
+        # directory cleanup never traverses or deletes through the link.
+        if os.path.lexists(ancestor_link):
+            if os.name == "nt":
+                os.rmdir(ancestor_link)
+            else:
+                os.unlink(ancestor_link)
+
+    assert not os.path.lexists(ancestor_link)
+    assert snapshot_tree(real_game) == before_target
+
+    # Ambiguous case-variant match fails nonzero on case-sensitive filesystems.
+    dup_root = cwd / "content_dup"
+    populate_synthetic_tree(dup_root, mixed_case=False, payload=junk_marker)
+    (dup_root / "zbd" / "c1" / "ReaderMP1.zbd").write_bytes(junk_marker)
+    if len(list((dup_root / "zbd" / "c1").iterdir())) == 3:
+        dup_res = run_short(binary, ["--check-content", str(dup_root)], cwd)
+        assert dup_res.returncode != 0, "Expected ambiguous case match to fail nonzero"
+        assert "ambiguous" in dup_res.stdout.lower()
+
+    return limitations
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print(f"Usage: {argv[0]} PATH_TO_BINARY", file=sys.stderr)
@@ -292,6 +491,7 @@ def main(argv: list[str]) -> int:
         test_help_defaults(binary, work_dir)
         test_invalid_arguments(binary, work_dir)
         limitations = test_lifecycle_conflict_and_restart(binary, work_dir)
+        limitations.extend(test_check_content_offline(binary, work_dir))
 
     for note in dict.fromkeys(limitations):
         print(f"LIMITATION: {note}")

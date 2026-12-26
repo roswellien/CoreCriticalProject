@@ -1,0 +1,114 @@
+#version 450
+// Camera-only static-scenery motion vector pass (FidelityFX P2b, #107).
+//
+// Conventions:
+// - depthTex: R32_SFLOAT reversed depth d = near_z / camera_z (near = 1,
+//   clear/infinity = 0, finite far = near_z / far_clip) at internal resolution.
+// - ownerMaskTex: R8_UNORM final-depth ownership: 128/255 = MainWorld static
+//   scenery (role 0), 255/255 = WorldZoom static scenery (role 1), 0 = invalid.
+// - motionOut: RG32_SFLOAT, previous - current unjittered pixel coordinates in
+//   internal pixel units (X right, Y down).
+// - validityOut: R8_UNORM, 1.0 valid static scenery with valid two-frame camera
+//   pair; 0.0 invalid (moving/unknown/sky/effect/missing pair/reset).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depthTex;
+layout(set = 0, binding = 1) uniform sampler2D ownerMaskTex;
+layout(set = 0, binding = 2, rg32f) writeonly uniform image2D motionOut;
+layout(set = 0, binding = 3, r8) writeonly uniform image2D validityOut;
+layout(set = 0, binding = 5) uniform sampler2D ownerDepthTex;
+
+struct ViewMotion {
+    vec4 currToPrev0;
+    vec4 currToPrev1;
+    vec4 currToPrev2;
+    vec4 currProj; // fx_int, fy_int, cx_int, cy_int
+    vec4 prevProj; // fx_int, fy_int, cx_int, cy_int
+    vec4 params;   // near_z, far_clip, jitter_x, jitter_y
+    uvec4 flags;   // x = valid_pair
+};
+
+layout(set = 0, binding = 4, std140) uniform TemporalMotionUniform {
+    uvec4 extent; // width, height, 0, 0
+    ViewMotion views[2];
+} u;
+
+void writeInvalid(ivec2 p) {
+    imageStore(motionOut, p, vec4(0.0, 0.0, 0.0, 0.0));
+    imageStore(validityOut, p, vec4(0.0, 0.0, 0.0, 0.0));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(u.extent.x) || p.y >= int(u.extent.y))
+        return;
+
+    float owner = texelFetch(ownerMaskTex, p, 0).r;
+    int code = int(floor(owner * 255.0 + 0.5));
+    int role = -1;
+    if (code == 128)
+        role = 0;
+    else if (code == 255)
+        role = 1;
+    if (role < 0) {
+        writeInvalid(p);
+        return;
+    }
+
+    ViewMotion v = u.views[role];
+    if (v.flags.x == 0u) {
+        writeInvalid(p);
+        return;
+    }
+
+    float depth = texelFetch(depthTex, p, 0).r;
+    // Unsupported fragment-depth paths (e.g. POM) can win the real depth test
+    // without winning the geometric replay. Never trust that stale owner.
+    // The R32 copy preserves D32 bits; equality is deliberately conservative.
+    if (depth != texelFetch(ownerDepthTex, p, 0).r) {
+        writeInvalid(p);
+        return;
+    }
+    if (!(depth > 0.0) || isnan(depth) || isinf(depth)) {
+        writeInvalid(p);
+        return;
+    }
+
+    float zCurr = v.params.x / depth;
+    if (!(zCurr > 0.0) || zCurr > v.params.y * 1.0001 || isnan(zCurr) || isinf(zCurr)) {
+        writeInvalid(p);
+        return;
+    }
+
+    // Viewport jitter shifts rasterized vertices by (+jx, +jy), so pixel center
+    // (p + 0.5) samples unjittered coordinate (p + 0.5 - jitter).
+    vec2 currUnjit = vec2(p) + vec2(0.5) - v.params.zw;
+    vec3 cCurr = vec3(
+        (currUnjit.x - v.currProj.z) * zCurr / v.currProj.x,
+        (currUnjit.y - v.currProj.w) * zCurr / v.currProj.y,
+        zCurr
+    );
+    vec4 cCurr4 = vec4(cCurr, 1.0);
+    vec3 cPrev = vec3(
+        dot(v.currToPrev0, cCurr4),
+        dot(v.currToPrev1, cCurr4),
+        dot(v.currToPrev2, cCurr4)
+    );
+    if (!(cPrev.z > 0.0) || isnan(cPrev.z) || isinf(cPrev.z)) {
+        writeInvalid(p);
+        return;
+    }
+
+    vec2 prevUnjit = vec2(
+        v.prevProj.x * cPrev.x / cPrev.z + v.prevProj.z,
+        v.prevProj.y * cPrev.y / cPrev.z + v.prevProj.w
+    );
+    vec2 motion = prevUnjit - currUnjit;
+    if (any(isnan(motion)) || any(isinf(motion))) {
+        writeInvalid(p);
+        return;
+    }
+
+    imageStore(motionOut, p, vec4(motion, 0.0, 0.0));
+    imageStore(validityOut, p, vec4(1.0, 0.0, 0.0, 0.0));
+}
