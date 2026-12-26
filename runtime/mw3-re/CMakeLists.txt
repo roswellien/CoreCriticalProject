@@ -1144,6 +1144,13 @@ if(MW3_CORE_CRITICAL_NO_UPSTREAM_UPDATES)
 endif()
 if(NOT EMSCRIPTEN)
   find_package(SDL3 CONFIG QUIET)
+  # SDL before 3.4.14 breaks its list of open audio devices when the default output changes while two are open, and
+  # can then crash as the game quits (#1204). docs/deps.md names the version the releases use.
+  set(MW3_SDL3_MINIMUM 3.4.14)
+  if(SDL3_FOUND AND SDL3_VERSION VERSION_LESS MW3_SDL3_MINIMUM)
+    message(FATAL_ERROR "SDL ${SDL3_VERSION} (${SDL3_DIR}) can crash the game as it quits. "
+                        "Use SDL ${MW3_SDL3_MINIMUM} or later; docs/deps.md has the pinned release.")
+  endif()
   if(MW3_CORE_CRITICAL_VULKAN)
     if(NOT WIN32 OR NOT SDL3_FOUND)
       message(FATAL_ERROR "The Core Critical Vulkan renderer requires Windows x64 and SDL3")
