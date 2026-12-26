@@ -5,11 +5,13 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDE]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJ]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
 D the server restarts     E a player-hosted match         F a default client in the lobby
+G one connection is cut   H both connections are cut
+I a killed client is started again                        J the server crashes
 """
 
 from __future__ import annotations
@@ -17,8 +19,11 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import select
+import socket
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -38,6 +43,9 @@ JOIN_S = 60.0
 ROUND_S = 70.0  # the server's own load limit is 60
 # Both ends give the other up after 15 silent seconds, also during a load.
 DEAD_CLIENT_S = 20.0
+SHORT_CUT_S = 7.0  # nobody may notice this one
+# One attempt of five seconds may just have begun; then two seconds of pause.
+RETURN_S = 15.0
 FRAMES_LIMIT = 12000  # about 400 seconds: a client never outlives a broken run for long
 
 # Where the menus' buttons are, in their 640x480 screen.
@@ -107,6 +115,66 @@ class Client(Program):
         self.proc.wait(timeout=30)  # a busy graphics driver can hold it up
 
 
+SEARCH_ANSWER = b"MW3R!"
+
+
+class Cable:
+    """The network between one client and the server, which a run can cut."""
+
+    def __init__(self, server_port: int) -> None:
+        self.server = ("127.0.0.1", server_port)
+        self.client_side, self.server_side = self._open_socket(), self._open_socket()
+        self.port = self.client_side.getsockname()[1]
+        self.is_cut = False
+        self.is_closing = False
+        self.thread = threading.Thread(target=self._carry, daemon=True)
+
+    @staticmethod
+    def _open_socket() -> socket.socket:
+        end = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        end.bind(("127.0.0.1", 0))
+        return end
+
+    def __enter__(self) -> Cable:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.is_closing = True
+        self.thread.join()
+        self.client_side.close()
+        self.server_side.close()
+
+    def _carry(self) -> None:
+        client = None
+        while not self.is_closing:
+            readable, _, _ = select.select([self.client_side, self.server_side], [], [], 0.1)
+            for end in readable:
+                try:
+                    data, sender = end.recvfrom(65536)
+                except ConnectionResetError:  # Windows: nobody was there for the last one
+                    continue
+                is_from_client = end is self.client_side
+                if is_from_client:
+                    client = sender
+                if self.is_cut:
+                    continue
+                if is_from_client:
+                    self.server_side.sendto(data, self.server)
+                elif client is not None:
+                    self.client_side.sendto(self._with_own_port(data), client)
+
+    def _with_own_port(self, data: bytes) -> bytes:
+        """A search answer names the server's port; the client must use this one."""
+        server_port = self.server[1].to_bytes(2, "little")
+        own_port = self.port.to_bytes(2, "little")
+        if not data.startswith(SEARCH_ANSWER):
+            return data
+        port_at = len(SEARCH_ANSWER) + 4  # after the protocol number
+        assert data[port_at : port_at + 2] == server_port, "the search answer has changed"
+        return data[:port_at] + own_port + data[port_at + 2 :]
+
+
 def type_name(name: str, first_frame: int) -> list[str]:
     args = []
     for index, letter in enumerate(name):
@@ -139,9 +207,11 @@ class Setup:
         args += ["--click-at", f"{ACCEPT}@100", "--click-at", f"{NET_NAME}@135", *extra]
         return Client(name, binary or self.client_binary, args, self.work)
 
-    def joining_client(self, name: str, *extra: str, binary: Path | None = None) -> Client:
+    def joining_client(
+        self, name: str, *extra: str, binary: Path | None = None, port: int | None = None
+    ) -> Client:
         return self.client(
-            name, "--net-port", "0", "--net-lan", f"127.0.0.1:{self.port}",
+            name, "--net-port", "0", "--net-lan", f"127.0.0.1:{port or self.port}",
             "--click-sessions", f"{FIRST_GAME}@10/1", "--click-sessions", f"{JOIN}@40/1",
             *extra, binary=binary)  # fmt: skip
 
@@ -265,6 +335,99 @@ def run_server_restarts(setup: Setup) -> str:
         return f"told of the loss; then {again}"
 
 
+def expect_same_arena(client: Client) -> None:
+    log = client.whole_log()
+    assert log.count("loading map") == 1, f"{client.name} loaded the map again"
+    assert "returning to the lobby" not in log, f"{client.name} left the arena"
+
+
+def run_connection_cut(setup: Setup, cut_both: bool) -> str:
+    with (setup.server() as server, Cable(setup.port) as cable_one, Cable(setup.port) as cable_two,
+          setup.joining_client("test", port=cable_one.port) as one,
+          setup.joining_client("best", port=cable_two.port) as two):  # fmt: skip
+        server.expect(r"^Players 2/2$", JOIN_S)
+        assert server.proc
+        generation = begin_load(server)
+        finish_load(server, [one, two], generation)
+        world = find_world_child(server.proc.pid)
+        cables = [cable_one, cable_two] if cut_both else [cable_two]
+        lost = [one, two] if cut_both else [two]
+
+        def set_cut(is_cut: bool) -> None:
+            for cable in cables:
+                cable.is_cut = is_cut
+
+        set_cut(True)
+        time.sleep(SHORT_CUT_S)
+        set_cut(False)
+        time.sleep(2.0)
+        for client in (one, two):
+            assert "connection lost" not in client.whole_log(), "a short cut was noticed"
+
+        set_cut(True)
+        for client in lost:
+            client.expect(rf"round {generation}: connection lost, staying", DEAD_CLIENT_S)
+            server.expect(rf"^Pilot Away {generation} \d+$", DEAD_CLIENT_S)
+        time.sleep(3.0)
+        set_cut(False)
+        back_at = time.monotonic()
+        for client in lost:
+            client.expect(rf"round {generation}: back after a lost connection", RETURN_S)
+            client.expect(rf"round {generation}: answered loaded$")
+            server.expect(rf"^Pilot Returned {generation} \d+$")
+        back_after = time.monotonic() - back_at
+        time.sleep(2.0)
+        for client in (one, two):
+            expect_same_arena(client)
+        assert find_world_child(server.proc.pid) == world, "the world was replaced"
+        unload(server, [one, two], generation)
+        assert wait_pid_exit(world), "mw3world is still running"
+        return f"back {back_after:.0f} s after the network, in the same round and world"
+
+
+def run_killed_client_returns(setup: Setup) -> str:
+    with setup.server() as server, setup.joining_client("test") as staying:
+        with setup.joining_client("best") as killed:
+            server.expect(r"^Players 2/2$", JOIN_S)
+            assert server.proc
+            generation = begin_load(server)
+            finish_load(server, [staying, killed], generation)
+            world = find_world_child(server.proc.pid)
+            killed.kill()
+        with setup.joining_client("best") as restarted:
+            restarted.expect(rf"round {generation}: answered loaded$", JOIN_S + ROUND_S)
+            server.expect(rf"^Pilot Returned {generation} \d+$")
+            time.sleep(2.0)
+            expect_same_arena(staying)
+            expect_same_arena(restarted)
+            assert find_world_child(server.proc.pid) == world, "the world was replaced"
+            unload(server, [staying, restarted], generation)
+            key_file = setup.work / "best" / "dedicated-return-key.txt"
+            assert not key_file.exists(), "the key outlived the round"
+    return "the restarted client is in its old place"
+
+
+def run_server_crashes(setup: Setup) -> str:
+    with setup.joining_client("test") as one, setup.joining_client("best") as two:
+        clients = [one, two]
+        with setup.server() as server:
+            server.expect(r"^Players 2/2$", JOIN_S)
+            generation = begin_load(server)
+            finish_load(server, clients, generation)
+            assert server.proc
+            server.proc.kill()
+            server.proc.wait(timeout=30)
+        for client in clients:
+            client.expect(rf"round {generation}: connection lost, staying", DEAD_CLIENT_S)
+        with setup.server() as server:
+            for client in clients:
+                client.expect(rf"round {generation}: over when the connection came", RETURN_S)
+                client.expect(r"multiplayer page 2")
+            server.expect(r"^Players 2/2$", RETURN_S)
+            again = play_round(server, clients)
+    return f"both went to the new server's lobby by themselves; then {again}"
+
+
 def run_player_hosted(setup: Setup) -> str:
     search_port = free_port()
     host_clicks = ["--click-at", "421,406@180"]
@@ -304,7 +467,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDE")
+    parser.add_argument("--runs", default="ABCDEGHIJ")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -317,6 +480,10 @@ def main() -> int:
         "D": run_server_restarts,
         "E": run_player_hosted,
         "F": run_default_client,
+        "G": lambda setup: run_connection_cut(setup, cut_both=False),
+        "H": lambda setup: run_connection_cut(setup, cut_both=True),
+        "I": run_killed_client_returns,
+        "J": run_server_crashes,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load
