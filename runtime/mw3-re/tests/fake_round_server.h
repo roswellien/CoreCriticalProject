@@ -17,12 +17,19 @@ struct FakeRoundServer : znet::Transport {
   std::function<void()> on_answer;  // the moment an answer is sent, unset: nothing
   int game_messages_sent = 0;
   int answers_while_loading = 0;
+  // The way back after lose_server(): the test decides how it goes.
+  bool can_return = true;
+  znet::DedicatedReturnState way_back = znet::DedicatedReturnState::kNone;
+  znet::DedicatedReturnTicket ticket;     // what the client asked with
+  znet::DedicatedReturnKey joined_with{};  // the key of the last join, if any
+  znet::RefusalReason refusal = znet::RefusalReason::kNone;
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
     status = znet::DedicatedRoundStatus{};
     status.phase = znet::DedicatedRoundPhase::kLoading;
     status.load.generation = generation;
     status.load.map_key = map_key;
+    status.load.return_key = {static_cast<uint8_t>(generation), 0xab};
   }
   void end(znet::DedicatedRoundEnd reason) {
     status.phase = znet::DedicatedRoundPhase::kEnded;
@@ -34,9 +41,37 @@ struct FakeRoundServer : znet::Transport {
     availability = znet::MatchAvailability{};
     znet::session().session_lost = true;
   }
+  // The network is back, and the client is in its round again.
+  void take_back(uint64_t generation) {
+    begin(generation);
+    availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
+    way_back = znet::DedicatedReturnState::kReturned;
+  }
+  // The same, but the client is not part of any round.
+  void take_as_newcomer() {
+    status = znet::DedicatedRoundStatus{};
+    availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
+    way_back = znet::DedicatedReturnState::kNewcomer;
+  }
 
   bool host(const znet::SessionDesc&) override { return false; }
-  bool join(const std::string&) override { return true; }
+  bool join(const std::string&) override {
+    joined_with = {};
+    return true;
+  }
+  bool rejoin(const std::string&, const znet::DedicatedReturnKey& key) override {
+    joined_with = key;
+    return true;
+  }
+  bool start_return(const znet::DedicatedReturnTicket& wanted) override {
+    if (!can_return) return false;
+    ticket = wanted;
+    way_back = znet::DedicatedReturnState::kTrying;
+    return true;
+  }
+  znet::DedicatedReturnState return_state() const override { return way_back; }
+  uint32_t local_player_id() const override { return 2; }
+  znet::RefusalReason last_refusal() const override { return refusal; }
   uint32_t create_player(const std::string&, const std::string&) override { return 2; }
   void close() override {}
   bool send(uint32_t, const void*, size_t, bool, uint32_t*) override {

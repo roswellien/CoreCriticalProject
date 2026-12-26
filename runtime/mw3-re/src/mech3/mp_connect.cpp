@@ -7,6 +7,7 @@
 #include "gamez/znetwork/znet_dplay.h"
 #include "gamez/znetwork/znet_session.h"
 #include "gamez/zutil/zutl_msgdll.h"
+#include "mech3/dedicated_return_file.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "upgrades/mods/entry_run.h"
 #include "upgrades/mods/screen_fit.h"
@@ -404,7 +405,10 @@ void ConnectScreen::join() {
   if (g.user[3] == 3) return;  // locked
   name = trimmed(player_name.get_text());
   g.index = sel;
-  if (znet::open_join(g) < 0) {
+  // Ours: a game that stopped during a dedicated round gets its place back.
+  const std::string server_address = znet::session().games[static_cast<size_t>(sel)].address;
+  const znet::DedicatedReturnKey return_key = load_dedicated_return_key(server_address);
+  if (znet::open_join(g, return_key) < 0) {
     const znet::RefusalReason reason = znet::last_refusal();
     znet::close_session();
     timer = 0;
@@ -441,8 +445,11 @@ void ConnectScreen::join() {
     return;
   }
   znet::enum_players();  // 0x005885c0: the session's players
+  // With a return key, that may be this pilot's own lost connection, which the
+  // server has not missed yet. So the server decides.
+  const bool server_checks_name = dedicated && return_key != znet::DedicatedReturnKey{};
   for (const auto& r : znet::lists().players)
-    if (r && r->short_name == name) {
+    if (!server_checks_name && r && r->short_name == name) {
       znet::close_session();
       e.message_box(0x30, 0x2a8, 0x2a9);  // "Your name is already in use."
       return;

@@ -362,6 +362,7 @@ add_library(mw3core STATIC
   src/mech3/action_menu.cpp
   src/mech3/mp_connect.cpp
   src/mech3/mp_lobby.cpp
+  src/mech3/dedicated_return_file.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/chat_panel.cpp
   src/mech3/cheats.cpp

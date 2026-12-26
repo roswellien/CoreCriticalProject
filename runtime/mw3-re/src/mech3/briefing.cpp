@@ -554,7 +554,7 @@ void BriefingScreen::end_dedicated_round(bool leave_server) {
   missions().done = 0;
   restore_rules_after_dedicated_round();  // after the cleanup, which still reads the round's map
   if (leave_server) {
-    dedicated_round_forget();
+    dedicated_round_leave();
     e.network_set(0);
   }
   e.replace_state(2);

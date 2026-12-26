@@ -1,14 +1,18 @@
 // The game client's part in a dedicated round (mech3/dedicated_round.h),
 // without game files: what it answers, when it holds and when it returns.
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "check.h"
 #include "fake_round_server.h"
 #include "gamez/znetwork/znet_session.h"
+#include "gamez/zutil/zutl_path.h"
+#include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/mods.h"
+#include "program_harness.h"
 
 namespace {
 using mech3::LobbyRoundAction;
@@ -19,9 +23,11 @@ using znet::DedicatedRoundPhase;
 
 // A joined dedicated session; everything global is put back at the end.
 struct RoundSession {
+  SavedMounts mounts_before;
   FakeRoundServer server;
   uint64_t mods_before = mech3::mods_identity().mp_hash;
   RoundSession() {
+    zutl::set_write_dir(temp_dir("dedicated_round"));  // for the return key's file
     mech3::mods_identity().mp_hash = 0;
     mech3::dedicated_round_forget();
     join();
@@ -94,7 +100,7 @@ TEST(dedicated_round_load_hold_and_return_once) {
     EXPECT(server.answers.back() == DedicatedLoadOutcome::kLoaded);
     EXPECT(!mech3::dedicated_round_take_return());
     EXPECT(std::string(mech3::dedicated_round_waiting_text()) ==
-           "Loaded. Waiting for the other pilot.");
+           "Loaded. Waiting for the server.");
     server.status.phase = DedicatedRoundPhase::kActive;
     EXPECT(!mech3::dedicated_round_take_return());
     EXPECT(std::string(mech3::dedicated_round_waiting_text()) == "Round active.");
@@ -180,6 +186,7 @@ TEST(dedicated_round_returns_when_its_round_is_gone) {
 TEST(dedicated_round_restarted_server_counts_from_one_again) {
   RoundSession session;
   session.load_and_finish(1);
+  session.server.can_return = false;
   session.server.lose_server();
   EXPECT(mech3::dedicated_round_take_return());
   EXPECT(mech3::dedicated_round_poll_lobby() == nullptr);
@@ -189,6 +196,137 @@ TEST(dedicated_round_restarted_server_counts_from_one_again) {
   session.load_and_finish(1);
   EXPECT(session.server.answers.size() == 2);
   EXPECT(session.server.answers.back() == DedicatedLoadOutcome::kLoaded);
+}
+
+TEST(dedicated_round_lost_connection_keeps_the_arena) {
+  RoundSession session;
+  FakeRoundServer& server = session.server;
+  session.load_and_finish(1);
+  const znet::DedicatedReturnKey key = server.status.load.return_key;
+  server.status.phase = DedicatedRoundPhase::kActive;
+  EXPECT(!mech3::dedicated_round_take_return());
+
+  for (int losses = 1; losses <= 2; ++losses) {
+    server.lose_server();
+    for (int frame = 0; frame < 3; ++frame) EXPECT(!mech3::dedicated_round_take_return());
+    EXPECT(server.ticket.address == "test" && server.ticket.key == key);
+    EXPECT(server.ticket.pilot_name == "Beta");
+    EXPECT(std::string(mech3::dedicated_round_waiting_text()) ==
+           "Connection lost. Reconnecting...");
+    EXPECT(mech3::dedicated_round_is_held() && mech3::dedicated_round_runs_unfocused());
+
+    // Back: the map is still loaded, so the load is answered at once.
+    server.take_back(1);
+    EXPECT(!mech3::dedicated_round_take_return() && !mech3::dedicated_round_take_return());
+    EXPECT(!znet::session().session_lost && znet::is_dedicated_session());
+    EXPECT(server.answers.size() == static_cast<size_t>(1 + losses));
+    EXPECT(server.answers.back() == DedicatedLoadOutcome::kLoaded);
+    server.status.phase = DedicatedRoundPhase::kActive;
+    EXPECT(std::string(mech3::dedicated_round_waiting_text()) == "Round active.");
+  }
+  server.end(DedicatedRoundEnd::kOperator);
+  EXPECT(mech3::dedicated_round_take_return());
+}
+
+TEST(dedicated_round_lost_before_the_session_is_told) {
+  // The network forgets the round first. The game must not take that for its end.
+  RoundSession session;
+  session.load_and_finish(1);
+  session.server.lose_server();
+  znet::session().session_lost = false;
+  EXPECT(!mech3::dedicated_round_take_return());
+  EXPECT(session.server.way_back == znet::DedicatedReturnState::kTrying);
+
+}
+
+TEST(dedicated_round_lost_during_the_load) {
+  // The answer cannot be sent now, so it is given once the client is back.
+  RoundSession loading;
+  loading.server.begin(1);
+  EXPECT(mech3::dedicated_round_poll_lobby() != nullptr);
+  loading.server.lose_server();
+  mech3::dedicated_round_finish_load({true, false, 0, 1});
+  EXPECT(loading.server.answers.empty() && !mech3::dedicated_round_take_return());
+  loading.server.take_back(1);
+  EXPECT(!mech3::dedicated_round_take_return() && loading.server.answers.size() == 1);
+}
+
+TEST(dedicated_round_over_when_the_connection_is_back) {
+  RoundSession session;
+  FakeRoundServer& server = session.server;
+  session.load_and_finish(1);
+  server.lose_server();
+  EXPECT(!mech3::dedicated_round_take_return());
+  server.take_as_newcomer();
+  EXPECT(mech3::dedicated_round_take_return() && !znet::session().session_lost);
+  EXPECT(mech3::dedicated_round_poll_lobby() == nullptr);
+  EXPECT(mech3::dedicated_round_lobby_line() ==
+         "That round is over. Waiting for the next one.");
+  // A restarted server's first round is not the one this client has left.
+  session.load_and_finish(1);
+  EXPECT(server.answers.size() == 2 && !mech3::dedicated_round_take_return());
+  server.end(DedicatedRoundEnd::kOperator);
+  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended by the server.");
+}
+
+TEST(dedicated_round_refused_way_back_says_why) {
+  std::vector<std::string> texts = {mech3::dedicated_round_lost_text()};
+  for (const znet::RefusalReason reason :
+       {znet::RefusalReason::kFull, znet::RefusalReason::kDuplicateName,
+        znet::RefusalReason::kLocked}) {
+    RoundSession session;
+    session.load_and_finish(1);
+    session.server.lose_server();
+    EXPECT(!mech3::dedicated_round_take_return());
+    session.server.way_back = znet::DedicatedReturnState::kRefused;
+    session.server.refusal = reason;
+    EXPECT(mech3::dedicated_round_take_return() && znet::session().session_lost);
+    texts.push_back(mech3::dedicated_round_lost_text());
+    for (size_t i = 0; i + 1 < texts.size(); ++i) EXPECT(texts[i] != texts.back());
+  }
+}
+
+TEST(dedicated_round_key_file_outlives_the_game_but_not_the_round) {
+  const auto stored = [] { return mech3::load_dedicated_return_key("test"); };
+  const znet::DedicatedReturnKey none = {};
+  RoundSession session;
+  FakeRoundServer& server = session.server;
+  session.load_and_finish(1);
+  const znet::DedicatedReturnKey key = server.status.load.return_key;
+  EXPECT(key != none && stored() == key);
+  EXPECT(mech3::load_dedicated_return_key("other server") == none);
+  mech3::delete_dedicated_return_key("other server");
+  EXPECT(stored() == key);
+
+  // Lost, or stopped without a word: still there.
+  server.lose_server();
+  mech3::dedicated_round_forget();
+  EXPECT(stored() == key);
+
+  // Over, seen from the arena or from the lobby.
+  session.join();
+  server.availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
+  session.load_and_finish(2);
+  EXPECT(stored() == server.status.load.return_key);
+  server.end(DedicatedRoundEnd::kOperator);
+  EXPECT(mech3::dedicated_round_take_return() && stored() == none);
+  session.load_and_finish(3);
+  EXPECT(stored() != none);
+  server.end(DedicatedRoundEnd::kOperator);
+  EXPECT(mech3::dedicated_round_poll_lobby() == nullptr && stored() == none);
+
+  // The player leaves.
+  session.load_and_finish(4);
+  mech3::dedicated_round_leave();
+  EXPECT(stored() == none);
+
+  // Half a file, or something else, is no key.
+  mech3::save_dedicated_return_key("test", key);
+  const std::string path = zutl::write_path("dedicated-return-key.txt");
+  std::ofstream(path, std::ios::trunc) << "test\nab12";
+  EXPECT(stored() == none);
+  std::ofstream(path, std::ios::trunc) << "test\n" << std::string(32, 'x') << '\n';
+  EXPECT(stored() == none);
 }
 
 TEST(dedicated_round_end_texts_differ) {
