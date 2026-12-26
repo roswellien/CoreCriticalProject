@@ -330,6 +330,11 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
   return result;
 }
 
+void interrupt_held_spawn(std::thread::native_handle_type /*spawning_thread*/) {
+  // Nothing to do: fork() returns at once, and only the child waits in execv(),
+  // where SIGKILL still ends it.
+}
+
 bool read_child_reply_nonblocking(PlatformChild* child, uint8_t* buffer, size_t max_bytes,
                                   size_t* bytes_read, bool* eof) {
   if (bytes_read != nullptr) *bytes_read = 0;
