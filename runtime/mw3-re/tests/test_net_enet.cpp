@@ -2298,6 +2298,11 @@ TEST(net_enet_dedicated_client_restarted_on_its_port_gets_its_place) {
   Machine server(round_host_options());
   EXPECT(server.t->host_dedicated(round_desc()));
   auto crashing = std::make_unique<RawPeer>();
+  // On Linux, ENet numbers its connections from the clock's seconds and the
+  // host's place in memory. Both can be the same for the two games of this one
+  // process, and the server ignores a second connection with the same number.
+  // Two real games are two processes, so here the first gets its own numbers.
+  crashing->host->randomSeed ^= 0x5a5a5a5au;
   const uint32_t pilot_id = admit_raw_pilot(&server, crashing.get(), 3);
   Machine other(round_client_options(&server));
   EXPECT(other.t->join(at(*server.t)));
