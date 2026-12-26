@@ -15,7 +15,8 @@ void save_dedicated_return_key(const std::string& server_address,
                                const znet::DedicatedReturnKey& key);
 // The key for this server, all zeros when there is none.
 znet::DedicatedReturnKey load_dedicated_return_key(const std::string& server_address);
-// Leaves another server's key alone.
-void delete_dedicated_return_key(const std::string& server_address);
+// Leaves any other key alone: a second game may use the same folder.
+void delete_dedicated_return_key(const std::string& server_address,
+                                 const znet::DedicatedReturnKey& key);
 
 }  // namespace mech3

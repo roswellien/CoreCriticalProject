@@ -2256,7 +2256,8 @@ TEST(net_enet_dedicated_client_returns_to_its_round_without_waiting) {
   // The loss was told once; the failed attempts are not told at all.
   EXPECT(round.client->got.size() == 1 && round.client->has_event(znet::kSysSessionLost, 0));
   EXPECT(round.run(milliseconds(5000), true) == ReturnState::kReturned);
-  EXPECT(round.longest_call < milliseconds(100));
+  // A blocking join waits for up to 5 s, and ENet's reset for 250 ms.
+  EXPECT(round.longest_call < milliseconds(200));
 
   EXPECT(client.local_player_id() == round.client_id);
   EXPECT(client.session_mode() == znet::SessionMode::kDedicatedServer);
@@ -2272,6 +2273,22 @@ TEST(net_enet_dedicated_client_returns_to_its_round_without_waiting) {
   round.lose_connection();
   EXPECT(client.start_return(round.ticket));
   EXPECT(round.run(milliseconds(5000), true) == ReturnState::kReturned);
+}
+
+// Two games of one player hold the same key, for example because they share a
+// folder. The later one gets the place, and the earlier one must not take it back.
+TEST(net_enet_dedicated_client_does_not_fight_over_its_place) {
+  ReturningClient round;
+  Machine second_game(ReturningClient::client_options(&round.server));
+  EXPECT(second_game.t->rejoin(round.address, round.ticket.key));
+  EXPECT(second_game.t->create_player("Alpha", "Alpha") == round.client_id);
+  round.client->got.clear();
+  EXPECT(pump({&round.server, round.client.get(), &second_game}, [&] {
+    return round.client->has_event(znet::kSysSessionLost, 0);
+  }));
+  EXPECT(round.client->t->last_refusal() == znet::RefusalReason::kPlaceTakenOver);
+  EXPECT(!round.client->t->start_return(round.ticket));
+  EXPECT(second_game.t->local_player_id() == round.client_id);
 }
 
 TEST(net_enet_dedicated_client_is_a_newcomer_after_its_round) {

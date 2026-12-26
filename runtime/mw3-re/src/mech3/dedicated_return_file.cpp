@@ -70,10 +70,12 @@ znet::DedicatedReturnKey load_dedicated_return_key(const std::string& server_add
   return is_for_server ? stored.key : znet::DedicatedReturnKey{};
 }
 
-void delete_dedicated_return_key(const std::string& server_address) {
-  const bool is_for_server =
-      !server_address.empty() && read_stored_key().server_address == server_address;
-  if (!is_for_server) return;
+void delete_dedicated_return_key(const std::string& server_address,
+                                 const znet::DedicatedReturnKey& key) {
+  const StoredKey stored = read_stored_key();
+  const bool is_this_key = !server_address.empty() && stored.server_address == server_address &&
+                           stored.key == key;
+  if (!is_this_key) return;
   std::error_code ignored;
   std::filesystem::remove(key_path(), ignored);
 }

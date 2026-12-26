@@ -78,6 +78,7 @@ void show_join_refusal(Engine& e, znet::RefusalReason reason) {
       break;
     case znet::RefusalReason::kNone:
     case znet::RefusalReason::kDuplicateName:
+    case znet::RefusalReason::kPlaceTakenOver:
       break;
   }
   e.message_box_plain(0x30, 0x2a8, text);

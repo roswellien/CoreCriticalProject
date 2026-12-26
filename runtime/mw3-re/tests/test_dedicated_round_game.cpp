@@ -377,7 +377,7 @@ TEST(dedicated_round_game_stays_in_the_arena_and_comes_back) {
     EXPECT(game.engine->loads == 1 && game.engine->cleanups == 0);
     server.lose_server();
   });
-  game.then("lost again", game.briefing_says(kLostLine), [&] { server.take_as_newcomer(); });
+  game.then("lost again", game.briefing_says(kLostLine), [&] { server.take_as_newcomer(2); });
   // The round is over, but the server is there: its lobby, without a message box.
   const char* const over = "That round is over. Waiting for the next one.";
   game.then("lobby again", game.lobby_says(over), [&] { server.begin(1); });

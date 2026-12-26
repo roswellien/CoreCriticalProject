@@ -94,13 +94,16 @@ void remember_return_ticket(const znet::DedicatedRoundLoad& load) {
   save_dedicated_return_key(ticket.address, ticket.key);
 }
 
+void give_up_return_ticket() {
+  delete_dedicated_return_key(g_round.return_ticket.address, g_round.return_ticket.key);
+  g_round.return_ticket = znet::DedicatedReturnTicket{};
+}
+
 // A round that is over cannot be returned to.
 void delete_key_of_ended_round(const znet::DedicatedRoundStatus& status) {
   const bool has_ended = status.phase == DedicatedRoundPhase::kEnded;
   const bool has_key = g_round.return_ticket.key != znet::DedicatedReturnKey{};
-  if (!has_ended || !has_key) return;
-  delete_dedicated_return_key(g_round.return_ticket.address);
-  g_round.return_ticket = znet::DedicatedReturnTicket{};
+  if (has_ended && has_key) give_up_return_ticket();
 }
 
 void print_round_line(const char* what) {
@@ -128,8 +131,7 @@ bool continue_returning() {
       return false;
     case znet::DedicatedReturnState::kNewcomer: {
       print_round_line("over when the connection came back");
-      delete_dedicated_return_key(g_round.return_ticket.address);
-      g_round.return_ticket = znet::DedicatedReturnTicket{};
+      give_up_return_ticket();
       const bool leaves = leave_arena();
       // The server may already have a new round, with the old one's number.
       g_round.started_generation = 0;
@@ -141,7 +143,9 @@ bool continue_returning() {
       g_round.return_refusal = znet::last_refusal();
       return leave_arena();
     case znet::DedicatedReturnState::kNone:
-      break;
+      // Back, and lost again before this look. The next one starts anew.
+      g_round.step = Step::kWaiting;
+      return false;
   }
   return leave_arena();
 }
@@ -185,7 +189,7 @@ const char* round_end_text(znet::DedicatedRoundEnd reason) {
 void dedicated_round_forget() { g_round = ClientRound{}; }
 
 void dedicated_round_leave() {
-  delete_dedicated_return_key(znet::session().joined_address);
+  give_up_return_ticket();
   dedicated_round_forget();
 }
 
@@ -288,10 +292,16 @@ bool dedicated_round_take_return() {
   // The network forgets the round as soon as the connection is gone, a moment
   // before the session is told.
   const bool is_lost = is_connection_lost() || status.phase == DedicatedRoundPhase::kNone;
-  if (g_round.has_loaded && is_lost && znet::start_dedicated_return(g_round.return_ticket)) {
-    g_round.step = Step::kReturning;
-    print_round_line("connection lost, staying in the arena");
-    return false;
+  if (g_round.has_loaded && is_lost) {
+    if (znet::start_dedicated_return(g_round.return_ticket)) {
+      g_round.step = Step::kReturning;
+      print_round_line("connection lost, staying in the arena");
+      return false;
+    }
+    if (znet::last_refusal() == znet::RefusalReason::kPlaceTakenOver) {
+      print_round_line("another game took over this place");
+      g_round.return_refusal = znet::RefusalReason::kPlaceTakenOver;
+    }
   }
   const bool is_current_round = status.load.generation == g_round.started_generation;
   const bool is_round_open = status.phase == DedicatedRoundPhase::kLoading ||
@@ -316,6 +326,8 @@ const char* dedicated_round_lost_text() {
       return "Your place in the round was given to another pilot.";
     case znet::RefusalReason::kDuplicateName:
       return "Another pilot uses your name now. Join again with another name.";
+    case znet::RefusalReason::kPlaceTakenOver:
+      return "Another copy of the game took over your place in the round.";
     default:
       return "The server did not let you back into the round.";
   }

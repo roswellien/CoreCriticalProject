@@ -236,7 +236,33 @@ TEST(dedicated_round_lost_before_the_session_is_told) {
   znet::session().session_lost = false;
   EXPECT(!mech3::dedicated_round_take_return());
   EXPECT(session.server.way_back == znet::DedicatedReturnState::kTrying);
+}
 
+TEST(dedicated_round_lost_again_before_the_next_look) {
+  // The network got the client back and lost it again between two frames.
+  RoundSession session;
+  FakeRoundServer& server = session.server;
+  session.load_and_finish(1);
+  server.lose_server();
+  EXPECT(!mech3::dedicated_round_take_return());
+  server.way_back = znet::DedicatedReturnState::kNone;
+  EXPECT(!mech3::dedicated_round_take_return() && !mech3::dedicated_round_take_return());
+  EXPECT(server.way_back == znet::DedicatedReturnState::kTrying);
+}
+
+TEST(dedicated_round_taken_over_leaves_and_says_why) {
+  RoundSession session;
+  FakeRoundServer& server = session.server;
+  session.load_and_finish(1);
+  server.can_return = false;
+  server.refusal = znet::RefusalReason::kPlaceTakenOver;
+  server.lose_server();
+  EXPECT(mech3::dedicated_round_take_return());
+  EXPECT(std::string(mech3::dedicated_round_lost_text()) ==
+         "Another copy of the game took over your place in the round.");
+  // The key is the other copy's now.
+  mech3::dedicated_round_forget();
+  EXPECT(mech3::load_dedicated_return_key("test") != znet::DedicatedReturnKey{});
 }
 
 TEST(dedicated_round_lost_during_the_load) {
@@ -257,8 +283,9 @@ TEST(dedicated_round_over_when_the_connection_is_back) {
   session.load_and_finish(1);
   server.lose_server();
   EXPECT(!mech3::dedicated_round_take_return());
-  server.take_as_newcomer();
+  server.take_as_newcomer(3);
   EXPECT(mech3::dedicated_round_take_return() && !znet::session().session_lost);
+  EXPECT(znet::local_id() == 3);
   EXPECT(mech3::dedicated_round_poll_lobby() == nullptr);
   EXPECT(mech3::dedicated_round_lobby_line() ==
          "That round is over. Waiting for the next one.");
@@ -295,8 +322,16 @@ TEST(dedicated_round_key_file_outlives_the_game_but_not_the_round) {
   const znet::DedicatedReturnKey key = server.status.load.return_key;
   EXPECT(key != none && stored() == key);
   EXPECT(mech3::load_dedicated_return_key("other server") == none);
-  mech3::delete_dedicated_return_key("other server");
+  mech3::delete_dedicated_return_key("other server", key);
   EXPECT(stored() == key);
+
+  // A second game in the same folder has saved its own key. It keeps that one
+  // when the first game's player leaves.
+  const znet::DedicatedReturnKey second_key = {0x22};
+  mech3::save_dedicated_return_key("test", second_key);
+  mech3::dedicated_round_leave();
+  EXPECT(stored() == second_key);
+  session.load_and_finish(1);
 
   // Lost, or stopped without a word: still there.
   server.lose_server();

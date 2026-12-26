@@ -226,7 +226,11 @@ bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcom
 
 bool start_dedicated_return(const DedicatedReturnTicket& ticket) {
   Session& s = session();
-  if (!is_dedicated_session() || !s.transport || !s.transport->start_return(ticket)) return false;
+  if (!is_dedicated_session() || !s.transport) return false;
+  if (!s.transport->start_return(ticket)) {
+    s.last_refusal = s.transport->last_refusal();
+    return false;
+  }
   // The transport knows of the loss before its event has been handled.
   s.session_lost = true;
   return true;

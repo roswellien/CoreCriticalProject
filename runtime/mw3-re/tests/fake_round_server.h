@@ -23,6 +23,7 @@ struct FakeRoundServer : znet::Transport {
   znet::DedicatedReturnTicket ticket;     // what the client asked with
   znet::DedicatedReturnKey joined_with{};  // the key of the last join, if any
   znet::RefusalReason refusal = znet::RefusalReason::kNone;
+  uint32_t client_id = 2;
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
     status = znet::DedicatedRoundStatus{};
@@ -47,8 +48,9 @@ struct FakeRoundServer : znet::Transport {
     availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
     way_back = znet::DedicatedReturnState::kReturned;
   }
-  // The same, but the client is not part of any round.
-  void take_as_newcomer() {
+  // The same, but the client is a new pilot and not part of any round.
+  void take_as_newcomer(uint32_t new_client_id) {
+    client_id = new_client_id;
     status = znet::DedicatedRoundStatus{};
     availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
     way_back = znet::DedicatedReturnState::kNewcomer;
@@ -70,7 +72,7 @@ struct FakeRoundServer : znet::Transport {
     return true;
   }
   znet::DedicatedReturnState return_state() const override { return way_back; }
-  uint32_t local_player_id() const override { return 2; }
+  uint32_t local_player_id() const override { return client_id; }
   znet::RefusalReason last_refusal() const override { return refusal; }
   uint32_t create_player(const std::string&, const std::string&) override { return 2; }
   void close() override {}

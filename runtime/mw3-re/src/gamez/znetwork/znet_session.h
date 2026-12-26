@@ -106,6 +106,8 @@ enum class RefusalReason : uint8_t {
   kTimeout = 8,
   kDisconnected = 9,
   kRejected = 10,
+  // Never sent as a refusal: another client showed this one's return key.
+  kPlaceTakenOver = 11,
 };
 
 // Post-admission dedicated match availability reason (wire values 1..3; 0 = unknown/legacy).

@@ -56,6 +56,9 @@ constexpr uint32_t kRoundEnetTimeoutMs = 75000;
 // ENet's word with a disconnect. A client that closes its session says that
 // the player left; 0 stands for every other end of a connection.
 constexpr uint32_t kPlayerQuit = 1;
+// The server's word to a client whose place another one took with the same
+// return key. Without it, both would keep taking the place from each other.
+constexpr uint32_t kPlaceTakenOver = 2;
 // The server sends the load right after it has agreed to rounds, or never.
 constexpr uint32_t kReturnLoadWaitMs = 3000;
 constexpr uint32_t kProtocol = 2;  // 2: the search's answer carries the user words
@@ -1250,7 +1253,7 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
     if (res.replaced_peer != nullptr) {
       ENetPeer* old_peer = static_cast<ENetPeer*>(res.replaced_peer);
       forget_connection(old_peer, res.member.id);
-      enet_peer_disconnect_now(old_peer, 0);
+      enet_peer_disconnect_now(old_peer, kPlaceTakenOver);
       player_gone(res.member.id);
     }
     Writer id_frame;
@@ -1775,8 +1778,11 @@ void EnetTransport::Impl::on_disconnect(ENetPeer* p, uint32_t data) {
       return;
     }
     way_back = WayBack{};
-    lost_running_round = rounds.status.phase == znet::DedicatedRoundPhase::kLoading ||
-                         rounds.status.phase == znet::DedicatedRoundPhase::kActive;
+    const bool is_taken_over = data == kPlaceTakenOver;
+    if (is_taken_over) last_refusal = znet::RefusalReason::kPlaceTakenOver;
+    const bool had_running_round = rounds.status.phase == znet::DedicatedRoundPhase::kLoading ||
+                                   rounds.status.phase == znet::DedicatedRoundPhase::kActive;
+    lost_running_round = had_running_round && !is_taken_over;
     if (!local_id) {
       // The server can disappear between welcome and registration.
       const bool notify = opened;
