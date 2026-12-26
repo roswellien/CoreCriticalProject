@@ -12,6 +12,7 @@ layout(set = 1, binding = 0, std140) uniform TemporalObjectUniform {
     vec4 prevWorld1;
     vec4 prevWorld2;
     uvec4 skin; // x = currBoneOffset, y = geomWordOffset, z = skinned, w = prevBoneOffset
+    uvec4 meta; // x = pomObjectId (0 = non-POM, >=2 = per-frame POM object ID)
 } obj;
 
 layout(set = 1, binding = 1, std430) readonly buffer SkinGeometry { uint geometryWords[]; };
@@ -31,6 +32,7 @@ layout(location = 5) flat out vec4 specularFlat;
 layout(location = 11) out vec4 radialEye;
 layout(location = 12) out vec3 radialScreen;
 layout(location = 13) out vec3 prevWorldPos;
+layout(location = 14) flat out uint temporalObjectId;
 
 layout(push_constant) uniform ModelPush {
     vec4 target;
@@ -72,4 +74,5 @@ void main() {
     specularSmooth = specularFlat = vec4(0.0, 0.0, 0.0, 1.0);
     vec4 pPrev = vec4(prevLocal, 1.0);
     prevWorldPos = vec3(dot(obj.prevWorld0, pPrev), dot(obj.prevWorld1, pPrev), dot(obj.prevWorld2, pPrev));
+    temporalObjectId = obj.meta.x;
 }

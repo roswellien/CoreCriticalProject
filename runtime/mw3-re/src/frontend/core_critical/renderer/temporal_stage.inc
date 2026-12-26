@@ -33,8 +33,20 @@ struct TemporalObjectUniform {
   std::array<float, 4> prev_world1{};
   std::array<float, 4> prev_world2{};
   std::array<std::uint32_t, 4> skin{}; // currBoneOffset, geomWordOffset, skinned, prevBoneOffset
+  std::array<std::uint32_t, 4> meta{}; // x = pomObjectId (0 = non-POM, >=2 = per-frame POM ID)
 };
-static_assert(sizeof(TemporalObjectUniform) == 64);
+static_assert(sizeof(TemporalObjectUniform) == 80);
+
+static constexpr std::uint32_t kMaxTemporalPomObjectId = 1u << 24;
+
+struct TemporalPomRegistry {
+  std::vector<mw34::temporal::ModelObjectKey> keys;
+  std::map<mw34::temporal::ModelObjectKey, std::uint32_t> key_to_id;
+  void clear() noexcept {
+    keys.clear();
+    key_to_id.clear();
+  }
+};
 
 struct TemporalObjectPrep {
   std::vector<std::uint8_t> owner_mode; // 0 = none, 3 = main object (64), 4 = zoom object (192)
@@ -56,6 +68,9 @@ VkDescriptorPool temporal_motion_pool_{};
 VkDescriptorSet temporal_motion_set_{};
 Buffer temporal_motion_ubo_{};
 Buffer temporal_depth_transfer_{};
+Buffer temporal_pom_validity_ssbo_{};
+VkDeviceSize temporal_pom_validity_max_range_{0};
+std::unique_ptr<TemporalPomRegistry> temporal_pom_registry_;
 
 Image temporal_depth_{};
 Image temporal_owner_mask_{};
@@ -82,6 +97,31 @@ bool temporal_dump_diagnostics_enabled() const noexcept {
 void reset_temporal_frame_diagnostics() noexcept {
   if (temporal_frame_diag_)
     temporal_frame_diag_->reset();
+}
+
+void reset_temporal_pom_registry() noexcept {
+  if (temporal_pom_registry_)
+    temporal_pom_registry_->clear();
+}
+
+// Assigns a per-frame exact-float POM object ID in [2, kMaxTemporalPomObjectId],
+// or returns 0u if the exact-float ID space or GPU storage range is exhausted.
+std::uint32_t register_temporal_pom_key(const mw34::temporal::ModelObjectKey &key) {
+  if (!temporal_pom_registry_)
+    temporal_pom_registry_ = std::make_unique<TemporalPomRegistry>();
+  auto &reg = *temporal_pom_registry_;
+  const auto it = reg.key_to_id.find(key);
+  if (it != reg.key_to_id.end())
+    return it->second;
+  const std::uint64_t next_id = 2ULL + reg.keys.size();
+  const std::uint64_t needed_bytes = (reg.keys.size() + 1ULL) * sizeof(std::uint32_t);
+  if (next_id > kMaxTemporalPomObjectId ||
+      (temporal_pom_validity_max_range_ && needed_bytes > temporal_pom_validity_max_range_))
+    return 0u;
+  const auto id = std::uint32_t(next_id);
+  reg.keys.push_back(key);
+  reg.key_to_id.emplace(key, id);
+  return id;
 }
 
 VkExtent2D internal_world_extent() const noexcept {
@@ -256,10 +296,12 @@ void init_temporal() {
               "temporal object mask fragment shader");
       }
     }
+    VkPhysicalDeviceProperties temporal_props{};
+    f.vkGetPhysicalDeviceProperties(gpu, &temporal_props);
+    temporal_pom_validity_max_range_ = temporal_props.limits.maxStorageBufferRange;
     if (use_native_geometry) {
-      VkPhysicalDeviceProperties props{};
-      f.vkGetPhysicalDeviceProperties(gpu, &props);
-      const VkDeviceSize align = std::max<VkDeviceSize>(1, props.limits.minUniformBufferOffsetAlignment);
+      const VkDeviceSize align =
+          std::max<VkDeviceSize>(1, temporal_props.limits.minUniformBufferOffsetAlignment);
       temporal_object_stride_ =
           ((sizeof(TemporalObjectUniform) + align - 1) / align) * align;
 
@@ -333,7 +375,7 @@ void init_temporal() {
             "temporal mask render pass");
     }
     {
-      const std::array<VkDescriptorSetLayoutBinding, 7> bindings{{
+      const std::array<VkDescriptorSetLayoutBinding, 8> bindings{{
           {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -341,6 +383,7 @@ void init_temporal() {
           {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       }};
       VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
       sl.bindingCount = unsigned(bindings.size());
@@ -371,10 +414,11 @@ void init_temporal() {
       f.vkDestroyShaderModule(device, comp, nullptr);
       check(r, "temporal motion compute pipeline");
 
-      const std::array<VkDescriptorPoolSize, 3> pool_sizes{{
+      const std::array<VkDescriptorPoolSize, 4> pool_sizes{{
           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
       }};
       VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
       pi.maxSets = 1;
@@ -417,6 +461,7 @@ void destroy_temporal_targets() noexcept {
   temporal_depth_captured_this_frame_ = false;
   temporal_mask_initialized_this_frame_ = false;
   model_history.clear();
+  reset_temporal_pom_registry();
 }
 
 void destroy_temporal() noexcept {
@@ -424,6 +469,9 @@ void destroy_temporal() noexcept {
     return;
   destroy_temporal_targets();
   destroy_buffer(temporal_motion_ubo_);
+  destroy_buffer(temporal_pom_validity_ssbo_);
+  temporal_pom_registry_.reset();
+  temporal_pom_validity_max_range_ = 0;
   destroy_buffer(temporal_object_ubo_);
   destroy_buffer(temporal_prev_skin_buffer_);
   if (temporal_object_pool_)
@@ -522,6 +570,12 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
           "temporal mask framebuffer");
     ensure(temporal_motion_ubo_, sizeof(mw34::temporal::TemporalMotionUniform),
            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    ensure(temporal_pom_validity_ssbo_, sizeof(std::uint32_t),
+           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    {
+      const std::uint32_t zero_valid = 0u;
+      std::memcpy(temporal_pom_validity_ssbo_.mapped, &zero_valid, sizeof(zero_valid));
+    }
     const VkSampler nearest_clamp = sampler((3U << 4) | (3U << 8));
     const VkDescriptorImageInfo depth_info{nearest_clamp, temporal_depth_.view,
                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -537,8 +591,10 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
                                               VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorBufferInfo ubo_info{temporal_motion_ubo_.buffer, 0,
                                           sizeof(mw34::temporal::TemporalMotionUniform)};
-    std::array<VkWriteDescriptorSet, 7> writes{};
-    for (unsigned b = 0; b < 7; ++b) {
+    const VkDescriptorBufferInfo pom_valid_info{temporal_pom_validity_ssbo_.buffer, 0,
+                                                temporal_pom_validity_ssbo_.size};
+    std::array<VkWriteDescriptorSet, 8> writes{};
+    for (unsigned b = 0; b < 8; ++b) {
       writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[b].dstSet = temporal_motion_set_;
       writes[b].dstBinding = b;
@@ -558,6 +614,8 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
     writes[5].pImageInfo = &owner_depth_info;
     writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[6].pImageInfo = &prev_pos_info;
+    writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[7].pBufferInfo = &pom_valid_info;
     f.vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
     temporal_extent_ = {w, h};
     temporal_motion_descriptor_valid_ = true;
@@ -787,7 +845,8 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
         (d.producer_view.purpose != ::platform::ProducerPurpose::MainWorld &&
          d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom))
       return Reason::wrong_view;
-    if (d.height_binding)
+    if (d.height_binding &&
+        (!d.model || !d.model->gpu_vertices || d.model->skin || d.static_scenery))
       return Reason::height;
     if (d.detail_role)
       return Reason::cycling;
@@ -875,9 +934,16 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
       record_diag(at, d, mw34::temporal::TemporalKeyReason::wrong_view);
       continue;
     }
+    // Current production POM (sun_scene.frag / parallax_material.glsl) only
+    // modifies UV sampling and never writes gl_FragDepth, so rigid POM shares
+    // exact geometric depth and prevModel * inverse(currModel) * currWorld
+    // motion. Skinned POM remains rejected here (P3b) even if manually tagged
+    // with temporal_identity. Any future true fragment-depth displacement must
+    // not be admitted without matching depth/ownership reconstruction.
     if (!d.key.zenable || !d.key.zwrite || d.key.blend || d.depth_only || d.native_sky ||
-        d.sky == 1 || d.sky == 2 || d.height_binding || d.wet_pass || d.canopy_glass ||
-        d.effects_color || d.detail_role || d.geometry_debug_normals || !d.producer_view.present) {
+        d.sky == 1 || d.sky == 2 || (d.height_binding && d.model->skin) || d.wet_pass ||
+        d.canopy_glass || d.effects_color || d.detail_role || d.geometry_debug_normals ||
+        !d.producer_view.present) {
       record_diag(at, d, infer_draw_gate_reason(d));
       continue;
     }
@@ -922,12 +988,22 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
       continue;
     }
 
+    std::uint32_t pom_id = 0u;
+    if (d.height_binding) {
+      pom_id = register_temporal_pom_key(key);
+      if (pom_id == 0u) {
+        record_diag(at, d, mw34::temporal::TemporalKeyReason::ambiguous);
+        continue;
+      }
+    }
+
     auto &u = uniforms[at];
     for (unsigned i = 0; i < 4; ++i) {
       u.prev_world0[i] = prev->world[i];
       u.prev_world1[i] = prev->world[4 + i];
       u.prev_world2[i] = prev->world[8 + i];
     }
+    u.meta = {pom_id, 0u, 0u, 0u};
     if (!curr_bones.empty()) {
       if (prev_skin_bones.size() > UINT32_MAX - prev->bones.size()) {
         record_diag(at, d, mw34::temporal::TemporalKeyReason::no_previous_pose);
@@ -1165,15 +1241,15 @@ void record_temporal_mask_pass(const Scene &s,
     const unsigned owner_mode = object_motion ? object_mode : temporal_owner_mode_for_draw(d);
     const VkPipelineLayout layout =
         object_motion ? temporal_object_layout_ : ((model || lit) ? modelLayout : pipelineLayout);
-    auto mask_key = d.key;
-    if (d.height_binding) {
-      // POM can move fragment depth across a static foreground, including an
-      // equal-depth tie. Its geometric depth cannot prove occlusion: invalidate
-      // the projected footprint without changing the ownership depth buffer.
-      mask_key.zenable = mask_key.zwrite = 0;
-    }
+    // Current production POM (sun_scene.frag / parallax_material.glsl) only
+    // displaces UVs and never writes gl_FragDepth, so all current POM draws
+    // (supported rigid and unsupported alike) use their actual geometric depth
+    // test and writes. Visible unsupported POM writes owner_mode=0 (invalid);
+    // occluded POM fails depth test and leaves foreground ownership intact.
+    // Final exact D32 depth equality in temporal_motion.comp still guards
+    // against any future fragment-depth displacement.
     const VkPipeline mask_pipe = temporal_mask_pipeline(
-        mask_key, model, d.model && d.model->world, lit, d.model && d.model->gpu_vertices,
+        d.key, model, d.model && d.model->world, lit, d.model && d.model->gpu_vertices,
         (d.push.mode[3] & 0x80000000U) != 0, owner_mode);
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
@@ -1370,8 +1446,39 @@ void dispatch_temporal_motion() {
         temporal_frame_poisoned_ ? mw34::temporal::Reset::external_write
                                  : mw34::temporal::Reset::missing);
 
+  std::uint32_t pom_id_count = 0u;
+  if (temporal_pom_registry_ && !temporal_pom_registry_->keys.empty())
+    pom_id_count = std::uint32_t(temporal_pom_registry_->keys.size());
+  {
+    const VkDeviceSize needed_bytes = std::max<VkDeviceSize>(
+        sizeof(std::uint32_t), VkDeviceSize(pom_id_count) * sizeof(std::uint32_t));
+    const VkBuffer prev_buf = temporal_pom_validity_ssbo_.buffer;
+    const VkDeviceSize prev_size = temporal_pom_validity_ssbo_.size;
+    ensure(temporal_pom_validity_ssbo_, needed_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    if (temporal_pom_validity_ssbo_.buffer != prev_buf ||
+        temporal_pom_validity_ssbo_.size != prev_size) {
+      const VkDescriptorBufferInfo pom_valid_info{temporal_pom_validity_ssbo_.buffer, 0,
+                                                  temporal_pom_validity_ssbo_.size};
+      VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      wr.dstSet = temporal_motion_set_;
+      wr.dstBinding = 7;
+      wr.descriptorCount = 1;
+      wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      wr.pBufferInfo = &pom_valid_info;
+      f.vkUpdateDescriptorSets(device, 1, &wr, 0, nullptr);
+    }
+    auto *dst = static_cast<std::uint32_t *>(temporal_pom_validity_ssbo_.mapped);
+    if (pom_id_count == 0u) {
+      dst[0] = 0u;
+    } else {
+      const auto &keys = temporal_pom_registry_->keys;
+      for (std::uint32_t i = 0; i < pom_id_count; ++i)
+        dst[i] = model_history.pending_unambiguous(keys[i]) ? 1u : 0u;
+    }
+  }
+
   mw34::temporal::TemporalMotionUniform ubo{};
-  ubo.extent = {internal.width, internal.height, 0u, 0u};
+  ubo.extent = {internal.width, internal.height, pom_id_count, 0u};
   for (const auto &[view, pair] : camera_history.pairs()) {
     if (view.role < 2u && pair.valid())
       ubo.views[view.role] =

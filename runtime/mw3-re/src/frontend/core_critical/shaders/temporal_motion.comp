@@ -11,7 +11,9 @@
 //   192/255 = WorldZoom moving GPU model (role 1, object prevWorldTex),
 //         0 = invalid.
 // - prevWorldTex: RGBA32_SFLOAT perspective-interpolated previous world
-//   position (xyz) and validity (w = 1.0) for winning moving GPU models.
+//   position (xyz) and validity/tag (w = 1.0 for non-POM moving GPU models,
+//   w >= 2.0 exact integer float per-frame POM object ID validated via
+//   TemporalPomValidity binding 7) for winning moving GPU models.
 // - motionOut: RG32_SFLOAT, previous - current unjittered pixel coordinates in
 //   internal pixel units (X right, Y down).
 // - validityOut: R8_UNORM, 1.0 valid static or moving GPU model with valid
@@ -24,6 +26,9 @@ layout(set = 0, binding = 2, rg32f) writeonly uniform image2D motionOut;
 layout(set = 0, binding = 3, r8) writeonly uniform image2D validityOut;
 layout(set = 0, binding = 5) uniform sampler2D ownerDepthTex;
 layout(set = 0, binding = 6) uniform sampler2D prevWorldTex;
+layout(set = 0, binding = 7, std430) readonly buffer TemporalPomValidity {
+    uint pomValid[];
+};
 
 struct ViewMotion {
     vec4 currToPrev0;
@@ -39,7 +44,7 @@ struct ViewMotion {
 };
 
 layout(set = 0, binding = 4, std140) uniform TemporalMotionUniform {
-    uvec4 extent; // width, height, 0, 0
+    uvec4 extent; // width, height, pom_id_count, 0
     ViewMotion views[2];
 } u;
 
@@ -104,7 +109,19 @@ void main() {
     vec3 cPrev;
     if (isObject) {
         vec4 prevW = texelFetch(prevWorldTex, p, 0);
-        if (!(prevW.w > 0.5) || any(isnan(prevW.xyz)) || any(isinf(prevW.xyz))) {
+        if (any(isnan(prevW)) || any(isinf(prevW))) {
+            writeInvalid(p);
+            return;
+        }
+        if (prevW.w == 1.0) {
+            // Non-POM moving GPU model: unchanged.
+        } else if (prevW.w >= 2.0 && prevW.w <= 16777216.0 && floor(prevW.w) == prevW.w) {
+            uint idx = uint(prevW.w) - 2u;
+            if (idx >= u.extent.z || pomValid[idx] == 0u) {
+                writeInvalid(p);
+                return;
+            }
+        } else {
             writeInvalid(p);
             return;
         }

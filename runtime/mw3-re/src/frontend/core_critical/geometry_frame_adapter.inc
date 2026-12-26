@@ -200,7 +200,12 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
         !geometry_debug_ && producer_view_.present &&
         (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
          producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom);
-    if (bridge_config_.temporal_inputs && !draw.static_scenery && !draw.height_binding &&
+    // Current production POM (sun_scene.frag / parallax_material.glsl) only
+    // displaces UVs and never writes gl_FragDepth, so rigid native POM shares
+    // exact geometric depth and vertex-interpolated object motion. Static POM
+    // stays excluded from static camera-only above and may receive honest
+    // object identity here when available.
+    if (bridge_config_.temporal_inputs && !draw.static_scenery &&
         !geometry_debug_ && context.temporal.valid && producer_view_.present &&
         (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
          producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
@@ -257,8 +262,6 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
         diag.producer_reason = mw34::temporal::TemporalKeyReason::static_scenery;
       } else if (draw.model && draw.model->temporal_identity) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
-      } else if (draw.height_binding) {
-        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
       } else if (geometry_debug_) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
       } else if (!producer_view_.present ||

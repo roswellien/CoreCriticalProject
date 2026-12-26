@@ -10,6 +10,7 @@ layout(constant_id = 0) const float kOwnerValue = 0.0;
 layout(location=11) in vec4 radialEye;
 #ifdef MW34_TEMPORAL_OBJECT
 layout(location=13) in vec3 prevWorldPos;
+layout(location=14) flat in uint temporalObjectId;
 #endif
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
@@ -81,7 +82,7 @@ void main() {
     }
     outOwner = kOwnerValue;
 #ifdef MW34_TEMPORAL_OBJECT
-    outPrevPos = vec4(prevWorldPos, 1.0);
+    outPrevPos = vec4(prevWorldPos, temporalObjectId >= 2u ? float(temporalObjectId) : 1.0);
 #else
     outPrevPos = vec4(0.0);
 #endif

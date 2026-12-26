@@ -177,6 +177,16 @@ public:
       return match;
   }
 
+  // Readonly query of the current drawn frame's pending state (never mutates
+  // history or invents a pose). Returns true iff `key` was observed in this
+  // drawn frame and has not been marked ambiguous.
+  bool pending_unambiguous(const ModelObjectKey &key) const noexcept {
+    if (!storage_)
+      return false;
+    const auto it = storage_->pending.find(key);
+    return it != storage_->pending.end() && !it->second.ambiguous;
+  }
+
   // Commits pending poses from `completed_frame` for each view role where
   // `view_has_current[role]` is true. Absent views and absent models are
   // dropped so despawned or closed-zoom models never retain stale poses.

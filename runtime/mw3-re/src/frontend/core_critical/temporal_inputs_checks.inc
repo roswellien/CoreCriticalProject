@@ -1072,9 +1072,12 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       std::fprintf(stderr, "temporal-inputs: mid-world promotion stops jitter for remainder of frame passed\n");
     }
 
-    // A real admitted height binding uses fragment depth that geometric replay
-    // cannot prove occluded. Even behind static depth its projected footprint
-    // is conservatively invalid, while pixels outside it remain usable.
+    // Current production POM (sun_scene.frag / parallax_material.glsl) only
+    // displaces UVs and never writes gl_FragDepth, so its depth is geometric.
+    // An unsupported POM draw (Route::model) behind static foreground at .5f
+    // fails depth test and leaves both foreground and outside pixels valid;
+    // when visible in front of static background (.1f), its covered footprint
+    // stays invalid (not camera-only) while outside pixels remain valid.
     auto relief = pom_checks::fixture(pom_checks::Route::model, pom_checks::Height::constant);
     relief.scene.pom_diagnostic_mode = 0;
     relief.scene.pom_raw_readback = false;
@@ -1112,8 +1115,30 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     }
     const auto relief_rb = relief_renderer.temporal_inputs_readback_for_test();
     require(relief_renderer.height_uploads > 0 && relief_rb.depth[16u * 32u + 16u] == .5f &&
-                relief_rb.validity[16u * 32u + 16u] == 0 && relief_rb.validity[2u * 32u + 2u] == 255,
-            "unsupported displacement footprint relied on geometric occlusion or wiped the view");
+                relief_rb.validity[16u * 32u + 16u] == 255 &&
+                relief_rb.owner_mask[16u * 32u + 16u] == 128 &&
+                relief_rb.validity[2u * 32u + 2u] == 255,
+            "occluded UV-only POM wrongly invalidated static foreground or outside pixels");
+    // Visible unsupported POM (in front of static background at depth .1f)
+    // must stay invalid over its visible footprint while outside remains valid.
+    auto background = foreground;
+    for (auto &vertex : foreground_vertices) vertex.sz = .1f;
+    std::memcpy(background.vertices.data(), foreground_vertices.data(), sizeof(vertices));
+    relief_frame.begin(42, 1);
+    relief_frame.observe(relief_cam);
+    relief_renderer.begin_gameplay_world(true);
+    relief_renderer.render(background, false, false);
+    relief_renderer.render(relief.scene, false, false);
+    relief_renderer.end_gameplay_world();
+    relief_renderer.complete_drawn_camera_frame(relief_frame.prepare());
+    relief_frame.commit();
+    const auto relief_vis_rb = relief_renderer.temporal_inputs_readback_for_test();
+    require(relief_vis_rb.depth[16u * 32u + 16u] > .2f &&
+                relief_vis_rb.validity[16u * 32u + 16u] == 0 &&
+                relief_vis_rb.motion[16u * 32u + 16u][0] == 0.f &&
+                relief_vis_rb.motion[16u * 32u + 16u][1] == 0.f &&
+                relief_vis_rb.validity[2u * 32u + 2u] == 255,
+            "visible unsupported POM did not stay invalid or disturbed outside static pixels");
     for (auto route : {pom_checks::Route::model, pom_checks::Route::world,
                        pom_checks::Route::tl, pom_checks::Route::native}) {
       auto known = pom_checks::fixture(route, pom_checks::Height::constant);
@@ -2508,11 +2533,11 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   const auto want_case = [&](std::string_view name) {
     return selected_case.empty() || selected_case == "all" || selected_case == name;
   };
-  constexpr std::array<std::string_view, 14> kKnownCases{
+  constexpr std::array<std::string_view, 15> kKnownCases{
       "all",            "off",        "rigid_motion", "camera_object",
       "occlusion",      "reuse",      "source_rev",   "appearance",
       "geometry_swap",  "model_ptr_swap", "reset",    "zoom",
-      "skinned",        "diagnostics"};
+      "skinned",        "diagnostics", "pom"};
   require(selected_case.empty() ||
               std::find(kKnownCases.begin(), kKnownCases.end(), selected_case) != kKnownCases.end(),
           "Unknown MW3_TEST_TEMPORAL_P3A_CASE selector");
@@ -2742,6 +2767,87 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
             "P3a temporal-off allocated temporal resources");
     require(px_with == px_without,
             "P3a temporal-off pixels differed between temporal metadata present vs absent");
+
+    // Also verify temporal-off with POM enabled: zero temporal allocation and
+    // byte-identical pixels comparing temporal metadata present vs absent on a
+    // rigid prepared POM batch, with ordinary draw.identity untouched.
+    sdlfe::CoreCriticalAssets pom_off_assets{};
+    pom_off_assets.geometry = "partial";
+    pom_off_assets.lighting = "normal";
+    pom_off_assets.pom = true;
+    auto pom_off_with = make_check_renderer(window, backend, {}, pom_off_assets);
+    auto pom_off_without = make_check_renderer(window, backend, {}, pom_off_assets);
+    std::vector<mw34::vkscene::ModelVertex> off_pom_verts;
+    for (const auto &v : off_batch.vertices)
+      off_pom_verts.push_back({v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]});
+    std::vector<std::uint16_t> off_pom_albedo_px(32u * 32u);
+    std::vector<std::uint32_t> off_pom_normal_px(32u * 32u);
+    for (unsigned y = 0; y < 32u; ++y)
+      for (unsigned x = 0; x < 32u; ++x) {
+        off_pom_albedo_px[y * 32u + x] = std::uint16_t((x << 11) | ((y * 2u) << 5) | (31u - x));
+        off_pom_normal_px[y * 32u + x] =
+            (96u + 2u * x) | ((96u + 2u * y) << 8) | (240u << 16) | 0xff000000u;
+      }
+    platform::prepared::Image off_pom_albedo{};
+    off_pom_albedo.width = off_pom_albedo.height = 32;
+    off_pom_albedo.pixels = off_pom_albedo_px;
+    off_pom_albedo.hash =
+        mw34::materials::normal_hash(off_pom_albedo_px.data(), off_pom_albedo_px.size() * 2u);
+    platform::prepared::NormalImage off_pom_normal{};
+    off_pom_normal.width = off_pom_normal.height = 32;
+    off_pom_normal.pixels = off_pom_normal_px;
+    off_pom_normal.hash =
+        mw34::materials::normal_hash(off_pom_normal_px.data(), off_pom_normal_px.size() * 4u);
+    mw34::materials::SurfaceMaterialRecord off_pom_mat{};
+    off_pom_mat.height_image = 0u;
+    off_pom_mat.height_amplitude = 0.2f;
+    off_pom_mat.height_reference = 0.5f;
+    auto off_pom_budget = std::make_shared<mw34::materials::SurfaceDecodedBudget>();
+    const auto off_pom_binding = pom_checks::binding(
+        off_pom_verts, off_pom_albedo_px, off_pom_normal_px, pom_checks::Height::ramp_u,
+        off_pom_mat, off_pom_budget, false);
+    auto render_pom_off = [&](cc_mw3_re::VulkanFrameRenderer &r, bool with_temporal_meta) {
+      const auto ctx_prep = make_model_context(cam, m2w, m2c, w2c, prepared_node, 204, 4, 1,
+                                               0x1004, with_temporal_meta);
+      cc_mw3_re::PreparedBatchDraw pdraw{};
+      pdraw.batch = &off_batch;
+      pdraw.texture = &off_pom_albedo;
+      pdraw.normal = &off_pom_normal;
+      pdraw.surface_material = &off_pom_binding->material;
+      pdraw.height_binding = off_pom_binding;
+      pdraw.world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 18, 0, 0, 0, 1};
+      pdraw.camera = pdraw.world;
+      if (with_temporal_meta)
+        pdraw.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node), 204, 0};
+      require(!pdraw.identity.cockpit && pdraw.identity.instance == 0 &&
+                  pdraw.identity.generation == 0 && pdraw.identity.batch == 0,
+              "P3a off-path prepared POM draw.identity was unexpectedly mutated");
+      r.set_viewport(0, 0, kWidth, kHeight);
+      r.begin_drawn_frame(42, 1);
+      r.capture_drawn_camera(cam);
+      r.begin_gameplay_world();
+      r.clear(true, 0, 0, 0);
+      r.begin_scene();
+      auto tok = r.exchange_producer_view(cam.view);
+      cc_mw3_re::testing::emit_prepared_batch_for_test(r, pdraw, ctx_prep);
+      r.restore_producer_view(tok);
+      r.end_scene();
+      r.end_gameplay_world();
+      r.end_drawn_frame(true);
+      std::vector<uint32_t> pixels;
+      int w = 0, h = 0;
+      require(r.read_back(&pixels, &w, &h), "P3a off-path POM readback failed");
+      return pixels;
+    };
+    const auto pom_px_with = render_pom_off(*pom_off_with, true);
+    const auto pom_px_without = render_pom_off(*pom_off_without, false);
+    const auto pom_rb_with = cc_mw3_re::testing::temporal_inputs_readback(*pom_off_with);
+    const auto pom_rb_without = cc_mw3_re::testing::temporal_inputs_readback(*pom_off_without);
+    require(!pom_rb_with.allocated && pom_rb_with.allocation_count == 0 &&
+                !pom_rb_without.allocated && pom_rb_without.allocation_count == 0,
+            "P3a temporal-off POM allocated temporal resources");
+    require(pom_px_with == pom_px_without,
+            "P3a temporal-off POM pixels differed between temporal metadata present vs absent");
   }
 
   // Native rigid GPU model cases (can run individually or together).
@@ -3537,6 +3643,719 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
 
     local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
     local_light_test_env("MW34_TEMPORAL_DUMP_DIR", nullptr);
+  }
+
+  // Case "pom": Honest rigid POM temporal object motion (#1199).
+  // Current production POM (sun_scene.frag / parallax_material.glsl) only
+  // displaces UVs and never writes gl_FragDepth, so rigid POM shares exact
+  // geometric depth and prevModel * inverse(currModel) * currWorld motion.
+  if (want_case("pom")) {
+    auto to_row_major_3x4 = [](const std::array<float, 12> &g) -> std::array<float, 12> {
+      return {g[0], g[3], g[6], g[9], g[1], g[4], g[7], g[10], g[2], g[5], g[8], g[11]};
+    };
+    auto to_prepared_mat = [](const std::array<float, 12> &g) -> platform::prepared::Matrix {
+      return {g[0], g[3], g[6], g[9], g[1], g[4], g[7], g[10],
+              g[2], g[5], g[8], g[11], 0.0, 0.0,  0.0,  1.0};
+    };
+
+    // Shared authored 32x32 albedo, non-flat normal map, and ramp_u height map
+    // (nonzero amplitude, nontrivial height, normal lighting; no mocks).
+    std::vector<std::uint16_t> pom_albedo_px(32u * 32u);
+    std::vector<std::uint32_t> pom_normal_px(32u * 32u);
+    for (unsigned y = 0; y < 32u; ++y)
+      for (unsigned x = 0; x < 32u; ++x) {
+        pom_albedo_px[y * 32u + x] = std::uint16_t((x << 11) | ((y * 2u) << 5) | (31u - x));
+        pom_normal_px[y * 32u + x] =
+            (96u + 2u * x) | ((96u + 2u * y) << 8) | (240u << 16) | 0xff000000u;
+      }
+    mw34::materials::SurfaceMaterialRecord pom_mat{};
+    pom_mat.height_image = 0u;
+    pom_mat.height_amplitude = 0.25f;
+    pom_mat.height_reference = 0.5f;
+    pom_mat.uv_scale = {1.f, 1.f};
+    pom_mat.uv_offset = {0.f, 0.f};
+    pom_mat.address_mode_u = pom_mat.address_mode_v = mw34::materials::surface_address_wrap;
+    pom_mat.atlas_rect = {0.f, 0.f, 1.f, 1.f};
+    auto pom_budget = std::make_shared<mw34::materials::SurfaceDecodedBudget>();
+
+    const auto cam_static =
+        temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    std::array<float, 12> w2c_static{};
+    for (unsigned i = 0; i < 12; ++i)
+      w2c_static[i] = std::bit_cast<float>(cam_static.inverse[i]);
+
+    const auto pose1 = make_m2w({0.f, 0.f, 20.f}, 0.0f);
+    const auto pose2 = make_m2w({1.2f, -0.6f, 20.f}, 0.35f);
+    const auto pose3 = make_m2w({2.2f, -0.2f, 21.0f}, 0.50f);
+    const std::size_t center_idx = std::size_t(kHeight / 2) * kWidth + std::size_t(kWidth / 2);
+    const unsigned px_left = unsigned(kWidth / 2 - 8);
+    const unsigned px_right = unsigned(kWidth / 2 + 8);
+    const unsigned py_mid = unsigned(kHeight / 2);
+
+    // 1. Direct Renderer (Route::native style) production POM vs non-POM reference:
+    // warm camera, first-spawn invalid, moving+rotating < 0.01px analytic oracle,
+    // colour differs (real POM shading), exact depth equality across covered footprint,
+    // occlusion & draw order / equal-depth ties, ambiguity, and skinned POM rejection.
+    {
+      auto quad_geom = std::make_shared<mw34::vkscene::ModelGeometry>();
+      quad_geom->key = 0x503a9001ULL;
+      quad_geom->vertices = quad_a->vertices;
+      quad_geom->indices = quad_a->indices;
+      quad_geom->hash = mw34::materials::normal_hash(
+          quad_geom->vertices.data(), quad_geom->vertices.size() * sizeof(mw34::vkscene::ModelVertex));
+      quad_geom->source = quad_a;
+
+      auto skinned_geom = std::make_shared<mw34::vkscene::ModelGeometry>(*quad_geom);
+      skinned_geom->key = 0x503a9002ULL;
+      skinned_geom->bone_indices = {0u, 0u, 0u, 0u};
+
+      const auto pom_binding = pom_checks::binding(
+          quad_geom->vertices, pom_albedo_px, pom_normal_px, pom_checks::Height::ramp_u,
+          pom_mat, pom_budget, false);
+
+      mw34::sun::Settings pom_lighting{};
+      pom_lighting.enabled = pom_lighting.normals = true;
+      cc_mw3_re::RendererBridgeConfig pom_cfg{};
+      pom_cfg.temporal_inputs = true;
+      pom_cfg.temporal_jitter = true;
+      pom_cfg.parallax_materials = true;
+      pom_cfg.parallax_quality = 2;
+
+      mw34::vkscene::Renderer pom_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                           {1, 1, 1, false}, true, pom_lighting, true, pom_cfg);
+      mw34::vkscene::Renderer ref_renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                           {1, 1, 1, false}, true, pom_lighting, true, pom_cfg);
+      mw34::temporal::DrawnFrame pom_frame, ref_frame;
+
+      mw34::vkscene::Clear full_clear{};
+      full_clear.flags = 3;
+      full_clear.color[3] = 1.f;
+      full_clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
+
+      auto make_base_scene = [&](bool with_clear = true) {
+        mw34::vkscene::Scene s{};
+        s.width = kWidth;
+        s.height = kHeight;
+        s.has_depth = true;
+        s.world_eye = {0.f, 0.f, 0.f};
+        s.world_eye_valid = true;
+        s.pom_diagnostic_mode = 0;
+        s.pom_raw_readback = false;
+        s.textures.push_back({1, 1, 32, 32, mw34::vkscene::TexFormat::rgb565, pom_albedo_px, {}});
+        s.textures.push_back({2, 2, 32, 32, mw34::vkscene::TexFormat::rgba8888, {}, pom_normal_px});
+        if (with_clear) {
+          s.clears.push_back(full_clear);
+          s.order.push_back({true, 0});
+        }
+        return s;
+      };
+
+      auto make_object_key = [&](std::uint64_t life, std::uint64_t geom_key,
+                                 std::uint64_t geom_hash) {
+        mw34::temporal::ModelObjectKey key{};
+        key.view_role = 0u;
+        key.kind = 1u;
+        key.node = reinterpret_cast<std::uintptr_t>(&native_node);
+        key.node_life = life;
+        key.node_serial = 1u;
+        key.source_revision = 1u;
+        key.load_epoch = 1u;
+        key.geometry_key = geom_key;
+        key.geometry_hash = geom_hash;
+        key.model_ptr = 0x503a9001u;
+        key.sub_index = 0u;
+        return key;
+      };
+
+      auto make_gpu_draw = [&](const std::array<float, 12> &m2w, bool with_pom,
+                               const std::shared_ptr<mw34::vkscene::ModelGeometry> &geom,
+                               const mw34::temporal::ModelObjectKey &key,
+                               const std::shared_ptr<const mw34::skinning::Palette> &skin = {}) {
+        const auto m2c = compose_m2c(m2w, cam_static);
+        auto inst = std::make_shared<mw34::vkscene::ModelInstance>();
+        inst->geometry = geom;
+        inst->source = quad_a;
+        inst->gpu_vertices = true;
+        inst->sun_eligible = true;
+        inst->camera = to_row_major_3x4(m2c);
+        inst->sun_world = to_row_major_3x4(m2w);
+        inst->world_to_camera = to_row_major_3x4(w2c_static);
+        inst->has_world_to_camera = true;
+        inst->sun_normal = {m2w[0], m2w[3], m2w[6], 0.f, m2w[1], m2w[4],
+                            m2w[7], 0.f,    m2w[2], m2w[5], m2w[8], 0.f};
+        inst->projection = {cam_static.view.projection.near_z,
+                            cam_static.view.projection.fx_near,
+                            cam_static.view.projection.fy_near,
+                            cam_static.view.projection.cx - 0.5f,
+                            cam_static.view.projection.cy - 0.5f,
+                            cam_static.view.projection.far_z};
+        inst->color = 0xffffffffu;
+        inst->geometry_near = cam_static.view.projection.near_z;
+        inst->temporal_identity = std::make_shared<mw34::temporal::ModelObjectKey>(key);
+        inst->skin = skin;
+
+        mw34::vkscene::Draw d{};
+        d.count = 6;
+        d.first = 0;
+        d.texture = 0;
+        d.normal_texture = 1;
+        d.sampler = 3u | (1u << 4) | (1u << 8);
+        d.key = {0, 5, 6, 1, 7, 1, 1, 0};
+        d.scissor = {{0, 0}, {kWidth, kHeight}};
+        d.push.target[0] = float(kWidth);
+        d.push.target[1] = float(kHeight);
+        d.push.mode[0] = 2u | 4u;
+        d.push.mode[1] = 4u | (2u << 8);
+        d.push.mode[2] = 2u;
+        d.push.mode[3] = 0x80000000u;
+        d.surface_eye = {0.f, 0.f, 0.f, 1.f};
+        d.model = std::move(inst);
+        if (with_pom)
+          d.height_binding = pom_binding;
+        d.producer_view = cam_static.view;
+        return d;
+      };
+
+      auto step_scenes = [&](mw34::vkscene::Renderer &r, mw34::temporal::DrawnFrame &f,
+                             std::initializer_list<mw34::vkscene::Scene *> scenes) {
+        f.begin(42, 1);
+        f.observe(cam_static);
+        r.begin_gameplay_world(true);
+        for (auto *s : scenes)
+          r.render(*s, false, false);
+        r.end_gameplay_world();
+        r.complete_drawn_camera_frame(f.prepare());
+        f.commit();
+      };
+      auto step_scene = [&](mw34::vkscene::Renderer &r, mw34::temporal::DrawnFrame &f,
+                            mw34::vkscene::Scene &s) {
+        step_scenes(r, f, {&s});
+      };
+
+      auto add_static_tl_rect = [&](mw34::vkscene::Scene &s, float x0, float y0, float x1,
+                                    float y1, float sz) {
+        const platform::TLVertex q[6]{
+            {x0, y0, sz, sz, 0xff208040u, 0xff000000u, 0.f, 0.f},
+            {x1, y0, sz, sz, 0xff208040u, 0xff000000u, 1.f, 0.f},
+            {x1, y1, sz, sz, 0xff208040u, 0xff000000u, 1.f, 1.f},
+            {x0, y0, sz, sz, 0xff208040u, 0xff000000u, 0.f, 0.f},
+            {x1, y1, sz, sz, 0xff208040u, 0xff000000u, 1.f, 1.f},
+            {x0, y1, sz, sz, 0xff208040u, 0xff000000u, 0.f, 1.f},
+        };
+        s.vertices.resize(sizeof(q));
+        std::memcpy(s.vertices.data(), q, sizeof(q));
+        mw34::vkscene::Draw td{};
+        td.first = 0;
+        td.count = 6;
+        td.texture = -1;
+        td.key = {0, 5, 6, 1, 7, 1, 1, 0};
+        td.scissor = {{0, 0}, {kWidth, kHeight}};
+        td.push.target[0] = float(kWidth);
+        td.push.target[1] = float(kHeight);
+        td.producer_view = cam_static.view;
+        td.static_scenery = true;
+        const unsigned idx = unsigned(s.draws.size());
+        s.draws.push_back(td);
+        s.order.push_back({false, idx});
+      };
+
+      const auto key_rigid = make_object_key(9001u, quad_geom->key, quad_geom->hash);
+
+      // Warm camera for 2 frames without the model so camera pair is valid.
+      for (unsigned w = 0; w < 2; ++w) {
+        auto empty_p = make_base_scene();
+        auto empty_r = make_base_scene();
+        step_scene(pom_renderer, pom_frame, empty_p);
+        step_scene(ref_renderer, ref_frame, empty_r);
+      }
+      require(pom_renderer.camera_history.pairs().begin()->second.valid() &&
+                  ref_renderer.camera_history.pairs().begin()->second.valid(),
+              "P3a POM warm camera fixture did not establish valid camera pair");
+
+      // Frame 3: first spawn of rigid POM under warm camera -> MUST be INVALID.
+      {
+        auto sp = make_base_scene();
+        sp.draws.push_back(make_gpu_draw(pose1, true, quad_geom, key_rigid));
+        sp.order.push_back({false, 0});
+        auto sr = make_base_scene();
+        sr.draws.push_back(make_gpu_draw(pose1, false, quad_geom, key_rigid));
+        sr.order.push_back({false, 0});
+        step_scene(pom_renderer, pom_frame, sp);
+        step_scene(ref_renderer, ref_frame, sr);
+        const auto rb_p1 = pom_renderer.temporal_inputs_readback_for_test();
+        require(pom_renderer.height_uploads > 0 && ref_renderer.height_uploads == 0,
+                "P3a POM first spawn did not execute production height upload");
+        require(rb_p1.validity[center_idx] == 0 && rb_p1.motion[center_idx][0] == 0.f &&
+                    rb_p1.motion[center_idx][1] == 0.f,
+                "P3a rigid POM first spawn under warm camera was valid or nonzero");
+      }
+
+      // Frame 4: moving + rotating rigid POM -> analytic oracle < 0.01px,
+      // colour differs from non-POM, final depth bit-identical across covered footprint.
+      {
+        auto sp = make_base_scene();
+        sp.draws.push_back(make_gpu_draw(pose2, true, quad_geom, key_rigid));
+        sp.order.push_back({false, 0});
+        auto sr = make_base_scene();
+        sr.draws.push_back(make_gpu_draw(pose2, false, quad_geom, key_rigid));
+        sr.order.push_back({false, 0});
+        step_scene(pom_renderer, pom_frame, sp);
+        step_scene(ref_renderer, ref_frame, sr);
+
+        mw34::vkscene::Scene fetch_p{}, fetch_r{};
+        fetch_p.width = fetch_r.width = kWidth;
+        fetch_p.height = fetch_r.height = kHeight;
+        fetch_p.color.resize(std::size_t(kWidth) * kHeight);
+        fetch_p.depth.resize(std::size_t(kWidth) * kHeight);
+        fetch_r.color.resize(std::size_t(kWidth) * kHeight);
+        fetch_r.depth.resize(std::size_t(kWidth) * kHeight);
+        pom_renderer.fetch_resident(fetch_p);
+        ref_renderer.fetch_resident(fetch_r);
+        require(fetch_p.color != fetch_r.color,
+                "P3a rigid POM produced identical colour to non-POM reference (POM did not shade)");
+
+        const auto rb_p2 = pom_renderer.temporal_inputs_readback_for_test();
+        const auto rb_r2 = ref_renderer.temporal_inputs_readback_for_test();
+        require(rb_p2.depth == rb_r2.depth,
+                "P3a rigid POM final colour depth diverged from non-POM geometric depth");
+        unsigned covered = 0;
+        for (float z : rb_p2.depth)
+          covered += (z > 0.f) ? 1u : 0u;
+        require(covered > 50u, "P3a rigid POM covered footprint unexpectedly empty");
+
+        const auto jit = pom_renderer.camera_history.pairs().begin()->second.current->jitter;
+        for (const auto [px, py] : {std::pair{px_left, py_mid},
+                                    std::pair{unsigned(kWidth / 2), unsigned(kHeight / 2)},
+                                    std::pair{px_right, py_mid}}) {
+          const auto oracle = moving_quad_oracle(cam_static, pose1, cam_static, pose2, px, py,
+                                                 kWidth, kHeight, jit);
+          require(oracle.valid, "P3a rigid POM analytic oracle invalid");
+          const std::size_t idx = std::size_t(py) * kWidth + px;
+          require(rb_p2.validity[idx] == 255 && rb_r2.validity[idx] == 255 &&
+                      rb_p2.owner_mask[idx] == 64 && rb_r2.owner_mask[idx] == 64,
+                  "P3a rigid POM or reference pixel was invalid or lacked object ownership");
+          require(std::abs(rb_p2.motion[idx][0] - float(oracle.expected_dx)) < 0.01f &&
+                      std::abs(rb_p2.motion[idx][1] - float(oracle.expected_dy)) < 0.01f &&
+                      std::abs(rb_r2.motion[idx][0] - float(oracle.expected_dx)) < 0.01f &&
+                      std::abs(rb_r2.motion[idx][1] - float(oracle.expected_dy)) < 0.01f,
+                  "P3a rigid POM motion diverged from independent double oracle (> 0.01px)");
+        }
+        const auto mv_l = rb_p2.motion[std::size_t(py_mid) * kWidth + px_left];
+        const auto mv_r = rb_p2.motion[std::size_t(py_mid) * kWidth + px_right];
+        require(std::abs(mv_l[0] - mv_r[0]) > 0.35f,
+                "P3a rotating rigid POM motion did not vary across pixels");
+      }
+
+      // 2. Occlusion & draw ordering / equal-depth ties:
+      // POM behind an opaque static foreground never owns occluded pixels in either
+      // draw order; equal-depth ties follow GREATEREQUAL (later draw wins).
+      {
+        // Both draw orderings: static foreground (depth 0.25) occluding right half of
+        // rigid POM (at z=20, depth ~0.05).
+        const auto occ_pose_prev = pose2;
+        const auto occ_pose_curr = pose1;
+        for (bool static_first : {true, false}) {
+          // Seed previous pose cleanly so POM has valid object motion on the test frame.
+          auto seed = make_base_scene();
+          seed.draws.push_back(make_gpu_draw(occ_pose_prev, true, quad_geom, key_rigid));
+          seed.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, seed);
+
+          auto occ = make_base_scene();
+          if (static_first) {
+            add_static_tl_rect(occ, float(kWidth / 2), 0.f, float(kWidth), float(kHeight), 0.25f);
+            const unsigned idx = unsigned(occ.draws.size());
+            occ.draws.push_back(make_gpu_draw(occ_pose_curr, true, quad_geom, key_rigid));
+            occ.order.push_back({false, idx});
+          } else {
+            const unsigned idx = unsigned(occ.draws.size());
+            occ.draws.push_back(make_gpu_draw(occ_pose_curr, true, quad_geom, key_rigid));
+            occ.order.push_back({false, idx});
+            add_static_tl_rect(occ, float(kWidth / 2), 0.f, float(kWidth), float(kHeight), 0.25f);
+          }
+          step_scene(pom_renderer, pom_frame, occ);
+          const auto rb_occ = pom_renderer.temporal_inputs_readback_for_test();
+          const std::size_t occluded_idx = std::size_t(py_mid) * kWidth + px_right;
+          const std::size_t visible_idx = std::size_t(py_mid) * kWidth + px_left;
+          require(rb_occ.validity[occluded_idx] == 255 && rb_occ.owner_mask[occluded_idx] == 128 &&
+                      rb_occ.depth[occluded_idx] == 0.25f &&
+                      std::abs(rb_occ.motion[occluded_idx][0]) < 1e-4f &&
+                      std::abs(rb_occ.motion[occluded_idx][1]) < 1e-4f,
+                  "P3a occluded rigid POM disturbed foreground static ownership or motion");
+          const auto jit_occ = pom_renderer.camera_history.pairs().begin()->second.current->jitter;
+          const auto o_vis = moving_quad_oracle(cam_static, occ_pose_prev, cam_static,
+                                                occ_pose_curr, px_left, py_mid, kWidth, kHeight,
+                                                jit_occ);
+          require(o_vis.valid && rb_occ.validity[visible_idx] == 255 &&
+                      rb_occ.owner_mask[visible_idx] == 64 &&
+                      std::abs(rb_occ.motion[visible_idx][0] - float(o_vis.expected_dx)) < 0.01f &&
+                      std::abs(rb_occ.motion[visible_idx][1] - float(o_vis.expected_dy)) < 0.01f,
+                  "P3a unoccluded rigid POM lost object motion alongside static foreground");
+        }
+
+        // Equal-depth ties at z = 20 (depth = 0.05f, GREATEREQUAL): later draw wins.
+        const auto tie_prev = make_m2w({-1.0f, 0.f, 20.f}, 0.f);
+        const auto tie_curr = make_m2w({0.f, 0.f, 20.f}, 0.f);
+        for (bool pom_second : {true, false}) {
+          auto seed = make_base_scene();
+          seed.draws.push_back(make_gpu_draw(tie_prev, true, quad_geom, key_rigid));
+          seed.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, seed);
+
+          auto tie = make_base_scene();
+          if (pom_second) {
+            add_static_tl_rect(tie, 0.f, 0.f, float(kWidth), float(kHeight), 0.05f);
+            const unsigned idx = unsigned(tie.draws.size());
+            tie.draws.push_back(make_gpu_draw(tie_curr, true, quad_geom, key_rigid));
+            tie.order.push_back({false, idx});
+          } else {
+            const unsigned idx = unsigned(tie.draws.size());
+            tie.draws.push_back(make_gpu_draw(tie_curr, true, quad_geom, key_rigid));
+            tie.order.push_back({false, idx});
+            add_static_tl_rect(tie, 0.f, 0.f, float(kWidth), float(kHeight), 0.05f);
+          }
+          step_scene(pom_renderer, pom_frame, tie);
+          const auto rb_tie = pom_renderer.temporal_inputs_readback_for_test();
+          if (pom_second) {
+            require(rb_tie.validity[center_idx] == 255 && rb_tie.owner_mask[center_idx] == 64 &&
+                        std::abs(rb_tie.motion[center_idx][0]) > 1.0f,
+                    "P3a equal-depth tie with POM drawn second did not give ownership to POM");
+          } else {
+            require(rb_tie.validity[center_idx] == 255 && rb_tie.owner_mask[center_idx] == 128 &&
+                        std::abs(rb_tie.motion[center_idx][0]) < 1e-4f &&
+                        std::abs(rb_tie.motion[center_idx][1]) < 1e-4f,
+                    "P3a equal-depth tie with static drawn second did not give ownership to static");
+          }
+        }
+      }
+
+      // 3a. Ambiguous same key with different poses in one drawn frame:
+      // table of near (z=19) and far/hidden (z=21) conflicting last draws, in both
+      // single-scene and separate-scene flushes, with unrelated opaque foreground
+      // static and rigid POM positive controls proving only the affected POM ID is
+      // rejected (no blanket view invalidation). Followed by invalid next frame and
+      // clean recovery.
+      {
+        struct PomAmbiguityCase {
+          const char *name;
+          float conflicting_z;
+          bool separate_flushes;
+        };
+        constexpr std::array<PomAmbiguityCase, 4> kAmbiguityCases{{
+            {"same-scene-near-conflict", 19.0f, false},
+            {"same-scene-far-conflict", 21.0f, false},
+            {"separate-flush-near-conflict", 19.0f, true},
+            {"separate-flush-far-conflict", 21.0f, true},
+        }};
+        const auto key_pom_ctrl = make_object_key(9004u, quad_geom->key, quad_geom->hash);
+        const auto ctrl_pose_prev = make_m2w({-1.0f, 0.f, 18.0f}, 0.f);
+        const auto ctrl_pose_curr = make_m2w({0.0f, 0.f, 18.0f}, 0.f);
+        const VkRect2D ctrl_scissor{{int32_t(px_right - 4), 0}, {12u, kHeight}};
+        const std::size_t static_ctrl_idx = std::size_t(py_mid) * kWidth + px_left;
+        const std::size_t pom_ctrl_idx = std::size_t(py_mid) * kWidth + px_right;
+
+        for (const auto &tc : kAmbiguityCases) {
+          auto seed = make_base_scene();
+          seed.draws.push_back(make_gpu_draw(pose1, true, quad_geom, key_rigid));
+          seed.order.push_back({false, 0});
+          auto ctrl_seed = make_gpu_draw(ctrl_pose_prev, true, quad_geom, key_pom_ctrl);
+          ctrl_seed.scissor = ctrl_scissor;
+          seed.draws.push_back(std::move(ctrl_seed));
+          seed.order.push_back({false, 1});
+          step_scene(pom_renderer, pom_frame, seed);
+
+          const auto pose_ambig = make_m2w({1.2f, -0.6f, tc.conflicting_z}, 0.0f);
+          auto ambig1 = make_base_scene();
+          add_static_tl_rect(ambig1, 0.f, 0.f, float(px_left + 4), float(kHeight), 0.25f);
+          {
+            const unsigned idx = unsigned(ambig1.draws.size());
+            ambig1.draws.push_back(make_gpu_draw(pose1, true, quad_geom, key_rigid));
+            ambig1.order.push_back({false, idx});
+          }
+          {
+            const unsigned idx = unsigned(ambig1.draws.size());
+            auto ctrl_curr = make_gpu_draw(ctrl_pose_curr, true, quad_geom, key_pom_ctrl);
+            ctrl_curr.scissor = ctrl_scissor;
+            ambig1.draws.push_back(std::move(ctrl_curr));
+            ambig1.order.push_back({false, idx});
+          }
+          if (!tc.separate_flushes) {
+            const unsigned idx = unsigned(ambig1.draws.size());
+            ambig1.draws.push_back(make_gpu_draw(pose_ambig, true, quad_geom, key_rigid));
+            ambig1.order.push_back({false, idx});
+            step_scene(pom_renderer, pom_frame, ambig1);
+          } else {
+            auto ambig2 = make_base_scene(/*with_clear=*/false);
+            ambig2.draws.push_back(make_gpu_draw(pose_ambig, true, quad_geom, key_rigid));
+            ambig2.order.push_back({false, 0});
+            step_scenes(pom_renderer, pom_frame, {&ambig1, &ambig2});
+          }
+
+          const auto rb_ambig = pom_renderer.temporal_inputs_readback_for_test();
+          require(rb_ambig.validity[center_idx] == 0 && rb_ambig.motion[center_idx][0] == 0.f &&
+                      rb_ambig.motion[center_idx][1] == 0.f,
+                  (std::string("P3a ambiguous same-key differing-pose POM frame remained valid: ") +
+                   tc.name)
+                      .c_str());
+          require(rb_ambig.validity[static_ctrl_idx] == 255 &&
+                      rb_ambig.owner_mask[static_ctrl_idx] == 128 &&
+                      rb_ambig.depth[static_ctrl_idx] == 0.25f &&
+                      std::abs(rb_ambig.motion[static_ctrl_idx][0]) < 1e-4f &&
+                      std::abs(rb_ambig.motion[static_ctrl_idx][1]) < 1e-4f,
+                  (std::string("P3a POM ambiguity invalidated unrelated static foreground: ") +
+                   tc.name)
+                      .c_str());
+          require(rb_ambig.validity[pom_ctrl_idx] == 255 &&
+                      rb_ambig.owner_mask[pom_ctrl_idx] == 64 &&
+                      std::abs(rb_ambig.motion[pom_ctrl_idx][0]) > 1.0f,
+                  (std::string("P3a POM ambiguity invalidated unrelated rigid POM foreground: ") +
+                   tc.name)
+                      .c_str());
+
+          auto after_ambig = make_base_scene();
+          after_ambig.draws.push_back(make_gpu_draw(pose3, true, quad_geom, key_rigid));
+          after_ambig.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, after_ambig);
+          const auto rb_after = pom_renderer.temporal_inputs_readback_for_test();
+          require(
+              rb_after.validity[center_idx] == 0 && rb_after.motion[center_idx][0] == 0.f &&
+                  rb_after.motion[center_idx][1] == 0.f,
+              (std::string("P3a frame immediately following ambiguous POM frame remained valid: ") +
+               tc.name)
+                  .c_str());
+
+          auto recover = make_base_scene();
+          recover.draws.push_back(make_gpu_draw(pose2, true, quad_geom, key_rigid));
+          recover.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, recover);
+          const auto rb_rec = pom_renderer.temporal_inputs_readback_for_test();
+          require(rb_rec.validity[center_idx] == 255 && rb_rec.owner_mask[center_idx] == 64,
+                  (std::string("P3a rigid POM did not recover after post-ambiguity re-seed: ") +
+                   tc.name)
+                      .c_str());
+        }
+      }
+
+      // 3b. Skinned POM invalid even with manually supplied temporal_identity
+      // (tests temporal_stage.inc gate directly; non-POM skinned control valid).
+      {
+        const auto key_skinned_pom =
+            make_object_key(9002u, skinned_geom->key, skinned_geom->hash);
+        const auto key_skinned_ctrl =
+            make_object_key(9003u, skinned_geom->key, skinned_geom->hash);
+        auto make_palette = [](float tx) {
+          auto pal = std::make_shared<mw34::skinning::Palette>();
+          mw34::skinning::Bone b{};
+          b.world = {1.f, 0.f, 0.f, tx, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+          b.normal = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+          pal->current = {b};
+          pal->previous = {b};
+          return pal;
+        };
+        for (float tx : {0.f, 1.0f}) {
+          auto sp = make_base_scene();
+          sp.draws.push_back(
+              make_gpu_draw(pose1, true, skinned_geom, key_skinned_pom, make_palette(tx)));
+          sp.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, sp);
+        }
+        const auto rb_spom = pom_renderer.temporal_inputs_readback_for_test();
+        require(rb_spom.validity[center_idx] == 0 && rb_spom.motion[center_idx][0] == 0.f &&
+                    rb_spom.motion[center_idx][1] == 0.f,
+                "P3a skinned POM with manually supplied temporal_identity was admitted");
+
+        for (float tx : {0.f, 1.0f}) {
+          auto sc = make_base_scene();
+          sc.draws.push_back(
+              make_gpu_draw(pose1, false, skinned_geom, key_skinned_ctrl, make_palette(tx)));
+          sc.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, sc);
+        }
+        const auto rb_sctrl = pom_renderer.temporal_inputs_readback_for_test();
+        require(rb_sctrl.validity[center_idx] == 255 && rb_sctrl.owner_mask[center_idx] == 64,
+                "P3a non-POM skinned positive control lost temporal eligibility");
+      }
+    }
+
+    // 4. REAL prepared producer eligibility through emit_prepared_batch_for_test:
+    // rigid POM admitted (< 0.01px oracle, colour differs, depth equal to non-POM);
+    // skinned POM, morph-capable POM (context.morphing=false, reject_reason=Morphing),
+    // and cycling POM all rejected; non-POM reference still eligible.
+    {
+      local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+      local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+      sdlfe::CoreCriticalAssets prep_assets{};
+      prep_assets.geometry = "partial";
+      prep_assets.lighting = "normal";
+      prep_assets.pom = true;
+      auto prep_renderer = make_check_renderer(window, backend, {}, prep_assets);
+      auto prep_ref_renderer = make_check_renderer(window, backend, {}, prep_assets);
+      prep_renderer->set_viewport(0, 0, kWidth, kHeight);
+      prep_ref_renderer->set_viewport(0, 0, kWidth, kHeight);
+
+      platform::prepared::Batch prep_rigid_batch{};
+      prep_rigid_batch.color = 0xffffffffu;
+      prep_rigid_batch.vertices = {
+          {-7.f, 7.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+          {7.f, 7.f, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+          {7.f, -7.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f},
+          {-7.f, 7.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+          {7.f, -7.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f},
+          {-7.f, -7.f, 0.f, 0.f, 0.f, -1.f, 0.f, 1.f},
+      };
+      platform::prepared::Batch prep_skinned_batch = prep_rigid_batch;
+      prep_skinned_batch.donor_indices = {0u, 0u, 0u, 0u, 0u, 0u};
+
+      std::vector<mw34::vkscene::ModelVertex> prep_model_verts;
+      for (const auto &v : prep_rigid_batch.vertices)
+        prep_model_verts.push_back({v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]});
+      const auto prep_height = pom_checks::binding(
+          prep_model_verts, pom_albedo_px, pom_normal_px, pom_checks::Height::ramp_u,
+          pom_mat, pom_budget, false);
+
+      platform::prepared::Image prep_albedo{};
+      prep_albedo.width = prep_albedo.height = 32;
+      prep_albedo.pixels = pom_albedo_px;
+      prep_albedo.hash =
+          mw34::materials::normal_hash(pom_albedo_px.data(), pom_albedo_px.size() * 2u);
+      platform::prepared::NormalImage prep_normal{};
+      prep_normal.width = prep_normal.height = 32;
+      prep_normal.pixels = pom_normal_px;
+      prep_normal.hash =
+          mw34::materials::normal_hash(pom_normal_px.data(), pom_normal_px.size() * 4u);
+
+      auto run_prep_frame = [&](cc_mw3_re::VulkanFrameRenderer &r,
+                                const platform::prepared::Batch *batch,
+                                const std::array<float, 12> &m2w, bool with_pom,
+                                bool skinned, std::uint64_t life,
+                                platform::ModelDrawContext::TemporalRejectReason reject_reason) {
+        const auto m2c = compose_m2c(m2w, cam_static);
+        auto ctx = make_model_context(cam_static, m2w, m2c, w2c_static, prepared_node, life, 1u,
+                                      1u, reinterpret_cast<std::uintptr_t>(batch));
+        ctx.morphing = false;
+        ctx.temporal.reject_reason = reject_reason;
+        ctx.temporal.valid =
+            (reject_reason == platform::ModelDrawContext::TemporalRejectReason::None);
+
+        r.begin_drawn_frame(42, 1);
+        r.capture_drawn_camera(cam_static);
+        r.begin_gameplay_world();
+        r.clear(true, 0, 0, 0);
+        r.begin_scene();
+        if (batch) {
+          cc_mw3_re::PreparedBatchDraw pdraw{};
+          pdraw.batch = batch;
+          pdraw.texture = &prep_albedo;
+          pdraw.normal = &prep_normal;
+          pdraw.world = to_prepared_mat(m2w);
+          pdraw.camera = to_prepared_mat(m2c);
+          pdraw.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node), life,
+                                     0u};
+          if (with_pom) {
+            pdraw.surface_material = &prep_height->material;
+            pdraw.height_binding = prep_height;
+          }
+          if (skinned) {
+            mw34::skinning::Bone b0{};
+            b0.world = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+            b0.normal = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+            pdraw.donor_bones = {b0};
+          }
+          auto tok = r.exchange_producer_view(cam_static.view);
+          cc_mw3_re::testing::emit_prepared_batch_for_test(r, pdraw, ctx);
+          r.restore_producer_view(tok);
+        }
+        r.end_scene();
+        r.end_gameplay_world();
+        r.end_drawn_frame(true);
+        return cc_mw3_re::testing::temporal_inputs_readback(r);
+      };
+
+      using Reject = platform::ModelDrawContext::TemporalRejectReason;
+      // Warm camera on both prepared renderers without any model.
+      for (unsigned w = 0; w < 2; ++w) {
+        (void)run_prep_frame(*prep_renderer, nullptr, pose1, false, false, 9101u, Reject::None);
+        (void)run_prep_frame(*prep_ref_renderer, nullptr, pose1, false, false, 9101u, Reject::None);
+      }
+
+      // (a) Rigid prepared POM: first spawn invalid, second frame valid < 0.01px,
+      // colour differs from non-POM reference, depth equals non-POM reference.
+      const auto pr1 =
+          run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, true, false, 9101u, Reject::None);
+      (void)run_prep_frame(*prep_ref_renderer, &prep_rigid_batch, pose1, false, false, 9101u,
+                           Reject::None);
+      require(pr1.validity[center_idx] == 0 && pr1.motion[center_idx][0] == 0.f &&
+                  pr1.motion[center_idx][1] == 0.f,
+              "P3a prepared rigid POM first spawn was valid");
+
+      const auto pr2 =
+          run_prep_frame(*prep_renderer, &prep_rigid_batch, pose2, true, false, 9101u, Reject::None);
+      const auto pr2_ref = run_prep_frame(*prep_ref_renderer, &prep_rigid_batch, pose2, false,
+                                          false, 9101u, Reject::None);
+      std::vector<uint32_t> prep_pom_px, prep_ref_px;
+      int pw = 0, ph = 0;
+      require(prep_renderer->read_back(&prep_pom_px, &pw, &ph) &&
+                  prep_ref_renderer->read_back(&prep_ref_px, &pw, &ph) &&
+                  prep_pom_px != prep_ref_px,
+              "P3a prepared rigid POM colour did not differ from non-POM reference");
+      require(pr2.depth == pr2_ref.depth,
+              "P3a prepared rigid POM depth diverged from non-POM reference");
+      const auto prep_hist = prep_renderer->camera_history_state();
+      std::array<float, 2> prep_jit{0.f, 0.f};
+      for (const auto &[v, p] : prep_hist.pairs())
+        if (v.role == 0u && p.current)
+          prep_jit = p.current->jitter;
+      for (const auto [px, py] : {std::pair{px_left, py_mid},
+                                  std::pair{unsigned(kWidth / 2), unsigned(kHeight / 2)},
+                                  std::pair{px_right, py_mid}}) {
+        const auto o = moving_quad_oracle(cam_static, pose1, cam_static, pose2, px, py, kWidth,
+                                          kHeight, prep_jit);
+        const std::size_t idx = std::size_t(py) * kWidth + px;
+        require(o.valid && pr2.validity[idx] == 255 && pr2_ref.validity[idx] == 255 &&
+                    std::abs(pr2.motion[idx][0] - float(o.expected_dx)) < 0.01f &&
+                    std::abs(pr2.motion[idx][1] - float(o.expected_dy)) < 0.01f,
+                "P3a prepared rigid POM motion diverged from independent double oracle");
+      }
+
+      // (b) Skinned prepared POM -> INVALID across 2 frames.
+      (void)run_prep_frame(*prep_renderer, &prep_skinned_batch, pose1, true, true, 9102u,
+                           Reject::None);
+      const auto pr_skin_pom = run_prep_frame(*prep_renderer, &prep_skinned_batch, pose2, true,
+                                              true, 9102u, Reject::None);
+      require(pr_skin_pom.validity[center_idx] == 0 && pr_skin_pom.motion[center_idx][0] == 0.f &&
+                  pr_skin_pom.motion[center_idx][1] == 0.f,
+              "P3a prepared skinned POM was wrongly admitted by producer guard");
+
+      // (c) Morph-capable prepared POM (context.morphing == false, reject_reason == Morphing)
+      // -> INVALID across 2 frames.
+      (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, true, false, 9103u,
+                           Reject::Morphing);
+      const auto pr_morph_pom = run_prep_frame(*prep_renderer, &prep_rigid_batch, pose2, true,
+                                               false, 9103u, Reject::Morphing);
+      require(pr_morph_pom.validity[center_idx] == 0 &&
+                  pr_morph_pom.motion[center_idx][0] == 0.f &&
+                  pr_morph_pom.motion[center_idx][1] == 0.f,
+              "P3a morph-capable prepared POM (context.morphing=false) was wrongly admitted");
+
+      // (d) Cycling prepared POM (context.morphing == false, reject_reason == Cycling)
+      // -> INVALID across 2 frames.
+      (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, true, false, 9104u,
+                           Reject::Cycling);
+      const auto pr_cycle_pom = run_prep_frame(*prep_renderer, &prep_rigid_batch, pose2, true,
+                                               false, 9104u, Reject::Cycling);
+      require(pr_cycle_pom.validity[center_idx] == 0 &&
+                  pr_cycle_pom.motion[center_idx][0] == 0.f &&
+                  pr_cycle_pom.motion[center_idx][1] == 0.f,
+              "P3a cycling prepared POM was wrongly admitted");
+
+      // (e) Non-POM prepared reference remains eligible on the same renderer.
+      (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, false, false, 9105u,
+                           Reject::None);
+      const auto pr_ctrl = run_prep_frame(*prep_renderer, &prep_rigid_batch, pose2, false, false,
+                                          9105u, Reject::None);
+      require(pr_ctrl.validity[center_idx] == 255,
+              "P3a non-POM prepared reference lost temporal eligibility");
+    }
   }
 
   local_light_test_env("MW34_TEMPORAL_INPUTS", nullptr);

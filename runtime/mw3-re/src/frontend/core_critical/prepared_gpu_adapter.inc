@@ -532,7 +532,20 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     draw.stable_key = stable_key;
     apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                            group_load_epoch_, textures_.at(texture).version);
-    if (bridge_config_.temporal_inputs && !blended && !draw.height_binding && !geometry_debug_ &&
+    using TemporalReject = ::platform::ModelDrawContext::TemporalRejectReason;
+    // Current production POM (sun_scene.frag / parallax_material.glsl) only
+    // displaces UVs and never writes gl_FragDepth, so rigid POM shares exact
+    // geometric depth and vertex-interpolated object motion. Skinned,
+    // morph-capable, and cycling POM remain P3b: context.morphing alone is not
+    // enough because current_model_context records morph capability (header+0x1c
+    // / flag 8) and cycling in context.temporal.reject_reason without altering
+    // default renderer fields.
+    const bool height_temporal_allowed =
+        !draw.height_binding ||
+        (source.donor_bones.empty() && !instance->skin &&
+         (context.temporal.reject_reason == TemporalReject::None ||
+          context.temporal.reject_reason == TemporalReject::NoLifetime));
+    if (bridge_config_.temporal_inputs && !blended && height_temporal_allowed && !geometry_debug_ &&
         !context.morphing && !context.overlay && !context.second_pass && producer_view_.present &&
         (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
          producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
@@ -617,10 +630,15 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
       } else if (blended) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::blended;
-      } else if (draw.height_binding) {
-        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
-      } else if (context.morphing) {
+      } else if (context.morphing ||
+                 (draw.height_binding &&
+                  context.temporal.reject_reason == TemporalReject::Morphing)) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::morphing;
+      } else if (draw.height_binding &&
+                 context.temporal.reject_reason == TemporalReject::Cycling) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::cycling;
+      } else if (draw.height_binding && !height_temporal_allowed) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
       } else if (context.overlay || context.second_pass || geometry_debug_) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
       } else if (!producer_view_.present ||

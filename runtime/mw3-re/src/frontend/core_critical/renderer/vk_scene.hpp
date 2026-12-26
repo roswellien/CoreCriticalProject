@@ -511,6 +511,7 @@ public:
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_pom_registry();
     reset_temporal_frame_diagnostics();
   }
   auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
@@ -550,6 +551,7 @@ public:
     if (bridge_config.temporal_inputs) {
       camera_history.invalidate(reason);
       model_history.clear();
+      reset_temporal_pom_registry();
       reset_temporal_jitter();
       if (reason == mw34::temporal::Reset::transition) {
         temporal_frame_poisoned_ = false;
@@ -688,6 +690,7 @@ public:
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_pom_registry();
     reset_temporal_frame_diagnostics();
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
@@ -1755,6 +1758,7 @@ public:
       temporal_frame_poisoned_ = false;
       temporal_depth_captured_this_frame_ = false;
       temporal_mask_initialized_this_frame_ = false;
+      reset_temporal_pom_registry();
       reset_temporal_frame_diagnostics();
     }
     if (world_scale_percent() < 100)
