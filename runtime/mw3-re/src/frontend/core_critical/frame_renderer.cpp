@@ -3523,6 +3523,49 @@ private:
     return handle;
   }
 
+  bool temporal_dump_diagnostics_enabled() const noexcept {
+    return bridge_config_.temporal_inputs && !bridge_config_.temporal_dump_frames.empty();
+  }
+
+  // The producer is synchronous. Packets retain this copied label, never the
+  // borrowed native node or source-asset string.
+  static std::array<char, 32> temporal_diag_asset(const void *source_node) noexcept {
+    const auto *node = static_cast<const zcls::Node *>(source_node);
+    return mw34::temporal::copy_temporal_diag_name(
+        node && node->source_asset ? node->source_asset->name.c_str() : nullptr);
+  }
+
+  static mw34::temporal::TemporalKeyReason map_temporal_reject_reason(
+      ::platform::ModelDrawContext::TemporalRejectReason reason) noexcept {
+    using Src = ::platform::ModelDrawContext::TemporalRejectReason;
+    using Dst = mw34::temporal::TemporalKeyReason;
+    switch (reason) {
+    case Src::None:
+    case Src::NoLifetime:
+    case Src::Sky:
+      return Dst::no_lifetime;
+    case Src::Blended:
+      return Dst::blended;
+    case Src::Morphing:
+      return Dst::morphing;
+    case Src::Overlay:
+      return Dst::overlay;
+    case Src::Cycling:
+      return Dst::cycling;
+    case Src::Height:
+      return Dst::height;
+    case Src::WrongView:
+      return Dst::wrong_view;
+    }
+    return Dst::no_lifetime;
+  }
+
+  void record_temporal_draw_diag(vk::Draw &draw,
+                                 const mw34::temporal::TemporalDrawDiag &diag) {
+    if (temporal_dump_diagnostics_enabled())
+      draw.temporal_diag = std::make_shared<mw34::temporal::TemporalDrawDiag>(diag);
+  }
+
   void append_draw(Primitive primitive, const TLVertex *vertices, int count,
                    const DrawState &state, bool hud, bool depth_only = false) {
     VisualFloatScope float_scope;
@@ -3975,11 +4018,37 @@ private:
           previous.raw_fog = std::move(merged_fog);
         }
         previous.count += drawn;
+        if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
+          ++previous.temporal_diag->logical_draws;
         observe_producer_draw(previous);
         return;
       }
     }
-    scene_.order.push_back({false, unsigned(scene_.draws.size())});
+    const std::size_t draw_index = scene_.draws.size();
+    if (temporal_dump_diagnostics_enabled()) {
+      mw34::temporal::TemporalDrawDiag diag{};
+      diag.path = mw34::temporal::TemporalDrawPath::cpu_tl;
+      diag.has_producer_reason = true;
+      if (draw.static_scenery) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::static_scenery;
+      } else if (draw.height_binding) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
+      } else if (draw.detail_role) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::cycling;
+      } else if (hud || depth_only || state.depth_always) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
+      } else if (state.blend || state.multiply || !state.depth_write) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::blended;
+      } else if (!producer_view_.present ||
+                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom)) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+      } else {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::no_lifetime;
+      }
+      record_temporal_draw_diag(draw, diag);
+    }
+    scene_.order.push_back({false, unsigned(draw_index)});
     scene_.draws.push_back(std::move(draw));
     observe_producer_draw(scene_.draws.back());
     if (sharp)

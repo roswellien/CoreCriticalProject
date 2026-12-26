@@ -73,6 +73,16 @@ VkImageLayout temporal_motion_layout_state_{VK_IMAGE_LAYOUT_UNDEFINED};
 VkImageLayout temporal_validity_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
 bool temporal_motion_descriptor_valid_{false};
 std::uint64_t temporal_allocation_count_{0};
+std::unique_ptr<mw34::temporal::TemporalFrameDiagnostics> temporal_frame_diag_;
+
+bool temporal_dump_diagnostics_enabled() const noexcept {
+  return bridge_config.temporal_inputs && !bridge_config.temporal_dump_frames.empty();
+}
+
+void reset_temporal_frame_diagnostics() noexcept {
+  if (temporal_frame_diag_)
+    temporal_frame_diag_->reset();
+}
 
 VkExtent2D internal_world_extent() const noexcept {
   if (worldColor.image && !reduced_world_active)
@@ -740,13 +750,98 @@ void ensure_temporal_object_pool(unsigned needed_sets) {
 TemporalObjectPrep prepare_temporal_objects(const Scene &s,
                                             const std::vector<std::uint32_t> &skin_offsets) {
   TemporalObjectPrep prep{};
-  if (!bridge_config.temporal_inputs || !temporal_model_vert_ || !temporal_object_set_layout_ ||
-      s.draws.empty())
+  if (!bridge_config.temporal_inputs || s.draws.empty())
     return prep;
 
-  prep.owner_mode.assign(s.draws.size(), 0u);
-  prep.sets.assign(s.draws.size(), VK_NULL_HANDLE);
-  std::vector<TemporalObjectUniform> uniforms(s.draws.size());
+  const bool collect_diag = temporal_dump_diagnostics_enabled();
+  const bool can_do_object_motion = temporal_model_vert_ && temporal_object_set_layout_;
+  if (!can_do_object_motion && !collect_diag)
+    return prep;
+
+  if (collect_diag) {
+    if (!temporal_frame_diag_)
+      temporal_frame_diag_ = std::make_unique<mw34::temporal::TemporalFrameDiagnostics>();
+    ++temporal_frame_diag_->scene_flushes;
+  }
+
+  auto infer_diag_path = [](const Draw &d,
+                            const mw34::temporal::TemporalDrawDiag *sidecar) noexcept {
+    if (sidecar)
+      return sidecar->path;
+    if (d.producer == DrawProducer::cockpit ||
+        (d.model && d.model->temporal_identity && d.model->temporal_identity->kind == 3u))
+      return mw34::temporal::TemporalDrawPath::cockpit_original;
+    if (!d.model)
+      return mw34::temporal::TemporalDrawPath::cpu_tl;
+    if (d.model->skin)
+      return mw34::temporal::TemporalDrawPath::prepared_gpu_skinned;
+    if (d.prepared_model ||
+        (d.model->temporal_identity && d.model->temporal_identity->kind == 2u))
+      return mw34::temporal::TemporalDrawPath::prepared_gpu_rigid;
+    return mw34::temporal::TemporalDrawPath::native_gpu;
+  };
+
+  auto infer_draw_gate_reason = [](const Draw &d) noexcept {
+    using Reason = mw34::temporal::TemporalKeyReason;
+    if (!d.producer_view.present ||
+        (d.producer_view.purpose != ::platform::ProducerPurpose::MainWorld &&
+         d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom))
+      return Reason::wrong_view;
+    if (d.height_binding)
+      return Reason::height;
+    if (d.detail_role)
+      return Reason::cycling;
+    if (d.depth_only || d.wet_pass || d.canopy_glass || d.effects_color ||
+        d.geometry_debug_normals)
+      return Reason::overlay;
+    if (d.key.blend || !d.key.zwrite || !d.key.zenable)
+      return Reason::blended;
+    return Reason::no_lifetime;
+  };
+
+  auto record_diag = [&](std::size_t at, const Draw &d,
+                         mw34::temporal::TemporalKeyReason reason) {
+    if (!collect_diag)
+      return;
+    const auto *sidecar = d.temporal_diag.get();
+    const unsigned view_role =
+        !d.producer_view.present ? 2u
+        : d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld ? 0u
+        : d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u
+                                                                            : 2u;
+    const auto path = infer_diag_path(d, sidecar);
+    const std::uintptr_t model_ptr =
+        sidecar && sidecar->model_ptr
+            ? sidecar->model_ptr
+            : (d.model && d.model->temporal_identity ? d.model->temporal_identity->model_ptr : 0u);
+    const std::uintptr_t node_ptr =
+        sidecar && sidecar->node_ptr
+            ? sidecar->node_ptr
+            : (d.model && d.model->temporal_identity ? d.model->temporal_identity->node : 0u);
+    const std::uint64_t geometry_key =
+        sidecar && sidecar->geometry_key
+            ? sidecar->geometry_key
+            : (d.model && d.model->geometry ? d.model->geometry->key : 0u);
+    const std::string_view node_name =
+        sidecar && sidecar->node_name[0] ? std::string_view(sidecar->node_name.data())
+                                         : std::string_view{};
+    const std::uint32_t logical = sidecar ? sidecar->logical_draws : 1u;
+    const auto *object_key = d.model ? d.model->temporal_identity.get() : nullptr;
+    const auto *previous_candidate_key =
+        object_key && reason == mw34::temporal::TemporalKeyReason::no_previous_pose
+            ? model_history.unique_previous_key_for_diagnostics(*object_key)
+            : nullptr;
+    temporal_frame_diag_->record(view_role, path, reason, model_ptr, node_ptr, geometry_key,
+                                 node_name, logical,
+                                 sidecar ? std::string_view(sidecar->source_asset.data())
+                                         : std::string_view{}, object_key, previous_candidate_key);
+  };
+
+  if (can_do_object_motion) {
+    prep.owner_mode.assign(s.draws.size(), 0u);
+    prep.sets.assign(s.draws.size(), VK_NULL_HANDLE);
+  }
+  std::vector<TemporalObjectUniform> uniforms(can_do_object_motion ? s.draws.size() : 0u);
   std::vector<mw34::skinning::Bone> prev_skin_bones(1);
   bool any_active = false;
   unsigned skinned_active = 0u;
@@ -754,18 +849,43 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
 
   for (std::size_t at = 0; at < s.draws.size(); ++at) {
     const auto &d = s.draws[at];
-    if (!d.model || !d.model->gpu_vertices || !d.model->temporal_identity || d.static_scenery ||
-        model_skipped_this_frame(d))
+    const auto *sidecar = collect_diag ? d.temporal_diag.get() : nullptr;
+    if (d.static_scenery) {
+      if (collect_diag) {
+        const auto reason = temporal_owner_mode_for_draw(d) != 0u
+                                ? mw34::temporal::TemporalKeyReason::static_scenery
+                                : infer_draw_gate_reason(d);
+        record_diag(at, d, reason);
+      }
       continue;
-    if (!d.count || !d.scissor.extent.width || !d.scissor.extent.height)
+    }
+    if (!can_do_object_motion || !d.model || !d.model->gpu_vertices ||
+        !d.model->temporal_identity || model_skipped_this_frame(d)) {
+      if (collect_diag) {
+        const auto reason =
+            (sidecar && sidecar->has_producer_reason &&
+             sidecar->producer_reason != mw34::temporal::TemporalKeyReason::eligible_key)
+                ? sidecar->producer_reason
+                : infer_draw_gate_reason(d);
+        record_diag(at, d, reason);
+      }
       continue;
+    }
+    if (!d.count || !d.scissor.extent.width || !d.scissor.extent.height) {
+      record_diag(at, d, mw34::temporal::TemporalKeyReason::wrong_view);
+      continue;
+    }
     if (!d.key.zenable || !d.key.zwrite || d.key.blend || d.depth_only || d.native_sky ||
         d.sky == 1 || d.sky == 2 || d.height_binding || d.wet_pass || d.canopy_glass ||
-        d.effects_color || d.detail_role || d.geometry_debug_normals || !d.producer_view.present)
+        d.effects_color || d.detail_role || d.geometry_debug_normals || !d.producer_view.present) {
+      record_diag(at, d, infer_draw_gate_reason(d));
       continue;
+    }
     if (d.producer_view.purpose != ::platform::ProducerPurpose::MainWorld &&
-        d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom)
+        d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom) {
+      record_diag(at, d, mw34::temporal::TemporalKeyReason::wrong_view);
       continue;
+    }
 
     const auto &instance = *d.model;
     mw34::temporal::ModelObjectKey key = *instance.temporal_identity;
@@ -775,15 +895,32 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
     std::span<const mw34::skinning::Bone> curr_bones{};
     if (instance.skin) {
       if (instance.skin->current.empty() || !instance.geometry ||
-          instance.geometry->bone_indices.size() != instance.geometry->vertices.size())
+          instance.geometry->bone_indices.size() != instance.geometry->vertices.size()) {
+        record_diag(at, d, mw34::temporal::TemporalKeyReason::no_lifetime);
         continue;
+      }
       curr_bones = instance.skin->current;
     }
 
-    const auto *prev =
-        model_history.observe_and_lookup(key, instance.sun_world, curr_bones, expected_prev_frame);
-    if (!prev)
+    mw34::temporal::ModelLookupStatus lookup_status{mw34::temporal::ModelLookupStatus::matched};
+    const auto *prev = model_history.observe_and_lookup(
+        key, instance.sun_world, curr_bones, expected_prev_frame,
+        collect_diag ? &lookup_status : nullptr);
+    if (!prev) {
+      if (collect_diag) {
+        using Status = mw34::temporal::ModelLookupStatus;
+        using Reason = mw34::temporal::TemporalKeyReason;
+        Reason reason = Reason::no_previous_pose;
+        if (lookup_status == Status::ambiguous_current || lookup_status == Status::ambiguous_prev)
+          reason = Reason::ambiguous;
+        else if (lookup_status == Status::frame_mismatch)
+          reason = Reason::history_frame_mismatch;
+        else if (lookup_status == Status::no_lifetime)
+          reason = Reason::no_lifetime;
+        record_diag(at, d, reason);
+      }
       continue;
+    }
 
     auto &u = uniforms[at];
     for (unsigned i = 0; i < 4; ++i) {
@@ -792,8 +929,10 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
       u.prev_world2[i] = prev->world[8 + i];
     }
     if (!curr_bones.empty()) {
-      if (prev_skin_bones.size() > UINT32_MAX - prev->bones.size())
+      if (prev_skin_bones.size() > UINT32_MAX - prev->bones.size()) {
+        record_diag(at, d, mw34::temporal::TemporalKeyReason::no_previous_pose);
         continue;
+      }
       const auto prev_offset = std::uint32_t(prev_skin_bones.size());
       prev_skin_bones.insert(prev_skin_bones.end(), prev->bones.begin(), prev->bones.end());
       u.skin = {skin_offsets[at], std::uint32_t(instance.geometry->vertices.size() * 8), 1u,
@@ -802,6 +941,7 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
     }
     prep.owner_mode[at] = key.view_role == 0u ? 3u : 4u;
     any_active = true;
+    record_diag(at, d, mw34::temporal::TemporalKeyReason::eligible_key);
   }
 
   if (!any_active)
@@ -1570,6 +1710,7 @@ void dump_temporal_frame_if_requested(std::uint64_t frame) {
     req.motion = &rb.motion;
     req.validity = &rb.validity;
     req.owner_mask = &rb.owner_mask;
+    req.frame_diagnostics = temporal_frame_diag_.get();
     mw34::temporal::write_temporal_view_dump(bridge_config.temporal_dump_dir, req);
   }
 }

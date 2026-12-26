@@ -1,7 +1,10 @@
 // FidelityFX P2b temporal inputs GPU and analytic oracle checks (#107).
 // Authored fixtures only; no game installation or original media required.
-#include "gamez/zclass/window.h"
+#include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zclass/lod.h"
+#include "gamez/zclass/object3d.h"
+#include "gamez/zclass/window.h"
 #include "gamez/zgeometry/zgeo_model.h"
 #include <type_traits>
 
@@ -2505,10 +2508,11 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   const auto want_case = [&](std::string_view name) {
     return selected_case.empty() || selected_case == "all" || selected_case == name;
   };
-  constexpr std::array<std::string_view, 12> kKnownCases{
-      "all",          "off",        "rigid_motion", "camera_object",
-      "occlusion",    "reuse",      "source_rev",   "geometry_swap",
-      "model_ptr_swap", "reset",    "zoom",         "skinned"};
+  constexpr std::array<std::string_view, 14> kKnownCases{
+      "all",            "off",        "rigid_motion", "camera_object",
+      "occlusion",      "reuse",      "source_rev",   "appearance",
+      "geometry_swap",  "model_ptr_swap", "reset",    "zoom",
+      "skinned",        "diagnostics"};
   require(selected_case.empty() ||
               std::find(kKnownCases.begin(), kKnownCases.end(), selected_case) != kKnownCases.end(),
           "Unknown MW3_TEST_TEMPORAL_P3A_CASE selector");
@@ -2743,8 +2747,9 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   // Native rigid GPU model cases (can run individually or together).
   const bool need_rigid_suite =
       want_case("rigid_motion") || want_case("camera_object") || want_case("occlusion") ||
-      want_case("reuse") || want_case("source_rev") || want_case("geometry_swap") ||
-      want_case("model_ptr_swap") || want_case("reset") || want_case("zoom");
+      want_case("reuse") || want_case("source_rev") || want_case("appearance") ||
+      want_case("geometry_swap") || want_case("model_ptr_swap") || want_case("reset") ||
+      want_case("zoom");
   if (need_rigid_suite) {
     local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
     local_light_test_env("MW34_TEMPORAL_JITTER", "1");
@@ -2964,6 +2969,86 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
               "P3a isolated source_revision change did not recover on the following frame");
     }
 
+    // Case "appearance": HUD MFD tint calls between drawn frames preserve
+    // motion-source continuity while advancing FixtureNodeProof::source_revision;
+    // a real structural fixture_source_changed invalidates once and recovers.
+    if (want_case("appearance")) {
+      struct HistoryEnableGuard {
+        bool prev = zcls::interp::camera_history_enabled();
+        ~HistoryEnableGuard() { zcls::interp::set_camera_history_enabled(prev); }
+      } history_guard;
+      zcls::interp::set_camera_history_enabled(true);
+
+      zcls::Object3d obj_data{};
+      zcls::Node appearance_node{};
+      appearance_node.put<int32_t>(0x34, 5);
+      appearance_node.data = &obj_data;
+      appearance_node.serial = 8;
+      struct NodeRetireGuard {
+        zcls::Node *node{};
+        ~NodeRetireGuard() {
+          if (node)
+            zcls::fixture_source_retire(node);
+        }
+      } retire_guard{&appearance_node};
+      zcls::fixture_source_begin(&appearance_node);
+
+      const auto motion_rev = [&]() -> std::uint64_t {
+        const auto rev = zcls::fixture_motion_source_revision(appearance_node.fixture_life);
+        require(rev.has_value(), "P3a appearance node motion revision missing");
+        return *rev;
+      };
+      const auto p0 = zcls::fixture_source_proof(appearance_node.fixture_life);
+      require(p0.has_value(), "P3a appearance node proof missing");
+      const auto rev1 = motion_rev();
+      (void)run_gpu_frame(cam_static, quad_a, pose1, appearance_node, appearance_node.fixture_life,
+                          appearance_node.serial, rev1, 0x2001);
+
+      const float tint_rgb[3]{0.2f, 0.8f, 0.3f};
+      require(zcls::object3d_set_blend(&appearance_node, tint_rgb, 0.5f) == 0 &&
+                  zcls::object3d_use_blend(&appearance_node, 1) == 0 &&
+                  zcls::object3d_use_blend(&appearance_node, 0) == 0,
+              "P3a appearance tint setters failed");
+      const auto p_tinted = zcls::fixture_source_proof(appearance_node.fixture_life);
+      const auto rev2 = motion_rev();
+      require(p_tinted.has_value() && p_tinted->source_revision == p0->source_revision + 3 &&
+                  rev2 == rev1,
+              "P3a appearance tint altered motion revision or failed to advance proof revision");
+
+      const auto rb_app = run_gpu_frame(cam_static, quad_a, pose2, appearance_node,
+                                        appearance_node.fixture_life, appearance_node.serial, rev2,
+                                        0x2001);
+      const auto jit_app = get_jitter(0);
+      const auto o_app = moving_quad_oracle(cam_static, pose1, cam_static, pose2,
+                                            unsigned(kWidth / 2), unsigned(kHeight / 2), kWidth,
+                                            kHeight, jit_app);
+      require(o_app.valid && rb_app.validity[center_idx] == 255 &&
+                  std::abs(rb_app.motion[center_idx][0] - float(o_app.expected_dx)) < 0.15f &&
+                  std::abs(rb_app.motion[center_idx][1] - float(o_app.expected_dy)) < 0.15f,
+              "P3a appearance tint invalidated moving GPU model or diverged from analytic oracle");
+
+      zcls::fixture_source_changed(&appearance_node);
+      const auto rev3 = motion_rev();
+      require(rev3 == rev2 + 1,
+              "P3a structural fixture_source_changed did not advance motion revision");
+      const auto rb_struct = run_gpu_frame(cam_static, quad_a, pose1, appearance_node,
+                                           appearance_node.fixture_life, appearance_node.serial,
+                                           rev3, 0x2001);
+      require(rb_struct.validity[center_idx] == 0,
+              "P3a structural fixture_source_changed did not invalidate for one frame");
+      const auto rb_struct_rec = run_gpu_frame(cam_static, quad_a, pose2, appearance_node,
+                                               appearance_node.fixture_life, appearance_node.serial,
+                                               rev3, 0x2001);
+      const auto jit_rec = get_jitter(0);
+      const auto o_rec = moving_quad_oracle(cam_static, pose1, cam_static, pose2,
+                                            unsigned(kWidth / 2), unsigned(kHeight / 2), kWidth,
+                                            kHeight, jit_rec);
+      require(o_rec.valid && rb_struct_rec.validity[center_idx] == 255 &&
+                  std::abs(rb_struct_rec.motion[center_idx][0] - float(o_rec.expected_dx)) < 0.15f &&
+                  std::abs(rb_struct_rec.motion[center_idx][1] - float(o_rec.expected_dy)) < 0.15f,
+              "P3a structural fixture_source_changed did not recover with analytic motion");
+    }
+
     // Case "geometry_swap": ISOLATED geometry/LOD resource-only swap
     // (quad_a -> quad_b; same node, node_life, node_serial, source_rev, model_cookie).
     if (want_case("geometry_swap")) {
@@ -3171,6 +3256,287 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
                 std::abs(s6.motion[center_idx][0] - expected_dx6) < 0.15f &&
                 std::abs(s6.motion[center_idx][1]) < 0.15f,
             "P3a isolated prepared texture swap did not recover on the following frame");
+  }
+
+  // Case "diagnostics": dev-only temporal dump diagnostics (#1199):
+  // verifies per-view pixel ownership breakdown (static vs object vs no-owner),
+  // producer path separation (cpu_tl vs native_gpu vs prepared_gpu_rigid vs
+  // prepared_gpu_skinned), multi-flush accumulation within a frame, exact reset
+  // across frames, and bounded per-node/model attribution without faking TL motion.
+  if (want_case("diagnostics")) {
+    mw34::temporal::ModelHistory diagnostic_history;
+    mw34::temporal::ModelObjectKey diagnostic_key{};
+    diagnostic_key.kind = 2;
+    diagnostic_key.node = 3;
+    diagnostic_key.node_life = 1;
+    diagnostic_key.geometry_key = 1;
+    diagnostic_key.model_ptr = 4;
+    const std::array<float, 12> diagnostic_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    diagnostic_history.observe_and_lookup(diagnostic_key, diagnostic_world, {}, 0);
+    diagnostic_history.commit(1, {true, false});
+    ++diagnostic_key.skin_key;
+    const auto *candidate =
+        diagnostic_history.unique_previous_key_for_diagnostics(diagnostic_key);
+    require(candidate && candidate->skin_key == 0 && diagnostic_history.pending_count() == 0,
+            "P3a diagnostic key lookup missed a changed field or altered history");
+    require(!diagnostic_history.observe_and_lookup(diagnostic_key, diagnostic_world, {}, 1),
+            "P3a diagnostic candidate incorrectly authorized a pose");
+    auto second_instance = diagnostic_key;
+    ++second_instance.node_life;
+    diagnostic_history.observe_and_lookup(second_instance, diagnostic_world, {}, 1);
+    diagnostic_history.commit(2, {true, false});
+    require(!diagnostic_history.unique_previous_key_for_diagnostics(diagnostic_key),
+            "P3a diagnostic lookup guessed between multiple previous instances");
+
+    // Live terrain exhausted the old cap before the mech was emitted. Shared
+    // geometry must also retain separate instance and view attribution.
+    mw34::temporal::TemporalFrameDiagnostics attribution{};
+    using DiagPath = mw34::temporal::TemporalDrawPath;
+    using DiagReason = mw34::temporal::TemporalKeyReason;
+    for (unsigned i = 0; i < 256u; ++i)
+      attribution.record(0, DiagPath::native_gpu, DiagReason::static_scenery,
+                         1000u + i, 2000u + i, 3000u + i, "terrain");
+    attribution.record(0, DiagPath::prepared_gpu_rigid, DiagReason::height,
+                       7, 8, 9, "torso", 1, "mech_bushwacker.flt");
+    attribution.record(0, DiagPath::prepared_gpu_rigid, DiagReason::height,
+                       7, 18, 9, "torso", 1, "mech_bushwacker.flt");
+    attribution.record(1, DiagPath::prepared_gpu_rigid, DiagReason::height,
+                       7, 8, 9, "torso", 1, "mech_bushwacker.flt");
+    require(attribution.groups.size() == 259u && attribution.dropped_groups == 0u,
+            "P3a diagnostics lost late mech groups or merged distinct instances/views");
+    unsigned mech_groups = 0;
+    for (const auto &[key, entry] : attribution.groups)
+      if (entry.source_asset == "mech_bushwacker.flt")
+        ++mech_groups;
+    require(mech_groups == 3u, "P3a diagnostics lost copied source asset labels");
+
+    struct ScopedDiagDir {
+      std::filesystem::path path;
+      explicit ScopedDiagDir(std::filesystem::path p) : path(std::move(p)) {
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
+        require(!ec && std::filesystem::is_directory(path),
+                "P3a diagnostics failed to create temp dump directory");
+      }
+      ~ScopedDiagDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+      }
+    };
+    ScopedDiagDir diag_dir(std::filesystem::temp_directory_path() /
+                           ("mw3-temporal-diag-" + std::to_string(SDL_GetTicksNS()) + "-" +
+                            (threaded_checks ? "rt" : "inline")));
+    const std::string diag_dir_str = diag_dir.path.string();
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+    local_light_test_env("MW34_TEMPORAL_DUMP", "1,2,3");
+    local_light_test_env("MW34_TEMPORAL_DUMP_DIR", diag_dir_str.c_str());
+
+    sdlfe::CoreCriticalAssets assets{};
+    assets.geometry = "partial";
+    assets.lighting = "flat";
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+
+    zcls::Node player_node{};
+    std::strcpy(reinterpret_cast<char *>(player_node.raw), "player_mech");
+    zcls::Node nolife_node{};
+    std::strcpy(reinterpret_cast<char *>(nolife_node.raw), "nolife_prop");
+
+    platform::prepared::Batch rigid_batch{};
+    rigid_batch.color = 0xffffffffu;
+    rigid_batch.vertices = {
+        {-3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+        {3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+        {3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f},
+    };
+    platform::prepared::Batch skinned_batch = rigid_batch;
+    skinned_batch.donor_indices = {0u, 0u, 0u};
+    platform::prepared::Image diag_img{};
+    diag_img.width = diag_img.height = 2;
+    diag_img.pixels.assign(4, 0xffffu);
+
+    const auto cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    std::array<float, 12> w2c{};
+    for (unsigned i = 0; i < 12; ++i)
+      w2c[i] = std::bit_cast<float>(cam.inverse[i]);
+
+    auto run_mixed_frame = [&](float x_offset, bool include_models) {
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+
+      // Flush 1: static TL terrain plane + non-static CPU/TL moving quad (top-left).
+      renderer->begin_scene();
+      draw_world_plane(*renderer, cam, 40.0, 0xff306090u, true);
+      if (include_models) {
+        auto tok = renderer->exchange_producer_view(cam.view);
+        platform::DrawState tl_state{};
+        tl_state.depth_write = true;
+        tl_state.static_scenery = false;
+        const platform::TLVertex tl_quad[4] = {
+            {0.f, 0.f, 0.5f, 0.5f, 0xffff0000u, 0xff000000u, 0.f, 0.f},
+            {24.f, 0.f, 0.5f, 0.5f, 0xffff0000u, 0xff000000u, 1.f, 0.f},
+            {24.f, 24.f, 0.5f, 0.5f, 0xffff0000u, 0xff000000u, 1.f, 1.f},
+            {0.f, 24.f, 0.5f, 0.5f, 0xffff0000u, 0xff000000u, 0.f, 1.f},
+        };
+        renderer->draw(platform::Primitive::kFan, tl_quad, 4, tl_state);
+        renderer->restore_producer_view(tok);
+      }
+      renderer->end_scene();
+
+      // Flush 2: native GPU (eligible + no_lifetime), prepared GPU rigid, prepared GPU skinned.
+      if (include_models) {
+        renderer->begin_scene();
+        auto tok = renderer->exchange_producer_view(cam.view);
+        const auto m2w = make_m2w({x_offset, 0.f, 20.f}, 0.f);
+        const auto m2c = compose_m2c(m2w, cam);
+
+        auto ctx_player = make_model_context(cam, m2w, m2c, w2c, player_node, 7001, 1, 1, 0x7001);
+        ctx_player.temporal.node_name = player_node.name();
+        require(renderer->submit_model_geometry(quad_a, ctx_player, {mat_solid}, no_fog) ==
+                    cc::geometry::Submission::submitted,
+                "P3a diagnostics native GPU submission failed");
+
+        // Keep the intentionally invalid prop separate: an equal-depth replay
+        // over the tracked quad would correctly erase its object ownership.
+        const auto nolife_m2w = make_m2w({x_offset + 12.f, 0.f, 20.f}, 0.f);
+        const auto nolife_m2c = compose_m2c(nolife_m2w, cam);
+        auto ctx_nolife = make_model_context(cam, nolife_m2w, nolife_m2c, w2c, nolife_node,
+                                             0, 0, 1, 0x7002);
+        ctx_nolife.temporal.node_name = nolife_node.name();
+        ctx_nolife.temporal.reject_reason =
+            platform::ModelDrawContext::TemporalRejectReason::NoLifetime;
+        require(renderer->submit_model_geometry(quad_a, ctx_nolife, {mat_solid}, no_fog) ==
+                    cc::geometry::Submission::submitted,
+                "P3a diagnostics no-lifetime native GPU submission failed");
+
+        cc_mw3_re::PreparedBatchDraw pdraw_rigid{};
+        pdraw_rigid.batch = &rigid_batch;
+        pdraw_rigid.texture = &diag_img;
+        pdraw_rigid.world = {1, 0, 0, x_offset, 0, 1, 0, 0, 0, 0, 1, 22, 0, 0, 0, 1};
+        pdraw_rigid.camera = pdraw_rigid.world;
+        pdraw_rigid.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node),
+                                         7002ULL, 0u};
+        auto ctx_rigid = make_model_context(cam, m2w, m2c, w2c, prepared_node, 7002, 2, 1,
+                                            reinterpret_cast<std::uintptr_t>(&rigid_batch));
+        cc_mw3_re::testing::emit_prepared_batch_for_test(*renderer, pdraw_rigid, ctx_rigid);
+
+        cc_mw3_re::PreparedBatchDraw pdraw_skinned = pdraw_rigid;
+        pdraw_skinned.batch = &skinned_batch;
+        mw34::skinning::Bone bone0{};
+        bone0.world = {1.f, 0.f, 0.f, x_offset, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+        bone0.normal = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+        pdraw_skinned.donor_bones = {bone0};
+        pdraw_skinned.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node),
+                                           7003ULL, 1u};
+        auto ctx_skinned = make_model_context(cam, m2w, m2c, w2c, prepared_node, 7003, 3, 1,
+                                              reinterpret_cast<std::uintptr_t>(&skinned_batch));
+        cc_mw3_re::testing::emit_prepared_batch_for_test(*renderer, pdraw_skinned, ctx_skinned);
+
+        renderer->restore_producer_view(tok);
+        renderer->end_scene();
+      }
+
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+      (void)renderer->camera_history_state();
+    };
+
+    run_mixed_frame(0.0f, true);  // Frame 1: first frame (no previous pose, invalid history)
+    run_mixed_frame(1.0f, true);  // Frame 2: valid static + valid object + invalid CPU/TL
+    // Capture Frame 2 readback before Frame 3 overwrites it: CPU/TL moving quad at (12, 12)
+    // must remain invalid (never faked as valid motion).
+    const auto rb2_diag = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+    require(rb2_diag.validity[12u * kWidth + 12u] == 0u,
+            "P3a diagnostics CPU/TL moving quad unexpectedly became valid");
+    run_mixed_frame(1.0f, false); // Frame 3: single flush, static TL only (counters must reset)
+
+    auto read_json = [&](std::uint64_t frame_num) {
+      const auto p =
+          diag_dir.path / ("temporal-" + std::to_string(frame_num) + "-main-validity.json");
+      std::ifstream in(p, std::ios::binary);
+      require(bool(in), "P3a diagnostics validity.json missing");
+      return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto json_u64 = [](const std::string &json, const std::string &section,
+                       const std::string &key) -> std::uint64_t {
+      const std::size_t sec_pos =
+          section.empty() ? 0u : json.find("\"" + section + "\":");
+      require(sec_pos != std::string::npos, "P3a diagnostics missing JSON section");
+      const std::string needle = "\"" + key + "\": ";
+      const std::size_t pos = json.find(needle, sec_pos);
+      require(pos != std::string::npos, "P3a diagnostics missing JSON key");
+      const char *start = json.c_str() + pos + needle.size();
+      char *end = nullptr;
+      const unsigned long long val = std::strtoull(start, &end, 10);
+      require(end != start, "P3a diagnostics malformed JSON integer");
+      return std::uint64_t(val);
+    };
+
+    const std::string j1 = read_json(1);
+    const std::string j2 = read_json(2);
+    const std::string j3 = read_json(3);
+
+    // Frame 1: multi-flush counts accumulated, GPU models rejected as no_previous_pose.
+    require(json_u64(j1, "draw_diagnostics", "scene_flushes") == 2u,
+            "P3a diagnostics frame 1 did not count both scene flushes");
+    require(json_u64(j1, "reasons", "no_previous_pose") == 3u &&
+                json_u64(j1, "reasons", "eligible_key") == 0u,
+            "P3a diagnostics frame 1 did not record no_previous_pose for first-frame GPU models");
+    require(json_u64(j1, "pixel_ownership", "valid_static") == 0u &&
+                json_u64(j1, "pixel_ownership", "valid_object") == 0u &&
+                json_u64(j1, "pixel_ownership", "invalid_history") > 0u,
+            "P3a diagnostics frame 1 pixel ownership did not attribute invalid_history");
+
+    // Frame 2: distinguishes valid_static vs valid_object vs invalid_no_owner (CPU/TL),
+    // distinguishes CPU/TL from native_gpu / prepared_gpu_rigid / prepared_gpu_skinned,
+    // and includes grouped node_name "player_mech".
+    const std::uint64_t f2_valid_static = json_u64(j2, "pixel_ownership", "valid_static");
+    const std::uint64_t f2_valid_object = json_u64(j2, "pixel_ownership", "valid_object");
+    const std::uint64_t f2_inv_no_owner = json_u64(j2, "pixel_ownership", "invalid_no_owner");
+    const std::uint64_t f2_inv_no_owner_zpos =
+        json_u64(j2, "pixel_ownership", "invalid_no_owner_with_depth");
+    const std::uint64_t f2_inv_other = json_u64(j2, "pixel_ownership", "invalid_other_view");
+    const std::uint64_t f2_inv_unk = json_u64(j2, "pixel_ownership", "invalid_unknown_owner");
+    const std::uint64_t f2_inv_hist = json_u64(j2, "pixel_ownership", "invalid_history");
+    const std::uint64_t f2_inv_comp = json_u64(j2, "pixel_ownership", "invalid_computation");
+    require(f2_valid_static > 0u && f2_valid_object > 0u && f2_inv_no_owner > 0u &&
+                f2_inv_no_owner_zpos > 0u,
+            "P3a diagnostics frame 2 did not distinguish static, object, and CPU/TL pixels");
+    require(f2_valid_static + f2_valid_object + f2_inv_no_owner + f2_inv_other + f2_inv_unk +
+                    f2_inv_hist + f2_inv_comp ==
+                std::uint64_t(kWidth) * kHeight,
+            "P3a diagnostics frame 2 pixel ownership buckets did not sum to total_pixels");
+    require(json_u64(j2, "draw_diagnostics", "scene_flushes") == 2u &&
+                json_u64(j2, "paths", "cpu_tl") == 2u &&
+                json_u64(j2, "paths", "native_gpu") == 2u &&
+                json_u64(j2, "paths", "prepared_gpu_rigid") == 1u &&
+                json_u64(j2, "paths", "prepared_gpu_skinned") == 1u,
+            "P3a diagnostics frame 2 path counters did not distinguish CPU/TL from GPU paths");
+    require(json_u64(j2, "reasons", "eligible_key") == 3u &&
+                json_u64(j2, "reasons", "static") == 1u &&
+                json_u64(j2, "reasons", "no_lifetime") == 2u,
+            "P3a diagnostics frame 2 reason counters mismatch");
+    require(j2.find("\"node_name\": \"player_mech\"") != std::string::npos &&
+                j2.find("\"node_name\": \"nolife_prop\"") != std::string::npos,
+            "P3a diagnostics frame 2 missing grouped node_name attribution");
+
+    // Frame 3: single flush, static TL only -> counters must reset cleanly across frames.
+    require(json_u64(j3, "draw_diagnostics", "scene_flushes") == 1u &&
+                json_u64(j3, "paths", "cpu_tl") == 1u &&
+                json_u64(j3, "paths", "native_gpu") == 0u &&
+                json_u64(j3, "paths", "prepared_gpu_rigid") == 0u &&
+                json_u64(j3, "paths", "prepared_gpu_skinned") == 0u &&
+                json_u64(j3, "reasons", "eligible_key") == 0u &&
+                json_u64(j3, "reasons", "static") == 1u &&
+                json_u64(j3, "pixel_ownership", "valid_object") == 0u &&
+                json_u64(j3, "pixel_ownership", "valid_static") > 0u,
+            "P3a diagnostics frame 3 did not reset counters cleanly across frames");
+
+    local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
+    local_light_test_env("MW34_TEMPORAL_DUMP_DIR", nullptr);
   }
 
   local_light_test_env("MW34_TEMPORAL_INPUTS", nullptr);

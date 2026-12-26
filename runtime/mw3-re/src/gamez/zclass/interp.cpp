@@ -566,10 +566,13 @@ void set_step_camera(StepCamera step_camera) { g_step_camera = step_camera; }
 void set_camera_history_enabled(bool enabled) {
 #ifdef MW3_PACKAGE_BUILD
   (void)enabled;
-  g_camera_history_enabled = false;
+  const bool effective_enabled = false;
 #else
-  g_camera_history_enabled = enabled;
+  const bool effective_enabled = enabled;
 #endif
+  if (effective_enabled != g_camera_history_enabled)
+    fixture_motion_source_reset();
+  g_camera_history_enabled = effective_enabled;
 }
 
 bool camera_history_enabled() { return g_camera_history_enabled; }

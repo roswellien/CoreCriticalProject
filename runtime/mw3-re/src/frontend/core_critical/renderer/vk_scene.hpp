@@ -290,9 +290,9 @@ struct Draw {
   std::shared_ptr<const std::vector<std::array<float, 4>>> raw_fog{};
   unsigned char sky{};
   std::shared_ptr<const mw34::sun::Tl> sky_view{};
-  // Left empty by the native producer. Keep the slot so the off path retains
-  // its existing Draw size, packet byte accounting and staging boundaries.
-  std::shared_ptr<const mw34::temporal::Snapshot> camera_view{};
+  // Reuse the retired camera-snapshot slot for dump-only attribution. Leaving
+  // it null otherwise preserves Draw/Scene sizes and off-path staging boundaries.
+  std::shared_ptr<mw34::temporal::TemporalDrawDiag> temporal_diag{};
   unsigned detail_role{};
   bool native_sky{};
   std::uint64_t shadow_source{};
@@ -511,6 +511,7 @@ public:
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_frame_diagnostics();
   }
   auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
   void (*temporal_dispatch_probe_for_test)(){};
@@ -555,6 +556,7 @@ public:
         temporal_world_written_ = false;
         temporal_depth_captured_this_frame_ = false;
         temporal_mask_initialized_this_frame_ = false;
+        reset_temporal_frame_diagnostics();
       }
     }
   }
@@ -686,6 +688,7 @@ public:
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_frame_diagnostics();
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
       combined_draws{};
@@ -1752,6 +1755,7 @@ public:
       temporal_frame_poisoned_ = false;
       temporal_depth_captured_this_frame_ = false;
       temporal_mask_initialized_this_frame_ = false;
+      reset_temporal_frame_diagnostics();
     }
     if (world_scale_percent() < 100)
       reduced_world_phase_ = ReducedWorldPhase::world;

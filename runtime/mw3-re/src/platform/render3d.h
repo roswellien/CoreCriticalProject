@@ -125,6 +125,17 @@ struct ModelDrawContext {
   // Ours (#1199): development-only stable identity metadata for FidelityFX P3a
   // moving GPU model motion. Populated only while MW34_TEMPORAL_INPUTS is on;
   // never alters existing renderer eligibility fields such as morphing.
+  enum class TemporalRejectReason : uint8_t {
+    None = 0,
+    NoLifetime,
+    Blended,
+    Morphing,
+    Overlay,
+    Cycling,
+    Height,
+    WrongView,
+    Sky,
+  };
   struct TemporalModelMetadata {
     uint64_t node_life = 0;
     uint32_t node_serial = 0;
@@ -132,6 +143,9 @@ struct ModelDrawContext {
     uint64_t load_epoch = 0;
     uintptr_t model_ptr = 0;
     int32_t prepared_skin = 0;
+    const char* node_name = nullptr; // borrowed synchronously for this draw scope
+    TemporalRejectReason reject_reason = TemporalRejectReason::None;
+    bool cockpit = false;
     bool valid = false;
   };
   TemporalModelMetadata temporal{};

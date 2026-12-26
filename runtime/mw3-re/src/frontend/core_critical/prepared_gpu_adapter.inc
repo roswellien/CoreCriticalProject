@@ -457,6 +457,23 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       apply_headlight_lens_payload(draw, headlight_lenses, true);
       if (normal >= 0)
         draw.normal_texture = int(bind_texture(normal, false));
+      if (temporal_dump_diagnostics_enabled()) {
+        mw34::temporal::TemporalDrawDiag diag{};
+        diag.path = (producer == vk::DrawProducer::cockpit || context.temporal.cockpit)
+                        ? mw34::temporal::TemporalDrawPath::cockpit_original
+                        : mw34::temporal::TemporalDrawPath::cpu_tl;
+        diag.has_producer_reason = true;
+        diag.producer_reason = blended ? mw34::temporal::TemporalKeyReason::blended
+                                       : (draw.height_binding
+                                              ? mw34::temporal::TemporalKeyReason::height
+                                              : mw34::temporal::TemporalKeyReason::no_lifetime);
+        diag.model_ptr = reinterpret_cast<std::uintptr_t>(source.batch);
+        diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
+        diag.geometry_key = geometry->key;
+        diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
+      diag.source_asset = temporal_diag_asset(context.node);
+        record_temporal_draw_diag(draw, diag);
+      }
       // emit_reference_geometry pushes without observing; observe here so
       // cpu-reference checks see the same append rows as the GPU branch.
       observe_producer_draw(draw);
@@ -586,7 +603,41 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     draw.scissor = producer_scissor();
     apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
     apply_headlight_lens_payload(draw, headlight_lenses, true);
-    scene_.order.push_back({false, unsigned(scene_.draws.size())});
+    const std::size_t draw_index = scene_.draws.size();
+    if (temporal_dump_diagnostics_enabled()) {
+      mw34::temporal::TemporalDrawDiag diag{};
+      if (source.identity.cockpit || context.temporal.cockpit)
+        diag.path = mw34::temporal::TemporalDrawPath::cockpit_original;
+      else if (!source.donor_bones.empty())
+        diag.path = mw34::temporal::TemporalDrawPath::prepared_gpu_skinned;
+      else
+        diag.path = mw34::temporal::TemporalDrawPath::prepared_gpu_rigid;
+      diag.has_producer_reason = true;
+      if (draw.model && draw.model->temporal_identity) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
+      } else if (blended) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::blended;
+      } else if (draw.height_binding) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
+      } else if (context.morphing) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::morphing;
+      } else if (context.overlay || context.second_pass || geometry_debug_) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
+      } else if (!producer_view_.present ||
+                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom)) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+      } else {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::no_lifetime;
+      }
+      diag.model_ptr = reinterpret_cast<std::uintptr_t>(source.batch);
+      diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
+      diag.geometry_key = geometry->key;
+      diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
+      diag.source_asset = temporal_diag_asset(context.node);
+      record_temporal_draw_diag(draw, diag);
+    }
+    scene_.order.push_back({false, unsigned(draw_index)});
     scene_.draws.push_back(std::move(draw));
     observe_producer_draw(scene_.draws.back());
     gpu_prepared_vertices_ += geometry->vertices.size();

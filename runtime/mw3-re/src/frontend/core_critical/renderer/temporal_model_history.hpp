@@ -92,6 +92,18 @@ inline bool same_bones(const std::vector<mw34::skinning::Bone> &lhs,
   return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(mw34::skinning::Bone)) == 0;
 }
 
+enum class ModelLookupStatus : std::uint8_t {
+  matched = 0,
+  no_lifetime,
+  nonfinite_pose,
+  ambiguous_current,
+  no_prev_frame,
+  missing_key,
+  ambiguous_prev,
+  frame_mismatch,
+  bone_count_mismatch,
+};
+
 // Per-drawn-frame history of moving GPU model poses (model-to-world + optional
 // skinning bone palette), owned by the Vulkan backend and committed atomically
 // with camera history completion.
@@ -103,9 +115,17 @@ public:
   const ModelPoseSnapshot *observe_and_lookup(const ModelObjectKey &key,
                                               const std::array<float, 12> &curr_world,
                                               std::span<const mw34::skinning::Bone> curr_bones,
-                                              std::uint64_t expected_prev_frame) {
-    if (!key.has_lifetime_proof() || !finite_world_rows(curr_world) || !finite_bones(curr_bones))
+                                              std::uint64_t expected_prev_frame,
+                                              ModelLookupStatus *status = nullptr) {
+    auto report = [&](ModelLookupStatus value) noexcept {
+      if (status)
+        *status = value;
       return nullptr;
+    };
+    if (!key.has_lifetime_proof())
+      return report(ModelLookupStatus::no_lifetime);
+    if (!finite_world_rows(curr_world) || !finite_bones(curr_bones))
+      return report(ModelLookupStatus::nonfinite_pose);
 
     auto &storage = ensure_storage();
     auto [it, inserted] = storage.pending.emplace(key, ModelPoseSnapshot{});
@@ -119,18 +139,42 @@ public:
         pending_entry.ambiguous = true;
     }
 
-    if (pending_entry.ambiguous || expected_prev_frame == 0u)
-      return nullptr;
+    if (pending_entry.ambiguous)
+      return report(ModelLookupStatus::ambiguous_current);
+    if (expected_prev_frame == 0u)
+      return report(ModelLookupStatus::no_prev_frame);
 
     const auto prev_it = storage.completed.find(key);
     if (prev_it == storage.completed.end())
-      return nullptr;
+      return report(ModelLookupStatus::missing_key);
     const auto &prev = prev_it->second;
-    if (prev.ambiguous || prev.frame != expected_prev_frame)
-      return nullptr;
+    if (prev.ambiguous)
+      return report(ModelLookupStatus::ambiguous_prev);
+    if (prev.frame != expected_prev_frame)
+      return report(ModelLookupStatus::frame_mismatch);
     if (prev.bones.size() != curr_bones.size())
-      return nullptr;
+      return report(ModelLookupStatus::bone_count_mismatch);
+    if (status)
+      *status = ModelLookupStatus::matched;
     return &prev;
+  }
+
+  const ModelObjectKey *unique_previous_key_for_diagnostics(const ModelObjectKey &key) const noexcept {
+      // Diagnostic: candidates never authorize rendering.
+      if (!storage_) return nullptr;
+      const ModelObjectKey *match = nullptr;
+      for (const auto &[candidate, pose] : storage_->completed) {
+          if (candidate.view_role != key.view_role ||
+              candidate.kind != key.kind ||
+              candidate.geometry_key != key.geometry_key ||
+              candidate.model_ptr != key.model_ptr ||
+              candidate.sub_index != key.sub_index) {
+              continue;
+          }
+          if (match != nullptr) return nullptr;
+          match = &candidate;
+      }
+      return match;
   }
 
   // Commits pending poses from `completed_frame` for each view role where

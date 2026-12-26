@@ -246,7 +246,36 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     apply_fixture_observation(draw, capture_fixture_range(*source, context, range, material.texture));
     if ((material.color >> 24) == 255)
       apply_headlight_lens_payload(draw, headlight_lenses);
-    scene_.order.push_back({false, unsigned(scene_.draws.size())});
+    const std::size_t draw_index = scene_.draws.size();
+    if (temporal_dump_diagnostics_enabled()) {
+      mw34::temporal::TemporalDrawDiag diag{};
+      diag.path = context.temporal.cockpit
+                      ? mw34::temporal::TemporalDrawPath::cockpit_original
+                      : mw34::temporal::TemporalDrawPath::native_gpu;
+      diag.has_producer_reason = true;
+      if (draw.static_scenery) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::static_scenery;
+      } else if (draw.model && draw.model->temporal_identity) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
+      } else if (draw.height_binding) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
+      } else if (geometry_debug_) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
+      } else if (!producer_view_.present ||
+                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom)) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+      } else {
+        diag.producer_reason = map_temporal_reject_reason(context.temporal.reject_reason);
+      }
+      diag.model_ptr = context.temporal.model_ptr;
+      diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
+      diag.geometry_key = geometry->key;
+      diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
+      diag.source_asset = temporal_diag_asset(context.node);
+      record_temporal_draw_diag(draw, diag);
+    }
+    scene_.order.push_back({false, unsigned(draw_index)});
     scene_.draws.push_back(std::move(draw));
   }
   ++geometry_statistics_.submitted_models;

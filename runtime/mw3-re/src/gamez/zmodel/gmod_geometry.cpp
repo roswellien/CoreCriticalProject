@@ -458,23 +458,43 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
         // FidelityFX P3a (#1199): capture stable monotonic node/source identity
         // only when temporal inputs are enabled so off-path rendering incurs
         // zero extra map lookups or floating-point reads.
-        bool model_rigid = !zvid::draw_state().native_sky && !context.morphing &&
-                           !context.overlay && !context.second_pass && context.opacity == 1.0f;
-        if (model_rigid && model) {
+        using Reject = platform::ModelDrawContext::TemporalRejectReason;
+        context.temporal.node_name = node.name();
+        context.temporal.model_ptr = reinterpret_cast<std::uintptr_t>(model);
+        context.temporal.cockpit = node.loaded_as_cockpit;
+        Reject reject_reason = Reject::None;
+        if (zvid::draw_state().native_sky) {
+            reject_reason = Reject::Sky;
+        } else if (context.opacity != 1.0f) {
+            reject_reason = Reject::Blended;
+        } else if (context.morphing) {
+            reject_reason = Reject::Morphing;
+        } else if (context.overlay || context.second_pass) {
+            reject_reason = Reject::Overlay;
+        } else if (model) {
             float scroll_u{}, scroll_v{};
             std::memcpy(&scroll_u, model->header + 0x28, sizeof(scroll_u));
             std::memcpy(&scroll_v, model->header + 0x2c, sizeof(scroll_v));
             const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
-            model_rigid = !morph_capable && model->count(0x20) == 0 && scroll_u == 0.f &&
-                          scroll_v == 0.f && !model_has_cycling_material(*model);
+            if (morph_capable || model->count(0x20) != 0)
+                reject_reason = Reject::Morphing;
+            else if (scroll_u != 0.f || scroll_v != 0.f || model_has_cycling_material(*model))
+                reject_reason = Reject::Cycling;
         }
-        if (model_rigid && (node.fixture_life != 0 || node.serial != 0)) {
+        if (reject_reason == Reject::None && node.fixture_life == 0 && node.serial == 0)
+            reject_reason = Reject::NoLifetime;
+        context.temporal.reject_reason = reject_reason;
+        if (reject_reason == Reject::None) {
             context.temporal.node_life = node.fixture_life;
             context.temporal.node_serial = node.serial;
-            context.temporal.model_ptr = reinterpret_cast<std::uintptr_t>(model);
             context.temporal.prepared_skin = node.prepared_skin_index;
             if (const auto proof = zcls::fixture_source_proof(node.fixture_life)) {
-                context.temporal.source_revision = proof->source_revision;
+                // Appearance-only mutations (opacity/blend tint) advance proof.source_revision
+                // without changing vertex correspondence; fractional opacity is still rejected
+                // above and colour reactivity remains P3b.
+                context.temporal.source_revision =
+                    zcls::fixture_motion_source_revision(node.fixture_life)
+                        .value_or(proof->source_revision);
                 context.temporal.load_epoch =
                     proof->load_epoch ^ (proof->pool_epoch * 0x9e3779b97f4a7c15ULL);
             }
