@@ -200,6 +200,30 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
         !geometry_debug_ && producer_view_.present &&
         (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
          producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom);
+    if (bridge_config_.temporal_inputs && !draw.static_scenery && !draw.height_binding &&
+        !geometry_debug_ && context.temporal.valid && producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
+      mw34::temporal::ModelObjectKey key{};
+      key.view_role =
+          producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+      key.kind = 1u;
+      key.node = reinterpret_cast<std::uintptr_t>(context.node);
+      key.node_life = context.temporal.node_life;
+      key.node_serial = context.temporal.node_serial;
+      key.source_revision = context.temporal.source_revision;
+      key.load_epoch = context.temporal.load_epoch;
+      key.geometry_key = geometry->key;
+      key.geometry_hash = geometry->hash;
+      key.model_ptr = context.temporal.model_ptr;
+      key.sub_index = std::uint32_t(range_index);
+      if (key.has_lifetime_proof()) {
+        auto owned_instance = std::make_shared<vk::ModelInstance>(*draw.model);
+        owned_instance->temporal_identity =
+            std::make_shared<mw34::temporal::ModelObjectKey>(key);
+        draw.model = std::move(owned_instance);
+      }
+    }
     draw.sampler = 3U | unsigned(material.address_u) << 4 |
                    unsigned(material.address_v) << 8;
     draw.key = {0, 5, 6, 1, 7, 1, std::uint8_t(range.two_sided ? 1 : 3), 0};

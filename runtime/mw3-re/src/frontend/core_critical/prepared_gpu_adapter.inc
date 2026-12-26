@@ -515,6 +515,42 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     draw.stable_key = stable_key;
     apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                            group_load_epoch_, textures_.at(texture).version);
+    if (bridge_config_.temporal_inputs && !blended && !draw.height_binding && !geometry_debug_ &&
+        !context.morphing && !context.overlay && !context.second_pass && producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
+      const auto &tid = source.identity.cockpit
+                            ? source.identity
+                            : (source.temporal_identity.generation ? source.temporal_identity
+                                                                   : source.identity);
+      const std::uint64_t life =
+          tid.generation ? tid.generation : context.temporal.node_life;
+      const std::uint32_t serial = context.temporal.node_serial;
+      if (life != 0u || serial != 0u) {
+        mw34::temporal::ModelObjectKey key{};
+        key.view_role =
+            producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+        key.kind = tid.cockpit ? 3u : 2u;
+        key.node = tid.instance ? tid.instance : reinterpret_cast<std::uintptr_t>(context.node);
+        key.node_life = life;
+        key.node_serial = serial;
+        key.source_revision = context.temporal.source_revision;
+        key.load_epoch = context.temporal.load_epoch;
+        key.geometry_key = geometry->key;
+        key.geometry_hash = geometry->hash;
+        key.model_ptr = reinterpret_cast<std::uintptr_t>(source.batch);
+        key.sub_index = tid.batch;
+        const auto skin_ptr = reinterpret_cast<std::uintptr_t>(source.texture);
+        key.skin_key =
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(context.temporal.prepared_skin))
+             << 32) ^
+            (static_cast<std::uint64_t>(skin_ptr) * 0x9e3779b97f4a7c15ULL) ^
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(texture));
+        if (key.has_lifetime_proof())
+          instance->temporal_identity =
+              std::make_shared<mw34::temporal::ModelObjectKey>(key);
+      }
+    }
     draw.model = std::move(instance);
     draw.geometry_debug_normals = geometry_debug_;
     draw.count = unsigned(geometry->vertices.size());

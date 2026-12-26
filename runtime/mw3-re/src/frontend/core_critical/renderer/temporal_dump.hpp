@@ -235,7 +235,6 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
                              output_dir.string());
 
   const char *view_name = req.view_role == 0u ? "main" : "zoom";
-  const std::uint8_t expected_owner = req.view_role == 0u ? 128u : 255u;
   const bool history_valid = req.pair->valid();
 
   std::vector<float> view_validity(pixel_count, 0.0f);
@@ -251,8 +250,10 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
 
   for (std::size_t i = 0; i < pixel_count; ++i) {
     const std::size_t rgba_idx = i * 4u;
-    const bool pixel_valid =
-        history_valid && ((*req.validity)[i] != 0u) && ((*req.owner_mask)[i] == expected_owner);
+    const std::uint8_t owner = (*req.owner_mask)[i];
+    const bool owner_matches =
+        req.view_role == 0u ? (owner == 128u || owner == 64u) : (owner == 255u || owner == 192u);
+    const bool pixel_valid = history_valid && ((*req.validity)[i] != 0u) && owner_matches;
     if (pixel_valid) {
       view_validity[i] = 1.0f;
       const auto mv = (*req.motion)[i];

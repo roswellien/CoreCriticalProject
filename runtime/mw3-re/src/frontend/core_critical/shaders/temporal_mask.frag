@@ -8,6 +8,9 @@
 #include "radial_visibility.glsl"
 layout(constant_id = 0) const float kOwnerValue = 0.0;
 layout(location=11) in vec4 radialEye;
+#ifdef MW34_TEMPORAL_OBJECT
+layout(location=13) in vec3 prevWorldPos;
+#endif
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
 layout(location=2) in vec4 colorSmooth;
@@ -16,6 +19,7 @@ layout(location=4) in vec4 specularSmooth;
 layout(location=5) flat in vec4 specularFlat;
 layout(set=0,binding=0) uniform sampler2D image;
 layout(location=0) out float outOwner;
+layout(location=1) out vec4 outPrevPos;
 layout(push_constant) uniform Push {
     vec4 target;
     vec4 fogColor;
@@ -76,4 +80,9 @@ void main() {
         if (!pass) discard;
     }
     outOwner = kOwnerValue;
+#ifdef MW34_TEMPORAL_OBJECT
+    outPrevPos = vec4(prevWorldPos, 1.0);
+#else
+    outPrevPos = vec4(0.0);
+#endif
 }

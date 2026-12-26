@@ -27,7 +27,10 @@
 #include "drawn_camera_frame.hpp"
 #include "temporal_dump.hpp"
 #include "temporal_inputs.hpp"
+#include "temporal_model_history.hpp"
 #include "temporal_mask_frag.h"
+#include "temporal_model_vert.h"
+#include "temporal_object_mask_frag.h"
 #include "temporal_motion_comp.h"
 #include "d3d_scene_frag.h"
 #include "soft_scene_frag.h"
@@ -216,6 +219,9 @@ struct ModelInstance {
   std::shared_ptr<const cc::geometry::Resource> source;
   std::array<float, 4> geometry_fog0{}, geometry_fog1{};
   float geometry_near{};
+  // Ours (#1199): development-only stable identity for FidelityFX P3a moving
+  // GPU model motion. Null when MW34_TEMPORAL_INPUTS is off.
+  std::shared_ptr<const mw34::temporal::ModelObjectKey> temporal_identity{};
 };
 // The view a GPU model draw was recorded with, as the camera-to-world rows a
 // TL draw carries in Tl::camera_world. Haze and sky shading take the eye
@@ -494,9 +500,11 @@ public:
     return swapchain && swapchain_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
   }
   mw34::temporal::History camera_history;
+  mw34::temporal::ModelHistory model_history;
   bool temporal_world_written_{};
   void discard_drawn_camera_frame() {
     camera_history.discard();
+    model_history.clear();
     reset_temporal_jitter();
     temporal_world_open_ = false;
     temporal_world_written_ = false;
@@ -508,6 +516,7 @@ public:
   void invalidate_camera_history(mw34::temporal::Reset reason) {
     if (bridge_config.temporal_inputs) {
       camera_history.invalidate(reason);
+      model_history.clear();
       reset_temporal_jitter();
       if (reason == mw34::temporal::Reset::transition) {
         temporal_world_written_ = false;
@@ -625,6 +634,16 @@ public:
       throw;
     }
     advance_temporal_jitter_after_frame();
+    {
+      std::array<bool, 2> view_has_current{false, false};
+      if (temporal_depth_captured_this_frame_) {
+        for (const auto &[view, pair] : camera_history.pairs()) {
+          if (view.role < 2u && pair.current && pair.current->frame == packet.frame)
+            view_has_current[view.role] = true;
+        }
+      }
+      model_history.commit(packet.frame, view_has_current);
+    }
     temporal_world_open_ = false;
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
@@ -3193,10 +3212,13 @@ private:
         bridge_config.temporal_inputs && temporal_world_open_ && !recording_backdrop && !s.hud &&
         !s.frontend_canvas && !s.guest_surface_write && s.has_depth &&
         !target_frontend;
+    TemporalObjectPrep temporal_objects{};
     if (temporal_world_scene) {
       const auto internal = internal_world_extent();
-      if (rw == internal.width && rh == internal.height)
+      if (rw == internal.width && rh == internal.height) {
         ensure_temporal_targets(internal.width, internal.height);
+        temporal_objects = prepare_temporal_objects(s, skin_offsets);
+      }
     }
     // Descriptor sets: one per distinct (texture, sampler).
     const auto descriptor_count = material_descriptor_capacity(s.draws.size(), fixtureFrameCasters.size());
@@ -4165,7 +4187,8 @@ private:
     }
     f.vkCmdEndRenderPass(cmd);
     if (temporal_world_scene)
-      record_temporal_mask_pass(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags);
+      record_temporal_mask_pass(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags,
+                                temporal_objects);
     if (!flare_sky_draws.empty())
       record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
                              drawSets, drawNormalSets, sunSet);

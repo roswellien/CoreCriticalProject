@@ -875,6 +875,10 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         PreparedBatchDraw draw;
         draw.batch = &batch;
         draw.source_mesh_sha256 = selected->mesh_sha256;
+        if (context.temporal.valid) {
+            draw.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(root),
+                                      root->fixture_life, std::uint32_t(index)};
+        }
         draw.texture_owner = skin_owner;
         draw.texture = &textures.images.at(textures.bindings[index]);
         if (!skin_emissions || skin_emissions->count(index)) {

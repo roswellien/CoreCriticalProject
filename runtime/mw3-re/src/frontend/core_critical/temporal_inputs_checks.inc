@@ -3,6 +3,7 @@
 #include "gamez/zclass/window.h"
 #include "gamez/zclass/lod.h"
 #include "gamez/zgeometry/zgeo_model.h"
+#include <type_traits>
 
 namespace {
 
@@ -323,11 +324,22 @@ void check_temporal_controls() {
   std::fprintf(stderr, "temporal-inputs: controls and dependency rejection passed\n");
 }
 
+#ifndef MW3_PACKAGE_BUILD
+void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend backend,
+                                   std::string_view selected_case);
+#endif
+
 void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
-  check_temporal_controls();
 #ifdef MW3_PACKAGE_BUILD
+  check_temporal_controls();
   return;
 #else
+  if (const char *p3a_case = std::getenv("MW3_TEST_TEMPORAL_P3A_CASE");
+      p3a_case && *p3a_case) {
+    check_temporal_p3a_gpu_models(window, backend, p3a_case);
+    return;
+  }
+  check_temporal_controls();
   TemporalEnvGuard guard;
   // Clear external dump controls so normal fixtures never write dump files.
   local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
@@ -1809,7 +1821,702 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     std::fprintf(stderr, "temporal-inputs: diagnostic dump (%s) passed\n",
                  threaded_checks ? "render-thread" : "inline");
   }
+
+  check_temporal_p3a_gpu_models(window, backend, "all");
 #endif
 }
+
+#ifndef MW3_PACKAGE_BUILD
+// 6. FidelityFX P3a (#1199): moving GPU models (rigid native, skinned prepared
+// BWMESH4, independent main/zoom, occlusion, isolated lifecycle invalidations,
+// and temporal-off zero-allocation / byte-identity). Selectable per case via
+// MW3_TEST_TEMPORAL_P3A_CASE for targeted mutation testing.
+void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend backend,
+                                   std::string_view selected_case) {
+  TemporalEnvGuard guard;
+  local_light_test_env("MW34_TEMPORAL_DUMP", nullptr);
+  local_light_test_env("MW34_TEMPORAL_DUMP_DIR", nullptr);
+  constexpr int kWidth = 96;
+  constexpr int kHeight = 64;
+  require(SDL_SetWindowSize(window, kWidth, kHeight) && SDL_SyncWindow(window), SDL_GetError());
+
+  const auto want_case = [&](std::string_view name) {
+    return selected_case.empty() || selected_case == "all" || selected_case == name;
+  };
+  constexpr std::array<std::string_view, 12> kKnownCases{
+      "all",          "off",        "rigid_motion", "camera_object",
+      "occlusion",    "reuse",      "source_rev",   "geometry_swap",
+      "model_ptr_swap", "reset",    "zoom",         "skinned"};
+  require(selected_case.empty() ||
+              std::find(kKnownCases.begin(), kKnownCases.end(), selected_case) != kKnownCases.end(),
+          "Unknown MW3_TEST_TEMPORAL_P3A_CASE selector");
+
+  auto make_m2w = [](std::array<float, 3> pos, float yaw_rad) -> std::array<float, 12> {
+    const float c = std::cos(yaw_rad);
+    const float s = std::sin(yaw_rad);
+    return {c, 0.f, -s, 0.f, 1.f, 0.f, s, 0.f, c, pos[0], pos[1], pos[2]};
+  };
+  auto compose_m2c = [](const std::array<float, 12> &m2w,
+                        const platform::DrawnCamera &cam) -> std::array<float, 12> {
+    std::array<float, 12> w2c{};
+    for (unsigned i = 0; i < 12; ++i)
+      w2c[i] = std::bit_cast<float>(cam.inverse[i]);
+    std::array<float, 12> out{};
+    for (unsigned r = 0; r < 3; ++r)
+      for (unsigned c = 0; c < 3; ++c)
+        out[r * 3 + c] = m2w[r * 3 + 0] * w2c[0 * 3 + c] +
+                         m2w[r * 3 + 1] * w2c[1 * 3 + c] +
+                         m2w[r * 3 + 2] * w2c[2 * 3 + c];
+    for (unsigned c = 0; c < 3; ++c)
+      out[9 + c] = w2c[9 + c] + m2w[9 + 0] * w2c[0 * 3 + c] +
+                   m2w[9 + 1] * w2c[1 * 3 + c] + m2w[9 + 2] * w2c[2 * 3 + c];
+    return out;
+  };
+  auto make_quad_resource = [](std::uint64_t identity, float half_w,
+                               float half_h) -> std::shared_ptr<cc::geometry::Resource> {
+    auto res = std::make_shared<cc::geometry::Resource>();
+    res->identity = identity;
+    res->source_vertices = 4;
+    res->source_polygons = 2;
+    res->source_bounds_valid = true;
+    res->source_min = {-half_w, -half_h, 0.f};
+    res->source_max = {half_w, half_h, 0.f};
+    res->vertices = {
+        {-half_w, half_h, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+        {half_w, half_h, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+        {half_w, -half_h, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f},
+        {-half_w, -half_h, 0.f, 0.f, 0.f, -1.f, 0.f, 1.f},
+    };
+    res->indices = {0, 1, 2, 0, 2, 3};
+    res->ranges.push_back({0u, 6u, 0u, true, 0u});
+    return res;
+  };
+  // Independent double-precision analytic oracle for a moving/rotating local Z=0 quad.
+  auto moving_quad_oracle = [](const platform::DrawnCamera &prev_cam,
+                               const std::array<float, 12> &prev_m2w,
+                               const platform::DrawnCamera &curr_cam,
+                               const std::array<float, 12> &curr_m2w, unsigned px, unsigned py,
+                               unsigned internal_w, unsigned internal_h,
+                               std::array<float, 2> curr_jitter) -> RayPlaneOracle {
+    const double sx = double(internal_w) / double(curr_cam.view.canvas.width);
+    const double sy = double(internal_h) / double(curr_cam.view.canvas.height);
+    const double fx_c = double(curr_cam.view.projection.fx) * sx;
+    const double fy_c = double(curr_cam.view.projection.fy) * sy;
+    const double cx_c = (double(curr_cam.view.projection.cx) - curr_cam.view.canvas.x) * sx;
+    const double cy_c = (double(curr_cam.view.projection.cy) - curr_cam.view.canvas.y) * sy;
+    const double u_curr = double(px) + 0.5 - double(curr_jitter[0]);
+    const double v_curr = double(py) + 0.5 - double(curr_jitter[1]);
+    const double rx = (u_curr - cx_c) / fx_c;
+    const double ry = (v_curr - cy_c) / fy_c;
+    double c2w[12]{};
+    for (unsigned i = 0; i < 12; ++i)
+      c2w[i] = double(curr_cam.view.camera[i]);
+    const double ox_w = c2w[9], oy_w = c2w[10], oz_w = c2w[11];
+    const double dx_w = rx * c2w[0] + ry * c2w[3] + c2w[6];
+    const double dy_w = rx * c2w[1] + ry * c2w[4] + c2w[7];
+    const double dz_w = rx * c2w[2] + ry * c2w[5] + c2w[8];
+    const double tx = ox_w - double(curr_m2w[9]);
+    const double ty = oy_w - double(curr_m2w[10]);
+    const double tz = oz_w - double(curr_m2w[11]);
+    const double ox_l = tx * curr_m2w[0] + ty * curr_m2w[1] + tz * curr_m2w[2];
+    const double oy_l = tx * curr_m2w[3] + ty * curr_m2w[4] + tz * curr_m2w[5];
+    const double oz_l = tx * curr_m2w[6] + ty * curr_m2w[7] + tz * curr_m2w[8];
+    const double dx_l = dx_w * curr_m2w[0] + dy_w * curr_m2w[1] + dz_w * curr_m2w[2];
+    const double dy_l = dx_w * curr_m2w[3] + dy_w * curr_m2w[4] + dz_w * curr_m2w[5];
+    const double dz_l = dx_w * curr_m2w[6] + dy_w * curr_m2w[7] + dz_w * curr_m2w[8];
+    if (std::abs(dz_l) < 1e-9)
+      return {};
+    const double t = -oz_l / dz_l;
+    if (!(t > double(curr_cam.view.projection.near_z)))
+      return {};
+    const double lx = ox_l + dx_l * t;
+    const double ly = oy_l + dy_l * t;
+    const double wx_p = lx * prev_m2w[0] + ly * prev_m2w[3] + double(prev_m2w[9]);
+    const double wy_p = lx * prev_m2w[1] + ly * prev_m2w[4] + double(prev_m2w[10]);
+    const double wz_p = lx * prev_m2w[2] + ly * prev_m2w[5] + double(prev_m2w[11]);
+    double prev_w2c[12]{};
+    for (unsigned i = 0; i < 12; ++i)
+      prev_w2c[i] = double(std::bit_cast<float>(prev_cam.inverse[i]));
+    const double px_c = wx_p * prev_w2c[0] + wy_p * prev_w2c[3] + wz_p * prev_w2c[6] + prev_w2c[9];
+    const double py_c = wx_p * prev_w2c[1] + wy_p * prev_w2c[4] + wz_p * prev_w2c[7] + prev_w2c[10];
+    const double pz_c = wx_p * prev_w2c[2] + wy_p * prev_w2c[5] + wz_p * prev_w2c[8] + prev_w2c[11];
+    if (!(pz_c > 0.0))
+      return {};
+    const double fx_p = double(prev_cam.view.projection.fx) * sx;
+    const double fy_p = double(prev_cam.view.projection.fy) * sy;
+    const double cx_p = (double(prev_cam.view.projection.cx) - prev_cam.view.canvas.x) * sx;
+    const double cy_p = (double(prev_cam.view.projection.cy) - prev_cam.view.canvas.y) * sy;
+    const double u_prev = fx_p * px_c / pz_c + cx_p;
+    const double v_prev = fy_p * py_c / pz_c + cy_p;
+    return {double(curr_cam.view.projection.near_z) / t, u_prev - u_curr, v_prev - v_curr, true};
+  };
+
+  // Genuine stack-owned zcls::Node fixtures: native_geometry_admissions safely
+  // dereferences context.node as const zcls::Node* and reads node->model.
+  zcls::Node native_node{};
+  zcls::Node prepared_node{};
+
+  auto make_model_context = [&](const platform::DrawnCamera &cam,
+                                const std::array<float, 12> &m2w,
+                                const std::array<float, 12> &m2c,
+                                const std::array<float, 12> &w2c,
+                                const zcls::Node &node_ref, std::uint64_t node_life,
+                                std::uint32_t node_serial, std::uint64_t source_rev,
+                                std::uintptr_t model_cookie,
+                                bool include_temporal = true) -> platform::ModelDrawContext {
+    platform::ModelDrawContext ctx{};
+    ctx.node = &node_ref;
+    ctx.model_to_world = m2w.data();
+    ctx.model_to_camera = m2c.data();
+    ctx.world_to_camera = w2c.data();
+    ctx.near_z = cam.view.projection.near_z;
+    ctx.clip_near = cam.view.projection.near_z;
+    ctx.far_z = cam.view.projection.far_z;
+    ctx.fx_near = cam.view.projection.fx_near;
+    ctx.fy_near = cam.view.projection.fy_near;
+    ctx.cx = cam.view.projection.cx;
+    ctx.cy = cam.view.projection.cy;
+    ctx.opacity = 1.f;
+    ctx.ordinary = true;
+    ctx.static_scenery = false;
+    if (include_temporal) {
+      ctx.temporal.node_life = node_life;
+      ctx.temporal.node_serial = node_serial;
+      ctx.temporal.source_revision = source_rev;
+      ctx.temporal.load_epoch = 1;
+      ctx.temporal.model_ptr = model_cookie;
+      ctx.temporal.valid = (node_life != 0 || node_serial != 0);
+    }
+    return ctx;
+  };
+
+  const platform::ProducerRect main_rect{0, 0, kWidth, kHeight};
+  const platform::ProducerRect zoom_rect{kWidth / 2, 0, kWidth / 2, kHeight / 2};
+  const auto quad_a = make_quad_resource(0x503a0001ULL, 7.f, 7.f);
+  const auto quad_b = make_quad_resource(0x503a0002ULL, 7.f, 7.f);
+  cc::geometry::Material mat_solid{};
+  mat_solid.color = 0xff40a0e0u;
+  mat_solid.texture = -1;
+  cc::geometry::Fog no_fog{};
+
+  // Case "off": Temporal OFF -> zero temporal allocation and byte-identical
+  // output comparing temporal metadata present vs absent on identical ordinary
+  // fields (both native GPU and prepared GPU paths), plus unchanged prepared
+  // draw.identity / stable_key.
+  if (want_case("off")) {
+    require(std::is_nothrow_default_constructible_v<mw34::temporal::ModelHistory>,
+            "P3a temporal-off model history constructor can allocate");
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "0");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+    sdlfe::CoreCriticalAssets assets{};
+    assets.geometry = "partial";
+    assets.lighting = "flat";
+    auto off_with_meta = make_check_renderer(window, backend, {}, assets);
+    auto off_without_meta = make_check_renderer(window, backend, {}, assets);
+    const auto cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto m2w = make_m2w({0.f, 0.f, 20.f}, 0.2f);
+    const auto m2c = compose_m2c(m2w, cam);
+    std::array<float, 12> w2c{};
+    for (unsigned i = 0; i < 12; ++i)
+      w2c[i] = std::bit_cast<float>(cam.inverse[i]);
+
+    platform::prepared::Batch off_batch{};
+    off_batch.color = 0xffffffffu;
+    off_batch.vertices = {
+        {-3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+        {3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+        {3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f},
+    };
+    platform::prepared::Image off_img{};
+    off_img.width = off_img.height = 2;
+    off_img.pixels.assign(4, 0x07e0u);
+
+    auto render_off = [&](cc_mw3_re::VulkanFrameRenderer &r, bool with_temporal_meta) {
+      const auto ctx_native = make_model_context(cam, m2w, m2c, w2c, native_node, 101, 1, 1,
+                                                 0x1001, with_temporal_meta);
+      const auto ctx_prep = make_model_context(cam, m2w, m2c, w2c, prepared_node, 202, 2, 1,
+                                               0x1002, with_temporal_meta);
+      cc_mw3_re::PreparedBatchDraw pdraw{};
+      pdraw.batch = &off_batch;
+      pdraw.texture = &off_img;
+      pdraw.world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 18, 0, 0, 0, 1};
+      pdraw.camera = pdraw.world;
+      if (with_temporal_meta)
+        pdraw.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node), 202, 0};
+      // Off-path identity must remain untouched for ordinary prepared models.
+      require(!pdraw.identity.cockpit && pdraw.identity.instance == 0 &&
+                  pdraw.identity.generation == 0 && pdraw.identity.batch == 0,
+              "P3a off-path prepared draw.identity was unexpectedly mutated");
+      r.set_viewport(0, 0, kWidth, kHeight);
+      r.begin_drawn_frame(42, 1);
+      r.capture_drawn_camera(cam);
+      r.begin_gameplay_world();
+      r.clear(true, 0, 0, 0);
+      r.begin_scene();
+      auto tok = r.exchange_producer_view(cam.view);
+      require(r.submit_model_geometry(quad_a, ctx_native, {mat_solid}, no_fog) ==
+                  cc::geometry::Submission::submitted,
+              "P3a off-path GPU model submission failed");
+      cc_mw3_re::testing::emit_prepared_batch_for_test(r, pdraw, ctx_prep);
+      r.restore_producer_view(tok);
+      r.end_scene();
+      r.end_gameplay_world();
+      r.end_drawn_frame(true);
+      std::vector<uint32_t> pixels;
+      int w = 0, h = 0;
+      require(r.read_back(&pixels, &w, &h), "P3a off-path readback failed");
+      return pixels;
+    };
+    const auto px_with = render_off(*off_with_meta, true);
+    const auto px_without = render_off(*off_without_meta, false);
+    const auto rb_with = cc_mw3_re::testing::temporal_inputs_readback(*off_with_meta);
+    const auto rb_without = cc_mw3_re::testing::temporal_inputs_readback(*off_without_meta);
+    require(!rb_with.allocated && rb_with.allocation_count == 0 && !rb_without.allocated &&
+                rb_without.allocation_count == 0,
+            "P3a temporal-off allocated temporal resources");
+    require(px_with == px_without,
+            "P3a temporal-off pixels differed between temporal metadata present vs absent");
+  }
+
+  // Native rigid GPU model cases (can run individually or together).
+  const bool need_rigid_suite =
+      want_case("rigid_motion") || want_case("camera_object") || want_case("occlusion") ||
+      want_case("reuse") || want_case("source_rev") || want_case("geometry_swap") ||
+      want_case("model_ptr_swap") || want_case("reset") || want_case("zoom");
+  if (need_rigid_suite) {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+    sdlfe::CoreCriticalAssets assets{};
+    assets.geometry = "partial";
+    assets.lighting = "flat";
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+
+    auto run_gpu_frame = [&](const platform::DrawnCamera &cam,
+                             const std::shared_ptr<cc::geometry::Resource> &res,
+                             const std::array<float, 12> &m2w, const zcls::Node &node_ref,
+                             std::uint64_t node_life, std::uint32_t node_serial,
+                             std::uint64_t source_rev, std::uintptr_t model_cookie,
+                             bool add_fg_unknown = false, bool add_bg_unknown = false,
+                             const platform::DrawnCamera *zoom_cam = nullptr,
+                             const std::array<float, 12> *zoom_m2w = nullptr) {
+      const auto m2c = compose_m2c(m2w, cam);
+      std::array<float, 12> w2c{};
+      for (unsigned i = 0; i < 12; ++i)
+        w2c[i] = std::bit_cast<float>(cam.inverse[i]);
+      const auto ctx =
+          make_model_context(cam, m2w, m2c, w2c, node_ref, node_life, node_serial, source_rev,
+                             model_cookie);
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam);
+      if (zoom_cam)
+        renderer->capture_drawn_camera(*zoom_cam);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      {
+        auto tok = renderer->exchange_producer_view(cam.view);
+        if (res)
+          require(renderer->submit_model_geometry(res, ctx, {mat_solid}, no_fog) ==
+                      cc::geometry::Submission::submitted,
+                  "P3a moving GPU model submission failed");
+        if (add_fg_unknown) {
+          platform::DrawState st{};
+          st.depth_write = true;
+          st.static_scenery = false;
+          const platform::TLVertex fg[4] = {
+              {float(kWidth / 2), 0.f, 0.25f, 0.25f, 0xffff0000u, 0xff000000u, 0.f, 0.f},
+              {float(kWidth), 0.f, 0.25f, 0.25f, 0xffff0000u, 0xff000000u, 1.f, 0.f},
+              {float(kWidth), float(kHeight), 0.25f, 0.25f, 0xffff0000u, 0xff000000u, 1.f, 1.f},
+              {float(kWidth / 2), float(kHeight), 0.25f, 0.25f, 0xffff0000u, 0xff000000u, 0.f, 1.f},
+          };
+          renderer->draw(platform::Primitive::kFan, fg, 4, st);
+        }
+        if (add_bg_unknown) {
+          platform::DrawState st{};
+          st.depth_write = true;
+          st.static_scenery = false;
+          const platform::TLVertex bg[4] = {
+              {0.f, 0.f, 0.025f, 0.025f, 0xff00ff00u, 0xff000000u, 0.f, 0.f},
+              {float(kWidth), 0.f, 0.025f, 0.025f, 0xff00ff00u, 0xff000000u, 1.f, 0.f},
+              {float(kWidth), float(kHeight), 0.025f, 0.025f, 0xff00ff00u, 0xff000000u, 1.f, 1.f},
+              {0.f, float(kHeight), 0.025f, 0.025f, 0xff00ff00u, 0xff000000u, 0.f, 1.f},
+          };
+          renderer->draw(platform::Primitive::kFan, bg, 4, st);
+        }
+        renderer->restore_producer_view(tok);
+      }
+      renderer->end_scene();
+      if (zoom_cam && zoom_m2w) {
+        renderer->begin_scene();
+        renderer->clear_depth_rect(zoom_rect.x, zoom_rect.y, zoom_rect.x + zoom_rect.width,
+                                   zoom_rect.y + zoom_rect.height);
+        const auto zm2c = compose_m2c(*zoom_m2w, *zoom_cam);
+        std::array<float, 12> zw2c{};
+        for (unsigned i = 0; i < 12; ++i)
+          zw2c[i] = std::bit_cast<float>(zoom_cam->inverse[i]);
+        const auto zctx = make_model_context(*zoom_cam, *zoom_m2w, zm2c, zw2c, node_ref,
+                                             node_life, node_serial, source_rev, model_cookie);
+        auto tok = renderer->exchange_producer_view(zoom_cam->view);
+        require(renderer->submit_model_geometry(res, zctx, {mat_solid}, no_fog) ==
+                    cc::geometry::Submission::submitted,
+                "P3a zoom moving GPU model submission failed");
+        renderer->restore_producer_view(tok);
+        renderer->end_scene();
+      }
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+      return cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+    };
+
+    const auto get_jitter = [&](unsigned role) -> std::array<float, 2> {
+      const auto hist = renderer->camera_history_state();
+      for (const auto &[v, p] : hist.pairs())
+        if (v.role == role && p.current)
+          return p.current->jitter;
+      return {0.f, 0.f};
+    };
+
+    const auto cam_static =
+        temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto cam_moved =
+        temporal_camera_fixture(0, {1.2f, 0.4f, 0.f}, -0.06f, kWidth, kHeight, main_rect);
+    const auto pose1 = make_m2w({0.f, 0.f, 20.f}, 0.0f);
+    const auto pose2 = make_m2w({1.5f, -0.8f, 20.f}, 0.30f);
+    const auto pose3 = make_m2w({2.8f, -0.3f, 21.5f}, 0.45f);
+    const std::size_t center_idx = std::size_t(kHeight / 2) * kWidth + std::size_t(kWidth / 2);
+    const unsigned px_left = unsigned(kWidth / 2 - 6);
+    const unsigned px_right = unsigned(kWidth / 2 + 10);
+    const unsigned py_mid = unsigned(kHeight / 2 + 2);
+
+    // Warm the camera without this model so camera invalidity cannot hide a
+    // fabricated first object pose (previous = current would falsely look valid).
+    for (unsigned frame = 0; frame < 2; ++frame)
+      (void)run_gpu_frame(cam_static, {}, pose1, native_node, 1001, 1, 1, 0x2001);
+    const auto warm_camera_history = renderer->camera_history_state();
+    require(std::any_of(warm_camera_history.pairs().begin(), warm_camera_history.pairs().end(),
+                        [](const auto &entry) { return entry.first.role == 0 && entry.second.valid(); }),
+            "P3a spawn fixture did not warm the camera pair");
+
+    // First model draw must be INVALID even with a valid camera pair.
+    const auto rb_seed = run_gpu_frame(cam_static, quad_a, pose1, native_node, 1001, 1, 1, 0x2001);
+    require(rb_seed.validity[center_idx] == 0 && rb_seed.motion[center_idx][0] == 0.f &&
+                rb_seed.motion[center_idx][1] == 0.f,
+            "P3a first-spawn moving GPU model was valid or nonzero");
+
+    // Case "rigid_motion": analytic translation + rotation under static camera + jitter.
+    const auto rb2 = run_gpu_frame(cam_static, quad_a, pose2, native_node, 1001, 1, 1, 0x2001);
+    if (want_case("rigid_motion")) {
+      const auto jit2 = get_jitter(0);
+      const auto o_left = moving_quad_oracle(cam_static, pose1, cam_static, pose2, px_left, py_mid,
+                                             kWidth, kHeight, jit2);
+      const auto o_right = moving_quad_oracle(cam_static, pose1, cam_static, pose2, px_right,
+                                              py_mid, kWidth, kHeight, jit2);
+      require(o_left.valid && o_right.valid, "P3a static-camera rotation oracle invalid");
+      const auto mv_left = rb2.motion[std::size_t(py_mid) * kWidth + px_left];
+      const auto mv_right = rb2.motion[std::size_t(py_mid) * kWidth + px_right];
+      require(rb2.validity[std::size_t(py_mid) * kWidth + px_left] == 255 &&
+                  rb2.validity[std::size_t(py_mid) * kWidth + px_right] == 255,
+              "P3a moving GPU model pixels were invalid on frame 2");
+      require(std::abs(mv_left[0] - float(o_left.expected_dx)) < 0.15f &&
+                  std::abs(mv_left[1] - float(o_left.expected_dy)) < 0.15f &&
+                  std::abs(mv_right[0] - float(o_right.expected_dx)) < 0.15f &&
+                  std::abs(mv_right[1] - float(o_right.expected_dy)) < 0.15f,
+              "P3a static-camera translation+rotation motion diverged from analytic oracle");
+      require(std::abs(mv_left[0] - mv_right[0]) > 0.35f,
+              "P3a rotating quad motion did not vary across pixels (perspective interpolation)");
+    }
+
+    // Case "camera_object": combined camera + object motion (with occluded background unknown).
+    if (want_case("camera_object")) {
+      const auto rb_co =
+          run_gpu_frame(cam_moved, quad_a, pose3, native_node, 1001, 1, 1, 0x2001, false, true);
+      const auto jit_co = get_jitter(0);
+      const auto o_co = moving_quad_oracle(cam_static, pose2, cam_moved, pose3,
+                                           unsigned(kWidth / 2), unsigned(kHeight / 2), kWidth,
+                                           kHeight, jit_co);
+      require(o_co.valid && rb_co.validity[center_idx] == 255 &&
+                  std::abs(rb_co.motion[center_idx][0] - float(o_co.expected_dx)) < 0.15f &&
+                  std::abs(rb_co.motion[center_idx][1] - float(o_co.expected_dy)) < 0.15f,
+              "P3a combined camera+object motion diverged from analytic oracle");
+    }
+
+    // Case "occlusion": foreground unknown occludes right half (invalid), left stays valid;
+    // background unknown behind moving quad does not disturb validity.
+    if (want_case("occlusion")) {
+      (void)run_gpu_frame(cam_static, quad_a, pose1, native_node, 1001, 1, 1, 0x2001);
+      const auto rb_bg =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1001, 1, 1, 0x2001, false, true);
+      require(rb_bg.validity[std::size_t(py_mid) * kWidth + px_left] == 255 &&
+                  rb_bg.validity[std::size_t(py_mid) * kWidth + px_right] == 255,
+              "P3a occluded background unknown draw invalidated visible moving model");
+      const auto rb_fg =
+          run_gpu_frame(cam_static, quad_a, pose1, native_node, 1001, 1, 1, 0x2001, true, false);
+      require(rb_fg.validity[std::size_t(py_mid) * kWidth + px_left] == 255 &&
+                  rb_fg.validity[std::size_t(py_mid) * kWidth + px_right] == 0,
+              "P3a foreground unknown occlusion did not invalidate occluded moving pixels");
+    }
+
+    // Case "reuse": ISOLATED node_life-only change and node_serial-only change
+    // on the exact same zcls::Node* address (same geometry, source_rev, model_cookie).
+    if (want_case("reuse")) {
+      (void)run_gpu_frame(cam_static, quad_a, pose1, native_node, 1001, 1, 1, 0x2001);
+      const auto rb_base =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1001, 1, 1, 0x2001);
+      require(rb_base.validity[center_idx] == 255, "P3a reuse baseline did not stabilize");
+      // Change ONLY node_life (1001 -> 1002): must invalidate once, then recover.
+      const auto rb_life =
+          run_gpu_frame(cam_static, quad_a, pose1, native_node, 1002, 1, 1, 0x2001);
+      require(rb_life.validity[center_idx] == 0 && rb_life.motion[center_idx][0] == 0.f &&
+                  rb_life.motion[center_idx][1] == 0.f,
+              "P3a isolated node_life generation change remained valid");
+      const auto rb_life_rec =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1002, 1, 1, 0x2001);
+      require(rb_life_rec.validity[center_idx] == 255,
+              "P3a isolated node_life change did not recover on second frame");
+      // Change ONLY node_serial (1 -> 2): must invalidate once, then recover.
+      const auto rb_serial =
+          run_gpu_frame(cam_static, quad_a, pose1, native_node, 1002, 2, 1, 0x2001);
+      require(rb_serial.validity[center_idx] == 0,
+              "P3a isolated node_serial change remained valid");
+      const auto rb_serial_rec =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1002, 2, 1, 0x2001);
+      require(rb_serial_rec.validity[center_idx] == 255,
+              "P3a isolated node_serial change did not recover on second frame");
+    }
+
+    // Case "source_rev": ISOLATED source_revision-only damage/link change
+    // (same node, node_life, node_serial, geometry, model_cookie).
+    if (want_case("source_rev")) {
+      (void)run_gpu_frame(cam_static, quad_a, pose1, native_node, 1003, 3, 1, 0x2001);
+      const auto rb_base =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1003, 3, 1, 0x2001);
+      require(rb_base.validity[center_idx] == 255, "P3a source_rev baseline did not stabilize");
+      const auto rb_rev =
+          run_gpu_frame(cam_static, quad_a, pose1, native_node, 1003, 3, 2, 0x2001);
+      require(rb_rev.validity[center_idx] == 0,
+              "P3a isolated source_revision change did not invalidate for one frame");
+      const auto rb_rev_rec =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1003, 3, 2, 0x2001);
+      require(rb_rev_rec.validity[center_idx] == 255,
+              "P3a isolated source_revision change did not recover on the following frame");
+    }
+
+    // Case "geometry_swap": ISOLATED geometry/LOD resource-only swap
+    // (quad_a -> quad_b; same node, node_life, node_serial, source_rev, model_cookie).
+    if (want_case("geometry_swap")) {
+      (void)run_gpu_frame(cam_static, quad_a, pose1, native_node, 1004, 4, 1, 0x2001);
+      const auto rb_base =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1004, 4, 1, 0x2001);
+      require(rb_base.validity[center_idx] == 255, "P3a geometry_swap baseline did not stabilize");
+      const auto rb_geom =
+          run_gpu_frame(cam_static, quad_b, pose1, native_node, 1004, 4, 1, 0x2001);
+      require(rb_geom.validity[center_idx] == 0,
+              "P3a isolated geometry/LOD swap did not invalidate for one frame");
+      const auto rb_geom_rec =
+          run_gpu_frame(cam_static, quad_b, pose2, native_node, 1004, 4, 1, 0x2001);
+      const auto jit_g = get_jitter(0);
+      const auto o_g = moving_quad_oracle(cam_static, pose1, cam_static, pose2,
+                                          unsigned(kWidth / 2), unsigned(kHeight / 2), kWidth,
+                                          kHeight, jit_g);
+      require(o_g.valid && rb_geom_rec.validity[center_idx] == 255 &&
+                  std::abs(rb_geom_rec.motion[center_idx][0] - float(o_g.expected_dx)) < 0.15f &&
+                  std::abs(rb_geom_rec.motion[center_idx][1] - float(o_g.expected_dy)) < 0.15f,
+              "P3a isolated geometry/LOD swap did not recover with analytic motion");
+    }
+
+    // Case "model_ptr_swap": ISOLATED model_ptr metadata cookie-only swap
+    // (0x2001 -> 0x2002; same node, node_life, node_serial, source_rev, geometry).
+    if (want_case("model_ptr_swap")) {
+      (void)run_gpu_frame(cam_static, quad_b, pose1, native_node, 1005, 5, 1, 0x2001);
+      const auto rb_base =
+          run_gpu_frame(cam_static, quad_b, pose2, native_node, 1005, 5, 1, 0x2001);
+      require(rb_base.validity[center_idx] == 255, "P3a model_ptr_swap baseline did not stabilize");
+      const auto rb_mp =
+          run_gpu_frame(cam_static, quad_b, pose1, native_node, 1005, 5, 1, 0x2002);
+      require(rb_mp.validity[center_idx] == 0,
+              "P3a isolated model_ptr swap did not invalidate for one frame");
+      const auto rb_mp_rec =
+          run_gpu_frame(cam_static, quad_b, pose2, native_node, 1005, 5, 1, 0x2002);
+      require(rb_mp_rec.validity[center_idx] == 255,
+              "P3a isolated model_ptr swap did not recover on the following frame");
+    }
+
+    // Case "reset": camera history reset invalidates moving GPU model motion.
+    if (want_case("reset")) {
+      (void)run_gpu_frame(cam_static, quad_a, pose1, native_node, 1006, 6, 1, 0x2001);
+      const auto rb_base =
+          run_gpu_frame(cam_static, quad_a, pose2, native_node, 1006, 6, 1, 0x2001);
+      require(rb_base.validity[center_idx] == 255, "P3a reset baseline did not stabilize");
+      renderer->reset_drawn_camera_history();
+      const auto rb_rst =
+          run_gpu_frame(cam_static, quad_a, pose1, native_node, 1006, 6, 1, 0x2001);
+      require(rb_rst.validity[center_idx] == 0 && rb_rst.motion[center_idx][0] == 0.f &&
+                  rb_rst.motion[center_idx][1] == 0.f,
+              "P3a camera reset did not invalidate moving GPU model motion");
+    }
+
+    // Case "zoom": independent Main + Zoom moving GPU models, plus zoom close/reopen.
+    if (want_case("zoom")) {
+      const auto zoom_cam =
+          temporal_camera_fixture(1, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+      const auto zpose1 = make_m2w({0.f, 0.f, 20.f}, 0.f);
+      const auto zpose2 = make_m2w({-1.5f, 0.5f, 20.f}, 0.f);
+      const std::size_t zoom_idx =
+          std::size_t(zoom_rect.y + zoom_rect.height / 2) * kWidth +
+          std::size_t(zoom_rect.x + zoom_rect.width / 2);
+      const unsigned main_sample_x = unsigned(kWidth / 2 - 12);
+      const unsigned main_sample_y = unsigned(kHeight / 2);
+      const std::size_t main_left_idx =
+          std::size_t(main_sample_y) * kWidth + std::size_t(main_sample_x);
+      const auto rb_z1 = run_gpu_frame(cam_static, quad_a, pose1, native_node, 1007, 7, 1, 0x2001,
+                                       false, false, &zoom_cam, &zpose1);
+      require(rb_z1.validity[zoom_idx] == 0, "P3a zoom first frame was valid");
+      const auto rb_z2 = run_gpu_frame(cam_static, quad_a, pose2, native_node, 1007, 7, 1, 0x2001,
+                                       false, false, &zoom_cam, &zpose2);
+      const auto jit_main = get_jitter(0);
+      const auto jit_zoom = get_jitter(1);
+      const auto o_main = moving_quad_oracle(cam_static, pose1, cam_static, pose2, main_sample_x,
+                                             main_sample_y, kWidth, kHeight, jit_main);
+      const auto o_zoom = moving_quad_oracle(
+          zoom_cam, zpose1, zoom_cam, zpose2, unsigned(zoom_rect.x + zoom_rect.width / 2),
+          unsigned(zoom_rect.y + zoom_rect.height / 2), kWidth, kHeight, jit_zoom);
+      require(o_main.valid && o_zoom.valid && rb_z2.validity[main_left_idx] == 255 &&
+                  rb_z2.validity[zoom_idx] == 255 &&
+                  std::abs(rb_z2.motion[main_left_idx][0] - float(o_main.expected_dx)) < 0.15f &&
+                  std::abs(rb_z2.motion[zoom_idx][0] - float(o_zoom.expected_dx)) < 0.15f &&
+                  std::abs(rb_z2.motion[zoom_idx][1] - float(o_zoom.expected_dy)) < 0.15f,
+              "P3a independent main+zoom moving GPU model motion diverged from oracle");
+      // Close zoom for one frame, then reopen: zoom must restart INVALID while main stays VALID.
+      (void)run_gpu_frame(cam_static, quad_a, pose1, native_node, 1007, 7, 1, 0x2001);
+      const auto rb_reopen = run_gpu_frame(cam_static, quad_a, pose2, native_node, 1007, 7, 1,
+                                           0x2001, false, false, &zoom_cam, &zpose1);
+      require(rb_reopen.validity[main_left_idx] == 255 && rb_reopen.validity[zoom_idx] == 0,
+              "P3a reopened zoom view did not restart invalid while main stayed valid");
+    }
+  }
+
+  // Case "skinned": Prepared GPU skinned (BWMESH4 bone palette) motion &
+  // isolated prepared skin-only and texture-only swaps.
+  if (want_case("skinned")) {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+    sdlfe::CoreCriticalAssets assets{};
+    assets.geometry = "partial";
+    assets.lighting = "flat";
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+
+    platform::prepared::Batch batch{};
+    batch.color = 0xffffffffu;
+    batch.vertices = {
+        {-6.f, 6.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+        {6.f, 6.f, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+        {6.f, -6.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f},
+        {-6.f, 6.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+        {6.f, -6.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f},
+        {-6.f, -6.f, 0.f, 0.f, 0.f, -1.f, 0.f, 1.f},
+    };
+    batch.donor_indices = {0u, 0u, 0u, 0u, 0u, 0u};
+
+    platform::prepared::Image img_a{};
+    img_a.width = img_a.height = 2;
+    img_a.pixels.assign(4, 0xffffu);
+    platform::prepared::Image img_b{};
+    img_b.width = img_b.height = 2;
+    img_b.pixels.assign(4, 0xf800u);
+
+    const auto cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    std::array<float, 12> w2c{};
+    for (unsigned i = 0; i < 12; ++i)
+      w2c[i] = std::bit_cast<float>(cam.inverse[i]);
+    const auto m2w_static = make_m2w({0.f, 0.f, 20.f}, 0.f);
+    const auto m2c_static = compose_m2c(m2w_static, cam);
+
+    auto run_skinned_frame = [&](float bone_tx, float bone_ty,
+                                 const platform::prepared::Image *tex, int32_t skin_index) {
+      cc_mw3_re::PreparedBatchDraw draw{};
+      draw.batch = &batch;
+      draw.texture = tex;
+      draw.world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 20, 0, 0, 0, 1};
+      draw.camera = draw.world;
+      mw34::skinning::Bone b0{};
+      b0.world = {1.f, 0.f, 0.f, bone_tx, 0.f, 1.f, 0.f, bone_ty, 0.f, 0.f, 1.f, 0.f};
+      b0.normal = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+      mw34::skinning::Bone b1{};
+      b1.world = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+      b1.normal = b0.normal;
+      draw.donor_bones = {b0, b1};
+      draw.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node), 8888ULL,
+                                0u};
+
+      auto ctx = make_model_context(cam, m2w_static, m2c_static, w2c, prepared_node, 8888ULL, 7u,
+                                    1u, reinterpret_cast<std::uintptr_t>(&batch));
+      ctx.temporal.prepared_skin = skin_index;
+
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      auto tok = renderer->exchange_producer_view(cam.view);
+      cc_mw3_re::testing::emit_prepared_batch_for_test(*renderer, draw, ctx);
+      renderer->restore_producer_view(tok);
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+      return cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+    };
+
+    const std::size_t center_idx = std::size_t(kHeight / 2) * kWidth + std::size_t(kWidth / 2);
+    // Frame 1: first spawn skinned model -> INVALID (no fabricated zero motion).
+    const auto s1 = run_skinned_frame(0.f, 0.f, &img_a, 0);
+    require(s1.validity[center_idx] == 0 && s1.motion[center_idx][0] == 0.f &&
+                s1.motion[center_idx][1] == 0.f,
+            "P3a first-spawn skinned GPU model was valid");
+
+    // Frame 2: bone 0 moves (+1.5, +0.5, 0) while model_to_world & camera are static.
+    const auto s2 = run_skinned_frame(1.5f, 0.5f, &img_a, 0);
+    const float expected_dx = float(-1.5 * double(cam.view.projection.fx) / 20.0);
+    const float expected_dy = float(-0.5 * double(cam.view.projection.fy) / 20.0);
+    require(s2.validity[center_idx] == 255 &&
+                std::abs(s2.motion[center_idx][0] - expected_dx) < 0.15f &&
+                std::abs(s2.motion[center_idx][1] - expected_dy) < 0.15f,
+            "P3a skinned GPU bone motion diverged from analytic displacement");
+
+    // Frame 3: ISOLATED prepared_skin-only swap (0 -> 1, keeping same img_a).
+    const auto s3 = run_skinned_frame(2.5f, 0.5f, &img_a, 1);
+    require(s3.validity[center_idx] == 0,
+            "P3a isolated prepared_skin index swap did not invalidate for one frame");
+
+    // Frame 4: recovers with new skin index.
+    const auto s4 = run_skinned_frame(3.5f, 0.5f, &img_a, 1);
+    const float expected_dx4 = float(-1.0 * double(cam.view.projection.fx) / 20.0);
+    require(s4.validity[center_idx] == 255 &&
+                std::abs(s4.motion[center_idx][0] - expected_dx4) < 0.15f &&
+                std::abs(s4.motion[center_idx][1]) < 0.15f,
+            "P3a isolated prepared_skin index swap did not recover on the following frame");
+
+    // Frame 5: ISOLATED prepared texture-only swap (img_a -> img_b, keeping same skin_index 1).
+    const auto s5 = run_skinned_frame(2.5f, 0.5f, &img_b, 1);
+    require(s5.validity[center_idx] == 0,
+            "P3a isolated prepared texture swap did not invalidate for one frame");
+
+    // Frame 6: recovers with new texture (+1.0 in X).
+    const auto s6 = run_skinned_frame(1.5f, 0.5f, &img_b, 1);
+    const float expected_dx6 = float(1.0 * double(cam.view.projection.fx) / 20.0);
+    require(s6.validity[center_idx] == 255 &&
+                std::abs(s6.motion[center_idx][0] - expected_dx6) < 0.15f &&
+                std::abs(s6.motion[center_idx][1]) < 0.15f,
+            "P3a isolated prepared texture swap did not recover on the following frame");
+  }
+
+  local_light_test_env("MW34_TEMPORAL_INPUTS", nullptr);
+  local_light_test_env("MW34_TEMPORAL_JITTER", nullptr);
+  std::fprintf(stderr, "temporal-inputs: P3a moving GPU model motion [%.*s] (%s) passed\n",
+               int(selected_case.size()), selected_case.data(),
+               threaded_checks ? "render-thread" : "inline");
+}
+#endif
 
 } // namespace
