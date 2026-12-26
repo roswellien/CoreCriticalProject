@@ -13,7 +13,7 @@
 // - prevWorldTex: RGBA32_SFLOAT perspective-interpolated previous world
 //   position (xyz) and validity/tag (w = 1.0 for non-POM moving GPU models,
 //   w >= 2.0 exact integer float per-frame POM object ID validated via
-//   TemporalPomValidity binding 7) for winning moving GPU models.
+//   TemporalObjectValidity binding 7) for winning moving GPU models.
 // - motionOut: RG32_SFLOAT, previous - current unjittered pixel coordinates in
 //   internal pixel units (X right, Y down).
 // - validityOut: R8_UNORM, 1.0 valid static or moving GPU model with valid
@@ -26,8 +26,8 @@ layout(set = 0, binding = 2, rg32f) writeonly uniform image2D motionOut;
 layout(set = 0, binding = 3, r8) writeonly uniform image2D validityOut;
 layout(set = 0, binding = 5) uniform sampler2D ownerDepthTex;
 layout(set = 0, binding = 6) uniform sampler2D prevWorldTex;
-layout(set = 0, binding = 7, std430) readonly buffer TemporalPomValidity {
-    uint pomValid[];
+layout(set = 0, binding = 7, std430) readonly buffer TemporalObjectValidity {
+    uint objectValid[];
 };
 
 struct ViewMotion {
@@ -44,7 +44,7 @@ struct ViewMotion {
 };
 
 layout(set = 0, binding = 4, std140) uniform TemporalMotionUniform {
-    uvec4 extent; // width, height, pom_id_count, 0
+    uvec4 extent; // width, height, object_id_count, 0
     ViewMotion views[2];
 } u;
 
@@ -113,11 +113,9 @@ void main() {
             writeInvalid(p);
             return;
         }
-        if (prevW.w == 1.0) {
-            // Non-POM moving GPU model: unchanged.
-        } else if (prevW.w >= 2.0 && prevW.w <= 16777216.0 && floor(prevW.w) == prevW.w) {
+        if (prevW.w >= 2.0 && prevW.w <= 16777216.0 && floor(prevW.w) == prevW.w) {
             uint idx = uint(prevW.w) - 2u;
-            if (idx >= u.extent.z || pomValid[idx] == 0u) {
+            if (idx >= u.extent.z || objectValid[idx] == 0u) {
                 writeInvalid(p);
                 return;
             }

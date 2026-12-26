@@ -471,7 +471,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
         diag.geometry_key = geometry->key;
         diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
-      diag.source_asset = temporal_diag_asset(context.node);
+        diag.source_asset = temporal_diag_asset(context.node);
         record_temporal_draw_diag(draw, diag);
       }
       // emit_reference_geometry pushes without observing; observe here so
@@ -535,17 +535,17 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     using TemporalReject = ::platform::ModelDrawContext::TemporalRejectReason;
     // Current production POM (sun_scene.frag / parallax_material.glsl) only
     // displaces UVs and never writes gl_FragDepth, so rigid POM shares exact
-    // geometric depth and vertex-interpolated object motion. Skinned,
-    // morph-capable, and cycling POM remain P3b: context.morphing alone is not
-    // enough because current_model_context records morph capability (header+0x1c
-    // / flag 8) and cycling in context.temporal.reject_reason without altering
-    // default renderer fields.
+    // geometric depth and vertex-interpolated object motion. Skinned POM
+    // remains P3b. context.temporal.reject_reason applies unconditionally to
+    // all prepared GPU draws (not only POM) so morph-capable, cycling, sky,
+    // blended, overlay, and wrong-view metadata cannot be bypassed.
+    const bool reject_reason_allowed =
+        context.temporal.reject_reason == TemporalReject::None ||
+        context.temporal.reject_reason == TemporalReject::NoLifetime;
     const bool height_temporal_allowed =
-        !draw.height_binding ||
-        (source.donor_bones.empty() && !instance->skin &&
-         (context.temporal.reject_reason == TemporalReject::None ||
-          context.temporal.reject_reason == TemporalReject::NoLifetime));
-    if (bridge_config_.temporal_inputs && !blended && height_temporal_allowed && !geometry_debug_ &&
+        !draw.height_binding || (source.donor_bones.empty() && !instance->skin);
+    if (bridge_config_.temporal_inputs && !blended && reject_reason_allowed &&
+        height_temporal_allowed && !source.temporal_animated_screen && !geometry_debug_ &&
         !context.morphing && !context.overlay && !context.second_pass && producer_view_.present &&
         (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
          producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
@@ -571,11 +571,14 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         key.model_ptr = reinterpret_cast<std::uintptr_t>(source.batch);
         key.sub_index = tid.batch;
         const auto skin_ptr = reinterpret_cast<std::uintptr_t>(source.texture);
+        const std::uint64_t native_tex_version =
+            native_texture ? textures_.at(texture).version : 0ULL;
         key.skin_key =
             (static_cast<std::uint64_t>(static_cast<std::uint32_t>(context.temporal.prepared_skin))
              << 32) ^
             (static_cast<std::uint64_t>(skin_ptr) * 0x9e3779b97f4a7c15ULL) ^
-            static_cast<std::uint64_t>(static_cast<std::uint32_t>(texture));
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(texture)) ^
+            (native_tex_version * 0xbf58476d1ce4e5b9ULL);
         if (key.has_lifetime_proof())
           instance->temporal_identity =
               std::make_shared<mw34::temporal::ModelObjectKey>(key);
@@ -628,23 +631,30 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       diag.has_producer_reason = true;
       if (draw.model && draw.model->temporal_identity) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
-      } else if (blended) {
+      } else if (blended || context.temporal.reject_reason == TemporalReject::Blended) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::blended;
       } else if (context.morphing ||
-                 (draw.height_binding &&
-                  context.temporal.reject_reason == TemporalReject::Morphing)) {
+                 context.temporal.reject_reason == TemporalReject::Morphing) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::morphing;
-      } else if (draw.height_binding &&
+      } else if (source.temporal_animated_screen ||
                  context.temporal.reject_reason == TemporalReject::Cycling) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::cycling;
       } else if (draw.height_binding && !height_temporal_allowed) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
-      } else if (context.overlay || context.second_pass || geometry_debug_) {
-        diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
+      } else if (context.overlay || context.second_pass || geometry_debug_ ||
+                 context.temporal.reject_reason == TemporalReject::Overlay ||
+                 context.temporal.reject_reason == TemporalReject::Sky) {
+        diag.producer_reason = map_temporal_reject_reason(
+            context.temporal.reject_reason == TemporalReject::Sky
+                ? TemporalReject::Sky
+                : TemporalReject::Overlay);
       } else if (!producer_view_.present ||
                  (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
-                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom)) {
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom) ||
+                 context.temporal.reject_reason == TemporalReject::WrongView) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+      } else if (!reject_reason_allowed) {
+        diag.producer_reason = map_temporal_reject_reason(context.temporal.reject_reason);
       } else {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::no_lifetime;
       }

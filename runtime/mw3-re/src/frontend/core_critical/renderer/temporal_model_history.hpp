@@ -124,8 +124,10 @@ public:
     };
     if (!key.has_lifetime_proof())
       return report(ModelLookupStatus::no_lifetime);
-    if (!finite_world_rows(curr_world) || !finite_bones(curr_bones))
+    if (!finite_world_rows(curr_world) || !finite_bones(curr_bones)) {
+      reject_pending(key);
       return report(ModelLookupStatus::nonfinite_pose);
+    }
 
     auto &storage = ensure_storage();
     auto [it, inserted] = storage.pending.emplace(key, ModelPoseSnapshot{});
@@ -159,22 +161,29 @@ public:
     return &prev;
   }
 
-  const ModelObjectKey *unique_previous_key_for_diagnostics(const ModelObjectKey &key) const noexcept {
-      // Diagnostic: candidates never authorize rendering.
-      if (!storage_) return nullptr;
-      const ModelObjectKey *match = nullptr;
-      for (const auto &[candidate, pose] : storage_->completed) {
-          if (candidate.view_role != key.view_role ||
-              candidate.kind != key.kind ||
-              candidate.geometry_key != key.geometry_key ||
-              candidate.model_ptr != key.model_ptr ||
-              candidate.sub_index != key.sub_index) {
-              continue;
-          }
-          if (match != nullptr) return nullptr;
-          match = &candidate;
+  void reject_pending(const ModelObjectKey &key) {
+    ensure_storage().pending[key].ambiguous = true;
+  }
+
+  const ModelObjectKey *unique_previous_key_for_diagnostics(
+      const ModelObjectKey &key) const noexcept {
+    // Diagnostic: candidates never authorize rendering.
+    if (!storage_)
+      return nullptr;
+    const ModelObjectKey *match = nullptr;
+    for (const auto &[candidate, pose] : storage_->completed) {
+      if (candidate.view_role != key.view_role ||
+          candidate.kind != key.kind ||
+          candidate.geometry_key != key.geometry_key ||
+          candidate.model_ptr != key.model_ptr ||
+          candidate.sub_index != key.sub_index) {
+        continue;
       }
-      return match;
+      if (match != nullptr)
+        return nullptr;
+      match = &candidate;
+    }
+    return match;
   }
 
   // Readonly query of the current drawn frame's pending state (never mutates

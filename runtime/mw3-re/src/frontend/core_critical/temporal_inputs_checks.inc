@@ -867,6 +867,22 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         rb_frame.commit();
         require(rb_scene.color == base_scene.color && rb_scene.depth == base_scene.depth,
                 "readback_out=true scene received jitter at 100% scale");
+        require(jittered_rb.camera_history.pairs().size() == 1u,
+                "100% readback-only frame lost camera history pair");
+        const auto &rb_pair = jittered_rb.camera_history.pairs().begin()->second;
+        require(rb_pair.current && rb_pair.current->jitter[0] == 0.f &&
+                    rb_pair.current->jitter[1] == 0.f && rb_pair.current->jitter_phase == 0u &&
+                    rb_pair.current->jitter_phase_count == 0u,
+                "100% readback-only frame fabricated nonzero Halton jitter in Snapshot");
+        if (phase > 0) {
+          require(rb_pair.valid(), "100% readback-only consecutive frames lost valid camera pair");
+          const auto rb_t = jittered_rb.temporal_inputs_readback_for_test();
+          const std::size_t static_px = std::size_t(48) * kWidth + 64;
+          require(rb_t.validity[static_px] == 255 && rb_t.owner_mask[static_px] == 128 &&
+                      std::abs(rb_t.motion[static_px][0]) < 1e-4f &&
+                      std::abs(rb_t.motion[static_px][1]) < 1e-4f,
+                  "100% readback-only static scene produced nonzero motion from fabricated jitter");
+        }
 
         auto ctrl_scene = make_edge_scene(false);
         ctrl_frame.begin(42, 1);
@@ -882,7 +898,218 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       }
       require(ctrl_pixel48[1] && !ctrl_pixel48[2],
               "readback jitter control did not observe active jitter when readback_out=false");
-      std::fprintf(stderr, "temporal-inputs: readback_out zero-jitter exclusion at 100%% scale passed\n");
+
+      // Readback-only frames must not have advanced the Halton phase: the first
+      // subsequent non-readback frame must still start at phase 0.
+      {
+        auto next_scene = make_edge_scene(false);
+        rb_frame.begin(42, 1);
+        rb_frame.observe(cam);
+        jittered_rb.begin_gameplay_world(true);
+        jittered_rb.render(next_scene, false, false);
+        jittered_rb.end_gameplay_world();
+        jittered_rb.complete_drawn_camera_frame(rb_frame.prepare());
+        rb_frame.commit();
+        const auto &next_pair = jittered_rb.camera_history.pairs().begin()->second;
+        require(next_pair.current && next_pair.current->jitter_phase == 0u &&
+                    next_pair.current->jitter_phase_count > 0u,
+                "100% readback-only frames unexpectedly advanced Halton jitter phase");
+      }
+
+      // Moving-camera 100% readback-only analytic motion check: Snapshot.jitter
+      // must be (0, 0) and motion must match the zero-jitter ray-plane oracle.
+      {
+        mw34::vkscene::Renderer move_rb(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                        {}, {1, 1, 1, false}, false, {}, false, rb_jitter_cfg);
+        mw34::temporal::DrawnFrame move_frame;
+        const auto cam_rb1 = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight,
+                                                     {0, 0, int(kWidth), int(kHeight)});
+        const auto cam_rb2 = temporal_camera_fixture(0, {0.6f, 0.f, 0.f}, 0.02f, kWidth, kHeight,
+                                                     {0, 0, int(kWidth), int(kHeight)});
+        auto make_plane_scene = [&](const platform::DrawnCamera &c) {
+          mw34::vkscene::Scene ps{};
+          ps.width = kWidth;
+          ps.height = kHeight;
+          ps.has_depth = true;
+          ps.clears.push_back(clear);
+          ps.order.push_back({true, 0});
+          const std::array<std::array<double, 3>, 4> corners{{
+              {-80.0, 80.0, 20.0},
+              {80.0, 80.0, 20.0},
+              {80.0, -80.0, 20.0},
+              {-80.0, -80.0, 20.0},
+          }};
+          platform::TLVertex q[6]{};
+          platform::TLVertex c4[4]{};
+          for (unsigned i = 0; i < 4; ++i)
+            require(project_world_point(c, corners[i], c4[i], 0xffffffffu),
+                    "100% readback moving-camera plane corner behind near");
+          q[0] = c4[0]; q[1] = c4[1]; q[2] = c4[2];
+          q[3] = c4[0]; q[4] = c4[2]; q[5] = c4[3];
+          ps.vertices.resize(sizeof(q));
+          std::memcpy(ps.vertices.data(), q, sizeof(q));
+          mw34::vkscene::Draw pd = draw;
+          pd.first = 0;
+          pd.count = 6;
+          pd.static_scenery = true;
+          pd.producer_view = c.view;
+          ps.draws.push_back(pd);
+          ps.order.push_back({false, 0});
+          ps.color.resize(std::size_t(kWidth) * kHeight);
+          ps.depth.resize(std::size_t(kWidth) * kHeight);
+          return ps;
+        };
+        for (const auto *cptr : {&cam_rb1, &cam_rb2}) {
+          auto ps = make_plane_scene(*cptr);
+          move_frame.begin(42, 1);
+          move_frame.observe(*cptr);
+          move_rb.begin_gameplay_world(true);
+          move_rb.render(ps, false, true);
+          move_rb.end_gameplay_world();
+          move_rb.complete_drawn_camera_frame(move_frame.prepare());
+          move_frame.commit();
+        }
+        const auto &mpair = move_rb.camera_history.pairs().begin()->second;
+        require(mpair.valid() && mpair.current->jitter[0] == 0.f &&
+                    mpair.current->jitter[1] == 0.f,
+                "100% moving-camera readback frame lost validity or fabricated jitter");
+        const auto mrb = move_rb.temporal_inputs_readback_for_test();
+        const unsigned px = kWidth / 2, py = kHeight / 2;
+        const auto oracle =
+            ray_plane_oracle(cam_rb1, cam_rb2, px, py, kWidth, kHeight, {0.f, 0.f}, 20.0);
+        const std::size_t pidx = std::size_t(py) * kWidth + px;
+        require(oracle.valid && mrb.validity[pidx] == 255 && mrb.owner_mask[pidx] == 128 &&
+                    std::abs(mrb.motion[pidx][0] - float(oracle.expected_dx)) < 0.01f &&
+                    std::abs(mrb.motion[pidx][1] - float(oracle.expected_dy)) < 0.01f,
+                "100% moving-camera readback motion diverged from zero-jitter analytic oracle");
+      }
+
+      // Mixed jittered + unjittered readback scenes in one drawn frame at 100%
+      // scale must poison the frame with Reset::external_write in either order.
+      for (bool readback_first : {false, true}) {
+        mw34::vkscene::Renderer mix_r(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                      {}, {1, 1, 1, false}, false, {}, false, rb_jitter_cfg);
+        mw34::temporal::DrawnFrame mix_f;
+        // Seed frame 1 cleanly so frame 2 would otherwise be valid.
+        {
+          auto s1 = make_edge_scene(false);
+          mix_f.begin(42, 1);
+          mix_f.observe(cam);
+          mix_r.begin_gameplay_world(true);
+          mix_r.render(s1, false, false);
+          mix_r.end_gameplay_world();
+          mix_r.complete_drawn_camera_frame(mix_f.prepare());
+          mix_f.commit();
+        }
+        auto s_first = make_edge_scene(readback_first);
+        auto s_second = make_edge_scene(!readback_first);
+        s_second.clears.clear();
+        s_second.order = {{false, 0}};
+        mix_f.begin(42, 1);
+        mix_f.observe(cam);
+        mix_r.begin_gameplay_world(true);
+        mix_r.render(s_first, false, readback_first);
+        mix_r.render(s_second, false, !readback_first);
+        mix_r.end_gameplay_world();
+        mix_r.complete_drawn_camera_frame(mix_f.prepare());
+        mix_f.commit();
+        require(mix_r.camera_history.pairs().empty() &&
+                    mix_r.camera_history.last_reset() == mw34::temporal::Reset::external_write,
+                readback_first
+                    ? "100% mixed readback-then-jittered frame did not poison external_write"
+                    : "100% mixed jittered-then-readback frame did not poison external_write");
+        const auto mix_rb = mix_r.temporal_inputs_readback_for_test();
+        const std::size_t cidx = std::size_t(48) * kWidth + 64;
+        require(mix_rb.validity[cidx] == 0 && mix_rb.owner_mask[cidx] == 0 &&
+                    mix_rb.depth[cidx] == 0.f,
+                "100% mixed jittered/readback poisoned frame retained validity/owner/depth");
+      }
+
+      // 100% scale mid-world guest_surface_write and upload_in regressions:
+      // both must poison external_write, suppress jitter for subsequent draws
+      // in the same frame, and clear temporal depth/owner/model_history, while
+      // a normal initial full clear before world draws does NOT poison.
+      for (bool test_upload : {false, true}) {
+        mw34::vkscene::Renderer ext_r(mw34::vkscene::Renderer::ColorTarget::rgba8,
+                                      {}, {1, 1, 1, false}, false, {}, false, rb_jitter_cfg);
+        mw34::temporal::DrawnFrame ext_f;
+        // Frame 1: normal initial full clear (guest_surface_write=true) followed
+        // by world draw must NOT poison and must seed frame 1.
+        {
+          mw34::vkscene::Scene init_clear{};
+          init_clear.width = kWidth;
+          init_clear.height = kHeight;
+          init_clear.has_depth = true;
+          init_clear.guest_surface_write = true;
+          init_clear.clears.push_back(clear);
+          init_clear.order.push_back({true, 0});
+          auto s1 = make_edge_scene(false);
+          ext_f.begin(42, 1);
+          ext_f.observe(cam);
+          ext_r.begin_gameplay_world(true);
+          ext_r.render(init_clear, false, false);
+          ext_r.render(s1, false, false);
+          ext_r.end_gameplay_world();
+          ext_r.complete_drawn_camera_frame(ext_f.prepare());
+          ext_f.commit();
+          require(ext_r.camera_history.pairs().size() == 1u &&
+                      ext_r.camera_history.last_reset() != mw34::temporal::Reset::external_write,
+                  "100% initial full guest_surface_write clear wrongly poisoned frame");
+        }
+        // Frame 2 (phase 1 jitter would shift edge at x=48.5 if not suppressed):
+        // world draw -> mid-world guest_surface_write or upload_in -> post-poison
+        // edge draw. Must poison, clear depth/owner, and suppress jitter on the
+        // post-poison edge draw (matching unjittered base_scene).
+        {
+          auto s_world = make_edge_scene(false);
+          mw34::vkscene::Scene s_mid{};
+          s_mid.width = kWidth;
+          s_mid.height = kHeight;
+          s_mid.has_depth = true;
+          if (!test_upload) {
+            s_mid.guest_surface_write = true;
+            mw34::vkscene::Clear partial{};
+            partial.flags = 1;
+            partial.rects.push_back({{0, 0}, {8, 8}});
+            s_mid.clears.push_back(partial);
+            s_mid.order.push_back({true, 0});
+          } else {
+            s_mid.color.assign(std::size_t(kWidth) * kHeight, 0u);
+            s_mid.depth.assign(std::size_t(kWidth) * kHeight, 0.f);
+          }
+          auto s_after = make_edge_scene(false);
+          ext_f.begin(42, 1);
+          ext_f.observe(cam);
+          ext_r.begin_gameplay_world(true);
+          ext_r.render(s_world, false, false);
+          ext_r.render(s_mid, test_upload, false);
+          ext_r.render(s_after, false, false);
+          ext_r.end_gameplay_world();
+          ext_r.complete_drawn_camera_frame(ext_f.prepare());
+          ext_f.commit();
+
+          auto fetch_after = make_edge_scene(true);
+          ext_r.fetch_resident(fetch_after);
+          require(fetch_after.color == base_scene.color && fetch_after.depth == base_scene.depth,
+                  test_upload
+                      ? "100% mid-world upload_in did not suppress jitter on later draws"
+                      : "100% mid-world guest_surface_write did not suppress jitter on later draws");
+          require(ext_r.camera_history.pairs().empty() &&
+                      ext_r.camera_history.last_reset() == mw34::temporal::Reset::external_write &&
+                      ext_r.model_history.completed_count() == 0u,
+                  test_upload
+                      ? "100% mid-world upload_in did not poison external_write"
+                      : "100% mid-world guest_surface_write did not poison external_write");
+          const auto ext_rb = ext_r.temporal_inputs_readback_for_test();
+          const std::size_t cidx = std::size_t(48) * kWidth + 64;
+          require(ext_rb.validity[cidx] == 0 && ext_rb.owner_mask[cidx] == 0 &&
+                      ext_rb.depth[cidx] == 0.f,
+                  test_upload
+                      ? "100% mid-world upload_in retained temporal depth/owner"
+                      : "100% mid-world guest_surface_write retained temporal depth/owner");
+        }
+      }
+      std::fprintf(stderr, "temporal-inputs: readback_out zero-jitter, mixed-order, and 100%% poison checks passed\n");
 
       // The flare sky-depth replay consumes the same scene and must obey its
       // readback exclusion too. Count actual viewport commands after warmup.
@@ -4030,71 +4257,133 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
       }
 
       // 3a. Ambiguous same key with different poses in one drawn frame:
-      // table of near (z=19) and far/hidden (z=21) conflicting last draws, in both
-      // single-scene and separate-scene flushes, with unrelated opaque foreground
-      // static and rigid POM positive controls proving only the affected POM ID is
-      // rejected (no blanket view invalidation). Followed by invalid next frame and
-      // clean recovery.
+      // table covering rigid POM, non-POM rigid, and non-POM skinned models across
+      // near (z=19), far/occluded (z=21), and disjoint (scissored strip) conflicts
+      // in both single-scene and separate-scene flushes, with unrelated static and
+      // moving-object positive controls proving only the affected object ID is
+      // rejected (no blanket view invalidation). For far/occluded and disjoint
+      // conflicts, draw1 retains owner=64 at center_idx so rejection genuinely
+      // proves temporal_motion.comp consulted objectValid[]. Followed by invalid
+      // next frame and clean recovery.
+      auto make_palette = [](float tx) {
+        auto pal = std::make_shared<mw34::skinning::Palette>();
+        mw34::skinning::Bone b{};
+        b.world = {1.f, 0.f, 0.f, tx, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+        b.normal = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+        pal->current = {b};
+        pal->previous = {b};
+        return pal;
+      };
       {
-        struct PomAmbiguityCase {
+        enum class ConflictPlacement { near_overlap, far_occluded, disjoint_strip };
+        struct AmbiguityCase {
           const char *name;
-          float conflicting_z;
+          bool with_pom;
+          bool skinned;
+          ConflictPlacement placement;
           bool separate_flushes;
         };
-        constexpr std::array<PomAmbiguityCase, 4> kAmbiguityCases{{
-            {"same-scene-near-conflict", 19.0f, false},
-            {"same-scene-far-conflict", 21.0f, false},
-            {"separate-flush-near-conflict", 19.0f, true},
-            {"separate-flush-far-conflict", 21.0f, true},
+        constexpr std::array<AmbiguityCase, 18> kAmbiguityCases{{
+            {"rigid-pom-same-scene-near", true, false, ConflictPlacement::near_overlap, false},
+            {"rigid-pom-same-scene-far", true, false, ConflictPlacement::far_occluded, false},
+            {"rigid-pom-same-scene-disjoint", true, false, ConflictPlacement::disjoint_strip, false},
+            {"rigid-pom-sep-flush-near", true, false, ConflictPlacement::near_overlap, true},
+            {"rigid-pom-sep-flush-far", true, false, ConflictPlacement::far_occluded, true},
+            {"rigid-pom-sep-flush-disjoint", true, false, ConflictPlacement::disjoint_strip, true},
+            {"rigid-nonpom-same-scene-near", false, false, ConflictPlacement::near_overlap, false},
+            {"rigid-nonpom-same-scene-far", false, false, ConflictPlacement::far_occluded, false},
+            {"rigid-nonpom-same-scene-disjoint", false, false, ConflictPlacement::disjoint_strip, false},
+            {"rigid-nonpom-sep-flush-near", false, false, ConflictPlacement::near_overlap, true},
+            {"rigid-nonpom-sep-flush-far", false, false, ConflictPlacement::far_occluded, true},
+            {"rigid-nonpom-sep-flush-disjoint", false, false, ConflictPlacement::disjoint_strip, true},
+            {"skinned-nonpom-same-scene-near", false, true, ConflictPlacement::near_overlap, false},
+            {"skinned-nonpom-same-scene-far", false, true, ConflictPlacement::far_occluded, false},
+            {"skinned-nonpom-same-scene-disjoint", false, true, ConflictPlacement::disjoint_strip, false},
+            {"skinned-nonpom-sep-flush-near", false, true, ConflictPlacement::near_overlap, true},
+            {"skinned-nonpom-sep-flush-far", false, true, ConflictPlacement::far_occluded, true},
+            {"skinned-nonpom-sep-flush-disjoint", false, true, ConflictPlacement::disjoint_strip, true},
         }};
-        const auto key_pom_ctrl = make_object_key(9004u, quad_geom->key, quad_geom->hash);
+        const auto key_obj_ctrl = make_object_key(9004u, quad_geom->key, quad_geom->hash);
         const auto ctrl_pose_prev = make_m2w({-1.0f, 0.f, 18.0f}, 0.f);
         const auto ctrl_pose_curr = make_m2w({0.0f, 0.f, 18.0f}, 0.f);
         const VkRect2D ctrl_scissor{{int32_t(px_right - 4), 0}, {12u, kHeight}};
+        const VkRect2D disjoint_scissor{{0, 0}, {12u, 12u}};
         const std::size_t static_ctrl_idx = std::size_t(py_mid) * kWidth + px_left;
-        const std::size_t pom_ctrl_idx = std::size_t(py_mid) * kWidth + px_right;
+        const std::size_t obj_ctrl_idx = std::size_t(py_mid) * kWidth + px_right;
 
-        for (const auto &tc : kAmbiguityCases) {
+        for (std::size_t ci = 0; ci < kAmbiguityCases.size(); ++ci) {
+          const auto &tc = kAmbiguityCases[ci];
+          const auto &geom = tc.skinned ? skinned_geom : quad_geom;
+          const auto key_case =
+              make_object_key(9100u + std::uint64_t(ci), geom->key, geom->hash);
+          const std::shared_ptr<const mw34::skinning::Palette> pal_seed =
+              tc.skinned ? make_palette(0.f) : std::shared_ptr<const mw34::skinning::Palette>{};
+          const std::shared_ptr<const mw34::skinning::Palette> pal_curr =
+              tc.skinned ? make_palette(0.5f) : std::shared_ptr<const mw34::skinning::Palette>{};
+          const std::shared_ptr<const mw34::skinning::Palette> pal_ambig =
+              tc.skinned ? make_palette(1.5f) : std::shared_ptr<const mw34::skinning::Palette>{};
+          const std::shared_ptr<const mw34::skinning::Palette> pal_after =
+              tc.skinned ? make_palette(0.25f) : std::shared_ptr<const mw34::skinning::Palette>{};
+          const std::shared_ptr<const mw34::skinning::Palette> pal_rec =
+              tc.skinned ? make_palette(0.75f) : std::shared_ptr<const mw34::skinning::Palette>{};
+
           auto seed = make_base_scene();
-          seed.draws.push_back(make_gpu_draw(pose1, true, quad_geom, key_rigid));
+          seed.draws.push_back(make_gpu_draw(pose1, tc.with_pom, geom, key_case, pal_seed));
           seed.order.push_back({false, 0});
-          auto ctrl_seed = make_gpu_draw(ctrl_pose_prev, true, quad_geom, key_pom_ctrl);
+          auto ctrl_seed = make_gpu_draw(ctrl_pose_prev, tc.with_pom, quad_geom, key_obj_ctrl);
           ctrl_seed.scissor = ctrl_scissor;
           seed.draws.push_back(std::move(ctrl_seed));
           seed.order.push_back({false, 1});
           step_scene(pom_renderer, pom_frame, seed);
 
-          const auto pose_ambig = make_m2w({1.2f, -0.6f, tc.conflicting_z}, 0.0f);
+          const float conflict_z =
+              tc.placement == ConflictPlacement::near_overlap ? 19.0f
+              : tc.placement == ConflictPlacement::far_occluded ? 21.0f
+                                                                : 20.0f;
+          const auto pose_ambig = make_m2w({1.2f, -0.6f, conflict_z}, 0.0f);
+          auto make_conflict_draw = [&] {
+            auto d = make_gpu_draw(pose_ambig, tc.with_pom, geom, key_case, pal_ambig);
+            if (tc.placement == ConflictPlacement::disjoint_strip)
+              d.scissor = disjoint_scissor;
+            return d;
+          };
+
           auto ambig1 = make_base_scene();
           add_static_tl_rect(ambig1, 0.f, 0.f, float(px_left + 4), float(kHeight), 0.25f);
           {
             const unsigned idx = unsigned(ambig1.draws.size());
-            ambig1.draws.push_back(make_gpu_draw(pose1, true, quad_geom, key_rigid));
+            ambig1.draws.push_back(make_gpu_draw(pose1, tc.with_pom, geom, key_case, pal_curr));
             ambig1.order.push_back({false, idx});
           }
           {
             const unsigned idx = unsigned(ambig1.draws.size());
-            auto ctrl_curr = make_gpu_draw(ctrl_pose_curr, true, quad_geom, key_pom_ctrl);
+            auto ctrl_curr = make_gpu_draw(ctrl_pose_curr, tc.with_pom, quad_geom, key_obj_ctrl);
             ctrl_curr.scissor = ctrl_scissor;
             ambig1.draws.push_back(std::move(ctrl_curr));
             ambig1.order.push_back({false, idx});
           }
           if (!tc.separate_flushes) {
             const unsigned idx = unsigned(ambig1.draws.size());
-            ambig1.draws.push_back(make_gpu_draw(pose_ambig, true, quad_geom, key_rigid));
+            ambig1.draws.push_back(make_conflict_draw());
             ambig1.order.push_back({false, idx});
             step_scene(pom_renderer, pom_frame, ambig1);
           } else {
             auto ambig2 = make_base_scene(/*with_clear=*/false);
-            ambig2.draws.push_back(make_gpu_draw(pose_ambig, true, quad_geom, key_rigid));
+            ambig2.draws.push_back(make_conflict_draw());
             ambig2.order.push_back({false, 0});
             step_scenes(pom_renderer, pom_frame, {&ambig1, &ambig2});
           }
 
           const auto rb_ambig = pom_renderer.temporal_inputs_readback_for_test();
+          if (tc.placement != ConflictPlacement::near_overlap) {
+            require(rb_ambig.owner_mask[center_idx] == 64,
+                    (std::string("P3a ambiguity fixture draw1 owner=64 did not survive occlusion/disjoint: ") +
+                     tc.name)
+                        .c_str());
+          }
           require(rb_ambig.validity[center_idx] == 0 && rb_ambig.motion[center_idx][0] == 0.f &&
                       rb_ambig.motion[center_idx][1] == 0.f,
-                  (std::string("P3a ambiguous same-key differing-pose POM frame remained valid: ") +
+                  (std::string("P3a ambiguous same-key differing-pose frame remained valid: ") +
                    tc.name)
                       .c_str());
           require(rb_ambig.validity[static_ctrl_idx] == 255 &&
@@ -4102,35 +4391,36 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
                       rb_ambig.depth[static_ctrl_idx] == 0.25f &&
                       std::abs(rb_ambig.motion[static_ctrl_idx][0]) < 1e-4f &&
                       std::abs(rb_ambig.motion[static_ctrl_idx][1]) < 1e-4f,
-                  (std::string("P3a POM ambiguity invalidated unrelated static foreground: ") +
+                  (std::string("P3a object ambiguity invalidated unrelated static foreground: ") +
                    tc.name)
                       .c_str());
-          require(rb_ambig.validity[pom_ctrl_idx] == 255 &&
-                      rb_ambig.owner_mask[pom_ctrl_idx] == 64 &&
-                      std::abs(rb_ambig.motion[pom_ctrl_idx][0]) > 1.0f,
-                  (std::string("P3a POM ambiguity invalidated unrelated rigid POM foreground: ") +
+          require(rb_ambig.validity[obj_ctrl_idx] == 255 &&
+                      rb_ambig.owner_mask[obj_ctrl_idx] == 64 &&
+                      std::abs(rb_ambig.motion[obj_ctrl_idx][0]) > 1.0f,
+                  (std::string("P3a object ambiguity invalidated unrelated moving object control: ") +
                    tc.name)
                       .c_str());
 
           auto after_ambig = make_base_scene();
-          after_ambig.draws.push_back(make_gpu_draw(pose3, true, quad_geom, key_rigid));
+          after_ambig.draws.push_back(
+              make_gpu_draw(pose3, tc.with_pom, geom, key_case, pal_after));
           after_ambig.order.push_back({false, 0});
           step_scene(pom_renderer, pom_frame, after_ambig);
           const auto rb_after = pom_renderer.temporal_inputs_readback_for_test();
           require(
               rb_after.validity[center_idx] == 0 && rb_after.motion[center_idx][0] == 0.f &&
                   rb_after.motion[center_idx][1] == 0.f,
-              (std::string("P3a frame immediately following ambiguous POM frame remained valid: ") +
+              (std::string("P3a frame immediately following ambiguous frame remained valid: ") +
                tc.name)
                   .c_str());
 
           auto recover = make_base_scene();
-          recover.draws.push_back(make_gpu_draw(pose2, true, quad_geom, key_rigid));
+          recover.draws.push_back(make_gpu_draw(pose2, tc.with_pom, geom, key_case, pal_rec));
           recover.order.push_back({false, 0});
           step_scene(pom_renderer, pom_frame, recover);
           const auto rb_rec = pom_renderer.temporal_inputs_readback_for_test();
           require(rb_rec.validity[center_idx] == 255 && rb_rec.owner_mask[center_idx] == 64,
-                  (std::string("P3a rigid POM did not recover after post-ambiguity re-seed: ") +
+                  (std::string("P3a moving model did not recover after post-ambiguity re-seed: ") +
                    tc.name)
                       .c_str());
         }
@@ -4143,15 +4433,6 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
             make_object_key(9002u, skinned_geom->key, skinned_geom->hash);
         const auto key_skinned_ctrl =
             make_object_key(9003u, skinned_geom->key, skinned_geom->hash);
-        auto make_palette = [](float tx) {
-          auto pal = std::make_shared<mw34::skinning::Palette>();
-          mw34::skinning::Bone b{};
-          b.world = {1.f, 0.f, 0.f, tx, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
-          b.normal = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
-          pal->current = {b};
-          pal->previous = {b};
-          return pal;
-        };
         for (float tx : {0.f, 1.0f}) {
           auto sp = make_base_scene();
           sp.draws.push_back(
@@ -4174,6 +4455,100 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
         const auto rb_sctrl = pom_renderer.temporal_inputs_readback_for_test();
         require(rb_sctrl.validity[center_idx] == 255 && rb_sctrl.owner_mask[center_idx] == 64,
                 "P3a non-POM skinned positive control lost temporal eligibility");
+      }
+
+      // 3c. Unlit gpu_vertices draws (sun_eligible = false, no temporal_identity)
+      // in record_temporal_mask_pass(): must bind a compatible set 1 via
+      // temporal_model_vert_ without Vulkan validation errors when following an
+      // object-motion draw in the same pass, with an only-object control.
+      {
+        const auto key_unlit_obj = make_object_key(9020u, quad_geom->key, quad_geom->hash);
+        const VkRect2D left_half{{0, 0}, {kWidth / 2, kHeight}};
+        const VkRect2D right_half{{int32_t(kWidth / 2), 0}, {kWidth / 2, kHeight}};
+        const std::size_t left_idx = std::size_t(py_mid) * kWidth + px_left;
+        const std::size_t right_idx = std::size_t(py_mid) * kWidth + px_right;
+
+        auto make_unlit_gpu_draw = [&](const std::array<float, 12> &m2w, VkRect2D sc) {
+          auto d = make_gpu_draw(m2w, false, quad_geom, key_unlit_obj);
+          auto mutable_model = std::make_shared<mw34::vkscene::ModelInstance>(*d.model);
+          mutable_model->sun_eligible = false;
+          mutable_model->temporal_identity.reset();
+          d.model = std::move(mutable_model);
+          d.scissor = sc;
+          return d;
+        };
+
+        // (i) Only-object case (seed + moving frame).
+        {
+          auto s1 = make_base_scene();
+          auto d1 = make_gpu_draw(pose1, false, quad_geom, key_unlit_obj);
+          d1.scissor = left_half;
+          s1.draws.push_back(std::move(d1));
+          s1.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, s1);
+
+          auto s2 = make_base_scene();
+          auto d2 = make_gpu_draw(pose2, false, quad_geom, key_unlit_obj);
+          d2.scissor = left_half;
+          s2.draws.push_back(std::move(d2));
+          s2.order.push_back({false, 0});
+          step_scene(pom_renderer, pom_frame, s2);
+          const auto rb_only = pom_renderer.temporal_inputs_readback_for_test();
+          require(rb_only.validity[left_idx] == 255 && rb_only.owner_mask[left_idx] == 64,
+                  "P3a only-object control before unlit gpu_vertices check failed");
+        }
+
+        // (ii) Object-motion draw THEN unlit gpu_vertices (sun_eligible=false,
+        // no temporal_identity) in the SAME temporal mask pass.
+        {
+          auto s_mix = make_base_scene();
+          auto d_obj = make_gpu_draw(pose3, false, quad_geom, key_unlit_obj);
+          d_obj.scissor = left_half;
+          s_mix.draws.push_back(std::move(d_obj));
+          s_mix.order.push_back({false, 0});
+          s_mix.draws.push_back(make_unlit_gpu_draw(pose1, right_half));
+          s_mix.order.push_back({false, 1});
+          step_scene(pom_renderer, pom_frame, s_mix);
+          const auto rb_mix = pom_renderer.temporal_inputs_readback_for_test();
+          require(rb_mix.validity[left_idx] == 255 && rb_mix.owner_mask[left_idx] == 64,
+                  "P3a object-motion draw before unlit gpu_vertices draw lost validity");
+          require(rb_mix.validity[right_idx] == 0 && rb_mix.owner_mask[right_idx] == 0 &&
+                      rb_mix.depth[right_idx] > 0.f,
+                  "P3a unlit gpu_vertices draw after object-motion draw had unexpected mask/depth");
+        }
+
+      }
+
+      // 3d. GPU one-frame absence and reappearance under active camera:
+      // frame N-2 present -> frame N-1 absent -> frame N reappear MUST be invalid,
+      // then frame N+1 recovers.
+      {
+        const auto key_absent = make_object_key(9021u, quad_geom->key, quad_geom->hash);
+        auto s_present = make_base_scene();
+        s_present.draws.push_back(make_gpu_draw(pose1, false, quad_geom, key_absent));
+        s_present.order.push_back({false, 0});
+        step_scene(pom_renderer, pom_frame, s_present);
+
+        auto s_empty = make_base_scene();
+        step_scene(pom_renderer, pom_frame, s_empty);
+
+        auto s_reappear = make_base_scene();
+        s_reappear.draws.push_back(make_gpu_draw(pose2, false, quad_geom, key_absent));
+        s_reappear.order.push_back({false, 0});
+        step_scene(pom_renderer, pom_frame, s_reappear);
+        const auto rb_reappear = pom_renderer.temporal_inputs_readback_for_test();
+        require(rb_reappear.validity[center_idx] == 0 &&
+                    rb_reappear.motion[center_idx][0] == 0.f &&
+                    rb_reappear.motion[center_idx][1] == 0.f,
+                "P3a moving GPU model reappearing after 1-frame absence remained valid");
+
+        auto s_recover = make_base_scene();
+        s_recover.draws.push_back(make_gpu_draw(pose3, false, quad_geom, key_absent));
+        s_recover.order.push_back({false, 0});
+        step_scene(pom_renderer, pom_frame, s_recover);
+        const auto rb_rec = pom_renderer.temporal_inputs_readback_for_test();
+        require(rb_rec.validity[center_idx] == 255 && rb_rec.owner_mask[center_idx] == 64,
+                "P3a moving GPU model did not recover on frame after reappearance");
       }
     }
 
@@ -4228,12 +4603,16 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
                                 const platform::prepared::Batch *batch,
                                 const std::array<float, 12> &m2w, bool with_pom,
                                 bool skinned, std::uint64_t life,
-                                platform::ModelDrawContext::TemporalRejectReason reject_reason) {
+                                platform::ModelDrawContext::TemporalRejectReason reject_reason,
+                                bool temporal_animated_screen = false,
+                                std::int32_t native_texture = -1, bool cockpit = false,
+                                bool unlit = false) {
         const auto m2c = compose_m2c(m2w, cam_static);
         auto ctx = make_model_context(cam_static, m2w, m2c, w2c_static, prepared_node, life, 1u,
                                       1u, reinterpret_cast<std::uintptr_t>(batch));
         ctx.morphing = false;
         ctx.temporal.reject_reason = reject_reason;
+        ctx.temporal.cockpit = cockpit;
         ctx.temporal.valid =
             (reject_reason == platform::ModelDrawContext::TemporalRejectReason::None);
 
@@ -4249,8 +4628,15 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
           pdraw.normal = &prep_normal;
           pdraw.world = to_prepared_mat(m2w);
           pdraw.camera = to_prepared_mat(m2c);
-          pdraw.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node), life,
-                                     0u};
+          pdraw.native_texture = native_texture;
+          pdraw.unlit = unlit;
+          pdraw.temporal_animated_screen = temporal_animated_screen;
+          if (cockpit) {
+            pdraw.identity = {true, reinterpret_cast<std::uintptr_t>(&prepared_node), life, 0u};
+          } else {
+            pdraw.temporal_identity = {false, reinterpret_cast<std::uintptr_t>(&prepared_node),
+                                       life, 0u};
+          }
           if (with_pom) {
             pdraw.surface_material = &prep_height->material;
             pdraw.height_binding = prep_height;
@@ -4348,13 +4734,95 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
                   pr_cycle_pom.motion[center_idx][1] == 0.f,
               "P3a cycling prepared POM was wrongly admitted");
 
-      // (e) Non-POM prepared reference remains eligible on the same renderer.
+      // (e) Non-POM prepared reference remains eligible on the same renderer
+      // (both Reject::None and Reject::NoLifetime when temporal_identity carries life).
       (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, false, false, 9105u,
                            Reject::None);
       const auto pr_ctrl = run_prep_frame(*prep_renderer, &prep_rigid_batch, pose2, false, false,
                                           9105u, Reject::None);
       require(pr_ctrl.validity[center_idx] == 255,
               "P3a non-POM prepared reference lost temporal eligibility");
+      (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, false, false, 9106u,
+                           Reject::NoLifetime);
+      const auto pr_nolife_ok = run_prep_frame(*prep_renderer, &prep_rigid_batch, pose2, false,
+                                               false, 9106u, Reject::NoLifetime);
+      require(pr_nolife_ok.validity[center_idx] == 255,
+              "P3a non-POM prepared draw with temporal_identity life and NoLifetime was rejected");
+
+      // (f) Non-POM prepared draws must unconditionally reject every disallowed
+      // TemporalRejectReason variant (Blended, Morphing, Overlay, Cycling, Height,
+      // WrongView, Sky).
+      constexpr std::array<Reject, 7> kDisallowedRejects{{
+          Reject::Blended,
+          Reject::Morphing,
+          Reject::Overlay,
+          Reject::Cycling,
+          Reject::Height,
+          Reject::WrongView,
+          Reject::Sky,
+      }};
+      for (std::size_t ri = 0; ri < kDisallowedRejects.size(); ++ri) {
+        const auto reason = kDisallowedRejects[ri];
+        const std::uint64_t life = 9110u + std::uint64_t(ri);
+        (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, false, false, life, reason);
+        const auto pr_rej =
+            run_prep_frame(*prep_renderer, &prep_rigid_batch, pose2, false, false, life, reason);
+        require(pr_rej.validity[center_idx] == 0 && pr_rej.motion[center_idx][0] == 0.f &&
+                    pr_rej.motion[center_idx][1] == 0.f,
+                "P3a non-POM prepared draw bypassed context.temporal.reject_reason guard");
+      }
+
+      // (g) Animated HD cockpit screen (temporal_animated_screen = true) rejected,
+      // while a static native-texture prepared draw (e.g. static decal/screen)
+      // stays valid when its texture version is unchanged and invalidates on an
+      // in-place update_texture() version bump.
+      {
+        std::vector<std::uint8_t> tex_rgba_v1(4u * 4u * 4u, 0x80u);
+        std::vector<std::uint8_t> tex_rgba_v2(4u * 4u * 4u, 0xc0u);
+        const std::int32_t native_tex =
+            prep_renderer->create_texture(4, 4, tex_rgba_v1.data(), 1u);
+        require(native_tex >= 0, "P3a prepared native texture fixture creation failed");
+
+        // Animated HD cockpit screen -> INVALID across 2 frames.
+        (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, false, false, 9120u,
+                             Reject::None, /*temporal_animated_screen=*/true, native_tex,
+                             /*cockpit=*/true);
+        const auto pr_anim_screen = run_prep_frame(
+            *prep_renderer, &prep_rigid_batch, pose2, false, false, 9120u, Reject::None,
+            /*temporal_animated_screen=*/true, native_tex, /*cockpit=*/true);
+        require(pr_anim_screen.validity[center_idx] == 0 &&
+                    pr_anim_screen.motion[center_idx][0] == 0.f &&
+                    pr_anim_screen.motion[center_idx][1] == 0.f,
+                "P3a animated HD cockpit screen was wrongly admitted");
+
+        // Static native-texture prepared draw: unchanged version -> VALID,
+        // in-place update_texture() version bump -> INVALID, next unchanged -> VALID.
+        (void)run_prep_frame(*prep_renderer, &prep_rigid_batch, pose1, false, false, 9121u,
+                             Reject::None, /*temporal_animated_screen=*/false, native_tex,
+                             /*cockpit=*/true);
+        const auto pr_nat_ok = run_prep_frame(
+            *prep_renderer, &prep_rigid_batch, pose2, false, false, 9121u, Reject::None,
+            /*temporal_animated_screen=*/false, native_tex, /*cockpit=*/true);
+        require(pr_nat_ok.validity[center_idx] == 255,
+                "P3a static native-texture prepared draw with unchanged version was rejected");
+
+        prep_renderer->update_texture(native_tex, 4, 4, tex_rgba_v2.data());
+        const auto pr_nat_updated = run_prep_frame(
+            *prep_renderer, &prep_rigid_batch, pose3, false, false, 9121u, Reject::None,
+            /*temporal_animated_screen=*/false, native_tex, /*cockpit=*/true);
+        require(pr_nat_updated.validity[center_idx] == 0 &&
+                    pr_nat_updated.motion[center_idx][0] == 0.f &&
+                    pr_nat_updated.motion[center_idx][1] == 0.f,
+                "P3a in-place native texture version update did not invalidate prepared skin_key");
+
+        const auto pr_nat_rec = run_prep_frame(
+            *prep_renderer, &prep_rigid_batch, pose2, false, false, 9121u, Reject::None,
+            /*temporal_animated_screen=*/false, native_tex, /*cockpit=*/true);
+        require(pr_nat_rec.validity[center_idx] == 255,
+                "P3a static native-texture prepared draw did not recover on unchanged new version");
+
+        prep_renderer->release_texture(native_tex);
+      }
     }
   }
 

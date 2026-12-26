@@ -212,8 +212,6 @@ struct TemporalFrameDiagnostics {
     if (it != groups.end()) {
       ++it->second.draws;
       it->second.logical_draws += logical;
-      if (!it->second.node_ptr && node_ptr)
-        it->second.node_ptr = node_ptr;
       return;
     }
     if (groups.size() >= kMaxGroups) {

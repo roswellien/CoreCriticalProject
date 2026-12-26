@@ -82,7 +82,7 @@ void main() {
     }
     outOwner = kOwnerValue;
 #ifdef MW34_TEMPORAL_OBJECT
-    outPrevPos = vec4(prevWorldPos, temporalObjectId >= 2u ? float(temporalObjectId) : 1.0);
+    outPrevPos = vec4(prevWorldPos, float(temporalObjectId));
 #else
     outPrevPos = vec4(0.0);
 #endif

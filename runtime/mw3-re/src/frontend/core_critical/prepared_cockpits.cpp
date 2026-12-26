@@ -746,6 +746,7 @@ PreparedCockpits::draw(const Cockpit &cockpit, const ::platform::ModelDrawContex
                 draw.native_texture = live.screen_textures[slot].handle;
                 draw.native_address_u = live.screen_textures[slot].address_u;
                 draw.native_address_v = live.screen_textures[slot].address_v;
+                draw.temporal_animated_screen = true;
             }
             draws.push_back(std::move(draw));
         }

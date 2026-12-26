@@ -156,7 +156,7 @@ void emit_reference_geometry(
         diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
         diag.geometry_key = resource.identity;
         diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
-      diag.source_asset = temporal_diag_asset(context.node);
+        diag.source_asset = temporal_diag_asset(context.node);
         record_temporal_draw_diag(draw, diag);
       }
       scene_.order.push_back({false, unsigned(draw_index)});

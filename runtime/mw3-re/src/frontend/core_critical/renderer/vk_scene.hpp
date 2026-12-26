@@ -511,7 +511,7 @@ public:
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
-    reset_temporal_pom_registry();
+    reset_temporal_object_registry();
     reset_temporal_frame_diagnostics();
   }
   auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
@@ -551,7 +551,7 @@ public:
     if (bridge_config.temporal_inputs) {
       camera_history.invalidate(reason);
       model_history.clear();
-      reset_temporal_pom_registry();
+      reset_temporal_object_registry();
       reset_temporal_jitter();
       if (reason == mw34::temporal::Reset::transition) {
         temporal_frame_poisoned_ = false;
@@ -654,8 +654,7 @@ public:
     const auto saved_jitter_log = last_temporal_jitter_log_;
     try {
       if (temporal_frame_poisoned_) {
-        camera_history.invalidate(mw34::temporal::Reset::external_write);
-        model_history.clear();
+        invalidate_camera_history(mw34::temporal::Reset::external_write);
       }
       mw34::temporal::observe_packet(camera_history, packet, target, attachment,
           {width, height, output_width, output_height, internal_width, internal_height},
@@ -690,7 +689,7 @@ public:
     temporal_world_written_ = false;
     temporal_depth_captured_this_frame_ = false;
     temporal_mask_initialized_this_frame_ = false;
-    reset_temporal_pom_registry();
+    reset_temporal_object_registry();
     reset_temporal_frame_diagnostics();
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
@@ -1758,7 +1757,11 @@ public:
       temporal_frame_poisoned_ = false;
       temporal_depth_captured_this_frame_ = false;
       temporal_mask_initialized_this_frame_ = false;
-      reset_temporal_pom_registry();
+      for (auto &state : temporal_jitter_) {
+        state.latched_this_frame = false;
+        state.unjittered_readback_this_frame = false;
+      }
+      reset_temporal_object_registry();
       reset_temporal_frame_diagnostics();
     }
     if (world_scale_percent() < 100)
@@ -2700,9 +2703,13 @@ public:
       throw std::runtime_error("POM raw capture requires linear RGBA8, single sample and readback");
     if (bridge_config.temporal_inputs) {
       if (s.frontend_canvas)
-        camera_history.invalidate(mw34::temporal::Reset::transition);
-      if (upload_in && !(leading_full_clear(s) & 1))
-        camera_history.invalidate(mw34::temporal::Reset::external_write);
+        invalidate_camera_history(mw34::temporal::Reset::transition);
+      if (upload_in && !(leading_full_clear(s) & 1)) {
+        if (temporal_world_open_)
+          poison_temporal_frame(mw34::temporal::Reset::external_write);
+        else
+          invalidate_camera_history(mw34::temporal::Reset::external_write);
+      }
       if (s.guest_surface_write) {
         // A complete clear before this frame's first world draw is
         // normal frame initialization. Partial/interleaved fills are
@@ -2720,8 +2727,12 @@ public:
                              rectangle.extent.height == s.height;
           }
         }
-        if (!initial_clear)
-          camera_history.invalidate(mw34::temporal::Reset::external_write);
+        if (!initial_clear) {
+          if (temporal_world_open_)
+            poison_temporal_frame(mw34::temporal::Reset::external_write);
+          else
+            invalidate_camera_history(mw34::temporal::Reset::external_write);
+        }
       }
       // Camera samples arrive in a separate owned frame packet. Per-draw
       // observation cannot distinguish a blended frame from its many scenes.
@@ -3255,6 +3266,11 @@ private:
     emission_draw_records += s.draws.size();
     emission_payloads += s.emissions.size();
     const auto canopy_prep = prepare_canopy(s);
+    if (bridge_config.temporal_inputs && bridge_config.temporal_jitter && temporal_world_open_ &&
+        !temporal_frame_poisoned_ && !recording_backdrop && !s.hud && !s.frontend_canvas &&
+        !s.guest_surface_write && !target_frontend) {
+      check_temporal_jitter_scene_mix(s, readback_out);
+    }
     const bool temporal_world_scene =
         bridge_config.temporal_inputs && temporal_world_open_ && !temporal_frame_poisoned_ &&
         !recording_backdrop && !s.hud && !s.frontend_canvas && !s.guest_surface_write &&

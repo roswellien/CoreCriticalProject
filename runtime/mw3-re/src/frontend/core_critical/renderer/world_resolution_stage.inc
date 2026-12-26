@@ -152,13 +152,7 @@ void select_world_target(bool reduced, bool discard,
   // poison the entire frame instead of keeping partial temporal inputs.
   // Normal end_gameplay_world() closes temporal_world_open_ before promoting.
   if (!reduced && bridge_config.temporal_inputs && temporal_world_open_) {
-    temporal_frame_poisoned_ = true;
-    temporal_world_open_ = false;
-    temporal_depth_captured_this_frame_ = false;
-    temporal_mask_initialized_this_frame_ = false;
-    camera_history.invalidate(mw34::temporal::Reset::external_write);
-    model_history.clear();
-    reset_temporal_jitter();
+    poison_temporal_frame(mw34::temporal::Reset::external_write);
   }
   settle();
   if (!discard) {

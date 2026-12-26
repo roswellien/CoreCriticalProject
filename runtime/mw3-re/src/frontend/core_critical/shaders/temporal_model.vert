@@ -12,7 +12,7 @@ layout(set = 1, binding = 0, std140) uniform TemporalObjectUniform {
     vec4 prevWorld1;
     vec4 prevWorld2;
     uvec4 skin; // x = currBoneOffset, y = geomWordOffset, z = skinned, w = prevBoneOffset
-    uvec4 meta; // x = pomObjectId (0 = non-POM, >=2 = per-frame POM object ID)
+    uvec4 meta; // x = objectId (>=2 = per-frame moving GPU object ID)
 } obj;
 
 layout(set = 1, binding = 1, std430) readonly buffer SkinGeometry { uint geometryWords[]; };
