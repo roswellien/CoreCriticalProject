@@ -48,7 +48,7 @@ HostResult RoundHost::request_load(sdlfe::EnetTransport& transport, TimePoint no
   return HostResult::kOk;
 }
 
-HostResult RoundHost::sync_membership(sdlfe::EnetTransport& transport, TimePoint now) {
+HostResult RoundHost::sync_session(sdlfe::EnetTransport& transport, TimePoint now) {
   const Phase current_phase = match_.phase();
   const RosterSnapshot snapshot = take_roster_snapshot(transport);
 
@@ -84,8 +84,8 @@ HostResult RoundHost::sync_membership(sdlfe::EnetTransport& transport, TimePoint
     return HostResult::kOk;
   }
 
-  // Loading or active round: any session loss, enumeration failure, slot-limit
-  // mismatch, or bound-pilot loss/replacement aborts back to lobby.
+  // Loading or active round: only the loss of the session itself ends it. Which
+  // pilots are connected does not matter here.
   const bool slot_count_valid = (transport.session_desc().max_players == Match::kRequiredPilotCount);
   if (wrong_transport || snapshot.status != HostResult::kOk || !slot_count_valid) {
     match_.cancel_round(current_generation);
@@ -95,22 +95,10 @@ HostResult RoundHost::sync_membership(sdlfe::EnetTransport& transport, TimePoint
                : HostResult::kAbortedSessionLost;
   }
 
-  const std::array<uint32_t, Match::kRequiredPilotCount> bound = match_.bound_pilots();
-  for (uint32_t bound_id : bound) {
-    if (!contains_pilot_id(snapshot.pilot_ids, bound_id)) {
-      match_.record_pilot_departure(current_generation, bound_id);
-      clear_host_round_state();
-      return HostResult::kAbortedRosterChanged;
-    }
-  }
-
-  if (snapshot.pilot_ids.size() != Match::kRequiredPilotCount) {
-    match_.cancel_round(current_generation);
-    clear_host_round_state();
-    return HostResult::kAbortedRosterChanged;
-  }
-
   if (current_phase == Phase::kLoading && is_load_deadline_expired(now)) {
+    if (match_.world_ready()) {
+      return finish_loading_signal(match_.activate_without_pilots(current_generation));
+    }
     match_.fail_loading(current_generation);
     clear_host_round_state();
     return HostResult::kLoadDeadlineExpired;
@@ -119,10 +107,16 @@ HostResult RoundHost::sync_membership(sdlfe::EnetTransport& transport, TimePoint
   return HostResult::kOk;
 }
 
-// What the world's and each pilot's "ready" have in common: the round must
-// still be loading this generation, with a fresh roster and time left.
-HostResult RoundHost::check_loading_signal(sdlfe::EnetTransport& transport, uint64_t generation,
-                                           TimePoint now) {
+HostResult RoundHost::finish_loading_signal(Result match_result) {
+  // The first pilot and the world activate the round, which has no deadline.
+  if (match_result == Result::kOk && match_.phase() != Phase::kLoading) {
+    stop_load_deadline();
+  }
+  return map_match_result(match_result);
+}
+
+HostResult RoundHost::mark_world_ready(sdlfe::EnetTransport& transport, uint64_t generation,
+                                       TimePoint now) {
   if (match_.phase() != Phase::kLoading) {
     return HostResult::kInvalidPhase;
   }
@@ -131,23 +125,9 @@ HostResult RoundHost::check_loading_signal(sdlfe::EnetTransport& transport, uint
     return HostResult::kStaleGeneration;
   }
 
-  return sync_membership(transport, now);
-}
-
-HostResult RoundHost::finish_loading_signal(Result match_result) {
-  // The last signal activates the round, which has no deadline.
-  if (match_result == Result::kOk && match_.phase() != Phase::kLoading) {
-    has_load_started_at_ = false;
-    load_started_at_ = TimePoint{};
-  }
-  return map_match_result(match_result);
-}
-
-HostResult RoundHost::mark_world_ready(sdlfe::EnetTransport& transport, uint64_t generation,
-                                       TimePoint now) {
-  const HostResult check_result = check_loading_signal(transport, generation, now);
-  if (check_result != HostResult::kOk) {
-    return check_result;
+  const HostResult sync_result = sync_session(transport, now);
+  if (sync_result != HostResult::kOk) {
+    return sync_result;
   }
   return finish_loading_signal(match_.mark_world_ready(generation));
 }
@@ -155,11 +135,33 @@ HostResult RoundHost::mark_world_ready(sdlfe::EnetTransport& transport, uint64_t
 HostResult RoundHost::acknowledge_pilot_loaded(sdlfe::EnetTransport& transport,
                                                uint64_t generation, uint32_t pilot_id,
                                                TimePoint now) {
-  const HostResult check_result = check_loading_signal(transport, generation, now);
-  if (check_result != HostResult::kOk) {
-    return check_result;
+  const bool is_open_round = match_.phase() == Phase::kLoading || match_.phase() == Phase::kActive;
+  if (!is_open_round) {
+    return HostResult::kInvalidPhase;
+  }
+
+  if (generation == 0 || generation != match_.generation()) {
+    return HostResult::kStaleGeneration;
+  }
+
+  const HostResult sync_result = sync_session(transport, now);
+  if (sync_result != HostResult::kOk) {
+    return sync_result;
   }
   return finish_loading_signal(match_.acknowledge_pilot_loaded(generation, pilot_id));
+}
+
+HostResult RoundHost::pilot_departed(uint64_t generation, uint32_t pilot_id) {
+  return map_match_result(match_.record_pilot_departure(generation, pilot_id));
+}
+
+HostResult RoundHost::pilot_returned(uint64_t generation, uint32_t pilot_id) {
+  return map_match_result(match_.record_pilot_return(generation, pilot_id));
+}
+
+HostResult RoundHost::pilot_replaced(uint64_t generation, uint32_t departed_id,
+                                     uint32_t new_id) {
+  return map_match_result(match_.replace_departed_pilot(generation, departed_id, new_id));
 }
 
 HostResult RoundHost::fail_loading(uint64_t generation) {
@@ -222,10 +224,14 @@ bool RoundHost::is_load_deadline_expired(TimePoint now) const {
   return (now - load_started_at_) >= kLoadTimeout;
 }
 
-void RoundHost::clear_host_round_state() {
-  bound_transport_ = nullptr;
+void RoundHost::stop_load_deadline() {
   has_load_started_at_ = false;
   load_started_at_ = TimePoint{};
+}
+
+void RoundHost::clear_host_round_state() {
+  bound_transport_ = nullptr;
+  stop_load_deadline();
 }
 
 HostResult RoundHost::map_match_result(Result result) {
@@ -245,12 +251,14 @@ HostResult RoundHost::map_match_result(Result result) {
       return HostResult::kStaleGeneration;
     case Result::kAlreadyAcknowledged:
       return HostResult::kAlreadyAcknowledged;
+    case Result::kAlreadyDeparted:
+      return HostResult::kPilotAway;
     case Result::kInvalidSequence:
     case Result::kDuplicateSequence:
     case Result::kOutOfOrderSequence:
     case Result::kSequenceExhausted:
     case Result::kTickExhausted:
-    case Result::kAlreadyDeparted:
+    case Result::kNotDeparted:
       return HostResult::kInvalidPhase;
   }
   return HostResult::kInvalidPhase;

@@ -226,12 +226,37 @@ class RoundReporter {
   znet::DedicatedRoundPhase phase_ = znet::DedicatedRoundPhase::kNone;
 };
 
+std::string to_hex(const znet::DedicatedReturnKey& key) {
+  std::string text;
+  for (const uint8_t byte : key) {
+    char digits[3] = {};
+    std::snprintf(digits, sizeof(digits), "%02x", static_cast<unsigned>(byte));
+    text += digits;
+  }
+  return text;
+}
+
+bool parse_return_key(std::string_view text, znet::DedicatedReturnKey* out) {
+  if (text.size() != out->size() * 2) return false;
+  for (size_t i = 0; i < out->size(); ++i) {
+    const char* begin = text.data() + i * 2;
+    const auto [end, error] = std::from_chars(begin, begin + 2, (*out)[i], 16);
+    if (error != std::errc() || end != begin + 2) return false;
+  }
+  return true;
+}
+
 // Runs one scripted command; false to leave. "loaded" and "failed" are only
 // the harness's words: this peer never loads a map.
 bool run_command(const std::string& command, sdlfe::EnetTransport* client) {
   const uint64_t generation = client->round_status().load.generation;
   if (command == "leave" || command == "quit") return false;
-  if (command == "loaded") {
+  if (command == "crash") {
+    // Like a killed game: the server is told nothing.
+    std::_Exit(3);
+  } else if (command == "key") {
+    std::cout << "Key " << to_hex(client->round_status().load.return_key) << "\n" << std::flush;
+  } else if (command == "loaded") {
     client->send_load_result(generation, znet::DedicatedLoadOutcome::kLoaded);
   } else if (command == "failed") {
     client->send_load_result(generation, znet::DedicatedLoadOutcome::kLoadFailed);
@@ -259,9 +284,13 @@ int main(int argc, char* argv[]) {
   }
 
   // "v1" makes this a released client, which knows no round messages.
+  // A return key instead puts the pilot back into the running round.
   const bool is_old_client = argc == 4 && std::string_view(argv[3]) == "v1";
-  if ((argc != 3 && !is_old_client) || argv[1] == nullptr || argv[2] == nullptr) {
-    std::cerr << "Usage: server_world_peer PORT NAME [v1]\n";
+  znet::DedicatedReturnKey return_key = {};
+  const bool is_returning = argc == 4 && parse_return_key(argv[3], &return_key);
+  const bool has_good_arguments = argc == 3 || is_old_client || is_returning;
+  if (!has_good_arguments || argv[1] == nullptr || argv[2] == nullptr) {
+    std::cerr << "Usage: server_world_peer PORT NAME [v1 | RETURN_KEY]\n";
     return 1;
   }
 
@@ -293,7 +322,8 @@ int main(int argc, char* argv[]) {
   }
 
   const std::string address = "127.0.0.1:" + std::to_string(port);
-  if (!client.join(address)) {
+  const bool has_joined = is_returning ? client.rejoin(address, return_key) : client.join(address);
+  if (!has_joined) {
     if (client.last_refusal() == znet::RefusalReason::kFull) {
       std::cout << "Full\n" << std::flush;
       client.close();

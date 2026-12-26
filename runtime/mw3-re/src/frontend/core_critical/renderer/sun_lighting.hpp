@@ -243,6 +243,54 @@ inline const Settings &static_settings() {
 }
 
 inline const Settings &settings() { return static_settings(); }
+// Below this volume scale the inverse transpose is not usable: the object is
+// scaled flat, or is very small.
+constexpr double smallest_volume_scale = 1e-10;
+inline double volume_scale(const std::array<double, 16> &m) {
+  return m[0] * (m[5] * m[10] - m[6] * m[9]) -
+         m[1] * (m[4] * m[10] - m[6] * m[8]) +
+         m[2] * (m[4] * m[9] - m[5] * m[8]);
+}
+inline bool is_flattened(const std::array<double, 16> &m) {
+  return std::abs(volume_scale(m)) < smallest_volume_scale;
+}
+// Normal rows for a flattened transform. The game's animations may scale an
+// object to nothing on any axis, and the original simply draws it (#1203).
+// The cofactor matrix is the inverse transpose without its division by the
+// volume, so it still points along a flat object's one real normal. Shaders
+// normalize the result, so only its direction matters.
+inline std::array<float, 12>
+flattened_normal_matrix(const std::array<double, 16> &m) {
+  const double a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6],
+               g = m[8], h = m[9], i = m[10];
+  std::array<double, 9> cofactor{
+      e * i - f * h, f * g - d * i, d * h - e * g,
+      c * h - b * i, a * i - c * g, b * g - a * h,
+      b * f - c * e, c * d - a * f, a * e - b * d};
+  const std::array<double, 9> basis{a, b, c, d, e, f, g, h, i};
+  double largest_cofactor = 0, largest_basis = 0;
+  for (unsigned n = 0; n < 9; ++n) {
+    largest_cofactor = std::max(largest_cofactor, std::abs(cofactor[n]));
+    largest_basis = std::max(largest_basis, std::abs(basis[n]));
+  }
+  // Shrunk to a line or a point: it covers no area, so any finite normal does.
+  const bool has_no_area =
+      !(largest_cofactor > 1e-12 * largest_basis * largest_basis);
+  if (has_no_area)
+    return {1, 0, 0, float(m[3]), 0, 1, 0, float(m[7]), 0, 0, 1, float(m[11])};
+  // A normal lying in the flat plane would become zero, and normalizing zero
+  // is not a number. A little of the object's own basis keeps every normal
+  // nonzero without visibly turning the real one.
+  constexpr double basis_share = 1e-3;
+  const double handedness = volume_scale(m) < 0 ? -1.0 : 1.0;
+  std::array<double, 9> rows{};
+  for (unsigned n = 0; n < 9; ++n)
+    rows[n] = handedness * cofactor[n] / largest_cofactor +
+              basis_share * basis[n] / largest_basis;
+  return {float(rows[0]), float(rows[1]), float(rows[2]), float(m[3]),
+          float(rows[3]), float(rows[4]), float(rows[5]), float(m[7]),
+          float(rows[6]), float(rows[7]), float(rows[8]), float(m[11])};
+}
 // Rows of inverse-transpose(local-to-world), padded with translation for std140
 // vec4s.
 inline std::array<float, 12> normal_matrix(const std::array<double, 16> &m) {
@@ -253,8 +301,10 @@ inline std::array<float, 12> normal_matrix(const std::array<double, 16> &m) {
                g = m[8], h = m[9], i = m[10];
   const double det =
       a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-  if (!std::isfinite(det) || std::abs(det) < 1e-10)
-    throw std::runtime_error("Singular sun instance transform");
+  if (!std::isfinite(det))
+    throw std::runtime_error("Nonfinite sun instance transform");
+  if (is_flattened(m))
+    return flattened_normal_matrix(m);
   std::array<float, 12> out{
       float((e * i - f * h) / det), float((f * g - d * i) / det),
       float((d * h - e * g) / det), float(m[3]),

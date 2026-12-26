@@ -33,6 +33,7 @@ enum class Result : uint8_t {
   kSequenceExhausted,
   kTickExhausted,
   kAlreadyDeparted,
+  kNotDeparted,
 };
 
 // Authoritative outcome of a completed round.
@@ -83,13 +84,19 @@ class Match {
   // state.
   Result begin_loading(const std::vector<uint32_t>& pilot_ids);
 
-  // Records a bound pilot's load acknowledgment for the current generation.
-  // Duplicate acknowledgments are rejected and never count twice.
+  // Records a bound pilot's load acknowledgment for the current generation,
+  // also from one that joins a round already in play. Duplicate
+  // acknowledgments are rejected and never count twice.
   Result acknowledge_pilot_loaded(uint64_t generation, uint32_t pilot_id);
 
   // Records the independent server world-ready signal for the current
-  // generation. Activates the round once both bound pilots have also loaded.
+  // generation. Activates the round once a bound pilot has also loaded; the
+  // other one joins when it is ready.
   Result mark_world_ready(uint64_t generation);
+
+  // Activates a loading round whose world is ready although no pilot is. Used
+  // when the time to load is over: the round runs, and waits for its pilots.
+  Result activate_without_pilots(uint64_t generation);
 
   // Aborts a loading round back to lobby on server load failure, retaining the
   // generation high-water mark.
@@ -127,11 +134,19 @@ class Match {
   Result return_to_lobby(uint64_t generation);
 
   // Records a pilot departure for the current generation. Unrelated pilots are
-  // ignored with kUnknownPilot. Bound departure during loading or active play
-  // aborts to lobby without awarding victory. After completion, distinct
-  // departures are tracked and the frozen result is retained until the last
-  // bound pilot departs (or return_to_lobby / reset_host).
+  // ignored with kUnknownPilot. A round that is loading or in play goes on,
+  // even with nobody left: a lost connection never ends it. The pilot counts as
+  // not loaded until it is back. After completion the frozen result is retained
+  // until the last bound pilot departs (or return_to_lobby / reset_host).
   Result record_pilot_departure(uint64_t generation, uint32_t pilot_id);
+
+  // Takes a departed pilot back into its own place of a round that is loading
+  // or in play. It has to load again; its input sequence starts over.
+  Result record_pilot_return(uint64_t generation, uint32_t pilot_id);
+
+  // Gives a departed pilot's place in a round that is loading or in play to a
+  // new pilot, which still has to load.
+  Result replace_departed_pilot(uint64_t generation, uint32_t departed_id, uint32_t new_id);
 
   // Unconditional host-level reset (for example on session close/reopen or host
   // teardown). Clears all transient round state while retaining generation
@@ -164,9 +179,9 @@ class Match {
   };
 
   bool is_current_generation(uint64_t generation) const;
+  bool is_loading_or_active() const;
   PilotSlot* find_pilot_slot(uint32_t pilot_id);
   const PilotSlot* find_pilot_slot(uint32_t pilot_id) const;
-  bool all_pilots_loaded() const;
   bool all_pilots_departed() const;
   void maybe_activate();
   void clear_transient_state();

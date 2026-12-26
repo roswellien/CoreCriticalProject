@@ -115,7 +115,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
       !context.model_to_camera || !(context.near_z > 0) ||
       !(context.far_z > std::max(context.near_z, context.clip_near)))
     return cc::geometry::Submission::unsupported;
-  const auto admissions = native_geometry_admissions(source, context, materials);
+  auto admissions = native_geometry_admissions(source, context, materials);
   ensure_extent();
   if (scene_.hud && !scene_.draws.empty()) {
     flush();
@@ -132,6 +132,11 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   };
   const auto camera = matrix(context.model_to_camera),
              world = matrix(context.model_to_world);
+  // Relief needs the camera's place, found by inverting the model's transform.
+  // A flattened object has no inverse and no depth to show relief on (#1203).
+  if (mw34::sun::is_flattened(camera))
+    for (auto &admission : admissions)
+      admission.height_binding.reset();
   // Both modern emitters bypass append_draw, so sample the owned native
   // triangles at their common handoff. Fallback draws still measure via TL.
   if (lighting_.enabled && measuring_terrain_albedo())

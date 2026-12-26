@@ -24,14 +24,15 @@ enum class HostResult : uint8_t {
   kAlreadyAcknowledged,
   kGenerationExhausted,
   kLoadDeadlineExpired,
-  kAbortedRosterChanged,
   kAbortedSessionLost,
+  kPilotAway,
 };
 
 // Dedicated server host adapter that owns one persistent Match for the host
-// lifetime across session close/open cycles. Binds round start, readiness, and
-// abort checks to fresh server-side EnetTransport roster snapshots and a
-// 60-second monotonic loading deadline.
+// lifetime across session close/open cycles. Binds round start to a fresh
+// server-side EnetTransport roster snapshot and gives the server's world 60
+// seconds to load. Pilots may come and go: only the session, the world or the
+// operator can end a round.
 class RoundHost {
  public:
   using Clock = std::chrono::steady_clock;
@@ -53,25 +54,30 @@ class RoundHost {
   // distinct nonzero pilot IDs. Never retries automatically.
   HostResult request_load(sdlfe::EnetTransport& transport, TimePoint now);
 
-  // Server-thread post-service membership and deadline check. Call after
+  // Server-thread post-service session and deadline check. Call after
   // EnetTransport::service() and before processing readiness or advancing
-  // simulation. Takes a fresh roster snapshot and aborts loading or active
-  // rounds on session loss, failed enumeration, roster loss/replacement, or
-  // loading deadline expiry. Completed results remain frozen per Match rules.
-  HostResult sync_membership(sdlfe::EnetTransport& transport, TimePoint now);
+  // simulation. Aborts a loading or active round when the session is gone or
+  // the server's world has not loaded in time. If only the pilots have not, the
+  // round starts without them. Completed results remain frozen per Match rules.
+  HostResult sync_session(sdlfe::EnetTransport& transport, TimePoint now);
 
   // Records the server world-ready signal for the matching loading generation
-  // after verifying a fresh roster snapshot and checking that now is strictly
-  // before the 60-second monotonic loading deadline.
+  // after checking the session and that now is strictly before the 60-second
+  // monotonic loading deadline.
   HostResult mark_world_ready(sdlfe::EnetTransport& transport, uint64_t generation,
                               TimePoint now);
 
-  // Records that a pilot finished loading the matching generation, under the
-  // same fresh roster and deadline checks. The caller must have taken pilot_id
-  // from the pilot's own connection. The round becomes active once both pilots
-  // and the server world are ready, in any order.
+  // Records that a pilot finished loading the matching generation, before or
+  // after the round became active. The caller must have taken pilot_id from the
+  // pilot's own connection. The round becomes active once the server world and
+  // the first pilot are ready, in any order.
   HostResult acknowledge_pilot_loaded(sdlfe::EnetTransport& transport, uint64_t generation,
                                       uint32_t pilot_id, TimePoint now);
+
+  // What the transport reports about a round's places (Match has the rules).
+  HostResult pilot_departed(uint64_t generation, uint32_t pilot_id);
+  HostResult pilot_returned(uint64_t generation, uint32_t pilot_id);
+  HostResult pilot_replaced(uint64_t generation, uint32_t departed_id, uint32_t new_id);
 
   // Aborts a loading round back to lobby on server load failure for the
   // matching generation without automatic retry.
@@ -96,9 +102,8 @@ class RoundHost {
   };
 
   RosterSnapshot take_roster_snapshot(sdlfe::EnetTransport& transport) const;
-  HostResult check_loading_signal(sdlfe::EnetTransport& transport, uint64_t generation,
-                                  TimePoint now);
   HostResult finish_loading_signal(Result match_result);
+  void stop_load_deadline();
   bool is_load_deadline_expired(TimePoint now) const;
   void clear_host_round_state();
   static HostResult map_match_result(Result result);
