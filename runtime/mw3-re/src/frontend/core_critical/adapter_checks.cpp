@@ -8118,9 +8118,11 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
 }
 
 #include "camera_history_checks.inc"
+#include "temporal_inputs_checks.inc"
 
 int main(int argc, char **argv) {
   bool camera_history_check = false;
+  bool temporal_inputs_check = false;
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool geometry_check = false, ultrawide_check = false;
@@ -8134,6 +8136,8 @@ int main(int argc, char **argv) {
       threaded_checks = true;
     else if (option == "--camera-history")
       camera_history_check = true;
+    else if (option == "--temporal-inputs")
+      temporal_inputs_check = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
     else if (option == "--lens-flare")
@@ -8287,6 +8291,8 @@ int main(int argc, char **argv) {
                              : sdlfe::RendererBackend::core_critical_dxgi;
     if (camera_history_check) {
       check_drawn_camera_bridge(window, backend);
+    } else if (temporal_inputs_check) {
+      check_temporal_inputs_gpu(window, backend);
     } else if (lens_flare_check) {
       check_lens_flare_policy();
       check_lens_flare_depth();

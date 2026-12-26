@@ -102,7 +102,43 @@ void fixture_source_changed(Node* node) {
   fixture_source_refresh(node);
 }
 void fixture_transform_changed(Node* node) {
+  if (node) node->temporal_static_scenery = false;
   if (auto* proof = fixture_mutable(node)) ++proof->transform_revision;
+}
+void mark_world_static_scenery(Node* world) {
+  // P2a owns this development-only enable state. Avoid both metadata writes
+  // and traversal storage when the optional temporal producer is disabled.
+  if (!interp::camera_history_enabled()) return;
+  if (!world || world->cls() != 2 || !world->data) return;
+  auto* w = static_cast<World*>(world->data);
+  if (!w->rows) return;
+  const int32_t rows = w->get<int32_t>(0x8c);
+  const int32_t cols = w->get<int32_t>(0x88);
+  std::vector<Node*> stack;
+  for (int32_t z = 0; z < rows; ++z) {
+    for (int32_t x = 0; x < cols; ++x) {
+      const Partition& p = w->rows[z][x];
+      const int32_t count = p.get<int16_t>(0x3a);
+      if (!p.nodes) continue;
+      for (int32_t i = 0; i < count; ++i)
+        if (p.nodes[i]) stack.push_back(p.nodes[i]);
+    }
+  }
+  while (!stack.empty()) {
+    Node* n = stack.back();
+    stack.pop_back();
+    if (!n || n->temporal_static_scenery) continue;
+    const int32_t cls = n->cls();
+    // Only rigid Object3d (5), LoD (6), and Switch (11) authored cell nodes
+    // carry static-scenery provenance; Sequence (7), Animate (8), and other
+    // classes stop static propagation into their subtrees.
+    if ((cls != 5 && cls != 6 && cls != 11) || n->action != nullptr) continue;
+    n->temporal_static_scenery = true;
+    if (!n->children) continue;
+    for (int32_t i = 0; i < n->child_count(); ++i)
+      if (n->children[i] && !n->children[i]->temporal_static_scenery)
+        stack.push_back(n->children[i]);
+  }
 }
 std::optional<FixtureNodeProof> fixture_source_proof(std::uint64_t life) {
   auto found = g_fixture_nodes.find(life);
@@ -339,6 +375,7 @@ int node_link(Node* parent, Node* child) {
   }
   parent->set_flags(parent->flags() | 2);
   if (parent->changed) parent->changed->removable = 0;
+  child->temporal_static_scenery = false;
   fixture_source_changed(parent);
   fixture_source_changed(child);
   return 0;
@@ -520,6 +557,7 @@ int set_action(Node* node, NodeAction action, int null_line, bool back) {
     list_remove(list, node);
   }
   node->action = reinterpret_cast<void*>(action);
+  if (action) node->temporal_static_scenery = false;
   return 0;
 }
 }  // namespace
@@ -645,6 +683,7 @@ int node_unlink(Node* parent, Node* child) {
   }
   parent->set_flags(parent->flags() | 2);
   if (parent->changed) parent->changed->removable = 0;
+  child->temporal_static_scenery = false;
   fixture_source_changed(parent);
   fixture_source_changed(child);
   return 0;
@@ -685,6 +724,7 @@ int32_t& immediate_delete() { return g_immediate; }
 // Mech3.exe 1.2 @ 0x004eb370
 int node_set_model(Node* node, zmod::Model* model) {
   if (!node) return zerr::report(0x400, kClassFile, 0x52a, "Null node pointer."), 5;
+  node->temporal_static_scenery = false;
   if (node->model) add_uses(node->model->header, -1);  // 0x00539d60
   node->model = model;
   if (model && model->world_source_asset)

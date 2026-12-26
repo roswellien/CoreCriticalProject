@@ -74,7 +74,14 @@ struct Snapshot {
   std::array<float, 6> projection{};
   float far_clip{};
   std::array<unsigned, 4> viewport_rect{};
+  std::array<unsigned, 4> canvas_rect{};
   std::array<unsigned, 6> sizes{}; // guest, output, configured internal world
+  // Applied render-only Halton jitter in internal pixel units for this frame
+  // (0, 0 when jitter is off). Excluded from compatible() because jitter
+  // advances each frame while continuous camera history stays valid.
+  std::array<float, 2> jitter{};
+  std::uint32_t jitter_phase{};
+  std::uint32_t jitter_phase_count{};
   bool operator==(const Snapshot &) const = default;
   bool finite(bool require_sizes = false) const {
     if (!view.context || !view.node || !view.data || !target || !attachment ||
@@ -118,7 +125,9 @@ struct Snapshot {
            controller == previous.controller && mode == previous.mode &&
            projection == previous.projection &&
            viewport_rect == previous.viewport_rect &&
-           far_clip == previous.far_clip && sizes == previous.sizes;
+           canvas_rect == previous.canvas_rect &&
+           far_clip == previous.far_clip && sizes == previous.sizes &&
+           jitter_phase_count == previous.jitter_phase_count;
   }
   bool cut_from(const Snapshot& previous) const {
     // The fixed-step producer also supplies a cut epoch. This conservative
@@ -224,6 +233,17 @@ public:
     // Keep a bad draw poisoned even if a later submission has valid data.
     pending_reset_ = reason;
     next_reset_ = reason;
+  }
+  // Keep the current snapshots for diagnostic dumps, but do not let a frame
+  // without captured world depth seed the next frame's reprojection history.
+  void reject_completed_frame(Reset reason) noexcept {
+    completed_.clear();
+    for (auto &[view, pair] : pairs_) {
+      pair.previous.reset();
+      pair.reset = reason;
+    }
+    next_reset_ = reason;
+    last_reset_ = reason;
   }
   void observe(std::shared_ptr<const Snapshot> snapshot) {
     if (pending_reset_ != Reset::none)

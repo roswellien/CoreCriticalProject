@@ -50,8 +50,8 @@ the same inputs (P2-P3) and are out of scope here.
 | --- | --- | --- |
 | P0 | SDK pin and device/context feasibility | Done for context creation ([#869](https://github.com/roswellien/CoreCriticalProject/issues/869)): every offered FSR provider creates a context on the renderer's own Vulkan 1.1 device on the RX 9070 and the integrated GPU, with no added feature. Results, the coverage table and baselines are in [the P0 results](fidelityfx-feasibility-mw3re.md). Dispatch requirements are still unknown until P4. |
 | P1 | World at its own internal resolution, HUD at output resolution | Done in development builds behind `--cc-world-scale 50..100` ([#896](https://github.com/roswellien/CoreCriticalProject/issues/896), [#925](https://github.com/roswellien/CoreCriticalProject/issues/925)): in a mission the world, including the zoom window, is drawn at internal resolution and promoted once per frame in `Renderer::end_gameplay_world`, before the HUD; 100% is byte-identical to before. The unused coverage replay path was removed in [#983](https://github.com/roswellien/CoreCriticalProject/issues/983). See [world resolution](fidelityfx-world-resolution.md#one-promotion-per-frame-p1b-december-7-2026). |
-| P2a | Camera history | Wired in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. Live RX 9070 validation pending. |
-| P2b | Jitter, sampled depth, camera motion for static scenery | Not implemented in MW3-RE. |
+| P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. |
+| P2b | Jitter, sampled depth, camera motion for static scenery | Implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107)); authored analytic CPU/Vulkan checks cover the contract, while live RX 9070 gameplay qualification remains separate. FSR remains off with no player UI. |
 | P3 | Motion for moving geometry and effect masks | Not started. |
 | P4-P6 | FSR dispatch, settings and deployment, frame generation | Not started; blocked on P1-P3. |
 
@@ -123,6 +123,99 @@ flowchart LR
   stay unjittered.
 - **Render thread.** Snapshots handed to the worker are owned copies; guest memory,
   callbacks and guest FP state stay off the worker, as with lighting settings today.
+
+### P2b temporal inputs contract
+
+- **Controls.** `MW34_TEMPORAL_INPUTS=0|1` (default 0) enables P2a/P2b temporal
+  resources; `MW34_TEMPORAL_JITTER=0|1` (default 0) enables render-only Halton
+  jitter and requires `MW34_TEMPORAL_INPUTS=1`. `MW34_TEMPORAL_DUMP=<frame>[,<frame>...]`
+  (development-only, strict nonempty unsigned decimal `uint64` list of completed
+  drawn camera history frames, `0` permitted; overflow, signs, whitespace, empty
+  segments and trailing junk are rejected visibly) requests per-view diagnostic
+  dumps and requires `MW34_TEMPORAL_INPUTS=1`. `MW34_TEMPORAL_DUMP_DIR=<path>`
+  selects the output directory (defaulting to the process current working
+  directory) and is captured only when `MW34_TEMPORAL_DUMP` is set. Malformed
+  values and dependency violations fail visibly at startup. All temporal
+  controls and dump settings are forced off in `MW3_PACKAGE_BUILD` and benchmark
+  runs. When off, zero temporal images/pipelines are allocated and rendering is
+  unchanged; when `MW34_TEMPORAL_DUMP` is unset, no dump readback, extra
+  owner-mask transfer, or file output occurs.
+- **Diagnostic dumps and logging.** For each requested completed drawn camera
+  history frame (after `dispatch_temporal_motion()`), any view (`main` or
+  `zoom`) whose current snapshot frame equals that completed frame writes 9
+  files: `temporal-<frame>-<view>-{validity,motion,depth}.{png,bin,json}`.
+  Unrequested frames and stale views whose snapshot frame does not match are
+  skipped; history-invalid frames still dump zero validity and zero motion.
+  Raw `.bin` planes are little-endian IEEE 754 row-major floats with no padding:
+  `depth` (`R32_SFLOAT`), `motion` (`RG32_SFLOAT`), and `validity` (`R32_SFLOAT`
+  `0.0`/`1.0` converted from `VK_FORMAT_R8_UNORM`). PNG visualizations are
+  encoded via SDL (`SDL_SavePNG`): `validity.png` (white valid, black invalid),
+  `motion.png` (hue = direction, brightness = magnitude clamped at 16 px, black
+  invalid), and `depth.png` (reversed depth clamped to `[0, 1]`). `depth` is
+  explicitly the shared composited full-extent internal image
+  (`depth_scope: shared_composited_full_extent`), while `validity` and `motion`
+  isolate each view using the static owner mask (`128` main, `255` zoom). Each
+  sibling `.json` records `frame`, `view`, `plane`, `width`, `height`, `format`,
+  `source_format`, `byte_order`, `depth_convention`, `depth_scope`,
+  `view_isolation`, `jitter_x`, `jitter_y`, `jitter_phase`,
+  `jitter_phase_count`, `history_pair_valid`, `reset_reason`, `valid_pixels`,
+  `total_pixels`, `motion_mean_px`, `motion_max_px`, and (for motion)
+  `motion_convention`. Each view dump emits one unthrottled info log line with
+  per-view validity and Euclidean motion magnitude stats; effective jitter
+  control state and phase sequence length are logged unthrottled on first
+  observation (on or off) and whenever they change. Dump I/O and PNG failures
+  surface visibly.
+- **Jitter.** Render-only Halton(2, 3) centered at 0 in `[-0.5, +0.5)` internal
+  pixel units, phase length `ceil(8 * (output_width / internal_width)^2)`.
+  Applied via dynamic Vulkan viewport offset (`+jx, +jy`) to world rasterization
+  only (never guest camera, culling, HUD, frontend canvas, or full-screen passes).
+  P1's world boundary seals jitter and ownership even if a later overlay retains
+  world producer metadata or has no sharp/HUD material hint.
+  Advances once per completed drawn frame per view (main and zoom independently)
+  and restarts at phase 0 on any reset or size change. Applied jitter is recorded
+  in each `mw34::temporal::Snapshot`.
+- **Depth.** Dedicated internal-resolution `VK_FORMAT_R32_SFLOAT` copy captured
+  in `Renderer::end_gameplay_world()` before P1 promotion and before 2D HUD
+  draws. D32 attachment floats transfer through a private buffer without
+  quantization; this remains stable when the output depth is overwritten by HUD.
+  Reversed depth `d = near_z / camera_z` (near = 1.0, infinity = 0.0,
+  finite far depth = `near_z / far_clip`, without remapping it to zero).
+  Finishes in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`.
+- **Motion and validity.** Internal-resolution `VK_FORMAT_R32G32_SFLOAT` motion
+  (`prev_unjittered - curr_unjittered` in internal pixels, X right, Y down) and
+  `VK_FORMAT_R8_UNORM` validity (`1.0` valid, `0.0` invalid), both finishing in
+  `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`. Only final-depth samples owned by
+  positively identified static native terrain/scenery (authored ZBD partition-cell
+  rigid opaque subtrees marked at load time via `zcls::mark_world_static_scenery`
+  and retired on any runtime transform/model/link/action mutation or moved
+  ancestor, excluding wrapped cells, animated/sequence/horizon/fade/cutout/POM/
+  runtime-linked/moving draws) with a valid two-frame camera pair for that view
+  (main or zoom) are valid. Both depth-writing and non-depth-writing unknown or
+  effect draws test against owner depth so occluded unknown coverage does not
+  wipe visible static foreground while visible foreground unknown/effect draws
+  conservatively invalidate their rasterized footprint without clearing the whole
+  view. A private D32 depth replay and R8 ownership image track winning coverage;
+  sampled actual depth must exactly equal replayed depth before an owner is
+  admitted, so unsupported fragment-depth displacement cannot inherit a stale
+  static label. Unknown alpha paths invalidate whole projected triangles rather
+  than trusting their replayed discard. POM footprints also bypass geometric
+  occlusion for invalidation (without writing ownership depth), since fragment
+  displacement can cross foreground or tie its depth. This can invalidate
+  otherwise static pixels, including occluded POM footprints. Conservative depth
+  mismatches are invalid. Exact per-texel alpha/displacement transmittance masks, moving-geometry
+  motion, and reactive masks remain P3; FSR dispatch remains P4.
+  Morph-capable models remain unknown even at factor zero; transient action,
+  model-type and deformation rejection retires provenance until the next load.
+- **Completion and next stages.** Camera pairs and their drawn-frame clock roll
+  back if temporal dispatch or a requested diagnostic dump fails; the same drawn
+  frame can be retried after correcting the dump output path. Discontinuities
+  first discovered at completion invalidate that frame and restart the next
+  frame at phase 0; snapshots retain
+  the jitter actually rasterized. P2b computes diagnostic motion at completion
+  from pre-HUD depth. P4 must prepare those pairs and dispatch before world
+  reconstruction/HUD, while retaining commit-on-success history semantics.
+  P3 must supply object/deformation motion and reactive/transparency coverage;
+  invalid pixels here deliberately carry no usable camera-only motion.
 
 ## Ordered implementation PRs
 

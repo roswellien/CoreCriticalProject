@@ -286,6 +286,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     renderer->begin_drawn_frame(42, (3U << 16) | 1U);
     renderer->capture_drawn_camera(camera_history_fixture(0, number * .25f));
     renderer->capture_drawn_camera(camera_history_fixture(1, 10 + number));
+    renderer->begin_gameplay_world();
     renderer->clear(true, 0, 0, 0);
     quad(*renderer, 4, 28, .5f, 0xffe08040);
     renderer->end_scene();
@@ -346,6 +347,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned recovery = 1; recovery <= 2; ++recovery) {
       renderer->begin_drawn_frame(42, 1);
       renderer->capture_drawn_camera(camera_history_fixture());
+      renderer->begin_gameplay_world();
       renderer->clear(true, 0, 0, 0);
       quad(*renderer, 4, 28, .5f, 0xffe08040);
       renderer->end_scene();
@@ -368,6 +370,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     const auto before_abort = renderer->camera_history_state().completed_frame();
     renderer->begin_drawn_frame(42, 1);
     renderer->capture_drawn_camera(camera_history_fixture());
+    renderer->begin_gameplay_world();
     renderer->clear(true, 0, 0, 0);
     quad(*renderer, 4, 28, .5f, 0xffe08040);
     renderer->end_scene();
@@ -379,6 +382,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned recovery = 1; recovery <= 2; ++recovery) {
       renderer->begin_drawn_frame(42, 1);
       renderer->capture_drawn_camera(camera_history_fixture());
+      renderer->begin_gameplay_world();
       renderer->clear(true, 0, 0, 0);
       quad(*renderer, 4, 28, .5f, 0xffe08040);
       renderer->end_scene();
@@ -399,6 +403,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned number = 1; number <= 2; ++number) {
       supersampled->begin_drawn_frame(42, 1);
       supersampled->capture_drawn_camera(camera_history_fixture());
+      supersampled->begin_gameplay_world();
       supersampled->clear(true, 0, 0, 0);
       quad(*supersampled, 4, 28, .5f, 0xffe08040);
       supersampled->end_scene();
@@ -437,7 +442,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned number = 1; number <= 2; ++number) {
       frame.begin(42, 1);
       frame.observe(camera_history_fixture());
-      reduced.begin_gameplay_world();
+      reduced.begin_gameplay_world(frame.active());
       reduced.render(scene, false, false);
       require(reduced.reduced_world_active_for_test(), "camera-reduced target was not active");
       if (number == 2) reduced.end_gameplay_world();
@@ -467,6 +472,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned recovery = 1; recovery <= 2; ++recovery) {
       missing_resident->begin_drawn_frame(42, 1);
       missing_resident->capture_drawn_camera(camera_history_fixture(0, recovery * 0.25f));
+      missing_resident->begin_gameplay_world();
       missing_resident->clear(true, 0, 0, 0);
       quad(*missing_resident, 4, 28, .5f, 0xffe08040);
       missing_resident->end_scene();
@@ -494,6 +500,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
             "camera-target fixture could not admit initial mission targets");
     target_fail->begin_drawn_frame(42, 1);
     target_fail->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+    target_fail->begin_gameplay_world();
     target_fail->clear(true, 0, 0, 0);
     quad(*target_fail, 4, 28, .5f, 0xffe08040);
     target_fail->end_scene();
@@ -543,6 +550,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned recovery = 1; recovery <= 2; ++recovery) {
       target_fail->begin_drawn_frame(42, 1);
       target_fail->capture_drawn_camera(camera_history_fixture(0, 1.0f + recovery * 0.25f));
+      target_fail->begin_gameplay_world();
       target_fail->clear(true, 0, 0, 0);
       quad(*target_fail, 4, 28, .5f, 0xffe08040);
       target_fail->end_scene();
@@ -568,6 +576,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       unusable_guard->set_viewport(0, 0, 32, 32);
       unusable_guard->begin_drawn_frame(42, 1);
       unusable_guard->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+      unusable_guard->begin_gameplay_world();
       unusable_guard->clear(true, 0, 0, 0);
       quad(*unusable_guard, 4, 28, .5f, 0xffe08040);
       unusable_guard->end_scene();
@@ -579,6 +588,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
 
       unusable_guard->begin_drawn_frame(42, 1);
       unusable_guard->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+      unusable_guard->begin_gameplay_world();
       unusable_guard->clear(true, 0, 0, 0);
       quad(*unusable_guard, 4, 28, .5f, 0xffe08040);
       unusable_guard->end_scene();
@@ -597,6 +607,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       for (unsigned recovery = 1; recovery <= 2; ++recovery) {
         unusable_guard->begin_drawn_frame(42, 1);
         unusable_guard->capture_drawn_camera(camera_history_fixture(0, 0.75f + recovery * 0.25f));
+        unusable_guard->begin_gameplay_world();
         unusable_guard->clear(true, 0, 0, 0);
         quad(*unusable_guard, 4, 28, .5f, 0xffe08040);
         unusable_guard->end_scene();
@@ -622,6 +633,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     failed_producer->set_viewport(0, 0, 32, 32);
     failed_producer->begin_drawn_frame(42, 1);
     failed_producer->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+    failed_producer->begin_gameplay_world();
     failed_producer->clear(true, 0, 0, 0);
     quad(*failed_producer, 4, 28, .5f, 0xffe08040);
     failed_producer->end_scene();
@@ -630,6 +642,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     require(before_abandon == 1, "camera-producer-failed fixture did not seed frame 1");
     failed_producer->begin_drawn_frame(42, 1);
     failed_producer->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+    failed_producer->begin_gameplay_world();
     failed_producer->clear(true, 0, 0, 0);
     quad(*failed_producer, 4, 28, .5f, 0xffe08040);
     failed_producer->end_scene();
@@ -652,6 +665,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned recovery = 1; recovery <= 2; ++recovery) {
       failed_producer->begin_drawn_frame(42, 1);
       failed_producer->capture_drawn_camera(camera_history_fixture(0, 1.0f + recovery * 0.25f));
+      failed_producer->begin_gameplay_world();
       failed_producer->clear(true, 0, 0, 0);
       quad(*failed_producer, 4, 28, .5f, 0xffe08040);
       failed_producer->end_scene();
@@ -683,6 +697,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       renderer->begin_drawn_frame(42, 1);
       require(renderer->wants_drawn_camera(), "camera-nonmission active draw did not start open");
       renderer->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+      renderer->begin_gameplay_world();
       renderer->clear(true, 0, 0, 0);
       quad(*renderer, 4, 28, .5f, 0xffe08040);
       renderer->end_scene();
@@ -706,6 +721,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       for (unsigned recovery = 1; recovery <= 2; ++recovery) {
         renderer->begin_drawn_frame(42, 1);
         renderer->capture_drawn_camera(camera_history_fixture(0, 0.75f + recovery * 0.25f));
+        renderer->begin_gameplay_world();
         renderer->clear(true, 0, 0, 0);
         quad(*renderer, 4, 28, .5f, 0xffe08040);
         renderer->end_scene();
@@ -732,6 +748,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     auto frontend_resident = make_check_renderer(window, backend);
     frontend_resident->set_viewport(0, 0, 32, 32);
     frontend_resident->set_frontend_canvas(true);
+    frontend_resident->begin_gameplay_world();
     frontend_resident->clear(true, 0, 0, 0);
     quad(*frontend_resident, 4, 28, .5f, 0xffe08040);
     frontend_resident->end_scene();
@@ -748,6 +765,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned recovery = 1; recovery <= 2; ++recovery) {
       frontend_resident->begin_drawn_frame(42, 1);
       frontend_resident->capture_drawn_camera(camera_history_fixture(0, 0.5f + recovery * 0.25f));
+      frontend_resident->begin_gameplay_world();
       frontend_resident->clear(true, 0, 0, 0);
       quad(*frontend_resident, 4, 28, .5f, 0xffe08040);
       frontend_resident->end_scene();
@@ -776,6 +794,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     for (unsigned number = 1; number <= 2; ++number) {
       null_reset->begin_drawn_frame(42, 1);
       null_reset->capture_drawn_camera(camera_history_fixture(0, number * 0.25f));
+      null_reset->begin_gameplay_world();
       null_reset->clear(true, 0, 0, 0);
       quad(*null_reset, 4, 28, .5f, 0xffe08040);
       null_reset->end_scene();
@@ -788,6 +807,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
     cc_mw3_re::testing::reset_drawn_camera_history_with_null_backend_for_test(*null_reset);
     null_reset->begin_drawn_frame(42, 1);
     null_reset->capture_drawn_camera(camera_history_fixture(0, 0.75f));
+    null_reset->begin_gameplay_world();
     null_reset->clear(true, 0, 0, 0);
     quad(*null_reset, 4, 28, .5f, 0xffe08040);
     null_reset->end_scene();
@@ -801,6 +821,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
             "camera-null-reset did not preserve producer invalidation");
     null_reset->begin_drawn_frame(42, 1);
     null_reset->capture_drawn_camera(camera_history_fixture(0, 1.0f));
+    null_reset->begin_gameplay_world();
     null_reset->clear(true, 0, 0, 0);
     quad(*null_reset, 4, 28, .5f, 0xffe08040);
     null_reset->end_scene();
@@ -837,6 +858,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       auto draw_valid_frame = [&](float x) {
         fault_renderer->begin_drawn_frame(42, 1);
         fault_renderer->capture_drawn_camera(camera_history_fixture(0, x));
+        fault_renderer->begin_gameplay_world();
         fault_renderer->clear(true, 0, 0, 0);
         quad(*fault_renderer, 4, 28, .5f, 0xffe08040);
         fault_renderer->end_scene();
@@ -861,6 +883,7 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
 
       fault_renderer->begin_drawn_frame(42, 1);
       fault_renderer->capture_drawn_camera(camera_history_fixture(0, 0.5f));
+      fault_renderer->begin_gameplay_world();
       fault_renderer->clear(true, 0, 0, 0);
       quad(*fault_renderer, 4, 28, .5f, 0xffe08040);
       // For before-submission, leave the scene unflushed so end_drawn_frame's

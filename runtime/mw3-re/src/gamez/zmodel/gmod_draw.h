@@ -52,6 +52,9 @@ struct DrawState {
   float second_scale[2] = {};    // 0x0074038c  x, y
   float second_offset[2] = {};   // 0x00740394  x, y
   const float* camera_data = nullptr;  // [0x007402f4]  the camera data (+0x3c its yaw, facades)
+  // Ours (#107): true only while walking non-wrapped static partition cells in
+  // render_cells; cleared for animated, sequence, horizon, and fade subtrees.
+  bool static_world_walk = false;
 };
 DrawState& draw_state();
 // The scripts' setters (common.gw, tolerances.gw, c<n>.gw): BFE 0.00005,

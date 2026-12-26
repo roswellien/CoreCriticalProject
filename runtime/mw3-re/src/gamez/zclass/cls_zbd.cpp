@@ -621,6 +621,7 @@ int read_nodes(int32_t size, std::FILE* f, ZbdReadContext* proof) {
     auto* w = static_cast<World*>(item->node->data);
     for (int32_t i = 0; i < w->get<int32_t>(0xa0); ++i) w->light_data[i] = w->lights[i]->data;
     for (int32_t i = 0; i < w->get<int32_t>(0xac); ++i) w->sound_data[i] = w->sounds[i]->data;
+    mark_world_static_scenery(item->node);
   }
   return p.capacity;
 }

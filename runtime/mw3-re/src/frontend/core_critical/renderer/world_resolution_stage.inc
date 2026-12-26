@@ -41,6 +41,8 @@ static unsigned leading_full_clear(const Scene &scene) {
   return scene.has_depth ? cleared : 0;
 }
 void destroy_world_target() {
+  if (bridge_config.temporal_inputs)
+    destroy_temporal_targets();
   frame_has_reduced_world = false;
   destroy_range_backdrops();
   for (auto &snapshot : zoom_main_depths_) {
@@ -144,6 +146,11 @@ void select_world_target(bool reduced, bool discard,
                          WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
   if (!worldColor.image || reduced == reduced_world_active)
     return;
+  // Early readback/guest writes may promote before end_gameplay_world.
+  // Preserve the internal raster while it is still the live depth target.
+  if (!reduced && temporal_world_open_ && temporal_mask_initialized_this_frame_ &&
+      !temporal_depth_captured_this_frame_)
+    capture_temporal_depth();
   settle();
   if (!discard) {
     check(f.vkResetCommandPool(device, commandPool, 0),

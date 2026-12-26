@@ -1059,6 +1059,15 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       cache = true;
     }
   }
+  // Short-circuits on s.static_world_walk (false whenever temporal inputs are
+  // disabled) before any floating-point comparison (morphing/opacity).
+  const bool static_scenery = s.static_world_walk && node->temporal_static_scenery &&
+                              !zvid::draw_state().native_sky && type == 0 &&
+                              m.count(0x1c) == 0 && !(m.header[8] & 8U) &&
+                              m.count(0x20) == 0 &&
+                              field<float>(m, 0x28) == 0.f && field<float>(m, 0x2c) == 0.f &&
+                              s.overlay == 0 && s.second_pass == 0 && s.opacity == 1.0f &&
+                              !zcls::interp::photo_drawing();
   const int32_t polys = field<int32_t>(m, 0x10);
   struct ModelScope {
     platform::Render3D* renderer = nullptr;
@@ -1087,13 +1096,33 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       context.morphing = morphing(m);
       context.overlay = s.overlay != 0;
       context.second_pass = s.second_pass != 0;
+      context.static_scenery = static_scenery;
       const zvid::ProducerBindingScope producer_view(renderer);
       scope.renderer = renderer;
       renderer->begin_model_draw(context);
     }
   }
+  struct StaticDrawStateScope {
+    bool active;
+    bool previous;
+    explicit StaticDrawStateScope(bool value)
+        : active(value || zvid::draw_state().static_scenery),
+          previous(zvid::draw_state().static_scenery) {
+      if (active) zvid::draw_state().static_scenery = value;
+    }
+    ~StaticDrawStateScope() {
+      if (active) zvid::draw_state().static_scenery = previous;
+    }
+  } static_draw_scope(static_scenery);
   for (int32_t i = 0; i < polys; ++i) {
     if (carved && (*carved)[i]) continue;  // ours (#1003): drawn on the GPU path
+    const auto& polygon = m.polygons[i];
+    // Cycling/scrolling shading and priority-biased depth cannot use the
+    // rigid surface's camera-only motion. Scope each polygon independently.
+    const bool polygon_static = static_scenery && polygon.priority == 0 &&
+                                (!polygon.material ||
+                                 (!(polygon.material->flags & 4U) && !polygon.material->cycle));
+    StaticDrawStateScope polygon_scope(polygon_static);
     draw_polygon(m, m.polygons[i], needs, receiver, projected, cache, n);
   }
   zvid::device_state().primitive = 6;
