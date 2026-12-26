@@ -706,6 +706,10 @@ void DebriefScreen::on_button(int32_t id, int32_t a, int32_t b) {
     e.mission_cleanup(0);
   } else if (kind == kCampaign) {
     if (*won) {
+      // FIX (bug) (#1202): the exe leaves the mission loaded here, alone of all the ways out. The next mission's
+      // load then freed this world under the mech shading's sun light, which it still read: a crash, some of the
+      // time. Cleaned up as ABORT does, which also goes on to the main menu.
+      if (zfix::options().fixed) e.mission_cleanup(1);
       e.replace_state_at(kWinMovieState);
       return;
     }
