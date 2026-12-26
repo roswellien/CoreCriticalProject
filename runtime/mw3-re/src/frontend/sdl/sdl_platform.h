@@ -69,6 +69,7 @@ class SdlWindow : public platform::Window {
   // A play run's --window WxH: this run's frame follows the launcher's resolution.
   void set_launch_size(int width, int height) { launch_w_ = width, launch_h_ = height; }
   bool launch_size(int* width, int* height) override;
+  bool requires_drawable_size() const override { return true; }
   bool drawable_size(int* width, int* height) const override;
   bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
                                  int* drawable_w, int* drawable_h) const override;
