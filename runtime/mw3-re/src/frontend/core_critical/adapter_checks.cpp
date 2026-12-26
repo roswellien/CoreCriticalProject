@@ -626,6 +626,112 @@ void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend
                threaded_checks ? "on" : "off");
 }
 
+// The normal rows of transforms the inverse transpose cannot serve (#1203).
+void check_flattened_normals() {
+  using Matrix = std::array<double, 16>;
+  const auto rotated = [](std::array<double, 3> scale) {
+    const double cosine = .8, sine = .6;
+    return Matrix{cosine * scale[0], -sine * scale[1], 0, 5,
+                  sine * scale[0], cosine * scale[1], 0, 6,
+                  0, 0, scale[2], 7,
+                  0, 0, 0, 1};
+  };
+  const auto direction = [](const std::array<float, 12> &rows, std::array<float, 3> normal) {
+    std::array<double, 3> result{};
+    double length = 0;
+    for (unsigned row = 0; row < 3; ++row) {
+      for (unsigned column = 0; column < 3; ++column)
+        result[row] += double(rows[4 * row + column]) * normal[column];
+      length += result[row] * result[row];
+    }
+    length = std::sqrt(length);
+    require(std::isfinite(length) && length > 0, "A flattened transform lost a surface normal");
+    for (double &value : result)
+      value /= length;
+    return result;
+  };
+  const auto same = [](const std::array<double, 3> &left, const std::array<double, 3> &right) {
+    return std::abs(left[0] - right[0]) < 1e-3 && std::abs(left[1] - right[1]) < 1e-3 &&
+           std::abs(left[2] - right[2]) < 1e-3;
+  };
+  const std::array<float, 3> normals[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {.48f, .6f, .64f}};
+  // Flat along its own y axis: the surface faces along the turned y axis.
+  const auto flat = mw34::sun::normal_matrix(rotated({1, 0, 1}));
+  require(same(direction(flat, {0, 1, 0}), {-.6, .8, 0}),
+          "A flat object's surface must face along its flattened axis");
+  require(flat[3] == 5 && flat[7] == 6 && flat[11] == 7, "A flat object lost its position");
+  // Very small, and very small and mirrored: the same as the full-size object.
+  for (const double mirror : {1., -1.}) {
+    const auto tiny = mw34::sun::normal_matrix(rotated({mirror * 1e-4, 1e-4, 1e-4}));
+    const auto full_size = mw34::sun::normal_matrix(rotated({mirror, 1, 1}));
+    for (const auto &normal : normals)
+      require(same(direction(tiny, normal), direction(full_size, normal)),
+              "A very small object must be lit like the same object at full size");
+  }
+  // Every normal stays usable, whatever the object shrank to.
+  const std::array<double, 3> collapsed[] = {
+      {1, 0, 1}, {0, 1, 1}, {1, 1, 0}, {0, 0, 1}, {1, 0, 0}, {0, 0, 0}, {1, 1e-12, 1}};
+  for (const auto &scale : collapsed)
+    for (const auto &normal : normals)
+      (void)direction(mw34::sun::normal_matrix(rotated(scale)), normal);
+}
+
+// A model scaled flat, or to nothing, is drawn like any other and must not end
+// the game (#1203). Flat ground flattened along its up axis is unchanged, so
+// its picture must be too.
+void check_flattened_models(SDL_Window *window, sdlfe::RendererBackend backend) {
+  check_flattened_normals();
+  const float positions[] = {-6, 0, 10, 6, 0, 10, -6, 0, 22};
+  const float up[] = {0, 1, 0};
+  const std::uint32_t corners[] = {2, 1, 0};
+  const std::uint32_t normal_corners[] = {0, 0, 0};
+  const auto ground = cc::geometry::register_resource(positions, 3, up, 1,
+                                                      {{3, corners, normal_corners, nullptr, false, true, 0}});
+  for (const std::string_view mode : {"partial", "gpu"}) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.lighting = "flat";
+    assets.geometry = mode;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->mission_scene_changed({1, 1}, true);
+    renderer->set_viewport(0, 0, 32, 32);
+    const auto render = [&](std::array<float, 3> scale) {
+      const float world[] = {scale[0], 0, 0, 0, scale[1], 0, 0, 0, scale[2], 0, 0, 0};
+      const float camera[] = {scale[0], 0, 0, 0, scale[1], 0, 0, 0, scale[2], 0, 3, 0};
+      platform::ModelDrawContext context{};
+      context.ordinary = true;
+      context.opacity = 1;
+      context.model_to_camera = camera;
+      context.model_to_world = world;
+      context.near_z = context.clip_near = 1;
+      context.far_z = 100;
+      context.fx_near = context.fy_near = context.cx = context.cy = 16;
+      cc::geometry::Material material;
+      material.color = 0xffffff;
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      require(renderer->submit_model_geometry(ground, context, {material}, {}) ==
+                  cc::geometry::Submission::submitted,
+              "A flattened model must still use the native geometry handoff");
+      renderer->end_scene();
+      std::vector<std::uint32_t> pixels;
+      int width{}, height{};
+      require(renderer->read_back(&pixels, &width, &height), "Could not read a flattened model");
+      return pixels;
+    };
+    const auto covered = [](const std::vector<std::uint32_t> &pixels) {
+      return std::count_if(pixels.begin(), pixels.end(),
+                           [](std::uint32_t pixel) { return (pixel & 0xffffff) != 0; });
+    };
+    const auto ordinary = render({1, 1, 1});
+    require(covered(ordinary) > 10, "The flattened model check drew no ground");
+    require(render({1, 0, 1}) == ordinary, "Flattening flat ground changed its picture");
+    require(covered(render({0, 0, 0})) == 0, "A model shrunk to a point drew pixels");
+    require(render({1, 1, 1}) == ordinary, "A flattened model spoiled the next frame");
+  }
+  std::fprintf(stderr, "check_flattened_models: passed (2 geometry modes, render thread %s)\n",
+               threaded_checks ? "on" : "off");
+}
+
 void check_scene(SDL_Window *window, sdlfe::RendererBackend backend) {
   auto renderer = make_check_renderer(window, backend);
   renderer->set_viewport(0, 0, 32, 32);
@@ -8305,6 +8411,7 @@ int main(int argc, char **argv) {
         check_producer_views(window, backend);
     else if (scene_bindings_check) {
       check_hemisphere_mid_scene_flush(window, backend);
+      check_flattened_models(window, backend);
       check_scene_bindings(window, backend);
     } else if (pom_check) {
       check_owned_rigid_capture(window, backend);
@@ -8357,6 +8464,7 @@ int main(int argc, char **argv) {
       check_quality(window, backend, quality);
     else {
       check_hemisphere_mid_scene_flush(window, backend);
+      check_flattened_models(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
       check_stock_annihilator_headlight_lens_gpu(window, backend);

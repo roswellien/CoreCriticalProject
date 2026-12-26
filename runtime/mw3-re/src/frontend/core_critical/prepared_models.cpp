@@ -5,6 +5,7 @@
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "renderer/donor_retarget.hpp"
+#include "renderer/sun_lighting.hpp"
 #include "platform/sha256.hpp"
 #include "platform/prepared_skins.h"
 #include "platform/prepared_pack_visuals.h"
@@ -92,6 +93,14 @@ Hierarchy hierarchy(const Node *root) {
         }
     }
     return output;
+}
+
+// A version 4 pack solves one pose from all of its mech's parts, undoing the
+// transforms of many. One part scaled flat leaves no pose to solve (#1203).
+bool has_flattened_part(const Hierarchy &live) {
+    return std::any_of(live.poses.begin(), live.poses.end(), [](const auto &pose) {
+        return mw34::sun::is_flattened(pose.second);
+    });
 }
 
 std::array<float, 2> orion_guard_weights(const Hierarchy &live, const mw34::orion_guard::Fit &fit) {
@@ -239,8 +248,16 @@ std::optional<Matrix> original_headlight_socket(const platform::ModelDrawContext
             }
         }
     }
+    // The socket is found by undoing this part's own transform, which cannot
+    // be done for a part scaled flat (#1203).
+    const auto &part = live.nodes.at(node);
+    if (mw34::sun::is_flattened(part)) {
+        if (ancestry)
+            ancestry->clear();
+        return std::nullopt;
+    }
     const auto root_world =
-        math::product(from_native(context.model_to_world), math::inverse(live.nodes.at(node)));
+        math::product(from_native(context.model_to_world), math::inverse(part));
     return math::product(root_world, socket->second);
 }
 
@@ -818,7 +835,14 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
                                     std::string("dependency ") + anchor + " rest absent");
         }
     }
-    const auto inverse_node = math::inverse(live.nodes.at(node));
+    // The pack's model is placed by undoing this part's own transform. A part
+    // scaled flat has no way back, so the game's own model draws it (#1203).
+    const auto &part = live.nodes.at(node);
+    if (mw34::sun::is_flattened(part))
+        return output;
+    if (selected->mesh.version == 4 && has_flattened_part(live))
+        return output;
+    const auto inverse_node = math::inverse(part);
     const auto root_camera = math::product(from_native(context.model_to_camera), inverse_node);
     const auto root_world = math::product(from_native(context.model_to_world), inverse_node);
     math::Pose donor;
@@ -982,6 +1006,8 @@ PreparedModels::donor_headlight_socket_impl(const platform::ModelDrawContext &co
     const auto it_node = live.nodes.find(node);
     if (it_node == live.nodes.end())
         return std::nullopt;
+    if (mw34::sun::is_flattened(it_node->second) || has_flattened_part(live))
+        return std::nullopt; // As in original_headlight_socket.
     if (ancestry) {
         const auto &ctrl = selected->mesh.rig.bones[static_cast<std::size_t>(bone_index)].control;
         const auto it = live.targets.find(!ctrl.empty() ? ctrl : bone_name);
@@ -1033,6 +1059,7 @@ std::optional<Matrix> PreparedModels::batch_headlight_socket(const platform::Mod
         const auto live = hierarchy(root);
         const auto node_pose = live.nodes.find(node);
         if (node_pose == live.nodes.end()) return std::nullopt;
+        if (mw34::sun::is_flattened(node_pose->second)) return std::nullopt; // As in original_headlight_socket.
         const auto &batch = selected->mesh.batches[batch_index];
         if (!batch_frames_present(batch, live.poses)) return std::nullopt;
 

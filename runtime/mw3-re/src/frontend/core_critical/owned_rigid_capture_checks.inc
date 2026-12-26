@@ -293,6 +293,16 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
         Hook::native_geometry_admissions(*renderer, reg_base.resource, rig.context, mats);
     require(base_adm.size() == 3 && base_adm[0].height_binding != nullptr,
             "Baseline native_geometry_admissions failed with matching live caches");
+    // The same relief ground scaled flat is still drawn, without its relief (#1203).
+    {
+      const float flat[] = {1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 10};
+      auto flat_context = rig.context;
+      flat_context.model_to_camera = flat_context.model_to_world = flat;
+      require(renderer->submit_model_geometry(reg_base.resource, flat_context, mats, {}) ==
+                  cc::geometry::Submission::submitted,
+              "Flattened relief ground was not drawn");
+      renderer->flush();
+    }
     rig.model.render_materials[1] = &rig.mat_b;
     bool slot_rejected = false;
     try {
