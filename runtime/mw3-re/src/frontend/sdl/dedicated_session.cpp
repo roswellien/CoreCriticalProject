@@ -230,8 +230,11 @@ DedicatedSession::RegisterResult DedicatedSession::on_register(void* peer,
     result.refusal = znet::RefusalReason::kInvalidName;
     return result;
   }
-  if (own_place != nullptr) {
-    // Everybody knows this pilot by its earlier names.
+  // Everybody knows a returning pilot by its earlier names. While its place was
+  // open, though, a new pilot may have taken them. Then it needs another name.
+  const bool can_keep_names =
+      own_place != nullptr && !name_in_use(own_place->short_name, own_place);
+  if (can_keep_names) {
     cleaned_short = own_place->short_name;
     cleaned_long = own_place->long_name;
   }
@@ -254,6 +257,8 @@ DedicatedSession::RegisterResult DedicatedSession::on_register(void* peer,
       add_place_change(znet::DedicatedPlaceEvent::kPilotAway, *own_place);
     }
     own_place->peer = peer;
+    own_place->short_name = cleaned_short;
+    own_place->long_name = cleaned_long;
     own_place->is_open = false;
   }
 
@@ -289,6 +294,7 @@ uint32_t DedicatedSession::on_disconnect(void* peer, PeerExit exit, uint32_t now
     add_place_change(znet::DedicatedPlaceEvent::kPilotAway, *place);
     if (exit == PeerExit::kQuit) {
       place->is_open = true;
+      place->return_key = {};  // quitting gives up the right to return
       add_place_change(znet::DedicatedPlaceEvent::kPlaceOpen, *place);
     }
   }

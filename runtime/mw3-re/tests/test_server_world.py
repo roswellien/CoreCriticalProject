@@ -485,6 +485,37 @@ def test_round_outlives_connections(dev_srv: Path, peer_bin: Path, game_root: Pa
         assert not any(line.startswith("World Aborted ") for line in srv.stdout_lines)
 
 
+def test_round_starts_without_pilots(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """Neither pilot can load the map: the round starts alone, and one gets in later."""
+    port, env = free_port(), isolated_env(work_dir / "alone_tmp")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with (ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1,
+              ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2):  # fmt: skip
+            id1, id2 = parse_joined(p1.read_line()), parse_joined(p2.read_line())
+            srv.wait_prefix("Players 2/2")
+            started = time.monotonic()
+            gen, pilots = start_round(srv, {id1: p1, id2: p2})
+            key1 = read_return_key(p1)
+            p1.send("failed")
+            assert srv.wait_prefix("Pilot ") == f"Pilot Load Failed {gen} {id1}"
+            p2.send("failed")
+            assert srv.wait_prefix("Pilot ") == f"Pilot Load Failed {gen} {id2}"
+            assert srv.wait_prefix("Round ", timeout_s=DEADLINE_S) == f"Round Active {gen}"
+            assert time.monotonic() - started >= MIN_DEADLINE_S
+
+            # A failed pilot restarts its game and tries again.
+            p1.send("crash")
+            assert p1.wait_exit() == 3
+            with ManagedProcess(peer_bin, [str(port), "Alpha", key1], work_dir) as p1_back:
+                expect_back_in_round(p1_back, id1, gen, pilots)
+                p1_back.send("loaded")
+                assert p1_back.read_line() == f"Round Active {gen}"
+        srv.send("unload")
+        assert srv.wait_prefix("World Ended ") == f"World Ended {gen} operator"
+        srv.wait_prefix("World Idle")
+
+
 def expect_silent_pilot_dropped(srv: ManagedProcess, silent: ManagedProcess, state: str) -> None:
     started = time.monotonic()
     silent.send("silent 40")
@@ -535,6 +566,8 @@ def test_silent_peers(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
                 expect_silent_pilot_dropped(srv, crash, "loading")
                 assert srv.wait_prefix("Pilot Away ") == f"Pilot Away {gen} {crash_id}"
                 assert slow.read_line() == f"Round Active {gen}"
+                srv.send("unload")  # its world has to be gone before its folder is
+                srv.wait_prefix("World Idle")
 
 
 def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
@@ -607,6 +640,7 @@ def main(argv: list[str]) -> int:
         test_real_cycles(dev_srv, peer_bin, game_root, work_dir)
         test_round_ends(dev_srv, peer_bin, game_root, work_dir)
         test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)
+        test_round_starts_without_pilots(dev_srv, peer_bin, game_root, work_dir)
         test_silent_peers(dev_srv, peer_bin, game_root, work_dir)
         test_staged_stall(dev_srv, peer_bin, game_root, work_dir)
     print("PASS: test_server_world")

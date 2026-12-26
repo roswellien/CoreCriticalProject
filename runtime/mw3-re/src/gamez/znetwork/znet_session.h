@@ -173,8 +173,8 @@ struct DedicatedPlaceChange {
 enum class DedicatedRoundEnd : uint8_t {
   kNone = 0,
   kOperator = 1,
-  kPilotLeft = 2,
-  kPilotLoadFailed = 3,
+  kPilotLeft = 2,        // from earlier servers only: rounds go on
+  kPilotLoadFailed = 3,  // without that pilot now
   kServerWorldFailed = 4,
   kDeadline = 5,
   kServerStopping = 6,

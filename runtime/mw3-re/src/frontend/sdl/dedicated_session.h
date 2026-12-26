@@ -90,7 +90,8 @@ class DedicatedSession {
 
   // Admits a welcomed peer as a pilot; re-checks capacity, name safety/uniqueness,
   // and enforces a single registration per connection. A pilot that showed its
-  // return key gets its earlier id and names back.
+  // return key gets its earlier id back, and its names unless someone else has
+  // them now.
   RegisterResult on_register(void* peer, const std::string& short_name,
                              const std::string& long_name);
 
@@ -155,7 +156,8 @@ class DedicatedSession {
   };
 
   // One of the running round's places. An away pilot has no peer; an open
-  // place has no pilot any more, but the last one's key still works on it.
+  // place has no pilot any more, but the key of one that was away for too long
+  // still works on it.
   struct Place {
     uint32_t pilot_id = 0;
     std::string short_name;

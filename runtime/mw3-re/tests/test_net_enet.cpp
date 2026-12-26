@@ -2075,6 +2075,7 @@ TEST(net_enet_dedicated_rounds_server_drops_only_the_silent_client) {
 TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
   NetOptions host_options = round_host_options();
   host_options.dedicated_silence_timeout_ms = kTestSilenceMs;
+  host_options.dedicated_place_hold_ms = kTestSilenceMs * 2;
   Machine server(host_options);
   EXPECT(server.t->host_dedicated(round_desc()));
   const std::string address = at(*server.t);
@@ -2167,11 +2168,11 @@ TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
   EXPECT(run(&stranger, [&] { return is_loading(&stranger); }));
   const znet::DedicatedRoundLoad load = stranger.t->round_status().load;
   EXPECT(load.pilot_ids[0] == id_a && load.pilot_ids[1] == id_c && load.return_key != beta_key);
-  server.t->send_round_ended(5, RoundEnd::kOperator);
-  EXPECT(run(&stranger, [&] {
-    return stranger.t->round_status().phase == RoundPhase::kEnded &&
-           a.t->round_status().phase == RoundPhase::kEnded;
-  }));
+
+  // It is lost and stays away, so the server opens the place by itself.
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_c));
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPlaceOpen, id_c));
+  EXPECT(a.t->round_status().phase == RoundPhase::kActive);
 }
 
 // The game reads its round through znet, never through the transport itself.

@@ -1053,6 +1053,78 @@ TEST(server_match_dedicated_session_gives_an_open_place_to_the_first_who_asks) {
   EXPECT(late.admit(2, "Beta", late.beta_key) == 2);
   EXPECT(late.session.join_round(&late.peers[2]));
   EXPECT(late.changes() == "returned 2 0;");
+
+  // Not a pilot that quit: quitting gives the key up.
+  late.leave(2, kQuit, 9000);
+  EXPECT(late.admit(3, "Beta", late.beta_key) == 3);
+  EXPECT(late.session.join_round(&late.peers[3]));
+  EXPECT(late.changes() == "away 2 0;open 2 0;taken 3 2;");
+}
+
+TEST(server_match_dedicated_session_returns_a_pilot_whose_name_was_taken) {
+  // While Beta is away, a new pilot with the same name takes Alpha's open place.
+  RunningRound round;
+  round.leave(1, kLost, 5000);
+  round.session.open_expired_places(5000 + RunningRound::kHoldMs);
+  round.leave(0, kQuit, 6000);
+  EXPECT(round.admit(2, "Beta") == 3);
+  EXPECT(round.session.join_round(&round.peers[2]));
+  EXPECT(round.changes() == "away 2 0;open 2 0;away 1 0;open 1 0;taken 3 1;");
+
+  EXPECT(round.join(3, "Beta", round.beta_key) == RefusalReason::kDuplicateName);
+  EXPECT(round.admit(4, "Beta2", round.beta_key) == 2);
+  EXPECT(round.session.roster()[0].short_name == "Beta2");
+  // The new name stays with the place.
+  round.leave(4, kLost, 7000);
+  EXPECT(round.admit(5, "Other", round.beta_key) == 2);
+  EXPECT(round.session.roster()[0].short_name == "Beta2");
+}
+
+TEST(server_match_dedicated_session_checks_a_key_again_when_the_pilot_registers) {
+  const auto say_hello = [](RunningRound& round, int peer) {
+    EXPECT(round.session.on_connect(&round.peers[peer], 100));
+    return round.session.on_hello(&round.peers[peer], kDedicatedBaseProtocol, true,
+                                  kDedicatedProtocolVersion, round.beta_key);
+  };
+  const auto register_as = [](RunningRound& round, int peer, const char* name) {
+    return round.session.on_register(&round.peers[peer], name, name);
+  };
+
+  // Somebody takes the open place between the hello and the names.
+  RunningRound taken;
+  taken.leave(1, kLost, 5000);
+  taken.session.open_expired_places(5000 + RunningRound::kHoldMs);
+  EXPECT(say_hello(taken, 2) == RefusalReason::kNone);
+  EXPECT(taken.admit(3, "Gamma") == 3);
+  EXPECT(taken.session.join_round(&taken.peers[3]));
+  EXPECT(register_as(taken, 2, "Beta").refusal == RefusalReason::kFull);
+
+  // The round ends in between.
+  RunningRound ended;
+  ended.leave(1, kLost, 5000);
+  EXPECT(say_hello(ended, 2) == RefusalReason::kNone);
+  ended.session.end_round(7);
+  EXPECT(register_as(ended, 2, "Beta").member.id == 3);
+
+  // Two connections show the same key: the later one has the place.
+  RunningRound twice;
+  twice.leave(1, kLost, 5000);
+  EXPECT(say_hello(twice, 2) == RefusalReason::kNone);
+  EXPECT(say_hello(twice, 3) == RefusalReason::kNone);
+  EXPECT(register_as(twice, 2, "Beta").member.id == 2);
+  const DedicatedSession::RegisterResult later = register_as(twice, 3, "Beta");
+  EXPECT(later.member.id == 2 && later.replaced_peer == &twice.peers[2]);
+  EXPECT(twice.session.admitted_count() == 2);
+}
+
+TEST(server_match_dedicated_session_holds_places_across_the_clock_wrap) {
+  RunningRound round;
+  const uint32_t lost_at = UINT32_MAX - 10;
+  round.leave(1, kLost, lost_at);
+  round.session.open_expired_places(lost_at + RunningRound::kHoldMs - 1);
+  EXPECT(round.changes() == "away 2 0;");
+  round.session.open_expired_places(lost_at + RunningRound::kHoldMs);
+  EXPECT(round.changes() == "open 2 0;");
 }
 
 TEST(server_match_dedicated_session_lets_a_pilot_replace_its_own_connection) {
