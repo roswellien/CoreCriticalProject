@@ -401,7 +401,7 @@ void ConnectScreen::join() {
   focus(0);
   znet::GameInfo g;
   const int32_t sel = sessions.selected;
-  if (!znet::game_info(sel, &g)) return;
+  if (sel < 0 || !znet::game_info(sel, &g)) return;  // -1 would be the open session
   if (g.user[3] == 3) return;  // locked
   name = trimmed(player_name.get_text());
   g.index = sel;
