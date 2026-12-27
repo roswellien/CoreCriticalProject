@@ -238,6 +238,30 @@ struct FlarePush {
   alignas(16) std::array<float, 4> zoom_bounds;
 };
 
+// Each scene slot has its own set and source buffers.
+void init_lens_flare_set() {
+  if (flare_pool_)
+    return;
+  constexpr VkDescriptorPoolSize sizes[] = {
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
+  VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pool.maxSets = 1;
+  pool.poolSizeCount = 2;
+  pool.pPoolSizes = sizes;
+  check(f.vkCreateDescriptorPool(device, &pool, nullptr, &flare_pool_), "lens flare pool");
+  VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  allocation.descriptorPool = flare_pool_;
+  allocation.descriptorSetCount = 1;
+  allocation.pSetLayouts = &flare_set_layout_;
+  const VkResult allocated = f.vkAllocateDescriptorSets(device, &allocation, &flare_set_);
+  if (allocated != VK_SUCCESS) {
+    // Without its sets the pool must not look ready to the next scene.
+    f.vkDestroyDescriptorPool(device, flare_pool_, nullptr);
+    flare_pool_ = {};
+  }
+  check(allocated, "lens flare set");
+}
+
 void init_lens_flare() try {
   constexpr VkDescriptorSetLayoutBinding bindings[] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -253,18 +277,7 @@ void init_lens_flare() try {
   set_info.pBindings = bindings;
   check(f.vkCreateDescriptorSetLayout(device, &set_info, nullptr, &flare_set_layout_),
         "lens flare set layout");
-  constexpr VkDescriptorPoolSize sizes[] = {
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
-  VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pool.maxSets = 1;
-  pool.poolSizeCount = 2;
-  pool.pPoolSizes = sizes;
-  check(f.vkCreateDescriptorPool(device, &pool, nullptr, &flare_pool_), "lens flare pool");
-  VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  allocation.descriptorPool = flare_pool_;
-  allocation.descriptorSetCount = 1;
-  allocation.pSetLayouts = &flare_set_layout_;
-  check(f.vkAllocateDescriptorSets(device, &allocation, &flare_set_), "lens flare set");
+  init_lens_flare_set();
 
   const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FlarePush)};
   VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -417,9 +430,13 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
 
   // Leave FXAA at the normal world/HUD boundary so later 3D HUD draws
   // cannot schedule a second pass over the same world.
-  settle();
+  if (can_overlap_scenes())
+    advance_scene_slot();
+  else
+    settle();
   if (!flare_graphics_)
     init_lens_flare();
+  init_lens_flare_set();
   const auto grid = sample_grid();
   const float output_w = float(rw) / grid.x, output_h = float(rh) / grid.y;
   const float short_axis = std::min(output_w, output_h);
@@ -452,6 +469,7 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
       vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxLensFlare);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin lens flare");
   aux_trace.on_cmd_began(cmd);
+  record_wait_for_earlier_scenes();
 
   constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
   constexpr auto attachment = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

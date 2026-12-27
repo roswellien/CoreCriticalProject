@@ -303,7 +303,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
       record_temporal_draw_diag(draw, diag);
     }
     scene_.order.push_back({false, unsigned(draw_index)});
-    scene_.draws.push_back(std::move(draw));
+    add_draw(std::move(draw));
   }
   ++geometry_statistics_.submitted_models;
   geometry_statistics_.skipped_vertices += source->source_vertices;

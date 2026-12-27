@@ -48,6 +48,20 @@ consuming input or reentering gameplay, so DXGI window messages cannot strand
 the renderer behind a blocked window thread. The backend retains its own Vulkan
 fence/resource retirement rules after host submission completes.
 
+### Overlapping scenes on the GPU
+
+A scene's commands, descriptors and mapped buffers may not change until the GPU has
+finished with them. With the worker on, each scene therefore takes the next of six sets
+(`renderer/scene_slots.inc`, #1150), so the worker prepares a scene while the GPU still
+draws the ones before it. Scenes still run on the GPU one after another: each begins with
+a barrier that waits for all earlier work.
+
+Readback, target creation, preload, temporal inputs, canopy updates and the original
+front end keep the full wait. So does the single-threaded path. At most one presented
+frame is in flight either way. `MW3_CC_SCENE_OVERLAP=0` or `1` overrides the choice for
+comparisons, and the log says at exit how many scenes overlapped.
+`mw3ccvulkan_checks --scene-overlap` draws one sequence both ways and compares every pixel.
+
 The frontend explicitly drains before final reports and app destruction, so a
 late worker error cannot become a successful exit. Destructor cleanup also joins
 the worker before reading backend statistics or destroying the window/device.

@@ -34,6 +34,8 @@ const std::array<RangeBackdrop, 2> &range_backdrops() const {
 
 void destroy_backdrop(RangeBackdrop &sky) {
     if (sky.framebuffer)
+        wait_spare_slots_before_destroy();
+    if (sky.framebuffer)
         f.vkDestroyFramebuffer(device, sky.framebuffer, nullptr);
     destroy_range_image(sky.color);
     sky = {};
@@ -56,6 +58,8 @@ void destroy_range_backdrops() {
 }
 
 void destroy_range_image(Image &image) {
+    if (image.image)
+        wait_spare_slots_before_destroy();
     if (image.view)
         f.vkDestroyImageView(device, image.view, nullptr);
     if (image.image)

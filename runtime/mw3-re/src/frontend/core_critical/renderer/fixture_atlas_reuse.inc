@@ -70,7 +70,6 @@ bool fixture_atlas_visit(const mw34::effects::Uniform &lights, Visit visit,
     MW34_ATLAS_FIELD(uploads);
     MW34_ATLAS_FIELD(model_uploads);
     MW34_ATLAS_FIELD(mip_levels_uploaded);
-    MW34_ATLAS_FIELD(fixtureTlBuffer.buffer);
     MW34_ATLAS_FIELD(std::uint64_t(model_buffers.size()));
   }
   // The depth pass reads the active tile index, shadow parameters and light
@@ -89,7 +88,10 @@ bool fixture_atlas_visit(const mw34::effects::Uniform &lights, Visit visit,
   if (metadata_only)
     return true;
   for (const auto *caster : fixtureFrameCasters) {
-    MW34_ATLAS_FIELD(caster->buffer);
+    // Vertices copied for this scene sit in a different buffer each scene (#1150);
+    // their contents are compared below.
+    const VkBuffer lasting_buffer = caster->tl.empty() ? caster->buffer : VkBuffer{};
+    MW34_ATLAS_FIELD(lasting_buffer);
     MW34_ATLAS_FIELD(caster->first);
     MW34_ATLAS_FIELD(caster->count);
     MW34_ATLAS_FIELD(caster->world);

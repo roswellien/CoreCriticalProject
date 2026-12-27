@@ -667,6 +667,7 @@ public:
       });
       MW3_LOG(I,
                    "Core Critical render worker: enabled (%zu jobs, 1024 MiB)\n", kMaxJobs);
+      choose_scene_overlap();
     }
     std::vector<zcls::ZbdSourceRequest> requests;
     const auto groups = ::platform::prepared::collect_material_target_sources(
@@ -4151,7 +4152,7 @@ private:
       record_temporal_draw_diag(draw, diag);
     }
     scene_.order.push_back({false, unsigned(draw_index)});
-    scene_.draws.push_back(std::move(draw));
+    add_draw(std::move(draw));
     observe_producer_draw(scene_.draws.back());
     if (sharp)
       ++gpu_sharp_draws_;
@@ -4504,7 +4505,7 @@ private:
       }
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
       scene_.order.push_back({false, unsigned(scene_.draws.size())});
-      scene_.draws.push_back(std::move(draw));
+      add_draw(std::move(draw));
       observe_producer_draw(scene_.draws.back());
       ++prepared_batches_;
     }
@@ -4572,6 +4573,14 @@ private:
       throw std::logic_error("Core editor routing requires its producer thread");
   }
 
+  // Scenes overlap on the GPU only with the render thread, so the single-threaded path
+  // stays as it was (#1150). The renderer reads MW3_CC_SCENE_OVERLAP=0 or 1 itself;
+  // that wins, for comparisons.
+  void choose_scene_overlap() {
+    if (worker_ && !std::getenv("MW3_CC_SCENE_OVERLAP"))
+      renderer_->set_scene_overlap(true);
+  }
+
   void initialize_renderer() {
     forget_hud();
     const bool replacing_renderer = bool(renderer_);
@@ -4611,6 +4620,7 @@ private:
       renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
     }
     renderer_->set_health_session(health_session_);
+    choose_scene_overlap();
 #ifndef MW3_PACKAGE_BUILD
     renderer_->set_optional_upload_cap_bytes(dev_zoom_cap_bytes_);
     renderer_->set_zoom_stats_enabled(dev_zoom_stats_enabled_);
@@ -5582,6 +5592,8 @@ private:
   bool strict_wait_timed_out_ = false;
   std::mutex recycle_mutex_;
   std::vector<vk::Scene> recycled_scenes_;
+  // Draws in the largest scene so far in this mission.
+  std::size_t most_scene_draws_ = 0;
   std::map<std::uint64_t, std::array<std::uint64_t, 3>> submitted_textures_;
   // Receipts dropped because the renderer freed the texture (#496), restored
   // once its pixels have been sent again.
@@ -6021,6 +6033,9 @@ PreloadTestState preload_test_state(VulkanFrameRenderer &renderer) {
 }
 bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).texture_receipt_for_test(handle, sharp);
+}
+bool scene_overlap(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().scene_overlap();
 }
 bool is_texture_gpu_resident(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).backend_for_test().texture_resident(std::uint64_t(handle) * 2 + unsigned(sharp) + 1);

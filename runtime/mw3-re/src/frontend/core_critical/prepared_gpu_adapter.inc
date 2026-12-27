@@ -666,7 +666,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       record_temporal_draw_diag(draw, diag);
     }
     scene_.order.push_back({false, unsigned(draw_index)});
-    scene_.draws.push_back(std::move(draw));
+    add_draw(std::move(draw));
     observe_producer_draw(scene_.draws.back());
     gpu_prepared_vertices_ += geometry->vertices.size();
   }

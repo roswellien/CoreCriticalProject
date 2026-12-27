@@ -1843,7 +1843,10 @@ public:
     if (gameplay_phase_ == GameplayPhase::world ||
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
-    settle();
+    if (can_overlap_scenes())
+      advance_scene_slot();
+    else
+      settle();
     trace::VkFrameTrace::ScopedRecord quality_trace(
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::SeparateQuality);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset quality pool");
@@ -1852,6 +1855,7 @@ public:
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin quality");
     quality_trace.on_cmd_began(cmd);
+    record_wait_for_earlier_scenes();
     record_fxaa();
     quality_trace.on_before_cmd_end(cmd);
     const VkResult end_r = f.vkEndCommandBuffer(cmd);
@@ -2181,6 +2185,7 @@ public:
     settle();
     hud_id_ = 0;
     hud_count_ = 0;
+    reserved_hud_upload_ = 0;
   }
 
   bool reserve_hud(std::uint64_t id, const std::vector<TextureRef> &references) noexcept {
@@ -2203,6 +2208,9 @@ public:
         return false;
       }
     }
+    const VkDeviceSize hud_bytes = texUpload.size - remaining;
+    if (!reserve_hud_upload_in_spare_slots(hud_bytes))
+      return false;
     hud_id_ = id;
     hud_count_ = 0;
     for (const auto &r : references) {
@@ -2377,6 +2385,7 @@ public:
     profile_queries_pending = false;
   }
   void settle() {
+    wait_spare_slots();
     if (!scene_pending)
       return;
     sdlfe::CpuInterval interval(profile_cpu ? &profile_wait_ticks : nullptr);
@@ -2659,7 +2668,11 @@ public:
   void render(Scene &s, bool upload_in = true, bool readback_out = true) {
     if (preload_active_ || preload_batch_recording_)
       throw std::runtime_error("Vulkan scene renderer: rendering during preload");
-    settle();
+    overlap_scene_ = can_overlap_scene(s, upload_in, readback_out);
+    if (overlap_scene_)
+      advance_scene_slot();
+    else
+      settle();
     retire_height_images();
     ++render_frame_;
     // Reset first so a frame that returns before the palette upload reports none.
@@ -2675,6 +2688,7 @@ public:
         ++it;
         continue;
       }
+      wait_spare_slots_before_destroy();
       for (Buffer *allocation : {&buffer.local, &buffer.staging,
                                  &buffer.indices, &buffer.index_staging}) {
         if (allocation->buffer)
@@ -2760,7 +2774,10 @@ private:
     }
   }
   void render_scene(Scene &s, bool upload_in, bool readback_out) {
-    settle();
+    if (!overlap_scene_)
+      settle();
+    else if (scene_pending) // render() took a set, and the sky backdrop has used it.
+      advance_scene_slot();
     if (!device)
       init();
     if (needs_target_update(s.width, s.height, s.frontend_canvas))
@@ -3487,6 +3504,7 @@ private:
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin");
     scene_trace.on_cmd_began(cmd);
+    record_wait_for_earlier_scenes();
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
     record_canopy(s, canopy_prep);
@@ -4641,7 +4659,7 @@ private:
     X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdCopyImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdClearAttachments) X(vkCmdBindVertexBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCreateFence) \
-    X(vkDestroyFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) \
+    X(vkDestroyFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) X(vkGetFenceStatus) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)
 #define MW34_VK_DECL(n) PFN_##n n{};
         MW34_VK_FNS(MW34_VK_DECL) MW34_VK_DEV_FNS(MW34_VK_DECL) MW34_VK_WSI_FNS(MW34_VK_DECL) MW34_VK_SWAP_FNS(MW34_VK_DECL)
@@ -6565,6 +6583,12 @@ private:
     check(result, what);
   }
   void destroy_buffer(Buffer &buffer) noexcept {
+    if (buffer.buffer)
+      wait_spare_slots_before_destroy();
+    release_finished_buffer(buffer);
+  }
+  // For a buffer that no submitted scene uses any more.
+  void release_finished_buffer(Buffer &buffer) noexcept {
     if (buffer.memory && buffer.mapped)
       f.vkUnmapMemory(device, buffer.memory);
     if (buffer.buffer)
@@ -6620,6 +6644,7 @@ public:
     // phase's bound. Its fence is complete before releasing that allocation.
     if (texUpload.size > preload_batch_cap_)
       destroy_buffer(texUpload);
+    trim_spare_uploads();
     preload_active_ = true;
   }
   void flush_preload() {
@@ -8286,6 +8311,8 @@ private:
     t.hash = 0;
   }
   void destroy(Tex &t) {
+    if (t.image)
+      wait_spare_slots_before_destroy();
     if (t.view)
       f.vkDestroyImageView(device, t.view, nullptr);
     if (t.image)
@@ -9031,6 +9058,7 @@ private:
         trace::WaitKind::DeviceWaitIdleShutdown,
         [&] { return f.vkDeviceWaitIdle(device); });
     (void)shutdown_idle_result;
+    destroy_spare_slots();
     collect_profile_queries();
     if (profile_queries) {
       MW3_LOG(I,
@@ -9220,6 +9248,7 @@ private:
     loader.unload();
     device = {};
   }
+#include "scene_slots.inc"
 #include "menu_ripple_stage.inc"
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
