@@ -26,6 +26,7 @@
 namespace {
 using sdlfe::EnetTransport;
 using sdlfe::NetOptions;
+constexpr uint8_t kRounds = sdlfe::kDedicatedRoundProtocolVersion;
 
 NetOptions loopback() {
   NetOptions o;
@@ -1724,7 +1725,7 @@ TEST(net_enet_dedicated_rounds_need_the_option_at_both_ends) {
     }));
 
     const bool supported = c.host_offers && c.client_offers;
-    EXPECT(a.t->match_availability().supported_protocol == (supported ? 4 : 0));
+    EXPECT(a.t->match_availability().supported_protocol == (supported ? kRounds : 0));
     EXPECT(server.t->all_players_support_rounds() == supported);
     EXPECT(server.t->send_round_load({7, kRoundMapKey, {id_a, id_b}}) == supported);
     EXPECT(server.t->load_result_owed() == supported);
@@ -1838,7 +1839,7 @@ TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
   EXPECT(a.t->join(at(*server.t)));
   const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
   RawPeer raw;
-  const uint32_t id_raw = admit_raw_pilot(&server, &raw, 4);
+  const uint32_t id_raw = admit_raw_pilot(&server, &raw, kRounds);
   EXPECT(id_a != 0 && id_raw != 0);
   EXPECT(pump({&server, &a}, [&] { return a.t->match_availability().answered; }));
 
@@ -1873,7 +1874,7 @@ TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
   Machine old_server(round_host_options());
   EXPECT(old_server.t->host_dedicated(round_desc()));
   RawPeer new_pilot, old_pilot, stranger;
-  const uint32_t id_new = admit_raw_pilot(&old_server, &new_pilot, 4);
+  const uint32_t id_new = admit_raw_pilot(&old_server, &new_pilot, kRounds);
   EXPECT(id_new != 0 && old_server.t->all_players_support_rounds());
   const uint32_t id_old = admit_raw_pilot(&old_server, &old_pilot, 2, "OldPilot");
   EXPECT(id_old != 0 && !old_server.t->all_players_support_rounds());
@@ -1896,20 +1897,20 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   EXPECT(server.admit(&client));
   const auto settle = [&] { server.settle(&client); };
   settle();
-  EXPECT(server.requested_protocol == 4);
+  EXPECT(server.requested_protocol == kRounds);
 
-  // Before the server agrees to protocol 4, and for answers it never asked for.
+  // Before the server agrees to rounds, and for answers it never asked for.
   fake_server.send_reliable(load_frame(3, 1, 2));
   fake_server.send_reliable({19, 1, 1, 0});
   fake_server.send_reliable({19, 1, 2, 0});
   fake_server.send_reliable({19, 1, 3, 0});
-  fake_server.send_reliable({19, 1, 4, 1});
+  fake_server.send_reliable({19, 1, kRounds, 1});
   settle();
   EXPECT(client.t->round_status().phase == RoundPhase::kNone);
   EXPECT(!client.t->match_availability().answered);
-  fake_server.send_reliable({19, 1, 4, 0});
+  fake_server.send_reliable({19, 1, kRounds, 0});
   settle();
-  EXPECT(client.t->match_availability().supported_protocol == 4);
+  EXPECT(client.t->match_availability().supported_protocol == kRounds);
 
   struct BadFrame {
     const char* what;
@@ -1990,7 +1991,7 @@ TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
     Machine client(options);
     EXPECT(server.admit(&client));
     server.settle(&client);
-    server.link.send_reliable({19, 1, 4, 0});
+    server.link.send_reliable({19, 1, kRounds, 0});
     server.settle(&client);
     if (phase != RoundPhase::kNone) server.link.send_reliable(load_frame(3, 1, 2));
     server.settle(&client);
@@ -2270,10 +2271,20 @@ TEST(net_enet_dedicated_client_returns_to_its_round_without_waiting) {
     return client.round_status().phase == RoundPhase::kActive;
   }));
 
-  // And a second time.
+  // And a second time. The silence of the lost connection does not count for the
+  // new one, which numbers the steps from 1 again.
+  EXPECT(client.send_controls({}) == 1 && client.is_following_controls());
   round.lose_connection();
+  std::this_thread::sleep_for(milliseconds(600));
+  EXPECT(!client.is_following_controls());
   EXPECT(client.start_return(round.ticket));
   EXPECT(round.run(milliseconds(5000), true) == ReturnState::kReturned);
+  EXPECT(client.send_load_result(1, LoadOutcome::kLoaded));
+  round.server.t->send_round_active(1);
+  EXPECT(pump({&round.server, round.client.get()}, [&] {
+    return client.round_status().phase == RoundPhase::kActive;
+  }));
+  EXPECT(client.send_controls({}) == 1 && client.is_following_controls());
 }
 
 // Two games of one player hold the same key, for example because they share a
@@ -2303,7 +2314,7 @@ TEST(net_enet_dedicated_client_restarted_on_its_port_gets_its_place) {
   // process, and the server ignores a second connection with the same number.
   // Two real games are two processes, so here the first gets its own numbers.
   crashing->host->randomSeed ^= 0x5a5a5a5au;
-  const uint32_t pilot_id = admit_raw_pilot(&server, crashing.get(), 4);
+  const uint32_t pilot_id = admit_raw_pilot(&server, crashing.get(), kRounds);
   Machine other(round_client_options(&server));
   EXPECT(other.t->join(at(*server.t)));
   const uint32_t other_id = other.t->create_player("Other", "Other");
@@ -2344,7 +2355,7 @@ TEST(net_enet_dedicated_client_is_a_newcomer_after_its_round) {
     EXPECT(round.client->t->start_return(round.ticket));
     EXPECT(round.run(milliseconds(8000), true) == ReturnState::kNewcomer);
     EXPECT(round.client->t->round_status().phase == RoundPhase::kNone);
-    EXPECT(round.client->t->match_availability().supported_protocol == 4);
+    EXPECT(round.client->t->match_availability().supported_protocol == kRounds);
   }
   {
     // The server was restarted. Its new round has the old one's number, and
@@ -2400,6 +2411,18 @@ TEST(net_enet_dedicated_client_stops_trying_when_that_is_of_no_use) {
       return round.client->t->round_status().phase == RoundPhase::kEnded;
     }));
     round.server.t->close();
+    EXPECT(pump({round.client.get()}, [&] {
+      return round.client->has_event(znet::kSysSessionLost, 0);
+    }));
+    EXPECT(!round.client->t->start_return(round.ticket));
+  }
+  {
+    // The server closed while the client was busy. The disconnect arrives
+    // together with the message about the round's end, which ENet then drops.
+    ReturningClient round;
+    round.server.t->send_round_ended(1, RoundEnd::kServerStopping);
+    round.server.t->close();
+    std::this_thread::sleep_for(milliseconds(50));
     EXPECT(pump({round.client.get()}, [&] {
       return round.client->has_event(znet::kSysSessionLost, 0);
     }));
@@ -2595,6 +2618,36 @@ TEST(net_enet_dedicated_controls_and_states_cross_the_network) {
   EXPECT(!round.a->t->receive_world_state(&state));
 }
 
+// The states go on, but say that the server hears no controls from this pilot.
+TEST(net_enet_dedicated_client_knows_when_its_controls_are_not_followed) {
+  ActiveRound round;
+  round.activate();
+  EXPECT(round.a->t->send_controls(throttle_of(1)) == 1);
+  EXPECT(round.a->t->is_following_controls());
+  uint32_t world_step = 0;
+  const auto send_states = [&](uint32_t controls_step, std::chrono::milliseconds duration) {
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end) {
+      znet::DedicatedWorldState state = world_state(++world_step);
+      state.mechs[0].pilot_id = round.id_a;
+      state.mechs[1].pilot_id = round.id_b;
+      state.mechs[0].controls_step = controls_step;
+      state.mechs[1].controls_step = 1;  // the other pilot's do not count
+      round.server.t->send_world_state(ActiveRound::kGeneration, state);
+      pump({&round.server, round.a.get(), round.b.get()}, [&] {
+        znet::DedicatedWorldState received;
+        return round.a->t->receive_world_state(&received);
+      });
+    }
+  };
+  send_states(1, std::chrono::milliseconds(700));
+  EXPECT(round.a->t->is_following_controls());
+  send_states(0, std::chrono::milliseconds(700));
+  EXPECT(!round.a->t->is_following_controls());
+  send_states(2, std::chrono::milliseconds(50));
+  EXPECT(round.a->t->is_following_controls());
+}
+
 TEST(net_enet_dedicated_controls_survive_lost_messages) {
   ActiveRound round(0.3);
   round.activate();
@@ -2620,7 +2673,7 @@ TEST(net_enet_dedicated_host_ignores_bad_controls) {
   Machine server(round_host_options());
   EXPECT(server.t->host_dedicated(round_desc()));
   RawPeer raw;
-  const uint32_t raw_id = admit_raw_pilot(&server, &raw, 4);
+  const uint32_t raw_id = admit_raw_pilot(&server, &raw, kRounds);
   Machine other(round_client_options(&server));
   EXPECT(other.t->join(at(*server.t)));
   const uint32_t other_id = other.t->create_player("Other", "Other");

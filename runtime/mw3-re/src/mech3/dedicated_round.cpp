@@ -13,14 +13,13 @@ namespace {
 using znet::DedicatedLoadOutcome;
 using znet::DedicatedRoundPhase;
 
-constexpr uint8_t kRoundMatchProtocol = 4;
 // The one map a dedicated round can load so far (c1mp1).
 constexpr uint32_t kRoundMapKey = 0x100;
 
 enum class Step : uint8_t {
   kIdle,       // in the lobby, or in no dedicated session
   kLoading,    // the load began and has not been answered
-  kWaiting,    // answered; the briefing holds until the round ends
+  kWaiting,    // answered; in the briefing or the arena until the round ends
   kReturning,  // the same, but the connection was lost and is being restored
   kLeaving,    // on the way back to the lobby
 };
@@ -81,7 +80,7 @@ void remember_session_has_rounds() {
     g_round.session_has_rounds = false;
   } else if (znet::dedicated_match_availability().answered) {
     g_round.session_has_rounds =
-        znet::dedicated_match_availability().supported_protocol == kRoundMatchProtocol;
+        znet::dedicated_match_availability().supported_protocol == znet::kDedicatedRoundProtocol;
   }
 }
 
@@ -248,7 +247,8 @@ std::string dedicated_round_lobby_line() {
     case DedicatedRoundPhase::kNone: {
       if (g_round.has_missed_end) return "That round is over. Waiting for the next one.";
       const uint8_t protocol = znet::dedicated_match_availability().supported_protocol;
-      return protocol == kRoundMatchProtocol ? "Waiting for the server to start a round." : "";
+      const bool has_rounds = protocol == znet::kDedicatedRoundProtocol;
+      return has_rounds ? "Waiting for the server to start a round." : "";
     }
     case DedicatedRoundPhase::kLoading:
     case DedicatedRoundPhase::kActive:
@@ -317,6 +317,8 @@ bool dedicated_round_take_return() {
   }
   return leave_arena();
 }
+
+bool dedicated_round_is_reconnecting() { return g_round.step == Step::kReturning; }
 
 const char* dedicated_round_waiting_text() {
   if (g_round.step == Step::kReturning) return "Connection lost. Reconnecting...";

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,7 +13,8 @@ constexpr uint32_t kC2mp1 = 0x101;
 // A server's side of a dedicated session, driven by the test.
 struct FakeRoundServer : znet::Transport {
   znet::DedicatedRoundStatus status;
-  znet::MatchAvailability availability{true, 4, znet::MatchAvailabilityReason::kUnknown};
+  znet::MatchAvailability availability{true, znet::kDedicatedRoundProtocol,
+                                       znet::MatchAvailabilityReason::kUnknown};
   std::vector<znet::DedicatedLoadOutcome> answers;
   std::function<void()> on_answer;  // the moment an answer is sent, unset: nothing
   int game_messages_sent = 0;
@@ -24,6 +26,11 @@ struct FakeRoundServer : znet::Transport {
   znet::DedicatedReturnKey joined_with{};  // the key of the last join, if any
   znet::RefusalReason refusal = znet::RefusalReason::kNone;
   uint32_t client_id = 2;
+  // The arena: what the client sent, one per step, and the state it gets next.
+  std::vector<znet::DedicatedControls> controls_sent;
+  std::function<void()> on_controls;  // before a step's controls are taken
+  std::optional<znet::DedicatedWorldState> next_world_state;
+  bool is_following = true;  // else it no longer hears the client's controls
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
     status = znet::DedicatedRoundStatus{};
@@ -45,14 +52,16 @@ struct FakeRoundServer : znet::Transport {
   // The network is back, and the client is in its round again.
   void take_back(uint64_t generation) {
     begin(generation);
-    availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
+    availability = {true, znet::kDedicatedRoundProtocol,
+                    znet::MatchAvailabilityReason::kUnknown};
     way_back = znet::DedicatedReturnState::kReturned;
   }
   // The same, but the client is a new pilot and not part of any round.
   void take_as_newcomer(uint32_t new_client_id) {
     client_id = new_client_id;
     status = znet::DedicatedRoundStatus{};
-    availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
+    availability = {true, znet::kDedicatedRoundProtocol,
+                    znet::MatchAvailabilityReason::kUnknown};
     way_back = znet::DedicatedReturnState::kNewcomer;
   }
 
@@ -85,6 +94,19 @@ struct FakeRoundServer : znet::Transport {
   znet::SessionMode session_mode() const override { return znet::SessionMode::kDedicatedServer; }
   znet::MatchAvailability match_availability() const override { return availability; }
   znet::DedicatedRoundStatus round_status() const override { return status; }
+  uint32_t send_controls(const znet::DedicatedControls& controls) override {
+    if (status.phase != znet::DedicatedRoundPhase::kActive) return 0;
+    if (on_controls) on_controls();
+    controls_sent.push_back(controls);
+    return static_cast<uint32_t>(controls_sent.size());
+  }
+  bool receive_world_state(znet::DedicatedWorldState* out) override {
+    if (!next_world_state) return false;
+    *out = *next_world_state;
+    next_world_state.reset();
+    return true;
+  }
+  bool is_following_controls() const override { return is_following; }
   bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome) override {
     const bool is_answered = status.result != znet::DedicatedLoadOutcome::kNone;
     if (generation != status.load.generation || is_answered) {

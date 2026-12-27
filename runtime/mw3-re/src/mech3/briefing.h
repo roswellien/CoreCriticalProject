@@ -165,8 +165,10 @@ class BriefingScreen : public MenuScreen {
 
   void set_loaded(bool loaded);      // 0x00408ef0: the buttons for the game, once the load ends
   void abort();                      // 0x00405050
-  // Ours (dedicated rounds): the arena unloaded, then the lobby again, or the
-  // main menu when the player leaves the server.
+  // Ours (dedicated rounds): into the arena, once the server has sent its state.
+  void launch_dedicated_round();
+  // The arena unloaded, then the lobby again, or the main menu when the player
+  // leaves the server.
   void end_dedicated_round(bool leave_server);
   void launch();                     // 0x00404f70
   void progress(float f) { target = f; }  // 0x004050d0 on [0x005f4c80]

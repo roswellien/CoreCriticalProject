@@ -120,6 +120,10 @@ enum class MatchAvailabilityReason : uint8_t {
   kSimulationUnavailable = 3,
 };
 
+// The match protocol with round messages. Both ends must have the same one: it
+// goes up whenever a round message changes.
+constexpr uint8_t kDedicatedRoundProtocol = 5;
+
 struct MatchAvailability {
   bool answered = false;
   uint8_t supported_protocol = 0;  // 0 means unsupported
@@ -131,7 +135,7 @@ struct MatchAvailability {
 // and round. All zeros means none.
 using DedicatedReturnKey = std::array<uint8_t, 16>;
 
-// Dedicated rounds (ours, match protocol 4; development servers only). The
+// Dedicated rounds (ours, kDedicatedRoundProtocol; development servers only). The
 // server asks each pilot to load a map, each answers for itself, and the
 // server says when the round is active and why it ended. Every message carries
 // the server's round generation so one from an earlier round never counts.
@@ -287,6 +291,23 @@ class Transport {
   // Reads and answers the network until this client has answered its load, and
   // keeps the messages for later. Does nothing at any other time.
   virtual void answer_while_loading_round() {}
+  // Sends one step of this pilot's controls. Call it once per simulation step
+  // while the round is active. Returns the step's number, 0 if there is no
+  // active round.
+  virtual uint32_t send_controls(const DedicatedControls& controls) {
+    (void)controls;
+    return 0;
+  }
+  // The newest state of the server's world, once. False if there is none since
+  // the last.
+  virtual bool receive_world_state(DedicatedWorldState* out) {
+    (void)out;
+    return false;
+  }
+  // Whether the server has lately used this pilot's controls. When it has not,
+  // for as long as kDedicatedMaxStepsWithoutNews, it has stopped the mech, and
+  // the connection may be lost.
+  virtual bool is_following_controls() const { return true; }
 
   // Teams, players and their data (piece 3b; DirectPlay's groups and its
   // replicated "remote" data, every player told by a system event).
@@ -418,6 +439,10 @@ MatchAvailability dedicated_match_availability();
 // The dedicated session's round; phase kNone in any other session.
 DedicatedRoundStatus dedicated_round_status();
 bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome);
+// The transport's functions of the same names, in a dedicated session.
+uint32_t send_dedicated_controls(const DedicatedControls& controls);
+bool receive_dedicated_world_state(DedicatedWorldState* out);
+bool is_following_dedicated_controls();
 // After the dedicated server was lost: starts to get the local pilot back into
 // its round, while the session stays open and lost. False if it cannot return.
 bool start_dedicated_return(const DedicatedReturnTicket& ticket);

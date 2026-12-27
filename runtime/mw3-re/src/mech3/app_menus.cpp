@@ -28,6 +28,7 @@
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
 #include "mech3/debriefing.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/lab_screen.h"
 #include "mech3/mech_objective.h"
 #include "mech3/mech_reader.h"
@@ -1438,6 +1439,7 @@ std::string GameEngine::message_format_isi(int32_t id, int32_t a, const char* s,
 }
 void GameEngine::mission_cleanup(int32_t unload) {
   zrndr::set_menu_background_source(nullptr);
+  dedicated_drive_end();  // ours (#1151): its mechs go while the mission is still there
   missions().cleanup(unload != 0);
   clear_mission_admission(unload != 0);
 }
@@ -1517,6 +1519,7 @@ void GameEngine::network_set(int32_t on) {
   }
   if (!network_on_) return;
   app().byte_at(0x1b2) = 1;
+  dedicated_drive_end();  // ours (#1151)
   net_end();
   znet::off(0xc, network_error_shown);  // 0x00587b20
   znet::shutdown();

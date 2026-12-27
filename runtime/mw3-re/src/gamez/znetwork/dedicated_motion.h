@@ -16,6 +16,9 @@ namespace znet {
 constexpr size_t kDedicatedPlaces = 2;
 // The game's own fixed step (mech3/fixed_step.h).
 constexpr uint32_t kDedicatedStepsPerSecond = 30;
+// Half a second. After so many steps without news the server stops a pilot's
+// mech, and the pilot's own game stops its copy, so that both stay together.
+constexpr int kDedicatedMaxStepsWithoutNews = 15;
 
 // What brings a twisted torso and the legs into line again (Torso::centring).
 enum class TorsoCentring : uint8_t { kNone = 0, kTorso = 1, kLegs = 2 };
@@ -73,6 +76,9 @@ struct DedicatedMechState {
   uint32_t controls_step = 0;
   std::array<float, 3> position = {};
   std::array<float, 3> velocity = {};
+  // The part of the velocity that comes from slopes and walls (Mech::push, x and
+  // z), not from walking. It lasts for a while, so the pilot's game needs it too.
+  std::array<float, 2> push = {};
   // The mech's turn as the two parts of its quaternion that are ever set
   // (cos and sin of half the yaw), so nothing is lost by converting it.
   float facing_w = 1;
@@ -84,7 +90,7 @@ struct DedicatedMechState {
   uint8_t motion = 0;  // Mech::anim_state
   bool is_crouched = false;
 };
-constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 12 * 4 + 2;
+constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 14 * 4 + 2;
 
 struct DedicatedWorldState {
   uint32_t step = 0;  // of the server's world, from 1
@@ -127,6 +133,7 @@ inline void write_world_state(WireWriter* out, const DedicatedWorldState& state)
     out->u32(mech.controls_step);
     for (float value : mech.position) out->f32(value);
     for (float value : mech.velocity) out->f32(value);
+    for (float value : mech.push) out->f32(value);
     for (float value : {mech.facing_w, mech.facing_y, mech.torso_yaw, mech.torso_pitch,
                         mech.throttle, mech.turn}) {
       out->f32(value);
@@ -149,6 +156,7 @@ inline bool read_world_state(WireReader* in, DedicatedWorldState* out) {
     mech.controls_step = in->u32();
     for (float& value : mech.position) read_number(&value);
     for (float& value : mech.velocity) read_number(&value);
+    for (float& value : mech.push) read_number(&value);
     for (float* value : {&mech.facing_w, &mech.facing_y, &mech.torso_yaw, &mech.torso_pitch,
                          &mech.throttle, &mech.turn}) {
       read_number(value);

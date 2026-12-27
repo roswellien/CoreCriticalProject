@@ -224,6 +224,24 @@ bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcom
   return s.transport->send_load_result(generation, outcome);
 }
 
+uint32_t send_dedicated_controls(const DedicatedControls& controls) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return 0;
+  return s.transport->send_controls(controls);
+}
+
+bool receive_dedicated_world_state(DedicatedWorldState* out) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->receive_world_state(out);
+}
+
+bool is_following_dedicated_controls() {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->is_following_controls();
+}
+
 bool start_dedicated_return(const DedicatedReturnTicket& ticket) {
   Session& s = session();
   if (!is_dedicated_session() || !s.transport) return false;

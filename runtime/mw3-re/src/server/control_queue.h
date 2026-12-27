@@ -20,8 +20,8 @@ class ControlQueue {
  public:
   // How far the world stays behind the newest controls when they start.
   static constexpr int64_t kStartDelaySteps = 2;
-  // With nothing new for this long (half a second), the mech stops.
-  static constexpr int kMaxStepsWithoutNews = 15;
+  // With nothing new for this long, the mech stops.
+  static constexpr int kMaxStepsWithoutNews = znet::kDedicatedMaxStepsWithoutNews;
   // Farther ahead or behind than this, the numbers start again at the newest.
   static constexpr int64_t kMaxStepsAhead = 10;
   static constexpr int64_t kMaxStepsBehind = 5;

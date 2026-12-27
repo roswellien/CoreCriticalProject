@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "gamez/znetwork/dedicated_motion.h"
+#include "mech3/dedicated_mech.h"
 #include "mech3/mech.h"
 #include "mech3/mech_build.h"
 #include "mech3/mech_control.h"
@@ -55,9 +56,7 @@ SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spaw
     delete controls;
     return {};
   }
-  mech->set_place(spawn_pos, spawn_yaw);
-  // Dedicated rounds have movement only so far: nothing may hurt a mech yet.
-  mech->invincible = true;
+  mech3::place_dedicated_mech(*mech, spawn_pos, spawn_yaw);
   // The torso follows a pilot's controls. Without this it is an AI's, which aims.
   constexpr int32_t kPilotedTorso = 1;
   mech->torso->set_mode(kPilotedTorso);
@@ -67,35 +66,11 @@ SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spaw
 }
 
 void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted) {
-  using Controls = znet::DedicatedControls;
-  mech3::MechControls& controls = *mech->controls;
-  controls.set_throttle(Controls::axis_to_float(wanted.throttle));
-  controls.set_turn(Controls::axis_to_float(wanted.turn));
-  controls.set_jump(Controls::axis_to_float(wanted.jump));
-  controls.jj_strafe = Controls::axis_to_float(wanted.jets_sideways);
-  controls.jj_forward = Controls::axis_to_float(wanted.jets_forward);
-  controls.twist = Controls::torso_to_float(wanted.twist);
-  controls.pitch = Controls::torso_to_float(wanted.pitch);
-  mech->torso->absolute = wanted.torso_is_absolute;
-  mech->torso->centring = static_cast<int32_t>(wanted.centring);
-  // Refused, as in the game, while the mech is too fast to crouch.
-  if (wanted.is_crouched != mech->crouched) mech->crouch(wanted.is_crouched);
+  mech3::apply_dedicated_controls(*mech, wanted);
 }
 
-// All but the position, which only the app's side can read, and the pilot's
-// numbers.
 znet::DedicatedMechState read_mech_state(const mech3::Mech& mech) {
-  znet::DedicatedMechState state;
-  state.velocity = {mech.velocity.x, mech.velocity.y, mech.velocity.z};
-  state.facing_w = mech.orientation[0];
-  state.facing_y = mech.orientation[2];
-  state.torso_yaw = mech.torso->yaw;
-  state.torso_pitch = mech.torso->pitch;
-  state.throttle = mech.controls->throttle;
-  state.turn = mech.controls->turn;
-  state.motion = static_cast<uint8_t>(mech.anim_state);
-  state.is_crouched = mech.crouched;
-  return state;
+  return mech3::read_dedicated_state(mech);
 }
 
 bool verify_no_local_player_mech() {

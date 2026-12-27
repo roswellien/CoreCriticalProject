@@ -51,7 +51,7 @@ struct NetOptions {
   // Dedicated host match availability refusal reason (safe lobby-only default).
   znet::MatchAvailabilityReason dedicated_match_reason =
       znet::MatchAvailabilityReason::kSimulationUnavailable;
-  // Offer (client) or accept (dedicated host) match protocol 4, the round
+  // Offer (client) or accept (dedicated host) the match protocol with round
   // messages. Off everywhere except development servers and their clients.
   bool dedicated_rounds = false;
 };
@@ -118,13 +118,9 @@ class EnetTransport : public znet::Transport {
   // server learns that this client has finished loading.
   bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome) override;
   void answer_while_loading_round() override;
-  // Sends one step of this pilot's controls. Call it once per simulation step
-  // while the round is active. Returns the step's number, 0 if there is no
-  // active round.
-  uint32_t send_controls(const znet::DedicatedControls& controls);
-  // The newest state of the server's world, once. False if there is none since
-  // the last.
-  bool receive_world_state(znet::DedicatedWorldState* out);
+  uint32_t send_controls(const znet::DedicatedControls& controls) override;
+  bool receive_world_state(znet::DedicatedWorldState* out) override;
+  bool is_following_controls() const override;
   uint32_t create_group(const std::string& name) override;
   bool destroy_group(uint32_t group) override;
   bool add_to_group(uint32_t group, uint32_t player) override;

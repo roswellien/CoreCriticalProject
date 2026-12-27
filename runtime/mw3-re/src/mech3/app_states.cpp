@@ -20,6 +20,10 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_format.h"
 #include "mech3/app.h"
+#include "mech3/dedicated_drive.h"
+#include "mech3/dedicated_round.h"
+#include "mech3/message_panel.h"
+#include "mech3/mp_lobby.h"
 #include "mech3/pilot.h"
 #include "mech3/spectator_seat.h"
 #include "mech3/step_log.h"
@@ -204,6 +208,7 @@ bool TrDummyState::enter() {
 bool MultiExitState::enter() {
   Engine& en = e();
   en.mission_cleanup(1);  // 0x00491780
+  restore_rules_after_dedicated_round();  // ours (#1151): does nothing after another game
   en.replace_state(2);    // 0x00590250 with 0x00482970(2): the main menu
   return true;
 }
@@ -287,6 +292,19 @@ bool PreLabState::update() {
 // Mech3.exe 1.2 @ 0x00481280
 void CoreState::on_activate(uint32_t) { e().video_restore(); }
 
+namespace {
+// Ours (#1151): without its gameplay views a dedicated round's client goes back
+// to the lobby. The player's own matches offer another try instead, which a
+// round on a server cannot wait for. False when there is no such round.
+bool leave_dedicated_round_without_views(Mech3App& game) {
+  if (!dedicated_round_is_held()) return false;
+  dedicated_round_give_up("This game ran out of video memory.");
+  dedicated_round_take_return();
+  game.replace(&states().multi_exit, 0);
+  return true;
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x00480c70. FIX (A): SystemParametersInfo(SPI_SETSCREENSAVERRUNNING)
 // (Windows 9x: no Alt-Tab or Ctrl-Alt-Del) goes through the platform hook.
 bool CoreState::enter() {
@@ -300,6 +318,7 @@ bool CoreState::enter() {
   const bool no_vehicle = pilot != 0 && en.field32(pilot, 0x14) == 0;
   if (en.mission_targets_unusable() || en.mission_renderer_refused()) {
     photo_mode.teardown();
+    if (leave_dedicated_round_without_views(a())) return true;
     const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
     a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
     return true;
@@ -311,6 +330,7 @@ bool CoreState::enter() {
   en.clear_gameplay_mode_oom();
   if (!en.set_gameplay_screen_mode(en.in_game_vmode(), /*mandatory_entry=*/true)) {
     photo_mode.teardown();
+    if (leave_dedicated_round_without_views(a())) return true;
     if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
       const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
       a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
@@ -807,10 +827,36 @@ bool CoreState::frame_stepped() {
   return false;
 }
 
+namespace {
+// Ours (#1151): the arena's part of a dedicated round, each drawn frame. False
+// once the round is over here; the way back to the lobby has then begun.
+bool update_dedicated_round(Mech3App& game, Engine& en) {
+  if (!dedicated_round_is_held()) return true;
+  if (en.mission_targets_unusable() && leave_dedicated_round_without_views(game)) return false;
+  const bool was_lost = dedicated_round_is_reconnecting();
+  if (dedicated_round_take_return()) {
+    game.replace(&states().multi_exit, 0);
+    return false;
+  }
+  dedicated_drive_receive();
+  const bool is_lost = dedicated_round_is_reconnecting();
+  constexpr float kUntilReplaced = 3600.0f;
+  if (is_lost && !was_lost) {
+    message_panel_clear();
+    message_panel_add_for(kUntilReplaced, "%s", dedicated_round_waiting_text());
+  } else if (was_lost && !is_lost) {
+    message_panel_clear();
+    message_panel_add_for(3.0f, "Connected again.");
+  }
+  return true;
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x00481f70: Escape pushes the pause menu; a new screen mode
 // picks the drawing path again.
 bool CoreState::update() {
   Engine& en = e();
+  if (!update_dedicated_round(a(), en)) return false;
   if (en.mission_targets_unusable()) {
     photo_mode.teardown();
     const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
@@ -820,6 +866,7 @@ bool CoreState::update() {
   const bool pause_requested = frame();
   if (en.mission_targets_unusable()) {
     photo_mode.teardown();
+    if (leave_dedicated_round_without_views(a())) return false;
     const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
     a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
     return false;

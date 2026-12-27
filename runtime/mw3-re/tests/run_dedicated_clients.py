@@ -17,6 +17,7 @@ I a killed client is started again                        J the server crashes
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import select
@@ -27,6 +28,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_server_world import (
@@ -46,11 +48,15 @@ DEAD_CLIENT_S = 20.0
 SHORT_CUT_S = 7.0  # nobody may notice this one
 # One attempt of five seconds may just have begun; then two seconds of pause.
 RETURN_S = 15.0
+ARENA_S = 10  # from the loaded map to the first look at the arena
+LARGEST_CORRECTION_M = 2.0  # the first seconds of a walk over open ground
+COAST_S = 10  # a mech without its pilot's controls slows down over several seconds
 FRAMES_LIMIT = 12000  # about 400 seconds: a client never outlives a broken run for long
 
 # Where the menus' buttons are, in their 640x480 screen.
 MULTIPLAYER, ACCEPT, NET_NAME = "132,285", "470,320", "110,56"
 FIRST_GAME, JOIN = "100,143", "240,406"
+THROTTLE_UP = "0xc8"  # the arrow key, by its DirectInput number
 LETTER_KEYS = {"b": "0x30", "e": "0x12", "s": "0x1f", "t": "0x14"}
 
 
@@ -182,6 +188,62 @@ def type_name(name: str, first_frame: int) -> list[str]:
     return args
 
 
+class Place(NamedTuple):
+    """A line that each client writes every half second: where the mechs are."""
+
+    own: tuple[float, float]
+    other: tuple[float, float] | None  # None while the client shows no other mech
+
+
+def places_in(log: str) -> list[Place]:
+    number = r"(-?[\d.]+)"
+    own = rf"soak menus clock .* me \d+ {number} {number} {number} "
+    other = rf"(?:.*; sees \d+ {number} {number} {number} )?"
+    return [
+        Place(
+            (float(match[1]), float(match[3])),
+            (float(match[4]), float(match[6])) if match[4] else None,
+        )
+        for match in re.finditer(own + other, log)
+    ]
+
+
+def last_place(client: Client) -> Place:
+    places = places_in(client.whole_log())
+    assert places, f"{client.name} is not in the arena"
+    return places[-1]
+
+
+def wait_for_arena(client: Client) -> None:
+    """The arena opens a second or two after the client has said that it has loaded."""
+    deadline = time.monotonic() + ARENA_S
+    while not places_in(client.whole_log().rpartition("answered loaded")[2]):
+        assert time.monotonic() < deadline, f"{client.name} is not in the arena"
+        time.sleep(0.1)
+
+
+def expect_walking(clients: list[Client], seconds: float = 3.0) -> None:
+    """The mechs of all these clients walk."""
+    for client in clients:
+        wait_for_arena(client)
+    time.sleep(1.0)  # past the first second, in which nobody walks
+    before = {client.name: last_place(client).own for client in clients}
+    time.sleep(seconds)
+    for client in clients:
+        walked = math.dist(last_place(client).own, before[client.name])
+        assert walked > 1.0, f"{client.name} walked only {walked:.1f} m"
+
+
+def expect_seeing_each_other(one: Client, two: Client) -> None:
+    """Each client shows the other's mech where it is."""
+    for client, other in ((one, two), (two, one)):
+        seen = last_place(client).other
+        assert seen, f"{client.name} shows no other mech"
+        off = math.dist(seen, last_place(other).own)
+        # The lines are up to half a second apart, and a mech walks 23 m a second.
+        assert off < 20.0, f"{client.name} shows {other.name} {off:.0f} m off"
+
+
 class Setup:
     def __init__(self, build: Path, game: Path, work: Path, client: Path | None = None) -> None:
         self.build, self.game, self.work, self.port = build, game, work, free_port()
@@ -213,6 +275,8 @@ class Setup:
         return self.client(
             name, "--net-port", "0", "--net-lan", f"127.0.0.1:{port or self.port}",
             "--click-sessions", f"{FIRST_GAME}@10/1", "--click-sessions", f"{JOIN}@40/1",
+            # Walks from a second into each round until the round is over.
+            "--tap-ingame", f"{THROTTLE_UP}@30:{FRAMES_LIMIT}",
             *extra, binary=binary)  # fmt: skip
 
 
@@ -243,26 +307,31 @@ def unload(server: Program, clients: list[Client], generation: int) -> None:
     expect_back_in_lobby(clients, generation)
 
 
+def expect_small_corrections(client: Client) -> None:
+    """On a good connection, nothing puts the client's own mech somewhere else."""
+    rounds = re.findall(r"answers, .*largest ([\d.]+) m, (\d+) jumps", client.whole_log())
+    assert rounds, f"{client.name} compared nothing with the server"
+    for largest, jumps in rounds:
+        is_small = float(largest) < LARGEST_CORRECTION_M and jumps == "0"
+        assert is_small, f"{client.name}'s mech was {largest} m off, with {jumps} jumps"
+
+
 def play_round(server: Program, clients: list[Client]) -> str:
     generation = begin_load(server)
     times = finish_load(server, clients, generation)
-    time.sleep(1.0)  # held in the arena for a while
+    expect_walking(clients)
+    expect_seeing_each_other(*clients)
     unload(server, clients, generation)
-    return f"round {generation}: " + ", ".join(times)
-
-
-def expect_no_mech(clients: list[Client]) -> None:
     for client in clients:
-        assert not any("soak menus game in" in line for line in client.log), client.name
+        expect_small_corrections(client)
+    return f"round {generation}: " + ", ".join(times)
 
 
 def run_two_rounds(setup: Setup) -> str:
     with (setup.server() as server, setup.joining_client("test") as one,
           setup.joining_client("best") as two):  # fmt: skip
         server.expect(r"^Players 2/2$", JOIN_S)
-        rounds = [play_round(server, [one, two]) for _ in range(2)]
-        expect_no_mech([one, two])
-        return "; ".join(rounds)
+        return "; ".join(play_round(server, [one, two]) for _ in range(2))
 
 
 def run_client_dies(setup: Setup, while_loading: bool) -> str:
@@ -290,7 +359,7 @@ def run_client_dies(setup: Setup, while_loading: bool) -> str:
             staying.expect(rf"round {generation}: answered loaded$", ROUND_S)
             if f"Round Active {generation}" not in server.log:
                 server.expect(rf"^Round Active {generation}$", 5)
-        time.sleep(3.0)
+        expect_walking([staying])
         assert "returning to the lobby" not in staying.whole_log(), "the round ended"
         assert find_world_child(server.proc.pid) == world
         unload(server, [staying], generation)
@@ -307,7 +376,7 @@ def run_server_restarts(setup: Setup) -> str:
     # The connection screen lists the server again after the loss; a scripted
     # click only knows the first time, so these come at fixed frames. The name
     # is the pilot's own again by then, so it is typed again too.
-    first, last = 1000, 1180
+    first, last = 1400, 1580  # late enough for a slow start
     clicks = ["--click-at", f"{NET_NAME}@{first - 50}"]
     for frame in range(first, last, 90):
         clicks += ["--click-at", f"{FIRST_GAME}@{frame}", "--click-at", f"{JOIN}@{frame + 30}"]
@@ -328,7 +397,7 @@ def run_server_restarts(setup: Setup) -> str:
         assert lost_after < (first - 50) * FRAME_MS / 1000, "the names were typed too early"
         with setup.server() as server:
             server.expect(r"^Players 2/2$", JOIN_S + last * FRAME_MS / 1000)
-            clicks_end = started + (last + 60) * FRAME_MS / 1000 + 5
+            clicks_end = started + (last + 60) * FRAME_MS / 1000 + 15  # loads delay the frames
             time.sleep(max(0.0, clicks_end - time.monotonic()))
             again = play_round(server, clients)
         assert again.startswith("round 1:"), again  # a new server counts from 1
@@ -363,12 +432,25 @@ def run_connection_cut(setup: Setup, cut_both: bool) -> str:
         time.sleep(2.0)
         for client in (one, two):
             assert "connection lost" not in client.whole_log(), "a short cut was noticed"
+        expect_walking([one, two])
+        expect_seeing_each_other(one, two)
 
         set_cut(True)
         for client in lost:
             client.expect(rf"round {generation}: connection lost, staying", DEAD_CLIENT_S)
             server.expect(rf"^Pilot Away {generation} \d+$", DEAD_CLIENT_S)
-        time.sleep(3.0)
+        time.sleep(COAST_S)  # by now each lost mech has stopped, here and on the server
+        stood_at = {client.name: last_place(client).own for client in lost}
+        if not cut_both:
+            # The one who stayed still hears from the server where the mech stopped.
+            at_server = last_place(one).other
+            assert at_server, "the lost pilot's mech is gone"
+            off = math.dist(at_server, stood_at[two.name])
+            assert off < 10.0, f"the lost mech stopped {off:.0f} m from the server's"
+        time.sleep(2.0)
+        for client in lost:
+            slid = math.dist(last_place(client).own, stood_at[client.name])
+            assert slid < 0.5, f"{client.name} still moves without a connection"
         set_cut(False)
         back_at = time.monotonic()
         for client in lost:
@@ -376,7 +458,13 @@ def run_connection_cut(setup: Setup, cut_both: bool) -> str:
             client.expect(rf"round {generation}: answered loaded$")
             server.expect(rf"^Pilot Returned {generation} \d+$")
         back_after = time.monotonic() - back_at
-        time.sleep(2.0)
+        for client in lost:
+            # A walker covers at most 23 m a second, from where its mech stood.
+            returned_to = math.dist(last_place(client).own, stood_at[client.name])
+            assert returned_to < 40.0, f"{client.name} came back {returned_to:.0f} m away"
+        # The pilot who stayed has long reached the wall at the end of this way.
+        expect_walking(lost)
+        expect_seeing_each_other(one, two)
         for client in (one, two):
             expect_same_arena(client)
         assert find_world_child(server.proc.pid) == world, "the world was replaced"
@@ -393,11 +481,19 @@ def run_killed_client_returns(setup: Setup) -> str:
             generation = begin_load(server)
             finish_load(server, [staying, killed], generation)
             world = find_world_child(server.proc.pid)
+            expect_walking([staying, killed], seconds=6.0)
+            expect_seeing_each_other(staying, killed)
             killed.kill()
+            left_at = last_place(killed).own
         with setup.joining_client("best") as restarted:
             restarted.expect(rf"round {generation}: answered loaded$", JOIN_S + ROUND_S)
             server.expect(rf"^Pilot Returned {generation} \d+$")
-            time.sleep(2.0)
+            restarted.expect(r"soak menus clock ", ROUND_S)
+            # The server's mech walked on for half a second before it stopped.
+            off = math.dist(places_in(restarted.whole_log())[0].own, left_at)
+            assert off < 40.0, f"the restarted client's mech is {off:.0f} m from its old place"
+            expect_walking([restarted])  # the other one may stand at a wall by now
+            expect_seeing_each_other(staying, restarted)
             expect_same_arena(staying)
             expect_same_arena(restarted)
             assert find_world_child(server.proc.pid) == world, "the world was replaced"

@@ -1,0 +1,51 @@
+#include "mech3/dedicated_mech.h"
+
+#include "mech3/mech_control.h"
+#include "mech3/mech_move.h"
+
+namespace mech3 {
+
+void place_dedicated_mech(Mech& mech, const float position[3], float yaw) {
+  // place() puts the mech's node into the world. Outside it, the node's matrix is
+  // made anew in every step without the mech's turn, and the feet then look for
+  // the ground in the wrong places. It also looks for the ground below the given
+  // place, which may be in the middle of a round, so the place is set again.
+  mech.place(position, yaw);
+  mech.set_place(position, yaw);
+  // Dedicated rounds have movement only so far: nothing may hurt a mech yet.
+  mech.invincible = true;
+  mech.in_dedicated_round = true;
+}
+
+void apply_dedicated_controls(Mech& mech, const znet::DedicatedControls& wanted) {
+  using Controls = znet::DedicatedControls;
+  MechControls& controls = *mech.controls;
+  controls.set_throttle(Controls::axis_to_float(wanted.throttle));
+  controls.set_turn(Controls::axis_to_float(wanted.turn));
+  controls.set_jump(Controls::axis_to_float(wanted.jump));
+  controls.jj_strafe = Controls::axis_to_float(wanted.jets_sideways);
+  controls.jj_forward = Controls::axis_to_float(wanted.jets_forward);
+  controls.twist = Controls::torso_to_float(wanted.twist);
+  controls.pitch = Controls::torso_to_float(wanted.pitch);
+  mech.torso->absolute = wanted.torso_is_absolute;
+  mech.torso->centring = static_cast<int32_t>(wanted.centring);
+  // Refused, as in the game, while the mech is too fast to crouch.
+  if (wanted.is_crouched != mech.crouched) mech.crouch(wanted.is_crouched);
+}
+
+znet::DedicatedMechState read_dedicated_state(const Mech& mech) {
+  znet::DedicatedMechState state;
+  state.velocity = {mech.velocity.x, mech.velocity.y, mech.velocity.z};
+  state.push = {mech.push.x, mech.push.z};
+  state.facing_w = mech.orientation[0];
+  state.facing_y = mech.orientation[2];
+  state.torso_yaw = mech.torso->yaw;
+  state.torso_pitch = mech.torso->pitch;
+  state.throttle = mech.controls->throttle;
+  state.turn = mech.controls->turn;
+  state.motion = static_cast<uint8_t>(mech.anim_state);
+  state.is_crouched = mech.crouched;
+  return state;
+}
+
+}  // namespace mech3
