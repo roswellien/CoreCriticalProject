@@ -8,8 +8,6 @@
 #include "mech3/weapon.h"
 #include "physics_flight.h"
 
-#pragma STDC FP_CONTRACT OFF
-
 namespace physics_shots {
 namespace {
 
@@ -330,6 +328,8 @@ void ShotDriver::visit(const WorkKey& key) {
     if (halt_ != Halt::kNone) return;
   }
 
+  // The commits move shootable missiles, and the audit must see them where they were.
+  if (mode_ == Mode::kAudit) read_all();
   stage_ = Stage::kCommitting;
   for (zwep::WeaponDef& def : defs)
     if (def.key && !(def.flags & zwep::kBeam)) commit_shots(def, sample_);

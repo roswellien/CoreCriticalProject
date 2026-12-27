@@ -10,8 +10,6 @@
 #include "crt/msvc_rand.h"
 #include "gamez/zutil/zfix.h"
 
-#pragma STDC FP_CONTRACT OFF
-
 namespace physics_firing_range {
 namespace {
 
@@ -33,35 +31,42 @@ int32_t g_ground_material = zwep::kSoilDefault;
 int32_t g_water_material = zwep::kSoilWater;
 
 // Handles for effects and sounds: only told apart, never followed.
-enum Media : uintptr_t { kImpact = 1, kSplash, kMinimumRange, kShotDown, kImpactSound };
+enum Media : uintptr_t {
+  kImpact = 1,
+  kSplash,
+  kMinimumRange,
+  kShotDown,
+  kImpactSound,
+  kMuzzleFlash
+};
 zwep::Handle media(uintptr_t which, size_t weapon) {
   return reinterpret_cast<zwep::Handle>(which + 16 * (weapon + 1));
 }
 
-// The flight numbers of weapons.zrd (1.2), by table order. Damage and the beams'
-// numbers only have to differ from each other.
+// The flags and flight numbers of weapons.zrd (1.2), in table order. Not from the
+// table: the damage, the beams' speed, and the TAG laser's hold time.
 struct Shipped {
   const char* key;
   uint32_t flags;
   float velocity, acceleration, range, lock_on, turn_rate, turn_suspend_time, proximity;
 };
-constexpr uint32_t kMissile = zwep::kLockOn | zwep::kExpires | zwep::kShowOnRadar;
+constexpr uint32_t kMissile = zwep::kLockOn | zwep::kExpires | zwep::kShowOnRadar | zwep::kCrater;
 constexpr uint32_t kLongMissile = kMissile | zwep::kRangeMinimum;
 constexpr uint32_t kShortMissile = kMissile | zwep::kRandomDeviation;
 constexpr std::array<Shipped, kWeaponCount> kShipped = {{
-    {"Laser_Large", zwep::kBeam | zwep::kTimedDamage, 5, 0, 600, 0, 0, 0, 0},
+    {"Laser_Large", zwep::kBeam, 5, 0, 600, 0, 0, 0, 0},
     {"PPC", 0, 900, 0, 720, 0, 0, 0, 0},
     {"lb10xburst", 0, 400, 0, 520, 0, 0, 0, 0},
     {"LB10XAC", zwep::kDetonateAtRange, 400, 0, 30, 0, 0, 0, 0},
-    {"AC10", zwep::kCrater, 400, 0, 450, 0, 0, 0, 0},
+    {"AC10", 0, 400, 0, 450, 0, 0, 0, 0},
     {"MGUN", 0, 250, 0, 120, 0, 0, 0, 0},
     {"LRM10", kLongMissile, 400, 60, 800, 1, 0.25f, 0.1f, 30},
     {"SRM6", kShortMissile, 400, 40, 360, 1.3f, 0.75f, 0.05f, 30},
-    {"StreakSRM6", kShortMissile, 500, 40, 480, 2.6f, 2, 0.005f, 30},
+    {"StreakSRM6", kMissile, 500, 40, 480, 2.6f, 2, 0.005f, 30},
     {"NARC", zwep::kLockOn | zwep::kExpires, 500, 40, 1000, 1.5f, 1.5f, 0.005f, 0},
     {"LRM_BG", kLongMissile | zwep::kFlyoutHealth, 400, 60, 1340, 1, 0.125f, 0.1f, 30},
-    {"TAG_MISSILE", zwep::kLockOn | zwep::kRandomDeviation | zwep::kShowOnRadar, 400, 60, 2000,
-     0.1f, 1, 0.05f, 30},
+    {"TAG_MISSILE", zwep::kLockOn | zwep::kRandomDeviation | zwep::kShowOnRadar | zwep::kCrater,
+     400, 60, 2000, 0.1f, 1, 0.05f, 30},
     {"TAG", zwep::kBeam | zwep::kDesignate, 5, 0, 600, 0, 0, 0, 0},
 }};
 constexpr float kTagHoldSeconds = 0.5f;
@@ -207,13 +212,19 @@ void FiringRange::make_weapons(size_t extra_weapons) {
     def.type = &types_[index];
     types_[index].def = &def;
   }
+  defs[kBigLrm].range_min[0] = 50;
+  // These two turn their muzzle flash at random: firing them draws a number.
+  for (const Weapon weapon : {kPpc, kMachineGun}) {
+    defs[weapon].fire.flags = 1;
+    defs[weapon].fire.animation = media(kMuzzleFlash, weapon);
+  }
   defs[kLrm].destroy_animation = media(kShotDown, kLrm);
   defs[kTag].detonation_distance_sq = kTagHoldSeconds;
 
   // The game's own burst and air strike, with the driver told what they do.
   types_[kLbx].burst = &defs[kLbxPellet];
-  types_[kLbx].burst_count = 6;
-  types_[kLbx].burst_radius = 20;
+  types_[kLbx].burst_count = 3;
+  types_[kLbx].burst_radius = 6;
   defs[kLbx].callback = [](zwep::WeaponDef* def, const zwep::HitRecord* hit,
                            zwep::Projectile* shot) {
     zwep::WeaponDef& pellets = current().weapon(kLbxPellet);
@@ -427,10 +438,12 @@ zwep::Projectile* FiringRange::fire(Weapon weapon_index, const zwep::Vec3f3& muz
     settings.track_scale[0] = settings.track_scale[1] = 2;
   }
   zwep::WeaponDef& def = weapon(weapon_index);
+  if (is_candidate() && fault_ != Fault::kDrawUnreported) driver_->before_draw();
   const zwep::Projectile* const head_before = def.active;
+  SceneNode* const shooter = options.shooter ? &options.shooter->node : &shooter_;
   const uint32_t* zone = options.zone ? &*options.zone : nullptr;
-  zwep::Projectile* shot = zwep::spawn(&def, &shooter_, zone, &muzzle, &direction,
-                                       &options.shooter_velocity, 0, nullptr);
+  zwep::Projectile* shot =
+      zwep::spawn(&def, shooter, zone, &muzzle, &direction, &options.shooter_velocity, 0, nullptr);
   zwep::set_lock(nullptr, nullptr);
   if (shot && options.is_on_radar) shot->tick = mech3::radar_hostile;
   report_new_shots(def, head_before);
@@ -610,7 +623,10 @@ double FiringRange::clear_space(const zwep::WeaponDef&, const zwep::Projectile& 
     return !shot.static_hits || node.last_moved > static_cast<int32_t>(shot.static_frame);
   };
   for (const Panel& panel : panels_) {
-    if (!is_seen(panel, zone) || !counts(panel.node)) continue;
+    // Not is_seen: a shooter in the middle of its own hit is hidden, but not for long.
+    const bool is_in_sight = panel.is_active && (panel.zone == 0 || panel.zone == zone);
+    if (!is_in_sight || &panel.node == shot.owner || !counts(panel.node)) continue;
+    if (fault_ == Fault::kHiddenLeftOut && !panel.node.can_be_hit) continue;
     if (fault_ == Fault::kWaterLeftOut && panel.surface == Surface::kWater) continue;
     nearest = std::min(nearest, distance(from, nearest_point(panel, from)));
   }

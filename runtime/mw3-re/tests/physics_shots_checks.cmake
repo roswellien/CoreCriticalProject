@@ -7,10 +7,10 @@
 # Records per scenario: what each prints when nothing is lost.
 set(MW3_SHOTS_SCENARIOS
   straight water obstacles obstacles_frames same_sample pellets long_missiles ground
-  ground_no_artemis drift shot_down shootable slots air_strikes beams)
+  ground_no_artemis drift shot_down shootable slots air_strikes beams hidden_shooter return_fire)
 set(MW3_SHOTS_RECORDS
-  670 627 2458 2458 637 1883 1183 609
-  609 1864 1021 2721 489 4396 830)
+  685 627 2643 2643 647 1193 1183 609
+  609 2141 1021 2721 489 4396 564 142 897)
 set(MW3_SHOTS_SPANS 30 300 3000)
 set(MW3_SHOTS_LARGEST_WORK 100)
 
@@ -20,7 +20,7 @@ function(mw3_shots_expected_record_count scenario out_count)
     set(${out_count} 34 PARENT_SCOPE)
   elseif("${scenario}" MATCHES "^shots_work_straight_(30|300|3000)_one_v1$")
     set(${out_count} 73 PARENT_SCOPE)
-  elseif("${scenario}" MATCHES "^shots_work_(lrm|srm)_one_v1$")
+  elseif("${scenario}" MATCHES "^shots_work_(big_lrm|lrm|narc|srm|streak)_one_v1$")
     set(${out_count} 39 PARENT_SCOPE)
   elseif("${scenario}" STREQUAL "shots_work_tag_missile_one_v1")
     set(${out_count} 49 PARENT_SCOPE)
@@ -77,7 +77,7 @@ function(mw3_shots_run scenario children run_root inv_counter_var
 endfunction()
 
 # The hits as "kind:sample:what:x", all in hex. `what` is the weapon for a crater,
-# the node for damage, and for an effect (weapon + 1) * 16 + 1, or + 2 for a splash.
+# the node for damage, and for an effect (weapon + 1) * 16 + 1, or + 2 for a splash, + 6 for a muzzle.
 function(mw3_shots_hits gameplay out_hits)
   set(hits "")
   foreach(record IN LISTS gameplay)
@@ -117,27 +117,29 @@ function(mw3_shots_check scenario gameplay out_error)
     # MGUN flies 8.3 m: 95 m is in its 12th. An AC10 shell flies 13.3 m: 260 m,
     # where the wall has moved from 150 meanwhile, is in its 20th.
     set(expected_hits
-      effect:7:21:43480000 effect:9:21:43820000 effect:c:61:42be0000 crater:14:4:43820000)
+      effect:1:26:0+ effect:1:66:0+ effect:1:26:0+
+      effect:7:21:43480000 effect:9:21:43820000 effect:c:61:42be0000 effect:14:51:43820000)
   elseif("${scenario}" STREQUAL "water")
     # Falling 3 m for each 5 flown, an AC10 shell drops 8 m a sample. From 60 m
     # up it meets the water in its 8th, and in the next the ground 2 m below,
     # since a sample takes one recorded hit; ground 62 m below is in its 16th.
     # An LRM has flown n(n+1)/30 m after n samples: the 100 m are in its 55th.
     set(expected_hits
-      effect:8:52:[0-9a-f]+ effect:8:52:[0-9a-f]+ crater:9:4:[0-9a-f]+ crater:10:4:[0-9a-f]+
-      effect:37:72:[0-9a-f]+ effect:37:72:[0-9a-f]+ effect:38:71:[0-9a-f]+)
+      effect:8:52:[0-9a-f]+ effect:8:52:[0-9a-f]+ effect:9:51:[0-9a-f]+ effect:10:51:[0-9a-f]+
+      effect:37:72:[0-9a-f]+ effect:37:72:[0-9a-f]+ crater:38:6:[0-9a-f]+)
   elseif("${scenario}" STREQUAL "same_sample")
     # In sample 9 the PPC, first in weapon order, hits plate 2 at 265, which puts
     # plate 3 at 118, between the shells' 106.7 and 120. The newer shell hits it,
     # which moves it off before the older shell's turn, and plate 2 to 290 in the
     # way of the second PPC shot, whose 10th sample ends at 300.
     set(expected_hits
-      damage:9:2:43848000 effect:9:21:43848000 damage:9:3:42ec0000 crater:9:4:42ec0000
+      effect:1:26:0+ effect:1:26:0+
+      damage:9:2:43848000 effect:9:21:43848000 damage:9:3:42ec0000 effect:9:51:42ec0000
       damage:a:2:43910000 effect:a:21:43910000)
-    # Until then an SRM alone drew: three numbers in each of 8 samples. The PPC's
-    # effect picks a sound between the two plates' draws.
-    mw3_shots_rand(25 first_draw)
-    mw3_shots_rand(27 second_draw)
+    # Until then the two PPCs' muzzle flashes drew a number each, and an SRM three
+    # in each of 8 samples. The PPC's effect picks a sound between the plates' draws.
+    mw3_shots_rand(27 first_draw)
+    mw3_shots_rand(29 second_draw)
     mw3_sched_summarize("${gameplay}" "random" draws)
     if(NOT "${draws}" MATCHES "^1:handler=${first_draw};1:handler=${second_draw};")
       set(${out_error} "random draws: got '${draws}'" PARENT_SCOPE)
@@ -149,10 +151,10 @@ function(mw3_shots_check scenario gameplay out_error)
     set(newborn "${gameplay}")
     list(FILTER newborn INCLUDE REGEX "^MW3_PAIR_RECORD 1 state shot_[0-9]+ (age|travelled)_f32 ")
     # Not the shell, the SRM and the second shell, which took the first three slots.
-  list(FILTER newborn EXCLUDE REGEX "shot_[123] ")
+    list(FILTER newborn EXCLUDE REGEX "shot_[123] ")
     list(TRANSFORM newborn REPLACE "^.* " "")
     set(expected "")
-    foreach(pellet RANGE 1 6)
+    foreach(pellet RANGE 1 3)
       list(APPEND expected 00000000 3d088889)
     endforeach()
     list(FILTER hits INCLUDE REGEX "^effect:3:41:")
@@ -219,7 +221,8 @@ endfunction()
 
 # A missile's flight is worked out once per sample and looked up in the world only
 # when something could happen.
-function(mw3_shots_check_missile_work reference_work candidate_work out_error)
+# `is_shootable` for LRM_BG, which other shots can hit in any sample.
+function(mw3_shots_check_missile_work reference_work candidate_work is_shootable out_error)
   set(${out_error} "" PARENT_SCOPE)
   mw3_shots_work_count("${reference_work}" queries count original_queries)
   mw3_shots_work_count("${candidate_work}" queries count queries)
@@ -228,7 +231,12 @@ function(mw3_shots_check_missile_work reference_work candidate_work out_error)
   # The original looks in every sample but the last, which ends at the range.
   math(EXPR flight "${original_queries} + 1")
   math(EXPR worked_out "${steps} + ${updates}")
-  if(NOT worked_out EQUAL flight OR updates GREATER 20 OR queries GREATER 20)
+  set(most_updates 20)
+  if(is_shootable)
+    set(most_updates ${flight})
+  endif()
+  if(NOT worked_out EQUAL flight OR updates GREATER most_updates
+      OR queries GREATER most_updates)
     set(${out_error}
       "missile work: ${steps} steps, ${updates} updates, ${queries} queries over ${flight} samples"
       PARENT_SCOPE)
@@ -281,17 +289,22 @@ macro(mw3_shots_run_all)
   endforeach()
   mw3_shots_check_span_work("${shots_reference_work}" straight 3000 err)
   mw3_sched_expect_reject("shots_sweep_every_sample" "^work over 3000 samples:" "${err}")
-  foreach(shots_missile IN ITEMS lrm srm tag_missile)
+  foreach(shots_missile IN ITEMS big_lrm lrm narc srm streak tag_missile)
     mw3_shots_run("work_${shots_missile}" "reference:one;candidate:one"
       "${run_root}" inv_counter err shots_gameplay shots_reference_work shots_candidate_work)
     if("${err}" STREQUAL "")
-      mw3_shots_check_missile_work("${shots_reference_work}" "${shots_candidate_work}" err)
+      set(shots_is_shootable FALSE)
+      if("${shots_missile}" STREQUAL "big_lrm")
+        set(shots_is_shootable TRUE)
+      endif()
+      mw3_shots_check_missile_work("${shots_reference_work}" "${shots_candidate_work}"
+        ${shots_is_shootable} err)
     endif()
     if(NOT "${err}" STREQUAL "")
       mw3_pair_fail("shots ${shots_missile} work: ${err}")
     endif()
   endforeach()
-  mw3_shots_check_missile_work("${shots_reference_work}" "${shots_reference_work}" err)
+  mw3_shots_check_missile_work("${shots_reference_work}" "${shots_reference_work}" FALSE err)
   mw3_sched_expect_reject("shots_look_every_sample" "^missile work:" "${err}")
 
   # 3. Controls: both children wrong in the same way still fail.
@@ -302,7 +315,7 @@ macro(mw3_shots_run_all)
   mw3_sched_expect_reject("shots_swapped_weapons" "^hits:" "${err}")
 
   # A handler draws before the drifting missile has drawn its three.
-  mw3_shots_rand(22 shots_early_draw)
+  mw3_shots_rand(24 shots_early_draw)
   set(shots_bad "${shots_gameplay_same_sample}")
   mw3_pair_find_record_index("${shots_bad}" " random handler " shots_index)
   mw3_pair_replace_at("${shots_bad}" ${shots_index}
@@ -310,7 +323,14 @@ macro(mw3_shots_run_all)
   mw3_shots_check(same_sample "${shots_bad}" err)
   mw3_sched_expect_reject("shots_draw_before_missiles" "^random draws:" "${err}")
 
-  # The shell bursts through the water without a splash.
+  # The missile has drawn for the PPC's sample too, before the PPC's turn in it.
+  mw3_shots_rand(30 shots_late_draw)
+  mw3_pair_replace_at("${shots_bad}" ${shots_index}
+    "MW3_PAIR_RECORD 1 random handler draw_i32 ${shots_late_draw}" shots_bad)
+  mw3_shots_check(same_sample "${shots_bad}" err)
+  mw3_sched_expect_reject("shots_missiles_past_their_turn" "^random draws:" "${err}")
+
+  # The shell goes through the water without a splash.
   set(shots_bad "${shots_gameplay_water}")
   list(TRANSFORM shots_bad REPLACE " effect what_u32 00000052$" " effect what_u32 00000051")
   mw3_shots_check(water "${shots_bad}" err)

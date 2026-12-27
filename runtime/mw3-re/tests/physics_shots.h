@@ -37,8 +37,10 @@ enum class Mode {
 };
 
 // How far from `from` everything is that a query for this shot could return:
-// water included, its shooter left out. May report less room than there is, never
-// more. A shot without a zone sees run_state().tick_zone, the camera's.
+// water included, its own shooter left out. Any other shooter counts even while its
+// intersect flag is off: that lasts only for one of its own shots' checks. May report
+// less room than there is, never more. A shot without a zone sees run_state().tick_zone, the
+// camera's.
 using ClearSpace = std::function<double(const zwep::WeaponDef& def, const zwep::Projectile& shot,
                                         const zwep::Vec3f3& from)>;
 
@@ -66,7 +68,8 @@ class ShotDriver {
 
   // --- Calls for whoever changes the world ---
 
-  // After one or more zwep::spawn calls for a definition that gave a shot.
+  // After one or more zwep::spawn calls for a definition that gave a shot. Call
+  // before_draw() first: some weapons turn their muzzle flash at random.
   void spawned(zwep::WeaponDef& def);
   void before_target_moves(const zwep::Vec3f3* target_at);
   void before_lock_dropped(zwep::Handle entity);
@@ -74,6 +77,7 @@ class ShotDriver {
   void before_draw();
   // Around a change to what a query returns near a place: something moved there,
   // appeared, or was switched on. Leaving a place needs no call for the old one.
+  // `node` is one the queries return: when a mech moves, all its stamped parts count.
   void before_space_changes();
   void space_changed(zwep::Handle node, const zwep::Vec3f3& centre, float radius);
   void camera_zone_changed();

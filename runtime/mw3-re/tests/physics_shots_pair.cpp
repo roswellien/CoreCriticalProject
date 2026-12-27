@@ -1,6 +1,9 @@
 #include "physics_shots_pair.h"
 
+#include <algorithm>
 #include <cmath>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 
@@ -102,6 +105,7 @@ void obstacles(FiringRange& range) {
   Panel& other_zone = wall_at(90, 75);
   other_zone.zone = 2;
   Panel& leaving = wall_at(128, 95);
+  Panel& stepping_aside = wall_at(128, 115);
   range.at(1, kMechList, [&range, &parked] { range.move_panel(parked, 0, 170); });
   // The missiles and the shells pass 120 to 133 m in the same samples.
   range.at(4, kMechList, [&range] {
@@ -112,7 +116,7 @@ void obstacles(FiringRange& range) {
     range.fire(kLrm, beside(82), kAhead, own_zone);
   });
   range.at(54, kMechList, [&range] {
-    for (const float z : {1.0f, 21.0f, 41.0f, 61.0f, 81.0f, 101.0f})
+    for (const float z : {1.0f, 21.0f, 41.0f, 61.0f, 81.0f, 101.0f, 121.0f})
       range.fire(kAc10, beside(z), kAhead);
   });
   range.at(50, kFirstList, [&range] { range.set_camera_zone(2); });
@@ -121,6 +125,8 @@ void obstacles(FiringRange& range) {
   range.at(61, kMechList, [&range, &leaving] { range.move_panel(leaving, 0, 400); });
   range.at(62, kMechList, [&range, &hidden] { range.switch_panel(hidden, true); });
   range.at(63, kMechList, [&range, &arriving] { range.move_panel(arriving, 0, 128); });
+  // In the very sample of the hit.
+  range.at(63, kMechList, [&range, &stepping_aside] { range.move_panel(stepping_aside, 0, 420); });
   range.at(63, kAfterWeapons, [&range, &deleted] { range.switch_panel(deleted, false); });
   range.at(66, kMechList, [&range, &arriving] { range.move_panel(arriving, 0, 450); });
   range.observe_at({9, 53, 57, 62, 63, 65, 80, 110});
@@ -252,7 +258,8 @@ void drifting_missiles(FiringRange& range) {
   Target& near_miss = range.add_target({100, 55, -60});
   range.at(1, kMechList, [&] {
     for (const float z : {0.0f, 2.0f, 4.0f}) range.fire(kSrm, beside(z), kAhead);
-    range.fire(kStreak, beside(-60), kAhead, locked_on(near_miss));
+    range.fire(kSrm, beside(-60), kAhead, locked_on(near_miss));  // near it, no draws
+    range.fire(kStreak, beside(-70), kAhead, locked_on(near_miss));
   });
   range.at(20, kMechList, [&range] {
     for (const float z : {10.0f, 12.0f}) range.fire(kSrm, beside(z), kAhead);
@@ -330,6 +337,49 @@ void shootable_missiles(FiringRange& range) {
     range.at(60, kMechList, [&range, laser] { range.stop_beam(laser); });
   });
   range.observe_at({19, 27, 28, 45, 61, 100});
+}
+
+// A mech in the missile's way fires. Its shot's hit moves something else while the
+// mech is hidden from the queries, which must not make the way look free.
+void shooter_in_the_way(FiringRange& range) {
+  const auto plate_at = [&range](float x, float from_z) -> Panel& {
+    Panel& plate = range.add_wall(x);
+    plate.low[1] = 40, plate.high[1] = 60;
+    plate.low[2] = from_z, plate.high[2] = from_z + 10;
+    plate.takes_damage = true;
+    return plate;
+  };
+  Panel& mech = plate_at(150, -5);
+  Panel& bystander = plate_at(900, 40);
+  Panel& target = plate_at(230, -5);
+  target.when_hit = [&range, &bystander] { range.move_panel(bystander, 0, 100); };
+  range.at(1, kMechList, [&range] { range.fire(kLrm, beside(0), kAhead); });
+  range.at(60, kMechList, [&range, &mech] {
+    FireOptions from_mech;
+    from_mech.shooter = &mech;
+    range.fire(kPpc, {150, 50, 0}, kAhead, from_mech);  // hits in sample 62
+  });
+  range.observe_at({62, 67, 80});  // the LRM reaches the mech in sample 67
+}
+
+// What a shell hits fires back at once: a shell of the same weapon and one of an
+// earlier weapon, which fly from the next sample on, and a missile of a later one.
+void return_fire(FiringRange& range) {
+  Panel& turret = range.add_wall(100);
+  turret.takes_damage = true;
+  bool has_fired = false;
+  turret.when_hit = [&range, has_fired]() mutable {
+    if (has_fired) return;
+    has_fired = true;
+    for (const Weapon weapon : {kPpc, kAc10, kLrm, kSrm})
+      range.fire(weapon, {99, 50, 0}, {-1, 0, 0});
+  };
+  range.at(1, kMechList, [&range] {
+    range.fire(kAc10, beside(0), kAhead);
+    range.fire(kAc10, beside(5), kAhead);
+    range.fire(kSrm, beside(10), kAhead);
+  });
+  range.observe_at({7, 8, 9, 20, 60});
 }
 
 // --- The pool and the beams ---
@@ -424,6 +474,8 @@ const std::map<std::string, Scenario>& scenarios() {
     add("drift", 150, 8, drifting_missiles);
     add("shot_down", 90, 4, shot_down_missiles);
     add("shootable", 100, 16, shootable_missiles);
+    add("hidden_shooter", 80, 4, shooter_in_the_way);
+    add("return_fire", 60, 8, return_fire);
     add("slots", 32, 3, reused_slots);
     add("air_strikes", 420, 16, air_strikes);
     add("beams", 80, 4, beams_beside_shots);
@@ -437,7 +489,8 @@ const std::map<std::string, Scenario>& scenarios() {
       });
     }
     const std::pair<const char*, Weapon> missiles[] = {
-        {"work_lrm", kLrm}, {"work_srm", kSrm}, {"work_tag_missile", kTagMissile}};
+        {"work_lrm", kLrm},   {"work_srm", kSrm},        {"work_streak", kStreak},
+        {"work_narc", kNarc}, {"work_big_lrm", kBigLrm}, {"work_tag_missile", kTagMissile}};
     for (const auto& [name, weapon] : missiles)
       made[name] = work(300, [weapon = weapon](FiringRange& range) {
         range.at(1, kMechList, [&range, weapon] { range.fire(weapon, kMuzzle, kAhead); });

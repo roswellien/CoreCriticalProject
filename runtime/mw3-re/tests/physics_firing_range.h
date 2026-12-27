@@ -37,6 +37,7 @@ enum class Fault {
   kRadarReadUnreported,
   kShotDownUnreported,
   kWaterLeftOut,     // the clear space ignores water
+  kHiddenLeftOut,    // it ignores a shooter hidden for its own shot's hit
   kOneSampleTooFar,  // the clear space is one sample's flight too large
 };
 
@@ -93,6 +94,7 @@ struct Target {
 };
 
 struct FireOptions {
+  Panel* shooter = nullptr;  // null: one no query ever returns
   Target* target = nullptr;
   bool has_fcs = false;
   bool is_on_radar = false;

@@ -12,8 +12,6 @@
 // #1155: skipping samples must give the floats the original's sample-by-sample
 // sums give, and a movement bound must never be too small.
 
-#pragma STDC FP_CONTRACT OFF
-
 namespace {
 
 constexpr float kDt = static_cast<float>(1.0 / 30.0);
@@ -80,6 +78,10 @@ TEST(physics_flight_jump_settles_rounding_ties) {
       expect_same_as_loop(start, halves * spacing, kLongestSpan);
       expect_same_as_loop(start, -halves * spacing, kLongestSpan);
     }
+  // These start on the finer spacing below 4096: the tie is only settled by the
+  // second sum after it, so two sums are not enough to know the step.
+  expect_same_as_loop(0x1.fffffep+11f, 0x1.8p-11f, 100);
+  expect_same_as_loop(0x1.fffffap+11f, 0x1.4p-10f, 100);
 }
 
 TEST(physics_flight_jump_crosses_zero_and_powers_of_two) {

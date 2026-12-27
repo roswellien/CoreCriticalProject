@@ -101,6 +101,7 @@ TEST(physics_shots_catch_unreported_changes) {
       {Fault::kRadarReadUnreported, "shot_down", Halt::kNone},
       {Fault::kShotDownUnreported, "shot_down", Halt::kNone},
       {Fault::kWaterLeftOut, "water", Halt::kNone},
+      {Fault::kHiddenLeftOut, "hidden_shooter", Halt::kNone},
       {Fault::kOneSampleTooFar, "obstacles", Halt::kNone},
   };
   for (const Case& wrong : cases) {
@@ -117,12 +118,13 @@ TEST(physics_shots_catch_unreported_changes) {
 }
 
 // The audit is what would show a movement bound that lets a shot sleep through
-// something, so it must notice the two wrong clear spaces.
+// something, so it must notice the wrong clear spaces.
 TEST(physics_shots_audit_finds_a_wake_that_comes_too_late) {
   const auto audit = [](const char* scenario, Fault fault) {
     return run(scenario, Role::kAuditedCandidate, Admission::kAllAtOnce, fault).outcome.halt;
   };
   EXPECT(audit("water", Fault::kWaterLeftOut) == Halt::kMissedEvent);
+  EXPECT(audit("hidden_shooter", Fault::kHiddenLeftOut) == Halt::kMissedEvent);
   EXPECT(audit("obstacles", Fault::kOneSampleTooFar) == Halt::kMissedEvent);
 }
 
@@ -180,16 +182,19 @@ TEST(physics_shots_work_follows_events_not_time) {
     // The shooting, the shot's wake at its range, and the observation.
     EXPECT(straight.queue.queue_inserts == 3);
   }
-  for (const char* missile : {"work_lrm", "work_srm", "work_tag_missile"}) {
+  for (const std::string missile :
+       {"work_lrm", "work_srm", "work_streak", "work_narc", "work_big_lrm", "work_tag_missile"}) {
     const Outcome original = run(missile, Role::kReference, Admission::kOneByOne).outcome;
     const Outcome demanded = candidate(missile);
     const uint32_t samples_worked_out = demanded.work.skipped_steps + demanded.work.shot_updates;
     // The original checks for collisions once in every sample but the last,
     // where the missile reaches its range first.
     EXPECT(samples_worked_out == original.segment_queries + 1);
-    EXPECT(demanded.work.shot_updates < 20);
-    EXPECT(demanded.segment_queries < 20);
-    std::printf("  %s: %u samples, %u collision checks for the original's %u\n", missile,
+    // Others can hit LRM_BG, so it is in the world in every sample.
+    const uint32_t most_updates = missile == "work_big_lrm" ? samples_worked_out : 20;
+    EXPECT(demanded.work.shot_updates <= most_updates);
+    EXPECT(demanded.segment_queries <= most_updates);
+    std::printf("  %s: %u samples, %u collision checks for the original's %u\n", missile.c_str(),
                 samples_worked_out, demanded.segment_queries, original.segment_queries);
   }
 }

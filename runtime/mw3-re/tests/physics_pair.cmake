@@ -965,4 +965,4 @@ mw3_sched_run_all()
 mw3_shots_run_all()
 
 mw3_pair_cleanup("${run_root}" "${scratch_base}")
-message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases + 3 scheduler orders + 6 scheduler work cases + 15 weapon scenarios + 9 weapon work cases); 18 negative and ${sched_controls} scheduler and weapon controls rejected")
+message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases + 3 scheduler orders + 6 scheduler work cases + 17 weapon scenarios + 12 weapon work cases); 18 negative and ${sched_controls} scheduler and weapon controls rejected")

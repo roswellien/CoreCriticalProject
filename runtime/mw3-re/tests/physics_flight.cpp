@@ -3,9 +3,6 @@
 #include <algorithm>
 #include <cmath>
 
-// Folding a multiply and an add into one would round differently from the game.
-#pragma STDC FP_CONTRACT OFF
-
 namespace physics_flight {
 namespace {
 
