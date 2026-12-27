@@ -12,7 +12,7 @@ void place_dedicated_mech(Mech& mech, const float position[3], float yaw) {
   // place, which may be in the middle of a round, so the place is set again.
   mech.place(position, yaw);
   mech.set_place(position, yaw);
-  // Dedicated rounds have movement only so far: nothing may hurt a mech yet.
+  // Only the server's world decides what hurts a mech, and switches this off there.
   mech.invincible = true;
   mech.in_dedicated_round = true;
 }

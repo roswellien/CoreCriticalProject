@@ -28,6 +28,7 @@
 #include "mech3/pilot.h"
 #include "platform/platform.h"
 #include "platform/silent_sound.h"
+#include "server/round_world_weapons.h"
 
 namespace mw3server::detail {
 
@@ -447,6 +448,7 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
                           : "post-spawn dedicated world invariants failed");
   }
 
+  detail::begin_weapons({impl_->pilots[0].mech, impl_->pilots[1].mech});
   impl_->steps_done = 0;
   impl_->clock_at_load = ztimer::state().total_scaled;
   impl_->loaded = true;
@@ -461,6 +463,7 @@ void RoundWorld::unload() {
     impl_->load_state_entered = false;
   }
 
+  if (impl_->loaded) detail::end_weapons();
   if (impl_->game_started) {
     mech3::missions().cleanup(true);
   }
@@ -539,6 +542,7 @@ void RoundWorld::step(
   if (!is_loaded()) return;
   for (size_t i = 0; i < controls.size(); ++i) {
     detail::apply_controls(impl_->pilots[i].mech, controls[i]);
+    detail::apply_weapon_controls(i, controls[i]);
   }
 
   ++impl_->steps_done;
@@ -555,7 +559,12 @@ void RoundWorld::step(
   impl_->engine->lists_update();
   // Mechs keep a distance to those that their sensors have found near them.
   impl_->engine->sensors_update();
+  // From Missions::update, which is otherwise about objectives and voices. The mechs
+  // time their shutdowns, warnings and missile volleys by it.
+  mech3::missions().time = static_cast<float>(seconds);
+  mech3::mech_set_game_time(mech3::missions().time);
   zcls::interp::settle_world_caches();
+  detail::finish_weapon_step();
 }
 
 znet::DedicatedWorldState RoundWorld::state() const {
@@ -567,12 +576,19 @@ znet::DedicatedWorldState RoundWorld::state() const {
     state.mechs[i] = detail::read_mech_state(*pilot.mech);
     state.mechs[i].pilot_id = pilot.pilot_id;
     mech3::mech_world_position(pilot.mech, state.mechs[i].position.data());
+    detail::read_weapons_and_damage(i, &state.mechs[i], &state.cockpits[i]);
   }
   return state;
 }
 
 void RoundWorld::set_pilot(size_t place, uint32_t pilot_id) {
-  if (is_loaded() && place < impl_->pilots.size()) impl_->pilots[place].pilot_id = pilot_id;
+  if (!is_loaded() || place >= impl_->pilots.size()) return;
+  impl_->pilots[place].pilot_id = pilot_id;
+  detail::forget_pilot_presses(place);
+}
+
+const std::vector<znet::DedicatedCrater>& RoundWorld::craters() const {
+  return detail::craters_made();
 }
 
 const std::string& RoundWorld::last_error() const { return impl_->last_error; }

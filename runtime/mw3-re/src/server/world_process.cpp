@@ -160,7 +160,7 @@ WorldProcessState WorldProcess::poll() {
       finish_reaped_child();
       clear_ready_state();
       state_ = WorldProcessState::kFailed;
-    } else if (!send_waiting_orders() || !read_states()) {
+    } else if (!send_waiting_orders() || !read_reports()) {
       clear_ready_state();
       state_ = WorldProcessState::kFailed;
       begin_child_teardown();
@@ -333,8 +333,9 @@ void WorldProcess::clear_ready_state() {
   ready_reply_ = WorldReadyReply{};
   has_ready_reply_ = false;
   waiting_orders_.clear();
-  unread_state_.clear();
+  unread_report_.clear();
   has_new_state_ = false;
+  craters_.clear();
 }
 
 void WorldProcess::start_steps(const std::array<uint32_t, 2>& pilot_ids) {
@@ -350,7 +351,7 @@ void WorldProcess::set_pilot(uint8_t place, uint32_t pilot_id) {
 
 void WorldProcess::send_controls(uint8_t place, uint32_t step,
                                  const znet::DedicatedControls& controls) {
-  // More than a second of both pilots' controls. Later ones replace them.
+  // Some three seconds of both pilots' controls. Later ones replace them.
   constexpr size_t kMaxWaitingBytes = 8192;
   const bool is_stuck = waiting_orders_.size() >= kMaxWaitingBytes;
   if (state_ != WorldProcessState::kReady || is_stuck) return;
@@ -381,13 +382,13 @@ bool WorldProcess::send_waiting_orders() {
   return true;
 }
 
-// Takes what the world has sent and keeps the newest state. False if the pipe
-// is closed or broken, or holds anything but states.
-bool WorldProcess::read_states() {
+// Takes what the world has sent and keeps the newest state and every crater.
+// False if the pipe is closed or broken, or holds anything but reports in order.
+bool WorldProcess::read_reports() {
   // More than a pipe holds after a long pause of this server, but bounded.
   constexpr int kMaxReads = 128;
   for (int i = 0; i < kMaxReads; ++i) {
-    uint8_t buffer[kWorldStateFrameBytes * 8];
+    uint8_t buffer[kWorldReportFrameBytes * 8];
     size_t bytes_read = 0;
     bool is_closed = false;
     if (!detail::read_child_reply_nonblocking(child_.get(), buffer, sizeof(buffer), &bytes_read,
@@ -397,17 +398,23 @@ bool WorldProcess::read_states() {
     if (is_closed) return false;
     if (bytes_read == 0) return true;
 
-    unread_state_.insert(unread_state_.end(), buffer, buffer + bytes_read);
+    unread_report_.insert(unread_report_.end(), buffer, buffer + bytes_read);
     size_t used = 0;
-    for (; unread_state_.size() - used >= kWorldStateFrameBytes; used += kWorldStateFrameBytes) {
-      if (!decode_world_state(unread_state_.data() + used, kWorldStateFrameBytes,
-                              &newest_state_)) {
+    for (; unread_report_.size() - used >= kWorldReportFrameBytes; used += kWorldReportFrameBytes) {
+      WorldReport report;
+      if (!decode_world_report(unread_report_.data() + used, kWorldReportFrameBytes, &report)) {
         return false;
       }
+      newest_state_ = report.state;
       has_new_state_ = true;
+      if (report.crater_number == 0) continue;
+      const bool is_next = report.crater_number == craters_.size() + 1 &&
+                           craters_.size() < znet::kDedicatedMaxCraters;
+      if (!is_next) return false;
+      craters_.push_back(report.crater);
     }
-    unread_state_.erase(unread_state_.begin(),
-                        unread_state_.begin() + static_cast<std::ptrdiff_t>(used));
+    unread_report_.erase(unread_report_.begin(),
+                        unread_report_.begin() + static_cast<std::ptrdiff_t>(used));
   }
   return true;
 }

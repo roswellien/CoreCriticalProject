@@ -66,7 +66,15 @@ SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spaw
 }
 
 void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted) {
-  mech3::apply_dedicated_controls(*mech, wanted);
+  if (!mech->is_powered_down()) {
+    mech3::apply_dedicated_controls(*mech, wanted);
+    return;
+  }
+  // The game ignores a player's controls while the mech is shut down. A changed
+  // client could still send them.
+  znet::DedicatedControls at_rest;
+  at_rest.is_crouched = mech->crouched;
+  mech3::apply_dedicated_controls(*mech, at_rest);
 }
 
 znet::DedicatedMechState read_mech_state(const mech3::Mech& mech) {

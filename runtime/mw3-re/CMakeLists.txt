@@ -551,6 +551,7 @@ if(NOT EMSCRIPTEN)
       src/server/control_queue.cpp
       src/server/round_world.cpp
       src/server/round_world_mech.cpp
+      src/server/round_world_weapons.cpp
       src/server/world_loop.cpp)
     target_include_directories(mw3world_core PUBLIC src)
     target_link_libraries(mw3world_core PUBLIC mw3core)
@@ -1072,6 +1073,7 @@ if(NOT EMSCRIPTEN)
       tests/test_control_queue.cpp
       tests/test_dedicated_compare.cpp
       tests/test_round_world.cpp
+      tests/test_round_duels.cpp
       tests/test_world_process.cpp)
     target_link_libraries(mw3tests PRIVATE mw3world_core mw3world_supervisor)
     add_dependencies(mw3tests mw3world)

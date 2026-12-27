@@ -13,7 +13,7 @@
 namespace mw3server {
 
 // Runs a loaded world at its own pace of 30 steps a second: takes orders from
-// mw3server on one pipe and sends a state after each step on the other. Neither
+// mw3server on one pipe and sends a report after each step on the other. Neither
 // pipe ever blocks it.
 class WorldLoop {
  public:
@@ -37,7 +37,7 @@ class WorldLoop {
   PipeResult take_orders();
   bool obey(const WorldOrder& order);
   void step();
-  PipeResult send_state();
+  PipeResult send_report();
 
   RoundWorld* world_;
   int orders_fd_;
@@ -45,7 +45,8 @@ class WorldLoop {
   bool is_started_ = false;
   std::array<ControlQueue, znet::kDedicatedPlaces> queues_;
   std::vector<uint8_t> unread_order_;    // the beginning of a frame that is still coming
-  std::vector<uint8_t> unsent_state_;    // the rest of a frame that the pipe took only partly
+  std::vector<uint8_t> unsent_report_;   // the rest of a frame that the pipe took only partly
+  uint32_t craters_sent_ = 0;
 };
 
 }  // namespace mw3server

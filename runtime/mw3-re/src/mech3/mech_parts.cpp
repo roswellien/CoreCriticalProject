@@ -634,7 +634,9 @@ int Leg::take_hit(WeaponDef* def, Collision* coll, float damage, Vec3* impulse) 
   if (!m) return r;
   // Mech vtable +0x5c (0x0040bae0) is 0 for every mech.
   if (m->limp == 0 || m->limp == 1) return r;
-  const float p = m == world().mission_player ? 0.35f : 1.0f;
+  // Ours (#1151): a dedicated round has only players' mechs.
+  const bool is_players = m == world().mission_player || m->in_dedicated_round;
+  const float p = is_players ? 0.35f : 1.0f;
   const float k = p - -1.0f;  // 0x005c27b4
   const float h = internal;
   const float chance = (h * h + -k * h) + p;

@@ -71,7 +71,7 @@ bool WorldLoop::run(const volatile std::sig_atomic_t* stop_requested) {
 
     if (is_started_) {
       step();
-      const PipeResult sent = send_state();
+      const PipeResult sent = send_report();
       // Closed means that mw3server is gone. The orders pipe says so too.
       if (sent != PipeResult::kOk) return sent == PipeResult::kClosed;
     }
@@ -133,26 +133,38 @@ void WorldLoop::step() {
   world_->step(controls);
 }
 
-// If mw3server is not reading, the states that do not fit are left out: only
-// the newest one matters, and the next step makes another.
-WorldLoop::PipeResult WorldLoop::send_state() {
-  if (unsent_state_.empty()) {
-    znet::DedicatedWorldState state = world_->state();
-    for (size_t i = 0; i < state.mechs.size(); ++i) {
-      state.mechs[i].controls_step = queues_[i].current_step();
+// If mw3server is not reading, the reports that do not fit are left out: only
+// the newest state matters, and the next step makes another. A crater that was
+// left out with its report goes into the next one.
+WorldLoop::PipeResult WorldLoop::send_report() {
+  const bool is_new_report = unsent_report_.empty();
+  bool has_crater = false;
+  if (is_new_report) {
+    WorldReport report;
+    report.state = world_->state();
+    for (size_t i = 0; i < report.state.mechs.size(); ++i) {
+      report.state.mechs[i].controls_step = queues_[i].current_step();
     }
-    unsent_state_ = encode_world_state(state);
+    const std::vector<znet::DedicatedCrater>& craters = world_->craters();
+    has_crater = craters_sent_ < craters.size();
+    if (has_crater) {
+      report.crater = craters[craters_sent_];
+      report.crater_number = craters_sent_ + 1;
+    }
+    unsent_report_ = encode_world_report(report);
   }
   size_t bytes_written = 0;
   const PipeResult result =
-      write_available(unsent_state_.data(), unsent_state_.size(), &bytes_written);
-  const bool was_left_out = bytes_written == 0;
-  if (was_left_out && unsent_state_.size() == kWorldStateFrameBytes) {
-    unsent_state_.clear();
-  } else {
-    unsent_state_.erase(unsent_state_.begin(),
-                        unsent_state_.begin() + static_cast<std::ptrdiff_t>(bytes_written));
+      write_available(unsent_report_.data(), unsent_report_.size(), &bytes_written);
+  const bool was_left_out = is_new_report && bytes_written == 0;
+  if (was_left_out) {
+    unsent_report_.clear();
+    return result;
   }
+  // What the pipe has begun to take, it will get whole.
+  if (has_crater) ++craters_sent_;
+  unsent_report_.erase(unsent_report_.begin(),
+                       unsent_report_.begin() + static_cast<std::ptrdiff_t>(bytes_written));
   return result;
 }
 

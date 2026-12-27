@@ -143,6 +143,8 @@ class WorldProcess {
   void flush_orders();
   // The newest state of the world, once. False if there is none since the last.
   bool take_state(znet::DedicatedWorldState* out);
+  // All craters of the round so far, in order.
+  const std::vector<znet::DedicatedCrater>& craters() const { return craters_; }
 
   // Bounded synchronous teardown for server shutdown and RAII destruction.
   // Closes stdin, waits up to the cancel grace period, force-terminates on
@@ -171,7 +173,7 @@ class WorldProcess {
   void remove_owned_scratch();
   void clear_ready_state();
   bool send_waiting_orders();
-  bool read_states();
+  bool read_reports();
 
   std::unique_ptr<detail::WorldStarter> starter_;
   WorldProcessState state_ = WorldProcessState::kIdle;
@@ -182,8 +184,9 @@ class WorldProcess {
   WorldReadyReply ready_reply_;
   bool has_ready_reply_ = false;
   std::vector<uint8_t> waiting_orders_;  // what the pipe has not taken yet
-  std::vector<uint8_t> unread_state_;    // the beginning of a frame that is still coming
+  std::vector<uint8_t> unread_report_;   // the beginning of a frame that is still coming
   znet::DedicatedWorldState newest_state_;
+  std::vector<znet::DedicatedCrater> craters_;
   bool has_new_state_ = false;
   bool start_failed_ = false;
   bool stop_deadline_set_ = false;

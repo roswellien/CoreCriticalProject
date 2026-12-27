@@ -932,7 +932,7 @@ void WeaponManager::destroy_all() {
 // Mech3.exe 1.2 @ 0x004b2da0. In the side views, or in free look with the
 // torso turned more than 35 degrees from the view, only one arm's weapons fire.
 bool WeaponManager::arm_restriction() {
-  int32_t side = -1;
+  int32_t side = dedicated_arm_side;
   if (is_player(owner)) {
     Handle v = g_calls.view ? g_calls.view() : nullptr;
     if (v) {
