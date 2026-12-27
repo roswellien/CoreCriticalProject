@@ -968,6 +968,8 @@ add_executable(mw3tests
   tests/test_fixed_step.cpp
   tests/test_physics_scheduler.cpp
   tests/physics_scheduler.cpp
+  tests/test_physics_flight.cpp
+  tests/physics_flight.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
   tests/test_fixed_clock.cpp
