@@ -358,6 +358,10 @@ void WorldProcess::send_controls(uint8_t place, uint32_t step,
                      &waiting_orders_);
 }
 
+void WorldProcess::flush_orders() {
+  if (state_ == WorldProcessState::kReady) send_waiting_orders();
+}
+
 bool WorldProcess::take_state(znet::DedicatedWorldState* out) {
   if (!has_new_state_) return false;
   *out = newest_state_;

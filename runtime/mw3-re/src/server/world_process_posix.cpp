@@ -263,6 +263,12 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
   if (!set_nonblocking(stdin_write.get()) || !set_nonblocking(stdout_read.get())) {
     return nullptr;
   }
+#if defined(F_SETPIPE_SZ)
+  // As small as on Windows: only the world's newest state is of use, and the
+  // default holds 17 seconds of old ones. A refusal does no harm.
+  constexpr int kStatePipeBytes = 8192;
+  ::fcntl(stdout_read.get(), F_SETPIPE_SZ, kStatePipeBytes);
+#endif
 
   // Prepare strings and argv before fork() so the child performs only
   // async-signal-safe operations between fork() and execv().

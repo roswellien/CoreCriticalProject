@@ -22,7 +22,7 @@ enum class TorsoCentring : uint8_t { kNone = 0, kTorso = 1, kLegs = 2 };
 
 // One step of a pilot's controls: the values that MechControls hands to the
 // mech. Whole numbers, so that the server and the client's own copy of the mech
-// calculate with exactly the same values, and nothing invalid can be sent.
+// calculate with exactly the same values, and no NaN can be sent.
 struct DedicatedControls {
   static constexpr int16_t kFull = 32767;           // 1.0 on the axes below
   static constexpr float kTorsoUnitsPerOne = 4096;  // the torso's go beyond 1.0 (a fast mouse)
@@ -40,6 +40,8 @@ struct DedicatedControls {
   TorsoCentring centring = TorsoCentring::kNone;
 
   static int16_t axis_from(float value) { return whole_from(value * kFull); }
+  // The game's own jump input can be negative, which means the same as none.
+  static int16_t jump_from(float value) { return std::max<int16_t>(0, axis_from(value)); }
   static float axis_to_float(int16_t value) { return static_cast<float>(value) / kFull; }
   static int16_t torso_from(float value) { return whole_from(value * kTorsoUnitsPerOne); }
   static float torso_to_float(int16_t value) {

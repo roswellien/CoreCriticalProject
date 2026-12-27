@@ -568,6 +568,17 @@ def test_movement(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path
                 assert honest > 30 and 0.8 < hurried / honest < 1.2, (honest, hurried)
                 assert mechs[id1].controls_step > 100
 
+                # A flood of steps does not keep the other pilot's from the world.
+                p2.send("hurry 200")
+                p1.send("drive 0 0")
+                stopped_by_pilot = time.monotonic() + STOP_LIMIT_S
+                while read_state(p1)[1][id1].distance_to(mechs[id1]) > STILL_UNITS:
+                    assert time.monotonic() < stopped_by_pilot, "the flood keeps the other mech walking"
+                    mechs = read_state(p1)[1]
+                    time.sleep(1.0)
+                assert read_state(p1)[1][id1].controls_step > 0
+                p2.send("hurry 1")
+
                 # A crashed game's mech stops, long before the server gives the connection up.
                 # The other one walks on and turns.
                 p2.send("crash")

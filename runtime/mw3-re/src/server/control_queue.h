@@ -25,8 +25,8 @@ class ControlQueue {
   // Farther ahead or behind than this, the numbers start again at the newest.
   static constexpr int64_t kMaxStepsAhead = 10;
   static constexpr int64_t kMaxStepsBehind = 5;
-  // How long the queue must hold more than it needs before it skips a step.
-  static constexpr int kTrimWindowSteps = 30;
+  // How long the queue watches its distance before it changes it by one step.
+  static constexpr int kDistanceWindowSteps = 30;
 
   // Another pilot, or the same one on a new connection: its numbers start again.
   // The mech stops.
@@ -45,7 +45,7 @@ class ControlQueue {
  private:
   void start_at(int64_t newest);
   void stop();
-  void skip_a_step_if_too_far_behind();
+  void adjust_distance();
 
   std::map<int64_t, znet::DedicatedControls> waiting_;  // all after position_
   znet::DedicatedControls current_;
@@ -54,7 +54,9 @@ class ControlQueue {
   int64_t newest_ = 0;
   int64_t applied_ = 0;  // the step that current_ came from
   int steps_without_news_ = 0;
-  int64_t least_ahead_ = 0;  // the smallest lead within the present window
+  // How far the newest controls were ahead of the world within this window
+  int64_t least_ahead_ = 0;
+  int64_t most_ahead_ = 0;
   int window_steps_ = 0;
 };
 

@@ -112,9 +112,9 @@ class DedicatedSession {
   // take it.
   bool begin_round_load(const znet::DedicatedRoundLoad& load);
   // Consumes the one result a peer owes for exactly this generation.
-  bool accept_load_result(void* peer, uint64_t generation);
+  bool accept_load_result(void* peer, uint64_t generation, bool has_loaded);
   // Whether this peer has a place in the running round of this generation and
-  // has answered its load, so that it may steer its mech.
+  // has loaded it, so that it may steer its mech.
   bool may_steer(const void* peer, uint64_t generation) const;
   // The connected peers that were sent this generation's load.
   std::vector<void*> round_peers(uint64_t generation) const;
@@ -155,6 +155,7 @@ class DedicatedSession {
     uint8_t match_protocol = 0;
     uint64_t round_generation = 0;  // the last load sent to this peer
     bool load_result_owed = false;
+    bool has_loaded_round = false;  // its answer to that load
     znet::DedicatedReturnKey return_key = {};  // as claimed; may be worthless
   };
 

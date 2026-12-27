@@ -2,6 +2,9 @@
 
 #include <array>
 #include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 #include "server/control_queue.h"
 #include "server/round_world.h"

@@ -138,6 +138,9 @@ class WorldProcess {
   // One numbered step of the place's pilot. Of several that arrived together,
   // the newest must come first. Dropped if the world has stopped reading.
   void send_controls(uint8_t place, uint32_t step, const znet::DedicatedControls& controls);
+  // Hands the waiting orders to the world now. poll() does it as well, and
+  // notices a broken pipe.
+  void flush_orders();
   // The newest state of the world, once. False if there is none since the last.
   bool take_state(znet::DedicatedWorldState* out);
 

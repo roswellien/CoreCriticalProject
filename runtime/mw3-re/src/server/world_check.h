@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "gamez/znetwork/znet_session.h"
+#include "server/control_limiter.h"
 #include "server/round_host.h"
 #include "server/world_process.h"
 
@@ -126,6 +127,7 @@ class WorldCheckSupervisor {
   PipeCommandReader command_reader_;
   std::array<uint32_t, 2> world_pilots_ = {};  // the ids the child was started with
   std::array<uint32_t, 2> place_pilots_ = {};  // whose places, and mechs, they are now
+  std::array<ControlLimiter, 2> control_limiters_;  // of the places
   uint64_t announced_generation_ = 0;  // the last round reported active
   bool awaiting_idle_ = false;
   bool draining_burst_ = false;

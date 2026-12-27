@@ -2677,5 +2677,37 @@ TEST(net_enet_dedicated_host_ignores_bad_controls) {
   int waiting = 0;
   znet::DedicatedPilotControls message;
   while (server.t->receive_controls(&message)) ++waiting;
-  EXPECT(waiting > 0 && waiting <= 64);
+  EXPECT(waiting > 0 && waiting <= 32);
+}
+
+TEST(net_enet_dedicated_flood_leaves_room_for_the_other_pilot) {
+  ActiveRound round;
+  round.activate();
+  round.b->t->send_controls(throttle_of(7));
+  for (int i = 0; i < 200; ++i) round.a->t->send_controls(throttle_of(i));
+  round.settle();
+  bool has_other_pilots = false;
+  znet::DedicatedPilotControls message;
+  while (round.server.t->receive_controls(&message)) {
+    has_other_pilots = has_other_pilots || message.pilot_id == round.id_b;
+  }
+  EXPECT(has_other_pilots);
+}
+
+TEST(net_enet_dedicated_pilot_that_failed_to_load_gets_no_states) {
+  ActiveRound round;
+  round.load(round.a.get());
+  EXPECT(round.b->t->send_load_result(ActiveRound::kGeneration, LoadOutcome::kLoadFailed));
+  znet::DedicatedLoadResult result;
+  EXPECT(round.run([&] { return round.server.t->receive_load_result(&result); }));
+  round.server.t->send_round_active(ActiveRound::kGeneration);
+  round.server.t->send_world_state(ActiveRound::kGeneration, world_state(3));
+  EXPECT(round.run([&] {
+    return ActiveRound::is_in(round.a.get(), RoundPhase::kActive);
+  }));
+  round.server.t->send_world_state(ActiveRound::kGeneration, world_state(4));
+  round.settle();
+  znet::DedicatedWorldState state;
+  EXPECT(round.a->t->receive_world_state(&state) && state.step == 4);
+  EXPECT(!round.b->t->receive_world_state(&state));
 }

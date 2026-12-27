@@ -245,7 +245,7 @@ class ScriptedPilot {
     is_driving_ = true;
   }
   // A cheater's game: this many steps in the time of one.
-  void hurry(int factor) { steps_at_once_ = std::clamp(factor, 1, 10); }
+  void hurry(int factor) { steps_at_once_ = std::clamp(factor, 1, 1000); }
   // Sends nothing more, on a connection that still works.
   void let_go() { is_driving_ = false; }
 

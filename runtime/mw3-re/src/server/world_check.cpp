@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <ostream>
 #include <string>
@@ -347,6 +348,7 @@ void WorldCheckSupervisor::renew_place(uint32_t previous_pilot_id, uint32_t pilo
   for (uint8_t place = 0; place < place_pilots_.size(); ++place) {
     if (place_pilots_[place] != previous_pilot_id) continue;
     place_pilots_[place] = pilot_id;
+    control_limiters_[place].reset();
     // A world that does not step yet is told of both pilots when it starts.
     if (is_world_stepping()) world_process_.set_pilot(place, pilot_id);
     return;
@@ -449,6 +451,9 @@ void WorldCheckSupervisor::announce_active_round(sdlfe::EnetTransport& transport
 }
 
 void WorldCheckSupervisor::pass_controls_to_world(sdlfe::EnetTransport& transport) {
+  using Seconds = std::chrono::duration<double>;
+  const auto since_start = std::chrono::steady_clock::now().time_since_epoch();
+  const double now = std::chrono::duration_cast<Seconds>(since_start).count();
   znet::DedicatedPilotControls message;
   while (transport.receive_controls(&message)) {
     const bool is_current =
@@ -456,11 +461,14 @@ void WorldCheckSupervisor::pass_controls_to_world(sdlfe::EnetTransport& transpor
     const auto pilot = std::find(place_pilots_.begin(), place_pilots_.end(), message.pilot_id);
     if (!is_current || pilot == place_pilots_.end()) continue;
     const auto place = static_cast<uint8_t>(pilot - place_pilots_.begin());
-    for (size_t i = 0; i < message.count; ++i) {
+    const size_t passed_on =
+        control_limiters_[place].count_to_pass_on(message.newest_step, message.count, now);
+    for (size_t i = 0; i < passed_on; ++i) {
       world_process_.send_controls(place, message.newest_step - static_cast<uint32_t>(i),
                                    message.steps[i]);
     }
   }
+  world_process_.flush_orders();
 }
 
 void WorldCheckSupervisor::send_world_state(sdlfe::EnetTransport& transport) {
@@ -559,6 +567,7 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
 
   world_pilots_ = pilots;
   place_pilots_ = pilots;
+  for (ControlLimiter& limiter : control_limiters_) limiter.reset();
   awaiting_idle_ = true;
   emit_line(out, "World Loading " + std::to_string(generation) + " " + std::to_string(pilots[0]) +
                      " " + std::to_string(pilots[1]));

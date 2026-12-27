@@ -1,10 +1,12 @@
 #include "server/control_queue.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <vector>
 
 #include "check.h"
+#include "server/control_limiter.h"
 #include "server/world_protocol.h"
 
 using mw3server::ControlQueue;
@@ -74,7 +76,10 @@ TEST(control_queue_gives_a_flood_no_extra_steps) {
   // the numbers of the steps that are used stay close to the newest.
   uint32_t step = 10;
   for (int i = 0; i < 100; ++i) {
-    for (int k = 0; k < 10; ++k) ++step, queue.add(step, controls_of(step));
+    for (int k = 0; k < 10; ++k) {
+      ++step;
+      queue.add(step, controls_of(step));
+    }
     queue.take_step();
     EXPECT(queue.current_step() <= step);
     EXPECT(step - queue.current_step() <= static_cast<uint32_t>(ControlQueue::kMaxStepsAhead));
@@ -86,19 +91,27 @@ TEST(control_queue_stops_the_mech_when_the_pilot_is_silent) {
   DedicatedControls running;
   running.throttle = DedicatedControls::kFull;
   running.is_crouched = true;
-  for (uint32_t step = 1; step <= 10; ++step) queue.add(step, running), queue.take_step();
+  running.twist = 100;
+  running.torso_is_absolute = true;
+  for (uint32_t step = 1; step <= 10; ++step) {
+    queue.add(step, running);
+    queue.take_step();
+  }
 
   int steps_until_stop = 0;
   while (queue.take_step().throttle != 0 && steps_until_stop < 100) ++steps_until_stop;
   EXPECT(steps_until_stop == ControlQueue::kMaxStepsWithoutNews - 1);
   EXPECT(queue.current_step() == 0);
-  EXPECT(queue.take_step().is_crouched);  // it stops as it is
+  // It stops as it is: an absolute torso would turn back to the middle.
+  EXPECT(queue.take_step().is_crouched && !queue.take_step().torso_is_absolute);
 
   // Old steps do not wake it, new ones do.
   queue.add(10, running);
   EXPECT(queue.take_step().throttle == 0);
-  queue.add(40, running), queue.take_step();
-  queue.add(41, running), queue.take_step();
+  for (uint32_t step : {40u, 41u}) {
+    queue.add(step, running);
+    queue.take_step();
+  }
   EXPECT(queue.take_step().throttle == DedicatedControls::kFull);
 }
 
@@ -128,8 +141,48 @@ TEST(control_queue_works_off_a_backlog) {
   steer_until(&queue, 10);
   // Six steps arrive at once after a hold-up, then one per step as before.
   for (uint32_t step = 11; step <= 16; ++step) queue.add(step, controls_of(step));
-  for (uint32_t step = 17; step <= 400; ++step) queue.add(step, controls_of(step)), queue.take_step();
+  for (uint32_t step = 17; step <= 400; ++step) {
+    queue.add(step, controls_of(step));
+    queue.take_step();
+  }
   EXPECT(400 - queue.current_step() <= static_cast<uint32_t>(ControlQueue::kStartDelaySteps));
+}
+
+// A pilot's game stands still and leaves these steps out for good.
+TEST(control_queue_waits_for_a_pilot_that_lost_steps) {
+  for (int lost_steps = 1; lost_steps <= 12; ++lost_steps) {
+    ControlQueue queue;
+    steer_until(&queue, 100);
+    for (int i = 0; i < lost_steps; ++i) queue.take_step();
+    int used = 0;
+    for (uint32_t step = 101; step <= 500; ++step) {
+      queue.add(step, controls_of(step));
+      used = queue.take_step().throttle;
+    }
+    EXPECT(queue.current_step() < 500);  // a step of reserve for late messages
+    EXPECT(500 - queue.current_step() <= static_cast<uint32_t>(ControlQueue::kStartDelaySteps));
+    EXPECT(used == static_cast<int>(queue.current_step()));
+  }
+}
+
+TEST(control_limiter_passes_on_a_game_and_stops_a_flood) {
+  mw3server::ControlLimiter game;
+  size_t passed_on = 0;
+  for (uint32_t step = 1; step <= 300; ++step) {
+    const double now = 1000.0 + step / 30.0;
+    passed_on += game.count_to_pass_on(step, std::min<size_t>(step, 4), now);
+    EXPECT(game.count_to_pass_on(step, 4, now) == 0);  // the same message again
+  }
+  EXPECT(passed_on == 300);
+  EXPECT(game.count_to_pass_on(303, 4, 1010.1) == 3);  // makes up for two lost messages
+
+  mw3server::ControlLimiter flood;
+  passed_on = 0;
+  for (uint32_t i = 1; i <= 10000; ++i) {
+    if (i % 1000 == 0) flood.reset();  // a new connection does not help
+    passed_on += flood.count_to_pass_on(i * 4, 4, 1000.0 + i / 10000.0);
+  }
+  EXPECT(passed_on >= 60 && passed_on <= 75);
 }
 
 TEST(dedicated_controls_turn_bad_numbers_into_valid_ones) {

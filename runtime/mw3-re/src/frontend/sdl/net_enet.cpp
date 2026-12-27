@@ -52,8 +52,8 @@ constexpr size_t kLoadResultBytes = 11;
 constexpr size_t kRoundStateBytes = 12;
 constexpr size_t kRoundHeaderBytes = 10;  // kind, version, generation
 constexpr size_t kControlsHeaderBytes = kRoundHeaderBytes + 5;
-// Nothing takes more than a few of these between two ticks of the server.
-constexpr size_t kMaxWaitingControls = 64;
+// Per pilot. A game sends far fewer between two ticks of the server.
+constexpr std::ptrdiff_t kMaxWaitingControls = 32;
 constexpr uint8_t kRoundStateActive = 1;
 constexpr uint8_t kRoundStateEnded = 2;
 // ENet's own limit once a connection has had a round. ENet gives up only when
@@ -1342,7 +1342,8 @@ void EnetTransport::Impl::on_load_result(ENetPeer* from, const uint8_t* d, size_
   result.generation = r.u64();
   if (!parse_load_outcome(r.u8(), &result.outcome)) return;
   // Only a pilot that was sent this generation and has not answered owes one.
-  if (!dedicated.accept_load_result(from, result.generation)) return;
+  const bool has_loaded = result.outcome == znet::DedicatedLoadOutcome::kLoaded;
+  if (!dedicated.accept_load_result(from, result.generation, has_loaded)) return;
   result.pilot_id = dedicated.peer_player_id(from);
   rounds.results.push_back(result);
 }
@@ -1363,8 +1364,16 @@ void EnetTransport::Impl::on_controls(ENetPeer* from, const uint8_t* d, size_t n
   if (!dedicated.may_steer(from, message.generation)) return;
 
   message.pilot_id = dedicated.peer_player_id(from);
-  if (rounds.controls.size() >= kMaxWaitingControls) rounds.controls.pop_front();
-  rounds.controls.push_back(message);
+  // Each pilot has its own share, so that nobody can crowd out the other.
+  std::deque<znet::DedicatedPilotControls>& waiting = rounds.controls;
+  const auto is_same_pilot = [&](const znet::DedicatedPilotControls& other) {
+    return other.pilot_id == message.pilot_id;
+  };
+  const auto waiting_count = std::count_if(waiting.begin(), waiting.end(), is_same_pilot);
+  if (waiting_count >= kMaxWaitingControls) {
+    waiting.erase(std::find_if(waiting.begin(), waiting.end(), is_same_pilot));
+  }
+  waiting.push_back(message);
 }
 
 void EnetTransport::Impl::on_world_state(const uint8_t* d, size_t n) {

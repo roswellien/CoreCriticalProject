@@ -37,7 +37,7 @@ znet::DedicatedControls ControlQueue::take_step() {
   }
 
   ++position_;
-  skip_a_step_if_too_far_behind();
+  adjust_distance();
   while (!waiting_.empty() && waiting_.begin()->first <= position_) {
     applied_ = waiting_.begin()->first;
     current_ = waiting_.begin()->second;
@@ -56,24 +56,33 @@ void ControlQueue::start_at(int64_t newest) {
 }
 
 void ControlQueue::stop() {
-  // Nothing moves any more, but the mech keeps its posture.
+  // Nothing moves any more, but the mech keeps its posture. For an absolute
+  // torso, a twist of zero would be the way back to the middle.
   znet::DedicatedControls at_rest;
   at_rest.is_crouched = current_.is_crouched;
-  at_rest.torso_is_absolute = current_.torso_is_absolute;
   current_ = at_rest;
   waiting_.clear();
   is_following_ = false;
   steps_without_news_ = 0;
 }
 
-// The first controls may have come late, or the pilot's clock may run fast.
-// Then the queue would delay everything after them for good.
-void ControlQueue::skip_a_step_if_too_far_behind() {
+// Once a window, one step more or less. The queue can be too full, because the
+// first controls came late or the pilot's clock runs fast; then it would delay
+// everything for good. Or the pilot's game stood still and lost some steps, or
+// its clock runs slow; then its controls would always come too late, and the
+// world would count steps that the pilot has not made yet.
+void ControlQueue::adjust_distance() {
   const int64_t ahead = newest_ - position_;
-  least_ahead_ = window_steps_ == 0 ? ahead : std::min(least_ahead_, ahead);
-  if (++window_steps_ < kTrimWindowSteps) return;
+  const bool is_new_window = window_steps_ == 0;
+  least_ahead_ = is_new_window ? ahead : std::min(least_ahead_, ahead);
+  most_ahead_ = is_new_window ? ahead : std::max(most_ahead_, ahead);
+  if (++window_steps_ < kDistanceWindowSteps) return;
   window_steps_ = 0;
-  if (least_ahead_ > kStartDelaySteps) ++position_;
+  if (least_ahead_ > kStartDelaySteps) {
+    ++position_;
+  } else if (most_ahead_ < 1) {
+    --position_;  // the present controls count for one world step more
+  }
 }
 
 }  // namespace mw3server
