@@ -6,6 +6,7 @@ set(MW3_PAIR_CHILD_TIMEOUT 20)
 set(MW3_PAIR_MAX_LINE_LEN 256)
 
 include("${CMAKE_CURRENT_LIST_DIR}/physics_scheduler_checks.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/physics_shots_checks.cmake")
 
 # Safely remove only a freshly-created per-run scratch directory.
 function(mw3_pair_cleanup run_root scratch_base)
@@ -44,8 +45,11 @@ function(mw3_pair_expected_record_count scenario_name out_count)
       OR "${scenario_name}" STREQUAL "work_shot_3000_v1")
     set(${out_count} 19 PARENT_SCOPE)
   else()
-    mw3_sched_expected_record_count("${scenario_name}" scheduler_count)
-    set(${out_count} ${scheduler_count} PARENT_SCOPE)
+    mw3_sched_expected_record_count("${scenario_name}" count)
+    if(count LESS 0)
+      mw3_shots_expected_record_count("${scenario_name}" count)
+    endif()
+    set(${out_count} ${count} PARENT_SCOPE)
   endif()
 endfunction()
 
@@ -958,6 +962,7 @@ mw3_pair_expect_equal_corrupt_oracle(
 
 # 5. The test-only scheduler against the original's action lists.
 mw3_sched_run_all()
+mw3_shots_run_all()
 
 mw3_pair_cleanup("${run_root}" "${scratch_base}")
-message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases + 3 scheduler orders + 6 scheduler work cases); 18 negative and ${sched_controls} scheduler controls rejected")
+message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases + 3 scheduler orders + 6 scheduler work cases + 15 weapon scenarios + 9 weapon work cases); 18 negative and ${sched_controls} scheduler and weapon controls rejected")
