@@ -16,6 +16,7 @@
 #include "mech3/app_mech.h"
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
+#include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/mainmenu.h"
 #include "mech3/mods_menu.h"
@@ -150,7 +151,7 @@ struct RoundProgram {
   }
 
   void join() {
-    server.availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
+    server.availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
     EXPECT(znet::join_session("test", "Beta") && znet::is_dedicated_session());
     EXPECT(engine->run_while_inactive());
   }
@@ -238,7 +239,7 @@ bool has_hosting_rules() {
 }
 
 constexpr const char* kIdleLine = "Waiting for the server to start a round.";
-constexpr const char* kWaitingLine = "Loaded. Waiting for the other pilot.";
+constexpr const char* kWaitingLine = "Loaded. Waiting for the server.";
 }  // namespace
 
 TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
@@ -417,7 +418,10 @@ TEST(dedicated_round_game_server_lost_rejoined_and_left) {
   FakeRoundServer& server = game.server;
   game.then_join_from_the_main_menu();
   game.then("lobby", game.lobby_says(kIdleLine), [&] { server.begin(1); });
-  game.then("loaded", game.briefing_says(kWaitingLine), [&] { server.lose_server(); });
+  game.then("loaded", game.briefing_says(kWaitingLine), [&] {
+    server.can_return = false;
+    server.lose_server();
+  });
   game.then("told", [&] { return !game.boxes.empty(); }, [&] {
     EXPECT(game.boxes.size() == 1);
     EXPECT(game.boxes[0] == "Connection to the dedicated server was lost.");
@@ -441,6 +445,47 @@ TEST(dedicated_round_game_server_lost_rejoined_and_left) {
   });
   game.run();
   EXPECT(game.boxes.size() == 1);
+}
+
+TEST(dedicated_round_game_stays_in_the_arena_and_comes_back) {
+  if (!have_game()) return;
+  RoundProgram game("dedicated_comes_back");
+  FakeRoundServer& server = game.server;
+  constexpr const char* kLostLine = "Connection lost. Reconnecting...";
+  game.then_join_from_the_main_menu();
+  game.then("lobby", game.lobby_says(kIdleLine), [&] { server.begin(1); });
+  game.then("loaded", game.briefing_says(kWaitingLine), [&] {
+    server.status.phase = DedicatedRoundPhase::kActive;
+    server.lose_server();
+  });
+  game.then("told of the loss", game.briefing_says(kLostLine), [&] {
+    game.expect_held(1);  // the arena, with its way out
+    EXPECT(game.engine->run_while_inactive());
+    server.take_back(1);
+  });
+  game.then("back", game.briefing_says(kWaitingLine), [&] {
+    game.expect_held(2);
+    EXPECT(game.engine->loads == 1 && game.engine->cleanups == 0);
+    server.lose_server();
+  });
+  game.then("lost again", game.briefing_says(kLostLine), [&] { server.take_as_newcomer(2); });
+  // The round is over, but the server is there: its lobby, without a message box.
+  const char* const over = "That round is over. Waiting for the next one.";
+  game.then("lobby again", game.lobby_says(over), [&] { server.begin(1); });
+  game.then("next round", game.briefing_says(kWaitingLine), [&] { server.lose_server(); });
+  game.then("lost for good", game.briefing_says(kLostLine), [&] {
+    EXPECT(game.engine->loads == 2 && game.engine->cleanups == 1);
+    mech3::briefing_screen()->abort_btn.on_left_up();  // Leave the server
+  });
+  const auto at_main = [&] {
+    return game.app->current() == &mech3::states().main && !mech3::briefing_screen();
+  };
+  game.then("left", at_main, [&] {
+    EXPECT(!znet::session().open && !mech3::dedicated_round_is_held());
+    EXPECT(mech3::load_dedicated_return_key("test") == znet::DedicatedReturnKey{});
+  });
+  game.run();
+  EXPECT(game.boxes.empty());
 }
 
 // A game hosted by a player is not a dedicated round: its briefing launches

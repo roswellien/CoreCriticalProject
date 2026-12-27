@@ -135,7 +135,31 @@ void emit_reference_geometry(
         if (context.opacity == 1.f && (material.color >> 24) == 255)
           apply_headlight_lens_payload(draw, headlight_lenses);
       }
-      scene_.order.push_back({false, unsigned(scene_.draws.size())});
+      const std::size_t draw_index = scene_.draws.size();
+      if (temporal_dump_diagnostics_enabled()) {
+        mw34::temporal::TemporalDrawDiag diag{};
+        diag.path = context.temporal.cockpit
+                        ? mw34::temporal::TemporalDrawPath::cockpit_original
+                        : mw34::temporal::TemporalDrawPath::cpu_tl;
+        diag.has_producer_reason = true;
+        if (context.opacity < 1.f)
+          diag.producer_reason = mw34::temporal::TemporalKeyReason::blended;
+        else if (draw.height_binding)
+          diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
+        else if (!producer_view_.present ||
+                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom))
+          diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+        else
+          diag.producer_reason = map_temporal_reject_reason(context.temporal.reject_reason);
+        diag.model_ptr = context.temporal.model_ptr;
+        diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
+        diag.geometry_key = resource.identity;
+        diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
+        diag.source_asset = temporal_diag_asset(context.node);
+        record_temporal_draw_diag(draw, diag);
+      }
+      scene_.order.push_back({false, unsigned(draw_index)});
       scene_.draws.push_back(std::move(draw));
     }
   }

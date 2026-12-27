@@ -40,13 +40,18 @@ struct NetOptions {
   // other for this long gives it up. Clients answer even while loading, with
   // gaps of about a second at most.
   uint32_t dedicated_silence_timeout_ms = 15000;
+  // A client on its way back into a round: how long one attempt may take, and
+  // the pause before the next. The pause also lets late packets of the last
+  // attempt run out: one of them could end the next attempt.
+  uint32_t dedicated_return_attempt_ms = 5000;
+  uint32_t dedicated_return_pause_ms = 2000;
   // How long a dedicated host keeps a round's place for a pilot whose
   // connection was lost, before a new pilot may take it.
   uint32_t dedicated_place_hold_ms = 120000;
   // Dedicated host match availability refusal reason (safe lobby-only default).
   znet::MatchAvailabilityReason dedicated_match_reason =
       znet::MatchAvailabilityReason::kSimulationUnavailable;
-  // Offer (client) or accept (dedicated host) match protocol 3, the round
+  // Offer (client) or accept (dedicated host) match protocol 4, the round
   // messages. Off everywhere except development servers and their clients.
   bool dedicated_rounds = false;
 };
@@ -65,7 +70,10 @@ class EnetTransport : public znet::Transport {
   // Joins a dedicated server as a pilot of its running round again. The key is
   // the one that came with that round's load (round_status). If the server no
   // longer knows it, this is an ordinary join.
-  bool rejoin(const std::string& address, const znet::DedicatedReturnKey& return_key);
+  bool rejoin(const std::string& address, const znet::DedicatedReturnKey& return_key) override;
+  bool start_return(const znet::DedicatedReturnTicket& ticket) override;
+  znet::DedicatedReturnState return_state() const override;
+  uint32_t local_player_id() const override;
   uint32_t create_player(const std::string& short_name, const std::string& long_name) override;
   znet::SessionDesc session_desc() const override;
   bool set_session_desc(const znet::SessionDesc& desc) override;
@@ -97,6 +105,12 @@ class EnetTransport : public znet::Transport {
   // The next pilot's result, false when none. A result for a round that is
   // already over is returned too; the caller must compare the generation.
   bool receive_load_result(znet::DedicatedLoadResult* out);
+  // The next message of a pilot's controls for the running round, false when
+  // none. Messages can be lost, repeated or late; the numbers tell.
+  bool receive_controls(znet::DedicatedPilotControls* out);
+  // To every pilot of the round that has loaded. Not repeated if it is lost:
+  // the next one replaces it.
+  void send_world_state(uint64_t generation, const znet::DedicatedWorldState& state);
 
   // Dedicated rounds, the client's side.
   znet::DedicatedRoundStatus round_status() const override;
@@ -104,6 +118,13 @@ class EnetTransport : public znet::Transport {
   // server learns that this client has finished loading.
   bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome) override;
   void answer_while_loading_round() override;
+  // Sends one step of this pilot's controls. Call it once per simulation step
+  // while the round is active. Returns the step's number, 0 if there is no
+  // active round.
+  uint32_t send_controls(const znet::DedicatedControls& controls);
+  // The newest state of the server's world, once. False if there is none since
+  // the last.
+  bool receive_world_state(znet::DedicatedWorldState* out);
   uint32_t create_group(const std::string& name) override;
   bool destroy_group(uint32_t group) override;
   bool add_to_group(uint32_t group, uint32_t player) override;

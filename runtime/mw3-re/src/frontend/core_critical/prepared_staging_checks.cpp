@@ -635,6 +635,20 @@ void check_prepared_models_surface_materials() {
                 launcher_draw.batches[0].surface_material != nullptr,
             "Core Critical runtime options did not bind the selected surface materials");
 
+    // A part scaled flat is left to the game's own model, and only while flat.
+    const float flat_part[]{1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(panel, flat_part);
+    require(!launcher_selected.draw(context).replace,
+            "A flattened part must fall back to the game's own model");
+    ancestry.push_back(1);
+    require(!cc_mw3_re::original_headlight_socket(context, "control", &ancestry) &&
+                ancestry.empty(),
+            "A flattened part must give no headlight socket");
+    const float ordinary_part[]{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(panel, ordinary_part);
+    require(launcher_selected.draw(context).batches.size() == 1,
+            "A part no longer flat must use the pack's model again");
+
     // Skin switching uses the production selection path, including the Lab's
     // independent node instance and distinct close/distance payloads.
     {
@@ -951,6 +965,14 @@ void check_prepared_models_surface_materials() {
                         without_parallax.surface_eye == baseline.surface_eye,
                     "Height data without a normal map changed ordinary material shading");
             cc_mw3_re::apply_surface_material(on, source, true, true, 7, 11);
+            auto flattened = source;
+            for (unsigned row = 0; row < 3; ++row)
+                flattened.camera[4 * row + 1] = 0;
+            mw34::vkscene::Draw flat{};
+            cc_mw3_re::apply_surface_material(flat, flattened, true, true, 7, 11);
+            require(!flat.height_binding && flat.surface_parameters == std::array<float, 4>{} &&
+                        flat.surface_eye == std::array<float, 4>{},
+                    "A flattened model must take plain lighting");
             retained = on.height_binding;
             require(retained && retained->image == source.height_binding->image &&
                         retained->producer_epoch == 7 && retained->texture_version == 11 &&

@@ -36,7 +36,14 @@ std::string sanitize_session_name(const std::string& raw) {
 }
 
 znet::DedicatedReturnKey make_return_key() {
-  std::random_device system_random;  // the operating system's secure source
+  // The operating system's secure source. On Linux it must be named: the default
+  // may be the processor's RDSEED instruction, which AMD's Zen 5 can answer with
+  // zeros that it reports as good. Measured on a Ryzen 7 9700X: most words were 0.
+#ifdef _WIN32
+  std::random_device system_random;
+#else
+  std::random_device system_random("/dev/urandom");
+#endif
   znet::DedicatedReturnKey key = {};
   for (size_t at = 0; at < key.size(); at += sizeof(uint32_t)) {
     const uint32_t word = system_random();
@@ -348,6 +355,7 @@ bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {
   for (PeerState* state : pilots) {
     state->round_generation = load.generation;
     state->load_result_owed = true;
+    state->has_loaded_round = false;
   }
   running_round_ = load;
   for (size_t i = 0; i < places_.size(); ++i) {
@@ -389,6 +397,7 @@ bool DedicatedSession::join_round(void* peer) {
   }
   state.round_generation = running_round_.generation;
   state.load_result_owed = true;
+  state.has_loaded_round = false;
   return true;
 }
 
@@ -422,13 +431,22 @@ bool DedicatedSession::receive_place_change(znet::DedicatedPlaceChange* out) {
   return true;
 }
 
-bool DedicatedSession::accept_load_result(void* peer, uint64_t generation) {
+bool DedicatedSession::accept_load_result(void* peer, uint64_t generation,
+                                         bool has_loaded) {
   auto it = peers_.find(peer);
   if (it == peers_.end()) return false;
   PeerState& state = it->second;
   if (!state.load_result_owed || state.round_generation != generation) return false;
   state.load_result_owed = false;
+  state.has_loaded_round = has_loaded;
   return true;
+}
+
+bool DedicatedSession::may_steer(const void* peer, uint64_t generation) const {
+  const bool is_current = is_round_running() && running_round_.generation == generation;
+  if (!is_current || find_place_by_peer(peer) == nullptr) return false;
+  const PeerState& state = peers_.at(const_cast<void*>(peer));
+  return state.round_generation == generation && state.has_loaded_round;
 }
 
 std::vector<void*> DedicatedSession::round_peers(uint64_t generation) const {

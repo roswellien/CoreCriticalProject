@@ -11,7 +11,10 @@
 #include <string_view>
 #include <vector>
 
+#include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zsound/zsnd.h"
+#include "gamez/zutil/ztimer.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
@@ -38,6 +41,8 @@ bool read_stock_spawn_point(const char* name, float pos[3], float* yaw);
 bool verify_stock_mech_config0(int32_t roster);
 SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spawn_pos[3],
                               float spawn_yaw);
+void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted);
+znet::DedicatedMechState read_mech_state(const mech3::Mech& mech);
 bool verify_no_local_player_mech();
 void reset_mech_globals_and_hooks();
 
@@ -227,6 +232,9 @@ struct RoundWorld::Impl {
   std::vector<mech3::MechControls*> owned_controls;
   std::vector<SpawnedPilot> pilots;
   std::string last_error;
+
+  uint32_t steps_done = 0;
+  double clock_at_load = 0.0;  // the game's clock in seconds
 };
 
 RoundWorld::RoundWorld() : impl_(std::make_unique<Impl>()) {}
@@ -439,6 +447,8 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
                           : "post-spawn dedicated world invariants failed");
   }
 
+  impl_->steps_done = 0;
+  impl_->clock_at_load = ztimer::state().total_scaled;
   impl_->loaded = true;
   return WorldResult::kOk;
 }
@@ -521,6 +531,47 @@ void RoundWorld::unload() {
 bool RoundWorld::is_loaded() const { return impl_ && impl_->loaded; }
 
 const std::vector<SpawnedPilot>& RoundWorld::pilots() const { return impl_->pilots; }
+
+// The headless part of the game's own fixed step (CoreState::run_fixed_steps).
+// Left out are the player's input, camera, HUD, sensors and mission scripts.
+void RoundWorld::step(
+    const std::array<znet::DedicatedControls, znet::kDedicatedPlaces>& controls) {
+  if (!is_loaded()) return;
+  for (size_t i = 0; i < controls.size(); ++i) {
+    detail::apply_controls(impl_->pilots[i].mech, controls[i]);
+  }
+
+  ++impl_->steps_done;
+  constexpr float kStepSeconds = 1.0f / static_cast<float>(znet::kDedicatedStepsPerSecond);
+  // Counted, not added up: a float would lose the small steps in a long round.
+  const double seconds = static_cast<double>(impl_->steps_done) / znet::kDedicatedStepsPerSecond;
+  const float clock = static_cast<float>(impl_->clock_at_load + seconds);
+  ztimer::State& timer = ztimer::state();
+  timer.dt = timer.raw_dt = kStepSeconds;
+  timer.total_scaled = timer.total_raw = clock;
+  mech3::sync_frame_step(kStepSeconds, clock);
+
+  ++zcls::frames().step;
+  impl_->engine->lists_update();
+  zcls::interp::settle_world_caches();
+}
+
+znet::DedicatedWorldState RoundWorld::state() const {
+  znet::DedicatedWorldState state;
+  if (!is_loaded()) return state;
+  state.step = impl_->steps_done;
+  for (size_t i = 0; i < state.mechs.size(); ++i) {
+    const SpawnedPilot& pilot = impl_->pilots[i];
+    state.mechs[i] = detail::read_mech_state(*pilot.mech);
+    state.mechs[i].pilot_id = pilot.pilot_id;
+    mech3::mech_world_position(pilot.mech, state.mechs[i].position.data());
+  }
+  return state;
+}
+
+void RoundWorld::set_pilot(size_t place, uint32_t pilot_id) {
+  if (is_loaded() && place < impl_->pilots.size()) impl_->pilots[place].pilot_id = pilot_id;
+}
 
 const std::string& RoundWorld::last_error() const { return impl_->last_error; }
 

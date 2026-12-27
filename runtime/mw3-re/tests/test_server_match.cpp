@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -987,6 +988,23 @@ struct RunningRound {
   }
 };
 
+// A bad random source shows itself by zeros. By chance, a sound one would give
+// a word of zeros in one of 250,000 runs of this test.
+TEST(server_match_dedicated_session_return_keys_are_random) {
+  int zero_words = 0;
+  for (int i = 0; i < 2000; ++i) {
+    const RunningRound round;
+    for (const znet::DedicatedReturnKey& key : {round.alpha_key, round.beta_key}) {
+      for (size_t at = 0; at < key.size(); at += 4) {
+        if (std::all_of(&key[at], &key[at] + 4, [](uint8_t byte) { return byte == 0; })) {
+          ++zero_words;
+        }
+      }
+    }
+  }
+  EXPECT(zero_words == 0);
+}
+
 TEST(server_match_dedicated_session_holds_the_place_of_a_lost_pilot) {
   RunningRound round;
   DedicatedSession& session = round.session;
@@ -1016,7 +1034,7 @@ TEST(server_match_dedicated_session_holds_the_place_of_a_lost_pilot) {
   const znet::DedicatedRoundLoad load = session.round_load_for(&round.peers[3]);
   EXPECT(load.generation == 7 && load.map_key == 0x100);
   EXPECT(load.pilot_ids[0] == 1 && load.pilot_ids[1] == 2 && load.return_key == round.beta_key);
-  EXPECT(session.accept_load_result(&round.peers[3], 7));
+  EXPECT(session.accept_load_result(&round.peers[3], 7, true));
 
   // Both pilots may be away at once. The places wait, but not for ever.
   round.leave(3, kLost, 6000);
@@ -1159,10 +1177,32 @@ TEST(server_match_dedicated_session_forgets_places_and_keys_with_the_round) {
   EXPECT(round.changes().empty());
 
   // The next round has new keys.
-  EXPECT(session.accept_load_result(&round.peers[0], 7));
+  EXPECT(session.accept_load_result(&round.peers[0], 7, true));
   EXPECT(session.begin_round_load({8, 0x100, {1, 3}}));
   EXPECT(session.round_load_for(&round.peers[0]).return_key != round.alpha_key);
   EXPECT(!session.begin_round_load({9, 0x100, {1, 3}}));
+}
+
+TEST(server_match_dedicated_session_only_loaded_pilots_may_steer) {
+  RunningRound round;
+  DedicatedSession& session = round.session;
+  void* const alpha = &round.peers[0];
+  void* const beta = &round.peers[1];
+  EXPECT(!session.may_steer(alpha, 7));  // has not answered
+  EXPECT(session.accept_load_result(alpha, 7, true));
+  EXPECT(session.accept_load_result(beta, 7, false));
+  EXPECT(session.may_steer(alpha, 7) && !session.may_steer(beta, 7));
+  EXPECT(!session.may_steer(alpha, 8) && !session.may_steer(&round.peers[2], 7));
+
+  // A returning pilot has to load again first.
+  round.leave(0, kLost, 5000);
+  EXPECT(!session.may_steer(alpha, 7));
+  EXPECT(round.admit(3, "Alpha", round.alpha_key) == 1 && session.join_round(&round.peers[3]));
+  EXPECT(!session.may_steer(&round.peers[3], 7));
+  EXPECT(session.accept_load_result(&round.peers[3], 7, true));
+  EXPECT(session.may_steer(&round.peers[3], 7));
+  session.end_round(7);
+  EXPECT(!session.may_steer(&round.peers[3], 7));
 }
 
 TEST(server_match_dedicated_session_close_reopen_reuses_ids_with_new_generation) {

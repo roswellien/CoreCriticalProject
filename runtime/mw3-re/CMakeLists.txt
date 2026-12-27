@@ -362,6 +362,7 @@ add_library(mw3core STATIC
   src/mech3/action_menu.cpp
   src/mech3/mp_connect.cpp
   src/mech3/mp_lobby.cpp
+  src/mech3/dedicated_return_file.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/chat_panel.cpp
   src/mech3/cheats.cpp
@@ -544,10 +545,15 @@ if(NOT EMSCRIPTEN)
   option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
   if(MW3_DEDICATED_WORLD_DEV)
     add_library(mw3world_core STATIC
+      src/server/control_queue.cpp
       src/server/round_world.cpp
-      src/server/round_world_mech.cpp)
+      src/server/round_world_mech.cpp
+      src/server/world_loop.cpp)
     target_include_directories(mw3world_core PUBLIC src)
     target_link_libraries(mw3world_core PUBLIC mw3core)
+    if(WIN32)
+      target_link_libraries(mw3world_core PRIVATE winmm)  # timeBeginPeriod
+    endif()
     if(MSVC)
       target_compile_options(mw3world_core PRIVATE /EHsc)
     endif()
@@ -562,13 +568,16 @@ if(NOT EMSCRIPTEN)
     endif()
 
     add_library(mw3world_supervisor STATIC
-      src/server/world_process.cpp)
+      src/server/world_process.cpp
+      src/server/world_starter.cpp)
     if(WIN32)
       target_sources(mw3world_supervisor PRIVATE src/server/world_process_win.cpp)
     else()
       target_sources(mw3world_supervisor PRIVATE src/server/world_process_posix.cpp)
     endif()
     target_include_directories(mw3world_supervisor PUBLIC src)
+    find_package(Threads REQUIRED)  # world_starter.cpp
+    target_link_libraries(mw3world_supervisor PUBLIC Threads::Threads)
     if(MSVC)
       target_compile_options(mw3world_supervisor PRIVATE /EHsc)
     endif()
@@ -1052,6 +1061,7 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
   if(MW3_DEDICATED_WORLD_DEV)
     target_sources(mw3tests PRIVATE
+      tests/test_control_queue.cpp
       tests/test_round_world.cpp
       tests/test_world_process.cpp)
     target_link_libraries(mw3tests PRIVATE mw3world_core mw3world_supervisor)
@@ -1144,6 +1154,13 @@ if(MW3_CORE_CRITICAL_NO_UPSTREAM_UPDATES)
 endif()
 if(NOT EMSCRIPTEN)
   find_package(SDL3 CONFIG QUIET)
+  # SDL before 3.4.14 breaks its list of open audio devices when the default output changes while two are open, and
+  # can then crash as the game quits (#1204). docs/deps.md names the version the releases use.
+  set(MW3_SDL3_MINIMUM 3.4.14)
+  if(SDL3_FOUND AND SDL3_VERSION VERSION_LESS MW3_SDL3_MINIMUM)
+    message(FATAL_ERROR "SDL ${SDL3_VERSION} (${SDL3_DIR}) can crash the game as it quits. "
+                        "Use SDL ${MW3_SDL3_MINIMUM} or later; docs/deps.md has the pinned release.")
+  endif()
   if(MW3_CORE_CRITICAL_VULKAN)
     if(NOT WIN32 OR NOT SDL3_FOUND)
       message(FATAL_ERROR "The Core Critical Vulkan renderer requires Windows x64 and SDL3")

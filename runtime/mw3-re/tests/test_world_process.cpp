@@ -3,13 +3,22 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+
+#include <cerrno>
+#endif
 
 #include "check.h"
 
@@ -85,6 +94,93 @@ bool poll_until_stopped(WorldProcess& proc, std::chrono::milliseconds timeout) {
   return !proc.running();
 }
 
+// Stands in for an operating system that holds a process start, for example
+// while a virus scanner checks the file. Shared, because a start that its owner
+// has given up on can outlive the test's WorldProcess.
+class SlowStart {
+ public:
+  // Longer than any call below may take, but it ends, so that a start on the
+  // caller's own thread fails the test instead of hanging it.
+  static constexpr std::chrono::seconds kLongestHold{8};
+
+  // The slow version of spawn_world_child: waits for release(), then starts.
+  mw3server::detail::PlatformChildPtr spawn(const std::filesystem::path& exe_path,
+                                            const std::filesystem::path& scratch_dir,
+                                            const uint8_t* initial_request, size_t request_size) {
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      scratch_dir_ = scratch_dir;
+      changed_.notify_all();
+      changed_.wait_for(lock, kLongestHold, [this] { return is_released_; });
+    }
+    return mw3server::detail::spawn_world_child(exe_path, scratch_dir, initial_request,
+                                                request_size);
+  }
+
+  // The other slow version: the child runs, but the start does not return yet.
+  // The child gets only the length of its request, so it waits for the rest and
+  // never ends by itself.
+  mw3server::detail::PlatformChildPtr spawn_then_hold(const std::filesystem::path& exe_path,
+                                                      const std::filesystem::path& scratch_dir,
+                                                      const uint8_t* initial_request) {
+    mw3server::detail::PlatformChildPtr child = mw3server::detail::spawn_world_child(
+        exe_path, scratch_dir, initial_request, mw3server::kWorldRequestPrefixBytes);
+    std::unique_lock<std::mutex> lock(mutex_);
+    scratch_dir_ = scratch_dir;
+    changed_.notify_all();
+    changed_.wait_for(lock, kLongestHold, [this] { return is_released_; });
+    return child;
+  }
+
+  void release() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    is_released_ = true;
+    changed_.notify_all();
+  }
+
+  // Waits until the start is being held, and returns its scratch folder.
+  std::filesystem::path wait_until_held() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    changed_.wait_for(lock, std::chrono::seconds(5), [this] { return !scratch_dir_.empty(); });
+    return scratch_dir_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::filesystem::path scratch_dir_;
+  bool is_released_ = false;
+};
+
+mw3server::detail::SpawnWorldChild spawn_with(const std::shared_ptr<SlowStart>& slow_start) {
+  return [slow_start](const std::filesystem::path& exe_path,
+                      const std::filesystem::path& scratch_dir, const uint8_t* initial_request,
+                      size_t request_size) {
+    return slow_start->spawn(exe_path, scratch_dir, initial_request, request_size);
+  };
+}
+
+template <typename Call>
+std::chrono::milliseconds time_call(Call call) {
+  const auto started = std::chrono::steady_clock::now();
+  call();
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                               started);
+}
+
+// Far less than the silence after which a player gives up on the server, and
+// far more than a call that does not wait needs on a busy PC.
+constexpr std::chrono::milliseconds kPromptCall{1000};
+
+bool wait_until_removed(const std::filesystem::path& dir, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  std::error_code ec;
+  while (std::filesystem::exists(dir, ec) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return !std::filesystem::exists(dir, ec);
+}
+
 }  // namespace
 
 TEST(world_process_type_and_idle_invariants) {
@@ -118,23 +214,24 @@ TEST(world_process_reply_stream_valid_single_and_chunked_reads) {
   std::array<uint8_t, mw3server::kWorldReadyFrameBytes> frame = {};
   EXPECT(mw3server::encode_world_ready(expected, &frame));
 
-  // Single-chunk frame followed by EOF.
+  // The whole frame in one read.
   WorldReplyAccumulator single;
   single.reset(request);
-  EXPECT(single.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-  EXPECT(single.finish_eof() == WorldReplyStatus::kReady);
+  EXPECT(single.feed(frame.data(), frame.size()) == WorldReplyStatus::kReady);
   EXPECT(single.reply().generation == 7);
   EXPECT(single.reply().pilots[0].pilot_id == 101);
   EXPECT(single.reply().pilots[1].pilot_id == 202);
 
-  // Byte-by-byte chunked delivery followed by EOF.
+  // Byte by byte.
   WorldReplyAccumulator chunked;
   chunked.reset(request);
   for (size_t i = 0; i < frame.size(); ++i) {
-    EXPECT(chunked.feed(&frame[i], 1) == WorldReplyStatus::kNeedMore);
+    const bool is_last = i + 1 == frame.size();
+    const WorldReplyStatus expected_status =
+        is_last ? WorldReplyStatus::kReady : WorldReplyStatus::kNeedMore;
+    EXPECT(chunked.feed(&frame[i], 1) == expected_status);
   }
   EXPECT(chunked.bytes_received() == mw3server::kWorldReadyFrameBytes);
-  EXPECT(chunked.finish_eof() == WorldReplyStatus::kReady);
   EXPECT(chunked.reply().generation == 7);
   EXPECT(chunked.reply().pilots[0].spawn_position[0] == 10.0f);
   EXPECT(chunked.reply().pilots[1].spawn_position[2] == -45.0f);
@@ -167,8 +264,7 @@ TEST(world_process_reply_stream_rejects_malformed_and_partial) {
     bad_magic[0] = 'X';
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(bad_magic.data(), bad_magic.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMalformed);
+    EXPECT(acc.feed(bad_magic.data(), bad_magic.size()) == WorldReplyStatus::kMalformed);
   }
 
   // Non-finite spawn coordinate (NaN).
@@ -177,8 +273,7 @@ TEST(world_process_reply_stream_rejects_malformed_and_partial) {
     mw3server::detail::write_f32_le(bad_nan.data() + 16, std::numeric_limits<float>::quiet_NaN());
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(bad_nan.data(), bad_nan.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMalformed);
+    EXPECT(acc.feed(bad_nan.data(), bad_nan.size()) == WorldReplyStatus::kMalformed);
   }
 
   // Identical spawn positions for both pilots.
@@ -189,8 +284,7 @@ TEST(world_process_reply_stream_rejects_malformed_and_partial) {
     mw3server::detail::write_f32_le(same_spawn.data() + 40, 30.0f);
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(same_spawn.data(), same_spawn.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMalformed);
+    EXPECT(acc.feed(same_spawn.data(), same_spawn.size()) == WorldReplyStatus::kMalformed);
   }
 }
 
@@ -200,14 +294,13 @@ TEST(world_process_reply_stream_rejects_duplicate_and_surplus) {
   std::array<uint8_t, mw3server::kWorldReadyFrameBytes> frame = {};
   EXPECT(mw3server::encode_world_ready(valid, &frame));
 
-  // Single trailing surplus byte after a valid frame.
+  // One byte more than the frame, before the world was told to start.
   {
+    std::vector<uint8_t> longer(frame.begin(), frame.end());
+    longer.push_back(0x0a);
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    const uint8_t extra = 0x0a;
-    EXPECT(acc.feed(&extra, 1) == WorldReplyStatus::kSurplus);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kSurplus);
+    EXPECT(acc.feed(longer.data(), longer.size()) == WorldReplyStatus::kSurplus);
   }
 
   // Duplicate ready frames concatenated in one read.
@@ -232,8 +325,7 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(mw3server::encode_world_ready(wrong_gen, &frame));
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMismatch);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 
   // Swapped pilot IDs.
@@ -243,8 +335,7 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(mw3server::encode_world_ready(swapped, &frame));
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMismatch);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 
   // Different pilot ID.
@@ -254,8 +345,7 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(mw3server::encode_world_ready(different, &frame));
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMismatch);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 }
 
@@ -356,6 +446,148 @@ TEST(world_process_cancel_and_raii_cleanup) {
   EXPECT(std::filesystem::is_empty(empty_game, ec) && !ec);
 }
 
+TEST(world_process_slow_start_does_not_hold_its_caller) {
+  const std::filesystem::path empty_game = make_test_dir("wp_slow_start");
+  const auto slow_start = std::make_shared<SlowStart>();
+  WorldProcess proc(spawn_with(slow_start));
+
+  bool is_started = false;
+  const auto start_time = time_call([&] { is_started = proc.start(empty_game, 5, {10, 20}); });
+  EXPECT(is_started);
+  EXPECT(start_time < kPromptCall);
+  const std::filesystem::path scratch_dir = slow_start->wait_until_held();
+  EXPECT(!scratch_dir.empty());
+
+  const auto poll_time = time_call([&] { proc.poll(); });
+  EXPECT(poll_time < kPromptCall);
+  EXPECT(proc.state() == WorldProcessState::kLoading);
+  EXPECT(proc.running());
+  EXPECT(proc.generation() == 5);
+  EXPECT(proc.ready_reply() == nullptr);
+
+  // One start at a time, also while the first one is still held.
+  EXPECT(!proc.start(empty_game, 6, {10, 20}));
+  EXPECT(proc.generation() == 5);
+
+  // The finished child is taken over: it runs, and fails on the empty game folder.
+  slow_start->release();
+  EXPECT(poll_until_not_in(proc, WorldProcessState::kLoading, std::chrono::seconds(10)) ==
+         WorldProcessState::kFailed);
+  EXPECT(!proc.start_failed());
+  EXPECT(poll_until_stopped(proc, std::chrono::seconds(5)));
+  EXPECT(wait_until_removed(scratch_dir, std::chrono::seconds(1)));
+}
+
+TEST(world_process_cancel_during_slow_start) {
+  const std::filesystem::path empty_game = make_test_dir("wp_slow_cancel");
+  const auto slow_start = std::make_shared<SlowStart>();
+  WorldProcess proc(spawn_with(slow_start));
+
+  bool is_started = false;
+  const auto start_time =
+      time_call([&] { is_started = proc.start(empty_game, 7, {10, 20}); });
+  EXPECT(is_started);
+  EXPECT(start_time < kPromptCall);
+  const std::filesystem::path scratch_dir = slow_start->wait_until_held();
+  const auto cancel_time = time_call([&] { proc.cancel(); });
+  EXPECT(cancel_time < kPromptCall);
+  EXPECT(proc.state() == WorldProcessState::kStopping);
+  EXPECT(proc.generation() == 0);
+
+  // Not idle, and no second start, before the first one is out of the way.
+  EXPECT(proc.poll() == WorldProcessState::kStopping);
+  EXPECT(proc.running());
+  EXPECT(!proc.start(empty_game, 8, {10, 20}));
+
+  slow_start->release();
+  EXPECT(poll_until_not_in(proc, WorldProcessState::kStopping, std::chrono::seconds(10)) ==
+         WorldProcessState::kIdle);
+  EXPECT(!proc.running());
+  EXPECT(wait_until_removed(scratch_dir, std::chrono::seconds(1)));
+
+  EXPECT(proc.start(empty_game, 8, {10, 20}));
+  EXPECT(proc.generation() == 8);
+}
+
+TEST(world_process_shutdown_during_slow_start_is_bounded) {
+  const std::filesystem::path empty_game = make_test_dir("wp_slow_shutdown");
+  const auto slow_start = std::make_shared<SlowStart>();
+  std::filesystem::path scratch_dir;
+  auto proc = std::make_unique<WorldProcess>(spawn_with(slow_start));
+
+  bool is_started = false;
+  const auto start_time =
+      time_call([&] { is_started = proc->start(empty_game, 9, {10, 20}); });
+  EXPECT(is_started);
+  EXPECT(start_time < kPromptCall);
+  scratch_dir = slow_start->wait_until_held();
+  const auto shutdown_time = time_call([&] {
+    proc->cleanup();
+    proc.reset();
+  });
+  EXPECT(shutdown_time < WorldProcess::kDefaultCancelGrace + kPromptCall);
+
+  EXPECT(wait_until_removed(scratch_dir, std::chrono::seconds(1)));
+  slow_start->release();
+}
+
+TEST(world_process_late_child_ends_after_shutdown) {
+  const std::filesystem::path empty_game = make_test_dir("wp_late_child");
+  const auto slow_start = std::make_shared<SlowStart>();
+  std::filesystem::path scratch_dir;
+  {
+    WorldProcess proc([slow_start](const std::filesystem::path& exe_path,
+                                   const std::filesystem::path& used_scratch_dir,
+                                   const uint8_t* initial_request, size_t) {
+      return slow_start->spawn_then_hold(exe_path, used_scratch_dir, initial_request);
+    });
+    EXPECT(proc.start(empty_game, 10, {10, 20}));
+    scratch_dir = slow_start->wait_until_held();
+    EXPECT(!scratch_dir.empty());
+  }
+
+  // Nobody owns the child any more, so the start itself has to end it.
+  slow_start->release();
+#if defined(_WIN32)
+  // Windows keeps the folder for as long as the child runs in it.
+  EXPECT(wait_until_removed(scratch_dir, std::chrono::seconds(5)));
+#else
+  // No child is left, neither running nor waiting to be reaped.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  siginfo_t info = {};
+  bool has_child = true;
+  while (has_child && std::chrono::steady_clock::now() < deadline) {
+    has_child = ::waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) == 0 || errno != ECHILD;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT(!has_child);
+  EXPECT(wait_until_removed(scratch_dir, std::chrono::seconds(1)));
+#endif
+}
+
+TEST(world_process_reports_a_start_that_failed) {
+  const std::filesystem::path empty_game = make_test_dir("wp_failed_start");
+  std::filesystem::path scratch_dir;
+  WorldProcess proc([&scratch_dir](const std::filesystem::path&,
+                                   const std::filesystem::path& used_scratch_dir, const uint8_t*,
+                                   size_t) {
+    scratch_dir = used_scratch_dir;
+    return mw3server::detail::PlatformChildPtr();
+  });
+
+  EXPECT(proc.start(empty_game, 11, {10, 20}));
+  EXPECT(poll_until_not_in(proc, WorldProcessState::kLoading, std::chrono::seconds(10)) ==
+         WorldProcessState::kFailed);
+  EXPECT(proc.start_failed());
+  EXPECT(!proc.running());
+  EXPECT(!scratch_dir.empty());
+  EXPECT(wait_until_removed(scratch_dir, std::chrono::seconds(1)));
+
+  proc.cancel();
+  EXPECT(proc.state() == WorldProcessState::kIdle);
+  EXPECT(!proc.start_failed());
+}
+
 TEST(world_process_real_load_and_cancel_when_assets_present) {
   EXPECT(have_local_mw3());
   if (!have_local_mw3()) {
@@ -391,4 +623,53 @@ TEST(world_process_real_load_and_cancel_when_assets_present) {
       poll_until_not_in(proc, WorldProcessState::kStopping, std::chrono::seconds(5));
   EXPECT(stopped == WorldProcessState::kIdle);
   EXPECT(!proc.running());
+}
+
+TEST(world_process_steps_with_the_pilots_controls) {
+  if (!have_local_mw3()) return;
+  const std::filesystem::path game_dir = std::filesystem::weakly_canonical(MW3_GAME_DIR);
+  WorldProcess proc;
+  EXPECT(proc.start(game_dir, 42, {701, 702}));
+  EXPECT(poll_until_not_in(proc, WorldProcessState::kLoading, std::chrono::seconds(60)) ==
+         WorldProcessState::kReady);
+  if (proc.state() != WorldProcessState::kReady) return;
+  // The newest state after this many seconds, with a new step of controls 30 times a second.
+  uint32_t controls_step = 0;
+  const auto run = [&](double seconds) {
+    znet::DedicatedControls walk;
+    walk.throttle = znet::DedicatedControls::kFull;
+    znet::DedicatedWorldState newest;
+    const int steps = static_cast<int>(seconds * znet::kDedicatedStepsPerSecond);
+    for (int i = 0; i < steps; ++i) {
+      proc.send_controls(0, ++controls_step, walk);
+      proc.poll();
+      proc.take_state(&newest);
+      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    return newest;
+  };
+
+  EXPECT(run(0.5).step == 0);  // nothing moves before the start
+  controls_step = 0;
+  proc.start_steps({701, 702});
+  const znet::DedicatedWorldState first = run(3.0);
+  EXPECT(first.step > 60 && first.mechs[0].pilot_id == 701 && first.mechs[1].pilot_id == 702);
+  EXPECT(first.mechs[0].throttle > 0.3f && first.mechs[1].throttle == 0.0f);
+
+  // This server stands still for longer than the pipe can take states. The world goes on, and
+  // the server then hears of the present and not only of the past.
+  std::this_thread::sleep_for(std::chrono::seconds(4));
+  const znet::DedicatedWorldState after_pause = run(1.0);
+  EXPECT(proc.state() == WorldProcessState::kReady);
+  EXPECT(after_pause.step > first.step + 4 * 25);
+
+  proc.set_pilot(0, 703);
+  controls_step = 0;
+  const znet::DedicatedWorldState newcomer = run(0.5);
+  EXPECT(newcomer.mechs[0].pilot_id == 703);
+  // Counted anew. The world may be a few steps ahead of a slow sender.
+  EXPECT(newcomer.mechs[0].controls_step > 0 && newcomer.mechs[0].controls_step < 40);
+  proc.cancel();
+  znet::DedicatedWorldState none;
+  EXPECT(!proc.take_state(&none));
 }

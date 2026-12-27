@@ -27,20 +27,7 @@ public:
     packet_.reset = std::exchange(deferred_reset_, Reset::none);
     active_ = true;
   }
-  void observe(const platform::DrawnCamera& camera) {
-    if (!active_ || (packet_.reset != Reset::none && packet_.reset != Reset::transition))
-      return;
-    const auto purpose = camera.view.purpose;
-    if (!camera.view.present ||
-        (purpose != platform::ProducerPurpose::MainWorld &&
-         purpose != platform::ProducerPurpose::WorldZoom))
-      return;
-    const unsigned role = purpose == platform::ProducerPurpose::MainWorld ? 0 : 1;
-    // Only the first world walk for each view is admitted. Auxiliary walks
-    // cannot replace it, even when they happen to reuse the same camera.
-    if (!packet_.views[role])
-      packet_.views[role] = camera;
-  }
+  void observe(const platform::DrawnCamera& camera);
   void invalidate(Reset reason) {
     auto& reset = active_ ? packet_.reset : deferred_reset_;
     if (reset == Reset::none || reset == Reset::transition)
@@ -118,6 +105,50 @@ inline Snapshot snapshot(const platform::DrawnCamera& camera,
   else
     result.canvas_rect = result.viewport_rect;
   return result;
+}
+
+inline void DrawnFrame::observe(const platform::DrawnCamera& camera) {
+  if (!active_ || (packet_.reset != Reset::none && packet_.reset != Reset::transition))
+    return;
+  const auto purpose = camera.view.purpose;
+  if (!camera.view.present ||
+      (purpose != platform::ProducerPurpose::MainWorld &&
+       purpose != platform::ProducerPurpose::WorldZoom))
+    return;
+  const unsigned role = purpose == platform::ProducerPurpose::MainWorld ? 0 : 1;
+  if (!packet_.views[role]) {
+    packet_.views[role] = camera;
+    return;
+  }
+  const auto& previous = *packet_.views[role];
+  const auto same_rect = [](const platform::ProducerRect& a, const platform::ProducerRect& b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+  };
+  // Compare captured storage, including all 21 projection floats. Numeric
+  // Snapshot equality omits derived projection fields, treats signed zero as
+  // equal and can raise guest FP exceptions on a signalling NaN. Projection
+  // has no padding (asserted in producer_view.h); camera is a float array.
+  // A new walk's producer_generation is deliberately not camera identity.
+  const bool same_capture =
+      previous.context == camera.context && previous.node == camera.node &&
+      previous.data == camera.data && previous.window == camera.window &&
+      previous.cut_epoch == camera.cut_epoch && previous.inverse == camera.inverse &&
+      previous.view.record_version == camera.view.record_version &&
+      previous.view.mission_epoch == camera.view.mission_epoch &&
+      previous.view.mission.world_index == camera.view.mission.world_index &&
+      previous.view.mission.number == camera.view.mission.number &&
+      previous.view.camera_rect_available == camera.view.camera_rect_available &&
+      previous.view.canvas_available == camera.view.canvas_available &&
+      (!camera.view.camera_rect_available ||
+       same_rect(previous.view.camera_rect, camera.view.camera_rect)) &&
+      (!camera.view.canvas_available || same_rect(previous.view.canvas, camera.view.canvas)) &&
+      std::memcmp(previous.view.camera, camera.view.camera, sizeof(camera.view.camera)) == 0 &&
+      std::memcmp(&previous.view.projection, &camera.view.projection,
+                  sizeof(camera.view.projection)) == 0 &&
+      std::memcmp(&previous.view.clip_near, &camera.view.clip_near,
+                  sizeof(camera.view.clip_near)) == 0;
+  if (!same_capture)
+    invalidate(Reset::ambiguous);
 }
 
 struct AppliedJitter {

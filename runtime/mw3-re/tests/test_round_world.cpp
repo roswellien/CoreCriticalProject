@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "gamez/zreader/zreader.h"
@@ -306,4 +307,98 @@ TEST(round_world_failure_after_first_spawn_cleans_up) {
   hooks.check(false);
   EXPECT(mech3::mechs_alive() == 0);
   EXPECT(!zutl::exists("Mech3Msg.dll"));
+}
+
+namespace {
+
+using WorldControls = std::array<znet::DedicatedControls, znet::kDedicatedPlaces>;
+
+znet::DedicatedControls drive(float throttle, float turn) {
+  znet::DedicatedControls controls;
+  controls.throttle = znet::DedicatedControls::axis_from(throttle);
+  controls.turn = znet::DedicatedControls::axis_from(turn);
+  return controls;
+}
+
+// Both mechs walk, turn, twist, reverse and stop for 40 seconds of game time.
+// The world's state after every step, as bytes, so that equal means identical.
+std::vector<uint8_t> record_scripted_drive(mw3server::RoundWorld* world) {
+  znet::WireWriter recording;
+  for (int i = 0; i < 1200; ++i) {
+    WorldControls controls;
+    if (i >= 30) controls = {drive(1.0f, 0.0f), drive(1.0f, 0.0f)};
+    if (i >= 200 && i < 320) controls[0] = drive(1.0f, 0.5f);
+    if (i >= 320) controls[0].twist = znet::DedicatedControls::torso_from(0.5f);
+    if (i >= 700) controls[1] = drive(-1.0f, 0.0f);
+    if (i >= 1000) controls = {};
+    world->step(controls);
+    znet::write_world_state(&recording, world->state());
+  }
+  return recording.b;
+}
+
+}  // namespace
+
+TEST(round_world_steps_the_same_way_every_time) {
+  if (!have_local_mw3()) return;
+  std::vector<uint8_t> recordings[2];
+  for (std::vector<uint8_t>& recording : recordings) {
+    mw3server::RoundWorld world;
+    mw3server::RoundWorldConfig config;
+    config.game_dir = MW3_GAME_DIR;
+    config.scratch_dir = make_scratch_dir("rw_steps");
+    config.pilot_ids = {1, 2};
+    EXPECT(world.load(config) == mw3server::WorldResult::kOk);
+    if (!world.is_loaded()) return;
+    recording = record_scripted_drive(&world);
+    EXPECT(world.state().step == 1200);
+    world.unload();
+  }
+  EXPECT(recordings[0] == recordings[1]);
+}
+
+TEST(round_world_mechs_obey_their_controls) {
+  if (!have_local_mw3()) return;
+  mw3server::RoundWorld world;
+  mw3server::RoundWorldConfig config;
+  config.game_dir = MW3_GAME_DIR;
+  config.scratch_dir = make_scratch_dir("rw_obey");
+  config.pilot_ids = {1, 2};
+  EXPECT(world.load(config) == mw3server::WorldResult::kOk);
+  if (!world.is_loaded()) return;
+  const auto run = [&](int steps, const WorldControls& controls) {
+    for (int i = 0; i < steps; ++i) world.step(controls);
+    return world.state();
+  };
+
+  const znet::DedicatedWorldState at_start = run(60, WorldControls{});  // settled on the ground
+  const znet::DedicatedWorldState after_walk = run(150, WorldControls{drive(1.0f, 0.0f), znet::DedicatedControls{}});
+  EXPECT(distance_sq(after_walk.mechs[0].position, at_start.mechs[0].position) > 100.0f);
+  EXPECT(distance_sq(after_walk.mechs[1].position, at_start.mechs[1].position) < 0.01f);
+  EXPECT(after_walk.mechs[0].throttle > 0.5f);
+
+  const znet::DedicatedWorldState stopped = run(300, WorldControls{});
+  const znet::DedicatedWorldState later = run(30, WorldControls{});
+  EXPECT(distance_sq(stopped.mechs[0].position, later.mechs[0].position) < 0.01f);
+
+  const znet::DedicatedWorldState turned = run(60, WorldControls{znet::DedicatedControls{}, drive(0.0f, 1.0f)});
+  EXPECT(std::abs(turned.mechs[1].facing_y - later.mechs[1].facing_y) > 0.05f);
+
+  WorldControls crouch;
+  crouch[0].is_crouched = true;
+  EXPECT(run(60, crouch).mechs[0].is_crouched);
+  EXPECT(!run(60, WorldControls{}).mechs[0].is_crouched);
+
+  WorldControls look;
+  look[0].twist = znet::DedicatedControls::torso_from(1.0f);
+  const float yaw_after_1s = std::abs(run(30, look).mechs[0].torso_yaw);
+  EXPECT(yaw_after_1s > 0.05f);
+  look[0].twist = 0;
+  EXPECT(std::abs(run(30, look).mechs[0].torso_yaw) == yaw_after_1s);  // a speed: it stays
+  look[0].torso_is_absolute = true;
+  EXPECT(std::abs(run(150, look).mechs[0].torso_yaw) < 0.01f);  // a position: it returns
+
+  world.set_pilot(1, 9);
+  EXPECT(world.state().mechs[0].pilot_id == 1 && world.state().mechs[1].pilot_id == 9);
+  world.unload();
 }

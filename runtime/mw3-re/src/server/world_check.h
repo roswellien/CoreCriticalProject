@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "gamez/znetwork/znet_session.h"
+#include "server/control_limiter.h"
 #include "server/round_host.h"
 #include "server/world_process.h"
 
@@ -83,7 +84,8 @@ class WorldCheckSupervisor {
   // Runs one nonblocking supervision tick after EnetTransport::service():
   // checks the session, follows pilots that go and come, polls the child, takes
   // the pilots' load results, tells the pilots when the round is active or
-  // over, and polls bounded stdin commands. Returns false when stdin reaches EOF.
+  // over, carries controls to the world and its state to the pilots, and polls
+  // bounded stdin commands. Returns false when stdin reaches EOF.
   bool tick(sdlfe::EnetTransport& transport, std::ostream& out);
 
   // Bounded synchronous cleanup for server shutdown: tells the pilots of a
@@ -100,9 +102,15 @@ class WorldCheckSupervisor {
   void check_world(sdlfe::EnetTransport& transport, std::ostream& out);
   void take_load_results(sdlfe::EnetTransport& transport, std::ostream& out);
   void announce_active_round(sdlfe::EnetTransport& transport, std::ostream& out);
+  void pass_controls_to_world(sdlfe::EnetTransport& transport);
+  void send_world_state(sdlfe::EnetTransport& transport);
   bool handle_commands(sdlfe::EnetTransport& transport, std::ostream& out);
 
   bool is_round_running() const;
+  bool is_world_stepping() const;
+  // A place's pilot has gone, come back or changed: its mech stops, and its
+  // controls are counted anew.
+  void renew_place(uint32_t previous_pilot_id, uint32_t pilot_id);
   // Every end of a started round goes through here: cancels the round and the
   // child, tells the pilots and prints "World <event> <generation> <detail>".
   void end_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
@@ -118,6 +126,8 @@ class WorldCheckSupervisor {
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
   std::array<uint32_t, 2> world_pilots_ = {};  // the ids the child was started with
+  std::array<uint32_t, 2> place_pilots_ = {};  // whose places, and mechs, they are now
+  std::array<ControlLimiter, 2> control_limiters_;  // of the places
   uint64_t announced_generation_ = 0;  // the last round reported active
   bool awaiting_idle_ = false;
   bool draining_burst_ = false;

@@ -59,9 +59,21 @@ struct EffectSprite {
   uint8_t sheet = 0;        // BlastSheet: which sheet (platform/blast_sheets.h)
 };
 // The host-only labels a queued polygon keeps until its queue is flushed.
+struct CpuDrawDiagnostic {
+  cc::geometry::CpuReason reason = cc::geometry::CpuReason::none;
+  // Owned/interned by the renderer; never a borrowed pointer. kStaticNameId
+  // selects the static producer name; kNoNameId (0) is an unnamed model only.
+  uint32_t name_id = cc::geometry::CpuCensus::kStaticNameId;
+};
+struct CpuModelIdentity {
+  std::uintptr_t node_ptr = 0;
+  uint32_t node_serial = 0;
+  std::uintptr_t model_ptr = 0;
+};
 struct SpriteLabels {
   FlareSpriteDiagnostic flare{};
   EffectSprite effect{};
+  CpuDrawDiagnostic cpu_diagnostic{};
 };
 
 // The render and texture-stage states the draw functions set (section 4).
@@ -94,11 +106,56 @@ struct DrawState {
   TextureFilter filter = TextureFilter::kDefault;
   FlareSpriteDiagnostic flare_diagnostic{};
   EffectSprite effect_sprite{};  // ours (#895)
+  CpuDrawDiagnostic cpu_diagnostic{};
   DrawQueue queue = DrawQueue::Immediate;
   // Ours (#107): positively identified static native terrain/scenery from the
   // non-wrapped world partition walk. Moving/unknown/effect draws stay false.
   bool static_scenery = false;
 };
+
+inline cc::geometry::CpuReason classify_cpu_draw(Primitive primitive,
+                                                 const DrawState& state) noexcept {
+  using Reason = cc::geometry::CpuReason;
+  switch (state.effect_sprite.kind) {
+    case EffectSpriteKind::MissileExhaust: return Reason::effect_missile_exhaust;
+    case EffectSpriteKind::MissileTrail: return Reason::effect_missile_trail;
+    case EffectSpriteKind::BlastFire: return Reason::effect_blast_fire;
+    case EffectSpriteKind::BlastSmoke: return Reason::effect_blast_smoke;
+    case EffectSpriteKind::BlastSheet: return Reason::effect_blast_sheet;
+    case EffectSpriteKind::Rain: return Reason::weather_rain;
+    case EffectSpriteKind::None: break;
+  }
+  if (state.flare_diagnostic.slot >= 0) return Reason::lens_flare;
+  if (state.cpu_diagnostic.reason != Reason::none) return state.cpu_diagnostic.reason;
+  if (state.native_sky) return Reason::native_sky;
+  if (primitive == Primitive::kPoints) return Reason::unlabelled_points;
+  if (state.queue == DrawQueue::Overlay || state.depth_always) return Reason::unlabelled_overlay;
+  if (state.queue == DrawQueue::Transparent || state.blend) return Reason::unlabelled_transparent;
+  return Reason::unlabelled_tl_draw;
+}
+
+inline const char* fallback_cpu_draw_name(cc::geometry::CpuReason reason,
+                                          Primitive primitive) noexcept {
+  using Reason = cc::geometry::CpuReason;
+  const bool is_strip = primitive == Primitive::kStrip;
+  const bool is_points = primitive == Primitive::kPoints;
+  switch (reason) {
+    case Reason::unlabelled_points: return "unlabelled-points";
+    case Reason::unlabelled_overlay:
+      if (is_strip) return "unlabelled-overlay-strip";
+      if (is_points) return "unlabelled-overlay-points";
+      return "unlabelled-overlay-fan";
+    case Reason::unlabelled_transparent:
+      if (is_strip) return "unlabelled-transparent-strip";
+      if (is_points) return "unlabelled-transparent-points";
+      return "unlabelled-transparent-fan";
+    case Reason::unlabelled_tl_draw:
+      if (is_strip) return "unlabelled-tl-strip";
+      if (is_points) return "unlabelled-tl-points";
+      return "unlabelled-tl-fan";
+    default: return cc::geometry::cpu_reason_name(reason);
+  }
+}
 
 // A synchronous model-producer view, valid until end_model_draw(). Matrices use
 // GameZ row vectors. Original polygon/light/cache work still runs within the scope.
@@ -122,6 +179,37 @@ struct ModelDrawContext {
   // Ours (#107): true only for ordinary rigid static terrain/scenery walked
   // from non-wrapped world partition cells (never moving/animated/sky/fade).
   bool static_scenery = false;
+  // Ours (#598): the stock producer's already-counted refusal must accompany
+  // late prepared CPU fallback so begin_model_draw reuses that reason/name
+  // without recounting or retaining a raw node pointer across calls.
+  CpuDrawDiagnostic cpu_diagnostic{};
+  // Ours (#1199): development-only stable identity metadata for FidelityFX P3a
+  // moving GPU model motion. Populated only while MW34_TEMPORAL_INPUTS is on;
+  // never alters existing renderer eligibility fields such as morphing.
+  enum class TemporalRejectReason : uint8_t {
+    None = 0,
+    NoLifetime,
+    Blended,
+    Morphing,
+    Overlay,
+    Cycling,
+    Height,
+    WrongView,
+    Sky,
+  };
+  struct TemporalModelMetadata {
+    uint64_t node_life = 0;
+    uint32_t node_serial = 0;
+    uint64_t source_revision = 0;
+    uint64_t load_epoch = 0;
+    uintptr_t model_ptr = 0;
+    int32_t prepared_skin = 0;
+    const char* node_name = nullptr; // borrowed synchronously for this draw scope
+    TemporalRejectReason reject_reason = TemporalRejectReason::None;
+    bool cockpit = false;
+    bool valid = false;
+  };
+  TemporalModelMetadata temporal{};
 };
 
 // Ours (#971): one native texture of the live cockpit, copied by value from
@@ -270,6 +358,15 @@ class Render3D {
     return cc::geometry::Submission::unsupported;
   }
   virtual void note_cpu_model_geometry() {}
+  virtual uint32_t note_cpu_model_geometry(cc::geometry::CpuReason /*reason*/,
+                                           const char* /*node_name*/,
+                                           const CpuModelIdentity& /*identity*/) {
+    note_cpu_model_geometry();
+    return 0;
+  }
+  virtual cc::geometry::CpuReason last_model_submission_refusal() const noexcept {
+    return cc::geometry::CpuReason::backend_refusal;
+  }
   // Ours (#1003, prototype): the refined, draw-only terrain model matching a
   // game model (cc::geometry::TerrainDetail), or nullptr to draw the model as
   // it is. The slot's mesh may still be loading (#1011): the model draws as

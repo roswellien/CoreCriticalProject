@@ -51,8 +51,8 @@ the same inputs (P2-P3) and are out of scope here.
 | P0 | SDK pin and device/context feasibility | Done for context creation ([#869](https://github.com/roswellien/CoreCriticalProject/issues/869)): every offered FSR provider creates a context on the renderer's own Vulkan 1.1 device on the RX 9070 and the integrated GPU, with no added feature. Results, the coverage table and baselines are in [the P0 results](fidelityfx-feasibility-mw3re.md). Dispatch requirements are still unknown until P4. |
 | P1 | World at its own internal resolution, HUD at output resolution | Done in development builds behind `--cc-world-scale 50..100` ([#896](https://github.com/roswellien/CoreCriticalProject/issues/896), [#925](https://github.com/roswellien/CoreCriticalProject/issues/925)): in a mission the world, including the zoom window, is drawn at internal resolution and promoted once per frame in `Renderer::end_gameplay_world`, before the HUD; 100% is byte-identical to before. The unused coverage replay path was removed in [#983](https://github.com/roswellien/CoreCriticalProject/issues/983). See [world resolution](fidelityfx-world-resolution.md#one-promotion-per-frame-p1b-december-7-2026). |
 | P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. |
-| P2b | Jitter, sampled depth, camera motion for static scenery | Implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107)); authored analytic CPU/Vulkan checks cover the contract, while live RX 9070 gameplay qualification remains separate. FSR remains off with no player UI. |
-| P3 | Motion for moving geometry and effect masks | Not started. |
+| P2b | Jitter, sampled depth, camera motion for static scenery | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1198](https://github.com/roswellien/CoreCriticalProject/pull/1198)): authored analytic CPU/Vulkan checks pass, and live `c2m1` turn dumps showed 37-53% valid static scenery at ~57 px motion. FSR remains off with no player UI. |
+| P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and untracked cockpit/first-person passes stay invalid. Live gameplay validation for P3a is not yet claimed. P3b (CPU/TL-transformed moving geometry, skinned/morph POM, reactive/transparency masks) not started. |
 | P4-P6 | FSR dispatch, settings and deployment, frame generation | Not started; blocked on P1-P3. |
 
 ## SDK choice
@@ -168,12 +168,32 @@ flowchart LR
 - **Jitter.** Render-only Halton(2, 3) centered at 0 in `[-0.5, +0.5)` internal
   pixel units, phase length `ceil(8 * (output_width / internal_width)^2)`.
   Applied via dynamic Vulkan viewport offset (`+jx, +jy`) to world rasterization
-  only (never guest camera, culling, HUD, frontend canvas, or full-screen passes).
+  only (never guest camera, culling, HUD, frontend canvas, readback scenes
+  `readback_out = true`, poisoned frames, or full-screen passes). Readback
+  exclusion also applies to ownership and lens-flare sky-depth replays; every
+  jitter consumer receives the scene's explicit readback flag.
   P1's world boundary seals jitter and ownership even if a later overlay retains
   world producer metadata or has no sharp/HUD material hint.
   Advances once per completed drawn frame per view (main and zoom independently)
   and restarts at phase 0 on any reset or size change. Applied jitter is recorded
   in each `mw34::temporal::Snapshot`.
+- **Mid-world promotion, duplicate walks, and camera epochs.** A mid-world
+  promotion from reduced internal resolution to the output target while the
+  temporal world is still open (`select_world_target(false)` before
+  `end_gameplay_world()`) poisons the entire frame with `Reset::external_write`,
+  stops jitter and temporal mask/depth capture for the remainder of the frame,
+  and prevents completion from reseeding valid history (normal
+  `end_gameplay_world()` promotion after the world closes is unaffected).
+  `DrawnFrame::observe()` ignores auxiliary (`ProducerPurpose::Original`) walks,
+  accepts an identical repeat of the same world-view role, and invalidates the
+  frame with `Reset::ambiguous` on any semantic snapshot disagreement (identity,
+  camera, inverse, projection, rect, or epoch). Camera and all 21 captured
+  projection floats compare by bits, preserving signed zero, NaN payloads, and
+  guest FP state; walk generation and draw-material fog are not camera identity.
+  Native camera cut/incarnation
+  epochs in `zcls::interp` draw from one process-wide monotonic counter that is
+  never reset by `clear()` or `forget()` and advances only when camera history
+  is enabled.
 - **Depth.** Dedicated internal-resolution `VK_FORMAT_R32_SFLOAT` copy captured
   in `Renderer::end_gameplay_world()` before P1 promotion and before 2D HUD
   draws. D32 attachment floats transfer through a private buffer without
@@ -197,15 +217,26 @@ flowchart LR
   view. A private D32 depth replay and R8 ownership image track winning coverage;
   sampled actual depth must exactly equal replayed depth before an owner is
   admitted, so unsupported fragment-depth displacement cannot inherit a stale
-  static label. Unknown alpha paths invalidate whole projected triangles rather
-  than trusting their replayed discard. POM footprints also bypass geometric
-  occlusion for invalidation (without writing ownership depth), since fragment
-  displacement can cross foreground or tie its depth. This can invalidate
-  otherwise static pixels, including occluded POM footprints. Conservative depth
-  mismatches are invalid. Exact per-texel alpha/displacement transmittance masks, moving-geometry
+  static label. Color-only clears (`flags & 1`) clear ownership and previous-world
+  attachments over the cleared rects without altering ownership depth; depth
+  clears (`flags & 2` with `has_depth`) clear ownership, previous-world, and
+  ownership depth. Unknown alpha paths invalidate whole projected triangles rather
+  than trusting their replayed discard. Under the current UV-only POM contract
+  (`sun_scene.frag` / `parallax_material.glsl` only displaces UVs and never
+  writes `gl_FragDepth`), POM depth is geometric: temporal ownership replay uses
+  normal depth testing for all current POM draws, so occluded POM does not
+  invalidate foreground draws while visible unsupported POM stays invalid. Any
+  future true fragment-depth displacement must add matching depth/ownership
+  reconstruction before admission (final D32 depth equality remains enforced).
+  Conservative depth mismatches are invalid. Exact per-texel alpha/displacement transmittance masks, moving-geometry
   motion, and reactive masks remain P3; FSR dispatch remains P4.
   Morph-capable models remain unknown even at factor zero; transient action,
   model-type and deformation rejection retires provenance until the next load.
+  Models with cycling materials (`flags & 4` or non-null `material.cycle`) are
+  conservatively rejected whole-model from both static scenery and P3a moving
+  GPU-model temporal eligibility (only checked when temporal history or static
+  analysis is active, leaving `raw_polygon_supported()` and default GPU rendering
+  unchanged).
 - **Completion and next stages.** Camera pairs and their drawn-frame clock roll
   back if temporal dispatch or a requested diagnostic dump fails; the same drawn
   frame can be retried after correcting the dump output path. Discontinuities
@@ -216,6 +247,78 @@ flowchart LR
   reconstruction/HUD, while retaining commit-on-success history semantics.
   P3 must supply object/deformation motion and reactive/transparency coverage;
   invalid pixels here deliberately carry no usable camera-only motion.
+
+### P3a moving GPU-model motion contract
+
+- **Source-backed geometry-mode coverage.** The modern GPU path (`gpu_vertices = true`,
+  `native_geometry.vert` / `temporal_model.vert`) and the legacy prepared GPU path
+  (`ModelInstance::world`, `world_scene.vert` / `sun_world.vert`) are distinct from CPU/TL fallbacks.
+  Any path lacking a trustworthy previous pose or running on CPU/TL stays **INVALID**
+  (`validity = 0`, `motion = 0`) — never camera-only or fabricated zero motion.
+
+| Producer family | `legacy` (default) | `partial` / `gpu` | `cpu-reference` |
+| --- | --- | --- | --- |
+| World-view stock player/enemy mechs, limbs, torso and vehicles | CPU/TL (`gmod_draw.cpp` -> `TLVertex`); **P3a INVALID** (P3b) | Opaque rigid non-morphing non-scrolling models (including rigid POM under the current UV-only contract) passing `source_supported` & `far_plane_safe` -> **GPU (`submit_model_geometry`) -> P3a supported** under tracked main/zoom views (static POM stays excluded from static camera-only and may receive object motion when it has honest object identity). Light-bearing, morph-capable, transparent, UV-scrolling, or far-plane-failing models fall back to CPU/TL in `partial` (throw in `gpu`) -> **INVALID** | CPU/TL (`emit_reference_geometry`); **P3a INVALID** |
+| Prepared / MW5 / updated packs (rigid & skinned `BWMESH4`) | Unclipped rigid batches use legacy GPU `ModelInstance::world` (`world_scene.vert`/`sun_world.vert` via `prepare_draw`, explicitly **P3a INVALID** — not implemented in P3a); clipped or `BWMESH4` skinned batches fall back to CPU/TL (**P3a INVALID**) | Opaque non-POM batches (both rigid and GPU-skinned `BWMESH4` bone palettes) and rigid non-morphing/non-cycling POM batches under the current UV-only contract -> **GPU (`emit_gpu_prepared`) -> P3a supported**. Blended/fading (`opacity < 1` or `texture_alpha`) and skinned, morph-capable, or cycling POM batches stay **INVALID** (P3b) | CPU/TL (`emit_reference_geometry`); **P3a INVALID** |
+| First-person torso/arms and native/HD cockpit subtree | Native cockpit CPU/TL (`wants_prepared_cockpit` false); prepared player parts can use the legacy rigid GPU path. **P3a INVALID** | Eligible native parts and prepared HD cockpit batches can be **GPU-drawn**, including opaque body/screens and blended glass/decals. Their ordinary first-person subtree scope is untracked, so **P3a INVALID**, including opaque batches | CPU/TL (`emit_reference_geometry`); **P3a INVALID** |
+
+  `legacy` is the geometry default. The renderer constructor still enables its
+  older GPU model path when prepared models are installed (`!prepared_.empty()`),
+  independently of `RendererBridgeConfig::gpu_models`; default geometry therefore
+  does not imply every prepared replacement is CPU/TL.
+
+  `GameEngine::view_draw_node()` calls the three-argument `render_subtree()`, which
+  forces `ProducerPurpose::Original`; unlike `render_world()`, it supplies no drawn
+  camera snapshot. These cockpit/first-person passes must not inherit the main
+  camera's history. The P3a adapter admits only tracked `MainWorld`/`WorldZoom` draws;
+  admitting these auxiliary GPU passes needs an explicit camera/pose contract.
+
+- **Controls and off-path guarantee.** Development-only behind `MW34_TEMPORAL_INPUTS=1`
+  (forced off in `MW3_PACKAGE_BUILD` and benchmarks). When off, zero temporal shaders,
+  images, buffers, or per-draw identity allocations occur, existing renderer eligibility
+  fields (including `ModelDrawContext::morphing`) are untouched, and rendering is
+  byte-identical.
+- **Stable identity and lifecycle.** `mw34::temporal::ModelHistory` (owned by
+  `mw34::vkscene::Renderer` alongside `camera_history`) keys moving GPU models by
+  `ModelObjectKey`: view role (`0` MainWorld / `1` WorldZoom), producer kind, node
+  address, monotonic `Node::fixture_life` and `Node::serial`, `FixtureNodeProof`
+  `source_revision` and `load_epoch`/`pool_epoch`, `ModelGeometry` key/hash,
+  model/batch pointer, range/batch sub-index, and prepared skin key (`prepared_skin_index`
+  + texture identity) — never draw order or raw pointer alone. Snapshots copy owned
+  `model_to_world` rows and (when skinned) the full `Bone` palette from `CoreState::frame`'s
+  interpolated pose. History commits once per drawn frame only on successful
+  `complete_drawn_camera_frame()` (rolling back on failure/retry). First spawn,
+  despawn/reappearance, node-slot reuse, geometry/damage/LOD/model swaps, prepared
+  skin swaps, ambiguous same-key differing poses in one frame, transitions/loads,
+  resizes, and camera resets all invalidate to `0` (one-frame invalid on live swaps,
+  then valid on the following continuous frame).
+- **Per-pixel motion and ownership.** The temporal mask replay pass adds a dedicated
+  `R32G32B32A32_SFLOAT` previous-world attachment (`temporal_prev_pos_`) and dedicated
+  `temporal_model.vert` + `temporal_object_mask_frag` pipelines (created only when
+  `MW34_TEMPORAL_INPUTS=1` and `use_native_geometry` is enabled). `temporal_model.vert`
+  reproduces `native_geometry.vert`'s exact `gl_Position` and `gl_ClipDistance` while
+  exporting perspective-correct `prevWorldPos = prevModelToWorld * prevBones[bone] * pos`.
+  Winning moving GPU models write owner `64/255` (MainWorld) or `192/255` (WorldZoom)
+  alongside P2b's `128/255` and `255/255` static scenery codes into the same D32-tested
+  ownership pass. `temporal_motion.comp` enforces exact D32 depth equality against
+  captured `temporal_depth_` and projects `prevWorldPos` through `prev_world_to_camera`
+  and `prev_proj` to compute `prev_unjittered - curr_unjittered` in internal pixels.
+  Under the current UV-only POM contract (`sun_scene.frag` / `parallax_material.glsl`
+  never writes `gl_FragDepth`), rigid POM shares exact geometric depth and
+  `prevModel * inverse(currModel) * currWorld` motion, while unsupported POM
+  (skinned, morph-capable, cycling, legacy/TL) uses normal depth testing so
+  visible coverage stays invalid without invalidating foreground it is occluded
+  behind; any future true fragment-depth displacement requires matching
+  depth/ownership reconstruction before admission. Every admitted moving GPU draw
+  (rigid, skinned and rigid POM) carries a flat exact-float per-frame object ID
+  (`prevWorldPos.w >= 2`) validated at motion compute dispatch against `ModelHistory`
+  pending unambiguous state across all scene flushes in the drawn frame, so later
+  hidden or multi-flush same-key conflicts reject only the affected object's pixels
+  without disturbing unrelated draws.
+  Unknown/effect/blended foreground draws conservatively invalidate occluded moving
+  pixels; occluded background draws do not disturb visible moving pixels. Main and zoom
+  views stay independent; photo mode, Mech Lab, menus, and cuts reset history. Live
+  gameplay validation for P3a is not yet claimed.
 
 ## Ordered implementation PRs
 

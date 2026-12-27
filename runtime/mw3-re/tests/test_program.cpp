@@ -1386,6 +1386,9 @@ TEST(campaign_operation_end_and_campaign_end_headless) {
       int stage = 0, core = 0, after = 0;
       int32_t next_op = 0, next_mission = 0, field_bases = -1, bases_before = -1, launched_op = 0, launched_mission = 0;
       bool debriefed = false, movie_state = false, credits = false, next_briefing = false;
+      bool sun_held = false, sun_let_go = false, regions_freed = false;
+      const int32_t shadow_parts = mech3::shadow_parts();
+      mech3::set_shadow_parts(1);
       engine.on_present = [&](int) {
         zgame::State* now = app.current();
         if (stage == 0 && now == &mech3::states().main && mech3::main_menu()) {
@@ -1418,7 +1421,11 @@ TEST(campaign_operation_end_and_campaign_end_headless) {
           auto* d = dynamic_cast<mech3::DebriefScreen*>(engine.screen_of(mech3::states().end_win.screen_));
           if (!d) return;
           debriefed = true;
+          mech3::shade_apply();  // the mechs' shading holds the mission's sun light
+          sun_held = mech3::shade_globals().sun != 0;
           d->on_button(mech3::DebriefScreen::kContinue, 0, 0);
+          sun_let_go = mech3::shade_globals().sun == 0;
+          regions_freed = mech3::ai::regions().empty();
           stage = 5;
         } else if (stage == 5) {
           if (now == &mech3::states().load) {
@@ -1451,6 +1458,12 @@ TEST(campaign_operation_end_and_campaign_end_headless) {
                   k.op, k.mission, debriefed, next_op, next_mission, next_briefing, field_bases, bases_before,
                   movie_state, credits);
       EXPECT(debriefed && launched_op == k.op && launched_mission == k.mission);
+      // Every CONTINUE cleans the mission up, the won campaign's too (#1202): the next load frees this
+      // world, and the shading must not go on reading its sun light.
+      EXPECT(sun_held);
+      EXPECT(sun_let_go);
+      EXPECT(regions_freed);
+      mech3::set_shadow_parts(shadow_parts);
       if (k.op == 1) {
         EXPECT(next_briefing && next_op == 2 && next_mission == 1);  // Op 2 Mission 1's briefing
         EXPECT(field_bases == 3);                                     // the new operation's field bases

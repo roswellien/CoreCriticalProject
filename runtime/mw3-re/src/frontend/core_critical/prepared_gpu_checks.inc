@@ -116,6 +116,41 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
         const auto statistics = renderer->asset_statistics();
         require(statistics.normal_draws == 8 && statistics.early_prepared_models == 4,
                 "Donor source emitted extra/missing batches or lost normal bindings");
+        // The whole mech scaled flat: drawn from its pack without ending the game (#1203).
+        // The slow cpu-reference route is a diagnostic and does not take flat models.
+        if (std::string_view(mode) == "partial") {
+            auto flat_context = full.context();
+            auto flat_frame = full.frame;
+            for (unsigned axis = 3; axis < 6; ++axis)
+                flat_frame[axis] = 0;
+            flat_context.model_to_camera = flat_context.model_to_world = flat_frame.data();
+            renderer->clear(true, 0, 0, 0);
+            require(renderer->submit_prepared_geometry(flat_context, {}) ==
+                        cc::geometry::Submission::submitted,
+                    "A flattened pack model was not drawn");
+            std::vector<std::uint32_t> pixels;
+            int width{}, height{};
+            require(renderer->read_back(&pixels, &width, &height),
+                    "Could not read a flattened pack model");
+            // One flat arm spoils the pose the whole pack mech shares, so every
+            // part goes back to the game's own model until the arm is whole.
+            auto *arm = full.controls.at("larm");
+            float whole_arm[12];
+            std::memcpy(whole_arm, static_cast<const zcls::Object3d *>(arm->data)->raw + 0x30,
+                        sizeof whole_arm);
+            float flat_arm[12];
+            std::copy(std::begin(whole_arm), std::end(whole_arm), flat_arm);
+            for (unsigned axis = 3; axis < 6; ++axis)
+                flat_arm[axis] = 0;
+            zcls::object3d_set_matrix(arm, flat_arm);
+            require(renderer->submit_prepared_geometry(full.context(), {}) ==
+                        cc::geometry::Submission::unsupported,
+                    "A pack mech with a flat arm must use the game's own model");
+            zcls::object3d_set_matrix(arm, whole_arm);
+            require(renderer->submit_prepared_geometry(full.context(), {}) ==
+                        cc::geometry::Submission::submitted,
+                    "A pack mech with a whole arm must use its pack model again");
+        }
         distance.asset->nodes["rtoe02"] = 2;
         for (bool early : {false, true})
             submit(distance, early, true);

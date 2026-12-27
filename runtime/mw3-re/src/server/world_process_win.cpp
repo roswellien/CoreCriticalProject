@@ -203,6 +203,13 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
     return nullptr;
   }
 
+  // The server never waits for the child to read. This must be set now: Windows
+  // refuses it (ERROR_PIPE_BUSY) while the pipe holds anything unread.
+  DWORD order_pipe_mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (!::SetNamedPipeHandleState(stdin_write.get(), &order_pipe_mode, nullptr, nullptr)) {
+    return nullptr;
+  }
+
   // Give the child an isolated NUL stderr handle so world_main can redirect
   // stdout -> stderr without leaking parent handles or diagnostics.
   ScopedHandle nul_stderr(::CreateFileW(L"NUL", GENERIC_WRITE,
@@ -238,7 +245,8 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
   startup.StartupInfo.hStdError = nul_stderr.get();
   startup.lpAttributeList = attr_list.list();
 
-  std::wstring command_line = L"\"" + exe_path.native() + L"\" --pipe-v1";
+  std::wstring command_line = L"\"" + exe_path.native() + L"\" " +
+                              std::filesystem::path(kWorldPipeFlag).native();
   PROCESS_INFORMATION proc_info = {};
 
   const DWORD creation_flags =
@@ -266,6 +274,12 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
   result->stdin_write.reset(stdin_write.release());
   result->stdout_read.reset(stdout_read.release());
   return result;
+}
+
+void interrupt_held_spawn(std::thread::native_handle_type spawning_thread) {
+  // Windows can't end a process while one of its threads is inside a held
+  // CreateProcessW, so without this a stopping server would stay until then.
+  ::CancelSynchronousIo(spawning_thread);
 }
 
 bool read_child_reply_nonblocking(PlatformChild* child, uint8_t* buffer, size_t max_bytes,
@@ -307,6 +321,25 @@ bool read_child_reply_nonblocking(PlatformChild* child, uint8_t* buffer, size_t 
   }
 
   *bytes_read = static_cast<size_t>(actual);
+  return true;
+}
+
+bool write_child_orders_nonblocking(PlatformChild* child, const uint8_t* data, size_t size,
+                                    size_t* bytes_written) {
+  *bytes_written = 0;
+  if (child == nullptr || !child->stdin_write.valid()) return false;
+  // A full pipe in this mode takes only a part, or nothing. It takes nothing of
+  // a write larger than itself, so the orders go in small pieces.
+  constexpr size_t kPieceBytes = 1024;
+  while (*bytes_written < size) {
+    const DWORD piece = static_cast<DWORD>(std::min(size - *bytes_written, kPieceBytes));
+    DWORD count = 0;
+    if (!::WriteFile(child->stdin_write.get(), data + *bytes_written, piece, &count, nullptr)) {
+      return false;
+    }
+    *bytes_written += count;
+    if (count < piece) break;
+  }
   return true;
 }
 

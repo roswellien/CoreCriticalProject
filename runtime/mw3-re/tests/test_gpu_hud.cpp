@@ -148,8 +148,10 @@ class Recorder : public sdlfe::FrameRenderer {
     prepare_canvas_textures(handles);
   }
   bool preflight_throws = false;
+  cc::geometry::Mode mode = cc::geometry::Mode::legacy;
   int x = 3, y = 4, w = 5, h = 6;
   bool ok() const override { return true; }
+  cc::geometry::Mode geometry_mode() const override { return mode; }
   void capture_next(const char*) override {}
   void set_shape(const sdlfe::FrameShape*) override {}
   void flush() override { flushed = true; }
@@ -5341,6 +5343,171 @@ void named_artwork_checks(const std::filesystem::path& directory) {
 
   zrndr::target2d() = {};
 }
+
+void cpu_diagnostic_checks() {
+  using Reason = cc::geometry::CpuReason;
+  const RenderStateGuard render_state;
+  constexpr int width = 64, height = 64, pitch = width * 2;
+  std::vector<uint16_t> target(size_t(width) * height, 0);
+  std::array<uint16_t, 4> tex_pixels{0xffff, 0x07e0, 0x001f, 0xf800};
+  zimg::Texture tex{};
+  tex.width = 2;
+  tex.height = 2;
+  tex.width_again = 2;
+  tex.pixels = tex_pixels.data();
+  const int32_t poly_pts[]{12, 30, 24, 30, 36, 40};
+  const int32_t clip[4]{0, 0, width - 1, height - 1};
+  sdlfe::HudOptions options{.text = false, .mode = "core-critical"};
+
+  auto run_mission_frame = [&](cc::geometry::Mode mode) {
+    Recorder recorder;
+    recorder.mode = mode;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    hud.begin(target.data(), width, height, pitch, height);
+    hud.image(&tex, 1, 1, 0, nullptr);
+    hud.span(target.data() + 4 * width + 2, 10, 0x07e0);
+    // Two adjacent pixels merge into a single stroke strip and must keep their label.
+    hud.pixel(target.data() + 8 * width + 3, 0xffff);
+    hud.pixel(target.data() + 8 * width + 4, 0xf800);
+    require(hud.line(10, 12, 30, 24, 0x07e0, nullptr, 0),
+            "HUD line producer declined valid diagnostic fixture");
+    require(hud.line_list(poly_pts, 2, clip, 0x001f),
+            "HUD polyline producer declined valid diagnostic fixture");
+    require(hud.circle(32, 32, 10, 0xffe0, nullptr),
+            "HUD circle producer declined valid diagnostic fixture");
+    require(hud.finish(), "HUD finish failed in CPU diagnostic fixture");
+    return recorder.draws;
+  };
+
+  const auto nonlegacy_draws = run_mission_frame(cc::geometry::Mode::partial);
+  const auto legacy_draws = run_mission_frame(cc::geometry::Mode::legacy);
+  require(nonlegacy_draws.size() >= 6 && nonlegacy_draws.size() == legacy_draws.size(),
+          "Mission HUD CPU diagnostics changed draw count");
+
+  // Textured image keeps sharp=true and default neutral diagnostic.
+  require(nonlegacy_draws[0].state.sharp && nonlegacy_draws[0].state.texture >= 0 &&
+              nonlegacy_draws[0].state.cpu_diagnostic.reason == Reason::none,
+          "Textured HUD image changed sharp exemption or acquired a CPU reason");
+
+  // Untextured span keeps sharp=false and receives screen-2d-canvas-rectangle.
+  require(!nonlegacy_draws[1].state.sharp && nonlegacy_draws[1].state.texture == -1 &&
+              nonlegacy_draws[1].state.depth_always && nonlegacy_draws[1].state.blend &&
+              !nonlegacy_draws[1].state.depth_write &&
+              nonlegacy_draws[1].state.cpu_diagnostic.reason ==
+                  Reason::screen_2d_canvas_rectangle &&
+              nonlegacy_draws[1].state.cpu_diagnostic.name_id ==
+                  cc::geometry::CpuCensus::kStaticNameId &&
+              platform::classify_cpu_draw(nonlegacy_draws[1].primitive,
+                                          nonlegacy_draws[1].state) ==
+                  Reason::screen_2d_canvas_rectangle &&
+              std::strcmp(platform::fallback_cpu_draw_name(Reason::screen_2d_canvas_rectangle,
+                                                           nonlegacy_draws[1].primitive),
+                          "screen-2d-canvas-rectangle") == 0,
+          "Untextured HUD span did not carry screen-2d-canvas-rectangle");
+
+  // Merged pixel strip and tessellated line/polyline/circle batches keep sharp=false
+  // and receive screen-2d-canvas-stroke.
+  require(nonlegacy_draws[2].primitive == platform::Primitive::kStrip &&
+              nonlegacy_draws[2].vertices.size() == 10,
+          "Consecutive HUD pixels did not retain strip batching");
+  for (size_t i = 2; i < nonlegacy_draws.size(); ++i) {
+    const auto& draw = nonlegacy_draws[i];
+    require(!draw.state.sharp && draw.state.texture == -1 && draw.state.depth_always &&
+                draw.state.blend && !draw.state.depth_write &&
+                draw.state.cpu_diagnostic.reason == Reason::screen_2d_canvas_stroke &&
+                draw.state.cpu_diagnostic.name_id == cc::geometry::CpuCensus::kStaticNameId &&
+                platform::classify_cpu_draw(draw.primitive, draw.state) ==
+                    Reason::screen_2d_canvas_stroke &&
+                std::strcmp(platform::fallback_cpu_draw_name(Reason::screen_2d_canvas_stroke,
+                                                             draw.primitive),
+                            "screen-2d-canvas-stroke") == 0,
+            "HUD stroke command did not carry screen-2d-canvas-stroke");
+  }
+
+  // Legacy mode retains neutral diagnostics and identical rendering fields on every draw.
+  for (size_t i = 0; i < legacy_draws.size(); ++i) {
+    const auto& legacy = legacy_draws[i];
+    const auto& modern = nonlegacy_draws[i];
+    require(legacy.primitive == modern.primitive &&
+                legacy.vertices.size() == modern.vertices.size() &&
+                std::memcmp(legacy.vertices.data(), modern.vertices.data(),
+                            legacy.vertices.size() * sizeof(platform::TLVertex)) == 0 &&
+                legacy.state.sharp == modern.state.sharp &&
+                legacy.state.texture == modern.state.texture &&
+                legacy.state.blend == modern.state.blend &&
+                legacy.state.depth_always == modern.state.depth_always &&
+                legacy.state.depth_write == modern.state.depth_write &&
+                legacy.state.filter == modern.state.filter &&
+                legacy.state.address_u == modern.state.address_u &&
+                legacy.state.address_v == modern.state.address_v &&
+                legacy.state.cpu_diagnostic.reason == Reason::none &&
+                legacy.state.cpu_diagnostic.name_id == cc::geometry::CpuCensus::kStaticNameId,
+            "Legacy HUD finish lost neutral diagnostics or altered rendering fields");
+  }
+
+  // Sealed menu submit_menu path: commands retain value reasons across creation and
+  // sealing, and gate propagation on the renderer's geometry mode at replay time.
+  auto run_menu_frame = [&](cc::geometry::Mode record_mode, cc::geometry::Mode replay_mode) {
+    Recorder recorder;
+    recorder.mode = record_mode;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    require(hud.begin_menu(target.data(), width, height, pitch, height),
+            "Menu begin failed in CPU diagnostic fixture");
+    hud.image(&tex, 1, 1, 0, nullptr);
+    hud.span(target.data() + 4 * width + 2, 8, 0x07e0);
+    hud.pixel(target.data() + 8 * width + 3, 0xffff);
+    hud.pixel(target.data() + 8 * width + 4, 0xf800);
+    require(hud.seal_menu(), "Menu seal failed in CPU diagnostic fixture");
+    recorder.mode = replay_mode;
+    require(hud.submit_menu(nullptr, true), "Menu submit failed in CPU diagnostic fixture");
+    return recorder.draws;
+  };
+
+  // Deferred command reasons survive sealing before a later partial-mode replay.
+  const auto menu_modern = run_menu_frame(cc::geometry::Mode::partial, cc::geometry::Mode::partial);
+  // Recorded in partial, replayed in legacy: legacy replay stays neutral.
+  const auto menu_legacy = run_menu_frame(cc::geometry::Mode::partial, cc::geometry::Mode::legacy);
+  const auto legacy_recorded = run_menu_frame(cc::geometry::Mode::legacy, cc::geometry::Mode::partial);
+  for (const auto& draw : legacy_recorded)
+    require(draw.state.cpu_diagnostic.reason == Reason::none,
+            "Legacy command recording stored a census label before deferred replay");
+  require(menu_modern.size() == 3 && menu_legacy.size() == 3,
+          "Sealed menu CPU diagnostic fixture produced unexpected draw count");
+  require(menu_modern[0].state.sharp && menu_modern[0].state.texture >= 0 &&
+              menu_modern[0].state.cpu_diagnostic.reason == Reason::none &&
+              !menu_modern[1].state.sharp && menu_modern[1].state.texture == -1 &&
+              menu_modern[1].state.depth_always &&
+              menu_modern[1].state.cpu_diagnostic.reason == Reason::screen_2d_canvas_rectangle &&
+              menu_modern[1].state.cpu_diagnostic.name_id ==
+                  cc::geometry::CpuCensus::kStaticNameId &&
+              !menu_modern[2].state.sharp && menu_modern[2].state.texture == -1 &&
+              menu_modern[2].state.depth_always &&
+              menu_modern[2].primitive == platform::Primitive::kStrip &&
+              menu_modern[2].state.cpu_diagnostic.reason == Reason::screen_2d_canvas_stroke &&
+              menu_modern[2].state.cpu_diagnostic.name_id ==
+                  cc::geometry::CpuCensus::kStaticNameId,
+          "Sealed menu submit_menu did not retain or propagate canvas diagnostic reasons");
+  for (size_t i = 0; i < menu_legacy.size(); ++i) {
+    require(menu_legacy[i].primitive == menu_modern[i].primitive &&
+                menu_legacy[i].vertices.size() == menu_modern[i].vertices.size() &&
+                std::memcmp(menu_legacy[i].vertices.data(), menu_modern[i].vertices.data(),
+                            menu_legacy[i].vertices.size() * sizeof(platform::TLVertex)) == 0 &&
+                menu_legacy[i].state.sharp == menu_modern[i].state.sharp &&
+                menu_legacy[i].state.texture == menu_modern[i].state.texture &&
+                menu_legacy[i].state.blend == menu_modern[i].state.blend &&
+                menu_legacy[i].state.depth_always == menu_modern[i].state.depth_always &&
+                menu_legacy[i].state.depth_write == menu_modern[i].state.depth_write &&
+                menu_legacy[i].state.filter == menu_modern[i].state.filter &&
+                menu_legacy[i].state.cpu_diagnostic.reason == Reason::none &&
+                menu_legacy[i].state.cpu_diagnostic.name_id ==
+                    cc::geometry::CpuCensus::kStaticNameId,
+            "Legacy menu submit_menu lost neutral diagnostics or altered rendering fields");
+  }
+}
 }  // namespace
 int main(int argc, char **argv) {
     const auto directory =
@@ -5351,6 +5518,7 @@ int main(int argc, char **argv) {
         if (geometry_only) {
             geometry_canvas_checks();
             geometry_drawing_checks();
+            cpu_diagnostic_checks();
         } else {
             startup_selection_checks(directory / "startup-selection");
             const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
@@ -5362,6 +5530,7 @@ int main(int argc, char **argv) {
                 drawing_checks();
                 geometry_canvas_checks();
                 geometry_drawing_checks();
+                cpu_diagnostic_checks();
                 menu_ripple_checks();
                 menu_background_checks(directory);
                 observation_checks();

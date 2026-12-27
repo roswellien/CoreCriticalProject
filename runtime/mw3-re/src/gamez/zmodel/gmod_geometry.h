@@ -40,7 +40,9 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
 cc::geometry::Fog current_geometry_fog();
 
 // Synchronous rendering handoff. True only after an owned submission succeeds.
-bool submit_geometry(zcls::Node &node);
+// When non-null and not in legacy mode, `cpu_diagnostic` receives the primary
+// CPU fallback reason and interned node name ID recorded for this invocation.
+bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnostic = nullptr);
 // Ours (#1003, prototype): the carved wall part of a draw-only refined
 // terrain model (gmod_detail.cpp) through the GPU path, also in legacy mode.
 // `walls` holds those triangles and `resource` their registered geometry.

@@ -219,6 +219,7 @@ void dispatch_bound_primitive(platform::Render3D* receiver, int32_t primitive,
   const bool immediate = queue == platform::DrawQueue::Immediate;
   emitted.flare_diagnostic = immediate ? state.flare_diagnostic : labels.flare;
   emitted.effect_sprite = immediate ? state.effect_sprite : labels.effect;
+  emitted.cpu_diagnostic = immediate ? state.cpu_diagnostic : labels.cpu_diagnostic;
   receiver->draw(static_cast<platform::Primitive>(primitive), verts, count, emitted);
 }
 
@@ -404,7 +405,8 @@ OverlayPoly* overlay_slot(int32_t type, int32_t count, const D3DTexture* texture
       ? g_render->capture_deferred_material_binding(texture->handle) : nullptr;
   g_overlay_views[o.count] = view;
   g_overlay_sky[o.count] = sky;
-  g_overlay_labels[o.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite};
+  g_overlay_labels[o.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite,
+                               g_draw.cpu_diagnostic};
   g_overlay_materials[o.count] = std::move(material);
   OverlayPoly& p = o.polys[o.count++];
   p.type = type;
@@ -634,6 +636,14 @@ EffectSpriteScope::EffectSpriteScope(const platform::EffectSprite& effect)
   g_draw.effect_sprite = effect;
 }
 EffectSpriteScope::~EffectSpriteScope() { g_draw.effect_sprite = previous_; }
+CpuDrawDiagnosticScope::CpuDrawDiagnosticScope(
+    const platform::CpuDrawDiagnostic& diagnostic) noexcept
+    : previous_(g_draw.cpu_diagnostic) {
+  g_draw.cpu_diagnostic = diagnostic;
+}
+CpuDrawDiagnosticScope::~CpuDrawDiagnosticScope() noexcept {
+  g_draw.cpu_diagnostic = previous_;
+}
 OverlayList& overlay_list() { return g_overlay; }
 TintQuad& tint_quad() { return g_tint; }
 
@@ -701,7 +711,8 @@ TLVertex* queue_transparent(int32_t primitive, int32_t count, const D3DTexture* 
       ? g_render->capture_deferred_material_binding(texture->handle) : nullptr;
   g_transparent_views[q.count] = view;
   g_transparent_sky[q.count] = sky;
-  g_transparent_labels[q.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite};
+  g_transparent_labels[q.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite,
+                                   g_draw.cpu_diagnostic};
   g_transparent_materials[q.count] = std::move(material);
   TransparentPoly& p = q.polys[q.count++];
   p.primitive = primitive;
@@ -1044,6 +1055,8 @@ void clear_fan(const float* xyz, int32_t count) {
   platform::DrawState s;
   s.blend = true, s.depth_write = true, s.flat = true;
   auto* receiver = g_render;
+  if (receiver && receiver->geometry_mode() != cc::geometry::Mode::legacy)
+    s.cpu_diagnostic = {cc::geometry::CpuReason::clear_fan};
   dispatch_immediate(receiver, s, [&] {
     dispatch_bound_primitive(receiver, g_state.primitive, v, count, s);
   }, true);
@@ -1246,7 +1259,12 @@ void draw_tint_quad() {
   if (s.z_write != 0) set_render_state(14, 0), s.z_write = 0;
   set_texture(nullptr);
   set_render_state(23, 8);
-  draw_primitive(s.primitive, q.verts, 4);
+  if (g_render && g_render->geometry_mode() != cc::geometry::Mode::legacy) {
+    const CpuDrawDiagnosticScope diag_scope({cc::geometry::CpuReason::tint_quad});
+    draw_primitive(s.primitive, q.verts, 4);
+  } else {
+    draw_primitive(s.primitive, q.verts, 4);
+  }
   q.pending = 0;
   set_render_state(23, 7);
   if (s.alpha_blend != 0) set_render_state(27, 0), s.alpha_blend = 0;

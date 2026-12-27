@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstdio>
 
+#include "gamez/znetwork/znet_dplay.h"
+#include "mech3/dedicated_return_file.h"
 #include "mech3/mods.h"
 
 namespace mech3 {
@@ -11,15 +13,16 @@ namespace {
 using znet::DedicatedLoadOutcome;
 using znet::DedicatedRoundPhase;
 
-constexpr uint8_t kRoundMatchProtocol = 3;
+constexpr uint8_t kRoundMatchProtocol = 4;
 // The one map a dedicated round can load so far (c1mp1).
 constexpr uint32_t kRoundMapKey = 0x100;
 
 enum class Step : uint8_t {
-  kIdle,     // in the lobby, or in no dedicated session
-  kLoading,  // the load began and has not been answered
-  kWaiting,  // answered; the briefing holds until the round ends
-  kLeaving,  // on the way back to the lobby
+  kIdle,       // in the lobby, or in no dedicated session
+  kLoading,    // the load began and has not been answered
+  kWaiting,    // answered; the briefing holds until the round ends
+  kReturning,  // the same, but the connection was lost and is being restored
+  kLeaving,    // on the way back to the lobby
 };
 
 struct ClientRound {
@@ -34,6 +37,9 @@ struct ClientRound {
   uint64_t own_reason_generation = 0;
   std::string own_reason;
   bool session_has_rounds = false;
+  znet::DedicatedReturnTicket return_ticket;
+  bool has_missed_end = false;  // the round was over when the connection came back
+  znet::RefusalReason return_refusal = znet::RefusalReason::kNone;
 };
 ClientRound g_round;
 
@@ -67,15 +73,81 @@ void answer_load(uint64_t generation, DedicatedLoadOutcome outcome) {
 
 bool is_connection_lost() { return !znet::session().open || znet::session().session_lost; }
 
-// Losing the server clears the agreed protocol at once, so the last answer is
-// kept until the lobby has closed the session.
+// The server's answer about rounds is gone while the connection is lost, and
+// asked for again afterwards. The last one is kept meanwhile: a game that
+// stopped running in the background could not get its connection back.
 void remember_session_has_rounds() {
   if (!znet::session().open || !znet::is_dedicated_session()) {
     g_round.session_has_rounds = false;
-  } else if (!znet::session().session_lost) {
+  } else if (znet::dedicated_match_availability().answered) {
     g_round.session_has_rounds =
         znet::dedicated_match_availability().supported_protocol == kRoundMatchProtocol;
   }
+}
+
+void remember_return_ticket(const znet::DedicatedRoundLoad& load) {
+  znet::DedicatedReturnTicket& ticket = g_round.return_ticket;
+  ticket.address = znet::session().joined_address;
+  ticket.key = load.return_key;
+  const znet::PlayerRecord* pilot = znet::player(znet::local_id());
+  ticket.pilot_name = pilot != nullptr ? pilot->short_name : "";
+  save_dedicated_return_key(ticket.address, ticket.key);
+}
+
+void give_up_return_ticket() {
+  delete_dedicated_return_key(g_round.return_ticket.address, g_round.return_ticket.key);
+  g_round.return_ticket = znet::DedicatedReturnTicket{};
+}
+
+// A round that is over cannot be returned to.
+void delete_key_of_ended_round(const znet::DedicatedRoundStatus& status) {
+  const bool has_ended = status.phase == DedicatedRoundPhase::kEnded;
+  const bool has_key = g_round.return_ticket.key != znet::DedicatedReturnKey{};
+  if (has_ended && has_key) give_up_return_ticket();
+}
+
+void print_round_line(const char* what) {
+  std::printf("mw3: dedicated round %llu: %s\n",
+              static_cast<unsigned long long>(g_round.started_generation), what);
+  std::fflush(stdout);
+}
+
+bool leave_arena() {
+  g_round.step = Step::kLeaving;
+  print_round_line("returning to the lobby");
+  return true;
+}
+
+// The connection is being restored. True when the arena must be left after all.
+bool continue_returning() {
+  switch (znet::continue_dedicated_return()) {
+    case znet::DedicatedReturnState::kTrying:
+      return false;
+    case znet::DedicatedReturnState::kReturned:
+      g_round.step = Step::kWaiting;
+      print_round_line("back after a lost connection");
+      // The map is still loaded, so the server gets its answer at once.
+      answer_load(g_round.started_generation, DedicatedLoadOutcome::kLoaded);
+      return false;
+    case znet::DedicatedReturnState::kNewcomer: {
+      print_round_line("over when the connection came back");
+      give_up_return_ticket();
+      const bool leaves = leave_arena();
+      // The server may already have a new round, with the old one's number.
+      g_round.started_generation = 0;
+      g_round.has_missed_end = true;
+      return leaves;
+    }
+    case znet::DedicatedReturnState::kRefused:
+      print_round_line("the server refused the way back");
+      g_round.return_refusal = znet::last_refusal();
+      return leave_arena();
+    case znet::DedicatedReturnState::kNone:
+      // Back, and lost again before this look. The next one starts anew.
+      g_round.step = Step::kWaiting;
+      return false;
+  }
+  return leave_arena();
 }
 }  // namespace
 
@@ -116,6 +188,11 @@ const char* round_end_text(znet::DedicatedRoundEnd reason) {
 
 void dedicated_round_forget() { g_round = ClientRound{}; }
 
+void dedicated_round_leave() {
+  give_up_return_ticket();
+  dedicated_round_forget();
+}
+
 const StockMpMap* dedicated_round_poll_lobby() {
   // Back in the lobby: whatever the last round was doing here is over.
   g_round.step = Step::kIdle;
@@ -125,6 +202,7 @@ const StockMpMap* dedicated_round_poll_lobby() {
   const znet::DedicatedRoundStatus status = znet::dedicated_round_status();
   const uint64_t generation = status.load.generation;
   const bool has_gameplay_mods = mods_identity().mp_hash != 0;
+  delete_key_of_ended_round(status);
   switch (choose_lobby_round_action(status, g_round.started_generation, has_gameplay_mods)) {
     case LobbyRoundAction::kNone:
       return nullptr;
@@ -153,6 +231,8 @@ const StockMpMap* dedicated_round_poll_lobby() {
   g_round.has_loaded = false;
   g_round.load_failure.clear();
   g_round.load_began = std::chrono::steady_clock::now();
+  g_round.has_missed_end = false;
+  remember_return_ticket(status.load);
   std::printf("mw3: dedicated round %llu: loading map 0x%x\n",
               static_cast<unsigned long long>(generation), status.load.map_key);
   std::fflush(stdout);
@@ -166,6 +246,7 @@ std::string dedicated_round_lobby_line() {
                               status.load.generation == g_round.own_reason_generation;
   switch (status.phase) {
     case DedicatedRoundPhase::kNone: {
+      if (g_round.has_missed_end) return "That round is over. Waiting for the next one.";
       const uint8_t protocol = znet::dedicated_match_availability().supported_protocol;
       return protocol == kRoundMatchProtocol ? "Waiting for the server to start a round." : "";
     }
@@ -210,24 +291,52 @@ void dedicated_round_give_up(const std::string& reason) {
 
 bool dedicated_round_take_return() {
   remember_session_has_rounds();
+  if (g_round.step == Step::kReturning) return continue_returning();
   if (g_round.step != Step::kWaiting) return false;
   const znet::DedicatedRoundStatus status = znet::dedicated_round_status();
+  delete_key_of_ended_round(status);
+  // The network forgets the round as soon as the connection is gone, a moment
+  // before the session is told.
+  const bool is_lost = is_connection_lost() || status.phase == DedicatedRoundPhase::kNone;
+  if (g_round.has_loaded && is_lost) {
+    if (znet::start_dedicated_return(g_round.return_ticket)) {
+      g_round.step = Step::kReturning;
+      print_round_line("connection lost, staying in the arena");
+      return false;
+    }
+    if (znet::last_refusal() == znet::RefusalReason::kPlaceTakenOver) {
+      print_round_line("another game took over this place");
+      g_round.return_refusal = znet::RefusalReason::kPlaceTakenOver;
+    }
+  }
   const bool is_current_round = status.load.generation == g_round.started_generation;
   const bool is_round_open = status.phase == DedicatedRoundPhase::kLoading ||
                              status.phase == DedicatedRoundPhase::kActive;
   if (g_round.has_loaded && is_current_round && is_round_open && !is_connection_lost()) {
     return false;
   }
-  g_round.step = Step::kLeaving;
-  std::printf("mw3: dedicated round %llu: returning to the lobby\n",
-              static_cast<unsigned long long>(g_round.started_generation));
-  std::fflush(stdout);
-  return true;
+  return leave_arena();
 }
 
 const char* dedicated_round_waiting_text() {
+  if (g_round.step == Step::kReturning) return "Connection lost. Reconnecting...";
   const bool is_active = znet::dedicated_round_status().phase == DedicatedRoundPhase::kActive;
-  return is_active ? "Round active." : "Loaded. Waiting for the other pilot.";
+  return is_active ? "Round active." : "Loaded. Waiting for the server.";
+}
+
+const char* dedicated_round_lost_text() {
+  switch (g_round.return_refusal) {
+    case znet::RefusalReason::kNone:
+      return "Connection to the dedicated server was lost.";
+    case znet::RefusalReason::kFull:
+      return "Your place in the round was given to another pilot.";
+    case znet::RefusalReason::kDuplicateName:
+      return "Another pilot uses your name now. Join again with another name.";
+    case znet::RefusalReason::kPlaceTakenOver:
+      return "Another copy of the game took over your place in the round.";
+    default:
+      return "The server did not let you back into the round.";
+  }
 }
 
 bool dedicated_round_runs_unfocused() {

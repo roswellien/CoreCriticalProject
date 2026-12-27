@@ -552,6 +552,10 @@ bool GpuHud::submit_menu(const platform::MenuBackgroundLayerRect* destination, b
     state.sharp = command.sharp;
     state.filter = command.filter;
     state.address_u = state.address_v = 3;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy &&
+        command.cpu_reason != cc::geometry::CpuReason::none) {
+      state.cpu_diagnostic = {command.cpu_reason};
+    }
     renderer_.draw(command.primitive, vertices_.data() + command.first,
                    static_cast<int>(command.count), state);
   }
@@ -628,6 +632,10 @@ bool GpuHud::finish() {
     state.sharp = command.sharp;
     state.filter = command.filter;
     state.address_u = state.address_v = 3;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy &&
+        command.cpu_reason != cc::geometry::CpuReason::none) {
+      state.cpu_diagnostic = {command.cpu_reason};
+    }
     renderer_.draw(command.primitive, vertices_.data() + command.first,
                    static_cast<int>(command.count), state);
   }
@@ -952,14 +960,21 @@ int GpuHud::texture(const std::shared_ptr<const platform::HudImage>& image) {
   return handle;
 }
 void GpuHud::append(platform::TLVertex vertex, int image, platform::Primitive primitive,
-                    bool sharp, platform::TextureFilter filter) {
-  commands_.push_back({image, static_cast<unsigned>(vertices_.size()), 0, primitive, sharp, filter});
+                    bool sharp, platform::TextureFilter filter,
+                    cc::geometry::CpuReason cpu_reason) {
+  commands_.push_back({image, static_cast<unsigned>(vertices_.size()), 0, primitive, sharp, filter,
+                       -1, cpu_reason});
   vertices_.push_back(vertex);
   ++commands_.back().count;
 }
 void GpuHud::rectangle(float x0, float y0, float x1, float y1, uint32_t colour, int image, float u0,
                        float v0, float u1, float v1, platform::TextureFilter filter) {
-  append({x0, y0, 0, 1, colour, 0, u0, v0}, image, platform::Primitive::kFan, image >= 0, filter);
+  // Untextured canvas rectangles need attribution without changing sharp's sampling policy.
+  auto cpu_reason = cc::geometry::CpuReason::none;
+  if (image < 0 && renderer_.geometry_mode() != cc::geometry::Mode::legacy)
+    cpu_reason = cc::geometry::CpuReason::screen_2d_canvas_rectangle;
+  append({x0, y0, 0, 1, colour, 0, u0, v0}, image, platform::Primitive::kFan, image >= 0, filter,
+         cpu_reason);
   // One fan must retain its four vertices; subsequent rectangles are separate.
   vertices_.push_back({x1, y0, 0, 1, colour, 0, u1, v0});
   vertices_.push_back({x1, y1, 0, 1, colour, 0, u1, v1});
@@ -1149,10 +1164,15 @@ GpuHud::StrokeBatch GpuHud::make_stroke_batch() const {
 void GpuHud::commit_stroke_batch(const StrokeBatch &batch) {
     if (batch.commands.empty())
         return;
+    auto cpu_reason = cc::geometry::CpuReason::none;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy)
+        cpu_reason = cc::geometry::CpuReason::screen_2d_canvas_stroke;
     const unsigned base = static_cast<unsigned>(vertices_.size());
     vertices_.insert(vertices_.end(), batch.vertices.begin(), batch.vertices.end());
     for (const auto &cmd : batch.commands) {
-        commands_.push_back({-1, base + cmd.first, cmd.count, cmd.primitive, false});
+        commands_.push_back({-1, base + cmd.first, cmd.count, cmd.primitive, false,
+                             platform::TextureFilter::kDefault, -1,
+                             cpu_reason});
     }
     frame_stroke_vertices_ += batch.expanded_vertices;
     frame_stroke_commands_ += batch.commands.size();
@@ -1553,7 +1573,11 @@ void GpuHud::pixel(const uint16_t* destination, uint16_t colour) {
     vertices_.push_back(upper_left);
     commands_.back().count += 3;
   } else {
-    append(upper_left, -1, platform::Primitive::kStrip, false);
+    auto cpu_reason = cc::geometry::CpuReason::none;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy)
+      cpu_reason = cc::geometry::CpuReason::screen_2d_canvas_stroke;
+    append(upper_left, -1, platform::Primitive::kStrip, false, platform::TextureFilter::kDefault,
+           cpu_reason);
   }
   vertices_.push_back({float(x + 1), float(y), 0, 1, argb, 0, 0, 0});
   vertices_.push_back({float(x), float(y + 1), 0, 1, argb, 0, 0, 0});

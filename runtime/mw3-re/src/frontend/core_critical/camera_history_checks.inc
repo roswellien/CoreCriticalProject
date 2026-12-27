@@ -1,3 +1,5 @@
+#include <cfenv>
+
 // Authored camera inputs: no game installation or original data is needed.
 platform::DrawnCamera camera_history_fixture(unsigned role = 0, float x = 0) {
   platform::DrawnCamera camera;
@@ -38,8 +40,15 @@ void check_drawn_camera_history() {
     frame.begin(42, 1);
     auto camera = camera_history_fixture(0, number * .25f);
     frame.observe(camera);
-    frame.observe(camera_history_fixture(0, 999));  // an auxiliary walk cannot replace the main view
-    if (number != 3) frame.observe(camera_history_fixture(1, 10 + number));
+    frame.observe(camera);  // identical repeat of the same role is accepted
+    auto auxiliary = camera_history_fixture(0, 999);
+    auxiliary.view.purpose = platform::ProducerPurpose::Original;
+    frame.observe(auxiliary);  // an auxiliary walk cannot replace or poison the main view
+    if (number != 3) {
+      auto zoom_cam = camera_history_fixture(1, 10 + number);
+      frame.observe(zoom_cam);
+      frame.observe(zoom_cam);  // identical zoom repeat is accepted
+    }
     require(history.completed_frame() == number - 1, "camera-clock advanced during a world walk");
     auto packet = frame.finish();
     camera.view.camera[9] = 999;  // neither the collector nor the worker may borrow this storage
@@ -142,6 +151,80 @@ void check_drawn_camera_history() {
   complete(frame.finish());
   require(history.last_reset() == Reset::missing && history.pairs().empty(),
           "camera-missing frame retained valid history");
+
+  // Duplicate same-role world walks with any semantic disagreement must
+  // invalidate the entire frame with Reset::ambiguous (for both main and zoom).
+  for (unsigned role : {0u, 1u}) {
+    const auto check_ambiguous = [&](const char* name,
+                                     const std::function<void(platform::DrawnCamera&)>& mutate) {
+      DrawnFrame dup_frame;
+      History dup_history;
+      dup_frame.begin(42, 1);
+      auto first_main = camera_history_fixture(0, 1.f);
+      auto first_zoom = camera_history_fixture(1, 10.f);
+      dup_frame.observe(first_main);
+      if (role == 1u) dup_frame.observe(first_zoom);
+      auto conflicting = role == 0u ? first_main : first_zoom;
+      mutate(conflicting);
+      dup_frame.observe(conflicting);
+      auto packet = dup_frame.finish();
+      observe_packet(dup_history, packet, 7, 8, {32, 32, 32, 32, 16, 16});
+      dup_history.complete(packet.frame, 7);
+      require(dup_history.pairs().empty() && dup_history.last_reset() == Reset::ambiguous, name);
+    };
+    check_ambiguous("duplicate-context", [](auto& c) { ++c.context; });
+    check_ambiguous("duplicate-node", [](auto& c) { ++c.node; });
+    check_ambiguous("duplicate-data", [](auto& c) { ++c.data; });
+    check_ambiguous("duplicate-window", [](auto& c) { ++c.window; });
+    check_ambiguous("duplicate-camera", [](auto& c) { c.view.camera[9] = 999.f; });
+    check_ambiguous("duplicate-inverse",
+                    [](auto& c) { c.inverse[9] = std::bit_cast<std::uint32_t>(-999.f); });
+    check_ambiguous("duplicate-projection", [](auto& c) { c.view.projection.fx *= 2.f; });
+    check_ambiguous("duplicate-projection-near-scale",
+                    [](auto& c) { c.view.projection.fx_near = 2.f; });
+    check_ambiguous("duplicate-clip-near", [](auto& c) { c.view.clip_near = 2.f; });
+    check_ambiguous("duplicate-camera-rect", [](auto& c) { --c.view.camera_rect.width; });
+    check_ambiguous("duplicate-canvas-rect", [](auto& c) {
+      c.view.canvas_available = true;
+      c.view.canvas = {0, 0, 16, 16};
+    });
+    check_ambiguous("duplicate-mission-epoch", [](auto& c) { ++c.view.mission_epoch; });
+    check_ambiguous("duplicate-cut-epoch", [](auto& c) { ++c.cut_epoch; });
+
+    auto zero_camera = camera_history_fixture(role);
+    zero_camera.view.projection.cx = 0.f;
+    DrawnFrame zero_frame;
+    zero_frame.begin(42, 1);
+    zero_frame.observe(zero_camera);
+    zero_camera.view.projection.cx = -0.f;
+    zero_frame.observe(zero_camera);
+    require(zero_frame.finish().reset == Reset::ambiguous,
+            "duplicate projection comparison lost signed-zero bits");
+
+    // Even invalid captured values must not perform arithmetic on the guest
+    // thread. History's finite check can reject them after collection.
+    for (int rounding : {FE_DOWNWARD, FE_UPWARD}) {
+      auto nonfinite = camera_history_fixture(role);
+      nonfinite.view.projection.fx = std::bit_cast<float>(0x7f800001u);
+      DrawnFrame nonfinite_frame;
+      nonfinite_frame.begin(42, 1);
+      std::fenv_t saved;
+      require(std::feholdexcept(&saved) == 0, "cannot preserve duplicate-camera FP fixture");
+      const bool rounding_set = std::fesetround(rounding) == 0;
+      std::feraiseexcept(FE_DIVBYZERO);
+      const int before = std::fetestexcept(FE_ALL_EXCEPT);
+      nonfinite_frame.observe(nonfinite);
+      nonfinite_frame.observe(nonfinite);
+      const int after = std::fetestexcept(FE_ALL_EXCEPT);
+      const int after_rounding = std::fegetround();
+      const bool restored = std::fesetenv(&saved) == 0;
+      require(restored && rounding_set && before == after && after_rounding == rounding,
+              "duplicate projection comparison changed guest FP state");
+      require(nonfinite_frame.finish().reset == Reset::none,
+              "identical nonfinite capture was treated as an ambiguous walk");
+    }
+  }
+  std::fprintf(stderr, "camera-reset: duplicate same-role ambiguity passed\n");
   frame.begin(42, 1);
   frame.observe(camera_history_fixture());
   const auto before_abort = history.completed_frame();
@@ -251,6 +334,192 @@ void check_drawn_camera_history() {
   }
 #endif
   std::fprintf(stderr, "camera-history: drawn clock, owned worker packet and reset controls passed\n");
+
+  // ModelHistory unit regressions (P3a): non-finite pose poisoning,
+  // reject_pending, one-frame absence, isolated key fields, bone_count_mismatch.
+  {
+    auto make_key = [](std::uint64_t life = 10u, std::uint32_t serial = 1u,
+                       std::uint64_t load_epoch = 1u) {
+      ModelObjectKey k{};
+      k.view_role = 0u;
+      k.kind = 2u;
+      k.node = 0x5000u;
+      k.node_life = life;
+      k.node_serial = serial;
+      k.source_revision = 1u;
+      k.load_epoch = load_epoch;
+      k.geometry_key = 0x6000u;
+      k.geometry_hash = 0x7000u;
+      k.model_ptr = 0x8000u;
+      k.sub_index = 0u;
+      return k;
+    };
+    const std::array<float, 12> w1{1.f, 0.f, 0.f, 1.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 20.f};
+    const std::array<float, 12> w2{1.f, 0.f, 0.f, 2.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 20.f};
+    const std::array<float, 12> w3{1.f, 0.f, 0.f, 3.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 20.f};
+    std::array<float, 12> w_nan = w2;
+    w_nan[3] = std::numeric_limits<float>::quiet_NaN();
+    mw34::skinning::Bone b_ok{};
+    b_ok.world = {1.f, 0.f, 0.f, 0.5f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    b_ok.normal = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    mw34::skinning::Bone b_nan = b_ok;
+    b_nan.world[3] = std::numeric_limits<float>::infinity();
+    const std::array<mw34::skinning::Bone, 1> bones_ok{b_ok};
+    const std::array<mw34::skinning::Bone, 1> bones_nan{b_nan};
+    const std::array<mw34::skinning::Bone, 2> bones_two{b_ok, b_ok};
+    const std::array<bool, 2> main_active{true, false};
+    ModelLookupStatus st{};
+
+    // 1. Finite then non-finite world pose poisons pending and commit drops key.
+    {
+      ModelHistory mh;
+      const auto k = make_key(101u);
+      require(mh.observe_and_lookup(k, w1, {}, 0u, &st) == nullptr &&
+                  st == ModelLookupStatus::no_prev_frame,
+              "ModelHistory world-poison seed status mismatch");
+      mh.commit(1u, main_active);
+      require(mh.observe_and_lookup(k, w2, {}, 1u, &st) != nullptr &&
+                  st == ModelLookupStatus::matched && mh.pending_unambiguous(k),
+              "ModelHistory world-poison frame 2 finite draw did not match");
+      require(mh.observe_and_lookup(k, w_nan, {}, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::nonfinite_pose && !mh.pending_unambiguous(k),
+              "ModelHistory finite then non-finite world pose did not poison pending");
+      require(mh.observe_and_lookup(k, w2, {}, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::ambiguous_current && !mh.pending_unambiguous(k),
+              "ModelHistory poisoned world key revived on later finite draw");
+      mh.commit(2u, main_active);
+      require(mh.completed_count() == 0u,
+              "ModelHistory commit retained non-finite-poisoned world key");
+      require(mh.observe_and_lookup(k, w3, {}, 2u, &st) == nullptr &&
+                  st == ModelLookupStatus::missing_key,
+              "ModelHistory next frame after non-finite world poison was not missing_key");
+    }
+
+    // 2. Finite then non-finite bone pose poisons pending and commit drops key.
+    {
+      ModelHistory mh;
+      const auto k = make_key(102u);
+      (void)mh.observe_and_lookup(k, w1, bones_ok, 0u, &st);
+      mh.commit(1u, main_active);
+      require(mh.observe_and_lookup(k, w2, bones_ok, 1u, &st) != nullptr &&
+                  st == ModelLookupStatus::matched && mh.pending_unambiguous(k),
+              "ModelHistory bone-poison frame 2 finite draw did not match");
+      require(mh.observe_and_lookup(k, w2, bones_nan, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::nonfinite_pose && !mh.pending_unambiguous(k),
+              "ModelHistory finite then non-finite bone pose did not poison pending");
+      mh.commit(2u, main_active);
+      require(mh.completed_count() == 0u,
+              "ModelHistory commit retained non-finite-poisoned bone key");
+    }
+
+    // 3. Non-finite-first then finite cannot revive (world and bone).
+    for (bool test_bone : {false, true}) {
+      ModelHistory mh;
+      const auto k = make_key(test_bone ? 104u : 103u);
+      const std::span<const mw34::skinning::Bone> seed_bones =
+          test_bone ? std::span<const mw34::skinning::Bone>(bones_ok)
+                    : std::span<const mw34::skinning::Bone>{};
+      (void)mh.observe_and_lookup(k, w1, seed_bones, 0u, &st);
+      mh.commit(1u, main_active);
+      const auto &bad_w = test_bone ? w2 : w_nan;
+      const std::span<const mw34::skinning::Bone> bad_b =
+          test_bone ? std::span<const mw34::skinning::Bone>(bones_nan)
+                    : std::span<const mw34::skinning::Bone>{};
+      require(mh.observe_and_lookup(k, bad_w, bad_b, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::nonfinite_pose && !mh.pending_unambiguous(k),
+              "ModelHistory non-finite-first did not return nonfinite_pose");
+      require(mh.observe_and_lookup(k, w2, seed_bones, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::ambiguous_current && !mh.pending_unambiguous(k),
+              "ModelHistory non-finite-first revived on subsequent finite pose");
+      mh.commit(2u, main_active);
+      require(mh.completed_count() == 0u,
+              "ModelHistory non-finite-first committed a poisoned key");
+    }
+
+    // 4. Explicit reject_pending poisons matching earlier draw; commit drops only poisoned key.
+    {
+      ModelHistory mh;
+      const auto k_drop = make_key(105u);
+      const auto k_keep = make_key(106u);
+      (void)mh.observe_and_lookup(k_drop, w1, {}, 0u, &st);
+      (void)mh.observe_and_lookup(k_keep, w1, {}, 0u, &st);
+      mh.commit(1u, main_active);
+      require(mh.observe_and_lookup(k_drop, w2, {}, 1u, &st) != nullptr &&
+                  st == ModelLookupStatus::matched && mh.pending_unambiguous(k_drop),
+              "ModelHistory reject_pending frame 2 drop-key setup failed");
+      require(mh.observe_and_lookup(k_keep, w2, {}, 1u, &st) != nullptr &&
+                  st == ModelLookupStatus::matched && mh.pending_unambiguous(k_keep),
+              "ModelHistory reject_pending frame 2 keep-key setup failed");
+      mh.reject_pending(k_drop);
+      require(!mh.pending_unambiguous(k_drop) && mh.pending_unambiguous(k_keep),
+              "ModelHistory reject_pending did not poison only the target key");
+      require(mh.observe_and_lookup(k_drop, w2, {}, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::ambiguous_current,
+              "ModelHistory rejected pending key did not report ambiguous_current");
+      mh.commit(2u, main_active);
+      require(mh.completed_count() == 1u,
+              "ModelHistory commit did not drop rejected key while retaining healthy key");
+      require(mh.observe_and_lookup(k_drop, w3, {}, 2u, &st) == nullptr &&
+                  st == ModelLookupStatus::missing_key,
+              "ModelHistory rejected key survived commit into next frame");
+      require(mh.observe_and_lookup(k_keep, w3, {}, 2u, &st) != nullptr &&
+                  st == ModelLookupStatus::matched,
+              "ModelHistory unrelated key lost continuity after sibling reject_pending");
+    }
+
+    // 5. One-frame absence / reappearance is invalid, then recovers cleanly.
+    {
+      ModelHistory mh;
+      const auto k = make_key(107u);
+      (void)mh.observe_and_lookup(k, w1, {}, 0u, &st);
+      mh.commit(1u, main_active);
+      // Frame 2: view stays active, model absent.
+      mh.commit(2u, main_active);
+      require(mh.completed_count() == 0u, "ModelHistory retained absent key across frame 2");
+      require(mh.observe_and_lookup(k, w2, {}, 2u, &st) == nullptr &&
+                  st == ModelLookupStatus::missing_key,
+              "ModelHistory reappeared key after 1-frame absence was not missing_key");
+      mh.commit(3u, main_active);
+      require(mh.observe_and_lookup(k, w3, {}, 3u, &st) != nullptr &&
+                  st == ModelLookupStatus::matched,
+              "ModelHistory reappeared key did not recover on following frame");
+    }
+
+    // 6. Isolated load_epoch and node_serial changes invalidate lookup.
+    {
+      ModelHistory mh;
+      const auto k_base = make_key(108u, 1u, 1u);
+      (void)mh.observe_and_lookup(k_base, w1, {}, 0u, &st);
+      mh.commit(1u, main_active);
+      const auto k_epoch = make_key(108u, 1u, 2u);
+      const auto k_serial = make_key(108u, 2u, 1u);
+      require(mh.observe_and_lookup(k_epoch, w2, {}, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::missing_key,
+              "ModelHistory isolated load_epoch change did not invalidate");
+      require(mh.observe_and_lookup(k_serial, w2, {}, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::missing_key,
+              "ModelHistory isolated node_serial change did not invalidate");
+    }
+
+    // 7. bone_count_mismatch (1 -> 2 bones and 1 -> 0 bones).
+    {
+      ModelHistory mh;
+      const auto k = make_key(109u);
+      (void)mh.observe_and_lookup(k, w1, bones_ok, 0u, &st);
+      mh.commit(1u, main_active);
+      require(mh.observe_and_lookup(k, w2, bones_two, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::bone_count_mismatch,
+              "ModelHistory 1->2 bone count change did not report bone_count_mismatch");
+
+      ModelHistory mh2;
+      (void)mh2.observe_and_lookup(k, w1, bones_ok, 0u, &st);
+      mh2.commit(1u, main_active);
+      require(mh2.observe_and_lookup(k, w2, {}, 1u, &st) == nullptr &&
+                  st == ModelLookupStatus::bone_count_mismatch,
+              "ModelHistory 1->0 bone count change did not report bone_count_mismatch");
+    }
+    std::fprintf(stderr, "camera-history: ModelHistory poison/absence/key/bone regressions passed\n");
+  }
 }
 
 void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backend) {

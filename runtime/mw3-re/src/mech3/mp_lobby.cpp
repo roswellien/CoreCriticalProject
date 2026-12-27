@@ -168,11 +168,12 @@ void handle_session_lost(LobbyScreen& lobby) {
   lobby.chat_edit.set_focus(0);
   clear_dedicated_status(lobby);
   restore_lobby_controls(lobby);
+  const char* dedicated_text = dedicated_round_lost_text();
   dedicated_round_forget();
   znet::close_session();
   lobby.cursor_obj.erase();
   e.message_box_plain(0x30, 0x2a8,
-                      was_dedicated ? "Connection to the dedicated server was lost."
+                      was_dedicated ? dedicated_text
                                     : "Connection to the multiplayer session was lost.");
   if (lobby.state) e.multiplayer_page(lobby.state, 1, 1);
 }
@@ -705,7 +706,7 @@ void LobbyScreen::on_button(int32_t id, int32_t a, int32_t b) {
       clear_dedicated_status(*this);
       restore_lobby_controls(*this);
       handlers(false);
-      dedicated_round_forget();
+      dedicated_round_leave();
       e.pop_state(1);
       e.network_set(0);
       g_lobby_dirty = 0;

@@ -139,6 +139,13 @@ struct PreparedBatchDraw {
     // otherwise the batch's own HD texture, opaque, since BWTEX1 has no alpha.
     const std::string *library_texture{};
     PreparedDrawIdentity identity{};
+    // Ours (#1199): temporal-only stable identity populated only while
+    // MW34_TEMPORAL_INPUTS is active, leaving `identity` and `stable_key`
+    // unchanged when temporal inputs are off.
+    PreparedDrawIdentity temporal_identity{};
+    // Ours (#1199): temporal-only marker set for animated HD cockpit screens
+    // (stock cycling MFD animations). Read only while MW34_TEMPORAL_INPUTS is on.
+    bool temporal_animated_screen = false;
 };
 struct PreparedModelDraw {
     bool replace{};

@@ -1,4 +1,6 @@
+#include "prepared_models.hpp"
 #include "renderer/geometry/reference.hpp"
+#include "command_capture.h"
 
 std::array<float, 3> reference_haze_color(const mw34::sun::Settings &settings,
                                          const std::array<float, 3> &view) {
@@ -767,22 +769,64 @@ void check_distance_fog(SDL_Window *window, sdlfe::RendererBackend backend) {
 }
 
 void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
+    using Reason = cc::geometry::CpuReason;
     sdlfe::CoreCriticalAssets options;
     options.geometry = "gpu";
     auto renderer = make_check_renderer(window, backend, {}, options);
     renderer->set_viewport(0, 0, 32, 32);
     renderer->begin_scene();
     renderer->clear(true, 0, 0, 0);
+    // A failed target admission enters the same native-draw suppression path
+    // as a prepared replacement. Restore target availability before drawing so
+    // only the suppression flag can exclude the strict-mode CPU submission.
+    cc_mw3_re::testing::set_mission_targets_unusable_for_test(*renderer, true);
+    renderer->begin_model_draw({});
+    cc_mw3_re::testing::set_mission_targets_unusable_for_test(*renderer, false);
+    platform::DrawState suppressed_state;
+    quad(*renderer, 4, 28, .5f, 0xffff0000, suppressed_state);
+    const auto suppressed_stats = renderer->geometry_statistics();
+    require(suppressed_stats.cpu_draw_calls == 0 &&
+                suppressed_stats.cpu_census.total_draws == 0,
+            "Suppressed native draw was counted or aborted in strict mode");
+    renderer->end_model_draw();
     for (bool overlay : {false, true}) {
         platform::DrawState state;
         state.depth_always = overlay;
-        bool rejected = false;
+        std::string message;
         try {
             quad(*renderer, 4, 28, .5f, 0xffff0000, state);
         } catch (const std::runtime_error &error) {
-            rejected = std::string_view(error.what()).find("Strict GPU geometry: CPU 3D draw") == 0;
+            message = error.what();
         }
-        require(rejected, "Strict mode silently admitted CPU geometry or a 3D overlay");
+        const std::string_view expected_reason =
+            overlay ? "reason=unlabelled-overlay" : "reason=unlabelled-tl-draw";
+        require(std::string_view(message).find("Strict GPU geometry: CPU 3D draw") == 0 &&
+                    message.find(expected_reason) != std::string::npos,
+                "Strict mode silently admitted CPU geometry or omitted exact draw reason");
+    }
+    {
+        platform::DrawState rain;
+        rain.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        std::string message;
+        try {
+            quad(*renderer, 4, 28, .5f, 0xffff0000, rain);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        require(message.find("reason=weather-rain") != std::string::npos,
+                "Strict mode did not name weather-rain on CPU rain draw");
+    }
+    {
+        platform::DrawState flare;
+        flare.flare_diagnostic.slot = 0;
+        std::string message;
+        try {
+            quad(*renderer, 4, 28, .5f, 0xffff0000, flare);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        require(message.find("reason=lens-flare") != std::string::npos,
+                "Strict mode did not name lens-flare on CPU flare draw");
     }
     platform::DrawState hud;
     hud.sharp = hud.depth_always = true;
@@ -794,8 +838,279 @@ void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
     require(renderer->read_back(&pixels, &width, &height) && width == 32 && height == 32 &&
                 pixels[16 * 32 + 16] == 0xff00ff00,
             "Strict mode lost the permitted output-resolution HUD");
-    require(renderer->geometry_statistics().cpu_draw_calls == 2,
-            "Residual CPU draw attempts were not reported");
+    const auto strict_stats = renderer->geometry_statistics();
+    require(strict_stats.cpu_draw_calls == 4 &&
+                strict_stats.cpu_census.total_draws == 4 &&
+                strict_stats.cpu_census.at(Reason::unlabelled_tl_draw).draws == 1 &&
+                strict_stats.cpu_census.at(Reason::unlabelled_overlay).draws == 1 &&
+                strict_stats.cpu_census.at(Reason::weather_rain).draws == 1 &&
+                strict_stats.cpu_census.at(Reason::lens_flare).draws == 1,
+            "Strict residual CPU draw attempts did not reconcile per reason");
+
+    // Partial-mode CPU 3D census across effects, flares, points, unlabelled, and
+    // prepared mixed-bone CPU deformation (plus strict rejection of prepared deformation).
+    auto make_deformed_fixture = [](zcls::Node &node,
+                                    platform::prepared::Batch &batch,
+                                    platform::prepared::Image &image,
+                                    cc_mw3_re::PreparedBatchDraw &draw,
+                                    platform::ModelDrawContext &context,
+                                    std::array<float, 12> &matrix) {
+        std::memset(node.raw, 0, sizeof(node.raw));
+        std::strncpy(reinterpret_cast<char *>(node.raw), "deform_mech", 0x23);
+        node.serial = 77;
+        batch = {};
+        batch.color = 0xffffffff;
+        batch.vertices = {
+            {-1.f, -1.f, 3.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+            {1.f, -1.f, 3.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+            {0.f, 1.f, 3.f, 0.f, 0.f, -1.f, 0.5f, 1.f},
+        };
+        image = {};
+        image.width = 2;
+        image.height = 2;
+        image.pixels.assign(4, 0xffff);
+        draw = {};
+        draw.batch = &batch;
+        draw.texture = &image;
+        draw.camera = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        draw.world = draw.camera;
+        draw.deformed = batch.vertices;
+        // Empty donor_bones forces the mixed-bone CPU deformation fallback in emit_prepared.
+        draw.donor_bones.clear();
+        matrix = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        context = {};
+        context.node = &node;
+        context.model_to_camera = matrix.data();
+        context.model_to_world = matrix.data();
+        context.ordinary = true;
+        context.near_z = context.clip_near = 1.f;
+        context.far_z = 10.f;
+        context.fx_near = context.fy_near = 16.f;
+        context.cx = context.cy = 16.f;
+    };
+    {
+        sdlfe::CoreCriticalAssets partial_options;
+        partial_options.geometry = "partial";
+        auto partial = make_check_renderer(window, backend, {}, partial_options);
+        partial->set_viewport(0, 0, 32, 32);
+        partial->begin_scene();
+        partial->clear(true, 0, 0, 0);
+        zcls::Node node{};
+        platform::prepared::Batch batch{};
+        platform::prepared::Image image{};
+        cc_mw3_re::PreparedBatchDraw deformed{};
+        platform::ModelDrawContext context{};
+        std::array<float, 12> matrix{};
+        make_deformed_fixture(node, batch, image, deformed, context, matrix);
+        const platform::CpuModelIdentity identity{
+            reinterpret_cast<std::uintptr_t>(&node), node.serial, 0};
+        // A previous invocation at this address may have returned before any
+        // late callback (point models and strict refusal are examples).
+        partial->note_cpu_model_geometry(Reason::point_model, node.name(), identity);
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 3);
+        auto snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::point_model).models == 1 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).models == 1 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).draws == 3 &&
+                    snapshot.unsupported_models == 2 && snapshot.cpu_draw_calls == 3,
+                "Prepared multi-batch draw lost a model after prior point refusal at same address");
+        // Each new call has fresh batch deduplication, including a reused node.
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 2);
+        snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::prepared_cpu_deformation).models == 2 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).draws == 5,
+                "Prepared fallback deduplication escaped a single model invocation");
+        for (auto reason : {Reason::prepared_binding_deferred, Reason::model_lights}) {
+            const auto name_id = partial->note_cpu_model_geometry(reason, node.name(), identity);
+            context.cpu_diagnostic = {reason, name_id};
+            cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 3);
+            snapshot = partial->geometry_statistics();
+            const auto &entry = snapshot.cpu_census.at(reason);
+            require(entry.models == 1 && entry.draws == 3 && entry.top_names.size() == 1 &&
+                        entry.top_names[0].name == "deform_mech" &&
+                        entry.top_names[0].models == 1 && entry.top_names[0].draws == 3,
+                    "Late prepared CPU fallback split its first refusal model and draws");
+        }
+        const auto counted_name = partial->note_cpu_model_geometry(
+            Reason::material_alpha, nullptr, {0x1234, 1, 0x5678});
+        platform::DrawState state;
+        state.cpu_diagnostic = {Reason::material_alpha, counted_name};
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        snapshot = partial->geometry_statistics();
+        const auto &unnamed = snapshot.cpu_census.at(Reason::material_alpha);
+        require(unnamed.models == 1 && unnamed.draws == 1 && unnamed.top_names.size() == 1 &&
+                    unnamed.top_names[0].name == "(unnamed)" &&
+                    unnamed.top_names[0].models == 1 && unnamed.top_names[0].draws == 1,
+                "Real renderer split unnamed model count and draw across two names");
+        state.cpu_diagnostic = {Reason::model_lights, context.cpu_diagnostic.name_id};
+        state.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        state.effect_sprite = {};
+        state.flare_diagnostic.slot = 0;
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::weather_rain).top_names[0].name == "weather-rain" &&
+                    snapshot.cpu_census.at(Reason::lens_flare).top_names[0].name == "lens-flare",
+                "Real renderer attributed overriding effect or flare to the outer model");
+        require(snapshot.unsupported_models == snapshot.cpu_census.total_models &&
+                    snapshot.cpu_draw_calls == snapshot.cpu_census.total_draws,
+                "Prepared fallback regression totals did not reconcile");
+        partial->end_scene();
+    }
+    {
+        zcls::Node deform_node{};
+        platform::prepared::Batch batch{};
+        platform::prepared::Image image{};
+        cc_mw3_re::PreparedBatchDraw deformed{};
+        platform::ModelDrawContext ctx{};
+        std::array<float, 12> mat{};
+        make_deformed_fixture(deform_node, batch, image, deformed, ctx, mat);
+        renderer->begin_scene();
+        std::string message;
+        try {
+            cc_mw3_re::testing::emit_prepared_for_test(*renderer, deformed, ctx);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        renderer->end_scene();
+        require(message.find("reason=prepared-cpu-deformation") != std::string::npos &&
+                    message.find("name=deform_mech") != std::string::npos,
+                "Strict mode did not name prepared-cpu-deformation and node name");
+    }
+    {
+        sdlfe::CoreCriticalAssets partial_opts;
+        partial_opts.geometry = "partial";
+        auto partial = make_check_renderer(window, backend, {}, partial_opts);
+        partial->set_viewport(0, 0, 32, 32);
+        partial->begin_scene();
+        partial->clear(true, 0, 0, 0);
+
+        const auto intern_requests = partial->geometry_statistics().cpu_census.name_intern_requests;
+        require(partial->submit_model_geometry(nullptr, {}, {}, {}) ==
+                    cc::geometry::Submission::unsupported &&
+                    partial->last_model_submission_refusal() == Reason::backend_invalid_context,
+                "Invalid backend model context lost its refusal reason");
+
+        platform::DrawState st{};
+        st.effect_sprite.kind = platform::EffectSpriteKind::MissileExhaust;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.effect_sprite.kind = platform::EffectSpriteKind::MissileTrail;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        for (auto kind : {platform::EffectSpriteKind::BlastFire,
+                          platform::EffectSpriteKind::BlastSmoke,
+                          platform::EffectSpriteKind::BlastSheet}) {
+            st.effect_sprite.kind = kind;
+            quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        }
+        st = {};
+        st.blend = true;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.cpu_diagnostic.reason = Reason::particle_sprite;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.flare_diagnostic.slot = 1;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        const platform::TLVertex pt{16.f, 16.f, .5f, .5f, 0xffffffff, 0xff000000, 0, 0};
+        partial->draw(platform::Primitive::kPoints, &pt, 1, st);
+        // 2D sharp draw must stay excluded from CPU 3D census.
+        quad(*partial, 4, 28, 0.f, 0xff00ff00, hud);
+        require(partial->geometry_statistics().cpu_census.name_intern_requests == intern_requests,
+                "CPU effect draws performed name collection in the hot path");
+
+        zcls::Node deform_node{};
+        platform::prepared::Batch batch{};
+        platform::prepared::Image image{};
+        cc_mw3_re::PreparedBatchDraw deformed{};
+        platform::ModelDrawContext ctx{};
+        std::array<float, 12> mat{};
+        make_deformed_fixture(deform_node, batch, image, deformed, ctx, mat);
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, ctx);
+        partial->end_scene();
+
+        const auto stats = partial->geometry_statistics();
+        std::uint64_t sum_models = 0, sum_draws = 0;
+        for (const auto &entry : stats.cpu_census.reasons) {
+            sum_models += entry.models;
+            sum_draws += entry.draws;
+        }
+        require(stats.cpu_draw_calls == 11 && stats.cpu_census.total_draws == 11 &&
+                    sum_draws == stats.cpu_draw_calls &&
+                    stats.unsupported_models == 1 && stats.cpu_census.total_models == 1 &&
+                    sum_models == stats.unsupported_models &&
+                    stats.cpu_census.at(Reason::effect_missile_exhaust).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_missile_trail).draws == 1 &&
+                    stats.cpu_census.at(Reason::weather_rain).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_blast_fire).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_blast_smoke).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_blast_sheet).draws == 1 &&
+                    stats.cpu_census.at(Reason::unlabelled_transparent).draws == 1 &&
+                    stats.cpu_census.at(Reason::particle_sprite).draws == 1 &&
+                    stats.cpu_census.at(Reason::particle_sprite).top_names[0].name ==
+                        "particle-sprite" &&
+                    stats.cpu_census.at(Reason::lens_flare).draws == 1 &&
+                    stats.cpu_census.at(Reason::unlabelled_points).draws == 1 &&
+                    stats.cpu_census.at(Reason::prepared_cpu_deformation).models == 1 &&
+                    stats.cpu_census.at(Reason::prepared_cpu_deformation).draws == 1 &&
+                    !stats.cpu_census.at(Reason::prepared_cpu_deformation).top_names.empty() &&
+                    stats.cpu_census.at(Reason::prepared_cpu_deformation).top_names[0].name ==
+                        "deform_mech",
+                "Partial-mode CPU geometry census failed to attribute or reconcile draws");
+        // Eleven observed families exceed MW3_LOG's ten-repeat allowance.
+        // Capture the real destructor output: checking only the snapshot would
+        // miss a logger silently dropping the last family from a live census.
+        const auto summary_path = std::filesystem::temp_directory_path() /
+            ("mw3-cpu-summary-" + std::to_string(SDL_GetPerformanceCounter()) + ".txt");
+        struct SummaryFileScope {
+            std::filesystem::path path;
+            ~SummaryFileScope() noexcept {
+                std::error_code ignored;
+                std::filesystem::remove(path, ignored);
+            }
+        } summary_file{summary_path};
+        std::string summary;
+        {
+            check::CommandCapture capture(stdout, summary_path);
+            partial.reset();
+            summary = capture.text();
+        }
+        require(summary.find("Geometry CPU census") != std::string::npos,
+                "CPU geometry summary header was repeat-suppressed");
+        unsigned observed = 0;
+        for (const auto &entry : stats.cpu_census.reasons) {
+            if (!entry.models && !entry.draws)
+                continue;
+            ++observed;
+            const std::string row =
+                std::string("[CPU_GEOMETRY] reason=") +
+                cc::geometry::cpu_reason_name(entry.reason) + " models=" +
+                std::to_string(entry.models) + " draws=" + std::to_string(entry.draws);
+            require(summary.find(row) != std::string::npos,
+                    "CPU geometry summary omitted an observed family after ten rows");
+        }
+        require(observed > 10, "CPU geometry summary fixture no longer exceeds the log limit");
+    }
+    {
+        sdlfe::CoreCriticalAssets legacy_opts;
+        legacy_opts.geometry = "legacy";
+        auto legacy = make_check_renderer(window, backend, {}, legacy_opts);
+        legacy->set_viewport(0, 0, 32, 32);
+        legacy->begin_scene();
+        legacy->clear(true, 0, 0, 0);
+        platform::DrawState st{};
+        quad(*legacy, 4, 28, .5f, 0xffff0000, st);
+        legacy->end_scene();
+        const auto stats = legacy->geometry_statistics();
+        require(stats.cpu_draw_calls == 0 && stats.unsupported_models == 0 &&
+                    stats.cpu_census.total_draws == 0 && stats.cpu_census.total_models == 0 &&
+                    stats.cpu_census.interned_names == 0,
+                "Legacy off path recorded CPU geometry census entries");
+    }
 }
 
 std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window,
