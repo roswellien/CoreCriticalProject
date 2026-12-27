@@ -1,5 +1,7 @@
 #pragma once
 
+#include "census.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -107,6 +109,7 @@ struct Statistics {
     std::uint64_t submitted_models{}, skipped_vertices{}, skipped_polygons{}, unsupported_models{};
     std::uint64_t cpu_draw_calls{};
     std::uint64_t cockpit_batches{}; // Ours (#971): HD cockpit draws, decals included.
+    CpuCensusSnapshot cpu_census{};
 };
 
 } // namespace cc::geometry
