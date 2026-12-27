@@ -129,8 +129,9 @@ struct Duel {
     controls[0].fire_mode = znet::FireMode::kGroup;
   }
   int shots_fired() const {
+    const znet::DedicatedWorldState state = world.state();
     int sum = 0;
-    for (uint8_t count : world.state().mechs[0].shots) sum += count;
+    for (uint8_t count : state.mechs[0].shots) sum += count;
     return sum;
   }
 };
