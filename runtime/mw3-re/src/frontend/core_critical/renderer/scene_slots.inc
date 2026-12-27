@@ -1,0 +1,159 @@
+// Included inside Renderer. Lets the next scene be prepared while the GPU still
+// draws earlier ones (#1150).
+//
+// A scene's commands, descriptors and mapped buffers may not be rewritten until
+// the GPU has finished with them. With one set of them, every scene waits for the
+// one before it. Here each scene takes the next set of a small ring and waits only
+// for that set's previous use, several scenes ago.
+//
+// The members named in `with_scene_slot` always hold the set in use; the other sets
+// wait in `spare_slots_`, oldest first. settle() waits for all of them, so every
+// path that is not converted keeps the full wait it always had.
+struct SceneSlot {
+  VkCommandPool command_pool{};
+  VkCommandBuffer command_buffer{};
+  VkFence submitted_fence{};
+  bool pending{};
+  VkDescriptorPool descriptors{};
+  unsigned descriptor_capacity{};
+  Buffer vertices, normals, fog, texture_upload, sun, skin, effects, height, fixture_vertices;
+  Buffer tiled_views, tiled_lists;
+  VkDescriptorPool tiled_pool{};
+  std::vector<VkDescriptorSet> tiled_sets;
+  std::array<std::array<VkDescriptorBufferInfo, 3>, mw34::tiled::max_views> tiled_info{};
+  Buffer flare_sources, flare_sprites;
+  VkDescriptorPool flare_descriptors{};
+  VkDescriptorSet flare_set{};
+};
+// A frame submits its sky backdrop, world, lens flare and HUD separately. Six sets
+// let the next frame's world start while those four are still queued.
+static constexpr std::size_t kSpareSceneSlots = 5;
+std::array<SceneSlot, kSpareSceneSlots> spare_slots_{};
+std::size_t oldest_spare_{};
+bool overlap_scene_{};
+std::uint64_t overlapped_scenes_{};
+bool overlap_requested_ = [] {
+  const char *value = std::getenv("MW3_CC_SCENE_OVERLAP");
+  return value && *value == '1';
+}();
+
+void swap_scene_slot(SceneSlot &slot) {
+  std::swap(commandPool, slot.command_pool);
+  std::swap(cmd, slot.command_buffer);
+  std::swap(fence, slot.submitted_fence);
+  std::swap(scene_pending, slot.pending);
+  std::swap(descriptorPool, slot.descriptors);
+  std::swap(descriptorCapacity, slot.descriptor_capacity);
+  std::swap(vertexBuffer, slot.vertices);
+  std::swap(normalBuffer, slot.normals);
+  std::swap(fogBuffer, slot.fog);
+  std::swap(texUpload, slot.texture_upload);
+  std::swap(sunBuffer, slot.sun);
+  std::swap(skinBuffer, slot.skin);
+  std::swap(effectBuffer, slot.effects);
+  std::swap(height_upload, slot.height);
+  std::swap(fixtureTlBuffer, slot.fixture_vertices);
+  std::swap(tiledViews, slot.tiled_views);
+  std::swap(tiledLists, slot.tiled_lists);
+  std::swap(tiledPool, slot.tiled_pool);
+  std::swap(tiledSets, slot.tiled_sets);
+  std::swap(tiledDescriptorInfo, slot.tiled_info);
+  std::swap(flare_sources_, slot.flare_sources);
+  std::swap(flare_sprites_, slot.flare_sprites);
+  std::swap(flare_pool_, slot.flare_descriptors);
+  std::swap(flare_set_, slot.flare_set);
+}
+
+void wait_spare_slot(SceneSlot &slot) {
+  if (!slot.pending)
+    return;
+  sdlfe::CpuInterval interval(profile_cpu ? &profile_wait_ticks : nullptr);
+  check(f.vkWaitForFences(device, 1, &slot.submitted_fence, VK_TRUE, 10000000000ULL),
+        "wait earlier scene");
+  slot.pending = false;
+}
+void wait_spare_slots() {
+  for (auto &slot : spare_slots_)
+    wait_spare_slot(slot);
+}
+// Every destroy of something a scene may use calls this first. Destroying is
+// noexcept: a lost device is reported by the next submission instead.
+void wait_spare_slots_before_destroy() noexcept {
+  try {
+    wait_spare_slots();
+  } catch (const std::exception &error) {
+    MW3_LOG(E, "Waiting for earlier scenes before a release failed: %s\n", error.what());
+    f.vkDeviceWaitIdle(device);
+  }
+}
+
+bool can_overlap_scenes() const {
+  // These paths share images or readings that expect the previous scene finished.
+  return overlap_requested_ && device && !bridge_config.temporal_inputs && !worldColor.image &&
+         !target_frontend && !profile_queries && !cc_mw3_re::frame_trace::is_enabled() &&
+         !preload_batch_inflight_;
+}
+bool can_overlap_scene(const Scene &scene, bool upload_in, bool readback_out) const {
+  if (!can_overlap_scenes() || upload_in || readback_out || scene.frontend_canvas ||
+      scene.guest_surface_write || scene.pom_diagnostic_mode || scene.canopy_update.active ||
+      needs_target_update(scene.width, scene.height, scene.frontend_canvas))
+    return false;
+  return std::none_of(scene.draws.begin(), scene.draws.end(),
+                      [](const Draw &draw) { return draw.canopy_glass; });
+}
+
+// Moves on to the set that was submitted longest ago.
+void advance_scene_slot() {
+  auto &oldest = spare_slots_[oldest_spare_];
+  wait_spare_slot(oldest);
+  swap_scene_slot(oldest);
+  oldest_spare_ = (oldest_spare_ + 1) % spare_slots_.size();
+  ++overlapped_scenes_;
+  if (commandPool)
+    return;
+  VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pool_info.queueFamilyIndex = family;
+  check(f.vkCreateCommandPool(device, &pool_info, nullptr, &commandPool), "scene slot pool");
+  VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  allocation.commandPool = commandPool;
+  allocation.commandBufferCount = 1;
+  check(f.vkAllocateCommandBuffers(device, &allocation, &cmd), "scene slot commands");
+  const VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  check(f.vkCreateFence(device, &fence_info, nullptr, &fence), "scene slot fence");
+}
+
+// The barriers inside a scene were written for a GPU that had finished the scene
+// before it. This one makes the GPU, not the CPU, wait for that.
+void record_wait_for_earlier_scenes() {
+  if (!overlap_requested_)
+    return;
+  VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0,
+                         nullptr);
+}
+
+// The device is idle.
+void destroy_spare_slots() {
+  if (overlap_requested_)
+    MW3_LOG(I, "Scenes prepared without waiting for the GPU: %llu\n",
+            (unsigned long long)overlapped_scenes_);
+  for (auto &slot : spare_slots_) {
+    slot.pending = false;
+    for (Buffer *buffer : {&slot.vertices, &slot.normals, &slot.fog, &slot.texture_upload,
+                           &slot.sun, &slot.skin, &slot.effects, &slot.height,
+                           &slot.fixture_vertices, &slot.tiled_views, &slot.tiled_lists,
+                           &slot.flare_sources, &slot.flare_sprites})
+      destroy_buffer(*buffer);
+    for (VkDescriptorPool pool : {slot.descriptors, slot.tiled_pool, slot.flare_descriptors})
+      if (pool)
+        f.vkDestroyDescriptorPool(device, pool, nullptr);
+    if (slot.submitted_fence)
+      f.vkDestroyFence(device, slot.submitted_fence, nullptr);
+    if (slot.command_pool)
+      f.vkDestroyCommandPool(device, slot.command_pool, nullptr);
+    slot = {};
+  }
+}

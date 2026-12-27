@@ -16,9 +16,31 @@ bool tiledAffineFallbackReported{};
 // the tiled stage cannot use; a new renderer (device reset, another test) warns again.
 bool tiledProjectionFallbackReported{};
 
-void init_tiled() {
-  if (tiledPipeline)
+// Each scene slot has its own sets: the views and lists they name differ.
+void init_tiled_sets() {
+  if (tiledPool)
     return;
+  const unsigned n = unsigned(mw34::tiled::max_views);
+  const VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n * 2},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}};
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = n;
+  pi.poolSizeCount = 2;
+  pi.pPoolSizes = sizes;
+  check(f.vkCreateDescriptorPool(device, &pi, nullptr, &tiledPool), "tiled descriptor pool");
+  std::vector<VkDescriptorSetLayout> layouts(n, tiledSetLayout);
+  tiledSets.resize(n);
+  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ai.descriptorPool = tiledPool;
+  ai.descriptorSetCount = n;
+  ai.pSetLayouts = layouts.data();
+  check(f.vkAllocateDescriptorSets(device, &ai, tiledSets.data()), "tiled descriptor sets");
+}
+void init_tiled() {
+  if (tiledPipeline) {
+    init_tiled_sets();
+    return;
+  }
   unsigned count = 0;
   f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
   std::vector<VkQueueFamilyProperties> families(count);
@@ -72,21 +94,7 @@ void init_tiled() {
         f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr, &tiledPipeline);
     f.vkDestroyShaderModule(device, module, nullptr);
     check(result, "tiled compute pipeline");
-    const unsigned n = unsigned(mw34::tiled::max_views);
-    const VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n * 2},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}};
-    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = n;
-    pi.poolSizeCount = 2;
-    pi.pPoolSizes = sizes;
-    check(f.vkCreateDescriptorPool(device, &pi, nullptr, &tiledPool), "tiled descriptor pool");
-    std::vector<VkDescriptorSetLayout> layouts(n, tiledSetLayout);
-    tiledSets.resize(n);
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = tiledPool;
-    ai.descriptorSetCount = n;
-    ai.pSetLayouts = layouts.data();
-    check(f.vkAllocateDescriptorSets(device, &ai, tiledSets.data()), "tiled descriptor sets");
+    init_tiled_sets();
   } catch (...) {
     destroy_tiled();
     throw;
