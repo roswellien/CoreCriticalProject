@@ -23,6 +23,7 @@
 #include "mech3/mp_version.h"
 #include "mech3/options.h"
 #include "mech3/pilot.h"
+#include "platform/render3d.h"
 #include "platform/silent_sound.h"
 #include "program_harness.h"
 
@@ -47,12 +48,41 @@ struct RoundEngine : mech3::GameEngine {
     if (break_next_load) break_next_load();
     break_next_load = nullptr;
     GameEngine::missions_start(list);
+    // Set, it would end an unattended game; the return to the lobby clears it.
+    EXPECT(!mission_launch_refused_exit());
     zutl::mounts() = mounted;
   }
   void mission_cleanup(int32_t unload) override {
     ++cleanups;
     GameEngine::mission_cleanup(unload);
   }
+};
+
+// A renderer that draws nothing and can refuse a mission's gameplay views.
+struct RefusingRenderer : platform::Render3D {
+  int refusals_left = 0;
+  bool has_lost_views = false;  // until the mission is unloaded
+
+  bool mission_targets_unusable() const noexcept override { return has_lost_views; }
+  platform::MissionAdmission prepare_mission_scene(const platform::MissionIdentity&,
+                                                   bool world_loaded, uint32_t,
+                                                   uint32_t) override {
+    if (!world_loaded) has_lost_views = false;
+    if (!world_loaded || refusals_left == 0) return platform::MissionAdmission::kReady;
+    --refusals_left;
+    return platform::MissionAdmission::kOutOfVideoMemory;
+  }
+  int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+  void release_texture(int32_t) override {}
+  void update_texture(int32_t, int, int, const uint8_t*) override {}
+  void set_viewport(int, int, int, int) override {}
+  void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+  void begin_scene() override {}
+  void end_scene() override {}
+  void draw(platform::Primitive, const platform::TLVertex*, int,
+            const platform::DrawState&) override {}
+  void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+  void present() override {}
 };
 
 // The whole program with a pilot, joined to the scripted server. Each step
@@ -78,14 +108,14 @@ struct RoundProgram {
   std::unique_ptr<mech3::Mech3App> app;
   std::vector<Step> steps;
 
-  explicit RoundProgram(const char* write_dir) {
+  explicit RoundProgram(const char* write_dir, platform::Render3D* renderer = nullptr) {
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(MW3_GAME_DIR);
     zutl::set_write_dir(temp_dir(write_dir));
     reset();
     platform.window = &window, platform.alert = &alert, platform.clock = &clock;
     platform.movie_clock = &fast_movie_clock(), platform.screen = &screen;
-    platform.sound = &sound, platform.files = &files;
+    platform.sound = &sound, platform.files = &files, platform.render = renderer;
     platform.network_open = [this] { return transport; };
     engine = std::make_unique<RoundEngine>(platform, "mech3.exe -nofmv");
     engine->quiet = true;
@@ -316,6 +346,67 @@ TEST(dedicated_round_game_failed_loads_then_a_good_one) {
     server.end(DedicatedRoundEnd::kOperator);
   });
   game.then("back", game.lobby_says("Round ended by the server."), [] {});
+  game.run();
+  EXPECT(game.boxes.empty());
+}
+
+// The map's files load, but its gameplay views do not fit in video memory. The
+// client answers "load failed", says why in the lobby and can play the next round.
+TEST(dedicated_round_game_not_enough_video_memory_then_a_good_load) {
+  if (!have_game()) return;
+  // An unattended client must not quit the game over it either.
+  for (const bool is_attended : {true, false}) {
+    RefusingRenderer renderer;
+    renderer.refusals_left = 1;
+    RoundProgram game("dedicated_video_memory", &renderer);
+    FakeRoundServer& server = game.server;
+    if (!is_attended) {
+      game.engine->may_ask = false;
+      game.engine->on_message_box = nullptr;
+    }
+    game.then_join_from_the_main_menu();
+    game.then("lobby", game.lobby_says(kIdleLine), [&] { server.begin(1); });
+    const std::string refusal = "This map could not be loaded: there is not enough video memory.";
+    game.then("refused", game.lobby_says(refusal), [&] {
+      EXPECT(server.answers.size() == 1);
+      EXPECT(server.answers.back() == DedicatedLoadOutcome::kLoadFailed);
+      EXPECT(!game.engine->mission_renderer_refused() && mech3::missions().done == 0);
+      EXPECT(game.engine->loads == 1 && game.engine->cleanups == 1);
+      server.end(DedicatedRoundEnd::kPilotLoadFailed);
+      server.begin(2);
+    });
+    game.then("loaded", game.briefing_says(kWaitingLine), [&] {
+      game.expect_held(2);
+      server.end(DedicatedRoundEnd::kOperator);
+    });
+    game.then("back", game.lobby_says("Round ended by the server."), [] {});
+    game.run();
+    EXPECT(game.boxes.empty());
+  }
+}
+
+// The gameplay views are lost while the client waits in its briefing, which can
+// then draw nothing. It goes back to the lobby instead of showing a frozen screen.
+TEST(dedicated_round_game_lost_views_return_to_the_lobby) {
+  if (!have_game()) return;
+  RefusingRenderer renderer;
+  RoundProgram game("dedicated_lost_views", &renderer);
+  FakeRoundServer& server = game.server;
+  game.then_join_from_the_main_menu();
+  game.then("lobby", game.lobby_says(kIdleLine), [&] { server.begin(1); });
+  game.then("loaded", game.briefing_says(kWaitingLine), [&] {
+    game.expect_held(1);
+    server.status.phase = DedicatedRoundPhase::kActive;
+    renderer.has_lost_views = true;
+  });
+  game.then("views lost", game.lobby_says("This game ran out of video memory."), [&] {
+    EXPECT(server.answers.size() == 1 && znet::is_dedicated_session());
+    EXPECT(!renderer.has_lost_views && !game.engine->mission_targets_unusable());
+    EXPECT(game.engine->loads == 1 && game.engine->cleanups == 1);
+    server.end(DedicatedRoundEnd::kOperator);
+    server.begin(2);
+  });
+  game.then("loaded again", game.briefing_says(kWaitingLine), [&] { game.expect_held(2); });
   game.run();
   EXPECT(game.boxes.empty());
 }

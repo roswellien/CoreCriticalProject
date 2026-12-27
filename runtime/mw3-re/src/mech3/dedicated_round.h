@@ -56,6 +56,11 @@ const StockMpMap* dedicated_round_poll_lobby();
 // The lobby's line about rounds, empty when this server runs none.
 std::string dedicated_round_lobby_line();
 
+// A loaded, held round this client can no longer show: the next
+// dedicated_round_take_return() is true and the lobby gives the reason. The
+// server has its "loaded" answer already, so it is not told.
+void dedicated_round_give_up(const std::string& reason);
+
 // A round's load has begun and this client has not returned to the lobby yet.
 bool dedicated_round_is_held();
 // Why the mission load failed, shown later in the lobby.
