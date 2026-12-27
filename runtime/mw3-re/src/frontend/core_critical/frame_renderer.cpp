@@ -1708,7 +1708,6 @@ public:
   }
   void end_model_draw() noexcept override {
     suppress_model_draws_ = false;
-    last_noted_cpu_model_node_ = nullptr;
     native_context_ = {};
     if(fixture_trace_run().open()) fixture_trace_pose_ = {};
   }
@@ -1824,9 +1823,13 @@ public:
       suppress_model_draws_ = true;
       return;
     }
+    // One local diagnostic covers every batch emitted in this begin_model_draw
+    // scope, seeded from any stock refusal already counted before the callback.
+    ::platform::CpuDrawDiagnostic prepared_cpu_diagnostic = context.cpu_diagnostic;
     if (const auto binding = scenery_binding(context)) {
       ensure_geometry_scene();
-      emit_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context);
+      emit_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context,
+                    prepared_cpu_diagnostic);
       note_scenery_draw(binding->slot, binding->part, binding->position);
       suppress_model_draws_ = true;
       return;
@@ -1846,7 +1849,7 @@ public:
     }
     scene_.hud = false;
     for (const auto &draw : draws.batches)
-      emit_prepared(draw, context);
+      emit_prepared(draw, context, prepared_cpu_diagnostic);
     suppress_model_draws_ = true;
   }
   const char *driver_name() const override {
@@ -2369,14 +2372,13 @@ public:
     emit_gpu_prepared(draw, context, prepared_fog());
   }
   void emit_prepared_for_test(const PreparedBatchDraw &draw,
-                              const ::platform::ModelDrawContext &context) {
+                              const ::platform::ModelDrawContext &context,
+                              std::size_t batch_count = 1) {
     VisualFloatScope preserve;
-    struct ClearNotedNode {
-      const void *&slot;
-      ~ClearNotedNode() noexcept { slot = nullptr; }
-    } clear_noted{last_noted_cpu_model_node_};
     ensure_geometry_scene();
-    emit_prepared(draw, context);
+    ::platform::CpuDrawDiagnostic cpu_diagnostic = context.cpu_diagnostic;
+    for (std::size_t index = 0; index < batch_count; ++index)
+      emit_prepared(draw, context, cpu_diagnostic);
   }
   void set_decal_picture_reader_for_test(testing::DecalPictureReader reader) {
     decal_picture_reader_ = std::move(reader);
@@ -3107,7 +3109,11 @@ public:
         geometry_mode_ != cc::geometry::Mode::legacy) {
       const auto reason = ::platform::classify_cpu_draw(primitive, state);
       std::uint32_t name_id = state.cpu_diagnostic.name_id;
-      if (name_id == cc::geometry::CpuCensus::kNoNameId) {
+      // Select the preinterned producer name when a higher-priority classifier
+      // overrode a model diagnostic or the scope requested the static sentinel.
+      // Preserve kNoNameId (0) for unnamed rejected models when reasons match.
+      if (state.cpu_diagnostic.reason != reason ||
+          name_id == cc::geometry::CpuCensus::kStaticNameId) {
         name_id = cpu_static_names_[cc::geometry::cpu_reason_index(reason)]
                                     [cpu_primitive_slot(primitive)];
       }
@@ -3499,7 +3505,6 @@ private:
     deferred_material_binding_.reset();
     native_context_ = {};
     suppress_model_draws_ = false;
-    last_noted_cpu_model_node_ = nullptr;
     local_active_ = false;
     producer_view_ = {};
     discard_gameplay_frame();
@@ -4438,7 +4443,8 @@ private:
   }
 
   void emit_prepared(const PreparedBatchDraw &source,
-                     const ::platform::ModelDrawContext &context) {
+                     const ::platform::ModelDrawContext &context,
+                     ::platform::CpuDrawDiagnostic &cpu_diagnostic) {
     VisualFloatScope guard;
     CpuInterval interval(cpu_profile_ ? &prepared_emit_ticks_ : nullptr);
     if (geometry_mode_ != cc::geometry::Mode::legacy &&
@@ -4446,33 +4452,29 @@ private:
       emit_gpu_prepared(source, context, prepared_fog());
       return;
     }
-    std::uint32_t prepared_name_id = cc::geometry::CpuCensus::kNoNameId;
     if (geometry_mode_ != cc::geometry::Mode::legacy) {
-      const auto *node = static_cast<const zcls::Node *>(context.node);
-      const char *node_name = node ? node->name() : nullptr;
-      const std::uintptr_t node_ptr = reinterpret_cast<std::uintptr_t>(node);
-      const std::uint32_t node_serial = node ? node->serial : 0;
-      const std::uintptr_t model_ptr =
-          reinterpret_cast<std::uintptr_t>(node ? node->model : nullptr);
-      const bool already_noted =
-          context.node != nullptr && last_noted_cpu_model_node_ == context.node;
-      if (!already_noted) {
+      // First-refusal-wins: if the stock producer already counted a refusal
+      // before begin_model_draw, keep its reason and interned name across all
+      // late CPU prepared batches. Otherwise count prepared_cpu_deformation
+      // once on the first CPU-deformed batch of this model invocation.
+      if (cpu_diagnostic.reason == cc::geometry::CpuReason::none) {
+        const auto *node = static_cast<const zcls::Node *>(context.node);
+        const char *node_name = node ? node->name() : nullptr;
+        const std::uintptr_t node_ptr = reinterpret_cast<std::uintptr_t>(node);
+        const std::uint32_t node_serial = node ? node->serial : 0;
+        const std::uintptr_t model_ptr =
+            reinterpret_cast<std::uintptr_t>(node ? node->model : nullptr);
         ++geometry_statistics_.unsupported_models;
-        prepared_name_id = cpu_census_.note_model(
+        const std::uint32_t name_id = cpu_census_.note_model(
             cc::geometry::CpuReason::prepared_cpu_deformation,
             group_load_epoch_, node_ptr, node_serial, model_ptr, node_name);
-        last_noted_cpu_model_node_ = context.node;
-      } else {
-        prepared_name_id = cpu_census_.intern_model_name(
-            group_load_epoch_, node_ptr, node_serial, model_ptr, node_name);
+        cpu_diagnostic = {cc::geometry::CpuReason::prepared_cpu_deformation, name_id};
       }
       if (geometry_mode_ == cc::geometry::Mode::gpu) {
         ++geometry_statistics_.cpu_draw_calls;
-        cpu_census_.note_draw(cc::geometry::CpuReason::prepared_cpu_deformation,
-                              prepared_name_id);
+        cpu_census_.note_draw(cpu_diagnostic.reason, cpu_diagnostic.name_id);
         throw std::runtime_error(cc::geometry::strict_draw_error(
-            cc::geometry::CpuReason::prepared_cpu_deformation,
-            cpu_census_.name_for(prepared_name_id)));
+            cpu_diagnostic.reason, cpu_census_.name_for(cpu_diagnostic.name_id)));
       }
       ++prepared_cpu_fallback_batches_;
     }
@@ -4498,8 +4500,7 @@ private:
     if (draw.count) {
       if (geometry_mode_ != cc::geometry::Mode::legacy) {
         ++geometry_statistics_.cpu_draw_calls;
-        cpu_census_.note_draw(cc::geometry::CpuReason::prepared_cpu_deformation,
-                              prepared_name_id);
+        cpu_census_.note_draw(cpu_diagnostic.reason, cpu_diagnostic.name_id);
       }
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
       scene_.order.push_back({false, unsigned(scene_.draws.size())});
@@ -5634,7 +5635,6 @@ private:
   std::uint64_t prepared_batches_{}, retired_model_draws_{},
       cpu_clipped_triangles_{}, named_textures_{};
   bool suppress_model_draws_{};
-  const void *last_noted_cpu_model_node_{nullptr};
   cc::geometry::CpuReason last_model_submission_refusal_{
       cc::geometry::CpuReason::backend_refusal};
   cc::geometry::CpuCensus cpu_census_;
@@ -5956,11 +5956,12 @@ void testing::emit_prepared_batch_for_test(VulkanFrameRenderer &renderer,
 
 void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
                                      const PreparedBatchDraw &draw,
-                                     const ::platform::ModelDrawContext &context) {
+                                     const ::platform::ModelDrawContext &context,
+                                     std::size_t batch_count) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
-    typed->emit_prepared_for_test(draw, context);
+    typed->emit_prepared_for_test(draw, context, batch_count);
 }
 
 std::size_t testing::pending_skin_retirements(VulkanFrameRenderer &renderer) {

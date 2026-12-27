@@ -55,6 +55,12 @@ struct Renderer : platform::Render3D {
     std::uint64_t census_epoch = 1;
     cc::geometry::CpuCensus census;
     std::vector<std::pair<cc::geometry::CpuReason, std::string>> draw_log;
+    bool capture_model_context = false;
+    platform::CpuDrawDiagnostic counted_model_diagnostic{};
+    bool wants_model_context() const override { return capture_model_context; }
+    void begin_model_draw(const platform::ModelDrawContext &context) override {
+        counted_model_diagnostic = context.cpu_diagnostic;
+    }
     unsigned opaque_world_range() const override { return range; }
     bool accept = true;
     bool prepared = false;
@@ -104,8 +110,8 @@ struct Renderer : platform::Render3D {
         if (count > 0 && !state.sharp && mode != cc::geometry::Mode::legacy) {
             const auto reason = platform::classify_cpu_draw(primitive, state);
             std::uint32_t name_id = state.cpu_diagnostic.name_id;
-            if (name_id == cc::geometry::CpuCensus::kNoNameId &&
-                state.cpu_diagnostic.reason != reason) {
+            if (state.cpu_diagnostic.reason != reason ||
+                name_id == cc::geometry::CpuCensus::kStaticNameId) {
                 name_id = census.intern_static_name(
                     platform::fallback_cpu_draw_name(reason, primitive));
             }
@@ -1464,15 +1470,133 @@ void check_cpu_geometry_census() {
 
         const auto snap = fixture.renderer.census.snapshot();
         require(snap.at(Reason::clear_fan).draws == 1 &&
+                    snap.at(Reason::clear_fan).top_names[0].name == "clear-fan" &&
                     snap.at(Reason::tint_quad).draws == 1 &&
+                    snap.at(Reason::tint_quad).top_names[0].name == "tint-quad" &&
                     snap.at(Reason::sprite_billboard).draws == 1 &&
+                    snap.at(Reason::sprite_billboard).top_names[0].name == "sprite-billboard" &&
                     snap.at(Reason::lens_flare).draws == 1 &&
+                    snap.at(Reason::lens_flare).top_names[0].name == "lens-flare" &&
                     snap.at(Reason::weather_rain).draws == 1 &&
+                    snap.at(Reason::weather_rain).top_names[0].name == "weather-rain" &&
                     snap.at(Reason::particle_sprite).draws == 1 &&
+                    snap.at(Reason::particle_sprite).top_names[0].name == "particle-sprite" &&
                     snap.at(Reason::effect_missile_trail).draws == 1 &&
+                    snap.at(Reason::effect_missile_trail).top_names[0].name == "effect-missile-trail" &&
                     snap.total_draws == 7 &&
                     zvid::draw_state().cpu_diagnostic.reason == Reason::none,
                 "Non-model CPU 3D producers did not attribute cleanly");
+    }
+
+    // Unnamed models keep a real name ID through queued draws and late callbacks.
+    {
+        FarFixture fixture;
+        zvid::install_model_draw_table();
+        zvid::reset_producer_transport();
+        fixture.renderer.capture_model_context = true;
+        fixture.material.alpha = 128;
+        fixture.draw(0);
+        zvid::flush_transparent();
+        const auto snapshot = fixture.renderer.census.snapshot();
+        const auto &reason = snapshot.at(Reason::material_alpha);
+        require(reason.models == 1 && reason.draws == 1 && reason.top_names.size() == 1 &&
+                    reason.top_names[0].name == "(unnamed)" &&
+                    reason.top_names[0].models == 1 && reason.top_names[0].draws == 1,
+                "Unnamed model count and queued draw were split across names");
+        require(fixture.renderer.counted_model_diagnostic.reason == Reason::material_alpha &&
+                    fixture.renderer.counted_model_diagnostic.name_id ==
+                        cc::geometry::CpuCensus::kNoNameId,
+                "Late model callback lost its already-counted refusal diagnostic");
+    }
+    {
+        Renderer renderer;
+        const auto model_name = renderer.census.note_model(
+            Reason::material_alpha, 1, 1, 1, 1, "outer_model");
+        platform::DrawState state;
+        state.cpu_diagnostic = {Reason::material_alpha, model_name};
+        state.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        renderer.draw(platform::Primitive::kFan, nullptr, 3, state);
+        state.effect_sprite = {};
+        state.flare_diagnostic.slot = 0;
+        renderer.draw(platform::Primitive::kFan, nullptr, 3, state);
+        const auto snapshot = renderer.census.snapshot();
+        require(snapshot.at(Reason::weather_rain).top_names[0].name == "weather-rain" &&
+                    snapshot.at(Reason::lens_flare).top_names[0].name == "lens-flare",
+                "Overriding effect or flare inherited the outer model name");
+    }
+    {
+        zcls::Node node{};
+        std::memset(node.raw, 'N', 0x24);
+        node.put<uint32_t>(0x24, 0x020a7f01);
+        node.put<uint32_t>(0x28, 0x01020304);
+        cc::geometry::CpuCensus census;
+        const auto first = census.note_model(Reason::model_lights, 1, 1, 1, 1, node.name());
+        const std::string expected(0x24, 'N');
+        require(census.name_for(first) == expected,
+                "Unterminated node name read binary fields after its 36-byte field");
+        node.put<uint32_t>(0x24, 0x11223344);
+        const auto second = census.note_model(Reason::model_lights, 2, 1, 1, 1, node.name());
+        require(second == first && census.snapshot().interned_names == 1,
+                "Changing node flags invented another model name");
+        require(cc::geometry::strict_model_error(Reason::model_lights, node.name()).find(
+                    "name=" + expected + ")") != std::string::npos,
+                "Strict model error read beyond the node name field");
+        std::memcpy(node.raw, "a\n\x02\x7f" "b", 6);
+        const auto clean = census.note_model(Reason::model_lights, 3, 1, 1, 1, node.name());
+        const auto safe_name = census.name_for(clean);
+        require(safe_name.size() == 5 && safe_name.front() == 'a' && safe_name.back() == 'b',
+                "Sanitizing a model name lost its printable bytes");
+        for (unsigned char byte : safe_name)
+            require(byte >= 0x20 && byte != 0x7f,
+                    "Interned node name retained an ASCII control byte");
+        const auto error = cc::geometry::strict_model_error(Reason::model_lights, node.name());
+        require(error.find(std::string(safe_name)) != std::string::npos,
+                "Strict model error did not use the sanitized census name");
+        const auto draw_error = cc::geometry::strict_draw_error(Reason::model_lights, "a\nb");
+        require(draw_error.find('\n') == std::string::npos,
+                "Strict draw error retained an ASCII control byte");
+    }
+    {
+        cc::geometry::CpuCensus census;
+        std::uint32_t first{};
+        for (std::uintptr_t identity = 1; identity <= census.kMaxInternedNames; ++identity) {
+            const auto name = "bounded_" + std::to_string(identity);
+            const auto id = census.note_model(Reason::material_alpha, 1, identity, 1,
+                                              identity, name.c_str());
+            require(id != census.kOverflowNameId, "Name table capped before its admitted limit");
+            if (identity == 1)
+                first = id;
+        }
+        const auto overflow = census.note_model(Reason::material_alpha, 1,
+            census.kMaxInternedNames + 1, 1, 1, "overflow");
+        census.note_draw(Reason::material_alpha, overflow);
+        const auto existing = census.intern_static_name("bounded_1");
+        const auto snapshot = census.snapshot();
+        require(overflow == census.kOverflowNameId && existing == first &&
+                    snapshot.interned_names == census.kMaxInternedNames &&
+                    snapshot.name_table_capped &&
+                    snapshot.at(Reason::material_alpha).top_names[0].name == "(other)" &&
+                    snapshot.at(Reason::material_alpha).top_names[0].models == 1 &&
+                    snapshot.at(Reason::material_alpha).top_names[0].draws == 1,
+                "Name table saturation lost bounds, existing IDs or overflow counts");
+    }
+    {
+        cc::geometry::CpuCensus census;
+        const auto old_name = census.note_model(Reason::model_lights, 1, 1, 7, 2, "old_epoch");
+        census.note_draw(Reason::model_lights, old_name);
+        for (std::uintptr_t identity = 2; identity <= census.kMaxIdentityCache; ++identity)
+            census.intern_model_name(1, identity, 7, 2, "old_epoch");
+        census.reset_identity_cache();
+        const auto new_name = census.note_model(Reason::model_lights, 2, 1, 7, 2, "new_epoch");
+        census.note_draw(Reason::model_lights, new_name);
+        const auto snapshot = census.snapshot();
+        require(new_name != old_name && new_name != census.kOverflowNameId &&
+                    census.name_for(old_name) == "old_epoch" &&
+                    census.name_for(new_name) == "new_epoch" &&
+                    snapshot.total_models == 2 && snapshot.total_draws == 2 &&
+                    snapshot.at(Reason::model_lights).top_names.size() == 2 &&
+                    !snapshot.name_table_capped,
+                "Epoch reset retained a saturated identity cache or lost historical counts");
     }
 
     // 6. Top-5 ordering (draws desc, models desc, name asc) & identity/epoch interning.

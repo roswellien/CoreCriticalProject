@@ -776,6 +776,19 @@ void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
     renderer->set_viewport(0, 0, 32, 32);
     renderer->begin_scene();
     renderer->clear(true, 0, 0, 0);
+    // A failed target admission enters the same native-draw suppression path
+    // as a prepared replacement. Restore target availability before drawing so
+    // only the suppression flag can exclude the strict-mode CPU submission.
+    cc_mw3_re::testing::set_mission_targets_unusable_for_test(*renderer, true);
+    renderer->begin_model_draw({});
+    cc_mw3_re::testing::set_mission_targets_unusable_for_test(*renderer, false);
+    platform::DrawState suppressed_state;
+    quad(*renderer, 4, 28, .5f, 0xffff0000, suppressed_state);
+    const auto suppressed_stats = renderer->geometry_statistics();
+    require(suppressed_stats.cpu_draw_calls == 0 &&
+                suppressed_stats.cpu_census.total_draws == 0,
+            "Suppressed native draw was counted or aborted in strict mode");
+    renderer->end_model_draw();
     for (bool overlay : {false, true}) {
         platform::DrawState state;
         state.depth_always = overlay;
@@ -875,6 +888,75 @@ void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
         context.fx_near = context.fy_near = 16.f;
         context.cx = context.cy = 16.f;
     };
+    {
+        sdlfe::CoreCriticalAssets partial_options;
+        partial_options.geometry = "partial";
+        auto partial = make_check_renderer(window, backend, {}, partial_options);
+        partial->set_viewport(0, 0, 32, 32);
+        partial->begin_scene();
+        partial->clear(true, 0, 0, 0);
+        zcls::Node node{};
+        platform::prepared::Batch batch{};
+        platform::prepared::Image image{};
+        cc_mw3_re::PreparedBatchDraw deformed{};
+        platform::ModelDrawContext context{};
+        std::array<float, 12> matrix{};
+        make_deformed_fixture(node, batch, image, deformed, context, matrix);
+        const platform::CpuModelIdentity identity{
+            reinterpret_cast<std::uintptr_t>(&node), node.serial, 0};
+        // A previous invocation at this address may have returned before any
+        // late callback (point models and strict refusal are examples).
+        partial->note_cpu_model_geometry(Reason::point_model, node.name(), identity);
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 3);
+        auto snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::point_model).models == 1 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).models == 1 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).draws == 3 &&
+                    snapshot.unsupported_models == 2 && snapshot.cpu_draw_calls == 3,
+                "Prepared multi-batch draw lost a model after prior point refusal at same address");
+        // Each new call has fresh batch deduplication, including a reused node.
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 2);
+        snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::prepared_cpu_deformation).models == 2 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).draws == 5,
+                "Prepared fallback deduplication escaped a single model invocation");
+        for (auto reason : {Reason::prepared_binding_deferred, Reason::model_lights}) {
+            const auto name_id = partial->note_cpu_model_geometry(reason, node.name(), identity);
+            context.cpu_diagnostic = {reason, name_id};
+            cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 3);
+            snapshot = partial->geometry_statistics();
+            const auto &entry = snapshot.cpu_census.at(reason);
+            require(entry.models == 1 && entry.draws == 3 && entry.top_names.size() == 1 &&
+                        entry.top_names[0].name == "deform_mech" &&
+                        entry.top_names[0].models == 1 && entry.top_names[0].draws == 3,
+                    "Late prepared CPU fallback split its first refusal model and draws");
+        }
+        const auto counted_name = partial->note_cpu_model_geometry(
+            Reason::material_alpha, nullptr, {0x1234, 1, 0x5678});
+        platform::DrawState state;
+        state.cpu_diagnostic = {Reason::material_alpha, counted_name};
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        snapshot = partial->geometry_statistics();
+        const auto &unnamed = snapshot.cpu_census.at(Reason::material_alpha);
+        require(unnamed.models == 1 && unnamed.draws == 1 && unnamed.top_names.size() == 1 &&
+                    unnamed.top_names[0].name == "(unnamed)" &&
+                    unnamed.top_names[0].models == 1 && unnamed.top_names[0].draws == 1,
+                "Real renderer split unnamed model count and draw across two names");
+        state.cpu_diagnostic = {Reason::model_lights, context.cpu_diagnostic.name_id};
+        state.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        state.effect_sprite = {};
+        state.flare_diagnostic.slot = 0;
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::weather_rain).top_names[0].name == "weather-rain" &&
+                    snapshot.cpu_census.at(Reason::lens_flare).top_names[0].name == "lens-flare",
+                "Real renderer attributed overriding effect or flare to the outer model");
+        require(snapshot.unsupported_models == snapshot.cpu_census.total_models &&
+                    snapshot.cpu_draw_calls == snapshot.cpu_census.total_draws,
+                "Prepared fallback regression totals did not reconcile");
+        partial->end_scene();
+    }
     {
         zcls::Node deform_node{};
         platform::prepared::Batch batch{};
@@ -984,13 +1066,19 @@ void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
         // miss a logger silently dropping the last family from a live census.
         const auto summary_path = std::filesystem::temp_directory_path() /
             ("mw3-cpu-summary-" + std::to_string(SDL_GetPerformanceCounter()) + ".txt");
+        struct SummaryFileScope {
+            std::filesystem::path path;
+            ~SummaryFileScope() noexcept {
+                std::error_code ignored;
+                std::filesystem::remove(path, ignored);
+            }
+        } summary_file{summary_path};
         std::string summary;
         {
             check::CommandCapture capture(stdout, summary_path);
             partial.reset();
             summary = capture.text();
         }
-        std::filesystem::remove(summary_path);
         require(summary.find("Geometry CPU census") != std::string::npos,
                 "CPU geometry summary header was repeat-suppressed");
         unsigned observed = 0;

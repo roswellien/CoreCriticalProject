@@ -61,7 +61,9 @@ struct EffectSprite {
 // The host-only labels a queued polygon keeps until its queue is flushed.
 struct CpuDrawDiagnostic {
   cc::geometry::CpuReason reason = cc::geometry::CpuReason::none;
-  uint32_t name_id = 0;  // Owned/interned by the renderer; never a borrowed pointer.
+  // Owned/interned by the renderer; never a borrowed pointer. kStaticNameId
+  // selects the static producer name; kNoNameId (0) is an unnamed model only.
+  uint32_t name_id = cc::geometry::CpuCensus::kStaticNameId;
 };
 struct CpuModelIdentity {
   std::uintptr_t node_ptr = 0;
@@ -177,6 +179,10 @@ struct ModelDrawContext {
   // Ours (#107): true only for ordinary rigid static terrain/scenery walked
   // from non-wrapped world partition cells (never moving/animated/sky/fade).
   bool static_scenery = false;
+  // Ours (#598): the stock producer's already-counted refusal must accompany
+  // late prepared CPU fallback so begin_model_draw reuses that reason/name
+  // without recounting or retaining a raw node pointer across calls.
+  CpuDrawDiagnostic cpu_diagnostic{};
   // Ours (#1199): development-only stable identity metadata for FidelityFX P3a
   // moving GPU model motion. Populated only while MW34_TEMPORAL_INPUTS is on;
   // never alters existing renderer eligibility fields such as morphing.

@@ -58,7 +58,7 @@ SpriteDrawResult draw_sprite(const float screen[3], const zimg::TextureEntry* te
       renderer->geometry_mode() != cc::geometry::Mode::legacy &&
       zvid::draw_state().cpu_diagnostic.reason == cc::geometry::CpuReason::none) {
     sprite_scope.emplace(
-        platform::CpuDrawDiagnostic{cc::geometry::CpuReason::sprite_billboard, 0});
+        platform::CpuDrawDiagnostic{cc::geometry::CpuReason::sprite_billboard});
   }
   const zmod::DrawTable& t = zmod::draw_table();
   if (colored) {

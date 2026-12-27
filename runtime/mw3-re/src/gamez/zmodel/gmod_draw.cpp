@@ -1140,6 +1140,7 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       context.overlay = s.overlay != 0;
       context.second_pass = s.second_pass != 0;
       context.static_scenery = static_scenery;
+      context.cpu_diagnostic = cpu_diag;
       const zvid::ProducerBindingScope producer_view(renderer);
       scope.renderer = renderer;
       renderer->begin_model_draw(context);

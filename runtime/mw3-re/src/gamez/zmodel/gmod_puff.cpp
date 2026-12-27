@@ -439,7 +439,7 @@ void particle_draw(Particle& p, const float m[12], float near_z, float fx_near) 
   } else if (auto* renderer = zvid::render3d(); renderer &&
              renderer->geometry_mode() != cc::geometry::Mode::legacy) {
     particle_scope.emplace(
-        platform::CpuDrawDiagnostic{cc::geometry::CpuReason::particle_sprite, 0});
+        platform::CpuDrawDiagnostic{cc::geometry::CpuReason::particle_sprite});
   }
   zrndr::draw_sprite(screen, p.textures[p.texture_at].texture, size * growth, alpha, !p.colors.empty());
 }

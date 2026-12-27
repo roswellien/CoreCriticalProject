@@ -1056,7 +1056,7 @@ void clear_fan(const float* xyz, int32_t count) {
   s.blend = true, s.depth_write = true, s.flat = true;
   auto* receiver = g_render;
   if (receiver->geometry_mode() != cc::geometry::Mode::legacy)
-    s.cpu_diagnostic = {cc::geometry::CpuReason::clear_fan, 0};
+    s.cpu_diagnostic = {cc::geometry::CpuReason::clear_fan};
   dispatch_immediate(receiver, s, [&] {
     dispatch_bound_primitive(receiver, g_state.primitive, v, count, s);
   }, true);
@@ -1260,7 +1260,7 @@ void draw_tint_quad() {
   set_texture(nullptr);
   set_render_state(23, 8);
   if (g_render && g_render->geometry_mode() != cc::geometry::Mode::legacy) {
-    const CpuDrawDiagnosticScope diag_scope({cc::geometry::CpuReason::tint_quad, 0});
+    const CpuDrawDiagnosticScope diag_scope({cc::geometry::CpuReason::tint_quad});
     draw_primitive(s.primitive, q.verts, 4);
   } else {
     draw_primitive(s.primitive, q.verts, 4);

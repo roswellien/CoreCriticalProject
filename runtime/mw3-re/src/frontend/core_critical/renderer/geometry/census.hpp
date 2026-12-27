@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -171,8 +172,11 @@ inline constexpr const char *cpu_reason_name(CpuReason reason) noexcept {
     return "unknown";
 }
 
+// zcls::Node stores a fixed 36-byte (0x24) name field in raw[0x00..0x23]
+// immediately before flags at offset 0x24, so unterminated names must stop
+// there rather than reading into adjacent node fields.
 inline std::string_view bounded_cpu_name(const char *raw_name,
-                                         std::size_t max_length = 63) noexcept {
+                                         std::size_t max_length = 0x24) noexcept {
     if (!raw_name || raw_name[0] == '\0')
         return {};
     std::size_t length = 0;
@@ -181,8 +185,21 @@ inline std::string_view bounded_cpu_name(const char *raw_name,
     return std::string_view(raw_name, length);
 }
 
+// Replace ASCII control bytes before storing names or formatting strict errors
+// so malformed or binary node bytes cannot corrupt logs.
+inline std::string sanitize_cpu_name(std::string_view raw_name) {
+    std::string sanitized;
+    sanitized.reserve(raw_name.size());
+    for (const char ch : raw_name) {
+        const auto byte = static_cast<unsigned char>(ch);
+        const bool is_ascii_control = byte < 0x20u || byte == 0x7fu;
+        sanitized.push_back(is_ascii_control ? '?' : ch);
+    }
+    return sanitized;
+}
+
 inline std::string strict_model_error(CpuReason reason, const char *raw_name) {
-    const auto name = bounded_cpu_name(raw_name);
+    const std::string name = sanitize_cpu_name(bounded_cpu_name(raw_name));
     std::string message = "Strict GPU geometry: unsupported model (reason=";
     message += cpu_reason_name(reason);
     message += ", name=";
@@ -191,7 +208,8 @@ inline std::string strict_model_error(CpuReason reason, const char *raw_name) {
     return message;
 }
 
-inline std::string strict_draw_error(CpuReason reason, std::string_view name) {
+inline std::string strict_draw_error(CpuReason reason, std::string_view raw_name) {
+    const std::string name = sanitize_cpu_name(raw_name);
     std::string message = "Strict GPU geometry: CPU 3D draw is not implemented (reason=";
     message += cpu_reason_name(reason);
     message += ", name=";
@@ -232,8 +250,11 @@ struct CpuCensusSnapshot {
 // draw-path updates touch only integer counters with no per-frame scans or sorts.
 class CpuCensus {
   public:
+    // kNoNameId (0) identifies an unnamed model only; kStaticNameId requests the
+    // renderer's preinterned static producer name for non-model or overridden draws.
     static constexpr std::uint32_t kNoNameId = 0;
     static constexpr std::uint32_t kOverflowNameId = 1;
+    static constexpr std::uint32_t kStaticNameId = std::numeric_limits<std::uint32_t>::max();
     static constexpr std::size_t kMaxInternedNames = 2048;
     static constexpr std::size_t kMaxIdentityCache = 8192;
     static constexpr std::size_t kTopNamesLimit = 5;
@@ -314,6 +335,8 @@ class CpuCensus {
             summary.reason = static_cast<CpuReason>(index);
             summary.models = bucket.models;
             summary.draws = bucket.draws;
+            if (bucket.models == 0 && bucket.draws == 0)
+                continue;
             std::vector<CpuNameCount> entries;
             entries.reserve(interned_names_.size());
             const auto add = [&](std::uint32_t name_id, const auto &counts) {
@@ -379,20 +402,38 @@ class CpuCensus {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> named;
     };
 
+    template <typename Vector>
+    static void reserve_geometric(Vector &entries, std::size_t required) {
+        if (entries.capacity() >= required)
+            return;
+        const std::size_t doubled =
+            entries.capacity() == 0 ? std::size_t{16} : entries.capacity() * 2;
+        entries.reserve(std::max(required, doubled));
+    }
+
     std::uint32_t intern_owned_name(std::string_view name) {
+        std::string key = sanitize_cpu_name(name);
         ++name_intern_requests_;
-        std::string key(name);
         if (const auto found = name_to_id_.find(key); found != name_to_id_.end())
             return found->second;
         if (interned_names_.size() >= kMaxInternedNames + 2) {
             name_table_capped_ = true;
             return kOverflowNameId;
         }
-        const auto id = static_cast<std::uint32_t>(interned_names_.size());
-        interned_names_.push_back(key);
-        name_to_id_.emplace(std::move(key), id);
+        // Prepare every allocation before mutating logical sizes or the lookup
+        // map so an allocation failure cannot leave counter vectors out of sync
+        // with interned_names_ or strand an unbacked map entry.
+        std::string stored_name = key;
+        const std::size_t next_total_names = interned_names_.size() + 1;
+        const std::size_t next_named_count = next_total_names - 2;
+        reserve_geometric(interned_names_, next_total_names);
         for (auto &reason : reasons_)
-            reason.named.emplace_back();
+            reserve_geometric(reason.named, next_named_count);
+        const auto id = static_cast<std::uint32_t>(interned_names_.size());
+        name_to_id_.emplace(std::move(key), id);
+        interned_names_.push_back(std::move(stored_name));
+        for (auto &reason : reasons_)
+            reason.named.emplace_back(0, 0);
         return id;
     }
 

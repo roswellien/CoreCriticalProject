@@ -16,7 +16,6 @@ uint32_t note_cpu_model_geometry(cc::geometry::CpuReason reason, const char *nod
   ++geometry_statistics_.unsupported_models;
   if (geometry_mode_ == cc::geometry::Mode::legacy)
     return cc::geometry::CpuCensus::kNoNameId;
-  last_noted_cpu_model_node_ = reinterpret_cast<const void *>(identity.node_ptr);
   return cpu_census_.note_model(reason, group_load_epoch_, identity.node_ptr,
                                 identity.node_serial, identity.model_ptr, node_name);
 }
