@@ -33,8 +33,8 @@ void check_live_hierarchy_cache() {
     auto *torso = add(root.get(), "torso");
     auto *arm = add(torso, "larm");
     auto *gun = add(arm, "lgun");
-    add(root.get(), "pair");
-    add(torso, "pair");
+    auto *pair = add(root.get(), "pair");
+    auto *torso_pair = add(torso, "pair");
 
     lh::Cache cache;
     std::uint64_t structure = 0;
@@ -87,7 +87,38 @@ void check_live_hierarchy_cache() {
     OwnedNode lost(gun, zcls::tree_destroy);
     require(zcls::node_remove_child(arm, gun) == 0, "Hierarchy fixture failed");
     expect(false, "Hierarchy kept a lost part");
-    gun->source_asset_root = false;
+
+    arm->source_asset_root = true;
+    expect(false, "Hierarchy kept a part that became its own model");
+    arm->source_asset_root = false;
+    expect(false, "Hierarchy missed a part rejoining the mech");
+    // Two parts trading places keep their count and parent.
+    std::swap(root->children[0], root->children[1]);
+    expect(false, "Hierarchy missed parts trading places");
+    root->source_asset_root_name = "torso";
+    expect(false, "Hierarchy missed the root's visual name changing");
+    root->source_asset_root_name.clear();
+    expect(false, "Hierarchy missed the root's visual name changing");
+
+    // The same parts under another asset, where one name no longer identifies a part.
+    const auto other_asset = std::make_shared<zcls::SourceAsset>(*asset);
+    other_asset->nodes["torso"] = 2;
+    const auto use_asset = [&](const std::shared_ptr<zcls::SourceAsset> &source) {
+        for (auto *node : {root.get(), torso, arm, extra, pair, torso_pair})
+            node->source_asset = source;
+    };
+    use_asset(other_asset);
+    expect(false, "Hierarchy kept names from another asset");
+    use_asset(asset);
+    expect(false, "Hierarchy kept names from another asset");
+
+    // What was found out about a model is dropped with the parts it was found for.
+    cache.resolve(root.get()).checks.push_back({&cache, false, false, true});
+    require(cache.resolve(root.get()).checks.size() == 1, "Hierarchy forgot a model check");
+    zcls::node_set_name(arm, "rarm");
+    require(cache.resolve(root.get()).checks.empty(), "Hierarchy kept an outdated model check");
+    zcls::node_set_name(arm, "larm");
+    structure = cache.resolve(root.get()).structure;
 
     // A failed update must not leave half of its matrices behind.
     place(torso);
@@ -105,7 +136,7 @@ void check_live_hierarchy_cache() {
     expect(false, "Cleared hierarchy differs");
 }
 
-// The scope must put back exactly what it found: flags, rounding and exception masks.
+// The scope must put back the flags and rounding it found.
 void check_float_state_scope() {
     std::fenv_t outside;
     std::fegetenv(&outside);
