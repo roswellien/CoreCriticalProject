@@ -17,6 +17,8 @@
 #include "gamez/zrender/zrndr_draw.h"
 #include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "mech3/app_hud.h"
+#include "mech3/hud.h"
 
 #include <array>
 #include <cfenv>
@@ -55,6 +57,7 @@ struct Renderer : platform::Render3D {
     std::uint64_t census_epoch = 1;
     cc::geometry::CpuCensus census;
     std::vector<std::pair<cc::geometry::CpuReason, std::string>> draw_log;
+    platform::DrawState last_draw_state{};
     bool capture_model_context = false;
     platform::CpuDrawDiagnostic counted_model_diagnostic{};
     bool wants_model_context() const override { return capture_model_context; }
@@ -107,6 +110,7 @@ struct Renderer : platform::Render3D {
     void draw(platform::Primitive primitive, const platform::TLVertex *, int count,
               const platform::DrawState &state) override {
         ++legacy_draws;
+        last_draw_state = state;
         if (count > 0 && !state.sharp && mode != cc::geometry::Mode::legacy) {
             const auto reason = platform::classify_cpu_draw(primitive, state);
             std::uint32_t name_id = state.cpu_diagnostic.name_id;
@@ -1675,6 +1679,79 @@ void check_cpu_geometry_census() {
                     snap.total_draws == 0 && snap.interned_names == 0 &&
                     zvid::draw_state().cpu_diagnostic.reason == Reason::none,
                 "Legacy off path mutated CPU geometry census or diagnostic state");
+    }
+
+    // 8. HUD panel flat_quad producer: deferred transparent attribution, scope
+    // restoration and legacy neutral diagnostics.
+    {
+        require(std::string_view(cc::geometry::cpu_reason_name(
+                    Reason::screen_2d_canvas_rectangle)) == "screen-2d-canvas-rectangle" &&
+                    std::string_view(cc::geometry::cpu_reason_name(
+                        Reason::screen_2d_canvas_stroke)) == "screen-2d-canvas-stroke" &&
+                    std::string_view(cc::geometry::cpu_reason_name(Reason::screen_2d_hud_panel)) ==
+                        "screen-2d-hud-panel",
+                "Screen-space 2D census reason names did not match expected static strings");
+
+        struct HudHooksGuard {
+            HudHooksGuard() { mech3::wire_hud(); }
+            ~HudHooksGuard() { mech3::unwire_hud(); }
+        } hud_hooks_guard;
+
+        const float panel_corners[4][3]{
+            {10.f, 20.f, 0.9f}, {10.f, 60.f, 0.9f}, {90.f, 60.f, 0.9f}, {90.f, 20.f, 0.9f}};
+
+        {
+            FarFixture fixture;
+            zvid::reset_producer_transport();
+            {
+                const zvid::CpuDrawDiagnosticScope outer({Reason::material_alpha, 77u});
+                mech3::hud_hooks().flat_quad(panel_corners, 0x0400, 153);
+                require(zvid::transparent_queue().count == 1 &&
+                            fixture.renderer.legacy_draws == 0 &&
+                            zvid::draw_state().cpu_diagnostic.reason == Reason::material_alpha &&
+                            zvid::draw_state().cpu_diagnostic.name_id == 77u,
+                        "HUD panel flat_quad failed to queue or restore outer diagnostic scope");
+            }
+            require(zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Outer diagnostic scope did not restore neutral state before flush");
+            zvid::flush_transparent();
+            const auto snap = fixture.renderer.census.snapshot();
+            require(fixture.renderer.legacy_draws == 1 && !fixture.renderer.last_draw_state.sharp &&
+                        fixture.renderer.last_draw_state.cpu_diagnostic.reason ==
+                            Reason::screen_2d_hud_panel &&
+                        fixture.renderer.last_draw_state.cpu_diagnostic.name_id ==
+                            cc::geometry::CpuCensus::kStaticNameId &&
+                        snap.total_draws == 1 && snap.total_models == 0 &&
+                        snap.at(Reason::screen_2d_hud_panel).draws == 1 &&
+                        snap.at(Reason::screen_2d_hud_panel).models == 0 &&
+                        snap.at(Reason::screen_2d_hud_panel).top_names.size() == 1 &&
+                        snap.at(Reason::screen_2d_hud_panel).top_names[0].name ==
+                            "screen-2d-hud-panel" &&
+                        snap.at(Reason::screen_2d_hud_panel).top_names[0].draws == 1 &&
+                        snap.at(Reason::unlabelled_transparent).draws == 0 &&
+                        snap.at(Reason::unlabelled_overlay).draws == 0 &&
+                        zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Deferred HUD panel transparent flush did not attribute cleanly");
+        }
+
+        {
+            FarFixture legacy;
+            legacy.renderer.mode = cc::geometry::Mode::legacy;
+            zvid::reset_producer_transport();
+            mech3::hud_hooks().flat_quad(panel_corners, 0x0400, 153);
+            require(zvid::transparent_queue().count == 1 &&
+                        zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Legacy HUD panel flat_quad mutated diagnostic state while queueing");
+            zvid::flush_transparent();
+            const auto snap = legacy.renderer.census.snapshot();
+            require(legacy.renderer.legacy_draws == 1 && !legacy.renderer.last_draw_state.sharp &&
+                        legacy.renderer.last_draw_state.cpu_diagnostic.reason == Reason::none &&
+                        legacy.renderer.last_draw_state.cpu_diagnostic.name_id ==
+                            cc::geometry::CpuCensus::kStaticNameId &&
+                        snap.total_draws == 0 &&
+                        zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Legacy HUD panel flat_quad did not retain neutral diagnostics");
+        }
     }
     std::cout << "CPU geometry per-reason census checks pass\n";
 }

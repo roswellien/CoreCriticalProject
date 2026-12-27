@@ -246,6 +246,8 @@ class GpuHud final : public zrndr::DrawObserver {
     bool sharp;
     platform::TextureFilter filter{platform::TextureFilter::kDefault};
     int ripple_index{-1};
+    // Value-carried attribution survives deferred replay; legacy recording stays neutral.
+    cc::geometry::CpuReason cpu_reason{cc::geometry::CpuReason::none};
   };
   void begin_frame(const uint16_t* target, int width, int height, int pitch, int output_height,
                    bool observation_only, bool menu_mode = false,
@@ -304,7 +306,8 @@ class GpuHud final : public zrndr::DrawObserver {
                  float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1,
                  platform::TextureFilter filter = platform::TextureFilter::kDefault);
   void append(platform::TLVertex vertex, int texture, platform::Primitive primitive, bool sharp,
-              platform::TextureFilter filter = platform::TextureFilter::kDefault);
+              platform::TextureFilter filter = platform::TextureFilter::kDefault,
+              cc::geometry::CpuReason cpu_reason = cc::geometry::CpuReason::none);
   void record_shadow_reason(const char* operation);
   FrameRenderer& renderer_;
   HudOptions options_;
