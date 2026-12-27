@@ -253,7 +253,13 @@ void init_lens_flare_set() {
   allocation.descriptorPool = flare_pool_;
   allocation.descriptorSetCount = 1;
   allocation.pSetLayouts = &flare_set_layout_;
-  check(f.vkAllocateDescriptorSets(device, &allocation, &flare_set_), "lens flare set");
+  const VkResult allocated = f.vkAllocateDescriptorSets(device, &allocation, &flare_set_);
+  if (allocated != VK_SUCCESS) {
+    // Without its sets the pool must not look ready to the next scene.
+    f.vkDestroyDescriptorPool(device, flare_pool_, nullptr);
+    flare_pool_ = {};
+  }
+  check(allocated, "lens flare set");
 }
 
 void init_lens_flare() try {

@@ -34,7 +34,13 @@ void init_tiled_sets() {
   ai.descriptorPool = tiledPool;
   ai.descriptorSetCount = n;
   ai.pSetLayouts = layouts.data();
-  check(f.vkAllocateDescriptorSets(device, &ai, tiledSets.data()), "tiled descriptor sets");
+  const VkResult allocated = f.vkAllocateDescriptorSets(device, &ai, tiledSets.data());
+  if (allocated != VK_SUCCESS) {
+    // Without its sets the pool must not look ready to the next scene.
+    f.vkDestroyDescriptorPool(device, tiledPool, nullptr);
+    tiledPool = {};
+  }
+  check(allocated, "tiled descriptor sets");
 }
 void init_tiled() {
   if (tiledPipeline) {

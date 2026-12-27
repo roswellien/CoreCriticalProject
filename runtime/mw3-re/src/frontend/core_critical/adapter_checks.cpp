@@ -8408,7 +8408,7 @@ int main(int argc, char **argv) {
       check_lens_flare_depth();
       check_lens_flare_host(window, backend);
     } else if (scene_overlap_check)
-      check_scene_overlap();
+      check_scene_overlap(window, backend);
     else if (native_sky_check)
       check_native_sky_unlit(window, backend);
     else if (menu_ripple_check)

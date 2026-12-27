@@ -2207,6 +2207,9 @@ public:
         return false;
       }
     }
+    const VkDeviceSize hud_bytes = texUpload.size - remaining;
+    if (!spare_slots_have_canvas_upload(hud_bytes))
+      return false;
     hud_id_ = id;
     hud_count_ = 0;
     for (const auto &r : references) {
@@ -2242,6 +2245,7 @@ public:
           // Keep the previous staging buffer usable if a larger optional upload fails.
           if (texUpload.size < upload_bytes)
               ensure(replacement, upload_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+          reserve_canvas_upload_in_spare_slots(upload_bytes);
           for (const auto &reference : references) {
               auto &texture = textures[reference.key];
               // A canvas stays RGBA8 (#518): a 16-bit image made for this key
@@ -4655,7 +4659,7 @@ private:
     X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdCopyImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdClearAttachments) X(vkCmdBindVertexBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCreateFence) \
-    X(vkDestroyFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) \
+    X(vkDestroyFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) X(vkGetFenceStatus) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)
 #define MW34_VK_DECL(n) PFN_##n n{};
         MW34_VK_FNS(MW34_VK_DECL) MW34_VK_DEV_FNS(MW34_VK_DECL) MW34_VK_WSI_FNS(MW34_VK_DECL) MW34_VK_SWAP_FNS(MW34_VK_DECL)
@@ -6581,6 +6585,10 @@ private:
   void destroy_buffer(Buffer &buffer) noexcept {
     if (buffer.buffer)
       wait_spare_slots_before_destroy();
+    release_finished_buffer(buffer);
+  }
+  // For a buffer that no submitted scene uses any more.
+  void release_finished_buffer(Buffer &buffer) noexcept {
     if (buffer.memory && buffer.mapped)
       f.vkUnmapMemory(device, buffer.memory);
     if (buffer.buffer)
@@ -6636,6 +6644,7 @@ public:
     // phase's bound. Its fence is complete before releasing that allocation.
     if (texUpload.size > preload_batch_cap_)
       destroy_buffer(texUpload);
+    trim_spare_uploads();
     preload_active_ = true;
   }
   void flush_preload() {

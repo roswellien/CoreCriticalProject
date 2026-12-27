@@ -31,6 +31,9 @@ static constexpr std::size_t kSpareSceneSlots = 5;
 std::array<SceneSlot, kSpareSceneSlots> spare_slots_{};
 std::size_t oldest_spare_{};
 bool overlap_scene_{};
+// Room every set's texture upload buffer keeps for the HUD, so drawing the HUD needs no
+// allocation during play whichever set it gets.
+VkDeviceSize reserved_canvas_upload_{};
 std::uint64_t overlapped_scenes_{};
 bool overlap_requested_ = [] {
   const char *value = std::getenv("MW3_CC_SCENE_OVERLAP");
@@ -38,9 +41,11 @@ bool overlap_requested_ = [] {
 }();
 
 public:
+bool scene_overlap() const { return overlap_requested_; }
 // Chosen by the renderer's owner before the first scene. Off, every scene waits for
 // the one before it, as it always did.
 void set_scene_overlap(bool on) { overlap_requested_ = on; }
+// Scenes prepared while the GPU was still drawing the one before.
 std::uint64_t overlapped_scenes() const { return overlapped_scenes_; }
 
 private:
@@ -110,15 +115,52 @@ bool can_overlap_scene(const Scene &scene, bool upload_in, bool readback_out) co
                       [](const Draw &draw) { return draw.canopy_glass; });
 }
 
+// One large upload, such as a mission's first frame, must not leave every set holding a
+// buffer that size. Call only when the GPU has finished with these buffers.
+void trim_upload_buffer(Buffer &buffer) noexcept {
+  const VkDeviceSize most_kept = std::max(kPreloadBatchCap, reserved_canvas_upload_);
+  if (buffer.size > most_kept)
+    release_finished_buffer(buffer);
+}
+void trim_spare_uploads() noexcept {
+  for (auto &slot : spare_slots_) {
+    trim_upload_buffer(slot.texture_upload);
+    trim_upload_buffer(slot.height);
+  }
+}
+// The GPU is idle.
+void reserve_canvas_upload_in_spare_slots(VkDeviceSize bytes) {
+  reserved_canvas_upload_ = bytes;
+  if (!overlap_requested_ || bytes == 0)
+    return;
+  for (auto &slot : spare_slots_)
+    ensure(slot.texture_upload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+}
+bool spare_slots_have_canvas_upload(VkDeviceSize bytes) const {
+  return !overlap_requested_ ||
+         std::all_of(spare_slots_.begin(), spare_slots_.end(), [bytes](const SceneSlot &slot) {
+           return slot.texture_upload.mapped && slot.texture_upload.size >= bytes;
+         });
+}
+
 // Moves on to the set that was submitted longest ago.
 void advance_scene_slot() {
   auto &oldest = spare_slots_[oldest_spare_];
   wait_spare_slot(oldest);
+  const bool previous_scene_still_drawing =
+      scene_pending && f.vkGetFenceStatus(device, fence) == VK_NOT_READY;
+  overlapped_scenes_ += previous_scene_still_drawing;
   swap_scene_slot(oldest);
   oldest_spare_ = (oldest_spare_ + 1) % spare_slots_.size();
-  ++overlapped_scenes_;
-  if (commandPool)
+  trim_upload_buffer(texUpload);
+  trim_upload_buffer(height_upload);
+  // The fence is made last, so having one means the set is complete.
+  if (fence)
     return;
+  if (commandPool) {
+    f.vkDestroyCommandPool(device, commandPool, nullptr);
+    commandPool = {};
+  }
   VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pool_info.queueFamilyIndex = family;
   check(f.vkCreateCommandPool(device, &pool_info, nullptr, &commandPool), "scene slot pool");
@@ -145,9 +187,11 @@ void record_wait_for_earlier_scenes() {
 
 // The device is idle.
 void destroy_spare_slots() {
+  // First for every set, so that releasing a buffer below has nothing to wait for.
+  for (auto &slot : spare_slots_)
+    slot.pending = false;
   VkDeviceSize spare_bytes = 0;
   for (auto &slot : spare_slots_) {
-    slot.pending = false;
     for (Buffer *buffer : {&slot.vertices, &slot.normals, &slot.fog, &slot.texture_upload,
                            &slot.sun, &slot.skin, &slot.effects, &slot.height,
                            &slot.fixture_vertices, &slot.tiled_views, &slot.tiled_lists,
@@ -165,6 +209,6 @@ void destroy_spare_slots() {
     slot = {};
   }
   if (overlap_requested_)
-    MW3_LOG(I, "Scenes prepared without waiting for the GPU: %llu (%llu MiB of spare buffers)\n",
+    MW3_LOG(I, "Scenes prepared while the GPU drew the one before: %llu (%llu MiB of spare buffers)\n",
             (unsigned long long)overlapped_scenes_, (unsigned long long)(spare_bytes >> 20));
 }

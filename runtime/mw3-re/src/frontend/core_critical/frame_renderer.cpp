@@ -6034,6 +6034,9 @@ PreloadTestState preload_test_state(VulkanFrameRenderer &renderer) {
 bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).texture_receipt_for_test(handle, sharp);
 }
+bool scene_overlap(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().scene_overlap();
+}
 bool is_texture_gpu_resident(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).backend_for_test().texture_resident(std::uint64_t(handle) * 2 + unsigned(sharp) + 1);
 }

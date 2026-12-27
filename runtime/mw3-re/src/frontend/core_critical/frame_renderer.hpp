@@ -101,6 +101,8 @@ struct StagingTestState {
   std::size_t oversized_packets{}, oversized_log_lines{};
 };
 StagingTestState staging_state(VulkanFrameRenderer &renderer);
+// Whether this renderer prepares scenes while the GPU draws earlier ones (#1150).
+bool scene_overlap(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
