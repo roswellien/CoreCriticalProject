@@ -1079,7 +1079,7 @@ if(NOT EMSCRIPTEN)
 endif()
 
 if(NOT EMSCRIPTEN AND NOT CMAKE_CROSSCOMPILING)
-  target_sources(mw3tests PRIVATE tests/physics_pair.cpp)
+  target_sources(mw3tests PRIVATE tests/physics_pair.cpp tests/physics_scheduler_pair.cpp)
   add_test(
     NAME mw3physics_pair
     COMMAND
