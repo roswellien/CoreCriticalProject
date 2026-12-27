@@ -62,7 +62,7 @@ WorldLoop::WorldLoop(RoundWorld* world, int orders_fd, int states_fd)
     : world_(world), orders_fd_(orders_fd), states_fd_(states_fd) {}
 
 bool WorldLoop::run(const volatile std::sig_atomic_t* stop_requested) {
-  const PreciseSleep precise_sleep;
+  [[maybe_unused]] const PreciseSleep precise_sleep;
 
   Clock::time_point next_step = Clock::now();
   while (*stop_requested == 0) {

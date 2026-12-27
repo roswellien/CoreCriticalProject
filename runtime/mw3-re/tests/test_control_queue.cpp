@@ -163,7 +163,7 @@ TEST(world_orders_and_states_survive_the_pipe) {
 
   const auto is_refused = [&](size_t at, uint8_t value) {
     std::vector<uint8_t> bad = frame;
-    bad[at] = value;
+    bad.at(at) = value;
     return !mw3server::decode_world_order(bad.data(), bad.size(), &decoded);
   };
   EXPECT(is_refused(0, 0) && is_refused(0, 4));  // an unknown kind
