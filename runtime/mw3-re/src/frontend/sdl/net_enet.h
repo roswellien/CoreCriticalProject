@@ -40,6 +40,11 @@ struct NetOptions {
   // other for this long gives it up. Clients answer even while loading, with
   // gaps of about a second at most.
   uint32_t dedicated_silence_timeout_ms = 15000;
+  // A client on its way back into a round: how long one attempt may take, and
+  // the pause before the next. The pause also lets late packets of the last
+  // attempt run out: one of them could end the next attempt.
+  uint32_t dedicated_return_attempt_ms = 5000;
+  uint32_t dedicated_return_pause_ms = 2000;
   // How long a dedicated host keeps a round's place for a pilot whose
   // connection was lost, before a new pilot may take it.
   uint32_t dedicated_place_hold_ms = 120000;
@@ -65,7 +70,10 @@ class EnetTransport : public znet::Transport {
   // Joins a dedicated server as a pilot of its running round again. The key is
   // the one that came with that round's load (round_status). If the server no
   // longer knows it, this is an ordinary join.
-  bool rejoin(const std::string& address, const znet::DedicatedReturnKey& return_key);
+  bool rejoin(const std::string& address, const znet::DedicatedReturnKey& return_key) override;
+  bool start_return(const znet::DedicatedReturnTicket& ticket) override;
+  znet::DedicatedReturnState return_state() const override;
+  uint32_t local_player_id() const override;
   uint32_t create_player(const std::string& short_name, const std::string& long_name) override;
   znet::SessionDesc session_desc() const override;
   bool set_session_desc(const znet::SessionDesc& desc) override;

@@ -11,6 +11,9 @@
 // the round ends. The server cannot start another round until every connected
 // client has answered, so a load this client will not start is answered too.
 //
+// A lost connection does not end the round, on the server or here: a client
+// that has loaded stays in the arena while the network gets it back in.
+//
 // This module only decides and remembers. The lobby (mp_lobby.cpp), the
 // briefing (briefing.cpp) and the mission load (app_mission.cpp) act on it.
 namespace mech3 {
@@ -49,6 +52,8 @@ const char* round_end_text(znet::DedicatedRoundEnd reason);
 // lost it. A restarted server numbers its rounds from 1 again, so keeping the
 // last started round would refuse its first ones.
 void dedicated_round_forget();
+// The same when the player chose to leave: the place in the round is given up.
+void dedicated_round_leave();
 
 // Called by the lobby each frame. Answers a load that will not start. Returns
 // the map to load when one should: the round then counts as started.
@@ -67,10 +72,13 @@ bool dedicated_round_is_held();
 void dedicated_round_note_load_failure(const std::string& reason);
 // The mission load has returned: this client's one answer goes to the server.
 void dedicated_round_finish_load(const RoundLoadCheck& check);
+// Called each frame in the arena, where it also looks after a lost connection.
 // True once per round, when a client that has answered should leave the arena.
 bool dedicated_round_take_return();
 // The waiting screen's line.
 const char* dedicated_round_waiting_text();
+// What the lobby tells the player whose connection was lost for good.
+const char* dedicated_round_lost_text();
 
 // The game must keep running in an unfocused window: this session has rounds,
 // or had them and was just lost, which the lobby still has to tell the player.

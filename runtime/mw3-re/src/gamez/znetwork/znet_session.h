@@ -106,6 +106,8 @@ enum class RefusalReason : uint8_t {
   kTimeout = 8,
   kDisconnected = 9,
   kRejected = 10,
+  // Never sent as a refusal: another client showed this one's return key.
+  kPlaceTakenOver = 11,
 };
 
 // Post-admission dedicated match availability reason (wire values 1..3; 0 = unknown/legacy).
@@ -187,6 +189,22 @@ enum class DedicatedRoundPhase : uint8_t {
   kEnded,
 };
 
+// What a client needs to get back into a round after losing the connection.
+struct DedicatedReturnTicket {
+  std::string address;  // the server's, as it was joined
+  DedicatedReturnKey key = {};
+  std::string pilot_name;
+};
+
+// How a client's way back into its round stands.
+enum class DedicatedReturnState : uint8_t {
+  kNone,      // not on its way back
+  kTrying,    // tries again and again until one of the next three
+  kReturned,  // the same place in the same round; its load is owed an answer
+  kNewcomer,  // in the server's lobby, but no longer part of that round
+  kRefused,   // the server does not let this pilot in (last_refusal says why)
+};
+
 // The latest round as a client knows it.
 struct DedicatedRoundStatus {
   DedicatedRoundPhase phase = DedicatedRoundPhase::kNone;
@@ -203,6 +221,12 @@ class Transport {
   // address (DirectPlay's Open, DPOPEN_CREATE or DPOPEN_JOIN).
   virtual bool host(const SessionDesc& desc) = 0;
   virtual bool join(const std::string& address) = 0;
+  // Joins as the pilot of a dedicated round that this key belongs to. If the
+  // server does not know the key, this is an ordinary join.
+  virtual bool rejoin(const std::string& address, const DedicatedReturnKey& key) {
+    (void)key;
+    return join(address);
+  }
   // The local player in the opened session (CreatePlayer, its DPNAME); its
   // id, 0 when it failed. The others hear of it (DPSYS_CREATEPLAYERORGROUP).
   virtual uint32_t create_player(const std::string& short_name, const std::string& long_name) {
@@ -238,6 +262,15 @@ class Transport {
     (void)generation, (void)outcome;
     return false;
   }
+  // After a lost connection: starts to get this client back into its round.
+  // Never waits; receive() carries it on. False if there is no round to return
+  // to, for example because it had already ended.
+  virtual bool start_return(const DedicatedReturnTicket& ticket) {
+    (void)ticket;
+    return false;
+  }
+  virtual DedicatedReturnState return_state() const { return DedicatedReturnState::kNone; }
+  virtual uint32_t local_player_id() const { return 0; }
   // Reads and answers the network until this client has answered its load, and
   // keeps the messages for later. Does nothing at any other time.
   virtual void answer_while_loading_round() {}
@@ -314,6 +347,7 @@ struct Session {
   // answers of the last search) and the connection's address ("" the LAN).
   std::vector<FoundGame> games;
   std::string address;
+  std::string joined_address;  // ours: of the session joined, empty when we host
   // The system events' translation into MW3 messages 2..0xe (0x00588a70,
   // with the players' lists: piece 3); null drops them.
   void (*system_message)(const Packet& p) = nullptr;
@@ -355,7 +389,8 @@ int32_t open_host(const GameInfo& info);
 // (SetSessionDesc); 0x00586e10: the description asked again (GetSessionDesc).
 bool set_game_info(const GameInfo& info);
 bool refresh_session();
-int32_t open_join(const GameInfo& info);
+// Ours: `return_key` takes a pilot back to its place in a dedicated round.
+int32_t open_join(const GameInfo& info, const DedicatedReturnKey& return_key = {});
 // Ours: the session joined left (its local player not made yet), zNetwork
 // still up for another search (the connection screen's name in use).
 void close_session();
@@ -370,6 +405,12 @@ MatchAvailability dedicated_match_availability();
 // The dedicated session's round; phase kNone in any other session.
 DedicatedRoundStatus dedicated_round_status();
 bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome);
+// After the dedicated server was lost: starts to get the local pilot back into
+// its round, while the session stays open and lost. False if it cannot return.
+bool start_dedicated_return(const DedicatedReturnTicket& ticket);
+// Called each frame after that. Once the state is kReturned or kNewcomer, the
+// session is a working one again.
+DedicatedReturnState continue_dedicated_return();
 // For the middle of a map load, where no message may be handled: shows the
 // dedicated server that this client is alive. Safe to call at any time.
 void answer_while_loading_dedicated_round();

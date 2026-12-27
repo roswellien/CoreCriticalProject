@@ -36,7 +36,14 @@ std::string sanitize_session_name(const std::string& raw) {
 }
 
 znet::DedicatedReturnKey make_return_key() {
-  std::random_device system_random;  // the operating system's secure source
+  // The operating system's secure source. On Linux it must be named: the default
+  // may be the processor's RDSEED instruction, which AMD's Zen 5 can answer with
+  // zeros that it reports as good. Measured on a Ryzen 7 9700X: most words were 0.
+#ifdef _WIN32
+  std::random_device system_random;
+#else
+  std::random_device system_random("/dev/urandom");
+#endif
   znet::DedicatedReturnKey key = {};
   for (size_t at = 0; at < key.size(); at += sizeof(uint32_t)) {
     const uint32_t word = system_random();

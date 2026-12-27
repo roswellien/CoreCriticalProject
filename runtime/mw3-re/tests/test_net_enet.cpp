@@ -1,6 +1,7 @@
 // The ENet transport in one process (docs/multiplayer-port.md, piece 4):
 // three machines on 127.0.0.1, each on a port the system picks (parallel
 // runs never meet; loopback only, no firewall prompt), pumped in turn.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -1560,6 +1561,7 @@ namespace {
 
 using LoadOutcome = znet::DedicatedLoadOutcome;
 using RoundEnd = znet::DedicatedRoundEnd;
+using ReturnState = znet::DedicatedReturnState;
 using RoundPhase = znet::DedicatedRoundPhase;
 
 constexpr uint32_t kRoundMapKey = 0x100;
@@ -2173,6 +2175,249 @@ TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
   EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_c));
   EXPECT(next_change_is(nullptr, PlaceEvent::kPlaceOpen, id_c));
   EXPECT(a.t->round_status().phase == RoundPhase::kActive);
+}
+
+// A client in an active round, whose way back never blocks. The server and the
+// client run only when a test says so: a server that does not run is a network
+// that is down.
+struct ReturningClient {
+  Machine server;
+  std::unique_ptr<Machine> client;
+  std::string address;
+  uint32_t client_id = 0;
+  znet::DedicatedReturnTicket ticket;
+  std::chrono::steady_clock::duration longest_call{};
+
+  static NetOptions host_options() {
+    NetOptions options = round_host_options();
+    options.dedicated_silence_timeout_ms = kTestSilenceMs;
+    options.dedicated_place_hold_ms = 60000;
+    return options;
+  }
+  static NetOptions client_options(Machine* server) {
+    NetOptions options = round_client_options(server);
+    options.dedicated_silence_timeout_ms = kTestSilenceMs;
+    options.dedicated_return_attempt_ms = 600;
+    options.dedicated_return_pause_ms = 200;
+    return options;
+  }
+
+  // The other pilot leaves at once: its place is of no interest here.
+  ReturningClient() : server(host_options()) {
+    EXPECT(server.t->host_dedicated(round_desc()));
+    address = at(*server.t);
+    client = std::make_unique<Machine>(client_options(&server));
+    EXPECT(client->t->join(address));
+    client_id = client->t->create_player("Alpha", "Alpha");
+    begin_round(1);
+    ticket = {address, client->t->round_status().load.return_key, "Alpha"};
+  }
+  void begin_round(uint64_t generation) {
+    Machine other(client_options(&server));
+    EXPECT(other.t->join(address));
+    const uint32_t other_id = other.t->create_player("Beta", "Beta");
+    EXPECT(pump({&server, client.get(), &other}, [&] {
+      return client->t->match_availability().answered && other.t->match_availability().answered;
+    }));
+    EXPECT(server.t->send_round_load({generation, kRoundMapKey, {client->t->local_player_id(),
+                                                                 other_id}}));
+    EXPECT(pump({&server, client.get(), &other}, [&] {
+      return client->t->round_status().load.generation == generation;
+    }));
+    EXPECT(client->t->send_load_result(generation, LoadOutcome::kLoaded));
+  }
+  void lose_connection() {
+    client->got.clear();
+    EXPECT(gives_up_on_silent_server(client.get(), std::chrono::milliseconds(kTestSilenceMs * 2)));
+  }
+  ReturnState run(std::chrono::milliseconds limit, bool is_network_up) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (client->t->return_state() == ReturnState::kTrying &&
+           std::chrono::steady_clock::now() < deadline) {
+      const auto began = std::chrono::steady_clock::now();
+      client->drain();
+      longest_call = std::max(longest_call, std::chrono::steady_clock::now() - began);
+      if (is_network_up) server.t->service(1), server.drain();
+    }
+    return client->t->return_state();
+  }
+};
+
+TEST(net_enet_dedicated_client_returns_to_its_round_without_waiting) {
+  using std::chrono::milliseconds;
+  ReturningClient round;
+  EnetTransport& client = *round.client->t;
+  EXPECT(!client.start_return(round.ticket));  // nothing has been lost
+  round.lose_connection();
+  EXPECT(client.round_status().phase == RoundPhase::kNone);
+  EXPECT(client.start_return(round.ticket) && client.return_state() == ReturnState::kTrying);
+
+  // The network stays down for several attempts. The game keeps its frames.
+  EXPECT(round.run(milliseconds(2000), false) == ReturnState::kTrying);
+  // The loss was told once; the failed attempts are not told at all.
+  EXPECT(round.client->got.size() == 1 && round.client->has_event(znet::kSysSessionLost, 0));
+  EXPECT(round.run(milliseconds(5000), true) == ReturnState::kReturned);
+  // A blocking join waits for up to 5 s, and ENet's reset for 250 ms.
+  EXPECT(round.longest_call < milliseconds(200));
+
+  EXPECT(client.local_player_id() == round.client_id);
+  EXPECT(client.session_mode() == znet::SessionMode::kDedicatedServer);
+  const znet::DedicatedRoundStatus status = client.round_status();
+  EXPECT(status.load.generation == 1 && status.load.return_key == round.ticket.key);
+  EXPECT(client.send_load_result(1, LoadOutcome::kLoaded));
+  round.server.t->send_round_active(1);
+  EXPECT(pump({&round.server, round.client.get()}, [&] {
+    return client.round_status().phase == RoundPhase::kActive;
+  }));
+
+  // And a second time.
+  round.lose_connection();
+  EXPECT(client.start_return(round.ticket));
+  EXPECT(round.run(milliseconds(5000), true) == ReturnState::kReturned);
+}
+
+// Two games of one player hold the same key, for example because they share a
+// folder. The later one gets the place, and the earlier one must not take it back.
+TEST(net_enet_dedicated_client_does_not_fight_over_its_place) {
+  ReturningClient round;
+  Machine second_game(ReturningClient::client_options(&round.server));
+  EXPECT(second_game.t->rejoin(round.address, round.ticket.key));
+  EXPECT(second_game.t->create_player("Alpha", "Alpha") == round.client_id);
+  round.client->got.clear();
+  EXPECT(pump({&round.server, round.client.get(), &second_game}, [&] {
+    return round.client->has_event(znet::kSysSessionLost, 0);
+  }));
+  EXPECT(round.client->t->last_refusal() == znet::RefusalReason::kPlaceTakenOver);
+  EXPECT(!round.client->t->start_return(round.ticket));
+  EXPECT(second_game.t->local_player_id() == round.client_id);
+}
+
+// A game crashes and is started again before the server has missed it. Games use
+// a fixed port, so the new one has the old one's address.
+TEST(net_enet_dedicated_client_restarted_on_its_port_gets_its_place) {
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  auto crashing = std::make_unique<RawPeer>();
+  // On Linux, ENet numbers its connections from the clock's seconds and the
+  // host's place in memory. Both can be the same for the two games of this one
+  // process, and the server ignores a second connection with the same number.
+  // Two real games are two processes, so here the first gets its own numbers.
+  crashing->host->randomSeed ^= 0x5a5a5a5au;
+  const uint32_t pilot_id = admit_raw_pilot(&server, crashing.get(), 3);
+  Machine other(round_client_options(&server));
+  EXPECT(other.t->join(at(*server.t)));
+  const uint32_t other_id = other.t->create_player("Other", "Other");
+  EXPECT(pump({&server, &other}, [&] { return other.t->match_availability().answered; }));
+  EXPECT(pilot_id != 0 && server.t->send_round_load({1, kRoundMapKey, {pilot_id, other_id}}));
+  const auto has_load = [&] {
+    return !crashing->received.empty() && crashing->received.back()[0] == 20;
+  };
+  pump_raw(&server, crashing.get(), has_load);
+  EXPECT(has_load());
+  if (!has_load()) return;
+  const std::vector<uint8_t> load = crashing->received.back();
+  znet::DedicatedReturnKey key;
+  std::copy(load.end() - key.size(), load.end(), key.begin());  // the frame's last field
+
+  ENetAddress old_address{};
+  EXPECT(enet_socket_get_address(crashing->host->socket, &old_address) == 0);
+  crashing.reset();  // says nothing to the server
+  NetOptions options = round_client_options(&server);
+  options.port = old_address.port;
+  Machine restarted(options);
+  EXPECT(restarted.t->port() == old_address.port);
+  EXPECT(restarted.t->rejoin(at(*server.t), key));
+  EXPECT(restarted.t->create_player("RawPilot", "RawPilot") == pilot_id);
+  EXPECT(pump({&server, &other, &restarted}, [&] {
+    return restarted.t->round_status().phase == RoundPhase::kLoading;
+  }));
+  EXPECT(restarted.t->round_status().load.return_key == key);
+}
+
+TEST(net_enet_dedicated_client_is_a_newcomer_after_its_round) {
+  using std::chrono::milliseconds;
+  {
+    // The round ended meanwhile: the client is in the lobby, without a round.
+    ReturningClient round;
+    round.lose_connection();
+    round.server.t->send_round_ended(1, RoundEnd::kOperator);
+    EXPECT(round.client->t->start_return(round.ticket));
+    EXPECT(round.run(milliseconds(8000), true) == ReturnState::kNewcomer);
+    EXPECT(round.client->t->round_status().phase == RoundPhase::kNone);
+    EXPECT(round.client->t->match_availability().supported_protocol == 3);
+  }
+  {
+    // The server was restarted. Its new round has the old one's number, and
+    // the client gets the free place in it, with the old one's pilot number.
+    ReturningClient round;
+    round.lose_connection();
+    round.server.t->close();
+    EXPECT(round.server.t->host_dedicated(round_desc()));
+    Machine first(ReturningClient::client_options(&round.server));
+    Machine second(ReturningClient::client_options(&round.server));
+    EXPECT(first.t->join(round.address) && first.t->create_player("First", "First") == 1);
+    EXPECT(second.t->join(round.address) && second.t->create_player("Second", "Second") == 2);
+    EXPECT(pump({&round.server, &first, &second}, [&] {
+      return round.server.t->all_players_support_rounds() &&
+             second.t->match_availability().answered;
+    }));
+    EXPECT(round.server.t->send_round_load({1, kRoundMapKey, {1, 2}}));
+    first.t->close();
+    znet::DedicatedPlaceChange change;
+    EXPECT(pump({&round.server, &second}, [&] {
+      return round.server.t->receive_place_change(&change) &&
+             change.event == znet::DedicatedPlaceEvent::kPlaceOpen;
+    }));
+    EXPECT(round.client->t->start_return(round.ticket));
+    EXPECT(round.run(milliseconds(5000), true) == ReturnState::kNewcomer);
+    const znet::DedicatedRoundStatus status = round.client->t->round_status();
+    EXPECT(status.phase == RoundPhase::kLoading && status.load.generation == 1);
+    EXPECT(status.load.return_key != round.ticket.key);
+  }
+}
+
+TEST(net_enet_dedicated_client_stops_trying_when_that_is_of_no_use) {
+  using std::chrono::milliseconds;
+  {
+    // Two others have the places now.
+    ReturningClient round;
+    round.lose_connection();
+    round.server.t->close();
+    EXPECT(round.server.t->host_dedicated(round_desc()));
+    Machine first(ReturningClient::client_options(&round.server));
+    Machine second(ReturningClient::client_options(&round.server));
+    EXPECT(first.t->join(round.address) && first.t->create_player("First", "First") != 0);
+    EXPECT(second.t->join(round.address) && second.t->create_player("Second", "Second") != 0);
+    EXPECT(round.client->t->start_return(round.ticket));
+    EXPECT(round.run(milliseconds(5000), true) == ReturnState::kRefused);
+    EXPECT(round.client->t->last_refusal() == znet::RefusalReason::kFull);
+  }
+  {
+    // The server said that the round is over before it went away.
+    ReturningClient round;
+    round.server.t->send_round_ended(1, RoundEnd::kServerStopping);
+    EXPECT(pump({&round.server, round.client.get()}, [&] {
+      return round.client->t->round_status().phase == RoundPhase::kEnded;
+    }));
+    round.server.t->close();
+    EXPECT(pump({round.client.get()}, [&] {
+      return round.client->has_event(znet::kSysSessionLost, 0);
+    }));
+    EXPECT(!round.client->t->start_return(round.ticket));
+  }
+  {
+    // The player leaves while the client is trying.
+    ReturningClient round;
+    round.lose_connection();
+    EXPECT(round.client->t->start_return(round.ticket));
+    round.run(milliseconds(300), false);
+    round.client->t->close();
+    EXPECT(round.client->t->return_state() == ReturnState::kNone);
+    // The server stood still. Let it deal with the given-up attempts first:
+    // its answer to one of them would end the next join.
+    pump({&round.server, round.client.get()}, [] { return false; });
+    EXPECT(round.client->t->join(round.address));  // an ordinary join works again
+  }
 }
 
 // The game reads its round through znet, never through the transport itself.
