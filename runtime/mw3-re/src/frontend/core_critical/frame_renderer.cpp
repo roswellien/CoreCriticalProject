@@ -667,6 +667,7 @@ public:
       });
       MW3_LOG(I,
                    "Core Critical render worker: enabled (%zu jobs, 1024 MiB)\n", kMaxJobs);
+      choose_scene_overlap();
     }
     std::vector<zcls::ZbdSourceRequest> requests;
     const auto groups = ::platform::prepared::collect_material_target_sources(
@@ -4572,6 +4573,14 @@ private:
       throw std::logic_error("Core editor routing requires its producer thread");
   }
 
+  // Scenes overlap on the GPU only with the render thread, so the single-threaded path
+  // stays as it was (#1150). The renderer reads MW3_CC_SCENE_OVERLAP=0 or 1 itself;
+  // that wins, for comparisons.
+  void choose_scene_overlap() {
+    if (worker_ && !std::getenv("MW3_CC_SCENE_OVERLAP"))
+      renderer_->set_scene_overlap(true);
+  }
+
   void initialize_renderer() {
     forget_hud();
     const bool replacing_renderer = bool(renderer_);
@@ -4611,6 +4620,7 @@ private:
       renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
     }
     renderer_->set_health_session(health_session_);
+    choose_scene_overlap();
 #ifndef MW3_PACKAGE_BUILD
     renderer_->set_optional_upload_cap_bytes(dev_zoom_cap_bytes_);
     renderer_->set_zoom_stats_enabled(dev_zoom_stats_enabled_);

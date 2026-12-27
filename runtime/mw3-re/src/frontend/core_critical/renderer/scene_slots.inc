@@ -37,6 +37,14 @@ bool overlap_requested_ = [] {
   return value && *value == '1';
 }();
 
+public:
+// Chosen by the renderer's owner before the first scene. Off, every scene waits for
+// the one before it, as it always did.
+void set_scene_overlap(bool on) { overlap_requested_ = on; }
+std::uint64_t overlapped_scenes() const { return overlapped_scenes_; }
+
+private:
+
 void swap_scene_slot(SceneSlot &slot) {
   std::swap(commandPool, slot.command_pool);
   std::swap(cmd, slot.command_buffer);
@@ -137,16 +145,16 @@ void record_wait_for_earlier_scenes() {
 
 // The device is idle.
 void destroy_spare_slots() {
-  if (overlap_requested_)
-    MW3_LOG(I, "Scenes prepared without waiting for the GPU: %llu\n",
-            (unsigned long long)overlapped_scenes_);
+  VkDeviceSize spare_bytes = 0;
   for (auto &slot : spare_slots_) {
     slot.pending = false;
     for (Buffer *buffer : {&slot.vertices, &slot.normals, &slot.fog, &slot.texture_upload,
                            &slot.sun, &slot.skin, &slot.effects, &slot.height,
                            &slot.fixture_vertices, &slot.tiled_views, &slot.tiled_lists,
-                           &slot.flare_sources, &slot.flare_sprites})
+                           &slot.flare_sources, &slot.flare_sprites}) {
+      spare_bytes += buffer->size;
       destroy_buffer(*buffer);
+    }
     for (VkDescriptorPool pool : {slot.descriptors, slot.tiled_pool, slot.flare_descriptors})
       if (pool)
         f.vkDestroyDescriptorPool(device, pool, nullptr);
@@ -156,4 +164,7 @@ void destroy_spare_slots() {
       f.vkDestroyCommandPool(device, slot.command_pool, nullptr);
     slot = {};
   }
+  if (overlap_requested_)
+    MW3_LOG(I, "Scenes prepared without waiting for the GPU: %llu (%llu MiB of spare buffers)\n",
+            (unsigned long long)overlapped_scenes_, (unsigned long long)(spare_bytes >> 20));
 }
