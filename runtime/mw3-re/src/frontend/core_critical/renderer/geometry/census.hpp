@@ -61,6 +61,10 @@ enum class CpuReason : std::uint8_t {
     weather_rain,
     clear_fan,
     tint_quad,
+    // Screen-space 2D canvas and HUD panel draws:
+    screen_2d_canvas_rectangle,
+    screen_2d_canvas_stroke,
+    screen_2d_hud_panel,
     // Unlabelled fallback buckets (never silently dropped):
     unlabelled_points,
     unlabelled_overlay,
@@ -158,6 +162,12 @@ inline constexpr const char *cpu_reason_name(CpuReason reason) noexcept {
         return "clear-fan";
     case CpuReason::tint_quad:
         return "tint-quad";
+    case CpuReason::screen_2d_canvas_rectangle:
+        return "screen-2d-canvas-rectangle";
+    case CpuReason::screen_2d_canvas_stroke:
+        return "screen-2d-canvas-stroke";
+    case CpuReason::screen_2d_hud_panel:
+        return "screen-2d-hud-panel";
     case CpuReason::unlabelled_points:
         return "unlabelled-points";
     case CpuReason::unlabelled_overlay:
