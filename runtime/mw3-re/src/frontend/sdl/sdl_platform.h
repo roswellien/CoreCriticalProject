@@ -207,11 +207,15 @@ class SdlClock : public platform::Clock {
   }
   // A pass of the app's loop. `paced` (a network run): the pass also waits
   // until the wall clock has caught up, as the other players run in real time.
+  // The time of a long pass, a load for example, is dropped, as the game itself
+  // does it. Hurrying after it, the game would be far ahead of the others.
   void frame() {
     ++frames_;
     if (!paced) return;
     const Uint64 due = start_ + frames_ * frame_ms + slept_, now = SDL_GetTicks();
+    constexpr Uint64 kMaxLagMs = 125;  // the game's longest frame, FixedStep::kMaxFrameSeconds
     if (due > now) SDL_Delay(static_cast<Uint32>(due - now));
+    else if (now - due > kMaxLagMs) start_ += now - due;
   }
 
   uint32_t frame_ms = 0;

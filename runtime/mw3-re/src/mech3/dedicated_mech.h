@@ -1,0 +1,23 @@
+#pragma once
+#include "gamez/znetwork/dedicated_motion.h"
+#include "mech3/mech.h"
+
+// A dedicated round's mech, the same on the server and on the pilot's own
+// client: both hand the same controls to the same game code. Whatever one side
+// did differently would make the two mechs drift apart.
+namespace mech3 {
+
+// Everyone gets the stock Mad Cat so far, in its first configuration.
+constexpr int32_t kDedicatedMechRoster = 9;
+
+// Puts a new mech into the world at exactly this place, safe from damage.
+void place_dedicated_mech(Mech& mech, const float position[3], float yaw);
+
+// Hands one step's controls to the mech, before its controls' own update.
+void apply_dedicated_controls(Mech& mech, const znet::DedicatedControls& wanted);
+
+// All but the position, which only the app's side can read, and the pilot's
+// numbers.
+znet::DedicatedMechState read_dedicated_state(const Mech& mech);
+
+}  // namespace mech3

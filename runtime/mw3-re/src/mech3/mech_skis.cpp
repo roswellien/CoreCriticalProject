@@ -285,7 +285,8 @@ bool Skis::update(float dt) {
   // mech in another zone (a lancemate in c2m4's tunnel) lost its own floor and
   // read the land over it as a wall ahead (fixes.md). Its own feet read them all.
   const int32_t zone_mode = zmod::zones().mode;
-  if (zfix::options().improved_ai && &m != mech3::world().mission_player) zmod::zones().mode = 0;
+  const bool reads_all_zones = m.in_dedicated_round || &m != mech3::world().mission_player;
+  if (zfix::options().improved_ai && reads_all_zones) zmod::zones().mode = 0;
   if (g_calls.query) {
     g_calls.query(&world[start], count, matrix[10] - kQueryTop, &hits[start]);
   } else if (Node* w = world_hooks().world) {

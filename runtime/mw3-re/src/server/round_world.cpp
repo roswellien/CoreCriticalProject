@@ -533,7 +533,7 @@ bool RoundWorld::is_loaded() const { return impl_ && impl_->loaded; }
 const std::vector<SpawnedPilot>& RoundWorld::pilots() const { return impl_->pilots; }
 
 // The headless part of the game's own fixed step (CoreState::run_fixed_steps).
-// Left out are the player's input, camera, HUD, sensors and mission scripts.
+// Left out are the player's input, camera, HUD and mission scripts.
 void RoundWorld::step(
     const std::array<znet::DedicatedControls, znet::kDedicatedPlaces>& controls) {
   if (!is_loaded()) return;
@@ -553,6 +553,8 @@ void RoundWorld::step(
 
   ++zcls::frames().step;
   impl_->engine->lists_update();
+  // Mechs keep a distance to those that their sensors have found near them.
+  impl_->engine->sensors_update();
   zcls::interp::settle_world_caches();
 }
 

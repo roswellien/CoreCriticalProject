@@ -191,7 +191,8 @@ TEST(dedicated_round_restarted_server_counts_from_one_again) {
   EXPECT(mech3::dedicated_round_take_return());
   EXPECT(mech3::dedicated_round_poll_lobby() == nullptr);
   mech3::dedicated_round_forget();  // the lobby, once it has shown the loss
-  session.server.availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
+  session.server.availability = {true, znet::kDedicatedRoundProtocol,
+                                 znet::MatchAvailabilityReason::kUnknown};
   session.join();
   session.load_and_finish(1);
   EXPECT(session.server.answers.size() == 2);
@@ -340,7 +341,8 @@ TEST(dedicated_round_key_file_outlives_the_game_but_not_the_round) {
 
   // Over, seen from the arena or from the lobby.
   session.join();
-  server.availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
+  server.availability = {true, znet::kDedicatedRoundProtocol,
+                         znet::MatchAvailabilityReason::kUnknown};
   session.load_and_finish(2);
   EXPECT(stored() == server.status.load.return_key);
   server.end(DedicatedRoundEnd::kOperator);
@@ -386,7 +388,8 @@ TEST(dedicated_round_runs_unfocused_only_with_rounds) {
 
   // The lobby alone must notice the agreement: nothing asks about focus while
   // the window has it.
-  server.availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
+  server.availability = {true, znet::kDedicatedRoundProtocol,
+                         znet::MatchAvailabilityReason::kUnknown};
   session.join();
   mech3::dedicated_round_poll_lobby();
   server.lose_server();

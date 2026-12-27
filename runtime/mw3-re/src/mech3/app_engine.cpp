@@ -20,6 +20,7 @@
 #include "mech3/patch12.h"
 #include "mech3/app.h"
 #include "mech3/app_states.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/fixed_step.h"
 #include "mech3/hud.h"
@@ -1229,7 +1230,10 @@ void GameEngine::message_panel_init(Handle, Handle) { mech3::message_panel_creat
 void GameEngine::message_panel_free() { mech3::message_panel_destroy(); }
 // The mission's network start and end (mech_net.cpp, multiplayer-port.md piece 5).
 void GameEngine::multiplayer_launch_prep() { net_start(); }
-void GameEngine::network_leave() { net_end(); }
+void GameEngine::network_leave() {
+  dedicated_drive_end();  // ours (#1151)
+  net_end();
+}
 void GameEngine::video_begin_3d() { zvid::lock_3d(); }
 void GameEngine::video_end_3d() { zvid::unlock_3d(); }
 void GameEngine::video_begin_scene() {

@@ -94,9 +94,22 @@ int32_t place_pilot_mech(LaunchHooks& h, Handle pilot, Mech& m, const float pos[
 void set_launch_hooks(LaunchHooks* h);
 LaunchHooks& launch_hooks();
 
+// Ours (#1151): the next network launch is a dedicated server's round. The mech
+// is the server's stock one, stands where the server has it and is powered up;
+// nothing of player-to-player play is set up: no player data, no pilot save.
+struct DedicatedSpawn {
+  int32_t roster = 0;
+  float position[3] = {};
+  float yaw = 0;
+};
+void set_dedicated_spawn(const DedicatedSpawn& spawn);
+void clear_dedicated_spawn();
+
 // Mech3.exe 1.2 @ 0x00491150, on the missions object: false (and no mech)
 // without a `player` record in aiv.zrd or when the mech is not made.
 bool launch_player();
 Mech* launched_mech();  // the mech the last launch made (the pilot's +0x14 in the exe)
+// Ours: a new process has launched none (the tests run several games in one).
+void forget_launched_mech();
 
 }  // namespace mech3

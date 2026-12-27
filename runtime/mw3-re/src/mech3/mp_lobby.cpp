@@ -1,5 +1,6 @@
 #include "mech3/mp_lobby.h"
 #include "mech3/dedicated_round.h"
+#include "mech3/fixed_step.h"
 #include "mech3/mp_stock.h"
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/mods/mp_mods.h"
@@ -1383,6 +1384,7 @@ struct HostingRules {
   float time_limit = 0.0f;   // x74
   int32_t folder_index = 0;  // x90
   int32_t map_number = 0;    // x94
+  bool is_step_fixed = true;
 };
 std::optional<HostingRules> g_rules_before_round;
 }  // namespace
@@ -1396,6 +1398,7 @@ void restore_rules_after_dedicated_round() {
     game->x90 = g_rules_before_round->folder_index;
     game->x94 = g_rules_before_round->map_number;
   }
+  if (g_rules_before_round) set_fixed_step_enabled(g_rules_before_round->is_step_fixed);
   g_rules_before_round.reset();
 }
 
@@ -1403,7 +1406,13 @@ void restore_rules_after_dedicated_round() {
 // lists means none). Unlike start(), no peer-to-peer game is set up.
 void LobbyScreen::start_dedicated_round(const StockMpMap& map) {
   constexpr float kNoTimeLimit = 100.0f;
-  g_rules_before_round = HostingRules{game->x70, game->x74, game->x90, game->x94};
+  g_rules_before_round = HostingRules{game->x70, game->x74, game->x90, game->x94,
+                                      fixed_step_enabled()};
+  // The server moves this pilot's mech in steps of 1/30 s with all the fixes on.
+  // Anything else here would move it differently.
+  set_fixed_step_enabled(true);
+  constexpr uint32_t kAllUpgrades = ~0u;
+  upgrades::take_hosts(kAllUpgrades);  // the pilot's own are back at network_set(0)
   game->x70 = 0x7fffffff;
   game->x74 = kNoTimeLimit;
   game->x90 = map.folder_index;

@@ -8,6 +8,7 @@
 #include "gamez/ztwod/twod_host.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/zvideo/zvid_format.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/mech_reader.h"
 #include "mech3/mission.h"
@@ -378,8 +379,8 @@ BriefingScreen::~BriefingScreen() {
 // zfix's per_second, 0.15 a second (0.005 at 30 fps).
 void BriefingScreen::update(float dt) {
   Engine& e = engine();
-  // Ours (#1077): nothing is presented once the gameplay views are lost, and a
-  // held round never reaches CoreState, which recovers from that elsewhere.
+  // Ours (#1077): nothing is presented once the gameplay views are lost, and
+  // CoreState, which recovers from that elsewhere, is not running yet.
   if (e.mission_targets_unusable()) {
     dedicated_round_give_up("This game ran out of video memory.");
   }
@@ -396,6 +397,11 @@ void BriefingScreen::update(float dt) {
   if (loaded) v = 1.0f;
   bar.set_value(v);
   if (loaded && dedicated_round_is_held()) {
+    dedicated_drive_receive();
+    if (dedicated_drive_can_launch()) {
+      launch_dedicated_round();
+      return;
+    }
     round_text.set_text("%s", dedicated_round_waiting_text());
     round_text.show_for(-1.0f);
   }
@@ -577,6 +583,21 @@ void BriefingScreen::launch() {
     e.replace_state(2);
   } else {
     e.replace_state(5);
+  }
+}
+
+// Into the arena, once the server has said where this pilot's mech is.
+void BriefingScreen::launch_dedicated_round() {
+  Engine& e = engine();
+  script.stop(e);
+  dedicated_drive_prepare_launch();
+  const bool has_launched = !e.mission_renderer_refused() && e.mission_launch();
+  if (has_launched) {
+    dedicated_drive_begin();
+    e.replace_state(5);
+  } else {
+    dedicated_drive_end();
+    dedicated_round_give_up("This game could not start the round.");
   }
 }
 

@@ -39,7 +39,9 @@ int lod_update(Mech& m) {
     if (m.x690 == 1) lod_switch(m, 0);
     return g_calls.controls_answer ? g_calls.controls_answer(m) : 1;
   }
-  if (&m != player) {
+  // Ours (#1151): a mech with less detail also finds its footing less exactly.
+  const bool keeps_full_detail = &m == player || m.in_dedicated_round;
+  if (!keeps_full_detail) {
     const float selected_far = static_cast<float>(zcls::visual_far_request());
     const float far_squared = selected_far * selected_far;
     // The owner-approved extension replaces 0x005bcd38's original

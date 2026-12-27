@@ -38,7 +38,7 @@ enum Kind : uint8_t {
   kDedicatedRoster = 17,       // dedicated host -> admitted clients: full ordered roster snapshot
   kDedicatedMatchQuery = 18,   // admitted client -> dedicated host: [18, version=1, requested]
   kDedicatedMatchAnswer = 19,  // the host's answer to it: [19, version=1, supported, reason]
-  // Match protocol 4 only, each [kind, version=1, generation u64, ...]:
+  // Match protocol kDedicatedRoundProtocol only, each [kind, version=1, generation u64, ...]:
   kDedicatedRoundLoad = 20,    // dedicated host -> pilot: map key u32, two pilot ids u32, return key [16]
   kDedicatedLoadResult = 21,   // pilot -> dedicated host: outcome u8
   kDedicatedRoundState = 22,   // dedicated host -> both pilots: state u8, end reason u8
@@ -66,6 +66,10 @@ constexpr uint32_t kPlayerQuit = 1;
 // The server's word to a client whose place another one took with the same
 // return key. Without it, both would keep taking the place from each other.
 constexpr uint32_t kPlaceTakenOver = 2;
+// The server's word to its clients when it closes. Its rounds are over then, and
+// this is all that a client busy with something else hears: ENet throws away the
+// messages that were not read yet when the disconnect arrives.
+constexpr uint32_t kServerClosed = 3;
 // The server sends the load right after it has agreed to rounds, or never.
 constexpr uint32_t kReturnLoadWaitMs = 3000;
 constexpr uint32_t kProtocol = 2;  // 2: the search's answer carries the user words
@@ -243,6 +247,7 @@ struct EnetTransport::Impl {
     znet::DedicatedPilotControls sent_controls;
     znet::DedicatedWorldState world_state;
     bool has_new_world_state = false;
+    uint32_t followed_at_ms = 0;  // when a state last included this client's controls
   };
   // A client's way back into its round, one attempt after the other.
   struct WayBack {
@@ -921,6 +926,7 @@ uint32_t EnetTransport::send_controls(const znet::DedicatedControls& controls) {
   sent.steps[0] = controls;
   sent.count = std::min(sent.count + 1, sent.steps.size());
   ++sent.newest_step;
+  if (sent.newest_step == 1) m.rounds.followed_at_ms = now_ms();
 
   Writer w;
   w.u8(kDedicatedControls), w.u8(kRoundMessageVersion), w.u64(status.load.generation);
@@ -937,6 +943,14 @@ bool EnetTransport::receive_world_state(znet::DedicatedWorldState* out) {
   *out = rounds.world_state;
   rounds.has_new_world_state = false;
   return true;
+}
+
+// By the clock and not by steps: after standing still for a moment, the game
+// makes many steps before the next answer can be here.
+bool EnetTransport::is_following_controls() const {
+  constexpr uint32_t kLimitMs =
+      1000 * znet::kDedicatedMaxStepsWithoutNews / znet::kDedicatedStepsPerSecond;
+  return now_ms() - impl_->rounds.followed_at_ms <= kLimitMs;
 }
 
 znet::DedicatedRoundStatus EnetTransport::round_status() const {
@@ -1004,7 +1018,9 @@ void EnetTransport::close() {
   // The disconnect sent now (DirectPlay's Close told the others at once): a
   // _later one waits for a service that never comes, as the host is freed
   // next, and the others only timed the player out (playtest W46).
-  const uint32_t reason = m.is_dedicated_client() ? kPlayerQuit : 0;
+  uint32_t reason = 0;
+  if (m.is_dedicated_client()) reason = kPlayerQuit;
+  if (m.is_dedicated_host()) reason = kServerClosed;
   for (ENetPeer* p = m.host->peers; p < &m.host->peers[m.host->peerCount]; ++p)
     if (p->state != ENET_PEER_STATE_DISCONNECTED) enet_peer_disconnect(p, reason);
   enet_host_flush(m.host);
@@ -1390,6 +1406,9 @@ void EnetTransport::Impl::on_world_state(const uint8_t* d, size_t n) {
   if (!is_current || state.step <= rounds.world_state.step) return;
   rounds.world_state = state;
   rounds.has_new_world_state = true;
+  for (const znet::DedicatedMechState& mech : state.mechs) {
+    if (mech.pilot_id == local_id && mech.controls_step != 0) rounds.followed_at_ms = now_ms();
+  }
 }
 
 void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
@@ -1877,7 +1896,8 @@ void EnetTransport::Impl::on_disconnect(ENetPeer* p, uint32_t data) {
     if (is_taken_over) last_refusal = znet::RefusalReason::kPlaceTakenOver;
     const bool had_running_round = rounds.status.phase == znet::DedicatedRoundPhase::kLoading ||
                                    rounds.status.phase == znet::DedicatedRoundPhase::kActive;
-    lost_running_round = had_running_round && !is_taken_over;
+    const bool can_return = !is_taken_over && data != kServerClosed;
+    lost_running_round = had_running_round && can_return;
     if (!local_id) {
       // The server can disappear between welcome and registration.
       const bool notify = opened;

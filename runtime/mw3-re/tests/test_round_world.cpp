@@ -402,3 +402,37 @@ TEST(round_world_mechs_obey_their_controls) {
   EXPECT(world.state().mechs[0].pilot_id == 1 && world.state().mechs[1].pilot_id == 9);
   world.unload();
 }
+
+// Each pilot's own game keeps its mech at least 9 m from others, as the original
+// does. A server that let them closer would pull the two mechs into each other.
+TEST(round_world_mechs_bump_into_each_other) {
+  if (!have_local_mw3()) return;
+  mw3server::RoundWorld world;
+  mw3server::RoundWorldConfig config;
+  config.game_dir = MW3_GAME_DIR;
+  config.scratch_dir = make_scratch_dir("rw_bump");
+  config.pilot_ids = {1, 2};
+  EXPECT(world.load(config) == mw3server::WorldResult::kOk);
+  if (!world.is_loaded()) return;
+
+  // They start side by side, turn towards each other and walk until they meet.
+  float nearest = 1e9f;
+  float largest_step = 0;
+  znet::DedicatedWorldState last = world.state();
+  for (int step = 0; step < 1300; ++step) {
+    const float turn = step >= 60 && step < 120 ? 1.0f : 0.0f;
+    world.step({drive(1.0f, -turn), drive(1.0f, turn)});
+    const znet::DedicatedWorldState now = world.state();
+    nearest = std::min(nearest, distance_sq(now.mechs[0].position, now.mechs[1].position));
+    for (size_t i = 0; i < 2; ++i) {
+      largest_step = std::max(largest_step, distance_sq(now.mechs[i].position, last.mechs[i].position));
+    }
+    last = now;
+  }
+  nearest = std::sqrt(nearest);
+  largest_step = std::sqrt(largest_step);
+  std::printf("  nearest %.2f m, largest step %.2f m\n", nearest, largest_step);
+  EXPECT(nearest < 12.0f);  // they did meet
+  EXPECT(nearest > 6.0f);
+  EXPECT(largest_step < 3.0f);
+}

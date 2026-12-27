@@ -13,6 +13,7 @@
 #include "mech3/app_vehicle.h"
 #include "mech3/chat_panel.h"
 #include "mech3/cheats.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/app_turret.h"
 #include "mech3/turret.h"
 #include "platform/render3d.h"
@@ -1082,6 +1083,8 @@ void wire_net(bool on) {
   const auto net_update = [](Mech& m, float dt) {
     // Ours (#287): an arena bot's tick would spend the host's state send.
     if (m.arena_bot) return;
+    // Ours (#1151): a dedicated round sends its own messages, not these.
+    if (!m.remote && dedicated_drive_is_running()) return dedicated_drive_after_step(m);
     if (!m.remote) return net_mech_tick(m);
     auto& n = *static_cast<NetMech*>(&m);
     net_calls().reckon ? net_calls().reckon(n, dt) : net_reckon(n, dt);
@@ -1115,6 +1118,7 @@ void wire_net(bool on) {
     return o && entity_is_mech(o) ? static_cast<Mech*>(o) : nullptr;
   };
   collide_calls().net_shove = [](Mech&, Mech& other, float damage, float vx, float vz) {
+    if (dedicated_drive_is_running()) return;  // ours (#1151): the server's mechs collide
     net_send_shove(other, damage, vx, vz);
   };
   nc.pilot_mech = [] { return world().mission_player; };

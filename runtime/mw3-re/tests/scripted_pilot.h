@@ -1,0 +1,36 @@
+#pragma once
+#include <functional>
+
+#include "gamez/znetwork/dedicated_motion.h"
+
+// Drives the mech a mission launched as a player at the keyboard would, and
+// reads it exactly. In a file of its own because the mech's headers and the
+// app's cannot be included together (their Handles differ).
+
+// The game's command numbers (mech_control.cpp, Mech::command).
+namespace pilot_command {
+constexpr int kTurnLeft = 2, kTurnRight = 3, kPitchUp = 4, kTwistLeft = 8, kTwistRight = 9;
+constexpr int kCentreTorso = 6, kCrouch = 0x13, kThrottleUp = 0x18, kThrottleDown = 0x19;
+constexpr int kFire = 0x3d, kPower = 0x3f;
+}  // namespace pilot_command
+
+// While this lives, `is_held` says which of the held commands' keys are down.
+struct ScriptedPilot {
+  explicit ScriptedPilot(std::function<bool(int command)> is_held);
+  ~ScriptedPilot();
+  ScriptedPilot(const ScriptedPilot&) = delete;
+  ScriptedPilot& operator=(const ScriptedPilot&) = delete;
+
+  // A command that acts once when its key goes down.
+  void press(int command);
+  // The options for a throttle that stays where it was set, and for a torso that
+  // returns to the middle by itself.
+  void choose_steady_throttle_and_torso_return();
+  // The launched mech now; the pilot's numbers stay 0. False without one.
+  bool read_mech(znet::DedicatedMechState* out) const;
+  // The other pilot's mech, by its owner. False when there is none.
+  bool read_other_mech(uint32_t pilot_id, znet::DedicatedMechState* out) const;
+};
+
+// A new process has launched no mech; the tests run several games in one.
+void forget_player_mech();

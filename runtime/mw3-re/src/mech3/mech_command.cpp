@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "gamez/zclass/class.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/mech.h"
 #include "mech3/mech_collide.h"
 #include "mech3/lance_orders.h"
@@ -122,6 +123,7 @@ void Mech::target_part(int32_t id) {
 // cleared). Every command ends in the controls' vtable +0 with it, which
 // does nothing (0x004a5bc0) for each controls class: left out.
 void Mech::command(int32_t cmd) {
+  if (dedicated_drive_refuses(cmd)) return;  // ours (#1151)
   HeatCalls& hc = heat_calls();
   const bool viewed = this == world().player;
   void* screen = viewed && hc.screen ? hc.screen(*this) : nullptr;
