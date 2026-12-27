@@ -132,7 +132,8 @@ inline Hierarchy build(const Node *root, std::vector<Step> *steps = nullptr) {
 // Main thread only. The game draws a mech one part at a time, and every part needs the
 // whole mech's hierarchy. This keeps it between the parts of one scene. Each use walks the
 // live mech again: a moved part gets its new matrix, worked out exactly as build() does,
-// and any other difference builds the hierarchy anew.
+// and any other difference builds the hierarchy anew. A SourceAsset's own name counts are
+// not compared: they are fixed once the asset is loaded.
 class Cache {
   public:
     struct Entry {
