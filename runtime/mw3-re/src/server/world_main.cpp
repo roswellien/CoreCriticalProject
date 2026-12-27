@@ -20,6 +20,7 @@
 #endif
 
 #include "server/round_world.h"
+#include "server/world_loop.h"
 #include "server/world_protocol.h"
 
 namespace {
@@ -214,36 +215,11 @@ bool build_verified_reply(const mw3server::WorldLoadRequest& request,
   return true;
 }
 
-// Keeps the loaded world alive until the supervisor closes stdin (EOF).
-// Any extra bytes after the single request are rejected as a protocol error.
-bool wait_for_stdin_eof(int stdin_fd) {
-  uint8_t extra_byte = 0;
-  while (g_stop_requested == 0) {
-#if defined(_WIN32)
-    const int n = ::_read(stdin_fd, &extra_byte, 1);
-    if (n == 0) return true;
-    return false;
-#else
-    const ssize_t n = ::read(stdin_fd, &extra_byte, 1);
-    if (n == 0) return true;
-    if (n < 0) {
-      if (errno == EINTR) {
-        if (g_stop_requested != 0) return true;
-        continue;
-      }
-      return false;
-    }
-    return false;
-#endif
-  }
-  return true;
-}
-
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc != 2 || argv[1] == nullptr || std::string_view(argv[1]) != "--pipe-v1") {
-    std::fprintf(stderr, "mw3world: expected exact --pipe-v1 argument\n");
+  if (argc != 2 || argv[1] == nullptr || std::string_view(argv[1]) != mw3server::kWorldPipeFlag) {
+    std::fprintf(stderr, "mw3world: expected exact %s argument\n", mw3server::kWorldPipeFlag);
     return 1;
   }
 
@@ -283,11 +259,20 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  mw3server::WorldLoop loop(&world, stdin_fd, reply_fd.get());
+  if (!loop.make_pipes_nonblocking()) {
+    std::fprintf(stderr, "mw3world: failed to prepare the pipes\n");
+    return 1;
+  }
+  // The pipe is empty and larger than this frame, so it takes it whole.
   if (!write_exact(reply_fd.get(), reply_frame.data(), reply_frame.size())) {
     std::fprintf(stderr, "mw3world: failed to write reply frame\n");
     return 1;
   }
-  reply_fd.close();
 
-  return wait_for_stdin_eof(stdin_fd) ? 0 : 1;
+  if (!loop.run(&g_stop_requested)) {
+    std::fprintf(stderr, "mw3world: the pipe to the server failed\n");
+    return 1;
+  }
+  return 0;
 }

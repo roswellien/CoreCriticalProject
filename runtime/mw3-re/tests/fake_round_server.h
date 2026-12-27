@@ -12,7 +12,7 @@ constexpr uint32_t kC2mp1 = 0x101;
 // A server's side of a dedicated session, driven by the test.
 struct FakeRoundServer : znet::Transport {
   znet::DedicatedRoundStatus status;
-  znet::MatchAvailability availability{true, 3, znet::MatchAvailabilityReason::kUnknown};
+  znet::MatchAvailability availability{true, 4, znet::MatchAvailabilityReason::kUnknown};
   std::vector<znet::DedicatedLoadOutcome> answers;
   std::function<void()> on_answer;  // the moment an answer is sent, unset: nothing
   int game_messages_sent = 0;
@@ -45,14 +45,14 @@ struct FakeRoundServer : znet::Transport {
   // The network is back, and the client is in its round again.
   void take_back(uint64_t generation) {
     begin(generation);
-    availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
+    availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
     way_back = znet::DedicatedReturnState::kReturned;
   }
   // The same, but the client is a new pilot and not part of any round.
   void take_as_newcomer(uint32_t new_client_id) {
     client_id = new_client_id;
     status = znet::DedicatedRoundStatus{};
-    availability = {true, 3, znet::MatchAvailabilityReason::kUnknown};
+    availability = {true, 4, znet::MatchAvailabilityReason::kUnknown};
     way_back = znet::DedicatedReturnState::kNewcomer;
   }
 

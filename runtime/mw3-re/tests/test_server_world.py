@@ -10,6 +10,8 @@ SHORT_S, READY_S, DEADLINE_S, MIN_DEADLINE_S, PERSIST_S = 10.0, 35.0, 75.0, 55.0
 # From its first round on, a pilot is dropped after 15 silent seconds, also while it loads.
 LONG_LOAD_S, ALLOWED_SILENCE_S, SILENCE_LIMIT_S, SILENCE_MARGIN_S = 20, 8, 15, 5
 SLOW_START_S = 12
+# A running mech needs a few seconds to stop. The original's units are metres.
+STOP_LIMIT_S, STILL_UNITS = 15.0, 0.05
 WORLD_NAME = "mw3world.exe" if os.name == "nt" else "mw3world"
 MAP_KEY = 0x100  # c1mp1
 # DedicatedRoundEnd in znet_session.h
@@ -492,6 +494,145 @@ def test_round_outlives_connections(dev_srv: Path, peer_bin: Path, game_root: Pa
         assert not any(line.startswith("World Aborted ") for line in srv.stdout_lines)
 
 
+class MechState:
+    """One mech in the peer's answer to "state"."""
+
+    FIELDS = 9
+
+    def __init__(self, words: list[str]) -> None:
+        self.pilot, self.controls_step = int(words[0]), int(words[1])
+        self.position = tuple(float(word) for word in words[2:5])
+        self.facing = (float(words[5]), float(words[6]))
+        self.torso_yaw, self.is_crouched = float(words[7]), words[8] == "1"
+
+    def distance_to(self, other: MechState) -> float:
+        return math.dist(self.position, other.position)
+
+
+def read_state(peer: ManagedProcess) -> tuple[int, dict[int, MechState]]:
+    """The world's step, and the mechs by their pilots, as this peer last heard."""
+    peer.send("state")
+    words = peer.read_line().split()
+    assert words[0] == "State" and len(words) == 2 + 2 * MechState.FIELDS
+    mechs = [MechState(words[at:at + MechState.FIELDS]) for at in (2, 2 + MechState.FIELDS)]
+    return int(words[1]), {mech.pilot: mech for mech in mechs}
+
+
+def wait_until_still(viewer: ManagedProcess, pilot: int, is_steered: bool = False) -> MechState:
+    """Waits until the pilot's mech rests while the world goes on, with or without its pilot."""
+    deadline = time.monotonic() + STOP_LIMIT_S
+    step, mechs = read_state(viewer)
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        later_step, later_mechs = read_state(viewer)
+        assert later_step > step
+        if later_mechs[pilot].distance_to(mechs[pilot]) < STILL_UNITS:
+            assert (later_mechs[pilot].controls_step > 0) == is_steered
+            return later_mechs[pilot]
+        step, mechs = later_step, later_mechs
+    raise AssertionError(f"The mech of pilot {pilot} did not stop")
+
+
+def test_movement(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "movement_tmp")
+
+    def join(name: str, *key: str) -> ManagedProcess:
+        return ManagedProcess(peer_bin, [str(port), name, *key], work_dir)
+
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with join("Alpha") as p1:
+            id1 = parse_joined(p1.read_line())
+            with join("Bravo") as p2:
+                id2 = parse_joined(p2.read_line())
+                srv.wait_prefix("Players 2/2")
+                gen = activate(srv, p1, p2, {id1: p1, id2: p2})
+                key2 = read_return_key(p2)
+
+                # The world keeps the game's pace, and mechs without a pilot's controls stand.
+                time.sleep(1.0)
+                began, (first_step, at_start) = time.monotonic(), read_state(p1)
+                time.sleep(3.0)
+                step, mechs = read_state(p1)
+                steps_per_second = (step - first_step) / (time.monotonic() - began)
+                assert 27 < steps_per_second < 33, steps_per_second
+                assert all(mechs[pilot].distance_to(at_start[pilot]) < STILL_UNITS for pilot in (id1, id2))
+
+                # Both walk. Sending ten times as many steps gives no more speed.
+                p2.send("hurry 10")
+                p1.send("drive 1 0")
+                p2.send("drive 1 0")
+                time.sleep(6.0)
+                mechs = read_state(p1)[1]
+                honest, hurried = (mechs[pilot].distance_to(at_start[pilot]) for pilot in (id1, id2))
+                assert honest > 30 and 0.8 < hurried / honest < 1.2, (honest, hurried)
+                assert mechs[id1].controls_step > 100
+
+                # A flood of steps does not keep the other pilot's from the world.
+                p2.send("hurry 1000")
+                time.sleep(1.0)
+                p1.send("drive 0 0")
+                resting = wait_until_still(p1, id1, is_steered=True)
+                p1.send("drive 1 0")
+                time.sleep(4.0)
+                mechs = read_state(p1)[1]
+                assert mechs[id1].distance_to(resting) > 5 and mechs[id1].controls_step > 0
+                p2.send("hurry 1")
+
+                # A crashed game's mech stops, long before the server gives the connection up.
+                # The other one walks on and turns.
+                p2.send("crash")
+                assert p2.wait_exit() == 3
+                p1.send("drive 1 0.5")
+                stopped = wait_until_still(p1, id2)
+                turned = read_state(p1)[1][id1]
+                assert turned.distance_to(mechs[id1]) > 10
+                assert abs(turned.facing[1] - mechs[id1].facing[1]) > 0.05
+                assert not any(line.startswith("Pilot Away ") for line in srv.stdout_lines)
+
+            # The pilot returns to the same mech on the same spot, and counts its steps from 1 again.
+            with join("Bravo", key2) as p2:
+                assert parse_joined(p2.read_line()) == id2
+                assert p2.read_line().startswith(f"Round Load {gen} ")
+                p2.send("loaded")
+                assert p2.read_line() == f"Round Active {gen}"
+                time.sleep(0.5)
+                assert read_state(p2)[1][id2].distance_to(stopped) < STILL_UNITS
+                p2.send("drive -1 0")
+                time.sleep(4.0)
+                moved = read_state(p2)[1][id2]
+                assert moved.distance_to(stopped) > 5 and 0 < moved.controls_step < 200
+
+                # Silence on a good connection stops the mech too. It obeys again afterwards.
+                p2.send("let go")
+                resting = wait_until_still(p2, id2)
+                p2.send("drive 0 0 1")
+                time.sleep(2.0)
+                assert read_state(p1)[1][id2].is_crouched
+                p2.send("drive 1 0")
+                time.sleep(4.0)
+                assert read_state(p1)[1][id2].distance_to(resting) > 5
+                p2.send("leave")
+                assert p2.wait_exit() == 0
+            left_behind = wait_until_still(p1, id2)
+
+            # A newcomer gets the mech where it stands.
+            with join("Charlie") as p3:
+                id3 = parse_joined(p3.read_line())
+                assert p3.read_line().startswith(f"Round Load {gen} ")
+                p3.send("loaded")
+                assert p3.read_line() == f"Round Active {gen}"
+                time.sleep(0.5)
+                mechs = read_state(p3)[1]
+                assert set(mechs) == {id1, id3} and mechs[id3].distance_to(left_behind) < STILL_UNITS
+                p3.send("drive 1 0")
+                time.sleep(4.0)
+                assert read_state(p1)[1][id3].distance_to(left_behind) > 5
+                srv.send("unload")
+                assert srv.wait_prefix("World ") == f"World Ended {gen} operator"
+        assert not any(line.startswith("World Aborted ") for line in srv.stdout_lines)
+
+
 def test_round_starts_without_pilots(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
     """Neither pilot can load the map: the round starts alone, and one gets in later."""
     port, env = free_port(), isolated_env(work_dir / "alone_tmp")
@@ -823,6 +964,7 @@ def main(argv: list[str]) -> int:
         test_real_cycles(dev_srv, peer_bin, game_root, work_dir)
         test_round_ends(dev_srv, peer_bin, game_root, work_dir)
         test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)
+        test_movement(dev_srv, peer_bin, game_root, work_dir)
         test_round_starts_without_pilots(dev_srv, peer_bin, game_root, work_dir)
         test_silent_peers(dev_srv, peer_bin, game_root, work_dir)
         test_slow_world_start(dev_srv, peer_bin, game_root, work_dir)

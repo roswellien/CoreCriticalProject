@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_motion.h"
+
 // zNetwork's session (gamezmech3\znetwork\znet_session.cpp and znet_dplay.cpp,
 // 0x00586c20..0x00589540; docs/multiplayer-port.md). The exe wrapped
 // DirectPlay 4; the port keeps zNetwork's entry points and its globals and
@@ -129,7 +131,7 @@ struct MatchAvailability {
 // and round. All zeros means none.
 using DedicatedReturnKey = std::array<uint8_t, 16>;
 
-// Dedicated rounds (ours, match protocol 3; development servers only). The
+// Dedicated rounds (ours, match protocol 4; development servers only). The
 // server asks each pilot to load a map, each answers for itself, and the
 // server says when the round is active and why it ended. Every message carries
 // the server's round generation so one from an earlier round never counts.
@@ -154,6 +156,17 @@ struct DedicatedLoadResult {
   uint32_t pilot_id = 0;  // from the connection, never from the message
   uint64_t generation = 0;
   DedicatedLoadOutcome outcome = DedicatedLoadOutcome::kNone;
+};
+
+// A pilot's controls for its latest steps, as the server received them.
+// Sending each step several times makes up for lost messages.
+constexpr size_t kDedicatedStepsPerMessage = 4;
+struct DedicatedPilotControls {
+  uint32_t pilot_id = 0;  // from the connection, never from the message
+  uint64_t generation = 0;
+  uint32_t newest_step = 0;  // the pilot counts its steps from 1 after each load
+  size_t count = 0;
+  std::array<DedicatedControls, kDedicatedStepsPerMessage> steps = {};  // the newest first
 };
 
 // What happened to one of the running round's two places, for the server.

@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include "server/world_protocol.h"
 
@@ -80,6 +81,11 @@ void interrupt_held_spawn(std::thread::native_handle_type spawning_thread);
 
 class WorldStarter;
 
+// Writes as much as the child's order pipe takes at once; never waits. False if
+// the pipe is broken.
+bool write_child_orders_nonblocking(PlatformChild* child, const uint8_t* data, size_t size,
+                                    size_t* bytes_written);
+
 void close_child_stdin(PlatformChild* child);
 void close_child_reply(PlatformChild* child);
 bool try_reap_child_nonblocking(PlatformChild* child);
@@ -88,7 +94,7 @@ bool wait_for_child_exit_bounded(PlatformChild* child, std::chrono::milliseconds
 
 }  // namespace detail
 
-// Single-owner RAII supervisor for one mw3world --pipe-v1 child process.
+// Single-owner RAII supervisor for one mw3world child process.
 // Parent owns match state and loading deadlines; WorldProcess never retries.
 class WorldProcess {
  public:
@@ -106,8 +112,8 @@ class WorldProcess {
   WorldProcess(WorldProcess&&) = delete;
   WorldProcess& operator=(WorldProcess&&) = delete;
 
-  // Begins to start sibling mw3world --pipe-v1 with a fresh private scratch
-  // directory outside game_root and the bounded v1 load request on stdin.
+  // Begins to start sibling mw3world (kWorldPipeFlag) with a fresh private scratch
+  // directory outside game_root and the bounded load request on stdin.
   // Returns at once, in kLoading: the system can hold a process start for many
   // seconds, so it happens on another thread and poll() takes over its outcome.
   // Fails closed if another child is still running or inputs are invalid.
@@ -122,6 +128,21 @@ class WorldProcess {
   // kIdle if already reaped). Safe to call in any state. A start that is still
   // under way goes on: poll() stops its child once there is one.
   void cancel();
+
+  // In kReady: the world begins to step, with these pilots in its two places.
+  // Once per round.
+  void start_steps(const std::array<uint32_t, 2>& pilot_ids);
+  // The place belongs to this pilot now, whose step numbers begin again. Its
+  // mech stops. For a pilot that went away, came back or is new.
+  void set_pilot(uint8_t place, uint32_t pilot_id);
+  // One numbered step of the place's pilot. Of several that arrived together,
+  // the newest must come first. Dropped if the world has stopped reading.
+  void send_controls(uint8_t place, uint32_t step, const znet::DedicatedControls& controls);
+  // Hands the waiting orders to the world now. poll() does it as well, and
+  // notices a broken pipe.
+  void flush_orders();
+  // The newest state of the world, once. False if there is none since the last.
+  bool take_state(znet::DedicatedWorldState* out);
 
   // Bounded synchronous teardown for server shutdown and RAII destruction.
   // Closes stdin, waits up to the cancel grace period, force-terminates on
@@ -149,6 +170,8 @@ class WorldProcess {
   void finish_reaped_child();
   void remove_owned_scratch();
   void clear_ready_state();
+  bool send_waiting_orders();
+  bool read_states();
 
   std::unique_ptr<detail::WorldStarter> starter_;
   WorldProcessState state_ = WorldProcessState::kIdle;
@@ -158,6 +181,10 @@ class WorldProcess {
   WorldReplyAccumulator reply_stream_;
   WorldReadyReply ready_reply_;
   bool has_ready_reply_ = false;
+  std::vector<uint8_t> waiting_orders_;  // what the pipe has not taken yet
+  std::vector<uint8_t> unread_state_;    // the beginning of a frame that is still coming
+  znet::DedicatedWorldState newest_state_;
+  bool has_new_state_ = false;
   bool start_failed_ = false;
   bool stop_deadline_set_ = false;
   bool force_terminated_ = false;

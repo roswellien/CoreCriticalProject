@@ -263,12 +263,18 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
   if (!set_nonblocking(stdin_write.get()) || !set_nonblocking(stdout_read.get())) {
     return nullptr;
   }
+#if defined(F_SETPIPE_SZ)
+  // As small as on Windows: only the world's newest state is of use, and the
+  // default holds 17 seconds of old ones. A refusal does no harm.
+  constexpr int kStatePipeBytes = 8192;
+  ::fcntl(stdout_read.get(), F_SETPIPE_SZ, kStatePipeBytes);
+#endif
 
   // Prepare strings and argv before fork() so the child performs only
   // async-signal-safe operations between fork() and execv().
   const std::string exe_str = exe_path.string();
   const std::string scratch_str = scratch_dir.string();
-  std::string flag_str = "--pipe-v1";
+  std::string flag_str = kWorldPipeFlag;
   std::vector<char> exe_buf(exe_str.begin(), exe_str.end());
   exe_buf.push_back('\0');
   std::vector<char> flag_buf(flag_str.begin(), flag_str.end());
@@ -357,6 +363,19 @@ bool read_child_reply_nonblocking(PlatformChild* child, uint8_t* buffer, size_t 
     return true;
   }
   return false;
+}
+
+bool write_child_orders_nonblocking(PlatformChild* child, const uint8_t* data, size_t size,
+                                    size_t* bytes_written) {
+  *bytes_written = 0;
+  if (child == nullptr || !child->stdin_write.valid()) return false;
+  ScopedSigpipeBlock sigpipe_guard;
+  const ssize_t count = ::write(child->stdin_write.get(), data, size);
+  if (count >= 0) {
+    *bytes_written = static_cast<size_t>(count);
+    return true;
+  }
+  return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 
 void close_child_stdin(PlatformChild* child) {

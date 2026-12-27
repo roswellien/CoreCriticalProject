@@ -1,0 +1,228 @@
+#include "server/world_loop.h"
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <io.h>
+#include <windows.h>
+
+#include <timeapi.h>  // needs windows.h before it
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace mw3server {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr Clock::duration kStepTime =
+    std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) /
+    znet::kDedicatedStepsPerSecond;
+// After a longer hold-up than this (the computer slept, say) the world goes on
+// from there. It does not run after the lost time.
+constexpr Clock::duration kMostToCatchUp = kStepTime * 5;
+
+#if defined(_WIN32)
+// Windows wakes a sleeping thread only every 15.6 ms by default, half a step.
+class PreciseSleep {
+ public:
+  PreciseSleep() { ::timeBeginPeriod(1); }
+  ~PreciseSleep() { ::timeEndPeriod(1); }
+  PreciseSleep(const PreciseSleep&) = delete;
+  PreciseSleep& operator=(const PreciseSleep&) = delete;
+};
+
+HANDLE handle_of(int fd) { return reinterpret_cast<HANDLE>(::_get_osfhandle(fd)); }
+
+bool make_nonblocking(int fd) {
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  return ::SetNamedPipeHandleState(handle_of(fd), &mode, nullptr, nullptr) != FALSE;
+}
+#else
+class PreciseSleep {};
+
+bool make_nonblocking(int fd) {
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+#endif
+
+}  // namespace
+
+WorldLoop::WorldLoop(RoundWorld* world, int orders_fd, int states_fd)
+    : world_(world), orders_fd_(orders_fd), states_fd_(states_fd) {}
+
+bool WorldLoop::run(const volatile std::sig_atomic_t* stop_requested) {
+  [[maybe_unused]] const PreciseSleep precise_sleep;
+
+  Clock::time_point next_step = Clock::now();
+  while (*stop_requested == 0) {
+    const PipeResult orders = take_orders();
+    if (orders != PipeResult::kOk) return orders == PipeResult::kClosed;
+
+    if (is_started_) {
+      step();
+      const PipeResult sent = send_state();
+      // Closed means that mw3server is gone. The orders pipe says so too.
+      if (sent != PipeResult::kOk) return sent == PipeResult::kClosed;
+    }
+
+    next_step += kStepTime;
+    const Clock::time_point now = Clock::now();
+    if (now - next_step > kMostToCatchUp) next_step = now;
+    std::this_thread::sleep_until(next_step);
+  }
+  return true;
+}
+
+WorldLoop::PipeResult WorldLoop::take_orders() {
+  // More than both pilots can send in a step, but bounded: a flood of orders
+  // must not hold up the simulation.
+  constexpr int kMaxReadsPerStep = 8;
+  for (int i = 0; i < kMaxReadsPerStep; ++i) {
+    uint8_t buffer[kWorldOrderFrameBytes * 32];
+    size_t bytes_read = 0;
+    const PipeResult result = read_available(buffer, sizeof(buffer), &bytes_read);
+    if (result != PipeResult::kOk) return result;
+    if (bytes_read == 0) return PipeResult::kOk;
+
+    unread_order_.insert(unread_order_.end(), buffer, buffer + bytes_read);
+    size_t used = 0;
+    for (; unread_order_.size() - used >= kWorldOrderFrameBytes; used += kWorldOrderFrameBytes) {
+      WorldOrder order;
+      if (!decode_world_order(unread_order_.data() + used, kWorldOrderFrameBytes, &order)) {
+        return PipeResult::kFailed;
+      }
+      if (!obey(order)) return PipeResult::kFailed;
+    }
+    unread_order_.erase(unread_order_.begin(),
+                        unread_order_.begin() + static_cast<std::ptrdiff_t>(used));
+  }
+  return PipeResult::kOk;
+}
+
+bool WorldLoop::obey(const WorldOrder& order) {
+  switch (order.kind) {
+    case WorldOrderKind::kStart:
+      if (is_started_) return false;
+      is_started_ = true;
+      return true;
+    case WorldOrderKind::kPilot:
+      world_->set_pilot(order.place, order.number);
+      queues_[order.place].reset();
+      return true;
+    case WorldOrderKind::kControls:
+      queues_[order.place].add(order.number, order.controls);
+      return true;
+  }
+  return false;
+}
+
+void WorldLoop::step() {
+  std::array<znet::DedicatedControls, znet::kDedicatedPlaces> controls;
+  for (size_t i = 0; i < controls.size(); ++i) controls[i] = queues_[i].take_step();
+  world_->step(controls);
+}
+
+// If mw3server is not reading, the states that do not fit are left out: only
+// the newest one matters, and the next step makes another.
+WorldLoop::PipeResult WorldLoop::send_state() {
+  if (unsent_state_.empty()) {
+    znet::DedicatedWorldState state = world_->state();
+    for (size_t i = 0; i < state.mechs.size(); ++i) {
+      state.mechs[i].controls_step = queues_[i].current_step();
+    }
+    unsent_state_ = encode_world_state(state);
+  }
+  size_t bytes_written = 0;
+  const PipeResult result =
+      write_available(unsent_state_.data(), unsent_state_.size(), &bytes_written);
+  const bool was_left_out = bytes_written == 0;
+  if (was_left_out && unsent_state_.size() == kWorldStateFrameBytes) {
+    unsent_state_.clear();
+  } else {
+    unsent_state_.erase(unsent_state_.begin(),
+                        unsent_state_.begin() + static_cast<std::ptrdiff_t>(bytes_written));
+  }
+  return result;
+}
+
+bool WorldLoop::make_pipes_nonblocking() {
+#if defined(_WIN32)
+  // The orders are only read after a look at how many bytes have come.
+  return make_nonblocking(states_fd_);
+#else
+  return make_nonblocking(orders_fd_) && make_nonblocking(states_fd_);
+#endif
+}
+
+#if defined(_WIN32)
+
+WorldLoop::PipeResult WorldLoop::read_available(uint8_t* buffer, size_t size, size_t* bytes_read) {
+  *bytes_read = 0;
+  DWORD available = 0;
+  if (!::PeekNamedPipe(handle_of(orders_fd_), nullptr, 0, nullptr, &available, nullptr)) {
+    return ::GetLastError() == ERROR_BROKEN_PIPE ? PipeResult::kClosed : PipeResult::kFailed;
+  }
+  if (available == 0) return PipeResult::kOk;
+
+  const DWORD wanted = static_cast<DWORD>(std::min<size_t>(available, size));
+  DWORD count = 0;
+  if (!::ReadFile(handle_of(orders_fd_), buffer, wanted, &count, nullptr)) {
+    return ::GetLastError() == ERROR_BROKEN_PIPE ? PipeResult::kClosed : PipeResult::kFailed;
+  }
+  *bytes_read = count;
+  return PipeResult::kOk;
+}
+
+WorldLoop::PipeResult WorldLoop::write_available(const uint8_t* data, size_t size,
+                                                 size_t* bytes_written) {
+  DWORD count = 0;
+  const BOOL is_ok =
+      ::WriteFile(handle_of(states_fd_), data, static_cast<DWORD>(size), &count, nullptr);
+  *bytes_written = count;
+  if (is_ok) return PipeResult::kOk;
+  const DWORD error = ::GetLastError();
+  const bool is_closed = error == ERROR_NO_DATA || error == ERROR_BROKEN_PIPE;
+  return is_closed ? PipeResult::kClosed : PipeResult::kFailed;
+}
+
+#else
+
+WorldLoop::PipeResult WorldLoop::read_available(uint8_t* buffer, size_t size, size_t* bytes_read) {
+  *bytes_read = 0;
+  const ssize_t count = ::read(orders_fd_, buffer, size);
+  if (count > 0) {
+    *bytes_read = static_cast<size_t>(count);
+    return PipeResult::kOk;
+  }
+  if (count == 0) return PipeResult::kClosed;
+  const bool is_empty = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+  return is_empty ? PipeResult::kOk : PipeResult::kFailed;
+}
+
+WorldLoop::PipeResult WorldLoop::write_available(const uint8_t* data, size_t size,
+                                                 size_t* bytes_written) {
+  *bytes_written = 0;
+  const ssize_t count = ::write(states_fd_, data, size);
+  if (count >= 0) {
+    *bytes_written = static_cast<size_t>(count);
+    return PipeResult::kOk;
+  }
+  if (errno == EPIPE) return PipeResult::kClosed;
+  const bool is_full = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+  return is_full ? PipeResult::kOk : PipeResult::kFailed;
+}
+
+#endif
+
+}  // namespace mw3server
