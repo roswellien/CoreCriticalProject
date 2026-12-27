@@ -7,6 +7,7 @@
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_fog.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "platform/float_state.hpp"
 #include "platform/render3d.h"
 
 #include <algorithm>
@@ -20,17 +21,7 @@
 
 namespace zmod {
 namespace {
-class PreserveFloat {
-  public:
-    PreserveFloat() {
-        if (std::fegetenv(&saved_) != 0)
-            throw std::runtime_error("Cannot preserve geometry FP state");
-    }
-    ~PreserveFloat() { std::fesetenv(&saved_); }
-
-  private:
-    std::fenv_t saved_;
-};
+using PreserveFloat = ::platform::FloatStateScope;
 
 cc::geometry::CpuReason classify_raw_model_header(
     const Model &model, const RigidGeometryEligibility &eligibility) noexcept {
