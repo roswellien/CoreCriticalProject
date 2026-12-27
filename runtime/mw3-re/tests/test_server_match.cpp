@@ -1183,6 +1183,28 @@ TEST(server_match_dedicated_session_forgets_places_and_keys_with_the_round) {
   EXPECT(!session.begin_round_load({9, 0x100, {1, 3}}));
 }
 
+TEST(server_match_dedicated_session_only_loaded_pilots_may_steer) {
+  RunningRound round;
+  DedicatedSession& session = round.session;
+  void* const alpha = &round.peers[0];
+  void* const beta = &round.peers[1];
+  EXPECT(!session.may_steer(alpha, 7));  // has not answered
+  EXPECT(session.accept_load_result(alpha, 7, true));
+  EXPECT(session.accept_load_result(beta, 7, false));
+  EXPECT(session.may_steer(alpha, 7) && !session.may_steer(beta, 7));
+  EXPECT(!session.may_steer(alpha, 8) && !session.may_steer(&round.peers[2], 7));
+
+  // A returning pilot has to load again first.
+  round.leave(0, kLost, 5000);
+  EXPECT(!session.may_steer(alpha, 7));
+  EXPECT(round.admit(3, "Alpha", round.alpha_key) == 1 && session.join_round(&round.peers[3]));
+  EXPECT(!session.may_steer(&round.peers[3], 7));
+  EXPECT(session.accept_load_result(&round.peers[3], 7, true));
+  EXPECT(session.may_steer(&round.peers[3], 7));
+  session.end_round(7);
+  EXPECT(!session.may_steer(&round.peers[3], 7));
+}
+
 TEST(server_match_dedicated_session_close_reopen_reuses_ids_with_new_generation) {
   DedicatedSession session;
   Match match;

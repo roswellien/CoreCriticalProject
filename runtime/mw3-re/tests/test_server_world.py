@@ -518,8 +518,8 @@ def read_state(peer: ManagedProcess) -> tuple[int, dict[int, MechState]]:
     return int(words[1]), {mech.pilot: mech for mech in mechs}
 
 
-def wait_until_still(viewer: ManagedProcess, pilot: int) -> MechState:
-    """Waits until the pilot's mech has come to rest while the world goes on."""
+def wait_until_still(viewer: ManagedProcess, pilot: int, is_steered: bool = False) -> MechState:
+    """Waits until the pilot's mech rests while the world goes on, with or without its pilot."""
     deadline = time.monotonic() + STOP_LIMIT_S
     step, mechs = read_state(viewer)
     while time.monotonic() < deadline:
@@ -527,7 +527,7 @@ def wait_until_still(viewer: ManagedProcess, pilot: int) -> MechState:
         later_step, later_mechs = read_state(viewer)
         assert later_step > step
         if later_mechs[pilot].distance_to(mechs[pilot]) < STILL_UNITS:
-            assert later_mechs[pilot].controls_step == 0
+            assert (later_mechs[pilot].controls_step > 0) == is_steered
             return later_mechs[pilot]
         step, mechs = later_step, later_mechs
     raise AssertionError(f"The mech of pilot {pilot} did not stop")
@@ -569,14 +569,14 @@ def test_movement(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path
                 assert mechs[id1].controls_step > 100
 
                 # A flood of steps does not keep the other pilot's from the world.
-                p2.send("hurry 200")
+                p2.send("hurry 1000")
+                time.sleep(1.0)
                 p1.send("drive 0 0")
-                stopped_by_pilot = time.monotonic() + STOP_LIMIT_S
-                while read_state(p1)[1][id1].distance_to(mechs[id1]) > STILL_UNITS:
-                    assert time.monotonic() < stopped_by_pilot, "the flood keeps the other mech walking"
-                    mechs = read_state(p1)[1]
-                    time.sleep(1.0)
-                assert read_state(p1)[1][id1].controls_step > 0
+                resting = wait_until_still(p1, id1, is_steered=True)
+                p1.send("drive 1 0")
+                time.sleep(4.0)
+                mechs = read_state(p1)[1]
+                assert mechs[id1].distance_to(resting) > 5 and mechs[id1].controls_step > 0
                 p2.send("hurry 1")
 
                 # A crashed game's mech stops, long before the server gives the connection up.

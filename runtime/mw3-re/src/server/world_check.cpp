@@ -7,6 +7,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -454,18 +455,23 @@ void WorldCheckSupervisor::pass_controls_to_world(sdlfe::EnetTransport& transpor
   using Seconds = std::chrono::duration<double>;
   const auto since_start = std::chrono::steady_clock::now().time_since_epoch();
   const double now = std::chrono::duration_cast<Seconds>(since_start).count();
-  znet::DedicatedPilotControls message;
-  while (transport.receive_controls(&message)) {
+  std::vector<znet::DedicatedPilotControls> messages;
+  znet::DedicatedPilotControls received;
+  while (transport.receive_controls(&received)) messages.push_back(received);
+
+  // The latest message first. After a hold-up in the network many arrive at
+  // once, and then the limit must not be used up by the oldest ones.
+  for (auto message = messages.rbegin(); message != messages.rend(); ++message) {
     const bool is_current =
-        is_world_stepping() && message.generation == round_host_.match().generation();
-    const auto pilot = std::find(place_pilots_.begin(), place_pilots_.end(), message.pilot_id);
+        is_world_stepping() && message->generation == round_host_.match().generation();
+    const auto pilot = std::find(place_pilots_.begin(), place_pilots_.end(), message->pilot_id);
     if (!is_current || pilot == place_pilots_.end()) continue;
     const auto place = static_cast<uint8_t>(pilot - place_pilots_.begin());
     const size_t passed_on =
-        control_limiters_[place].count_to_pass_on(message.newest_step, message.count, now);
+        control_limiters_[place].count_to_pass_on(message->newest_step, message->count, now);
     for (size_t i = 0; i < passed_on; ++i) {
-      world_process_.send_controls(place, message.newest_step - static_cast<uint32_t>(i),
-                                   message.steps[i]);
+      world_process_.send_controls(place, message->newest_step - static_cast<uint32_t>(i),
+                                   message->steps[i]);
     }
   }
   world_process_.flush_orders();
