@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 #include "crt/msvc_math.h"
@@ -988,11 +989,22 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   l.normals = g_buf.poly_normal;
   const int32_t type = field<int32_t>(m, 0);
   if (type == 2) {
+    std::optional<zvid::CpuDrawDiagnosticScope> cpu_diag_scope;
     if (auto* renderer = zvid::render3d(); renderer &&
         renderer->geometry_mode() != cc::geometry::Mode::legacy) {
-      renderer->note_cpu_model_geometry();
+      const char* node_name = node->name();
+      const platform::CpuModelIdentity identity{
+          reinterpret_cast<std::uintptr_t>(node),
+          node->serial,
+          reinterpret_cast<std::uintptr_t>(&m),
+      };
+      const std::uint32_t name_id = renderer->note_cpu_model_geometry(
+          cc::geometry::CpuReason::point_model, node_name, identity);
       if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
-        throw std::runtime_error("Strict GPU geometry: point model is not implemented");
+        throw std::runtime_error(
+            cc::geometry::strict_model_error(cc::geometry::CpuReason::point_model, node_name));
+      cpu_diag_scope.emplace(
+          platform::CpuDrawDiagnostic{cc::geometry::CpuReason::point_model, name_id});
     }
     draw_points(m);
     s.default_model = 0;
@@ -1011,11 +1023,42 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   // draws the model's other polygons below, so the whole-model handoff is
   // skipped for it.
   const std::vector<uint8_t>* carved = draw_detail_walls_on_gpu(*node);
-  if (!carved && submit_geometry(*node)) {
+  platform::CpuDrawDiagnostic cpu_diag{};
+  if (!carved && submit_geometry(*node, &cpu_diag)) {
     s.clip.mask = mask;
     zvid::device_state().primitive = 6;
     return 0;
   }
+  if (carved) {
+    if (auto* renderer = zvid::render3d(); renderer &&
+        renderer->geometry_mode() != cc::geometry::Mode::legacy) {
+      const int32_t poly_count = field<int32_t>(m, 0x10);
+      bool has_remainder = false;
+      for (int32_t i = 0; i < poly_count; ++i) {
+        if (i >= static_cast<int32_t>(carved->size()) || !(*carved)[i]) {
+          has_remainder = true;
+          break;
+        }
+      }
+      if (has_remainder) {
+        const char* node_name = node->name();
+        const platform::CpuModelIdentity identity{
+            reinterpret_cast<std::uintptr_t>(node),
+            node->serial,
+            reinterpret_cast<std::uintptr_t>(&m),
+        };
+        const std::uint32_t name_id = renderer->note_cpu_model_geometry(
+            cc::geometry::CpuReason::carved_detail_remainder, node_name, identity);
+        if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
+          throw std::runtime_error(cc::geometry::strict_model_error(
+              cc::geometry::CpuReason::carved_detail_remainder, node_name));
+        cpu_diag = {cc::geometry::CpuReason::carved_detail_remainder, name_id};
+      }
+    }
+  }
+  std::optional<zvid::CpuDrawDiagnosticScope> cpu_diag_scope;
+  if (cpu_diag.reason != cc::geometry::CpuReason::none)
+    cpu_diag_scope.emplace(cpu_diag);
   uint32_t needs = 0;  // uninitialised stack in the original when there are no polygons
   if (field<int32_t>(m, 0x10) > 0) {
     needs = model_needs(field<uint32_t>(m, 8), reinterpret_cast<const float*>(m.header + 0x48), field<float>(m, 0x54));

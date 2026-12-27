@@ -116,6 +116,10 @@ void set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes);
 // prepared path (or its cpu-reference oracle), as a cockpit draw does.
 void emit_prepared_batch_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDraw &draw,
                                   const ::platform::ModelDrawContext &context);
+// #598: emit one prepared batch through emit_prepared() so checks can exercise
+// the mixed-bone CPU deformation fallback and strict diagnostics directly.
+void emit_prepared_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDraw &draw,
+                            const ::platform::ModelDrawContext &context);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).
 std::size_t pending_skin_retirements(VulkanFrameRenderer &renderer);
 // The projection {near, ax, ay, cx, cy, far} of the producer scene's last GPU model draw.

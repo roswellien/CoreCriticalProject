@@ -2,11 +2,13 @@
 #include "gamez/zrender/zrndr_draw.h"
 
 #include <cstring>
+#include <optional>
 
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zmodel/gmod_clip2d.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zrender/zrndr_fog.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -51,6 +53,13 @@ SpriteDrawResult draw_sprite(const float screen[3], const zimg::TextureEntry* te
   // FIX (A): the draw functions read the record unchecked; on Direct3D every entry has
   // one (the default's from 0x005184e0 at startup, not ported: set it there).
   if (!record) return SpriteDrawResult::Unavailable;
+  std::optional<zvid::CpuDrawDiagnosticScope> sprite_scope;
+  if (auto* renderer = zvid::render3d(); renderer &&
+      renderer->geometry_mode() != cc::geometry::Mode::legacy &&
+      zvid::draw_state().cpu_diagnostic.reason == cc::geometry::CpuReason::none) {
+    sprite_scope.emplace(
+        platform::CpuDrawDiagnostic{cc::geometry::CpuReason::sprite_billboard, 0});
+  }
   const zmod::DrawTable& t = zmod::draw_table();
   if (colored) {
     if (!t.textured) return SpriteDrawResult::Unavailable;

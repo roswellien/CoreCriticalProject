@@ -430,11 +430,16 @@ void particle_draw(Particle& p, const float m[12], float near_z, float fx_near) 
   // Ours (#895): a missile trail puff is labelled for the Core Critical
   // renderer's shading; every other puff draws exactly as before.
   std::optional<zvid::EffectSpriteScope> effect_scope;
+  std::optional<zvid::CpuDrawDiagnosticScope> particle_scope;
   if (p.presentation_tag == kPuffTagMissileTrail) {
     platform::EffectSprite effect;
     effect.kind = platform::EffectSpriteKind::MissileTrail;
     effect.life_fraction = t2;
     effect_scope.emplace(effect);
+  } else if (auto* renderer = zvid::render3d(); renderer &&
+             renderer->geometry_mode() != cc::geometry::Mode::legacy) {
+    particle_scope.emplace(
+        platform::CpuDrawDiagnostic{cc::geometry::CpuReason::particle_sprite, 0});
   }
   zrndr::draw_sprite(screen, p.textures[p.texture_at].texture, size * growth, alpha, !p.colors.empty());
 }

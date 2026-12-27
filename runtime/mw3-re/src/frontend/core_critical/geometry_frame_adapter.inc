@@ -3,10 +3,25 @@ unsigned opaque_world_range() const override {
 }
 cc::geometry::Mode geometry_mode() const override { return geometry_mode_; }
 cc::geometry::Statistics geometry_statistics() const override {
-  return geometry_statistics_;
+  auto stats = geometry_statistics_;
+  if (geometry_mode_ != cc::geometry::Mode::legacy)
+    stats.cpu_census = cpu_census_.snapshot();
+  return stats;
 }
 void note_cpu_model_geometry() override {
+  (void)note_cpu_model_geometry(cc::geometry::CpuReason::backend_refusal, nullptr, {});
+}
+uint32_t note_cpu_model_geometry(cc::geometry::CpuReason reason, const char *node_name,
+                                 const ::platform::CpuModelIdentity &identity) override {
   ++geometry_statistics_.unsupported_models;
+  if (geometry_mode_ == cc::geometry::Mode::legacy)
+    return cc::geometry::CpuCensus::kNoNameId;
+  last_noted_cpu_model_node_ = reinterpret_cast<const void *>(identity.node_ptr);
+  return cpu_census_.note_model(reason, group_load_epoch_, identity.node_ptr,
+                                identity.node_serial, identity.model_ptr, node_name);
+}
+cc::geometry::CpuReason last_model_submission_refusal() const noexcept override {
+  return last_model_submission_refusal_;
 }
 std::shared_ptr<const cc::geometry::DetailSlot>
 detailed_model_slot(const char *node_name, const float *positions, uint32_t position_count,
@@ -100,6 +115,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                       const std::vector<cc::geometry::Material> &materials,
                       const cc::geometry::Fog &fog) override {
   VisualFloatScope preserve;
+  last_model_submission_refusal_ = cc::geometry::CpuReason::none;
   validate_damage_tint(context);
   const bool detail_on_gpu_models =
       context.draw_only_detail && renderer_ && renderer_->gpu_models();
@@ -107,14 +123,18 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     return cc::geometry::Submission::unsupported;
   // Prepared replacements must retain their selected visual until their
   // deformation path joins this same early boundary in the next slice.
-  if (prepared_.has_binding(context))
+  if (prepared_.has_binding(context)) {
+    last_model_submission_refusal_ = cc::geometry::CpuReason::prepared_binding_deferred;
     return cc::geometry::Submission::unsupported;
+  }
   if (!source || source->ranges.size() != materials.size() ||
       !context.ordinary || context.morphing || context.overlay ||
       context.opacity != 1.f || !context.model_to_world ||
       !context.model_to_camera || !(context.near_z > 0) ||
-      !(context.far_z > std::max(context.near_z, context.clip_near)))
+      !(context.far_z > std::max(context.near_z, context.clip_near))) {
+    last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
     return cc::geometry::Submission::unsupported;
+  }
   auto admissions = native_geometry_admissions(source, context, materials);
   ensure_extent();
   if (scene_.hud && !scene_.draws.empty()) {

@@ -579,6 +579,14 @@ namespace {
 
 class FrameRenderer final : public VulkanFrameRenderer {
 public:
+  static std::size_t cpu_primitive_slot(Primitive primitive) noexcept {
+    if (primitive == Primitive::kPoints)
+      return 0;
+    if (primitive == Primitive::kStrip)
+      return 1;
+    return 2;
+  }
+
   explicit FrameRenderer(SDL_Window *window, sdlfe::RendererBackend backend,
                          const sdlfe::CoreCriticalQuality &quality,
                          const sdlfe::CoreCriticalAssets &assets,
@@ -617,6 +625,17 @@ public:
     if (geometry_debug_ && geometry_mode_ == cc::geometry::Mode::legacy)
       throw std::runtime_error(
           "Geometry normal debug requires an explicit geometry mode");
+    if (geometry_mode_ != cc::geometry::Mode::legacy) {
+      // Fixed producer names are admitted before any draws, including their
+      // indexed counter storage. Effect-heavy frames must not intern strings.
+      for (std::size_t index = 1; index < cc::geometry::kCpuReasonCount; ++index) {
+        const auto reason = static_cast<cc::geometry::CpuReason>(index);
+        for (auto primitive : {Primitive::kPoints, Primitive::kStrip, Primitive::kFan})
+          cpu_static_names_[index][cpu_primitive_slot(primitive)] =
+              cpu_census_.intern_static_name(
+                  ::platform::fallback_cpu_draw_name(reason, primitive));
+      }
+    }
     if (!native_wsi_ && !hwnd_) {
       throw std::runtime_error(
           "Direct3D presentation requires a Win32 window handle");
@@ -1689,6 +1708,7 @@ public:
   }
   void end_model_draw() noexcept override {
     suppress_model_draws_ = false;
+    last_noted_cpu_model_node_ = nullptr;
     native_context_ = {};
     if(fixture_trace_run().open()) fixture_trace_pose_ = {};
   }
@@ -2348,6 +2368,16 @@ public:
     ensure_geometry_scene();
     emit_gpu_prepared(draw, context, prepared_fog());
   }
+  void emit_prepared_for_test(const PreparedBatchDraw &draw,
+                              const ::platform::ModelDrawContext &context) {
+    VisualFloatScope preserve;
+    struct ClearNotedNode {
+      const void *&slot;
+      ~ClearNotedNode() noexcept { slot = nullptr; }
+    } clear_noted{last_noted_cpu_model_node_};
+    ensure_geometry_scene();
+    emit_prepared(draw, context);
+  }
   void set_decal_picture_reader_for_test(testing::DecalPictureReader reader) {
     decal_picture_reader_ = std::move(reader);
   }
@@ -2413,6 +2443,7 @@ public:
     retire_skin_textures();
     release_cockpit_picture_textures();
     ++group_load_epoch_;
+    cpu_census_.reset_identity_cache();
     prepared_bone_history_.clear();
     for (const auto &[index, handle] : surface_normal_textures_)
       textures_.at(handle) = {};
@@ -2514,7 +2545,7 @@ public:
           (unsigned long long)prepared_reference_vertices_,
           (unsigned long long)early_prepared_models_,
           (unsigned long long)prepared_cpu_fallback_batches_);
-    if (geometry_mode_ != cc::geometry::Mode::legacy)
+    if (geometry_mode_ != cc::geometry::Mode::legacy) {
       MW3_LOG(
           I,
           "Geometry handoff: %llu submitted models, %llu CPU vertex "
@@ -2525,6 +2556,63 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+      const auto census = cpu_census_.snapshot();
+      ::sdlfe::log::line(
+          ::sdlfe::log::Level::info,
+          "Geometry CPU census (cumulative primary-reason invocations): "
+          "models=%llu draws=%llu interned_names=%zu%s\n",
+          (unsigned long long)census.total_models,
+          (unsigned long long)census.total_draws,
+          census.interned_names,
+          census.name_table_capped ? " (capped)" : "");
+      std::vector<const cc::geometry::CpuReasonSummary *> observed;
+      std::string unobserved;
+      for (std::size_t index = 1; index < cc::geometry::kCpuReasonCount; ++index) {
+        const auto &entry = census.reasons[index];
+        if (entry.models || entry.draws) {
+          observed.push_back(&entry);
+        } else {
+          if (!unobserved.empty())
+            unobserved += ", ";
+          unobserved += cc::geometry::cpu_reason_name(entry.reason);
+        }
+      }
+      std::sort(observed.begin(), observed.end(),
+                [](const cc::geometry::CpuReasonSummary *left,
+                   const cc::geometry::CpuReasonSummary *right) {
+                  if (left->draws != right->draws)
+                    return left->draws > right->draws;
+                  if (left->models != right->models)
+                    return left->models > right->models;
+                  return cc::geometry::cpu_reason_index(left->reason) <
+                         cc::geometry::cpu_reason_index(right->reason);
+                });
+      for (const auto *entry : observed) {
+        std::string top;
+        for (const auto &item : entry->top_names) {
+          if (!top.empty())
+            top += ", ";
+          top += item.name;
+          top += ":";
+          top += std::to_string(item.draws);
+          top += "d/";
+          top += std::to_string(item.models);
+          top += "m";
+        }
+        // These are distinct one-off families, not repeated runtime messages.
+        // MW3_LOG's per-call-site limiter would drop rows after the tenth.
+        ::sdlfe::log::line(
+            ::sdlfe::log::Level::info,
+            "  [CPU_GEOMETRY] reason=%s models=%llu draws=%llu top=[%s]\n",
+            cc::geometry::cpu_reason_name(entry->reason),
+            (unsigned long long)entry->models,
+            (unsigned long long)entry->draws,
+            top.c_str());
+      }
+      if (!unobserved.empty())
+        ::sdlfe::log::line(::sdlfe::log::Level::info,
+                           "  [CPU_GEOMETRY] unobserved=[%s]\n", unobserved.c_str());
+    }
     if (!terrain_detail_.empty())
       MW3_LOG(I, "[TERRAIN-DETAIL] %llu successful terrain detail lookups; %zu available refined models; %llu GPU model draws (all models)\n",
               (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
@@ -3009,18 +3097,26 @@ public:
           "Unsupported MW3 alpha blend factor pair: SRCBLEND=" +
           std::to_string(state.source_blend) + " DESTBLEND=" +
           std::to_string(state.destination_blend));
-    // Only the explicitly marked 2D compositor may supply CPU vertices in
-    // strict mode. Depth-always also occurs in 3D overlays, so it cannot
-    // identify a HUD exemption.
-    if (count > 0 && !state.sharp &&
-        geometry_mode_ != cc::geometry::Mode::legacy) {
-      ++geometry_statistics_.cpu_draw_calls;
-      if (geometry_mode_ == cc::geometry::Mode::gpu)
-        throw std::runtime_error(
-            "Strict GPU geometry: CPU 3D draw is not implemented");
-    }
     if (suppress_model_draws_)
       return;
+    // Only the explicitly marked 2D compositor may supply CPU vertices in
+    // strict mode. Depth-always also occurs in 3D overlays, so it cannot
+    // identify a HUD exemption. Suppressed native draws (replaced in
+    // begin_model_draw) are excluded so replaced models are not double-counted.
+    if (count > 0 && !state.sharp &&
+        geometry_mode_ != cc::geometry::Mode::legacy) {
+      const auto reason = ::platform::classify_cpu_draw(primitive, state);
+      std::uint32_t name_id = state.cpu_diagnostic.name_id;
+      if (name_id == cc::geometry::CpuCensus::kNoNameId) {
+        name_id = cpu_static_names_[cc::geometry::cpu_reason_index(reason)]
+                                    [cpu_primitive_slot(primitive)];
+      }
+      ++geometry_statistics_.cpu_draw_calls;
+      cpu_census_.note_draw(reason, name_id);
+      if (geometry_mode_ == cc::geometry::Mode::gpu)
+        throw std::runtime_error(cc::geometry::strict_draw_error(
+            reason, cpu_census_.name_for(name_id)));
+    }
     if (state.texture >= 0 &&
         std::size_t(state.texture) < textures_.size() &&
         deferred_material_binding_ &&
@@ -3403,6 +3499,7 @@ private:
     deferred_material_binding_.reset();
     native_context_ = {};
     suppress_model_draws_ = false;
+    last_noted_cpu_model_node_ = nullptr;
     local_active_ = false;
     producer_view_ = {};
     discard_gameplay_frame();
@@ -4349,11 +4446,36 @@ private:
       emit_gpu_prepared(source, context, prepared_fog());
       return;
     }
-    if (geometry_mode_ == cc::geometry::Mode::gpu)
-      throw std::runtime_error(
-          "Strict GPU geometry: prepared deformation is not implemented");
-    if (geometry_mode_ != cc::geometry::Mode::legacy)
+    std::uint32_t prepared_name_id = cc::geometry::CpuCensus::kNoNameId;
+    if (geometry_mode_ != cc::geometry::Mode::legacy) {
+      const auto *node = static_cast<const zcls::Node *>(context.node);
+      const char *node_name = node ? node->name() : nullptr;
+      const std::uintptr_t node_ptr = reinterpret_cast<std::uintptr_t>(node);
+      const std::uint32_t node_serial = node ? node->serial : 0;
+      const std::uintptr_t model_ptr =
+          reinterpret_cast<std::uintptr_t>(node ? node->model : nullptr);
+      const bool already_noted =
+          context.node != nullptr && last_noted_cpu_model_node_ == context.node;
+      if (!already_noted) {
+        ++geometry_statistics_.unsupported_models;
+        prepared_name_id = cpu_census_.note_model(
+            cc::geometry::CpuReason::prepared_cpu_deformation,
+            group_load_epoch_, node_ptr, node_serial, model_ptr, node_name);
+        last_noted_cpu_model_node_ = context.node;
+      } else {
+        prepared_name_id = cpu_census_.intern_model_name(
+            group_load_epoch_, node_ptr, node_serial, model_ptr, node_name);
+      }
+      if (geometry_mode_ == cc::geometry::Mode::gpu) {
+        ++geometry_statistics_.cpu_draw_calls;
+        cpu_census_.note_draw(cc::geometry::CpuReason::prepared_cpu_deformation,
+                              prepared_name_id);
+        throw std::runtime_error(cc::geometry::strict_draw_error(
+            cc::geometry::CpuReason::prepared_cpu_deformation,
+            cpu_census_.name_for(prepared_name_id)));
+      }
       ++prepared_cpu_fallback_batches_;
+    }
     const auto staged = prepared_draw_cache_.get(
         source, context, viewport_, scene_.width, scene_.height,
         prepared_geometry(*source.batch), lighting_.enabled,
@@ -4374,6 +4496,11 @@ private:
                            staged->vertices.end());
     cpu_clipped_triangles_ += staged->clipped_triangles;
     if (draw.count) {
+      if (geometry_mode_ != cc::geometry::Mode::legacy) {
+        ++geometry_statistics_.cpu_draw_calls;
+        cpu_census_.note_draw(cc::geometry::CpuReason::prepared_cpu_deformation,
+                              prepared_name_id);
+      }
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
       scene_.order.push_back({false, unsigned(scene_.draws.size())});
       scene_.draws.push_back(std::move(draw));
@@ -5507,6 +5634,11 @@ private:
   std::uint64_t prepared_batches_{}, retired_model_draws_{},
       cpu_clipped_triangles_{}, named_textures_{};
   bool suppress_model_draws_{};
+  const void *last_noted_cpu_model_node_{nullptr};
+  cc::geometry::CpuReason last_model_submission_refusal_{
+      cc::geometry::CpuReason::backend_refusal};
+  cc::geometry::CpuCensus cpu_census_;
+  std::array<std::array<std::uint32_t, 3>, cc::geometry::kCpuReasonCount> cpu_static_names_{};
   std::uint64_t retired_model_uploads_{};
   std::uint64_t retired_lit_draws_{}, retired_normal_draws_{};
   unsigned texture_limit_{}, resident_width_{}, resident_height_{};
@@ -5820,6 +5952,15 @@ void testing::emit_prepared_batch_for_test(VulkanFrameRenderer &renderer,
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     typed->emit_prepared_batch_for_test(draw, context);
+}
+
+void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
+                                     const PreparedBatchDraw &draw,
+                                     const ::platform::ModelDrawContext &context) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->emit_prepared_for_test(draw, context);
 }
 
 std::size_t testing::pending_skin_retirements(VulkanFrameRenderer &renderer) {
