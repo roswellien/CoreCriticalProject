@@ -9,6 +9,8 @@ from pathlib import Path
 SHORT_S, READY_S, DEADLINE_S, MIN_DEADLINE_S, PERSIST_S = 10.0, 35.0, 75.0, 55.0, 0.35
 # From its first round on, a pilot is dropped after 15 silent seconds, also while it loads.
 LONG_LOAD_S, ALLOWED_SILENCE_S, SILENCE_LIMIT_S, SILENCE_MARGIN_S = 20, 8, 15, 5
+SLOW_START_S = 12
+WORLD_NAME = "mw3world.exe" if os.name == "nt" else "mw3world"
 MAP_KEY = 0x100  # c1mp1
 # DedicatedRoundEnd in znet_session.h
 OPERATOR, _, _, SERVER_WORLD_FAILED, DEADLINE, SERVER_STOPPING = range(1, 7)
@@ -258,12 +260,12 @@ def expect_back_in_round(peer: ManagedProcess, pilot_id: int, gen: int, pilots: 
     assert peer.read_line() == f"Round Load {gen} {MAP_KEY} {pilots[0]} {pilots[1]}"
 
 
-def find_world_child(server_pid: int) -> int:
-    """The mw3world process that this server started; never any other."""
+def list_world_children(server_pid: int) -> list[int]:
+    """The mw3world processes that this server started; never any other."""
     if os.name == "nt":
         query = f"(Get-CimInstance Win32_Process -Filter \"ParentProcessId={server_pid} AND Name='mw3world.exe'\").ProcessId"
         out = subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, timeout=30, check=True)
-        pids = [int(word) for word in out.stdout.split()]
+        return [int(word) for word in out.stdout.split()]
     else:
         pids = []
         for stat in Path("/proc").glob("[0-9]*/stat"):
@@ -273,6 +275,11 @@ def find_world_child(server_pid: int) -> int:
                 continue
             if name.endswith("(mw3world") and int(fields.split()[1]) == server_pid:
                 pids.append(int(stat.parent.name))
+        return pids
+
+
+def find_world_child(server_pid: int) -> int:
+    pids = list_world_children(server_pid)
     assert len(pids) == 1, f"Expected one mw3world under {server_pid}: {pids}"
     return pids[0]
 
@@ -570,14 +577,190 @@ def test_silent_peers(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
                 srv.wait_prefix("World Idle")
 
 
-def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
-    stage_dir = work_dir / "stage_café_日本"
+def stage_server(dev_srv: Path, world_bin: Path, stage_dir: Path) -> Path:
+    """Copies the server, with world_bin as the world program that it starts."""
     stage_dir.mkdir(parents=True, exist_ok=True)
     staged = stage_dir / dev_srv.name
     shutil.copy2(dev_srv, staged)
-    shutil.copy2(peer_bin, stage_dir / ("mw3world.exe" if os.name == "nt" else "mw3world"))
+    shutil.copy2(world_bin, stage_dir / WORLD_NAME)
     for dll in (dev_srv.parent.glob("*.dll") if os.name == "nt" else ()):
         shutil.copy2(dll, stage_dir / dll.name)
+    return staged
+
+
+class HeldProgram:
+    """Makes the operating system hold every start of a program until release().
+
+    This is what a virus scanner can do to a new file. It needs no help from the
+    server: Windows and Linux both let the holder of a file lease (an "oplock"
+    on Windows) delay whoever opens the file next.
+    """
+
+    def __init__(self, program: Path) -> None:
+        self._program = program
+        self._handle = None
+
+    def __enter__(self) -> HeldProgram:
+        if os.name == "nt":
+            self._take_windows_oplock()
+        else:
+            import fcntl
+
+            # The kernel tells the holder with SIGIO, which would end this test.
+            signal.signal(signal.SIGIO, lambda *_: None)
+            self._handle = os.open(self._program, os.O_RDONLY)
+            fcntl.fcntl(self._handle, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        return self
+
+    def _take_windows_oplock(self) -> None:
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                        ("Offset", ctypes.c_uint64), ("hEvent", wintypes.HANDLE)]
+
+        k32 = self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                        ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(Overlapped)]
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        generic_read, share_all, open_existing, overlapped_io = 0x80000000, 7, 3, 0x40000000
+        request_batch_oplock, io_pending = 0x00090008, 997
+
+        self._event = k32.CreateEventW(None, True, False, None)
+        self._overlapped = Overlapped(hEvent=self._event)
+        deadline = time.monotonic() + SHORT_S
+        while True:  # refused while anything, such as a virus scanner, has the new copy open
+            self._handle = k32.CreateFileW(str(self._program), generic_read, share_all, None, open_existing, overlapped_io, None)
+            assert self._handle != ctypes.c_void_p(-1).value, f"CreateFileW error {ctypes.get_last_error()}"
+            done = k32.DeviceIoControl(self._handle, request_batch_oplock, None, 0, None, 0, None, ctypes.byref(self._overlapped))
+            error = ctypes.get_last_error()
+            if not done and error == io_pending:
+                return
+            self.release()
+            assert time.monotonic() < deadline, f"No oplock on {self._program}: error {error}"
+            time.sleep(0.1)
+
+    def wait_until_held(self) -> None:
+        """Waits until a start of the program is really being held."""
+        deadline = time.monotonic() + SHORT_S
+        while not self._is_holding():
+            assert time.monotonic() < deadline, "Nothing tried to start the program"
+            time.sleep(0.05)
+
+    def _is_holding(self) -> bool:
+        if os.name == "nt":
+            return self._k32.WaitForSingleObject(self._event, 0) == 0
+        import fcntl
+
+        # During a hold this is what the lease has to become, no longer what it is.
+        return fcntl.fcntl(self._handle, fcntl.F_GETLEASE) != fcntl.F_WRLCK
+
+    def release(self) -> None:
+        if self._handle is None:
+            return
+        if os.name == "nt":
+            self._k32.CloseHandle(self._handle)
+        else:
+            os.close(self._handle)
+        self._handle = None
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+def expect_nothing_running(stage_dir: Path, server_pid: int) -> None:
+    """The server has exited; no process that it started may be left."""
+    if os.name == "nt":
+        left = list_world_children(server_pid)
+    else:
+        # Linux gives orphans a new parent, so look for the programs instead.
+        left = []
+        for exe in Path("/proc").glob("[0-9]*/exe"):
+            try:
+                if Path(os.readlink(exe)).parent == stage_dir:
+                    left.append(int(exe.parent.name))
+            except OSError:
+                continue
+    assert left == [], f"Left running: {left}"
+
+
+def test_slow_world_start(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """The server keeps serving its players while the system holds the world's start."""
+    staged = stage_server(dev_srv, dev_srv.parent / WORLD_NAME, work_dir / "slow_stage")
+    world_bin, scratch, port = staged.parent / WORLD_NAME, work_dir / "slow_tmp", free_port()
+    with ManagedProcess(staged, world_args(port, game_root), work_dir, isolated_env(scratch)) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1, ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+            peers = {parse_joined(p1.read_line()): p1, parse_joined(p2.read_line()): p2}
+            srv.wait_prefix("Players 2/2")
+
+            # Held for longer than a client waits for a silent server.
+            with HeldProgram(world_bin) as held:
+                gen, pilots = start_round(srv, peers)
+                held.wait_until_held()
+                assert_full(peer_bin, port, "Charlie", work_dir)
+                srv.send("load")
+                assert srv.read_line() == "World Rejected busy"
+                p1.send("loaded")
+                srv.assert_quiet(SLOW_START_S)
+                p1.assert_quiet(PERSIST_S)
+                p2.assert_quiet(PERSIST_S)
+            verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+            assert srv.read_line() == f"Round Active {gen}" == p1.read_line()
+            p2.send("loaded")
+            assert p2.read_line() == f"Round Active {gen}"
+            srv.assert_quiet(PERSIST_S)  # the world stays once it has started
+            srv.send("unload")
+            assert srv.read_line() == f"World Ended {gen} operator"
+            expect_ended([p1, p2], gen, OPERATOR)
+            assert srv.read_line() == "World Idle"
+
+            # Unloaded during the start. No new round before the late world is gone.
+            with HeldProgram(world_bin) as held:
+                gen, _ = start_round(srv, peers)
+                held.wait_until_held()
+                srv.send("unload")
+                assert srv.read_line() == f"World Ended {gen} operator"
+                expect_ended([p1, p2], gen, OPERATOR)
+                srv.send("load")
+                assert srv.read_line() == "World Rejected busy"
+            assert srv.read_line() == "World Idle"
+            assert srv.proc is not None and list_world_children(srv.proc.pid) == []
+            assert list(scratch.glob("mw3world-*")) == []
+            p1.send("loaded")
+            p2.send("loaded")
+
+            # A start that fails ends the round, and the next one works.
+            away = world_bin.with_name("away")
+            world_bin.rename(away)
+            gen, _ = start_round(srv, peers)
+            assert srv.read_line() == f"World Failed {gen} start_failed"
+            expect_ended([p1, p2], gen, SERVER_WORLD_FAILED)
+            assert srv.read_line() == "World Idle"
+            away.rename(world_bin)
+            p1.send("loaded")
+            p2.send("loaded")
+
+            # Shut down during the start.
+            with HeldProgram(world_bin) as held:
+                gen, _ = start_round(srv, peers)
+                held.wait_until_held()
+                srv.close_stdin()
+                expect_ended([p1, p2], gen, SERVER_STOPPING)
+                assert srv.wait_exit() == 0 and srv.stderr_lines == []
+            time.sleep(PERSIST_S)
+            expect_nothing_running(staged.parent, srv.proc.pid)
+            assert list(scratch.glob("mw3world-*")) == []
+
+
+def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    staged = stage_server(dev_srv, peer_bin, work_dir / "stage_café_日本")
 
     scratch_a, port, seen = work_dir / "stall_tmp_café_a", free_port(), set()
     with ManagedProcess(staged, world_args(port, game_root), work_dir, isolated_env(scratch_a)) as srv:
@@ -642,6 +825,7 @@ def main(argv: list[str]) -> int:
         test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)
         test_round_starts_without_pilots(dev_srv, peer_bin, game_root, work_dir)
         test_silent_peers(dev_srv, peer_bin, game_root, work_dir)
+        test_slow_world_start(dev_srv, peer_bin, game_root, work_dir)
         test_staged_stall(dev_srv, peer_bin, game_root, work_dir)
     print("PASS: test_server_world")
     return 0

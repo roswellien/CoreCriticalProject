@@ -268,6 +268,12 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
   return result;
 }
 
+void interrupt_held_spawn(std::thread::native_handle_type spawning_thread) {
+  // Windows can't end a process while one of its threads is inside a held
+  // CreateProcessW, so without this a stopping server would stay until then.
+  ::CancelSynchronousIo(spawning_thread);
+}
+
 bool read_child_reply_nonblocking(PlatformChild* child, uint8_t* buffer, size_t max_bytes,
                                   size_t* bytes_read, bool* eof) {
   if (bytes_read != nullptr) *bytes_read = 0;

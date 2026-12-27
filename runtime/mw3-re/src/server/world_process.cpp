@@ -2,67 +2,12 @@
 
 #include <algorithm>
 #include <cstring>
-#include <cwctype>
 #include <string>
-#include <vector>
+#include <utility>
+
+#include "server/world_starter.h"
 
 namespace mw3server {
-namespace {
-
-bool path_component_equal(const std::filesystem::path& a, const std::filesystem::path& b) {
-#if defined(_WIN32)
-  const std::wstring wa = a.native();
-  const std::wstring wb = b.native();
-  if (wa.size() != wb.size()) return false;
-  for (size_t i = 0; i < wa.size(); ++i) {
-    if (std::towlower(static_cast<std::wint_t>(wa[i])) !=
-        std::towlower(static_cast<std::wint_t>(wb[i]))) {
-      return false;
-    }
-  }
-  return true;
-#else
-  return a == b;
-#endif
-}
-
-// Returns true if candidate is equal to or nested inside root (or if either path
-// cannot be safely normalized). Checks existing ancestors with equivalent() so
-// symlinks, junctions, and case aliases cannot place scratch inside game_root.
-bool is_same_or_inside(const std::filesystem::path& candidate,
-                       const std::filesystem::path& root) {
-  std::error_code ec;
-  const std::filesystem::path candidate_canon = std::filesystem::weakly_canonical(candidate, ec);
-  if (ec) return true;
-  const std::filesystem::path root_canon = std::filesystem::weakly_canonical(root, ec);
-  if (ec) return true;
-
-  for (std::filesystem::path cur = candidate_canon; !cur.empty();) {
-    std::error_code exist_ec;
-    if (std::filesystem::exists(cur, exist_ec) && !exist_ec) {
-      std::error_code eq_ec;
-      if (std::filesystem::equivalent(cur, root_canon, eq_ec) && !eq_ec) {
-        return true;
-      }
-    }
-    const std::filesystem::path parent = cur.parent_path();
-    if (parent == cur) break;
-    cur = parent;
-  }
-
-  auto root_it = root_canon.begin();
-  auto cand_it = candidate_canon.begin();
-  for (; root_it != root_canon.end(); ++root_it) {
-    if (root_it->empty()) continue;
-    while (cand_it != candidate_canon.end() && cand_it->empty()) ++cand_it;
-    if (cand_it == candidate_canon.end()) return false;
-    if (!path_component_equal(*root_it, *cand_it)) return false;
-    ++cand_it;
-  }
-  return true;
-}
-
-}  // namespace
 
 void WorldReplyAccumulator::reset(const WorldLoadRequest& expected_request) {
   expected_request_ = expected_request;
@@ -116,8 +61,15 @@ WorldReplyStatus WorldReplyAccumulator::finish_eof() {
   return status_;
 }
 
+WorldProcess::WorldProcess(detail::SpawnWorldChild spawn_child)
+    : starter_(std::make_unique<detail::WorldStarter>(std::move(spawn_child))) {}
+
 WorldProcess::~WorldProcess() {
   cleanup();
+}
+
+bool WorldProcess::running() const {
+  return child_ != nullptr || starter_->is_starting();
 }
 
 bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t generation,
@@ -130,57 +82,54 @@ bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t genera
   remove_owned_scratch();
   stop_deadline_set_ = false;
   force_terminated_ = false;
+  start_failed_ = false;
   state_ = WorldProcessState::kFailed;
-
-  if (generation == 0 || game_root.empty() || !game_root.is_absolute()) {
-    return false;
-  }
-
-  std::filesystem::path exe_path;
-  if (!detail::resolve_sibling_world_executable(&exe_path)) {
-    return false;
-  }
-
-  std::filesystem::path scratch_dir;
-  if (!detail::create_private_scratch_dir(&scratch_dir)) {
-    return false;
-  }
-  owned_scratch_dir_ = scratch_dir;
-
-  if (is_same_or_inside(owned_scratch_dir_, game_root)) {
-    remove_owned_scratch();
-    return false;
-  }
 
   WorldLoadRequest request;
   request.generation = generation;
   request.pilot_ids = pilot_ids;
   request.map_name = std::string(kFixedWorldMap);
   request.game_root = game_root.u8string();
-  request.scratch_dir = owned_scratch_dir_.u8string();
-
-  std::vector<uint8_t> encoded_request;
-  if (!encode_world_request(request, &encoded_request)) {
-    remove_owned_scratch();
+  const bool is_valid = generation != 0 && detail::has_distinct_valid_pilots(pilot_ids) &&
+                        game_root.is_absolute() && detail::is_valid_wire_path(request.game_root);
+  if (!is_valid || !starter_->begin(request)) {
     return false;
   }
 
-  detail::PlatformChildPtr spawned = detail::spawn_world_child(
-      exe_path, owned_scratch_dir_, encoded_request.data(), encoded_request.size());
-  if (!spawned) {
-    remove_owned_scratch();
-    return false;
-  }
-
-  child_ = std::move(spawned);
   active_request_ = std::move(request);
-  reply_stream_.reset(active_request_);
   state_ = WorldProcessState::kLoading;
+  return true;
+}
+
+// Takes over the outcome of a start, in kLoading or in kStopping. False while
+// the start is still under way.
+bool WorldProcess::take_finished_start() {
+  detail::FinishedWorldStart start;
+  if (!starter_->take_finished(&start)) {
+    return false;
+  }
+  child_ = std::move(start.child);
+  owned_scratch_dir_ = std::move(start.scratch_dir);
+  // The time to wait for the start is over; a child gets its own to exit.
+  stop_deadline_set_ = false;
+
+  if (state_ == WorldProcessState::kStopping) {
+    begin_child_teardown();
+  } else if (child_) {
+    active_request_ = std::move(start.request);
+    reply_stream_.reset(active_request_);
+  } else {
+    start_failed_ = true;
+    state_ = WorldProcessState::kFailed;
+  }
   return true;
 }
 
 WorldProcessState WorldProcess::poll() {
   if (state_ == WorldProcessState::kIdle) {
+    return state_;
+  }
+  if (starter_->is_starting() && !take_finished_start()) {
     return state_;
   }
 
@@ -293,6 +242,18 @@ WorldProcessState WorldProcess::poll() {
 void WorldProcess::cancel() {
   clear_ready_state();
   active_request_ = WorldLoadRequest{};
+  start_failed_ = false;
+
+  if (starter_->is_starting()) {
+    state_ = WorldProcessState::kStopping;
+    if (!take_finished_start()) {
+      if (!stop_deadline_set_) {
+        stop_deadline_ = Clock::now() + kDefaultCancelGrace;
+        stop_deadline_set_ = true;
+      }
+      return;
+    }
+  }
 
   if (!child_) {
     remove_owned_scratch();
@@ -311,6 +272,9 @@ void WorldProcess::cancel() {
 
 void WorldProcess::cleanup() {
   cancel();
+  if (starter_->is_starting() && starter_->wait_until_finished(stop_deadline_)) {
+    cancel();  // now there is a child to stop, or the start has failed
+  }
   if (!child_) {
     return;
   }

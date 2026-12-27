@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <thread>
 
 #include "server/world_protocol.h"
 
@@ -66,8 +68,18 @@ bool create_private_scratch_dir(std::filesystem::path* out_dir);
 PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
                                    const std::filesystem::path& scratch_dir,
                                    const uint8_t* initial_request, size_t request_size);
+// spawn_world_child, or a test's own version of it that is slow or fails.
+using SpawnWorldChild = std::function<PlatformChildPtr(
+    const std::filesystem::path& exe_path, const std::filesystem::path& scratch_dir,
+    const uint8_t* initial_request, size_t request_size)>;
 bool read_child_reply_nonblocking(PlatformChild* child, uint8_t* buffer, size_t max_bytes,
                                   size_t* bytes_read, bool* eof);
+// Asks the system to give up a spawn_world_child() that it is holding on that
+// thread, which then fails. Best effort, and harmless if nothing is held.
+void interrupt_held_spawn(std::thread::native_handle_type spawning_thread);
+
+class WorldStarter;
+
 void close_child_stdin(PlatformChild* child);
 void close_child_reply(PlatformChild* child);
 bool try_reap_child_nonblocking(PlatformChild* child);
@@ -86,7 +98,7 @@ class WorldProcess {
   static constexpr std::chrono::milliseconds kDefaultCancelGrace{2000};
   static constexpr std::chrono::milliseconds kForceKillReapWait{2000};
 
-  WorldProcess() = default;
+  explicit WorldProcess(detail::SpawnWorldChild spawn_child = detail::spawn_world_child);
   ~WorldProcess();
 
   WorldProcess(const WorldProcess&) = delete;
@@ -94,8 +106,10 @@ class WorldProcess {
   WorldProcess(WorldProcess&&) = delete;
   WorldProcess& operator=(WorldProcess&&) = delete;
 
-  // Starts sibling mw3world --pipe-v1 with a fresh private scratch directory
-  // outside game_root and writes the bounded v1 load request to stdin.
+  // Begins to start sibling mw3world --pipe-v1 with a fresh private scratch
+  // directory outside game_root and the bounded v1 load request on stdin.
+  // Returns at once, in kLoading: the system can hold a process start for many
+  // seconds, so it happens on another thread and poll() takes over its outcome.
   // Fails closed if another child is still running or inputs are invalid.
   bool start(const std::filesystem::path& game_root, uint64_t generation,
              const std::array<uint32_t, 2>& pilot_ids);
@@ -105,16 +119,21 @@ class WorldProcess {
 
   // Initiates bounded nonblocking cancellation: clears any ready reply, closes
   // stdin to request graceful child exit, and transitions to kStopping (or
-  // kIdle if already reaped). Safe to call in any state.
+  // kIdle if already reaped). Safe to call in any state. A start that is still
+  // under way goes on: poll() stops its child once there is one.
   void cancel();
 
   // Bounded synchronous teardown for server shutdown and RAII destruction.
   // Closes stdin, waits up to the cancel grace period, force-terminates on
   // deadline, and removes the owned scratch directory only after verified reap.
+  // A start still held after the grace period is left to the destructor.
   void cleanup();
 
   WorldProcessState state() const { return state_; }
-  bool running() const { return child_ != nullptr; }
+  // True from start() until the child is reaped, or its start has failed.
+  bool running() const;
+  // In kFailed: there never was a child.
+  bool start_failed() const { return start_failed_; }
   uint64_t generation() const {
     return (state_ == WorldProcessState::kLoading || state_ == WorldProcessState::kReady)
                ? active_request_.generation
@@ -125,11 +144,13 @@ class WorldProcess {
   }
 
  private:
+  bool take_finished_start();
   void begin_child_teardown();
   void finish_reaped_child();
   void remove_owned_scratch();
   void clear_ready_state();
 
+  std::unique_ptr<detail::WorldStarter> starter_;
   WorldProcessState state_ = WorldProcessState::kIdle;
   detail::PlatformChildPtr child_;
   std::filesystem::path owned_scratch_dir_;
@@ -137,6 +158,7 @@ class WorldProcess {
   WorldReplyAccumulator reply_stream_;
   WorldReadyReply ready_reply_;
   bool has_ready_reply_ = false;
+  bool start_failed_ = false;
   bool stop_deadline_set_ = false;
   bool force_terminated_ = false;
   TimePoint stop_deadline_{};

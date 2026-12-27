@@ -352,7 +352,8 @@ void WorldCheckSupervisor::check_world(sdlfe::EnetTransport& transport, std::ost
   const Match& match = round_host_.match();
   const uint64_t generation = match.generation();
   if (has_failed) {
-    end_round(transport, out, generation, "Failed", "child_failed",
+    const char* detail = world_process_.start_failed() ? "start_failed" : "child_failed";
+    end_round(transport, out, generation, "Failed", detail,
               znet::DedicatedRoundEnd::kServerWorldFailed);
     return;
   }
@@ -504,6 +505,8 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
 
   const uint64_t generation = round_host_.match().generation();
   const std::array<uint32_t, 2> pilots = round_host_.match().bound_pilots();
+  // Only begins the start. The pilots load meanwhile, and check_world() takes
+  // the outcome, so the server answers its players however long the start takes.
   if (!world_process_.start(game_root_, generation, pilots)) {
     round_host_.fail_loading(generation);
     world_process_.cancel();

@@ -563,13 +563,16 @@ if(NOT EMSCRIPTEN)
     endif()
 
     add_library(mw3world_supervisor STATIC
-      src/server/world_process.cpp)
+      src/server/world_process.cpp
+      src/server/world_starter.cpp)
     if(WIN32)
       target_sources(mw3world_supervisor PRIVATE src/server/world_process_win.cpp)
     else()
       target_sources(mw3world_supervisor PRIVATE src/server/world_process_posix.cpp)
     endif()
     target_include_directories(mw3world_supervisor PUBLIC src)
+    find_package(Threads REQUIRED)  # world_starter.cpp
+    target_link_libraries(mw3world_supervisor PUBLIC Threads::Threads)
     if(MSVC)
       target_compile_options(mw3world_supervisor PRIVATE /EHsc)
     endif()
