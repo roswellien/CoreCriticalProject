@@ -155,8 +155,14 @@ void prepare_tiled(const std::vector<mw34::tiled::View> &views) {
   }
   // A driver may recycle a destroyed buffer handle. Its old descriptors are
   // invalid even when the replacement gets the same handle, offset and range.
-  if (!tiledLists.buffer || tiledLists.size < total ||
-      (!views.empty() && (!tiledViews.buffer || tiledViews.size < tiledViewStride * views.size())))
+  if (!tiledLists.buffer || tiledLists.size < total) {
+    // Every scene set describes the one shared list.
+    tiledDescriptorInfo = {};
+    for (auto &slot : spare_slots_)
+      slot.tiled_info = {};
+  }
+  if (!views.empty() &&
+      (!tiledViews.buffer || tiledViews.size < tiledViewStride * views.size()))
     tiledDescriptorInfo = {};
   ensure_device_buffer(tiledLists, total,
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,

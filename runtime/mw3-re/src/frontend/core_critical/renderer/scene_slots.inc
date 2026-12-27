@@ -6,9 +6,11 @@
 // one before it. Here each scene takes the next set of a small ring and waits only
 // for that set's previous use, several scenes ago.
 //
-// The members named in `with_scene_slot` always hold the set in use; the other sets
-// wait in `spare_slots_`, oldest first. settle() waits for all of them, so every
-// path that is not converted keeps the full wait it always had.
+// The renderer's own members, listed in `swap_scene_slot`, always hold the set in use;
+// the other sets wait in `spare_slots_`, oldest first. What only the GPU writes stays
+// shared, because scenes run there one after another: the tiled light lists alone are
+// 171 MiB in C3M6. settle() waits for every set, so a path that is not converted keeps
+// the full wait it always had.
 struct SceneSlot {
   VkCommandPool command_pool{};
   VkCommandBuffer command_buffer{};
@@ -17,7 +19,7 @@ struct SceneSlot {
   VkDescriptorPool descriptors{};
   unsigned descriptor_capacity{};
   Buffer vertices, normals, fog, texture_upload, sun, skin, effects, height, fixture_vertices;
-  Buffer tiled_views, tiled_lists;
+  Buffer tiled_views;
   VkDescriptorPool tiled_pool{};
   std::vector<VkDescriptorSet> tiled_sets;
   std::array<std::array<VkDescriptorBufferInfo, 3>, mw34::tiled::max_views> tiled_info{};
@@ -67,7 +69,6 @@ void swap_scene_slot(SceneSlot &slot) {
   std::swap(height_upload, slot.height);
   std::swap(fixtureTlBuffer, slot.fixture_vertices);
   std::swap(tiledViews, slot.tiled_views);
-  std::swap(tiledLists, slot.tiled_lists);
   std::swap(tiledPool, slot.tiled_pool);
   std::swap(tiledSets, slot.tiled_sets);
   std::swap(tiledDescriptorInfo, slot.tiled_info);
@@ -206,8 +207,8 @@ void destroy_spare_slots() {
   for (auto &slot : spare_slots_) {
     for (Buffer *buffer : {&slot.vertices, &slot.normals, &slot.fog, &slot.texture_upload,
                            &slot.sun, &slot.skin, &slot.effects, &slot.height,
-                           &slot.fixture_vertices, &slot.tiled_views, &slot.tiled_lists,
-                           &slot.flare_sources, &slot.flare_sprites}) {
+                           &slot.fixture_vertices, &slot.tiled_views, &slot.flare_sources,
+                           &slot.flare_sprites}) {
       spare_bytes += buffer->size;
       destroy_buffer(*buffer);
     }
