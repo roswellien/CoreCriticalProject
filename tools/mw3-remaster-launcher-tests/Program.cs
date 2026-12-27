@@ -608,8 +608,8 @@ if (JsonNode.Parse(serializedProfile)!["native"]!["prepared_pack_roots"]![0]!.Ge
     throw new Exception("Serialized installed-pack root changed");
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
 Check(profile["native"]!["runtime_environment"]!["MW34_PERF_OVERLAY"]!.GetValue<string>() == "0", "Monitor must default off");
-Check(!new LauncherSettings().RenderThread, "New installations must default to the render thread off");
-Check(profile["native"]!["runtime_environment"]!["MW34_RENDER_THREAD"]!.GetValue<string>() == "0", "Render thread must default off");
+Check(new LauncherSettings().RenderThread, "New installations must default to the render thread on");
+Check(profile["native"]!["runtime_environment"]!["MW34_RENDER_THREAD"]!.GetValue<string>() == "1", "Render thread must default on");
 Check(!new LauncherSettings().DynamicLighting, "New installations must default to stock lighting");
 Check(!profile["native"]!["presentation"]!["dynamic_lighting"]!.GetValue<bool>(), "Stock lighting choice missing");
 settings.DynamicLighting = true;
@@ -669,6 +669,11 @@ try {
     monitorSettings.Save();
     Check(!new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.DynamicLighting, "Lighting off setting did not persist");
     Check(!new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.RenderThread, "Render thread off setting did not persist");
+    // Settings saved while the render thread was off by default have no version for it.
+    var settingsBeforeDefault = JsonNode.Parse(File.ReadAllText(monitorSettings.SettingsPath))!.AsObject();
+    settingsBeforeDefault.Remove(nameof(LauncherSettings.RenderThreadSettingsVersion));
+    File.WriteAllText(monitorSettings.SettingsPath, settingsBeforeDefault.ToJsonString());
+    Check(new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.RenderThread, "Older settings did not turn the render thread on");
 } finally { if (Directory.Exists(monitorSettingsRoot)) Directory.Delete(monitorSettingsRoot, true); }
 Check(profile["graphics"]!["width"]!.GetValue<int>() == 3440, "Lost requested width");
 Check(profile["graphics"]!["window_mode"]!.GetValue<string>() == "fullscreen_windowed", "Borderless choice was not preserved");
