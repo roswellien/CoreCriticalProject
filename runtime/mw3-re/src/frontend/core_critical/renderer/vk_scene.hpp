@@ -2185,6 +2185,7 @@ public:
     settle();
     hud_id_ = 0;
     hud_count_ = 0;
+    reserved_hud_upload_ = 0;
   }
 
   bool reserve_hud(std::uint64_t id, const std::vector<TextureRef> &references) noexcept {
@@ -2208,7 +2209,7 @@ public:
       }
     }
     const VkDeviceSize hud_bytes = texUpload.size - remaining;
-    if (!spare_slots_have_canvas_upload(hud_bytes))
+    if (!reserve_hud_upload_in_spare_slots(hud_bytes))
       return false;
     hud_id_ = id;
     hud_count_ = 0;
@@ -2245,7 +2246,6 @@ public:
           // Keep the previous staging buffer usable if a larger optional upload fails.
           if (texUpload.size < upload_bytes)
               ensure(replacement, upload_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
-          reserve_canvas_upload_in_spare_slots(upload_bytes);
           for (const auto &reference : references) {
               auto &texture = textures[reference.key];
               // A canvas stays RGBA8 (#518): a 16-bit image made for this key

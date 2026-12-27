@@ -33,7 +33,7 @@ std::size_t oldest_spare_{};
 bool overlap_scene_{};
 // Room every set's texture upload buffer keeps for the HUD, so drawing the HUD needs no
 // allocation during play whichever set it gets.
-VkDeviceSize reserved_canvas_upload_{};
+VkDeviceSize reserved_hud_upload_{};
 std::uint64_t overlapped_scenes_{};
 bool overlap_requested_ = [] {
   const char *value = std::getenv("MW3_CC_SCENE_OVERLAP");
@@ -118,29 +118,40 @@ bool can_overlap_scene(const Scene &scene, bool upload_in, bool readback_out) co
 // One large upload, such as a mission's first frame, must not leave every set holding a
 // buffer that size. Call only when the GPU has finished with these buffers.
 void trim_upload_buffer(Buffer &buffer) noexcept {
-  const VkDeviceSize most_kept = std::max(kPreloadBatchCap, reserved_canvas_upload_);
+  const VkDeviceSize most_kept = std::max(kPreloadBatchCap, reserved_hud_upload_);
   if (buffer.size > most_kept)
     release_finished_buffer(buffer);
+}
+// False when memory is short. The caller can go on: a scene that needs the room asks again.
+bool keep_hud_upload(Buffer &upload) noexcept {
+  if (upload.size >= reserved_hud_upload_)
+    return true;
+  try {
+    ensure(upload, reserved_hud_upload_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+    return true;
+  } catch (const std::exception &error) {
+    MW3_LOG(W, "No upload memory to reserve for the HUD: %s\n", error.what());
+    return false;
+  }
 }
 void trim_spare_uploads() noexcept {
   for (auto &slot : spare_slots_) {
     trim_upload_buffer(slot.texture_upload);
+    keep_hud_upload(slot.texture_upload);
     trim_upload_buffer(slot.height);
   }
 }
 // The GPU is idle.
-void reserve_canvas_upload_in_spare_slots(VkDeviceSize bytes) {
-  reserved_canvas_upload_ = bytes;
-  if (!overlap_requested_ || bytes == 0)
-    return;
-  for (auto &slot : spare_slots_)
-    ensure(slot.texture_upload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
-}
-bool spare_slots_have_canvas_upload(VkDeviceSize bytes) const {
-  return !overlap_requested_ ||
-         std::all_of(spare_slots_.begin(), spare_slots_.end(), [bytes](const SceneSlot &slot) {
-           return slot.texture_upload.mapped && slot.texture_upload.size >= bytes;
-         });
+bool reserve_hud_upload_in_spare_slots(VkDeviceSize bytes) noexcept {
+  if (!overlap_requested_)
+    return true;
+  reserved_hud_upload_ = bytes;
+  const bool reserved =
+      std::all_of(spare_slots_.begin(), spare_slots_.end(),
+                  [this](SceneSlot &slot) { return keep_hud_upload(slot.texture_upload); });
+  if (!reserved)
+    reserved_hud_upload_ = 0;
+  return reserved;
 }
 
 // Moves on to the set that was submitted longest ago.
@@ -153,6 +164,7 @@ void advance_scene_slot() {
   swap_scene_slot(oldest);
   oldest_spare_ = (oldest_spare_ + 1) % spare_slots_.size();
   trim_upload_buffer(texUpload);
+  keep_hud_upload(texUpload);
   trim_upload_buffer(height_upload);
   // The fence is made last, so having one means the set is complete.
   if (fence)
