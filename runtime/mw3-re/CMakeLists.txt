@@ -545,10 +545,15 @@ if(NOT EMSCRIPTEN)
   option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
   if(MW3_DEDICATED_WORLD_DEV)
     add_library(mw3world_core STATIC
+      src/server/control_queue.cpp
       src/server/round_world.cpp
-      src/server/round_world_mech.cpp)
+      src/server/round_world_mech.cpp
+      src/server/world_loop.cpp)
     target_include_directories(mw3world_core PUBLIC src)
     target_link_libraries(mw3world_core PUBLIC mw3core)
+    if(WIN32)
+      target_link_libraries(mw3world_core PRIVATE winmm)  # timeBeginPeriod
+    endif()
     if(MSVC)
       target_compile_options(mw3world_core PRIVATE /EHsc)
     endif()
@@ -1056,6 +1061,7 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
   if(MW3_DEDICATED_WORLD_DEV)
     target_sources(mw3tests PRIVATE
+      tests/test_control_queue.cpp
       tests/test_round_world.cpp
       tests/test_world_process.cpp)
     target_link_libraries(mw3tests PRIVATE mw3world_core mw3world_supervisor)

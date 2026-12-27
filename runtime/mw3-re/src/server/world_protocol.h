@@ -9,13 +9,19 @@
 #include <string_view>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_motion.h"
+
 namespace mw3server {
 
-// Versioned 4-byte wire magics for the supervised mw3world pipe protocol (v1).
-inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 1};
-inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 1};
+// Versioned 4-byte wire magics for the supervised mw3world pipe protocol (v2).
+inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 2};
+inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 2};
+inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 2};
 
-// Fixed stock multiplayer map supported by the v1 supervised world child.
+// The only argument mw3world takes.
+inline constexpr const char* kWorldPipeFlag = "--pipe-v2";
+
+// Fixed stock multiplayer map supported by the supervised world child.
 inline constexpr std::string_view kFixedWorldMap = "c1mp1";
 
 // Request framing bounds: 4-byte little-endian payload length prefix plus payload,
@@ -369,6 +375,67 @@ inline bool decode_world_ready(const uint8_t* data, size_t size, WorldReadyReply
 
   *out = parsed;
   return true;
+}
+
+// After the ready reply both pipes stay open for the whole round. The server
+// sends orders, and the world answers with one state frame per simulation step.
+enum class WorldOrderKind : uint8_t {
+  // The round is active: begin to step.
+  kStart = 1,
+  // The place's mech belongs to `number` (a pilot id) from now on. It stops, and
+  // the pilot's step numbers begin again. Also sent when the pilot goes away.
+  kPilot = 2,
+  // One step of the place's pilot; `number` counts that pilot's steps from 1.
+  kControls = 3,
+};
+
+struct WorldOrder {
+  WorldOrderKind kind = WorldOrderKind::kStart;
+  uint8_t place = 0;
+  uint32_t number = 0;
+  znet::DedicatedControls controls;
+};
+
+// Both frames have a fixed size, small enough for a pipe to take or refuse whole.
+inline constexpr size_t kWorldOrderFrameBytes = 1 + 1 + 4 + znet::kDedicatedControlsBytes;
+inline constexpr size_t kWorldStateFrameBytes = 4 + znet::kDedicatedWorldStateBytes;
+
+inline void append_world_order(const WorldOrder& order, std::vector<uint8_t>* out) {
+  znet::WireWriter writer;
+  writer.u8(static_cast<uint8_t>(order.kind));
+  writer.u8(order.place);
+  writer.u32(order.number);
+  znet::write_controls(&writer, order.controls);
+  out->insert(out->end(), writer.b.begin(), writer.b.end());
+}
+
+inline bool decode_world_order(const uint8_t* data, size_t size, WorldOrder* out) {
+  if (size != kWorldOrderFrameBytes) return false;
+  znet::WireReader reader(data, size);
+  const uint8_t kind = reader.u8();
+  const bool is_known = kind >= static_cast<uint8_t>(WorldOrderKind::kStart) &&
+                        kind <= static_cast<uint8_t>(WorldOrderKind::kControls);
+  if (!is_known) return false;
+  out->kind = static_cast<WorldOrderKind>(kind);
+  out->place = reader.u8();
+  out->number = reader.u32();
+  if (!znet::read_controls(&reader, &out->controls)) return false;
+  const bool needs_number = out->kind != WorldOrderKind::kStart;
+  return out->place < znet::kDedicatedPlaces && (out->number != 0) == needs_number;
+}
+
+inline std::vector<uint8_t> encode_world_state(const znet::DedicatedWorldState& state) {
+  znet::WireWriter writer;
+  for (uint8_t byte : kWorldStateMagic) writer.u8(byte);
+  znet::write_world_state(&writer, state);
+  return writer.b;
+}
+
+inline bool decode_world_state(const uint8_t* data, size_t size, znet::DedicatedWorldState* out) {
+  if (size != kWorldStateFrameBytes) return false;
+  if (std::memcmp(data, kWorldStateMagic.data(), kWorldStateMagic.size()) != 0) return false;
+  znet::WireReader reader(data + kWorldStateMagic.size(), size - kWorldStateMagic.size());
+  return znet::read_world_state(&reader, out);
 }
 
 }  // namespace mw3server

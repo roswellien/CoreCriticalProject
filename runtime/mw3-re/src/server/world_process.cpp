@@ -34,15 +34,7 @@ WorldReplyStatus WorldReplyAccumulator::feed(const uint8_t* data, size_t size) {
   }
   std::memcpy(buffer_.data() + bytes_received_, data, size);
   bytes_received_ += size;
-  return status_;
-}
-
-WorldReplyStatus WorldReplyAccumulator::finish_eof() {
-  if (status_ != WorldReplyStatus::kNeedMore) {
-    return status_;
-  }
   if (bytes_received_ < kWorldReadyFrameBytes) {
-    status_ = WorldReplyStatus::kPartial;
     return status_;
   }
 
@@ -55,9 +47,15 @@ WorldReplyStatus WorldReplyAccumulator::finish_eof() {
     status_ = WorldReplyStatus::kMismatch;
     return status_;
   }
-
   reply_ = decoded;
   status_ = WorldReplyStatus::kReady;
+  return status_;
+}
+
+WorldReplyStatus WorldReplyAccumulator::finish_eof() {
+  if (status_ == WorldReplyStatus::kNeedMore) {
+    status_ = WorldReplyStatus::kPartial;
+  }
   return status_;
 }
 
@@ -162,12 +160,15 @@ WorldProcessState WorldProcess::poll() {
       finish_reaped_child();
       clear_ready_state();
       state_ = WorldProcessState::kFailed;
+    } else if (!send_waiting_orders() || !read_states()) {
+      clear_ready_state();
+      state_ = WorldProcessState::kFailed;
+      begin_child_teardown();
     }
     return state_;
   }
 
   // kLoading: drain at most kWorldReadyFrameBytes + 1 bytes without blocking.
-  bool reply_eof = false;
   bool read_error = false;
   constexpr size_t kMaxPollReadIterations = kWorldReadyFrameBytes + 2;
   for (size_t iter = 0; iter < kMaxPollReadIterations; ++iter) {
@@ -189,7 +190,7 @@ WorldProcessState WorldProcess::poll() {
       }
     }
     if (chunk_eof) {
-      reply_eof = true;
+      reply_stream_.finish_eof();
       break;
     }
     if (bytes_read == 0) {
@@ -205,34 +206,17 @@ WorldProcessState WorldProcess::poll() {
     return state_;
   }
 
-  if (read_error || reply_stream_.status() != WorldReplyStatus::kNeedMore) {
+  const WorldReplyStatus reply_status = reply_stream_.status();
+  if (!read_error && reply_status == WorldReplyStatus::kNeedMore) {
+    return state_;
+  }
+  if (read_error || reply_status != WorldReplyStatus::kReady) {
     clear_ready_state();
     state_ = WorldProcessState::kFailed;
     begin_child_teardown();
     return state_;
   }
 
-  if (!reply_eof) {
-    return state_;
-  }
-
-  const WorldReplyStatus final_status = reply_stream_.finish_eof();
-  if (final_status != WorldReplyStatus::kReady) {
-    clear_ready_state();
-    state_ = WorldProcessState::kFailed;
-    begin_child_teardown();
-    return state_;
-  }
-
-  // Re-verify child liveness immediately before reporting readiness.
-  if (detail::try_reap_child_nonblocking(child_.get())) {
-    finish_reaped_child();
-    clear_ready_state();
-    state_ = WorldProcessState::kFailed;
-    return state_;
-  }
-
-  detail::close_child_reply(child_.get());
   ready_reply_ = reply_stream_.reply();
   has_ready_reply_ = true;
   state_ = WorldProcessState::kReady;
@@ -348,6 +332,80 @@ void WorldProcess::remove_owned_scratch() {
 void WorldProcess::clear_ready_state() {
   ready_reply_ = WorldReadyReply{};
   has_ready_reply_ = false;
+  waiting_orders_.clear();
+  unread_state_.clear();
+  has_new_state_ = false;
+}
+
+void WorldProcess::start_steps(const std::array<uint32_t, 2>& pilot_ids) {
+  for (uint8_t place = 0; place < pilot_ids.size(); ++place) set_pilot(place, pilot_ids[place]);
+  if (state_ != WorldProcessState::kReady) return;
+  append_world_order(WorldOrder{WorldOrderKind::kStart, 0, 0, {}}, &waiting_orders_);
+}
+
+void WorldProcess::set_pilot(uint8_t place, uint32_t pilot_id) {
+  if (state_ != WorldProcessState::kReady) return;
+  append_world_order(WorldOrder{WorldOrderKind::kPilot, place, pilot_id, {}}, &waiting_orders_);
+}
+
+void WorldProcess::send_controls(uint8_t place, uint32_t step,
+                                 const znet::DedicatedControls& controls) {
+  // More than a second of both pilots' controls. Later ones replace them.
+  constexpr size_t kMaxWaitingBytes = 8192;
+  const bool is_stuck = waiting_orders_.size() >= kMaxWaitingBytes;
+  if (state_ != WorldProcessState::kReady || is_stuck) return;
+  append_world_order(WorldOrder{WorldOrderKind::kControls, place, step, controls},
+                     &waiting_orders_);
+}
+
+bool WorldProcess::take_state(znet::DedicatedWorldState* out) {
+  if (!has_new_state_) return false;
+  *out = newest_state_;
+  has_new_state_ = false;
+  return true;
+}
+
+bool WorldProcess::send_waiting_orders() {
+  if (waiting_orders_.empty()) return true;
+  size_t bytes_written = 0;
+  if (!detail::write_child_orders_nonblocking(child_.get(), waiting_orders_.data(),
+                                              waiting_orders_.size(), &bytes_written)) {
+    return false;
+  }
+  waiting_orders_.erase(waiting_orders_.begin(),
+                        waiting_orders_.begin() + static_cast<std::ptrdiff_t>(bytes_written));
+  return true;
+}
+
+// Takes what the world has sent and keeps the newest state. False if the pipe
+// is closed or broken, or holds anything but states.
+bool WorldProcess::read_states() {
+  // More than a pipe holds after a long pause of this server, but bounded.
+  constexpr int kMaxReads = 128;
+  for (int i = 0; i < kMaxReads; ++i) {
+    uint8_t buffer[kWorldStateFrameBytes * 8];
+    size_t bytes_read = 0;
+    bool is_closed = false;
+    if (!detail::read_child_reply_nonblocking(child_.get(), buffer, sizeof(buffer), &bytes_read,
+                                              &is_closed)) {
+      return false;
+    }
+    if (is_closed) return false;
+    if (bytes_read == 0) return true;
+
+    unread_state_.insert(unread_state_.end(), buffer, buffer + bytes_read);
+    size_t used = 0;
+    for (; unread_state_.size() - used >= kWorldStateFrameBytes; used += kWorldStateFrameBytes) {
+      if (!decode_world_state(unread_state_.data() + used, kWorldStateFrameBytes,
+                              &newest_state_)) {
+        return false;
+      }
+      has_new_state_ = true;
+    }
+    unread_state_.erase(unread_state_.begin(),
+                        unread_state_.begin() + static_cast<std::ptrdiff_t>(used));
+  }
+  return true;
 }
 
 }  // namespace mw3server

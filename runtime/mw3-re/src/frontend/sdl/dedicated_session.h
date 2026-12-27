@@ -19,7 +19,7 @@ constexpr uint32_t kDedicatedProtocolVersion = 1u;
 constexpr uint32_t kDedicatedBaseProtocol = 2u;
 constexpr uint8_t kDedicatedMatchQueryVersion = 1u;
 constexpr uint8_t kDedicatedMatchProtocolVersion = 1u;
-constexpr uint8_t kDedicatedRoundProtocolVersion = 3u;  // match protocol with round messages
+constexpr uint8_t kDedicatedRoundProtocolVersion = 4u;  // match protocol with round messages
 constexpr uint32_t kDedicatedMaxPlayers = 64u;
 constexpr size_t kDedicatedMaxPendingPeers = 32u;
 constexpr size_t kDedicatedNameMax = 63u;
@@ -113,6 +113,9 @@ class DedicatedSession {
   bool begin_round_load(const znet::DedicatedRoundLoad& load);
   // Consumes the one result a peer owes for exactly this generation.
   bool accept_load_result(void* peer, uint64_t generation);
+  // Whether this peer has a place in the running round of this generation and
+  // has answered its load, so that it may steer its mech.
+  bool may_steer(const void* peer, uint64_t generation) const;
   // The connected peers that were sent this generation's load.
   std::vector<void*> round_peers(uint64_t generation) const;
   // Puts an admitted pilot that supports rounds into the running one: into its

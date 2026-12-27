@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <deque>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -226,6 +227,63 @@ class RoundReporter {
   znet::DedicatedRoundPhase phase_ = znet::DedicatedRoundPhase::kNone;
 };
 
+// Steers the pilot's mech as the harness says, one step after the other, as the
+// game's simulation would.
+class ScriptedPilot {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  // "drive THROTTLE TURN [CROUCH]", each from -1 to 1
+  void drive(const std::string& arguments) {
+    float throttle = 0.0f, turn = 0.0f;
+    int crouch = 0;
+    std::istringstream words(arguments);
+    words >> throttle >> turn >> crouch;
+    controls_.throttle = znet::DedicatedControls::axis_from(throttle);
+    controls_.turn = znet::DedicatedControls::axis_from(turn);
+    controls_.is_crouched = crouch != 0;
+    is_driving_ = true;
+  }
+  // A cheater's game: this many steps in the time of one.
+  void hurry(int factor) { steps_at_once_ = std::clamp(factor, 1, 10); }
+  // Sends nothing more, on a connection that still works.
+  void let_go() { is_driving_ = false; }
+
+  void update(sdlfe::EnetTransport* client) {
+    const Clock::time_point now = Clock::now();
+    if (!is_driving_ || now < next_step_) return;
+    for (int i = 0; i < steps_at_once_; ++i) client->send_controls(controls_);
+    constexpr Clock::duration kStepTime =
+        std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) /
+        znet::kDedicatedStepsPerSecond;
+    const bool is_far_behind = now - next_step_ > kStepTime * 5;
+    next_step_ = (is_far_behind ? now : next_step_) + kStepTime;
+  }
+
+ private:
+  znet::DedicatedControls controls_;
+  bool is_driving_ = false;
+  int steps_at_once_ = 1;
+  Clock::time_point next_step_{};
+};
+
+// "State STEP", then for each mech: pilot, controls step, x, y, z, facing w, facing y,
+// torso yaw, crouched. Enough digits to compare floats exactly.
+void print_state(const znet::DedicatedWorldState& state) {
+  std::printf("State %u", static_cast<unsigned>(state.step));
+  for (const znet::DedicatedMechState& mech : state.mechs) {
+    std::printf(" %u %u", static_cast<unsigned>(mech.pilot_id),
+                static_cast<unsigned>(mech.controls_step));
+    for (float value : {mech.position[0], mech.position[1], mech.position[2], mech.facing_w,
+                        mech.facing_y, mech.torso_yaw}) {
+      std::printf(" %.9g", static_cast<double>(value));
+    }
+    std::printf(" %d", mech.is_crouched ? 1 : 0);
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
 std::string to_hex(const znet::DedicatedReturnKey& key) {
   std::string text;
   for (const uint8_t byte : key) {
@@ -248,7 +306,8 @@ bool parse_return_key(std::string_view text, znet::DedicatedReturnKey* out) {
 
 // Runs one scripted command; false to leave. "loaded" and "failed" are only
 // the harness's words: this peer never loads a map.
-bool run_command(const std::string& command, sdlfe::EnetTransport* client) {
+bool run_command(const std::string& command, sdlfe::EnetTransport* client,
+                 const znet::DedicatedWorldState& newest_state, ScriptedPilot* pilot) {
   const uint64_t generation = client->round_status().load.generation;
   if (command == "leave" || command == "quit") return false;
   if (command == "crash") {
@@ -256,6 +315,14 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client) {
     std::_Exit(3);
   } else if (command == "key") {
     std::cout << "Key " << to_hex(client->round_status().load.return_key) << "\n" << std::flush;
+  } else if (command == "state") {
+    print_state(newest_state);
+  } else if (command.rfind("drive ", 0) == 0) {
+    pilot->drive(command.substr(6));
+  } else if (command.rfind("hurry ", 0) == 0) {
+    pilot->hurry(std::atoi(command.c_str() + 6));
+  } else if (command == "let go") {
+    pilot->let_go();
   } else if (command == "loaded") {
     client->send_load_result(generation, znet::DedicatedLoadOutcome::kLoaded);
   } else if (command == "failed") {
@@ -279,7 +346,7 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v1") {
+  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v2") {
     return run_stall_fixture();
   }
 
@@ -366,6 +433,8 @@ int main(int argc, char* argv[]) {
   const auto deadline = std::chrono::steady_clock::now() + kMaxPeerLifetime;
   std::deque<std::string> commands;
   RoundReporter round_reporter;
+  ScriptedPilot pilot;
+  znet::DedicatedWorldState newest_state;
   bool session_lost = false;
   bool leaving = false;
   while (!g_stop_requested && !session_lost && !leaving &&
@@ -380,9 +449,11 @@ int main(int argc, char* argv[]) {
       }
     }
     round_reporter.report(client.round_status());
+    pilot.update(&client);
+    client.receive_world_state(&newest_state);
     leaving = !command_reader.read_commands(&commands);
     while (!leaving && !commands.empty()) {
-      leaving = !run_command(commands.front(), &client);
+      leaving = !run_command(commands.front(), &client, newest_state, &pilot);
       commands.pop_front();
     }
   }

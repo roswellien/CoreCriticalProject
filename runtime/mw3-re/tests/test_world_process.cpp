@@ -214,23 +214,24 @@ TEST(world_process_reply_stream_valid_single_and_chunked_reads) {
   std::array<uint8_t, mw3server::kWorldReadyFrameBytes> frame = {};
   EXPECT(mw3server::encode_world_ready(expected, &frame));
 
-  // Single-chunk frame followed by EOF.
+  // The whole frame in one read.
   WorldReplyAccumulator single;
   single.reset(request);
-  EXPECT(single.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-  EXPECT(single.finish_eof() == WorldReplyStatus::kReady);
+  EXPECT(single.feed(frame.data(), frame.size()) == WorldReplyStatus::kReady);
   EXPECT(single.reply().generation == 7);
   EXPECT(single.reply().pilots[0].pilot_id == 101);
   EXPECT(single.reply().pilots[1].pilot_id == 202);
 
-  // Byte-by-byte chunked delivery followed by EOF.
+  // Byte by byte.
   WorldReplyAccumulator chunked;
   chunked.reset(request);
   for (size_t i = 0; i < frame.size(); ++i) {
-    EXPECT(chunked.feed(&frame[i], 1) == WorldReplyStatus::kNeedMore);
+    const bool is_last = i + 1 == frame.size();
+    const WorldReplyStatus expected_status =
+        is_last ? WorldReplyStatus::kReady : WorldReplyStatus::kNeedMore;
+    EXPECT(chunked.feed(&frame[i], 1) == expected_status);
   }
   EXPECT(chunked.bytes_received() == mw3server::kWorldReadyFrameBytes);
-  EXPECT(chunked.finish_eof() == WorldReplyStatus::kReady);
   EXPECT(chunked.reply().generation == 7);
   EXPECT(chunked.reply().pilots[0].spawn_position[0] == 10.0f);
   EXPECT(chunked.reply().pilots[1].spawn_position[2] == -45.0f);
@@ -263,8 +264,7 @@ TEST(world_process_reply_stream_rejects_malformed_and_partial) {
     bad_magic[0] = 'X';
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(bad_magic.data(), bad_magic.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMalformed);
+    EXPECT(acc.feed(bad_magic.data(), bad_magic.size()) == WorldReplyStatus::kMalformed);
   }
 
   // Non-finite spawn coordinate (NaN).
@@ -273,8 +273,7 @@ TEST(world_process_reply_stream_rejects_malformed_and_partial) {
     mw3server::detail::write_f32_le(bad_nan.data() + 16, std::numeric_limits<float>::quiet_NaN());
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(bad_nan.data(), bad_nan.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMalformed);
+    EXPECT(acc.feed(bad_nan.data(), bad_nan.size()) == WorldReplyStatus::kMalformed);
   }
 
   // Identical spawn positions for both pilots.
@@ -285,8 +284,7 @@ TEST(world_process_reply_stream_rejects_malformed_and_partial) {
     mw3server::detail::write_f32_le(same_spawn.data() + 40, 30.0f);
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(same_spawn.data(), same_spawn.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMalformed);
+    EXPECT(acc.feed(same_spawn.data(), same_spawn.size()) == WorldReplyStatus::kMalformed);
   }
 }
 
@@ -296,14 +294,13 @@ TEST(world_process_reply_stream_rejects_duplicate_and_surplus) {
   std::array<uint8_t, mw3server::kWorldReadyFrameBytes> frame = {};
   EXPECT(mw3server::encode_world_ready(valid, &frame));
 
-  // Single trailing surplus byte after a valid frame.
+  // One byte more than the frame, before the world was told to start.
   {
+    std::vector<uint8_t> longer(frame.begin(), frame.end());
+    longer.push_back(0x0a);
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    const uint8_t extra = 0x0a;
-    EXPECT(acc.feed(&extra, 1) == WorldReplyStatus::kSurplus);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kSurplus);
+    EXPECT(acc.feed(longer.data(), longer.size()) == WorldReplyStatus::kSurplus);
   }
 
   // Duplicate ready frames concatenated in one read.
@@ -328,8 +325,7 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(mw3server::encode_world_ready(wrong_gen, &frame));
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMismatch);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 
   // Swapped pilot IDs.
@@ -339,8 +335,7 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(mw3server::encode_world_ready(swapped, &frame));
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMismatch);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 
   // Different pilot ID.
@@ -350,8 +345,7 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(mw3server::encode_world_ready(different, &frame));
     WorldReplyAccumulator acc;
     acc.reset(request);
-    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kNeedMore);
-    EXPECT(acc.finish_eof() == WorldReplyStatus::kMismatch);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 }
 
@@ -629,4 +623,53 @@ TEST(world_process_real_load_and_cancel_when_assets_present) {
       poll_until_not_in(proc, WorldProcessState::kStopping, std::chrono::seconds(5));
   EXPECT(stopped == WorldProcessState::kIdle);
   EXPECT(!proc.running());
+}
+
+TEST(world_process_steps_with_the_pilots_controls) {
+  if (!have_local_mw3()) return;
+  const std::filesystem::path game_dir = std::filesystem::weakly_canonical(MW3_GAME_DIR);
+  WorldProcess proc;
+  EXPECT(proc.start(game_dir, 42, {701, 702}));
+  EXPECT(poll_until_not_in(proc, WorldProcessState::kLoading, std::chrono::seconds(60)) ==
+         WorldProcessState::kReady);
+  if (proc.state() != WorldProcessState::kReady) return;
+  // The newest state after this many seconds, with a new step of controls 30 times a second.
+  uint32_t controls_step = 0;
+  const auto run = [&](double seconds) {
+    znet::DedicatedControls walk;
+    walk.throttle = znet::DedicatedControls::kFull;
+    znet::DedicatedWorldState newest;
+    const int steps = static_cast<int>(seconds * znet::kDedicatedStepsPerSecond);
+    for (int i = 0; i < steps; ++i) {
+      proc.send_controls(0, ++controls_step, walk);
+      proc.poll();
+      proc.take_state(&newest);
+      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    return newest;
+  };
+
+  EXPECT(run(0.5).step == 0);  // nothing moves before the start
+  controls_step = 0;
+  proc.start_steps({701, 702});
+  const znet::DedicatedWorldState first = run(3.0);
+  EXPECT(first.step > 60 && first.mechs[0].pilot_id == 701 && first.mechs[1].pilot_id == 702);
+  EXPECT(first.mechs[0].throttle > 0.3f && first.mechs[1].throttle == 0.0f);
+
+  // This server stands still for longer than the pipe can take states. The world goes on, and
+  // the server then hears of the present and not only of the past.
+  std::this_thread::sleep_for(std::chrono::seconds(4));
+  const znet::DedicatedWorldState after_pause = run(1.0);
+  EXPECT(proc.state() == WorldProcessState::kReady);
+  EXPECT(after_pause.step > first.step + 4 * 25);
+
+  proc.set_pilot(0, 703);
+  controls_step = 0;
+  const znet::DedicatedWorldState newcomer = run(0.5);
+  EXPECT(newcomer.mechs[0].pilot_id == 703);
+  // Counted anew. The world may be a few steps ahead of a slow sender.
+  EXPECT(newcomer.mechs[0].controls_step > 0 && newcomer.mechs[0].controls_step < 40);
+  proc.cancel();
+  znet::DedicatedWorldState none;
+  EXPECT(!proc.take_state(&none));
 }

@@ -1,0 +1,190 @@
+#include "server/control_queue.h"
+
+#include <cmath>
+#include <limits>
+#include <vector>
+
+#include "check.h"
+#include "server/world_protocol.h"
+
+using mw3server::ControlQueue;
+using znet::DedicatedControls;
+
+namespace {
+
+// Controls that tell which step they came from.
+DedicatedControls controls_of(uint32_t step) {
+  DedicatedControls controls;
+  controls.throttle = static_cast<int16_t>(step);
+  return controls;
+}
+
+// One world step for each number in `arrivals`; 0 stands for a lost message.
+// The throttles that the world used.
+std::vector<int> run_steps(ControlQueue* queue, const std::vector<uint32_t>& arrivals) {
+  std::vector<int> used;
+  for (uint32_t step : arrivals) {
+    if (step != 0) queue->add(step, controls_of(step));
+    used.push_back(queue->take_step().throttle);
+  }
+  return used;
+}
+
+// A pilot that has steered steadily up to and including `last_step`.
+void steer_until(ControlQueue* queue, uint32_t last_step) {
+  for (uint32_t step = 1; step <= last_step; ++step) {
+    queue->add(step, controls_of(step));
+    queue->take_step();
+  }
+}
+
+}  // namespace
+
+TEST(control_queue_uses_each_step_once_and_in_order) {
+  ControlQueue queue;
+  EXPECT(queue.take_step() == DedicatedControls{});
+  EXPECT(queue.current_step() == 0);
+
+  const std::vector<int> used = run_steps(&queue, {1, 2, 3, 4, 5, 6});
+  EXPECT((used == std::vector<int>{0, 1, 2, 3, 4, 5}));
+  EXPECT(queue.current_step() == 5);
+}
+
+TEST(control_queue_keeps_the_last_controls_for_a_lost_step) {
+  ControlQueue queue;
+  steer_until(&queue, 10);
+  const std::vector<int> used = run_steps(&queue, {11, 0, 13, 14, 15});
+  EXPECT((used == std::vector<int>{10, 11, 11, 13, 14}));
+  EXPECT(queue.current_step() == 14);  // the count goes on over the lost step
+}
+
+TEST(control_queue_ignores_old_and_repeated_steps) {
+  ControlQueue queue;
+  steer_until(&queue, 10);
+  DedicatedControls changed;
+  changed.throttle = -1;
+  for (uint32_t step : {0u, 1u, 8u, 9u, 10u}) queue.add(step, changed);
+  EXPECT(queue.take_step().throttle == 10);
+}
+
+TEST(control_queue_gives_a_flood_no_extra_steps) {
+  ControlQueue queue;
+  steer_until(&queue, 10);
+  // Ten times as many steps as the world makes. Each call still gives one, and
+  // the numbers of the steps that are used stay close to the newest.
+  uint32_t step = 10;
+  for (int i = 0; i < 100; ++i) {
+    for (int k = 0; k < 10; ++k) ++step, queue.add(step, controls_of(step));
+    queue.take_step();
+    EXPECT(queue.current_step() <= step);
+    EXPECT(step - queue.current_step() <= static_cast<uint32_t>(ControlQueue::kMaxStepsAhead));
+  }
+}
+
+TEST(control_queue_stops_the_mech_when_the_pilot_is_silent) {
+  ControlQueue queue;
+  DedicatedControls running;
+  running.throttle = DedicatedControls::kFull;
+  running.is_crouched = true;
+  for (uint32_t step = 1; step <= 10; ++step) queue.add(step, running), queue.take_step();
+
+  int steps_until_stop = 0;
+  while (queue.take_step().throttle != 0 && steps_until_stop < 100) ++steps_until_stop;
+  EXPECT(steps_until_stop == ControlQueue::kMaxStepsWithoutNews - 1);
+  EXPECT(queue.current_step() == 0);
+  EXPECT(queue.take_step().is_crouched);  // it stops as it is
+
+  // Old steps do not wake it, new ones do.
+  queue.add(10, running);
+  EXPECT(queue.take_step().throttle == 0);
+  queue.add(40, running), queue.take_step();
+  queue.add(41, running), queue.take_step();
+  EXPECT(queue.take_step().throttle == DedicatedControls::kFull);
+}
+
+TEST(control_queue_starts_anew_for_another_pilot) {
+  ControlQueue queue;
+  steer_until(&queue, 500);
+  queue.reset();
+  EXPECT(queue.take_step() == DedicatedControls{});
+  EXPECT(queue.current_step() == 0);
+  const std::vector<int> used = run_steps(&queue, {1, 2, 3});
+  EXPECT((used == std::vector<int>{0, 1, 2}));
+}
+
+TEST(control_queue_survives_the_largest_step_numbers) {
+  ControlQueue queue;
+  const uint32_t largest = std::numeric_limits<uint32_t>::max();
+  queue.add(1, controls_of(1));
+  queue.add(largest, controls_of(7));
+  for (int i = 0; i < 3; ++i) queue.take_step();
+  EXPECT(queue.take_step().throttle == 7);
+  for (int i = 0; i < 100; ++i) queue.take_step();
+  EXPECT(queue.current_step() == 0);
+}
+
+TEST(control_queue_works_off_a_backlog) {
+  ControlQueue queue;
+  steer_until(&queue, 10);
+  // Six steps arrive at once after a hold-up, then one per step as before.
+  for (uint32_t step = 11; step <= 16; ++step) queue.add(step, controls_of(step));
+  for (uint32_t step = 17; step <= 400; ++step) queue.add(step, controls_of(step)), queue.take_step();
+  EXPECT(400 - queue.current_step() <= static_cast<uint32_t>(ControlQueue::kStartDelaySteps));
+}
+
+TEST(dedicated_controls_turn_bad_numbers_into_valid_ones) {
+  EXPECT(DedicatedControls::axis_from(1.0f) == DedicatedControls::kFull);
+  EXPECT(DedicatedControls::axis_from(-9.0f) == -DedicatedControls::kFull);
+  EXPECT(DedicatedControls::axis_from(std::numeric_limits<float>::quiet_NaN()) == 0);
+  EXPECT(DedicatedControls::axis_from(std::numeric_limits<float>::infinity()) == 0);
+  EXPECT(DedicatedControls::axis_to_float(DedicatedControls::kFull) == 1.0f);
+  EXPECT(DedicatedControls::torso_to_float(DedicatedControls::torso_from(1.5f)) == 1.5f);
+}
+
+TEST(world_orders_and_states_survive_the_pipe) {
+  using mw3server::WorldOrder;
+  using mw3server::WorldOrderKind;
+  WorldOrder order;
+  order.kind = WorldOrderKind::kControls;
+  order.place = 1;
+  order.number = 77;
+  order.controls.throttle = -32767;
+  order.controls.pitch = 123;
+  order.controls.is_crouched = true;
+  order.controls.torso_is_absolute = true;
+  order.controls.centring = znet::TorsoCentring::kLegs;
+  std::vector<uint8_t> frame;
+  mw3server::append_world_order(order, &frame);
+  EXPECT(frame.size() == mw3server::kWorldOrderFrameBytes);
+  WorldOrder decoded;
+  EXPECT(mw3server::decode_world_order(frame.data(), frame.size(), &decoded));
+  EXPECT(decoded.kind == order.kind && decoded.place == 1 && decoded.number == 77);
+  EXPECT(decoded.controls == order.controls);
+
+  const auto is_refused = [&](size_t at, uint8_t value) {
+    std::vector<uint8_t> bad = frame;
+    bad[at] = value;
+    return !mw3server::decode_world_order(bad.data(), bad.size(), &decoded);
+  };
+  EXPECT(is_refused(0, 0) && is_refused(0, 4));  // an unknown kind
+  EXPECT(is_refused(1, 2));                      // a third place
+  EXPECT(is_refused(2, 0));                      // step 0
+  EXPECT(is_refused(frame.size() - 1, 3 << 2));  // an unknown centring
+  EXPECT(!mw3server::decode_world_order(frame.data(), frame.size() - 1, &decoded));
+
+  znet::DedicatedWorldState state;
+  state.step = 9;
+  state.mechs[0].pilot_id = 1;
+  state.mechs[1].pilot_id = 2;
+  state.mechs[1].position = {1.5f, -2.0f, 3.25f};
+  std::vector<uint8_t> bytes = mw3server::encode_world_state(state);
+  EXPECT(bytes.size() == mw3server::kWorldStateFrameBytes);
+  znet::DedicatedWorldState copy;
+  EXPECT(mw3server::decode_world_state(bytes.data(), bytes.size(), &copy));
+  EXPECT(copy.step == 9 && copy.mechs[1].position == state.mechs[1].position);
+  bytes[0] ^= 1;
+  EXPECT(!mw3server::decode_world_state(bytes.data(), bytes.size(), &copy));
+  state.mechs[0].velocity[1] = std::numeric_limits<float>::quiet_NaN();
+  bytes = mw3server::encode_world_state(state);
+  EXPECT(!mw3server::decode_world_state(bytes.data(), bytes.size(), &copy));
+}

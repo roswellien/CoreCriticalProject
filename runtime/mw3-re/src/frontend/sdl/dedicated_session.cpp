@@ -438,6 +438,13 @@ bool DedicatedSession::accept_load_result(void* peer, uint64_t generation) {
   return true;
 }
 
+bool DedicatedSession::may_steer(const void* peer, uint64_t generation) const {
+  const bool is_current = is_round_running() && running_round_.generation == generation;
+  if (!is_current || find_place_by_peer(peer) == nullptr) return false;
+  const PeerState& state = peers_.at(const_cast<void*>(peer));
+  return state.round_generation == generation && !state.load_result_owed;
+}
+
 std::vector<void*> DedicatedSession::round_peers(uint64_t generation) const {
   std::vector<void*> out;
   if (generation == 0) return out;

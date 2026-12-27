@@ -280,6 +280,8 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
   check_world(transport, out);
   take_load_results(transport, out);
   announce_active_round(transport, out);
+  pass_controls_to_world(transport);
+  send_world_state(transport);
   emit_idle_if_ready(out);
   return handle_commands(transport, out);
 }
@@ -287,6 +289,11 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
 bool WorldCheckSupervisor::is_round_running() const {
   const Phase phase = round_host_.match().phase();
   return phase == Phase::kLoading || phase == Phase::kActive;
+}
+
+bool WorldCheckSupervisor::is_world_stepping() const {
+  const Match& match = round_host_.match();
+  return match.phase() == Phase::kActive && match.generation() == announced_generation_;
 }
 
 // Session loss, or a world that did not load within 60 seconds.
@@ -312,10 +319,12 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
     switch (change.event) {
       case znet::DedicatedPlaceEvent::kPilotAway:
         result = round_host_.pilot_departed(change.generation, change.pilot_id);
+        if (result == HostResult::kOk) renew_place(change.pilot_id, change.pilot_id);
         line = "Pilot Away " + round_and_pilot;
         break;
       case znet::DedicatedPlaceEvent::kPilotReturned:
         result = round_host_.pilot_returned(change.generation, change.pilot_id);
+        if (result == HostResult::kOk) renew_place(change.pilot_id, change.pilot_id);
         line = "Pilot Returned " + round_and_pilot;
         break;
       case znet::DedicatedPlaceEvent::kPlaceOpen:
@@ -325,11 +334,22 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
       case znet::DedicatedPlaceEvent::kPlaceTaken:
         result = round_host_.pilot_replaced(change.generation, change.previous_pilot_id,
                                             change.pilot_id);
+        if (result == HostResult::kOk) renew_place(change.previous_pilot_id, change.pilot_id);
         line = "Place Taken " + std::to_string(change.generation) + " " +
                std::to_string(change.previous_pilot_id) + " " + pilot;
         break;
     }
     if (result == HostResult::kOk) emit_line(out, line);
+  }
+}
+
+void WorldCheckSupervisor::renew_place(uint32_t previous_pilot_id, uint32_t pilot_id) {
+  for (uint8_t place = 0; place < place_pilots_.size(); ++place) {
+    if (place_pilots_[place] != previous_pilot_id) continue;
+    place_pilots_[place] = pilot_id;
+    // A world that does not step yet is told of both pilots when it starts.
+    if (is_world_stepping()) world_process_.set_pilot(place, pilot_id);
+    return;
   }
 }
 
@@ -423,8 +443,30 @@ void WorldCheckSupervisor::announce_active_round(sdlfe::EnetTransport& transport
     return;
   }
   announced_generation_ = generation;
+  world_process_.start_steps(place_pilots_);
   transport.send_round_active(generation);
   emit_line(out, "Round Active " + std::to_string(generation));
+}
+
+void WorldCheckSupervisor::pass_controls_to_world(sdlfe::EnetTransport& transport) {
+  znet::DedicatedPilotControls message;
+  while (transport.receive_controls(&message)) {
+    const bool is_current =
+        is_world_stepping() && message.generation == round_host_.match().generation();
+    const auto pilot = std::find(place_pilots_.begin(), place_pilots_.end(), message.pilot_id);
+    if (!is_current || pilot == place_pilots_.end()) continue;
+    const auto place = static_cast<uint8_t>(pilot - place_pilots_.begin());
+    for (size_t i = 0; i < message.count; ++i) {
+      world_process_.send_controls(place, message.newest_step - static_cast<uint32_t>(i),
+                                   message.steps[i]);
+    }
+  }
+}
+
+void WorldCheckSupervisor::send_world_state(sdlfe::EnetTransport& transport) {
+  znet::DedicatedWorldState state;
+  if (!is_world_stepping() || !world_process_.take_state(&state)) return;
+  transport.send_world_state(round_host_.match().generation(), state);
 }
 
 void WorldCheckSupervisor::end_round(sdlfe::EnetTransport& transport, std::ostream& out,
@@ -516,6 +558,7 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
   }
 
   world_pilots_ = pilots;
+  place_pilots_ = pilots;
   awaiting_idle_ = true;
   emit_line(out, "World Loading " + std::to_string(generation) + " " + std::to_string(pilots[0]) +
                      " " + std::to_string(pilots[1]));

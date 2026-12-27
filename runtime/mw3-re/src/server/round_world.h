@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_motion.h"
+
 namespace mech3 {
 struct Mech;
 }  // namespace mech3
@@ -70,6 +72,16 @@ class RoundWorld {
 
   bool is_loaded() const;
   const std::vector<SpawnedPilot>& pilots() const;
+
+  // Runs one fixed step of the game's simulation (1/30 s) with each place's
+  // controls, in the order of pilots(). Only while loaded.
+  void step(const std::array<znet::DedicatedControls, znet::kDedicatedPlaces>& controls);
+  // Where the mechs are after the last step, in the order of pilots(). The step
+  // of the pilot's controls is the caller's to fill in.
+  znet::DedicatedWorldState state() const;
+  // The place and its mech belong to this pilot from now on.
+  void set_pilot(size_t place, uint32_t pilot_id);
+
   const std::string& last_error() const;
 
  private:
