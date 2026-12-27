@@ -966,6 +966,8 @@ add_executable(mw3tests
   tests/test_msvc_rand.cpp
   tests/test_ztimer.cpp
   tests/test_fixed_step.cpp
+  tests/test_physics_scheduler.cpp
+  tests/physics_scheduler.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
   tests/test_fixed_clock.cpp
@@ -1077,7 +1079,7 @@ if(NOT EMSCRIPTEN)
 endif()
 
 if(NOT EMSCRIPTEN AND NOT CMAKE_CROSSCOMPILING)
-  target_sources(mw3tests PRIVATE tests/physics_pair.cpp)
+  target_sources(mw3tests PRIVATE tests/physics_pair.cpp tests/physics_scheduler_pair.cpp)
   add_test(
     NAME mw3physics_pair
     COMMAND
