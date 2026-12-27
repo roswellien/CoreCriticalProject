@@ -402,6 +402,18 @@ static std::uint64_t packet_height_bytes(const vk::Scene &scene) {
 // would carry the largest earlier frames into every later packet (packet_bytes charges capacity).
 // Callers hold recycle_mutex_.
 static constexpr std::size_t recycled_scene_limit = 8;
+// A world scene can start with the short list left by a HUD scene. Growing it by
+// steps moved every draw several times a frame, so grow straight to the size the
+// largest scene needed.
+void add_draw(vk::Draw &&draw) {
+  constexpr std::size_t largest_small_scene = 64; // HUD scenes stay below this.
+  auto &draws = scene_.draws;
+  if (draws.size() == draws.capacity() && draws.size() >= largest_small_scene &&
+      most_scene_draws_ > draws.size())
+    draws.reserve(most_scene_draws_);
+  draws.push_back(std::move(draw));
+  most_scene_draws_ = std::max(most_scene_draws_, draws.size());
+}
 void store_recycled_scene(vk::Scene &&scene) {
   if (recycled_scenes_.size() < recycled_scene_limit)
     recycled_scenes_.push_back(std::move(scene));
@@ -417,6 +429,7 @@ void release_recycled_scenes() {
   std::lock_guard<std::mutex> lock(recycle_mutex_);
   recycled_scenes_.clear();
   recycled_scenes_.shrink_to_fit();
+  most_scene_draws_ = 0;
 }
 static void recycle_scene(vk::Scene &scene) {
     // Reuse hot submission storage, like the SDL renderer. Reset every

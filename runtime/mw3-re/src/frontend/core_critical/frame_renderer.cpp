@@ -4151,7 +4151,7 @@ private:
       record_temporal_draw_diag(draw, diag);
     }
     scene_.order.push_back({false, unsigned(draw_index)});
-    scene_.draws.push_back(std::move(draw));
+    add_draw(std::move(draw));
     observe_producer_draw(scene_.draws.back());
     if (sharp)
       ++gpu_sharp_draws_;
@@ -4504,7 +4504,7 @@ private:
       }
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
       scene_.order.push_back({false, unsigned(scene_.draws.size())});
-      scene_.draws.push_back(std::move(draw));
+      add_draw(std::move(draw));
       observe_producer_draw(scene_.draws.back());
       ++prepared_batches_;
     }
@@ -5582,6 +5582,8 @@ private:
   bool strict_wait_timed_out_ = false;
   std::mutex recycle_mutex_;
   std::vector<vk::Scene> recycled_scenes_;
+  // Draws in the largest scene so far in this mission.
+  std::size_t most_scene_draws_ = 0;
   std::map<std::uint64_t, std::array<std::uint64_t, 3>> submitted_textures_;
   // Receipts dropped because the renderer freed the texture (#496), restored
   // once its pixels have been sent again.
