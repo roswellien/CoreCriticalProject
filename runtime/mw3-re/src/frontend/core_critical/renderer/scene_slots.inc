@@ -132,6 +132,7 @@ bool keep_hud_upload(Buffer &upload) noexcept {
     return true;
   } catch (const std::exception &error) {
     MW3_LOG(W, "No upload memory to reserve for the HUD: %s\n", error.what());
+    reserved_hud_upload_ = 0;  // Trying again for every scene would stall each one.
     return false;
   }
 }
@@ -147,12 +148,9 @@ bool reserve_hud_upload_in_spare_slots(VkDeviceSize bytes) noexcept {
   if (!overlap_requested_)
     return true;
   reserved_hud_upload_ = bytes;
-  const bool reserved =
-      std::all_of(spare_slots_.begin(), spare_slots_.end(),
-                  [this](SceneSlot &slot) { return keep_hud_upload(slot.texture_upload); });
-  if (!reserved)
-    reserved_hud_upload_ = 0;
-  return reserved;
+  return std::all_of(spare_slots_.begin(), spare_slots_.end(), [this](SceneSlot &slot) {
+    return keep_hud_upload(slot.texture_upload);
+  });
 }
 
 // Moves on to the set that was submitted longest ago.

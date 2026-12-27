@@ -107,6 +107,8 @@ void init_tiled() {
   }
 }
 void destroy_tiled() {
+  // A failed first setup gets here while earlier scenes may still use the shared list.
+  wait_spare_slots_before_destroy();
   if (tiledPool)
     f.vkDestroyDescriptorPool(device, tiledPool, nullptr);
   if (tiledPipeline)
