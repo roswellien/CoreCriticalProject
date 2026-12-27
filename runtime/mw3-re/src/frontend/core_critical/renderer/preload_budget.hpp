@@ -281,6 +281,10 @@ struct PreloadFaultInjection {
   std::size_t fail_next_play_model_allocations{};
   std::size_t fail_next_play_texture_allocations{};
   std::size_t fail_next_height_staging_allocations{};
+  // #1214: the next N parallax height images, or the next N working buffers
+  // at their preferred memory, don't fit during play.
+  std::size_t fail_next_height_image_allocations{};
+  std::size_t fail_next_working_buffer_allocations{};
   // Target/view transaction faults (#1077): fail the next N device-local
   // allocations of the selected resource kind with injected_result.
   TargetFaultKind fail_target_kind{TargetFaultKind::none};
