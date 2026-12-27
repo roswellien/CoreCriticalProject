@@ -31,6 +31,24 @@ retain explicit partial-mode CPU routes. Billboards, points, particles and weath
 are not migrated. Strict mode exempts explicitly marked 2D compositor draws;
 depth-always state alone does not identify a permitted HUD draw.
 
+In `partial` and `gpu` modes, the four untextured screen-space 2D families
+(`screen-2d-canvas-rectangle`, `screen-2d-canvas-stroke`, `screen-2d-hud-panel`,
+and `tint-quad`) route compact 64-byte `Screen2DRecord` primitives through
+`Render3D::submit_screen_2d` and expand corners and anti-aliased stroke feathers
+on the GPU in `screen_2d.vert` (reusing `d3d_scene.frag` / `soft_scene_frag`
+and shader-side stroke clipping with the reference's 8-bit intersection alpha
+rounding). Stroke viewport scaling corrects the GPU division residual to retain
+CPU multiply-then-divide rounding at fractional canvas densities; the scaled
+radar fixture requires exact pixels in both GPU modes. Successful GPU screen-2D
+submissions are counted
+in `cc::geometry::Statistics::screen_2d` and never in `cpu_census_`. If the GPU
+2D pipeline is unavailable or the bounded per-scene primitive buffer is full,
+`partial` mode falls back to the counted CPU TL route with its named `CpuReason`,
+while strict `gpu` mode fails visibly. `legacy` and `cpu-reference` retain the
+original CPU TL vertex construction unchanged. Textured `state.sharp` CPU canvas
+draws remain excluded from `cpu_census_` with unchanged admission and sampling,
+and are reported separately via `sharp_cpu_canvas_draws`.
+
 Rigid prepared batches keep their selected albedo/normal maps and native pose
 decisions. Their immutable VBO and small per-draw matrices replace the former
 per-frame CPU transformed-and-lit stream, including near/far crossings. Accepted

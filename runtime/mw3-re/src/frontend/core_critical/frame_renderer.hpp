@@ -122,6 +122,10 @@ void emit_prepared_batch_for_test(VulkanFrameRenderer &renderer, const PreparedB
 void emit_prepared_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDraw &draw,
                             const ::platform::ModelDrawContext &context,
                             std::size_t batch_count = 1);
+// #598: exercise screen-2D buffer-full and unavailable-pipeline handling in
+// partial (counted CPU fallback) and strict gpu (visible failure) modes.
+void set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer, std::size_t max_records);
+void set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &renderer, bool unavailable);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).
 std::size_t pending_skin_retirements(VulkanFrameRenderer &renderer);
 // The projection {near, ax, ay, cx, cy, far} of the producer scene's last GPU model draw.

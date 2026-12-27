@@ -4,6 +4,7 @@
 #include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
+#include "frontend/sdl/gpu_hud.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/arena_benchmark.h"
 #include "frontend/sdl/sun_test_option.h"
@@ -8428,6 +8429,7 @@ int main(int argc, char **argv) {
       check_distance_fog(window, backend);
       check_owned_rigid_capture(window, backend);
       check_strict_geometry(window, backend);
+      check_gpu_screen_2d(window, backend);
       const auto gpu = check_native_geometry(window, backend);
       const auto reference = check_native_geometry(window, backend, true);
       require(gpu.size() == reference.size(),

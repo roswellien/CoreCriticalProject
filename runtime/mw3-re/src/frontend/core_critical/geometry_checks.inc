@@ -1355,3 +1355,331 @@ std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window
                 cpu_reference ? "CPU reference" : "indexed GPU");
     return {first, moved, fogged, clipped, near_rejected, far, normal_debug, back_normal};
 }
+
+void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
+    using Reason = cc::geometry::CpuReason;
+    struct Screen2DStateGuard {
+        platform::Render3D *render = zvid::render3d();
+        zvid::DeviceState device = zvid::device_state();
+        platform::DrawState draw = zvid::draw_state();
+        zrndr::Target2D target = zrndr::target2d();
+        decltype(zrndr::layer_cover()) cover = zrndr::layer_cover();
+        zrndr::DrawObserver *observer = zrndr::draw_observer();
+        ~Screen2DStateGuard() {
+            zrndr::set_draw_observer(observer);
+            zrndr::target2d() = target;
+            zrndr::layer_cover() = cover;
+            zvid::set_render3d(render);
+            zvid::device_state() = device;
+            zvid::draw_state() = draw;
+            zvid::reset_producer_transport();
+        }
+    } guard;
+
+    constexpr int width = 64, height = 64, pitch = width * 2;
+    // The adapter runner's shared window is 32x32. Use an owned target large
+    // enough for every authored primitive instead of clipping half the fixture.
+    std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> fixture_window(
+        SDL_CreateWindow("GPU screen-2D checks", width, height,
+                         SDL_WINDOW_HIDDEN |
+                             (backend == sdlfe::RendererBackend::core_critical_wsi
+                                  ? SDL_WINDOW_VULKAN : 0)),
+        SDL_DestroyWindow);
+    require(fixture_window != nullptr, SDL_GetError());
+    window = fixture_window.get();
+    std::vector<uint16_t> canvas(std::size_t(width) * height, 0);
+    std::array<uint16_t, 4> sprite_pixels{0xffff, 0xf800, 0x07e0, 0x001f};
+    zimg::Texture tex{};
+    tex.pixels = sprite_pixels.data();
+    tex.width = 2;
+    tex.height = 2;
+    tex.width_again = 2;
+    sdlfe::HudOptions hud_options;
+    hud_options.mode = "core-critical";
+    hud_options.text = false;
+
+    auto render_all_families = [&](const char *mode_name,
+                                   cc::geometry::Statistics *out_stats) {
+        sdlfe::CoreCriticalAssets opts;
+        opts.geometry = mode_name;
+        auto renderer = make_check_renderer(window, backend, {}, opts);
+        renderer->set_viewport(0, 0, width, height);
+        renderer->set_fog_color(200, 120, 60);
+        zvid::set_render3d(renderer.get());
+        zvid::reset_producer_transport();
+        zvid::reset_tint_quad();
+        zvid::set_tint_depth(0.99f);
+        zvid::device_state() = {};
+        zvid::device_state().primitive = 6;
+        zvid::draw_state() = {};
+        // Mirror live mission state where FOGENABLE stays on during 3D/HUD passes.
+        zvid::set_fog(1);
+
+        renderer->begin_scene();
+        renderer->clear(true, 12, 24, 48);
+
+        // Family 1: screen-2d-hud-panel (two translucent quads through transparent queue).
+        zvid::TLVertex *tl = zvid::draw_buffers().tl;
+        auto set_quad = [&](float x0, float y0, float x1, float y1, float z) {
+            tl[0].sx = x0; tl[0].sy = y0; tl[0].sz = z;
+            tl[1].sx = x1; tl[1].sy = y0; tl[1].sz = z;
+            tl[2].sx = x1; tl[2].sy = y1; tl[2].sz = z;
+            tl[3].sx = x0; tl[3].sy = y1; tl[3].sz = z;
+        };
+        {
+            const zvid::CpuDrawDiagnosticScope scope({Reason::screen_2d_hud_panel});
+            set_quad(4.f, 4.f, 36.f, 26.f, 0.5f);
+            zvid::draw_flat(0x07e0u, 160, 4, 0, 0);
+            set_quad(20.f, 14.f, 56.f, 40.f, 0.75f);
+            zvid::draw_flat(0xf800u, 180, 4, 0, 0);
+        }
+        zvid::flush_transparent();
+
+        // Family 2: tint-quad with active fog state.
+        const int32_t tint_rect[4]{0, 0, width, height};
+        zvid::set_tint_quad(0x001fu, tint_rect, 0.25);
+        zvid::draw_tint_quad();
+        renderer->end_scene();
+
+        // Families 3 & 4: screen-2d-canvas-rectangle and screen-2d-canvas-stroke
+        // interleaved with textured state.sharp sprites.
+        sdlfe::GpuHud hud(*renderer, hud_options);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, pitch, 6};
+        zrndr::layer_cover() = {};
+        hud.begin(canvas.data(), width, height, pitch, height);
+        const int32_t stroke_clip[4]{6, 6, 56, 56};
+        const int32_t open_poly[]{10, 46, 26, 46, 26, 54};
+        // Keep every turn within the existing stroke admission contract.
+        const int32_t closed_poly[]{36, 44, 52, 44, 52, 54, 36, 54, 36, 44};
+        hud.span(canvas.data() + 3 * width + 4, 14, 0x07e0);
+        hud.span(canvas.data() + 4 * width + 4, 10, 0xf800);
+        hud.image(&tex, 2, 2, 0, nullptr);
+        hud.pixel(canvas.data() + 10 * width + 10, 0xffff);
+        hud.pixel(canvas.data() + 10 * width + 11, 0x001f);
+        require(hud.line(8, 18, 48, 30, 0xffff, nullptr, 0),
+                "Real-backend screen-2D unclipped line failed");
+        require(hud.line(2, 12, 34, 42, 0x07ff, stroke_clip, 0),
+                "Real-backend screen-2D clipped line failed");
+        require(hud.line_list(open_poly, 2, stroke_clip, 0xffe0),
+                "Real-backend screen-2D open polyline failed");
+        require(hud.line_list(closed_poly, 4, stroke_clip, 0xf810),
+                "Real-backend screen-2D closed polyline failed");
+        require(hud.circle(32, 32, 12, 0x07e0, nullptr),
+                "Real-backend screen-2D unclipped circle failed");
+        require(hud.circle(54, 32, 10, 0xf800, stroke_clip),
+                "Real-backend screen-2D clipped circle failed");
+        // Degenerate / off-clip strokes must decline identically in all modes.
+        const int32_t tight_clip[4]{20, 20, 26, 26};
+        require(!hud.line(10, 19, 19, 10, 0xffff, tight_clip, 0) &&
+                    !hud.circle(23, 23, 20, 0xffff, tight_clip),
+                "Real-backend screen-2D accepted degenerate clipped stroke");
+        hud.image(&tex, 58, 58, 0, nullptr);
+        require(hud.finish(), "Real-backend screen-2D HUD finish failed");
+
+        std::vector<std::uint32_t> pixels;
+        int out_w{}, out_h{};
+        require(renderer->read_back(&pixels, &out_w, &out_h) && out_w == width && out_h == height,
+                "Real-backend screen-2D readback failed");
+        *out_stats = renderer->geometry_statistics();
+        zvid::set_render3d(nullptr);
+        return pixels;
+    };
+
+    cc::geometry::Statistics ref_stats{}, partial_stats{}, gpu_stats{};
+    const auto ref_pixels = render_all_families("cpu-reference", &ref_stats);
+    const auto partial_pixels = render_all_families("partial", &partial_stats);
+    const auto gpu_pixels = render_all_families("gpu", &gpu_stats);
+    unsigned differing = 0;
+    for (std::size_t i = 0; i < ref_pixels.size(); ++i) {
+        if (ref_pixels[i] != partial_pixels[i]) {
+            if (differing < 20)
+                std::fprintf(stderr, "Screen-2D mismatch (%zu,%zu): reference=%08x GPU=%08x\n",
+                             i % width, i / width, ref_pixels[i], partial_pixels[i]);
+            ++differing;
+        }
+    }
+    std::fprintf(stderr, "Screen-2D differing pixels: %u\n", differing);
+
+    // Exact pixel identity (zero tolerance) against CPU-reference across all 4 families.
+    require(partial_pixels == ref_pixels,
+            "Real-backend partial GPU screen-2D pixels differed from cpu-reference");
+    require(gpu_pixels == ref_pixels,
+            "Real-backend strict GPU screen-2D pixels differed from cpu-reference");
+
+    // The live radar uses a fractional horizontal scale and a three-times
+    // output density. A unit-scale fixture misses its feather-rounding boundary.
+    {
+        constexpr int canvas_width = 853, canvas_height = 480;
+        constexpr int output_width = 2560, output_height = 1440;
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> radar_window(
+            SDL_CreateWindow("GPU radar scale checks", output_width, output_height,
+                             SDL_WINDOW_HIDDEN |
+                                 (backend == sdlfe::RendererBackend::core_critical_wsi
+                                      ? SDL_WINDOW_VULKAN : 0)),
+            SDL_DestroyWindow);
+        require(radar_window != nullptr, SDL_GetError());
+        std::vector<std::uint16_t> radar_canvas(canvas_width * canvas_height);
+        const auto radar_frame = [&](const char *mode, const std::array<int, 3> &background) {
+            sdlfe::CoreCriticalAssets assets;
+            assets.geometry = mode;
+            auto renderer = make_check_renderer(radar_window.get(), backend, {}, assets);
+            renderer->set_viewport(0, 0, canvas_width, canvas_height);
+            renderer->begin_scene();
+            renderer->clear(true, background[0], background[1], background[2]);
+            renderer->end_scene();
+            sdlfe::GpuHud hud(*renderer, hud_options);
+            zrndr::target2d() = {reinterpret_cast<std::uint8_t *>(radar_canvas.data()),
+                                  canvas_width, canvas_height, canvas_width * 2, 6};
+            zrndr::layer_cover() = {};
+            hud.begin(radar_canvas.data(), canvas_width, canvas_height, canvas_width * 2,
+                      output_height);
+            require(hud.line(43, 103, 95, 84, 0xf800, nullptr, 0),
+                    "Fractionally scaled radar stroke was rejected");
+            require(hud.finish(), "Fractionally scaled radar HUD finish failed");
+            std::vector<std::uint32_t> pixels;
+            int actual_width{}, actual_height{};
+            require(renderer->read_back(&pixels, &actual_width, &actual_height) &&
+                        actual_width == output_width && actual_height == output_height,
+                    "Fractionally scaled radar readback extent changed");
+            return pixels;
+        };
+        for (const auto &background : {std::array<int, 3>{239, 112, 85},
+                                      std::array<int, 3>{255, 128, 96},
+                                      std::array<int, 3>{128, 100, 72}}) {
+            const auto reference = radar_frame("cpu-reference", background);
+            for (const char *mode : {"partial", "gpu"}) {
+                const auto actual = radar_frame(mode, background);
+                unsigned radar_differences = 0;
+                for (std::size_t i = 0; i < reference.size(); ++i) {
+                    if (actual[i] != reference[i]) {
+                        if (radar_differences < 20)
+                            std::fprintf(stderr,
+                                         "Radar %s mismatch (%zu,%zu): reference=%08x GPU=%08x\n",
+                                         mode, i % output_width, i / output_width,
+                                         reference[i], actual[i]);
+                        ++radar_differences;
+                    }
+                }
+                std::fprintf(stderr, "Radar %s background %d/%d/%d differing pixels: %u\n",
+                             mode, background[0], background[1], background[2], radar_differences);
+                require(actual == reference,
+                        "Fractionally scaled radar pixels differed from cpu-reference");
+            }
+        }
+    }
+
+    // Verify GPU stats, batching/splitting, zero CPU census in partial/gpu, and sharp count.
+    require(ref_stats.screen_2d.total_primitives == 0 &&
+                ref_stats.cpu_census.at(Reason::screen_2d_canvas_rectangle).draws == 2 &&
+                ref_stats.cpu_census.at(Reason::screen_2d_canvas_stroke).draws > 0 &&
+                ref_stats.cpu_census.at(Reason::screen_2d_hud_panel).draws == 2 &&
+                ref_stats.cpu_census.at(Reason::tint_quad).draws == 1 &&
+                ref_stats.sharp_cpu_canvas_draws == 2,
+            "Real-backend cpu-reference screen-2D census or sharp count mismatch");
+
+    for (const auto &stats : {partial_stats, gpu_stats}) {
+        require(stats.screen_2d.canvas_rectangles == 2 &&
+                    stats.screen_2d.canvas_strokes > 0 &&
+                    stats.screen_2d.hud_panels == 2 &&
+                    stats.screen_2d.tint_quads == 1 &&
+                    stats.screen_2d.fallbacks == 0 &&
+                    stats.screen_2d.batches >= 5 &&
+                    stats.cpu_draw_calls == 0 &&
+                    stats.cpu_census.total_draws == 0 &&
+                    stats.sharp_cpu_canvas_draws == 2,
+                "Real-backend GPU screen-2D statistics, batching or sharp separation mismatch");
+    }
+
+    // Real-backend capacity (buffer-full) and pipeline-unavailable hooks in partial vs strict gpu.
+    {
+        sdlfe::CoreCriticalAssets opts;
+        opts.geometry = "partial";
+        auto partial = make_check_renderer(window, backend, {}, opts);
+        partial->set_viewport(0, 0, width, height);
+        zvid::set_render3d(partial.get());
+        zvid::reset_producer_transport();
+        zvid::reset_tint_quad();
+        zvid::set_tint_depth(0.99f);
+        zvid::device_state() = {};
+        zvid::device_state().primitive = 6;
+        zvid::draw_state() = {};
+
+        partial->begin_scene();
+        partial->clear(true, 0, 0, 0);
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(*partial, 0);
+        const int32_t tint_rect[4]{0, 0, width, height};
+        zvid::set_tint_quad(0x07e0u, tint_rect, 0.5);
+        zvid::draw_tint_quad();
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(
+            *partial, cc::geometry::kMaxScreen2DPrimitivesPerScene);
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*partial, true);
+        zvid::set_tint_quad(0xf800u, tint_rect, 0.5);
+        zvid::draw_tint_quad();
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*partial, false);
+        partial->end_scene();
+        const auto stats = partial->geometry_statistics();
+        require(stats.screen_2d.fallbacks == 2 &&
+                    stats.screen_2d.tint_quads == 0 &&
+                    stats.cpu_census.at(Reason::tint_quad).draws == 2,
+                "Real-backend partial mode did not fall back and count buffer-full/pipeline-unavailable");
+        zvid::set_render3d(nullptr);
+    }
+    {
+        sdlfe::CoreCriticalAssets opts;
+        opts.geometry = "gpu";
+        auto strict = make_check_renderer(window, backend, {}, opts);
+        strict->set_viewport(0, 0, width, height);
+        strict->begin_scene();
+        strict->clear(true, 0, 0, 0);
+
+        cc::geometry::Screen2DRecord rect{};
+        rect.data0[2] = 16.f;
+        rect.data0[3] = 16.f;
+        rect.data1[1] = 1.f;
+        rect.diffuse = 0xff00ff00u;
+        rect.kind_flags = static_cast<std::uint32_t>(cc::geometry::Screen2DKind::rect);
+        platform::DrawState state{};
+        state.blend = true;
+        state.depth_always = true;
+        state.depth_write = false;
+
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(*strict, 0);
+        std::string cap_msg;
+        try {
+            (void)strict->submit_screen_2d(&rect, 1, state, Reason::screen_2d_canvas_rectangle,
+                                           {}, true);
+        } catch (const std::runtime_error &err) {
+            cap_msg = err.what();
+        }
+        require(cap_msg.find("screen-2d-canvas-rectangle") != std::string::npos &&
+                    cap_msg.find("buffer-full") != std::string::npos,
+                "Real-backend strict gpu mode did not fail visibly on buffer-full");
+
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(
+            *strict, cc::geometry::kMaxScreen2DPrimitivesPerScene);
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*strict, true);
+        std::string pipe_msg;
+        try {
+            (void)strict->submit_screen_2d(&rect, 1, state, Reason::tint_quad, {}, false);
+        } catch (const std::runtime_error &err) {
+            pipe_msg = err.what();
+        }
+        require(pipe_msg.find("tint-quad") != std::string::npos &&
+                    pipe_msg.find("pipeline-unavailable") != std::string::npos,
+                "Real-backend strict gpu mode did not fail visibly on pipeline-unavailable");
+
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*strict, false);
+        // Strict gpu still rejects the first 3D CPU draw family visibly.
+        platform::DrawState world_3d{};
+        std::string draw_3d_msg;
+        try {
+            quad(*strict, 4, 28, 0.5f, 0xffff0000u, world_3d);
+        } catch (const std::runtime_error &err) {
+            draw_3d_msg = err.what();
+        }
+        require(draw_3d_msg.find("Strict GPU geometry: CPU 3D draw") == 0,
+                "Real-backend strict gpu mode lost first 3D CPU draw rejection");
+        strict->end_scene();
+    }
+    std::printf("Real-backend GPU screen-2D pixel identity, batching, fallback and strict checks pass\n");
+}

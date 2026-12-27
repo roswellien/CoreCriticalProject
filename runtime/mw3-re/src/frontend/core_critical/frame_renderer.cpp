@@ -2380,6 +2380,12 @@ public:
     for (std::size_t index = 0; index < batch_count; ++index)
       emit_prepared(draw, context, cpu_diagnostic);
   }
+  void set_screen_2d_capacity_for_test(std::size_t max_records) {
+    screen_2d_capacity_ = max_records;
+  }
+  void set_screen_2d_pipeline_unavailable_for_test(bool unavailable) {
+    screen_2d_pipeline_unavailable_for_test_ = unavailable;
+  }
   void set_decal_picture_reader_for_test(testing::DecalPictureReader reader) {
     decal_picture_reader_ = std::move(reader);
   }
@@ -2558,6 +2564,19 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+      ::sdlfe::log::line(
+          ::sdlfe::log::Level::info,
+          "Geometry screen-2D GPU: batches=%llu primitives=%llu "
+          "(canvas-rectangle=%llu canvas-stroke=%llu hud-panel=%llu tint-quad=%llu) "
+          "fallbacks=%llu; sharp_cpu_canvas_draws=%llu\n",
+          (unsigned long long)geometry_statistics_.screen_2d.batches,
+          (unsigned long long)geometry_statistics_.screen_2d.total_primitives,
+          (unsigned long long)geometry_statistics_.screen_2d.canvas_rectangles,
+          (unsigned long long)geometry_statistics_.screen_2d.canvas_strokes,
+          (unsigned long long)geometry_statistics_.screen_2d.hud_panels,
+          (unsigned long long)geometry_statistics_.screen_2d.tint_quads,
+          (unsigned long long)geometry_statistics_.screen_2d.fallbacks,
+          (unsigned long long)geometry_statistics_.sharp_cpu_canvas_draws);
       const auto census = cpu_census_.snapshot();
       ::sdlfe::log::line(
           ::sdlfe::log::Level::info,
@@ -3089,6 +3108,260 @@ public:
         [this, before_zoom, bounds] { renderer_->capture_zoom_flare_depth(before_zoom, bounds); });
   }
 
+  bool supports_gpu_screen_2d() const noexcept override {
+    return geometry_mode_ == cc::geometry::Mode::partial ||
+           geometry_mode_ == cc::geometry::Mode::gpu;
+  }
+
+  cc::geometry::Screen2DSubmission submit_screen_2d(
+      const cc::geometry::Screen2DRecord *records, std::size_t count,
+      const DrawState &state, cc::geometry::CpuReason family,
+      const cc::geometry::Screen2DClip &clip = {}, bool hud_canvas = false) override {
+    if (!supports_gpu_screen_2d())
+      return cc::geometry::Screen2DSubmission::unsupported;
+    VisualFloatScope float_scope;
+    require_producer_live();
+    if (mission_targets_unusable_ || suppress_model_draws_)
+      return cc::geometry::Screen2DSubmission::submitted;
+    if (!records || count == 0)
+      return cc::geometry::Screen2DSubmission::submitted;
+    if (state.blend && state.unsupported_blend)
+      throw std::runtime_error(
+          "Unsupported MW3 alpha blend factor pair: SRCBLEND=" +
+          std::to_string(state.source_blend) + " DESTBLEND=" +
+          std::to_string(state.destination_blend));
+
+    const auto reject_or_fallback = [&](const char *detail) {
+      if (geometry_mode_ == cc::geometry::Mode::gpu) {
+        std::string message = "Strict GPU geometry: GPU 2D submission failed (reason=";
+        message += cc::geometry::cpu_reason_name(family);
+        message += ", detail=";
+        message += detail;
+        message += ")";
+        throw std::runtime_error(message);
+      }
+      ++geometry_statistics_.screen_2d.fallbacks;
+      return cc::geometry::Screen2DSubmission::fallback;
+    };
+
+    if (state.wireframe)
+      return reject_or_fallback("wireframe-unsupported");
+    if (state.texture >= 0)
+      return reject_or_fallback("textured-draw-unsupported");
+    if (screen_2d_pipeline_unavailable_for_test_ || !renderer_ ||
+        !renderer_->screen_2d_available())
+      return reject_or_fallback("pipeline-unavailable");
+
+    const auto first_kind = cc::geometry::screen_2d_kind(records[0]);
+    const std::uint32_t vertex_count =
+        cc::geometry::screen_2d_vertex_count(first_kind, records[0].segment_count);
+    if (vertex_count == 0u)
+      return reject_or_fallback("invalid-primitive");
+    if (first_kind == cc::geometry::Screen2DKind::stroke_circle) {
+      const std::uint32_t segments = records[0].segment_count;
+      if (count != 1 || segments < 16u || segments > 16384u || (segments % 4u) != 0u)
+        return reject_or_fallback("invalid-circle-segments");
+    } else {
+      for (std::size_t index = 1; index < count; ++index) {
+        if (cc::geometry::screen_2d_kind(records[index]) != first_kind)
+          return reject_or_fallback("mixed-primitive-batch");
+      }
+    }
+
+    validate_producer_view(producer_view_);
+    auto viewport = viewport_;
+    if (producer_view_.present && producer_view_.canvas_available) {
+      viewport = {producer_view_.canvas.x, producer_view_.canvas.y,
+                  producer_view_.canvas.width, producer_view_.canvas.height};
+    }
+    if (viewport[2] <= 0 || viewport[3] <= 0)
+      return reject_or_fallback("invalid-viewport");
+
+    const bool hud =
+        hud_canvas || state.sharp ||
+        (state.depth_always && !authenticated_deferred_world_draw());
+
+    ensure_extent();
+    if (!scene_.draws.empty() && scene_.hud != hud) {
+      flush();
+      ensure_extent();
+    }
+    scene_.hud = hud;
+
+    if (count > screen_2d_capacity_ ||
+        scene_.screen_2d_records.size() > screen_2d_capacity_ - count)
+      return reject_or_fallback("buffer-full");
+
+    const float vx = float(viewport[0]);
+    const float vy = float(viewport[1]);
+    const float scale_x = float(scene_.width) / float(viewport[2]);
+    const float scale_y = float(scene_.height) / float(viewport[3]);
+    const unsigned first_instance = unsigned(scene_.screen_2d_records.size());
+    // Bounded geometric growth avoids per-draw heap reallocations while
+    // respecting screen_2d_capacity_; recycle_scene retains capacity across frames.
+    const std::size_t needed_records = scene_.screen_2d_records.size() + count;
+    if (needed_records > scene_.screen_2d_records.capacity()) {
+      constexpr std::size_t kInitialScreen2DReserve = 512;
+      std::size_t next_capacity =
+          std::max(scene_.screen_2d_records.capacity() * 2, kInitialScreen2DReserve);
+      if (next_capacity < needed_records)
+        next_capacity = needed_records;
+      if (next_capacity > screen_2d_capacity_)
+        next_capacity = screen_2d_capacity_;
+      scene_.screen_2d_records.reserve(next_capacity);
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+      cc::geometry::Screen2DRecord transformed = records[index];
+      if (first_kind == cc::geometry::Screen2DKind::rect) {
+        transformed.data0[0] = (transformed.data0[0] - vx) * scale_x;
+        transformed.data0[1] = (transformed.data0[1] - vy) * scale_y;
+        transformed.data0[2] = (transformed.data0[2] - vx) * scale_x;
+        transformed.data0[3] = (transformed.data0[3] - vy) * scale_y;
+        if (transformed.data1[1] <= 0.f)
+          transformed.data1[1] = 1.f;
+      } else if (first_kind == cc::geometry::Screen2DKind::quad) {
+        transformed.data0[0] = (transformed.data0[0] - vx) * scale_x;
+        transformed.data0[1] = (transformed.data0[1] - vy) * scale_y;
+        transformed.data0[2] = (transformed.data0[2] - vx) * scale_x;
+        transformed.data0[3] = (transformed.data0[3] - vy) * scale_y;
+        transformed.data1[0] = (transformed.data1[0] - vx) * scale_x;
+        transformed.data1[1] = (transformed.data1[1] - vy) * scale_y;
+        transformed.data1[2] = (transformed.data1[2] - vx) * scale_x;
+        transformed.data1[3] = (transformed.data1[3] - vy) * scale_y;
+      } else if (first_kind == cc::geometry::Screen2DKind::stroke_segment) {
+        transformed.data2[1] = scale_x;
+        transformed.data2[2] = scale_y;
+      } else {
+        transformed.data2[1] = scale_x;
+        transformed.data2[2] = scale_y;
+      }
+      scene_.screen_2d_records.push_back(transformed);
+    }
+
+    vk::Draw draw{};
+    draw.producer_view = producer_view_;
+    draw.texture = -1;
+    draw.sampler = ((state.address_u == 3 ? 3U : 1U) << 4) |
+                   ((state.address_v == 3 ? 3U : 1U) << 8) | 3U;
+    if (!hud)
+      draw.sampler |= 0x10000U;
+    uint8_t source_factor = 5;
+    uint8_t destination_factor = 6;
+    if (state.multiply) {
+      source_factor = 1;
+      destination_factor = 3;
+    } else if (state.brighten) {
+      source_factor = 9;
+      destination_factor = 2;
+    } else if (state.subtract) {
+      source_factor = vk::kReverseSubtractBlend;
+      destination_factor = 2;
+    } else if (state.additive) {
+      source_factor = 2;
+      destination_factor = 2;
+    }
+    draw.key = {uint8_t(state.blend || state.multiply),
+                source_factor,
+                destination_factor,
+                1,
+                uint8_t(state.depth_always ? 8 : 7),
+                uint8_t(state.depth_write),
+                1,
+                0};
+    draw.push.target[0] = float(scene_.width);
+    draw.push.target[1] = float(scene_.height);
+    std::copy(fog_.begin(), fog_.end(), draw.push.fog);
+    // Preserve state.fog identically to append_draw: screen_2d.vert carries
+    // per-record specular alpha for d3d_scene.frag's vertex-fog mix.
+    draw.push.mode[0] = 2u | (state.fog ? 16u : 0u);
+    draw.push.mode[1] = 2u;
+    draw.push.mode[2] = 2u;
+
+    draw.scissor = producer_scissor(hud);
+    if (clip.active) {
+      const auto clip_left = static_cast<int32_t>(
+          std::lround((double(clip.left) - double(viewport[0])) *
+                      double(scene_.width) / double(viewport[2])));
+      const auto clip_top = static_cast<int32_t>(
+          std::lround((double(clip.top) - double(viewport[1])) *
+                      double(scene_.height) / double(viewport[3])));
+      const auto clip_right = static_cast<int32_t>(
+          std::lround((double(clip.right) - double(viewport[0])) *
+                      double(scene_.width) / double(viewport[2])));
+      const auto clip_bottom = static_cast<int32_t>(
+          std::lround((double(clip.bottom) - double(viewport[1])) *
+                      double(scene_.height) / double(viewport[3])));
+      const int32_t base_left = draw.scissor.offset.x;
+      const int32_t base_top = draw.scissor.offset.y;
+      const int32_t base_right = base_left + static_cast<int32_t>(draw.scissor.extent.width);
+      const int32_t base_bottom = base_top + static_cast<int32_t>(draw.scissor.extent.height);
+      const int32_t left = std::max(base_left, clip_left);
+      const int32_t top = std::max(base_top, clip_top);
+      const int32_t right = std::min(base_right, clip_right);
+      const int32_t bottom = std::min(base_bottom, clip_bottom);
+      draw.scissor = {{left, top},
+                      {uint32_t(std::max(0, right - left)),
+                       uint32_t(std::max(0, bottom - top))}};
+    }
+
+    draw.screen_2d = true;
+    draw.screen_2d_kind = first_kind;
+    draw.screen_2d_vertex_count = vertex_count;
+    draw.screen_2d_clip = {0.f, float(viewport[2]), 0.f, float(viewport[3])};
+    if (clip.active)
+      draw.screen_2d_clip = {float(clip.left), float(clip.right),
+                             float(clip.top), float(clip.bottom)};
+    draw.screen_2d_viewport = {vx, vy, float(viewport[2]), float(viewport[3])};
+    draw.first = first_instance;
+    draw.count = unsigned(count);
+
+    geometry_statistics_.screen_2d.total_primitives += count;
+    switch (family) {
+    case cc::geometry::CpuReason::screen_2d_canvas_rectangle:
+      geometry_statistics_.screen_2d.canvas_rectangles += count;
+      break;
+    case cc::geometry::CpuReason::screen_2d_canvas_stroke:
+      geometry_statistics_.screen_2d.canvas_strokes += count;
+      break;
+    case cc::geometry::CpuReason::screen_2d_hud_panel:
+      geometry_statistics_.screen_2d.hud_panels += count;
+      break;
+    case cc::geometry::CpuReason::tint_quad:
+      geometry_statistics_.screen_2d.tint_quads += count;
+      break;
+    default:
+      break;
+    }
+
+    if (!scene_.order.empty() && !scene_.order.back().clear) {
+      auto &previous = scene_.draws.back();
+      const bool can_coalesce =
+          previous.screen_2d &&
+          previous.screen_2d_kind == draw.screen_2d_kind &&
+          previous.screen_2d_vertex_count == draw.screen_2d_vertex_count &&
+          previous.screen_2d_clip == draw.screen_2d_clip &&
+          previous.screen_2d_viewport == draw.screen_2d_viewport &&
+          previous.screen_2d_kind != cc::geometry::Screen2DKind::stroke_circle &&
+          previous.first + previous.count == draw.first &&
+          previous.key.packed() == draw.key.packed() &&
+          std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0 &&
+          std::memcmp(&previous.scissor, &draw.scissor, sizeof(draw.scissor)) == 0 &&
+          ::platform::same_producer_view_bits(previous.producer_view, draw.producer_view);
+      if (can_coalesce) {
+        previous.count += draw.count;
+        observe_producer_draw(previous);
+        return cc::geometry::Screen2DSubmission::submitted;
+      }
+    }
+
+    const std::size_t draw_index = scene_.draws.size();
+    scene_.order.push_back({false, unsigned(draw_index)});
+    scene_.draws.push_back(std::move(draw));
+    observe_producer_draw(scene_.draws.back());
+    ++geometry_statistics_.screen_2d.batches;
+    return cc::geometry::Screen2DSubmission::submitted;
+  }
+
   void draw(Primitive primitive, const TLVertex *vertices, int count,
             const DrawState &state) override {
     require_producer_live();
@@ -3105,23 +3378,27 @@ public:
     // strict mode. Depth-always also occurs in 3D overlays, so it cannot
     // identify a HUD exemption. Suppressed native draws (replaced in
     // begin_model_draw) are excluded so replaced models are not double-counted.
-    if (count > 0 && !state.sharp &&
-        geometry_mode_ != cc::geometry::Mode::legacy) {
-      const auto reason = ::platform::classify_cpu_draw(primitive, state);
-      std::uint32_t name_id = state.cpu_diagnostic.name_id;
-      // Select the preinterned producer name when a higher-priority classifier
-      // overrode a model diagnostic or the scope requested the static sentinel.
-      // Preserve kNoNameId (0) for unnamed rejected models when reasons match.
-      if (state.cpu_diagnostic.reason != reason ||
-          name_id == cc::geometry::CpuCensus::kStaticNameId) {
-        name_id = cpu_static_names_[cc::geometry::cpu_reason_index(reason)]
-                                    [cpu_primitive_slot(primitive)];
+    if (count > 0 && geometry_mode_ != cc::geometry::Mode::legacy) {
+      if (state.sharp) {
+        if (state.texture >= 0)
+          ++geometry_statistics_.sharp_cpu_canvas_draws;
+      } else {
+        const auto reason = ::platform::classify_cpu_draw(primitive, state);
+        std::uint32_t name_id = state.cpu_diagnostic.name_id;
+        // Select the preinterned producer name when a higher-priority classifier
+        // overrode a model diagnostic or the scope requested the static sentinel.
+        // Preserve kNoNameId (0) for unnamed rejected models when reasons match.
+        if (state.cpu_diagnostic.reason != reason ||
+            name_id == cc::geometry::CpuCensus::kStaticNameId) {
+          name_id = cpu_static_names_[cc::geometry::cpu_reason_index(reason)]
+                                      [cpu_primitive_slot(primitive)];
+        }
+        ++geometry_statistics_.cpu_draw_calls;
+        cpu_census_.note_draw(reason, name_id);
+        if (geometry_mode_ == cc::geometry::Mode::gpu)
+          throw std::runtime_error(cc::geometry::strict_draw_error(
+              reason, cpu_census_.name_for(name_id)));
       }
-      ++geometry_statistics_.cpu_draw_calls;
-      cpu_census_.note_draw(reason, name_id);
-      if (geometry_mode_ == cc::geometry::Mode::gpu)
-        throw std::runtime_error(cc::geometry::strict_draw_error(
-            reason, cpu_census_.name_for(name_id)));
     }
     if (state.texture >= 0 &&
         std::size_t(state.texture) < textures_.size() &&
@@ -4074,7 +4351,7 @@ private:
     }
     if (!scene_.order.empty() && !scene_.order.back().clear) {
       auto &previous = scene_.draws.back();
-      if (!previous.model && previous.depth_only == draw.depth_only &&
+      if (!previous.model && !previous.screen_2d && previous.depth_only == draw.depth_only &&
           previous.native_sky == draw.native_sky &&
           ::platform::same_producer_view_bits(previous.producer_view, draw.producer_view) &&
           previous.texture == draw.texture &&
@@ -5555,6 +5832,8 @@ private:
   // How many stock terrain models drew the refined mesh, for the shutdown log.
   mutable uint64_t terrain_detail_models_{};
   cc::geometry::Statistics geometry_statistics_;
+  std::size_t screen_2d_capacity_{cc::geometry::kMaxScreen2DPrimitivesPerScene};
+  bool screen_2d_pipeline_unavailable_for_test_{false};
   struct NativeGeometry {
     std::weak_ptr<const cc::geometry::Resource> source;
     std::shared_ptr<const vk::ModelGeometry> geometry;
@@ -5962,6 +6241,22 @@ void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     typed->emit_prepared_for_test(draw, context, batch_count);
+}
+
+void testing::set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer,
+                                              std::size_t max_records) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_screen_2d_capacity_for_test(max_records);
+}
+
+void testing::set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &renderer,
+                                                          bool unavailable) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_screen_2d_pipeline_unavailable_for_test(unavailable);
 }
 
 std::size_t testing::pending_skin_retirements(VulkanFrameRenderer &renderer) {

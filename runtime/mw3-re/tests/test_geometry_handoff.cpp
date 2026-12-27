@@ -58,6 +58,19 @@ struct Renderer : platform::Render3D {
     cc::geometry::CpuCensus census;
     std::vector<std::pair<cc::geometry::CpuReason, std::string>> draw_log;
     platform::DrawState last_draw_state{};
+    struct Screen2DBatch {
+        std::vector<cc::geometry::Screen2DRecord> records;
+        platform::DrawState state;
+        cc::geometry::CpuReason family{cc::geometry::CpuReason::none};
+        cc::geometry::Screen2DClip clip{};
+        bool hud_canvas{};
+    };
+    std::vector<Screen2DBatch> screen_2d_batches;
+    std::vector<char> draw_order;
+    bool gpu_screen_2d = false;
+    bool screen_2d_fallback = false;
+    bool screen_2d_strict_fail = false;
+    std::uint64_t sharp_cpu_canvas_draws = 0;
     bool capture_model_context = false;
     platform::CpuDrawDiagnostic counted_model_diagnostic{};
     bool wants_model_context() const override { return capture_model_context; }
@@ -75,6 +88,25 @@ struct Renderer : platform::Render3D {
       return cc::geometry::Submission::submitted;
     }
     cc::geometry::Mode geometry_mode() const override { return mode; }
+    bool supports_gpu_screen_2d() const noexcept override { return gpu_screen_2d; }
+    cc::geometry::Screen2DSubmission submit_screen_2d(
+        const cc::geometry::Screen2DRecord *records, std::size_t count,
+        const platform::DrawState &state, cc::geometry::CpuReason family,
+        const cc::geometry::Screen2DClip &clip = {}, bool hud_canvas = false) override {
+        if (!gpu_screen_2d ||
+            (mode != cc::geometry::Mode::partial && mode != cc::geometry::Mode::gpu))
+            return cc::geometry::Screen2DSubmission::unsupported;
+        if (screen_2d_strict_fail && mode == cc::geometry::Mode::gpu)
+            throw std::runtime_error(
+                std::string("Strict GPU geometry: GPU 2D submission failed (reason=") +
+                cc::geometry::cpu_reason_name(family) + ", detail=pipeline-unavailable)");
+        if (screen_2d_fallback)
+            return cc::geometry::Screen2DSubmission::fallback;
+        draw_order.push_back('g');
+        screen_2d_batches.push_back(
+            {{records, records + count}, state, family, clip, hud_canvas});
+        return cc::geometry::Screen2DSubmission::submitted;
+    }
     cc::geometry::Submission submit_model_geometry(
         std::shared_ptr<const cc::geometry::Resource> source, const platform::ModelDrawContext &,
         const std::vector<cc::geometry::Material> &materials, const cc::geometry::Fog &) override {
@@ -110,8 +142,14 @@ struct Renderer : platform::Render3D {
     void draw(platform::Primitive primitive, const platform::TLVertex *, int count,
               const platform::DrawState &state) override {
         ++legacy_draws;
+        draw_order.push_back('d');
         last_draw_state = state;
-        if (count > 0 && !state.sharp && mode != cc::geometry::Mode::legacy) {
+        if (count > 0 && mode != cc::geometry::Mode::legacy) {
+            if (state.sharp) {
+                if (state.texture >= 0)
+                    ++sharp_cpu_canvas_draws;
+                return;
+            }
             const auto reason = platform::classify_cpu_draw(primitive, state);
             std::uint32_t name_id = state.cpu_diagnostic.name_id;
             if (state.cpu_diagnostic.reason != reason ||
@@ -121,6 +159,9 @@ struct Renderer : platform::Render3D {
             }
             census.note_draw(reason, name_id);
             draw_log.emplace_back(reason, std::string(census.name_for(name_id)));
+            if (mode == cc::geometry::Mode::gpu)
+                throw std::runtime_error(
+                    cc::geometry::strict_draw_error(reason, census.name_for(name_id)));
         }
     }
     void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
@@ -2348,6 +2389,162 @@ int main() try {
                 "Same-address re-registered node reused stale motion_source_revision");
 #endif
         std::cout << "Temporal appearance vs motion-source revision check passed\n";
+    }
+    // #598: GPU screen-2D handoff checks for screen-2d-hud-panel (transparent queue
+    // and opaque flat_quad), tint-quad, interleaved transparent order, partial
+    // fallback, strict failure, first-3D-family strict rejection, and sharp canvas count.
+    {
+        using Reason = cc::geometry::CpuReason;
+        using Kind = cc::geometry::Screen2DKind;
+        const auto run_hud_panel_and_tint = [&](cc::geometry::Mode mode, bool gpu_2d,
+                                                bool fallback, bool strict_fail) {
+            FarState guard;
+            Renderer recorder;
+            recorder.mode = mode;
+            recorder.gpu_screen_2d = gpu_2d;
+            recorder.screen_2d_fallback = fallback;
+            recorder.screen_2d_strict_fail = strict_fail;
+            zvid::set_render3d(&recorder);
+            zvid::reset_producer_transport();
+            zvid::reset_tint_quad();
+            zvid::set_tint_depth(0.99f);
+            zvid::device_state().primitive = 6;
+
+            // Queue one translucent HUD panel quad (sz=0.5), one textured transparent
+            // quad (sz=0.25, farther), and a second HUD panel quad (sz=0.75, nearer).
+            zvid::TLVertex *tl = zvid::draw_buffers().tl;
+            auto set_panel_verts = [&](float x0, float y0, float x1, float y1, float z) {
+                tl[0].sx = x0; tl[0].sy = y0; tl[0].sz = z;
+                tl[1].sx = x1; tl[1].sy = y0; tl[1].sz = z;
+                tl[2].sx = x1; tl[2].sy = y1; tl[2].sz = z;
+                tl[3].sx = x0; tl[3].sy = y1; tl[3].sz = z;
+            };
+            {
+                const zvid::CpuDrawDiagnosticScope scope({Reason::screen_2d_hud_panel});
+                set_panel_verts(10.f, 20.f, 110.f, 80.f, 0.5f);
+                zvid::draw_flat(0x07e0u, 128, 4, 0, 0);
+            }
+            if (mode != cc::geometry::Mode::gpu) {
+                zvid::D3DTexture tex{};
+                tex.handle = 7;
+                tex.type = 4;
+                set_panel_verts(0.f, 0.f, 50.f, 50.f, 0.25f);
+                zvid::draw_textured_white(4, &tex, 0, 0.5f, 0);
+            }
+            {
+                const zvid::CpuDrawDiagnosticScope scope({Reason::screen_2d_hud_panel});
+                set_panel_verts(20.f, 30.f, 120.f, 90.f, 0.75f);
+                zvid::draw_flat(0xf800u, 192, 4, 0, 0);
+            }
+            const auto queued_before_flush = zvid::transparent_queue().count;
+            zvid::flush_transparent();
+            require(zvid::transparent_queue().count == 0 && queued_before_flush >= 2,
+                    "Transparent queue guest state was not preserved across GPU 2D flush");
+
+            // Tint quad: preserves guest pending/state writes and routes to GPU 2D rect.
+            const int32_t tint_rect[4]{0, 0, 640, 480};
+            zvid::set_tint_quad(0x001fu, tint_rect, 0.5);
+            zvid::draw_tint_quad();
+            require(zvid::device_state().alpha_blend == 0 && zvid::device_state().z_write == 1,
+                    "draw_tint_quad did not restore guest DeviceState");
+            return recorder;
+        };
+
+        // Legacy and cpu-reference stay on CPU TL path.
+        for (const auto mode : {cc::geometry::Mode::legacy, cc::geometry::Mode::cpu_reference}) {
+            const auto rec = run_hud_panel_and_tint(mode, true, false, false);
+            require(rec.screen_2d_batches.empty() && rec.legacy_draws == 4,
+                    "Legacy or cpu-reference routed HUD panel or tint quad to GPU 2D");
+            if (mode == cc::geometry::Mode::cpu_reference) {
+                const auto snap = rec.census.snapshot();
+                require(snap.reasons[cc::geometry::cpu_reason_index(Reason::screen_2d_hud_panel)].draws == 2 &&
+                            snap.reasons[cc::geometry::cpu_reason_index(Reason::tint_quad)].draws == 1,
+                        "cpu-reference lost screen-2d-hud-panel or tint-quad CPU census counts");
+            }
+        }
+
+        // Partial mode routes HUD panels + tint quad to GPU 2D while preserving
+        // exact transparent depth sort order against the interleaved textured quad.
+        {
+            const auto rec = run_hud_panel_and_tint(cc::geometry::Mode::partial, true, false, false);
+            const std::vector<char> expected_order{'d', 'g', 'g', 'g'};
+            require(rec.draw_order == expected_order,
+                    "Partial mode broke depth-sorted order between textured transparent poly and GPU 2D panels");
+            require(rec.screen_2d_batches.size() == 3 && rec.legacy_draws == 1,
+                    "Partial mode did not offload HUD panels and tint quad to GPU 2D");
+            require(rec.screen_2d_batches[0].family == Reason::screen_2d_hud_panel &&
+                        cc::geometry::screen_2d_kind(rec.screen_2d_batches[0].records[0]) == Kind::quad &&
+                        rec.screen_2d_batches[0].records[0].data2[0] == 0.5f &&
+                        rec.screen_2d_batches[1].family == Reason::screen_2d_hud_panel &&
+                        rec.screen_2d_batches[1].records[0].data2[0] == 0.75f &&
+                        rec.screen_2d_batches[2].family == Reason::tint_quad &&
+                        cc::geometry::screen_2d_kind(rec.screen_2d_batches[2].records[0]) == Kind::rect &&
+                        rec.screen_2d_batches[2].records[0].data0[2] == 640.f &&
+                        rec.screen_2d_batches[2].records[0].data0[3] == 480.f &&
+                        rec.screen_2d_batches[2].records[0].data1[0] == 0.99f &&
+                        rec.screen_2d_batches[2].records[0].specular == 0xff000000u,
+                    "GPU 2D HUD panel or tint quad record payload mismatch");
+            const auto snap = rec.census.snapshot();
+            require(snap.reasons[cc::geometry::cpu_reason_index(Reason::screen_2d_hud_panel)].draws == 0 &&
+                        snap.reasons[cc::geometry::cpu_reason_index(Reason::tint_quad)].draws == 0,
+                    "Successful GPU 2D submissions were wrongly counted in CPU census");
+        }
+
+        // Strict gpu mode admits HUD panels and tint quad with zero CPU census,
+        // counts textured state.sharp canvas draws separately, and still rejects
+        // the first 3D CPU draw family visibly.
+        {
+            const auto rec = run_hud_panel_and_tint(cc::geometry::Mode::gpu, true, false, false);
+            require(rec.screen_2d_batches.size() == 3 && rec.legacy_draws == 0 &&
+                        rec.census.snapshot().total_draws == 0,
+                    "Strict gpu mode did not admit GPU 2D HUD panels and tint quad cleanly");
+        }
+        {
+            Renderer strict_rec;
+            strict_rec.mode = cc::geometry::Mode::gpu;
+            strict_rec.gpu_screen_2d = true;
+            platform::TLVertex quad[4]{};
+            platform::DrawState sharp_state{};
+            sharp_state.sharp = true;
+            sharp_state.texture = 3;
+            strict_rec.draw(platform::Primitive::kFan, quad, 4, sharp_state);
+            require(strict_rec.sharp_cpu_canvas_draws == 1 &&
+                        strict_rec.census.snapshot().total_draws == 0,
+                    "Textured sharp CPU canvas draw was not counted separately from CPU census");
+            platform::DrawState world_3d{};
+            world_3d.sharp = false;
+            world_3d.cpu_diagnostic = {Reason::particle_sprite};
+            bool rejected_3d = false;
+            try {
+                strict_rec.draw(platform::Primitive::kFan, quad, 4, world_3d);
+            } catch (const std::runtime_error &err) {
+                rejected_3d = std::string_view(err.what()).find("particle-sprite") !=
+                              std::string_view::npos;
+            }
+            require(rejected_3d, "Strict gpu mode failed to reject first 3D CPU family");
+        }
+
+        // Partial fallback counts HUD panels and tint quad in CPU census; strict gpu
+        // throws visibly on unavailable pipeline.
+        {
+            const auto rec = run_hud_panel_and_tint(cc::geometry::Mode::partial, true, true, false);
+            const auto snap = rec.census.snapshot();
+            require(rec.screen_2d_batches.empty() &&
+                        snap.reasons[cc::geometry::cpu_reason_index(Reason::screen_2d_hud_panel)].draws == 2 &&
+                        snap.reasons[cc::geometry::cpu_reason_index(Reason::tint_quad)].draws == 1,
+                    "Partial GPU 2D fallback did not count HUD panels and tint quad in CPU census");
+        }
+        {
+            bool strict_threw = false;
+            try {
+                (void)run_hud_panel_and_tint(cc::geometry::Mode::gpu, true, false, true);
+            } catch (const std::runtime_error &err) {
+                strict_threw = std::string_view(err.what()).find("screen-2d-hud-panel") !=
+                               std::string_view::npos;
+            }
+            require(strict_threw, "Strict gpu mode did not fail visibly on unavailable GPU 2D pipeline");
+        }
+        std::cout << "Screen-2D GPU handoff check passed\n";
     }
     return 0;
 } catch (const std::exception &error) {
