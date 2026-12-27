@@ -1,6 +1,6 @@
 #include "prepared_models.hpp"
 #include "renderer/geometry/reference.hpp"
-#include "../../../tests/command_capture.h"
+#include "command_capture.h"
 
 std::array<float, 3> reference_haze_color(const mw34::sun::Settings &settings,
                                          const std::array<float, 3> &view) {

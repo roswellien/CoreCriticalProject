@@ -1055,7 +1055,7 @@ void clear_fan(const float* xyz, int32_t count) {
   platform::DrawState s;
   s.blend = true, s.depth_write = true, s.flat = true;
   auto* receiver = g_render;
-  if (receiver->geometry_mode() != cc::geometry::Mode::legacy)
+  if (receiver && receiver->geometry_mode() != cc::geometry::Mode::legacy)
     s.cpu_diagnostic = {cc::geometry::CpuReason::clear_fan};
   dispatch_immediate(receiver, s, [&] {
     dispatch_bound_primitive(receiver, g_state.primitive, v, count, s);

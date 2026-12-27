@@ -111,7 +111,7 @@ target_sources(mw3scene_binding_slot_checks PRIVATE ${MW3_CC_SHADER_HEADERS})
 target_compile_definitions(mw3ccvulkan_checks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(mw3platform_nonwin_check PRIVATE SDL3::SDL3)
 target_link_libraries(mw3ccvulkan_checks PRIVATE mw3sdl mw3platform_nonwin_check mw3scene_binding_slot_checks)
-target_include_directories(mw3ccvulkan_checks PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(mw3ccvulkan_checks PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}/tests")
 set(MW3_FIDELITYFX_SDK_DIR "" CACHE PATH
   "Kits/FidelityFX folder of a local FidelityFX SDK; enables mw3ccvulkan_checks --fsr-probe")
 if(MW3_FIDELITYFX_SDK_DIR)

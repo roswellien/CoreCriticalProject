@@ -2601,7 +2601,7 @@ public:
           top += std::to_string(item.models);
           top += "m";
         }
-        // These are distinct one-off families, not repeated runtime messages.
+        // Destructor only, once per renderer lifetime.
         // MW3_LOG's per-call-site limiter would drop rows after the tenth.
         ::sdlfe::log::line(
             ::sdlfe::log::Level::info,
