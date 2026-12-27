@@ -56,6 +56,18 @@ rekit::SourceRules contract_rules() {
   return r;
 }
 
+// The files MechWarrior 3 is downloaded as (Redump's zip and its data track, the common ISO-version zip and its .iso),
+// for the look in Downloads (rekit::download_candidates): a name or a size fits.
+rekit::SearchHints download_hints() {
+  rekit::SearchHints h;
+  h.known_files = {{"MechWarrior 3 (USA).zip", 624970304},
+                   {"MechWarrior 3 (USA) (Track 1).bin", 626325840},
+                   {"MechWarrior-3_Win_EN_ISO-Version.zip", 483852345},
+                   {"Mechwarrior 3.iso", 545073152},
+                   {"MechWarrior 3.zip", 0}};
+  return h;
+}
+
 src::Found ours(rekit::Found k) {
   k.game = k.game == kId ? "mw3" : k.game == kPmId ? "pm" : k.game;
   return src::from_kit(k);
@@ -176,13 +188,18 @@ rekit::sdl::Game mw3_recipe(const RecipePlaces& at) {
   rekit::sdl::Game g;
   g.id = kId, g.title = "MechWarrior 3", g.folder_key = "mw3", g.folder_name = "MechWarrior 3", g.program = "Mech3.exe";
   g.rules = contract_rules();
-  // As FIND THE GAME: an installed copy (mw3.cfg's, the start's places, the installer's), else a disc in a drive.
-  g.search = [cfg_install, more] {
+  // As FIND THE GAME: an installed copy (mw3.cfg's, the start's places, the installer's), else a disc in a drive, else
+  // a download of it (this search skips the kit's own look in Downloads, BT-103).
+  g.search = [cfg_install, more, rules = g.rules] {
     bool searched = false;
     const std::string found = find_install(cfg_install, more, false, &searched);
     if (!found.empty()) return found;
     const std::vector<mech3::setup::DiscSource> discs = mech3::setup::find_discs();
-    return discs.empty() ? std::string() : discs.front().path;
+    if (!discs.empty()) return discs.front().path;
+    return rekit::find_download(download_hints(), [&](const std::string& p) {
+      const rekit::Found f = rekit::find_source(p, rules);
+      return f.kind != rekit::Found::kNothing && f.game == kId;
+    });
   };
   g.describe = [](const rekit::Found& k) {
     pm_seen = false;

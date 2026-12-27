@@ -123,7 +123,8 @@ void destroy_flare_sky_targets() {
 
 void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> &sky_draws,
                            std::uint64_t generation, const std::vector<VkDescriptorSet> &materials,
-                           const std::vector<VkDescriptorSet> &normals, VkDescriptorSet sun_set) {
+                           const std::vector<VkDescriptorSet> &normals, VkDescriptorSet sun_set,
+                           bool readback_out) {
   // Use the live packet's vertices and material bindings so cutouts and depth
   // match, without submitting another scene or preparing any lighting state.
   const unsigned target_index = reduced_world_active ? 1 : 0;
@@ -195,6 +196,13 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
   f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
   for (const auto &sky_draw : sky_draws) {
     const auto &draw = scene.draws[sky_draw.index];
+    // Only re-set the viewport under jitter, so the default command stream
+    // stays exactly as it is on develop.
+    if (bridge_config.temporal_jitter) {
+      const auto jitter = temporal_jitter_for_draw(scene, draw, readback_out);
+      const VkViewport sky_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
+      f.vkCmdSetViewport(cmd, 0, 1, &sky_viewport);
+    }
     const auto layout = sky_draw.lit ? modelLayout : pipelineLayout;
     const auto scissor = scaled(draw.scissor);
     f.vkCmdSetScissor(cmd, 0, 1, &scissor);

@@ -69,6 +69,7 @@ class SdlWindow : public platform::Window {
   // A play run's --window WxH: this run's frame follows the launcher's resolution.
   void set_launch_size(int width, int height) { launch_w_ = width, launch_h_ = height; }
   bool launch_size(int* width, int* height) override;
+  bool requires_drawable_size() const override { return true; }
   bool drawable_size(int* width, int* height) const override;
   bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
                                  int* drawable_w, int* drawable_h) const override;
@@ -190,10 +191,15 @@ class SdlScreen2D : public platform::Screen2D {
 // adds its time, so a run's timing is the same however fast it draws.
 class SdlClock : public platform::Clock {
  public:
-  SdlClock() : start_(SDL_GetTicks()) {}
+  SdlClock() : start_(SDL_GetTicks()), start_ns_(SDL_GetTicksNS()) {}
   uint32_t ticks_ms() override {
     if (frame_ms) return static_cast<uint32_t>(frames_ * frame_ms + slept_);
     return static_cast<uint32_t>(SDL_GetTicks() - start_);
+  }
+  // The performance counter's time (SDL_GetTicksNS); with `frame_ms` the stepped clock's, exactly.
+  uint64_t ticks_ns() override {
+    if (frame_ms) return (frames_ * frame_ms + slept_) * 1000000u;
+    return SDL_GetTicksNS() - start_ns_;
   }
   void sleep(uint32_t ms) override {
     if (frame_ms) slept_ += ms;
@@ -212,7 +218,7 @@ class SdlClock : public platform::Clock {
   bool paced = false;
 
  private:
-  Uint64 start_;
+  Uint64 start_, start_ns_;
   uint64_t frames_ = 0, slept_ = 0;
 };
 

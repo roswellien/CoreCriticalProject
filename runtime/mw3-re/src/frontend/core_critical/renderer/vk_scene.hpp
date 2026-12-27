@@ -24,6 +24,14 @@
 #define VK_NO_PROTOTYPES
 #include "buffer_reserve.hpp"
 #include "camera_history.hpp"
+#include "drawn_camera_frame.hpp"
+#include "temporal_dump.hpp"
+#include "temporal_inputs.hpp"
+#include "temporal_model_history.hpp"
+#include "temporal_mask_frag.h"
+#include "temporal_model_vert.h"
+#include "temporal_object_mask_frag.h"
+#include "temporal_motion_comp.h"
 #include "d3d_scene_frag.h"
 #include "soft_scene_frag.h"
 #include "d3d_scene_vert.h"
@@ -46,6 +54,9 @@
 #include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "canopy_film_comp.h"
+#include "canopy_sim_comp.h"
+#include "canopy_render_comp.h"
 #include "test_gpu_hang_comp.h"
 #include "prepared_skinning_check_comp.h"
 #include "menu_ripple_frag.h"
@@ -208,6 +219,9 @@ struct ModelInstance {
   std::shared_ptr<const cc::geometry::Resource> source;
   std::array<float, 4> geometry_fog0{}, geometry_fog1{};
   float geometry_near{};
+  // Ours (#1199): development-only stable identity for FidelityFX P3a moving
+  // GPU model motion. Null when MW34_TEMPORAL_INPUTS is off.
+  std::shared_ptr<const mw34::temporal::ModelObjectKey> temporal_identity{};
 };
 // The view a GPU model draw was recorded with, as the camera-to-world rows a
 // TL draw carries in Tl::camera_world. Haze and sky shading take the eye
@@ -276,7 +290,9 @@ struct Draw {
   std::shared_ptr<const std::vector<std::array<float, 4>>> raw_fog{};
   unsigned char sky{};
   std::shared_ptr<const mw34::sun::Tl> sky_view{};
-  std::shared_ptr<const mw34::temporal::Snapshot> camera_view{};
+  // Reuse the retired camera-snapshot slot for dump-only attribution. Leaving
+  // it null otherwise preserves Draw/Scene sizes and off-path staging boundaries.
+  std::shared_ptr<mw34::temporal::TemporalDrawDiag> temporal_diag{};
   unsigned detail_role{};
   bool native_sky{};
   std::uint64_t shadow_source{};
@@ -301,6 +317,9 @@ struct Draw {
   // just before this draw, so its shader can show the world bent through the
   // water on the glass.
   bool scene_color{};
+  // Ours (#1148): bind the GPU-simulated canopy water field texture at set 0
+  // binding 0 instead of a CPU-uploaded texture slot.
+  bool canopy_glass{};
   // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
   // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
   // wetness, puddles and rain clock it draws with.
@@ -312,6 +331,8 @@ struct Draw {
   // The effects reflection pass: replays eligible effects into effectsColor
   // and adds their reflections over the wet surfaces.
   bool effects_color{};
+  // Ours (#107): positively identified static native terrain/scenery.
+  bool static_scenery{};
   std::array<float, 12> wet_camera{};
   std::array<float, 4> wet_state{};
 };
@@ -346,6 +367,8 @@ struct Scene {
   float world_rain_clock{};
   // The lightning's light: flash (0 none), azimuth and elevation in degrees.
   std::array<float, 3> lightning{};
+  // Ours (#1148): immutable cockpit canopy droplet update for GPU compute.
+  mw34::world_rain::CanopySceneUpdate canopy_update{};
   // Private authored-fixture capture. Mode 1 packs the actual fragment UV in
   // four raw bytes; production guest color remains the ordinary RGB565 copy.
   unsigned pom_diagnostic_mode{};
@@ -441,6 +464,12 @@ public:
           "Vulkan surface creation and destruction must have one owner");
     if (surface_source.create && surface_source.extensions.empty())
       throw std::runtime_error("Vulkan surface requires instance extensions");
+    if (bridge_config.temporal_jitter && !bridge_config.temporal_inputs)
+      throw std::runtime_error(
+          "MW34_TEMPORAL_JITTER requires MW34_TEMPORAL_INPUTS");
+    if (!bridge_config.temporal_dump_frames.empty() && !bridge_config.temporal_inputs)
+      throw std::runtime_error(
+          "MW34_TEMPORAL_DUMP requires MW34_TEMPORAL_INPUTS");
     if ((quality.samples_x != 1 && quality.samples_x != 2) ||
         (quality.samples_y != 1 && quality.samples_y != 2) ||
         (quality.samples_x == 1 && quality.samples_y != 1) ||
@@ -471,20 +500,84 @@ public:
     return swapchain && swapchain_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
   }
   mw34::temporal::History camera_history;
-  void invalidate_camera_history(mw34::temporal::Reset reason) {
-    if (bridge_config.temporal_inputs)
-      camera_history.invalidate(reason);
+  mw34::temporal::ModelHistory model_history;
+  bool temporal_world_written_{};
+  void discard_drawn_camera_frame() {
+    camera_history.discard();
+    model_history.clear();
+    reset_temporal_jitter();
+    temporal_world_open_ = false;
+    temporal_frame_poisoned_ = false;
+    temporal_world_written_ = false;
+    temporal_depth_captured_this_frame_ = false;
+    temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_object_registry();
+    reset_temporal_frame_diagnostics();
   }
-  void complete_camera_history(std::uint64_t frame, unsigned target,
+  auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
+  void (*temporal_dispatch_probe_for_test)(){};
+#ifndef MW3_PACKAGE_BUILD
+  struct CommandDispatchTableForTest {
+    PFN_vkBeginCommandBuffer *begin_command_buffer{};
+    PFN_vkEndCommandBuffer *end_command_buffer{};
+    PFN_vkCmdBeginRenderPass *cmd_begin_render_pass{};
+    PFN_vkCmdEndRenderPass *cmd_end_render_pass{};
+    PFN_vkCmdSetViewport *cmd_set_viewport{};
+    PFN_vkCmdSetScissor *cmd_set_scissor{};
+    PFN_vkCmdBindPipeline *cmd_bind_pipeline{};
+    PFN_vkCmdClearAttachments *cmd_clear_attachments{};
+    PFN_vkCmdDraw *cmd_draw{};
+    PFN_vkCmdDispatch *cmd_dispatch{};
+    PFN_vkCmdPipelineBarrier *cmd_pipeline_barrier{};
+    PFN_vkCmdCopyImageToBuffer *cmd_copy_image_to_buffer{};
+    PFN_vkCmdCopyBufferToImage *cmd_copy_buffer_to_image{};
+    PFN_vkCmdClearColorImage *cmd_clear_color_image{};
+    PFN_vkQueueSubmit *queue_submit{};
+  };
+  CommandDispatchTableForTest command_dispatch_for_test() noexcept {
+    return {
+        &f.vkBeginCommandBuffer,     &f.vkEndCommandBuffer,
+        &f.vkCmdBeginRenderPass,     &f.vkCmdEndRenderPass,
+        &f.vkCmdSetViewport,         &f.vkCmdSetScissor,
+        &f.vkCmdBindPipeline,        &f.vkCmdClearAttachments,
+        &f.vkCmdDraw,                &f.vkCmdDispatch,
+        &f.vkCmdPipelineBarrier,     &f.vkCmdCopyImageToBuffer,
+        &f.vkCmdCopyBufferToImage,   &f.vkCmdClearColorImage,
+        &f.vkQueueSubmit,
+    };
+  }
+#endif
+  void invalidate_camera_history(mw34::temporal::Reset reason) {
+    if (bridge_config.temporal_inputs) {
+      camera_history.invalidate(reason);
+      model_history.clear();
+      reset_temporal_object_registry();
+      reset_temporal_jitter();
+      if (reason == mw34::temporal::Reset::transition) {
+        temporal_frame_poisoned_ = false;
+        temporal_world_written_ = false;
+        temporal_depth_captured_this_frame_ = false;
+        temporal_mask_initialized_this_frame_ = false;
+        reset_temporal_frame_diagnostics();
+      }
+    }
+  }
+  void complete_camera_history(std::uint64_t frame, std::uintptr_t target,
                                const char *admission = "none") {
     if (!bridge_config.temporal_inputs)
       return;
     camera_history.complete(frame, target);
+    log_camera_history(frame, admission);
+  }
+  void log_camera_history(std::uint64_t frame, const char *admission) {
     unsigned valid = 0, mode_mask = 0;
     for (const auto &[view, pair] : camera_history.pairs()) {
       valid += pair.valid();
-      if (pair.current && pair.current->mode < 32)
-        mode_mask |= 1U << pair.current->mode;
+      if (pair.current) {
+        const unsigned camera_mode = pair.current->mode & 0xffffU;
+        if (camera_mode < 32)
+          mode_mask |= 1U << camera_mode;
+      }
     }
     MW3_LOG(I,
                  "Camera history frame=%llu views=%zu pairs=%u mode_mask=%x "
@@ -493,6 +586,111 @@ public:
                  valid, mode_mask,
                  mw34::temporal::name(camera_history.last_reset()), admission,
                  camera_history.disagreement());
+    // The line above is repeat-limited, so a reset or a zoom view appearing
+    // mid-mission may not show. Report every change of state, unthrottled, so
+    // a live run shows where history broke and where it recovered.
+    const CameraHistoryLogState state{camera_history.pairs().size(), valid,
+                                      camera_history.last_reset()};
+    if (state != last_camera_history_log_) {
+      ::sdlfe::log::line(::sdlfe::log::Level::info,
+                         "Camera history change frame=%llu views=%zu pairs=%u reset=%s\n",
+                         (unsigned long long)frame, state.views, state.valid_pairs,
+                         mw34::temporal::name(state.reset));
+      last_camera_history_log_ = state;
+    }
+  }
+  struct CameraHistoryLogState {
+    std::size_t views{};
+    unsigned valid_pairs{};
+    mw34::temporal::Reset reset{mw34::temporal::Reset::first};
+    bool operator==(const CameraHistoryLogState &) const = default;
+  };
+  CameraHistoryLogState last_camera_history_log_{};
+  struct TemporalJitterLogState {
+    bool observed{false};
+    bool enabled{false};
+    std::uint32_t phase_count{0};
+    bool operator==(const TemporalJitterLogState &) const = default;
+  };
+  TemporalJitterLogState last_temporal_jitter_log_{};
+  void log_temporal_jitter_state(std::uint64_t frame) {
+    const bool jitter_on = bridge_config.temporal_jitter;
+    std::uint32_t phase_count = 0;
+    if (jitter_on) {
+      const auto internal = internal_world_extent();
+      const auto output = output_world_extent();
+      phase_count = mw34::temporal::jitter_phase_count(internal.width, output.width);
+    }
+    const TemporalJitterLogState state{true, jitter_on, phase_count};
+    if (state != last_temporal_jitter_log_) {
+      ::sdlfe::log::line(
+          ::sdlfe::log::Level::info,
+          "Temporal jitter state frame=%llu enabled=%s phase_count=%u\n",
+          (unsigned long long)frame, jitter_on ? "on" : "off", phase_count);
+      last_temporal_jitter_log_ = state;
+    }
+  }
+  void complete_drawn_camera_frame(const mw34::temporal::DrawnFrame::Packet& packet) {
+    if (!bridge_config.temporal_inputs) return;
+    // World rendering can still own the swapped reduced attachments at this
+    // boundary. History describes the output identity regardless of that phase.
+    const auto target = (std::uintptr_t)(reduced_world_active ? worldColor.image : colorImage.image);
+    const auto attachment = (std::uintptr_t)(reduced_world_active ? worldDepth.image : depthImage.image);
+    const auto samples = sample_grid();
+    // rw/rh include SSAA samples; output pixels are the resolved extent.
+    const unsigned output_width = (reduced_world_active ? alternate_width : rw) / samples.x;
+    const unsigned output_height = (reduced_world_active ? alternate_height : rh) / samples.y;
+    unsigned internal_width = rw;
+    unsigned internal_height = rh;
+    if (worldColor.image && !reduced_world_active) {
+      internal_width = alternate_width;
+      internal_height = alternate_height;
+    }
+    const auto applied_jitter = current_applied_temporal_jitter();
+    // Dispatch and diagnostic IO can fail after pair construction. Keep the
+    // drawn-frame clock transactional with the producer, which commits on return.
+    auto saved_history = camera_history;
+    const auto saved_log = last_camera_history_log_;
+    const auto saved_jitter_log = last_temporal_jitter_log_;
+    try {
+      if (temporal_frame_poisoned_) {
+        invalidate_camera_history(mw34::temporal::Reset::external_write);
+      }
+      mw34::temporal::observe_packet(camera_history, packet, target, attachment,
+          {width, height, output_width, output_height, internal_width, internal_height},
+          applied_jitter);
+      // One completion after the whole blended draw, independent of scene,
+      // packet and local-light batching. No native memory is read here.
+      camera_history.complete(packet.frame, target);
+      if (temporal_dispatch_probe_for_test) temporal_dispatch_probe_for_test();
+      dispatch_temporal_motion();
+      dump_temporal_frame_if_requested(packet.frame);
+      log_camera_history(packet.frame, "drawn-frame");
+      log_temporal_jitter_state(packet.frame);
+    } catch (...) {
+      camera_history = std::move(saved_history);
+      last_camera_history_log_ = saved_log;
+      last_temporal_jitter_log_ = saved_jitter_log;
+      throw;
+    }
+    advance_temporal_jitter_after_frame();
+    {
+      std::array<bool, 2> view_has_current{false, false};
+      if (temporal_depth_captured_this_frame_ && !temporal_frame_poisoned_) {
+        for (const auto &[view, pair] : camera_history.pairs()) {
+          if (view.role < 2u && pair.current && pair.current->frame == packet.frame)
+            view_has_current[view.role] = true;
+        }
+      }
+      model_history.commit(packet.frame, view_has_current);
+    }
+    temporal_world_open_ = false;
+    temporal_frame_poisoned_ = false;
+    temporal_world_written_ = false;
+    temporal_depth_captured_this_frame_ = false;
+    temporal_mask_initialized_this_frame_ = false;
+    reset_temporal_object_registry();
+    reset_temporal_frame_diagnostics();
   }
   std::uint64_t scenes{}, draws{}, uploads{}, submitted_draws{},
       combined_draws{};
@@ -1550,9 +1748,22 @@ public:
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
   enum class WorldPromotionReason { world_phase, other };
-  void begin_gameplay_world() {
+  void begin_gameplay_world(bool temporal_active = false) {
     world_start_target_allocs_ = target_allocation_count_;
     zoom_captured_this_frame_ = false;
+    if (bridge_config.temporal_inputs) {
+      // Photo rendering has a world boundary but no drawn-camera frame.
+      temporal_world_open_ = temporal_active;
+      temporal_frame_poisoned_ = false;
+      temporal_depth_captured_this_frame_ = false;
+      temporal_mask_initialized_this_frame_ = false;
+      for (auto &state : temporal_jitter_) {
+        state.latched_this_frame = false;
+        state.unjittered_readback_this_frame = false;
+      }
+      reset_temporal_object_registry();
+      reset_temporal_frame_diagnostics();
+    }
     if (world_scale_percent() < 100)
       reduced_world_phase_ = ReducedWorldPhase::world;
     if (!bridge_config.lens_flare)
@@ -1567,6 +1778,12 @@ public:
       ++zoom_close_transitions_;
       log_zoom_vram_stats("zoom_close");
     }
+    if (bridge_config.temporal_inputs && temporal_world_open_ && !temporal_frame_poisoned_) {
+      // Capture internal-resolution world depth before P1 promotion swaps
+      // targets and before 2D HUD draws overwrite output depth at 100% scale.
+      capture_temporal_depth();
+      temporal_world_open_ = false;
+    }
     if (reduced_world_phase_ == ReducedWorldPhase::world) {
       // An early promotion can leave FXAA pending on the output pair.
       // Flare-on FXAA stays with the gameplay phase transition below.
@@ -1579,6 +1796,7 @@ public:
     finish_world();
   }
   void reset_gameplay_world() noexcept {
+    temporal_world_open_ = false;
     // A discarded 100% frame leaves its partly drawn output in place. Use the
     // ordinary promotion to do the same at reduced scale, with no separate
     // layout handling to get wrong when end_gameplay_world was never reached.
@@ -1872,7 +2090,9 @@ public:
       mission_heap_budget_active_ = false;
   }
   void release_prepared_mission_targets() noexcept {
-    if (speculative_mission_targets_ || retained_mission_targets_) {
+    const bool has_canopy_state =
+        canopy_field_tex_.image != VK_NULL_HANDLE || canopy_drops_a_.buffer != VK_NULL_HANDLE;
+    if (speculative_mission_targets_ || retained_mission_targets_ || has_canopy_state) {
       if (device)
         (void)vk_trace_.wait_device_idle(trace::WaitKind::DeviceWaitIdleTargetResize,
                                          [&] { return f.vkDeviceWaitIdle(device); });
@@ -1884,6 +2104,8 @@ public:
         destroy_target_set(*retained_mission_targets_);
         retained_mission_targets_.reset();
       }
+      if (has_canopy_state)
+        destroy_canopy_state();
     }
     if (!active_mission_targets_)
       mission_heap_budget_active_ = false;
@@ -2481,15 +2703,19 @@ public:
       throw std::runtime_error("POM raw capture requires linear RGBA8, single sample and readback");
     if (bridge_config.temporal_inputs) {
       if (s.frontend_canvas)
-        camera_history.invalidate(mw34::temporal::Reset::transition);
-      if (upload_in && !(leading_full_clear(s) & 1))
-        camera_history.invalidate(mw34::temporal::Reset::external_write);
+        invalidate_camera_history(mw34::temporal::Reset::transition);
+      if (upload_in && !(leading_full_clear(s) & 1)) {
+        if (temporal_world_open_)
+          poison_temporal_frame(mw34::temporal::Reset::external_write);
+        else
+          invalidate_camera_history(mw34::temporal::Reset::external_write);
+      }
       if (s.guest_surface_write) {
         // A complete clear before this frame's first world draw is
         // normal frame initialization. Partial/interleaved fills are
         // unsupported temporal writes and poison this frame.
         bool initial_clear =
-            !camera_history.pending() && s.draws.empty() && !s.clears.empty();
+            !temporal_world_written_ && s.draws.empty() && !s.clears.empty();
         for (const auto &clear : s.clears) {
           initial_clear &=
               clear.flags && !(clear.flags & ~3U) && clear.rects.size() == 1;
@@ -2501,34 +2727,19 @@ public:
                              rectangle.extent.height == s.height;
           }
         }
-        if (!initial_clear)
-          camera_history.invalidate(mw34::temporal::Reset::external_write);
-      }
-      for (const auto &draw : s.draws) {
-        // P2 history belongs to admitted static scenery. Cockpit/effect
-        // projections sharing a camera address are not that world view.
-        if (!draw.camera_view || !draw.model || !draw.model->world)
-          continue;
-        if (draw.camera_view->projection != draw.model->projection) {
-          camera_history.invalidate(mw34::temporal::Reset::invalid);
-          continue;
+        if (!initial_clear) {
+          if (temporal_world_open_)
+            poison_temporal_frame(mw34::temporal::Reset::external_write);
+          else
+            invalidate_camera_history(mw34::temporal::Reset::external_write);
         }
-        auto snapshot =
-            std::make_shared<mw34::temporal::Snapshot>(*draw.camera_view);
-        const unsigned output_width =
-            reduced_world_active ? alternate_width : rw;
-        const unsigned output_height =
-            reduced_world_active ? alternate_height : rh;
-        const unsigned world_width =
-            worldColor.image ? (reduced_world_active ? rw : alternate_width)
-                             : rw;
-        const unsigned world_height =
-            worldColor.image ? (reduced_world_active ? rh : alternate_height)
-                             : rh;
-        snapshot->sizes = {s.width,       s.height,    output_width,
-                           output_height, world_width, world_height};
-        camera_history.observe(std::move(snapshot));
       }
+      // Camera samples arrive in a separate owned frame packet. Per-draw
+      // observation cannot distinguish a blended frame from its many scenes.
+      for (const auto& draw : s.draws)
+        temporal_world_written_ |= draw.producer_view.present &&
+            (draw.producer_view.purpose == ::platform::ProducerPurpose::MainWorld ||
+             draw.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom);
     }
     apply_atmosphere(s, lighting_settings);
     capture_range_backdrops(s, upload_in, readback_out);
@@ -3054,6 +3265,24 @@ private:
     }
     emission_draw_records += s.draws.size();
     emission_payloads += s.emissions.size();
+    const auto canopy_prep = prepare_canopy(s);
+    if (bridge_config.temporal_inputs && bridge_config.temporal_jitter && temporal_world_open_ &&
+        !temporal_frame_poisoned_ && !recording_backdrop && !s.hud && !s.frontend_canvas &&
+        !s.guest_surface_write && !target_frontend) {
+      check_temporal_jitter_scene_mix(s, readback_out);
+    }
+    const bool temporal_world_scene =
+        bridge_config.temporal_inputs && temporal_world_open_ && !temporal_frame_poisoned_ &&
+        !recording_backdrop && !s.hud && !s.frontend_canvas && !s.guest_surface_write &&
+        s.has_depth && !target_frontend;
+    TemporalObjectPrep temporal_objects{};
+    if (temporal_world_scene) {
+      const auto internal = internal_world_extent();
+      if (rw == internal.width && rh == internal.height) {
+        ensure_temporal_targets(internal.width, internal.height);
+        temporal_objects = prepare_temporal_objects(s, skin_offsets);
+      }
+    }
     // Descriptor sets: one per distinct (texture, sampler).
     const auto descriptor_count = material_descriptor_capacity(s.draws.size(), fixtureFrameCasters.size());
     if (descriptorCapacity < descriptor_count - 63)
@@ -3070,7 +3299,9 @@ private:
             "Scene albedo texture slot out of range: draw=" +
             std::to_string(i) + " slot=" + std::to_string(d.texture) +
             " textures=" + std::to_string(bound.size()));
-      Tex *t = d.texture >= 0 ? bound[size_t(d.texture)] : &white;
+      Tex *t = d.canopy_glass && canopy_field_tex_.view
+                   ? &canopy_field_tex_
+                   : (d.texture >= 0 ? bound[size_t(d.texture)] : &white);
       const unsigned backdrop = range_backdrop(s, d);
       if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops()[backdrop-1].resident ? (1U << 14) : 0U);
       auto &sets = material_sets[backdrop];
@@ -3258,6 +3489,7 @@ private:
     scene_trace.on_cmd_began(cmd);
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
+    record_canopy(s, canopy_prep);
     if (profile_queries) {
       f.vkCmdResetQueryPool(cmd, profile_queries, 0, 2);
       f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -3598,6 +3830,13 @@ private:
               : 0.0f;
       for (const auto &item : effects_reflection_draws) {
         const auto &src_draw = s.draws[item.draw_index];
+        // Only re-set the viewport under jitter, so the default command stream
+        // stays exactly as it is on develop.
+        if (bridge_config.temporal_jitter) {
+          const auto jitter = temporal_jitter_for_draw(s, src_draw, readback_out);
+          const VkViewport replay_viewport{jitter[0], jitter[1], float(rw), float(rh), 0, 1};
+          f.vkCmdSetViewport(cmd, 0, 1, &replay_viewport);
+        }
         PipelineKey replay_key = src_draw.key;
         replay_key.blend = 0;
         replay_key.zwrite = 0;
@@ -3689,6 +3928,9 @@ private:
           left.key.packed() != right.key.packed() ||
           left.native_sky != right.native_sky || left.sky != right.sky ||
           left.depth_only != right.depth_only ||
+          left.canopy_glass != right.canopy_glass ||
+          left.scene_color != right.scene_color ||
+          (bridge_config.temporal_inputs && left.static_scenery != right.static_scenery) ||
           left.effects_reflection_source != right.effects_reflection_source ||
           !::platform::same_producer_view_bits(left.producer_view, right.producer_view) ||
           drawSets[a] != drawSets[b] ||
@@ -3706,6 +3948,7 @@ private:
     };
     // Draw and clear indices refer to separate arrays, but their ordering is
     // shared.
+    std::array<float, 2> current_vp_jitter{0.f, 0.f};
     for (size_t orderAt = 0; orderAt < s.order.size(); ++orderAt) {
       const auto &o = s.order[orderAt];
       if (o.clear) {
@@ -3782,16 +4025,19 @@ private:
         }
       }
       if (soft_edge && !soft_depth_current) {
-        if (soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene)
+        if (soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene) {
           copy_soft_depth();
-        else
+          current_vp_jitter = {0.f, 0.f};
+        } else
           soft_edge = false;
       }
       // Ours (#997): the glass refracts what was drawn before it. Without the
       // copy (no soft edges possible) its shader shows only a faint film.
       // The wet pass sampled the scene before the rain. Refresh it for the glass.
-      if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass))
+      if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass)) {
         copy_scene_color();
+        current_vp_jitter = {0.f, 0.f};
+      }
       if (d.effects_color) {
         if (!soft_edge) {
           effects_reflection_gate.reset();
@@ -3799,6 +4045,15 @@ private:
           continue;
         }
         build_effects_reflection_mask(view);
+        current_vp_jitter = {0.f, 0.f};
+      }
+      if (bridge_config.temporal_jitter && !recording_backdrop) {
+        const auto draw_jitter = temporal_jitter_for_draw(s, d, readback_out);
+        if (draw_jitter != current_vp_jitter) {
+          current_vp_jitter = draw_jitter;
+          VkViewport jitter_vp{draw_jitter[0], draw_jitter[1], float(rw), float(rh), 0, 1};
+          f.vkCmdSetViewport(cmd, 0, 1, &jitter_vp);
+        }
       }
       // Any depth this draw writes is missing from the copy until the next one.
       if (d.key.zenable && d.key.zwrite)
@@ -3994,9 +4249,12 @@ private:
       }
     }
     f.vkCmdEndRenderPass(cmd);
+    if (temporal_world_scene)
+      record_temporal_mask_pass(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags,
+                                temporal_objects, readback_out);
     if (!flare_sky_draws.empty())
       record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
-                             drawSets, drawNormalSets, sunSet);
+                             drawSets, drawNormalSets, sunSet, readback_out);
     if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -4098,6 +4356,14 @@ public:
   }
 #include "prepared_skinning_probe.inc"
   [[nodiscard]] bool tiled_lists_device_local() const { return tiledLists.device_local; }
+  // For checks: how many memory heaps a working buffer can be placed in (#1214).
+  [[nodiscard]] std::size_t cpu_reachable_heaps() const {
+    std::set<unsigned> heaps;
+    for (unsigned i = 0; i < memory.memoryTypeCount; ++i)
+      if (cpu_reachable(memory.memoryTypes[i].propertyFlags))
+        heaps.insert(memory.memoryTypes[i].heapIndex);
+    return heaps.size();
+  }
   // The frontend drains its render worker before updating this CPU snapshot.
   // Diagnostic readback uses the same producer and synchronization as rendering.
   std::vector<std::vector<uint32_t>> probe_tiled_lists(const std::vector<mw34::tiled::View> &views,
@@ -6917,7 +7183,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+            (!(effects_settings.enabled || bridge_config.lens_flare ||
+               bridge_config.canopy_drops || bridge_config.temporal_inputs) ||
              (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
@@ -7005,6 +7272,16 @@ private:
       if (!supported.shaderClipDistance)
         throw std::runtime_error("GPU geometry requires shaderClipDistance");
       enabled.shaderClipDistance = VK_TRUE;
+    }
+    if (bridge_config.temporal_inputs) {
+      // The temporal compute shader declares StorageImageExtendedFormats for
+      // its rg32f motion and r8 validity writes. Format support alone does not
+      // enable this shader capability on the logical device.
+      VkPhysicalDeviceFeatures supported{};
+      f.vkGetPhysicalDeviceFeatures(gpu, &supported);
+      if (!supported.shaderStorageImageExtendedFormats)
+        throw std::runtime_error("Temporal inputs require extended storage image formats");
+      enabled.shaderStorageImageExtendedFormats = VK_TRUE;
     }
     dci.pEnabledFeatures = &enabled;
     if (anisotropy() > 1) {
@@ -7499,6 +7776,8 @@ private:
     }
     if (fxaa_enabled())
       init_quality();
+    if (bridge_config.canopy_drops)
+      init_canopy();
     const auto grid = sample_grid();
     const char *aa_name = "AA off";
     if (fxaa_enabled())
@@ -7623,6 +7902,45 @@ private:
         return true;
     return false;
   }
+  // Memory the CPU can write directly, without explicit flushes.
+  static bool cpu_reachable(VkMemoryPropertyFlags flags) {
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    // These AMD types may only be used with a device feature we don't enable.
+    const VkMemoryPropertyFlags needs_feature = VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
+                                                VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    return (flags & visible) == visible && !(flags & needs_feature);
+  }
+  // Allocates a working buffer's memory. #1214: when the preferred heap was full
+  // during play, the failure ended the game. Now any other heap the CPU can reach
+  // is used instead: slower to use, but the frame is still drawn. The buffer stays
+  // there until it has to grow. Nothing is freed here, because callers may already
+  // be recording this frame's commands.
+  void allocate_working_memory(const VkMemoryRequirements &requirements,
+                               VkMemoryAllocateInfo &allocation, VkDeviceMemory &output) {
+    const auto allocate_preferred = [&] {
+      if (!preload_active_ &&
+          take_play_fault(preload_fault_.fail_next_working_buffer_allocations))
+        return static_cast<VkResult>(preload_fault_.injected_result);
+      return allocate_memory(device, &allocation, nullptr, &output);
+    };
+    VkResult result = allocate_preferred();
+    const bool heap_is_full =
+        result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (heap_is_full && !preload_active_) {
+      note_allocation_failure("working buffer", allocation.allocationSize);
+      const unsigned full_heap = memory.memoryTypes[allocation.memoryTypeIndex].heapIndex;
+      for (unsigned i = 0; i < memory.memoryTypeCount && result != VK_SUCCESS; ++i) {
+        const bool allowed = (requirements.memoryTypeBits & (1U << i)) != 0;
+        if (!allowed || !cpu_reachable(memory.memoryTypes[i].propertyFlags) ||
+            memory.memoryTypes[i].heapIndex == full_heap)
+          continue;
+        allocation.memoryTypeIndex = i;
+        result = allocate_memory(device, &allocation, nullptr, &output);
+      }
+    }
+    check_allocation(result, "buffer memory");
+  }
   // Grow-only staging allocation. Callers must finish earlier uses before
   // growth destroys the old buffer. Reuse assumes the buffer keeps its original
   // usage role.
@@ -7663,8 +7981,7 @@ private:
                   has_type(requirements, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
               ? type(requirements, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
               : type(requirements, visible);
-      check_allocation(allocate_memory(device, &allocation, nullptr, &replacement.memory),
-                       "buffer memory");
+      allocate_working_memory(requirements, allocation, replacement.memory);
       check_allocation(f.vkBindBufferMemory(device, replacement.buffer, replacement.memory, 0),
                        "bind buffer");
       check_allocation(f.vkMapMemory(device, replacement.memory, 0, VK_WHOLE_SIZE, 0,
@@ -7720,11 +8037,10 @@ private:
       allocation.memoryTypeIndex = has_type(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
                                        ? type(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
                                        : type(requirements, visible);
+      allocate_working_memory(requirements, allocation, replacement.memory);
       replacement.device_local =
           (memory.memoryTypes[allocation.memoryTypeIndex].propertyFlags &
            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-      check_allocation(allocate_memory(device, &allocation, nullptr, &replacement.memory),
-                       "buffer memory");
       check_allocation(f.vkBindBufferMemory(device, replacement.buffer, replacement.memory, 0),
                        "bind buffer");
       replacement.size = size;
@@ -8740,6 +9056,8 @@ private:
     log_zoom_vram_stats("summary", true);
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
+    destroy_canopy();
+    destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -8906,8 +9224,10 @@ private:
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
+#include "canopy_drops_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
+#include "temporal_stage.inc"
   // Move-only bundle of per-target Vulkan resources and layout/content flags
   // staged and swapped atomically under device idle.
   struct TargetSet {
@@ -9092,6 +9412,10 @@ private:
     std::swap(flare_sky_targets_, set.flare_sky_targets);
     std::swap(zoom_main_depths_, set.zoom_main_depths);
     std::swap(zoom_pass_depths_, set.zoom_pass_depths);
+    if (bridge_config.temporal_inputs) {
+      destroy_temporal_targets();
+      reset_temporal_jitter();
+    }
   }
   void warm_target_descriptors() {
     (void)sampler((3U << 4) | (3U << 8));

@@ -46,6 +46,12 @@ struct MaterialDescriptorKey {
 std::map<HeightImageKey, HeightImage> height_images;
 Buffer height_upload;
 std::uint64_t height_resident_bytes{};
+// After a height image, or the upload buffer for required ones, didn't fit in
+// memory, no new image is created before this render_frame_, so a full card
+// isn't asked again for every scene (#1214). Streamed images dropped only for
+// lack of upload space are tried again on the next call. render_frame_ counts
+// render() calls, not shown frames.
+std::uint64_t height_retry_at_frame{};
 
 bool height_enabled(const Scene &scene, const Draw &draw) const {
   if (!bridge_config.parallax_materials || !draw.height_binding || scene.hud ||
@@ -188,6 +194,10 @@ std::vector<HeightImage *> prepare_height_images(const Scene &scene,
       continue;
     auto found = height_images.find(key);
     if (found == height_images.end()) {
+      if (render_frame_ < height_retry_at_frame) {
+        deferred.insert(key);
+        continue;
+      }
       const auto &source = *draw.height_binding->image;
       const auto size = std::uint64_t(source.width) * source.height;
       if (size > mw34::materials::max_surface_sidecar_bytes ||
@@ -207,14 +217,19 @@ std::vector<HeightImage *> prepare_height_images(const Scene &scene,
       // Intentionally one mip and no AF: ordinary color/normal mip/sampler
       // behavior stays unchanged and atlas filtering has a bounded footprint.
       try {
+        if (take_play_fault(preload_fault_.fail_next_height_image_allocations))
+          check_allocation(static_cast<VkResult>(preload_fault_.injected_result),
+                           "height image memory");
         image(cached.texture.image, cached.texture.memory, cached.texture.view,
               source.width, source.height, VK_FORMAT_R8_UNORM,
               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       } catch (const PreloadAllocationFailure &) {
+        // #1214: this ended the game mid-mission. The surface keeps its color
+        // and normal map and is drawn without parallax until the image fits.
         height_images.erase(found);
-        if (!draw.height_binding->streamed_image)
-          throw;
+        height_retry_at_frame = render_frame_ + kRetryAfterFrames;
+        note_allocation_failure("height image", size);
         deferred.insert(key);
         MW3_LOG(W, "[C1_HEIGHT_GPU] deferred=allocation width=%u height=%u\n",
                      source.width, source.height);
@@ -246,26 +261,32 @@ std::vector<HeightImage *> prepare_height_images(const Scene &scene,
     }
   }
   if (!pending.empty()) {
-    try {
-      if (take_play_fault(preload_fault_.fail_next_height_staging_allocations))
-        throw PreloadAllocationFailure(VK_ERROR_OUT_OF_DEVICE_MEMORY, "height staging");
-      ensure(height_upload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
-    } catch (const PreloadAllocationFailure &) {
-      std::set<const HeightImage *> discarded;
-      VkDeviceSize required_bytes{};
-      for (const auto &upload : pending) {
-        if (upload.streamed)
-          discarded.insert(upload.cached);
-        else
-          required_bytes += upload.cached->bytes;
+    const auto stage = [&](VkDeviceSize staged_bytes) {
+      try {
+        if (take_play_fault(preload_fault_.fail_next_height_staging_allocations))
+          throw PreloadAllocationFailure(VK_ERROR_OUT_OF_DEVICE_MEMORY, "height staging");
+        ensure(height_upload, staged_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+        return true;
+      } catch (const PreloadAllocationFailure &) {
+        return false;
       }
+    };
+    // Drops waiting images, so their surfaces are drawn without parallax this
+    // frame and uploaded on a later one.
+    const auto discard_pending = [&](bool streamed_only) {
+      std::set<const HeightImage *> discarded;
+      for (const auto &upload : pending)
+        if (upload.streamed || !streamed_only)
+          discarded.insert(upload.cached);
       if (discarded.empty())
-        throw;
+        return;
       for (auto &image : result)
         if (discarded.count(image))
           image = nullptr;
       pending.erase(std::remove_if(pending.begin(), pending.end(),
-                                   [](const auto &upload) { return upload.streamed; }),
+                                   [&](const auto &upload) {
+                                     return discarded.count(upload.cached) != 0;
+                                   }),
                     pending.end());
       for (auto it = height_images.begin(); it != height_images.end();) {
         if (!discarded.count(&it->second)) {
@@ -277,8 +298,19 @@ std::vector<HeightImage *> prepare_height_images(const Scene &scene,
         it = height_images.erase(it);
       }
       MW3_LOG(W, "[C1_HEIGHT_GPU] deferred=staging images=%zu\n", discarded.size());
-      if (required_bytes)
-        ensure(height_upload, required_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+    };
+    if (!stage(bytes)) {
+      discard_pending(true);
+      VkDeviceSize remaining_bytes{};
+      for (const auto &upload : pending)
+        remaining_bytes += upload.cached->bytes;
+      // #1214: with no streamed image to drop, or still no room for the others,
+      // this ended the game. Now they all wait.
+      const bool worth_retrying = remaining_bytes < bytes;
+      if (!pending.empty() && !(worth_retrying && stage(remaining_bytes))) {
+        discard_pending(false);
+        height_retry_at_frame = render_frame_ + kRetryAfterFrames;
+      }
     }
   }
   height_draws += std::count_if(result.begin(), result.end(), [](const auto *image) { return image != nullptr; });

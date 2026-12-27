@@ -39,6 +39,21 @@ Partial mode can also GPU-submit an immutable replacement at the later model
 callback when the stock producer has required side effects. Such a late draw
 does not count as an early producer bypass. CPU deformation remains explicit.
 
+In `partial` and `cpu-reference` modes, the CPU geometry census attributes each
+remaining CPU model invocation to its first refusal reason in decision order
+(first-refusal-wins). If the stock producer already counted a refusal before
+`begin_model_draw`, any late CPU-deformed prepared batches for that invocation
+preserve that original reason and interned name instead of recounting the model
+under `prepared-cpu-deformation`; strict `gpu` mode reports the same chosen
+reason.
+
+Model names are owned copies of the node's 36-byte name field, with ASCII control
+bytes replaced. Unnamed models keep `(unnamed)` for both model and draw counts;
+non-model producers and overriding effect/flare reasons use their own labels.
+The identity cache keeps the first observed name until the next load-epoch reset,
+including when a live node is renamed in place. The summary's `interned_names`
+also includes pre-interned static producer labels, even with zero CPU submissions.
+
 Geometry modes select modern fog/material behavior: horizontal Euclidean distance
 and world altitude, with per-pixel lighting when selected. The legacy mode keeps
 the existing native fog approximation and prepared diffuse path. GPU/reference

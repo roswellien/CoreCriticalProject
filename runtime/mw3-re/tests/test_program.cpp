@@ -50,6 +50,7 @@
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zinput/zinput.h"
+#include "platform/list_wheel.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -94,6 +95,8 @@
 #include "mech3/app_mech.h"
 #include "mech3/arena.h"
 #include "mech3/arena_log.h"
+#include "mech3/arena_setup.h"
+#include "mech3/mp_stock.h"
 #include "program_harness.h"
 #include "mech3/controls_cfg.h"
 #include "mech3/mech_objective.h"
@@ -153,6 +156,7 @@
 #include "gamez/znetwork/znet_session.h"
 #include "mech3/briefing.h"
 #include "gamez/zutil/zfix.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "mech3/debriefing.h"
 #include "mech3/salvage_screen.h"
 #include "mech3/action_menu.h"
@@ -1382,6 +1386,9 @@ TEST(campaign_operation_end_and_campaign_end_headless) {
       int stage = 0, core = 0, after = 0;
       int32_t next_op = 0, next_mission = 0, field_bases = -1, bases_before = -1, launched_op = 0, launched_mission = 0;
       bool debriefed = false, movie_state = false, credits = false, next_briefing = false;
+      bool sun_held = false, sun_let_go = false, regions_freed = false;
+      const int32_t shadow_parts = mech3::shadow_parts();
+      mech3::set_shadow_parts(1);
       engine.on_present = [&](int) {
         zgame::State* now = app.current();
         if (stage == 0 && now == &mech3::states().main && mech3::main_menu()) {
@@ -1414,7 +1421,11 @@ TEST(campaign_operation_end_and_campaign_end_headless) {
           auto* d = dynamic_cast<mech3::DebriefScreen*>(engine.screen_of(mech3::states().end_win.screen_));
           if (!d) return;
           debriefed = true;
+          mech3::shade_apply();  // the mechs' shading holds the mission's sun light
+          sun_held = mech3::shade_globals().sun != 0;
           d->on_button(mech3::DebriefScreen::kContinue, 0, 0);
+          sun_let_go = mech3::shade_globals().sun == 0;
+          regions_freed = mech3::ai::regions().empty();
           stage = 5;
         } else if (stage == 5) {
           if (now == &mech3::states().load) {
@@ -1447,6 +1458,12 @@ TEST(campaign_operation_end_and_campaign_end_headless) {
                   k.op, k.mission, debriefed, next_op, next_mission, next_briefing, field_bases, bases_before,
                   movie_state, credits);
       EXPECT(debriefed && launched_op == k.op && launched_mission == k.mission);
+      // Every CONTINUE cleans the mission up, the won campaign's too (#1202): the next load frees this
+      // world, and the shading must not go on reading its sun light.
+      EXPECT(sun_held);
+      EXPECT(sun_let_go);
+      EXPECT(regions_freed);
+      mech3::set_shadow_parts(shadow_parts);
       if (k.op == 1) {
         EXPECT(next_briefing && next_op == 2 && next_mission == 1);  // Op 2 Mission 1's briefing
         EXPECT(field_bases == 3);                                     // the new operation's field bases
@@ -3745,6 +3762,12 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
     bool launch_current = false;
     int32_t loadouts = 0;
     int32_t weapons_before = -1, weapons_after = -1, engine_before = -1, ct_before = -1;
+    // LAB DRAG (BT-60): the left torso's number (toggle 1) dragged and wheeled in the real lab, switch on and off.
+    struct LabDrag {
+      bool ran = false, found = false, off_still = false, left_exact = false, right_exact = false, wheel_up = false, wheel_down = false,
+           limits = false, clicks_unchanged = false;
+      int32_t base = -1, cap = -1;
+    } labdrag;
     bool second_launched = false;
     mech3::LaunchedMech mech2;
     int core2_frames = 0;
@@ -3931,6 +3954,57 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
           }
           ls->on_button(20, 0, 0);  // slower
           ls->armor_titles->toggles[0].step(-1);
+          {
+            mech3::LabArmorTitles& at = *ls->armor_titles;
+            mech3::LabArmorToggle& t = at.toggles[1];
+            ls->on_button(26, 0, 0);  // the ARMOR tab: the toggles shown, the arrows on while editable
+            const zfix::Options fix_was = zfix::options();
+            int32_t px = -1, py = -1;  // a point on the number itself, not on an arrow
+            for (int32_t yy = t.get_y() - 20; yy < t.get_y() + 40 && px < 0; ++yy)
+              for (int32_t xx = t.get_x() - 40; xx < t.get_x() + 120; ++xx)
+                if (t.ztwod::Control::hit(xx, yy) && !t.prev.hit(xx, yy) && !t.next.hit(xx, yy)) {
+                  px = xx, py = yy;
+                  break;
+                }
+            labdrag.found = px >= 0;
+            auto drag = [&](int32_t dx) {  // press on the number, move, release (the window's calls)
+              t.drag_press(px, py);
+              t.on_drag(px + dx, py);
+              t.on_left_up();
+              return edited->armor[1];
+            };
+            labdrag.ran = true;
+            labdrag.base = edited->armor[1];
+            labdrag.cap = t.most ? std::atoi(t.most->text) : -1;
+            const int32_t rear_base = edited->armor[4];
+            zfix::options().fixed = true;
+            zfix::options().lab_drag = false;
+            labdrag.off_still = drag(-4000) == labdrag.base && drag(40) == labdrag.base && (t.wheel_at(px, py, 0), t.wheel_at(px, py, 1),
+                                edited->armor[1] == labdrag.base);
+            zfix::options().lab_drag = true;
+            const int32_t from = drag(-4 * 3 - 1);  // a drag left of 3 whole steps (13 px: three)
+            labdrag.left_exact = labdrag.base >= 3 && from == labdrag.base - 3;
+            const int32_t back = drag(4 * 2 + 3);   // right of 2 steps
+            labdrag.right_exact = back == from + 2;
+            t.drag.wheel_read = false;                       // (the frames before read the wheel at 0)
+            t.wheel_at(px, py, 10), t.wheel_at(px, py, 11);  // the first read takes the position; one notch up
+            labdrag.wheel_up = edited->armor[1] == back + 1;
+            t.wheel_at(px, py, 10);                          // one notch down
+            labdrag.wheel_down = edited->armor[1] == back;
+            // The limits: far left stops at 0; far right at the most (the pair with the rear torso) or the points left.
+            const int32_t zero = drag(-4000);
+            const int32_t full = drag(4000);
+            int32_t total = 0;
+            for (int32_t k = 0; k < 11; ++k) total += edited->armor[k];
+            labdrag.limits = zero == 0 && full >= zero && full + edited->armor[4] <= labdrag.cap && edited->armor[4] >= 0 &&
+                             total <= mech3::armor_points(edited->armor_tech, edited->ferro != 0, edited->armor_tons);
+            // A press that does not move is the original's click: left alone by LAB DRAG.
+            t.drag_press(px, py);
+            t.on_left_up();
+            labdrag.clicks_unchanged = edited->armor[1] == full;
+            (void)rear_base;
+            zfix::options() = fix_was;
+          }
           weapons_after = weapons_of(edited);
         }
         if (ls) ls->on_button(6, 0, 0);  // ACCEPT
@@ -3976,6 +4050,11 @@ TEST(campaign_menus_to_c1m1_through_the_briefing_headless) {
     EXPECT(edited && second_launched && mech2.config == edited);
     EXPECT(weapons_after == weapons_before - 1 && mech2.weapons == weapons_after);
     EXPECT(edited && edited->engine == engine_before - 1 && mech2.max_speed < mech.max_speed);
+    std::printf("  lab drag: base %d cap %d; off still %d, left %d, right %d, wheel up %d down %d, limits %d, click %d\n",
+                labdrag.base, labdrag.cap, labdrag.off_still, labdrag.left_exact, labdrag.right_exact, labdrag.wheel_up,
+                labdrag.wheel_down, labdrag.limits, labdrag.clicks_unchanged);
+    EXPECT(labdrag.ran && labdrag.found && labdrag.off_still && labdrag.left_exact && labdrag.right_exact && labdrag.wheel_up &&
+           labdrag.wheel_down && labdrag.limits && labdrag.clicks_unchanged);
     EXPECT(edited && edited->armor[0] == ct_before - 1 && ct_before > 1 &&
            std::fabs(mech2.torso_armor_scale - 100.0f / static_cast<float>(edited->armor[0])) < 1e-4f);
     EXPECT(engine.unported_counts().count("0x0044b920") == 0);  // the screen is the port
@@ -5452,6 +5531,13 @@ TEST(mission_c1m1_mfd_shows_the_mech_and_target_its_target_headless) {
 // object is dead; a building (a node with a damage record and no object) is
 // over at any range. Until W6 only a mech's flag was read: a turret, a
 // vehicle or a targets.zrd object stayed green.
+// BT-51 (docs/fixed-clock.md, The tests under the clock): a twin's run under the fixed clock, as a player's game
+// runs by default; the switch put back after.
+struct ClockOn {
+  zfix::Options was = zfix::options();
+  ClockOn() { zfix::options().fixed_clock = true; }
+  ~ClockOn() { zfix::options() = was; }
+};
 TEST(mission_c1m1_reticle_turns_yellow_over_each_kind_headless) {
   if (!have_game()) return;
   SavedMounts keep;
@@ -5655,6 +5741,392 @@ TEST(mission_c1m1_target_views_a_turret_headless) {
   reset_process_state();
   mech3::options() = mech3::Options{};
 }
+
+// The weapons page's turrets on a building (BT-165, tools/weapon-patch/
+// test_turret_load.py makes the folder): c1's gamez.zbd with rbunk's guns as
+// each bunker's last children, reader.zbd with their aiTurrets entries,
+// mounted in front of the game. Each gun a turret, active, its healthy,
+// turret, gun and firepoint untouched by the load, the centroid and target
+// made under it from the free slots; each bunker's own healthy, target and
+// centroid still the first found under it (0x004eb0d0); DEACTIVATE on the
+// bunker's healthy, and the guns of a bunker whose healthy goes go quiet.
+namespace {
+zcls::Node* first_named(zcls::Node* n, const char* name, int depth = 0) {
+  if (!n || depth > 64) return nullptr;
+  if (std::strcmp(n->name(), name) == 0) return n;
+  for (int i = 0; i < n->child_count(); ++i)
+    if (zcls::Node* hit = first_named(n->children[i], name, depth + 1)) return hit;
+  return nullptr;
+}
+zcls::Node* child_named(zcls::Node* n, const char* name) {
+  for (int i = 0; n && i < n->child_count(); ++i)
+    if (std::strcmp(n->children[i]->name(), name) == 0) return n->children[i];
+  return nullptr;
+}
+}  // namespace
+
+TEST(mission_c1_bunker_turrets_headless) {
+  const char* mod = std::getenv("MW3_TURRET_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_TURRET_MOD not set: skipped (tools/weapon-patch/test_turret_load.py sets it)\n");
+    return;
+  }
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mission_bunker_turrets_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  int guns = 0, active = 0, parts_ok = 0, markers_ok = 0, off_ok = 0, own_ok = 0, buildings = 0;
+  int heights_ok = 0, seen_ok = -1;
+  float up[2] = {};
+  int quiet = 0, still = 0, aimed = 0, chain_live = -1, chain_len = 0, total_nodes = 0;
+  std::string first_bad;
+  auto bad = [&](const std::string& s) { if (first_bad.empty()) first_bad = s; };
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0;
+    std::vector<mech3::tur::Turret*> ours;
+    zcls::Node* gone = nullptr;  // rbunk01's healthy, put out at frame 40
+    auto node = [&](mech3::tur::Handle h) { return static_cast<zcls::Node*>(engine.object_of(h)); };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        // The free slots from the head on: none of them a live node (ours put
+        // where the chain went, it would hand them out).
+        chain_live = 0;
+        const int32_t total = total_nodes = zcls::node_total();
+        for (int32_t i = zcls::nodes().free_head; i >= 0 && i < total && chain_len <= total; ++chain_len) {
+          const uint32_t link = zcls::node_at(i)->link;
+          chain_live += (link & zcls::kNodeLive) != 0;
+          i = static_cast<int32_t>(link << 8) >> 8;
+        }
+        std::vector<zcls::Node*> seen;
+        for (mech3::tur::Turret* t : mech3::tur::turret_list()) {
+          zcls::Node* n = node(t->node);
+          if (!n || std::strncmp(n->name(), "rbunk0", 6) != 0) continue;
+          ours.push_back(t);
+          ++guns;
+          active += t->active != 0;
+          const std::string name = n->name(), building = name.substr(0, name.find("_t"));
+          zcls::Node* h = child_named(n, "healthy");
+          zcls::Node* tu = child_named(h, "turret");
+          zcls::Node* g = child_named(tu, "gun");
+          zcls::Node* f = child_named(g, "firepoint");
+          if (h && tu && g && f && n->parent_count() == 1 && n->child_count() == 3 && f->child_count() == 0) ++parts_ok;
+          else bad(name + ": its parts aren't healthy, turret, gun, firepoint (and the markers)");
+          zcls::Node* c = node(t->centroid_node);
+          zcls::Node* tg = node(t->target_node);
+          if (c && tg && c != n && tg != n && c != tg && std::strcmp(c->name(), "centroid") == 0 &&
+              std::strcmp(tg->name(), "target") == 0 && c->parent_count() == 1 && c->parents[0] == n &&
+              tg->parent_count() == 1 && tg->parents[0] == n && c != h && c != tu && c != g && c != f && tg != h &&
+              tg != tu && tg != g && tg != f)
+            ++markers_ok;
+          else bad(name + ": its centroid and target aren't new nodes under it");
+          // The target marker and the centroid at the gun (BT-165), above the building's ground; the AiTarget's height.
+          if (c && tg && n->parent_count() == 1) {
+            float ground[3], at_c[3], at_t[3];
+            zcls::node_world_position(n->parents[0], ground);
+            zcls::node_world_position(c, at_c);
+            zcls::node_world_position(tg, at_t);
+            const float mu = at_t[1] - ground[1], cu = at_c[1] - ground[1];
+            if (heights_ok == 0) up[0] = mu, up[1] = cu;
+            if (std::fabs(mu - 3.4f) < 0.01f && std::fabs(cu - 3.4f) < 0.01f && std::fabs(t->height - 9.2f) < 0.01f)
+              ++heights_ok;
+            else bad(name + ": its marker and centroid are " + std::to_string(mu) + " and " + std::to_string(cu) +
+                     " m up, its height " + std::to_string(t->height));
+          }
+          zcls::Node* off = node(t->off_node);
+          if (off && n->parent_count() == 1 && off == child_named(n->parents[0], "healthy") &&
+              building == n->parents[0]->name())
+            ++off_ok;
+          else bad(name + ": DEACTIVATE isn't its bunker's healthy");
+          if (n->parent_count() == 1 && std::find(seen.begin(), seen.end(), n->parents[0]) == seen.end()) {
+            zcls::Node* b = n->parents[0];
+            seen.push_back(b);
+            ++buildings;
+            bool own = true;
+            for (const char* part : {"healthy", "target", "centroid"})
+              if (zcls::Node* mine = child_named(b, part)) own = own && first_named(b, part) == mine;
+            own_ok += own;
+            if (!own) bad(building + ": a search from it finds a gun's part before its own");
+            if (building == "rbunk01") {
+              gone = child_named(b, "healthy");
+              float at[3];
+              zcls::node_world_position(b, at);
+              const float x = at[0], z = at[2] + 60.0f;  // in front of the slit facing +z
+              const float pos[3] = {x, ground_under(x, at[1] + 100.0f, z), z};
+              mech3::move_mech(engine.object_of(engine.field32(engine.pilot(), 0x14)), pos, 0.0f);
+            }
+          }
+        }
+      }
+      // From where the player stands, its mech can see the gun (the centroid isn't inside or behind the building).
+      if (frames == 30)
+        for (mech3::tur::Turret* t : ours)
+          if (std::strcmp(node(t->node)->name(), "rbunk01_t1") == 0) {
+            const mech3::tur::Handle me = mech3::tur::turret_hooks().player_vehicle();
+            seen_ok = mech3::ai::clear_line(me, t->self, nullptr) ? 1 : 0;
+          }
+      if (frames > 3 && frames < 40)
+        for (mech3::tur::Turret* t : ours) aimed += t->aimed != 0;
+      if (frames == 40 && gone) zcls::node_set_active(gone, 0);
+      if (frames == 50) {
+        for (mech3::tur::Turret* t : ours) {
+          zcls::Node* n = node(t->node);
+          const bool first = n && std::strncmp(n->name(), "rbunk01_", 8) == 0;
+          if (first) quiet += t->active == 0;
+          else still += t->active != 0;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 52; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  std::printf("  marker %.3f and centroid %.3f m up on %d guns; rbunk01_t1 seen from the player: %d\n", up[0], up[1],
+              heights_ok, seen_ok);
+  std::printf("  %d guns on %d bunkers: %d active, %d with their parts, %d with their own centroid and target, %d off "
+              "with their bunker; %d bunkers find their own parts first; rbunk01 gone: %d quiet, %d others still on; "
+              "aimed on %d gun-frames; %d free slots of %d, %d of them live%s%s\n",
+              guns, buildings, active, parts_ok, markers_ok, off_ok, own_ok, quiet, still, aimed, chain_len, total_nodes, chain_live,
+              first_bad.empty() ? "" : "; first problem: ", first_bad.c_str());
+  EXPECT(guns == 9 && buildings == 3);
+  EXPECT(active == guns && parts_ok == guns && markers_ok == guns && off_ok == guns);
+  EXPECT(own_ok == buildings);
+  EXPECT(heights_ok == guns && seen_ok == 1);
+  EXPECT(quiet == 3 && still == 6);
+  EXPECT(chain_live == 0 && chain_len > 0 && chain_len <= total_nodes);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+// The same for c1m4's naval laser towers (BT-165): each tower's ER large
+// laser at its arm's tip, found as a turret with its gun (the crash case of
+// a hand-made try: no gun, and the aim read through null).
+TEST(mission_c1m4_tower_turrets_headless) {
+  const char* mod = std::getenv("MW3_TOWER_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_TOWER_MOD not set: skipped (tools/weapon-patch/test_turret_load.py --tower sets it)\n");
+    return;
+  }
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mission_tower_turrets_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  int guns = 0, active = 0, parts_ok = 0, markers_ok = 0, off_ok = 0, own_ok = 0, buildings = 0, gun_ok = 0;
+  int heights_ok = 0, seen_ok = -1;
+  float up[2] = {};
+  int quiet = 0, still = 0, aimed = 0, chain_live = -1, chain_len = 0, total_nodes = 0;
+  std::string first_bad;
+  auto bad = [&](const std::string& s) { if (first_bad.empty()) first_bad = s; };
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.number = 4;  // c1m4
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0;
+    std::vector<mech3::tur::Turret*> ours;
+    zcls::Node* gone = nullptr;  // lastower01's healthy, put out at frame 40
+    auto node = [&](mech3::tur::Handle h) { return static_cast<zcls::Node*>(engine.object_of(h)); };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        // The free slots from the head on: none of them a live node (ours put
+        // where the chain went, it would hand them out).
+        chain_live = 0;
+        const int32_t total = total_nodes = zcls::node_total();
+        for (int32_t i = zcls::nodes().free_head; i >= 0 && i < total && chain_len <= total; ++chain_len) {
+          const uint32_t link = zcls::node_at(i)->link;
+          chain_live += (link & zcls::kNodeLive) != 0;
+          i = static_cast<int32_t>(link << 8) >> 8;
+        }
+        std::vector<zcls::Node*> seen;
+        for (mech3::tur::Turret* t : mech3::tur::turret_list()) {
+          zcls::Node* n = node(t->node);
+          if (!n || std::strncmp(n->name(), "lastower0", 9) != 0) continue;
+          ours.push_back(t);
+          ++guns;
+          active += t->active != 0;
+          const std::string name = n->name(), building = name.substr(0, name.find("_t"));
+          zcls::Node* h = child_named(n, "healthy");
+          zcls::Node* tu = child_named(h, "turret");
+          zcls::Node* g = child_named(tu, "gun");
+          zcls::Node* f = child_named(g, "firepoint");
+          if (h && tu && g && f && n->parent_count() == 1 && n->child_count() == 3 && f->child_count() == 0) ++parts_ok;
+          else bad(name + ": its parts aren't healthy, turret, gun, firepoint (and the markers)");
+          // The gun and its matrix: without them the exe's aim reads through null (0x4a71cb).
+          if (t->gun && t->gun_matrix && node(t->gun) == g && t->firepoints == 1) ++gun_ok;
+          else bad(name + ": its gun or the gun's matrix isn't set");
+          zcls::Node* c = node(t->centroid_node);
+          zcls::Node* tg = node(t->target_node);
+          if (c && tg && c != n && tg != n && c != tg && std::strcmp(c->name(), "centroid") == 0 &&
+              std::strcmp(tg->name(), "target") == 0 && c->parent_count() == 1 && c->parents[0] == n &&
+              tg->parent_count() == 1 && tg->parents[0] == n && c != h && c != tu && c != g && c != f && tg != h &&
+              tg != tu && tg != g && tg != f)
+            ++markers_ok;
+          else bad(name + ": its centroid and target aren't new nodes under it");
+          // The target marker and the centroid at the gun (BT-165), above the building's ground; the AiTarget's height.
+          if (c && tg && n->parent_count() == 1) {
+            float ground[3], at_c[3], at_t[3];
+            zcls::node_world_position(n->parents[0], ground);
+            zcls::node_world_position(c, at_c);
+            zcls::node_world_position(tg, at_t);
+            const float mu = at_t[1] - ground[1], cu = at_c[1] - ground[1];
+            if (heights_ok == 0) up[0] = mu, up[1] = cu;
+            if (std::fabs(mu - 56.5f) < 0.01f && std::fabs(cu - 56.385f) < 0.01f && std::fabs(t->height - 9.2f) < 0.01f)
+              ++heights_ok;
+            else bad(name + ": its marker and centroid are " + std::to_string(mu) + " and " + std::to_string(cu) +
+                     " m up, its height " + std::to_string(t->height));
+          }
+          zcls::Node* off = node(t->off_node);
+          if (off && n->parent_count() == 1 && off == child_named(n->parents[0], "healthy") &&
+              building == n->parents[0]->name())
+            ++off_ok;
+          else bad(name + ": DEACTIVATE isn't its bunker's healthy");
+          if (n->parent_count() == 1 && std::find(seen.begin(), seen.end(), n->parents[0]) == seen.end()) {
+            zcls::Node* b = n->parents[0];
+            seen.push_back(b);
+            ++buildings;
+            bool own = true;
+            for (const char* part : {"healthy", "target", "centroid"})
+              if (zcls::Node* mine = child_named(b, part)) own = own && first_named(b, part) == mine;
+            own_ok += own;
+            if (!own) bad(building + ": a search from it finds a gun's part before its own");
+            if (building == "lastower01") {
+              gone = child_named(b, "healthy");
+              float at[3];
+              zcls::node_world_position(b, at);
+              const float x = at[0], z = at[2] - 120.0f;  // under the arm's side
+              const float pos[3] = {x, ground_under(x, at[1] + 100.0f, z), z};
+              mech3::move_mech(engine.object_of(engine.field32(engine.pilot(), 0x14)), pos, 0.0f);
+            }
+          }
+        }
+      }
+      // From where the player stands, its mech can see the gun (the centroid isn't inside or behind the building).
+      if (frames == 30)
+        for (mech3::tur::Turret* t : ours)
+          if (std::strcmp(node(t->node)->name(), "lastower01_t1") == 0) {
+            const mech3::tur::Handle me = mech3::tur::turret_hooks().player_vehicle();
+            seen_ok = mech3::ai::clear_line(me, t->self, nullptr) ? 1 : 0;
+          }
+      if (frames > 3 && frames < 40)
+        for (mech3::tur::Turret* t : ours) aimed += t->aimed != 0;
+      if (frames == 40 && gone) zcls::node_set_active(gone, 0);
+      if (frames == 50) {
+        for (mech3::tur::Turret* t : ours) {
+          zcls::Node* n = node(t->node);
+          const bool first = n && std::strncmp(n->name(), "lastower01_", 11) == 0;
+          if (first) quiet += t->active == 0;
+          else still += t->active != 0;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 52; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  std::printf("  marker %.3f and centroid %.3f m up on %d guns; lastower01_t1 seen from the player: %d\n", up[0], up[1],
+              heights_ok, seen_ok);
+  std::printf("  %d guns on %d towers: %d active, %d with their parts, %d with a gun and its matrix, %d with their own "
+              "centroid and target, %d off with their tower; %d towers find their own parts first; lastower01 gone: %d "
+              "quiet, %d others still on; "
+              "aimed on %d gun-frames; %d free slots of %d, %d of them live%s%s\n",
+              guns, buildings, active, parts_ok, gun_ok, markers_ok, off_ok, own_ok, quiet, still, aimed, chain_len, total_nodes, chain_live,
+              first_bad.empty() ? "" : "; first problem: ", first_bad.c_str());
+  EXPECT(guns == 2 && buildings == 2);
+  EXPECT(active == guns && parts_ok == guns && gun_ok == guns && markers_ok == guns && off_ok == guns);
+  EXPECT(own_ok == buildings);
+  EXPECT(heights_ok == guns && seen_ok == 1);
+  EXPECT(quiet == 1 && still == 1);
+  EXPECT(chain_live == 0 && chain_len > 0 && chain_len <= total_nodes);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
 
 // TARGET and the MFD through every mode while their targets die (W1's
 // class: a view drawing an object as it goes; the sanitizer runs, 2026-10-30).
@@ -6361,6 +6833,29 @@ TEST(mission_start_reads_c1m1_vehicles_headless) {
           mech3::ai::valve_timers() ? mech3::ai::valve_timers()->as_composite() : nullptr;
       EXPECT(timers && timers->items.size() == 2);
     }
+    // The heading the AI reads for a contact that is not a vehicle: its node's flat forward (0x005a86e0).
+    {
+      int turrets_checked = 0, targets_checked = 0, turned_sideways = 0;
+      const auto check_heading = [&](zgame::Handle contact, zgame::Handle node_handle) {
+        const float* matrix = zcls::object3d_matrix(static_cast<zcls::Node*>(engine.object_of(node_handle)));
+        EXPECT(matrix != nullptr);
+        if (!matrix) return;
+        const float length = std::hypot(matrix[6], matrix[8]);
+        EXPECT(length > 0.0f);
+        float x = 0.0f, z = 0.0f;
+        mech3::ai::brain_hooks().forward(contact, &x, &z);
+        EXPECT(std::fabs(x + matrix[6] / length) < 1e-5f && std::fabs(z + matrix[8] / length) < 1e-5f);
+        if (std::fabs(matrix[6] / length) > 0.1f) ++turned_sideways;
+      };
+      for (const mech3::tur::Turret* t : mech3::tur::turret_list())
+        if (t->node) check_heading(t->self, t->node), ++turrets_checked;
+      for (const mech3::ai::CZAiTarget* t : mech3::ai::target_list())
+        if (t->node) check_heading(t->self, t->node), ++targets_checked;
+      std::printf("  contact headings: %d turrets, %d targets, %d turned sideways\n", turrets_checked, targets_checked,
+                  turned_sideways);
+      EXPECT(turrets_checked > 0 && targets_checked > 0);
+      EXPECT(turned_sideways > 0);  // one facing along z would not show a wrong x sign
+    }
     // targets.zrd (docs/ai.md section 14): the satellite dish, 35 health,
     // its triggers comcntr_hit below 35 and comcntr_down at 0.
     {
@@ -6459,6 +6954,88 @@ TEST(mech_build_launches_the_player_c1m1_headless) {
   mech3::options() = mech3::Options{};
 }
 
+
+// BT-166: a mechlib.zbd from the weapons page's node mover (the Mad Cat's left
+// knee and foot and its firepoints moved), mounted in front of the game; the
+// leg's lengths and stance (0x004637b0) and each weapon's firepoint place
+// (0x0046cb80) must be the moved model's, as want.txt in the folder gives them.
+TEST(mech_build_moved_nodes_c1m1_headless) {
+  const char* mod = std::getenv("MW3_MECHLIB_MOD");
+  if (!have_game() || !mod || !*mod) {
+    std::printf("  MW3_MECHLIB_MOD not set: skipped (tools/weapon-patch/test_mechlib_load.py sets it)\n");
+    return;
+  }
+  std::ifstream want_file(std::string(mod) + "/want.txt");
+  float thigh = 0, calf = 0, hip_x = 0;
+  want_file >> thigh >> calf >> hip_x;
+  std::map<std::string, std::array<float, 3>> want_fp;
+  for (std::string name; want_file >> name;) {
+    std::array<float, 3> v{};
+    want_file >> v[0] >> v[1] >> v[2];
+    want_fp[name] = v;
+  }
+  EXPECT(thigh > 0 && !want_fp.empty());
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::mount_front(std::string(mod) + "/");
+  zutl::set_write_dir(temp_dir("mech_moved_nodes_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1, mission 1, the Mad Cat
+    engine.set_launch(l);
+    engine.missions_start(0x6098d0);
+    EXPECT(!mech3::missions().failed);
+    mech3::LaunchedMech m;
+    EXPECT(mech3::launched_mech(&m));
+    std::printf("  left leg: thigh %.4f (want %.4f), calf %.4f (want %.4f), hip_x %.4f (want %.4f)\n", m.thigh_len[0], thigh,
+                m.calf_len[0], calf, m.hip_x[0], hip_x);
+    EXPECT(std::fabs(m.thigh_len[0] - thigh) < 1e-3f);
+    EXPECT(std::fabs(m.calf_len[0] - calf) < 1e-3f);
+    EXPECT(std::fabs(m.hip_x[0] - hip_x) < 1e-3f);
+    int checked = 0, right = 0;
+    for (const auto& [name, q] : m.firepoints) {
+      const auto it = want_fp.find(name);
+      if (it == want_fp.end()) continue;
+      ++checked;
+      const bool ok = std::fabs(q[0] - it->second[0]) < 1e-4f && std::fabs(q[1] - it->second[1]) < 1e-4f &&
+                      std::fabs(q[2] - it->second[2]) < 1e-4f;
+      right += ok;
+      if (!ok) std::printf("  %s at (%.4f, %.4f, %.4f), want (%.4f, %.4f, %.4f)\n", name.c_str(), q[0], q[1], q[2],
+                           it->second[0], it->second[1], it->second[2]);
+    }
+    std::printf("  weapons' firepoints at the moved places: %d of %d\n", right, checked);
+    EXPECT(checked > 0);
+    EXPECT(right == checked);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+}
 
 namespace {
 // A reader file's node tree (docs/zreader.md: int32 type then value; 1 int,
@@ -7528,6 +8105,43 @@ TEST(net_lobby_screen_headless) {
   mech3::options() = mech3::Options{};
 }
 
+TEST(server_preflight_stock_maps_match_mounted_install) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zrdr::close_archives(true);
+
+  int verified_maps = 0;
+  for (const mech3::StockMpMap& entry : mech3::kStockMpMaps) {
+    const char* dir = mech3::mission_dir(entry.folder_index);
+    EXPECT(dir != nullptr && std::strcmp(dir, entry.folder) == 0);
+    EXPECT(entry.world_key == ((entry.map_number << 8) | entry.folder_index));
+
+    const std::string expected_reader =
+        mech3::arena::reader_path(entry.folder, "mp" + std::to_string(entry.map_number));
+    EXPECT(expected_reader == std::string("zbd\\") + entry.folder + "\\" + entry.reader_file);
+
+    mech3::arena::AivTree tree;
+    const bool read_ok = tree.read(expected_reader);
+    EXPECT(read_ok);
+    if (!read_ok) continue;
+
+    bool all_spawns = true;
+    for (int spot = 0; spot < mech3::arena::kSpawnSpots; ++spot) {
+      const std::string name = "remote_" + std::to_string(spot);
+      if (tree.find(name.c_str()) == nullptr) {
+        all_spawns = false;
+        break;
+      }
+    }
+    EXPECT(all_spawns);
+    if (all_spawns) ++verified_maps;
+  }
+  EXPECT(verified_maps == static_cast<int>(mech3::kStockMpMapCount));
+  zrdr::close_archives(true);
+}
+
 TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
   if (!have_game()) return;
   struct FakeDedicatedTransport : znet::Transport {
@@ -7542,6 +8156,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     znet::RefusalReason create_refusal = znet::RefusalReason::kNone;
     znet::SessionMode mode = znet::SessionMode::kLegacyPeerHost;
     znet::RefusalReason refusal = znet::RefusalReason::kNone;
+    znet::MatchAvailability availability;
     uint32_t next_id = 2;
     uint32_t local_id = 0;
     int send_calls = 0;
@@ -7564,6 +8179,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
       local_id = 0;
       mode = znet::SessionMode::kLegacyPeerHost;
       refusal = znet::RefusalReason::kDisconnected;
+      availability = znet::MatchAvailability{};
       znet::SystemEvent e;
       e.kind = znet::kSysSessionLost;
       push_event(e);
@@ -7602,6 +8218,7 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
       local_id = 0;
       mode = znet::SessionMode::kLegacyPeerHost;
       refusal = znet::RefusalReason::kNone;
+      availability = znet::MatchAvailability{};
       inbox.clear();
     }
     bool send(uint32_t, const void*, size_t, bool, uint32_t*) override {
@@ -7617,6 +8234,9 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     bool is_host(uint32_t) const override { return false; }
     znet::SessionMode session_mode() const override { return mode; }
     znet::RefusalReason last_refusal() const override { return refusal; }
+    znet::MatchAvailability match_availability() const override {
+      return opened ? availability : znet::MatchAvailability{};
+    }
     uint32_t create_group(const std::string&) override {
       ++create_group_calls;
       return 0;
@@ -7743,6 +8363,42 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     EXPECT(l->cancel_btn.enabled != 0);
     EXPECT(l->start_btn.enabled == 0 && l->mechlab_btn.enabled == 0 && l->lock_btn.enabled == 0 &&
            l->ready_box.enabled == 0 && l->chat_edit.enabled == 0 && l->new_team_btn.enabled == 0);
+    auto expect_visible_status = [&](const char* expected) {
+      int visible = 0;
+      auto& lines = l->chat_log.lines;
+      for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].flags & ztwod::kHidden) continue;
+        const char* text = lines[i].rendered_text();
+        if (!text || !*text || std::strcmp(text, "   ") == 0) continue;
+        ++visible;
+        EXPECT(expected && std::strcmp(text, expected) == 0);
+      }
+      EXPECT(visible == (expected ? 1 : 0));
+    };
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Status unknown.") != std::string::npos);
+    expect_visible_status("Lobby only. Status unknown.");
+
+    // Delayed server match availability answers refresh the single status line without a roster change.
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kMissingInputs};
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Server files missing.") != std::string::npos);
+    expect_visible_status("Lobby only. Server files missing.");
+    EXPECT(l->players_list.item_count() == 2);
+
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kIncompatibleProtocol};
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Protocol mismatch.") !=
+           std::string::npos);
+    expect_visible_status("Lobby only. Protocol mismatch.");
+
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kSimulationUnavailable};
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. No match simulation.") != std::string::npos);
+    expect_visible_status("Lobby only. No match simulation.");
 
     // 5. Arrival and departure update the roster cleanly.
     fake.roster.push_back({3, "Charlie", "Charlie"});
@@ -7773,10 +8429,12 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
       EXPECT(std::string(l->players_list.items[1]->text) == "Charlie");
     }
 
-    // 6. All non-exit actions (UI, keyboard, inbound messages) are disabled.
+    // 6. All non-exit actions (UI, direct handlers, keyboard, inbound messages) stay blocked and explain refusal.
     for (int32_t btn : {0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xb, 0xc, 0xd, 0x15, 0x16, 0x17}) {
       l->on_button(btn, 0, 0);
     }
+    l->ready();
+    l->start();
     l->chat_edit.set_text("ignored");
     l->chat_edit.on_return();
     const uint8_t msg_host[4] = {0x0d, 0, 4, 0};
@@ -7790,10 +8448,14 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     l->update(0.1f);
     EXPECT(fake.send_calls == 0 && fake.set_data_calls == 0 && fake.create_group_calls == 0 &&
            fake.set_session_desc_calls == 0);
-    EXPECT(l->start_pending == 0 && l->locked == 0 && l->chat_log.history.size() == 1);
+    EXPECT(l->start_pending == 0 && l->locked == 0 && l->ready_box.checked == 0);
+    EXPECT(l->start_btn.enabled == 0 && l->ready_box.enabled == 0);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. No match simulation.") != std::string::npos);
+    expect_visible_status("Lobby only. No match simulation.");
     EXPECT(!znet::is_host() && znet::session().host_id == 0);
 
-    // 7. Server loss: marked during poll, handled once in update, returns to page 1 with working transport.
+    // 7. Server loss: marked during poll, handled once in update, clears status, returns to page 1.
     boxes.clear();
     fake.simulate_server_loss();
     znet::poll(-1);
@@ -7801,20 +8463,28 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     l->update(0.1f);
     EXPECT(boxes.size() == 1 && !znet::session().open && !znet::session().session_lost);
     EXPECT(znet::session().initialised && g->want == 1 && g->x19 == 1 && game.lobby_players.empty());
+    EXPECT(l->chat_log.history.size() == 1 && !znet::dedicated_match_availability().answered);
+    expect_visible_status(nullptr);
     l->update(0.1f);  // second update must not re-fire the disconnect box
     EXPECT(boxes.size() == 1);
 
-    // 8. Rejoin on the same transport, then exit via CANCEL and verify ordinary legacy hosting works.
+    // 8. Rejoin on the same transport, verify status refreshes, exit via CANCEL, and verify ordinary hosting.
     boxes.clear();
     fake.roster = {{1, "Alpha", "Alpha"}};
+    fake.availability = {true, 0, znet::MatchAvailabilityReason::kMissingInputs};
     c->take_pilot(1, "Beta");
     c->update(1.0f);
     c->sessions.select(0);
     c->join();
     EXPECT(boxes.empty() && znet::is_dedicated_session() && g->want == 2);
     l->enter();
-    l->on_button(1, 0, 0);  // CANCEL exits cleanly
-    EXPECT(!znet::session().initialised);
+    l->update(0.1f);
+    EXPECT(l->chat_log.history.size() == 2);
+    EXPECT(l->chat_log.history.back().find("Lobby only. Server files missing.") != std::string::npos);
+    expect_visible_status("Lobby only. Server files missing.");
+    l->on_button(1, 0, 0);  // CANCEL exits cleanly and clears status
+    EXPECT(!znet::session().initialised && l->chat_log.history.size() == 1);
+    expect_visible_status(nullptr);
 
     use_legacy_hub = true;
     legacy_hub = std::make_unique<znet::Hub>();
@@ -7823,9 +8493,10 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     c->session_name.set_text("Ordinary Host");
     c->host();
     EXPECT(znet::session().open && znet::is_host() && !znet::is_dedicated_session());
+    EXPECT(!znet::dedicated_match_availability().answered);
     l->enter();
     l->update(0.1f);
-    EXPECT(l->lock_btn.enabled == 1 && l->chat_edit.enabled != 0);
+    EXPECT(l->lock_btn.enabled == 1 && l->chat_edit.enabled != 0 && l->chat_log.history.size() == 1);
 
     engine.network_set(0);
     app.exit_instance();
@@ -14559,8 +15230,11 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
     uint32_t fire = 0, left = 0, next_enemy = 0;
     float yaw0 = 0;
     mech3::LaunchedMech o;
+    uint64_t stepped = ~0ull;  // BT-51: under the fixed clock the script runs once a step, its frames counted in steps
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
+      if (fclock::on() && fclock::state().steps == stepped) return;
+      stepped = fclock::state().steps;
       ++frames;
       if (frames == 3) {
         player = engine.object_of(engine.field32(engine.pilot(), 0x14));
@@ -14594,7 +15268,9 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
         if (turn_away) keys.key(left, true);
       }
       // Turned away until the reticle is 10 degrees off (ours, #485: by the
-      // angle, not a count of ticks), at most 3 s, inside the lock's 3.5 s.
+      // angle, not a count of ticks, so it holds at any step rate; upstream's
+      // fixed-clock count of 12 steps or 25 frames is not needed), at most 3 s,
+      // inside the lock's 3.5 s.
       float turned_now = 0.0f;
       if (r.lock_frame > 0 && fire_frame < 0) {
         mech3::LaunchedMech me;
@@ -14634,7 +15310,7 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
   mech3::options() = mech3::Options{};
   return r;
 }
-TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
+static void lrm_homes_check() {
   if (!have_game()) return;
   const LrmRun r = lrm_after_lock(true);
   std::printf("  lrm (%s): targeted %d, locked on frame %d, turned %.1f deg, still locked %d; the Owens' armour %.3f -> %.3f\n",
@@ -14642,6 +15318,11 @@ TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
   EXPECT(r.targeted && r.lock_frame > 0 && r.locked);
   EXPECT(std::fabs(r.turned) > 0.14f);  // the reticle off the Owens (8 degrees: 20 m at 150 m)
   EXPECT(r.armor1 < r.armor0);          // and the missiles found it
+}
+TEST(mission_c1m1_lrm_homes_on_the_lock_headless) { lrm_homes_check(); }
+TEST(mission_c1m1_lrm_homes_on_the_lock_fixed_clock_headless) {
+  ClockOn on;
+  lrm_homes_check();
 }
 
 // Ours (#895): the missile exhaust shades a rocket's smoke trail, so it must
@@ -16119,8 +16800,11 @@ static LaserAim laser_on_the_reticle(bool turning) {
     uint32_t fire = 0, left = 0;
     uint32_t clicked_step = 0;  // the step count at the click
     bool fire_seen = false, held_seen = false;
+    uint64_t stepped = ~0ull;  // BT-51: under the fixed clock the script runs once a step, its frames counted in steps
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
+      if (fclock::on() && fclock::state().steps == stepped) return;
+      stepped = fclock::state().steps;
       ++frames;
       if (frames == 3) {
         player = engine.object_of(engine.field32(engine.pilot(), 0x14));
@@ -16201,7 +16885,7 @@ static LaserAim laser_on_the_reticle(bool turning) {
   mech3::options() = mech3::Options{};
   return r;
 }
-TEST(mission_c1m1_laser_lands_on_the_reticle_headless) {
+static void laser_lands_check() {
   if (!have_game()) return;
   const LaserAim r = laser_on_the_reticle(false);
   std::printf("  laser (%s): the aim point (hit %d) %.3f m off the beam's line; the Owens' armour %.3f -> %.3f\n",
@@ -16210,10 +16894,15 @@ TEST(mission_c1m1_laser_lands_on_the_reticle_headless) {
   EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f);  // the beam goes where the reticle points
   EXPECT(r.armor1 < r.armor0);                       // through the Owens in front
 }
+TEST(mission_c1m1_laser_lands_on_the_reticle_headless) { laser_lands_check(); }
+TEST(mission_c1m1_laser_lands_on_the_reticle_fixed_clock_headless) {
+  ClockOn on;
+  laser_lands_check();
+}
 // The same turning left: the beam fires at the aim point the click saw
 // (the HUD's of the frame before the tick), and while held follows the
 // reticle (0x004b41b0 re-aims each frame at the manager's aim).
-TEST(mission_c1m1_laser_turning_on_the_reticle_headless) {
+static void laser_turning_check() {
   if (!have_game()) return;
   const LaserAim r = laser_on_the_reticle(true);
   std::printf("  laser turning: off the fired beam's line, the click's aim point %.3f m, the fire frame's %.3f m; "
@@ -16221,6 +16910,11 @@ TEST(mission_c1m1_laser_turning_on_the_reticle_headless) {
   EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f && !r.step_skipped);
   EXPECT(r.beam_off2 > 1.0f);  // the turn moved the reticle meanwhile
   EXPECT(r.beam_held >= 0.0f && r.beam_held < 0.25f);
+}
+TEST(mission_c1m1_laser_turning_on_the_reticle_headless) { laser_turning_check(); }
+TEST(mission_c1m1_laser_turning_on_the_reticle_fixed_clock_headless) {
+  ClockOn on;
+  laser_turning_check();
 }
 // Playtest #28, recoil (WeaponCalls::recoil -> the part's vt+0x24): the
 // Bushwhacker (roster 3) fires each group in turn in c1m1; a projectile
@@ -16662,6 +17356,28 @@ TEST(mission_c1m1_jump_jets_lift_in_every_state_headless) {
   mech3::set_fixed_step_enabled(fixed_was);
   std::printf("  jets %-20s fixes 0, variable step: firing %d, climb %6.2f m\n", skim.what, r.firing, r.climb);
   EXPECT(r.firing && r.climb < 3.0f);
+}
+
+// Ours (#766 review): upstream's fixed clock never runs in Core Critical, so its switch reads off
+// even under --variable-step with fixedclock on (a player's default), and the per-second fixes
+// (lava heat, smoke drag, the turrets' picks, the skis' catch-up) stay on there.
+TEST(variable_step_keeps_the_per_second_fixes_with_fixedclock_on) {
+  const bool fixed_was = mech3::fixed_step_enabled();
+  const bool clock_was = zfix::options().fixed_clock;
+  const bool per_second_was = zfix::options().per_second;
+  const bool fixes_was = zfix::options().fixed;
+  mech3::set_fixed_step_enabled(false);
+  zfix::options().fixed = true;  // the condition the old code read the clock as on under
+  zfix::options().fixed_clock = true;
+  zfix::options().per_second = true;
+  const bool clock_on = zfix::fixed_clock_on();
+  const bool fixes_on = zfix::step_fixes();
+  mech3::set_fixed_step_enabled(fixed_was);
+  zfix::options().fixed = fixes_was;
+  zfix::options().fixed_clock = clock_was;
+  zfix::options().per_second = per_second_was;
+  EXPECT(!clock_on);
+  EXPECT(fixes_on);
 }
 // The view leaving the player's mech (0x0041b980, the mech's vt+0x104 from the view's attach 0x0040adf0)
 // suspends it (state 14: Mech::update returns at once) and hides its HUD; coming back (0x0041b930, vt+0x100)
@@ -23859,12 +24575,14 @@ TEST(options_mouse_sensitivity_slider_headless) {
   int stage = 0;
   bool bound = false, default_kept = false, set_both = false, invert_after = false, sens_after = false, click_moves = false;
   bool page = false, page_read = false, page_applied = false;
+  bool scroll_start = false, scroll_down = false, scroll_ends = false, scroll_wheel = false, scroll_back = false;
   bool raw_row = false, raw_read = false, raw_at_once = false, raw_back = false, page_left_raw = false;
   const bool raw_was = zfix::options().raw_mouse;
   bool rumble_row = false, rumble_read = false, rumble_at_once = false;
   const bool rumble_was = upgrades::rumble::on();
   std::vector<std::string> saved, raw_saved, rumble_saved;
   mech3::options_upgrades_saver() = [&](const char* key, bool on) { saved.push_back(std::string(key) + "=" + (on ? "1" : "0")); };
+  mech3::options_text_saver() = [&](const char* key, const std::string& v) { saved.push_back(std::string(key) + "=" + v); };
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -23950,14 +24668,64 @@ TEST(options_mouse_sensitivity_slider_headless) {
         page_read = u->wide_menus.selected_value() == (zfix::options().wide_menus ? 1 : 0) &&
                     u->precise_mouse.selected_value() == 0 && u->precise_mouse.count() == 2 &&  // off by default
                     u->precise_mouse.get_y() == u->wide_menus.get_y() + 30 && u->box[6].get_y() == u->box[5].get_y() + 30 &&
+                    u->mouse_vector.selected_value() == 0 && u->mouse_vector.count() == 2 &&  // off by default
+                    u->mouse_vector.get_y() == u->precise_mouse.get_y() + 30 && u->box[7].get_y() == u->box[6].get_y() + 30 &&
+                    u->lab_drag.selected_value() == 0 && u->lab_drag.count() == 2 &&  // off by default
+                    u->lab_drag.get_y() == u->mouse_vector.get_y() + 30 && u->box[8].get_y() == u->box[7].get_y() + 30 &&
+                    u->gyro_aim.selected_value() == 0 && u->gyro_aim.count() == 3 &&  // BT-26: off by default
+                    std::string(u->gyro_aim.item(2)->text) == "WHILE HELD" &&  // BT-167
+                    u->gyro_aim.get_y() == u->lab_drag.get_y() + 30 &&
+                    u->gyro_speed.count() == 9 && u->gyro_speed.selected_value() == 3 &&  // 1X
+                    std::string(u->gyro_speed.item(3)->text) == "1X" && std::string(u->gyro_speed.item(0)->text) == "0.25X" &&
+                    u->gyro_speed.get_y() == u->gyro_aim.get_y() + 30 &&
                     u->small_list.item_count() == static_cast<int32_t>(upgrades::small_fixes_list().size());
         for (mech3::OnOffCycle* c : u->five) page_read = page_read && c->selected_value() == 0;
-        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1);
+        // BT-154: kShown rows in the frame's slots, the rest hidden with their names; the title (WATER's third
+        // label) stays; the arrows and the wheel scroll a row, stopping at the ends.
+        const auto hid = [](const ztwod::Object2D* o) { return (o->flags & ztwod::kHidden) != 0; };
+        const auto window_ok = [&](int32_t top) {
+          bool ok = u->top == top && !hid(u->water.labels[2]);
+          for (int32_t k = 0; k < mech3::UpgradesScreen::kRows; ++k) {
+            mech3::CycleButton& r = *u->rows[k];
+            const bool in = k >= top && k < top + mech3::UpgradesScreen::kShown;
+            const bool all = hid(&r) == !in && hid(&r.prev) == !in && hid(&r.next) == !in && hid(r.labels[0]) == !in &&
+                             hid(r.labels[1]) == !in;
+            ok = ok && all && (!in || (r.get_y() == u->row_y[k - top] && r.labels[1]->get_y() - r.get_y() == 5 &&
+                                       r.get_y() <= u->row_y[mech3::UpgradesScreen::kShown - 1]));
+          }
+          return ok && u->switch_up.enabled == (top > 0) &&
+                 u->switch_down.enabled == (top < mech3::UpgradesScreen::kRows - mech3::UpgradesScreen::kShown);
+        };
+        scroll_start = window_ok(0) && u->box[7].owner == nullptr && u->box[8].owner == nullptr;
+        u->switch_down.on_left_up();
+        u->switch_down.on_left_up();
+        scroll_down = window_ok(2);
+        for (int i = 0; i < 3; ++i) u->switch_down.on_left_up();
+        scroll_ends = window_ok(4);
+        const bool wheel_was = platform::list_wheel();
+        platform::set_list_wheel(true);
+        zin::MouseInfo* mi = zin::mouse_info();
+        PointerHost over;  // the menus' mouse over the frame
+        over.e = host.e, ztwod::set_host(&over);
+        over.x = u->switch_up.get_x() - 100, over.y = u->switch_up.get_y() + 60;
+        u->update(0.0f);  // the wheel's first read
+        mi->z += 120, u->update(0.0f);
+        scroll_wheel = window_ok(3);
+        over.x = u->switch_up.get_x() + 200;  // right of the frame: the list's, not the switches'
+        mi->z += 120, u->update(0.0f);
+        scroll_wheel = scroll_wheel && window_ok(3);
+        ztwod::set_host(&host);
+        platform::set_list_wheel(wheel_was);
+        for (int i = 0; i < 3; ++i) u->switch_up.on_left_up();
+        scroll_back = window_ok(0);
+        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1), u->mouse_vector.select(1), u->lab_drag.select(1);
+        u->gyro_aim.select(2), u->gyro_speed.select(6);  // WHILE HELD (BT-167), 2X
         u->apply(1);
         const zfix::Options& o = zfix::options();
         page_left_raw = o.raw_mouse == !raw_was;
         page_applied = o.water && o.small_fixes && !o.mfb_regroup && !o.improved_ai && !o.artemis && !o.wide_menus &&
-                       o.precise_mouse && !o.fixed;  // the page never touches the always-on fixes
+                       o.precise_mouse && o.mouse_vector && o.lab_drag && o.gyro_aim == 2 && o.gyro_speed == 2.0f &&
+                       !o.fixed;  // the page never touches the always-on fixes
         stage = 3;
       }
     };
@@ -24003,9 +24771,14 @@ TEST(options_mouse_sensitivity_slider_headless) {
   EXPECT(zfix::raw_mouse_of_line("rawmouse_mac=1", true) == 1 && zfix::raw_mouse_of_line("rawmouse_mac=0", true) == 0);
   EXPECT(zfix::raw_mouse_of_line("rawmouse=2", false) == -1 && zfix::raw_mouse_of_line("rawmouse=10", false) == -1);
   EXPECT(page && page_read && page_applied);
+  std::printf("  switches scroll: start %d, down %d, stop at the end %d, wheel %d, back %d\n", scroll_start, scroll_down,
+              scroll_ends, scroll_wheel, scroll_back);
+  EXPECT(scroll_start && scroll_down && scroll_ends && scroll_wheel && scroll_back);
   EXPECT(saved == std::vector<std::string>({"upgrade_water=1", "upgrade_mfb_regroup=0", "upgrade_improved_ai=0", "upgrade_artemis=0",
-                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1"}));
+                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1",
+                                            "gyroaim=2", "gyrospeed=2"}));
   mech3::options_upgrades_saver() = nullptr;
+  mech3::options_text_saver() = nullptr;
   // The mission's step: zInput's read counts times the acceleration (cut toward zero).
   zin::State& st = zin::state();
   const zin::MouseInfo keep_mouse = st.mouse;
@@ -24085,13 +24858,13 @@ TEST(options_our_records_take_the_dialogs_font) {
                 font("WIDE_MENUS").c_str(),
                 zrdr::find(r, "UPGRADES_DIALOG") != nullptr, zrdr::find(r, "MOUSE_SENSITIVITY") != nullptr);
     EXPECT(font("CONTROLS_CFG") == want && font("UPGRADES") == want && font("WIDE_MENUS") == want &&
-           font("PRECISE_MOUSE") == want);
+           font("PRECISE_MOUSE") == want && font("MOUSE_VECTOR") == want && font("LAB_DRAG") == want);
     for (const char* k : {"WATER", "MFB_REGROUP", "IMPROVED_AI", "ARTEMIS", "SMALL_FIXES", "RAW_MOUSE", "RUMBLE"}) EXPECT(font(k) == want);
     // RAW MOUSE's one row is the game options', not the page's (2026-11-25).
     zrdr::Node* page = zrdr::find(r, "UPGRADES_DIALOG");
     zrdr::Node* game = zrdr::find(r, "GAME_OPTION_DIALOG");
-    EXPECT(page && !zrdr::find(page, "RAW_MOUSE") && !zrdr::find(page, "BOX8") && zrdr::find(page, "BOX7") &&
-           zrdr::find(page, "PRECISE_MOUSE"));
+    EXPECT(page && !zrdr::find(page, "RAW_MOUSE") && !zrdr::find(page, "BOX10") && zrdr::find(page, "BOX9") &&
+           zrdr::find(page, "PRECISE_MOUSE") && zrdr::find(page, "MOUSE_VECTOR") && zrdr::find(page, "LAB_DRAG"));
     EXPECT(game && zrdr::find(game, "RAW_MOUSE") && zrdr::find(game, "RAW_MOUSE_BOX"));
     EXPECT(game && zrdr::find(game, "RUMBLE") && zrdr::find(game, "RUMBLE_BOX") && !zrdr::find(page, "RUMBLE"));  // issue #22
     EXPECT(zrdr::find(r, "UPGRADES_DIALOG") != nullptr && zrdr::find(r, "MOUSE_SENSITIVITY") != nullptr);
@@ -32497,6 +33270,63 @@ float issue10_twist(bool small) {
   return limit > 0.0f ? worst / limit : 0.0f;
 }
 }  // namespace
+// GYRO AIM (BT-26; input.md section 17): the pad's turn reaches the torso one to one (times GYRO SPEED), and the
+// torso's own centre key brings it back while the hand's tremor goes on. Off, and on the probes' path, nothing.
+namespace {
+int g_gyro_calls = 0, g_gyro_turns = 0;
+float g_gyro_tremor = 0.0f;
+bool gyro_scripted(float* yaw, float* pitch) {
+  ++g_gyro_calls;
+  *pitch = 0.0f;
+  *yaw = g_gyro_turns > 0 ? (--g_gyro_turns, 0.01f) : g_gyro_tremor;
+  return *yaw != 0.0f;
+}
+struct GyroRun {
+  float turned = 0.0f, centred = 1.0f;
+  int calls = 0;
+};
+GyroRun gyro_run(bool on, bool fixed, float speed) {
+  const zfix::Options was = zfix::options();
+  zfix::options().gyro_aim = on, zfix::options().gyro_speed = speed;
+  g_gyro_calls = g_gyro_turns = 0, g_gyro_tremor = 0.0f;
+  GyroRun r;
+  cheat_mission("gyro_write", 0, 1, 900, [&](int f, mech3::GameEngine&, CheatKeys&) {
+    if (f == 1) {
+      zfix::options().fixed = fixed;
+      if (auto* c = mech3::player_controls_instance()) c->view = 0;
+      mech3::controls_calls().gyro_take = gyro_scripted;
+    }
+    if (f == 5) g_gyro_turns = 30;  // 30 reads of 0.01 rad: 0.3 rad left
+    mech3::LaunchedMech x;
+    const bool got = mech3::describe_mech(mech3::mission_player_mech(), &x);
+    // Ours (#766): the fixed step (#485) reads the gyro once per 1/30 s step, not once per drawn frame, and
+    // headless draws about two frames a step, so the 30 reads are all in by frame 90, not 60.
+    if (f == 90 && got) {
+      r.turned = x.torso_yaw;
+      g_gyro_tremor = 0.002f;  // a hand's tremor from here (0.06 rad/s at 30 a second)
+      mech3::mech_torso_centre(mech3::mission_player_mech(), 1);  // CENTER_TORSO (command 6)
+    }
+    if (f == 330 && got) r.centred = x.torso_yaw;  // the centring eases in (kCentre)
+    return f >= 330;
+  });
+  mech3::controls_calls().gyro_take = nullptr;
+  r.calls = g_gyro_calls;
+  zfix::options() = was;
+  std::printf("  gyro (on %d, fixed %d, speed %.1f): turned %.4f, after the centre key %.4f, %d reads\n", on, fixed,
+              speed, r.turned, r.centred, r.calls);
+  return r;
+}
+}  // namespace
+TEST(gyro_aim_turns_the_torso_and_its_centre_key_brings_it_back_headless) {
+  if (!have_game()) return;
+  const GyroRun one = gyro_run(true, true, 1.0f), two = gyro_run(true, true, 2.0f);
+  EXPECT(std::fabs(one.turned - 0.3f) < 0.01f);  // one to one
+  EXPECT(std::fabs(two.turned - 0.6f) < 0.02f);  // GYRO SPEED 2X
+  EXPECT(std::fabs(one.centred) < 0.01f && std::fabs(two.centred) < 0.01f);  // centred through the tremor
+  const GyroRun off = gyro_run(false, true, 1.0f), probe = gyro_run(true, false, 1.0f);
+  EXPECT(off.calls == 0 && std::fabs(off.turned) < 1e-4f);
+  EXPECT(probe.calls == 0 && std::fabs(probe.turned) < 1e-4f);  // never on the probes' path
+}
 TEST(issue10_auto_return_torso_keeps_its_limit_headless) {
   if (!have_game()) return;
   EXPECT(issue10_twist(true) <= 1.001f);
@@ -34589,4 +35419,651 @@ TEST(ai_drop_target_on_the_entity) {
     b.controls = nullptr;
   }
   mech3::ai::set_brain_hooks(nullptr);
+}
+
+namespace {
+struct ZoomVramFakeGpu : platform::Render3D {
+  int refuse_remaining = 0;
+  int prepare_calls = 0;
+  int loaded_calls = 0;
+  int unload_calls = 0;
+  uint32_t last_target_w = 0;
+  uint32_t last_target_h = 0;
+  platform::MissionIdentity last_identity{};
+  bool last_world_loaded = false;
+  bool targets_unusable = false;
+  int draw_calls_while_unusable = 0;
+  int present_calls_while_unusable = 0;
+
+  bool mission_targets_unusable() const noexcept override { return targets_unusable; }
+  platform::MissionAdmission prepare_mission_scene(const platform::MissionIdentity& identity,
+                                                   bool world_loaded,
+                                                   uint32_t gameplay_width,
+                                                   uint32_t gameplay_height) override {
+    ++prepare_calls;
+    last_identity = identity;
+    last_world_loaded = world_loaded;
+    last_target_w = gameplay_width;
+    last_target_h = gameplay_height;
+    if (!world_loaded) {
+      ++unload_calls;
+      targets_unusable = false;
+      return platform::MissionAdmission::kReady;
+    }
+    ++loaded_calls;
+    if (refuse_remaining > 0) {
+      --refuse_remaining;
+      return platform::MissionAdmission::kOutOfVideoMemory;
+    }
+    return platform::MissionAdmission::kReady;
+  }
+  int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+  void release_texture(int32_t) override {}
+  void update_texture(int32_t, int, int, const uint8_t*) override {}
+  void set_viewport(int, int, int, int) override {}
+  void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+  void begin_scene() override {}
+  void end_scene() override {}
+  void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {
+    if (targets_unusable) ++draw_calls_while_unusable;
+  }
+  void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+  void present() override {
+    if (targets_unusable) ++present_calls_while_unusable;
+  }
+};
+}  // namespace
+
+TEST(zoom_vram_briefing_refusal_retry_and_unchanged_campaign) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_refusal_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  gpu.refuse_remaining = 2;  // refuse initial load and first manual retry, then admit
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  std::vector<std::string> box_texts;
+  bool stayed_in_briefing = false;
+  bool campaign_unchanged = false;
+  bool entered_core = false;
+  int core_frames = 0;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      box_texts.push_back(engine.last_box_text);
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    int stage = 0;
+    int idle_briefing_frames = 0;
+    int32_t op_before = -1, mission_before = -1, score_before = -1, slot_mech_before = -1;
+    size_t store_before = 0;
+    engine.on_present = [&](int) {
+      if (stage == 0 && app.current() == &mech3::states().main && mech3::main_menu()) {
+        const_cast<mech3::MainMenu*>(mech3::main_menu())->buttons[1].on_left_up();  // NEW CAMPAIGN
+        stage = 1;
+      } else if (stage == 1) {
+        auto* ps = dynamic_cast<mech3::PilotState*>(app.current());
+        if (!ps || !ps->screen) return;
+        ps->screen->new_bar.set_text("VramPilot");
+        ps->screen->new_bar.on_return();
+        ps->screen->on_button(0x18, 0, 0);  // ACCEPT
+        stage = 2;
+      } else if (stage == 2) {
+        mech3::BriefingScreen* b = mech3::briefing_screen();
+        if (!b || app.current() != &mech3::states().load || !b->loaded) return;
+        if (++idle_briefing_frames < 3) return;  // verify no auto-launch loop or duplicate warning
+        stayed_in_briefing = (app.current() == &mech3::states().load && b->launch_btn.enabled != 0 &&
+                              b->abort_btn.enabled != 0 && engine.mission_renderer_refused() &&
+                              mech3::mech_mission_player() == nullptr);
+        auto* c = mech3::current_pilot() ? mech3::current_pilot()->campaign() : nullptr;
+        if (c) {
+          op_before = c->operation();
+          mission_before = c->mission_number();
+          score_before = c->c4;
+          slot_mech_before = c->slot.mech;
+          store_before = c->store.items.size();
+        }
+        // First manual Launch retry: still refused.
+        b->on_button(mech3::BriefingScreen::kBtnLaunch, 0, 0);
+        stage = 3;
+      } else if (stage == 3) {
+        mech3::BriefingScreen* b = mech3::briefing_screen();
+        if (!b || app.current() != &mech3::states().load) return;
+        auto* c = mech3::current_pilot() ? mech3::current_pilot()->campaign() : nullptr;
+        campaign_unchanged = (c != nullptr && c->operation() == op_before && c->mission_number() == mission_before &&
+                              c->c4 == score_before && c->slot.mech == slot_mech_before &&
+                              c->store.items.size() == store_before && engine.mission_renderer_refused() &&
+                              mech3::mech_mission_player() == nullptr);
+        // Second manual Launch retry: admitted.
+        b->on_button(mech3::BriefingScreen::kBtnLaunch, 0, 0);
+        stage = 4;
+      } else if (stage == 4 && app.current() == &mech3::states().core) {
+        entered_core = true;
+        ++core_frames;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return core_frames >= 3; };
+    pump.limit = 4000;
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(stayed_in_briefing);
+  EXPECT(campaign_unchanged);
+  EXPECT(entered_core);
+  EXPECT(gpu.loaded_calls == 3);
+  EXPECT(gpu.last_target_w >= 640 && gpu.last_target_h >= 480);
+  EXPECT(box_count == 2);
+  for (const std::string& text : box_texts) {
+    EXPECT(text == mech3::GameEngine::kMissionVramWarning);
+    EXPECT(text.find("install them again") == std::string::npos);
+  }
+}
+
+TEST(zoom_vram_briefing_multiplayer_no_autolaunch_and_key_edge) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_mp_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  gpu.refuse_remaining = 10;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  struct KeyEngine : mech3::GameEngine {
+    using GameEngine::GameEngine;
+    uint32_t l_key = 0;
+    void load_state_enter() override {}
+    int32_t game_kind() override { return mech3::kMultiplayer; }
+    uint32_t key_state(int32_t key) override { return key == 0x26 ? l_key : GameEngine::key_state(key); }
+  };
+  int box_count = 0;
+  bool mp_abort_visible_and_enabled = false;
+  bool held_l_suppressed = false;
+  bool fresh_l_retried = false;
+  bool returned_to_main = false;
+  {
+    KeyEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.type = 1;
+    l.index = 0;
+    l.number = 1;
+    l.op = 1;
+    l.auto_launch = false;
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int stage = 0;
+    int idle_frames = 0;
+    int calls_before_held = 0;
+    engine.on_present = [&](int) {
+      if (stage == 0) {
+        mech3::BriefingScreen* b = mech3::briefing_screen();
+        if (!b || app.current() != &mech3::states().load || !b->loaded) return;
+        if (++idle_frames < 2) return;  // verify multiplayer does not auto-launch on refusal
+        mp_abort_visible_and_enabled =
+            (b->abort_btn.enabled != 0 && (b->abort_btn.flags & ztwod::kHidden) == 0 &&
+             b->launch_btn.enabled != 0 && app.current() == &mech3::states().load &&
+             engine.mission_renderer_refused() && mech3::mech_mission_player() == nullptr);
+        calls_before_held = gpu.loaded_calls;
+        engine.l_key = 2;  // held L must not auto-retry
+        stage = 1;
+      } else if (stage == 1) {
+        held_l_suppressed = (gpu.loaded_calls == calls_before_held);
+        engine.l_key = 0;  // release L
+        stage = 2;
+      } else if (stage == 2) {
+        engine.l_key = 1;  // fresh L press retries once
+        stage = 3;
+      } else if (stage == 3) {
+        engine.l_key = 2;  // holding L after retry must stay suppressed
+        fresh_l_retried = (gpu.loaded_calls == calls_before_held + 1);
+        stage = 4;
+      } else if (stage == 4) {
+        EXPECT(gpu.loaded_calls == calls_before_held + 1);
+        engine.l_key = 0;
+        if (mech3::BriefingScreen* b = mech3::briefing_screen())
+          b->on_button(mech3::BriefingScreen::kBtnAbort, 0, 0);
+        stage = 5;
+      } else if (stage == 5 && app.current() == &mech3::states().main) {
+        returned_to_main = true;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return returned_to_main; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(mp_abort_visible_and_enabled);
+  EXPECT(held_l_suppressed);
+  EXPECT(fresh_l_retried);
+  EXPECT(returned_to_main);
+  EXPECT(box_count == 2);
+  EXPECT(gpu.unload_calls >= 1);
+}
+
+TEST(zoom_vram_noninteractive_autolaunch_exits_unsuccessfully) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_noninteractive_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  gpu.refuse_remaining = 1;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  bool entered_core = false;
+  bool refused_exit = false;
+  bool no_player_mech = false;
+  bool cleared_after_cleanup = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.may_ask = false;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 with auto_launch = true
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    engine.on_present = [&](int) {
+      if (app.current() == &mech3::states().core) entered_core = true;
+    };
+    CountingPump pump;
+    pump.stop = [&] { return engine.mission_launch_refused_exit(); };
+    pump.limit = 1000;
+    app.run(pump);
+    refused_exit = engine.mission_launch_refused_exit();
+    no_player_mech = (mech3::mech_mission_player() == nullptr);
+    engine.mission_cleanup(1);
+    cleared_after_cleanup = (!engine.mission_renderer_refused() && !engine.mission_launch_refused_exit());
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(refused_exit);
+  EXPECT(cleared_after_cleanup);
+  EXPECT(!entered_core);
+  EXPECT(no_player_mech);
+  EXPECT(box_count == 0);
+  EXPECT(gpu.loaded_calls == 1);
+  EXPECT(gpu.unload_calls >= 1);
+}
+
+TEST(zoom_vram_unreadable_drawable_rolls_back_and_allows_retry) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_unknown_drawable"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+
+  struct TestWindow : FakeWindow {
+    enum class Report { valid, failed, zero } report = Report::valid;
+    FrameState frame{};
+    int restores = 0;
+    bool requires_drawable_size() const override { return true; }
+    void frame_size(int w, int h, int cw, int ch) override {
+      frame = {w, h, cw, ch, w, h, 0, 0, false, true};
+    }
+    FrameState save_frame_state() const override { return frame; }
+    void restore_frame_state(const FrameState& saved) override {
+      ++restores;
+      frame = saved;
+    }
+    bool drawable_size(int* w, int* h) const override {
+      if (w) *w = frame.frame_w;
+      if (h) *h = report == Report::zero ? 0 : frame.frame_h;
+      return report != Report::failed;
+    }
+  } window;
+  struct TestGpu : ZoomVramFakeGpu {
+    int discards = 0;
+    void discard_pending_mission_targets() override { ++discards; }
+  } gpu;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  mech3::GameEngine engine(p, "mech3.exe -nofmv");
+  engine.quiet = true;
+  engine.may_ask = false;
+  mech3::Mech3App app(&engine);
+  mech3::set_app(&app);
+  EXPECT(app.init_instance());
+  engine.set_in_game_vmode(5);
+  engine.set_launch(mech3::GameEngine::Launch{});
+  app.post_intro_ = &mech3::states().load;
+  bool exercised = false;
+  engine.on_present = [&](int) {
+    if (exercised || app.current() != &mech3::states().core) return;
+    exercised = true;
+    const auto original = window.frame;
+    EXPECT(original.valid && engine.vmode() == 5);
+    for (auto report : {TestWindow::Report::failed, TestWindow::Report::zero}) {
+      window.report = report;
+      const int restores = window.restores;
+      const int discards = gpu.discards;
+      engine.vmode_toggle();
+      EXPECT(window.restores == restores + 1 && gpu.discards > discards);
+      EXPECT(window.frame.frame_w == original.frame_w && window.frame.frame_h == original.frame_h);
+      EXPECT(engine.vmode() == 5 && engine.in_game_vmode() == 5);
+      EXPECT(!engine.mission_targets_unusable() && !engine.last_gameplay_mode_oom());
+    }
+    window.report = TestWindow::Report::valid;
+    engine.vmode_toggle();
+    EXPECT(engine.vmode() == 6 && engine.in_game_vmode() == 6);
+    EXPECT(window.frame.frame_w == 800 && window.frame.frame_h == 600);
+
+    // A failed return from Options must leave Pause able to draw and retry.
+    for (bool pending : {false, true}) {
+      engine.set_screen_mode(engine.menu_vmode());
+      if (pending) engine.stage_pending_in_game_vmode(7);
+      window.report = TestWindow::Report::failed;
+      engine.resume_pause_screen_mode();
+      EXPECT(!engine.mission_targets_unusable() && engine.in_game_vmode() == 6);
+      const int frames = engine.frames_presented;
+      engine.video_flip(0, 0, 0, 0);
+      EXPECT(engine.frames_presented == frames + 1);
+      window.report = TestWindow::Report::valid;
+      EXPECT(engine.set_gameplay_screen_mode(6, /*mandatory_entry=*/true));
+      EXPECT(!engine.mission_targets_unusable());
+    }
+
+    window.report = TestWindow::Report::failed;
+    EXPECT(!engine.set_gameplay_screen_mode(7, /*mandatory_entry=*/true));
+    EXPECT(engine.mission_targets_unusable() && !engine.last_gameplay_mode_oom());
+  };
+  CountingPump pump;
+  pump.stop = [&] { return engine.mission_launch_refused_exit(); };
+  pump.limit = 1000;
+  app.run(pump);
+  EXPECT(exercised && engine.mission_launch_refused_exit());
+  EXPECT(!engine.mission_targets_unusable() && gpu.unload_calls >= 1);
+  app.stop_game();
+  app.exit_instance();
+  mech3::set_app(nullptr);
+}
+
+TEST(zoom_vram_noninteractive_live_target_loss_exits_unsuccessfully) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_live_loss_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  bool entered_core = false;
+  bool refused_exit = false;
+  bool no_box = false;
+  bool no_reload = false;
+  bool unloaded = false;
+  bool targets_cleared = false;
+  bool flag_cleared_after_cleanup = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.may_ask = false;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1 with auto_launch = true
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    engine.on_present = [&](int) {
+      if (!entered_core && app.current() == &mech3::states().core) {
+        entered_core = true;
+        gpu.targets_unusable = true;
+      }
+    };
+    CountingPump pump;
+    pump.stop = [&] { return engine.mission_launch_refused_exit(); };
+    pump.limit = 1000;
+    app.run(pump);
+    no_box = (box_count == 0);
+    no_reload = (gpu.loaded_calls == 1);
+    unloaded = (gpu.unload_calls >= 1);
+    targets_cleared = (!gpu.targets_unusable && !engine.mission_targets_unusable());
+    refused_exit = engine.mission_launch_refused_exit();
+    engine.mission_cleanup(1);
+    flag_cleared_after_cleanup = (!engine.mission_launch_refused_exit());
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(refused_exit);
+  EXPECT(flag_cleared_after_cleanup);
+  EXPECT(entered_core);
+  EXPECT(no_box);
+  EXPECT(no_reload);
+  EXPECT(unloaded);
+  EXPECT(targets_cleared);
+  EXPECT(gpu.loaded_calls == 1);
+  EXPECT(gpu.unload_calls >= 1);
+}
+
+TEST(zoom_vram_unrelated_file_failure_keeps_reinstall_prompt) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_file_fail_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  gpu.refuse_remaining = 10;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  std::string box_text;
+  bool renderer_refused = true;
+  bool mission_failed = false;
+  bool mission_finished = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      box_text = engine.last_box_text;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    const zutl::Mounts full_mounts = zutl::mounts();
+    zutl::mounts() = zutl::Mounts{};
+    zutl::set_write_dir(temp_dir("zoom_vram_missing_world_write"));
+    mech3::GameEngine::Launch l;
+    l.index = 0;
+    l.number = 1;
+    l.auto_launch = false;
+    engine.set_launch(l);
+    engine.geometry_init("zbd;zbd\\c1");
+    engine.missions_reset(0x6098d0);
+    engine.missions_start(0x6098d0);
+    renderer_refused = engine.mission_renderer_refused();
+    mission_failed = (mech3::missions().failed != 0);
+    mission_finished = mech3::missions().finished();
+    zutl::mounts() = full_mounts;
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  EXPECT(mission_failed);
+  EXPECT(mission_finished);
+  EXPECT(!renderer_refused);
+  EXPECT(gpu.loaded_calls == 0);
+  EXPECT(gpu.unload_calls >= 1);
+  EXPECT(box_count == 1);
+  EXPECT(box_text.find("install them again") != std::string::npos);
+  EXPECT(box_text != mech3::GameEngine::kMissionVramWarning);
+}
+
+TEST(zoom_vram_same_id_reload_drops_stale_refusal) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("zoom_vram_reload_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  ZoomVramFakeGpu gpu;
+  gpu.refuse_remaining = 1;  // refuse first c1m1 load, admit same-ID reload
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+  p.screen = &screen, p.sound = &sound, p.files = &files, p.render = &gpu;
+  int box_count = 0;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    engine.on_message_box = [&](int32_t, int32_t, int32_t) -> uint32_t {
+      ++box_count;
+      return 1;
+    };
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.index = 0;
+    l.number = 1;
+    l.auto_launch = false;
+    engine.set_launch(l);
+    engine.geometry_init("zbd;zbd\\c1");
+    engine.missions_reset(0x6098d0);
+    engine.missions_start(0x6098d0);
+    const uint64_t gen1 = engine.mission_generation();
+    EXPECT(engine.mission_renderer_refused());
+    // Unload drops stale refusal and notifies renderer with empty identity.
+    engine.mission_cleanup(1);
+    EXPECT(!engine.mission_renderer_refused());
+    EXPECT(engine.mission_generation() > gen1);
+    EXPECT(gpu.unload_calls >= 1);
+    // Same-ID reload of c1m1 succeeds cleanly with no stale warning.
+    engine.missions_reset(0x6098d0);
+    engine.missions_start(0x6098d0);
+    EXPECT(!engine.mission_renderer_refused());
+    EXPECT(gpu.loaded_calls == 2);
+    engine.mission_notify_renderer_refusal();
+    EXPECT(box_count == 0);
+    engine.mission_cleanup(1);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
 }

@@ -1,0 +1,977 @@
+#!/usr/bin/env python3
+"""Cross-platform loopback integration tests for mw3server --world-check."""
+
+from __future__ import annotations
+
+import ctypes, math, os, queue, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+SHORT_S, READY_S, DEADLINE_S, MIN_DEADLINE_S, PERSIST_S = 10.0, 35.0, 75.0, 55.0, 0.35
+# From its first round on, a pilot is dropped after 15 silent seconds, also while it loads.
+LONG_LOAD_S, ALLOWED_SILENCE_S, SILENCE_LIMIT_S, SILENCE_MARGIN_S = 20, 8, 15, 5
+SLOW_START_S = 12
+# A running mech needs a few seconds to stop. The original's units are metres.
+STOP_LIMIT_S, STILL_UNITS = 15.0, 0.05
+WORLD_NAME = "mw3world.exe" if os.name == "nt" else "mw3world"
+MAP_KEY = 0x100  # c1mp1
+# DedicatedRoundEnd in znet_session.h
+OPERATOR, _, _, SERVER_WORLD_FAILED, DEADLINE, SERVER_STOPPING = range(1, 7)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def isolated_env(temp_dir: Path) -> dict[str, str]:
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["TMP"] = env["TEMP"] = env["TMPDIR"] = str(temp_dir)
+    return env
+
+
+def run_short(binary: Path, args: list[str], cwd: Path, pipe_stdin: bool = False):
+    kw: dict[str, object] = {"input": ""} if pipe_stdin else {"stdin": subprocess.DEVNULL}
+    return subprocess.run(
+        [str(binary), *args], cwd=str(cwd), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=SHORT_S, check=False, **kw,  # type: ignore
+    )
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Safely observe PID liveness without signaling or killing."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(0x00101000, 0, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            return k32.WaitForSingleObject(handle, 0) == 0x00000102
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat = Path(f"/proc/{pid}/stat")
+    try:
+        return not stat.exists() or not stat.read_text("utf-8", "replace").rsplit(")", 1)[-1].lstrip().startswith("Z")
+    except OSError:
+        return False
+
+
+def wait_pid_exit(pid: int, timeout_s: float = SHORT_S) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and is_pid_alive(pid):
+        time.sleep(0.05)
+    return not is_pid_alive(pid)
+
+
+def wait_stall_pid(scratch_root: Path, exclude: set[int] | None = None) -> int:
+    seen, deadline = exclude or set(), time.monotonic() + SHORT_S
+    while time.monotonic() < deadline:
+        for pid_file in scratch_root.glob("*/stall_child.pid"):
+            try:
+                raw = pid_file.read_text(encoding="ascii")
+            except OSError:
+                continue
+            if raw.endswith("\n") and raw.strip().isdigit() and int(raw) not in seen and int(raw) > 0:
+                return int(raw)
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out waiting for stall_child.pid under {scratch_root}")
+
+
+class ManagedProcess:
+    """Child process with threaded stdout/stderr pumps and guaranteed cleanup."""
+
+    def __init__(self, binary: Path, args: list[str], cwd: Path, env=None) -> None:
+        self._cmd, self._cwd, self._env = [str(binary), *args], cwd, env
+        self.proc: subprocess.Popen[str] | None = None
+        self._q: queue.Queue[str | None] = queue.Queue()
+        self.stdout_lines, self.stderr_lines, self._threads = [], [], []
+
+    def _drain(self, stream, out_q, sink: list[str]) -> None:
+        try:
+            for raw in stream:
+                line = raw.rstrip("\r\n")
+                if len(sink) < 256:
+                    sink.append(line)
+                if out_q is not None:
+                    out_q.put(line)
+        finally:
+            if out_q is not None:
+                out_q.put(None)
+
+    def __enter__(self) -> ManagedProcess:
+        self.proc = subprocess.Popen(
+            self._cmd, cwd=str(self._cwd), env=self._env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace", bufsize=1,
+        )
+        for stream, out_q, sink in ((self.proc.stdout, self._q, self.stdout_lines), (self.proc.stderr, None, self.stderr_lines)):
+            t = threading.Thread(target=self._drain, args=(stream, out_q, sink), daemon=True)
+            t.start()
+            self._threads.append(t)
+        return self
+
+    def send(self, line: str) -> None:
+        assert self.proc and self.proc.stdin
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def close_stdin(self) -> None:
+        if self.proc and self.proc.stdin and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+
+    def read_line(self, timeout_s: float = SHORT_S) -> str:
+        try:
+            line = self._q.get(timeout=timeout_s)
+        except queue.Empty as exc:
+            raise AssertionError(f"Timeout {self._cmd[0]}; err={self.stderr_lines!r}") from exc
+        assert line is not None, f"EOF {self._cmd[0]}; err={self.stderr_lines!r}"
+        return line
+
+    def wait_prefix(self, prefix: str, timeout_s: float = SHORT_S, no_ready: bool = False) -> str:
+        deadline = time.monotonic() + timeout_s
+        while (rem := deadline - time.monotonic()) > 0:
+            line = self.read_line(timeout_s=rem)
+            assert not (no_ready and line.startswith(("World Ready ", "Round Active "))), f"Unexpected ready: {line!r}"
+            if line.startswith(prefix):
+                return line
+        raise AssertionError(f"Timeout for {prefix!r}; out={self.stdout_lines!r}")
+
+    def assert_quiet(self, wait_s: float) -> None:
+        try:
+            raise AssertionError(f"Unexpected stdout: {self._q.get(timeout=wait_s)!r}")
+        except queue.Empty:
+            return
+
+    def wait_exit(self, timeout_s: float = SHORT_S) -> int:
+        assert self.proc is not None
+        rc = self.proc.wait(timeout=timeout_s)
+        for t in self._threads:
+            t.join(timeout=1.0)
+        return rc
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if self.proc is not None:
+                try:
+                    self.close_stdin()
+                except OSError:
+                    pass
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=3.0)
+                for s in (self.proc.stdout, self.proc.stderr):
+                    if s is not None:
+                        s.close()
+        finally:
+            for t in self._threads:
+                t.join(timeout=1.0)
+
+
+def parse_joined(line: str) -> int:
+    p = line.split()
+    assert len(p) == 2 and p[0] == "Joined" and p[1].isdigit() and int(p[1]) > 0
+    return int(p[1])
+
+
+def parse_loading(line: str, ids: set[int]) -> tuple[int, tuple[int, int]]:
+    p = line.split()
+    assert len(p) == 5 and p[:2] == ["World", "Loading"]
+    gen, a, b = int(p[2]), int(p[3]), int(p[4])
+    assert gen >= 1 and a != b and {a, b} == ids
+    return gen, (a, b)
+
+
+def verify_ready(line: str, gen: int, pilots: tuple[int, int]) -> None:
+    p = line.split()
+    assert len(p) == 11 and p[:2] == ["World", "Ready"]
+    assert int(p[2]) == gen and (int(p[3]), int(p[7])) == pilots
+    c0, c1 = tuple(float(v) for v in p[4:7]), tuple(float(v) for v in p[8:11])
+    assert all(math.isfinite(v) for v in c0 + c1) and c0 != c1
+
+
+def assert_full(peer_bin: Path, port: int, name: str, cwd: Path) -> None:
+    with ManagedProcess(peer_bin, [str(port), name], cwd) as third:
+        assert third.read_line() == "Full" and third.wait_exit() == 0
+
+
+def world_args(port: int, root: Path) -> list[str]:
+    return ["--bind", "127.0.0.1", "--port", str(port), "--max-players", "2", "--world-check", str(root)]
+
+
+def start_round(srv: ManagedProcess, peers: dict[int, ManagedProcess]) -> tuple[int, tuple[int, int]]:
+    """Loads a round and waits until both peers have been told to load it."""
+    deadline = time.monotonic() + SHORT_S
+    while True:
+        srv.send("load")
+        line = srv.read_line()
+        # A result sent just before may still be on its way.
+        if line != "World Rejected busy" or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+    gen, pilots = parse_loading(line, set(peers))
+    for peer in peers.values():
+        assert peer.read_line() == f"Round Load {gen} {MAP_KEY} {pilots[0]} {pilots[1]}"
+    return gen, pilots
+
+
+def activate(srv: ManagedProcess, early: ManagedProcess, late: ManagedProcess, peers: dict[int, ManagedProcess]) -> int:
+    """The round starts with the first pilot, and the other one joins later."""
+    gen, pilots = start_round(srv, peers)
+    early.send("loaded")
+    verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+    assert srv.read_line() == f"Round Active {gen}"
+    assert early.read_line() == f"Round Active {gen}"
+    late.assert_quiet(PERSIST_S)  # it has not loaded yet
+    late.send("loaded")
+    assert late.read_line() == f"Round Active {gen}"
+    return gen
+
+
+def expect_ended(peers: list[ManagedProcess], gen: int, reason: int) -> None:
+    for peer in peers:
+        assert peer.read_line() == f"Round Ended {gen} {reason}"
+
+
+def read_return_key(peer: ManagedProcess) -> str:
+    peer.send("key")
+    word, key = peer.read_line().split()
+    assert word == "Key" and len(key) == 32 and int(key, 16) != 0
+    return key
+
+
+def expect_back_in_round(peer: ManagedProcess, pilot_id: int, gen: int, pilots: tuple[int, int]) -> None:
+    """The pilot has joined during the round, and has been told to load it."""
+    assert parse_joined(peer.read_line()) == pilot_id
+    assert peer.read_line() == f"Round Load {gen} {MAP_KEY} {pilots[0]} {pilots[1]}"
+
+
+def list_world_children(server_pid: int) -> list[int]:
+    """The mw3world processes that this server started; never any other."""
+    if os.name == "nt":
+        query = f"(Get-CimInstance Win32_Process -Filter \"ParentProcessId={server_pid} AND Name='mw3world.exe'\").ProcessId"
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, timeout=30, check=True)
+        return [int(word) for word in out.stdout.split()]
+    else:
+        pids = []
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                name, fields = stat.read_text("utf-8", "replace").rsplit(")", 1)
+            except OSError:
+                continue
+            if name.endswith("(mw3world") and int(fields.split()[1]) == server_pid:
+                pids.append(int(stat.parent.name))
+        return pids
+
+
+def find_world_child(server_pid: int) -> int:
+    pids = list_world_children(server_pid)
+    assert len(pids) == 1, f"Expected one mw3world under {server_pid}: {pids}"
+    return pids[0]
+
+
+def start_stalled(srv: ManagedProcess, peers: dict[int, ManagedProcess], scratch: Path, seen: set[int]) -> tuple[int, int]:
+    """A world that never becomes ready, with both pilots already loaded."""
+    gen, _ = start_round(srv, peers)
+    pid = wait_stall_pid(scratch, seen)
+    seen.add(pid)
+    for peer in peers.values():
+        peer.send("loaded")
+    return gen, pid
+
+
+def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -> None:
+    port = free_port()
+    p, r = str(port), str(game_root)
+    res = run_short(normal_srv, world_args(port, game_root), work_dir, pipe_stdin=True)
+    assert res.returncode != 0 and res.stderr.strip() and "Listening" not in res.stdout
+    empty = work_dir / "empty_root"
+    empty.mkdir(exist_ok=True)
+    for args, pipe in (
+        (["--port", p, "--max-players", "2", "--world-check", r], True),
+        (["--bind", "127.0.0.2", "--port", p, "--max-players", "2", "--world-check", r], True),
+        (["--bind", "127.0.0.1", "--port", p, "--world-check", r], True),
+        (["--bind", "127.0.0.1", "--port", p, "--max-players", "4", "--world-check", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--help"], True),
+        (["--check-content", r, "--world-check", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--world-check", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", ""], True),
+        (world_args(port, empty), True),
+        (world_args(port, game_root), False),
+    ):
+        out = run_short(dev_srv, args, work_dir, pipe_stdin=pipe)
+        assert out.returncode != 0 and out.stderr.strip() and "Listening" not in out.stdout
+
+
+def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "real_tmp_café")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        for cmd, exp in (("load", "World Rejected invalid_roster"), ("bogus", "World Rejected invalid_command"), ("x" * 128, "World Rejected invalid_command")):
+            srv.send(cmd)
+            assert srv.read_line() == exp
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1:
+            id1 = parse_joined(p1.read_line())
+            assert srv.read_line() == "Players 1/2"
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                id2 = parse_joined(p2.read_line())
+                assert id1 != id2 and srv.read_line() == "Players 2/2"
+                assert_full(peer_bin, port, "Charlie", work_dir)
+                # Reject surplus loads in one read and across the byte budget.
+                for count in (8, 200):
+                    srv.send("bad\n" * count + "load")
+                    for _ in range(8):
+                        assert srv.read_line() == "World Rejected invalid_command"
+                    assert srv.read_line() == "World Rejected command_limit"
+                srv.send("unload")
+                assert srv.read_line() == "World Rejected no_round"
+                peers, last_gen = {id1: p1, id2: p2}, 0
+                for early, late in ((p1, p2), (p2, p1)):
+                    gen = activate(srv, early, late, peers)
+                    assert gen > last_gen
+                    last_gen = gen
+                    srv.send("load")
+                    assert srv.read_line() == "World Rejected busy"
+                    srv.send("unload")
+                    assert srv.read_line() == f"World Ended {gen} operator"
+                    expect_ended([p1, p2], gen, OPERATOR)
+                    assert srv.read_line() == "World Idle"
+                p2.send("leave")
+                assert p2.wait_exit() == 0 and srv.read_line() == "Players 1/2"
+            p1.send("leave")
+            assert p1.wait_exit() == 0 and srv.read_line() == "Players 0/2"
+        srv.send("load")
+        assert srv.read_line() == "World Rejected invalid_roster"
+        srv.assert_quiet(PERSIST_S)
+        assert srv.proc is not None and srv.proc.poll() is None
+        srv.close_stdin()
+        assert srv.wait_exit() == 0 and srv.stderr_lines == []
+
+
+def test_round_ends(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "ends_tmp")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2" and srv.proc is not None
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1:
+            id1 = parse_joined(p1.read_line())
+            assert srv.read_line() == "Players 1/2"
+
+            # A released client stays in the lobby; the load is refused.
+            with ManagedProcess(peer_bin, [str(port), "Old", "v1"], work_dir) as old:
+                parse_joined(old.read_line())
+                assert srv.read_line() == "Players 2/2"
+                srv.send("load")
+                assert srv.read_line() == "World Rejected client_unsupported"
+                srv.assert_quiet(PERSIST_S)
+                assert old.proc and old.proc.poll() is None and p1.proc and p1.proc.poll() is None
+                old.send("leave")
+                assert old.wait_exit() == 0 and old.stdout_lines[1:] == []
+                assert srv.read_line() == "Players 1/2"
+
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                peers = {id1: p1, parse_joined(p2.read_line()): p2}
+                assert srv.read_line() == "Players 2/2"
+
+                # One pilot cannot load the map. The other one gets its round.
+                gen, pilots = start_round(srv, peers)
+                p1.send("failed")
+                assert srv.read_line() == f"Pilot Load Failed {gen} {id1}"
+                p2.send("loaded")
+                verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+                assert srv.read_line() == f"Round Active {gen}" and p2.read_line() == f"Round Active {gen}"
+                srv.send("unload")
+                assert srv.read_line() == f"World Ended {gen} operator"
+                expect_ended([p1, p2], gen, OPERATOR)
+                assert srv.read_line() == "World Idle"
+
+                # The operator gives up while both are still loading.
+                gen, _ = start_round(srv, peers)
+                srv.send("unload")
+                assert srv.wait_prefix("World Ended ") == f"World Ended {gen} operator"
+                expect_ended([p1, p2], gen, OPERATOR)
+                assert srv.read_line() == "World Idle"
+                srv.send("load")
+                assert srv.read_line() == "World Rejected busy"  # both may still be loading
+                p1.send("loaded")
+                p2.send("loaded")
+
+                # The world dies while the round is active.
+                gen = activate(srv, p1, p2, peers)
+                world_pid = find_world_child(srv.proc.pid)
+                os.kill(world_pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+                assert srv.read_line() == f"World Failed {gen} child_failed"
+                expect_ended([p1, p2], gen, SERVER_WORLD_FAILED)
+                assert srv.read_line() == "World Idle" and wait_pid_exit(world_pid)
+
+                # The server stops while the round is active.
+                gen = activate(srv, p2, p1, peers)
+                world_pid = find_world_child(srv.proc.pid)
+                srv.close_stdin()
+                expect_ended([p1, p2], gen, SERVER_STOPPING)
+                assert srv.wait_exit() == 0 and srv.stderr_lines == [] and wait_pid_exit(world_pid)
+                assert p1.wait_exit() == 0 and p2.wait_exit() == 0
+
+
+def test_round_outlives_connections(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "outlives_tmp")
+
+    def join(name: str, *key: str) -> ManagedProcess:
+        return ManagedProcess(peer_bin, [str(port), name, *key], work_dir)
+
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2" and srv.proc is not None
+        with join("Alpha") as p1, join("Bravo") as p2:
+            id1, id2 = parse_joined(p1.read_line()), parse_joined(p2.read_line())
+            srv.wait_prefix("Players 2/2")
+            gen = activate(srv, p1, p2, {id1: p1, id2: p2})
+            world_pid = find_world_child(srv.proc.pid)
+            pilots = parse_loading(next(line for line in srv.stdout_lines if line.startswith("World Loading ")), {id1, id2})[1]
+            key1, key2 = read_return_key(p1), read_return_key(p2)
+            assert key1 != key2
+
+            # A crashed game is back before the server has missed it.
+            p2.send("crash")
+            assert p2.wait_exit() == 3
+            with join("Bravo", key2) as p2_back:
+                expect_back_in_round(p2_back, id2, gen, pilots)
+                for line in ("Players 1/2", "Players 2/2", f"Pilot Away {gen} {id2}", f"Pilot Returned {gen} {id2}"):
+                    assert srv.read_line() == line
+                p2_back.send("loaded")
+                assert p2_back.read_line() == f"Round Active {gen}"
+                srv.assert_quiet(PERSIST_S)
+
+                # Now both games crash. The empty round goes on and holds both places.
+                p1.send("crash")
+                p2_back.send("crash")
+                assert p1.wait_exit() == 3 and p2_back.wait_exit() == 3
+            away = {srv.wait_prefix("Pilot Away ", timeout_s=SILENCE_LIMIT_S + SILENCE_MARGIN_S) for _ in range(2)}
+            assert away == {f"Pilot Away {gen} {id1}", f"Pilot Away {gen} {id2}"}
+            assert_full(peer_bin, port, "Charlie", work_dir)
+            srv.send("load")
+            assert srv.wait_prefix("World ") == "World Rejected busy"
+
+        # The first pilot returns, and quits. Then its place is free for anybody.
+        with join("Alpha", key1) as p1:
+            expect_back_in_round(p1, id1, gen, pilots)
+            assert srv.wait_prefix("Pilot ") == f"Pilot Returned {gen} {id1}"
+            p1.send("loaded")
+            assert p1.read_line() == f"Round Active {gen}"
+            p1.send("leave")
+            assert p1.wait_exit() == 0
+        assert srv.wait_prefix("Pilot ") == f"Pilot Away {gen} {id1}"
+        assert srv.read_line() == f"Place Open {gen} {id1}"
+        with join("Charlie") as p3:
+            id3 = parse_joined(p3.read_line())
+            assert id3 not in (id1, id2)
+            now = tuple(id3 if pilot == id1 else pilot for pilot in pilots)
+            assert p3.read_line() == f"Round Load {gen} {MAP_KEY} {now[0]} {now[1]}"
+            assert srv.wait_prefix("Place ") == f"Place Taken {gen} {id1} {id3}"
+            p3.send("loaded")
+            assert p3.read_line() == f"Round Active {gen}"
+
+            # It has been one round in one world all along.
+            assert find_world_child(srv.proc.pid) == world_pid
+            srv.send("unload")
+            assert srv.wait_prefix("World ") == f"World Ended {gen} operator"
+            expect_ended([p3], gen, OPERATOR)
+            assert srv.read_line() == "World Idle" and wait_pid_exit(world_pid)
+        assert not any(line.startswith("World Aborted ") for line in srv.stdout_lines)
+
+
+class MechState:
+    """One mech in the peer's answer to "state"."""
+
+    FIELDS = 9
+
+    def __init__(self, words: list[str]) -> None:
+        self.pilot, self.controls_step = int(words[0]), int(words[1])
+        self.position = tuple(float(word) for word in words[2:5])
+        self.facing = (float(words[5]), float(words[6]))
+        self.torso_yaw, self.is_crouched = float(words[7]), words[8] == "1"
+
+    def distance_to(self, other: MechState) -> float:
+        return math.dist(self.position, other.position)
+
+
+def read_state(peer: ManagedProcess) -> tuple[int, dict[int, MechState]]:
+    """The world's step, and the mechs by their pilots, as this peer last heard."""
+    peer.send("state")
+    words = peer.read_line().split()
+    assert words[0] == "State" and len(words) == 2 + 2 * MechState.FIELDS
+    mechs = [MechState(words[at:at + MechState.FIELDS]) for at in (2, 2 + MechState.FIELDS)]
+    return int(words[1]), {mech.pilot: mech for mech in mechs}
+
+
+def wait_until_still(viewer: ManagedProcess, pilot: int, is_steered: bool = False) -> MechState:
+    """Waits until the pilot's mech rests while the world goes on, with or without its pilot."""
+    deadline = time.monotonic() + STOP_LIMIT_S
+    step, mechs = read_state(viewer)
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        later_step, later_mechs = read_state(viewer)
+        assert later_step > step
+        if later_mechs[pilot].distance_to(mechs[pilot]) < STILL_UNITS:
+            assert (later_mechs[pilot].controls_step > 0) == is_steered
+            return later_mechs[pilot]
+        step, mechs = later_step, later_mechs
+    raise AssertionError(f"The mech of pilot {pilot} did not stop")
+
+
+def test_movement(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "movement_tmp")
+
+    def join(name: str, *key: str) -> ManagedProcess:
+        return ManagedProcess(peer_bin, [str(port), name, *key], work_dir)
+
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with join("Alpha") as p1:
+            id1 = parse_joined(p1.read_line())
+            with join("Bravo") as p2:
+                id2 = parse_joined(p2.read_line())
+                srv.wait_prefix("Players 2/2")
+                gen = activate(srv, p1, p2, {id1: p1, id2: p2})
+                key2 = read_return_key(p2)
+
+                # The world keeps the game's pace, and mechs without a pilot's controls stand.
+                time.sleep(1.0)
+                began, (first_step, at_start) = time.monotonic(), read_state(p1)
+                time.sleep(3.0)
+                step, mechs = read_state(p1)
+                steps_per_second = (step - first_step) / (time.monotonic() - began)
+                assert 27 < steps_per_second < 33, steps_per_second
+                assert all(mechs[pilot].distance_to(at_start[pilot]) < STILL_UNITS for pilot in (id1, id2))
+
+                # Both walk. Sending ten times as many steps gives no more speed.
+                p2.send("hurry 10")
+                p1.send("drive 1 0")
+                p2.send("drive 1 0")
+                time.sleep(6.0)
+                mechs = read_state(p1)[1]
+                honest, hurried = (mechs[pilot].distance_to(at_start[pilot]) for pilot in (id1, id2))
+                assert honest > 30 and 0.8 < hurried / honest < 1.2, (honest, hurried)
+                assert mechs[id1].controls_step > 100
+
+                # A flood of steps does not keep the other pilot's from the world.
+                p2.send("hurry 1000")
+                time.sleep(1.0)
+                p1.send("drive 0 0")
+                resting = wait_until_still(p1, id1, is_steered=True)
+                p1.send("drive 1 0")
+                time.sleep(4.0)
+                mechs = read_state(p1)[1]
+                assert mechs[id1].distance_to(resting) > 5 and mechs[id1].controls_step > 0
+                p2.send("hurry 1")
+
+                # A crashed game's mech stops, long before the server gives the connection up.
+                # The other one walks on and turns.
+                p2.send("crash")
+                assert p2.wait_exit() == 3
+                p1.send("drive 1 0.5")
+                stopped = wait_until_still(p1, id2)
+                turned = read_state(p1)[1][id1]
+                assert turned.distance_to(mechs[id1]) > 10
+                assert abs(turned.facing[1] - mechs[id1].facing[1]) > 0.05
+                assert not any(line.startswith("Pilot Away ") for line in srv.stdout_lines)
+
+            # The pilot returns to the same mech on the same spot, and counts its steps from 1 again.
+            with join("Bravo", key2) as p2:
+                assert parse_joined(p2.read_line()) == id2
+                assert p2.read_line().startswith(f"Round Load {gen} ")
+                p2.send("loaded")
+                assert p2.read_line() == f"Round Active {gen}"
+                time.sleep(0.5)
+                assert read_state(p2)[1][id2].distance_to(stopped) < STILL_UNITS
+                p2.send("drive -1 0")
+                time.sleep(4.0)
+                moved = read_state(p2)[1][id2]
+                assert moved.distance_to(stopped) > 5 and 0 < moved.controls_step < 200
+
+                # Silence on a good connection stops the mech too. It obeys again afterwards.
+                p2.send("let go")
+                resting = wait_until_still(p2, id2)
+                p2.send("drive 0 0 1")
+                time.sleep(2.0)
+                assert read_state(p1)[1][id2].is_crouched
+                p2.send("drive 1 0")
+                time.sleep(4.0)
+                assert read_state(p1)[1][id2].distance_to(resting) > 5
+                p2.send("leave")
+                assert p2.wait_exit() == 0
+            left_behind = wait_until_still(p1, id2)
+
+            # A newcomer gets the mech where it stands.
+            with join("Charlie") as p3:
+                id3 = parse_joined(p3.read_line())
+                assert p3.read_line().startswith(f"Round Load {gen} ")
+                p3.send("loaded")
+                assert p3.read_line() == f"Round Active {gen}"
+                time.sleep(0.5)
+                mechs = read_state(p3)[1]
+                assert set(mechs) == {id1, id3} and mechs[id3].distance_to(left_behind) < STILL_UNITS
+                p3.send("drive 1 0")
+                time.sleep(4.0)
+                assert read_state(p1)[1][id3].distance_to(left_behind) > 5
+                srv.send("unload")
+                assert srv.wait_prefix("World ") == f"World Ended {gen} operator"
+        assert not any(line.startswith("World Aborted ") for line in srv.stdout_lines)
+
+
+def test_round_starts_without_pilots(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """Neither pilot can load the map: the round starts alone, and one gets in later."""
+    port, env = free_port(), isolated_env(work_dir / "alone_tmp")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with (ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1,
+              ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2):  # fmt: skip
+            id1, id2 = parse_joined(p1.read_line()), parse_joined(p2.read_line())
+            srv.wait_prefix("Players 2/2")
+            started = time.monotonic()
+            gen, pilots = start_round(srv, {id1: p1, id2: p2})
+            key1 = read_return_key(p1)
+            p1.send("failed")
+            assert srv.wait_prefix("Pilot ") == f"Pilot Load Failed {gen} {id1}"
+            p2.send("failed")
+            assert srv.wait_prefix("Pilot ") == f"Pilot Load Failed {gen} {id2}"
+            assert srv.wait_prefix("Round ", timeout_s=DEADLINE_S) == f"Round Active {gen}"
+            assert time.monotonic() - started >= MIN_DEADLINE_S
+
+            # A failed pilot restarts its game and tries again.
+            p1.send("crash")
+            assert p1.wait_exit() == 3
+            with ManagedProcess(peer_bin, [str(port), "Alpha", key1], work_dir) as p1_back:
+                expect_back_in_round(p1_back, id1, gen, pilots)
+                p1_back.send("loaded")
+                assert p1_back.read_line() == f"Round Active {gen}"
+        srv.send("unload")
+        assert srv.wait_prefix("World Ended ") == f"World Ended {gen} operator"
+        srv.wait_prefix("World Idle")
+
+
+def expect_silent_pilot_dropped(srv: ManagedProcess, silent: ManagedProcess, state: str) -> None:
+    started = time.monotonic()
+    silent.send("silent 40")
+    srv.wait_prefix("Players 1/2", timeout_s=SILENCE_LIMIT_S + SILENCE_MARGIN_S)
+    waited = time.monotonic() - started
+    print(f"silent pilot dropped after {waited:.1f} s while {state}")
+    assert waited > SILENCE_LIMIT_S - 2
+
+
+def test_silent_peers(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "silent_tmp")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with ManagedProcess(peer_bin, [str(port), "Slow"], work_dir) as slow:
+            slow_id = parse_joined(slow.read_line())
+            srv.wait_prefix("Players 1/2")
+            with ManagedProcess(peer_bin, [str(port), "Prompt"], work_dir) as prompt:
+                peers = {parse_joined(prompt.read_line()): prompt, slow_id: slow}
+                srv.wait_prefix("Players 2/2")
+
+                # A load may take longer than the limit, because the client keeps answering.
+                gen, pilots = start_round(srv, peers)
+                started = time.monotonic()
+                prompt.send("loaded")
+                slow.send(f"loading {LONG_LOAD_S}")
+                slow.send("loaded")
+                verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+                assert srv.read_line() == f"Round Active {gen}" == prompt.read_line()
+                assert slow.read_line(timeout_s=LONG_LOAD_S + SHORT_S) == f"Round Active {gen}"
+                assert time.monotonic() - started >= LONG_LOAD_S - 1
+
+                # A short freeze is forgiven, a long one is not.
+                prompt.send(f"silent {ALLOWED_SILENCE_S}")
+                srv.assert_quiet(ALLOWED_SILENCE_S + 1)
+                expect_silent_pilot_dropped(srv, prompt, "active")
+                assert srv.read_line() == f"Pilot Away {gen} {(set(pilots) - {slow_id}).pop()}"
+                srv.assert_quiet(PERSIST_S)
+                srv.send("unload")
+                assert srv.read_line() == f"World Ended {gen} operator"
+                expect_ended([slow], gen, OPERATOR)
+                assert srv.read_line() == "World Idle"
+
+            with ManagedProcess(peer_bin, [str(port), "Crash"], work_dir) as crash:
+                crash_id = parse_joined(crash.read_line())
+                srv.wait_prefix("Players 2/2")
+                gen, _ = start_round(srv, {crash_id: crash, slow_id: slow})
+                slow.send("loaded")
+                expect_silent_pilot_dropped(srv, crash, "loading")
+                assert srv.wait_prefix("Pilot Away ") == f"Pilot Away {gen} {crash_id}"
+                assert slow.read_line() == f"Round Active {gen}"
+                srv.send("unload")  # its world has to be gone before its folder is
+                srv.wait_prefix("World Idle")
+
+
+def stage_server(dev_srv: Path, world_bin: Path, stage_dir: Path) -> Path:
+    """Copies the server, with world_bin as the world program that it starts."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged = stage_dir / dev_srv.name
+    shutil.copy2(dev_srv, staged)
+    shutil.copy2(world_bin, stage_dir / WORLD_NAME)
+    for dll in (dev_srv.parent.glob("*.dll") if os.name == "nt" else ()):
+        shutil.copy2(dll, stage_dir / dll.name)
+    return staged
+
+
+class HeldProgram:
+    """Makes the operating system hold every start of a program until release().
+
+    This is what a virus scanner can do to a new file. It needs no help from the
+    server: Windows and Linux both let the holder of a file lease (an "oplock"
+    on Windows) delay whoever opens the file next.
+    """
+
+    def __init__(self, program: Path) -> None:
+        self._program = program
+        self._handle = None
+
+    def __enter__(self) -> HeldProgram:
+        if os.name == "nt":
+            self._take_windows_oplock()
+        else:
+            import fcntl
+
+            # The kernel tells the holder with SIGIO, which would end this test.
+            signal.signal(signal.SIGIO, lambda *_: None)
+            self._handle = os.open(self._program, os.O_RDONLY)
+            fcntl.fcntl(self._handle, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        return self
+
+    def _take_windows_oplock(self) -> None:
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                        ("Offset", ctypes.c_uint64), ("hEvent", wintypes.HANDLE)]
+
+        k32 = self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                        ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(Overlapped)]
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        generic_read, share_all, open_existing, overlapped_io = 0x80000000, 7, 3, 0x40000000
+        request_batch_oplock, io_pending = 0x00090008, 997
+
+        self._event = k32.CreateEventW(None, True, False, None)
+        self._overlapped = Overlapped(hEvent=self._event)
+        deadline = time.monotonic() + SHORT_S
+        while True:  # refused while anything, such as a virus scanner, has the new copy open
+            self._handle = k32.CreateFileW(str(self._program), generic_read, share_all, None, open_existing, overlapped_io, None)
+            assert self._handle != ctypes.c_void_p(-1).value, f"CreateFileW error {ctypes.get_last_error()}"
+            done = k32.DeviceIoControl(self._handle, request_batch_oplock, None, 0, None, 0, None, ctypes.byref(self._overlapped))
+            error = ctypes.get_last_error()
+            if not done and error == io_pending:
+                return
+            self.release()
+            assert time.monotonic() < deadline, f"No oplock on {self._program}: error {error}"
+            time.sleep(0.1)
+
+    def wait_until_held(self) -> None:
+        """Waits until a start of the program is really being held."""
+        deadline = time.monotonic() + SHORT_S
+        while not self._is_holding():
+            assert time.monotonic() < deadline, "Nothing tried to start the program"
+            time.sleep(0.05)
+
+    def _is_holding(self) -> bool:
+        if os.name == "nt":
+            return self._k32.WaitForSingleObject(self._event, 0) == 0
+        import fcntl
+
+        # During a hold this is what the lease has to become, no longer what it is.
+        return fcntl.fcntl(self._handle, fcntl.F_GETLEASE) != fcntl.F_WRLCK
+
+    def release(self) -> None:
+        if self._handle is None:
+            return
+        if os.name == "nt":
+            self._k32.CloseHandle(self._handle)
+        else:
+            os.close(self._handle)
+        self._handle = None
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+def expect_nothing_running(stage_dir: Path, server_pid: int) -> None:
+    """The server has exited; no process that it started may be left."""
+    if os.name == "nt":
+        left = list_world_children(server_pid)
+    else:
+        # Linux gives orphans a new parent, so look for the programs instead.
+        left = []
+        for exe in Path("/proc").glob("[0-9]*/exe"):
+            try:
+                if Path(os.readlink(exe)).parent == stage_dir:
+                    left.append(int(exe.parent.name))
+            except OSError:
+                continue
+    assert left == [], f"Left running: {left}"
+
+
+def test_slow_world_start(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """The server keeps serving its players while the system holds the world's start."""
+    staged = stage_server(dev_srv, dev_srv.parent / WORLD_NAME, work_dir / "slow_stage")
+    world_bin, scratch, port = staged.parent / WORLD_NAME, work_dir / "slow_tmp", free_port()
+    with ManagedProcess(staged, world_args(port, game_root), work_dir, isolated_env(scratch)) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1, ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+            peers = {parse_joined(p1.read_line()): p1, parse_joined(p2.read_line()): p2}
+            srv.wait_prefix("Players 2/2")
+
+            # Held for longer than a client waits for a silent server.
+            with HeldProgram(world_bin) as held:
+                gen, pilots = start_round(srv, peers)
+                held.wait_until_held()
+                assert_full(peer_bin, port, "Charlie", work_dir)
+                srv.send("load")
+                assert srv.read_line() == "World Rejected busy"
+                p1.send("loaded")
+                srv.assert_quiet(SLOW_START_S)
+                p1.assert_quiet(PERSIST_S)
+                p2.assert_quiet(PERSIST_S)
+            verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+            assert srv.read_line() == f"Round Active {gen}" == p1.read_line()
+            p2.send("loaded")
+            assert p2.read_line() == f"Round Active {gen}"
+            srv.assert_quiet(PERSIST_S)  # the world stays once it has started
+            srv.send("unload")
+            assert srv.read_line() == f"World Ended {gen} operator"
+            expect_ended([p1, p2], gen, OPERATOR)
+            assert srv.read_line() == "World Idle"
+
+            # Unloaded during the start. No new round before the late world is gone.
+            with HeldProgram(world_bin) as held:
+                gen, _ = start_round(srv, peers)
+                held.wait_until_held()
+                srv.send("unload")
+                assert srv.read_line() == f"World Ended {gen} operator"
+                expect_ended([p1, p2], gen, OPERATOR)
+                srv.send("load")
+                assert srv.read_line() == "World Rejected busy"
+            assert srv.read_line() == "World Idle"
+            assert srv.proc is not None and list_world_children(srv.proc.pid) == []
+            assert list(scratch.glob("mw3world-*")) == []
+            p1.send("loaded")
+            p2.send("loaded")
+
+            # A start that fails ends the round, and the next one works.
+            away = world_bin.with_name("away")
+            world_bin.rename(away)
+            gen, _ = start_round(srv, peers)
+            assert srv.read_line() == f"World Failed {gen} start_failed"
+            expect_ended([p1, p2], gen, SERVER_WORLD_FAILED)
+            assert srv.read_line() == "World Idle"
+            away.rename(world_bin)
+            p1.send("loaded")
+            p2.send("loaded")
+
+            # Shut down during the start.
+            with HeldProgram(world_bin) as held:
+                gen, _ = start_round(srv, peers)
+                held.wait_until_held()
+                srv.close_stdin()
+                expect_ended([p1, p2], gen, SERVER_STOPPING)
+                assert srv.wait_exit() == 0 and srv.stderr_lines == []
+            time.sleep(PERSIST_S)
+            expect_nothing_running(staged.parent, srv.proc.pid)
+            assert list(scratch.glob("mw3world-*")) == []
+
+
+def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    staged = stage_server(dev_srv, peer_bin, work_dir / "stage_café_日本")
+
+    scratch_a, port, seen = work_dir / "stall_tmp_café_a", free_port(), set()
+    with ManagedProcess(staged, world_args(port, game_root), work_dir, isolated_env(scratch_a)) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1:
+            id1 = parse_joined(p1.read_line())
+            assert srv.read_line() == "Players 1/2"
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                id2 = parse_joined(p2.read_line())
+                assert srv.read_line() == "Players 2/2"
+                t0 = time.monotonic()
+                gen1, pid1 = start_stalled(srv, {id1: p1, id2: p2}, scratch_a, seen)
+                assert_full(peer_bin, port, "Charlie", work_dir)
+                p2.send("leave")
+                assert p2.wait_exit() == 0
+                assert srv.wait_prefix("Pilot ", no_ready=True) == f"Pilot Away {gen1} {id2}"
+                assert srv.read_line() == f"Place Open {gen1} {id2}"
+            # The place goes to a newcomer. Only the world's own delay ends this round.
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2_new:
+                id2_new = parse_joined(p2_new.read_line())
+                assert id2_new not in (id1, id2)
+                assert p2_new.read_line().startswith(f"Round Load {gen1} {MAP_KEY} ")
+                assert srv.wait_prefix("Place ", no_ready=True) == f"Place Taken {gen1} {id2} {id2_new}"
+                p2_new.send("loaded")
+                ab = srv.wait_prefix("World Aborted ", timeout_s=DEADLINE_S, no_ready=True)
+                assert ab == f"World Aborted {gen1} deadline_expired" and time.monotonic() - t0 >= MIN_DEADLINE_S
+                expect_ended([p1, p2_new], gen1, DEADLINE)
+                srv.wait_prefix("World Idle", no_ready=True)
+                assert wait_pid_exit(pid1)
+                gen3, pid3 = start_stalled(srv, {id1: p1, id2_new: p2_new}, scratch_a, seen)
+                assert gen3 > gen1
+                srv.close_stdin()
+                assert srv.wait_exit() == 0 and srv.stderr_lines == [] and wait_pid_exit(pid3)
+
+    scratch_b, port_b = work_dir / "stall_tmp_café_b", free_port()
+    with ManagedProcess(staged, world_args(port_b, game_root), work_dir, isolated_env(scratch_b)) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port_b} 0/2"
+        with ManagedProcess(peer_bin, [str(port_b), "Alpha"], work_dir) as p1:
+            with ManagedProcess(peer_bin, [str(port_b), "Bravo"], work_dir) as p2:
+                id1, id2 = parse_joined(p1.read_line()), parse_joined(p2.read_line())
+                srv.wait_prefix("Players 2/2")
+                _, stalled_pid = start_stalled(srv, {id1: p1, id2: p2}, scratch_b, set())
+                assert is_pid_alive(stalled_pid) and srv.proc is not None
+                srv.proc.kill()
+                srv.proc.wait(timeout=SHORT_S)
+                assert wait_pid_exit(stalled_pid)
+                assert p1.proc and p1.proc.poll() is None and p2.proc and p2.proc.poll() is None
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 5:
+        return print(f"Usage: {argv[0]} NORMAL_SERVER DEV_SERVER PEER GAME_ROOT", file=sys.stderr) or 2
+    normal_srv, dev_srv, peer_bin, game_root = (Path(p).resolve() for p in argv[1:5])
+    if not all(p.is_file() for p in (normal_srv, dev_srv, peer_bin)) or not game_root.is_dir():
+        return print("Invalid binary or game root path", file=sys.stderr) or 2
+    with tempfile.TemporaryDirectory(prefix="mw3world-test-") as tmp_dir:
+        work_dir = Path(tmp_dir) / "work_café_日本"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        test_cli(normal_srv, dev_srv, game_root, work_dir)
+        test_real_cycles(dev_srv, peer_bin, game_root, work_dir)
+        test_round_ends(dev_srv, peer_bin, game_root, work_dir)
+        test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)
+        test_movement(dev_srv, peer_bin, game_root, work_dir)
+        test_round_starts_without_pilots(dev_srv, peer_bin, game_root, work_dir)
+        test_silent_peers(dev_srv, peer_bin, game_root, work_dir)
+        test_slow_world_start(dev_srv, peer_bin, game_root, work_dir)
+        test_staged_stall(dev_srv, peer_bin, game_root, work_dir)
+    print("PASS: test_server_world")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -78,7 +78,9 @@ File weapons() {
               {"IMPACT", "FREEZE", "list: six floats", "none", "six values", "Cools what it hits."},
               {"IMPACT", "DESIGNATE", "list: six floats", "none", "six values", "Marks a point (the sixth is the detonation distance)."},
               {"IMPACT", "KILL_ANIMATION", "an animation", "none", "", "Played when it kills."},
-              {"IMPACT", "DAMAGE_ANIMATION", "an animation", "none", "", "Played when it damages."},
+              {"IMPACT", "DAMAGE_ANIMATION", "an animation", "none", "",
+               "Played on every hit that damages, on anything. Read once per weapon, from the first place it appears "
+               "in IMPACT, a ground type's block included."},
               {"IMPACT", "DAMAGE_ANIM_ON_HEALTH", "list of (health animation)", "none", "4 at most; hardware rendering only",
                "Animations by the target's health left."},
               {"a weapon, IMPACT", "HEAT", "list (a weapon: two floats; IMPACT: six)", "0", "IMPACT: six values",

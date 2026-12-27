@@ -1,4 +1,4 @@
-# The Setups' old-installs pass (installer.iss ClearOldInstall; re-setup-kit docs/plan-old-installs.md, section 7) run
+# The Setups' old-installs pass (installer.iss ClearOldInstall; re-kit docs/plan-old-installs.md, section 7) run
 # against the plan's table on a Windows machine, headless: MechWarrior 3 alone, Pirate's Moon, the MW1 Remake, the
 # MW1 Rebuild (mech1-re, -Game mw1r), Inception (inception-re, chi) or Revenge (revenge-re, chr), each a
 # Setup twin (a stand-in AppId) built here with /DOldInstallsRoot=<Work>\old, so every candidate folder is a fixture

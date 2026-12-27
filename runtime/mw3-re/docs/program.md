@@ -123,7 +123,10 @@ build/mw3 [install-dir] [options] [-nofmv] [-seasick] [-cdN]
     gives UTF-8 now, which the finder wants.
 - **A crash says why** (ours, `crash_report.cpp`; not in hidden runs): a
   crash signal, a Windows exception or an uncaught exception puts a line in
-  the log (`mw3: crashed: ...`, with a backtrace where the system has one) and
+  the log (`mw3: crashed: ...`, with a backtrace where the system has one; on Windows the faulting
+  module's file name and offset, the access violation's read or write and
+  address, and up to 32 frames as module+offset, walked from the exception's
+  context, base names only) and
   shows a box naming the log. A signal handler cannot use SDL, so it starts
   its own program with `--crash-box <text>` and ends; the launcher's box
   stands in where it stays for an AppImage (`docs/linux.md`, Packaging).

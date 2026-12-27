@@ -268,6 +268,11 @@ class SdlRender3D : public FrameRenderer {
   std::function<void(SDL_GPUCommandBuffer*, SDL_GPUTexture*, Uint32, Uint32)> overlay;
   // Ours: run first in present(), before the frame is put on the window (the in-game setup menu's frame()).
   std::function<void()> before_present;
+  // FIX (A), BT-53: the graphics device lost (docs/fixes.md); nothing is drawn after it. Called once, with the reason.
+  std::function<void(const std::string& reason)> on_gpu_lost;
+  bool gpu_lost() const { return lost_; }
+  // The device probe's fence query (SDL_QueryGPUFence); the test's seam.
+  bool (*query_fence)(SDL_GPUDevice*, SDL_GPUFence*) = SDL_QueryGPUFence;
   // Ours: a picture over the whole window, one to one, blended by its straight alpha (the in-game setup menu,
   // rekit/sdl/game_menu.h). Kept until clear_layer(); uploaded again only when `serial` changes. In a capture too.
   void set_layer(const void* rgba, int width, int height, int pitch, uint64_t serial);
@@ -293,6 +298,11 @@ class SdlRender3D : public FrameRenderer {
   void ensure_depth(uint32_t w, uint32_t h);
   void ensure_buffer(uint32_t bytes);
   bool ensure_frame();
+  bool alive();                     // false once the device is lost (BT-53)
+  void lose(const char* seen);
+  void submit(SDL_GPUCommandBuffer* cmd);  // SDL_SubmitGPUCommandBuffer, a failure checked against alive()
+  SDL_GPUFence* alive_fence_ = nullptr;   // signalled once at the start; a lost device's reads otherwise
+  bool lost_ = false;
 
   // The main attachment guard clears this borrow before destroying its source.
   EditorUiSource* editor_source_ = nullptr;

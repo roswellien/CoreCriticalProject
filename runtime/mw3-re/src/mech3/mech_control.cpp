@@ -12,6 +12,7 @@
 #include "mech3/mech_pocket.h"
 #include "mech3/player_view.h"
 #include "platform/platform.h"
+#include "upgrades/gyro/gyro.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -178,6 +179,15 @@ void approach(float& v, float target, float dt) {
   if (std::fabs(target - n) < kInputSnap) v = target;
 }
 
+// Ours (MOUSE VECTOR, BT-61; input.md section 16): the same easing on the pair as one vector, snapped when its
+// remaining length is within 0.05, so a small diagonal keeps its direction.
+void approach_vector(float& vx, float& vy, float tx, float ty, float dt) {
+  const float nx = (tx - vx) * kInputRate * dt + vx;
+  const float ny = (ty - vy) * kInputRate * dt + vy;
+  vx = nx, vy = ny;
+  if (std::hypot(tx - nx, ty - ny) < kInputSnap) vx = tx, vy = ty;
+}
+
 // Mech3.exe 1.2 @ 0x0042fff0: a source's motion this read (the stick's
 // velocities, never filled; the mouse's scaled motion).
 float source_delta(int32_t src, const platform::JoyState* j, const zin::MouseInfo* m) {
@@ -288,6 +298,31 @@ float lever_throttle(const AxisBinding& b, const void* joy) {
 float AxisBinding::delta(const void* j, const void* m) const {
   return source_delta(source, static_cast<const platform::JoyState*>(j), static_cast<const zin::MouseInfo*>(m)) *
              scale + offset;
+}
+
+// Ours (BT-50, docs/fixed-clock.md): in views 0 and 3 with PRECISE MOUSE, the torso's turn (radians) the next
+// step takes from the mouse's motion so far, as read_axes and update take it (rate x dt); false while a twist or
+// pitch key is held, in the other views, or with the eased mouse (the blend draws that smooth).
+bool PlayerControls::preview_turn(float* yaw, float* pitch) const {
+  *yaw = *pitch = 0.0f;
+  const AxisBinding* ax = axis_table().axes;
+  if ((view != 0 && view != 3) || !zfix::precise_mouse_on() || ax[1].source < 9 || ax[2].source < 9) return false;
+  if (held(kTwistLeft) || held(kTwistRight) || held(kPitchUp) || held(kPitchDown)) return false;
+  zin::MouseInfo m;
+  if (!zin::mouse_preview(&m)) return false;
+  *yaw = ax[1].delta(nullptr, &m) * kMouseYaw;
+  *pitch = ax[2].delta(nullptr, &m) * kMousePitch;
+  return true;
+}
+
+// Ours (BT-50): in view 2, the pointer's place (the reticle's, look_x and look_y) after the next step's read.
+bool PlayerControls::preview_pointer(float* x, float* y) const {
+  const AxisBinding* ax = axis_table().axes;
+  zin::MouseInfo m;
+  if (view != 2 || ax[1].source < 9 || ax[2].source < 9 || !zin::mouse_preview(&m)) return false;
+  *x = ax[1].value(nullptr, &m);
+  *y = ax[2].value(nullptr, &m);
+  return true;
 }
 
 // Mech3.exe 1.2 @ 0x00427870. The bound axes: the turn, the throttle (its
@@ -497,20 +532,57 @@ int PlayerControls::update(float dt) {
     if (!jump_held || jump_in < 0.0f || jump_in > 0.0f) set_jump(jump_in);
     // Ours (PRECISE MOUSE, issue #10; input.md section 15): the mouse's rates in views 0, 1 and 3 taken as they are,
     // not eased at 6/s, so the aim goes exactly as far as the mouse; a held key, a stick and the pointer still eased.
+    gyro_unadd();
     const AxisBinding* ax = axis_table().axes;
     const bool exact =
         zfix::precise_mouse_on() && ax[1].source >= 9 && ax[2].source >= 9 && (view == 0 || view == 1 || view == 3);
+    const bool keys = held(kPitchUp) || held(kPitchDown) || held(kTwistLeft) || held(kTwistRight);
+    const bool vec = !exact && !keys && zfix::mouse_vector_on() && ax[1].source >= 9 && ax[2].source >= 9;
+    if (vec) {
+      approach_vector(twist, pitch, tw, p, dt);
+      approach_vector(axis_2c, axis_30, lp, ly, dt);
+    } else {
     if (exact && !held(kPitchUp) && !held(kPitchDown)) pitch = p;
     else approach(pitch, p, dt);
     if (exact && !held(kTwistLeft) && !held(kTwistRight)) twist = tw;
     else approach(twist, tw, dt);
     if (exact) axis_2c = lp, axis_30 = ly;
     else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
+    }
+    gyro_add(dt);
     jj_strafe = strafe;
     jj_forward = ahead;
   }
   MechControls::update(dt);
   return 1;
+}
+
+// Ours (GYRO AIM, BT-26; input.md section 17)
+void PlayerControls::gyro_unadd() {
+  float* v[4] = {&twist, &pitch, &axis_2c, &axis_30};
+  for (int i = 0; i < 4; ++i) {
+    if (*v[i] == gyro_out[i]) *v[i] -= gyro_in[i];  // unless something else set it since
+    gyro_in[i] = gyro_out[i] = 0.0f;
+  }
+}
+
+void PlayerControls::gyro_add(float dt) {
+  if (!zfix::gyro_aim_on() || !(dt > 0.0f)) return;
+  float y = 0.0f, p = 0.0f;
+  const bool got = g_calls.gyro_take ? g_calls.gyro_take(&y, &p) : zin::gyro_take(&y, &p);
+  if (!got || view == 2) return;
+  const bool pause = held(kGyroPause);  // ours (BT-167): what came in while held is dropped
+  if (zfix::options().gyro_aim == 2 ? !pause : pause) return;
+  // While the torso centres (its own key), only a deliberate turn takes the aim back, as any twist did.
+  if (owner && owner->torso && owner->torso->centring != 0 &&
+      std::hypot(y, p) / dt < upgrades::gyro::Tuning{}.deliberate)
+    return;
+  const float k = zfix::options().gyro_speed / dt;
+  const int a = view == 1 ? 2 : 0;  // the free look's pitch and yaw in view 1, else the torso's
+  gyro_in[a] = view == 1 ? p * k : y * k;
+  gyro_in[a + 1] = view == 1 ? y * k : p * k;
+  float* v[4] = {&twist, &pitch, &axis_2c, &axis_30};
+  for (int i = 0; i < 4; ++i) *v[i] += gyro_in[i], gyro_out[i] = *v[i];
 }
 
 // Mech3.exe 1.2 @ 0x004265a0 (the base of every mech controls; its most

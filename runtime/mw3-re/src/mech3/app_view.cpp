@@ -15,8 +15,10 @@
 #include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/cls_world.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmath/zmth_vector.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zmodel/gmod_cull.h"
@@ -27,6 +29,8 @@
 #include "mech3/mech_parts.h"
 #include "mech3/mech_reader.h"
 #include "mech3/player_view.h"
+#include "upgrades/clock/blend.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "mech3/app_vehicle.h"
 #include "mech3/veh_basic.h"
 #include "mech3/veh_basic_object.h"
@@ -312,6 +316,147 @@ int32_t program_view_mode(bool* fixed) {
   if (auto* c = dynamic_cast<const CockpitCamera*>(g_view->mode)) *fixed = c->fixed != 0;
   return g_view->mode->id;
 }
+namespace {
+// q p conj(q), as 0x005255d0 multiplies (w, x, y, z).
+void conjugated(const float q[4], const float p[4], float out[4]) {
+  const zmth::Quat a{q[0], q[1], q[2], q[3]}, b{p[0], p[1], p[2], p[3]};
+  zmth::Quat c, ab, r;
+  zmth::quat_conjugate(a, c);
+  zmth::quat_mul(a, b, ab);
+  zmth::quat_mul(ab, c, r);
+  out[0] = r.w, out[1] = r.x, out[2] = r.y, out[3] = r.z;
+}
+// A row-vector matrix's rotation turned by q first: M(q') = M x M(d) for q' = d q (0x00525740 lays out the
+// transpose, so M(a b) = M(b) M(a)).
+void turn_rows(float m[9], const float d[4]) {
+  float r[9], out[9];
+  zmth::quat_matrix(d, r);
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) out[3 * i + j] = m[3 * i] * r[j] + m[3 * i + 1] * r[3 + j] + m[3 * i + 2] * r[6 + j];
+  std::memcpy(m, out, sizeof out);
+}
+}  // namespace
+
+// Ours (BT-50, docs/fixed-clock.md): the player's torso angles after the last two steps, for the aim preview.
+struct AimSteps {
+  const Mech* mech = nullptr;
+  uint64_t step = 0;
+  float yaw[2] = {}, pitch[2] = {};  // the step before, the last
+};
+AimSteps g_aim;
+
+void program_aim_step() {
+  const Mech* m = program_view_mech();
+  if (!m || !m->torso) return void(g_aim.mech = nullptr);
+  const uint64_t s = fclock::state().steps;
+  const bool next = g_aim.mech == m && g_aim.step + 1 == s;
+  g_aim.yaw[0] = next ? g_aim.yaw[1] : m->torso->yaw, g_aim.pitch[0] = next ? g_aim.pitch[1] : m->torso->pitch;
+  g_aim.yaw[1] = m->torso->yaw, g_aim.pitch[1] = m->torso->pitch;
+  g_aim.mech = m, g_aim.step = s;
+}
+
+// Ours (BT-50, docs/fixed-clock.md): in the cockpit with PRECISE MOUSE, the torso drawn at the last step's angles
+// plus what the mouse has moved since (the next step's turn), not between the last two steps: its node and the
+// camera turned from the blended angles to those, for this drawing only (fclock's blend puts both back).
+Mech* g_pointer_previewed = nullptr;
+
+// Ours (#766): the preview runs on Core Critical's fixed step and its interp
+// blend; upstream's fixed clock (forced off in Core Critical) kept as the other
+// source so its code still runs if that clock is ever on. -1: no blended draw.
+float g_step_draw_alpha = -1.0f;
+void program_aim_preview_blend(float alpha) { g_step_draw_alpha = alpha; }
+
+namespace {
+float preview_alpha() { return fclock::on() ? fclock::draw_alpha() : g_step_draw_alpha; }
+bool preview_blended() { return fclock::on() ? fclock::blend_applied() : g_step_draw_alpha >= 0.0f; }
+float* preview_hold(zcls::Node* n) { return fclock::on() ? fclock::blend_hold(n) : zcls::interp::hold(n); }
+void preview_held(zcls::Node* n) {
+  if (fclock::on()) fclock::blend_held(n);
+  else zcls::interp::held(n);
+}
+}  // namespace
+
+void program_aim_preview() {
+  Mech* m = program_view_mech();
+  const auto* pc = m ? dynamic_cast<const PlayerControls*>(m->controls) : nullptr;
+  if (!pc) return;
+  float px = 0.0f, py = 0.0f;
+  if (pc->preview_pointer(&px, &py)) {  // view 2: the reticle where the pointer will be
+    hud_preview_pointer(*m, px, py);
+    g_pointer_previewed = m;
+    const float* at = m->controls->look_position();
+    if (at && (at[0] != px || at[1] != py)) ++fclock::state().previewed;
+    return;
+  }
+  if (!m->torso || !m->torso->node || !g_view || !g_view->mode || g_view->mode->id != 1) return;
+  const float alpha = preview_alpha();
+  if (g_aim.mech != m || g_aim.step != fclock::state().steps || alpha < 0.0f || !preview_blended()) return;
+  float dyaw = 0.0f, dpitch = 0.0f, y = 0.0f, p = 0.0f;
+  if (!pc->preview_turn(&dyaw, &dpitch) || !m->torso->preview_angles(*m, dyaw, dpitch, &y, &p)) return;
+  const float by = g_aim.yaw[0] + (g_aim.yaw[1] - g_aim.yaw[0]) * alpha;
+  const float bp = g_aim.pitch[0] + (g_aim.pitch[1] - g_aim.pitch[0]) * alpha;
+  if (y == by && p == bp) return;
+  ++fclock::state().previewed;
+  const auto angles = [](float yaw, float pitch) {  // as the torso's turn (0x00464e80's end)
+    zmth::Quat a, b, c, n;
+    zmth::quat_yaw(yaw, a);
+    zmth::quat_pitch(pitch, b);
+    zmth::quat_mul(a, b, c);
+    zmth::quat_normalize(c, n);
+    return n;
+  };
+  zmth::Quat back, dq;
+  zmth::quat_conjugate(angles(by, bp), back);
+  zmth::quat_mul(angles(y, p), back, dq);  // the turn from the drawn angles to the previewed
+  const float d[4] = {dq.w, dq.x, dq.y, dq.z};
+  zcls::Node* torso = zn(m->torso->node);
+  if (torso->cls() == 5)
+    if (float* l = preview_hold(torso)) {
+      float dn[4];
+      conjugated(m->torso->rot, d, dn);  // the node is rot x the turn x the rest (0x004659c0)
+      turn_rows(l, dn);
+      preview_held(torso);
+    }
+  // The camera, at the torso looking along it (0x00421e40): the mech's orientation x the turn x the rest.
+  const auto* cc = dynamic_cast<const CockpitCamera*>(g_view->mode);
+  zcls::Node* cam = zn(g_view->camera);
+  if (!cc || cc->fixed || !cc->torso_look || !cam || cam->cls() != 1 || !cam->data) return;
+  if (static_cast<zcls::Camera*>(cam->data)->get<uint32_t>(0x10) & 2) return;  // its own matrix
+  float* place = preview_hold(cam);
+  if (!place) return;
+  float dc[4];
+  conjugated(m->orientation, d, dc);
+  float at[3];  // the place swings round the torso's with it (the offset turned by the same rotation)
+  if (zcls::node_world_position(torso, at) == 0) {
+    const zmth::Quat c{dc[0], dc[1], dc[2], dc[3]};
+    const zmth::Vec3 off{place[0] - at[0], place[1] - at[1], place[2] - at[2]};
+    zmth::Vec3 r;
+    zmth::quat_rotate(c, off, r);
+    place[0] = at[0] + r.x, place[1] = at[1] + r.y, place[2] = at[2] + r.z;
+  }
+  static const float kOnes[3] = {1.0f, 1.0f, 1.0f};
+  zmth::Mat34 mat;
+  zmth::push(&mat);
+  zmth::load_identity();
+  zmth::euler(place + 3, place, kOnes);
+  zmth::Mat34 e = zmth::matrix_stack().matrix();
+  zmth::pop();
+  turn_rows(e.m, dc);
+  zmth::matrix_to_euler(e, place + 3);
+  preview_held(cam);
+}
+
+void program_controls_view(int32_t v) {
+  if (Mech* m = program_view_mech(); m && m->controls) m->controls->set_view(v);
+}
+
+void program_aim_preview_end() {
+  if (Mech* m = g_pointer_previewed) {
+    g_pointer_previewed = nullptr;
+    if (m == program_view_mech()) hud_preview_end(*m);
+  }
+}
+
 const uint8_t* program_view_camera_zones() {
   const zcls::Node* c = g_view ? zn(g_view->camera) : nullptr;
   if (!c || !c->data || c->cls() != 1) return nullptr;

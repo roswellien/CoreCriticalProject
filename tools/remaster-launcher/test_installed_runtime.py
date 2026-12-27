@@ -396,14 +396,14 @@ class InstalledPreparationTests(unittest.TestCase):
                 "third_party/stb/stb_image.h": "/* stb_image - v2.34 - public domain\n",
             }
             for relative, text in kit_files.items():
-                path = copy / "extern/re-setup-kit" / relative
+                path = copy / "extern/re-kit" / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
 
             components = producer._vendored_components(copy)
             names = [name for name, _, _ in components]
             # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
-            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
+            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-kit", "miniz",
                                      "monocypher", "stb", "saira-condensed"])
             for name, _, files in components:
                 for path in files.values():
@@ -411,10 +411,10 @@ class InstalledPreparationTests(unittest.TestCase):
                         self.assertTrue(path.is_file())
             # miniz moved into the setup kit with the merge; the old copy must not be what gets staged.
             miniz = dict((name, files) for name, _, files in components)["miniz"]
-            self.assertIn("extern/re-setup-kit", miniz["LICENSE"].as_posix())
+            self.assertIn("extern/re-kit", miniz["LICENSE"].as_posix())
 
             # A different stb_truetype than the pinned one is refused.
-            header = copy / "extern/re-setup-kit/third_party/stb/stb_truetype.h"
+            header = copy / "extern/re-kit/third_party/stb/stb_truetype.h"
             header.write_text("// stb_truetype.h - v1.29 - public domain\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unexpected vendored static component version"):
                 producer._vendored_components(copy)
