@@ -3154,7 +3154,8 @@ public:
 
     const auto first_kind = cc::geometry::screen_2d_kind(records[0]);
     const std::uint32_t vertex_count =
-        cc::geometry::screen_2d_vertex_count(first_kind, records[0].segment_count);
+        cc::geometry::screen_2d_vertex_count(first_kind, records[0].segment_count,
+                                             records[0].kind_flags);
     if (vertex_count == 0u)
       return reject_or_fallback("invalid-primitive");
     if (first_kind == cc::geometry::Screen2DKind::stroke_circle) {
@@ -3162,11 +3163,12 @@ public:
       if (segments < 16u || segments > 16384u || (segments % 4u) != 0u ||
           count != 3u * segments)
         return reject_or_fallback("invalid-circle-segments");
-    } else {
-      for (std::size_t index = 1; index < count; ++index) {
-        if (cc::geometry::screen_2d_kind(records[index]) != first_kind)
-          return reject_or_fallback("mixed-primitive-batch");
-      }
+    }
+    for (std::size_t index = 1; index < count; ++index) {
+      if (cc::geometry::screen_2d_kind(records[index]) != first_kind ||
+          ((records[index].kind_flags ^ records[0].kind_flags) &
+           cc::geometry::kScreen2DStrokeUnclipped) != 0)
+        return reject_or_fallback("mixed-primitive-batch");
     }
 
     validate_producer_view(producer_view_);

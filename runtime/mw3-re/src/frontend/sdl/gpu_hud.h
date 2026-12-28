@@ -325,6 +325,7 @@ class GpuHud final : public zrndr::DrawObserver {
     return clip_stroke_strip(strip.begin(), strip.size(), clip, argb, batch);
   }
   StrokeBatch make_stroke_batch() const;
+  static bool measure_unclipped_stroke(uint64_t vertices, uint64_t commands, StrokeBatch &batch);
   void commit_stroke_batch(const StrokeBatch &batch);
   bool position(const uint16_t* pointer, int& x, int& y) const;
   bool geometry_bounds(uint16_t colour, const int32_t *clip, int64_t pixel_bounds[4],

@@ -1019,6 +1019,8 @@ void GpuHud::append_screen_2d(const cc::geometry::Screen2DRecord& record,
       commands_.back().cpu_reason == cpu_reason &&
       commands_.back().screen_2d_kind == kind &&
       (record.kind_flags & cc::geometry::kScreen2DCircleStart) == 0 &&
+      ((record.kind_flags ^ screen_2d_records_.back().kind_flags) &
+       cc::geometry::kScreen2DStrokeUnclipped) == 0 &&
       commands_.back().clip == clip &&
       commands_.back().first + commands_.back().count == screen_2d_records_.size();
   if (can_batch) {
@@ -1452,6 +1454,16 @@ GpuHud::StrokeBatch GpuHud::make_stroke_batch() const {
     batch.measure_only = use_gpu_screen_2d();
     return batch;
 }
+bool GpuHud::measure_unclipped_stroke(uint64_t vertices, uint64_t commands, StrokeBatch &batch) {
+    // Whole reference strips bypass per-triangle clipping, even for degenerate
+    // triangles. These are the SAME expanded-vertex and command charges as that
+    // branch of clip_stroke_strip, not the GPU instance/draw counts.
+    if (vertices > batch.vertex_budget || commands > batch.command_budget)
+        return false;
+    batch.expanded_vertices = vertices;
+    batch.command_count = commands;
+    return true;
+}
 void GpuHud::commit_stroke_batch(const StrokeBatch &batch) {
     if (batch.commands.empty())
         return;
@@ -1543,16 +1555,28 @@ bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colou
     const uint32_t packed = rgb565::to_rgba8(colour);
     const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
     StrokeBatch batch = make_stroke_batch();
-    if (!clip_stroke_strip({core[0], core[3], core[1], core[2]}, stroke_clip, argb, batch) ||
-        batch.command_count == 0)
-        return false;
-    StrokeVertex edge[10];
-    for (int i = 0; i <= 4; ++i) {
-        edge[2 * i] = core[i % 4];
-        edge[2 * i + 1] = outer[i % 4];
+    const auto inside = [&](const StrokeVertex &v) {
+        return v.x >= stroke_clip.left && v.x <= stroke_clip.right &&
+               v.y >= stroke_clip.top && v.y <= stroke_clip.bottom;
+    };
+    const bool unclipped = batch.measure_only && std::all_of(std::begin(core), std::end(core), inside) &&
+                           std::all_of(std::begin(outer), std::end(outer), inside);
+    if (unclipped) {
+        // Four core strip vertices and ten closed feather strip vertices.
+        if (!measure_unclipped_stroke(30, 2, batch))
+            return false;
+    } else {
+        if (!clip_stroke_strip({core[0], core[3], core[1], core[2]}, stroke_clip, argb, batch) ||
+            batch.command_count == 0)
+            return false;
+        StrokeVertex edge[10];
+        for (int i = 0; i <= 4; ++i) {
+            edge[2 * i] = core[i % 4];
+            edge[2 * i + 1] = outer[i % 4];
+        }
+        if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+            return false;
     }
-    if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
-        return false;
     if (use_gpu_screen_2d()) {
         cc::geometry::Screen2DRecord record{};
         record.data0[0] = float(x0) + 0.5f;
@@ -1569,6 +1593,8 @@ bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colou
         record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::stroke_segment) |
                             cc::geometry::kScreen2DStrokeStartCap |
                             cc::geometry::kScreen2DStrokeEndCap;
+        if (unclipped)
+            record.kind_flags |= cc::geometry::kScreen2DStrokeUnclipped;
         const cc::geometry::Screen2DClip gpu_clip{true,
                                                   static_cast<int32_t>(pixel_bounds[0]),
                                                   static_cast<int32_t>(pixel_bounds[1]),
@@ -1734,53 +1760,68 @@ bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip
     const StrokeClip stroke_clip{bounds[0], bounds[1], bounds[2], bounds[3]};
     const uint32_t packed = rgb565::to_rgba8(colour);
     const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
-    auto &core_strip = stroke_scratch_.strip;
-    core_strip.clear();
-    core_strip.reserve(vertex_count * 2);
-    for (size_t j = 0; j < vertex_count; ++j) {
-        core_strip.push_back(core_pos[j]);
-        core_strip.push_back(core_neg[j]);
-    }
     StrokeBatch batch = make_stroke_batch();
-    if (!clip_stroke_strip(core_strip, stroke_clip, argb, batch) || batch.command_count == 0)
-        return false;
-    if (closed) {
-        // Closed polylines have no end caps: emit separate closed positive-side and negative-side
-        // feather strips, each closing with its exact first vertex pair reused at segment_count.
-        auto &pos_feather = stroke_scratch_.strip;
-        pos_feather.clear();
-        pos_feather.reserve(vertex_count * 2);
-        for (size_t j = 0; j < vertex_count; ++j) {
-            pos_feather.push_back(core_pos[j]);
-            pos_feather.push_back(outer_pos[j]);
-        }
-        if (!clip_stroke_strip(pos_feather, stroke_clip, argb, batch))
-            return false;
-        auto &neg_feather = stroke_scratch_.strip;
-        neg_feather.clear();
-        neg_feather.reserve(vertex_count * 2);
-        for (size_t j = 0; j < vertex_count; ++j) {
-            neg_feather.push_back(core_neg[j]);
-            neg_feather.push_back(outer_neg[j]);
-        }
-        if (!clip_stroke_strip(neg_feather, stroke_clip, argb, batch))
+    const auto inside = [&](const StrokeVertex &v) {
+        return v.x >= stroke_clip.left && v.x <= stroke_clip.right &&
+               v.y >= stroke_clip.top && v.y <= stroke_clip.bottom;
+    };
+    const bool unclipped = batch.measure_only &&
+        std::all_of(core_pos.begin(), core_pos.end(), inside) &&
+        std::all_of(core_neg.begin(), core_neg.end(), inside) &&
+        std::all_of(outer_pos.begin(), outer_pos.end(), inside) &&
+        std::all_of(outer_neg.begin(), outer_neg.end(), inside);
+    if (unclipped) {
+        const uint64_t expanded = closed ? 18 * (vertex_count - 1) : 18 * vertex_count - 6;
+        if (!measure_unclipped_stroke(expanded, closed ? 3 : 2, batch))
             return false;
     } else {
-        auto &edge = stroke_scratch_.strip;
-        edge.clear();
-        edge.reserve((vertex_count * 2 + 1) * 2);
+        auto &core_strip = stroke_scratch_.strip;
+        core_strip.clear();
+        core_strip.reserve(vertex_count * 2);
         for (size_t j = 0; j < vertex_count; ++j) {
-            edge.push_back(core_pos[j]);
-            edge.push_back(outer_pos[j]);
+            core_strip.push_back(core_pos[j]);
+            core_strip.push_back(core_neg[j]);
         }
-        for (size_t j = vertex_count; j-- > 0;) {
-            edge.push_back(core_neg[j]);
-            edge.push_back(outer_neg[j]);
-        }
-        edge.push_back(core_pos[0]);
-        edge.push_back(outer_pos[0]);
-        if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+        if (!clip_stroke_strip(core_strip, stroke_clip, argb, batch) || batch.command_count == 0)
             return false;
+        if (closed) {
+            // Closed polylines have no end caps: emit separate closed positive-side and negative-side
+            // feather strips, each closing with its exact first vertex pair reused at segment_count.
+            auto &pos_feather = stroke_scratch_.strip;
+            pos_feather.clear();
+            pos_feather.reserve(vertex_count * 2);
+            for (size_t j = 0; j < vertex_count; ++j) {
+                pos_feather.push_back(core_pos[j]);
+                pos_feather.push_back(outer_pos[j]);
+            }
+            if (!clip_stroke_strip(pos_feather, stroke_clip, argb, batch))
+                return false;
+            auto &neg_feather = stroke_scratch_.strip;
+            neg_feather.clear();
+            neg_feather.reserve(vertex_count * 2);
+            for (size_t j = 0; j < vertex_count; ++j) {
+                neg_feather.push_back(core_neg[j]);
+                neg_feather.push_back(outer_neg[j]);
+            }
+            if (!clip_stroke_strip(neg_feather, stroke_clip, argb, batch))
+                return false;
+        } else {
+            auto &edge = stroke_scratch_.strip;
+            edge.clear();
+            edge.reserve((vertex_count * 2 + 1) * 2);
+            for (size_t j = 0; j < vertex_count; ++j) {
+                edge.push_back(core_pos[j]);
+                edge.push_back(outer_pos[j]);
+            }
+            for (size_t j = vertex_count; j-- > 0;) {
+                edge.push_back(core_neg[j]);
+                edge.push_back(outer_neg[j]);
+            }
+            edge.push_back(core_pos[0]);
+            edge.push_back(outer_pos[0]);
+            if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+                return false;
+        }
     }
     if (use_gpu_screen_2d()) {
         const cc::geometry::Screen2DClip gpu_clip{true,
@@ -1797,7 +1838,13 @@ bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip
             const float m0y = miter_y_values[i];
             const float m1x = miter_x_values[i + 1];
             const float m1y = miter_y_values[i + 1];
+            // Reference order is whole core, positive feathers, end cap,
+            // reversed negative feathers, start cap. Instances group these per
+            // segment instead. Nonadjacent self-crossings can therefore differ
+            // in UNORM blend rounding; the real-backend crossing fixture reports it.
             uint32_t flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::stroke_segment);
+            if (unclipped)
+                flags |= cc::geometry::kScreen2DStrokeUnclipped;
             if (closed)
                 flags |= cc::geometry::kScreen2DStrokeClosed;
             if (!closed && i == 0)
@@ -1913,12 +1960,18 @@ bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, con
         strip.push_back(first_outer);
         return clip_stroke_strip(strip, stroke_clip, argb, batch);
     };
-    if (!ring(inner, outer, 255, 255) || batch.command_count == 0)
-        return false;
-    if (!ring(std::max(0.f, inner - feather), inner, 0, 255))
-        return false;
-    if (!ring(outer, feather_outer, 255, 0))
-        return false;
+    const bool unclipped = batch.measure_only && wholly_inside;
+    if (unclipped) {
+        if (!measure_unclipped_stroke(uint64_t(segments) * 18, 3, batch))
+            return false;
+    } else {
+        if (!ring(inner, outer, 255, 255) || batch.command_count == 0)
+            return false;
+        if (!ring(std::max(0.f, inner - feather), inner, 0, 255))
+            return false;
+        if (!ring(outer, feather_outer, 255, 0))
+            return false;
+    }
     if (use_gpu_screen_2d()) {
         const cc::geometry::Screen2DClip gpu_clip{true,
             static_cast<int32_t>(pixel_bounds[0]), static_cast<int32_t>(pixel_bounds[1]),
@@ -1939,6 +1992,8 @@ bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, con
                 record.data2[0] = float(ring_index);
                 record.diffuse = argb;
                 record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::stroke_circle);
+                if (unclipped)
+                    record.kind_flags |= cc::geometry::kScreen2DStrokeUnclipped;
                 if (ring_index == 0 && i == 0)
                     record.kind_flags |= cc::geometry::kScreen2DCircleStart;
                 record.segment_count = static_cast<uint32_t>(segments);

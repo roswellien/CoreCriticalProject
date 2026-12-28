@@ -8228,6 +8228,30 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
 #include "temporal_inputs_checks.inc"
 
 int main(int argc, char **argv) {
+  if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--screen-2d-contract") {
+    try {
+      if (argc == 3) {
+        // An explicitly supplied compiled module supports precision-contract
+        // negative controls without creating a Vulkan device or running the game.
+        std::ifstream input(argv[2], std::ios::binary | std::ios::ate);
+        const auto bytes = input.tellg();
+        require(input && bytes >= 20 && bytes <= 1024 * 1024 && bytes % 4 == 0,
+                "Invalid screen-2D contract module size");
+        std::vector<uint32_t> words(size_t(bytes) / 4);
+        input.seekg(0);
+        require(bool(input.read(reinterpret_cast<char *>(words.data()), bytes)),
+                "Cannot read screen-2D contract module");
+        check_screen_2d_arithmetic_contract(words.data(), words.size());
+      } else {
+        check_screen_2d_arithmetic_contract();
+      }
+      return 0;
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "Screen-2D contract failed: %s\n", error.what());
+      return 1;
+    }
+  }
+
   bool camera_history_check = false;
   bool temporal_inputs_check = false;
   bool fsr_probe = false;

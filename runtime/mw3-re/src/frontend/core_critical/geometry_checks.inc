@@ -1356,7 +1356,154 @@ std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window
     return {first, moved, fogged, clipped, near_rejected, far, normal_debug, back_normal};
 }
 
+// Inspect the exact module embedded in the renderer, not shader source spelling.
+void check_screen_2d_arithmetic_contract(
+    const uint32_t *words = screen_2d_vert_spv,
+    size_t word_count = sizeof(screen_2d_vert_spv) / sizeof(screen_2d_vert_spv[0])) {
+    require(word_count >= 5 && words[0] == 0x07230203, "Invalid screen-2D SPIR-V header");
+    std::unordered_map<uint32_t, std::string> names;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> inputs, stores;
+    std::unordered_map<uint32_t, uint32_t> operations;
+    std::unordered_set<uint32_t> no_contraction;
+    unsigned integer_products = 0;
+    for (size_t i = 5; i < word_count;) {
+        const uint32_t length = words[i] >> 16, op = words[i] & 65535;
+        require(length > 0 && i + length <= word_count, "Malformed screen-2D SPIR-V");
+        if (op == 5) // OpName (glslang retains names in these embedded modules).
+            names[words[i + 1]] = reinterpret_cast<const char *>(&words[i + 2]);
+        if (op == 71 && words[i + 2] == 42) // OpDecorate NoContraction
+            no_contraction.insert(words[i + 1]);
+        if (op == 12) // GLSL.std.450 Fma is opcode 50; no other ext set in this shader.
+            require(words[i + 4] != 50, "Screen-2D SPIR-V must not depend on Fma");
+        if (op == 151) // OpUMulExtended: exact 24 x 24 -> 48-bit product.
+            ++integer_products;
+        if (op == 62)
+            stores[words[i + 1]].push_back(words[i + 2]);
+        if (op == 61 || op == 79 || op == 80 || op == 81 || op == 127 ||
+            op == 129 || op == 131 || op == 133 || op == 136) {
+            operations[words[i + 2]] = op;
+            // CompositeExtract's indices are literals, not IDs.
+            const size_t end = op == 81 ? i + 4 : (op == 79 ? i + 5 : i + length);
+            inputs[words[i + 2]] = {words + i + 3, words + end};
+        }
+        i += length;
+    }
+    require(integer_products > 0, "Screen-2D division lost its exact integer product");
+    std::unordered_set<uint32_t> visited;
+    unsigned checked = 0, roots = 0;
+    const auto inspect = [&](auto &&self, uint32_t id) -> void {
+        if (!visited.insert(id).second)
+            return;
+        const auto op = operations.find(id);
+        if (op != operations.end() && (op->second == 129 || op->second == 131 || op->second == 133)) {
+            require(no_contraction.count(id) != 0,
+                    "Screen-2D position/clip arithmetic lost NoContraction");
+            ++checked;
+        }
+        for (auto input : inputs[id])
+            self(self, input);
+        for (auto value : stores[id])
+            self(self, value);
+    };
+    for (const auto &[id, name] : names) {
+        if (name.starts_with("corePos") || name.starts_with("coreNeg") ||
+            name.starts_with("outerPos") || name.starts_with("outerNeg") ||
+            name.starts_with("pIn") || name.starts_with("pOut") ||
+            name == "intersection" || name == "previousDistance" ||
+            name == "currentDistance" || name == "denominator" || name == "numerator") {
+            ++roots;
+            inspect(inspect, id);
+        }
+    }
+    require(roots >= 10 && checked >= 40, "Screen-2D precision inspection missed critical arithmetic");
+    std::printf("Screen-2D SPIR-V: no Fma; %u exact integer products; %u NoContraction operations\n",
+                integer_products, checked);
+
+    const auto bits = [](float value) {
+        uint32_t result;
+        std::memcpy(&result, &value, sizeof(result));
+        return result;
+    };
+    const auto value = [](uint32_t raw) {
+        float result;
+        std::memcpy(&result, &raw, sizeof(result));
+        return result;
+    };
+    // CPU emulation of referenceDivide, with the GPU quotient supplied explicitly.
+    // uint64_t here emulates the shader's exact two-word operations/UMulExtended.
+    const auto corrected = [&](float n, float d, float approximate) {
+        const uint32_t nb = bits(n), db = bits(d), qb = bits(approximate);
+        const uint32_t sign = (nb ^ db) & 0x80000000u;
+        if ((nb & 0x7fffffffu) == 0)
+            return value(sign);
+        const uint32_t nm = (nb & 0x7fffffu) | 0x800000u;
+        const uint32_t dm = (db & 0x7fffffu) | 0x800000u;
+        const unsigned shift = nm < dm ? 24 : 23;
+        int exponent = int((nb >> 23) & 255) - int((db >> 23) & 255) + 127 - int(shift - 23);
+        const uint64_t dividend = uint64_t(nm) << shift;
+        uint32_t candidate = (qb & 0x7fffffu) | 0x800000u;
+        const int offset = int((qb >> 23) & 255) - exponent;
+        if (offset > 0)
+            candidate <<= offset;
+        else if (offset < 0)
+            candidate >>= -offset;
+        uint64_t product = uint64_t(candidate) * dm;
+        for (unsigned i = 0; i < 4 && dividend < product; ++i) {
+            --candidate;
+            product -= dm;
+        }
+        uint64_t remainder = dividend - product;
+        for (unsigned i = 0; i < 4 && remainder >= dm; ++i) {
+            ++candidate;
+            remainder -= dm;
+        }
+        require(remainder < dm, "Screen-2D quotient correction exceeded its bound");
+        if (2 * remainder > dm || (2 * remainder == dm && (candidate & 1)))
+            ++candidate;
+        if (candidate == 0x1000000u) {
+            candidate >>= 1;
+            ++exponent;
+        }
+        return value(sign | (uint32_t(exponent) << 23) | (candidate & 0x7fffffu));
+    };
+    // (248,250)-(616,119), canvas 853x480 -> 2560x1440: one feather corner.
+    // Force separately rounded mul/sub so this reproduces permitted UNFUSED Fma.
+    volatile float numerator = 1579534.375f, denominator = 853.f;
+    volatile float quotient = 1851.7401123046875f;
+    volatile float product = quotient * denominator;
+    volatile float residual = numerator - product;
+    volatile float correction = residual / denominator;
+    volatile float unfused = quotient + correction;
+    const float reference = numerator / denominator;
+    require(reference == 1851.740234375f && unfused != reference && residual == 0.f,
+            "Unfused division regression no longer reproduces the review case");
+    require(corrected(numerator, denominator, quotient) == reference,
+            "Exact quotient correction failed the permitted unfused case");
+    uint32_t random = 0x5981229u;
+    const auto next = [&] { random = random * 1664525u + 1013904223u; return random; };
+    for (unsigned i = 0; i < 50000; ++i) {
+        const float n = value((next() & 0x807fffffu) | ((90u + next() % 70u) << 23));
+        const float d = value((next() & 0x807fffffu) | ((90u + next() % 70u) << 23));
+        volatile float rounded = n / d;
+        for (int perturbation = -2; perturbation <= 2; ++perturbation) {
+            const float approximate = value(bits(rounded) + perturbation);
+            require(bits(corrected(n, d, approximate)) == bits(rounded),
+                    "Screen-2D integer division differs from CPU round-to-nearest/even");
+        }
+    }
+    for (float n : {0.f, -0.f, 1.f, -1.f, 16777215.f}) {
+        for (float d : {1.f, -1.f, 2.f, 853.f}) {
+            volatile float rounded = n / d;
+            for (int perturbation = -2; perturbation <= 2; ++perturbation)
+                require(bits(corrected(n, d, value(bits(rounded) + perturbation))) == bits(rounded),
+                        "Screen-2D division zero/sign/binade regression");
+        }
+    }
+    std::puts("Screen-2D unfused CPU emulation: concrete case and 250,100 perturbed quotients pass");
+}
+
 void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
+    check_screen_2d_arithmetic_contract();
     using Reason = cc::geometry::CpuReason;
     struct Screen2DStateGuard {
         platform::Render3D *render = zvid::render3d();
@@ -1400,7 +1547,8 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
 
     auto render_all_families = [&](const char *mode_name,
                                    cc::geometry::Statistics *out_stats, bool atmosphere = false,
-                                   cc_mw3_re::testing::TemporalInputsTestReadback *out_temporal = nullptr) {
+                                   cc_mw3_re::testing::TemporalInputsTestReadback *out_temporal = nullptr,
+                                   bool panels = true, bool crossing = false) {
         sdlfe::CoreCriticalAssets opts;
         opts.geometry = mode_name;
         if (atmosphere) {
@@ -1468,7 +1616,7 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
             tl[2].sx = x1; tl[2].sy = y1; tl[2].sz = z;
             tl[3].sx = x0; tl[3].sy = y1; tl[3].sz = z;
         };
-        {
+        if (panels) {
             const zvid::CpuDrawDiagnosticScope scope({Reason::screen_2d_hud_panel});
             set_quad(4.f, 4.f, 36.f, 26.f, 0.5f);
             zvid::draw_flat(0x07e0u, 160, 4, 0, 0);
@@ -1517,6 +1665,12 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
         require(!hud.line(10, 19, 19, 10, 0xffff, tight_clip, 0) &&
                     !hud.circle(23, 23, 20, 0xffff, tight_clip),
                 "Real-backend screen-2D accepted degenerate clipped stroke");
+        if (crossing) {
+            const int32_t points[]{8, 20, 28, 40, 42, 40, 56, 26, 42, 12, 28, 12, 8, 32};
+            const int32_t full_clip[]{0, 0, width - 1, height - 1};
+            require(hud.line_list(points, 6, full_clip, 0xbdf7),
+                    "Self-crossing polyline was not admitted");
+        }
         hud.image(&tex, 58, 58, 0, nullptr);
         require(hud.finish(), "Real-backend screen-2D HUD finish failed");
 
@@ -1560,6 +1714,35 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
             "Real-backend partial GPU screen-2D pixels differed from cpu-reference");
 
 
+    // Strict coverage of tint and canvas families must not depend on world panels,
+    // which intentionally fail strict admission before insertion.
+    cc::geometry::Statistics strict_reference_stats{}, strict_stats{};
+    const auto strict_reference = render_all_families("cpu-reference", &strict_reference_stats,
+                                                     false, nullptr, false);
+    const auto strict_pixels = render_all_families("gpu", &strict_stats, false, nullptr, false);
+    require(strict_pixels == strict_reference && strict_stats.screen_2d.canvas_rectangles == 2 &&
+                strict_stats.screen_2d.tint_quads == 1 && strict_stats.screen_2d.fallbacks == 0 &&
+                strict_stats.cpu_census.total_draws == 0,
+            "Strict GPU tint/canvas real-backend pixels or admission differed");
+    {
+        cc::geometry::Statistics unused{};
+        const auto reference = render_all_families("cpu-reference", &unused, false, nullptr,
+                                                  false, true);
+        for (const char *mode : {"partial", "gpu"}) {
+            const auto actual = render_all_families(mode, &unused, false, nullptr, false, true);
+            unsigned different = 0, max_delta = 0;
+            for (size_t i = 0; i < reference.size(); ++i) {
+                different += actual[i] != reference[i];
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    max_delta = std::max(max_delta, unsigned(std::abs(
+                        int((actual[i] >> shift) & 255) - int((reference[i] >> shift) & 255))));
+            }
+            // Observe, do not silently grant general self-crossing pixel parity.
+            std::printf("Self-crossing polyline %s: %u differing pixels, max channel delta %u\n",
+                        mode, different, max_delta);
+        }
+    }
+
     // The live radar uses a fractional horizontal scale and a three-times
     // output density. A unit-scale fixture misses its feather-rounding boundary.
     {
@@ -1587,6 +1770,8 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
             zrndr::layer_cover() = {};
             hud.begin(radar_canvas.data(), canvas_width, canvas_height, canvas_width * 2,
                       output_height);
+            require(hud.line(248, 250, 616, 119, 0x07e0, nullptr, 0),
+                    "Concrete unfused-FMA stroke was rejected");
             require(hud.line(43, 103, 95, 84, 0xf800, nullptr, 0),
                     "Fractionally scaled radar stroke was rejected");
             require(hud.finish(), "Fractionally scaled radar HUD finish failed");
@@ -1902,6 +2087,23 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
             require(refusal.find("world-scene-unsupported") != std::string::npos &&
                     refusal.find("screen-2d-hud-panel") != std::string::npos,
                     "Strict screen-2D admitted a world-scene panel");
+        }
+        {
+            std::vector<cc::geometry::Screen2DRecord> circle(48);
+            for (auto &record : circle) {
+                record.kind_flags = uint32_t(cc::geometry::Screen2DKind::stroke_circle);
+                record.segment_count = 16;
+            }
+            circle.back().kind_flags = uint32_t(cc::geometry::Screen2DKind::rect);
+            std::string refusal;
+            try {
+                strict->submit_screen_2d(circle.data(), circle.size(), state,
+                                         Reason::screen_2d_canvas_stroke, {}, true);
+            } catch (const std::runtime_error &error) {
+                refusal = error.what();
+            }
+            require(refusal.find("mixed-primitive-batch") != std::string::npos,
+                    "Strict GPU accepted a non-circle record in a circle batch");
         }
         cc_mw3_re::testing::set_screen_2d_capacity_for_test(*strict, 0);
         std::string cap_msg;

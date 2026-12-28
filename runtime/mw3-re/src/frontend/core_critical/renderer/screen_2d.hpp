@@ -24,6 +24,9 @@ inline constexpr std::uint32_t kScreen2DStrokeStartCap = 1u << 8;
 inline constexpr std::uint32_t kScreen2DStrokeEndCap = 1u << 9;
 inline constexpr std::uint32_t kScreen2DStrokeClosed = 1u << 10;
 inline constexpr std::uint32_t kScreen2DCircleStart = 1u << 11;
+// Every core/feather corner is inside the logical clip. The producer has already
+// charged the exact reference strip budgets; clipping and unused fan slots can go.
+inline constexpr std::uint32_t kScreen2DStrokeUnclipped = 1u << 12;
 
 // Fixed 64-byte per-primitive record uploaded through the scene's existing
 // staging-budget and lifetime path. Holds plain values only; never pointers.
@@ -94,7 +97,8 @@ inline constexpr Screen2DKind screen_2d_kind(const Screen2DRecord &record) noexc
 }
 
 inline constexpr std::uint32_t screen_2d_vertex_count(Screen2DKind kind,
-                                                      std::uint32_t /*segment_count*/ = 0) noexcept {
+                                                      std::uint32_t /*segment_count*/ = 0,
+                                                      std::uint32_t flags = 0) noexcept {
     switch (kind) {
     case Screen2DKind::rect:
     case Screen2DKind::quad:
@@ -102,9 +106,9 @@ inline constexpr std::uint32_t screen_2d_vertex_count(Screen2DKind kind,
     case Screen2DKind::stroke_segment:
         // Each of ten source triangles can clip to a seven-corner polygon:
         // five fan triangles. Unused shader slots emit degenerate triangles.
-        return 150u;
+        return (flags & kScreen2DStrokeUnclipped) != 0 ? 30u : 150u;
     case Screen2DKind::stroke_circle:
-        return 30u; // One arc of one ring; CPU directions are per-instance.
+        return (flags & kScreen2DStrokeUnclipped) != 0 ? 6u : 30u;
     }
     return 0u;
 }

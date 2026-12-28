@@ -34,6 +34,62 @@ const uint kKindStrokeCircle = 3u;
 const uint kStrokeStartCap = 256u;
 const uint kStrokeEndCap = 512u;
 const uint kStrokeClosed = 1024u;
+const uint kStrokeUnclipped = 4096u;
+
+bool lessWide(uvec2 a, uvec2 b) {
+    return a.y < b.y || (a.y == b.y && a.x < b.x);
+}
+uvec2 subtractWide(uvec2 a, uvec2 b) {
+    return uvec2(a.x - b.x, a.y - b.y - uint(a.x < b.x));
+}
+
+// Correctly rounded binary32 division for the bounded, normal stroke operands
+// (and zero numerator). No floating residual or fused-operation assumption.
+// Vulkan division may err by 2.5 ULP. Use it only to seed a 24-bit integer
+// quotient, then compare its EXACT 48-bit product with the scaled numerator.
+// At most four unit corrections recover floor(N/D), including binade crossings.
+// The integer remainder selects nearest/even, including exact halfway cases.
+// All integer operations are core shader operations; no Float64/Int64 feature.
+float referenceDivide(float numerator, float denominator) {
+    uint n = floatBitsToUint(numerator);
+    uint d = floatBitsToUint(denominator);
+    uint sign = (n ^ d) & 0x80000000u;
+    if ((n & 0x7fffffffu) == 0u)
+        return uintBitsToFloat(sign);
+    uint nm = (n & 0x7fffffu) | 0x800000u;
+    uint dm = (d & 0x7fffffu) | 0x800000u;
+    uint shift = nm < dm ? 24u : 23u;
+    int exponent = int((n >> 23u) & 255u) - int((d >> 23u) & 255u)
+                   + 127 - int(shift - 23u);
+    uvec2 dividend = uvec2(nm << shift, nm >> (32u - shift));
+    precise float approximate = numerator / denominator;
+    uint bits = floatBitsToUint(approximate);
+    uint candidate = (bits & 0x7fffffu) | 0x800000u;
+    int offset = int((bits >> 23u) & 255u) - exponent;
+    if (offset > 0)
+        candidate <<= uint(offset);
+    else if (offset < 0)
+        candidate >>= uint(-offset);
+    uvec2 product;
+    umulExtended(candidate, dm, product.y, product.x);
+    for (uint i = 0u; i < 4u && lessWide(dividend, product); ++i) {
+        --candidate;
+        product = subtractWide(product, uvec2(dm, 0u));
+    }
+    uvec2 remainder = subtractWide(dividend, product);
+    for (uint i = 0u; i < 4u && !lessWide(remainder, uvec2(dm, 0u)); ++i) {
+        ++candidate;
+        remainder = subtractWide(remainder, uvec2(dm, 0u));
+    }
+    uint twiceRemainder = remainder.x * 2u;
+    if (twiceRemainder > dm || (twiceRemainder == dm && (candidate & 1u) != 0u))
+        ++candidate;
+    if (candidate == 0x1000000u) {
+        candidate >>= 1u;
+        ++exponent;
+    }
+    return uintBitsToFloat(sign | (uint(exponent) << 23u) | (candidate & 0x7fffffu));
+}
 vec4 unpackColor(uint c) {
     return vec4((c >> 16u) & 255u, (c >> 8u) & 255u, c & 255u, c >> 24u) / 255.0;
 }
@@ -317,9 +373,7 @@ vec3 clippedStrokeVertex(uint vertex) {
                 precise float denominator = previousDistance - currentDistance;
                 precise float fraction = 0.0;
                 if (denominator != 0.0) {
-                    precise float quotient = previousDistance / denominator;
-                    precise float residual = fma(-quotient, denominator, previousDistance);
-                    fraction = fma(residual, 1.0 / denominator, quotient);
+                    fraction = referenceDivide(previousDistance, denominator);
                 }
                 precise vec3 intersection = previous + (current - previous) * fraction;
                 intersection[axis] = bound;
@@ -356,14 +410,20 @@ void main() {
     float z, rhw;
     vec4 color, spec;
     if (kind == kKindStrokeSegment || kind == kKindStrokeCircle) {
-        vec3 vertex = clippedStrokeVertex(uint(gl_VertexIndex));
+        vec3 vertex;
+        if ((data3.z & kStrokeUnclipped) != 0u) {
+            vec2 position;
+            primitiveVertex(uint(gl_VertexIndex), position, z, rhw, color, spec);
+            vertex = vec3(position, color.a * 255.0);
+        } else {
+            vertex = clippedStrokeVertex(uint(gl_VertexIndex));
+        }
         // append_draw rounds the product, then divides on the CPU. A native GPU
         // reciprocal approximation can move a fractional-density corner by one ULP
-        // and change feather blending. Correct its residual before rasterization.
+        // and change feather blending. Correct with exact integer arithmetic.
         precise vec2 numerator = (vertex.xy - draw.strokeViewport.xy) * draw.target.xy;
-        precise vec2 quotient = numerator / draw.strokeViewport.zw;
-        precise vec2 remainder = fma(-quotient, draw.strokeViewport.zw, numerator);
-        xy = fma(remainder, 1.0 / draw.strokeViewport.zw, quotient);
+        xy = vec2(referenceDivide(numerator.x, draw.strokeViewport.z),
+                  referenceDivide(numerator.y, draw.strokeViewport.w));
         z = 0.0;
         rhw = 1.0;
         color = unpackColor(data3.x);

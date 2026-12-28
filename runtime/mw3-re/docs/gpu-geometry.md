@@ -39,9 +39,19 @@ on the GPU in `screen_2d.vert` (reusing `d3d_scene.frag` / `soft_scene_frag`
 and shader-side stroke clipping with the reference's 8-bit intersection alpha
 rounding). Records retain CPU-normalized directions, lengths and original
 polyline miters; circles use CPU-computed directions per arc, in ring order.
-Stroke clipping and viewport scaling correct the GPU division residual to retain
-CPU multiply-then-divide rounding at fractional canvas densities; the scaled
-radar fixture requires exact pixels in both GPU modes. Successful GPU screen-2D
+Stroke clipping and viewport scaling use exact 48-bit integer significand
+products/remainders to correct Vulkan's approximate division to binary32
+nearest/even for the admitted normal stroke operands (including zero numerator).
+This arithmetic argument uses core integer operations and separately rounded,
+NoContraction multiply/add/subtract; it assumes no fused FMA capability. The
+embedded-SPIR-V check enforces that contract, and CPU emulation covers perturbed
+quotients including the unfused-FMA failure case. Exact end-to-end fixture pixels,
+including fractional-density radar strokes, have been checked on the RX 9070
+in both GPU modes; other GPUs and complete live-scene parity remain unverified.
+Self-crossing polylines retain per-segment GPU order rather than the reference's
+whole-core/whole-feather strip order; the backend fixture reports overlap blend
+differences separately instead of asserting general crossing parity.
+Successful GPU screen-2D
 submissions are counted
 in `cc::geometry::Statistics::screen_2d` and never in `cpu_census_`. If the GPU
 2D pipeline is unavailable or the bounded per-scene primitive buffer is full,
@@ -50,8 +60,12 @@ while strict `gpu` mode fails visibly. GPU screen-2D admission requires a HUD
 scene. World-scene panels retain their reference TL atmosphere, sky/range and
 temporal ownership passes: partial mode counts their CPU fallback; strict mode
 reports `world-scene-unsupported`. This means the world-panel CPU census remains
-nonzero. The stroke budget is measured with the reference clipper without
-emitting a TL vertex stream, and fallback rebuilds the original whole strips.
+nonzero. Clipped strokes measure the reference clipper without emitting a TL
+vertex stream. Wholly inside strokes use the same closed-form strip charges
+(line: 30 expanded vertices / 2 commands; circle: 18 per arc / 3 commands;
+polyline with V points including closure: closed 18(V-1) / 3, open 18V-6 / 2).
+These strokes also bypass GPU clipping and its unused fan slots. Fallback
+rebuilds the original whole strips.
 `legacy` and `cpu-reference` retain the
 original CPU TL vertex construction unchanged. Textured `state.sharp` CPU canvas
 draws remain excluded from `cpu_census_` with unchanged admission and sampling,

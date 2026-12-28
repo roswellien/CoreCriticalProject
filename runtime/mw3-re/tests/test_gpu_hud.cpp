@@ -5694,7 +5694,7 @@ void gpu_screen_2d_checks() {
 
   // Charge the same clipped expansion and source command budget, even when
   // the GPU uses one compact batch. Probe the actual exhaustion boundary.
-  for (int shape : {0, 1}) {
+  for (int shape : {0, 1, 2, 3, 4, 5}) {
     const auto admitted = [&](bool gpu) {
       Recorder recorder;
       recorder.mode = gpu ? cc::geometry::Mode::partial : cc::geometry::Mode::cpu_reference;
@@ -5706,8 +5706,17 @@ void gpu_screen_2d_checks() {
       const int32_t clip[]{6, 6, 56, 56};
       unsigned count = 0;
       while (count < 10000) {
-        const bool accepted = shape == 0 ? hud.line(2, 12, 34, 42, 0xffff, clip, 0)
-                                         : hud.circle(54, 32, 10, 0xffff, clip);
+        const int32_t open[]{10, 20, 30, 20, 30, 40};
+        const int32_t closed[]{10, 20, 30, 20, 30, 40, 10, 40, 10, 20};
+        bool accepted = false;
+        switch (shape) {
+        case 0: accepted = hud.line(2, 12, 34, 42, 0xffff, clip, 0); break;
+        case 1: accepted = hud.circle(54, 32, 10, 0xffff, clip); break;
+        case 2: accepted = hud.line(12, 20, 34, 42, 0xffff, clip, 0); break;
+        case 3: accepted = hud.circle(30, 32, 10, 0xffff, clip); break;
+        case 4: accepted = hud.line_list(open, 2, clip, 0xffff); break;
+        case 5: accepted = hud.line_list(closed, 4, clip, 0xffff); break;
+        }
         if (!accepted)
           break;
         ++count;
