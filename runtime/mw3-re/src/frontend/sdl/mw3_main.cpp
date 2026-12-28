@@ -1979,8 +1979,8 @@ int program(int argc, char** argv) {
   std::printf("mw3: timing log-open at %lld ms since process start\n",
               platform::loading::since_process_start_ms());
   // The derived cache holds remembered environment pack hashes
-  // (platform/verified_digest.hpp). The write directory isolates profiles and
-  // the running binary's hash invalidates everything when the game updates.
+  // (platform/verified_digest.hpp). The write directory isolates profiles. Those hashes
+  // outlive a game update; the running binary's hash invalidates everything else.
   try {
     platform::loading::Phase phase("cache-identity");
     if (!platform::derived_cache::is_disk_cache_disabled_by_env()) {

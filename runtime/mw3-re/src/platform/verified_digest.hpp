@@ -27,8 +27,9 @@ namespace platform::verified_digest {
 // Hashing every environment pack member was most of a launch: six campaign packs are about
 // 29 GB, 90 s of SHA-256 on each start. As the old Python launcher's VerificationCache did, a
 // member whose file identity, size and times match an earlier full hash reuses that digest
-// from the derived cache (which is per executable and per write dir). Any rewrite of the file
-// changes its write time and so hashes it again. With the cache off, every start hashes.
+// from the derived cache of its write dir. The digest depends only on the file, so it is kept
+// across game updates (KeyScope::any_build). Any rewrite of the file changes its write time
+// and so hashes it again. With the cache off, every start hashes.
 inline std::string sha256_file(const std::filesystem::path &path, std::uint64_t bytes) {
 #if defined(MW3_VERIFIED_DIGEST_CACHE)
   // The derived cache when it is on; otherwise the digest-only cache, which the
@@ -39,7 +40,8 @@ inline std::string sha256_file(const std::filesystem::path &path, std::uint64_t 
   std::string cache_key;
   if (cache.is_enabled()) {
     try {
-      platform::derived_cache::KeyBuilder fingerprint("environment_member_sha256_v1");
+      platform::derived_cache::KeyBuilder fingerprint(
+          "environment_member_sha256_v1", platform::derived_cache::KeyScope::any_build);
       const auto spelling = path.u8string();
       fingerprint.update(spelling.data(), spelling.size());
       fingerprint.update_pod(bytes);

@@ -401,6 +401,11 @@ void test_verified_digest_reuse_and_invalidation(const std::filesystem::path& ro
   TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == first_truth);
   TEST_CHECK(cache.stats().hits == 1);
 
+  // A game update changes the producer identity but not the member, so its hash is kept.
+  platform::derived_cache::configure_producer_identity("updated-game-build");
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == first_truth);
+  TEST_CHECK(cache.stats().hits == 2 && cache.stats().writes == 1);
+
   // Same size, new contents and a later write time: hashed again, never the old digest.
   write_member('b');
   std::filesystem::last_write_time(member, std::filesystem::last_write_time(member) +
@@ -408,6 +413,19 @@ void test_verified_digest_reuse_and_invalidation(const std::filesystem::path& ro
   const auto second_truth = platform::integrity::sha256_file(member);
   TEST_CHECK(second_truth != first_truth);
   TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == second_truth);
+  TEST_CHECK(cache.stats().hits == 2 && cache.stats().writes == 2);
+
+  // Another file copied into place with the same size and write time is hashed again too.
+  const auto second_write_time = std::filesystem::last_write_time(member);
+  const auto kept_original = root / "kept-original.bin";
+  std::filesystem::rename(member, kept_original);  // Keeps its file index in use.
+  write_member('c');
+  std::filesystem::last_write_time(member, second_write_time);
+#if defined(_WIN32)
+  const auto third_truth = platform::integrity::sha256_file(member);
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == third_truth);
+  TEST_CHECK(cache.stats().hits == 2 && cache.stats().writes == 3);
+#endif
 
   // A missing file is not remembered; the plain hash reports it as before.
   std::filesystem::remove(member);
@@ -418,6 +436,7 @@ void test_verified_digest_reuse_and_invalidation(const std::filesystem::path& ro
     failed = true;
   }
   TEST_CHECK(failed);
+  platform::derived_cache::configure_producer_identity("");
   cache.reconfigure({}, 0, false);
 }
 
