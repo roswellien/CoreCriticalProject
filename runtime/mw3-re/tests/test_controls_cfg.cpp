@@ -1088,6 +1088,21 @@ TEST(mouse_pointer_place_keeps_the_carried_fraction) {
   zin::mouse_read(false);
   EXPECT(close_to(preview.fx, s.mouse.fx) && close_to(s.mouse.fx, 2.1f / 320.0f));
 
+  // Put somewhere: exactly there, whatever fractions the motion before left
+  // carried, and only motion after that moves it.
+  EXPECT(s.frac_x != 0.0f || input.carry_x != 0.0f);
+  input.snapshot_mouse.x = 0;
+  zin::mouse_set(100.6f / 320.0f, 0.0f);
+  zin::mouse_read(false);
+  EXPECT(close_to(s.mouse.fx, 100.6f / 320.0f));
+  zin::mouse_centre();
+  zin::mouse_read(false);
+  EXPECT(close_to(s.mouse.fx, 0.0f));
+  input.snapshot_mouse.x = 1;  // half a pixel
+  zin::mouse_read(false);
+  EXPECT(close_to(s.mouse.fx, 0.5f / 320.0f));
+  input.snapshot_mouse.x = 100;
+
   // Held at the screen's edge, no fraction past it.
   s.mouse.x = 639;
   zin::mouse_read(false);

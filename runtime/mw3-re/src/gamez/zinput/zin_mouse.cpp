@@ -33,14 +33,24 @@ void scale_all(State& s) {
 void place_from_fractions(const State& s, MouseInfo& m, float pending_x, float pending_y) {
   float carry_x = 0.0f, carry_y = 0.0f;
   if (!zfix::options().fixed || !s.di || !s.di->mouse_carry(&carry_x, &carry_y)) return;
-  float x = static_cast<float>(m.x) + s.frac_x + (carry_x + pending_x) * s.accel_x;
-  float y = static_cast<float>(m.y) + s.frac_y + (carry_y + pending_y) * s.accel_y;
+  float x = static_cast<float>(m.x) + s.frac_x + (carry_x + pending_x) * s.accel_x - s.place_from_x;
+  float y = static_cast<float>(m.y) + s.frac_y + (carry_y + pending_y) * s.accel_y - s.place_from_y;
   if (s.no_clamp == 0) {
     x = std::clamp(x, 0.0f, static_cast<float>(s.width - 1));
     y = std::clamp(y, 0.0f, static_cast<float>(s.height - 1));
   }
   m.fx = (x - static_cast<float>(s.centre_x)) * s.scale_x;
   m.fy = (y - static_cast<float>(s.centre_y)) * s.scale_y;
+}
+
+// Ours (#1156): the pointer was put at its whole pixel plus (part_x, part_y).
+// The fractions carried so far stay carried, for the mouse's speed, but the
+// place now starts without them (place_from_x).
+void pointer_put(State& s, float part_x, float part_y) {
+  float carry_x = 0.0f, carry_y = 0.0f;
+  if (s.di) s.di->mouse_carry(&carry_x, &carry_y);
+  s.place_from_x = s.frac_x + carry_x * s.accel_x - part_x;
+  s.place_from_y = s.frac_y + carry_y * s.accel_y - part_y;
 }
 }  // namespace
 
@@ -74,6 +84,8 @@ void mouse_set(float fx, float fy) {
   s.pos_frac_x = s.pos_frac_y = 0.0f;  // ours (PRECISE MOUSE)
   s.mouse.x = static_cast<int32_t>(static_cast<float>(s.centre_x) * fx) + s.centre_x;
   s.mouse.y = static_cast<int32_t>(static_cast<float>(s.centre_y) * fy) + s.centre_y;
+  pointer_put(s, static_cast<float>(s.centre_x) * fx - static_cast<float>(s.mouse.x - s.centre_x),
+              static_cast<float>(s.centre_y) * fy - static_cast<float>(s.mouse.y - s.centre_y));
   mouse_to_cursor();
 }
 
@@ -87,6 +99,7 @@ void mouse_from_cursor(int32_t x, int32_t y) {
   s.mouse.y = y;
   s.mouse.fx = static_cast<float>(x - s.centre_x) * s.scale_x;
   s.mouse.fy = static_cast<float>(y - s.centre_y) * s.scale_y;
+  pointer_put(s, 0.0f, 0.0f);
 }
 
 // Mech3.exe 1.2 @ 0x0051b560
@@ -97,6 +110,7 @@ void mouse_centre() {
   s.pos_frac_x = s.pos_frac_y = 0.0f;  // ours (PRECISE MOUSE)
   s.mouse.fx = 0.0f;
   s.mouse.fy = 0.0f;
+  pointer_put(s, 0.0f, 0.0f);
   mouse_to_cursor();
 }
 

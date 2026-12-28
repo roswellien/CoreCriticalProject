@@ -1281,11 +1281,14 @@ class Hud : public ztwod::Layer {
     bool on = false;                 // data_update set them (the HUD is on)
     float compass = 0.0f;            // radians
     float radar[3] = {}, radar_heading[3] = {};
+    float orientation[4] = {};       // the mech's, which turns the radar's blips
   };
   void set_directions(const Directions& d);
   Directions directions_running, directions_previous, directions_current;
   uint32_t directions_step_number = 0;
   bool directions_blended = false;   // between draw_begin and draw_end
+  float drawn_orientation[4] = {};   // the blend, while directions_blended
+  void radar_orientation(float q[4]);  // the mech's orientation as this frame draws it
   void step(float dt);  // upstream's name (BT-47) for lock_step; forwards to it (#766)
   void draw3d(float dt);             // 0x0043c6b0: the Direct3D pass (from the mech's 0x0041cd90)
   void data_update(float dt);        // 0x0043c390: the game's numbers into the pieces (from 0x0040f8d0)

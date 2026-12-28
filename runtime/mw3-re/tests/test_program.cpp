@@ -6535,8 +6535,10 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   };
   // The markers in a frame drawn between steps (#1156): the target is a made-up
   // point 300 m along the reticle's ray, so it shows in the zoom window. The
-  // frame's triangle is cut to the window, moves with the blend by less than a
-  // canvas pixel, and the step's own lines are back exactly afterwards.
+  // frame's triangle is cut to the window and moves with the blend, and the
+  // step's own lines are back exactly afterwards. The canvas here is the
+  // screen's own size, so the lines stay on whole pixels
+  // (resolution_hud_target_markers_blend_between_steps has the scaled canvas).
   bool markers_checked = false;
   int markers_wrong = 0, markers_not_put_back = 0;
   auto check_drawn_markers = [&](mech3::Hud& h, bool round) {
@@ -6545,7 +6547,7 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     mech3::HudHooks& hooks = mech3::hud_hooks();
     const auto kept_round = z.round;
     z.round = round;
-    constexpr float kMetresAway = 300.0f, kTargetHeight = 30.0f, kMoved = 0.05f;
+    constexpr float kMetresAway = 300.0f, kTargetHeight = 30.0f, kMoved = 1.0f;
     float on_screen[3] = {static_cast<float>(h.reticle.get_x()), static_cast<float>(h.reticle.get_y()), 0.0f};
     mech3::screen_to_render(on_screen);
     on_screen[2] = 1.0f / kMetresAway;
@@ -6578,11 +6580,13 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
         if (l.flags & ztwod::kHidden) continue;
         ++visible;
         const zrndr::DrawOffset& part = t.line_offsets[i];
-        const float ends[2][2] = {{l.x + part.x, l.y + part.y}, {l.end_x + part.end_x, l.end_y + part.end_y}};
+        if (part.x != 0.0f || part.y != 0.0f || part.end_x != 0.0f || part.end_y != 0.0f) ++markers_wrong;
+        const float ends[2][2] = {{static_cast<float>(l.x), static_cast<float>(l.y)},
+                                  {static_cast<float>(l.end_x), static_cast<float>(l.end_y)}};
         for (const auto& end : ends) {
           const float across = std::fabs(end[0] - centre_x), down = std::fabs(end[1] - centre_y);
           const float reach = round ? std::hypot(across, down) : std::max(across, down);
-          if (reach > radius + 0.01f) ++markers_wrong;
+          if (reach > radius + 1.0f) ++markers_wrong;  // cut, then put on a whole pixel
         }
         if (i == 1) base_height[frame] = ends[0][1];
       }
@@ -6598,7 +6602,7 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     const float moved = std::fabs(base_height[1] - base_height[0]);
     std::printf("  drawn markers, %s window: base line moved %.3f canvas px between two frames of a step\n",
                 round ? "round" : "square", moved);
-    if (!(moved > 0.0f && moved < 1.0f)) ++markers_wrong;
+    if (!(moved >= 1.0f && moved < kTargetHeight)) ++markers_wrong;
     t.marker_previous = kept_previous, t.marker_current = kept_current;
     t.marker_step_number = kept_step_number;
     z.round = kept_round;

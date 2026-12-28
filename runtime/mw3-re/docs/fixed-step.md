@@ -176,7 +176,8 @@ frame drawn between steps blends the last two steps' points, projects them
 through its own cameras (`place_drawn_markers`), draws the markers there and
 puts the step's own back. A new target, or one that moved over 50 m in a step,
 is drawn at its new place at once. The compass and the radar turn at the blend
-of their last two steps' directions (`Hud::draw_begin`).
+of their last two steps' directions (`Hud::draw_begin`), the radar's blips with
+them; how far off a blip lies stays the step's.
 
 The canvas is 480 lines high at every resolution, so one of its pixels is 3 of
 a 1440-line screen's. The mouse's place keeps the fraction of a pixel its reads

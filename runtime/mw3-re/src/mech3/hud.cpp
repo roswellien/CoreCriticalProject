@@ -1668,6 +1668,11 @@ HudReticle::HudReticle(const char* on, const char* off) : Image(0) {
 }
 
 namespace {
+// Ours (#1156): whether the HUD's pieces may lie between canvas pixels: only on
+// a canvas scaled up to the screen. On one of the screen's own pixels that
+// would blur the images, and with the fixes off the original's whole pixels stay.
+bool draws_between_pixels() { return zfix::options().fixed && canvas_scaled(); }
+
 // Ours (#1156): the canvas place of a pointer at (fx, fy) of the display's half
 // size from its centre. `whole` is the original's whole pixel (0x004445f0).
 // `exact` keeps the fraction on a canvas scaled up to the screen, whose pixels
@@ -1679,7 +1684,9 @@ void pointer_middle(float fx, float fy, int32_t whole[2], float exact[2]) {
   const float from_centre_x = static_cast<float>(hw) * fx;
   whole[1] = crt::msvc_ftol(from_centre_y) + hh;
   whole[0] = crt::msvc_ftol(from_centre_x) + hw;
-  const bool keep_fraction = zfix::options().fixed && canvas_scaled();
+  // Without the fixed step no draw is blended, so the reticle is drawn at the
+  // whole pixel, and the shot must go where it is drawn.
+  const bool keep_fraction = draws_between_pixels() && hud_in_steps();
   exact[0] = keep_fraction ? from_centre_x + static_cast<float>(hw) : static_cast<float>(whole[0]);
   exact[1] = keep_fraction ? from_centre_y + static_cast<float>(hh) : static_cast<float>(whole[1]);
 }
@@ -1687,7 +1694,7 @@ void pointer_middle(float fx, float fy, int32_t whole[2], float exact[2]) {
 // Ours (#1156): a drawn place as its whole canvas pixel and the part past it.
 // The part is drawn only on a scaled canvas; else the nearest pixel alone.
 void split_place(float at, int32_t* whole, float* part) {
-  if (!canvas_scaled()) {
+  if (!draws_between_pixels()) {
     *whole = static_cast<int32_t>(std::lround(at));
     *part = 0.0f;
     return;
@@ -2727,7 +2734,7 @@ void HudRadar::update(float dt) {
   if (light_drawn) light.update(dt);
   if ((xbd4 > 3 || xbd8 > 3) && radius > 0 && !active) {
     float q[4], qc[4], mtx[9];
-    h.mech_orientation(m, q);
+    hd->radar_orientation(q);
     zmth::quat_conjugate(*reinterpret_cast<const zmth::Quat*>(q), *reinterpret_cast<zmth::Quat*>(qc));
     zmth::quat_matrix(qc, mtx);
     const float k = static_cast<float>(radius) / range;
@@ -2801,7 +2808,7 @@ void HudRadar::update_contacts(float dt, float static_px) {
   float mtx[9] = {};
   if (!active) {
     float q[4], qc[4];
-    h.mech_orientation(m, q);
+    hd->radar_orientation(q);
     zmth::quat_conjugate(*reinterpret_cast<const zmth::Quat*>(q), *reinterpret_cast<zmth::Quat*>(qc));
     zmth::quat_matrix(qc, mtx);
   }
@@ -3628,12 +3635,21 @@ void HudTarget::place_drawn_markers() {
     }
     place_drawn_triangle(points, seen.zoomed);
   } else if (seen.on_main) {
+    // place_edge_arrow measures the arrow shown before, which may be another
+    // edge's or none; here it is this edge's own.
+    const int32_t image = seen.code == 1 ? 0 : seen.code == 2 ? 1 : seen.code == 4 ? 2 : 3;
+    marker.set_image(arrows[points.team * 4 + image]);
     place_edge_arrow(seen.code, seen.at, points.team);
     const bool at_side = seen.code == 1 || seen.code == 2;
     if (at_side) marker_part[1] = seen.at[1] - static_cast<float>(marker.y);
     else marker_part[0] = seen.at[0] - static_cast<float>(marker.x);
   }
   if (seen.zoomed) h.view_prepare();
+  if (!draws_between_pixels()) {
+    for (zrndr::DrawOffset& offset : line_offsets) offset = {};
+    frame_part[0] = frame_part[1] = 0.0f;
+    marker_part[0] = marker_part[1] = 0.0f;
+  }
 }
 
 void HudTarget::place_drawn_triangle(const MarkerStep& points, bool zoomed) {
@@ -3956,6 +3972,7 @@ void Hud::data_update(float dt) {
     const float heading = std::atan2(fwd[0], -fwd[2]);
     compass.set_heading(heading);
     directions_running.on = true;  // ours (#1156)
+    if (hud_in_steps()) h.mech_orientation(mech, directions_running.orientation);
     directions_running.compass = heading;
     std::memcpy(directions_running.radar, v, sizeof v);
     gauges.set_throttle(h.controls_throttle_target(mech));
@@ -4059,7 +4076,27 @@ void blend_direction(const float from[3], const float to[3], float alpha, float 
   const float scale = has_direction ? wanted / blended : 0.0f;
   for (int i = 0; i < 3; ++i) out[i] = has_direction ? out[i] * scale : to[i];
 }
+
+// Ours (#1156): the same between two orientations (unit quaternions). q and -q
+// are one orientation, so the nearer of the two is taken.
+void blend_orientation(const float from[4], const float to[4], float alpha, float out[4]) {
+  float dot = 0.0f;
+  for (int i = 0; i < 4; ++i) dot += from[i] * to[i];
+  const float sign = dot < 0.0f ? -1.0f : 1.0f;
+  float length_sq = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    out[i] = blend_place(sign * from[i], to[i], alpha);
+    length_sq += out[i] * out[i];
+  }
+  const float length = std::sqrt(length_sq);
+  for (int i = 0; i < 4; ++i) out[i] = length > 0.0f ? out[i] / length : to[i];
+}
 }  // namespace
+
+void Hud::radar_orientation(float q[4]) {
+  if (directions_blended) std::memcpy(q, drawn_orientation, sizeof drawn_orientation);
+  else hud_hooks().mech_orientation(mech, q);
+}
 
 void Hud::set_directions(const Directions& d) {
   radar.set_dir(d.radar);
@@ -4081,6 +4118,7 @@ void Hud::draw_begin(float alpha) {
   const float turned = std::remainder(directions_current.compass - directions_previous.compass, kFullTurn);
   drawn.compass = directions_previous.compass + turned * alpha;
   set_directions(drawn);
+  blend_orientation(directions_previous.orientation, directions_current.orientation, alpha, drawn_orientation);
   directions_blended = true;
 }
 
