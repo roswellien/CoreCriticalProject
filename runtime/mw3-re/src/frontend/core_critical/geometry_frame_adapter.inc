@@ -202,6 +202,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   for (const auto &material : materials)
     if (material.texture >= 0)
       (void)textures_.at(std::size_t(material.texture));
+  // Surfaces of one colour share their description of the model; it never changes again.
+  std::shared_ptr<const vk::ModelInstance> material_instance;
   for (std::size_t range_index = 0; range_index < source->ranges.size();
        ++range_index) {
     const auto &range = source->ranges[range_index];
@@ -209,9 +211,12 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     vk::Draw draw{};
     draw.producer_view = producer_view_;
     draw.geometry_debug_normals = geometry_debug_;
-    auto material_instance = std::make_shared<vk::ModelInstance>(*instance);
-    material_instance->color = material.color;
-    draw.model = std::move(material_instance);
+    if (!material_instance || material_instance->color != material.color) {
+      auto coloured = std::make_shared<vk::ModelInstance>(*instance);
+      coloured->color = material.color;
+      material_instance = std::move(coloured);
+    }
+    draw.model = material_instance;
     draw.first = range.first;
     draw.count = range.count;
     draw.texture =

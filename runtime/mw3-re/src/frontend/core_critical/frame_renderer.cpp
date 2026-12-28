@@ -51,6 +51,7 @@
 #include "renderer/native_surface_identity.hpp"
 #include "renderer/native_fixture_sources.hpp"
 #include "renderer/fixture_observation_emission.hpp"
+#include "platform/float_state.hpp"
 #include "platform/loading.hpp"
 #include "platform/render3d.h"
 #include "platform/prepared_visuals.h"
@@ -113,18 +114,7 @@ using ::platform::TLVertex;
 using sdlfe::cpu_profile_requested;
 using sdlfe::CpuInterval;
 
-class VisualFloatScope {
-public:
-  VisualFloatScope() {
-    if (std::fegetenv(&saved_) != 0)
-      throw std::runtime_error(
-          "Cannot preserve the native floating-point environment");
-  }
-  ~VisualFloatScope() { std::fesetenv(&saved_); }
-
-private:
-  std::fenv_t saved_;
-};
+using VisualFloatScope = ::platform::FloatStateScope;
 
 std::atomic<std::size_t> &active_camera_history_renderers() {
   static std::atomic<std::size_t> count{0};
@@ -5540,6 +5530,7 @@ private:
   // profile database (no borrowed native pointers).
   ::platform::MissionIdentity current_mission_identity_{};
   std::string current_mission_id_;
+  std::string mission_region_, region_mission_id_; // See mission_region().
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
   mw34::flare::LampSlots flare_slots_;

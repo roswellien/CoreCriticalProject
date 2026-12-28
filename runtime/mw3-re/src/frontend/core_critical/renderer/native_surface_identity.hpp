@@ -4,6 +4,7 @@
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "platform/float_state.hpp"
 #include "platform/prepared_visuals.h"
 #include "surface_materials.hpp"
 #include <cfenv>
@@ -109,16 +110,7 @@ struct NativeGroundHeightInput {
   bool enabled{}, eligible{};
 };
 
-class NativeGroundFloatScope {
-public:
-  NativeGroundFloatScope() {
-    if (std::fegetenv(&saved_) != 0)
-      throw std::runtime_error("Cannot preserve native ground floating-point state");
-  }
-  ~NativeGroundFloatScope() { std::fesetenv(&saved_); }
-private:
-  std::fenv_t saved_;
-};
+using NativeGroundFloatScope = ::platform::FloatStateScope;
 
 inline bool native_ground_eligible(const ::platform::ModelDrawContext &context) {
   NativeGroundFloatScope preserve;

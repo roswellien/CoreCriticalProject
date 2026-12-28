@@ -1,4 +1,5 @@
 #include "prepared_models.hpp"
+#include "live_hierarchy.hpp"
 #include "prepared_model_nodes.hpp"
 #include "render_worker.hpp"
 
@@ -30,12 +31,6 @@ using prepared_nodes::from_native;
 using prepared_nodes::mech_asset_key;
 using prepared_nodes::source_root;
 
-std::string_view source_node_name(const Node *node, const Node *root) {
-    if (node == root && root->source_asset_root && !root->source_asset_root_name.empty())
-        return root->source_asset_root_name;
-    return node->name();
-}
-
 std::ifstream open(const std::string &path) {
     std::ifstream input(std::filesystem::u8path(path), std::ios::binary);
     if (!input)
@@ -43,57 +38,9 @@ std::ifstream open(const std::string &path) {
     return input;
 }
 
-Matrix local_object_transform(const Node &node) {
-    const auto *data = static_cast<const zcls::Object3d *>(node.data);
-    if (!data)
-        throw std::runtime_error("Prepared source control has no class data");
-    if (data->get<uint32_t>(0) & 8)
-        return math::identity();
-    float values[12];
-    std::memcpy(values, data->raw + 0x30, sizeof values);
-    return from_native(values);
-}
-
-using Poses = std::map<std::string, Matrix>;
-struct Hierarchy {
-    Poses poses;
-    std::map<const Node *, Matrix> nodes;
-    std::map<std::string, const Node *> targets;
-};
-
-Hierarchy hierarchy(const Node *root) {
-    Hierarchy output;
-    std::vector<const Node *> pending{root};
-    output.nodes.emplace(root, math::identity());
-    for (size_t i = 0; i < pending.size(); ++i) {
-        if (i >= 4096)
-            throw std::runtime_error("Prepared source hierarchy exceeds its node limit");
-        const auto *node = pending[i];
-        const auto current = output.nodes.at(node);
-        const auto name = source_node_name(node, root);
-        const auto canonical = root->source_asset->nodes.find(std::string(name));
-        if (canonical != root->source_asset->nodes.end() && canonical->second == 1) {
-            output.poses.emplace(std::string(name), current);
-            output.targets.emplace(std::string(name), node);
-        }
-        for (int child = 0; child < node->child_count(); ++child) {
-            const auto *next = node->children[child];
-            if (next->source_asset != root->source_asset || next->source_asset_root)
-                continue;
-            Matrix local = math::identity();
-            if (next->cls() == 5) {
-                local = local_object_transform(*next);
-            } else if (next->cls() != 6) {
-                throw std::runtime_error("Prepared source hierarchy contains an "
-                                         "unsupported transform class");
-            }
-            if (!output.nodes.emplace(next, math::product(current, local)).second)
-                throw std::runtime_error("Prepared source hierarchy is shared or cyclic");
-            pending.push_back(next);
-        }
-    }
-    return output;
-}
+using live_hierarchy::Hierarchy;
+using live_hierarchy::Poses;
+using live_hierarchy::source_node_name;
 
 // A version 4 pack solves one pose from all of its mech's parts, undoing the
 // transforms of many. One part scaled flat leaves no pose to solve (#1203).
@@ -114,7 +61,7 @@ std::array<float, 2> orion_guard_weights(const Hierarchy &live, const mw34::orio
         if (thigh == live.targets.end() || thigh->second->cls() != 5 ||
             thigh->second->parent_count() != 1 || thigh->second->parents[0] != hip->second)
             return {}; // Detached or destroyed legs cannot inform the stock pose fit.
-        const auto transform = local_object_transform(*thigh->second);
+        const auto transform = live_hierarchy::object_transform(*thigh->second).matrix();
         for (size_t axis = 0; axis < 12; ++axis)
             key[side * 12 + axis] = static_cast<float>(transform[axis] * (axis % 4 == 3 ? 0.5 : 1.0));
     }
@@ -230,7 +177,7 @@ std::optional<Matrix> original_headlight_socket(const platform::ModelDrawContext
     const auto *root = source_root(node);
     if (!root)
         return std::nullopt;
-    const auto live = hierarchy(root);
+    const auto live = live_hierarchy::build(root);
     const auto socket = live.poses.find(attachment);
     if (socket == live.poses.end())
         return std::nullopt;
@@ -311,6 +258,12 @@ sdlfe::CoreCriticalAssets sanitize_prepared_assets(sdlfe::CoreCriticalAssets ass
         assets.normals.clear();
     }
     return assets;
+}
+
+void PreparedModels::reset_poses() const {
+    for (const auto &model : models_)
+        model.pose.reset();
+    hierarchies_->clear();
 }
 
 PreparedModels::LoadedAssets PreparedModels::loaded_assets() const {
@@ -737,6 +690,76 @@ std::optional<Matrix> PreparedModels::donor_headlight_socket(
     }
 }
 
+// Whether the live mech has every frame the model needs. The answer only changes with the
+// mech's parts, so it is kept with them.
+live_hierarchy::Cache::Entry::ModelCheck &
+PreparedModels::model_check(live_hierarchy::Cache::Entry &hierarchy, const Model &selected) {
+    for (auto &check : hierarchy.checks)
+        if (check.model == &selected)
+            return check;
+    const auto &poses = hierarchy.live.poses;
+    const auto &references = selected.mesh.rig.references;
+    const auto &batches = selected.mesh.batches;
+    auto &check = hierarchy.checks.emplace_back();
+    check.model = &selected;
+    check.missing_rig_frame =
+        std::any_of(references.begin(), references.end(),
+                    [&](const auto &reference) { return !poses.count(reference.name); });
+    check.missing_batch_frame =
+        std::any_of(batches.begin(), batches.end(),
+                    [&](const auto &batch) { return !batch_frames_present(batch, poses); });
+    return check;
+}
+
+// Throws when the model names a part its source mech does not have exactly once.
+void PreparedModels::require_model_sources(const Node &root, const Model &selected) {
+    const auto &references = selected.mesh.rig.references;
+    for (size_t b = 0; b < selected.mesh.batches.size(); ++b) {
+        const auto &batch = selected.mesh.batches[b];
+        require_batch_source(root, batch.owner, b, "owner");
+        require_batch_source(root, batch.visibility, b, "visibility");
+        require_batch_source(root, batch.placement_frame, b, "placement_frame");
+        require_batch_source(root, batch.joint_frame, b, "joint_frame");
+        require_batch_source(root, batch.anchor_control, b, "anchor_control");
+    }
+    for (size_t r = 0; r < references.size(); ++r) {
+        const auto &name = references[r].name;
+        const auto &nodes = root.source_asset->nodes;
+        const auto found = nodes.find(name);
+        if (found != nodes.end()) {
+            if (found->second != 1)
+                throw binding_error(root, name, r, nullptr,
+                                    "count " + std::to_string(found->second));
+            continue; // Canonical-present detached controls retain the existing solver behavior.
+        }
+        const bool toe = name == "ltoe01" || name == "ltoe02" || name == "ltoe03" ||
+                         name == "rtoe01" || name == "rtoe02" || name == "rtoe03";
+        if (selected.mesh.version != 4 || !selected.distance_lod || !toe)
+            throw binding_error(root, name, r, nullptr, "absent");
+
+        // Original distance trees omit these donor-only toes. Mandatory fields above
+        // already reject any batch using an absent toe; only visual solver references
+        // can reach this exception. Do not infer LOD from the source name spelling.
+        const char *foot = name.front() == 'l' ? "lfoot" : "rfoot";
+        for (const char *anchor : {foot, "torso"}) {
+            const auto canonical = nodes.find(anchor);
+            if (canonical == nodes.end())
+                throw binding_error(root, name, r, nullptr,
+                                    std::string("dependency ") + anchor + " absent");
+            if (canonical->second != 1)
+                throw binding_error(root, name, r, nullptr,
+                                    std::string("dependency ") + anchor + " count " +
+                                        std::to_string(canonical->second));
+            bool rest_found = false;
+            for (const auto &reference : references)
+                rest_found |= reference.name == anchor;
+            if (!rest_found)
+                throw binding_error(root, name, r, nullptr,
+                                    std::string("dependency ") + anchor + " rest absent");
+        }
+    }
+}
+
 PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &context,
                                        bool gpu_skinning, bool lab_preview) const {
     sdlfe::CpuInterval interval(cpu_profile_ ? &cpu_statistics_.selection_ticks : nullptr);
@@ -757,20 +780,16 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const auto *root = source_root(node, true);
     if (!root)
         return output; // ambiguous ancestry keeps the ordinary native geometry
-    const auto live = hierarchy(root);
+    auto &hierarchy = hierarchies_->resolve(root);
+    const auto &live = hierarchy.live;
     const auto requested_asset = mech_asset_key(node->source_asset->name);
     const auto selected_asset = mech_asset_key(selected->source_asset);
     const bool cross_lod_fallback =
         requested_asset && selected_asset && requested_asset->chassis == selected_asset->chassis &&
         requested_asset->distance_lod != selected_asset->distance_lod;
-    const auto &references = selected->mesh.rig.references;
-    const bool missing_live_rig_frame = std::any_of(
-        references.begin(), references.end(), [&](const auto &reference) {
-            return !live.poses.count(reference.name);
-        });
-    bool missing_live_batch_frame = false;
-    for (const auto &batch : selected->mesh.batches)
-        missing_live_batch_frame |= !batch_frames_present(batch, live.poses);
+    auto &check = model_check(hierarchy, *selected);
+    const bool missing_live_rig_frame = check.missing_rig_frame;
+    const bool missing_live_batch_frame = check.missing_batch_frame;
 
     // A detached subtree and a cross-LOD selection can legitimately lack frames
     // required by the selected geometry. Decide those cases before strict source
@@ -791,49 +810,9 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     if (!root->source_asset_root && (missing_live_rig_frame || missing_live_batch_frame))
         return output;
 
-    for (size_t b = 0; b < selected->mesh.batches.size(); ++b) {
-        const auto &batch = selected->mesh.batches[b];
-        require_batch_source(*root, batch.owner, b, "owner");
-        require_batch_source(*root, batch.visibility, b, "visibility");
-        require_batch_source(*root, batch.placement_frame, b, "placement_frame");
-        require_batch_source(*root, batch.joint_frame, b, "joint_frame");
-        require_batch_source(*root, batch.anchor_control, b, "anchor_control");
-    }
-    for (size_t r = 0; r < references.size(); ++r) {
-        const auto &name = references[r].name;
-        const auto &nodes = root->source_asset->nodes;
-        const auto found = nodes.find(name);
-        if (found != nodes.end()) {
-            if (found->second != 1)
-                throw binding_error(*root, name, r, nullptr,
-                                    "count " + std::to_string(found->second));
-            continue; // Canonical-present detached controls retain the existing solver behavior.
-        }
-        const bool toe = name == "ltoe01" || name == "ltoe02" || name == "ltoe03" ||
-                         name == "rtoe01" || name == "rtoe02" || name == "rtoe03";
-        if (selected->mesh.version != 4 || !selected->distance_lod || !toe)
-            throw binding_error(*root, name, r, nullptr, "absent");
-
-        // Original distance trees omit these donor-only toes. Mandatory fields above
-        // already reject any batch using an absent toe; only visual solver references
-        // can reach this exception. Do not infer LOD from the source name spelling.
-        const char *foot = name.front() == 'l' ? "lfoot" : "rfoot";
-        for (const char *anchor : {foot, "torso"}) {
-            const auto canonical = nodes.find(anchor);
-            if (canonical == nodes.end())
-                throw binding_error(*root, name, r, nullptr,
-                                    std::string("dependency ") + anchor + " absent");
-            if (canonical->second != 1)
-                throw binding_error(*root, name, r, nullptr,
-                                    std::string("dependency ") + anchor + " count " +
-                                        std::to_string(canonical->second));
-            bool rest_found = false;
-            for (const auto &reference : references)
-                rest_found |= reference.name == anchor;
-            if (!rest_found)
-                throw binding_error(*root, name, r, nullptr,
-                                    std::string("dependency ") + anchor + " rest absent");
-        }
+    if (!check.sources_valid) {
+        require_model_sources(*root, *selected);
+        check.sources_valid = true;
     }
     // The pack's model is placed by undoing this part's own transform. A part
     // scaled flat has no way back, so the game's own model draws it (#1203).
@@ -1006,7 +985,7 @@ PreparedModels::donor_headlight_socket_impl(const platform::ModelDrawContext &co
     }
     if (bone_index < 0)
         return std::nullopt;
-    const auto live = hierarchy(root);
+    const auto live = live_hierarchy::build(root);
     const auto it_node = live.nodes.find(node);
     if (it_node == live.nodes.end())
         return std::nullopt;
@@ -1060,7 +1039,7 @@ std::optional<Matrix> PreparedModels::batch_headlight_socket(const platform::Mod
     }
 
     try {
-        const auto live = hierarchy(root);
+        const auto live = live_hierarchy::build(root);
         const auto node_pose = live.nodes.find(node);
         if (node_pose == live.nodes.end()) return std::nullopt;
         if (mw34::sun::is_flattened(node_pose->second)) return std::nullopt; // As in original_headlight_socket.
