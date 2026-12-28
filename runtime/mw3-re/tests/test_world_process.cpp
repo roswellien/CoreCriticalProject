@@ -635,9 +635,9 @@ TEST(world_process_steps_with_the_pilots_controls) {
   if (proc.state() != WorldProcessState::kReady) return;
   // The newest state after this many seconds, with a new step of controls 30 times a second.
   uint32_t controls_step = 0;
+  znet::DedicatedControls walk;
+  walk.throttle = znet::DedicatedControls::kFull;
   const auto run = [&](double seconds) {
-    znet::DedicatedControls walk;
-    walk.throttle = znet::DedicatedControls::kFull;
     znet::DedicatedWorldState newest;
     const int steps = static_cast<int>(seconds * znet::kDedicatedStepsPerSecond);
     for (int i = 0; i < steps; ++i) {
@@ -655,6 +655,15 @@ TEST(world_process_steps_with_the_pilots_controls) {
   const znet::DedicatedWorldState first = run(3.0);
   EXPECT(first.step > 60 && first.mechs[0].pilot_id == 701 && first.mechs[1].pilot_id == 702);
   EXPECT(first.mechs[0].throttle > 0.3f && first.mechs[1].throttle == 0.0f);
+
+  EXPECT(first.mechs[0].shots[0] == 0);
+  walk.is_trigger_down = true;
+  walk.selected_weapons = 1;
+  walk.current_weapon = 0;
+  const znet::DedicatedWorldState fired = run(1.0);
+  EXPECT(fired.mechs[0].shots[0] > 0 && fired.mechs[1].shots[0] == 0);
+  EXPECT(fired.cockpits[0].ammo[0] < first.cockpits[0].ammo[0]);
+  walk.is_trigger_down = false;
 
   // This server stands still for longer than the pipe can take states. The world goes on, and
   // the server then hears of the present and not only of the past.

@@ -122,7 +122,7 @@ enum class MatchAvailabilityReason : uint8_t {
 
 // The match protocol with round messages. Both ends must have the same one: it
 // goes up whenever a round message changes.
-constexpr uint8_t kDedicatedRoundProtocol = 5;
+constexpr uint8_t kDedicatedRoundProtocol = 6;
 
 struct MatchAvailability {
   bool answered = false;
@@ -301,6 +301,12 @@ class Transport {
   // The newest state of the server's world, once. False if there is none since
   // the last.
   virtual bool receive_world_state(DedicatedWorldState* out) {
+    (void)out;
+    return false;
+  }
+  // The next crater that shots have made in the server's world since this client
+  // began to load the round. A pilot that has returned gets all of them again.
+  virtual bool receive_crater(DedicatedCrater* out) {
     (void)out;
     return false;
   }

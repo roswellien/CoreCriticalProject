@@ -116,6 +116,9 @@ class DedicatedSession {
   // Whether this peer has a place in the running round of this generation and
   // has loaded it, so that it may steer its mech.
   bool may_steer(const void* peer, uint64_t generation) const;
+  // Counts what this pilot has been sent of the running round's craters: returns
+  // how many it had until now, and takes it that it gets all `count` of them.
+  size_t note_craters_sent(void* peer, size_t count);
   // The connected peers that were sent this generation's load.
   std::vector<void*> round_peers(uint64_t generation) const;
   // Puts an admitted pilot that supports rounds into the running one: into its
@@ -156,6 +159,7 @@ class DedicatedSession {
     uint64_t round_generation = 0;  // the last load sent to this peer
     bool load_result_owed = false;
     bool has_loaded_round = false;  // its answer to that load
+    size_t craters_sent = 0;        // since that load
     znet::DedicatedReturnKey return_key = {};  // as claimed; may be worthless
   };
 

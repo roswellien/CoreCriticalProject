@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes, math, os, queue, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
+from typing import NamedTuple
 
 SHORT_S, READY_S, DEADLINE_S, MIN_DEADLINE_S, PERSIST_S = 10.0, 35.0, 75.0, 55.0, 0.35
 # From its first round on, a pilot is dropped after 15 silent seconds, also while it loads.
@@ -633,6 +634,82 @@ def test_movement(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path
         assert not any(line.startswith("World Aborted ") for line in srv.stdout_lines)
 
 
+class MechCombat(NamedTuple):
+    """One mech in the peer's answer to "combat"."""
+
+    shots: int
+    is_shut_down: bool
+    ammunition: int
+
+
+def read_combat(peer: ManagedProcess) -> dict[int, MechCombat]:
+    """The mechs' weapons by their pilots, as this peer last heard."""
+    peer.send("combat")
+    words = peer.read_line().split()
+    assert words[0] == "Combat" and len(words) == 9
+    numbers = [int(word) for word in words[1:]]
+    return {
+        pilot: MechCombat(shots, shut_down == 1, ammunition)
+        for pilot, shots, shut_down, ammunition in (numbers[:4], numbers[4:])
+    }
+
+
+def test_weapons(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    port, env = free_port(), isolated_env(work_dir / "weapons_tmp")
+
+    def join(name: str, *key: str) -> ManagedProcess:
+        return ManagedProcess(peer_bin, [str(port), name, *key], work_dir)
+
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with join("Alpha") as p1:
+            id1 = parse_joined(p1.read_line())
+            with join("Bravo") as p2:
+                id2 = parse_joined(p2.read_line())
+                srv.wait_prefix("Players 2/2")
+                gen = activate(srv, p1, p2, {id1: p1, id2: p2})
+                key2 = read_return_key(p2)
+                p1.send("drive 0 0")
+                time.sleep(1.0)
+                before = read_combat(p1)
+                assert before[id1].shots == before[id2].shots == 0
+
+                # Only the mech whose pilot fires does, and both pilots hear of it. What is
+                # left in its weapons is for its own pilot alone.
+                p2.send("fire")
+                time.sleep(1.0)
+                seen_by_1, seen_by_2 = read_combat(p1), read_combat(p2)
+                assert seen_by_1[id1].shots == 0 and seen_by_1[id2].shots > 0
+                assert seen_by_2[id2].shots > 0
+                assert seen_by_2[id2].ammunition > 0 and seen_by_1[id2].ammunition <= 0
+
+                # One press is one press, though its count goes out with every step.
+                p2.send("toggle power")
+                time.sleep(2.0)
+                assert read_combat(p1)[id2].is_shut_down
+                shots = read_combat(p1)[id2].shots
+                time.sleep(2.0)
+                shut_down = read_combat(p1)[id2]
+                assert shut_down.is_shut_down and shut_down.shots == shots
+                p2.send("crash")
+                assert p2.wait_exit() == 3
+
+            # Its pilot finds the mech as it was, and starts it with its first press.
+            with join("Bravo", key2) as p2:
+                assert parse_joined(p2.read_line()) == id2
+                assert p2.read_line().startswith(f"Round Load {gen} ")
+                p2.send("loaded")
+                assert p2.read_line() == f"Round Active {gen}"
+                time.sleep(0.5)
+                assert read_combat(p2)[id2].is_shut_down
+                p2.send("toggle power")
+                time.sleep(3.0)
+                assert not read_combat(p1)[id2].is_shut_down
+                srv.send("unload")
+                assert srv.wait_prefix("World ") == f"World Ended {gen} operator"
+        assert not any(line.startswith("World Aborted ") for line in srv.stdout_lines)
+
+
 def test_round_starts_without_pilots(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
     """Neither pilot can load the map: the round starts alone, and one gets in later."""
     port, env = free_port(), isolated_env(work_dir / "alone_tmp")
@@ -965,6 +1042,7 @@ def main(argv: list[str]) -> int:
         test_round_ends(dev_srv, peer_bin, game_root, work_dir)
         test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)
         test_movement(dev_srv, peer_bin, game_root, work_dir)
+        test_weapons(dev_srv, peer_bin, game_root, work_dir)
         test_round_starts_without_pilots(dev_srv, peer_bin, game_root, work_dir)
         test_silent_peers(dev_srv, peer_bin, game_root, work_dir)
         test_slow_world_start(dev_srv, peer_bin, game_root, work_dir)

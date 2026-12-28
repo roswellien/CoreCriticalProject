@@ -480,7 +480,9 @@ void WorldCheckSupervisor::pass_controls_to_world(sdlfe::EnetTransport& transpor
 void WorldCheckSupervisor::send_world_state(sdlfe::EnetTransport& transport) {
   znet::DedicatedWorldState state;
   if (!is_world_stepping() || !world_process_.take_state(&state)) return;
-  transport.send_world_state(round_host_.match().generation(), state);
+  const uint64_t generation = round_host_.match().generation();
+  transport.send_new_craters(generation, world_process_.craters());
+  transport.send_world_state(generation, state);
 }
 
 void WorldCheckSupervisor::end_round(sdlfe::EnetTransport& transport, std::ostream& out,

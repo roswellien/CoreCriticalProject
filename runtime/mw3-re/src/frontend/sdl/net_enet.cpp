@@ -44,7 +44,9 @@ enum Kind : uint8_t {
   kDedicatedRoundState = 22,   // dedicated host -> both pilots: state u8, end reason u8
   // These two go unreliably, on channel 1:
   kDedicatedControls = 23,     // pilot -> dedicated host: newest step u32, count u8, steps (newest first)
-  kDedicatedWorldState = 24,   // dedicated host -> both pilots: dedicated_motion.h's world state
+  kDedicatedWorldState = 24,   // dedicated host -> a pilot: dedicated_motion.h's pilot view
+  // Reliably again, on channel 0:
+  kDedicatedCraters = 25,      // dedicated host -> both pilots: first number u16, count u8, craters
 };
 constexpr uint8_t kRoundMessageVersion = 1;
 constexpr size_t kRoundLoadBytes = 38;
@@ -52,6 +54,8 @@ constexpr size_t kLoadResultBytes = 11;
 constexpr size_t kRoundStateBytes = 12;
 constexpr size_t kRoundHeaderBytes = 10;  // kind, version, generation
 constexpr size_t kControlsHeaderBytes = kRoundHeaderBytes + 5;
+constexpr size_t kCratersHeaderBytes = kRoundHeaderBytes + 3;
+constexpr size_t kMaxCratersPerMessage = 32;
 // Per pilot. A game sends far fewer between two ticks of the server.
 constexpr std::ptrdiff_t kMaxWaitingControls = 32;
 constexpr uint8_t kRoundStateActive = 1;
@@ -247,6 +251,8 @@ struct EnetTransport::Impl {
     znet::DedicatedPilotControls sent_controls;
     znet::DedicatedWorldState world_state;
     bool has_new_world_state = false;
+    std::vector<znet::DedicatedCrater> craters;  // the client's, since this load
+    size_t craters_taken = 0;                    // by receive_crater()
     uint32_t followed_at_ms = 0;  // when a state last included this client's controls
   };
   // A client's way back into its round, one attempt after the other.
@@ -332,6 +338,7 @@ struct EnetTransport::Impl {
   void on_round_state(const uint8_t* d, size_t n);
   void on_controls(ENetPeer* from, const uint8_t* d, size_t n);
   void on_world_state(const uint8_t* d, size_t n);
+  void on_craters(const uint8_t* d, size_t n);
   void send_round_load_to(ENetPeer* peer);
   void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason);
   void forget_connection(ENetPeer* peer, uint32_t player_id);
@@ -905,13 +912,34 @@ bool EnetTransport::receive_controls(znet::DedicatedPilotControls* out) {
 void EnetTransport::send_world_state(uint64_t generation, const znet::DedicatedWorldState& state) {
   Impl& m = *impl_;
   if (!m.is_dedicated_host()) return;
-  Writer w;
-  w.u8(kDedicatedWorldState), w.u8(kRoundMessageVersion), w.u64(generation);
-  znet::write_world_state(&w, state);
   for (void* raw_peer : m.dedicated.round_peers(generation)) {
-    if (m.dedicated.may_steer(raw_peer, generation)) m.put(static_cast<ENetPeer*>(raw_peer), 1, w.b);
+    if (!m.dedicated.may_steer(raw_peer, generation)) continue;
+    Writer w;
+    w.u8(kDedicatedWorldState), w.u8(kRoundMessageVersion), w.u64(generation);
+    const uint32_t pilot_id = m.dedicated.peer_player_id(raw_peer);
+    // Not for a pilot whose place this state still shows with the last pilot.
+    if (znet::write_pilot_view(&w, state, pilot_id)) m.put(static_cast<ENetPeer*>(raw_peer), 1, w.b);
   }
   enet_host_flush(m.host);
+}
+
+void EnetTransport::send_new_craters(uint64_t generation,
+                                     const std::vector<znet::DedicatedCrater>& craters) {
+  Impl& m = *impl_;
+  if (!m.is_dedicated_host()) return;
+  for (void* raw_peer : m.dedicated.round_peers(generation)) {
+    if (!m.dedicated.may_steer(raw_peer, generation)) continue;
+    size_t next = m.dedicated.note_craters_sent(raw_peer, craters.size());
+    while (next < craters.size()) {
+      const size_t count = std::min(craters.size() - next, kMaxCratersPerMessage);
+      Writer w;
+      w.u8(kDedicatedCraters), w.u8(kRoundMessageVersion), w.u64(generation);
+      w.u16(static_cast<uint16_t>(next)), w.u8(static_cast<uint8_t>(count));
+      for (size_t i = 0; i < count; ++i) znet::write_crater(&w, craters[next + i]);
+      m.put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
+      next += count;
+    }
+  }
 }
 
 uint32_t EnetTransport::send_controls(const znet::DedicatedControls& controls) {
@@ -942,6 +970,13 @@ bool EnetTransport::receive_world_state(znet::DedicatedWorldState* out) {
   if (!rounds.has_new_world_state) return false;
   *out = rounds.world_state;
   rounds.has_new_world_state = false;
+  return true;
+}
+
+bool EnetTransport::receive_crater(znet::DedicatedCrater* out) {
+  Impl::RoundLink& rounds = impl_->rounds;
+  if (rounds.craters_taken >= rounds.craters.size()) return false;
+  *out = rounds.craters[rounds.craters_taken++];
   return true;
 }
 
@@ -1393,13 +1428,13 @@ void EnetTransport::Impl::on_controls(ENetPeer* from, const uint8_t* d, size_t n
 }
 
 void EnetTransport::Impl::on_world_state(const uint8_t* d, size_t n) {
-  if (n != kRoundHeaderBytes + znet::kDedicatedWorldStateBytes || d[1] != kRoundMessageVersion) {
+  if (n != kRoundHeaderBytes + znet::kDedicatedPilotViewBytes || d[1] != kRoundMessageVersion) {
     return;
   }
   Reader r(d + 2, n - 2);
   const uint64_t generation = r.u64();
   znet::DedicatedWorldState state;
-  if (!znet::read_world_state(&r, &state)) return;
+  if (!znet::read_pilot_view(&r, local_id, &state)) return;
   const bool is_current = rounds.status.phase == znet::DedicatedRoundPhase::kActive &&
                           rounds.status.load.generation == generation;
   // Unreliable messages can overtake each other.
@@ -1409,6 +1444,26 @@ void EnetTransport::Impl::on_world_state(const uint8_t* d, size_t n) {
   for (const znet::DedicatedMechState& mech : state.mechs) {
     if (mech.pilot_id == local_id && mech.controls_step != 0) rounds.followed_at_ms = now_ms();
   }
+}
+
+void EnetTransport::Impl::on_craters(const uint8_t* d, size_t n) {
+  if (n < kCratersHeaderBytes || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  const uint64_t generation = r.u64();
+  const size_t first = r.u16();
+  const size_t count = r.u8();
+  const znet::DedicatedRoundPhase phase = rounds.status.phase;
+  const bool is_current = (phase == znet::DedicatedRoundPhase::kLoading ||
+                           phase == znet::DedicatedRoundPhase::kActive) &&
+                          rounds.status.load.generation == generation;
+  const bool is_next = first == rounds.craters.size() && count >= 1 &&
+                       first + count <= znet::kDedicatedMaxCraters;
+  if (!is_current || !is_next || r.remaining() != count * znet::kDedicatedCraterBytes) return;
+  std::vector<znet::DedicatedCrater> received(count);
+  for (znet::DedicatedCrater& crater : received) {
+    if (!znet::read_crater(&r, &crater)) return;
+  }
+  rounds.craters.insert(rounds.craters.end(), received.begin(), received.end());
 }
 
 void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
@@ -1437,6 +1492,8 @@ void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
   rounds.sent_controls = znet::DedicatedPilotControls{};
   rounds.world_state = znet::DedicatedWorldState{};
   rounds.has_new_world_state = false;
+  rounds.craters.clear();
+  rounds.craters_taken = 0;
   watch_for_silence(to_host);
 }
 
@@ -1538,6 +1595,9 @@ void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t chan
       return;
     case kDedicatedRoundState:
       on_round_state(d, n);
+      return;
+    case kDedicatedCraters:
+      on_craters(d, n);
       return;
     default:
       return;

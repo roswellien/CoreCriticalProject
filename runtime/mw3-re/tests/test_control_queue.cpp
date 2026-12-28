@@ -206,6 +206,16 @@ TEST(world_orders_and_states_survive_the_pipe) {
   order.controls.is_crouched = true;
   order.controls.torso_is_absolute = true;
   order.controls.centring = znet::TorsoCentring::kLegs;
+  order.controls.is_trigger_down = true;
+  order.controls.has_aim = true;
+  order.controls.aim = {1.0f, -2.5f, 99999.0f};
+  order.controls.has_target = true;
+  order.controls.has_lock = true;
+  order.controls.fire_mode = znet::FireMode::kGroup;
+  order.controls.arm_limit = znet::ArmLimit::kRightOnly;
+  order.controls.selected_weapons = 0x8421;
+  order.controls.current_weapon = 15;
+  order.controls.presses = {1, 2, 3, 4, 5, 6, 255};
   std::vector<uint8_t> frame;
   mw3server::append_world_order(order, &frame);
   EXPECT(frame.size() == mw3server::kWorldOrderFrameBytes);
@@ -222,22 +232,115 @@ TEST(world_orders_and_states_survive_the_pipe) {
   EXPECT(is_refused(0, 0) && is_refused(0, 4));  // an unknown kind
   EXPECT(is_refused(1, 2));                      // a third place
   EXPECT(is_refused(2, 0));                      // step 0
-  EXPECT(is_refused(frame.size() - 1, 3 << 2));  // an unknown centring
+  constexpr size_t kFlags = 6 + 7 * 2;
+  EXPECT(is_refused(kFlags, 3 << 6));      // an unknown centring
+  EXPECT(is_refused(kFlags + 1, 3));       // an unknown fire mode
+  EXPECT(is_refused(kFlags + 1, 3 << 2));  // an unknown arm
+  EXPECT(is_refused(kFlags + 1, 1 << 4));  // an unknown flag
+  // An aim that is not a number, infinite or farther away than any map
+  const float bad_places[] = {std::numeric_limits<float>::quiet_NaN(),
+                              -std::numeric_limits<float>::infinity(), 1.1e5f};
+  for (float bad_place : bad_places) {
+    WorldOrder far_order = order;
+    far_order.controls.aim[2] = bad_place;
+    std::vector<uint8_t> bad;
+    mw3server::append_world_order(far_order, &bad);
+    EXPECT(!mw3server::decode_world_order(bad.data(), bad.size(), &decoded));
+  }
   EXPECT(!mw3server::decode_world_order(frame.data(), frame.size() - 1, &decoded));
 
-  znet::DedicatedWorldState state;
+  mw3server::WorldReport report;
+  znet::DedicatedWorldState& state = report.state;
   state.step = 9;
   state.mechs[0].pilot_id = 1;
   state.mechs[1].pilot_id = 2;
   state.mechs[1].position = {1.5f, -2.0f, 3.25f};
-  std::vector<uint8_t> bytes = mw3server::encode_world_state(state);
-  EXPECT(bytes.size() == mw3server::kWorldStateFrameBytes);
-  znet::DedicatedWorldState copy;
-  EXPECT(mw3server::decode_world_state(bytes.data(), bytes.size(), &copy));
-  EXPECT(copy.step == 9 && copy.mechs[1].position == state.mechs[1].position);
+  state.mechs[0].damage.armour = {255, 254, 3, 2, 1, 0, 7, 8, 9, 10, 11};
+  state.mechs[0].damage.structure = {1, 2, 3, 4, 5, 6, 7, 8};
+  state.mechs[0].limping_leg = 1;
+  state.mechs[0].has_narc = true;
+  state.mechs[0].destroyed_by = 1;
+  state.mechs[1].is_powered_down = true;
+  state.mechs[1].lost_weapons = 0x8001;
+  state.mechs[1].shots[15] = 200;
+  state.cockpits[0].heat = 0.5f;
+  state.cockpits[1].ammo[2] = -1;
+  std::vector<uint8_t> bytes = mw3server::encode_world_report(report);
+  EXPECT(bytes.size() == mw3server::kWorldReportFrameBytes);
+  mw3server::WorldReport copy;
+  const auto is_accepted = [&] {
+    return mw3server::decode_world_report(bytes.data(), bytes.size(), &copy);
+  };
+  EXPECT(is_accepted() && copy.crater_number == 0);
+  EXPECT(copy.state.step == 9 && copy.state.mechs[1].position == state.mechs[1].position);
+  EXPECT(mw3server::encode_world_report(copy) == bytes);  // every field
   bytes[0] ^= 1;
-  EXPECT(!mw3server::decode_world_state(bytes.data(), bytes.size(), &copy));
+  EXPECT(!is_accepted());
+
+  // An empty crater is no crater.
+  report.crater_number = 1;
+  bytes = mw3server::encode_world_report(report);
+  EXPECT(!is_accepted());
+  report.crater = {7, {10.0f, 2.0f, -300.0f}, 20.0f};
+  bytes = mw3server::encode_world_report(report);
+  EXPECT(is_accepted() && copy.crater_number == 1 && copy.crater.material == 7);
+  EXPECT(copy.crater.position == report.crater.position && copy.crater.radius == 20.0f);
+
   state.mechs[0].velocity[1] = std::numeric_limits<float>::quiet_NaN();
-  bytes = mw3server::encode_world_state(state);
-  EXPECT(!mw3server::decode_world_state(bytes.data(), bytes.size(), &copy));
+  bytes = mw3server::encode_world_report(report);
+  EXPECT(!is_accepted());
+}
+
+TEST(world_state_shows_each_pilot_only_its_own_cockpit) {
+  znet::DedicatedWorldState state;
+  state.step = 9;
+  state.mechs[0].pilot_id = 11;
+  state.mechs[1].pilot_id = 22;
+  state.cockpits[0].heat = 1.25f;
+  state.cockpits[1].heat = 0.75f;
+  for (uint32_t pilot_id : {11u, 22u}) {
+    znet::WireWriter writer;
+    EXPECT(znet::write_pilot_view(&writer, state, pilot_id));
+    EXPECT(writer.b.size() == znet::kDedicatedPilotViewBytes);
+    znet::WireReader reader(writer.b.data(), writer.b.size());
+    znet::DedicatedWorldState seen;
+    EXPECT(znet::read_pilot_view(&reader, pilot_id, &seen) && reader.remaining() == 0);
+    EXPECT(seen.cockpits[0].heat == (pilot_id == 11 ? 1.25f : 0.0f));
+    EXPECT(seen.cockpits[1].heat == (pilot_id == 22 ? 0.75f : 0.0f));
+  }
+  znet::WireWriter writer;
+  EXPECT(!znet::write_pilot_view(&writer, state, 33) && writer.b.empty());
+}
+
+TEST(damage_reaches_zero_only_when_nothing_is_left) {
+  using znet::DedicatedDamage;
+  EXPECT(DedicatedDamage::from_fraction(1.0f) == 255);
+  EXPECT(DedicatedDamage::from_fraction(1.5f) == 255);
+  EXPECT(DedicatedDamage::from_fraction(0.0001f) == 1);
+  EXPECT(DedicatedDamage::from_fraction(0.0f) == 0);
+  EXPECT(DedicatedDamage::from_fraction(-0.1f) == 0);
+  EXPECT(DedicatedDamage::from_fraction(std::numeric_limits<float>::quiet_NaN()) == 0);
+}
+
+// Nobody is there to let go of the trigger. The presses must not begin at zero
+// again, or they would all count as new ones when the pilot is back.
+TEST(control_queue_releases_the_trigger_of_a_silent_pilot) {
+  ControlQueue queue;
+  DedicatedControls firing;
+  firing.is_trigger_down = true;
+  firing.has_aim = true;
+  firing.has_target = true;
+  firing.has_lock = true;
+  firing.selected_weapons = 6;
+  firing.current_weapon = 1;
+  firing.presses[3] = 9;
+  for (uint32_t step = 1; step <= 10; ++step) queue.add(step, firing), queue.take_step();
+  EXPECT(queue.take_step() == firing);
+  for (int i = 0; i <= ControlQueue::kMaxStepsWithoutNews; ++i) queue.take_step();
+  const DedicatedControls at_rest = queue.take_step();
+  EXPECT(!at_rest.is_trigger_down && !at_rest.has_aim && !at_rest.has_target && !at_rest.has_lock);
+  EXPECT(at_rest.presses == firing.presses && at_rest.selected_weapons == 6);
+
+  queue.reset();  // another connection, which counts anew
+  EXPECT(queue.take_step() == DedicatedControls{});
 }

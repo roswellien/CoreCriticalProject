@@ -244,6 +244,19 @@ class ScriptedPilot {
     controls_.is_crouched = crouch != 0;
     is_driving_ = true;
   }
+  // The first weapon of the mech, again and again, from now on. All of them at once
+  // would make it so hot that it shuts itself down.
+  void fire() {
+    controls_.is_trigger_down = true;
+    controls_.fire_mode = znet::FireMode::kGroup;
+    controls_.selected_weapons = 1;
+    is_driving_ = true;
+  }
+  // The power key, once
+  void toggle_power() {
+    ++controls_.presses[static_cast<size_t>(znet::PilotCommand::kTogglePower)];
+    is_driving_ = true;
+  }
   // A cheater's game: this many steps in the time of one.
   void hurry(int factor) { steps_at_once_ = std::clamp(factor, 1, 1000); }
   // Sends nothing more, on a connection that still works.
@@ -284,6 +297,23 @@ void print_state(const znet::DedicatedWorldState& state) {
   std::fflush(stdout);
 }
 
+// "Combat", then for each mech: pilot, shots of all weapons, shut down, rounds and
+// charges left in all its weapons. Those are known only of the pilot's own mech.
+void print_combat(const znet::DedicatedWorldState& state) {
+  std::printf("Combat");
+  for (size_t i = 0; i < state.mechs.size(); ++i) {
+    const znet::DedicatedMechState& mech = state.mechs[i];
+    int shots = 0;
+    for (const uint8_t count : mech.shots) shots += count;
+    int ammunition = 0;
+    for (const int16_t left : state.cockpits[i].ammo) ammunition += left;
+    std::printf(" %u %d %d %d", static_cast<unsigned>(mech.pilot_id), shots,
+                mech.is_powered_down ? 1 : 0, ammunition);
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
 std::string to_hex(const znet::DedicatedReturnKey& key) {
   std::string text;
   for (const uint8_t byte : key) {
@@ -317,6 +347,12 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     std::cout << "Key " << to_hex(client->round_status().load.return_key) << "\n" << std::flush;
   } else if (command == "state") {
     print_state(newest_state);
+  } else if (command == "combat") {
+    print_combat(newest_state);
+  } else if (command == "fire") {
+    pilot->fire();
+  } else if (command == "toggle power") {
+    pilot->toggle_power();
   } else if (command.rfind("drive ", 0) == 0) {
     pilot->drive(command.substr(6));
   } else if (command.rfind("hurry ", 0) == 0) {
@@ -346,7 +382,7 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v2") {
+  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v3") {
     return run_stall_fixture();
   }
 

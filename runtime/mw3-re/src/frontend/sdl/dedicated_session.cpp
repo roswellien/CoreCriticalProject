@@ -356,6 +356,7 @@ bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {
     state->round_generation = load.generation;
     state->load_result_owed = true;
     state->has_loaded_round = false;
+    state->craters_sent = 0;
   }
   running_round_ = load;
   for (size_t i = 0; i < places_.size(); ++i) {
@@ -398,6 +399,7 @@ bool DedicatedSession::join_round(void* peer) {
   state.round_generation = running_round_.generation;
   state.load_result_owed = true;
   state.has_loaded_round = false;
+  state.craters_sent = 0;
   return true;
 }
 
@@ -447,6 +449,13 @@ bool DedicatedSession::may_steer(const void* peer, uint64_t generation) const {
   if (!is_current || find_place_by_peer(peer) == nullptr) return false;
   const PeerState& state = peers_.at(const_cast<void*>(peer));
   return state.round_generation == generation && state.has_loaded_round;
+}
+
+size_t DedicatedSession::note_craters_sent(void* peer, size_t count) {
+  PeerState& state = peers_.at(peer);
+  const size_t sent_before = state.craters_sent;
+  state.craters_sent = std::max(sent_before, count);
+  return sent_before;
 }
 
 std::vector<void*> DedicatedSession::round_peers(uint64_t generation) const {

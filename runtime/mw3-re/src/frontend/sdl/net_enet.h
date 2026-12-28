@@ -108,9 +108,12 @@ class EnetTransport : public znet::Transport {
   // The next message of a pilot's controls for the running round, false when
   // none. Messages can be lost, repeated or late; the numbers tell.
   bool receive_controls(znet::DedicatedPilotControls* out);
-  // To every pilot of the round that has loaded. Not repeated if it is lost:
-  // the next one replaces it.
+  // To every pilot of the round that has loaded, what that pilot may see of it.
+  // Not repeated if it is lost: the next one replaces it.
   void send_world_state(uint64_t generation, const znet::DedicatedWorldState& state);
+  // Takes all craters of the round so far. Each pilot that has loaded gets those
+  // that it has not been sent yet, reliably and in order.
+  void send_new_craters(uint64_t generation, const std::vector<znet::DedicatedCrater>& craters);
 
   // Dedicated rounds, the client's side.
   znet::DedicatedRoundStatus round_status() const override;
@@ -120,6 +123,7 @@ class EnetTransport : public znet::Transport {
   void answer_while_loading_round() override;
   uint32_t send_controls(const znet::DedicatedControls& controls) override;
   bool receive_world_state(znet::DedicatedWorldState* out) override;
+  bool receive_crater(znet::DedicatedCrater* out) override;
   bool is_following_controls() const override;
   uint32_t create_group(const std::string& name) override;
   bool destroy_group(uint32_t group) override;

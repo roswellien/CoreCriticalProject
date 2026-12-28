@@ -248,6 +248,9 @@ struct WeaponManager {                 // 0x94 bytes, Vehicle +0xd4
   bool online = true;                  // +0x89
   float ammo_value = 0;                // +0x8c  sum of ammo x damage over the bins
   float ammo_value_inv = 0;            // +0x90  1 / the largest that sum has been
+  // Ours (#1151): a dedicated server has no views, so the pilot's controls say which
+  // arm's weapons may fire: the arm's part number, -1 for all weapons.
+  int32_t dedicated_arm_side = -1;
 
   explicit WeaponManager(Handle vehicle);                  // 0x004b00d0
   ~WeaponManager();                                        // 0x004b01d0

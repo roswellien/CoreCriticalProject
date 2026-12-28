@@ -13,13 +13,13 @@
 
 namespace mw3server {
 
-// Versioned 4-byte wire magics for the supervised mw3world pipe protocol (v2).
-inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 2};
-inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 2};
-inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 2};
+// Versioned 4-byte wire magics for the supervised mw3world pipe protocol (v3).
+inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 3};
+inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 3};
+inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 3};
 
 // The only argument mw3world takes.
-inline constexpr const char* kWorldPipeFlag = "--pipe-v2";
+inline constexpr const char* kWorldPipeFlag = "--pipe-v3";
 
 // Fixed stock multiplayer map supported by the supervised world child.
 inline constexpr std::string_view kFixedWorldMap = "c1mp1";
@@ -396,9 +396,19 @@ struct WorldOrder {
   znet::DedicatedControls controls;
 };
 
+// What the world reports after a step. A state that finds no room in the pipe is
+// left out, but no crater may be: each report has room for one, and the world
+// goes on to the next only when the pipe has taken the report.
+struct WorldReport {
+  znet::DedicatedWorldState state;
+  uint32_t crater_number = 0;  // counted from 1 in each round; 0: none in this report
+  znet::DedicatedCrater crater;
+};
+
 // Both frames have a fixed size, small enough for a pipe to take or refuse whole.
 inline constexpr size_t kWorldOrderFrameBytes = 1 + 1 + 4 + znet::kDedicatedControlsBytes;
-inline constexpr size_t kWorldStateFrameBytes = 4 + znet::kDedicatedWorldStateBytes;
+inline constexpr size_t kWorldReportFrameBytes =
+    4 + znet::kDedicatedWorldStateBytes + 4 + znet::kDedicatedCraterBytes;
 
 inline void append_world_order(const WorldOrder& order, std::vector<uint8_t>* out) {
   znet::WireWriter writer;
@@ -424,18 +434,23 @@ inline bool decode_world_order(const uint8_t* data, size_t size, WorldOrder* out
   return out->place < znet::kDedicatedPlaces && (out->number != 0) == needs_number;
 }
 
-inline std::vector<uint8_t> encode_world_state(const znet::DedicatedWorldState& state) {
+inline std::vector<uint8_t> encode_world_report(const WorldReport& report) {
   znet::WireWriter writer;
   for (uint8_t byte : kWorldStateMagic) writer.u8(byte);
-  znet::write_world_state(&writer, state);
+  znet::write_world_state(&writer, report.state);
+  writer.u32(report.crater_number);
+  znet::write_crater(&writer, report.crater);
   return writer.b;
 }
 
-inline bool decode_world_state(const uint8_t* data, size_t size, znet::DedicatedWorldState* out) {
-  if (size != kWorldStateFrameBytes) return false;
+inline bool decode_world_report(const uint8_t* data, size_t size, WorldReport* out) {
+  if (size != kWorldReportFrameBytes) return false;
   if (std::memcmp(data, kWorldStateMagic.data(), kWorldStateMagic.size()) != 0) return false;
   znet::WireReader reader(data + kWorldStateMagic.size(), size - kWorldStateMagic.size());
-  return znet::read_world_state(&reader, out);
+  if (!znet::read_world_state(&reader, &out->state)) return false;
+  out->crater_number = reader.u32();
+  const bool is_valid_crater = znet::read_crater(&reader, &out->crater);
+  return is_valid_crater || out->crater_number == 0;
 }
 
 }  // namespace mw3server

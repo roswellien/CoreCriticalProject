@@ -133,7 +133,8 @@ Calf* Mech::calf(int leg) const { return legs[leg] ? legs[leg]->calf : nullptr; 
 // Mech3.exe 1.2 @ 0x00419190: the view's mech only; on, while the beep
 // sounds (state bits 0-1), sound 0x16 the first time and bit 24 set.
 void Mech::heat_override(bool on) {
-  if (this != g_world.player) return;
+  // Ours (#1151): on a dedicated server every mech is a player's, and none is viewed.
+  if (this != g_world.player && !in_dedicated_round) return;
   if (!on) {
     heat_state &= ~0x1000000u;
   } else if (heat_state & 3) {

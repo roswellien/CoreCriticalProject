@@ -2575,6 +2575,8 @@ znet::DedicatedWorldState world_state(uint32_t step) {
   state.mechs[0].pilot_id = 1;
   state.mechs[1].pilot_id = 2;
   state.mechs[1].position = {static_cast<float>(step), -2.5f, 3.0f};
+  state.cockpits[0].heat = 1.5f;
+  state.cockpits[1].heat = 0.5f;
   return state;
 }
 
@@ -2609,6 +2611,9 @@ TEST(net_enet_dedicated_controls_and_states_cross_the_network) {
     znet::DedicatedWorldState state;
     EXPECT(pilot->t->receive_world_state(&state));
     EXPECT(state.step == 10 && state.mechs[1].position == world_state(10).mechs[1].position);
+    const bool is_pilot_1 = pilot == round.a.get();
+    EXPECT(state.cockpits[0].heat == (is_pilot_1 ? 1.5f : 0.0f));  // never the other's
+    EXPECT(state.cockpits[1].heat == (is_pilot_1 ? 0.0f : 0.5f));
     EXPECT(!pilot->t->receive_world_state(&state));
   }
   // One that was overtaken on its way
@@ -2616,6 +2621,39 @@ TEST(net_enet_dedicated_controls_and_states_cross_the_network) {
   round.settle();
   znet::DedicatedWorldState state;
   EXPECT(!round.a->t->receive_world_state(&state));
+}
+
+TEST(net_enet_dedicated_craters_reach_every_pilot_once_and_in_order) {
+  ActiveRound round(0.2);  // they must survive lost messages
+  round.load(round.a.get());
+  std::vector<znet::DedicatedCrater> craters;
+  const auto make_craters = [&](size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const float number = static_cast<float>(craters.size());
+      craters.push_back({static_cast<uint32_t>(craters.size()), {number, 1.0f, -number}, 20.0f});
+    }
+    round.server.t->send_new_craters(ActiveRound::kGeneration, craters);
+  };
+  std::vector<znet::DedicatedCrater> seen_by_a, seen_by_b;
+  const auto have_all = [&] {
+    znet::DedicatedCrater crater;
+    while (round.a->t->receive_crater(&crater)) seen_by_a.push_back(crater);
+    while (round.b->t->receive_crater(&crater)) seen_by_b.push_back(crater);
+    return seen_by_a.size() == craters.size() && seen_by_b.size() == craters.size();
+  };
+  make_craters(3);  // only the first pilot has loaded
+  EXPECT(round.run([&] { return have_all() || seen_by_a.size() == 3; }));
+  EXPECT(seen_by_b.empty());
+
+  round.load(round.b.get());
+  make_craters(70);  // more than one message
+  EXPECT(round.run(have_all));
+  make_craters(0);  // nothing new
+  make_craters(1);
+  EXPECT(round.run(have_all));
+  for (const auto* seen : {&seen_by_a, &seen_by_b}) {
+    for (size_t i = 0; i < seen->size(); ++i) EXPECT((*seen)[i].material == i);
+  }
 }
 
 // The states go on, but say that the server hears no controls from this pilot.
