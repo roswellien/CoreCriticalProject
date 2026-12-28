@@ -968,6 +968,12 @@ add_executable(mw3tests
   tests/test_fixed_step.cpp
   tests/test_physics_scheduler.cpp
   tests/physics_scheduler.cpp
+  tests/test_physics_flight.cpp
+  tests/physics_flight.cpp
+  tests/test_physics_shots.cpp
+  tests/physics_shots.cpp
+  tests/physics_shots_pair.cpp
+  tests/physics_firing_range.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
   tests/test_fixed_clock.cpp
@@ -1048,6 +1054,12 @@ if(WIN32)
 endif()
 target_link_libraries(mw3tests PRIVATE mw3core mw3ground_export Threads::Threads
                                        rekit_test_build)  # the kit's test build: never the real /Applications (rekit/test_build.h)
+# The physics tests repeat the game's arithmetic: rounded as mw3core rounds it.
+if(NOT MSVC)
+  target_compile_options(mw3tests PRIVATE -ffp-contract=off)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")  # clang-cl
+  target_compile_options(mw3tests PRIVATE /clang:-ffp-contract=off)
+endif()
 target_include_directories(mw3tests PRIVATE third_party tests)  # nlohmann-json and the shared test runner
 target_include_directories(mw3tests PRIVATE extern/re-kit/tests)  # own_home.h, the main's watch (BT-119)
 # Tests that read the player's install skip themselves when it is not there.
