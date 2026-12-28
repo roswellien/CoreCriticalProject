@@ -390,20 +390,20 @@ void test_verified_digest_reuse_and_invalidation(const std::filesystem::path& ro
 
   // With the cache off every call hashes and nothing is stored.
   platform::derived_cache::default_cache().reconfigure({}, 0, false);
-  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == first_truth);
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096, first_truth) == first_truth);
 
   platform::derived_cache::configure_write_directory(root / "cache");
   auto& cache = platform::derived_cache::default_cache();
   TEST_CHECK(cache.is_enabled());
   cache.reset_stats();
-  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == first_truth);
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096, first_truth) == first_truth);
   TEST_CHECK(cache.stats().hits == 0 && cache.stats().writes == 1);
-  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == first_truth);
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096, first_truth) == first_truth);
   TEST_CHECK(cache.stats().hits == 1);
 
   // A game update changes the producer identity but not the member, so its hash is kept.
   platform::derived_cache::configure_producer_identity("updated-game-build");
-  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == first_truth);
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096, first_truth) == first_truth);
   TEST_CHECK(cache.stats().hits == 2 && cache.stats().writes == 1);
 
   // Same size, new contents and a later write time: hashed again, never the old digest.
@@ -412,7 +412,7 @@ void test_verified_digest_reuse_and_invalidation(const std::filesystem::path& ro
                                                std::chrono::seconds(5));
   const auto second_truth = platform::integrity::sha256_file(member);
   TEST_CHECK(second_truth != first_truth);
-  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == second_truth);
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096, second_truth) == second_truth);
   TEST_CHECK(cache.stats().hits == 2 && cache.stats().writes == 2);
 
   // Another file copied into place with the same size and write time is hashed again too.
@@ -423,15 +423,22 @@ void test_verified_digest_reuse_and_invalidation(const std::filesystem::path& ro
   std::filesystem::last_write_time(member, second_write_time);
 #if defined(_WIN32)
   const auto third_truth = platform::integrity::sha256_file(member);
-  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096) == third_truth);
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096, third_truth) == third_truth);
   TEST_CHECK(cache.stats().hits == 2 && cache.stats().writes == 3);
 #endif
+
+  // A remembered digest that isn't the expected one is recomputed, never returned as it is.
+  // Asking for the wrong digest stands in for a wrong one stored after a bad disk read.
+  const auto current_truth = platform::integrity::sha256_file(member);
+  const auto writes_before = cache.stats().writes;
+  TEST_CHECK(platform::verified_digest::sha256_file(member, 4096, first_truth) == current_truth);
+  TEST_CHECK(cache.stats().writes == writes_before + 1);
 
   // A missing file is not remembered; the plain hash reports it as before.
   std::filesystem::remove(member);
   bool failed = false;
   try {
-    (void)platform::verified_digest::sha256_file(member, 4096);
+    (void)platform::verified_digest::sha256_file(member, 4096, second_truth);
   } catch (const std::exception&) {
     failed = true;
   }
