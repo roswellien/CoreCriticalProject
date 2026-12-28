@@ -1,4 +1,5 @@
 // Regression and integration test suite for platform::derived_cache and verified_digest.
+#include <algorithm>
 #include <chrono>
 #include <atomic>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "platform/derived_cache.hpp"
+#include "platform/pack_check_progress.hpp"
 #include "platform/verified_digest.hpp"
 
 namespace {
@@ -466,6 +468,82 @@ void test_foreign_non_ascii_file(const std::filesystem::path& root) {
   TEST_CHECK(std::filesystem::exists(root / std::filesystem::u8path(u8"r\u00e9sum\u00e9-\u4e2d.bin")));
 }
 
+std::string sha256_in_pieces(platform::integrity::Sha256 sha, const std::string& message,
+                             size_t piece_size) {
+  for (size_t at = 0; at < message.size(); at += piece_size)
+    sha.update(message.data() + at, std::min(piece_size, message.size() - at));
+  return sha.hex();
+}
+
+// The processor's SHA instructions and the portable code must agree on every length
+// and way of cutting the input. The known answers are NIST's published ones.
+void test_sha256_block_steps() {
+  using platform::integrity::Sha256;
+  for (const auto step : {Sha256::BlockStep::portable, Sha256::BlockStep::fastest}) {
+    const auto digest = [&](const std::string& message) {
+      return sha256_in_pieces(Sha256(step), message, 1 << 16);
+    };
+    TEST_CHECK(digest("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    TEST_CHECK(digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    TEST_CHECK(digest("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+               "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    TEST_CHECK(digest(std::string(1000000, 'a')) ==
+               "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  }
+  // One call longer than the 64 KiB between checkpoints, from an empty and from a
+  // partly filled buffer: the second leaves less than a block before a checkpoint.
+  const std::string long_message(200000, 'b');
+  const auto long_digest = sha256_in_pieces(Sha256(Sha256::BlockStep::portable), long_message, 13);
+  for (const auto step : {Sha256::BlockStep::portable, Sha256::BlockStep::fastest})
+    for (const size_t first_piece : {0, 1, 63}) {
+      Sha256 sha(step);
+      sha.update(long_message.data(), first_piece);
+      sha.update(long_message.data() + first_piece, long_message.size() - first_piece);
+      TEST_CHECK(sha.hex() == long_digest);
+    }
+
+  std::string message;
+  uint32_t random = 1242;
+  for (int length = 0; length < 400; ++length) {
+    const auto portable = sha256_in_pieces(Sha256(Sha256::BlockStep::portable), message, 1 << 16);
+    for (const size_t piece_size : {1, 63, 64, 65, 400})
+      TEST_CHECK(sha256_in_pieces(Sha256(), message, piece_size) == portable);
+    random = random * 1664525u + 1013904223u;
+    message.push_back(static_cast<char>(random >> 24));
+  }
+#if defined(MW3_SHA256_X86)
+  std::fprintf(stderr, "SHA instructions: %s\n",
+               platform::integrity::sha256_instructions_available() ? "used" : "not available");
+#endif
+}
+
+void test_pack_check_progress() {
+  using platform::loading::pack_check_text;
+  TEST_CHECK(pack_check_text(12'000'000'000, 29'000'000'000) ==
+             "Checking texture packs: 12 of 29 GB (41%)");
+  TEST_CHECK(pack_check_text(500'000'000, 1'000'000'000) ==
+             "Checking texture packs: 0.5 of 1.0 GB (50%)");
+  TEST_CHECK(pack_check_text(5, 5) == "Checking texture packs: 0.0 of 0.0 GB (100%)");
+  TEST_CHECK(pack_check_text(0, 0) == "Checking texture packs");
+
+  auto& shown = platform::loading::progress;
+  shown.text = "Starting MechWarrior 3...";
+  shown.active = true;
+  std::string last_seen;
+  platform::loading::observer = [&](const auto& now) { last_seen = now.text; };
+  {
+    platform::loading::PackCheckProgress check(20'000'000'000);
+    TEST_CHECK(shown.text == "Checking texture packs: 0 of 20 GB (0%)");
+    check.checked(5'000'000'000);
+    check.checked(5'000'000'000);
+    TEST_CHECK(shown.text == "Checking texture packs: 10 of 20 GB (50%)");
+  }
+  TEST_CHECK(shown.text == "Starting MechWarrior 3...");
+  TEST_CHECK(last_seen == "Starting MechWarrior 3...");
+  platform::loading::observer = {};
+  shown = {};
+}
+
 int main() {
   std::fprintf(stderr, "=== Starting mw3derived_cache_checks ===\n");
   TEST_CHECK(!platform::derived_cache::default_cache().is_enabled());
@@ -485,6 +563,8 @@ int main() {
   test_concurrent_reads_writes(test_dir / "concurrent");
   test_verified_digest_reuse_and_invalidation(test_dir / "verified_digest");
   test_foreign_non_ascii_file(test_dir / "foreign_names");
+  test_sha256_block_steps();
+  test_pack_check_progress();
 
   std::error_code ec;
   std::filesystem::remove_all(test_dir, ec);

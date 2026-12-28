@@ -1,6 +1,7 @@
 // Optional environment admission: bounded metadata and streaming file
 // integrity.
 #include "platform/prepared_environment_bank.hpp"
+#include "platform/pack_check_progress.hpp"
 #include "platform/sha256.hpp"
 #include "platform/verified_digest.hpp"
 #include <algorithm>
@@ -899,6 +900,17 @@ static EnvironmentSelection load_environment_packs_impl(
     }
     // Shape, ownership and global budgets are admitted before expensive
     // hashing.
+    std::uint64_t bytes_to_check = 0;
+    for (const auto &pack : packs)
+      for (const auto &member : pack.pins)
+        bytes_to_check += member.second.bytes;
+    // Said before the wait, so a report from a game closed during it shows why it was quiet.
+    if (bytes_to_check != 0)
+      std::fprintf(stderr,
+                   "Environment packs to check: %.1f GB (files checked at an earlier start are "
+                   "skipped)\n",
+                   double(bytes_to_check) / 1e9);
+    loading::PackCheckProgress check_progress(bytes_to_check);
     for (const auto &pack : packs) {
       fold(pack.root);
       fold(pack.manifest_digest);
@@ -909,6 +921,7 @@ static EnvironmentSelection load_environment_packs_impl(
             verified_digest::sha256_file(path, pin.bytes, pin.digest) != pin.digest ||
             efs::file_size(path) != pin.bytes)
           env_fail("member integrity failure: " + member.first);
+        check_progress.checked(pin.bytes);
         fold(member.first);
         fold(pin.digest);
       }
