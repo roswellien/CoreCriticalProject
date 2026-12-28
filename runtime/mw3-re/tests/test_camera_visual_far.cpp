@@ -2,13 +2,20 @@
 
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/cls_world.h"
+#include "gamez/zclass/list.h"
+#include "gamez/zclass/interp.h"
+#include "gamez/zclass/object3d.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_fog.h"
 #include "gamez/zmodel/gmod_init.h"
 #include "gamez/zmodel/gmod_light.h"
+#include "gamez/zrender/zrndr_fog.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "gamez/zvideo/zvid_format.h"
 #include "mech3/options.h"
 
 #include <algorithm>
@@ -653,4 +660,212 @@ TEST(view_distance_log_floats_tolerate_animation_and_nan) {
   EXPECT(g_visual_far_log_lines.size() == 3);
 
   zmod::fog() = old_fog;
+}
+
+namespace {
+// What the draw table was given for one polygon, in screen space.
+struct DrawnPolygon {
+  std::vector<zmod::TLVertex> vertices;
+};
+
+// A beam in a world of 100-unit cells, made, filed, recorded and blended by the
+// game's own code. It starts 490 units ahead of the camera, in a cell clear of
+// the near plane and of the screen's edges, and points back at the camera two
+// units under its eye line. Its length is its z scale, as in zwep_beam.
+struct BeamFixture : CameraFixture {
+  // Making the world pushes its fog settings to the shared ones.
+  zmod::Fog old_fog = zmod::fog();
+  zrndr::FogColor old_fog_color = zrndr::fog_color();
+  zrndr::DeviceFog old_device_fog = zrndr::device_fog();
+  zmod::DrawTable old_table = zmod::draw_table();
+  zfix::Options old_options = zfix::options();
+  zmod::Clip2D old_clip2d = zmod::clip2d();
+  zmod::Clip3dBuffers old_clip3d = zmod::clip3d_buffers();
+  float positions[4][3]{};
+  uint32_t indices[4] = {0, 1, 2, 3};
+  float uvs[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+  float colors[12]{};
+  zmod::Material material{};
+  zmod::Polygon polygon{};
+  zmod::Model model{};
+  zcls::Node* grid_world = zcls::world_create();
+  zcls::Node* beam = zcls::object3d_create();
+  std::vector<DrawnPolygon> drawn;
+
+  BeamFixture() {
+    zcls::interp::clear();
+    zcls::world_render_hooks() = {};
+    zmod::walk_state().draw = zmod::draw_model;
+    zmod::draw_table() = {};
+    zmod::DrawTable& table = zmod::draw_table();
+    table.ctx = this;
+    table.flat = [](void* ctx, uint32_t, int32_t, int32_t count, int32_t, int32_t) {
+      static_cast<BeamFixture*>(ctx)->keep_drawn(count);
+    };
+    table.textured = [](void* ctx, int32_t count, void*, float, int32_t) {
+      static_cast<BeamFixture*>(ctx)->keep_drawn(count);
+    };
+
+    // The world's z runs from 100 behind the camera to 500 ahead (-z).
+    zcls::world_set_origin(grid_world, -50.0f, 100.0f);
+    zcls::world_set_size(grid_world, 100.0f, -600.0f);
+    zcls::world_make_grid(grid_world, 100.0f, -100.0f);
+    camera.nodes[0] = grid_world;
+    EXPECT(zcls::camera_set_fov_angles(&camera_node, 1.0f, 0.8f) == 0);
+
+    material.alpha = 255;
+    polygon.vertex_indices = indices;
+    polygon.material = &material;
+    polygon.uvs = uvs;
+    polygon.colors = colors;
+    model.vertices = &positions[0][0];
+    model.polygons = &polygon;
+    set_model_count(0x10, 1);  // polygons
+    set_model_count(0x14, 4);  // vertices
+
+    constexpr uint32_t kActiveNode = 4, kHasModelBox = 0x200, kInTheWorld = 0x80000;
+    constexpr int kModelBoxOffset = 0x8c;
+    const float model_box[6] = {-1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f};
+    std::memcpy(beam->raw + kModelBoxOffset, model_box, sizeof model_box);
+    beam->set_flags(beam->flags() | kActiveNode | kHasModelBox | kInTheWorld);
+    beam->model = &model;
+    zcls::world_add_child(grid_world, beam);
+    zcls::object3d_set_translation(beam, 0.0f, -2.0f, -490.0f);
+  }
+
+  ~BeamFixture() {
+    zcls::interp::clear();
+    beam->model = nullptr;
+    zcls::world_remove_child(grid_world, beam);
+    zcls::node_destroy(beam);
+    camera.nodes[0] = &world_node;
+    zcls::node_destroy(grid_world);
+    zmod::fog() = old_fog;
+    zrndr::fog_color() = old_fog_color;
+    zrndr::device_fog() = old_device_fog;
+    zmod::draw_table() = old_table;
+    zfix::options() = old_options;
+    zmod::clip2d() = old_clip2d;
+    zmod::clip3d_buffers() = old_clip3d;
+  }
+
+  void set_model_count(int offset, uint32_t value) {
+    std::memcpy(model.header + offset, &value, sizeof value);
+  }
+
+  void keep_drawn(int32_t count) {
+    const zmod::TLVertex* first = zmod::clip2d().tl;
+    drawn.push_back({{first, first + count}});
+  }
+
+  void use_polygon(bool textured, bool strip) {
+    constexpr float kSheet[4][3] = {{-1, 0, 0}, {1, 0, 0}, {1, 0, 1}, {-1, 0, 1}};
+    // A strip zigzags over the same four corners. It is wound to face up at the
+    // camera: a strip that is cut drops its triangles that face away.
+    constexpr int kFanOrder[4] = {0, 1, 2, 3};
+    constexpr int kStripOrder[4] = {1, 0, 2, 3};
+    const int* order = strip ? kStripOrder : kFanOrder;
+    for (int i = 0; i < 4; ++i) std::memcpy(positions[i], kSheet[order[i]], sizeof positions[i]);
+    constexpr uint32_t kStrip = 1u << 10, kTwoSided = 0x100;
+    polygon.flags = 4 | (strip ? kStrip : kTwoSided);
+    material.flags = textured ? 1 : 0;
+  }
+
+  // One simulation step that leaves the beam this long.
+  void step(float length) {
+    zcls::object3d_set_scale(beam, 1.0f, 1.0f, length);
+    zcls::interp::settle_world_caches();
+    zcls::interp::record();
+  }
+
+  // A frame drawn `alpha` of the way from the last step but one to the last.
+  void draw(float alpha) {
+    drawn.clear();
+    zcls::interp::apply(alpha);
+    EXPECT(zcls::render_world(&camera_node, 0) == 0);
+    zcls::interp::restore();
+  }
+
+  bool filed_in_a_cell() const {
+    constexpr int kCellColumnOffset = 0x4c;
+    return beam->get<int32_t>(kCellColumnOffset) >= 0;
+  }
+
+  // sz is near / distance: 0 to 1 for everything beyond the near plane.
+  bool every_depth_is_valid() const {
+    for (const DrawnPolygon& one : drawn)
+      for (const zmod::TLVertex& vertex : one.vertices)
+        if (!(vertex.sz > 0.0f && vertex.sz <= 1.0001f)) return false;
+    return true;
+  }
+
+  // The game's screen edges lie half a pixel outside the window.
+  bool every_corner_is_on_screen() const {
+    constexpr float kEdge = 0.5f;
+    const float width = static_cast<float>(window.get<int32_t>(8));
+    const float height = static_cast<float>(window.get<int32_t>(12));
+    for (const DrawnPolygon& one : drawn)
+      for (const zmod::TLVertex& vertex : one.vertices)
+        if (!(vertex.sx >= -kEdge && vertex.sx <= width + kEdge && vertex.sy >= -kEdge &&
+              vertex.sy <= height + kEdge))
+          return false;
+    return true;
+  }
+};
+}  // namespace
+
+// Issue 859: a beam that suddenly gets shorter (it swept onto something nearer)
+// is filed in a cell by its new length, but drawn between the two steps partly
+// at the old one. A cell wholly ahead of the camera has no near plane to cut
+// at, so the part still reaching behind the camera came out mirrored, with a
+// negative depth.
+TEST(shortened_beam_is_cut_at_the_near_plane_between_steps) {
+  constexpr float kPastTheCamera = 750.0f, kShort = 60.0f, kShorter = 50.0f;
+  constexpr float kEarlyInTheStep = 0.25f;  // still about 580 long: past the camera
+  struct Case {
+    bool textured, strip;
+  };
+  constexpr Case cases[] = {{false, false}, {true, false}, {true, true}};
+  for (const Case& beam_case : cases) {
+    BeamFixture fixture;
+    fixture.use_polygon(beam_case.textured, beam_case.strip);
+
+    // Drawn where the step left it, the long beam is in no cell and is cut by
+    // the original's own rules: only the drawing between steps needs the fix.
+    zfix::options().fixed = false;
+    fixture.step(kPastTheCamera);
+    EXPECT(!fixture.filed_in_a_cell());
+    fixture.draw(1.0f);
+    EXPECT(!fixture.drawn.empty() && fixture.every_depth_is_valid());
+
+    fixture.step(kShort);
+    EXPECT(fixture.filed_in_a_cell());
+    fixture.draw(kEarlyInTheStep);
+    EXPECT(!fixture.drawn.empty() && !fixture.every_depth_is_valid());
+    zfix::options().fixed = true;
+    fixture.draw(kEarlyInTheStep);
+    EXPECT(!fixture.drawn.empty() && fixture.every_depth_is_valid());
+    // The near end of the cut lies below the view, so the edges cut it too.
+    EXPECT(fixture.every_corner_is_on_screen());
+    // Only that polygon's planes changed, not those the walk gave the model.
+    constexpr uint32_t kNearPlane = 0x10;
+    EXPECT(!(zmod::draw_state().clip.mask & kNearPlane));
+
+    // Wholly ahead of the camera, it is drawn the same with and without the fix.
+    fixture.step(kShorter);
+    zfix::options().fixed = false;
+    fixture.draw(kEarlyInTheStep);
+    const std::vector<DrawnPolygon> original = fixture.drawn;
+    zfix::options().fixed = true;
+    fixture.draw(kEarlyInTheStep);
+    EXPECT(!original.empty());
+    EXPECT(fixture.drawn.size() == original.size());
+    for (std::size_t i = 0; i < std::min(fixture.drawn.size(), original.size()); ++i) {
+      const auto& now = fixture.drawn[i].vertices;
+      const auto& before = original[i].vertices;
+      EXPECT(now.size() == before.size());
+      for (std::size_t k = 0; k < std::min(now.size(), before.size()); ++k)
+        EXPECT(now[k].sx == before[k].sx && now[k].sy == before[k].sy && now[k].sz == before[k].sz);
+    }
+  }
 }

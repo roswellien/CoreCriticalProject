@@ -23,6 +23,7 @@
 #include "gamez/zmodel/gmod_fogcalc.h"
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zrender/zrndr_flare.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 
@@ -571,6 +572,37 @@ void draw_textured(const Polygon& p, bool receiver, bool strip, int32_t count, f
   } while (split);
 }
 
+// Ours, behind fixed (#859): a shape filed in a map cell is never tested against
+// a clip plane its cell is clear of. The original files a shape by where it is,
+// so it can reach at most an eighth of a cell outside; but between two steps we
+// draw a blended place (interp.h) without filing it again. A laser beam that has just got shorter is
+// filed by its new length and drawn partly at the old one, so it could reach
+// behind the camera with no near cut: those corners came out mirrored, with a
+// negative depth. A polygon with such a corner shows its planes can't be
+// trusted, so it is cut at the near plane and the screen's four edges (a strip
+// then drops its triangles that face away, as any strip that is cut does).
+// The planes go back afterwards: the model's other polygons may not need them.
+class NearCutScope {
+ public:
+  NearCutScope(ClipPlanes& clip, const float (*camera_space)[3], int32_t count)
+      : clip_(clip), saved_mask_(clip.mask) {
+    constexpr uint32_t kNearPlane = 0x10, kScreenEdges = 0xf;
+    if (!zfix::options().fixed || (clip.mask & kNearPlane)) return;
+    for (int32_t i = 0; i < count; ++i) {
+      if (camera_space[i][2] >= clip.near_z) continue;
+      clip.mask |= kNearPlane | kScreenEdges;
+      return;
+    }
+  }
+  ~NearCutScope() { clip_.mask = saved_mask_; }
+  NearCutScope(const NearCutScope&) = delete;
+  NearCutScope& operator=(const NearCutScope&) = delete;
+
+ private:
+  ClipPlanes& clip_;
+  uint32_t saved_mask_;
+};
+
 // n is the draw's local [ebp-0x24]: strips skip the backface test and pass the
 // previous polygon's normal on to the lighting.
 void draw_polygon(Model& m, Polygon& p, uint32_t needs, bool receiver, int32_t projected, bool cache,
@@ -584,6 +616,7 @@ void draw_polygon(Model& m, Polygon& p, uint32_t needs, bool receiver, int32_t p
   if (count == 0 || count > kPolyVerts) return;
   float(*cam)[3] = clip3d_buffers().cam;
   for (int32_t j = 0; j < count; ++j) copy3(cam[j], b.cam[p.vertex_indices[count - 1 - j]]);
+  const NearCutScope near_cut(s.clip, cam, count);
   const bool strip = (p.flags >> 10) & 1;
   if (!strip) {
     const float dist = backface(n);
