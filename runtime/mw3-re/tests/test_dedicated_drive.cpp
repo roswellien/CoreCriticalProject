@@ -6,6 +6,7 @@
 #include "check.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/fixed_step.h"
+#include "mech_misfortunes.h"
 #include "round_program.h"
 #include "scripted_pilot.h"
 #include "upgrades/settings/upgrades.h"
@@ -28,6 +29,7 @@ DedicatedMechState standing_at(uint32_t pilot_id, const std::array<float, 3>& po
   state.pilot_id = pilot_id;
   state.position = position;
   state.motion = 1;
+  make_whole(&state);
   return state;
 }
 
@@ -254,22 +256,32 @@ TEST(dedicated_drive_stops_when_the_server_does_not_follow) {
   game.program.run();
 }
 
-// The server has no weapons, power or MASC yet, so neither has the client.
-TEST(dedicated_drive_only_moves) {
+// Keys that act once go to the server as counts, one press of a key per step, and
+// act here in the same step.
+TEST(dedicated_drive_sends_presses) {
   if (!have_game()) return;
-  DriveGame game("dedicated_drive_only_moves");
+  DriveGame game("dedicated_drive_presses");
   FakeRoundServer& server = game.server;
+  const auto times_sent = [&server](znet::PilotCommand command) {
+    return static_cast<int>(server.controls_sent.back().presses[static_cast<size_t>(command)]);
+  };
+  size_t steps_at_the_presses = 0;
   game.then_enter_the_arena();
   game.program.then("standing", game.has_sent(30), [&] {
-    for (const int command : {pilot_command::kPower, 0x39, 0x3a, 0x3b, 0x40, 0x41, 0x6e}) {
-      game.pilot.press(command);
-    }
-    game.is_walking = true;
+    EXPECT(!game.own_mech().is_powered_down);
+    steps_at_the_presses = server.controls_sent.size();
+    for (int i = 0; i < 3; ++i) game.pilot.press(pilot_command::kPower);
+    EXPECT(!game.own_mech().is_powered_down);  // not before the step
   });
-  game.program.then("walked", game.has_sent(150), [&] {
-    // A mech without power would stand still.
-    EXPECT(distance(game.own_mech().position, kOwnPlace) > 10.0f);
-    EXPECT(server.controls_sent.back().throttle > 0);
+  game.program.then("shut down", game.has_sent(60), [&] {
+    using znet::PilotCommand;
+    EXPECT(times_sent(PilotCommand::kTogglePower) == 3);
+    EXPECT(times_sent(PilotCommand::kAlphaStrike) == 0);
+    const auto power = static_cast<size_t>(PilotCommand::kTogglePower);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT(server.controls_sent[steps_at_the_presses + i].presses[power] == i + 1);
+    }
+    EXPECT(game.own_mech().is_powered_down);
     EXPECT(server.game_messages_sent == 0);
     server.end(DedicatedRoundEnd::kOperator);
   });

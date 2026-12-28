@@ -21,6 +21,10 @@ struct MechPose {
   std::array<float, 2> push = {};  // Mech::push, x and z, in metres a second
   float throttle = 0;              // the present ones, -1 to 1
   float turn = 0;
+  // How far the mech is through its two steps, 0 to 1, and in which gait: the
+  // strides of two different gaits cannot be compared.
+  float stride = 0;
+  int gait = 0;
 };
 
 class PoseCorrection {
@@ -78,5 +82,7 @@ class PoseCorrection {
 
 // The shorter way round, within half a turn.
 float shortest_turn(float radians);
+// The same for strides, of which a whole one is 1.
+float shortest_stride(float strides);
 
 }  // namespace mech3

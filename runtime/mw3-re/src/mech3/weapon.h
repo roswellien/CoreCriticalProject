@@ -285,6 +285,8 @@ struct WeaponManager {                 // 0x94 bytes, Vehicle +0xd4
   void part_lost(int32_t part);                            // 0x004b1040
   void destroy_all();                                      // 0x004b1110
   bool arm_restriction();                                  // 0x004b2da0
+  // Ours (#1151): the side that arm_restriction() goes by; -1 for all weapons.
+  int32_t arm_side() const;
   void refresh_hud() const;   // the "owner is the player: redraw the groups" tail many methods share
   void ammo_gauge() const;                                 // 0x004b0d80 (its argument is unused)
 

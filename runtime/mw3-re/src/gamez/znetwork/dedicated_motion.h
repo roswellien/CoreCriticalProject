@@ -45,8 +45,9 @@ enum class PilotCommand : uint8_t {
   kOverrideShutdown,
   kFlushCoolant,
   kToggleMasc,
+  kGetUp,
 };
-constexpr size_t kPilotCommandCount = 7;
+constexpr size_t kPilotCommandCount = 8;
 
 // One step of a pilot's controls: the values that MechControls hands to the
 // mech. Whole numbers, so that the server and the client's own copy of the mech
@@ -135,6 +136,7 @@ struct DedicatedDamage {
 };
 
 constexpr uint8_t kNoPlace = 255;
+constexpr uint8_t kMechActions = 9;  // Mech::action_objects, without the empty first one
 
 // One mech as the server has it after a step.
 struct DedicatedMechState {
@@ -157,6 +159,14 @@ struct DedicatedMechState {
   float throttle = 0;  // the present one, not the wanted one
   float turn = 0;
   uint8_t motion = 0;  // Mech::anim_state
+  // The fall or the getting up that the mech is in the middle of, as the game
+  // numbers them (Mech::action_objects); 0 for none.
+  uint8_t action = 0;
+  // How far the mech is through its two steps, 0 to 1. A limping mech moves in
+  // surges, so without this two mechs in the same gait would still drift apart.
+  float stride = 0;
+  // In metres a second. Hits on the engine lower it for good, and MASC raises it.
+  float top_speed = 0;
   bool is_crouched = false;
 
   DedicatedDamage damage;
@@ -178,7 +188,7 @@ struct DedicatedMechState {
   uint16_t firing_beams = 0;
   std::array<uint8_t, kDedicatedMaxWeapons> shots = {};
 };
-constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 14 * 4 + 2 + 19 + 2 + 3 * 4 + 2 * 2 +
+constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 16 * 4 + 3 + 19 + 2 + 3 * 4 + 2 * 2 +
                                             kDedicatedMaxWeapons;
 
 // What only the mech's own pilot may know.
@@ -287,10 +297,11 @@ inline void write_mech_state(WireWriter* out, const DedicatedMechState& mech) {
   for (float value : mech.velocity) out->f32(value);
   for (float value : mech.push) out->f32(value);
   for (float value : {mech.facing_w, mech.facing_y, mech.torso_yaw, mech.torso_pitch,
-                      mech.throttle, mech.turn}) {
+                      mech.throttle, mech.turn, mech.stride, mech.top_speed}) {
     out->f32(value);
   }
   out->u8(mech.motion);
+  out->u8(mech.action);
   out->u8(static_cast<uint8_t>(
       (mech.is_crouched ? 1 : 0) | (mech.is_powered_down ? 2 : 0) | (mech.has_masc_on ? 4 : 0) |
       (mech.has_ams_on ? 8 : 0) | (mech.has_narc ? 16 : 0) | (mech.has_aim ? 32 : 0) |
@@ -318,10 +329,11 @@ inline bool read_mech_state(WireReader* in, DedicatedMechState* out) {
   for (float& value : out->velocity) read_number(&value);
   for (float& value : out->push) read_number(&value);
   for (float* value : {&out->facing_w, &out->facing_y, &out->torso_yaw, &out->torso_pitch,
-                       &out->throttle, &out->turn}) {
+                       &out->throttle, &out->turn, &out->stride, &out->top_speed}) {
     read_number(value);
   }
   out->motion = in->u8();
+  out->action = in->u8();
   const uint8_t flags = in->u8();
   out->is_crouched = (flags & 1) != 0;
   out->is_powered_down = (flags & 2) != 0;
@@ -340,8 +352,9 @@ inline bool read_mech_state(WireReader* in, DedicatedMechState* out) {
   for (uint8_t& count : out->shots) count = in->u8();
   const bool is_known_leg = out->limping_leg >= -1 && out->limping_leg <= 1;
   const bool is_known_place = out->destroyed_by < kDedicatedPlaces || out->destroyed_by == kNoPlace;
-  return is_valid && !in->bad && out->pilot_id != 0 && flags < 128 && is_known_leg &&
-         is_known_place;
+  return is_valid && !in->bad && out->pilot_id != 0 && out->top_speed >= 0 &&
+         out->stride >= 0 && out->stride <= 1 &&
+         out->action <= kMechActions && flags < 128 && is_known_leg && is_known_place;
 }
 
 inline void write_cockpit_state(WireWriter* out, const DedicatedCockpitState& cockpit) {

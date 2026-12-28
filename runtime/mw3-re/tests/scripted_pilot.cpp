@@ -1,5 +1,6 @@
 #include "scripted_pilot.h"
 
+#include "mech3/dedicated_damage.h"
 #include "mech3/dedicated_mech.h"
 #include "mech3/mech.h"
 #include "mech3/mech_control.h"
@@ -41,6 +42,7 @@ bool ScriptedPilot::read_mech(znet::DedicatedMechState* out) const {
   mech3::Mech* mech = mech3::launched_mech();
   if (mech == nullptr) return false;
   *out = mech3::read_dedicated_state(*mech);
+  mech3::read_dedicated_damage(*mech, out);
   return mech3::net_calls().position(*mech, out->position.data());
 }
 
@@ -48,7 +50,13 @@ bool ScriptedPilot::read_other_mech(uint32_t pilot_id, znet::DedicatedMechState*
   mech3::Mech* mech = mech3::net_mech(pilot_id);
   if (mech == nullptr) return false;
   *out = mech3::read_dedicated_state(*mech);
+  mech3::read_dedicated_damage(*mech, out);
   return mech3::net_calls().position(*mech, out->position.data());
+}
+
+znet::DedicatedCockpitState ScriptedPilot::read_cockpit() const {
+  const mech3::Mech* mech = mech3::launched_mech();
+  return mech != nullptr ? mech3::read_dedicated_cockpit(*mech) : znet::DedicatedCockpitState{};
 }
 
 void forget_player_mech() { mech3::forget_launched_mech(); }

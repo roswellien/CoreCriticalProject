@@ -4,10 +4,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 
 #include "gamez/zdeclient/zdec_crater.h"
 #include "gamez/zweapon/zweapon.h"
+#include "mech3/dedicated_damage.h"
+#include "mech3/dedicated_weapons.h"
 #include "mech3/mech.h"
 #include "mech3/mech_collide.h"
 #include "mech3/mech_control.h"
@@ -17,7 +18,6 @@
 
 namespace mech3 {
 void hit_globals_init(bool network);
-void node_world_cached(void* node, float out[3]);
 }  // namespace mech3
 
 namespace mw3server::detail {
@@ -51,27 +51,6 @@ struct WeaponsState {
 WeaponsState g_state;
 
 WeaponManager& weapons_of(const Mech& mech) { return *static_cast<WeaponManager*>(mech.ammo); }
-
-// The game's own numbers for these keys (Mech::command).
-int32_t command_number(znet::PilotCommand command) {
-  switch (command) {
-    case znet::PilotCommand::kAlphaStrike:
-      return 0x39;
-    case znet::PilotCommand::kToggleAms:
-      return 0x3a;
-    case znet::PilotCommand::kJettisonAmmo:
-      return 0x3b;
-    case znet::PilotCommand::kTogglePower:
-      return 0x3f;
-    case znet::PilotCommand::kOverrideShutdown:
-      return 0x40;
-    case znet::PilotCommand::kFlushCoolant:
-      return 0x41;
-    case znet::PilotCommand::kToggleMasc:
-      return 0x6e;
-  }
-  return 0;
-}
 
 // The game calls this for each projectile, and for a beam when it starts, in
 // every step that it lasts, and when it ends.
@@ -117,7 +96,15 @@ int may_make_crater(const zwep::CraterOrder* order) {
   take_new_craters();  // one step can make several
   const float position[3] = {order->at.x, order->at.y, order->at.z};
   const bool is_valid = crater_from(0, order->radius, position).is_valid();
-  return is_valid && g_state.craters.size() < znet::kDedicatedMaxCraters ? 1 : 0;
+  if (!is_valid || g_state.craters.size() >= znet::kDedicatedMaxCraters) return 0;
+  // The weapon has rolled these two, but only the radius is sent, as in the
+  // original's games. The pilots' craters have the usual shape, so must this one.
+  zwep::CraterOrder usual;
+  zdec::crater_defaults(&usual);
+  auto* changed = const_cast<zwep::CraterOrder*>(order);  // so does the original's veto
+  changed->points = usual.points;
+  changed->depth = usual.depth;
+  return 1;
 }
 
 constexpr int kDestroyed = 10;  // Mech::anim_state
@@ -168,27 +155,6 @@ void select_weapons(WeaponManager* weapons, const znet::DedicatedControls& wante
   }
 }
 
-// The game takes the aim from a player who points behind its mech's body
-// (Mech::aim_at), but not in the cockpit view, where the body can be turned far
-// away from the torso. The torso's own front holds for all views.
-bool is_in_front_of_torso(const Mech& mech, const std::array<float, 3>& point) {
-  float torso_at[3] = {};
-  mech3::node_world_cached(mech.torso->node, torso_at);
-  const mech3::Vec3& front = mech.torso->front;
-  const float ahead = (point[0] - torso_at[0]) * front.x + (point[1] - torso_at[1]) * front.y +
-                      (point[2] - torso_at[2]) * front.z;
-  return ahead >= mech.torso->half_depth;
-}
-
-mech3::Vec3f point_ahead_of_torso(const Mech& mech) {
-  constexpr float kDistance = 1000.0f;  // about as far as weapons reach
-  float torso_at[3] = {};
-  mech3::node_world_cached(mech.torso->node, torso_at);
-  const mech3::Vec3& front = mech.torso->front;
-  return {torso_at[0] + front.x * kDistance, torso_at[1] + front.y * kDistance,
-          torso_at[2] + front.z * kDistance};
-}
-
 float longest_lock_range(const WeaponManager& weapons) {
   float longest = 0;
   for (uint32_t slot = 0; slot < weapons.count; ++slot) {
@@ -200,26 +166,11 @@ float longest_lock_range(const WeaponManager& weapons) {
 
 // The pilot's reticle finds the lock, which this world does not have. It checks
 // only that such a lock can exist.
-void aim_and_lock(PlaceWeapons* place, const Mech* opponent,
-                  const znet::DedicatedControls& wanted) {
+void find_lock(PlaceWeapons* place, const Mech* opponent, const znet::DedicatedControls& wanted) {
   Mech& mech = *place->mech;
   WeaponManager& weapons = weapons_of(mech);
-  if (wanted.has_aim && is_in_front_of_torso(mech, wanted.aim)) {
-    const mech3::Vec3f aim = {wanted.aim[0], wanted.aim[1], wanted.aim[2]};
-    weapons.set_aim(&aim);
-  } else {
-    // The weapons fire at the last aim even when it is not valid any more, and
-    // those of the torso in every direction. So it must be in front of the mech.
-    const mech3::Vec3f ahead = point_ahead_of_torso(mech);
-    weapons.set_aim(&ahead);
-    weapons.set_aim(nullptr);
-  }
-
-  mech3::ai::Contact* target = nullptr;  // only what the mech's own sensors see
-  for (mech3::ai::Contact* contact : mech.contacts) {
-    if (mech3::collide_calls().contact_mech(contact) == opponent) target = contact;
-  }
-  if (!wanted.has_target) target = nullptr;
+  // Only what the mech's own sensors see.
+  mech3::ai::Contact* target = wanted.has_target ? mech3::contact_of(mech, opponent) : nullptr;
   if (mech.target != target) mech.set_target(target, false);
 
   const bool is_in_range = target && target->distance() < longest_lock_range(weapons);
@@ -237,13 +188,8 @@ void carry_out_presses(PlaceWeapons* place, const znet::DedicatedControls& wante
     const auto missing = static_cast<int8_t>(wanted.presses[i] - place->presses_done[i]);
     if (missing <= 0) continue;
     ++place->presses_done[i];
-    place->mech->command(command_number(static_cast<znet::PilotCommand>(i)));
+    place->mech->command(mech3::command_number(static_cast<znet::PilotCommand>(i)));
   }
-}
-
-int16_t to_int16(int32_t value) {
-  constexpr int32_t kLargest = std::numeric_limits<int16_t>::max();
-  return static_cast<int16_t>(std::clamp(value, -1, kLargest));
 }
 
 }  // namespace
@@ -287,17 +233,8 @@ void apply_weapon_controls(size_t place_index, const znet::DedicatedControls& wa
   }
   WeaponManager& weapons = weapons_of(*place.mech);
   select_weapons(&weapons, wanted);
-  aim_and_lock(&place, g_state.places[1 - place_index].mech, wanted);
-  // Mech::update hands both on to the weapons.
-  constexpr int32_t kLeftArmSide = mech3::kLeftArm;
-  weapons.dedicated_arm_side =
-      wanted.arm_limit == znet::ArmLimit::kNone
-          ? -1
-          : kLeftArmSide + (wanted.arm_limit == znet::ArmLimit::kRightOnly ? 1 : 0);
-  // The weapons themselves would fire even then. In the game, only the player's
-  // trigger key does not work while the mech is shut down.
-  const bool may_fire = !place.mech->is_powered_down();
-  place.mech->controls->fire = wanted.is_trigger_down && may_fire ? 1 : 0;
+  find_lock(&place, g_state.places[1 - place_index].mech, wanted);
+  mech3::apply_dedicated_weapon_controls(*place.mech, wanted);
   carry_out_presses(&place, wanted);
 }
 
@@ -313,33 +250,9 @@ void forget_pilot_presses(size_t place_index) {
 
 void read_weapons_and_damage(size_t place_index, znet::DedicatedMechState* state,
                              znet::DedicatedCockpitState* cockpit) {
-  using znet::DedicatedDamage;
   const PlaceWeapons& place = g_state.places[place_index];
   const Mech& mech = *place.mech;
-  DedicatedDamage& damage = state->damage;
-  for (size_t i = 0; i < znet::kTorsoArmourSections; ++i) {
-    const float armour = mech.torso->get_armor(static_cast<int>(i));
-    damage.armour[i] = DedicatedDamage::from_fraction(armour);
-  }
-  for (size_t i = 0; i < znet::kTorsoStructureSections; ++i) {
-    const float structure = mech.torso->get_internal(static_cast<int>(i));
-    damage.structure[i] = DedicatedDamage::from_fraction(structure);
-  }
-  const std::array<const mech3::MechPart*, znet::kLimbs> limbs = {
-      mech.head, mech.arms[0], mech.arms[1], mech.legs[0], mech.legs[1]};
-  for (size_t i = 0; i < limbs.size(); ++i) {
-    damage.armour[znet::kTorsoArmourSections + i] =
-        DedicatedDamage::from_fraction(limbs[i]->get_armor(0));
-    damage.structure[znet::kTorsoStructureSections + i] =
-        DedicatedDamage::from_fraction(limbs[i]->get_internal(0));
-  }
-
-  const bool is_limping = mech.limp == 0 || mech.limp == 1;
-  state->limping_leg = is_limping ? static_cast<int8_t>(mech.limp) : int8_t{-1};
-  state->is_powered_down = mech.is_powered_down();
-  state->has_masc_on = mech.masc_time != 0.0f;
-  state->has_ams_on = mech.ams && mech.ams->on;
-  state->has_narc = mech.narc_time > 0.0f;
+  mech3::read_dedicated_damage(mech, state);
   if (mech.anim_state == kDestroyed) {
     const Mech* opponent = g_state.places[1 - place_index].mech;
     const bool was_shot = mech.attacker == opponent;  // else its own heat or missiles
@@ -353,18 +266,7 @@ void read_weapons_and_damage(size_t place_index, znet::DedicatedMechState* state
                    : std::array<float, 3>{};
   state->has_lock = weapons.has_target;
   state->shots = place.shots;
-  cockpit->ammo.fill(-1);
-  for (uint32_t slot = 0; slot < weapons.count; ++slot) {
-    const Weapon& weapon = *weapons.weapons[slot];
-    const auto bit = static_cast<uint16_t>(bit_of(slot));
-    if (weapon.damage >= 1.0f) state->lost_weapons |= bit;
-    if (weapon.is_beam() && weapon.is_firing()) state->firing_beams |= bit;
-    cockpit->ammo[slot] = to_int16(weapon.ammo());
-  }
-  cockpit->heat = mech.heat;
-  cockpit->coolant = mech.coolant;
-  cockpit->masc_seconds = mech.masc_time;
-  cockpit->ams_rounds = to_int16(mech.ams ? mech.ams->rounds : 0);
+  *cockpit = mech3::read_dedicated_cockpit(mech);
 }
 
 const std::vector<znet::DedicatedCrater>& craters_made() { return g_state.craters; }

@@ -19,7 +19,7 @@ inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 3};
 inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 3};
 
 // The only argument mw3world takes.
-inline constexpr const char* kWorldPipeFlag = "--pipe-v3";
+inline constexpr const char* kWorldPipeFlag = "--pipe-v4";
 
 // Fixed stock multiplayer map supported by the supervised world child.
 inline constexpr std::string_view kFixedWorldMap = "c1mp1";

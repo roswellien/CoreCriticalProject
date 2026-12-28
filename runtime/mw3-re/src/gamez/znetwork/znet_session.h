@@ -122,7 +122,7 @@ enum class MatchAvailabilityReason : uint8_t {
 
 // The match protocol with round messages. Both ends must have the same one: it
 // goes up whenever a round message changes.
-constexpr uint8_t kDedicatedRoundProtocol = 6;
+constexpr uint8_t kDedicatedRoundProtocol = 7;
 
 struct MatchAvailability {
   bool answered = false;
@@ -448,6 +448,7 @@ bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcom
 // The transport's functions of the same names, in a dedicated session.
 uint32_t send_dedicated_controls(const DedicatedControls& controls);
 bool receive_dedicated_world_state(DedicatedWorldState* out);
+bool receive_dedicated_crater(DedicatedCrater* out);
 bool is_following_dedicated_controls();
 // After the dedicated server was lost: starts to get the local pilot back into
 // its round, while the session stays open and lost. False if it cannot return.

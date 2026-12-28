@@ -277,6 +277,31 @@ TEST(round_duel_cannot_fire_faster_than_the_weapons_reload) {
   }
 }
 
+// Whichever way the mech faces.
+TEST(round_duel_takes_the_aim_in_every_direction) {
+  if (!have_game()) return;
+  Duel duel("duel_directions");
+  if (!duel.is_ready()) return;
+  duel.aims_by_itself = false;
+  duel.controls[0].has_aim = true;
+  constexpr int kDirections = 8;
+  for (int i = 0; i < kDirections; ++i) {
+    const float yaw = 2.0f * kHalfTurn * static_cast<float>(i) / kDirections;
+    const float at[3] = {kDryGround[0], kDryGround[1] + 2.0f, kDryGround[2]};
+    duel.shooter->set_place(at, yaw);
+    duel.shooter->collider.place(duel.shooter->transform);
+    const std::array<float, 3> torso = Duel::torso_of(*duel.shooter);
+    const float ahead_x = -std::sin(yaw) * kDuelDistance;
+    const float ahead_z = -std::cos(yaw) * kDuelDistance;
+    duel.controls[0].aim = {torso[0] + ahead_x, torso[1], torso[2] + ahead_z};
+    duel.step();
+    EXPECT(duel.world.state().mechs[0].has_aim);
+    duel.controls[0].aim = {torso[0] - ahead_x, torso[1], torso[2] - ahead_z};
+    duel.step();
+    EXPECT(!duel.world.state().mechs[0].has_aim);
+  }
+}
+
 // Not even at a point that was in front of the mech when it aimed at it.
 TEST(round_duel_does_not_fire_backwards) {
   if (!have_game()) return;

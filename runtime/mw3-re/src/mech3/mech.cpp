@@ -357,6 +357,12 @@ void update_heat(Mech& m, float dt) {
       case 4:
       case kOverride | 4:
         if (!(w.time > m.shutdown_time)) break;
+        if (m.is_hurt_by_server_only) {
+          // Ours (#1151): whether the heat destroys something is the server's to roll.
+          m.shutdown_time = w.time + 3.0f;
+          s = next_shutdown(s, -1);
+          break;
+        }
         if (!critical && rand_unit() < 0.8f) {
           // Ride it out: maybe an ammo bin cooks off, then back to state 3.
           if (g_calls.ammo_explosion && g_calls.ammo_explosion(m) && player && g_calls.play_mech_sound)

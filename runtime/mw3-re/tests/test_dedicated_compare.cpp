@@ -1,38 +1,19 @@
 // The client's own mech against the server's: a real client drives in the arena,
-// then the server's world gets exactly the controls that the client sent. The
+// and the server's world gets exactly the controls that the client sends. The
 // client may only need corrections for lost messages and for what the other
-// pilot does, so without those the two mechs must stay together.
+// pilot does, so without those the two mechs must stay together. With them, it must
+// come back to where the server has it.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
-#include <utility>
 #include <vector>
 
 #include "check.h"
-#include "round_program.h"
-#include "scripted_pilot.h"
-#include "server/round_world.h"
+#include "client_and_world.h"
 
 namespace {
-using znet::DedicatedControls;
 using znet::DedicatedMechState;
-using znet::DedicatedRoundEnd;
-using znet::DedicatedRoundPhase;
-using znet::DedicatedWorldState;
-
-constexpr uint32_t kOwnId = 2;
-constexpr uint32_t kOtherId = 3;
-
-mw3server::WorldResult load_world(mw3server::RoundWorld* world, const char* scratch) {
-  mw3server::RoundWorldConfig config;
-  config.game_dir = MW3_GAME_DIR;
-  config.scratch_dir = temp_dir(scratch);
-  config.pilot_ids = {kOwnId, kOtherId};
-  const mw3server::WorldResult result = world->load(config);
-  if (result != mw3server::WorldResult::kOk) std::printf("  %s\n", world->last_error().c_str());
-  return result;
-}
 
 // 80 seconds with everything a pilot can do so far.
 bool is_held_at(int step, int command) {
@@ -59,8 +40,6 @@ bool is_held_at(int step, int command) {
       return false;
   }
 }
-constexpr int kDriveSteps = 2400;
-
 // A long way at speed over rough ground, with turns that the seed decides. It
 // runs into slopes, rocks and walls.
 bool is_held_on_rough_ground(uint32_t seed, int step, int command) {
@@ -76,118 +55,149 @@ bool is_held_on_rough_ground(uint32_t seed, int step, int command) {
   return false;
 }
 
-using IsHeld = std::function<bool(int step, int command)>;
-
-struct Drive {
-  std::vector<DedicatedControls> controls;   // one per step
-  std::vector<DedicatedMechState> own_mech;  // after that step
-};
-
-Drive drive_client(const DedicatedWorldState& at_start, const IsHeld& is_held, bool presses_keys) {
-  Drive drive;
-  RoundProgram game("dedicated_compare_client");
-  FakeRoundServer& server = game.server;
-  int step = 0;
-  game.max_passes = 20000;
-  ScriptedPilot pilot([&](int command) { return is_held(step, command); });
-  server.on_controls = [&] {
-    // Called before each step, so this is where the last one ended.
-    DedicatedMechState now;
-    EXPECT(pilot.read_mech(&now));
-    if (step > 0) drive.own_mech.push_back(now);
-    ++step;
-  };
-  game.then_join_from_the_main_menu();
-  game.then("lobby", [&] { return game.lobby() != nullptr; }, [&] { server.begin(1); });
-  game.then(
-      "loaded", [&] { return server.answers.size() == 1; },
-      [&] {
-        server.status.phase = DedicatedRoundPhase::kActive;
-        server.next_world_state = at_start;
-      });
-  const std::pair<int, int> presses[] = {{600, pilot_command::kCrouch},
-                                         {720, pilot_command::kCrouch},
-                                         {780, pilot_command::kCentreTorso},
-                                         {1250, pilot_command::kCentreTorso},
-                                         {1400, pilot_command::kPower}};
-  for (const auto& [at, command] : presses) {
-    if (!presses_keys) break;
-    const int wanted_step = at;
-    const int wanted_command = command;
-    game.then(
-        "press", [&step, wanted_step] { return step >= wanted_step; },
-        [&pilot, wanted_command] { pilot.press(wanted_command); });
-  }
-  game.then(
-      "driven", [&] { return step > kDriveSteps; },
-      [&] { server.end(DedicatedRoundEnd::kOperator); });
-  game.then("back", game.lobby_says("Round ended by the server."), [] {});
-  game.run();
-  drive.controls = server.controls_sent;
-  drive.controls.resize(drive.own_mech.size());
-  return drive;
+float yaw_of(const DedicatedMechState& state) {
+  return 2 * std::atan2(state.facing_y, state.facing_w);
 }
-void compare_drives(const IsHeld& is_held, bool presses_keys) {
-  forget_player_mech();  // of the tests before this one
-  DedicatedWorldState at_start;
-  {
-    mw3server::RoundWorld world;
-    EXPECT(load_world(&world, "dedicated_compare_start") == mw3server::WorldResult::kOk);
-    if (!world.is_loaded()) return;
-    at_start = world.state();
-    at_start.step = 1;
-  }
-  const Drive drive = drive_client(at_start, is_held, presses_keys);
-  EXPECT(drive.controls.size() >= kDriveSteps);
 
-  mw3server::RoundWorld world;
-  EXPECT(load_world(&world, "dedicated_compare_server") == mw3server::WorldResult::kOk);
-  if (!world.is_loaded()) return;
+float distance_between(const DedicatedMechState& a, const DedicatedMechState& b) {
+  return std::hypot(a.position[0] - b.position[0], a.position[1] - b.position[1],
+                    a.position[2] - b.position[2]);
+}
+
+// For looking at a difference: both mechs in each step, if MW3_COMPARE_CSV is set.
+void write_csv(const Comparison& result) {
+  const Drive& drive = result.drive;
+  const char* path = std::getenv("MW3_COMPARE_CSV");
+  FILE* csv = path != nullptr ? std::fopen(path, "w") : nullptr;
+  if (csv == nullptr) return;
+  std::fprintf(csv,
+               "step,apart,c_motion,s_motion,c_action,s_action,c_limp,s_limp,c_off,s_off,c_heat,"
+               "s_heat,c_speed,s_speed,c_throttle,s_throttle,wanted,c_x,c_y,c_z,s_x,s_y,s_z\n");
+  for (size_t i = 0; i < result.server.size(); ++i) {
+    const DedicatedMechState& c = drive.own_mech[i];
+    const DedicatedMechState& s = result.server[i].mechs[0];
+    std::fprintf(csv, "%zu,%.4f,%d,%d,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%d", i + 1,
+                 distance_between(c, s), c.motion, s.motion, c.action, s.action, c.limping_leg,
+                 s.limping_leg, c.is_powered_down, s.is_powered_down, drive.cockpit[i].heat,
+                 result.server[i].cockpits[0].heat, c.top_speed, s.top_speed, c.throttle,
+                 s.throttle, drive.controls[i].throttle);
+    for (const DedicatedMechState* mech : {&c, &s}) {
+      for (float value : mech->position) std::fprintf(csv, ",%.4f", value);
+    }
+    std::fprintf(csv, "\n");
+  }
+  std::fclose(csv);
+}
+
+void compare_drives(const IsHeld& is_held, const std::vector<Press>& presses) {
+  Scenario scenario;
+  scenario.is_held = is_held;
+  scenario.presses = presses;
+  const Comparison result = compare(scenario);
+  write_csv(result);
+  if (result.server.empty()) return;
   float largest_distance = 0, largest_yaw = 0, largest_torso = 0, way = 0;
-  std::array<float, 3> last = at_start.mechs[0].position;
-  const char* csv_path = std::getenv("MW3_COMPARE_CSV");
-  FILE* csv = csv_path ? std::fopen(csv_path, "w") : nullptr;
-  for (size_t i = 0; i < drive.controls.size(); ++i) {
-    world.step({drive.controls[i], DedicatedControls{}});
-    const DedicatedMechState server = world.state().mechs[0];
-    const DedicatedMechState& client = drive.own_mech[i];
-    const float distance =
-        std::hypot(server.position[0] - client.position[0], server.position[1] - client.position[1],
-                   server.position[2] - client.position[2]);
-    const auto yaw = [](const DedicatedMechState& s) {
-      return 2 * std::atan2(s.facing_y, s.facing_w);
-    };
-    largest_distance = std::max(largest_distance, distance);
-    largest_yaw =
-        std::max(largest_yaw, std::abs(std::remainder(yaw(server) - yaw(client), 6.2831853f)));
+  std::array<float, 3> last = result.server[0].mechs[0].position;
+  for (size_t i = 0; i < result.server.size(); ++i) {
+    const DedicatedMechState& server = result.server[i].mechs[0];
+    const DedicatedMechState& client = result.drive.own_mech[i];
+    largest_distance = std::max(largest_distance, distance_between(server, client));
+    const float yaw_apart = std::remainder(yaw_of(server) - yaw_of(client), 6.2831853f);
+    largest_yaw = std::max(largest_yaw, std::abs(yaw_apart));
     largest_torso = std::max(largest_torso, std::abs(server.torso_yaw - client.torso_yaw) +
                                                 std::abs(server.torso_pitch - client.torso_pitch));
     way += std::hypot(server.position[0] - last[0], server.position[2] - last[2]);
     last = server.position;
-    if (csv) {
-      std::fprintf(csv, "%zu,%d,%d,%d,%d,%d", i + 1, drive.controls[i].throttle,
-                   drive.controls[i].turn, drive.controls[i].twist, drive.controls[i].is_crouched,
-                   static_cast<int>(drive.controls[i].centring));
-      for (const DedicatedMechState* s : {&client, &server})
-        std::fprintf(csv, ",%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%d", s->position[0],
-                     s->position[1], s->position[2], yaw(*s), s->torso_yaw, s->torso_pitch,
-                     s->throttle, s->turn, s->motion, s->is_crouched);
-      std::fprintf(csv, "\n");
-    }
   }
-  if (csv) std::fclose(csv);
   std::printf("  %zu steps over %.0f m: at most %.4f m, %.5f rad and %.5f rad of the torso apart\n",
-              drive.controls.size(), way, largest_distance, largest_yaw, largest_torso);
+              result.server.size(), way, largest_distance, largest_yaw, largest_torso);
   EXPECT(way > 200.0f);
   EXPECT(largest_distance < 0.01f);
   EXPECT(largest_yaw < 0.001f);
   EXPECT(largest_torso < 0.001f);
 }
+
+// Everything that a fight does to a mech, while its pilot drives and fires.
+Scenario misfortunes(int delay) {
+  using namespace pilot_command;
+  Scenario scenario;
+  scenario.is_held = [](int step, int command) {
+    const auto within = [step](int from, int to) { return step >= from && step < to; };
+    if (command == kThrottleUp) return within(30, 2400);
+    if (command == kTurnLeft) return within(200, 260) || within(620, 680) || within(1700, 1790);
+    if (command == kTurnRight) return within(330, 420) || within(1250, 1330);
+    if (command == kFire) return within(120, 420) && step % 10 < 5;
+    return false;
+  };
+  scenario.blows = {{250, {0, Misfortune::kLegHit}},       {400, {0, Misfortune::kLimp}},
+                    {700, {0, Misfortune::kFallForward}},  {1150, {0, Misfortune::kEngineHit}},
+                    {1400, {0, Misfortune::kFallBackward}}, {1900, {0, Misfortune::kOverheat}},
+                    {2250, {0, Misfortune::kLoseLeftArm}}};
+  scenario.has_answers = true;
+  scenario.delay = delay;
+  return scenario;
+}
+
+bool is_down(const DedicatedMechState& mech) {
+  constexpr int kFalling = 11, kFallenBack = 12, kFallenFront = 13;  // Mech::anim_state
+  return mech.action != 0 || mech.motion == kFalling || mech.motion == kFallenBack ||
+         mech.motion == kFallenFront;
+}
+
+void compare_misfortunes(int delay) {
+  const Scenario scenario = misfortunes(delay);
+  const std::vector<Blow>& blows = scenario.blows;
+  const Comparison result = compare(scenario);
+  write_csv(result);
+  if (result.server.empty()) return;
+  float largest_upright = 0, largest_down = 0, way = 0;
+  size_t worst_step = 0;
+  int steps_down = 0, steps_off = 0;
+  float largest_settled = 0;  // long enough after a blow, a fall or a shutdown
+  int steps_since_change = 0;
+  for (size_t i = 0; i < result.server.size(); ++i) {
+    const DedicatedMechState& server = result.server[i].mechs[0];
+    const DedicatedMechState& client = result.drive.own_mech[i];
+    const float apart = distance_between(server, client);
+    if (i > 0) way += distance_between(server, result.server[i - 1].mechs[0]);
+    const bool is_blow = std::any_of(blows.begin(), blows.end(), [i](const Blow& blow) {
+      return blow.step == static_cast<int>(i + 1);
+    });
+    const bool is_off = server.is_powered_down;
+    if (is_off) ++steps_off;
+    ++steps_since_change;
+    if (is_blow || is_off || is_down(server) || is_down(client)) steps_since_change = 0;
+    constexpr int kStepsToSettle = 90;
+    if (steps_since_change > kStepsToSettle) largest_settled = std::max(largest_settled, apart);
+    if (is_down(server) || is_down(client)) {
+      ++steps_down;
+      largest_down = std::max(largest_down, apart);
+    } else if (apart > largest_upright) {
+      largest_upright = apart;
+      worst_step = i + 1;
+    }
+  }
+  EXPECT(largest_settled < (delay == 0 ? 0.05f : 0.3f));
+  const size_t last = result.server.size() - 1;
+  EXPECT(result.server[last].mechs[0].damage.structure == result.drive.own_mech[last].damage.structure);
+  EXPECT(result.drive.own_mech[last].limping_leg == 0);
+  EXPECT(steps_off > 30);
+  std::printf("  delay %d, %.0f m: at most %.3f m apart upright (step %zu), %.3f m in %d steps down, "
+              "%.3f m settled\n",
+              delay, way, largest_upright, worst_step, largest_down, steps_down,
+              largest_settled);
+}
 }  // namespace
 
 TEST(dedicated_compare_all_controls) {
   if (!have_game()) return;
-  compare_drives(is_held_at, true);
+  using namespace pilot_command;
+  compare_drives(is_held_at, {{600, kCrouch},
+                              {720, kCrouch},
+                              {780, kCentreTorso},
+                              {1250, kCentreTorso},
+                              {1400, kPower},
+                              {1460, kPower}});
 }
 
 TEST(dedicated_compare_rough_ground) {
@@ -200,5 +210,15 @@ TEST(dedicated_compare_rough_ground) {
       seed_text != nullptr ? static_cast<uint32_t>(std::atoi(seed_text)) : kSeedWithoutBreakage;
   compare_drives(
       [seed](int step, int command) { return is_held_on_rough_ground(seed, step, command); },
-      false);
+      {});
+}
+
+TEST(dedicated_compare_misfortunes_answered_at_once) {
+  if (!have_game()) return;
+  compare_misfortunes(0);
+}
+
+TEST(dedicated_compare_misfortunes_answered_late) {
+  if (!have_game()) return;
+  compare_misfortunes(6);
 }

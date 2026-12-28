@@ -113,7 +113,8 @@ int MechPart::take_hit(WeaponDef* def, Collision*, float damage, Vec3* impulse) 
 
   bool crit = false;
   int kind = 0;
-  if (!m.invincible && armor <= kCritArmor && def && !(def->flags & 2)) {
+  const bool can_be_critical = !m.invincible && !m.is_hurt_by_server_only;
+  if (can_be_critical && armor <= kCritArmor && def && !(def->flags & 2)) {
     crit = true;
     const double r = rand_unit();
     if (!(r < 0.02)) crit = false;          // 0x005c2780
@@ -140,7 +141,7 @@ int MechPart::take_hit(WeaponDef* def, Collision*, float damage, Vec3* impulse) 
 // Mech3.exe 1.2 @ 0x00461300. Internal damage uses the armor before the hit
 // and is floored at the armor left (damage.md).
 void MechPart::apply_damage(float d, int s) {
-  if (destroyed) return;
+  if (destroyed || mech->is_hurt_by_server_only) return;
   const float h = get_internal(s);
   const float a = get_armor(s);
   const float inner = get_internal_scale(s) * (1.2f - a) * d;  // 0x005e4efc
@@ -631,7 +632,7 @@ void Torso::destroy(int explode, int) {
 int Leg::take_hit(WeaponDef* def, Collision* coll, float damage, Vec3* impulse) {
   const int r = MechPart::take_hit(def, coll, damage * hit_globals().leg_scale, impulse);  // 0x005e1f74
   Mech* m = mech;
-  if (!m) return r;
+  if (!m || m->is_hurt_by_server_only) return r;
   // Mech vtable +0x5c (0x0040bae0) is 0 for every mech.
   if (m->limp == 0 || m->limp == 1) return r;
   // Ours (#1151): a dedicated round has only players' mechs.

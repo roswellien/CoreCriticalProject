@@ -236,6 +236,12 @@ bool receive_dedicated_world_state(DedicatedWorldState* out) {
   return s.transport->receive_world_state(out);
 }
 
+bool receive_dedicated_crater(DedicatedCrater* out) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->receive_crater(out);
+}
+
 bool is_following_dedicated_controls() {
   const Session& s = session();
   if (!is_dedicated_session() || !s.transport) return false;
