@@ -1026,7 +1026,10 @@ anything is opened or made (2026-11-11: a package check wants all three programs
   launches under `<write dir>/cache/derived-v1` (`platform/derived_cache.hpp`),
   keyed by the file's path, size, write time and (Windows) volume, file index
   and creation time, as the old Python launcher's VerificationCache did; a
-  changed file is hashed again and a game update keeps the rest. Caching
+  changed file is hashed again and a game update keeps the rest. A first check
+  hashes with the processor's SHA instructions where it has them
+  (`platform/sha256_x86.hpp`) and shows "Checking texture packs: 12 of 29 GB
+  (41%)" (`platform/pack_check_progress.hpp`, #1242). Caching
   decoded textures was measured and dropped: verifying 3.6 GB of cached RGBA
   doubled the mission load (28.7 s against 14.1 s converting). The C#
   launcher's Load Cache setting or `MW3_DISK_CACHE=0` turns it off and
