@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "check.h"
+#include "mech3/app_view.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/fixed_step.h"
 #include "mech_misfortunes.h"
@@ -329,6 +330,89 @@ TEST(dedicated_drive_stops_while_the_connection_is_lost_and_goes_on) {
                     [&] { EXPECT(game.program.engine->cleanups == 1); });
   game.program.run();
   EXPECT(game.program.boxes.empty());
+}
+
+namespace {
+constexpr int kDead = 10;  // Mech::anim_state
+
+void destroy(DedicatedMechState* mech, uint8_t by) {
+  mech->damage.armour.fill(0);
+  mech->damage.structure.fill(0);
+  mech->motion = kDead;
+  mech->destroyed_by = by;
+}
+}  // namespace
+
+// A pilot without a mech watches the round, and does so again after a lost connection.
+TEST(dedicated_drive_a_destroyed_pilot_watches) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_destroyed");
+  FakeRoundServer& server = game.server;
+  constexpr int kWatchingCamera = 4;
+  const auto is_watching = [&] {
+    return game.own_mech().motion == kDead &&
+           mech3::program_view_camera_id() == kWatchingCamera;
+  };
+  DedicatedWorldState state = first_state();
+  state.step = 100;
+  destroy(&state.mechs[0], 1);
+  game.then_enter_the_arena();
+  game.program.then("alive", game.has_sent(40), [&] {
+    EXPECT(game.pilot.count_kill_lines() == 0);
+    EXPECT(game.own_mech().motion != kDead);
+    server.next_world_state = state;
+  });
+  game.program.then("destroyed", game.has_sent(45), [&] {
+    EXPECT(game.own_mech().motion == kDead);
+    EXPECT(game.pilot.count_kill_lines() == 1);
+  });
+  game.program.then("watching", is_watching, [&] {
+    ++state.step;
+    server.next_world_state = state;
+  });
+  game.program.then("still watching", game.has_sent(500), [&] {
+    EXPECT(is_watching() && game.pilot.count_kill_lines() == 1);
+    EXPECT(!server.controls_sent.back().is_trigger_down);
+    server.lose_server();
+  });
+  game.program.then(
+      "lost", [] { return mech3::dedicated_round_is_reconnecting(); },
+      [&] {
+        server.controls_sent.clear();
+        server.take_back(1);
+        server.on_answer = [&] {
+          server.status.phase = DedicatedRoundPhase::kActive;
+          ++state.step;
+          server.next_world_state = state;
+        };
+      });
+  game.program.then("watching again", game.has_sent(60), [&] {
+    EXPECT(is_watching() && game.pilot.count_kill_lines() == 1);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("back", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
+  EXPECT(game.program.boxes.empty());
+}
+
+// It was destroyed before this pilot came, which is no news.
+TEST(dedicated_drive_finds_a_wreck) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_wreck");
+  DedicatedWorldState state = first_state();
+  destroy(&state.mechs[1], 0);
+  game.then_enter_the_arena(state);
+  game.program.then("first", game.has_sent(1),
+                    [&] { EXPECT(game.pilot.count_kill_lines() == 0); });
+  game.program.then("in the arena for a while", game.has_sent(60), [&] {
+    DedicatedMechState other;
+    EXPECT(game.pilot.read_other_mech(kOtherId, &other) && other.motion == kDead);
+    EXPECT(game.own_mech().motion != kDead);
+    EXPECT(game.pilot.count_kill_lines() == 0);
+    game.server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("back", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
 }
 
 TEST(dedicated_drive_server_gone_for_good) {

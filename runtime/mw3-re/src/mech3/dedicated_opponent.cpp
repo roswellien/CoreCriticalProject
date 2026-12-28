@@ -173,11 +173,11 @@ bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_ste
   last_world_step_ = world_step;
   last_yaw_ = yaw;
 
-  // The network mech follows its states smoothly, which makes it late as well.
+  // The picture shows it one step later. The network mech walks by itself and is only
+  // drawn towards its states, so that this makes it no later.
   const bool is_walking = state.motion < kDead && state.action == 0;
-  const float seconds_of_smoothing = -1.0f / net_game().reckon_gain;
   const float seconds =
-      is_walking ? std::clamp(seconds_ahead, 0.0f, kMaxSecondsAhead) + seconds_of_smoothing : 0;
+      is_walking ? std::clamp(seconds_ahead, 0.0f, kMaxSecondsAhead) + 1.0f / kStepsPerSecond : 0;
   apply_state(*mech_, state, predict(state, yaw_per_second, seconds), is_first);
   show_shots(state, may_have_missed_some);
   const bool is_alive_there = state.destroyed_by == znet::kNoPlace;

@@ -44,6 +44,7 @@ struct Scenario {
   // steps old when it gets there.
   bool has_answers = false;
   int delay = 0;
+  std::function<bool(int step)> is_lost;  // the answer to this step never gets there
   float duel_distance = 0;  // SteppedWorldStart's
   // Fills in the second pilot's controls for a step, given the state before it.
   std::function<void(int step, const DedicatedWorldState& state, SteppedWorldOrder* order)> second;
@@ -54,7 +55,7 @@ struct Scenario {
 struct Comparison {
   Drive drive;
   std::vector<DedicatedWorldState> server;  // after the same steps
-  size_t craters = 0;
+  std::vector<znet::DedicatedCrater> craters;
 };
 
 // A client that drives, and the server's world that gets the same controls.
@@ -104,12 +105,16 @@ inline Comparison compare(const Scenario& scenario) {
     answer.state.mechs[0].controls_step = static_cast<uint32_t>(step);
     answers.push_back(answer);
     result.server.push_back(answer.state);
-    result.craters += answer.new_craters.size();
+    result.craters.insert(result.craters.end(), answer.new_craters.begin(),
+                          answer.new_craters.end());
     // The client takes this in after the present step.
     const int answered_step = step - scenario.delay;
     if (!scenario.has_answers || answered_step < 1) return;
     const SteppedWorldAnswer& arriving = answers[static_cast<size_t>(answered_step - 1)];
-    server.next_world_state = arriving.state;
+    if (!scenario.is_lost || !scenario.is_lost(answered_step)) {
+      server.next_world_state = arriving.state;
+    }
+    // These are sent again until they get there.
     server.next_craters.insert(server.next_craters.end(), arriving.new_craters.begin(),
                                arriving.new_craters.end());
   };

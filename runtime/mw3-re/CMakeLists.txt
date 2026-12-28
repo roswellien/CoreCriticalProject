@@ -1082,6 +1082,7 @@ if(NOT EMSCRIPTEN)
     tests/mech_misfortunes.cpp
     tests/test_dedicated_round.cpp
     tests/test_dedicated_drive.cpp
+    tests/test_condition_correction.cpp
     tests/test_pose_correction.cpp
     tests/test_dedicated_round_game.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
