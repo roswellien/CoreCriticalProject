@@ -2386,6 +2386,10 @@ public:
   void set_screen_2d_pipeline_unavailable_for_test(bool unavailable) {
     screen_2d_pipeline_unavailable_for_test_ = unavailable;
   }
+  void set_screen_2d_rounding_unsupported_for_test(bool independence) {
+    drain();
+    renderer_->set_screen_2d_rounding_unsupported_for_test(independence);
+  }
   void set_decal_picture_reader_for_test(testing::DecalPictureReader reader) {
     decal_picture_reader_ = std::move(reader);
   }
@@ -3148,9 +3152,10 @@ public:
       return reject_or_fallback("wireframe-unsupported");
     if (state.texture >= 0)
       return reject_or_fallback("textured-draw-unsupported");
-    if (screen_2d_pipeline_unavailable_for_test_ || !renderer_ ||
-        !renderer_->screen_2d_available())
+    if (screen_2d_pipeline_unavailable_for_test_ || !renderer_)
       return reject_or_fallback("pipeline-unavailable");
+    if (const char *reason = renderer_->screen_2d_unavailable_reason())
+      return reject_or_fallback(reason);
 
     const auto first_kind = cc::geometry::screen_2d_kind(records[0]);
     const std::uint32_t vertex_count =
@@ -6239,6 +6244,14 @@ void testing::set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &r
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     typed->set_screen_2d_pipeline_unavailable_for_test(unavailable);
+}
+
+void testing::set_screen_2d_rounding_unsupported_for_test(VulkanFrameRenderer &renderer,
+                                                        bool independence) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_screen_2d_rounding_unsupported_for_test(independence);
 }
 
 std::size_t testing::pending_skin_retirements(VulkanFrameRenderer &renderer) {

@@ -43,14 +43,26 @@ Stroke clipping and viewport scaling use exact 48-bit integer significand
 products/remainders to correct Vulkan's approximate division to binary32
 nearest/even for the admitted normal stroke operands (including zero numerator).
 This arithmetic argument uses core integer operations and separately rounded,
-NoContraction multiply/add/subtract; it assumes no fused FMA capability. The
+NoContraction multiply/add/subtract with explicit `RoundingModeRTE 32`; it assumes
+no fused FMA capability. GPU screen-2D requires `VK_KHR_shader_float_controls`
+(promoted to Vulkan 1.2; explicitly enabled on this Vulkan 1.1 instance),
+`shaderRoundingModeRTEFloat32 == VK_TRUE`, and `roundingModeIndependence` equal to
+`32_BIT_ONLY` or `ALL`. The implementation conservatively declines `NONE`, rather
+than imposing rounding modes on other widths. There is no float-controls feature
+bit to enable. Unsupported devices never create the screen-2D shader module:
+partial mode counts CPU fallback and strict GPU throws `float32-rte-unsupported`.
+The bounded integer/half-pixel centres, CPU directions and miters, clip distances
+and integer viewport extents keep nonzero operands/results normal and finite;
+zero numerators are handled explicitly. Denormal preservation is not required
+for this admitted domain; this is not a general-purpose divider. The
 embedded-SPIR-V check enforces that contract, and CPU emulation covers perturbed
-quotients including the unfused-FMA failure case. Exact end-to-end fixture pixels,
+quotients including exact power-of-two quotients, the unfused-FMA failure and the
+RTE-versus-RTZ scaling counterexample. Exact end-to-end fixture pixels,
 including fractional-density radar strokes, have been checked on the RX 9070
 in both GPU modes; other GPUs and complete live-scene parity remain unverified.
 Self-crossing polylines retain per-segment GPU order rather than the reference's
-whole-core/whole-feather strip order; the backend fixture reports overlap blend
-differences separately instead of asserting general crossing parity.
+whole-core/whole-feather strip order. The backend fixture asserts exact parity
+for its authored self-crossing shape; general crossing parity remains unproven.
 Successful GPU screen-2D
 submissions are counted
 in `cc::geometry::Statistics::screen_2d` and never in `cpu_census_`. If the GPU

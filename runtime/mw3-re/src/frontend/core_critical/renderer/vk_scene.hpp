@@ -5323,8 +5323,26 @@ private:
   }
 
 public:
+  static bool screen_2d_rounding_supported(const VkPhysicalDeviceFloatControlsProperties &p) {
+    // The module requests RTE only for FP32. Conservatively require independent
+    // FP32 control; never impose unqueried modes on other widths under NONE.
+    return p.shaderRoundingModeRTEFloat32 &&
+           (p.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ||
+            p.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL);
+  }
+  void set_screen_2d_rounding_unsupported_for_test(bool independence) {
+    if (independence)
+      screen_2d_float_controls_.roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+    else
+      screen_2d_float_controls_.shaderRoundingModeRTEFloat32 = VK_FALSE;
+  }
+  const char *screen_2d_unavailable_reason() const noexcept {
+    if (!screen_2d_rounding_supported(screen_2d_float_controls_))
+      return "float32-rte-unsupported";
+    return screen2dVert ? nullptr : "pipeline-unavailable";
+  }
   bool screen_2d_available() const noexcept {
-    return !device || screen2dVert != VK_NULL_HANDLE;
+    return screen_2d_unavailable_reason() == nullptr;
   }
   std::uint64_t screen_2d_draws{};
   std::uint64_t sun_world_draws{}, sun_model_draws{}, sun_tl_draws{},
@@ -5500,6 +5518,7 @@ private:
   VkDescriptorPool descriptorPool{};
   VkPipelineLayout pipelineLayout{}, modelLayout{};
   VkShaderModule vert{}, frag{}, softFrag{}, modelVert{}, worldVert{}, screen2dVert{};
+  VkPhysicalDeviceFloatControlsProperties screen_2d_float_controls_{};
   Buffer screen2dBuffer{};
   VkCommandPool commandPool{};
   VkCommandBuffer cmd{};
@@ -7388,6 +7407,22 @@ private:
           deviceExtensions.push_back(trace_calibrated_ext);
       }
       for (const auto &p : props) {
+        // The instance is Vulkan 1.1: enable the extension explicitly even on
+        // devices exposing its promoted Vulkan 1.2 properties. No feature bit
+        // exists to enable: the property gates module creation and admission.
+        if (!std::strcmp(p.extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME)) {
+          const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+              get(instance, "vkGetPhysicalDeviceProperties2"));
+          if (properties2) {
+            screen_2d_float_controls_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+            VkPhysicalDeviceProperties2 properties{};
+            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties.pNext = &screen_2d_float_controls_;
+            properties2(gpu, &properties);
+            if (screen_2d_rounding_supported(screen_2d_float_controls_))
+              deviceExtensions.push_back(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+          }
+        }
         if (memory_properties2_ && !std::strcmp(p.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
           memory_budget_supported_ = true;
           deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -7756,7 +7791,8 @@ private:
       return m;
     };
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
-    screen2dVert = module(screen_2d_vert_spv, sizeof(screen_2d_vert_spv));
+    if (screen_2d_rounding_supported(screen_2d_float_controls_))
+      screen2dVert = module(screen_2d_vert_spv, sizeof(screen_2d_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
     softFrag = module(soft_scene_frag_spv, sizeof(soft_scene_frag_spv));
     if (gpu_models()) {

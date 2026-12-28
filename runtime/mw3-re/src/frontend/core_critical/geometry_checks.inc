@@ -1357,30 +1357,75 @@ std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window
 }
 
 // Inspect the exact module embedded in the renderer, not shader source spelling.
-void check_screen_2d_arithmetic_contract(
-    const uint32_t *words = screen_2d_vert_spv,
-    size_t word_count = sizeof(screen_2d_vert_spv) / sizeof(screen_2d_vert_spv[0])) {
+void check_screen_2d_spirv_contract(const uint32_t *words, size_t word_count) {
     require(word_count >= 5 && words[0] == 0x07230203, "Invalid screen-2D SPIR-V header");
     std::unordered_map<uint32_t, std::string> names;
     std::unordered_map<uint32_t, std::vector<uint32_t>> inputs, stores;
     std::unordered_map<uint32_t, uint32_t> operations;
     std::unordered_set<uint32_t> no_contraction;
+    std::unordered_set<uint32_t> vertex_entries, rte32_entries;
+    bool rte_capability = false, float_controls_extension = false;
     unsigned integer_products = 0;
     for (size_t i = 5; i < word_count;) {
         const uint32_t length = words[i] >> 16, op = words[i] & 65535;
-        require(length > 0 && i + length <= word_count, "Malformed screen-2D SPIR-V");
-        if (op == 5) // OpName (glslang retains names in these embedded modules).
-            names[words[i + 1]] = reinterpret_cast<const char *>(&words[i + 2]);
-        if (op == 71 && words[i + 2] == 42) // OpDecorate NoContraction
-            no_contraction.insert(words[i + 1]);
-        if (op == 12) // GLSL.std.450 Fma is opcode 50; no other ext set in this shader.
+        require(length > 0 && length <= word_count - i, "Malformed screen-2D SPIR-V");
+        // Guard every operand before reading it, including variable-length strings.
+        const auto operands = [&](unsigned minimum) {
+            require(length >= minimum, "Truncated screen-2D SPIR-V operands");
+        };
+        const auto string_operand = [&](unsigned offset) {
+            operands(offset + 1);
+            const char *begin = reinterpret_cast<const char *>(words + i + offset);
+            const char *end = static_cast<const char *>(
+                std::memchr(begin, 0, (length - offset) * sizeof(uint32_t)));
+            require(end != nullptr, "Unterminated screen-2D SPIR-V string");
+            return std::string(begin, end);
+        };
+        if (op == 5) { // OpName (glslang retains names in these embedded modules).
+            operands(3);
+            names[words[i + 1]] = string_operand(2);
+        }
+        if (op == 10) // OpExtension
+            float_controls_extension |= string_operand(1) == "SPV_KHR_float_controls";
+        if (op == 11) // OpExtInstImport
+            (void)string_operand(2);
+        if (op == 15) { // OpEntryPoint
+            (void)string_operand(3);
+            if (words[i + 1] == 0) // Vertex execution model
+                vertex_entries.insert(words[i + 2]);
+        }
+        if (op == 16) { // OpExecutionMode RoundingModeRTE, width 32
+            operands(3);
+            if (words[i + 2] == 4462) {
+                require(length == 4, "Malformed screen-2D RoundingModeRTE");
+                if (words[i + 3] == 32)
+                    rte32_entries.insert(words[i + 1]);
+            }
+        }
+        if (op == 17) { // OpCapability
+            operands(2);
+            rte_capability |= words[i + 1] == 4467;
+        }
+        if (op == 71) { // OpDecorate NoContraction
+            operands(3);
+            if (words[i + 2] == 42)
+                no_contraction.insert(words[i + 1]);
+        }
+        if (op == 12) { // GLSL.std.450 Fma is opcode 50; no other ext set in this shader.
+            operands(5);
             require(words[i + 4] != 50, "Screen-2D SPIR-V must not depend on Fma");
-        if (op == 151) // OpUMulExtended: exact 24 x 24 -> 48-bit product.
+        }
+        if (op == 151) { // OpUMulExtended: exact 24 x 24 -> 48-bit product.
+            operands(5);
             ++integer_products;
-        if (op == 62)
+        }
+        if (op == 62) {
+            operands(3);
             stores[words[i + 1]].push_back(words[i + 2]);
+        }
         if (op == 61 || op == 79 || op == 80 || op == 81 || op == 127 ||
-            op == 129 || op == 131 || op == 133 || op == 136) {
+            op == 129 || op == 131 || op == 133 || op == 136 || (op >= 142 && op <= 148)) {
+            operands(op == 79 ? 6 : (op == 61 || op == 80 || op == 127 ? 4 : 5));
             operations[words[i + 2]] = op;
             // CompositeExtract's indices are literals, not IDs.
             const size_t end = op == 81 ? i + 4 : (op == 79 ? i + 5 : i + length);
@@ -1388,6 +1433,10 @@ void check_screen_2d_arithmetic_contract(
         }
         i += length;
     }
+    require(rte_capability && float_controls_extension && !vertex_entries.empty() &&
+                std::all_of(vertex_entries.begin(), vertex_entries.end(),
+                            [&](auto entry) { return rte32_entries.count(entry) != 0; }),
+            "Screen-2D SPIR-V requires RoundingModeRTE 32 on every vertex entry point");
     require(integer_products > 0, "Screen-2D division lost its exact integer product");
     std::unordered_set<uint32_t> visited;
     unsigned checked = 0, roots = 0;
@@ -1395,7 +1444,8 @@ void check_screen_2d_arithmetic_contract(
         if (!visited.insert(id).second)
             return;
         const auto op = operations.find(id);
-        if (op != operations.end() && (op->second == 129 || op->second == 131 || op->second == 133)) {
+        if (op != operations.end() && (op->second == 129 || op->second == 131 || op->second == 133 ||
+                                       (op->second >= 142 && op->second <= 148))) {
             require(no_contraction.count(id) != 0,
                     "Screen-2D position/clip arithmetic lost NoContraction");
             ++checked;
@@ -1416,8 +1466,41 @@ void check_screen_2d_arithmetic_contract(
         }
     }
     require(roots >= 10 && checked >= 40, "Screen-2D precision inspection missed critical arithmetic");
-    std::printf("Screen-2D SPIR-V: no Fma; %u exact integer products; %u NoContraction operations\n",
+    std::printf("Screen-2D SPIR-V: RoundingModeRTE 32; no Fma; %u exact integer products; %u NoContraction operations\n",
                 integer_products, checked);
+}
+
+void check_screen_2d_arithmetic_contract(
+    const uint32_t *words = screen_2d_vert_spv,
+    size_t word_count = sizeof(screen_2d_vert_spv) / sizeof(screen_2d_vert_spv[0])) {
+    check_screen_2d_spirv_contract(words, word_count);
+    for (uint32_t opcode : {5u, 10u, 11u, 12u, 15u, 16u, 17u, 61u, 62u, 71u,
+                            79u, 80u, 81u, 127u, 129u, 131u, 133u, 136u,
+                            142u, 143u, 144u, 145u, 146u, 147u, 148u, 151u}) {
+        const uint32_t malformed[]{0x07230203u, 0x10000u, 0, 1, 0, 0x10000u | opcode};
+        std::string failure;
+        try {
+            check_screen_2d_spirv_contract(malformed, std::size(malformed));
+        } catch (const std::runtime_error &error) {
+            failure = error.what();
+        }
+        require(failure == "Truncated screen-2D SPIR-V operands",
+                "Malformed instruction escaped screen-2D operand bounds check");
+    }
+    for (uint32_t opcode : {5u, 10u, 11u, 15u}) {
+        const unsigned offset = opcode == 10 ? 1 : (opcode == 15 ? 3 : 2);
+        std::vector<uint32_t> malformed{0x07230203u, 0x10000u, 0, 1, 0};
+        malformed.resize(5 + offset + 1, 0xffffffffu);
+        malformed[5] = ((offset + 1) << 16) | opcode;
+        std::string failure;
+        try {
+            check_screen_2d_spirv_contract(malformed.data(), malformed.size());
+        } catch (const std::runtime_error &error) {
+            failure = error.what();
+        }
+        require(failure == "Unterminated screen-2D SPIR-V string",
+                "Malformed instruction escaped screen-2D string bounds check");
+    }
 
     const auto bits = [](float value) {
         uint32_t result;
@@ -1479,6 +1562,33 @@ void check_screen_2d_arithmetic_contract(
             "Unfused division regression no longer reproduces the review case");
     require(corrected(numerator, denominator, quotient) == reference,
             "Exact quotient correction failed the permitted unfused case");
+    // Astra: (98,40)-(762,471), 853x480 canvas -> 2560x1440 output.
+    // Even exact quotient correction cannot undo an RTZ-rounded scaling product.
+    volatile float corner = 763.6527099609375f, output_width = 2560.f;
+    const double exact_product = double(corner) * double(output_width);
+    volatile float rte_product = corner * output_width;
+    const float rtz_product = std::nextafter(rte_product, 0.f);
+    const float rte_position = corrected(rte_product, 853.f, rte_product / 853.f);
+    const float rtz_position = corrected(rtz_product, 853.f, rtz_product / 853.f);
+    require(exact_product == 1954950.9375 && rte_product == 1954951.f &&
+                rtz_product == 1954950.875f && double(rtz_product) < exact_product &&
+                rte_position == 2291.853515625f && rtz_position == 2291.853271484375f &&
+                std::lround(rte_position * 256.f) == 586715 &&
+                std::lround(rtz_position * 256.f) == 586714,
+            "RTE/RTZ scaling regression no longer reproduces Astra's subpixel case");
+    unsigned power_of_two_cases = 0;
+    for (float n : {1.f, -1.f, 1.5f, -1.5f, 12.f}) {
+        for (float d : {n, -n, n * 2.f, -n * 8.f}) {
+            volatile float rounded = n / d;
+            // At a binade boundary the 2.5-ULP allowance reaches 3.75
+            // normalized candidate units: exercise the full four-step repair.
+            for (int perturbation = -7; perturbation <= 3; ++perturbation) {
+                require(bits(corrected(n, d, value(bits(rounded) + perturbation))) == bits(rounded),
+                        "Screen-2D exact power-of-two quotient correction failed");
+                ++power_of_two_cases;
+            }
+        }
+    }
     uint32_t random = 0x5981229u;
     const auto next = [&] { random = random * 1664525u + 1013904223u; return random; };
     for (unsigned i = 0; i < 50000; ++i) {
@@ -1499,7 +1609,8 @@ void check_screen_2d_arithmetic_contract(
                         "Screen-2D division zero/sign/binade regression");
         }
     }
-    std::puts("Screen-2D unfused CPU emulation: concrete case and 250,100 perturbed quotients pass");
+    std::printf("Screen-2D CPU emulation: unfused and RTE/RTZ cases; 250,100 perturbed quotients; "
+                "%u power-of-two quotients; parser bounds pass\n", power_of_two_cases);
 }
 
 void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
@@ -1737,9 +1848,12 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
                     max_delta = std::max(max_delta, unsigned(std::abs(
                         int((actual[i] >> shift) & 255) - int((reference[i] >> shift) & 255))));
             }
-            // Observe, do not silently grant general self-crossing pixel parity.
+            // Lock parity for this authored crossing, observed on the RX 9070.
+            // Different CPU whole-strip/GPU per-segment ordering still precludes
+            // a claim about every possible self-crossing polyline.
             std::printf("Self-crossing polyline %s: %u differing pixels, max channel delta %u\n",
                         mode, different, max_delta);
+            require(different == 0, "Authored self-crossing polyline lost exact pixel parity");
         }
     }
 
@@ -1772,6 +1886,8 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
                       output_height);
             require(hud.line(248, 250, 616, 119, 0x07e0, nullptr, 0),
                     "Concrete unfused-FMA stroke was rejected");
+            require(hud.line(98, 40, 762, 471, 0x001f, nullptr, 0),
+                    "Concrete RTE-required stroke was rejected");
             require(hud.line(43, 103, 95, 84, 0xf800, nullptr, 0),
                     "Fractionally scaled radar stroke was rejected");
             require(hud.finish(), "Fractionally scaled radar HUD finish failed");
@@ -2019,6 +2135,49 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
                     stats.cpu_census.at(Reason::screen_2d_hud_panel).draws == 2 &&
                     stats.sharp_cpu_canvas_draws == 2,
                 "Real-backend GPU screen-2D statistics, batching or sharp separation mismatch");
+    }
+
+    // Exercise the same queried-property predicate that gates shader creation.
+    // Both absent RTE and incompatible independence must refuse compact draws.
+    for (bool independence : {false, true}) {
+        for (const char *mode : {"partial", "gpu"}) {
+            sdlfe::CoreCriticalAssets opts;
+            opts.geometry = mode;
+            auto renderer = make_check_renderer(window, backend, {}, opts);
+            renderer->set_viewport(0, 0, width, height);
+            renderer->begin_scene();
+            renderer->clear(true, 0, 0, 0);
+            cc_mw3_re::testing::set_screen_2d_rounding_unsupported_for_test(*renderer, independence);
+            zvid::set_render3d(renderer.get());
+            zvid::reset_producer_transport();
+            zvid::reset_tint_quad();
+            zvid::set_tint_depth(0.99f);
+            zvid::device_state() = {};
+            zvid::device_state().primitive = 6;
+            zvid::draw_state() = {};
+            const int32_t tint_rect[4]{0, 0, width, height};
+            zvid::set_tint_quad(0x07e0u, tint_rect, 0.5);
+            std::string refusal;
+            try {
+                zvid::draw_tint_quad();
+            } catch (const std::runtime_error &error) {
+                refusal = error.what();
+            }
+            const auto stats = renderer->geometry_statistics();
+            if (std::string_view(mode) == "partial") {
+                require(refusal.empty() && stats.screen_2d.fallbacks == 1 &&
+                            stats.screen_2d.total_primitives == 0 &&
+                            stats.cpu_census.at(Reason::tint_quad).draws == 1,
+                        "Unsupported FP32 RTE did not take a counted partial CPU fallback");
+            } else {
+                require(refusal.find("float32-rte-unsupported") != std::string::npos &&
+                            refusal.find("tint-quad") != std::string::npos &&
+                            stats.screen_2d.total_primitives == 0,
+                        "Unsupported FP32 RTE did not fail strict GPU with an explicit reason");
+            }
+            renderer->end_scene();
+            zvid::set_render3d(nullptr);
+        }
     }
 
     // Real-backend capacity (buffer-full) and pipeline-unavailable hooks in partial vs strict gpu.

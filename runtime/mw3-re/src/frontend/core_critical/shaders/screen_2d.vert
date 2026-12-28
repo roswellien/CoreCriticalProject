@@ -1,4 +1,8 @@
 #version 450
+#extension GL_EXT_spirv_intrinsics : require
+// SPV_KHR_float_controls: NoContraction alone does not select CPU FP32 rounding.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
+                     capabilities = [4467], 4462, 32); // RoundingModeRTE
 // Compact GPU-expanded screen-2D primitive vertex shader (#598).
 // Per-instance 64-byte Screen2DRecord attributes expand into triangles via
 // gl_VertexIndex and reuse d3d_scene.frag / soft_scene_frag without CPU TL lists.
@@ -50,6 +54,10 @@ uvec2 subtractWide(uvec2 a, uvec2 b) {
 // At most four unit corrections recover floor(N/D), including binade crossings.
 // The integer remainder selects nearest/even, including exact halfway cases.
 // All integer operations are core shader operations; no Float64/Int64 feature.
+// Precondition: finite normal operands (or zero numerator), nonzero divisor,
+// normal finite seed/result with result exponent in [1,254], |divisor| <= 2^126.
+// Admitted stroke coordinates, clip distances and viewport extents meet this;
+// their nonzero arithmetic stays normal, so denorm preservation is unnecessary.
 float referenceDivide(float numerator, float denominator) {
     uint n = floatBitsToUint(numerator);
     uint d = floatBitsToUint(denominator);
