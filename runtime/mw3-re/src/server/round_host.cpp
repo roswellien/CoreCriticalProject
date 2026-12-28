@@ -180,6 +180,20 @@ HostResult RoundHost::cancel_round(uint64_t generation) {
   return map_match_result(match_result);
 }
 
+HostResult RoundHost::finish_round(uint64_t generation, uint32_t winner_pilot_id) {
+  const bool is_draw = winner_pilot_id == 0;
+  return map_match_result(is_draw ? match_.finish_draw(generation)
+                                  : match_.finish_with_winner(generation, winner_pilot_id));
+}
+
+HostResult RoundHost::return_to_lobby(uint64_t generation) {
+  const Result match_result = match_.return_to_lobby(generation);
+  if (match_result == Result::kOk) {
+    clear_host_round_state();
+  }
+  return map_match_result(match_result);
+}
+
 void RoundHost::reset_host() {
   match_.reset_host();
   clear_host_round_state();

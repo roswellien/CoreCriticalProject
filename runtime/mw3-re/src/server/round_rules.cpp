@@ -1,0 +1,63 @@
+#include "server/round_rules.h"
+
+#include <algorithm>
+
+namespace mw3server {
+
+RoundRules::RoundRules(const znet::DedicatedRules& rules) : rules_(rules) {
+  constexpr uint32_t kStepsPerMinute = 60 * znet::kDedicatedStepsPerSecond;
+  if (rules.minutes != znet::kDedicatedNoLimit) board_.steps_left = rules.minutes * kStepsPerMinute;
+}
+
+void RoundRules::finish_step(const std::array<uint8_t, znet::kDedicatedPlaces>& destroyed_by) {
+  const bool has_end = board_.steps_left != znet::kNoEndInSight;
+  if (has_end && board_.steps_left > 0) --board_.steps_left;
+  if (board_.steps_left < kStepsAfterLimit) reach(znet::DedicatedLimit::kTime);
+
+  // Kills still count after a limit, as in the original. Two mechs can destroy each
+  // other in the same step; then both kills count.
+  for (size_t i = 0; i < places_.size(); ++i) {
+    Place& place = places_[i];
+    if (destroyed_by[i] == znet::kNoPlace) continue;
+    if (!place.is_destroyed) {
+      place.is_destroyed = true;
+      place.steps_destroyed = 0;
+      count_kill(i, destroyed_by[i]);
+    } else {
+      ++place.steps_destroyed;
+    }
+  }
+}
+
+// net_score_kill() for a game without teams.
+void RoundRules::count_kill(size_t victim, size_t killer) {
+  znet::DedicatedScore& score = board_.scores[killer];
+  if (victim == killer) {
+    ++score.suicides;
+    return;
+  }
+  ++score.kills;
+  const bool has_limit = rules_.kill_limit != znet::kDedicatedNoLimit;
+  if (has_limit && score.total() >= rules_.kill_limit) reach(znet::DedicatedLimit::kKills);
+}
+
+// The first limit counts.
+void RoundRules::reach(znet::DedicatedLimit limit) {
+  if (board_.limit_reached != znet::DedicatedLimit::kNone) return;
+  board_.limit_reached = limit;
+  board_.steps_left = std::min(board_.steps_left, kStepsAfterLimit);
+}
+
+bool RoundRules::may_respawn(size_t place) const {
+  return rules_.has_respawn && places_[place].is_destroyed &&
+         places_[place].steps_destroyed >= kStepsUntilRespawn;
+}
+
+void RoundRules::note_respawn(size_t place) {
+  places_[place].is_destroyed = false;
+  ++places_[place].respawns;
+}
+
+void RoundRules::forget_score(size_t place) { board_.scores[place] = {}; }
+
+}  // namespace mw3server

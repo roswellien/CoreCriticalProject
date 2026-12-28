@@ -17,6 +17,7 @@
 #include "mech3/mech_control.h"
 #include "mech3/mech_parts.h"
 #include "mech3/weapon.h"
+#include "server/round_rules.h"
 #include "server/round_world.h"
 
 namespace mech3 {
@@ -201,6 +202,30 @@ TEST(round_duel_ends_with_a_wreck_that_stays) {
   const float dx = later.mechs[1].position[0] - at_death.mechs[1].position[0];
   const float dz = later.mechs[1].position[2] - at_death.mechs[1].position[2];
   EXPECT(std::hypot(dx, dz) < 10.0f);
+}
+
+// The original makes a destroyed player's mech anew in its old memory. This does it
+// many times in a round that goes on, with shots in the air.
+TEST(round_duel_mechs_come_back_again_and_again) {
+  if (!have_game()) return;
+  Duel duel("duel_respawn");
+  if (!duel.is_ready()) return;
+  duel.stays_cool = true;
+  duel.select_all_for_group_fire();
+  constexpr int kLives = 300;
+  for (int life = 0; life < kLives; ++life) {
+    const size_t place = life % 3 == 0 ? 0 : 1;
+    Mech* mech = duel.world.pilots()[place].mech;
+    duel.put_target_at(kDuelDistance);
+    duel.fire(20);
+    mech->torso->destroy(0, 1);
+    duel.run(mw3server::RoundRules::kStepsUntilRespawn);
+    EXPECT(duel.world.state().mechs[place].destroyed_by != znet::kNoPlace);
+    EXPECT(duel.world.respawn(place));
+    duel.step();
+    const znet::DedicatedMechState state = duel.world.state().mechs[place];
+    EXPECT(state.destroyed_by == znet::kNoPlace && is_untouched(state));
+  }
 }
 
 TEST(round_duel_counts_shots_and_uses_up_ammunition) {

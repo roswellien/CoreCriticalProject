@@ -42,6 +42,8 @@ bool read_stock_spawn_point(const char* name, float pos[3], float* yaw);
 bool verify_stock_mech_config0(int32_t roster);
 SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spawn_pos[3],
                               float spawn_yaw);
+bool respawn_local_mech(mech3::Mech* mech, mech3::Mech* opponent, const char* name, int32_t slot,
+                        float* spawn_yaw);
 void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted);
 znet::DedicatedMechState read_mech_state(const mech3::Mech& mech);
 bool verify_no_local_player_mech();
@@ -199,6 +201,15 @@ bool positions_distinct(const float a[3], const float b[3]) {
   const float dz = a[2] - b[2];
   return (dx * dx + dy * dy + dz * dz) > 1e-4f;
 }
+
+// Free-for-all team/enemy masks so the two mechs are independent opponents.
+bool make_opponent_of_all(mech3::Mech* mech, uint32_t place) {
+  const uint32_t team_bit = 1u << place;
+  return mech3::mech_set_mask(mech, 0xc0, team_bit) && mech3::mech_set_mask(mech, 0xc4, team_bit) &&
+         mech3::mech_set_mask(mech, 0xc8, ~team_bit);
+}
+
+std::string name_of_mech(uint32_t pilot_id) { return "pilot_" + std::to_string(pilot_id); }
 
 bool valid_roster(const std::vector<uint32_t>& pilot_ids) {
   return pilot_ids.size() == 2 && pilot_ids[0] != 0 && pilot_ids[1] != 0 &&
@@ -396,7 +407,7 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   }
 
   for (int i = 0; i < 2; ++i) {
-    const std::string mech_name = "pilot_" + std::to_string(config.pilot_ids[i]);
+    const std::string mech_name = name_of_mech(config.pilot_ids[i]);
     const detail::SpawnOutcome spawned =
         detail::spawn_local_mech(config.mech_roster, mech_name.c_str(), spawn_pos[i], spawn_yaw[i]);
     if (spawned.controls != nullptr) {
@@ -406,11 +417,7 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
       return fail(WorldResult::kMechSpawnFailed, "failed to spawn local colliding mech");
     }
 
-    // Free-for-all team/enemy masks so the two mechs are independent opponents.
-    const uint32_t team_bit = 1u << static_cast<uint32_t>(i);
-    if (!mech3::mech_set_mask(spawned.mech, 0xc0, team_bit) ||
-        !mech3::mech_set_mask(spawned.mech, 0xc4, team_bit) ||
-        !mech3::mech_set_mask(spawned.mech, 0xc8, ~team_bit)) {
+    if (!make_opponent_of_all(spawned.mech, static_cast<uint32_t>(i))) {
       return fail(WorldResult::kInvariantViolation, "failed to assign FFA opponent masks");
     }
 
@@ -585,6 +592,20 @@ void RoundWorld::set_pilot(size_t place, uint32_t pilot_id) {
   if (!is_loaded() || place >= impl_->pilots.size()) return;
   impl_->pilots[place].pilot_id = pilot_id;
   detail::forget_pilot_presses(place);
+}
+
+bool RoundWorld::respawn(size_t place) {
+  if (!is_loaded() || place >= impl_->pilots.size()) return false;
+  SpawnedPilot& pilot = impl_->pilots[place];
+  const SpawnedPilot& opponent = impl_->pilots[1 - place];
+  const std::string name = name_of_mech(pilot.pilot_id);
+  const bool is_made =
+      detail::respawn_local_mech(pilot.mech, opponent.mech, name.c_str(),
+                                 static_cast<int32_t>(place), &pilot.spawn_yaw) &&
+      make_opponent_of_all(pilot.mech, static_cast<uint32_t>(place)) &&
+      mech3::mech_world_position(pilot.mech, pilot.spawn_position.data());
+  detail::begin_new_life(place);
+  return is_made;
 }
 
 const std::vector<znet::DedicatedCrater>& RoundWorld::craters() const {

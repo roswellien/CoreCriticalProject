@@ -259,7 +259,7 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  mw3server::WorldLoop loop(&world, stdin_fd, reply_fd.get());
+  mw3server::WorldLoop loop(&world, request.rules, stdin_fd, reply_fd.get());
   if (!loop.make_pipes_nonblocking()) {
     std::fprintf(stderr, "mw3world: failed to prepare the pipes\n");
     return 1;

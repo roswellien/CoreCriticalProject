@@ -58,8 +58,9 @@ bool make_nonblocking(int fd) {
 
 }  // namespace
 
-WorldLoop::WorldLoop(RoundWorld* world, int orders_fd, int states_fd)
-    : world_(world), orders_fd_(orders_fd), states_fd_(states_fd) {}
+WorldLoop::WorldLoop(RoundWorld* world, const znet::DedicatedRules& rules, int orders_fd,
+                     int states_fd)
+    : world_(world), orders_fd_(orders_fd), states_fd_(states_fd), rules_(rules) {}
 
 bool WorldLoop::run(const volatile std::sig_atomic_t* stop_requested) {
   [[maybe_unused]] const PreciseSleep precise_sleep;
@@ -70,7 +71,7 @@ bool WorldLoop::run(const volatile std::sig_atomic_t* stop_requested) {
     if (orders != PipeResult::kOk) return orders == PipeResult::kClosed;
 
     if (is_started_) {
-      step();
+      if (!step()) return false;
       const PipeResult sent = send_report();
       // Closed means that mw3server is gone. The orders pipe says so too.
       if (sent != PipeResult::kOk) return sent == PipeResult::kClosed;
@@ -117,6 +118,8 @@ bool WorldLoop::obey(const WorldOrder& order) {
       is_started_ = true;
       return true;
     case WorldOrderKind::kPilot:
+      // A pilot that returns keeps its score, a new one starts without any.
+      if (world_->pilots()[order.place].pilot_id != order.number) rules_.forget_score(order.place);
       world_->set_pilot(order.place, order.number);
       queues_[order.place].reset();
       return true;
@@ -127,10 +130,22 @@ bool WorldLoop::obey(const WorldOrder& order) {
   return false;
 }
 
-void WorldLoop::step() {
+bool WorldLoop::step() {
   std::array<znet::DedicatedControls, znet::kDedicatedPlaces> controls;
   for (size_t i = 0; i < controls.size(); ++i) controls[i] = queues_[i].take_step();
   world_->step(controls);
+
+  const znet::DedicatedWorldState state = world_->state();
+  std::array<uint8_t, znet::kDedicatedPlaces> destroyed_by = {};
+  for (size_t i = 0; i < destroyed_by.size(); ++i) destroyed_by[i] = state.mechs[i].destroyed_by;
+  rules_.finish_step(destroyed_by);
+  for (size_t i = 0; i < queues_.size(); ++i) {
+    // Without a pilot the mech would only stand there to be destroyed again.
+    if (!queues_[i].is_hearing_pilot() || !rules_.may_respawn(i)) continue;
+    if (!world_->respawn(i)) return false;
+    rules_.note_respawn(i);
+  }
+  return true;
 }
 
 // If mw3server is not reading, the reports that do not fit are left out: only
@@ -144,7 +159,9 @@ WorldLoop::PipeResult WorldLoop::send_report() {
     report.state = world_->state();
     for (size_t i = 0; i < report.state.mechs.size(); ++i) {
       report.state.mechs[i].controls_step = queues_[i].current_step();
+      report.state.mechs[i].respawns = rules_.respawns(i);
     }
+    report.state.board = rules_.board();
     const std::vector<znet::DedicatedCrater>& craters = world_->craters();
     has_crater = craters_sent_ < craters.size();
     if (has_crater) {

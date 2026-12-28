@@ -101,7 +101,8 @@ class EnetTransport : public znet::Transport {
   // To every pilot of the round. One that has not loaded yet ignores it, so it
   // must be sent again after a later result.
   void send_round_active(uint64_t generation);
-  void send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason);
+  void send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason,
+                        const znet::DedicatedFinalScores& final_scores = {});
   // The next pilot's result, false when none. A result for a round that is
   // already over is returned too; the caller must compare the generation.
   bool receive_load_result(znet::DedicatedLoadResult* out);

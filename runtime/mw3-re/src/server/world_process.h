@@ -118,7 +118,7 @@ class WorldProcess {
   // seconds, so it happens on another thread and poll() takes over its outcome.
   // Fails closed if another child is still running or inputs are invalid.
   bool start(const std::filesystem::path& game_root, uint64_t generation,
-             const std::array<uint32_t, 2>& pilot_ids);
+             const std::array<uint32_t, 2>& pilot_ids, const znet::DedicatedRules& rules = {});
 
   // Bounded nonblocking per-tick poll. Never waits or sleeps.
   WorldProcessState poll();
