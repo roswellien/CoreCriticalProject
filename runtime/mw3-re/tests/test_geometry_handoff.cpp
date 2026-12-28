@@ -2424,8 +2424,8 @@ int main() try {
                 set_panel_verts(10.f, 20.f, 110.f, 80.f, 0.5f);
                 zvid::draw_flat(0x07e0u, 128, 4, 0, 0);
             }
+            zvid::D3DTexture tex{};
             if (mode != cc::geometry::Mode::gpu) {
-                zvid::D3DTexture tex{};
                 tex.handle = 7;
                 tex.type = 4;
                 set_panel_verts(0.f, 0.f, 50.f, 50.f, 0.25f);

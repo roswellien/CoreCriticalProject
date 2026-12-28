@@ -8232,7 +8232,7 @@ int main(int argc, char **argv) {
   bool temporal_inputs_check = false;
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
-  bool geometry_check = false, ultrawide_check = false;
+  bool geometry_check = false, screen_2d_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
        menu_ripple_check = false, lens_flare_check = false, native_sky_check = false;
@@ -8257,6 +8257,8 @@ int main(int argc, char **argv) {
       prepared_check = true;
     else if (option == "--geometry")
       geometry_check = true;
+    else if (option == "--screen-2d")
+      screen_2d_check = true;
     else if (option == "--scene-bindings")
       scene_bindings_check = true;
     else if (option == "--producer-view")
@@ -8420,6 +8422,8 @@ int main(int argc, char **argv) {
     }
     else if (ultrawide_check)
       check_ultrawide(window, backend);
+    else if (screen_2d_check)
+      check_gpu_screen_2d(window, backend);
     else if (geometry_check) {
       check_terrain_tile_indices();
       check_radial_world_visibility();

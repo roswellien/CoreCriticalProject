@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <string>
@@ -76,6 +77,7 @@ class GpuHud final : public zrndr::DrawObserver {
   static constexpr uint64_t kMaxFrameResolvedRegions = 4096;
   static constexpr uint64_t kMaxFrameStrokeVertices = 65536;
   static constexpr uint64_t kMaxFrameStrokeCommands = 16384;
+  static constexpr int kMaxCircleSegments = 16384;
   static constexpr size_t kDefaultMaxCachedResources = kMaxFrameResolvedRegions + 512;
   static constexpr uint64_t kDefaultMaxCachedResourceBytes = 256ULL * 1024 * 1024;
   static constexpr size_t kMaxReasonKeys = 32;
@@ -297,9 +299,31 @@ class GpuHud final : public zrndr::DrawObserver {
     uint64_t expanded_vertices{};
     uint64_t vertex_budget{};
     uint64_t command_budget{};
+    uint64_t command_count{};
+    bool measure_only{};
   };
+  struct CircleSample { float cos_a, sin_a; };
+  struct StrokeScratch {
+    std::vector<float> dir_x, dir_y, miter_x, miter_y;
+    std::vector<StrokeVertex> core_pos, core_neg, outer_pos, outer_neg, strip;
+    std::vector<CircleSample> samples;
+  };
+  void prepare_stroke_scratch();
+  static bool clip_stroke_strip(const StrokeVertex *strip, size_t strip_count,
+                                const StrokeClip &clip, uint32_t argb, StrokeBatch &batch);
   static bool clip_stroke_strip(const std::vector<StrokeVertex> &strip, const StrokeClip &clip,
-                                uint32_t argb, StrokeBatch &batch);
+                                uint32_t argb, StrokeBatch &batch) {
+    return clip_stroke_strip(strip.data(), strip.size(), clip, argb, batch);
+  }
+  template <size_t Count>
+  static bool clip_stroke_strip(const StrokeVertex (&strip)[Count], const StrokeClip &clip,
+                                uint32_t argb, StrokeBatch &batch) {
+    return clip_stroke_strip(strip, Count, clip, argb, batch);
+  }
+  static bool clip_stroke_strip(std::initializer_list<StrokeVertex> strip, const StrokeClip &clip,
+                                uint32_t argb, StrokeBatch &batch) {
+    return clip_stroke_strip(strip.begin(), strip.size(), clip, argb, batch);
+  }
   StrokeBatch make_stroke_batch() const;
   void commit_stroke_batch(const StrokeBatch &batch);
   bool position(const uint16_t* pointer, int& x, int& y) const;
@@ -332,6 +356,7 @@ class GpuHud final : public zrndr::DrawObserver {
   std::vector<platform::TLVertex> vertices_;
   std::vector<cc::geometry::Screen2DRecord> screen_2d_records_;
   std::vector<Command> commands_;
+  StrokeScratch stroke_scratch_;
   std::vector<MenuRippleCommand> menu_ripples_;
   const uint16_t* target_{};
   int width_{}, height_{}, pitch_{};

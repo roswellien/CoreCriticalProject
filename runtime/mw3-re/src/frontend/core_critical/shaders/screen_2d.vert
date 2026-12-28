@@ -34,43 +34,8 @@ const uint kKindStrokeCircle = 3u;
 const uint kStrokeStartCap = 256u;
 const uint kStrokeEndCap = 512u;
 const uint kStrokeClosed = 1024u;
-const float kHalfPi = 1.57079632679489661923;
-
 vec4 unpackColor(uint c) {
     return vec4((c >> 16u) & 255u, (c >> 8u) & 255u, c & 255u, c >> 24u) / 255.0;
-}
-
-// Octant-reduced polynomial sin/cos on [0, pi/4] matching CPU double-precision
-// std::cos/std::sin rounded to float (< 0.25 ULP) and exact at cardinal angles.
-vec2 circleDir(uint seg, uint segments) {
-    uint quarter = segments >> 2u;
-    uint quadrant = seg / quarter;
-    uint k = seg - quadrant * quarter;
-    bool swapOctant = (k * 2u) > quarter;
-    uint octK = swapOctant ? (quarter - k) : k;
-    precise float x = kHalfPi * (float(octK) / float(quarter));
-    precise float x2 = x * x;
-    precise float s = x + x * x2 * (-0.1666666716337204 +
-        x2 * (0.008333333767950535 +
-        x2 * (-0.00019841270113829523 +
-        x2 * 0.0000027557314297155244)));
-    precise float c = 1.0 + x2 * (-0.5 +
-        x2 * (0.0416666679084301 +
-        x2 * (-0.0013888889225199819 +
-        x2 * 0.000024801587642286904)));
-    if (octK == 0u) {
-        s = 0.0;
-        c = 1.0;
-    }
-    float cosQ = swapOctant ? s : c;
-    float sinQ = swapOctant ? c : s;
-    if (quadrant == 0u)
-        return vec2(cosQ, sinQ);
-    if (quadrant == 1u)
-        return vec2(-sinQ, cosQ);
-    if (quadrant == 2u)
-        return vec2(-cosQ, -sinQ);
-    return vec2(sinQ, -cosQ);
 }
 
 // Emits one corner of a strip quad (p0, p1, p2, p3) as triangles (0,1,2) and (2,1,3).
@@ -146,16 +111,15 @@ void primitiveVertex(uint vid, out vec2 xy, out float z, out float rhw,
     } else if (kind == kKindStrokeSegment) {
         vec2 p0 = data0.xy;
         vec2 p1 = data0.zw;
-        precise float dx = p1.x - p0.x;
-        precise float dy = p1.y - p0.y;
-        precise float len = sqrt(dx * dx + dy * dy);
-        precise float dirX = len > 0.0 ? (dx / len) : 1.0;
-        precise float dirY = len > 0.0 ? (dy / len) : 0.0;
+        // CPU normalization is part of the reference's float contract. Vulkan
+        // sqrt/division precision is not sufficient to reconstruct these values.
+        float dirX = data2.y;
+        float dirY = data2.z;
+        float len = data2.w;
         bool startCap = (data3.z & kStrokeStartCap) != 0u;
         bool endCap = (data3.z & kStrokeEndCap) != 0u;
         bool isClosed = (data3.z & kStrokeClosed) != 0u;
         float feather = data2.x;
-        vec2 scaleXY = vec2(1.0);
 
         precise vec2 corePos0;
         precise vec2 coreNeg0;
@@ -175,55 +139,55 @@ void primitiveVertex(uint vid, out vec2 xy, out float z, out float rhw,
             precise float halfOuter = 0.5 + feather;
             precise float negHalfOuter = -0.5 - feather;
             precise float outerEnd = coreLen + feather;
-            corePos0 = vec2(startX - dirY * 0.5, startY + dirX * 0.5) * scaleXY;
-            coreNeg0 = vec2(startX + dirY * 0.5, startY - dirX * 0.5) * scaleXY;
+            corePos0 = vec2(startX - dirY * 0.5, startY + dirX * 0.5);
+            coreNeg0 = vec2(startX + dirY * 0.5, startY - dirX * 0.5);
             corePos1 = vec2((startX + dirX * coreLen) - dirY * 0.5,
-                            (startY + dirY * coreLen) + dirX * 0.5) * scaleXY;
+                            (startY + dirY * coreLen) + dirX * 0.5);
             coreNeg1 = vec2((startX + dirX * coreLen) + dirY * 0.5,
-                            (startY + dirY * coreLen) - dirX * 0.5) * scaleXY;
+                            (startY + dirY * coreLen) - dirX * 0.5);
             outerPos0 = vec2((startX + dirX * (-feather)) - dirY * halfOuter,
-                             (startY + dirY * (-feather)) + dirX * halfOuter) * scaleXY;
+                             (startY + dirY * (-feather)) + dirX * halfOuter);
             outerNeg0 = vec2((startX + dirX * (-feather)) - dirY * negHalfOuter,
-                             (startY + dirY * (-feather)) + dirX * negHalfOuter) * scaleXY;
+                             (startY + dirY * (-feather)) + dirX * negHalfOuter);
             outerPos1 = vec2((startX + dirX * outerEnd) - dirY * halfOuter,
-                             (startY + dirY * outerEnd) + dirX * halfOuter) * scaleXY;
+                             (startY + dirY * outerEnd) + dirX * halfOuter);
             outerNeg1 = vec2((startX + dirX * outerEnd) - dirY * negHalfOuter,
-                             (startY + dirY * outerEnd) + dirX * negHalfOuter) * scaleXY;
+                             (startY + dirY * outerEnd) + dirX * negHalfOuter);
         } else {
             precise float halfOuter = 0.5 + feather;
             precise float nx = -dirY;
             precise float ny = dirX;
             if (startCap) {
                 corePos0 = vec2((p0.x - dirX * 0.5) + nx * 0.5,
-                                (p0.y - dirY * 0.5) + ny * 0.5) * scaleXY;
+                                (p0.y - dirY * 0.5) + ny * 0.5);
                 coreNeg0 = vec2((p0.x - dirX * 0.5) - nx * 0.5,
-                                (p0.y - dirY * 0.5) - ny * 0.5) * scaleXY;
+                                (p0.y - dirY * 0.5) - ny * 0.5);
                 outerPos0 = vec2((p0.x - dirX * halfOuter) + nx * halfOuter,
-                                 (p0.y - dirY * halfOuter) + ny * halfOuter) * scaleXY;
+                                 (p0.y - dirY * halfOuter) + ny * halfOuter);
                 outerNeg0 = vec2((p0.x - dirX * halfOuter) - nx * halfOuter,
-                                 (p0.y - dirY * halfOuter) - ny * halfOuter) * scaleXY;
+                                 (p0.y - dirY * halfOuter) - ny * halfOuter);
             } else {
                 vec2 m0 = data1.xy;
-                corePos0 = vec2(p0.x + m0.x * 0.5, p0.y + m0.y * 0.5) * scaleXY;
-                coreNeg0 = vec2(p0.x - m0.x * 0.5, p0.y - m0.y * 0.5) * scaleXY;
-                outerPos0 = vec2(p0.x + m0.x * halfOuter, p0.y + m0.y * halfOuter) * scaleXY;
-                outerNeg0 = vec2(p0.x - m0.x * halfOuter, p0.y - m0.y * halfOuter) * scaleXY;
+                corePos0 = vec2(p0.x + m0.x * 0.5, p0.y + m0.y * 0.5);
+                coreNeg0 = vec2(p0.x - m0.x * 0.5, p0.y - m0.y * 0.5);
+                outerPos0 = vec2(p0.x + m0.x * halfOuter, p0.y + m0.y * halfOuter);
+                outerNeg0 = vec2(p0.x - m0.x * halfOuter, p0.y - m0.y * halfOuter);
             }
             if (endCap) {
                 corePos1 = vec2((p1.x + dirX * 0.5) + nx * 0.5,
-                                (p1.y + dirY * 0.5) + ny * 0.5) * scaleXY;
+                                (p1.y + dirY * 0.5) + ny * 0.5);
                 coreNeg1 = vec2((p1.x + dirX * 0.5) - nx * 0.5,
-                                (p1.y + dirY * 0.5) - ny * 0.5) * scaleXY;
+                                (p1.y + dirY * 0.5) - ny * 0.5);
                 outerPos1 = vec2((p1.x + dirX * halfOuter) + nx * halfOuter,
-                                 (p1.y + dirY * halfOuter) + ny * halfOuter) * scaleXY;
+                                 (p1.y + dirY * halfOuter) + ny * halfOuter);
                 outerNeg1 = vec2((p1.x + dirX * halfOuter) - nx * halfOuter,
-                                 (p1.y + dirY * halfOuter) - ny * halfOuter) * scaleXY;
+                                 (p1.y + dirY * halfOuter) - ny * halfOuter);
             } else {
                 vec2 m1 = data1.zw;
-                corePos1 = vec2(p1.x + m1.x * 0.5, p1.y + m1.y * 0.5) * scaleXY;
-                coreNeg1 = vec2(p1.x - m1.x * 0.5, p1.y - m1.y * 0.5) * scaleXY;
-                outerPos1 = vec2(p1.x + m1.x * halfOuter, p1.y + m1.y * halfOuter) * scaleXY;
-                outerNeg1 = vec2(p1.x - m1.x * halfOuter, p1.y - m1.y * halfOuter) * scaleXY;
+                corePos1 = vec2(p1.x + m1.x * 0.5, p1.y + m1.y * 0.5);
+                coreNeg1 = vec2(p1.x - m1.x * 0.5, p1.y - m1.y * 0.5);
+                outerPos1 = vec2(p1.x + m1.x * halfOuter, p1.y + m1.y * halfOuter);
+                outerNeg1 = vec2(p1.x - m1.x * halfOuter, p1.y - m1.y * halfOuter);
             }
         }
 
@@ -283,17 +247,10 @@ void primitiveVertex(uint vid, out vec2 xy, out float z, out float rhw,
         vec2 center = data0.xy;
         float radius = data0.z;
         float feather = data0.w;
-        vec2 scaleXY = vec2(1.0);
-        uint segments = max(data3.w, 4u);
-        // Ring-major order matches GpuHud::circle (all core, then inner feather, then outer).
-        uint vertsPerRing = segments * 6u;
-        uint ring = vid / vertsPerRing;
-        uint inRing = vid - ring * vertsPerRing;
-        uint seg = inRing / 6u;
-        uint corner = inRing - seg * 6u;
-        uint nextSeg = (seg + 1u == segments) ? 0u : (seg + 1u);
-        vec2 d0 = circleDir(seg, segments);
-        vec2 d1 = circleDir(nextSeg, segments);
+        uint ring = uint(data2.x);
+        uint corner = vid % 6u;
+        vec2 d0 = data1.xy;
+        vec2 d1 = data1.zw;
 
         precise float inner = radius - 0.5;
         precise float outer = radius + 0.5;
@@ -312,10 +269,10 @@ void primitiveVertex(uint vid, out vec2 xy, out float z, out float rhw,
             alphaIn = 1.0;
             alphaOut = 0.0;
         }
-        precise vec2 pIn0 = vec2(center.x + d0.x * rIn, center.y + d0.y * rIn) * scaleXY;
-        precise vec2 pOut0 = vec2(center.x + d0.x * rOut, center.y + d0.y * rOut) * scaleXY;
-        precise vec2 pIn1 = vec2(center.x + d1.x * rIn, center.y + d1.y * rIn) * scaleXY;
-        precise vec2 pOut1 = vec2(center.x + d1.x * rOut, center.y + d1.y * rOut) * scaleXY;
+        precise vec2 pIn0 = vec2(center.x + d0.x * rIn, center.y + d0.y * rIn);
+        precise vec2 pOut0 = vec2(center.x + d0.x * rOut, center.y + d0.y * rOut);
+        precise vec2 pIn1 = vec2(center.x + d1.x * rIn, center.y + d1.y * rIn);
+        precise vec2 pOut1 = vec2(center.x + d1.x * rOut, center.y + d1.y * rOut);
         float alpha = 1.0;
         vec2 outPos = vec2(0.0);
         stripQuadCorner(corner,
@@ -358,7 +315,12 @@ vec3 clippedStrokeVertex(uint vertex) {
                                                     : bound - current[axis];
             if ((previousDistance >= 0.0) != (currentDistance >= 0.0)) {
                 precise float denominator = previousDistance - currentDistance;
-                precise float fraction = denominator != 0.0 ? previousDistance / denominator : 0.0;
+                precise float fraction = 0.0;
+                if (denominator != 0.0) {
+                    precise float quotient = previousDistance / denominator;
+                    precise float residual = fma(-quotient, denominator, previousDistance);
+                    fraction = fma(residual, 1.0 / denominator, quotient);
+                }
                 precise vec3 intersection = previous + (current - previous) * fraction;
                 intersection[axis] = bound;
                 scratch[outputCount++] = intersection;

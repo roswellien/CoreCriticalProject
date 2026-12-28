@@ -37,14 +37,22 @@ and `tint-quad`) route compact 64-byte `Screen2DRecord` primitives through
 `Render3D::submit_screen_2d` and expand corners and anti-aliased stroke feathers
 on the GPU in `screen_2d.vert` (reusing `d3d_scene.frag` / `soft_scene_frag`
 and shader-side stroke clipping with the reference's 8-bit intersection alpha
-rounding). Stroke viewport scaling corrects the GPU division residual to retain
+rounding). Records retain CPU-normalized directions, lengths and original
+polyline miters; circles use CPU-computed directions per arc, in ring order.
+Stroke clipping and viewport scaling correct the GPU division residual to retain
 CPU multiply-then-divide rounding at fractional canvas densities; the scaled
 radar fixture requires exact pixels in both GPU modes. Successful GPU screen-2D
 submissions are counted
 in `cc::geometry::Statistics::screen_2d` and never in `cpu_census_`. If the GPU
 2D pipeline is unavailable or the bounded per-scene primitive buffer is full,
 `partial` mode falls back to the counted CPU TL route with its named `CpuReason`,
-while strict `gpu` mode fails visibly. `legacy` and `cpu-reference` retain the
+while strict `gpu` mode fails visibly. GPU screen-2D admission requires a HUD
+scene. World-scene panels retain their reference TL atmosphere, sky/range and
+temporal ownership passes: partial mode counts their CPU fallback; strict mode
+reports `world-scene-unsupported`. This means the world-panel CPU census remains
+nonzero. The stroke budget is measured with the reference clipper without
+emitting a TL vertex stream, and fallback rebuilds the original whole strips.
+`legacy` and `cpu-reference` retain the
 original CPU TL vertex construction unchanged. Textured `state.sharp` CPU canvas
 draws remain excluded from `cpu_census_` with unchanged admission and sampling,
 and are reported separately via `sharp_cpu_canvas_draws`.

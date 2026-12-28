@@ -3159,7 +3159,8 @@ public:
       return reject_or_fallback("invalid-primitive");
     if (first_kind == cc::geometry::Screen2DKind::stroke_circle) {
       const std::uint32_t segments = records[0].segment_count;
-      if (count != 1 || segments < 16u || segments > 16384u || (segments % 4u) != 0u)
+      if (segments < 16u || segments > 16384u || (segments % 4u) != 0u ||
+          count != 3u * segments)
         return reject_or_fallback("invalid-circle-segments");
     } else {
       for (std::size_t index = 1; index < count; ++index) {
@@ -3181,6 +3182,12 @@ public:
         hud_canvas || state.sharp ||
         (state.depth_always && !authenticated_deferred_world_draw());
 
+    // World TL passes (atmosphere, sky/range replay and temporal ownership) consume
+    // TL vertices, not primitive records. Preserve their exact shading and depth
+    // contract through the counted reference route until they support expansion.
+    if (!hud)
+      return reject_or_fallback("world-scene-unsupported");
+
     ensure_extent();
     if (!scene_.draws.empty() && scene_.hud != hud) {
       flush();
@@ -3194,8 +3201,12 @@ public:
 
     const float vx = float(viewport[0]);
     const float vy = float(viewport[1]);
-    const float scale_x = float(scene_.width) / float(viewport[2]);
-    const float scale_y = float(scene_.height) / float(viewport[3]);
+    const auto scale_x = [&](float x) {
+      return (x - vx) * float(scene_.width) / float(viewport[2]);
+    };
+    const auto scale_y = [&](float y) {
+      return (y - vy) * float(scene_.height) / float(viewport[3]);
+    };
     const unsigned first_instance = unsigned(scene_.screen_2d_records.size());
     // Bounded geometric growth avoids per-draw heap reallocations while
     // respecting screen_2d_capacity_; recycle_scene retains capacity across frames.
@@ -3213,27 +3224,21 @@ public:
     for (std::size_t index = 0; index < count; ++index) {
       cc::geometry::Screen2DRecord transformed = records[index];
       if (first_kind == cc::geometry::Screen2DKind::rect) {
-        transformed.data0[0] = (transformed.data0[0] - vx) * scale_x;
-        transformed.data0[1] = (transformed.data0[1] - vy) * scale_y;
-        transformed.data0[2] = (transformed.data0[2] - vx) * scale_x;
-        transformed.data0[3] = (transformed.data0[3] - vy) * scale_y;
+        transformed.data0[0] = scale_x(transformed.data0[0]);
+        transformed.data0[1] = scale_y(transformed.data0[1]);
+        transformed.data0[2] = scale_x(transformed.data0[2]);
+        transformed.data0[3] = scale_y(transformed.data0[3]);
         if (transformed.data1[1] <= 0.f)
           transformed.data1[1] = 1.f;
       } else if (first_kind == cc::geometry::Screen2DKind::quad) {
-        transformed.data0[0] = (transformed.data0[0] - vx) * scale_x;
-        transformed.data0[1] = (transformed.data0[1] - vy) * scale_y;
-        transformed.data0[2] = (transformed.data0[2] - vx) * scale_x;
-        transformed.data0[3] = (transformed.data0[3] - vy) * scale_y;
-        transformed.data1[0] = (transformed.data1[0] - vx) * scale_x;
-        transformed.data1[1] = (transformed.data1[1] - vy) * scale_y;
-        transformed.data1[2] = (transformed.data1[2] - vx) * scale_x;
-        transformed.data1[3] = (transformed.data1[3] - vy) * scale_y;
-      } else if (first_kind == cc::geometry::Screen2DKind::stroke_segment) {
-        transformed.data2[1] = scale_x;
-        transformed.data2[2] = scale_y;
-      } else {
-        transformed.data2[1] = scale_x;
-        transformed.data2[2] = scale_y;
+        transformed.data0[0] = scale_x(transformed.data0[0]);
+        transformed.data0[1] = scale_y(transformed.data0[1]);
+        transformed.data0[2] = scale_x(transformed.data0[2]);
+        transformed.data0[3] = scale_y(transformed.data0[3]);
+        transformed.data1[0] = scale_x(transformed.data1[0]);
+        transformed.data1[1] = scale_y(transformed.data1[1]);
+        transformed.data1[2] = scale_x(transformed.data1[2]);
+        transformed.data1[3] = scale_y(transformed.data1[3]);
       }
       scene_.screen_2d_records.push_back(transformed);
     }
@@ -3243,8 +3248,6 @@ public:
     draw.texture = -1;
     draw.sampler = ((state.address_u == 3 ? 3U : 1U) << 4) |
                    ((state.address_v == 3 ? 3U : 1U) << 8) | 3U;
-    if (!hud)
-      draw.sampler |= 0x10000U;
     uint8_t source_factor = 5;
     uint8_t destination_factor = 6;
     if (state.multiply) {
@@ -3278,31 +3281,8 @@ public:
     draw.push.mode[2] = 2u;
 
     draw.scissor = producer_scissor(hud);
-    if (clip.active) {
-      const auto clip_left = static_cast<int32_t>(
-          std::lround((double(clip.left) - double(viewport[0])) *
-                      double(scene_.width) / double(viewport[2])));
-      const auto clip_top = static_cast<int32_t>(
-          std::lround((double(clip.top) - double(viewport[1])) *
-                      double(scene_.height) / double(viewport[3])));
-      const auto clip_right = static_cast<int32_t>(
-          std::lround((double(clip.right) - double(viewport[0])) *
-                      double(scene_.width) / double(viewport[2])));
-      const auto clip_bottom = static_cast<int32_t>(
-          std::lround((double(clip.bottom) - double(viewport[1])) *
-                      double(scene_.height) / double(viewport[3])));
-      const int32_t base_left = draw.scissor.offset.x;
-      const int32_t base_top = draw.scissor.offset.y;
-      const int32_t base_right = base_left + static_cast<int32_t>(draw.scissor.extent.width);
-      const int32_t base_bottom = base_top + static_cast<int32_t>(draw.scissor.extent.height);
-      const int32_t left = std::max(base_left, clip_left);
-      const int32_t top = std::max(base_top, clip_top);
-      const int32_t right = std::min(base_right, clip_right);
-      const int32_t bottom = std::min(base_bottom, clip_bottom);
-      draw.scissor = {{left, top},
-                      {uint32_t(std::max(0, right - left)),
-                       uint32_t(std::max(0, bottom - top))}};
-    }
+    // Stroke triangles are clipped and alpha-quantized in logical space by the
+    // vertex shader. An additional rounded scissor can discard half-pixel rows.
 
     draw.screen_2d = true;
     draw.screen_2d_kind = first_kind;

@@ -23,21 +23,23 @@ inline constexpr std::uint32_t kScreen2DKindMask = 0xffu;
 inline constexpr std::uint32_t kScreen2DStrokeStartCap = 1u << 8;
 inline constexpr std::uint32_t kScreen2DStrokeEndCap = 1u << 9;
 inline constexpr std::uint32_t kScreen2DStrokeClosed = 1u << 10;
+inline constexpr std::uint32_t kScreen2DCircleStart = 1u << 11;
 
 // Fixed 64-byte per-primitive record uploaded through the scene's existing
 // staging-budget and lifetime path. Holds plain values only; never pointers.
 struct Screen2DRecord {
     // rect:           data0={x0, y0, x1, y1}, data1={z, rhw, 0, 0}, data2={0, 0, 0, 0}
     // quad:           data0={x0, y0, x1, y1}, data1={x2, y2, x3, y3}, data2={z0, z1, z2, z3}
-    // stroke_segment: data0={x0, y0, x1, y1}, data1={m0x, m0y, m1x, m1y}, data2={feather, sx, sy, 0}
-    // stroke_circle:  data0={cx, cy, radius, feather}, data1={0, 0, 0, 0}, data2={0, sx, sy, 0}
+    // stroke_segment: data0={x0, y0, x1, y1}, data1={m0x, m0y, m1x, m1y},
+    //                 data2={feather, dir_x, dir_y, single_line_length}
+    // stroke_circle:  data0={cx, cy, radius, feather}, data1={cos0, sin0, cos1, sin1}, data2={ring, 0, 0, 0}
     float data0[4]{};
     float data1[4]{};
     float data2[4]{};
     std::uint32_t diffuse{};
     std::uint32_t specular{};
     std::uint32_t kind_flags{};
-    std::uint32_t segment_count{}; // stroke_circle: angular segments (multiple of 4)
+    std::uint32_t segment_count{}; // segment: remaining run; circle: segments per ring (multiple of 4)
 };
 static_assert(sizeof(Screen2DRecord) == 64, "Screen2DRecord must be 64 bytes");
 static_assert(std::is_trivially_copyable_v<Screen2DRecord>,
@@ -48,7 +50,8 @@ static_assert(std::is_trivially_copyable_v<Screen2DRecord>,
 inline constexpr std::size_t kMaxScreen2DPrimitivesPerScene = 65536;
 
 // Optional logical-pixel clip rectangle (exclusive right/bottom, matching
-// GpuHud::StrokeClip). Intersected with the producer scissor on the GPU.
+// GpuHud::StrokeClip). Clipped in logical space before projection; the producer
+// scissor remains independent.
 struct Screen2DClip {
     bool active{};
     std::int32_t left{};
@@ -91,7 +94,7 @@ inline constexpr Screen2DKind screen_2d_kind(const Screen2DRecord &record) noexc
 }
 
 inline constexpr std::uint32_t screen_2d_vertex_count(Screen2DKind kind,
-                                                      std::uint32_t segment_count = 0) noexcept {
+                                                      std::uint32_t /*segment_count*/ = 0) noexcept {
     switch (kind) {
     case Screen2DKind::rect:
     case Screen2DKind::quad:
@@ -101,7 +104,7 @@ inline constexpr std::uint32_t screen_2d_vertex_count(Screen2DKind kind,
         // five fan triangles. Unused shader slots emit degenerate triangles.
         return 150u;
     case Screen2DKind::stroke_circle:
-        return segment_count * 90u;
+        return 30u; // One arc of one ring; CPU directions are per-instance.
     }
     return 0u;
 }

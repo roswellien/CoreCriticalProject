@@ -5648,11 +5648,75 @@ void gpu_screen_2d_checks() {
                 b3.clip.right == 71 && b3.clip.bottom == 56,
             "GPU screen-2D clip-B stroke batch mismatch");
     const auto& b4 = recorder.screen_2d_batches[4];
-    require(b4.family == Reason::screen_2d_canvas_stroke && b4.records.size() == 1 &&
+    require(b4.family == Reason::screen_2d_canvas_stroke && !b4.records.empty() &&
+                b4.records.size() == b4.records[0].segment_count * 3 &&
                 cc::geometry::screen_2d_kind(b4.records[0]) == Kind::stroke_circle &&
                 b4.records[0].segment_count >= 16u &&
                 (b4.records[0].segment_count % 4u) == 0u,
             "GPU screen-2D circle batch mismatch");
+  }
+
+  // Forced fallback must retain the reference command topology and every TL byte,
+  // including rounded clipped alpha and the open strip's reverse negative edge.
+  for (int density : {1, 3}) {
+    const auto capture = [&](bool fallback) {
+      Recorder recorder;
+      recorder.mode = fallback ? cc::geometry::Mode::partial : cc::geometry::Mode::cpu_reference;
+      recorder.gpu_screen_2d = true;
+      recorder.screen_2d_fallback = fallback;
+      sdlfe::GpuHud hud(recorder, options);
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+      zrndr::layer_cover() = {};
+      hud.begin(target.data(), width, height, pitch, height * density);
+      const int32_t clip[]{6, 6, 56, 56};
+      const int32_t diagonal[]{10, 10, 24, 28, 40, 34};
+      const int32_t closed[]{12, 12, 42, 12, 42, 44, 12, 44, 12, 12};
+      require(hud.line(2, 12, 34, 42, 0x07ff, clip, 0), "Fallback clipped line rejected");
+      require(hud.line_list(diagonal, 2, clip, 0xf800), "Fallback diagonal join rejected");
+      require(hud.line_list(closed, 4, clip, 0xffff), "Fallback closed join rejected");
+      require(hud.circle(54, 32, 10, 0x07e0, clip), "Fallback clipped circle rejected");
+      hud.span(target.data() + 60 * width + 10, 8, 0xffff);
+      hud.pixel(target.data() + 60 * width + 20, 0x07e0);
+      hud.pixel(target.data() + 60 * width + 21, 0xf800);
+      require(hud.finish(), "Fallback byte fixture finish failed");
+      return recorder.draws;
+    };
+    const auto reference = capture(false), fallback = capture(true);
+    require(reference.size() == fallback.size(), "Fallback changed reference command count");
+    for (size_t i = 0; i < reference.size(); ++i) {
+      require(reference[i].primitive == fallback[i].primitive &&
+                  reference[i].vertices.size() == fallback[i].vertices.size() &&
+                  std::memcmp(reference[i].vertices.data(), fallback[i].vertices.data(),
+                              reference[i].vertices.size() * sizeof(platform::TLVertex)) == 0,
+              "Fallback stroke TL bytes or topology differed from reference");
+    }
+  }
+
+  // Charge the same clipped expansion and source command budget, even when
+  // the GPU uses one compact batch. Probe the actual exhaustion boundary.
+  for (int shape : {0, 1}) {
+    const auto admitted = [&](bool gpu) {
+      Recorder recorder;
+      recorder.mode = gpu ? cc::geometry::Mode::partial : cc::geometry::Mode::cpu_reference;
+      recorder.gpu_screen_2d = true;
+      sdlfe::GpuHud hud(recorder, options);
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+      zrndr::layer_cover() = {};
+      hud.begin(target.data(), width, height, pitch, height);
+      const int32_t clip[]{6, 6, 56, 56};
+      unsigned count = 0;
+      while (count < 10000) {
+        const bool accepted = shape == 0 ? hud.line(2, 12, 34, 42, 0xffff, clip, 0)
+                                         : hud.circle(54, 32, 10, 0xffff, clip);
+        if (!accepted)
+          break;
+        ++count;
+      }
+      hud.cancel();
+      require(count < 10000, "Stroke budget fixture never reached the limit");
+      return count;
+    };
+    require(admitted(false) == admitted(true), "GPU stroke budget differs from reference");
   }
 
   // 3. Clipped/degenerate stroke rejection equivalence between legacy and GPU 2D.
