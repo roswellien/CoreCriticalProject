@@ -525,9 +525,10 @@ def run_killed_client_returns(setup: Setup) -> str:
             restarted.expect(rf"round {generation}: answered loaded$", JOIN_S + ROUND_S)
             server.expect(rf"^Pilot Returned {generation} \d+$")
             restarted.expect(r"soak menus clock ", ROUND_S)
-            # The server's mech walked on for half a second before it stopped.
+            # The server's mech walked on for half a second and then took some 30 m to
+            # stop, and the last place in the log can be half a second old.
             off = math.dist(places_in(restarted.whole_log())[0].own, left_at)
-            assert off < 40.0, f"the restarted client's mech is {off:.0f} m from its old place"
+            assert off < 50.0, f"the restarted client's mech is {off:.0f} m from its old place"
             expect_walking([restarted])  # the other one may stand at a wall by now
             expect_seeing_each_other(staying, restarted)
             expect_same_arena(staying)
