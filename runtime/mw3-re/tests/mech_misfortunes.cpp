@@ -29,6 +29,9 @@ void strike(mech3::Mech& mech, Misfortune misfortune) {
     case Misfortune::kLoseLeftArm:
       mech.arms[kLeft]->set_internal(0.0f, 0);
       break;
+    case Misfortune::kLoseLeftLeg:
+      mech.legs[kLeft]->set_internal(0.0f, 0);
+      break;
     case Misfortune::kTorsoNearlyGone:
       for (size_t i = 0; i < znet::kTorsoArmourSections; ++i) {
         mech.torso->set_armor(0.0f, static_cast<int>(i));

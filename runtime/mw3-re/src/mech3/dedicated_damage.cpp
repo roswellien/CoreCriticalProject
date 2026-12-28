@@ -168,7 +168,9 @@ bool take_dedicated_damage(Mech& mech, const DedicatedMechState& state, Mech* de
   take_parts(mech, state.damage);
   take_lost_weapons(mech, state.lost_weapons);
   if (is_destroyed) {
-    mech.torso->destroy(0, 1);  // nothing, if the damage has done it
+    // Losing the head, the torso or a leg has done it already, and a leg leaves the
+    // torso whole. The mech's own heat has not.
+    if (mech.anim_state != kDead) mech.torso->destroy(0, 1);
     return true;
   }
   if (state.limping_leg >= 0 && !is_limping(mech)) mech.start_limp(state.limping_leg, false);
@@ -199,10 +201,10 @@ bool is_on_the_ground(const Mech& mech) {
          mech.anim_state == kFallenFront;
 }
 
-void make_dedicated_fall(Mech& mech, DedicatedFall fall) {
-  if (fall == DedicatedFall::kNone) return;
+bool make_dedicated_fall(Mech& mech, DedicatedFall fall) {
+  if (fall == DedicatedFall::kNone) return false;
   const ServersHand hand(mech);
-  mech.knocked_down(static_cast<int>(fall));
+  return mech.knocked_down(static_cast<int>(fall));
 }
 
 }  // namespace mech3

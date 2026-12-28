@@ -16,6 +16,7 @@ enum class Misfortune {
   kEngineHit,     // as a critical hit: 15 % less speed for good
   kOverheat,      // far enough for the mech to shut itself down
   kLoseLeftArm,
+  kLoseLeftLeg,      // which destroys the mech
   kTorsoNearlyGone,  // the next hit there destroys the mech
   kDestroyed,     // by its own heat, as far as the server can tell
 };

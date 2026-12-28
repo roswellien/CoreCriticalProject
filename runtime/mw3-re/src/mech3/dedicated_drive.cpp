@@ -121,6 +121,26 @@ void report_corrections() {
   g_drive.steps_since_report = 0;
 }
 
+// What is left of all armour and structure, as this client shows it.
+int left_of(const Mech& mech) {
+  znet::DedicatedMechState state;
+  read_dedicated_damage(mech, &state);
+  int sum = 0;
+  for (uint8_t part : state.damage.armour) sum += part;
+  for (uint8_t part : state.damage.structure) sum += part;
+  return sum;
+}
+
+// Both pilots' clients must say the same of each mech.
+void report_damage() {
+  const Mech* own = launched_mech();
+  const Mech* other = g_drive.opponent.mech();
+  if (own == nullptr || other == nullptr) return;
+  std::printf("mw3: dedicated round: left of this mech %d, of the other one %d\n", left_of(*own),
+              left_of(*other));
+  std::fflush(stdout);
+}
+
 void correct_mech(Mech& mech, const MechPose& change) {
   mech.push.x += change.push[0];
   mech.push.z += change.push[1];
@@ -245,9 +265,14 @@ void follow_falls(Mech& mech, const znet::DedicatedMechState& server) {
   const bool is_down_here = is_on_the_ground(mech) || !mech.actions.empty();
   const DedicatedFall fall = dedicated_fall_of(server);
   if (fall != DedicatedFall::kNone && !is_down_here) {
-    make_dedicated_fall(mech, fall);
-    const uint32_t steps_late = g_drive.step - std::min(server.controls_step, g_drive.step);
-    g_drive.seconds_to_lie_less = static_cast<float>(steps_late) / kStepsPerSecond;
+    const bool has_fallen = make_dedicated_fall(mech, fall);
+    // A server that has not heard from this pilot for a while says step 0.
+    const bool is_known = server.controls_step != 0 && server.controls_step < g_drive.step;
+    constexpr uint32_t kMostStepsLate = znet::kDedicatedStepsPerSecond;
+    const uint32_t steps_late =
+        is_known ? std::min(g_drive.step - server.controls_step, kMostStepsLate) : 0;
+    g_drive.seconds_to_lie_less =
+        has_fallen ? static_cast<float>(steps_late) / kStepsPerSecond : 0.0f;
   }
   const bool gets_up_there = server.action == 5 || server.action == 6;
   if (gets_up_there && is_on_the_ground(mech) && mech.actions.empty()) mech.get_up();
@@ -430,6 +455,7 @@ void dedicated_drive_end() {
   clear_dedicated_spawn();
   if (g_drive.is_running) {
     report_corrections();
+    report_damage();
     zdec::craters().veto = nullptr;
     dead_calls().respawn = nullptr;
   }

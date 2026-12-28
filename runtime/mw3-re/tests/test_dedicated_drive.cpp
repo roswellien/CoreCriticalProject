@@ -395,6 +395,40 @@ TEST(dedicated_drive_a_destroyed_pilot_watches) {
   EXPECT(game.program.boxes.empty());
 }
 
+// The server says step 0 while it hears nothing from this pilot. That does not make
+// the fall an old one, from which the mech would get up at once.
+TEST(dedicated_drive_lies_as_long_as_there) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_fall");
+  constexpr int kFallenOnItsFront = 13;  // Mech::anim_state
+  constexpr uint8_t kFallsForward = 1;   // Mech::action_objects
+  constexpr uint8_t kGetsUpFromFront = 5;
+  DedicatedWorldState state = first_state();
+  state.step = 100;
+  state.mechs[0].controls_step = 0;
+  state.mechs[0].action = kFallsForward;
+  game.then_enter_the_arena();
+  game.program.then("standing", game.has_sent(300), [&] { game.server.next_world_state = state; });
+  const auto lies = [&] { return game.own_mech().motion == kFallenOnItsFront; };
+  size_t steps_when_down = 0;
+  game.program.then("down", lies, [&] {
+    steps_when_down = game.server.controls_sent.size();
+    ++state.step;
+    state.mechs[0].action = 0;
+    state.mechs[0].motion = kFallenOnItsFront;
+    game.server.next_world_state = state;
+  });
+  game.program.then(
+      "still down",
+      [&] { return game.server.controls_sent.size() >= steps_when_down + 100; },
+      [&] {
+        EXPECT(lies() && game.own_mech().action != kGetsUpFromFront);
+        game.server.end(DedicatedRoundEnd::kOperator);
+      });
+  game.program.then("back", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
+}
+
 // It was destroyed before this pilot came, which is no news.
 TEST(dedicated_drive_finds_a_wreck) {
   if (!have_game()) return;

@@ -22,7 +22,7 @@ enum class DedicatedFall { kNone = 0, kForward = 3, kBackward = 4 };
 // The fall that the server's mech is in or lies after. None while it gets up.
 DedicatedFall dedicated_fall_of(const znet::DedicatedMechState& state);
 bool is_on_the_ground(const Mech& mech);
-// Makes this mech fall, although only the server decides that.
-void make_dedicated_fall(Mech& mech, DedicatedFall fall);
+// Makes this mech fall, although only the server decides that. False if it cannot.
+bool make_dedicated_fall(Mech& mech, DedicatedFall fall);
 
 }  // namespace mech3

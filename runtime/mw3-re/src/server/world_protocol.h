@@ -13,7 +13,8 @@
 
 namespace mw3server {
 
-// Versioned 4-byte wire magics for the supervised mw3world pipe protocol (v3).
+// Versioned 4-byte wire magics for the supervised mw3world pipe protocol. A change
+// of what follows them changes kWorldPipeFlag.
 inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 3};
 inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 3};
 inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 3};

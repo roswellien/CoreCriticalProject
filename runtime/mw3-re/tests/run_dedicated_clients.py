@@ -5,13 +5,14 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJ]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJK]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
 D the server restarts     E a player-hosted match         F a default client in the lobby
 G one connection is cut   H both connections are cut
 I a killed client is started again                        J the server crashes
+K the two shoot at each other
 """
 
 from __future__ import annotations
@@ -57,6 +58,8 @@ FRAMES_LIMIT = 12000  # about 400 seconds: a client never outlives a broken run 
 MULTIPLAYER, ACCEPT, NET_NAME = "132,285", "470,320", "110,56"
 FIRST_GAME, JOIN = "100,143", "240,406"
 THROTTLE_UP = "0xc8"  # the arrow key, by its DirectInput number
+TURN_LEFT, TURN_RIGHT, FIRE = "0xcb", "0xcd", "0x39"
+WHOLE_MECH = 19 * 255  # its sections' armour and structure
 LETTER_KEYS = {"b": "0x30", "e": "0x12", "s": "0x1f", "t": "0x14"}
 
 
@@ -334,6 +337,39 @@ def run_two_rounds(setup: Setup) -> str:
         return "; ".join(play_round(server, [one, two]) for _ in range(2))
 
 
+def turn_and_fire(turn: str) -> list[str]:
+    """Turn towards the other mech, which starts beside this one, and fire for 40 s."""
+    keys = ["--tap-ingame", f"{turn}@90:156"]
+    for first_frame in range(200, 1400, 40):
+        keys += ["--tap-ingame", f"{FIRE}@{first_frame}:{first_frame + 15}"]
+    return keys
+
+
+def damage_shown(client: Client) -> tuple[int, int]:
+    """What the client showed of its own mech and of the other one as the round ended."""
+    line = re.findall(r"left of this mech (\d+), of the other one (\d+)", client.whole_log())
+    assert line, f"{client.name} said nothing of the damage"
+    return int(line[-1][0]), int(line[-1][1])
+
+
+def run_fight(setup: Setup) -> str:
+    with setup.server() as server, setup.joining_client("test", *turn_and_fire(TURN_RIGHT)) as one:
+        # The first one to join gets the first place, which decides who turns where.
+        server.expect(r"^Players 1/2$", JOIN_S)
+        with setup.joining_client("best", *turn_and_fire(TURN_LEFT)) as two:
+            server.expect(r"^Players 2/2$", JOIN_S)
+            generation = begin_load(server)
+            finish_load(server, [one, two], generation)
+            time.sleep(1400 / 30 + 5)  # until the last shot has landed
+            unload(server, [one, two], generation)
+            ones, twos_in_one = damage_shown(one)
+            twos, ones_in_two = damage_shown(two)
+    assert ones == ones_in_two, f"the first mech has {ones} left, or {ones_in_two}"
+    assert twos == twos_in_one, f"the second mech has {twos} left, or {twos_in_one}"
+    assert min(ones, twos) < WHOLE_MECH, "nobody was hit"
+    return f"left of the mechs {ones} and {twos}, of {WHOLE_MECH}"
+
+
 def run_client_dies(setup: Setup, while_loading: bool) -> str:
     with setup.server() as server, setup.joining_client("test") as staying:
         with setup.joining_client("best") as dying:
@@ -563,7 +599,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJ")
+    parser.add_argument("--runs", default="ABCDEGHIJK")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -580,6 +616,7 @@ def main() -> int:
         "H": lambda setup: run_connection_cut(setup, cut_both=True),
         "I": run_killed_client_returns,
         "J": run_server_crashes,
+        "K": run_fight,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load
