@@ -29,7 +29,9 @@ struct FakeRoundServer : znet::Transport {
   // The arena: what the client sent, one per step, and the state it gets next.
   std::vector<znet::DedicatedControls> controls_sent;
   std::function<void()> on_controls;  // before a step's controls are taken
+  std::function<void()> after_controls;  // once controls_sent has them
   std::optional<znet::DedicatedWorldState> next_world_state;
+  std::vector<znet::DedicatedCrater> next_craters;  // the client gets them in this order
   bool is_following = true;  // else it no longer hears the client's controls
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
@@ -98,12 +100,19 @@ struct FakeRoundServer : znet::Transport {
     if (status.phase != znet::DedicatedRoundPhase::kActive) return 0;
     if (on_controls) on_controls();
     controls_sent.push_back(controls);
+    if (after_controls) after_controls();
     return static_cast<uint32_t>(controls_sent.size());
   }
   bool receive_world_state(znet::DedicatedWorldState* out) override {
     if (!next_world_state) return false;
     *out = *next_world_state;
     next_world_state.reset();
+    return true;
+  }
+  bool receive_crater(znet::DedicatedCrater* out) override {
+    if (next_craters.empty()) return false;
+    *out = next_craters.front();
+    next_craters.erase(next_craters.begin());
     return true;
   }
   bool is_following_controls() const override { return is_following; }

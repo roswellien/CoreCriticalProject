@@ -13,13 +13,14 @@
 
 namespace mw3server {
 
-// Versioned 4-byte wire magics for the supervised mw3world pipe protocol (v3).
+// Versioned 4-byte wire magics for the supervised mw3world pipe protocol. A change
+// of what follows them changes kWorldPipeFlag.
 inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 3};
 inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 3};
 inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 3};
 
 // The only argument mw3world takes.
-inline constexpr const char* kWorldPipeFlag = "--pipe-v3";
+inline constexpr const char* kWorldPipeFlag = "--pipe-v4";
 
 // Fixed stock multiplayer map supported by the supervised world child.
 inline constexpr std::string_view kFixedWorldMap = "c1mp1";

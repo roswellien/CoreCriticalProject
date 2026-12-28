@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -11,6 +12,7 @@
 
 using mw3server::ControlQueue;
 using znet::DedicatedControls;
+using znet::DedicatedMechState;
 
 namespace {
 
@@ -215,7 +217,7 @@ TEST(world_orders_and_states_survive_the_pipe) {
   order.controls.arm_limit = znet::ArmLimit::kRightOnly;
   order.controls.selected_weapons = 0x8421;
   order.controls.current_weapon = 15;
-  order.controls.presses = {1, 2, 3, 4, 5, 6, 255};
+  order.controls.presses = {1, 2, 3, 4, 5, 6, 7, 255};
   std::vector<uint8_t> frame;
   mw3server::append_world_order(order, &frame);
   EXPECT(frame.size() == mw3server::kWorldOrderFrameBytes);
@@ -260,6 +262,9 @@ TEST(world_orders_and_states_survive_the_pipe) {
   state.mechs[0].limping_leg = 1;
   state.mechs[0].has_narc = true;
   state.mechs[0].destroyed_by = 1;
+  state.mechs[0].action = znet::kMechActions;
+  state.mechs[0].stride = 0.25f;
+  state.mechs[0].top_speed = 18.5f;
   state.mechs[1].is_powered_down = true;
   state.mechs[1].lost_weapons = 0x8001;
   state.mechs[1].shots[15] = 200;
@@ -286,9 +291,22 @@ TEST(world_orders_and_states_survive_the_pipe) {
   EXPECT(is_accepted() && copy.crater_number == 1 && copy.crater.material == 7);
   EXPECT(copy.crater.position == report.crater.position && copy.crater.radius == 20.0f);
 
-  state.mechs[0].velocity[1] = std::numeric_limits<float>::quiet_NaN();
-  bytes = mw3server::encode_world_report(report);
-  EXPECT(!is_accepted());
+  const DedicatedMechState good = state.mechs[0];
+  const auto is_refused_with = [&](const std::function<void(DedicatedMechState*)>& spoil) {
+    state.mechs[0] = good;
+    spoil(&state.mechs[0]);
+    bytes = mw3server::encode_world_report(report);
+    return !is_accepted();
+  };
+  const float not_a_number = std::numeric_limits<float>::quiet_NaN();
+  EXPECT(!is_refused_with([](DedicatedMechState*) {}));
+  EXPECT(is_refused_with([&](DedicatedMechState* mech) { mech->velocity[1] = not_a_number; }));
+  EXPECT(is_refused_with([](DedicatedMechState* mech) { mech->action = 10; }));
+  EXPECT(is_refused_with([](DedicatedMechState* mech) { mech->stride = 1.01f; }));
+  EXPECT(is_refused_with([](DedicatedMechState* mech) { mech->stride = -0.01f; }));
+  EXPECT(is_refused_with([&](DedicatedMechState* mech) { mech->stride = not_a_number; }));
+  EXPECT(is_refused_with([](DedicatedMechState* mech) { mech->top_speed = -1; }));
+  EXPECT(is_refused_with([&](DedicatedMechState* mech) { mech->top_speed = not_a_number; }));
 }
 
 TEST(world_state_shows_each_pilot_only_its_own_cockpit) {

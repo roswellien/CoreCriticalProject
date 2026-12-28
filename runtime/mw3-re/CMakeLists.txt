@@ -365,6 +365,10 @@ add_library(mw3core STATIC
   src/mech3/dedicated_return_file.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/dedicated_mech.cpp
+  src/mech3/dedicated_damage.cpp
+  src/mech3/dedicated_weapons.cpp
+  src/mech3/dedicated_opponent.cpp
+  src/mech3/condition_correction.cpp
   src/mech3/dedicated_drive.cpp
   src/mech3/pose_correction.cpp
   src/mech3/chat_panel.cpp
@@ -1075,8 +1079,10 @@ if(NOT EMSCRIPTEN)
     tests/test_server_match.cpp
     tests/test_round_host.cpp
     tests/scripted_pilot.cpp
+    tests/mech_misfortunes.cpp
     tests/test_dedicated_round.cpp
     tests/test_dedicated_drive.cpp
+    tests/test_condition_correction.cpp
     tests/test_pose_correction.cpp
     tests/test_dedicated_round_game.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
@@ -1084,11 +1090,23 @@ if(NOT EMSCRIPTEN)
     target_sources(mw3tests PRIVATE
       tests/test_control_queue.cpp
       tests/test_dedicated_compare.cpp
+      tests/test_dedicated_fight.cpp
+      tests/stepped_world.cpp
       tests/test_round_world.cpp
       tests/test_round_duels.cpp
       tests/test_world_process.cpp)
     target_link_libraries(mw3tests PRIVATE mw3world_core mw3world_supervisor)
     add_dependencies(mw3tests mw3world)
+
+    # The server's world for tests that hold the client's in their own process.
+    add_executable(mw3stepped_world
+      tests/stepped_world_main.cpp tests/stepped_world.cpp tests/mech_misfortunes.cpp)
+    target_include_directories(mw3stepped_world PRIVATE tests)
+    target_link_libraries(mw3stepped_world PRIVATE mw3world_core mw3world_supervisor)
+    if(MSVC)
+      target_compile_options(mw3stepped_world PRIVATE /EHsc)
+    endif()
+    add_dependencies(mw3tests mw3stepped_world)
   endif()
 endif()
 

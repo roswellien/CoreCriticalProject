@@ -20,4 +20,9 @@ void apply_dedicated_controls(Mech& mech, const znet::DedicatedControls& wanted)
 // numbers.
 znet::DedicatedMechState read_dedicated_state(const Mech& mech);
 
+// How far the mech is through its two steps, 0 to 1 (DedicatedMechState::stride),
+// and moving it on from there, or back, by such a part.
+float dedicated_stride_of(const Mech& mech);
+void move_dedicated_stride(Mech& mech, float part);
+
 }  // namespace mech3

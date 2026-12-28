@@ -1,9 +1,20 @@
 #include "mech3/dedicated_mech.h"
 
+#include <cmath>
+
+#include "mech3/mech_anim.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_move.h"
 
 namespace mech3 {
+
+namespace {
+// The animation that moves the mech now. Null when there is none.
+MechAnim* playing_gait(const Mech& mech) {
+  constexpr int kLimp = 11;
+  return mech.anims[mech.limp_playing >= 0 ? kLimp : mech.anim_index];
+}
+}  // namespace
 
 void place_dedicated_mech(Mech& mech, const float position[3], float yaw) {
   // place() puts the mech's node into the world. Outside it, the node's matrix is
@@ -12,7 +23,8 @@ void place_dedicated_mech(Mech& mech, const float position[3], float yaw) {
   // place, which may be in the middle of a round, so the place is set again.
   mech.place(position, yaw);
   mech.set_place(position, yaw);
-  // Only the server's world decides what hurts a mech, and switches this off there.
+  // Until the round's rules hold: on the server from the first step, in a pilot's
+  // game once it follows the server.
   mech.invincible = true;
   mech.in_dedicated_round = true;
 }
@@ -44,8 +56,24 @@ znet::DedicatedMechState read_dedicated_state(const Mech& mech) {
   state.throttle = mech.controls->throttle;
   state.turn = mech.controls->turn;
   state.motion = static_cast<uint8_t>(mech.anim_state);
+  state.action = mech.actions.empty() ? 0 : static_cast<uint8_t>(mech.actions.front());
+  state.stride = dedicated_stride_of(mech);
+  state.top_speed = mech.max_speed;
   state.is_crouched = mech.crouched;
   return state;
+}
+
+float dedicated_stride_of(const Mech& mech) {
+  const MechAnim* gait = playing_gait(mech);
+  if (gait == nullptr || gait->loop_time == 0.0f) return 0;
+  const float cycles = gait->rate * gait->t / gait->loop_time;
+  return cycles - std::floor(cycles);
+}
+
+void move_dedicated_stride(Mech& mech, float part) {
+  MechAnim* gait = playing_gait(mech);
+  const bool is_moving = gait != nullptr && gait->rate != 0.0f;
+  if (is_moving) gait->t += part * gait->loop_time / gait->rate;
 }
 
 }  // namespace mech3
