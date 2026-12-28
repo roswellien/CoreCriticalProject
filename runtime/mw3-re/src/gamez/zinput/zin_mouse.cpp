@@ -22,6 +22,26 @@ void scale_all(State& s) {
   m.fdy = static_cast<float>(m.dy) * s.scale_y;
   m.fdz = static_cast<float>(m.dz) * s.scale_z;
 }
+
+// Ours (#1156): the pointer's scaled place (fx, fy) from where the mouse
+// really is, not from its whole pixel. The mouse moves over a 640-wide screen,
+// so a whole pixel there is several of a modern screen's, and the reticle and
+// the shots aimed through it moved in those hops. The parts the reads cut off
+// are already carried to the next one (frac_x here, mouse_carry in the host),
+// so adding them back changes neither the mouse's speed nor its whole pixel.
+// `pending` is motion the host holds that no read has taken yet, in counts.
+void place_from_fractions(const State& s, MouseInfo& m, float pending_x, float pending_y) {
+  float carry_x = 0.0f, carry_y = 0.0f;
+  if (!zfix::options().fixed || !s.di || !s.di->mouse_carry(&carry_x, &carry_y)) return;
+  float x = static_cast<float>(m.x) + s.frac_x + (carry_x + pending_x) * s.accel_x;
+  float y = static_cast<float>(m.y) + s.frac_y + (carry_y + pending_y) * s.accel_y;
+  if (s.no_clamp == 0) {
+    x = std::clamp(x, 0.0f, static_cast<float>(s.width - 1));
+    y = std::clamp(y, 0.0f, static_cast<float>(s.height - 1));
+  }
+  m.fx = (x - static_cast<float>(s.centre_x)) * s.scale_x;
+  m.fy = (y - static_cast<float>(s.centre_y)) * s.scale_y;
+}
 }  // namespace
 
 // Mech3.exe 1.2 @ 0x0051b3c0
@@ -210,6 +230,7 @@ bool mouse_preview(MouseInfo* out) {
   m.dy = static_cast<int32_t>(static_cast<float>(wy) * s.accel_y + s.frac_y);
   const bool exact = zfix::precise_mouse_on();
   const float ex = ux * s.accel_x, ey = uy * s.accel_y;
+  MouseInfo at_last_read = m;  // #1156: the pending motion is added to this whole pixel
   float nx = static_cast<float>(m.x) + s.pos_frac_x + ex, ny = static_cast<float>(m.y) + s.pos_frac_y + ey;
   m.x += m.dx;
   m.y += m.dy;
@@ -229,6 +250,10 @@ bool mouse_preview(MouseInfo* out) {
     m.fdx = ex * s.scale_x, m.fdy = ey * s.scale_y;
     m.fx = (nx - static_cast<float>(s.centre_x)) * s.scale_x;
     m.fy = (ny - static_cast<float>(s.centre_y)) * s.scale_y;
+  } else {
+    at_last_read.fx = m.fx, at_last_read.fy = m.fy;  // kept when the host has no fractions
+    place_from_fractions(s, at_last_read, ux, uy);
+    m.fx = at_last_read.fx, m.fy = at_last_read.fy;
   }
   *out = m;
   return true;
@@ -280,6 +305,8 @@ void mouse_integrate() {
     m.fdx = ex * s.scale_x, m.fdy = ey * s.scale_y;
     m.fx = (nx - static_cast<float>(s.centre_x)) * s.scale_x;
     m.fy = (ny - static_cast<float>(s.centre_y)) * s.scale_y;
+  } else {
+    place_from_fractions(s, m, 0.0f, 0.0f);
   }
 }
 

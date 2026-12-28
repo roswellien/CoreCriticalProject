@@ -60,6 +60,7 @@ class SdlInput : public platform::Input {
   bool mouse_pending(float* x, float* y, int32_t* whole_x, int32_t* whole_y) override;  // ours (BT-50)
   void add_motion(float x, float y) { dx_ += x, dy_ += y; }  // ours: the tests' scripted mouse
   bool mouse_exact(float* x, float* y) override;  // ours: PRECISE MOUSE (platform.h)
+  bool mouse_carry(float* x, float* y) override;  // ours (#1156, platform.h)
   int32_t joystick_state(platform::JoyState* out) override;
   // Ours (GYRO AIM, BT-26; input.md section 17): the pad's gyro, on while zfix's gyro_aim is (gyro_sync, from
   // refresh), its samples counted only in a mission with the focus and the mouse held.

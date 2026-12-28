@@ -6533,56 +6533,75 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     z.rect_zoom_previous = kept.previous, z.rect_zoom_current = kept.current, z.rect_zoom_used = kept.used;
     z.left_steps = kept.left_steps, z.shut_this_step = kept.shut, z.last_step_number = kept.last_step_number;
   };
-  // The triangle's cut (#715): a step's triangle around the zoom window's
-  // center, larger than it, cut to the window at a smaller drawn size, then
-  // the step's cut put back. Round: the lines inside the drawn circle; box:
-  // the cut rect is the drawn one. Either way, back exactly after cut_back.
-  bool triangle_checked = false;
-  int triangle_cut_wrong = 0, triangle_not_put_back = 0;
-  auto check_triangle_cut = [&](mech3::Hud& h, bool round) {
+  // The markers in a frame drawn between steps (#1156): the target is a made-up
+  // point 300 m along the reticle's ray, so it shows in the zoom window. The
+  // frame's triangle is cut to the window, moves with the blend by less than a
+  // canvas pixel, and the step's own lines are back exactly afterwards.
+  bool markers_checked = false;
+  int markers_wrong = 0, markers_not_put_back = 0;
+  auto check_drawn_markers = [&](mech3::Hud& h, bool round) {
     mech3::HudZoomWindow& z = h.reticle.zoom;
     mech3::HudTarget& t = h.target;
-    const ztwod::Rect full = z.rect;
-    const float cx = (full.left + full.right) * 0.5f, cy = (full.top + full.bottom) * 0.5f;
-    // Corners outside the drawn circle (radius a quarter of the width), and
-    // the two slanted edges crossing it (0.4 / sqrt 5 of the width from the
-    // center), so the round cut keeps visible pieces of lines.
-    const float reach = static_cast<float>(full.right - full.left) * 0.4f;
-    const float corners[3][2] = {{cx, cy - reach}, {cx - reach, cy + reach}, {cx + reach, cy + reach}};
-    t.triangle_in_zoom = true;
-    t.triangle_round = round;
-    std::memcpy(t.triangle_corners, corners, sizeof corners);
-    t.triangle_step_rect = full;
-    mech3::triangle_rect() = full;
+    mech3::HudHooks& hooks = mech3::hud_hooks();
+    const auto kept_round = z.round;
+    z.round = round;
+    constexpr float kMetresAway = 300.0f, kTargetHeight = 30.0f, kMoved = 0.05f;
+    float on_screen[3] = {static_cast<float>(h.reticle.get_x()), static_cast<float>(h.reticle.get_y()), 0.0f};
+    mech3::screen_to_render(on_screen);
+    on_screen[2] = 1.0f / kMetresAway;
+    mech3::HudTarget::MarkerStep step;
+    hooks.view_prepare();
+    hooks.unproject_world(on_screen, step.position);
+    step.on = true;
+    step.target = &step;
+    std::memcpy(step.centre, step.position, sizeof step.centre);
+    step.size = kTargetHeight;
+    const auto kept_previous = t.marker_previous, kept_current = t.marker_current;
+    const uint32_t kept_step_number = t.marker_step_number;
+    t.marker_previous = step;
+    step.position[1] += kMoved;
+    t.marker_current = step;
+    t.marker_step_number = mech3::hud_step_number();
     for (int i = 0; i < 3; ++i) t.lines[i].set(1 + i, 2, 3, 4 + i), t.lines[i].show_for(-1.0f);
-    const int32_t inset = (full.right - full.left) / 4;
-    z.rect = {full.left + inset, full.top + inset, full.right - inset, full.bottom - inset};  // the drawn size
-    t.cut_to_drawn_window(z);
-    const ztwod::Rect drawn = z.rect;
-    const bool rect_followed = mech3::triangle_rect().left == drawn.left && mech3::triangle_rect().right == drawn.right;
-    if (!rect_followed) ++triangle_cut_wrong;
-    if (round) {
-      const float radius = (drawn.right - drawn.left) * 0.5f + 1.5f;
+
+    const float centre_x = (z.rect.left + z.rect.right) * 0.5f, centre_y = (z.rect.top + z.rect.bottom) * 0.5f;
+    const float radius = (z.rect.right - z.rect.left) * 0.5f;
+    float base_height[2] = {};  // the bottom line's place in two frames of one step
+    for (int frame = 0; frame < 2; ++frame) {
+      t.draw_begin(frame == 0 ? 0.25f : 0.75f);
+      if (!t.draws_own_markers()) ++markers_wrong;
+      const mech3::HudTarget::KeptMarkers kept = t.keep_markers();
+      t.place_drawn_markers();
       int visible = 0;
-      for (ztwod::Line2D& l : t.lines) {
+      for (int i = 0; i < 3; ++i) {
+        const ztwod::Line2D& l = t.lines[i];
         if (l.flags & ztwod::kHidden) continue;
         ++visible;
-        const float ends[2][2] = {{static_cast<float>(l.get_x()), static_cast<float>(l.get_y())},
-                                  {static_cast<float>(l.end_x), static_cast<float>(l.end_y)}};
-        for (const auto& e : ends)
-          if (std::hypot(e[0] - cx, e[1] - cy) > radius) ++triangle_cut_wrong;
+        const zrndr::DrawOffset& part = t.line_offsets[i];
+        const float ends[2][2] = {{l.x + part.x, l.y + part.y}, {l.end_x + part.end_x, l.end_y + part.end_y}};
+        for (const auto& end : ends) {
+          const float across = std::fabs(end[0] - centre_x), down = std::fabs(end[1] - centre_y);
+          const float reach = round ? std::hypot(across, down) : std::max(across, down);
+          if (reach > radius + 0.01f) ++markers_wrong;
+        }
+        if (i == 1) base_height[frame] = ends[0][1];
       }
-      if (visible < 2) ++triangle_cut_wrong;  // the two slanted edges cross the circle
+      if (visible != 3) ++markers_wrong;
+      t.put_back_markers(kept);
+      t.draw_end();
+      for (int i = 0; i < 3; ++i) {
+        const ztwod::Line2D& l = t.lines[i];
+        const bool back = l.x == 1 + i && l.y == 2 && l.end_x == 3 && l.end_y == 4 + i && !(l.flags & ztwod::kHidden);
+        if (!back || t.line_offsets[i].x != 0.0f || t.line_offsets[i].end_y != 0.0f) ++markers_not_put_back;
+      }
     }
-    t.cut_back();
-    z.rect = full;
-    if (mech3::triangle_rect().left != full.left || mech3::triangle_rect().right != full.right) ++triangle_not_put_back;
-    for (int i = 0; i < 3; ++i) {
-      ztwod::Line2D& l = t.lines[i];
-      const bool back = l.get_x() == 1 + i && l.get_y() == 2 && l.end_x == 3 && l.end_y == 4 + i && !(l.flags & ztwod::kHidden);
-      if (!back) ++triangle_not_put_back;
-    }
-    t.triangle_in_zoom = false;
+    const float moved = std::fabs(base_height[1] - base_height[0]);
+    std::printf("  drawn markers, %s window: base line moved %.3f canvas px between two frames of a step\n",
+                round ? "round" : "square", moved);
+    if (!(moved > 0.0f && moved < 1.0f)) ++markers_wrong;
+    t.marker_previous = kept_previous, t.marker_current = kept_current;
+    t.marker_step_number = kept_step_number;
+    z.round = kept_round;
   };
   int steps_left_blended = 0;         // steps that found a draw's blend still in place
   bool opened = false;
@@ -6609,11 +6628,11 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
       step_scales.push_back(z->zoom);
       if (closed && !reopened && z->zoom == 0.0f) ++shut_steps;
       shut_seen = shut_steps >= 3;  // shut for a few steps, the closing drawn to its end
-      if (!triangle_checked && z->zoom == 1.0f && z->zoom_before_step == 1.0f) {
-        triangle_checked = true;
+      if (!markers_checked && z->zoom == 1.0f && z->zoom_before_step == 1.0f) {
+        markers_checked = true;
         auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
-        check_triangle_cut(*h, true);
-        check_triangle_cut(*h, false);
+        check_drawn_markers(*h, true);
+        check_drawn_markers(*h, false);
         check_missed_steps(*z);
       }
     };
@@ -6670,9 +6689,9 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   std::printf("  zoom reopened: shut first %d, %d frames drawn after, %d narrower than the one before\n", shut_seen,
               drawn_after_reopen, reopen_shrinks);
   EXPECT(shut_seen && drawn_after_reopen >= 10 && reopen_shrinks == 0);
-  std::printf("  triangle cut: checked %d, %d cut wrong, %d not put back\n", triangle_checked, triangle_cut_wrong,
-              triangle_not_put_back);
-  EXPECT(triangle_checked && triangle_cut_wrong == 0 && triangle_not_put_back == 0);
+  std::printf("  drawn markers: checked %d, %d wrong, %d not put back\n", markers_checked, markers_wrong,
+              markers_not_put_back);
+  EXPECT(markers_checked && markers_wrong == 0 && markers_not_put_back == 0);
   std::printf("  zoom missed steps: %d wrong blends\n", missed_step_blends);
   EXPECT(missed_step_blends == 0);
   zrdr::close_archives(true);

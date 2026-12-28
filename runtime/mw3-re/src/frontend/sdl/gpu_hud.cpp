@@ -1232,12 +1232,19 @@ bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colou
         frame_stroke_commands_ >= kMaxFrameStrokeCommands)
         return false;
     FloatScope scope;
-    const float delta_x = float(x1) - float(x0), delta_y = float(y1) - float(y0);
+    // #1156: where the ends really lie between whole canvas pixels.
+    const zrndr::DrawOffset &offset = zrndr::draw_offset();
+    const float from_x = float(x0) + offset.x, from_y = float(y0) + offset.y;
+    const float delta_x = float(x1) + offset.end_x - from_x;
+    const float delta_y = float(y1) + offset.end_y - from_y;
     const float length = std::sqrt(delta_x * delta_x + delta_y * delta_y);
+    constexpr float kShortestLine = 1e-3f;  // a shorter one has no usable direction
+    if (length < kShortestLine)
+        return false;
     const float direction_x = delta_x / length, direction_y = delta_y / length;
     // Native endpoints cover whole pixels, so the centreline extends half a pixel at each end.
-    const float start_x = float(x0) + .5f - direction_x * .5f;
-    const float start_y = float(y0) + .5f - direction_y * .5f;
+    const float start_x = from_x + .5f - direction_x * .5f;
+    const float start_y = from_y + .5f - direction_y * .5f;
     const float core_length = length + 1.f, feather = output_pixel_width_;
     const auto corner = [&](float along, float across, float alpha) {
         return StrokeVertex{start_x + direction_x * along - direction_y * across,
@@ -1491,7 +1498,8 @@ bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, con
         ((raw_segments + kCircleSegmentMultiple - 1) / kCircleSegmentMultiple) *
         kCircleSegmentMultiple;
     const StrokeClip stroke_clip{bounds[0], bounds[1], bounds[2], bounds[3]};
-    const float center_x = float(cx) + .5f, center_y = float(cy) + .5f;
+    const zrndr::DrawOffset &offset = zrndr::draw_offset();  // #1156
+    const float center_x = float(cx) + offset.x + .5f, center_y = float(cy) + offset.y + .5f;
     const bool wholly_inside = center_x - feather_outer >= stroke_clip.left &&
                                center_x + feather_outer <= stroke_clip.right &&
                                center_y - feather_outer >= stroke_clip.top &&
@@ -1823,8 +1831,12 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
   }
   const float du = (selected->u1 - selected->u0) / source->width,
               dv = (selected->v1 - selected->v0) / source->height;
-  rectangle(float(destination_x), float(destination_y), float(destination_x + right - left),
-            float(destination_y + bottom - top), 0xffffffffu, handle,
+  // #1156: where the image really lies between whole canvas pixels.
+  const zrndr::DrawOffset& offset = zrndr::draw_offset();
+  const float drawn_left = float(destination_x) + offset.x;
+  const float drawn_top = float(destination_y) + offset.y;
+  rectangle(drawn_left, drawn_top, drawn_left + float(right - left),
+            drawn_top + float(bottom - top), 0xffffffffu, handle,
             selected->u0 + left * du, selected->v0 + top * dv, selected->u0 + right * du,
             selected->v0 + bottom * dv);
   ++images_;

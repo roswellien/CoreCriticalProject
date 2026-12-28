@@ -504,6 +504,31 @@ void geometry_drawing_checks() {
                 std::abs(right - (31.f + 1.f / 3)) < .0001f,
             "Line width, pixel-centre endpoints or physical feather width changed");
 
+    // #1156: a scoped offset moves each end by its own part of a canvas pixel, and ends with its scope.
+    const auto line_bounds = [&](const zrndr::DrawOffset &offset) {
+        recorder.draws.clear();
+        begin();
+        {
+            const zrndr::ScopedDrawOffset scope(offset);
+            require(hud.line(10, 10, 30, 10, 0xffff, nullptr, 0), "Offset line was rejected");
+        }
+        require(hud.finish(), "Offset line did not submit");
+        float min_x = 120, max_x = 0;
+        for (const auto &draw : recorder.draws)
+            for (const auto &vertex : draw.vertices) {
+                min_x = std::min(min_x, vertex.sx);
+                max_x = std::max(max_x, vertex.sx);
+            }
+        return std::pair(min_x, max_x);
+    };
+    const auto whole = line_bounds({});
+    const auto shifted = line_bounds({.25f, 0.f, .75f, 0.f});
+    require(std::abs(shifted.first - whole.first - .25f) < .0001f &&
+                std::abs(shifted.second - whole.second - .75f) < .0001f,
+            "A line's offset did not move its ends");
+    require(zrndr::draw_offset().x == 0.f && zrndr::draw_offset().end_x == 0.f,
+            "A line's offset outlived its scope");
+
     // Tiny/minimized output heights must clamp output_pixel_width_ to <= 1 logical pixel.
     for (int small_output : {50, 1}) {
         recorder.draws.clear();
