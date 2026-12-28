@@ -271,7 +271,7 @@ int main(int argc, char* argv[]) {
   }
 
   if (!loop.run(&g_stop_requested)) {
-    std::fprintf(stderr, "mw3world: the pipe to the server failed\n");
+    std::fprintf(stderr, "mw3world: the round cannot go on\n");
     return 1;
   }
   return 0;

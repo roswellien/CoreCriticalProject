@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 
 #if defined(_WIN32)
@@ -136,13 +137,18 @@ bool WorldLoop::step() {
   world_->step(controls);
 
   const znet::DedicatedWorldState state = world_->state();
-  std::array<uint8_t, znet::kDedicatedPlaces> destroyed_by = {};
-  for (size_t i = 0; i < destroyed_by.size(); ++i) destroyed_by[i] = state.mechs[i].destroyed_by;
-  rules_.finish_step(destroyed_by);
+  std::array<RoundRules::MechFate, znet::kDedicatedPlaces> fates;
+  for (size_t i = 0; i < fates.size(); ++i) {
+    fates[i] = {state.mechs[i].destroyed_by, world_->is_wreck_at_rest(i)};
+  }
+  rules_.finish_step(fates);
   for (size_t i = 0; i < queues_.size(); ++i) {
     // Without a pilot the mech would only stand there to be destroyed again.
     if (!queues_[i].is_hearing_pilot() || !rules_.may_respawn(i)) continue;
-    if (!world_->respawn(i)) return false;
+    if (!world_->respawn(i)) {
+      std::fprintf(stderr, "mw3world: a destroyed mech could not be made again\n");
+      return false;
+    }
     rules_.note_respawn(i);
   }
   return true;

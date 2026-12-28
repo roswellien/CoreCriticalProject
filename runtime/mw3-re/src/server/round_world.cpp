@@ -44,6 +44,7 @@ SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spaw
                               float spawn_yaw);
 bool respawn_local_mech(mech3::Mech* mech, mech3::Mech* opponent, const char* name, int32_t slot,
                         float* spawn_yaw);
+bool is_wreck_at_rest(const mech3::Mech& mech);
 void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted);
 znet::DedicatedMechState read_mech_state(const mech3::Mech& mech);
 bool verify_no_local_player_mech();
@@ -606,6 +607,11 @@ bool RoundWorld::respawn(size_t place) {
       mech3::mech_world_position(pilot.mech, pilot.spawn_position.data());
   detail::begin_new_life(place);
   return is_made;
+}
+
+bool RoundWorld::is_wreck_at_rest(size_t place) const {
+  return is_loaded() && place < impl_->pilots.size() &&
+         detail::is_wreck_at_rest(*impl_->pilots[place].mech);
 }
 
 const std::vector<znet::DedicatedCrater>& RoundWorld::craters() const {

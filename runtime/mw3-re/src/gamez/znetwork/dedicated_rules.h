@@ -56,6 +56,14 @@ struct DedicatedFinalScore {
 using DedicatedFinalScores = std::array<DedicatedFinalScore, 2>;
 constexpr size_t kDedicatedFinalScoresBytes = 2 * (4 + kDedicatedScoreBytes);
 
+// The pilot with the highest score, 0 for a draw. A reached limit does not decide it:
+// kills of the last seconds still count.
+inline uint32_t winner_of(const DedicatedFinalScores& scores) {
+  const auto& [first, second] = scores;
+  if (first.score.shown() == second.score.shown()) return 0;
+  return first.score.shown() > second.score.shown() ? first.pilot_id : second.pilot_id;
+}
+
 inline void write_rules(WireWriter* out, const DedicatedRules& rules) {
   out->u8(rules.kill_limit);
   out->u8(rules.minutes);

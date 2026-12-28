@@ -18,7 +18,10 @@ using znet::kNoPlace;
 
 namespace {
 
-constexpr std::array<uint8_t, 2> kNobodyDestroyed = {kNoPlace, kNoPlace};
+using Fates = std::array<RoundRules::MechFate, 2>;
+
+const Fates kNobodyDestroyed;
+const Fates kSecondLiesDestroyed = {{{kNoPlace, false}, {0, true}}};
 constexpr uint32_t kStepsPerMinute = 60 * znet::kDedicatedStepsPerSecond;
 
 DedicatedRules without_limits() {
@@ -27,15 +30,15 @@ DedicatedRules without_limits() {
   return rules;
 }
 
-void run(RoundRules* rules, uint32_t steps, std::array<uint8_t, 2> destroyed_by) {
-  for (uint32_t i = 0; i < steps; ++i) rules->finish_step(destroyed_by);
+void run(RoundRules* rules, uint32_t steps, const Fates& fates) {
+  for (uint32_t i = 0; i < steps; ++i) rules->finish_step(fates);
 }
 
 // The victim's mech is destroyed, and comes back at once.
 void kill(RoundRules* rules, size_t victim, uint8_t killer) {
-  std::array<uint8_t, 2> destroyed_by = kNobodyDestroyed;
-  destroyed_by[victim] = killer;
-  rules->finish_step(destroyed_by);
+  Fates fates = kNobodyDestroyed;
+  fates[victim].destroyed_by = killer;
+  rules->finish_step(fates);
   rules->note_respawn(victim);
 }
 
@@ -99,11 +102,11 @@ TEST(round_rules_count_as_the_original_does) {
 
 TEST(round_rules_count_each_death_once) {
   RoundRules rules(without_limits());
-  run(&rules, 100, {kNoPlace, 0});
+  run(&rules, 100, kSecondLiesDestroyed);
   EXPECT(rules.board().scores[0].kills == 1 && rules.board().scores[1].suicides == 0);
   // Both at once: a kill for each.
   RoundRules both(without_limits());
-  run(&both, 100, {1, 0});
+  run(&both, 100, {{{1, false}, {0, false}}});
   EXPECT(both.board().scores[0].kills == 1 && both.board().scores[1].kills == 1);
   // More suicides than kills are not shown.
   RoundRules clumsy(without_limits());
@@ -114,12 +117,14 @@ TEST(round_rules_count_each_death_once) {
 TEST(round_rules_bring_a_mech_back_after_the_originals_time) {
   RoundRules rules(without_limits());
   EXPECT(!rules.may_respawn(0) && !rules.may_respawn(1));
-  rules.finish_step({kNoPlace, 0});
+  run(&rules, 1000, {{{kNoPlace, false}, {0, false}}});  // still falling
+  EXPECT(!rules.may_respawn(1));
+  rules.finish_step(kSecondLiesDestroyed);
   int steps = 0;
-  while (!rules.may_respawn(1) && steps < 1000) rules.finish_step({kNoPlace, 0}), ++steps;
+  while (!rules.may_respawn(1) && steps < 1000) rules.finish_step(kSecondLiesDestroyed), ++steps;
   EXPECT(steps == 214);  // the first step after more than 7.1 seconds
   EXPECT(!rules.may_respawn(0));
-  run(&rules, 1000, {kNoPlace, 0});  // its pilot is away
+  run(&rules, 1000, kSecondLiesDestroyed);  // its pilot is away
   EXPECT(rules.may_respawn(1) && rules.respawns(1) == 0);
   rules.note_respawn(1);
   EXPECT(!rules.may_respawn(1) && rules.respawns(1) == 1 && rules.respawns(0) == 0);
@@ -129,7 +134,7 @@ TEST(round_rules_bring_a_mech_back_after_the_originals_time) {
   DedicatedRules settings = without_limits();
   settings.has_respawn = false;
   RoundRules one_life(settings);
-  run(&one_life, 1000, {kNoPlace, 0});
+  run(&one_life, 1000, kSecondLiesDestroyed);
   EXPECT(!one_life.may_respawn(1));
 }
 
@@ -165,6 +170,13 @@ TEST(round_rules_end_three_seconds_after_the_last_kill) {
   EXPECT(rules.board().steps_left == RoundRules::kStepsAfterLimit);
   run(&rules, RoundRules::kStepsAfterLimit, kNobodyDestroyed);
   EXPECT(rules.board().steps_left == 0);
+}
+
+TEST(round_rules_name_the_winner) {
+  EXPECT(znet::winner_of({{{7, {3, 0}}, {9, {2, 0}}}}) == 7);
+  EXPECT(znet::winner_of({{{7, {5, 4}}, {9, {2, 0}}}}) == 9);
+  EXPECT(znet::winner_of({{{7, {5, 0}}, {9, {6, 1}}}}) == 0);
+  EXPECT(znet::winner_of({{{7, {0, 0}}, {9, {0, 3}}}}) == 0);  // never below 0
 }
 
 TEST(round_rules_give_a_new_pilot_no_score) {

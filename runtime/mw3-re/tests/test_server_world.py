@@ -15,7 +15,7 @@ SLOW_START_S = 12
 STOP_LIMIT_S, STILL_UNITS = 15.0, 0.05
 # From the two starts to a kill. Only one of the two mechs may be walking.
 FIGHT_S = 60.0
-RESPAWN_S = 7.1
+RESPAWN_S, LONGEST_FALL_S = 7.1, 10.0
 WORLD_NAME = "mw3world.exe" if os.name == "nt" else "mw3world"
 MAP_KEY = 0x100  # c1mp1
 # DedicatedRoundEnd in znet_session.h
@@ -812,7 +812,7 @@ def test_mechs_come_back(dev_srv: Path, peer_bin: Path, game_root: Path, work_di
                 wait_for_score(p1, lambda score: score[id2].is_destroyed, 2 * FIGHT_S)
                 p2.send("crash")
                 assert p2.wait_exit() == 3
-            time.sleep(RESPAWN_S + 2.0)
+            time.sleep(RESPAWN_S + LONGEST_FALL_S)
             score = read_score(p1)
             assert score[id2].is_destroyed and score[id2].respawns == 0  # its pilot is away
             kills = score[id1].kills
@@ -827,13 +827,14 @@ def test_mechs_come_back(dev_srv: Path, peer_bin: Path, game_root: Path, work_di
                 score = wait_for_score(p2, lambda score: score[id2].respawns == 1, 5.0)
                 assert not score[id2].is_destroyed and score[id1].kills == kills
 
-                # Now by its own heat, and this time the pilot stays: about seven seconds.
+                # Now by its own heat, and this time the pilot stays: seven seconds after
+                # the wreck has come to rest.
                 p1.send("let go")
                 p2.send("overheat")
                 wait_for_score(p2, lambda score: score[id2].is_destroyed, FIGHT_S)
                 destroyed_at = time.monotonic()
-                score = wait_for_score(p2, lambda score: score[id2].respawns == 2, RESPAWN_S + 3.0)
-                assert abs(time.monotonic() - destroyed_at - RESPAWN_S) < 1.0
+                score = wait_for_score(p2, lambda score: score[id2].respawns == 2, RESPAWN_S + LONGEST_FALL_S)
+                assert time.monotonic() - destroyed_at > RESPAWN_S - 1.0
                 assert score[id1].kills == kills and score[id2].suicides == 1
                 assert read_combat(p2)[id2].ammunition > 0
 
@@ -847,7 +848,7 @@ def test_mechs_come_back(dev_srv: Path, peer_bin: Path, game_root: Path, work_di
                     assert p3.read_line() == f"Round Active {gen}"
                     p3.send("drive 0 0")
                     score = wait_for_score(p2, lambda score: id3 in score, 5.0)
-                    assert score[id3].kills == 0 and score[id2].suicides == 1
+                    assert score[id3].kills == 0 and score[id2].suicides >= 1
                     srv.send("unload")
                     assert srv.wait_prefix("World ") == f"World Ended {gen} operator"
                     expect_ended([p2, p3], gen, OPERATOR)

@@ -15,17 +15,22 @@ namespace mw3server {
 // this job. Counted in steps of the world, of which there are 30 a second.
 class RoundRules {
  public:
-  // "More than 7.1 seconds" after the death (mech_dead.cpp). Until then the mech's
-  // last effects still use its old model, so it must not come back sooner.
+  // "More than 7.1 seconds" after the wreck has come to rest (mech_dead.cpp). Until
+  // then the mech's last effects still use its old model, so it must not come back
+  // sooner.
   static constexpr uint32_t kStepsUntilRespawn = 71 * znet::kDedicatedStepsPerSecond / 10 + 1;
   // Between reaching a limit and the way back to the lobby.
   static constexpr uint32_t kStepsAfterLimit = 3 * znet::kDedicatedStepsPerSecond;
 
   explicit RoundRules(const znet::DedicatedRules& rules);
 
-  // After each step of the world: for each place, the place whose mech has
-  // destroyed its mech, or kNoPlace while it stands. Its own: a suicide.
-  void finish_step(const std::array<uint8_t, znet::kDedicatedPlaces>& destroyed_by);
+  // A place's mech after a step of the world.
+  struct MechFate {
+    // The place whose mech has destroyed it, or kNoPlace. Its own: a suicide.
+    uint8_t destroyed_by = znet::kNoPlace;
+    bool is_at_rest = false;  // destroyed, and the wreck has finished its fall
+  };
+  void finish_step(const std::array<MechFate, znet::kDedicatedPlaces>& fates);
 
   // Whether the place's mech is destroyed and has waited long enough.
   bool may_respawn(size_t place) const;
@@ -41,7 +46,7 @@ class RoundRules {
  private:
   struct Place {
     bool is_destroyed = false;
-    uint32_t steps_destroyed = 0;
+    uint32_t steps_at_rest = 0;
     uint8_t respawns = 0;
   };
 

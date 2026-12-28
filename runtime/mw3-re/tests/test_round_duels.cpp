@@ -15,6 +15,7 @@
 #include "mech3/mech.h"
 #include "mech3/mech3_interp.h"
 #include "mech3/mech_control.h"
+#include "mech3/mech_net.h"
 #include "mech3/mech_parts.h"
 #include "mech3/weapon.h"
 #include "server/round_rules.h"
@@ -205,27 +206,57 @@ TEST(round_duel_ends_with_a_wreck_that_stays) {
 }
 
 // The original makes a destroyed player's mech anew in its old memory. This does it
-// many times in a round that goes on, with shots in the air.
+// many times in a round that goes on, while the other mech keeps firing at it.
 TEST(round_duel_mechs_come_back_again_and_again) {
   if (!have_game()) return;
   Duel duel("duel_respawn");
   if (!duel.is_ready()) return;
   duel.stays_cool = true;
   duel.select_all_for_group_fire();
-  constexpr int kLives = 300;
+  constexpr int kLives = 301;  // the last one is the shooter's, which is full again then
+  int longest_fall = 0;
   for (int life = 0; life < kLives; ++life) {
     const size_t place = life % 3 == 0 ? 0 : 1;
     Mech* mech = duel.world.pilots()[place].mech;
     duel.put_target_at(kDuelDistance);
     duel.fire(20);
     mech->torso->destroy(0, 1);
-    duel.run(mw3server::RoundRules::kStepsUntilRespawn);
+    duel.controls[1 - place] = duel.controls[0];
+    duel.controls[1 - place].is_trigger_down = true;
+    Mech* const opponent = duel.world.pilots()[1 - place].mech;
+    int falling_steps = 0;
+    uint32_t steps_at_rest = 0;
+    while (steps_at_rest < mw3server::RoundRules::kStepsUntilRespawn && falling_steps < 1000) {
+      opponent->heat = 0;
+      duel.step();
+      if (duel.world.is_wreck_at_rest(place)) ++steps_at_rest;
+      else ++falling_steps;
+    }
+    longest_fall = std::max(longest_fall, falling_steps);
     EXPECT(duel.world.state().mechs[place].destroyed_by != znet::kNoPlace);
+
+    float start[3] = {}, yaw = 0;
+    EXPECT(mech3::net_farthest_start({opponent}, start, &yaw));
     EXPECT(duel.world.respawn(place));
+    const std::array<float, 3>& at = duel.world.pilots()[place].spawn_position;
+    constexpr float kLargestOffset = 100.0f;  // net_spawn_offset()
+    EXPECT(std::hypot(at[0] - start[0], at[2] - start[2]) < kLargestOffset);
+    EXPECT(!duel.world.is_wreck_at_rest(place));
     duel.step();
     const znet::DedicatedMechState state = duel.world.state().mechs[place];
     EXPECT(state.destroyed_by == znet::kNoPlace && is_untouched(state));
+    duel.controls[1 - place].is_trigger_down = false;
   }
+  std::printf("  the longest fall took %d steps\n", longest_fall);
+
+  // A mech that has come back can be shot at and destroyed like the first one.
+  duel.put_shooter_on_dry_ground();
+  duel.put_target_at(kDuelDistance);
+  const auto is_target_destroyed = [&] {
+    return duel.world.state().mechs[1].destroyed_by == 0;
+  };
+  for (int i = 0; i < 200 && !is_target_destroyed(); ++i) duel.fire(20);
+  EXPECT(is_target_destroyed());
 }
 
 TEST(round_duel_counts_shots_and_uses_up_ammunition) {

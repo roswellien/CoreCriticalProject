@@ -145,7 +145,7 @@ struct DedicatedRoundLoad {
   uint32_t map_key = 0;  // a StockMpMap's world_key
   std::array<uint32_t, 2> pilot_ids = {};
   DedicatedReturnKey return_key = {};  // the receiving pilot's own; the host makes it
-  DedicatedRules rules;
+  DedicatedRules rules = {};
 };
 
 // A pilot's own load result (wire values 1..4; 0 = not answered yet).

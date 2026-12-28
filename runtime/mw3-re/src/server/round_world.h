@@ -88,6 +88,8 @@ class RoundWorld {
   // a destroyed player start. Not before RoundRules::may_respawn(). False if the game
   // could not make it.
   bool respawn(size_t place);
+  // Whether the place's mech is destroyed and has finished its fall.
+  bool is_wreck_at_rest(size_t place) const;
 
   const std::string& last_error() const;
 

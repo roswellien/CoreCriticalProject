@@ -503,15 +503,13 @@ void WorldCheckSupervisor::finish_round_at_limit(sdlfe::EnetTransport& transport
                                                  std::ostream& out) {
   if (!is_world_stepping() || board_.steps_left != 0) return;
   const uint64_t generation = round_host_.match().generation();
-  const auto& [first, second] = final_scores();
-  const bool is_draw = first.score.shown() == second.score.shown();
-  const bool first_wins = first.score.shown() > second.score.shown();
-  const uint32_t winner = is_draw ? 0 : (first_wins ? first.pilot_id : second.pilot_id);
+  const znet::DedicatedFinalScores scores = final_scores();
+  const uint32_t winner = winner_of(scores);
   round_host_.finish_round(generation, winner);
 
   std::string line = "Round Result " + std::to_string(generation);
-  line += is_draw ? " draw" : " winner " + std::to_string(winner);
-  for (const znet::DedicatedFinalScore& score : final_scores()) {
+  line += winner == 0 ? " draw" : " winner " + std::to_string(winner);
+  for (const znet::DedicatedFinalScore& score : scores) {
     line += " " + std::to_string(score.pilot_id) + " " + std::to_string(score.score.kills) + " " +
             std::to_string(score.score.suicides);
   }

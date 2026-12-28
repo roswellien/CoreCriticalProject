@@ -9,7 +9,7 @@ RoundRules::RoundRules(const znet::DedicatedRules& rules) : rules_(rules) {
   if (rules.minutes != znet::kDedicatedNoLimit) board_.steps_left = rules.minutes * kStepsPerMinute;
 }
 
-void RoundRules::finish_step(const std::array<uint8_t, znet::kDedicatedPlaces>& destroyed_by) {
+void RoundRules::finish_step(const std::array<MechFate, znet::kDedicatedPlaces>& fates) {
   const bool has_end = board_.steps_left != znet::kNoEndInSight;
   if (has_end && board_.steps_left > 0) --board_.steps_left;
   if (board_.steps_left < kStepsAfterLimit) reach(znet::DedicatedLimit::kTime);
@@ -18,14 +18,13 @@ void RoundRules::finish_step(const std::array<uint8_t, znet::kDedicatedPlaces>& 
   // other in the same step; then both kills count.
   for (size_t i = 0; i < places_.size(); ++i) {
     Place& place = places_[i];
-    if (destroyed_by[i] == znet::kNoPlace) continue;
+    if (fates[i].destroyed_by == znet::kNoPlace) continue;
     if (!place.is_destroyed) {
       place.is_destroyed = true;
-      place.steps_destroyed = 0;
-      count_kill(i, destroyed_by[i]);
-    } else {
-      ++place.steps_destroyed;
+      place.steps_at_rest = 0;
+      count_kill(i, fates[i].destroyed_by);
     }
+    if (fates[i].is_at_rest) ++place.steps_at_rest;
   }
 }
 
@@ -50,7 +49,7 @@ void RoundRules::reach(znet::DedicatedLimit limit) {
 
 bool RoundRules::may_respawn(size_t place) const {
   return rules_.has_respawn && places_[place].is_destroyed &&
-         places_[place].steps_destroyed >= kStepsUntilRespawn;
+         places_[place].steps_at_rest > kStepsUntilRespawn;
 }
 
 void RoundRules::note_respawn(size_t place) {
