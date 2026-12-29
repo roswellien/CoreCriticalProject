@@ -65,6 +65,11 @@ void test_window_length() {
     TEST_CHECK(window.metrics().samples == 0);
     window.sample(now += .02);
     TEST_CHECK(near(window.metrics().average_fps, 50));
+    // Neither is a short time minimized; the frames before it still count.
+    window.interrupted();
+    window.sample(now += 5);
+    window.sample(now += .02);
+    TEST_CHECK(window.metrics().samples == 2 && near(window.metrics().low_fps, 50));
 }
 
 void test_text() {

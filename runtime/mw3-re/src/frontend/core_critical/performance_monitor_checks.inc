@@ -10,6 +10,14 @@ void check_performance_monitor_policy() {
     assets.performance_monitor_explicit = assets.performance_monitor = true;
     require(!assets.empty(), "The performance monitor must require the Vulkan backend");
     require(monitor_on(assets), "The launch's performance monitor choice was not kept");
+    sdlfe::benchmark::Run benchmark(
+        {}, 0, 32, 32,
+        std::filesystem::temp_directory_path() /
+            ("mw3-performance-monitor-" + std::to_string(SDL_GetTicksNS())),
+        {});
+    assets.benchmark_run = &benchmark;
+    require(!monitor_on(assets), "A benchmark would pay for the performance monitor");
+    assets.benchmark_run = nullptr;
     assets.performance_monitor = false;
     require(!monitor_on(assets), "The performance monitor ignored an explicit off");
 }

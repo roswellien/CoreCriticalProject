@@ -5926,6 +5926,7 @@ private:
   int held_width_{}, held_height_{};
   int32_t present_window_width_{}, present_window_height_{};
   bool window_bound_{}, presented_{}, reported_resident_{}, reset_pending_{};
+  bool window_was_hidden_{};
   const bool cpu_profile_ = cpu_profile_requested();
   mw34::timing::ProducerResourceTiming producer_resource_timing_{};
   std::uint64_t render_ticks_{}, transport_ticks_{};

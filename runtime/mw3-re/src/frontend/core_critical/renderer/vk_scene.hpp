@@ -1076,6 +1076,9 @@ public:
       cc_mw3_re::platform::sync_present_child_size(hwnd, child);
     }
   }
+  // The window was hidden or minimized since the last present (#1262).
+  void performance_monitor_interrupted() { performance_monitor_.interrupted(); }
+
   // Ours (#1262): copies the performance monitor's panel onto the finished output
   // image, so it is over menus and missions alike and never in a screenshot,
   // which reads the resident target. The image must be in TRANSFER_DST layout.

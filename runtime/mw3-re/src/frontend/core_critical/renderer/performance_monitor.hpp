@@ -40,8 +40,7 @@ class FrameWindow {
         previous_ = now;
         while (!intervals_.empty() && now - intervals_.front().end >= kWindowSeconds)
             intervals_.pop_front();
-        // The game was not presenting (minimized, for example). That time says
-        // nothing about how fast it runs now.
+        // Older than every figure shown, whatever the reason was.
         if (seconds > kWindowSeconds) {
             intervals_.clear();
             return;
@@ -50,6 +49,10 @@ class FrameWindow {
         if (intervals_.size() > kMaxIntervals)
             intervals_.pop_front();
     }
+
+    // Nothing was presented for a while on purpose (a minimized window): the
+    // time up to the next frame is a pause, not a slow frame.
+    void interrupted() { started_ = false; }
 
     Metrics metrics() const {
         if (intervals_.empty())
@@ -205,6 +208,7 @@ class Monitor {
         panel_ = paint_panel(text_, image_width, image_height);
         return true;
     }
+    void interrupted() { window_.interrupted(); }
     const Panel &panel() const { return panel_; }
 
   private:
