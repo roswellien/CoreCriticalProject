@@ -18,13 +18,15 @@ void RoundRules::finish_step(const std::array<MechFate, znet::kDedicatedPlaces>&
   // other in the same step; then both kills count.
   for (size_t i = 0; i < places_.size(); ++i) {
     Place& place = places_[i];
-    if (fates[i].destroyed_by == znet::kNoPlace) continue;
-    if (!place.is_destroyed) {
+    const bool is_wreck = fates[i].destroyed_by != znet::kNoPlace;
+    if (is_wreck && !place.is_destroyed) {
       place.is_destroyed = true;
+      place.steps_destroyed = 0;
       place.steps_at_rest = 0;
       count_kill(i, fates[i].destroyed_by);
     }
-    if (fates[i].is_at_rest) ++place.steps_at_rest;
+    if (place.is_destroyed) ++place.steps_destroyed;
+    if (is_wreck && fates[i].is_at_rest) ++place.steps_at_rest;
   }
 }
 
@@ -48,8 +50,9 @@ void RoundRules::reach(znet::DedicatedLimit limit) {
 }
 
 bool RoundRules::may_respawn(size_t place) const {
-  return rules_.has_respawn && places_[place].is_destroyed &&
-         places_[place].steps_at_rest > kStepsUntilRespawn;
+  const bool has_rested = places_[place].steps_at_rest > kStepsUntilRespawn;
+  const bool has_waited_too_long = places_[place].steps_destroyed > kMostStepsUntilRespawn;
+  return rules_.has_respawn && places_[place].is_destroyed && (has_rested || has_waited_too_long);
 }
 
 void RoundRules::note_respawn(size_t place) {

@@ -117,7 +117,7 @@ TEST(round_rules_count_each_death_once) {
 TEST(round_rules_bring_a_mech_back_after_the_originals_time) {
   RoundRules rules(without_limits());
   EXPECT(!rules.may_respawn(0) && !rules.may_respawn(1));
-  run(&rules, 1000, {{{kNoPlace, false}, {0, false}}});  // still falling
+  run(&rules, 300, {{{kNoPlace, false}, {0, false}}});  // still falling
   EXPECT(!rules.may_respawn(1));
   rules.finish_step(kSecondLiesDestroyed);
   int steps = 0;
@@ -136,6 +136,18 @@ TEST(round_rules_bring_a_mech_back_after_the_originals_time) {
   RoundRules one_life(settings);
   run(&one_life, 1000, kSecondLiesDestroyed);
   EXPECT(!one_life.may_respawn(1));
+}
+
+TEST(round_rules_do_not_wait_for_ever_for_a_wreck_to_rest) {
+  RoundRules rules(without_limits());
+  run(&rules, 10, {{{kNoPlace, false}, {0, false}}});
+  run(&rules, RoundRules::kMostStepsUntilRespawn - 10, kNobodyDestroyed);  // on its feet again
+  EXPECT(!rules.may_respawn(1));
+  run(&rules, 1, kNobodyDestroyed);
+  EXPECT(rules.may_respawn(1) && !rules.may_respawn(0));
+  EXPECT(rules.board().scores[0].kills == 1);
+  rules.note_respawn(1);
+  EXPECT(!rules.may_respawn(1));
 }
 
 TEST(round_rules_end_by_time) {

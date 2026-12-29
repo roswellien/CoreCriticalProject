@@ -223,6 +223,8 @@ TEST(round_duel_mechs_come_back_again_and_again) {
     mech->torso->destroy(0, 1);
     duel.controls[1 - place] = duel.controls[0];
     duel.controls[1 - place].is_trigger_down = true;
+    duel.controls[1 - place].has_aim = true;
+    duel.controls[1 - place].aim = Duel::torso_of(*mech);
     Mech* const opponent = duel.world.pilots()[1 - place].mech;
     int falling_steps = 0;
     uint32_t steps_at_rest = 0;

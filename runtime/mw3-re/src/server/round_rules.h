@@ -19,6 +19,11 @@ class RoundRules {
   // then the mech's last effects still use its old model, so it must not come back
   // sooner.
   static constexpr uint32_t kStepsUntilRespawn = 71 * znet::kDedicatedStepsPerSecond / 10 + 1;
+  // Ours: counted from the kill, for a wreck that never comes to rest. The original's
+  // landing (Mech::ground_step) can put a mech that is destroyed in the middle of a
+  // knockdown back on its feet, and its pilot would wait for ever. Far longer than any
+  // fall and the time above together.
+  static constexpr uint32_t kMostStepsUntilRespawn = 20 * znet::kDedicatedStepsPerSecond;
   // Between reaching a limit and the way back to the lobby.
   static constexpr uint32_t kStepsAfterLimit = 3 * znet::kDedicatedStepsPerSecond;
 
@@ -32,7 +37,7 @@ class RoundRules {
   };
   void finish_step(const std::array<MechFate, znet::kDedicatedPlaces>& fates);
 
-  // Whether the place's mech is destroyed and has waited long enough.
+  // Whether the place's mech has been destroyed and has waited long enough.
   bool may_respawn(size_t place) const;
   void note_respawn(size_t place);
   // How often the place's mech has come back, modulo 256.
@@ -46,6 +51,7 @@ class RoundRules {
  private:
   struct Place {
     bool is_destroyed = false;
+    uint32_t steps_destroyed = 0;
     uint32_t steps_at_rest = 0;
     uint8_t respawns = 0;
   };
