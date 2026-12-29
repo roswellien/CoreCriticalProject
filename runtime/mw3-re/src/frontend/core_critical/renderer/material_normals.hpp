@@ -59,6 +59,7 @@ struct NormalImage {
     std::string name;
     std::uint32_t width{}, height{};
     std::uint64_t hash{};
+    // Empty when the reader was asked for other images only.
     std::vector<std::uint32_t> pixels;
 };
 
@@ -74,8 +75,13 @@ struct NormalPack {
 // Neutral flat normal is (128, 128, 255, 255).
 // BWNRM1 remains readable; its glass exception uses its material name, not
 // slot 3.
+//
+// wanted_batches, when given, holds one flag per material batch. Only the images
+// those batches use, and the images they take colour data from, are decoded and
+// hash-checked. The rest keep their name, size and hash but have no pixels.
 inline NormalPack read_normals(std::istream &input, const std::vector<std::string> &materials,
-                               unsigned expected_version = 0) {
+                               unsigned expected_version = 0,
+                               const std::vector<bool> *wanted_batches = nullptr) {
     auto fail = [] { throw std::runtime_error("Invalid normal-map sidecar"); };
     auto bytes = [&](void *out, std::size_t count) {
         if (!input.read(static_cast<char *>(out), static_cast<std::streamsize>(count)))
@@ -107,6 +113,8 @@ inline NormalPack read_normals(std::istream &input, const std::vector<std::strin
     const auto batches = u32(), count = u32();
     if (batches != materials.size() || batches > max_normal_batches || count > max_normal_images)
         fail();
+    if (wanted_batches && wanted_batches->size() != batches)
+        throw std::invalid_argument("One wanted flag is needed per normal-map batch");
 
     NormalPack pack;
     for (unsigned i = 0; i < batches; ++i) {
@@ -116,8 +124,39 @@ inline NormalPack read_normals(std::istream &input, const std::vector<std::strin
         pack.bindings.push_back(index);
     }
 
+    // Each image's stored bytes, kept only until the image is decoded or skipped.
+    std::vector<std::vector<unsigned char>> stored(count);
+    // The earlier image each one takes its colour data from, or no_normal.
+    std::vector<std::uint32_t> references(count, no_normal);
+
+    const auto decode_image = [&](unsigned i) {
+        auto &image = pack.images[i];
+        const auto size = std::size_t(image.width) * image.height * 4;
+        image.pixels.resize(size / 4);
+        auto *pixels = reinterpret_cast<unsigned char *>(image.pixels.data());
+        if (compressed) {
+            decode_normal_pixels(stored[i], pixels, size);
+            if (references[i] != no_normal) {
+                const auto *prior = reinterpret_cast<const unsigned char *>(
+                    pack.images[references[i]].pixels.data());
+                for (std::size_t p = 0; p < size; p += 4)
+                    for (unsigned c = 0; c < 3; ++c) {
+                        if (pixels[p + c] != 0)
+                            fail();
+                        pixels[p + c] = prior[p + c];
+                    }
+            }
+        } else {
+            std::memcpy(pixels, stored[i].data(), size);
+        }
+        if (version2 && normal_hash(pixels, size) != image.hash)
+            fail();
+        std::vector<unsigned char>().swap(stored[i]);
+    };
+
     std::set<std::string> names;
     std::uint64_t total{};
+    pack.images.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
         char name[32];
         bytes(name, 32);
@@ -136,37 +175,42 @@ inline NormalPack read_normals(std::istream &input, const std::vector<std::strin
         total += size;
         if (total > max_normal_stream_bytes)
             fail();
-        image.pixels.resize(std::size_t(size / 4ULL));
+        auto stored_size = size;
         if (compressed) {
             const auto reference = shared_rgb ? u32() : no_normal;
             if (reference != no_normal &&
                 (reference >= i || pack.images[reference].width != image.width ||
                  pack.images[reference].height != image.height))
                 fail();
-            const auto encoded_size = u64();
-            if (!encoded_size || encoded_size > size * 2)
+            references[i] = reference;
+            stored_size = u64();
+            if (!stored_size || stored_size > size * 2)
                 fail();
-            std::vector<unsigned char> encoded(static_cast<std::size_t>(encoded_size));
-            bytes(encoded.data(), encoded.size());
-            decode_normal_pixels(encoded, reinterpret_cast<unsigned char *>(image.pixels.data()),
-                                 static_cast<std::size_t>(size));
-            if (reference != no_normal) {
-                const auto *prior =
-                    reinterpret_cast<const unsigned char *>(pack.images[reference].pixels.data());
-                auto *pixels = reinterpret_cast<unsigned char *>(image.pixels.data());
-                for (std::size_t p = 0; p < size; p += 4)
-                    for (unsigned c = 0; c < 3; ++c) {
-                        if (pixels[p + c] != 0)
-                            fail();
-                        pixels[p + c] = prior[p + c];
-                    }
-            }
-        } else {
-            bytes(image.pixels.data(), std::size_t(size));
         }
-        if (version2 && normal_hash(image.pixels.data(), std::size_t(size)) != image.hash)
-            fail();
+        stored[i].resize(static_cast<std::size_t>(stored_size));
+        bytes(stored[i].data(), stored[i].size());
         pack.images.push_back(std::move(image));
+        // Decoding at once keeps only one image's stored bytes in memory.
+        if (!wanted_batches)
+            decode_image(i);
+        // Skipped images don't reach the decoder's own checkpoints, so let the
+        // loading display pump here too.
+        platform::loading::checkpoint();
+    }
+
+    if (wanted_batches) {
+        std::vector<bool> wanted_images(count, false);
+        for (unsigned batch = 0; batch < batches; ++batch)
+            if ((*wanted_batches)[batch] && pack.bindings[batch] != no_normal)
+                wanted_images[pack.bindings[batch]] = true;
+        // A reference always names an earlier image, so walking backwards also
+        // collects references of references.
+        for (unsigned i = count; i-- > 0;)
+            if (wanted_images[i] && references[i] != no_normal)
+                wanted_images[references[i]] = true;
+        for (unsigned i = 0; i < count; ++i)
+            if (wanted_images[i])
+                decode_image(i);
     }
     if (input.peek() != std::char_traits<char>::eof())
         fail();
@@ -306,15 +350,22 @@ read_surface_normal_header(std::istream &input, unsigned *version = nullptr) {
     return header;
 }
 
-inline SurfaceNormals read_surface_normals(std::istream &input) {
+// wanted_keys, when given, limits decoding to the images those keys use; see
+// read_normals(). Every key's binding is still returned.
+inline SurfaceNormals read_surface_normals(std::istream &input,
+                                           const std::set<SurfaceKey> *wanted_keys = nullptr) {
     unsigned version{};
     const auto header = read_surface_normal_header(input, &version);
     std::vector<std::string> materials;
     materials.reserve(header.size());
-    for (const auto &entry : header)
+    std::vector<bool> wanted_batches;
+    for (const auto &entry : header) {
         materials.push_back(entry.second);
+        if (wanted_keys)
+            wanted_batches.push_back(wanted_keys->count(entry.first) != 0);
+    }
     SurfaceNormals result;
-    result.pack = read_normals(input, materials, version);
+    result.pack = read_normals(input, materials, version, wanted_keys ? &wanted_batches : nullptr);
     for (std::size_t i = 0; i < header.size(); ++i)
         result.bindings.emplace(header[i].first, result.pack.bindings[i]);
     return result;
@@ -334,10 +385,12 @@ class WorldNormalCache {
     struct Page {
         std::filesystem::path path;
         std::set<SurfaceKey> keys;
+        // Read since it was last evicted. Only the images asked for so far have
+        // pixels, so check image_is_resident() before using one.
         bool loaded{false};
         std::vector<int> normal_indices;
         std::map<SurfaceKey, std::uint32_t> local_bindings;
-        std::uint64_t pixel_bytes{0};
+        std::uint64_t pixel_bytes{0}; // decoded pixels resident now
         std::uint64_t last_use{0};
         bool initialized{false};
     };
@@ -425,15 +478,18 @@ class WorldNormalCache {
         world_package_bytes += package_bytes;
     }
 
+    // Reads one page and decodes the images wanted_keys use (nullptr: all of
+    // them). Images that are already resident are kept as they are.
     void load_page(std::size_t page_index,
-                   std::uint64_t pixel_budget = world_normal_lru_resident_limit) {
+                   std::uint64_t pixel_budget = world_normal_lru_resident_limit,
+                   const std::set<SurfaceKey> *wanted_keys = nullptr) {
         if (page_index >= pages.size())
             throw std::runtime_error("Page index out of bounds");
         auto &page = pages[page_index];
         page.last_use = ++world_clock;
         if (pixel_budget > world_normal_lru_resident_limit)
             throw std::runtime_error("World-normal resident pixel budget exceeds limit");
-        if (page.loaded) {
+        if (page.loaded && keys_are_resident(page, wanted_keys)) {
             if (world_bytes > pixel_budget)
                 throw std::runtime_error("Loaded world normals exceed requested pixel budget");
             return;
@@ -443,38 +499,41 @@ class WorldNormalCache {
         std::ifstream input(page.path, std::ios::binary);
         if (!input)
             throw std::runtime_error("World-normal page disappeared");
-        auto parsed = read_surface_normals(input);
+        auto parsed = read_surface_normals(input, wanted_keys);
         if (parsed.bindings.size() != page.keys.size())
             throw std::runtime_error("World-normal page keys changed");
         for (const auto &entry : parsed.bindings)
             if (!page.keys.count(entry.first))
                 throw std::runtime_error("World-normal page identity changed");
 
-        std::uint64_t page_pixel_bytes{};
-        for (const auto &image : parsed.pack.images)
-            page_pixel_bytes += std::uint64_t(image.pixels.size()) * 4ULL;
-
         if (page.initialized) {
-            if (page.normal_indices.size() != parsed.pack.images.size() ||
-                page.pixel_bytes != page_pixel_bytes)
-                throw std::runtime_error("World-normal page payload changed after eviction");
+            if (page.normal_indices.size() != parsed.pack.images.size())
+                throw std::runtime_error("World-normal page payload changed after first read");
             for (std::size_t i = 0; i < parsed.pack.images.size(); ++i) {
                 const auto &before = textures.at(static_cast<std::size_t>(page.normal_indices[i]));
                 const auto &after = parsed.pack.images[i];
                 if (before.name != after.name || before.width != after.width ||
                     before.height != after.height || before.hash != after.hash)
-                    throw std::runtime_error("World-normal image changed after eviction");
+                    throw std::runtime_error("World-normal image changed after first read");
             }
             for (const auto &[key, index] : parsed.bindings)
                 if (page.local_bindings.at(key) != index)
-                    throw std::runtime_error("World-normal binding changed after eviction");
+                    throw std::runtime_error("World-normal binding changed after first read");
         }
 
-        if (pixel_budget > world_normal_lru_resident_limit || page_pixel_bytes > pixel_budget)
+        std::uint64_t added_pixel_bytes{};
+        for (std::size_t i = 0; i < parsed.pack.images.size(); ++i) {
+            auto &image = parsed.pack.images[i];
+            // An image decoded again only because another one refers to it.
+            if (page.initialized && image_is_resident(page.normal_indices[i]))
+                std::vector<std::uint32_t>().swap(image.pixels);
+            added_pixel_bytes += std::uint64_t(image.pixels.size()) * 4ULL;
+        }
+        if (page.pixel_bytes + added_pixel_bytes > pixel_budget)
             throw std::runtime_error("World-normal page exceeds resident pixel budget");
 
         // Evict LRU pages if needed to fit under pixel_budget
-        while (world_bytes > pixel_budget - page_pixel_bytes) {
+        while (world_bytes > pixel_budget - added_pixel_bytes) {
             std::size_t victim = pages.size();
             for (std::size_t i = 0; i < pages.size(); ++i) {
                 const auto &candidate = pages[i];
@@ -489,6 +548,7 @@ class WorldNormalCache {
                 std::vector<std::uint32_t>().swap(
                     textures.at(static_cast<std::size_t>(index)).pixels32);
             world_bytes -= old.pixel_bytes;
+            old.pixel_bytes = 0;
             old.loaded = false;
         }
 
@@ -508,13 +568,13 @@ class WorldNormalCache {
                 world_images.emplace(index, page_index);
             }
             page.local_bindings = parsed.bindings;
-            page.pixel_bytes = page_pixel_bytes;
             page.initialized = true;
         }
 
         for (std::size_t i = 0; i < parsed.pack.images.size(); ++i)
-            textures.at(static_cast<std::size_t>(page.normal_indices[i])).pixels32 =
-                std::move(parsed.pack.images[i].pixels);
+            if (!parsed.pack.images[i].pixels.empty())
+                textures.at(static_cast<std::size_t>(page.normal_indices[i])).pixels32 =
+                    std::move(parsed.pack.images[i].pixels);
 
         for (const auto &[key, normal_index] : parsed.bindings) {
             // Authored bindings and explicit exclusions take precedence!
@@ -524,7 +584,8 @@ class WorldNormalCache {
                     (normal_index == no_normal) ? -1 : page.normal_indices.at(normal_index);
         }
 
-        world_bytes += page_pixel_bytes;
+        page.pixel_bytes += added_pixel_bytes;
+        world_bytes += added_pixel_bytes;
         page.loaded = true;
     }
 
@@ -566,8 +627,17 @@ class WorldNormalCache {
         if (index < 0 || !normal_maps_enabled)
             return;
         const auto found = world_images.find(index);
-        if (found != world_images.end())
-            load_page(found->second, pixel_budget);
+        if (found == world_images.end())
+            return;
+        if (image_is_resident(index)) {
+            pages.at(found->second).last_use = ++world_clock;
+            if (world_bytes > pixel_budget)
+                throw std::runtime_error("Loaded world normals exceed requested pixel budget");
+            return;
+        }
+        // Decode the whole page. Draws ask for one image at a time, so decoding
+        // only this one could read the same file again for each of its images.
+        load_page(found->second, pixel_budget);
     }
 
     // Like surface_normal_index(), but never reloads an evicted page. Draws only
@@ -597,13 +667,13 @@ class WorldNormalCache {
         return textures.at(static_cast<std::size_t>(index));
     }
 
-    // Resolves many keys while reading each world page at most once. Keys are
-    // grouped by page, pages keep the order of their first key, and
-    // on_resolved(index) runs for each key while its page is still resident, so
-    // the caller can upload the pixels without a reload. Excluded and unknown
-    // keys are skipped; authored keys resolve at once with no page read.
-    // should_stop() is checked before each page read, so a preload stopped for
-    // lack of memory doesn't go on decoding pages nobody will upload.
+    // Resolves many keys while reading each world page at most once and decoding
+    // only the images those keys need. Keys are grouped by page, pages keep the
+    // order of their first key, and on_resolved(index) runs for each key while its
+    // page is still resident, so the caller can upload the pixels without a reload.
+    // Excluded and unknown keys are skipped; authored keys resolve at once with no
+    // page read. should_stop() is checked before each page read, so a preload
+    // stopped for lack of memory doesn't go on decoding pages nobody will upload.
     template <class OnResolved, class ShouldStop>
     void preload_keys_grouped(const std::vector<SurfaceKey> &keys, OnResolved on_resolved,
                               ShouldStop should_stop,
@@ -630,13 +700,32 @@ class WorldNormalCache {
         for (const auto page_index : page_order) {
             if (should_stop())
                 return;
-            load_page(page_index, pixel_budget);
-            for (const auto &key : keys_by_page[page_index]) {
+            const auto &page_keys = keys_by_page[page_index];
+            const std::set<SurfaceKey> wanted_keys(page_keys.begin(), page_keys.end());
+            load_page(page_index, pixel_budget, &wanted_keys);
+            for (const auto &key : page_keys) {
                 const auto binding = bindings.find(key);
                 if (binding != bindings.end() && binding->second >= 0)
                     on_resolved(binding->second);
             }
         }
+    }
+
+  private:
+    bool image_is_resident(int index) const {
+        return !textures.at(static_cast<std::size_t>(index)).pixels32.empty();
+    }
+
+    // Whether every image the given keys use (nullptr: every image) has its
+    // pixels. The page must have been read before.
+    bool keys_are_resident(const Page &page, const std::set<SurfaceKey> *keys) const {
+        if (!keys)
+            return std::all_of(page.normal_indices.begin(), page.normal_indices.end(),
+                               [this](int index) { return image_is_resident(index); });
+        return std::all_of(keys->begin(), keys->end(), [&](const SurfaceKey &key) {
+            const auto image = page.local_bindings.at(key);
+            return image == no_normal || image_is_resident(page.normal_indices.at(image));
+        });
     }
 };
 
