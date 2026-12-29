@@ -226,6 +226,28 @@ a blended sphere; but a later draw between the same two steps would cull a
 moving node with the first draw's sphere, so `apply` and `restore` set the bit
 on each node drawn blended, and each draw works out its own.
 
+### The player's torso and cockpit view (#751)
+
+The blend shows everything up to a step late, and the player feels that most in
+their own torso and view. So those two are drawn ahead of the blend
+(`mech3/live_view.h`): from the newest step toward the next one, with the mouse
+as read so far. The next step's easing and limits are worked out with the
+step's own functions, so the mech keeps the original's weight; the same motion
+is only shown sooner. `interp::hold` and `restore` undo it after the draw, and
+no step sees it.
+
+The cockpit camera eases after the torso, the mech's turning, recoil and shake
+all at once. Only the part that comes from the player's aiming is drawn ahead:
+each step keeps that part on its own (`ease_aimed_look`, the camera's easing as
+if the mech stood still), and a frame turns the blended camera by how far it
+has moved on. With no aiming the camera is the blend's exactly.
+
+The rest of the picture keeps the blend: the mech's legs and body, its recoil
+and shake, the outside cameras (which trail the mech by design), everything else
+in the world, and the shots. The frame is also the blend's while the mech is
+down, powered down, acting or centring its legs, in photo mode, while GYRO AIM turns the torso
+(its motion can't be read ahead), and while a dedicated server isn't heard from.
+
 ## Input
 
 The poll runs once at the start of each step, as the original reads input at
@@ -336,7 +358,8 @@ in his was moved into this one:
   MOUSE. The torso node and camera are changed through `interp::hold` and
   `interp::held`, so `restore` puts the step's own transforms back after the
   draw; the motion stays in the input for the next step, so no step's result
-  changes. Off with `--no-aim-preview`.
+  changes. Off with `--no-aim-preview`. With the live view on (above), the torso
+  and the camera are its part, and the preview only moves the reticle.
 - **Per-second fixes.** `zfix::step_fixes()` holds under this step, so the
   FIX (B) forms (lava heat, puff drag, turret turns by clock) apply; skis use
   FIX (B) on the exact step and the capped catch-up under `--variable-step`.
@@ -356,6 +379,8 @@ His tests `sdl_program_fixed_clock_same_state_at_any_rate` (c1m1, 600 steps at
 
 ## Switches
 
+- `--no-live-view` (mw3.cfg `liveview=0`): the player's torso and cockpit view
+  drawn at the blend too. The live view is on by default.
 - `--variable-step`: one simulation step per drawn frame with the frame's own
   time, as before #485, for side-by-side comparison.
 - `--frame-ms N`: each drawn frame is N ms of game clock; the 1/30 s steps run

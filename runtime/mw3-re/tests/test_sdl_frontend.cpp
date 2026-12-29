@@ -4919,6 +4919,38 @@ TEST(sdl_program_aim_preview_never_changes_the_step) {
   EXPECT(on7 == on17);
 }
 
+// Ours (#751): the live view draws the torso and the cockpit view ahead of the steps and leaves no trace in them.
+TEST(sdl_program_live_view_never_changes_the_step) {
+  if (!have_fonts()) return;
+  const auto state_after_600_steps = [](const char* ms, bool is_live, long* frames) {
+    const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_live_view_" + ms + (is_live ? "" : "_off");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string log = dir + "/out.txt";
+    const std::vector<std::string> args = {"--mission", "c1m1", "--step-state", "600", "--frame-ms", ms, "--seed",
+                                           "1999", "--frames", "1000000", "--nosound", "--hidden", "--write-dir", dir,
+                                           is_live ? "--live-view" : "--no-live-view"};
+    int status = 0;
+    const bool ended = waited(spawn_mw3(args, log), &status, 180);
+    std::ifstream file(log);
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::string count = "mw3: live view frames ";
+    const size_t counted = text.find(count);
+    *frames = counted == std::string::npos ? -1 : std::atol(text.c_str() + counted + count.size());
+    const size_t hash = text.find("hash ", std::min(text.find("mw3: state after 600 steps\n"), text.size()));
+    const bool has_state = ended && WIFEXITED(status) && WEXITSTATUS(status) == 0 && hash != std::string::npos;
+    return has_state ? text.substr(hash, text.find('\n', hash) - hash) : std::string();
+  };
+  long frames = 0;
+  const std::string blended = state_after_600_steps("7", false, &frames);
+  EXPECT(!blended.empty());
+  EXPECT(frames == 0);
+  EXPECT(state_after_600_steps("7", true, &frames) == blended);
+  EXPECT(frames > 1000);  // about 2,800 are drawn, some of them while the mech jumps or acts
+  EXPECT(state_after_600_steps("17", true, &frames) == blended);
+  EXPECT(frames > 400);
+}
+
 // The program confines its names (zutl::Mounts::confined): a dialog named
 // "..\\secret.zrd" is refused though the file sits beside the write dir, and
 // The log says so; a dialog the game has still loads.

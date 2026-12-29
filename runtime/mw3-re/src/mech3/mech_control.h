@@ -22,6 +22,26 @@ class CameraMode;
 // its sliders, 9..11 the mouse); null devices read 0.
 float source_value(int32_t src, const platform::JoyState* j, const zin::MouseInfo* m);
 
+// The player's look inputs: what a read asks for, or as eased so far. Rates, or
+// positions with the torso's absolute mode.
+struct LookInputs {
+  float pitch = 0, twist = 0, look_pitch = 0, look_yaw = 0;
+};
+// Ours: how a step brings the look inputs to what was asked for. The original
+// eases each at 6 a second.
+struct LookEase {
+  // PRECISE MOUSE (issue #10): taken as they are.
+  bool is_pitch_straight = false, is_twist_straight = false, is_look_straight = false;
+  bool is_vector = false;  // MOUSE VECTOR (BT-61): eased as pairs, which keeps a diagonal's direction
+};
+LookEase controls_look_ease(int32_t view, bool is_pitch_key_held, bool is_twist_key_held);
+// PlayerControls::update's easing (0x00427d60), one step of it. The live view
+// (live_view.h) uses it too, so what it draws eases exactly as the step does.
+void controls_ease_look(const LookInputs& targets, const LookEase& ease, float dt, LookInputs* inputs);
+// The mouse's part of read_axes (0x00427870): its motion in a read of `dt`
+// seconds, as rates. Views 0 and 3 turn the torso, 1 the free look, 2 neither.
+void mouse_look_targets(int32_t view, float yaw_motion, float pitch_motion, float dt, LookInputs* targets);
+
 // exp(x) the game's way (ftol(x * 2^23 / ln 2) + 0x3f800000 as float bits; 0x00426960 and others).
 float fast_exp(float x);
 

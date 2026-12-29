@@ -221,6 +221,49 @@ float source_value(int32_t src, const platform::JoyState* j, const zin::MouseInf
 
 ControlsCalls& controls_calls() { return g_calls; }
 
+LookEase controls_look_ease(int32_t view, bool is_pitch_key_held, bool is_twist_key_held) {
+  const AxisBinding* ax = axis_table().axes;
+  const bool is_on_mouse = ax[1].source >= 9 && ax[2].source >= 9;
+  LookEase ease;
+  if (!is_on_mouse) return ease;
+  // PRECISE MOUSE (issue #10; input.md section 15): the mouse's rates in views 0, 1 and 3 taken as they are, not
+  // eased at 6/s, so the aim goes exactly as far as the mouse; a held key, a stick and the pointer still eased.
+  const bool is_exact = zfix::precise_mouse_on() && (view == 0 || view == 1 || view == 3);
+  ease.is_pitch_straight = is_exact && !is_pitch_key_held;
+  ease.is_twist_straight = is_exact && !is_twist_key_held;
+  ease.is_look_straight = is_exact;
+  ease.is_vector = !is_exact && !is_pitch_key_held && !is_twist_key_held && zfix::mouse_vector_on();
+  return ease;
+}
+
+void controls_ease_look(const LookInputs& targets, const LookEase& ease, float dt, LookInputs* inputs) {
+  if (ease.is_vector) {
+    approach_vector(inputs->twist, inputs->pitch, targets.twist, targets.pitch, dt);
+    approach_vector(inputs->look_pitch, inputs->look_yaw, targets.look_pitch, targets.look_yaw, dt);
+    return;
+  }
+  const auto bring = [dt](float& input, float target, bool is_straight) {
+    if (is_straight) input = target;
+    else approach(input, target, dt);
+  };
+  bring(inputs->pitch, targets.pitch, ease.is_pitch_straight);
+  bring(inputs->twist, targets.twist, ease.is_twist_straight);
+  bring(inputs->look_pitch, targets.look_pitch, ease.is_look_straight);
+  bring(inputs->look_yaw, targets.look_yaw, ease.is_look_straight);
+}
+
+void mouse_look_targets(int32_t view, float yaw_motion, float pitch_motion, float dt, LookInputs* targets) {
+  const float inv = 1.0f / dt;
+  const float fx = inv * kMouseYaw, fy = inv * kMousePitch;
+  if (view == 0 || view == 3) {
+    targets->twist = yaw_motion * fx;
+    targets->pitch = pitch_motion * fy;
+  } else if (view == 1) {
+    targets->look_yaw = yaw_motion * fx * kMouseLook;
+    targets->look_pitch = pitch_motion * fy * kMouseLook;
+  }
+}
+
 // Mech3.exe 1.2 @ 0x00426650. Every call takes the joystick once more
 // (0x0051b2c0, its use count), as the original does.
 void MechControls::set_mode(uint32_t mode) {
@@ -352,19 +395,17 @@ void PlayerControls::read_axes(float dt, float* thr, float* tn, float* p, float*
     *thr = lever_reverse_on(ax[0]) ? lever_throttle(ax[0], j) : ax[0].value(j, m) * sign;
   }
   if (ax[2].source >= 9 && ax[1].source >= 9) {
-    const float inv = 1.0f / dt;
-    const float fx = inv * kMouseYaw, fy = inv * kMousePitch;
+    const auto take_motion = [&] {
+      LookInputs targets{*p, *tw, *lp, *ly};
+      mouse_look_targets(view, ax[1].delta(j, m), ax[2].delta(j, m), dt, &targets);
+      *p = targets.pitch, *tw = targets.twist, *lp = targets.look_pitch, *ly = targets.look_yaw;
+    };
     switch (view) {
       case 0:
-        look_y = look_x = look_dy = look_dx = 0.0f;
-        *tw = ax[1].delta(j, m) * fx;
-        *p = ax[2].delta(j, m) * fy;
-        break;
       case 1:
         look_y = look_x = look_dy = look_dx = 0.0f;
-        *ly = ax[1].delta(j, m) * fx * kMouseLook;
-        *lp = ax[2].delta(j, m) * fy * kMouseLook;
-        break;  // (the exe writes 2 over its copy of the camera's view here; the hat, not read in view 1, never sees it)
+        take_motion();
+        break;  // (in view 1 the exe writes 2 over its copy of the camera's view here; the hat, not read in view 1, never sees it)
       case 2: {
         const float a = ax[1].value(j, m), b = ax[2].value(j, m);
         look_dx = look_x - a;
@@ -376,8 +417,7 @@ void PlayerControls::read_axes(float dt, float* thr, float* tn, float* p, float*
         break;
       }
       case 3:
-        *tw = ax[1].delta(j, m) * fx;
-        *p = ax[2].delta(j, m) * fy;
+        take_motion();
         if (g_calls.mouse_set) g_calls.mouse_set(look_x, look_y);
         else zin::mouse_set(look_x, look_y);
         break;
@@ -531,25 +571,12 @@ int PlayerControls::update(float dt) {
     }
     set_turn(tn);
     if (!jump_held || jump_in < 0.0f || jump_in > 0.0f) set_jump(jump_in);
-    // Ours (PRECISE MOUSE, issue #10; input.md section 15): the mouse's rates in views 0, 1 and 3 taken as they are,
-    // not eased at 6/s, so the aim goes exactly as far as the mouse; a held key, a stick and the pointer still eased.
     gyro_unadd();
-    const AxisBinding* ax = axis_table().axes;
-    const bool exact =
-        zfix::precise_mouse_on() && ax[1].source >= 9 && ax[2].source >= 9 && (view == 0 || view == 1 || view == 3);
-    const bool keys = held(kPitchUp) || held(kPitchDown) || held(kTwistLeft) || held(kTwistRight);
-    const bool vec = !exact && !keys && zfix::mouse_vector_on() && ax[1].source >= 9 && ax[2].source >= 9;
-    if (vec) {
-      approach_vector(twist, pitch, tw, p, dt);
-      approach_vector(axis_2c, axis_30, lp, ly, dt);
-    } else {
-    if (exact && !held(kPitchUp) && !held(kPitchDown)) pitch = p;
-    else approach(pitch, p, dt);
-    if (exact && !held(kTwistLeft) && !held(kTwistRight)) twist = tw;
-    else approach(twist, tw, dt);
-    if (exact) axis_2c = lp, axis_30 = ly;
-    else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
-    }
+    const bool is_pitch_key_held = held(kPitchUp) || held(kPitchDown);
+    const bool is_twist_key_held = held(kTwistLeft) || held(kTwistRight);
+    LookInputs eased{pitch, twist, axis_2c, axis_30};
+    controls_ease_look({p, tw, lp, ly}, controls_look_ease(view, is_pitch_key_held, is_twist_key_held), dt, &eased);
+    pitch = eased.pitch, twist = eased.twist, axis_2c = eased.look_pitch, axis_30 = eased.look_yaw;
     gyro_add(dt);
     jj_strafe = strafe;
     jj_forward = ahead;

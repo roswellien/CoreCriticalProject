@@ -24,6 +24,7 @@
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app_mech.h"
+#include "mech3/live_view.h"
 #include "mech3/mech.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_parts.h"
@@ -376,6 +377,48 @@ void preview_held(zcls::Node* n) {
 }
 }  // namespace
 
+bool program_turn_drawn_torso(Mech& m, const float turn[4]) {
+  zcls::Node* torso = zn(m.torso->node);
+  if (!torso || torso->cls() != 5) return false;
+  float* place = preview_hold(torso);
+  if (!place) return false;
+  float in_pose[4];
+  conjugated(m.torso->rot, turn, in_pose);  // the node is rot x the turn x the rest (0x004659c0)
+  turn_rows(place, in_pose);
+  preview_held(torso);
+  return true;
+}
+
+bool program_turn_drawn_camera(Mech& m, const float torso_turn[4], const float look_turn[4]) {
+  zcls::Node* cam = zn(g_view->camera);
+  if (!cam || cam->cls() != 1 || !cam->data) return false;
+  if (static_cast<zcls::Camera*>(cam->data)->get<uint32_t>(0x10) & 2) return false;  // its own matrix
+  float* place = preview_hold(cam);
+  if (!place) return false;
+  float torso_in_world[4], look_in_world[4];
+  conjugated(m.orientation, torso_turn, torso_in_world);
+  conjugated(m.orientation, look_turn, look_in_world);
+  float at[3];  // the place swings round the torso's with it (the offset turned by the same rotation)
+  if (zcls::node_world_position(zn(m.torso->node), at) == 0) {
+    const zmth::Quat c{torso_in_world[0], torso_in_world[1], torso_in_world[2], torso_in_world[3]};
+    const zmth::Vec3 off{place[0] - at[0], place[1] - at[1], place[2] - at[2]};
+    zmth::Vec3 r;
+    zmth::quat_rotate(c, off, r);
+    place[0] = at[0] + r.x, place[1] = at[1] + r.y, place[2] = at[2] + r.z;
+  }
+  static const float kOnes[3] = {1.0f, 1.0f, 1.0f};
+  zmth::Mat34 mat;
+  zmth::push(&mat);
+  zmth::load_identity();
+  zmth::euler(place + 3, place, kOnes);
+  zmth::Mat34 e = zmth::matrix_stack().matrix();
+  zmth::pop();
+  turn_rows(e.m, look_in_world);
+  zmth::matrix_to_euler(e, place + 3);
+  preview_held(cam);
+  return true;
+}
+
 void program_aim_preview() {
   Mech* m = program_view_mech();
   const auto* pc = m ? dynamic_cast<const PlayerControls*>(m->controls) : nullptr;
@@ -388,6 +431,7 @@ void program_aim_preview() {
     if (at && (at[0] != px || at[1] != py)) ++fclock::state().previewed;
     return;
   }
+  if (live_view_placed()) return;  // ours (#751): the motion is in the live view's torso and camera
   if (!m->torso || !m->torso->node || !g_view || !g_view->mode || g_view->mode->id != 1) return;
   const float alpha = preview_alpha();
   if (g_aim.mech != m || g_aim.step != fclock::state().steps || alpha < 0.0f || !preview_blended()) return;
@@ -409,41 +453,10 @@ void program_aim_preview() {
   zmth::quat_conjugate(angles(by, bp), back);
   zmth::quat_mul(angles(y, p), back, dq);  // the turn from the drawn angles to the previewed
   const float d[4] = {dq.w, dq.x, dq.y, dq.z};
-  zcls::Node* torso = zn(m->torso->node);
-  if (torso->cls() == 5)
-    if (float* l = preview_hold(torso)) {
-      float dn[4];
-      conjugated(m->torso->rot, d, dn);  // the node is rot x the turn x the rest (0x004659c0)
-      turn_rows(l, dn);
-      preview_held(torso);
-    }
+  program_turn_drawn_torso(*m, d);
   // The camera, at the torso looking along it (0x00421e40): the mech's orientation x the turn x the rest.
   const auto* cc = dynamic_cast<const CockpitCamera*>(g_view->mode);
-  zcls::Node* cam = zn(g_view->camera);
-  if (!cc || cc->fixed || !cc->torso_look || !cam || cam->cls() != 1 || !cam->data) return;
-  if (static_cast<zcls::Camera*>(cam->data)->get<uint32_t>(0x10) & 2) return;  // its own matrix
-  float* place = preview_hold(cam);
-  if (!place) return;
-  float dc[4];
-  conjugated(m->orientation, d, dc);
-  float at[3];  // the place swings round the torso's with it (the offset turned by the same rotation)
-  if (zcls::node_world_position(torso, at) == 0) {
-    const zmth::Quat c{dc[0], dc[1], dc[2], dc[3]};
-    const zmth::Vec3 off{place[0] - at[0], place[1] - at[1], place[2] - at[2]};
-    zmth::Vec3 r;
-    zmth::quat_rotate(c, off, r);
-    place[0] = at[0] + r.x, place[1] = at[1] + r.y, place[2] = at[2] + r.z;
-  }
-  static const float kOnes[3] = {1.0f, 1.0f, 1.0f};
-  zmth::Mat34 mat;
-  zmth::push(&mat);
-  zmth::load_identity();
-  zmth::euler(place + 3, place, kOnes);
-  zmth::Mat34 e = zmth::matrix_stack().matrix();
-  zmth::pop();
-  turn_rows(e.m, dc);
-  zmth::matrix_to_euler(e, place + 3);
-  preview_held(cam);
+  if (cc && !cc->fixed && cc->torso_look) program_turn_drawn_camera(*m, d, d);
 }
 
 void program_controls_view(int32_t v) {
