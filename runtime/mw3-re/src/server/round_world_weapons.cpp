@@ -229,6 +229,7 @@ void apply_weapon_controls(size_t place_index, const znet::DedicatedControls& wa
   PlaceWeapons& place = g_state.places[place_index];
   if (!place.mech->active) {
     place.mech->controls->fire = 0;
+    place.presses_done = wanted.presses;  // a wreck obeys none, nor does the next mech
     return;
   }
   WeaponManager& weapons = weapons_of(*place.mech);
@@ -246,6 +247,12 @@ void forget_pilot_presses(size_t place_index) {
   // It heats up a mech that nobody is there to cool.
   const bool has_masc_on = place.mech->active && place.mech->masc_time != 0.0f;
   if (has_masc_on) place.mech->masc(false);
+}
+
+void begin_new_life(size_t place_index) {
+  PlaceWeapons& place = g_state.places[place_index];
+  place.steps_out_of_lock_range = kMaxStepsOutOfRange;
+  place.is_beam_counted = {};
 }
 
 void read_weapons_and_damage(size_t place_index, znet::DedicatedMechState* state,

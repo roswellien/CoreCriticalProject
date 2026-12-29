@@ -180,6 +180,8 @@ const char* round_end_text(znet::DedicatedRoundEnd reason) {
       return "Round ended. The server's world failed.";
     case znet::DedicatedRoundEnd::kDeadline: return "Round ended. Loading took too long.";
     case znet::DedicatedRoundEnd::kServerStopping: return "The server is stopping.";
+    case znet::DedicatedRoundEnd::kTimeLimit: return "Round over. The time is up.";
+    case znet::DedicatedRoundEnd::kKillLimit: return "Round over. The kill limit was reached.";
     case znet::DedicatedRoundEnd::kNone: break;
   }
   return "Round ended.";

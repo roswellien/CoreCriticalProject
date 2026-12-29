@@ -122,7 +122,7 @@ enum class MatchAvailabilityReason : uint8_t {
 
 // The match protocol with round messages. Both ends must have the same one: it
 // goes up whenever a round message changes.
-constexpr uint8_t kDedicatedRoundProtocol = 7;
+constexpr uint8_t kDedicatedRoundProtocol = 8;
 
 struct MatchAvailability {
   bool answered = false;
@@ -145,6 +145,7 @@ struct DedicatedRoundLoad {
   uint32_t map_key = 0;  // a StockMpMap's world_key
   std::array<uint32_t, 2> pilot_ids = {};
   DedicatedReturnKey return_key = {};  // the receiving pilot's own; the host makes it
+  DedicatedRules rules = {};
 };
 
 // A pilot's own load result (wire values 1..4; 0 = not answered yet).
@@ -188,7 +189,7 @@ struct DedicatedPlaceChange {
   uint32_t previous_pilot_id = 0;  // kPlaceTaken only
 };
 
-// Why a round ended (wire values 1..6; 0 = it has not).
+// Why a round ended (wire values 1..8; 0 = it has not).
 enum class DedicatedRoundEnd : uint8_t {
   kNone = 0,
   kOperator = 1,
@@ -197,6 +198,8 @@ enum class DedicatedRoundEnd : uint8_t {
   kServerWorldFailed = 4,
   kDeadline = 5,
   kServerStopping = 6,
+  kTimeLimit = 7,
+  kKillLimit = 8,
 };
 
 enum class DedicatedRoundPhase : uint8_t {
@@ -228,6 +231,7 @@ struct DedicatedRoundStatus {
   DedicatedRoundLoad load;
   DedicatedLoadOutcome result = DedicatedLoadOutcome::kNone;  // what this client answered
   DedicatedRoundEnd end_reason = DedicatedRoundEnd::kNone;
+  DedicatedFinalScores final_scores = {};  // once it has ended
 };
 
 // The platform's side: one machine's place in a session.

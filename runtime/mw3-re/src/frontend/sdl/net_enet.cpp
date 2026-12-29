@@ -39,9 +39,9 @@ enum Kind : uint8_t {
   kDedicatedMatchQuery = 18,   // admitted client -> dedicated host: [18, version=1, requested]
   kDedicatedMatchAnswer = 19,  // the host's answer to it: [19, version=1, supported, reason]
   // Match protocol kDedicatedRoundProtocol only, each [kind, version=1, generation u64, ...]:
-  kDedicatedRoundLoad = 20,    // dedicated host -> pilot: map key u32, two pilot ids u32, return key [16]
+  kDedicatedRoundLoad = 20,    // dedicated host -> pilot: map key u32, two pilot ids u32, return key [16], rules
   kDedicatedLoadResult = 21,   // pilot -> dedicated host: outcome u8
-  kDedicatedRoundState = 22,   // dedicated host -> both pilots: state u8, end reason u8
+  kDedicatedRoundState = 22,   // dedicated host -> both pilots: state u8, end reason u8, final scores
   // These two go unreliably, on channel 1:
   kDedicatedControls = 23,     // pilot -> dedicated host: newest step u32, count u8, steps (newest first)
   kDedicatedWorldState = 24,   // dedicated host -> a pilot: dedicated_motion.h's pilot view
@@ -49,9 +49,9 @@ enum Kind : uint8_t {
   kDedicatedCraters = 25,      // dedicated host -> both pilots: first number u16, count u8, craters
 };
 constexpr uint8_t kRoundMessageVersion = 1;
-constexpr size_t kRoundLoadBytes = 38;
+constexpr size_t kRoundLoadBytes = 38 + znet::kDedicatedRulesBytes;
 constexpr size_t kLoadResultBytes = 11;
-constexpr size_t kRoundStateBytes = 12;
+constexpr size_t kRoundStateBytes = 12 + znet::kDedicatedFinalScoresBytes;
 constexpr size_t kRoundHeaderBytes = 10;  // kind, version, generation
 constexpr size_t kControlsHeaderBytes = kRoundHeaderBytes + 5;
 constexpr size_t kCratersHeaderBytes = kRoundHeaderBytes + 3;
@@ -112,7 +112,7 @@ bool parse_load_outcome(uint8_t wire_code, znet::DedicatedLoadOutcome* out) {
 
 bool parse_round_end(uint8_t wire_code, znet::DedicatedRoundEnd* out) {
   const bool is_known = wire_code >= static_cast<uint8_t>(znet::DedicatedRoundEnd::kOperator) &&
-                        wire_code <= static_cast<uint8_t>(znet::DedicatedRoundEnd::kServerStopping);
+                        wire_code <= static_cast<uint8_t>(znet::DedicatedRoundEnd::kKillLimit);
   if (is_known) *out = static_cast<znet::DedicatedRoundEnd>(wire_code);
   return is_known;
 }
@@ -340,7 +340,8 @@ struct EnetTransport::Impl {
   void on_world_state(const uint8_t* d, size_t n);
   void on_craters(const uint8_t* d, size_t n);
   void send_round_load_to(ENetPeer* peer);
-  void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason);
+  void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason,
+                        const znet::DedicatedFinalScores& final_scores);
   void forget_connection(ENetPeer* peer, uint32_t player_id);
   void player_gone(uint32_t player_id);
   void watch_for_silence(ENetPeer* peer);
@@ -864,6 +865,7 @@ void EnetTransport::Impl::send_round_load_to(ENetPeer* peer) {
   w.u64(load.generation), w.u32(load.map_key);
   for (uint32_t pilot_id : load.pilot_ids) w.u32(pilot_id);
   w.return_key(load.return_key);
+  znet::write_rules(&w, load.rules);
   watch_for_silence(peer);
   put(peer, 0, w.b);
 }
@@ -873,20 +875,23 @@ bool EnetTransport::receive_place_change(znet::DedicatedPlaceChange* out) {
 }
 
 void EnetTransport::send_round_active(uint64_t generation) {
-  impl_->send_round_state(generation, kRoundStateActive, znet::DedicatedRoundEnd::kNone);
+  impl_->send_round_state(generation, kRoundStateActive, znet::DedicatedRoundEnd::kNone, {});
 }
 
-void EnetTransport::send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason) {
-  impl_->send_round_state(generation, kRoundStateEnded, reason);
+void EnetTransport::send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason,
+                                     const znet::DedicatedFinalScores& final_scores) {
+  impl_->send_round_state(generation, kRoundStateEnded, reason, final_scores);
   impl_->dedicated.end_round(generation);
 }
 
 void EnetTransport::Impl::send_round_state(uint64_t generation, uint8_t state,
-                                           znet::DedicatedRoundEnd reason) {
+                                           znet::DedicatedRoundEnd reason,
+                                           const znet::DedicatedFinalScores& final_scores) {
   if (!is_dedicated_host()) return;
   Writer w;
   w.u8(kDedicatedRoundState), w.u8(kRoundMessageVersion);
   w.u64(generation), w.u8(state), w.u8(static_cast<uint8_t>(reason));
+  znet::write_final_scores(&w, final_scores);
   for (void* raw_peer : dedicated.round_peers(generation)) {
     put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
   }
@@ -1474,6 +1479,7 @@ void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
   load.map_key = r.u32();
   for (uint32_t& pilot_id : load.pilot_ids) pilot_id = r.u32();
   load.return_key = r.return_key();
+  if (!znet::read_rules(&r, &load.rules)) return;
 
   const znet::DedicatedRoundStatus& last = rounds.status;
   const bool agreed = match_availability.supported_protocol == kDedicatedRoundProtocolVersion;
@@ -1503,6 +1509,8 @@ void EnetTransport::Impl::on_round_state(const uint8_t* d, size_t n) {
   const uint64_t generation = r.u64();
   const uint8_t state = r.u8();
   const uint8_t reason_byte = r.u8();
+  znet::DedicatedFinalScores final_scores;
+  znet::read_final_scores(&r, &final_scores);
 
   znet::DedicatedRoundStatus& status = rounds.status;
   const bool is_loading = status.phase == znet::DedicatedRoundPhase::kLoading;
@@ -1520,6 +1528,7 @@ void EnetTransport::Impl::on_round_state(const uint8_t* d, size_t n) {
   if (state != kRoundStateEnded || !parse_round_end(reason_byte, &reason)) return;
   status.phase = znet::DedicatedRoundPhase::kEnded;
   status.end_reason = reason;
+  status.final_scores = final_scores;
 }
 
 void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t channel,

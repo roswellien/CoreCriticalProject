@@ -553,6 +553,7 @@ if(NOT EMSCRIPTEN)
   if(MW3_DEDICATED_WORLD_DEV)
     add_library(mw3world_core STATIC
       src/server/control_queue.cpp
+      src/server/round_rules.cpp
       src/server/round_world.cpp
       src/server/round_world_mech.cpp
       src/server/round_world_weapons.cpp
@@ -1092,6 +1093,7 @@ if(NOT EMSCRIPTEN)
       tests/test_dedicated_compare.cpp
       tests/test_dedicated_fight.cpp
       tests/stepped_world.cpp
+      tests/test_round_rules.cpp
       tests/test_round_world.cpp
       tests/test_round_duels.cpp
       tests/test_world_process.cpp)

@@ -78,7 +78,9 @@ class WorldCheckSupervisor {
 
   // Validates the private operator data root (via inspect_stock_content) and
   // redirected pipe stdin before the server binds its UDP socket.
+  // All its rounds have these rules.
   static std::unique_ptr<WorldCheckSupervisor> create(const std::string& root_dir,
+                                                      const znet::DedicatedRules& rules,
                                                       std::string* error);
 
   // Runs one nonblocking supervision tick after EnetTransport::service():
@@ -104,6 +106,7 @@ class WorldCheckSupervisor {
   void announce_active_round(sdlfe::EnetTransport& transport, std::ostream& out);
   void pass_controls_to_world(sdlfe::EnetTransport& transport);
   void send_world_state(sdlfe::EnetTransport& transport);
+  void finish_round_at_limit(sdlfe::EnetTransport& transport, std::ostream& out);
   bool handle_commands(sdlfe::EnetTransport& transport, std::ostream& out);
 
   bool is_round_running() const;
@@ -121,7 +124,11 @@ class WorldCheckSupervisor {
   void handle_unload_command(sdlfe::EnetTransport& transport, std::ostream& out);
   void emit_idle_if_ready(std::ostream& out);
 
+  // Whoever has the places now, with the scores of the world's last state.
+  znet::DedicatedFinalScores final_scores() const;
+
   std::filesystem::path game_root_;
+  znet::DedicatedRules rules_;
   RoundHost round_host_;
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
@@ -129,6 +136,7 @@ class WorldCheckSupervisor {
   std::array<uint32_t, 2> place_pilots_ = {};  // whose places, and mechs, they are now
   std::array<ControlLimiter, 2> control_limiters_;  // of the places
   uint64_t announced_generation_ = 0;  // the last round reported active
+  znet::DedicatedScoreboard board_;    // of the running round's world
   bool awaiting_idle_ = false;
   bool draining_burst_ = false;
 };

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <csignal>
 #include <cstdint>
@@ -41,6 +43,14 @@ void print_usage(std::ostream& out, const char* program_name) {
       << " (default: " << kDefaultMaxPlayers << ")\n"
       << "  --check-content DIR  Offline stock reader presence check (exclusive)\n"
       << "  --help               Show this help text\n";
+#ifdef MW3_DEDICATED_WORLD_DEV
+  out << "Rounds, for development on this computer only:\n"
+      << "  --world-check DIR    Rounds with the game files in DIR; needs --bind 127.0.0.1\n"
+      << "                       and --max-players 2. Commands on stdin: load, unload\n"
+      << "  --kill-limit KILLS   1, 5, 10, 20, 40 or unlimited (default: 5)\n"
+      << "  --time-limit MINUTES 5, 10, 20, 30 or unlimited (default: 10)\n"
+      << "  --no-respawn         A destroyed mech stays a wreck\n";
+#endif
 }
 
 znet::MatchAvailabilityReason map_eligibility_to_wire_reason(
@@ -108,8 +118,28 @@ struct ServerConfig {
 #ifdef MW3_DEDICATED_WORLD_DEV
   bool world_check = false;
   std::string world_check_root;
+  znet::DedicatedRules rules;
 #endif
 };
+
+#ifdef MW3_DEDICATED_WORLD_DEV
+// One of the values in the original's lobby, or "unlimited".
+template <size_t kCount>
+bool parse_stock_limit(std::string_view text, const std::array<int32_t, kCount>& stock_limits,
+                       uint8_t* out) {
+  static_assert(znet::kDedicatedNoLimit == mech3::kStockUnlimitedLimit);
+  if (text == "unlimited") {
+    *out = znet::kDedicatedNoLimit;
+    return true;
+  }
+  uint32_t value = 0;
+  if (!parse_strict_uint(text, 1, znet::kDedicatedNoLimit - 1, &value)) return false;
+  const bool is_stock = std::find(stock_limits.begin(), stock_limits.end(),
+                                  static_cast<int32_t>(value)) != stock_limits.end();
+  if (is_stock) *out = static_cast<uint8_t>(value);
+  return is_stock;
+}
+#endif
 
 bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error) {
   if (argc == 2 && std::string_view(argv[1]) == "--help") {
@@ -140,10 +170,23 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
   bool max_players_set = false;
 #ifdef MW3_DEDICATED_WORLD_DEV
   bool world_check_set = false;
+  bool kill_limit_set = false;
+  bool time_limit_set = false;
 #endif
 
   for (int i = 1; i < argc; i += 2) {
     const std::string_view option(argv[i]);
+#ifdef MW3_DEDICATED_WORLD_DEV
+    if (option == "--no-respawn") {
+      if (!config->rules.has_respawn) {
+        *error = "Duplicate option: --no-respawn";
+        return false;
+      }
+      config->rules.has_respawn = false;
+      --i;  // the only option without a value
+      continue;
+    }
+#endif
     if (option == "--help") {
       *error = "--help cannot be combined with other options";
       return false;
@@ -155,7 +198,8 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
 
     const bool is_known = option == "--bind" || option == "--port" || option == "--max-players"
 #ifdef MW3_DEDICATED_WORLD_DEV
-                          || option == "--world-check"
+                          || option == "--world-check" || option == "--kill-limit" ||
+                          option == "--time-limit"
 #endif
         ;
     if (!is_known) {
@@ -217,11 +261,37 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       config->world_check = true;
       config->world_check_root = std::string(value);
       world_check_set = true;
+    } else if (option == "--kill-limit") {
+      if (kill_limit_set) {
+        *error = "Duplicate option: --kill-limit";
+        return false;
+      }
+      if (!parse_stock_limit(value, mech3::kStockKillsLimits, &config->rules.kill_limit)) {
+        *error = "Invalid kill limit (1, 5, 10, 20, 40 or unlimited): " + std::string(value);
+        return false;
+      }
+      kill_limit_set = true;
+    } else if (option == "--time-limit") {
+      if (time_limit_set) {
+        *error = "Duplicate option: --time-limit";
+        return false;
+      }
+      if (!parse_stock_limit(value, mech3::kStockTimeLimitsMinutes, &config->rules.minutes)) {
+        *error = "Invalid time limit in minutes (5, 10, 20, 30 or unlimited): " +
+                 std::string(value);
+        return false;
+      }
+      time_limit_set = true;
     }
 #endif
   }
 
 #ifdef MW3_DEDICATED_WORLD_DEV
+  const bool has_rules = kill_limit_set || time_limit_set || !config->rules.has_respawn;
+  if (has_rules && !config->world_check) {
+    *error = "--kill-limit, --time-limit and --no-respawn require --world-check";
+    return false;
+  }
   if (config->world_check) {
     if (!bind_set || config->bind_ip != "127.0.0.1") {
       *error = "--world-check requires explicit --bind 127.0.0.1";
@@ -262,7 +332,8 @@ int main(int argc, char* argv[]) {
 #ifdef MW3_DEDICATED_WORLD_DEV
   std::unique_ptr<mw3server::WorldCheckSupervisor> world_check;
   if (config.world_check) {
-    world_check = mw3server::WorldCheckSupervisor::create(config.world_check_root, &error);
+    world_check = mw3server::WorldCheckSupervisor::create(config.world_check_root, config.rules,
+                                                          &error);
     if (!world_check) {
       std::cerr << error << "\n";
       return 1;

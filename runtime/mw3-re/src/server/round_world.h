@@ -77,13 +77,19 @@ class RoundWorld {
   // controls, in the order of pilots(). Only while loaded.
   void step(const std::array<znet::DedicatedControls, znet::kDedicatedPlaces>& controls);
   // Where the mechs are after the last step and what is left of them, in the order
-  // of pilots(). The step of the pilot's controls is the caller's to fill in.
+  // of pilots(). The pilot's step, the respawns and the scores are the caller's.
   znet::DedicatedWorldState state() const;
   // All that shots have made since the load, in order.
   const std::vector<znet::DedicatedCrater>& craters() const;
   // The place and its mech, in its present state, belong to this pilot from now
   // on. The counts of its presses begin at zero.
   void set_pilot(size_t place, uint32_t pilot_id);
+  // The place's mech starts again, whole and loaded, where the original would let
+  // a destroyed player start. Not before RoundRules::may_respawn(). False if the game
+  // could not make it.
+  bool respawn(size_t place);
+  // Whether the place's mech is destroyed and has finished its fall.
+  bool is_wreck_at_rest(size_t place) const;
 
   const std::string& last_error() const;
 
