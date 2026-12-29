@@ -795,11 +795,10 @@ original mode leaves inactive, keeps `used: true`; `hud.artwork` says which pack
 The launcher refuses the whole report, for every source, when any text outside `location`
 and `file` could be an absolute path or holds a control character. Mod and pack authors write
 much of that text, and an ordinary name can fail: in `Mechs /w extras` the launcher reads
-`/w` as a path. The launcher's `ContentReport.CheckDisplaySafety` defines what fails. Its
-case-insensitive patterns can depend on the player's language, so text must pass in all of
-them. The runtime therefore checks each finished text that a mod or pack author, or a folder
-name, supplies. It leaves out what fails, as listed here, and never shows a shortened or
-escaped form of it:
+`/w` as a path. The launcher's `ContentReport.CheckDisplaySafety` defines what fails, and its
+answer must not depend on the player's language: letters there mean A to Z only. The runtime
+checks each finished text that a mod or pack author, or a folder name, supplies. It leaves
+out what fails, as listed here, and never shows a shortened or escaped form of it:
 
 - A source's `name` or `version` becomes an empty string. A reader then shows the `id`.
 - An item's optional `title`, `target` or `kind` is omitted, and the item stays. A reader
@@ -811,10 +810,10 @@ escaped form of it:
 - A problem's `message` that fails is replaced by fixed, safe wording. The problem stays.
 - An `--entry` value that fails ends the command with an error, since the report repeats it.
 
-A source with anything emptied, omitted or left out by this rule gets one `report-text-omitted` warning, without
-the optional `file` field. Its message gives only counts, never the text. Sources that are
-not listed are counted in one such warning in the top-level `problems`. Replacing a
-message adds no warning.
+A source with anything emptied, omitted or left out by this rule gets one
+`report-text-omitted` warning, without the optional `file` field. Its message gives only
+counts, never the text. Sources that are not listed are counted in one such warning in the
+top-level `problems`. Replacing a message adds no warning.
 
 Nothing else changes: `used`, ticks, visual resolution and what the game loads still follow
 the authored text, and a broken pack is still listed with its problems.
