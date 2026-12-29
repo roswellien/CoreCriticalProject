@@ -26,6 +26,7 @@ struct FakeRoundServer : znet::Transport {
   znet::DedicatedReturnKey joined_with{};  // the key of the last join, if any
   znet::RefusalReason refusal = znet::RefusalReason::kNone;
   uint32_t client_id = 2;
+  znet::DedicatedRules rules;  // of the rounds that begin
   // The arena: what the client sent, one per step, and the state it gets next.
   std::vector<znet::DedicatedControls> controls_sent;
   std::function<void()> on_controls;  // before a step's controls are taken
@@ -39,6 +40,7 @@ struct FakeRoundServer : znet::Transport {
     status.phase = znet::DedicatedRoundPhase::kLoading;
     status.load.generation = generation;
     status.load.map_key = map_key;
+    status.load.rules = rules;
     status.load.return_key = {static_cast<uint8_t>(generation), 0xab};
   }
   void end(znet::DedicatedRoundEnd reason) {

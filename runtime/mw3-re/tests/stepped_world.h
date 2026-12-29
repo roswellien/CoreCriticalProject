@@ -21,6 +21,9 @@ struct SteppedWorldStart {
   // Above 0, the mechs stand this far apart on dry ground, face to face. Else they
   // stand where a round begins.
   float duel_distance = 0;
+  // With them, mechs come back and the round is scored as in mw3world.
+  bool has_rules = false;
+  znet::DedicatedRules rules;
 };
 
 struct SteppedWorldOrder {

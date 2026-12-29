@@ -5,7 +5,7 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJK]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLM]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
@@ -13,6 +13,7 @@ D the server restarts     E a player-hosted match         F a default client in 
 G one connection is cut   H both connections are cut
 I a killed client is started again                        J the server crashes
 K the two shoot at each other
+L two matches to a kill limit                            M a match of five minutes, with several lives
 """
 
 from __future__ import annotations
@@ -253,9 +254,9 @@ class Setup:
         self.client_binary = client or build / f"mw3{EXE}"
         work.mkdir(parents=True, exist_ok=True)
 
-    def server(self) -> Program:
+    def server(self, *rules: str) -> Program:
         binary = self.build / f"mw3server{EXE}"
-        return Program("server", binary, world_args(self.port, self.game), self.work)
+        return Program("server", binary, [*world_args(self.port, self.game), *rules], self.work)
 
     def client(self, name: str, *extra: str, binary: Path | None = None) -> Client:
         """A client that names its pilot and opens the connection screen."""
@@ -337,10 +338,10 @@ def run_two_rounds(setup: Setup) -> str:
         return "; ".join(play_round(server, [one, two]) for _ in range(2))
 
 
-def turn_and_fire(turn: str) -> list[str]:
+def turn_and_fire(turn: str, last_frame: int = 1400) -> list[str]:
     """Turn towards the other mech, which starts beside this one, and fire for 40 s."""
     keys = ["--tap-ingame", f"{turn}@90:156"]
-    for first_frame in range(200, 1400, 40):
+    for first_frame in range(200, last_frame, 40):
         keys += ["--tap-ingame", f"{FIRE}@{first_frame}:{first_frame + 15}"]
     return keys
 
@@ -368,6 +369,65 @@ def run_fight(setup: Setup) -> str:
     assert twos == twos_in_one, f"the second mech has {twos} left, or {twos_in_one}"
     assert min(ones, twos) < WHOLE_MECH, "nobody was hit"
     return f"left of the mechs {ones} and {twos}, of {WHOLE_MECH}"
+
+
+def expect_result(server: Program, clients: list[Client], generation: int, reason: str,
+                  timeout_s: float) -> str:  # fmt: skip
+    """The round ends by itself, and both clients have counted what the server has."""
+    server.expect(rf"^Round Result {generation} (.*)$", timeout_s)
+    server.expect(rf"^World Ended {generation} {reason}$")
+    expect_back_in_lobby(clients, generation)
+    outcome, *score = re.findall(
+        rf"^Round Result {generation} (draw|winner \d+) (.*)$", "\n".join(server.log), re.M
+    )[-1]
+    for client in clients:
+        shown = re.findall(r"dedicated round: score (.*)", client.whole_log())
+        assert shown and shown[-1].strip() == score[0], (
+            f"{client.name} shows the score {shown[-1:]}, the server has {score[0]}"
+        )
+    return f"{outcome}, score {score[0]}"
+
+
+def lives_shown(client: Client) -> int:
+    return client.whole_log().count("this pilot's mech has come back")
+
+
+def run_matches_to_kill_limit(setup: Setup) -> str:
+    results = []
+    # Both mechs start side by side, so they fire until one of them is gone.
+    with (setup.server("--kill-limit", "1") as server,
+          setup.joining_client("test", *turn_and_fire(TURN_RIGHT, 5000)) as one):  # fmt: skip
+        server.expect(r"^Players 1/2$", JOIN_S)
+        with setup.joining_client("best", *turn_and_fire(TURN_LEFT, 5000)) as two:
+            server.expect(r"^Players 2/2$", JOIN_S)
+            for _ in range(2):
+                generation = begin_load(server)
+                finish_load(server, [one, two], generation)
+                results.append(expect_result(server, [one, two], generation, "kill_limit", 150))
+                server.expect(r"^World Idle$", 15)
+    return "; ".join(results)
+
+
+def fire_without_a_pause() -> list[str]:
+    """The mech destroys itself with its heat again and again."""
+    return ["--tap-ingame", f"{FIRE}@200:{FRAMES_LIMIT}"]
+
+
+def run_match_on_time(setup: Setup) -> str:
+    with (setup.server("--time-limit", "5", "--kill-limit", "unlimited") as server,
+          setup.joining_client("test", *fire_without_a_pause()) as one):  # fmt: skip
+        server.expect(r"^Players 1/2$", JOIN_S)
+        with setup.joining_client("best") as two:
+            server.expect(r"^Players 2/2$", JOIN_S)
+            generation = begin_load(server)
+            finish_load(server, [one, two], generation)
+            result = expect_result(server, [one, two], generation, "time_limit", 5 * 60 + 30)
+            ones, twos_in_one = damage_shown(one)
+            twos, ones_in_two = damage_shown(two)
+    lives = lives_shown(one)
+    assert lives > 0, "no mech has come back"
+    assert (ones, twos) == (ones_in_two, twos_in_one), "the clients show different damage"
+    return f"{result}; the first mech came back {lives} times"
 
 
 def run_client_dies(setup: Setup, while_loading: bool) -> str:
@@ -602,7 +662,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJK")
+    parser.add_argument("--runs", default="ABCDEGHIJKLM")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -620,6 +680,8 @@ def main() -> int:
         "I": run_killed_client_returns,
         "J": run_server_crashes,
         "K": run_fight,
+        "L": run_matches_to_kill_limit,
+        "M": run_match_on_time,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load

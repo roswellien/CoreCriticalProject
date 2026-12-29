@@ -11,6 +11,7 @@
 
 #include "mech3/mech.h"
 #include "mech3/mech_parts.h"
+#include "server/round_rules.h"
 #include "server/round_world.h"
 #include "stepped_world.h"
 
@@ -74,6 +75,23 @@ void begin_duel(mw3server::RoundWorld* world, float distance) {
   for (int i = 0; i < kStepsToSettle; ++i) world->step({});
 }
 
+// As WorldLoop::step() does it after each step of the world. False if a mech could
+// not be made again.
+bool follow_rules(mw3server::RoundWorld* world, mw3server::RoundRules* rules) {
+  const znet::DedicatedWorldState state = world->state();
+  std::array<mw3server::RoundRules::MechFate, znet::kDedicatedPlaces> fates;
+  for (size_t i = 0; i < fates.size(); ++i) {
+    fates[i] = {state.mechs[i].destroyed_by, world->is_wreck_at_rest(i)};
+  }
+  rules->finish_step(fates);
+  for (size_t i = 0; i < fates.size(); ++i) {
+    if (!rules->may_respawn(i)) continue;
+    if (!world->respawn(i)) return false;
+    rules->note_respawn(i);
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -96,6 +114,7 @@ int main() {
   answer.state = world.state();
   answer.state.step = 1;
   size_t craters_sent = 0;
+  mw3server::RoundRules rules(start.rules);
   while (send(answers, answer) && receive(&message)) {
     SteppedWorldOrder order;
     znet::WireReader in(message.data(), message.size());
@@ -108,10 +127,17 @@ int main() {
       order.controls[1].aim = torso_of(*world.pilots()[0].mech);
     }
     world.step(order.controls);
+    if (start.has_rules && !follow_rules(&world, &rules)) return 1;
 
     const uint32_t step = answer.state.step + 1;
     answer.state = world.state();
     answer.state.step = step;
+    if (start.has_rules) {
+      answer.state.board = rules.board();
+      for (size_t i = 0; i < answer.state.mechs.size(); ++i) {
+        answer.state.mechs[i].respawns = rules.respawns(i);
+      }
+    }
     const std::vector<znet::DedicatedCrater>& craters = world.craters();
     answer.new_craters.assign(craters.begin() + static_cast<std::ptrdiff_t>(craters_sent),
                               craters.end());
