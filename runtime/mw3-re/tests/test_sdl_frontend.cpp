@@ -2280,12 +2280,15 @@ TEST(sdl_issue15_mission_mouse_line_counts_slow_motion) {
 // Issue #10, PRECISE MOUSE (2026-11-28; input.md section 15): a slow diagonal, 0.3 px right and 0.1 px down an
 // event on a 1280-wide window (0.15 and 0.05 counts a read, sensitivity 0.5). On, every read moves the aim along the
 // diagonal (3 to 1) and the reads add up to the whole motion; the pointer (view 2's place) moves each read. Off, the
-// original's: the same whole counts, the scaled motion and place from them (whole-pixel steps, one axis at a time).
+// original's: the same whole counts and the scaled motion from them (whole-pixel steps, one axis at a time). The
+// pointer's place alone also has the parts of a pixel the reads carry (#1156), and is the original's with the fixes off.
 TEST(sdl_issue10_precise_mouse_slow_diagonal) {
   struct Run {
     std::vector<int32_t> dx, dy;
     std::vector<float> fdx, fdy, fx;
-    bool original = true;  // fdx, fdy, fx as the original makes them from the whole counts
+    bool has_original_motion = true;  // fdx, fdy as the original makes them from the whole counts
+    bool has_original_place = true;   // fx likewise
+    float farthest_from_pixel = 0;    // fx from its whole pixel, in pixels
   };
   auto run = [](bool precise, bool fixed) {
     Run r;
@@ -2320,9 +2323,11 @@ TEST(sdl_issue10_precise_mouse_slow_diagonal) {
       zin::mouse_read(false);
       const zin::MouseInfo& m = z.mouse;
       r.dx.push_back(m.dx), r.dy.push_back(m.dy), r.fdx.push_back(m.fdx), r.fdy.push_back(m.fdy), r.fx.push_back(m.fx);
-      r.original = r.original && m.fdx == static_cast<float>(m.dx) * z.scale_x &&
-                   m.fdy == static_cast<float>(m.dy) * z.scale_y &&
-                   m.fx == static_cast<float>(m.x - z.centre_x) * z.scale_x;
+      r.has_original_motion = r.has_original_motion && m.fdx == static_cast<float>(m.dx) * z.scale_x &&
+                              m.fdy == static_cast<float>(m.dy) * z.scale_y;
+      const float whole_place = static_cast<float>(m.x - z.centre_x) * z.scale_x;
+      r.has_original_place = r.has_original_place && m.fx == whole_place;
+      r.farthest_from_pixel = std::max(r.farthest_from_pixel, std::fabs(m.fx - whole_place) / z.scale_x);
     }
     mission = false;
     in.mouse_state(&ms);
@@ -2335,11 +2340,12 @@ TEST(sdl_issue10_precise_mouse_slow_diagonal) {
   const Run on = run(true, true), off = run(false, true), probe = run(true, false), plain = run(false, false);
   const float sx = 1.0f / 320, sy = 1.0f / 240;  // mouse_set_screen(640, 480)'s scales
   double sum_x = 0, sum_y = 0;
-  bool diagonal = true, pointer_moves = true;
+  bool diagonal = true, pointer_moves = true, off_pointer_moves = true;
   for (size_t i = 0; i < on.fdx.size(); ++i) {
     sum_x += on.fdx[i] / sx, sum_y += on.fdy[i] / sy;
     diagonal = diagonal && std::fabs(on.fdx[i] / sx - 0.075f) < 1e-4f && std::fabs(on.fdy[i] / sy - 0.025f) < 1e-4f;
     if (i > 0) pointer_moves = pointer_moves && on.fx[i] > on.fx[i - 1];
+    if (i > 0) off_pointer_moves = off_pointer_moves && off.fx[i] > off.fx[i - 1];
   }
   size_t off_still = 0, off_one_axis = 0;
   for (size_t i = 0; i < off.fdx.size(); ++i) {
@@ -2348,12 +2354,16 @@ TEST(sdl_issue10_precise_mouse_slow_diagonal) {
   }
   std::printf("  precise: every read along the diagonal %d, sums %.2f, %.2f px; pointer moves each read %d\n", diagonal,
               sum_x, sum_y, pointer_moves);
-  std::printf("  off: %zu of 400 reads still, %zu on one axis; original %d; probe original %d\n", off_still, off_one_axis,
-              off.original, probe.original);
+  std::printf("  off: %zu of 400 reads still, %zu on one axis; original motion %d; pointer moves each read %d, "
+              "at most %.2f px from its whole pixel; probe original %d, %d\n",
+              off_still, off_one_axis, off.has_original_motion, off_pointer_moves, off.farthest_from_pixel,
+              probe.has_original_motion, probe.has_original_place);
   EXPECT(diagonal && pointer_moves);
   EXPECT(std::fabs(sum_x - 30.0) < 0.05 && std::fabs(sum_y - 10.0) < 0.05);  // 400 x 0.3 x 640/1280 x 0.5
   EXPECT(on.dx == off.dx && on.dy == off.dy);  // the whole counts the original reads, untouched
-  EXPECT(!on.original && off.original && probe.original);
+  EXPECT(!on.has_original_motion && off.has_original_motion);
+  EXPECT(off_pointer_moves && off.farthest_from_pixel < 1.5f);  // #1156: smooth, and never away from its pixel
+  EXPECT(probe.has_original_motion && probe.has_original_place);
   EXPECT(probe.dx == plain.dx && probe.fdx == plain.fdx && probe.fx == plain.fx);  // the probes: the switch unread
   EXPECT(off_still > 200 && off_one_axis > 0);
   int32_t off_x = 0;
