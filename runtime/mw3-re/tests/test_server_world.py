@@ -989,9 +989,11 @@ load_stall_seconds = 10
                 for peer in (p1, p2):
                     assert peer.read_line() == f"Round Load {gen} {MAP_KEY} {pilots[0]} {pilots[1]}"
                 p1.send("loaded")
-                verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
-                # Nothing is heard of this load although the connection works.
-                assert srv.read_line(timeout_s=20) == f"Pilot Load Stuck {gen} {id2}"
+                # Nothing is heard of p2's load although the connection works. On a
+                # slow disk, the world itself takes longer than the 10 s until then.
+                stuck, ready = sorted(srv.read_line(timeout_s=READY_S) for _ in range(2))
+                assert stuck == f"Pilot Load Stuck {gen} {id2}"
+                verify_ready(ready, gen, pilots)
                 assert srv.read_line() == f"Round Active {gen}" == p1.read_line()
                 p2.send("loaded")
                 assert p2.read_line() == f"Round Active {gen}"  # better late than never

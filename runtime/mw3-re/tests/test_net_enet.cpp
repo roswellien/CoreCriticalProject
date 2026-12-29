@@ -1990,13 +1990,17 @@ TEST(net_enet_dedicated_loads_are_reported_to_every_pilot) {
 }
 
 TEST(net_enet_dedicated_lobby_server_ignores_bad_messages) {
+  const auto is_player_ready = [](const Machine& machine, size_t index) {
+    const std::vector<znet::DedicatedLobbyPlayer> players = machine.t->lobby_players();
+    return index < players.size() && players[index].is_ready;
+  };
   Machine server(round_host_options());
   EXPECT(server.t->host_dedicated(round_desc()));
   RawPeer raw, other, old_pilot;
   const uint32_t id_raw = admit_raw_pilot(&server, &raw, kRounds);
   EXPECT(id_raw != 0);
   const auto settle = [&] { pump_raw(&server, &raw, [] { return false; }); };
-  const auto is_ready = [&] { return server.t->lobby_players().at(0).is_ready; };
+  const auto is_ready = [&] { return is_player_ready(server, 0); };
   const std::vector<std::vector<uint8_t>> bad_readies = {
       {28}, {28, 1}, {28, 2, 1}, {28, 1, 2}, {28, 1, 1, 0}, {29, 1, 1}};
   for (const std::vector<uint8_t>& frame : bad_readies) raw.send_reliable(frame);
@@ -2007,18 +2011,25 @@ TEST(net_enet_dedicated_lobby_server_ignores_bad_messages) {
   settle();
   EXPECT(is_ready());
 
+  // The first pilot must keep answering beside the next one: on a busy PC a
+  // step takes long enough for the server to drop who says nothing for 5 seconds.
+  const auto keep_first_connected = [&] {
+    raw.service_once();
+    return false;
+  };
+
   // One that agreed to no rounds.
   EXPECT(admit_raw_pilot(&server, &old_pilot, 2, "OldPilot") != 0);
   old_pilot.send_reliable({28, 1, 1});
-  pump_raw(&server, &old_pilot, [] { return false; });
-  EXPECT(server.t->lobby_players().size() == 2 && !server.t->lobby_players().at(1).is_ready);
+  pump_raw(&server, &old_pilot, keep_first_connected);
+  EXPECT(server.t->lobby_players().size() == 2 && !is_player_ready(server, 1));
 
   Machine rounds(round_host_options());
   EXPECT(rounds.t->host_dedicated(round_desc()));
   const uint32_t id_first = admit_raw_pilot(&rounds, &raw, kRounds);
   const uint32_t id_second = admit_raw_pilot(&rounds, &other, kRounds, "Other");
   EXPECT(id_first != 0 && id_second != 0);
-  const auto settle_rounds = [&] { pump_raw(&rounds, &other, [] { return false; }); };
+  const auto settle_rounds = [&] { pump_raw(&rounds, &other, keep_first_connected); };
   znet::DedicatedLoadProgress progress;
   other.send_reliable(round_frame(26, 1, 5, {50}));  // before any load
   settle_rounds();
@@ -2038,7 +2049,7 @@ TEST(net_enet_dedicated_lobby_server_ignores_bad_messages) {
   settle_rounds();
   EXPECT(rounds.t->receive_load_progress(&progress));
   EXPECT(progress.pilot_id == id_second && progress.percent == 100);
-  EXPECT(!rounds.t->lobby_players().at(1).is_ready);
+  EXPECT(rounds.t->lobby_players().size() == 2 && !is_player_ready(rounds, 1));
 
   // Whoever never answers can be put out once the round is over.
   rounds.t->send_round_ended(5, RoundEnd::kOperator);
