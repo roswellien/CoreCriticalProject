@@ -379,7 +379,7 @@ struct Args {
   int gyro_aim = -1, cfg_gyro_aim = -1;  // --gyro-aim / --no-gyro-aim, mw3.cfg's gyroaim= (ours, BT-26)
   float gyro_speed = 0, cfg_gyro_speed = 0;  // --gyro-speed X, mw3.cfg's gyrospeed= (ours, BT-26); 0: none given
   int mouse_vector = -1, cfg_mouse_vector = -1;  // --mouse-vector / --no-mouse-vector, mw3.cfg's mousevector= (ours)
-  int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
+  int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precise_mouse= (ours)
   int fixed_clock = -1, cfg_fixed_clock = -1;  // --fixed-clock / --no-fixed-clock, mw3.cfg's fixedclock= (ours, BT-47)
   float fight_report = 0;  // --fight-report S (ours, BT-48): the fight's totals after S mission seconds
   bool pin_start = false;  // --pin-start (ours, BT-51): the frame counter and the clock's total set at each mission's start
@@ -1225,8 +1225,7 @@ void read_config(const std::string& dir, Args& a) {
     }
     else if (line == "widemenus=0") a.cfg_wide_menus = 0;
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
-    else if (line == "precisemouse=0") a.cfg_precise_mouse = 0;
-    else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
+    else if (zfix::precise_mouse_of_line(line) >= 0) a.cfg_precise_mouse = zfix::precise_mouse_of_line(line);
     else if (line == "gyroaim=0") a.cfg_gyro_aim = 0;
     else if (line == "gyroaim=1") a.cfg_gyro_aim = 1;
     else if (line == "gyroaim=2") a.cfg_gyro_aim = 2;  // WHILE HELD (BT-167)
@@ -2164,8 +2163,12 @@ int program(int argc, char** argv) {
   // The menus' 16:9 (a display choice, kept by --original): the command
   // line's, else mw3.cfg's widemenus=, else on.
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
-  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precisemouse=, else off.
-  zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0 : a.cfg_precise_mouse == 1;
+  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precise_mouse=, else on.
+  zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0
+                                 : a.cfg_precise_mouse >= 0 ? a.cfg_precise_mouse != 0
+                                                            : zfix::kPreciseMouseDefault;
+  std::printf("mw3: precise mouse: %s (%s)\n", zfix::options().precise_mouse ? "on" : "off",
+              a.precise_mouse >= 0 ? "command line" : a.cfg_precise_mouse >= 0 ? "mw3.cfg" : "default");
   // MOUSE VECTOR (BT-61): the command line's, else mw3.cfg's mousevector=, else off.
   zfix::options().mouse_vector = a.mouse_vector >= 0 ? a.mouse_vector != 0 : a.cfg_mouse_vector == 1;
   // GYRO AIM (BT-26): the command line's, else mw3.cfg's gyroaim=, else off; its speed the same, else 1, kept to 0.1..8.

@@ -1059,7 +1059,7 @@ TEST(controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it) {
 // carry, at the mouse's old speed: its whole pixel is the same as before.
 TEST(mouse_pointer_place_keeps_the_carried_fraction) {
   ScopedInput input;
-  zfix::options().precise_mouse = false;  // the default
+  zfix::options().precise_mouse = false;
   zin::State& s = zin::state();
   s.width = 640, s.height = 480;
   s.centre_x = 320, s.centre_y = 240;
