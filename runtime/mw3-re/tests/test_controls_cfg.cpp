@@ -1,5 +1,6 @@
 // mech3's controls setup on the real zInput map, and the fixes the
 // differential test cannot reach (the original crashes or hangs there).
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -100,6 +101,15 @@ class ScopedInput final : public platform::Input {
     *out = snapshot_mouse;
     return 0;
   }
+  bool mouse_carry(float* x, float* y) override {
+    *x = carry_x, *y = 0.0f;
+    return has_carry;
+  }
+  bool mouse_pending(float* x, float* y, int32_t* whole_x, int32_t* whole_y) override {
+    *x = pending_x, *y = 0.0f;
+    *whole_x = static_cast<int32_t>(carry_x + pending_x), *whole_y = 0;
+    return true;
+  }
   int32_t keyboard_data(platform::KeyEvent* out, uint32_t* count) override {
     *count = static_cast<uint32_t>(events.size());
     std::copy(events.begin(), events.end(), out);
@@ -118,6 +128,8 @@ class ScopedInput final : public platform::Input {
 
   bool extended_fire = false, weapon_edges = false, lancemate_edge = false, suppress = false;
   bool saw_text = false, saw_enabled = false;
+  bool has_carry = false;
+  float carry_x = 0.0f, pending_x = 0.0f;  // counts
   uint32_t overlay = 0;
   platform::MouseState mouse{}, snapshot_mouse{};
   std::vector<platform::KeyEvent> events;
@@ -1041,4 +1053,64 @@ TEST(controls_bt167_gyro_pause_keeps_files_and_blocks_saved_before_it) {
     zreg::set_settings(nullptr);
   }
   zfix::options() = saved;
+}
+
+// Issue 1156: the pointer's scaled place keeps the part of a pixel the reads
+// carry, at the mouse's old speed: its whole pixel is the same as before.
+TEST(mouse_pointer_place_keeps_the_carried_fraction) {
+  ScopedInput input;
+  zfix::options().precise_mouse = false;  // the default
+  zin::State& s = zin::state();
+  s.width = 640, s.height = 480;
+  s.centre_x = 320, s.centre_y = 240;
+  s.scale_x = 1.0f / 320.0f, s.scale_y = 1.0f / 240.0f;
+  s.accel_x = s.accel_y = 0.5f;
+  s.mouse.x = 320, s.mouse.y = 240;
+  auto close_to = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+
+  input.mouse.x = 3;  // 1.5 pixels, and half a count the host kept back: 0.25 more
+  input.snapshot_mouse = input.mouse;
+  input.carry_x = 0.5f;
+  zin::mouse_read(false);
+  EXPECT(s.mouse.x == 321 && close_to(s.mouse.fx, 1.0f / 320.0f));  // a host without fractions: the whole pixel
+
+  s.mouse.x = 320, s.frac_x = 0.0f;
+  input.has_carry = true;
+  zin::mouse_read(false);
+  EXPECT(s.mouse.x == 321 && close_to(s.mouse.fx, 1.75f / 320.0f));
+
+  // What the next read will give, shown before it is taken: 0.7 counts more.
+  input.pending_x = 0.7f;
+  zin::MouseInfo preview;
+  EXPECT(zin::mouse_preview(&preview));
+  input.snapshot_mouse.x = 1;  // 0.5 kept back + 0.7: one whole count and 0.2
+  input.carry_x = 0.2f;
+  zin::mouse_read(false);
+  EXPECT(close_to(preview.fx, s.mouse.fx) && close_to(s.mouse.fx, 2.1f / 320.0f));
+
+  // Put somewhere: exactly there, whatever fractions the motion before left
+  // carried, and only motion after that moves it.
+  EXPECT(s.frac_x != 0.0f || input.carry_x != 0.0f);
+  input.snapshot_mouse.x = 0;
+  zin::mouse_set(100.6f / 320.0f, 0.0f);
+  zin::mouse_read(false);
+  EXPECT(close_to(s.mouse.fx, 100.6f / 320.0f));
+  zin::mouse_centre();
+  zin::mouse_read(false);
+  EXPECT(close_to(s.mouse.fx, 0.0f));
+  input.snapshot_mouse.x = 1;  // half a pixel
+  zin::mouse_read(false);
+  EXPECT(close_to(s.mouse.fx, 0.5f / 320.0f));
+  input.snapshot_mouse.x = 100;
+
+  // Held at the screen's edge, no fraction past it.
+  s.mouse.x = 639;
+  zin::mouse_read(false);
+  EXPECT(s.mouse.x == 639 && close_to(s.mouse.fx, 319.0f / 320.0f));
+
+  // With the fixes off, the original's whole pixel.
+  zfix::options().fixed = false;
+  s.mouse.x = 320;
+  zin::mouse_read(false);
+  EXPECT(close_to(s.mouse.fx * 320.0f, static_cast<float>(s.mouse.x - 320)));
 }
