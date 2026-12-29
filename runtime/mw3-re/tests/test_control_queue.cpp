@@ -44,6 +44,20 @@ void steer_until(ControlQueue* queue, uint32_t last_step) {
 
 }  // namespace
 
+TEST(control_queue_knows_whether_it_hears_the_pilot) {
+  ControlQueue queue;
+  EXPECT(!queue.is_hearing_pilot());
+  steer_until(&queue, 10);
+  for (int i = 0; i < ControlQueue::kMaxStepsWithoutNews - 1; ++i) queue.take_step();
+  EXPECT(queue.is_hearing_pilot());
+  queue.take_step();
+  EXPECT(!queue.is_hearing_pilot());
+  queue.add(11, controls_of(11));
+  EXPECT(queue.is_hearing_pilot());
+  queue.reset();
+  EXPECT(!queue.is_hearing_pilot());
+}
+
 TEST(control_queue_uses_each_step_once_and_in_order) {
   ControlQueue queue;
   EXPECT(queue.take_step() == DedicatedControls{});

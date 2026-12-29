@@ -71,7 +71,8 @@ bool WorldProcess::running() const {
 }
 
 bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t generation,
-                         const std::array<uint32_t, 2>& pilot_ids) {
+                         const std::array<uint32_t, 2>& pilot_ids,
+                         const znet::DedicatedRules& rules) {
   if (running()) {
     return false;
   }
@@ -88,6 +89,7 @@ bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t genera
   request.pilot_ids = pilot_ids;
   request.map_name = std::string(kFixedWorldMap);
   request.game_root = game_root.u8string();
+  request.rules = rules;
   const bool is_valid = generation != 0 && detail::has_distinct_valid_pilots(pilot_ids) &&
                         game_root.is_absolute() && detail::is_valid_wire_path(request.game_root);
   if (!is_valid || !starter_->begin(request)) {
