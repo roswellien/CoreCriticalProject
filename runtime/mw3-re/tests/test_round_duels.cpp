@@ -17,6 +17,7 @@
 #include "mech3/mech_control.h"
 #include "mech3/mech_net.h"
 #include "mech3/mech_parts.h"
+#include "mech3/sensors.h"
 #include "mech3/weapon.h"
 #include "server/round_rules.h"
 #include "server/round_world.h"
@@ -250,6 +251,10 @@ TEST(round_duel_mechs_come_back_again_and_again) {
     duel.controls[1 - place].is_trigger_down = false;
   }
   std::printf("  the longest fall took %d steps\n", longest_fall);
+  // Otherwise the longest wait allowed would cut a normal fall short.
+  using mw3server::RoundRules;
+  EXPECT(longest_fall <
+         static_cast<int>(RoundRules::kMostStepsUntilRespawn - RoundRules::kStepsUntilRespawn));
 
   // A mech that has come back can be shot at and destroyed like the first one.
   duel.put_shooter_on_dry_ground();
@@ -259,6 +264,37 @@ TEST(round_duel_mechs_come_back_again_and_again) {
   };
   for (int i = 0; i < 200 && !is_target_destroyed(); ++i) duel.fire(20);
   EXPECT(is_target_destroyed());
+}
+
+// RoundRules brings a mech back at the latest after a fixed time, even one that is on its
+// feet again. So a mech that still walks and fires must be replaceable too.
+TEST(round_duel_a_mech_still_in_action_can_be_made_anew) {
+  if (!have_game()) return;
+  Duel duel("duel_respawn_active");
+  if (!duel.is_ready()) return;
+  duel.stays_cool = true;
+  duel.select_all_for_group_fire();
+  const size_t entities_before = mech3::ai::entity_list().size();
+  for (int life = 0; life < 20; ++life) {
+    duel.put_target_at(kDuelDistance);
+    duel.fire(20);
+    duel.controls[0].is_trigger_down = true;
+    duel.controls[0].throttle = 32767;
+    duel.run(1 + life);  // another moment of the shots each time
+    EXPECT(duel.world.state().mechs[0].destroyed_by == znet::kNoPlace);
+    EXPECT(duel.world.respawn(0));
+    duel.step();
+    const znet::DedicatedMechState state = duel.world.state().mechs[0];
+    EXPECT(state.destroyed_by == znet::kNoPlace && is_untouched(state));
+    EXPECT(mech3::ai::entity_list().size() == entities_before);  // neither lost nor listed twice
+    duel.controls[0].is_trigger_down = false;
+    duel.controls[0].throttle = 0;
+  }
+  const int shots_before = duel.shots_fired();
+  duel.put_target_at(kDuelDistance);
+  duel.run(kStepsPerSecond);
+  duel.fire(20);
+  EXPECT(duel.shots_fired() != shots_before);
 }
 
 TEST(round_duel_counts_shots_and_uses_up_ammunition) {
