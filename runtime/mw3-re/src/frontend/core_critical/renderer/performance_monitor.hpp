@@ -29,6 +29,8 @@ class FrameWindow {
     void sample(double now) {
         if (!std::isfinite(now))
             return;
+        while (!intervals_.empty() && now - intervals_.front().end >= kWindowSeconds)
+            intervals_.pop_front();
         if (!started_) {
             previous_ = now;
             started_ = true;
@@ -38,8 +40,6 @@ class FrameWindow {
         if (seconds <= 0)
             return;
         previous_ = now;
-        while (!intervals_.empty() && now - intervals_.front().end >= kWindowSeconds)
-            intervals_.pop_front();
         // Older than every figure shown, whatever the reason was.
         if (seconds > kWindowSeconds) {
             intervals_.clear();

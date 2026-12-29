@@ -70,6 +70,10 @@ void test_window_length() {
     window.sample(now += 5);
     window.sample(now += .02);
     TEST_CHECK(window.metrics().samples == 2 && near(window.metrics().low_fps, 50));
+    // After a long one, the first frame back must not show the old figures.
+    window.interrupted();
+    window.sample(now += 11);
+    TEST_CHECK(window.metrics().samples == 0);
 }
 
 void test_text() {
@@ -123,8 +127,10 @@ void test_repaint() {
     TEST_CHECK(!monitor.frame(1.24, 1280, 960));
     TEST_CHECK(monitor.frame(1.25, 1280, 960));
     // A new output size needs a new panel without waiting for new figures.
-    TEST_CHECK(monitor.frame(1.26, 1920, 1080));
-    TEST_CHECK(monitor.panel().x + monitor.panel().width <= 1920);
+    const unsigned small_height = monitor.panel().height;
+    TEST_CHECK(small_height && text_pixels(monitor.panel()));
+    TEST_CHECK(monitor.frame(1.26, 3840, 2160));
+    TEST_CHECK(monitor.panel().height > small_height && text_pixels(monitor.panel()));
 }
 
 } // namespace
