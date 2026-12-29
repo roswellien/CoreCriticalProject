@@ -155,10 +155,14 @@ void apply_state(NetMech& mech, const DedicatedMechState& state, const Predictio
 
 bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_step,
                              float seconds_ahead, Mech* own_mech, Mech* destroyer) {
-  const bool is_first = mech_ == nullptr;
-  if (is_first) mech_ = make_mech(state.pilot_id);
+  const bool is_new_here = mech_ == nullptr;
+  if (is_new_here) mech_ = make_mech(state.pilot_id);
   if (mech_ == nullptr) return false;
   mech_->owner = state.pilot_id;  // a new pilot can take over the place
+  const bool has_come_back = !is_new_here && state.respawns != last_respawns_;
+  if (has_come_back) begin_new_life();
+  last_respawns_ = state.respawns;
+  const bool is_first = is_new_here || has_come_back;  // of this life
 
   const float yaw = yaw_of(state);
   const uint32_t steps_passed = world_step - last_world_step_;
@@ -185,6 +189,15 @@ bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_ste
   last_action_ = state.action;
   Mech* killer = destroyer == own_mech ? own_mech : mech_;
   return take_dedicated_damage(*mech_, state, killer) && !is_first;
+}
+
+// The original's way (net_respawn_in): made again in its own memory, so that every
+// pointer to the mech stays valid. That also takes it off the list of wrecks.
+void DedicatedOpponent::begin_new_life() {
+  end_effects_of_old_mech(*mech_);
+  net_mech_rebuild(*mech_);
+  mech_->set_team(kOtherTeam);
+  mech_->is_hurt_by_server_only = true;
 }
 
 void DedicatedOpponent::show_shots(const DedicatedMechState& state, bool may_have_missed_some) {

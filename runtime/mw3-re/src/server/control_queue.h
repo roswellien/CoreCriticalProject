@@ -42,6 +42,10 @@ class ControlQueue {
   // The pilot's step that the last take_step() stood for; 0 if it had none.
   uint32_t current_step() const { return is_following_ ? static_cast<uint32_t>(position_) : 0; }
 
+  // Whether the pilot's controls are coming in at present. The server notices a lost
+  // connection only many seconds later.
+  bool is_hearing_pilot() const { return is_following_; }
+
  private:
   void start_at(int64_t newest);
   void stop();

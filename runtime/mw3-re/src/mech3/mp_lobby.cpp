@@ -1,5 +1,6 @@
 #include "mech3/mp_lobby.h"
 #include "mech3/dedicated_round.h"
+#include "mech3/dedicated_score.h"
 #include "mech3/fixed_step.h"
 #include "mech3/mp_stock.h"
 #include "upgrades/settings/upgrades.h"
@@ -66,6 +67,22 @@ std::string dedicated_status_text() {
       break;
   }
   return "Lobby only. Status unknown.";
+}
+
+// After a round, the table in the lobby shows its result, also for a pilot who has
+// left since. The lobby's own lines, made after this, only have who is there now.
+void show_dedicated_result(LobbyScreen& lobby) {
+  const znet::DedicatedRoundStatus status = znet::dedicated_round_status();
+  const bool has_result = status.phase == znet::DedicatedRoundPhase::kEnded &&
+                          status.result == znet::DedicatedLoadOutcome::kLoaded &&
+                          status.final_scores[0].pilot_id != 0;
+  if (has_result) {
+    // The round's lines are still there, with the names.
+    take_final_scores(*lobby.game, status.final_scores);
+  } else {
+    lobby.game->clear_lobby();
+  }
+  lobby.scores(false);
 }
 
 void clear_dedicated_status(LobbyScreen& lobby) {
@@ -449,8 +466,7 @@ void LobbyScreen::enter() {
   const std::string& game_name = znet::session().desc.name;
   set_labels(session_name, game_name.empty() ? "Some Game" : game_name.c_str());  // [0x005e7c30]
   if (dedicated_lobby()) {
-    game->clear_lobby();
-    scores(false);
+    show_dedicated_result(*this);
     keep_order = 0;
     mods_checked = 0;
     locked = 0, all_ready = 0, start_pending = 0;
@@ -1384,6 +1400,7 @@ struct HostingRules {
   float time_limit = 0.0f;   // x74
   int32_t folder_index = 0;  // x90
   int32_t map_number = 0;    // x94
+  uint8_t has_respawn = 1;   // b8c
   bool is_step_fixed = true;
 };
 std::optional<HostingRules> g_rules_before_round;
@@ -1397,24 +1414,27 @@ void restore_rules_after_dedicated_round() {
     game->x74 = g_rules_before_round->time_limit;
     game->x90 = g_rules_before_round->folder_index;
     game->x94 = g_rules_before_round->map_number;
+    game->b8c = g_rules_before_round->has_respawn;
   }
   if (g_rules_before_round) set_fixed_step_enabled(g_rules_before_round->is_step_fixed);
   g_rules_before_round.reset();
 }
 
-// The server's world has no limits, so neither has this one (100 in the lobby's
-// lists means none). Unlike start(), no peer-to-peer game is set up.
+// The rules are the server's, which also decides when they are met. Unlike start(),
+// no peer-to-peer game is set up.
 void LobbyScreen::start_dedicated_round(const StockMpMap& map) {
-  constexpr float kNoTimeLimit = 100.0f;
   g_rules_before_round = HostingRules{game->x70, game->x74, game->x90, game->x94,
-                                      fixed_step_enabled()};
+                                      game->b8c, fixed_step_enabled()};
   // The server moves this pilot's mech in steps of 1/30 s with all the fixes on.
   // Anything else here would move it differently.
   set_fixed_step_enabled(true);
   constexpr uint32_t kAllUpgrades = ~0u;
   upgrades::take_hosts(kAllUpgrades);  // the pilot's own are back at network_set(0)
-  game->x70 = 0x7fffffff;
-  game->x74 = kNoTimeLimit;
+  const znet::DedicatedRules rules = znet::dedicated_round_status().load.rules;
+  constexpr int32_t kNoKillLimit = 0x7fffffff;  // as start() has it
+  game->x70 = rules.kill_limit == znet::kDedicatedNoLimit ? kNoKillLimit : rules.kill_limit;
+  game->x74 = rules.minutes;
+  game->b8c = rules.has_respawn ? 1 : 0;
   game->x90 = map.folder_index;
   game->x94 = map.map_number;
   std::vector<std::string> roster;

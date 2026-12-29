@@ -245,8 +245,8 @@ CommandPollResult PipeCommandReader::poll() {
   }
 }
 
-std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(const std::string& root_dir,
-                                                                   std::string* error) {
+std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(
+    const std::string& root_dir, const znet::DedicatedRules& rules, std::string* error) {
   std::unique_ptr<WorldCheckSupervisor> supervisor(new WorldCheckSupervisor());
 
   if (!supervisor->command_reader_.init(error)) {
@@ -272,6 +272,7 @@ std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(const std::st
     return nullptr;
   }
 
+  supervisor->rules_ = rules;
   supervisor->game_root_ = absolute_root;
   return supervisor;
 }
@@ -284,6 +285,7 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
   announce_active_round(transport, out);
   pass_controls_to_world(transport);
   send_world_state(transport);
+  finish_round_at_limit(transport, out);
   emit_idle_if_ready(out);
   return handle_commands(transport, out);
 }
@@ -348,6 +350,7 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
 void WorldCheckSupervisor::renew_place(uint32_t previous_pilot_id, uint32_t pilot_id) {
   for (uint8_t place = 0; place < place_pilots_.size(); ++place) {
     if (place_pilots_[place] != previous_pilot_id) continue;
+    if (pilot_id != previous_pilot_id) board_.scores[place] = {};
     place_pilots_[place] = pilot_id;
     control_limiters_[place].reset();
     // A world that does not step yet is told of both pilots when it starts.
@@ -480,18 +483,51 @@ void WorldCheckSupervisor::pass_controls_to_world(sdlfe::EnetTransport& transpor
 void WorldCheckSupervisor::send_world_state(sdlfe::EnetTransport& transport) {
   znet::DedicatedWorldState state;
   if (!is_world_stepping() || !world_process_.take_state(&state)) return;
+  board_ = state.board;
+  for (size_t i = 0; i < place_pilots_.size(); ++i) {
+    // This state is from before the place's new pilot, and so is the score.
+    if (state.mechs[i].pilot_id != place_pilots_[i]) board_.scores[i] = {};
+  }
   const uint64_t generation = round_host_.match().generation();
   transport.send_new_craters(generation, world_process_.craters());
   transport.send_world_state(generation, state);
 }
 
+znet::DedicatedFinalScores WorldCheckSupervisor::final_scores() const {
+  znet::DedicatedFinalScores lines;
+  for (size_t i = 0; i < lines.size(); ++i) lines[i] = {place_pilots_[i], board_.scores[i]};
+  return lines;
+}
+
+void WorldCheckSupervisor::finish_round_at_limit(sdlfe::EnetTransport& transport,
+                                                 std::ostream& out) {
+  if (!is_world_stepping() || board_.steps_left != 0) return;
+  const uint64_t generation = round_host_.match().generation();
+  const znet::DedicatedFinalScores scores = final_scores();
+  const uint32_t winner = winner_of(scores);
+  round_host_.finish_round(generation, winner);
+
+  std::string line = "Round Result " + std::to_string(generation);
+  line += winner == 0 ? " draw" : " winner " + std::to_string(winner);
+  for (const znet::DedicatedFinalScore& score : scores) {
+    line += " " + std::to_string(score.pilot_id) + " " + std::to_string(score.score.kills) + " " +
+            std::to_string(score.score.suicides);
+  }
+  emit_line(out, line);
+
+  const bool is_time_up = board_.limit_reached == znet::DedicatedLimit::kTime;
+  end_round(transport, out, generation, "Ended", is_time_up ? "time_limit" : "kill_limit",
+            is_time_up ? znet::DedicatedRoundEnd::kTimeLimit : znet::DedicatedRoundEnd::kKillLimit);
+}
+
 void WorldCheckSupervisor::end_round(sdlfe::EnetTransport& transport, std::ostream& out,
                                      uint64_t generation, std::string_view event,
                                      std::string_view detail, znet::DedicatedRoundEnd reason) {
-  round_host_.cancel_round(generation);  // refused, harmlessly, if RoundHost already aborted it
+  // Refused, harmlessly, if RoundHost already aborted the round or has its result.
+  round_host_.cancel_round(generation);
   world_process_.cancel();
   awaiting_idle_ = true;
-  transport.send_round_ended(generation, reason);
+  transport.send_round_ended(generation, reason, final_scores());
   std::string line = "World ";
   line.append(event).append(" ").append(std::to_string(generation)).append(" ").append(detail);
   emit_line(out, line);
@@ -565,7 +601,7 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
   const std::array<uint32_t, 2> pilots = round_host_.match().bound_pilots();
   // Only begins the start. The pilots load meanwhile, and check_world() takes
   // the outcome, so the server answers its players however long the start takes.
-  if (!world_process_.start(game_root_, generation, pilots)) {
+  if (!world_process_.start(game_root_, generation, pilots, rules_)) {
     round_host_.fail_loading(generation);
     world_process_.cancel();
     emit_line(out, "World Failed " + std::to_string(generation) + " start_failed");
@@ -575,6 +611,7 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
 
   world_pilots_ = pilots;
   place_pilots_ = pilots;
+  board_ = {};
   for (ControlLimiter& limiter : control_limiters_) limiter.reset();
   awaiting_idle_ = true;
   emit_line(out, "World Loading " + std::to_string(generation) + " " + std::to_string(pilots[0]) +
@@ -584,6 +621,7 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
   load.generation = generation;
   load.map_key = static_cast<uint32_t>(mech3::kStockMpMaps[0].world_key);  // kFixedWorldMap
   load.pilot_ids = pilots;
+  load.rules = rules_;
   if (!transport.send_round_load(load)) {
     end_round(transport, out, generation, "Failed", "send_failed",
               znet::DedicatedRoundEnd::kServerWorldFailed);
@@ -601,9 +639,13 @@ void WorldCheckSupervisor::handle_unload_command(sdlfe::EnetTransport& transport
 }
 
 void WorldCheckSupervisor::emit_idle_if_ready(std::ostream& out) {
-  if (awaiting_idle_ && !world_process_.running() &&
-      world_process_.state() == WorldProcessState::kIdle &&
-      round_host_.match().phase() == Phase::kLobby) {
+  const bool is_world_gone =
+      !world_process_.running() && world_process_.state() == WorldProcessState::kIdle;
+  if (!awaiting_idle_ || !is_world_gone) return;
+  if (round_host_.match().phase() == Phase::kCompleted) {
+    round_host_.return_to_lobby(round_host_.match().generation());
+  }
+  if (round_host_.match().phase() == Phase::kLobby) {
     awaiting_idle_ = false;
     emit_line(out, "World Idle");
   }
@@ -613,7 +655,7 @@ void WorldCheckSupervisor::shutdown(sdlfe::EnetTransport& transport) {
   // Told before the cleanup, which can wait a few seconds for the child.
   if (is_round_running()) {
     transport.send_round_ended(round_host_.match().generation(),
-                               znet::DedicatedRoundEnd::kServerStopping);
+                               znet::DedicatedRoundEnd::kServerStopping, final_scores());
   }
   world_process_.cleanup();
   round_host_.reset_host();

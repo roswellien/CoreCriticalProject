@@ -1601,7 +1601,16 @@ std::vector<uint8_t> load_frame(uint64_t generation, uint32_t first_pilot, uint3
   fields.u32(first_pilot);
   fields.u32(second_pilot);
   for (uint8_t i = 1; i <= 16; ++i) fields.u8(i);  // the return key
+  for (uint8_t value : {5, 10, 1}) fields.u8(value);  // the rules
   return round_frame(20, 1, generation, fields.bytes);
+}
+
+// The state, the reason of an end, and the scores of both places.
+std::vector<uint8_t> state_frame(uint8_t version, uint64_t generation, uint8_t state,
+                                 uint8_t reason) {
+  std::vector<uint8_t> fields = {state, reason};
+  fields.resize(fields.size() + znet::kDedicatedFinalScoresBytes);
+  return round_frame(22, version, generation, fields);
 }
 
 void pump_raw(Machine* server, RawPeer* raw, const std::function<bool()>& done) {
@@ -1830,7 +1839,7 @@ TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
       {"earlier generation", 0, round_frame(21, 1, generation - 1, {loaded})},
       {"later generation", 0, round_frame(21, 1, generation + 1, {loaded})},
       {"unreliable channel", 1, round_frame(21, 1, generation, {loaded})},
-      {"wrong direction", 0, round_frame(22, 1, generation, {1, 0})},
+      {"wrong direction", 0, state_frame(1, generation, 1, 0)},
   };
 
   Machine server(round_host_options());
@@ -1921,6 +1930,8 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   short_load.pop_back();
   std::vector<uint8_t> long_load = load_frame(3, 1, 2);
   long_load.push_back(0);
+  std::vector<uint8_t> long_state = state_frame(1, 3, 2, 1);
+  long_state.push_back(0);
   std::vector<uint8_t> other_version = load_frame(3, 1, 2);
   other_version[1] = 2;
   std::vector<uint8_t> no_key = load_frame(3, 1, 2);
@@ -1946,36 +1957,36 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
                   {"load with one pilot twice", 0, load_frame(3, 1, 1)},
                   {"load with pilot 0", 0, load_frame(3, 1, 0)},
                   {"unreliable load", 1, load_frame(3, 1, 2)},
-                  {"active without a load", 0, round_frame(22, 1, 3, {1, 0})}},
+                  {"active without a load", 0, state_frame(1, 3, 1, 0)}},
                  RoundPhase::kNone, 0);
 
   fake_server.send_reliable(load_frame(3, 1, 2));
   settle();
   expect_ignored({{"second load while owing", 0, load_frame(4, 1, 2)},
-                  {"active before the result", 0, round_frame(22, 1, 3, {1, 0})},
-                  {"end of another round", 0, round_frame(22, 1, 2, {2, 1})},
-                  {"end without a reason", 0, round_frame(22, 1, 3, {2, 0})},
-                  {"end with an unknown reason", 0, round_frame(22, 1, 3, {2, 7})},
-                  {"unknown state", 0, round_frame(22, 1, 3, {3, 1})},
+                  {"active before the result", 0, state_frame(1, 3, 1, 0)},
+                  {"end of another round", 0, state_frame(1, 2, 2, 1)},
+                  {"end without a reason", 0, state_frame(1, 3, 2, 0)},
+                  {"end with an unknown reason", 0, state_frame(1, 3, 2, 9)},
+                  {"unknown state", 0, state_frame(1, 3, 3, 1)},
                   {"short state", 0, round_frame(22, 1, 3, {2})},
-                  {"long state", 0, round_frame(22, 1, 3, {2, 1, 0})},
-                  {"state version", 0, round_frame(22, 2, 3, {2, 1})}},
+                  {"long state", 0, long_state},
+                  {"state version", 0, state_frame(2, 3, 2, 1)}},
                  RoundPhase::kLoading, 3);
 
   // "Active" also needs this client's own success.
   EXPECT(client.t->send_load_result(3, LoadOutcome::kWrongMap));
   settle();
   EXPECT(server.results.size() == 1 && server.results[0] == round_frame(21, 1, 3, {3}));
-  expect_ignored({{"active after a failure", 0, round_frame(22, 1, 3, {1, 0})}},
+  expect_ignored({{"active after a failure", 0, state_frame(1, 3, 1, 0)}},
                  RoundPhase::kLoading, 3);
 
   fake_server.send_reliable(load_frame(4, 2, 1));
   settle();
   EXPECT(client.t->send_load_result(4, LoadOutcome::kLoaded));
-  expect_ignored({{"active with a reason", 0, round_frame(22, 1, 4, {1, 1})},
+  expect_ignored({{"active with a reason", 0, state_frame(1, 4, 1, 1)},
                   {"repeated load", 0, load_frame(4, 1, 2)}},
                  RoundPhase::kLoading, 4);
-  fake_server.send_reliable(round_frame(22, 1, 4, {1, 0}));
+  fake_server.send_reliable(state_frame(1, 4, 1, 0));
   settle();
   EXPECT(client.t->round_status().phase == RoundPhase::kActive);
 }
@@ -1998,7 +2009,7 @@ TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
     if (phase == RoundPhase::kActive) {
       EXPECT(client.t->send_load_result(3, LoadOutcome::kLoaded));
       server.settle(&client);
-      server.link.send_reliable(round_frame(22, 1, 3, {1, 0}));
+      server.link.send_reliable(state_frame(1, 3, 1, 0));
       server.settle(&client);
     }
     EXPECT(client.t->round_status().phase == phase);
@@ -2008,6 +2019,36 @@ TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
     const bool gives_up = gives_up_on_silent_server(&client, milliseconds(kTestSilenceMs * 2));
     EXPECT(gives_up == (phase != RoundPhase::kNone));
   }
+}
+
+// A loading client may send nothing but equal pings, and ENet clears its count of
+// received bytes about once a second. When the two fall together, the server finds the
+// same count at every look and must still know that the client is there.
+TEST(net_enet_dedicated_rounds_server_hears_a_client_that_only_pings) {
+  constexpr int kLooks = 4;
+  constexpr auto kTimeBetweenLooks = std::chrono::milliseconds(1010);
+  NetOptions host_options = round_host_options();
+  host_options.dedicated_silence_timeout_ms = kTestSilenceMs;
+  Machine server(host_options);
+  EXPECT(server.t->host_dedicated(round_desc()));
+  RawPeer a, b;
+  const uint32_t id_a = admit_raw_pilot(&server, &a, kRounds, "Alpha");
+  const uint32_t id_b = admit_raw_pilot(&server, &b, kRounds, "Beta");
+  EXPECT(id_a != 0 && id_b != 0);
+  EXPECT(server.t->send_round_load({1, kRoundMapKey, {id_a, id_b}}));
+
+  // Instead of pings, whose size also depends on what has to be confirmed: a message
+  // the server ignores, always in a packet of the same size.
+  const std::vector<uint8_t> sign_of_life = {21};
+  for (int look = 0; look < kLooks; ++look) {
+    std::this_thread::sleep_for(kTimeBetweenLooks);
+    a.send_channel(1, sign_of_life);
+    b.send_channel(1, sign_of_life);
+    server.t->service(0);
+    server.drain();
+  }
+  EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_a));
+  EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_b));
 }
 
 // Beta's game dies while loading, or right after a load that kept both busy.
@@ -2328,7 +2369,8 @@ TEST(net_enet_dedicated_client_restarted_on_its_port_gets_its_place) {
   if (!has_load()) return;
   const std::vector<uint8_t> load = crashing->received.back();
   znet::DedicatedReturnKey key;
-  std::copy(load.end() - key.size(), load.end(), key.begin());  // the frame's last field
+  const auto key_end = load.end() - znet::kDedicatedRulesBytes;  // the last field
+  std::copy(key_end - key.size(), key_end, key.begin());
 
   ENetAddress old_address{};
   EXPECT(enet_socket_get_address(crashing->host->socket, &old_address) == 0);

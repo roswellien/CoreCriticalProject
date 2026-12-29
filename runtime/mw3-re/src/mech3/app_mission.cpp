@@ -1641,7 +1641,12 @@ struct WiredMissionHooks : MissionHooks {
     void* part = program_mech_part(e->object_of(mech), v);
     return part ? e->handle_of(part) : 0;
   }
-  void action_start(Handle a) override { program_part_set_internal(e->object_of(a), 0.0f, 0); }
+  void action_start(Handle a) override {
+    // Ours (#1151): a dedicated server says itself when a mech has left the arena. If
+    // both decided it, a pilot could see a wreck where the server has a mech.
+    if (program_is_hurt_by_server_only()) return;
+    program_part_set_internal(e->object_of(a), 0.0f, 0);
+  }
   uint8_t mp_flag() override { return mp_mobile_bases() ? 1 : 0; }
   void mp_stations(Handle h) override { program_mp_stations(e->object_of(h)); }  // 0x00490950
   WiredObjectiveHooks& ob() { return g_objective_hooks; }

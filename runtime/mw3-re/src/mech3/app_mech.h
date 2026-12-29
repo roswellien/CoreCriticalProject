@@ -220,6 +220,7 @@ bool program_net_wreck_fades();  // the dead list's net_fade: ALLOW RESPAWN's (t
 int32_t program_mech_anim_state(const void* mech);
 void* program_mech_part(void* mech, int32_t id);
 void program_part_set_internal(void* part, float v, int32_t section);
+bool program_is_hurt_by_server_only();  // the player's mech, see Mech::is_hurt_by_server_only
 void program_hud_scores_refill();
 std::string program_hud_objectives_text();  // app_hud.cpp: the shown objectives box's lines, " | " between ("" hidden)  // app_hud.cpp: net_score_kill's 0x00446ad0 on the view's mech's open box
 int32_t program_net_mech_count();  // [0x00605f88]: the remote mechs in the network game
@@ -325,6 +326,10 @@ void mission_win();  // Missions::complete 0x0048f740 (the cheats')
 void mission_controls_free(void* controls);  // app_mission.cpp: an AI mech's controls (and brain) deleted
 // A mech (one on zEntity's list) deleted (vtable +0 with 1); false for anything else.
 bool mech_free(void* obj);
+// Ours: every effect a part or the torso still runs (blow_off, explode) is stopped and
+// forgotten. Before Mech::release() in play: it frees the flown-off limbs before the
+// parts stop the effects that ride on them.
+void mech_stop_effects(struct Mech& mech);
 void mech_free_in_play(void* mech);  // ours (#289): the sensors drop it first, as a wreck's fade does
 void mech_dead_tick(float dt);  // 0x0041e3f0, the player tick's: the dead mechs' frame
 void mech_dead_clear();         // 0x00414000's list: emptied at the mission's cleanup

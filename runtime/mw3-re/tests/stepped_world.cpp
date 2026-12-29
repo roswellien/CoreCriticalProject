@@ -13,6 +13,8 @@ void write_start(znet::WireWriter* out, const SteppedWorldStart& start) {
   out->str(start.scratch_dir);
   for (uint32_t id : start.pilot_ids) out->u32(id);
   out->f32(start.duel_distance);
+  out->u8(start.has_rules ? 1 : 0);
+  write_rules(out, start.rules);
 }
 
 bool read_start(znet::WireReader* in, SteppedWorldStart* out) {
@@ -24,7 +26,8 @@ bool read_start(znet::WireReader* in, SteppedWorldStart* out) {
   out->scratch_dir = read_text();
   for (uint32_t& id : out->pilot_ids) id = in->u32();
   out->duel_distance = in->f32();
-  return !in->bad;
+  out->has_rules = in->u8() != 0;
+  return read_rules(in, &out->rules) && !in->bad;
 }
 
 void write_order(znet::WireWriter* out, const SteppedWorldOrder& order) {

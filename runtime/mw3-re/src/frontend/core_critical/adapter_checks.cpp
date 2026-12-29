@@ -4,6 +4,7 @@
 #include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
+#include "frontend/sdl/gpu_hud.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/arena_benchmark.h"
 #include "frontend/sdl/sun_test_option.h"
@@ -8228,11 +8229,35 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
 #include "temporal_inputs_checks.inc"
 
 int main(int argc, char **argv) {
+  if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--screen-2d-contract") {
+    try {
+      if (argc == 3) {
+        // An explicitly supplied compiled module supports precision-contract
+        // negative controls without creating a Vulkan device or running the game.
+        std::ifstream input(argv[2], std::ios::binary | std::ios::ate);
+        const auto bytes = input.tellg();
+        require(input && bytes >= 20 && bytes <= 1024 * 1024 && bytes % 4 == 0,
+                "Invalid screen-2D contract module size");
+        std::vector<uint32_t> words(size_t(bytes) / 4);
+        input.seekg(0);
+        require(bool(input.read(reinterpret_cast<char *>(words.data()), bytes)),
+                "Cannot read screen-2D contract module");
+        check_screen_2d_arithmetic_contract(words.data(), words.size());
+      } else {
+        check_screen_2d_arithmetic_contract();
+      }
+      return 0;
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "Screen-2D contract failed: %s\n", error.what());
+      return 1;
+    }
+  }
+
   bool camera_history_check = false;
   bool temporal_inputs_check = false;
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
-  bool geometry_check = false, ultrawide_check = false;
+  bool geometry_check = false, screen_2d_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
        menu_ripple_check = false, lens_flare_check = false, native_sky_check = false;
@@ -8260,6 +8285,8 @@ int main(int argc, char **argv) {
       prepared_check = true;
     else if (option == "--geometry")
       geometry_check = true;
+    else if (option == "--screen-2d")
+      screen_2d_check = true;
     else if (option == "--scene-bindings")
       scene_bindings_check = true;
     else if (option == "--producer-view")
@@ -8425,6 +8452,8 @@ int main(int argc, char **argv) {
     }
     else if (ultrawide_check)
       check_ultrawide(window, backend);
+    else if (screen_2d_check)
+      check_gpu_screen_2d(window, backend);
     else if (geometry_check) {
       check_terrain_tile_indices();
       check_radial_world_visibility();
@@ -8434,6 +8463,7 @@ int main(int argc, char **argv) {
       check_distance_fog(window, backend);
       check_owned_rigid_capture(window, backend);
       check_strict_geometry(window, backend);
+      check_gpu_screen_2d(window, backend);
       const auto gpu = check_native_geometry(window, backend);
       const auto reference = check_native_geometry(window, backend, true);
       require(gpu.size() == reference.size(),

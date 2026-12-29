@@ -2,6 +2,8 @@
 // A real client in a dedicated round's arena, and the server's world taking the
 // same steps beside it. What the network does is left out, but for its delay.
 #include <functional>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "check.h"
@@ -46,6 +48,8 @@ struct Scenario {
   int delay = 0;
   std::function<bool(int step)> is_lost;  // the answer to this step never gets there
   float duel_distance = 0;  // SteppedWorldStart's
+  // Without rules, a destroyed mech stays destroyed and nothing is counted.
+  std::optional<znet::DedicatedRules> rules;
   // Fills in the second pilot's controls for a step, given the state before it.
   std::function<void(int step, const DedicatedWorldState& state, SteppedWorldOrder* order)> second;
   // In the client after each step, with the server's state after the same step.
@@ -56,6 +60,9 @@ struct Comparison {
   Drive drive;
   std::vector<DedicatedWorldState> server;  // after the same steps
   std::vector<znet::DedicatedCrater> craters;
+  // Back in the lobby: its line about the round, and its score table.
+  std::string lobby_line;
+  std::vector<std::string> lobby_scores;
 };
 
 // A client that drives, and the server's world that gets the same controls.
@@ -66,6 +73,8 @@ inline Comparison compare(const Scenario& scenario) {
   start.game_dir = MW3_GAME_DIR;
   start.pilot_ids = {kOwnId, kOtherId};
   start.duel_distance = scenario.duel_distance;
+  start.has_rules = scenario.rules.has_value();
+  start.rules = scenario.rules.value_or(znet::DedicatedRules{});
   SteppedWorld world;
   DedicatedWorldState at_start;
   const bool has_world = world.start(start, &at_start);
@@ -74,6 +83,8 @@ inline Comparison compare(const Scenario& scenario) {
 
   RoundProgram game("dedicated_compare_client");
   FakeRoundServer& server = game.server;
+  server.rules = start.rules;
+  server.rules.has_respawn = start.has_rules && start.rules.has_respawn;
   int step = 0;
   size_t next_blow = 0;
   std::vector<SteppedWorldAnswer> answers;
@@ -133,8 +144,22 @@ inline Comparison compare(const Scenario& scenario) {
   }
   game.then(
       "driven", [&] { return step > scenario.steps; },
-      [&] { server.end(DedicatedRoundEnd::kOperator); });
-  game.then("back", game.lobby_says("Round ended by the server."), [] {});
+      [&] {
+        const DedicatedWorldState& last = result.server.back();
+        for (size_t i = 0; i < last.mechs.size(); ++i) {
+          server.status.final_scores[i] = {last.mechs[i].pilot_id, last.board.scores[i]};
+        }
+        const znet::DedicatedLimit limit = last.board.limit_reached;
+        if (limit == znet::DedicatedLimit::kNone) return server.end(DedicatedRoundEnd::kOperator);
+        const bool is_time_up = limit == znet::DedicatedLimit::kTime;
+        server.end(is_time_up ? DedicatedRoundEnd::kTimeLimit : DedicatedRoundEnd::kKillLimit);
+      });
+  game.then(
+      "back", [&] { return game.lobby_line().rfind("Round ", 0) == 0; },
+      [&] {
+        result.lobby_line = game.lobby_line();
+        result.lobby_scores = game.lobby()->shown_scores;
+      });
   game.run();
   result.drive.controls = server.controls_sent;
   EXPECT(result.drive.own_mech.size() >= static_cast<size_t>(scenario.steps));

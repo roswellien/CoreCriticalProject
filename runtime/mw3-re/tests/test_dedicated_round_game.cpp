@@ -37,10 +37,12 @@ using znet::DedicatedRoundPhase;
 void choose_hosting_rules() {
   mech3::MultiplayerGame* rules = mech3::current_pilot()->multiplayer();
   rules->x70 = 10, rules->x74 = 20.0f, rules->x90 = 1, rules->x94 = 2;
+  rules->b8c = 0;  // no respawn, unlike the server's rules
 }
 bool has_hosting_rules() {
   const mech3::MultiplayerGame* rules = mech3::current_pilot()->multiplayer();
-  return rules->x70 == 10 && rules->x74 == 20.0f && rules->x90 == 1 && rules->x94 == 2;
+  return rules->x70 == 10 && rules->x74 == 20.0f && rules->x90 == 1 && rules->x94 == 2 &&
+         rules->b8c == 0;
 }
 
 constexpr const char* kIdleLine = "Waiting for the server to start a round.";

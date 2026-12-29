@@ -35,6 +35,8 @@
 #include "d3d_scene_frag.h"
 #include "soft_scene_frag.h"
 #include "d3d_scene_vert.h"
+#include "screen_2d.hpp"
+#include "screen_2d_vert.h"
 #include "draw_emissions.hpp"
 #include "effect_lighting_settings.hpp"
 
@@ -333,6 +335,12 @@ struct Draw {
   bool effects_color{};
   // Ours (#107): positively identified static native terrain/scenery.
   bool static_scenery{};
+  // Ours (#598): GPU-expanded screen-2D primitive batch. When screen_2d is true,
+  // first/count index Scene::screen_2d_records (instances), not Scene::vertices.
+  bool screen_2d{};
+  cc::geometry::Screen2DKind screen_2d_kind{cc::geometry::Screen2DKind::rect};
+  std::uint32_t screen_2d_vertex_count{};
+  std::array<float, 4> screen_2d_clip{}, screen_2d_viewport{};
   std::array<float, 12> wet_camera{};
   std::array<float, 4> wet_state{};
 };
@@ -386,6 +394,8 @@ struct Scene {
   bool guest_surface_write{}; // DirectDraw surface operation outside the 3D
                               // command stream.
   std::vector<unsigned char> vertices; // 32-byte TL vertices, triangle list
+  // Ours (#598): compact 64-byte screen-2D records expanded in screen_2d.vert.
+  std::vector<cc::geometry::Screen2DRecord> screen_2d_records;
   std::vector<TextureRef> textures;
   std::vector<Draw> draws;
   std::vector<std::shared_ptr<const ModelGeometry>> model_warmup;
@@ -1822,6 +1832,8 @@ public:
     reset_zoom_flare_depth();
   }
   bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
+  // The buffer the last scene's GPU-expanded 2D shapes were written to.
+  VkBuffer screen_2d_buffer_for_test() const noexcept { return screen2dBuffer.buffer; }
   bool zoom_backdrop_resident_for_test() const noexcept {
     const auto &zoom = range_backdrops()[1];
     return zoom.view.present && zoom.resident;
@@ -2385,6 +2397,7 @@ public:
     profile_queries_pending = false;
   }
   void settle() {
+    ++full_waits_;
     wait_spare_slots();
     if (!scene_pending)
       return;
@@ -2832,6 +2845,15 @@ private:
 
     if (!s.vertices.empty())
       std::memcpy(vertexBuffer.mapped, s.vertices.data(), s.vertices.size());
+    const VkDeviceSize screen2dBytes = std::max<VkDeviceSize>(
+        VkDeviceSize(s.screen_2d_records.size()) *
+            sizeof(cc::geometry::Screen2DRecord),
+        sizeof(cc::geometry::Screen2DRecord));
+    ensure(screen2dBuffer, screen2dBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    if (!s.screen_2d_records.empty())
+      std::memcpy(screen2dBuffer.mapped, s.screen_2d_records.data(),
+                  s.screen_2d_records.size() *
+                      sizeof(cc::geometry::Screen2DRecord));
     const auto vertex_count = s.vertices.size() / 32;
     ensure(fogBuffer, std::max<VkDeviceSize>(vertex_count * 16, 16),
            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -3565,18 +3587,21 @@ private:
       }
     }
     if (recording_backdrop) {
+      // An earlier scene may still be reading these images. Starting from the stages that
+      // write them, not from the top of the pipe, keeps their new contents behind the wait
+      // that record_wait_for_earlier_scenes() recorded.
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(range_backdrop_sets[range_backdrop_set].depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     } else if (!upload_in) {
@@ -3941,7 +3966,8 @@ private:
     auto same_tl = [&](unsigned a, unsigned b) {
       const auto &left = s.draws[a];
       const auto &right = s.draws[b];
-      if (left.model || right.model || left.key.points || right.key.points ||
+      if (left.model || right.model || left.screen_2d || right.screen_2d ||
+          left.key.points || right.key.points ||
           !left.count || !right.count || left.count % 3 || right.count % 3 ||
           left.key.packed() != right.key.packed() ||
           left.native_sky != right.native_sky || left.sky != right.sky ||
@@ -3999,7 +4025,7 @@ private:
       if (model_skipped_this_frame(d))
         continue;
       unsigned vertexCount = d.count, logicalDraws = 1;
-      if (combine && !d.model && !d.key.points && d.count % 3 == 0) {
+      if (combine && !d.model && !d.screen_2d && !d.key.points && d.count % 3 == 0) {
         while (orderAt + 1 < s.order.size()) {
           const auto &next = s.order[orderAt + 1];
           if (next.clear)
@@ -4082,7 +4108,8 @@ private:
           (model || lit) ? modelLayout : pipelineLayout;
       const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
                                          d.model && d.model->gpu_vertices,
-                                         (d.push.mode[3] & 0x80000000U) != 0);
+                                         (d.push.mode[3] & 0x80000000U) != 0,
+                                         d.screen_2d);
       f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
@@ -4156,6 +4183,26 @@ private:
         ++model_draws;
         if (i.world)
           ++world_gpu_draws;
+      } else if (d.screen_2d) {
+        if (d.first > s.screen_2d_records.size() ||
+            d.count > s.screen_2d_records.size() - d.first)
+          throw std::runtime_error("GPU screen-2D draw range mismatch");
+        if (boundVertices != screen2dBuffer.buffer) {
+          f.vkCmdBindVertexBuffers(cmd, 0, 1, &screen2dBuffer.buffer, &zero);
+          boundVertices = screen2dBuffer.buffer;
+        }
+        TlPush tl{d.push, {}, {}, {}, {}};
+        tl.soft_edge = d.screen_2d_clip;
+        tl.wet_camera1 = d.screen_2d_viewport;
+        tl.base.mode[0] |= visibility_flags[o.index];
+        tl.base.target[3] = 0;
+        f.vkCmdPushConstants(cmd, layout,
+                             VK_SHADER_STAGE_VERTEX_BIT |
+                                 VK_SHADER_STAGE_FRAGMENT_BIT,
+                             0, sizeof(tl), &tl);
+        f.vkCmdDraw(cmd, d.screen_2d_vertex_count, d.count, 0, d.first);
+        if (!recording_backdrop)
+          ++screen_2d_draws;
       } else { // A model draw binds its own VBO; ordinary TL draws must restore
                // theirs.
         // Every ordinary TL pipeline reads the raw fog at binding 2. Binding 0 is covered below:
@@ -4232,7 +4279,9 @@ private:
           flare_sky_draws.push_back({tl, draw_pipeline, o.index, vertexCount, lit});
         }
       }
-      if (d.model && !d.model->geometry->indices.empty())
+      if (d.screen_2d) {
+        // Screen-2D instanced draw already emitted above.
+      } else if (d.model && !d.model->geometry->indices.empty())
         f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
       else
         f.vkCmdDraw(cmd, vertexCount, 1,
@@ -5298,6 +5347,28 @@ private:
   }
 
 public:
+  static bool screen_2d_rounding_supported(const VkPhysicalDeviceFloatControlsProperties &p) {
+    // The module requests RTE only for FP32. Conservatively require independent
+    // FP32 control; never impose unqueried modes on other widths under NONE.
+    return p.shaderRoundingModeRTEFloat32 &&
+           (p.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ||
+            p.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL);
+  }
+  void set_screen_2d_rounding_unsupported_for_test(bool independence) {
+    if (independence)
+      screen_2d_float_controls_.roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+    else
+      screen_2d_float_controls_.shaderRoundingModeRTEFloat32 = VK_FALSE;
+  }
+  const char *screen_2d_unavailable_reason() const noexcept {
+    if (!screen_2d_rounding_supported(screen_2d_float_controls_))
+      return "float32-rte-unsupported";
+    return screen2dVert ? nullptr : "pipeline-unavailable";
+  }
+  bool screen_2d_available() const noexcept {
+    return screen_2d_unavailable_reason() == nullptr;
+  }
+  std::uint64_t screen_2d_draws{};
   std::uint64_t sun_world_draws{}, sun_model_draws{}, sun_tl_draws{},
       sun_shadow_scenes{}, sun_shadow_casters{}, sun_shadow_reused{},
       sky_draws{}, sky_tinted{}, sky_untinted{}, haze_draws{}, horizon_draws{},
@@ -5470,7 +5541,9 @@ private:
   VkDescriptorSetLayout setLayout{};
   VkDescriptorPool descriptorPool{};
   VkPipelineLayout pipelineLayout{}, modelLayout{};
-  VkShaderModule vert{}, frag{}, softFrag{}, modelVert{}, worldVert{};
+  VkShaderModule vert{}, frag{}, softFrag{}, modelVert{}, worldVert{}, screen2dVert{};
+  VkPhysicalDeviceFloatControlsProperties screen_2d_float_controls_{};
+  Buffer screen2dBuffer{};
   VkCommandPool commandPool{};
   VkCommandBuffer cmd{};
   VkFence fence{};
@@ -7365,6 +7438,22 @@ private:
           deviceExtensions.push_back(trace_calibrated_ext);
       }
       for (const auto &p : props) {
+        // The instance is Vulkan 1.1: enable the extension explicitly even on
+        // devices exposing its promoted Vulkan 1.2 properties. No feature bit
+        // exists to enable: the property gates module creation and admission.
+        if (!std::strcmp(p.extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME)) {
+          const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+              get(instance, "vkGetPhysicalDeviceProperties2"));
+          if (properties2) {
+            screen_2d_float_controls_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+            VkPhysicalDeviceProperties2 properties{};
+            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties.pNext = &screen_2d_float_controls_;
+            properties2(gpu, &properties);
+            if (screen_2d_rounding_supported(screen_2d_float_controls_))
+              deviceExtensions.push_back(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+          }
+        }
         if (memory_properties2_ && !std::strcmp(p.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
           memory_budget_supported_ = true;
           deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -7733,6 +7822,8 @@ private:
       return m;
     };
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
+    if (screen_2d_rounding_supported(screen_2d_float_controls_))
+      screen2dVert = module(screen_2d_vert_spv, sizeof(screen_2d_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
     softFrag = module(soft_scene_frag_spv, sizeof(soft_scene_frag_spv));
     if (gpu_models()) {
@@ -8495,11 +8586,14 @@ private:
   VkPipeline pipeline(const PipelineKey &k, bool model = false,
                       bool world = false, bool lit = false,
                       bool native_geometry = false,
-                      bool clockwise_front = false) {
-    // points uses bit56 (0/1); bit57 distinguishes this private model pipeline.
+                      bool clockwise_front = false,
+                      bool screen_2d = false) {
+    // points uses bit56 (0/1); bit57 distinguishes this private model pipeline;
+    // bit60 selects the instanced screen-2D vertex expansion pipeline.
     const std::uint64_t key =
         k.packed() | (model ? (1ULL << 57) : 0ULL) |
         (world ? (1ULL << 58) : 0ULL) | (lit ? (1ULL << 59) : 0ULL) |
+        (screen_2d ? (1ULL << 60) : 0ULL) |
         (native_geometry ? (1ULL << 61) : 0ULL) |
         (clockwise_front ? (1ULL << 62) : 0ULL);
     auto it = pipelines.find(key);
@@ -8512,17 +8606,39 @@ private:
       st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
       st[i].stage =
           i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-      st[i].module =
-          lit ? (i ? sunFrag
-                   : (world ? sunWorldVert
-                            : (model ? sunModelVert : sunTlVert)))
-              : (i ? (model ? frag : softFrag)
-                   : (world ? worldVert : (model ? modelVert : vert)));
+      if (screen_2d) {
+        st[i].module = i ? softFrag : screen2dVert;
+      } else if (lit) {
+        if (i)
+          st[i].module = sunFrag;
+        else if (world)
+          st[i].module = sunWorldVert;
+        else if (model)
+          st[i].module = sunModelVert;
+        else
+          st[i].module = sunTlVert;
+      } else {
+        if (i)
+          st[i].module = model ? frag : softFrag;
+        else if (world)
+          st[i].module = worldVert;
+        else if (model)
+          st[i].module = modelVert;
+        else
+          st[i].module = vert;
+      }
       if (!i && native_geometry)
         st[i].module = nativeGeometryVert;
       st[i].pName = "main";
     }
     VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputBindingDescription screen2d_binding{
+        0, sizeof(cc::geometry::Screen2DRecord), VK_VERTEX_INPUT_RATE_INSTANCE};
+    const std::array<VkVertexInputAttributeDescription, 4> screen2d_attributes{
+        {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+         {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+         {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
+         {3, 0, VK_FORMAT_R32G32B32A32_UINT, 48}}};
     const std::array<VkVertexInputAttributeDescription, 4> va{
         {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
          {1, 0, VK_FORMAT_R32_UINT, 16},
@@ -8557,22 +8673,32 @@ private:
     const bool lit_tl = lit && !model;
     // The count must follow the SAME order as the pointer below, and come from the chosen array:
     // a world draw can also be lit_tl, and its two-element array must not be read as three.
-    vi.vertexBindingDescriptionCount = world    ? uint32_t(wb.size())
-                                       : lit_tl ? uint32_t(tb.size())
-                                       : model  ? 1u
-                                                : uint32_t(fog_bindings.size());
-    vi.pVertexBindingDescriptions = world    ? wb.data()
-                                    : lit_tl ? tb.data()
-                                    : model  ? &vb
-                                             : fog_bindings.data();
-    vi.vertexAttributeDescriptionCount = world    ? (lit ? 5u : 4u)
-                                         : model  ? 3u
-                                         : lit_tl ? uint32_t(ta.size())
-                                                  : uint32_t(fog_attributes.size());
-    vi.pVertexAttributeDescriptions = world    ? wa.data()
-                                      : model  ? ma.data()
-                                      : lit_tl ? ta.data()
-                                               : fog_attributes.data();
+    if (screen_2d) {
+      vi.vertexBindingDescriptionCount = 1u;
+      vi.pVertexBindingDescriptions = &screen2d_binding;
+      vi.vertexAttributeDescriptionCount = uint32_t(screen2d_attributes.size());
+      vi.pVertexAttributeDescriptions = screen2d_attributes.data();
+    } else if (world) {
+      vi.vertexBindingDescriptionCount = uint32_t(wb.size());
+      vi.pVertexBindingDescriptions = wb.data();
+      vi.vertexAttributeDescriptionCount = lit ? 5u : 4u;
+      vi.pVertexAttributeDescriptions = wa.data();
+    } else if (model) {
+      vi.vertexBindingDescriptionCount = 1u;
+      vi.pVertexBindingDescriptions = &vb;
+      vi.vertexAttributeDescriptionCount = 3u;
+      vi.pVertexAttributeDescriptions = ma.data();
+    } else if (lit_tl) {
+      vi.vertexBindingDescriptionCount = uint32_t(tb.size());
+      vi.pVertexBindingDescriptions = tb.data();
+      vi.vertexAttributeDescriptionCount = uint32_t(ta.size());
+      vi.pVertexAttributeDescriptions = ta.data();
+    } else {
+      vi.vertexBindingDescriptionCount = uint32_t(fog_bindings.size());
+      vi.pVertexBindingDescriptions = fog_bindings.data();
+      vi.vertexAttributeDescriptionCount = uint32_t(fog_attributes.size());
+      vi.pVertexAttributeDescriptions = fog_attributes.data();
+    }
     VkPipelineInputAssemblyStateCreateInfo ia{};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
@@ -9144,9 +9270,9 @@ private:
       f.vkDestroyFence(device, presentFence, nullptr);
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
-    for (Buffer *b : {&upload, &readback, &vertexBuffer, &normalBuffer, &fogBuffer,
-                      &texUpload, &presentUpload, &sunBuffer, &skinBuffer,
-                      &effectBuffer, &height_upload})
+    for (Buffer *b : {&upload, &readback, &vertexBuffer, &screen2dBuffer,
+                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload,
+                      &sunBuffer, &skinBuffer, &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);
         release_memory(device, b->memory, nullptr);
@@ -9237,6 +9363,8 @@ private:
       f.vkDestroyShaderModule(device, modelVert, nullptr);
     if (worldVert)
       f.vkDestroyShaderModule(device, worldVert, nullptr);
+    if (screen2dVert)
+      f.vkDestroyShaderModule(device, screen2dVert, nullptr);
     f.vkDestroyShaderModule(device, vert, nullptr);
     f.vkDestroyShaderModule(device, frag, nullptr);
     f.vkDestroyShaderModule(device, softFrag, nullptr);

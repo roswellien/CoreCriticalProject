@@ -1222,6 +1222,15 @@ void clear_blasts() {
   died_objects().clear();
 }
 
+void blasts_let_go_of(const void* node) {
+  for (ActiveBlast& blast : blast_state().active) {
+    if (blast.follow == node) blast.follow = nullptr;
+  }
+  for (DiedObject& died : died_objects()) {
+    if (died.follow == node) died.follow = nullptr;
+  }
+}
+
 void draw_blasts() {
   BlastState& state = blast_state();
   std::vector<ActiveBlast>& active = state.active;

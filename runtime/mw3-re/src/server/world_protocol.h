@@ -10,17 +10,18 @@
 #include <vector>
 
 #include "gamez/znetwork/dedicated_motion.h"
+#include "gamez/znetwork/dedicated_rules.h"
 
 namespace mw3server {
 
 // Versioned 4-byte wire magics for the supervised mw3world pipe protocol. A change
 // of what follows them changes kWorldPipeFlag.
-inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 3};
-inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 3};
-inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 3};
+inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 4};
+inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 4};
+inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 4};
 
 // The only argument mw3world takes.
-inline constexpr const char* kWorldPipeFlag = "--pipe-v4";
+inline constexpr const char* kWorldPipeFlag = "--pipe-v5";
 
 // Fixed stock multiplayer map supported by the supervised world child.
 inline constexpr std::string_view kFixedWorldMap = "c1mp1";
@@ -34,8 +35,9 @@ inline constexpr size_t kMaxWorldRequestPayloadBytes =
 
 // Minimum valid request payload:
 // magic(4) + generation(8) + pilot_ids(8) + map_len(4) + "c1mp1"(5) +
-// game_root_len(4) + min_root(1) + scratch_dir_len(4) + min_scratch(1) = 39.
-inline constexpr size_t kMinWorldRequestPayloadBytes = 4 + 8 + 8 + 4 + 5 + 4 + 1 + 4 + 1;
+// game_root_len(4) + min_root(1) + scratch_dir_len(4) + min_scratch(1) + rules(3) = 42.
+inline constexpr size_t kMinWorldRequestPayloadBytes =
+    4 + 8 + 8 + 4 + 5 + 4 + 1 + 4 + 1 + znet::kDedicatedRulesBytes;
 
 // Fixed-size success reply frame:
 // magic(4) + generation(8) + 2 * (pilot_id(4) + spawn_xyz(12)) = 44 bytes.
@@ -47,6 +49,7 @@ struct WorldLoadRequest {
   std::string map_name = std::string(kFixedWorldMap);
   std::string game_root;
   std::string scratch_dir;
+  znet::DedicatedRules rules;
 };
 
 struct WorldReadyPilot {
@@ -224,9 +227,11 @@ inline bool validate_world_request(const WorldLoadRequest& request) {
   if (request.map_name != kFixedWorldMap) return false;
   if (!detail::is_valid_wire_path(request.game_root)) return false;
   if (!detail::is_valid_wire_path(request.scratch_dir)) return false;
+  if (!request.rules.is_valid()) return false;
 
   const size_t payload_bytes = 4 + 8 + 8 + 4 + request.map_name.size() + 4 +
-                               request.game_root.size() + 4 + request.scratch_dir.size();
+                               request.game_root.size() + 4 + request.scratch_dir.size() +
+                               znet::kDedicatedRulesBytes;
   return payload_bytes >= kMinWorldRequestPayloadBytes &&
          payload_bytes <= kMaxWorldRequestPayloadBytes;
 }
@@ -247,7 +252,8 @@ inline bool encode_world_request(const WorldLoadRequest& request, std::vector<ui
   if (out == nullptr || !validate_world_request(request)) return false;
 
   const size_t payload_bytes = 4 + 8 + 8 + 4 + request.map_name.size() + 4 +
-                               request.game_root.size() + 4 + request.scratch_dir.size();
+                               request.game_root.size() + 4 + request.scratch_dir.size() +
+                               znet::kDedicatedRulesBytes;
   if (payload_bytes > kMaxWorldRequestPayloadBytes) return false;
 
   std::vector<uint8_t> encoded;
@@ -261,6 +267,9 @@ inline bool encode_world_request(const WorldLoadRequest& request, std::vector<ui
   detail::append_length_prefixed_string(encoded, request.map_name);
   detail::append_length_prefixed_string(encoded, request.game_root);
   detail::append_length_prefixed_string(encoded, request.scratch_dir);
+  znet::WireWriter rules;
+  znet::write_rules(&rules, request.rules);
+  encoded.insert(encoded.end(), rules.b.begin(), rules.b.end());
 
   if (encoded.size() != kWorldRequestPrefixBytes + payload_bytes ||
       encoded.size() > kMaxWorldRequestFrameBytes) {
@@ -291,7 +300,9 @@ inline bool decode_world_request_payload(const uint8_t* data, size_t size,
   if (!detail::read_length_prefixed_string(data, size, &offset, &parsed.game_root)) return false;
   if (!detail::read_length_prefixed_string(data, size, &offset, &parsed.scratch_dir)) return false;
 
-  if (offset != size) return false;
+  if (size - offset != znet::kDedicatedRulesBytes) return false;
+  znet::WireReader rules(data + offset, size - offset);
+  if (!znet::read_rules(&rules, &parsed.rules)) return false;
   if (!validate_world_request(parsed)) return false;
 
   *out = std::move(parsed);
