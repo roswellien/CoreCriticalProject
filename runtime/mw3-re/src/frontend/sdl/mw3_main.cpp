@@ -2163,12 +2163,15 @@ int program(int argc, char** argv) {
   // The menus' 16:9 (a display choice, kept by --original): the command
   // line's, else mw3.cfg's widemenus=, else on.
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
-  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precise_mouse=, else on.
-  zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0
-                                 : a.cfg_precise_mouse >= 0 ? a.cfg_precise_mouse != 0
-                                                            : zfix::kPreciseMouseDefault;
-  std::printf("mw3: precise mouse: %s (%s)\n", zfix::options().precise_mouse ? "on" : "off",
-              a.precise_mouse >= 0 ? "command line" : a.cfg_precise_mouse >= 0 ? "mw3.cfg" : "default");
+  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else off with --original (the game as it
+  // shipped), else mw3.cfg's precise_mouse=, else on.
+  bool precise_mouse = zfix::kPreciseMouseDefault;
+  const char* precise_mouse_from = "default";
+  if (a.precise_mouse >= 0) precise_mouse = a.precise_mouse != 0, precise_mouse_from = "command line";
+  else if (a.play_original) precise_mouse = false, precise_mouse_from = "--original";
+  else if (a.cfg_precise_mouse >= 0) precise_mouse = a.cfg_precise_mouse != 0, precise_mouse_from = "mw3.cfg";
+  zfix::options().precise_mouse = precise_mouse;
+  std::printf("mw3: precise mouse: %s (%s)\n", precise_mouse ? "on" : "off", precise_mouse_from);
   // MOUSE VECTOR (BT-61): the command line's, else mw3.cfg's mousevector=, else off.
   zfix::options().mouse_vector = a.mouse_vector >= 0 ? a.mouse_vector != 0 : a.cfg_mouse_vector == 1;
   // GYRO AIM (BT-26): the command line's, else mw3.cfg's gyroaim=, else off; its speed the same, else 1, kept to 0.1..8.
@@ -2198,9 +2201,10 @@ int program(int argc, char** argv) {
   upgrades::rumble::set(a.cfg_rumble >= 0 ? a.cfg_rumble != 0 : upgrades::rumble::kDefault);  // RUMBLE (issue #22), kept by --original
   zfix::options().throttle_reverse = a.cfg_throttle_reverse != 0;  // with fixed (lever_reverse_on)
   // The options' UPGRADES page saves its switches here, beside the rest of mw3.cfg, and the game options RAW MOUSE (ours).
-  // --original's five stay off for the run only: nothing of them saved.
+  // --original's five and its PRECISE MOUSE stay off for the run only: nothing of them saved.
   mech3::options_upgrades_saver() = [wd = a.write_dir, original = a.play_original](const char* key, bool on) {
-    if (original && std::strncmp(key, "upgrade_", 8) == 0) return;
+    const bool off_for_this_run = std::strncmp(key, "upgrade_", 8) == 0 || std::strcmp(key, zfix::kPreciseMouseKey) == 0;
+    if (original && off_for_this_run) return;
     if (!wd.empty()) sdlfe::save_config_value(wd, key, on ? "1" : "0");
   };
   mech3::options_text_saver() = [wd = a.write_dir](const char* key, const std::string& value) {

@@ -770,7 +770,7 @@ PRECISE MOUSE (ours; the Upgrades page's seventh row, on by default since
 2026-12-29, #1258; mw3.cfg `precise_mouse=0/1`, `--precise-mouse`,
 `--no-precise-mouse`; the older key `precisemouse=` is not read, because
 ACCEPT had saved it as 0 for players who never chose it, so everyone starts
-once with it on;
+once with it on; `--original` turns it off for the run;
 `zfix::options().precise_mouse`, read through `zfix::precise_mouse_on()`, so
 never with `fixed` off, on the probes' path; local like WIDE MENUS, not one
 of the five switches the network host sends) takes both away:
