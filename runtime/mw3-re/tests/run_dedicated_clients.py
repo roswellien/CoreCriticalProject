@@ -13,7 +13,7 @@ D the server restarts     E a player-hosted match         F a default client in 
 G one connection is cut   H both connections are cut
 I a killed client is started again                        J the server crashes
 K the two shoot at each other
-L two matches to a kill limit                            M a match of five minutes, with several lives
+L two matches to a kill limit, against a scripted pilot  M a match of five minutes, with several lives
 """
 
 from __future__ import annotations
@@ -50,6 +50,7 @@ DEAD_CLIENT_S = 20.0
 SHORT_CUT_S = 7.0  # nobody may notice this one
 # One attempt of five seconds may just have begun; then two seconds of pause.
 RETURN_S = 15.0
+HUNT_S = 180.0  # until the hunting pilot has destroyed the other mech
 ARENA_S = 10  # from the loaded map to the first look at the arena
 LARGEST_CORRECTION_M = 2.0  # the first seconds of a walk over open ground
 COAST_S = 10  # a mech without its pilot's controls slows down over several seconds
@@ -274,14 +275,15 @@ class Setup:
         return Client(name, binary or self.client_binary, args, self.work)
 
     def joining_client(
-        self, name: str, *extra: str, binary: Path | None = None, port: int | None = None
-    ) -> Client:
+        self, name: str, *extra: str, binary: Path | None = None, port: int | None = None,
+        walks: bool = True,
+    ) -> Client:  # fmt: skip
+        # From a second into each round until the round is over.
+        walk = ["--tap-ingame", f"{THROTTLE_UP}@30:{FRAMES_LIMIT}"] if walks else []
         return self.client(
             name, "--net-port", "0", "--net-lan", f"127.0.0.1:{port or self.port}",
             "--click-sessions", f"{FIRST_GAME}@10/1", "--click-sessions", f"{JOIN}@40/1",
-            # Walks from a second into each round until the round is over.
-            "--tap-ingame", f"{THROTTLE_UP}@30:{FRAMES_LIMIT}",
-            *extra, binary=binary)  # fmt: skip
+            *walk, *extra, binary=binary)  # fmt: skip
 
 
 def begin_load(server: Program) -> int:
@@ -394,18 +396,25 @@ def lives_shown(client: Client) -> int:
 
 def run_matches_to_kill_limit(setup: Setup) -> str:
     results = []
-    # The mechs hit each other as they pass. Then the first one walks out of the arena, which
-    # counts for the pilot who hit it last.
-    with (setup.server("--kill-limit", "1") as server,
-          setup.joining_client("test", *turn_and_fire(TURN_RIGHT, 5000)) as one):  # fmt: skip
-        server.expect(r"^Players 1/2$", JOIN_S)
-        with setup.joining_client("best", *turn_and_fire(TURN_LEFT, 5000)) as two:
-            server.expect(r"^Players 2/2$", JOIN_S)
-            for _ in range(2):
-                generation = begin_load(server)
-                finish_load(server, [one, two], generation)
-                results.append(expect_result(server, [one, two], generation, "kill_limit", 150))
-                server.expect(r"^World Idle$", 15)
+    # Scripted keys cannot aim well enough to destroy a mech. The other pilot is the tests'
+    # own, which hunts the client's mech. That stands still, in the open.
+    hunter_binary = setup.build / f"server_world_peer{EXE}"
+    hunter_args = [str(setup.port), "Hunter"]
+    with (setup.server("--kill-limit", "1") as server, setup.joining_client("test", walks=False) as client,
+          Program("hunter", hunter_binary, hunter_args, setup.work) as hunter):  # fmt: skip
+        server.expect(r"^Players 2/2$", JOIN_S)
+        hunter_id = hunter.expect(r"^Joined (\d+)$").group(1)
+        for _ in range(2):
+            generation = begin_load(server)
+            hunter.expect(rf"^Round Load {generation} ")
+            hunter.send("loaded")
+            finish_load(server, [client], generation)
+            hunter.expect(rf"^Round Active {generation}$")
+            hunter.send("hunt")
+            result = expect_result(server, [client], generation, "kill_limit", HUNT_S)
+            assert result.startswith(f"winner {hunter_id},"), result
+            results.append(result)
+            server.expect(r"^World Idle$", 15)
     return "; ".join(results)
 
 
