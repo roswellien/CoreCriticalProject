@@ -141,6 +141,7 @@
 #include "mech3/mp_lobby.h"
 #include "upgrades/mods/mp_mods.h"
 #include "mech3/mods.h"
+#include "upgrades/settings/reset.h"
 #include "upgrades/settings/rumble.h"
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/mods/mod_report.h"
@@ -24561,6 +24562,21 @@ TEST(playtest_w40_controls_screen_accept_saves_cancel_does_not_headless) {
   EXPECT(w40_mouse(cancelled, kW40Trigger1) != 3);  // the cancelled change never saved
 }
 
+// #1258: RESET SETTINGS gives PRECISE MOUSE its default, on.
+TEST(settings_reset_turns_precise_mouse_on) {
+  const zfix::Options saved_fix = zfix::options();
+  const bool saved_rumble = upgrades::rumble::on();
+  zfix::options().precise_mouse = false;
+  upgrades::reset::config_defaults();
+  EXPECT(zfix::options().precise_mouse);
+  zfix::options() = saved_fix;
+  upgrades::rumble::set(saved_rumble);
+  // The reset removes the older version's line too.
+  const std::vector<std::string>& keys = upgrades::reset::config_keys();
+  EXPECT(std::find(keys.begin(), keys.end(), "precise_mouse") != keys.end());
+  EXPECT(std::find(keys.begin(), keys.end(), "precisemouse") != keys.end());
+}
+
 // MOUSE SENSITIVITY (ours, 2026-11-02): a slider on the game options (our
 // record edit under INVERT MOUSE Y) sets MouseAccelX
 // and Y's magnitude, 0.1 to 5.0 in tenths (0.5 to 3.0 until issue #15's raw mouse), Y keeping its sign (the game
@@ -24689,7 +24705,7 @@ TEST(options_mouse_sensitivity_slider_headless) {
       } else if (stage == 2 && u) {
         u->apply(0);  // the five off (set_all above), wide menus as they are
         page_read = u->wide_menus.selected_value() == (zfix::options().wide_menus ? 1 : 0) &&
-                    u->precise_mouse.selected_value() == 0 && u->precise_mouse.count() == 2 &&  // off by default
+                    u->precise_mouse.selected_value() == 1 && u->precise_mouse.count() == 2 &&  // on by default (#1258)
                     u->precise_mouse.get_y() == u->wide_menus.get_y() + 30 && u->box[6].get_y() == u->box[5].get_y() + 30 &&
                     u->mouse_vector.selected_value() == 0 && u->mouse_vector.count() == 2 &&  // off by default
                     u->mouse_vector.get_y() == u->precise_mouse.get_y() + 30 && u->box[7].get_y() == u->box[6].get_y() + 30 &&
@@ -24741,13 +24757,13 @@ TEST(options_mouse_sensitivity_slider_headless) {
         platform::set_list_wheel(wheel_was);
         for (int i = 0; i < 3; ++i) u->switch_up.on_left_up();
         scroll_back = window_ok(0);
-        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(1), u->mouse_vector.select(1), u->lab_drag.select(1);
+        u->water.select(1), u->small_fixes.select(1), u->wide_menus.select(0), u->precise_mouse.select(0), u->mouse_vector.select(1), u->lab_drag.select(1);
         u->gyro_aim.select(2), u->gyro_speed.select(6);  // WHILE HELD (BT-167), 2X
         u->apply(1);
         const zfix::Options& o = zfix::options();
         page_left_raw = o.raw_mouse == !raw_was;
         page_applied = o.water && o.small_fixes && !o.mfb_regroup && !o.improved_ai && !o.artemis && !o.wide_menus &&
-                       o.precise_mouse && o.mouse_vector && o.lab_drag && o.gyro_aim == 2 && o.gyro_speed == 2.0f &&
+                       !o.precise_mouse && o.mouse_vector && o.lab_drag && o.gyro_aim == 2 && o.gyro_speed == 2.0f &&
                        !o.fixed;  // the page never touches the always-on fixes
         stage = 3;
       }
@@ -24793,12 +24809,16 @@ TEST(options_mouse_sensitivity_slider_headless) {
   EXPECT(zfix::raw_mouse_of_line("rawmouse_mac=1", false) == -1 && zfix::raw_mouse_of_line("rawmouse=1", true) == -1);
   EXPECT(zfix::raw_mouse_of_line("rawmouse_mac=1", true) == 1 && zfix::raw_mouse_of_line("rawmouse_mac=0", true) == 0);
   EXPECT(zfix::raw_mouse_of_line("rawmouse=2", false) == -1 && zfix::raw_mouse_of_line("rawmouse=10", false) == -1);
+  // PRECISE MOUSE's line (#1258): its own key alone, so an older version's precisemouse=0 no longer turns it off.
+  EXPECT(zfix::precise_mouse_of_line("precise_mouse=0") == 0 && zfix::precise_mouse_of_line("precise_mouse=1") == 1);
+  EXPECT(zfix::precise_mouse_of_line("precisemouse=0") == -1 && zfix::precise_mouse_of_line("precise_mouse=2") == -1 &&
+         zfix::precise_mouse_of_line("precise_mouse=") == -1 && zfix::precise_mouse_of_line("precise_mouse=10") == -1);
   EXPECT(page && page_read && page_applied);
   std::printf("  switches scroll: start %d, down %d, stop at the end %d, wheel %d, back %d\n", scroll_start, scroll_down,
               scroll_ends, scroll_wheel, scroll_back);
   EXPECT(scroll_start && scroll_down && scroll_ends && scroll_wheel && scroll_back);
   EXPECT(saved == std::vector<std::string>({"upgrade_water=1", "upgrade_mfb_regroup=0", "upgrade_improved_ai=0", "upgrade_artemis=0",
-                                            "upgrade_small_fixes=1", "widemenus=0", "precisemouse=1", "mousevector=1", "labdrag=1",
+                                            "upgrade_small_fixes=1", "widemenus=0", "precise_mouse=0", "mousevector=1", "labdrag=1",
                                             "gyroaim=2", "gyrospeed=2"}));
   mech3::options_upgrades_saver() = nullptr;
   mech3::options_text_saver() = nullptr;
