@@ -1832,6 +1832,8 @@ public:
     reset_zoom_flare_depth();
   }
   bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
+  // The buffer the last scene's GPU-expanded 2D shapes were written to.
+  VkBuffer screen_2d_buffer_for_test() const noexcept { return screen2dBuffer.buffer; }
   bool zoom_backdrop_resident_for_test() const noexcept {
     const auto &zoom = range_backdrops()[1];
     return zoom.view.present && zoom.resident;

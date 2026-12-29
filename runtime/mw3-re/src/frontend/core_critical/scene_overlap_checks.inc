@@ -152,9 +152,11 @@ std::vector<std::uint8_t> draw_zoom_sequence(bool overlap, unsigned &overlapped,
     return scene;
   };
 
-  // The first frames create the images and buffers, which needs full waits.
-  constexpr unsigned warm_up_frames = 5;
+  // Making images and growing buffers needs full waits. Seven scenes a frame take turns with
+  // ten scene sets, so after ten frames every set has held every scene and stops growing.
+  constexpr unsigned warm_up_frames = 12;
   std::uint64_t waits_before = 0;
+  VkBuffer previous_hud_buffer{};
   for (unsigned frame = 0; frame < frame_count; ++frame) {
     if (frame == warm_up_frames)
       waits_before = renderer.full_waits();
@@ -219,6 +221,11 @@ std::vector<std::uint8_t> draw_zoom_sequence(bool overlap, unsigned &overlapped,
     hud.draws.push_back(shape_draw);
     hud.order.push_back({false, 0});
     renderer.render(hud, false, false);
+    // On a fast GPU the last HUD may be finished by now, and sharing its buffer would not
+    // change the picture. So compare the buffers too.
+    require(!overlap || renderer.screen_2d_buffer_for_test() != previous_hud_buffer,
+            "Two overlapping HUD scenes wrote their 2D shapes to the same buffer");
+    previous_hud_buffer = renderer.screen_2d_buffer_for_test();
   }
   full_waits = unsigned(renderer.full_waits() - waits_before);
   overlapped = unsigned(renderer.overlapped_scenes());

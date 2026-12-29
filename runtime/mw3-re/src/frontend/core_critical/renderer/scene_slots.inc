@@ -98,6 +98,8 @@ void wait_spare_slots() {
 // Every destroy of something a scene may use calls this first. Destroying is
 // noexcept: a lost device is reported by the next submission instead.
 void wait_spare_slots_before_destroy() noexcept {
+  full_waits_ += std::any_of(spare_slots_.begin(), spare_slots_.end(),
+                             [](const SceneSlot &slot) { return slot.pending; });
   try {
     wait_spare_slots();
   } catch (const std::exception &error) {
