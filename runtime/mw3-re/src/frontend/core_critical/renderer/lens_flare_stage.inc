@@ -55,7 +55,10 @@ bool copy_zoom_flare_depth(std::array<ZoomDepthSnapshot, 2> &snapshots,
     return false;
   // Keep the active raster and depth values that gameplay would use with
   // flares disabled. Visibility can map the copy to a later output raster.
-  settle();
+  if (can_overlap_scenes())
+    advance_scene_slot();
+  else
+    settle();
   const unsigned target_index = reduced_world_active ? 1 : 0;
   auto &snapshot = snapshots[target_index];
   ensure_zoom_depth_snapshot(snapshot, rw, rh, fault_kind);
@@ -67,6 +70,7 @@ bool copy_zoom_flare_depth(std::array<ZoomDepthSnapshot, 2> &snapshots,
       vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxZoomDepthCopy);
   check(f.vkBeginCommandBuffer(cmd, &begin), "begin zoom depth copy");
   aux_trace.on_cmd_began(cmd);
+  record_wait_for_earlier_scenes();
 
   constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
   constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
