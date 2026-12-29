@@ -623,8 +623,8 @@ mission files.
 Contract 3 version 1.8 says what the report does with text that fails the display-safety
 rules, under [Text that cannot be shown](#text-that-cannot-be-shown). It adds no field and
 changes neither the schema nor `report_version`, so there is no report 1.8 document form.
-The runtime does not follow this rule yet: it checks skin names only. A runtime that follows
-it before it follows version 1.7 leaves out a mission name that fails under this rule too.
+The runtime follows this rule. Until it follows version 1.7, it also leaves out a mission
+whose name fails under this rule, with this rule's warning.
 
 ### What it holds
 
