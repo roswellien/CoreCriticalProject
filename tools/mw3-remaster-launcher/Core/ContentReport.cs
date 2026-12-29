@@ -51,7 +51,7 @@ public sealed class ContentReport
 
     private static void CheckDisplaySafety(JsonElement value, bool isLocation = false)
     {
-        // Keep string safety in step with content_report.cpp display_safe_skin_name.
+        // Keep string safety in step with content_report.cpp display_safe_text.
         if (value.ValueKind == JsonValueKind.Object)
         {
             var names = new HashSet<string>(StringComparer.Ordinal);

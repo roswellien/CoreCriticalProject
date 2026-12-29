@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -62,9 +63,15 @@ std::string safe_message(const std::string &message) {
     return shown;
 }
 
-bool display_safe_text(const std::string &name) {
+bool display_safe_text(const std::string &text) {
     // Keep in step with ContentReport.cs CheckDisplaySafety (Windows path rules
-    // even on other hosts). Resolution still uses the unchanged authored name.
+    // even on other hosts). Resolution still uses the unchanged authored text.
+    // .NET's case-insensitive patterns there also match the Kelvin sign (U+212A) as k and
+    // the dotted capital I (U+0130) as i, so both are read as those letters here.
+    std::string name = text;
+    for (const auto &[letter, ascii] : {std::pair{"\xe2\x84\xaa", "k"}, std::pair{"\xc4\xb0", "i"}})
+        for (size_t at = 0; (at = name.find(letter, at)) != std::string::npos;)
+            name.replace(at, std::strlen(letter), ascii);
     const auto ascii_letter = [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     };
@@ -592,6 +599,9 @@ std::string content_report(const std::string &install, const std::string &write_
         throw std::runtime_error("--game-mode supports single or network");
     if (options.entry.empty() || options.entry.size() > 80)
         throw std::runtime_error("--entry requires a non-empty entry id up to 80 characters");
+    // The report repeats this id, so it must be text a reader can show.
+    if (!display_safe_text(bounded(options.entry, 80)))
+        throw std::runtime_error("--entry requires an entry id that can be shown");
     if (options.hud_artwork.size() > kContentReportLegacyHudInputsLimit)
         throw std::runtime_error(
             "--cc-hud-artwork accepts at most 64 standalone legacy inputs");
@@ -1195,13 +1205,8 @@ std::string content_report(const std::string &install, const std::string &write_
                 auto &item = add_item(source, category, name, "", used, visual.kind, visual.target, lod);
                 // Index by authored identity, so a replacement cannot merge with
                 // another skin actually named "Skin <n>" or change priority.
-                if (visual.kind == "skin") {
+                if (visual.kind == "skin")
                     item["name"] = bounded(report_name.empty() ? "invalid-entry" : report_name, 80);
-                    // Invalid manifests can retain targets with control characters
-                    // or paths. The optional display field must be safe too.
-                    if (!display_safe_text(visual.target))
-                        item.erase("target");
-                }
                 source.visual_records.push_back(
                     {category, Source::ItemKey{name, "", visual.kind, visual.target, lod},
                      binding, used, textures});
