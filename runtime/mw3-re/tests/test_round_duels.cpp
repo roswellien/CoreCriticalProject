@@ -213,7 +213,19 @@ TEST(round_duel_an_earlier_hit_is_no_kill) {
   if (!duel.is_ready()) return;
   duel.stays_cool = true;
   duel.select_all_for_group_fire();
-  duel.fire(2 * kStepsPerSecond);
+  int hits = 0;
+  for (int i = 0; i < 2 * kStepsPerSecond; ++i) {
+    const znet::DedicatedDamage before = duel.world.state().mechs[1].damage;
+    duel.controls[0].is_trigger_down = i % 10 < 5;
+    duel.step();
+    const znet::DedicatedDamage after = duel.world.state().mechs[1].damage;
+    if (before.armour == after.armour) continue;
+    ++hits;
+    // Known in the next step too: the mech may fall or overheat because of the hit.
+    EXPECT(duel.target->attacker == duel.shooter);
+  }
+  EXPECT(hits > 0);
+  duel.controls[0].is_trigger_down = false;
   duel.run(5 * kStepsPerSecond);  // until the last shot has landed
   const znet::DedicatedMechState hurt = duel.world.state().mechs[1];
   EXPECT(!is_untouched(hurt) && hurt.destroyed_by == znet::kNoPlace);

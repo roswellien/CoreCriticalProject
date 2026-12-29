@@ -50,7 +50,7 @@ DEAD_CLIENT_S = 20.0
 SHORT_CUT_S = 7.0  # nobody may notice this one
 # One attempt of five seconds may just have begun; then two seconds of pause.
 RETURN_S = 15.0
-HUNT_S = 180.0  # until the hunting pilot has destroyed the other mech
+HUNT_S = 120.0  # until the hunting pilot has destroyed the other mech
 ARENA_S = 10  # from the loaded map to the first look at the arena
 LARGEST_CORRECTION_M = 2.0  # the first seconds of a walk over open ground
 COAST_S = 10  # a mech without its pilot's controls slows down over several seconds

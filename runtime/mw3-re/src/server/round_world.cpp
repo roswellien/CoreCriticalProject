@@ -47,7 +47,6 @@ bool respawn_local_mech(mech3::Mech* mech, mech3::Mech* opponent, const char* na
                         float* spawn_yaw);
 bool is_wreck_at_rest(const mech3::Mech& mech);
 void destroy_outside_arena(mech3::Mech* mech);
-void forget_last_attacker(mech3::Mech* mech);
 void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted);
 znet::DedicatedMechState read_mech_state(const mech3::Mech& mech);
 bool verify_no_local_player_mech();
@@ -587,9 +586,6 @@ void RoundWorld::step(
     float position[3] = {};
     const bool is_known = mech3::mech_world_position(pilot.mech, position);
     if (is_known && !impl_->arena->inside(position)) detail::destroy_outside_arena(pilot.mech);
-    // The original forgets it at the end of every player tick (0x0041aba0). So a kill
-    // counts only for the hit that destroys the mech, not for one of minutes ago.
-    detail::forget_last_attacker(pilot.mech);
   }
   zcls::interp::settle_world_caches();
   detail::finish_weapon_step();
