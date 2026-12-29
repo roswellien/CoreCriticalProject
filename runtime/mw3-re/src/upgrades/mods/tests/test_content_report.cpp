@@ -1710,7 +1710,7 @@ size_t refused_texts(const Json &value) {
     if (value.is_string()) {
         const auto text = value.get<std::string>();
         for (const char *shape : {":\\", "\\\\", " /w", "\x01", "\x7f", "\xc2\x85",
-                                  "\xe2\x84\xaa:/", "\xc4\xb0le:/"})
+                                  "\xe2\x84\xaa:/", "\xc4\xb0le:/", "\xc4\xb0/x", "C:/"})
             refused += text.find(shape) != std::string::npos;
         refused += text.rfind("/", 0) == 0;
     }
@@ -1727,7 +1727,7 @@ size_t refused_texts(const Json &value) {
 const std::vector<std::string> kRefusedNames = {
     "Mechs /w extras", "/x", R"(C:\y)", R"(\\server\x)", "Tab\x01", "Del\x7f", "Next\xc2\x85",
     // .NET ignores case for these two letters as well: the Kelvin sign and the dotted I.
-    "a \xe2\x84\xaa:/x", "f\xc4\xb0le:/x"};
+    "a \xe2\x84\xaa:/x", "f\xc4\xb0le:/x", "\xc4\xb0/x"};
 
 TEST(content_report_leaves_out_unsafe_source_names) {
     for (const auto &name : kRefusedNames) {
@@ -1788,6 +1788,8 @@ TEST(content_report_leaves_out_unsafe_titles_and_messages) {
         EXPECT(refused_texts(report) == 0);
         const auto &mod = source(report, "story", "player-mod");
         EXPECT(mod["name"] == "Story");
+        // The problems about the bad rows stay, whatever their messages quoted.
+        EXPECT(has_code(mod, "mod-mech-invalid") && has_code(mod, "mod-needs-warning"));
         // The campaign can still be chosen: a reader shows its id when it has no title.
         const auto &campaigns = mod["adds"]["campaigns"];
         EXPECT(campaigns.size() == 1);

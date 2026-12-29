@@ -4,7 +4,6 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -13,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 #include <nlohmann-json/json.hpp>
 
@@ -63,15 +63,9 @@ std::string safe_message(const std::string &message) {
     return shown;
 }
 
-bool display_safe_text(const std::string &text) {
+bool display_safe_spelling(const std::string &name) {
     // Keep in step with ContentReport.cs CheckDisplaySafety (Windows path rules
     // even on other hosts). Resolution still uses the unchanged authored text.
-    // .NET's case-insensitive patterns there also match the Kelvin sign (U+212A) as k and
-    // the dotted capital I (U+0130) as i, so both are read as those letters here.
-    std::string name = text;
-    for (const auto &[letter, ascii] : {std::pair{"\xe2\x84\xaa", "k"}, std::pair{"\xc4\xb0", "i"}})
-        for (size_t at = 0; (at = name.find(letter, at)) != std::string::npos;)
-            name.replace(at, std::strlen(letter), ascii);
     const auto ascii_letter = [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     };
@@ -110,6 +104,19 @@ bool display_safe_text(const std::string &text) {
             return false;
     }
     return true;
+}
+
+bool display_safe_text(const std::string &text) {
+    // .NET's case-insensitive patterns can also match the Kelvin sign (U+212A) as k and the
+    // dotted capital I (U+0130) as i. Whether they do depends on the player's language, so
+    // the text must be safe both as written and with those letters read as k and i.
+    std::string folded = text;
+    const std::pair<std::string, std::string> letters[] = {{"\xe2\x84\xaa", "k"},
+                                                           {"\xc4\xb0", "i"}};
+    for (const auto &[letter, ascii] : letters)
+        for (size_t at = 0; (at = folded.find(letter, at)) != std::string::npos;)
+            folded.replace(at, letter.size(), ascii);
+    return display_safe_spelling(text) && display_safe_spelling(folded);
 }
 
 Json issue(const std::string &code, const std::string &severity, const std::string &message,
