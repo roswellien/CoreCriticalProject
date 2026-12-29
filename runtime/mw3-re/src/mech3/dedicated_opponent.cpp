@@ -194,6 +194,7 @@ bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_ste
 // The original's way (net_respawn_in): made again in its own memory, so that every
 // pointer to the mech stays valid. That also takes it off the list of wrecks.
 void DedicatedOpponent::begin_new_life() {
+  end_effects_of_old_mech(*mech_);
   net_mech_rebuild(*mech_);
   mech_->set_team(kOtherTeam);
   mech_->is_hurt_by_server_only = true;

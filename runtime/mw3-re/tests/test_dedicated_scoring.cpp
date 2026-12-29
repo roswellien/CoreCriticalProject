@@ -174,7 +174,7 @@ TEST(dedicated_scoring_new_mech_can_be_driven) {
   std::printf("  %.3f m off at the end\n", off);
   EXPECT(off < 0.05f);
   EXPECT(result.drive.cockpit.back().ammo == result.server.back().cockpits[0].ammo);
-  EXPECT(lives.wrong_life == 0 && lives.wrong_score == 0);
+  EXPECT(lives.wrong_life == 0 && lives.wrong_damage == 0 && lives.wrong_score == 0);
   // It has walked away from where it came back.
   const auto came_back = std::find_if(
       result.server.begin(), result.server.end(),

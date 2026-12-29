@@ -447,6 +447,47 @@ TEST(dedicated_drive_comes_back_after_a_lost_connection) {
   EXPECT(game.program.boxes.empty());
 }
 
+// After a lost connection the first that a client hears of a death can be a moment before
+// the new mech comes. The old one's limbs are still flying then, and its effects run.
+TEST(dedicated_drive_comes_back_in_the_middle_of_a_death) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_early_return");
+  FakeRoundServer& server = game.server;
+  DedicatedWorldState state = first_state();
+  const DedicatedWorldState at_start = state;
+  game.then_enter_the_arena();
+  constexpr int kLives = 4;
+  size_t steps = 0;
+  for (int life = 1; life <= kLives; ++life) {
+    steps += 40;
+    game.program.then("alive", game.has_sent(steps), [&] {
+      EXPECT(game.own_mech().motion != kDead);
+      state.step += 40;
+      destroy(&state.mechs[0], 1);
+      destroy(&state.mechs[1], 0);
+      server.next_world_state = state;
+    });
+    steps += 3 * life;  // another moment of the death each time
+    game.program.then("comes back", game.has_sent(steps), [&, life] {
+      EXPECT(game.own_mech().motion == kDead);
+      state.step += 3;
+      state.mechs = at_start.mechs;
+      state.mechs[0].respawns = state.mechs[1].respawns = static_cast<uint8_t>(life);
+      server.next_world_state = state;
+    });
+  }
+  // Long enough for the effects of all the deaths to end.
+  game.program.then("in the arena for a while", game.has_sent(steps + 400), [&] {
+    DedicatedMechState other;
+    EXPECT(game.pilot.read_other_mech(kOtherId, &other) && other.motion != kDead);
+    EXPECT(game.own_mech().motion != kDead);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("lobby", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
+  EXPECT(game.program.boxes.empty());
+}
+
 // The one who takes over a place gets a line of their own, and the old one is gone.
 TEST(dedicated_drive_scores_a_new_pilot) {
   if (!have_game()) return;

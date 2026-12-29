@@ -2,6 +2,8 @@
 
 #include <cmath>
 
+#include "mech3/app_mech.h"
+#include "mech3/blast.h"
 #include "mech3/mech_anim.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_move.h"
@@ -27,6 +29,13 @@ void place_dedicated_mech(Mech& mech, const float position[3], float yaw) {
   // game once it follows the server.
   mech.invincible = true;
   mech.in_dedicated_round = true;
+}
+
+void end_effects_of_old_mech(Mech& mech) {
+  mech_stop_effects(mech);
+  for (const MechPart* part : mech.parts) {
+    if (part != nullptr) blasts_let_go_of(part->node);
+  }
 }
 
 void apply_dedicated_controls(Mech& mech, const znet::DedicatedControls& wanted) {

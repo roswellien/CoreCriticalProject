@@ -295,6 +295,7 @@ void hand_over_to_server(Mech& mech) {
 void begin_new_life(Mech& mech, const znet::DedicatedMechState& server) {
   const NetCalls& calls = net_calls();
   dead_mechs().remove(&mech);
+  end_effects_of_old_mech(mech);
   if (calls.pilot_set_mech) calls.pilot_set_mech(mech, mech.pilot->roster);
   // Not place(): the call above has put the mech into the world, and one that is in it
   // twice does not stay where it is put.
@@ -449,7 +450,8 @@ void note_step(uint32_t step) {
 void follow_wreck(Mech& mech) {
   g_drive.new_presses = {};
   correct_mech(mech, g_drive.correction.take_change());
-  znet::DedicatedControls at_rest = controls_at_rest(mech);
+  // Standing upright, because the next mech starts with the last controls that were sent.
+  znet::DedicatedControls at_rest;
   at_rest.presses = g_drive.presses;
   note_step(znet::send_dedicated_controls(at_rest));
   if (g_drive.step != 0) g_drive.correction.remember(g_drive.step, pose_of(mech));

@@ -325,6 +325,10 @@ void mission_win();  // Missions::complete 0x0048f740 (the cheats')
 void mission_controls_free(void* controls);  // app_mission.cpp: an AI mech's controls (and brain) deleted
 // A mech (one on zEntity's list) deleted (vtable +0 with 1); false for anything else.
 bool mech_free(void* obj);
+// Ours: every effect a part or the torso still runs (blow_off, explode) is stopped and
+// forgotten. Before Mech::release() in play: it frees the flown-off limbs before the
+// parts stop the effects that ride on them.
+void mech_stop_effects(struct Mech& mech);
 void mech_free_in_play(void* mech);  // ours (#289): the sensors drop it first, as a wreck's fade does
 void mech_dead_tick(float dt);  // 0x0041e3f0, the player tick's: the dead mechs' frame
 void mech_dead_clear();         // 0x00414000's list: emptied at the mission's cleanup

@@ -2081,6 +2081,26 @@ void mech_free_in_play(void* mech) {
   ai::entities_forget(g_w.handle_of(g_w.engine, mech));
   mech_free(mech);
 }
+void mech_stop_effects(Mech& mech) {
+  const FreeCalls& calls = free_calls();
+  const auto forget = [&](Handle& effect) {
+    if (!effect) return;
+    // The end callback is cleared first: a stopped effect can stay held, and a later
+    // stop (the mission's end) would call back into the freed part.
+    zeff::anim_set_callback(static_cast<zeff::AnimDef*>(effect), nullptr, nullptr);
+    if (calls.stop_effect) calls.stop_effect(effect);
+    effect = nullptr;
+  };
+  for (MechPart* part : mech.parts) {
+    if (!part) continue;
+    forget(part->debris_effect);
+    forget(part->trail_effect);
+  }
+  if (mech.torso) {
+    forget(mech.torso->death_effect);
+    forget(mech.torso->death_effect2);
+  }
+}
 void mech_kill(void* mech, void* killer) {
   auto* m = static_cast<Mech*>(mech);
   if (killer) m->attacker = killer;
