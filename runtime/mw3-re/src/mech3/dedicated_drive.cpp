@@ -14,8 +14,10 @@
 #include "mech3/dedicated_damage.h"
 #include "mech3/dedicated_mech.h"
 #include "mech3/dedicated_opponent.h"
+#include "mech3/dedicated_score.h"
 #include "mech3/dedicated_weapons.h"
 #include "mech3/mech_collide.h"
+#include "mech3/mech_data.h"
 #include "mech3/mech_dead.h"
 #include "mech3/mech_net.h"
 #include "mech3/mech_parts.h"
@@ -59,7 +61,9 @@ struct Drive {
   // for a shorter time, so that both get up at the same step.
   float seconds_to_lie_less = 0;
   std::vector<znet::DedicatedCrater> craters;
-  bool is_watching = false;  // from outside, after the own mech's end
+  bool has_respawn = false;  // the round's rule
+  bool is_watching = false;  // from outside, after the own mech's end without a new one
+  uint8_t own_respawns = 0;  // DedicatedMechState::respawns of the mech shown here
   DedicatedOpponent opponent;
   int steps_since_report = 0;
 };
@@ -278,7 +282,48 @@ void follow_falls(Mech& mech, const znet::DedicatedMechState& server) {
   if (gets_up_there && is_on_the_ground(mech) && mech.actions.empty()) mech.get_up();
 }
 
+// What every new mech of this pilot needs, at the launch and after each respawn.
+void hand_over_to_server(Mech& mech) {
+  mech.set_team(kOwnTeam);
+  mech.invincible = false;
+  mech.is_hurt_by_server_only = true;
+  static_cast<WeaponManager*>(mech.ammo)->set_unlimited(false);  // whatever the options say
+}
+
+// net_pilot_respawn(), but where and when the server says. The mech is made again in
+// its own memory, so that every pointer to it stays valid.
+void begin_new_life(Mech& mech, const znet::DedicatedMechState& server) {
+  const NetCalls& calls = net_calls();
+  dead_mechs().remove(&mech);
+  end_effects_of_old_mech(mech);
+  if (calls.pilot_set_mech) calls.pilot_set_mech(mech, mech.pilot->roster);
+  // Not place(): the call above has put the mech into the world, and one that is in it
+  // twice does not stay where it is put.
+  mech.in_dedicated_round = true;
+  mech.set_place(server.position.data(), yaw_of(server.facing_w, server.facing_y));
+  if (calls.options_apply) calls.options_apply();  // the pilot's camera too
+  hand_over_to_server(mech);                       // after the options, which it overrules
+  if (mech.pilot->cockpit_explosion && mech.pilot->cockpit_model) {
+    mech_data_hooks().anim_restart(mech.pilot->cockpit_explosion, mech.pilot->cockpit_model->node);
+  }
+  if (calls.sensor_range) calls.sensor_range(mech);
+  if (calls.objectives_again) calls.objectives_again();
+  if (calls.ff_respawn) calls.ff_respawn();
+
+  // Nothing about the old mech holds for this one: neither where it was, nor the keys
+  // that were pressed while it was a wreck.
+  g_drive.correction.restart();
+  g_drive.condition_correction.restart();
+  g_drive.has_condition = false;
+  g_drive.new_presses = {};
+  g_drive.seconds_to_lie_less = 0;
+  g_drive.own_respawns = server.respawns;
+  std::printf("mw3: dedicated round: this pilot's mech has come back\n");
+  std::fflush(stdout);
+}
+
 void take_own_state(Mech& mech, const znet::DedicatedMechState& server) {
+  if (server.respawns != g_drive.own_respawns) begin_new_life(mech, server);
   const bool is_first = !g_drive.has_condition;
   Mech* killer = destroyer_of(server) == znet::local_id() ? &mech : g_drive.opponent.mech();
   if (take_dedicated_damage(mech, server, killer) && !is_first) {
@@ -354,8 +399,13 @@ void make_new_craters() {
 }
 
 // The original asks this again and again, some seconds after the player's end. In
-// its games without respawn the player then watches from outside.
-bool watch_instead_of_respawn(Mech&) {
+// its games without respawn the player then watches from outside. With it, the
+// server says when the mech comes back, and until then the wreck stays faded out.
+bool wait_for_server(Mech& mech) {
+  if (g_drive.has_respawn) {
+    dead_fade(mech, true);
+    return false;
+  }
   constexpr int32_t kWatchingCamera = 4;
   if (!g_drive.is_watching && net_calls().view_camera) net_calls().view_camera(kWatchingCamera);
   g_drive.is_watching = true;
@@ -398,8 +448,10 @@ void note_step(uint32_t step) {
 // A destroyed mech has no controls any more. The steps go on, because the server's
 // answers to them tell how long the messages take.
 void follow_wreck(Mech& mech) {
+  g_drive.new_presses = {};
   correct_mech(mech, g_drive.correction.take_change());
-  znet::DedicatedControls at_rest = controls_at_rest(mech);
+  // Standing upright, because the next mech starts with the last controls that were sent.
+  znet::DedicatedControls at_rest;
   at_rest.presses = g_drive.presses;
   note_step(znet::send_dedicated_controls(at_rest));
   if (g_drive.step != 0) g_drive.correction.remember(g_drive.step, pose_of(mech));
@@ -418,6 +470,7 @@ void dedicated_drive_receive() {
   g_drive.has_new_world_state = false;
   if (const znet::DedicatedMechState* own = own_state()) take_own_state(*mech, *own);
   show_opponent(*mech);
+  show_dedicated_score(g_drive.world_state);
 }
 
 bool dedicated_drive_can_launch() {
@@ -439,12 +492,13 @@ void dedicated_drive_begin() {
   clear_dedicated_spawn();
   Mech* mech = launched_mech();
   if (mech == nullptr) return;
-  mech->set_team(kOwnTeam);
-  mech->invincible = false;
-  mech->is_hurt_by_server_only = true;
-  static_cast<WeaponManager*>(mech->ammo)->set_unlimited(false);  // whatever the options say
+  hand_over_to_server(*mech);
+  const znet::DedicatedMechState* own = own_state();
+  g_drive.own_respawns = own != nullptr ? own->respawns : 0;
+  // Kept here, because the network forgets it while the connection is lost.
+  g_drive.has_respawn = znet::dedicated_round_status().load.rules.has_respawn;
   zdec::craters().veto = may_make_crater;
-  dead_calls().respawn = watch_instead_of_respawn;
+  dead_calls().respawn = wait_for_server;
   g_drive.is_running = true;
   g_drive.has_new_world_state = true;  // the one of the launch has the other mech too
 }
@@ -459,6 +513,7 @@ void dedicated_drive_end() {
     zdec::craters().veto = nullptr;
     dead_calls().respawn = nullptr;
   }
+  forget_dedicated_score();
   g_drive.opponent.remove();
   g_drive = Drive{};
 }

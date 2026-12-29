@@ -206,6 +206,36 @@ TEST(round_duel_ends_with_a_wreck_that_stays) {
   EXPECT(std::hypot(dx, dz) < 10.0f);
 }
 
+// Only the hit that destroys a mech is a kill. The original has forgotten earlier ones.
+TEST(round_duel_an_earlier_hit_is_no_kill) {
+  if (!have_game()) return;
+  Duel duel("duel_earlier_hit");
+  if (!duel.is_ready()) return;
+  duel.stays_cool = true;
+  duel.select_all_for_group_fire();
+  int hits = 0;
+  for (int i = 0; i < 2 * kStepsPerSecond; ++i) {
+    const znet::DedicatedDamage before = duel.world.state().mechs[1].damage;
+    duel.controls[0].is_trigger_down = i % 10 < 5;
+    duel.step();
+    const znet::DedicatedDamage after = duel.world.state().mechs[1].damage;
+    if (before.armour == after.armour) continue;
+    ++hits;
+    // Known in the next step too: the mech may fall or overheat because of the hit.
+    EXPECT(duel.target->attacker == duel.shooter);
+  }
+  EXPECT(hits > 0);
+  duel.controls[0].is_trigger_down = false;
+  duel.run(5 * kStepsPerSecond);  // until the last shot has landed
+  const znet::DedicatedMechState hurt = duel.world.state().mechs[1];
+  EXPECT(!is_untouched(hurt) && hurt.destroyed_by == znet::kNoPlace);
+
+  const float outside_the_arena[3] = {-3000.0f, 0.0f, 0.0f};
+  duel.target->set_place(outside_the_arena, 0.0f);
+  duel.run(2);
+  EXPECT(duel.world.state().mechs[1].destroyed_by == 1);  // by itself
+}
+
 // The original makes a destroyed player's mech anew in its old memory. This does it
 // many times in a round that goes on, while the other mech keeps firing at it.
 TEST(round_duel_mechs_come_back_again_and_again) {

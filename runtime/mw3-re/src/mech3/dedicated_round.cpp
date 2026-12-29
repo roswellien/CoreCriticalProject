@@ -5,6 +5,7 @@
 
 #include "gamez/znetwork/znet_dplay.h"
 #include "mech3/dedicated_return_file.h"
+#include "mech3/dedicated_score.h"
 #include "mech3/mods.h"
 
 namespace mech3 {
@@ -240,6 +241,15 @@ const StockMpMap* dedicated_round_poll_lobby() {
   return find_stock_mp_map(static_cast<int32_t>(status.load.map_key));
 }
 
+namespace {
+// Only a round that has reached a limit has a winner.
+std::string result_of(const znet::DedicatedRoundStatus& status) {
+  const bool is_decided = status.end_reason == znet::DedicatedRoundEnd::kTimeLimit ||
+                          status.end_reason == znet::DedicatedRoundEnd::kKillLimit;
+  return is_decided ? " " + dedicated_result_text(status.final_scores) : "";
+}
+}  // namespace
+
 std::string dedicated_round_lobby_line() {
   if (!znet::is_dedicated_session()) return {};
   const znet::DedicatedRoundStatus status = znet::dedicated_round_status();
@@ -256,7 +266,8 @@ std::string dedicated_round_lobby_line() {
     case DedicatedRoundPhase::kActive:
       return has_own_reason ? g_round.own_reason : "The server is starting a round.";
     case DedicatedRoundPhase::kEnded:
-      return has_own_reason ? g_round.own_reason : round_end_text(status.end_reason);
+      if (has_own_reason) return g_round.own_reason;
+      return round_end_text(status.end_reason) + result_of(status);
   }
   return {};
 }

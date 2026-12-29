@@ -13,6 +13,10 @@ constexpr int32_t kDedicatedMechRoster = 9;
 // Puts a new mech into the world at exactly this place, safe from damage.
 void place_dedicated_mech(Mech& mech, const float position[3], float yaw);
 
+// Before a mech is made again in its own memory. The server gives a wreck's effects the
+// time to end, but a client that was away can hear of a death only just before the new mech.
+void end_effects_of_old_mech(Mech& mech);
+
 // Hands one step's controls to the mech, before its controls' own update.
 void apply_dedicated_controls(Mech& mech, const znet::DedicatedControls& wanted);
 
