@@ -1307,6 +1307,10 @@ void* program_mech_part(void* mech, int32_t id) {
 void program_part_set_internal(void* part, float v, int32_t section) {
   if (part) static_cast<MechPart*>(part)->set_internal(v, section);
 }
+bool program_is_hurt_by_server_only() {
+  const Mech* mech = launched_mech();
+  return mech != nullptr && mech->is_hurt_by_server_only;
+}
 int32_t program_net_mech_count() { return static_cast<int32_t>(net_game().mechs.size()); }
 bool program_pilot_fire_probe(int32_t* trigger, float* reload_sum) {
   Mech* m = launched_mech();

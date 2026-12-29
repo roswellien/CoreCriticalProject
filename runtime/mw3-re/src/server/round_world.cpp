@@ -26,6 +26,7 @@
 #include "mech3/mission.h"
 #include "mech3/options.h"
 #include "mech3/pilot.h"
+#include "mech3/zainet_region.h"
 #include "platform/platform.h"
 #include "platform/silent_sound.h"
 #include "server/round_world_weapons.h"
@@ -45,6 +46,7 @@ SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spaw
 bool respawn_local_mech(mech3::Mech* mech, mech3::Mech* opponent, const char* name, int32_t slot,
                         float* spawn_yaw);
 bool is_wreck_at_rest(const mech3::Mech& mech);
+void destroy_outside_arena(mech3::Mech* mech);
 void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted);
 znet::DedicatedMechState read_mech_state(const mech3::Mech& mech);
 bool verify_no_local_player_mech();
@@ -244,6 +246,7 @@ struct RoundWorld::Impl {
   // controller after missions().cleanup(true) frees the mechs.
   std::vector<mech3::MechControls*> owned_controls;
   std::vector<SpawnedPilot> pilots;
+  mech3::ai::Region* arena = nullptr;  // the game's, for as long as the map is loaded
   std::string last_error;
 
   uint32_t steps_done = 0;
@@ -388,6 +391,14 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   if (!detail::verify_no_local_player_mech() || mech3::program_net_running()) {
     return fail(WorldResult::kInvariantViolation,
                 "unexpected local player mech or active network wire after load");
+  }
+
+  // Who leaves it is destroyed. The original finds it through the map's scripts
+  // (objectives.zrd's mp1 and the player's orders in aiv.zrd), which know only one
+  // player and do not run here.
+  impl_->arena = mech3::ai::region_find("reg_outside_c1m1");
+  if (impl_->arena == nullptr) {
+    return fail(WorldResult::kMissingContent, "the arena has no boundary");
   }
 
   static constexpr const char* kSpawnNames[2] = {"remote_0", "remote_1"};
@@ -571,6 +582,11 @@ void RoundWorld::step(
   // time their shutdowns, warnings and missile volleys by it.
   mech3::missions().time = static_cast<float>(seconds);
   mech3::mech_set_game_time(mech3::missions().time);
+  for (const SpawnedPilot& pilot : impl_->pilots) {
+    float position[3] = {};
+    const bool is_known = mech3::mech_world_position(pilot.mech, position);
+    if (is_known && !impl_->arena->inside(position)) detail::destroy_outside_arena(pilot.mech);
+  }
   zcls::interp::settle_world_caches();
   detail::finish_weapon_step();
 }

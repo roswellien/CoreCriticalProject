@@ -394,7 +394,8 @@ def lives_shown(client: Client) -> int:
 
 def run_matches_to_kill_limit(setup: Setup) -> str:
     results = []
-    # Both mechs start side by side, so they fire until one of them is gone.
+    # The mechs hit each other as they pass. Then the first one walks out of the arena, which
+    # counts for the pilot who hit it last.
     with (setup.server("--kill-limit", "1") as server,
           setup.joining_client("test", *turn_and_fire(TURN_RIGHT, 5000)) as one):  # fmt: skip
         server.expect(r"^Players 1/2$", JOIN_S)
@@ -408,14 +409,14 @@ def run_matches_to_kill_limit(setup: Setup) -> str:
     return "; ".join(results)
 
 
-def fire_without_a_pause() -> list[str]:
-    """The mech destroys itself with its heat again and again."""
-    return ["--tap-ingame", f"{FIRE}@200:{FRAMES_LIMIT}"]
+def walk_out_of_the_arena() -> list[str]:
+    """The mech is destroyed at the edge after about 100 s, and its successor walks on."""
+    return ["--tap-ingame", f"{TURN_LEFT}@90:156"]  # to the west, where nothing is in the way
 
 
 def run_match_on_time(setup: Setup) -> str:
     with (setup.server("--time-limit", "5", "--kill-limit", "unlimited") as server,
-          setup.joining_client("test", *fire_without_a_pause()) as one):  # fmt: skip
+          setup.joining_client("test", *walk_out_of_the_arena()) as one):  # fmt: skip
         server.expect(r"^Players 1/2$", JOIN_S)
         with setup.joining_client("best") as two:
             server.expect(r"^Players 2/2$", JOIN_S)

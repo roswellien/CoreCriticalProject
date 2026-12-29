@@ -70,6 +70,12 @@ SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spaw
 // The original switches a dead mech off when its fall is over (Mech::update).
 bool is_wreck_at_rest(const mech3::Mech& mech) { return !mech.active; }
 
+// As the original does it (Missions::lose): the centre torso has nothing left inside.
+void destroy_outside_arena(mech3::Mech* mech) {
+  constexpr int32_t kDestroyed = 10;  // Mech::anim_state
+  if (mech->anim_state != kDestroyed) mech->torso->set_internal(0, 0);
+}
+
 // As the original does it for a destroyed player (net_pilot_respawn): made again in
 // its own memory, so that every pointer to the mech stays valid.
 bool respawn_local_mech(mech3::Mech* mech, mech3::Mech* opponent, const char* name, int32_t slot,

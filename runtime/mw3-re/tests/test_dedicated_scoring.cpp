@@ -150,6 +150,29 @@ TEST(dedicated_scoring_mechs_come_back) {
   EXPECT(result.lobby_line == "Round ended by the server.");
 }
 
+// Leaving the arena destroys a mech. Only the server says so, or the pilot would sit in
+// a wreck that everyone else still sees standing.
+TEST(dedicated_scoring_out_of_the_arena) {
+  if (!have_game()) return;
+  using namespace pilot_command;
+  Scenario scenario = scenario_with(rules_of(znet::kDedicatedNoLimit, 10), 2400);
+  scenario.is_held = [](int step, int command) {
+    if (command == kThrottleUp) return step > 30 && step < 1700;
+    return command == kTurnLeft && step > 60 && step < 170;  // towards the nearest edge
+  };
+  Lives lives;
+  const Comparison result = play(scenario, &lives);
+  if (result.server.empty()) return;
+  const DedicatedWorldState& at_end = result.server.back();
+  std::printf("  at the end at %.0f %.0f\n", at_end.mechs[0].position[0],
+              at_end.mechs[0].position[2]);
+  EXPECT(at_end.board.scores[0].suicides == 1 && at_end.mechs[0].respawns == 1);
+  EXPECT(lives.own_returns == 1);
+  EXPECT(lives.wrong_life == 0 && lives.wrong_damage == 0 && lives.wrong_score == 0);
+  // Not expect_right(): on the way over the hills the client is corrected by more.
+  EXPECT(distance_between(result.drive.own_mech.back(), at_end.mechs[0]) < 0.05f);
+}
+
 // A new mech must walk, turn and shoot like the server's, and keys that were pressed
 // while there was none must do nothing.
 TEST(dedicated_scoring_new_mech_can_be_driven) {
