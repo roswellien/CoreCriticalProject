@@ -166,7 +166,10 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
     // A fresh output pair has no resident picture for the zoom fade to sample.
     if (!reduced_world_active && output_images_undefined)
         return false;
-    settle();
+    // render() took a free set of commands for an overlapping scene. This copy uses it,
+    // and render_scene then moves on to the next set.
+    if (!overlap_scene_)
+        settle();
     const auto rect = scaled(r);
     // Any scaled scissor can collapse; Vulkan image copies require nonzero extents.
     if (!rect.extent.width || !rect.extent.height)
@@ -180,13 +183,16 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxZoomBackdropCopy);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin zoom backdrop copy");
     aux_trace.on_cmd_began(cmd);
+    record_wait_for_earlier_scenes();
     if (in_attachment_layout)
         barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    // An earlier scene may still be reading this image, so its new contents start only
+    // after the wait recorded above.
     barrier(sky.color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageCopy region{};
     region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
