@@ -88,6 +88,11 @@ class RoundHost {
   // result is preserved.
   HostResult cancel_round(uint64_t generation);
 
+  // Ends the active round with its result: the winner, or 0 for a draw. Match keeps
+  // the result until return_to_lobby().
+  HostResult finish_round(uint64_t generation, uint32_t winner_pilot_id);
+  HostResult return_to_lobby(uint64_t generation);
+
   // Clears all transient round and deadline state while retaining Match
   // generation history. Call before closing/reopening EnetTransport.
   void reset_host();
