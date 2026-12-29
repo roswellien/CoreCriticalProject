@@ -623,7 +623,8 @@ mission files.
 Contract 3 version 1.8 says what the report does with text that fails the display-safety
 rules, under [Text that cannot be shown](#text-that-cannot-be-shown). It adds no field and
 changes neither the schema nor `report_version`, so there is no report 1.8 document form.
-The runtime does not follow this rule yet: it checks skin names only.
+The runtime does not follow this rule yet: it checks skin names only. A runtime that follows
+it before it follows version 1.7 leaves out a mission name that fails under this rule too.
 
 ### What it holds
 
@@ -763,7 +764,7 @@ Include the model name only when the target matches
 `A skin from pack desert is shown as Skin 1.`
 Omit the pack attribution when its id fails `[a-z0-9][a-z0-9_-]{0,39}`.
 If a rejected skin target itself fails display safety, omit the inventory item's
-optional `target` field; keep label numbering and authored binding identity unchanged.
+optional `target` field ([Text that cannot be shown](#text-that-cannot-be-shown)); keep label numbering and authored binding identity unchanged.
 These display substitutions never change the authored name or target used for skin resolution.
 Schema 3 install support shipped in
 [launcher 1.0.62-preview](../mechlab/2026-11-28.md), so contract 1 keeps accepting
@@ -791,8 +792,8 @@ original mode leaves inactive, keeps `used: true`; `hud.artwork` says which pack
 
 #### Text that cannot be shown
 
-A reader refuses the whole report, for every source, when any text outside `location` and
-`file` could be an absolute path or holds a control character. Mod and pack authors write
+The launcher refuses the whole report, for every source, when any text outside `location`
+and `file` could be an absolute path or holds a control character. Mod and pack authors write
 much of that text, and an ordinary name can fail: in `Mechs /w extras` the launcher reads
 `/w` as a path. The runtime therefore checks each finished text and leaves out what fails.
 It never shortens, replaces or escapes it, apart from the skin labels above.
@@ -805,6 +806,7 @@ It never shortens, replaces or escapes it, apart from the skin labels above.
   their own rules above.
 - A source whose `id` fails is not listed.
 - A problem's `message` that fails is replaced by fixed, safe wording. The problem stays.
+- An `--entry` value that fails ends the command with an error, since the report repeats it.
 
 A source with anything left out by this rule gets one `report-text-omitted` warning, without
 the optional `file` field. Its message gives only counts, never the text. Sources that are
