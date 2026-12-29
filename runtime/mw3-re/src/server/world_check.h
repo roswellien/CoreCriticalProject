@@ -5,13 +5,18 @@
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "gamez/znetwork/znet_session.h"
 #include "server/control_limiter.h"
+#include "server/lobby_start.h"
 #include "server/round_host.h"
+#include "server/server_settings.h"
 #include "server/world_process.h"
 
 namespace sdlfe {
@@ -78,16 +83,17 @@ class WorldCheckSupervisor {
 
   // Validates the private operator data root (via inspect_stock_content) and
   // redirected pipe stdin before the server binds its UDP socket.
-  // All its rounds have these rules.
+  // The settings' rules, start and load limits hold for all its rounds.
   static std::unique_ptr<WorldCheckSupervisor> create(const std::string& root_dir,
-                                                      const znet::DedicatedRules& rules,
+                                                      const ServerSettings& settings,
                                                       std::string* error);
 
   // Runs one nonblocking supervision tick after EnetTransport::service():
   // checks the session, follows pilots that go and come, polls the child, takes
   // the pilots' load results, tells the pilots when the round is active or
-  // over, carries controls to the world and its state to the pilots, and polls
-  // bounded stdin commands. Returns false when stdin reaches EOF.
+  // over, carries controls to the world and its state to the pilots, runs the
+  // lobby's start timer, and polls bounded stdin commands. Returns false when
+  // stdin reaches EOF.
   bool tick(sdlfe::EnetTransport& transport, std::ostream& out);
 
   // Bounded synchronous cleanup for server shutdown: tells the pilots of a
@@ -96,17 +102,20 @@ class WorldCheckSupervisor {
   void shutdown(sdlfe::EnetTransport& transport);
 
  private:
-  WorldCheckSupervisor() = default;
+  explicit WorldCheckSupervisor(const ServerSettings& settings);
 
   // One tick's steps, in order.
+  void take_load_progress(sdlfe::EnetTransport& transport);
   void check_session(sdlfe::EnetTransport& transport, std::ostream& out);
   void take_place_changes(sdlfe::EnetTransport& transport, std::ostream& out);
   void check_world(sdlfe::EnetTransport& transport, std::ostream& out);
   void take_load_results(sdlfe::EnetTransport& transport, std::ostream& out);
+  void send_pilot_loads(sdlfe::EnetTransport& transport);
   void announce_active_round(sdlfe::EnetTransport& transport, std::ostream& out);
   void pass_controls_to_world(sdlfe::EnetTransport& transport);
   void send_world_state(sdlfe::EnetTransport& transport);
   void finish_round_at_limit(sdlfe::EnetTransport& transport, std::ostream& out);
+  void run_lobby(sdlfe::EnetTransport& transport, std::ostream& out);
   bool handle_commands(sdlfe::EnetTransport& transport, std::ostream& out);
 
   bool is_round_running() const;
@@ -120,7 +129,12 @@ class WorldCheckSupervisor {
                  std::string_view event, std::string_view detail, znet::DedicatedRoundEnd reason);
   void end_aborted_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
                          HostResult result);
-  void handle_load_command(sdlfe::EnetTransport& transport, std::ostream& out);
+  void drop_pilots_stuck_in_past_load(sdlfe::EnetTransport& transport, std::ostream& out);
+  // Nothing of the last round is left, and every pilot could take a new load.
+  bool can_start_round(const sdlfe::EnetTransport& transport) const;
+  void report_timer(std::ostream& out, LobbyStart::TimePoint now);
+  void send_lobby_state(sdlfe::EnetTransport& transport, LobbyStart::TimePoint now);
+  void start_round(sdlfe::EnetTransport& transport, std::ostream& out);
   void handle_unload_command(sdlfe::EnetTransport& transport, std::ostream& out);
   void emit_idle_if_ready(std::ostream& out);
 
@@ -128,8 +142,22 @@ class WorldCheckSupervisor {
   znet::DedicatedFinalScores final_scores() const;
 
   std::filesystem::path game_root_;
-  znet::DedicatedRules rules_;
+  ServerSettings settings_;
   RoundHost round_host_;
+  LobbyStart lobby_start_;
+  // Since when a load of a round that is over holds up the next one.
+  std::optional<RoundHost::TimePoint> past_load_since_;
+  // Since when somebody is in the lobby whose game cannot take part in rounds.
+  std::optional<LobbyStart::TimePoint> unsupported_since_;
+  // What the operator and the pilots were last told of the lobby, and when.
+  bool was_timer_running_ = false;
+  bool was_shortened_ = false;
+  LobbyStart::TimePoint timer_reported_at_{};
+  znet::DedicatedLobbyState sent_lobby_;
+  LobbyStart::TimePoint lobby_sent_at_{};
+  std::map<uint32_t, uint8_t> load_percents_;  // by pilot, of the loading round
+  std::vector<znet::DedicatedPilotLoad> sent_pilot_loads_;
+  RoundHost::TimePoint pilot_loads_sent_at_{};
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
   std::array<uint32_t, 2> world_pilots_ = {};  // the ids the child was started with

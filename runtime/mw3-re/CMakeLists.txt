@@ -546,9 +546,12 @@ if(NOT EMSCRIPTEN)
 
   add_library(mw3server_core STATIC
     src/server/preflight.cpp
+    src/server/lobby_start.cpp
     src/server/match.cpp
-    src/server/round_host.cpp)
+    src/server/round_host.cpp
+    src/server/server_settings.cpp)
   target_include_directories(mw3server_core PUBLIC src)
+  target_include_directories(mw3server_core SYSTEM PRIVATE third_party/tomlplusplus)
   target_link_libraries(mw3server_core PUBLIC mw3net)
 
   option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
@@ -1081,6 +1084,8 @@ if(NOT EMSCRIPTEN)
     tests/test_net_enet.cpp
     tests/test_server_preflight.cpp
     tests/test_server_match.cpp
+    tests/test_server_settings.cpp
+    tests/test_lobby_start.cpp
     tests/test_round_host.cpp
     tests/scripted_pilot.cpp
     tests/mech_misfortunes.cpp
