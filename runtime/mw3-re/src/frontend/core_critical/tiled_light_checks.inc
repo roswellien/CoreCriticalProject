@@ -730,6 +730,20 @@ void check_tiled_gpu() {
     require(renderer.tiled_lists_device_local(), "Tiled lists did not allocate in device-local memory");
     require(data[0][offset] == 1 && data[0][offset + 1] == 0,
             "Tiled camera norm bound lost tangent light");
+    // #1214: with the card full, working buffers move to system memory and the
+    // light lists stay the same. A device needs CPU-reachable memory in two heaps,
+    // because buffers that already start in system memory must have somewhere to go.
+    vkscene::Renderer full_card;
+    vkscene::PreloadFaultInjection fault{};
+    fault.fail_next_working_buffer_allocations = 1000;
+    full_card.set_preload_fault(fault);
+    if (renderer.cpu_reachable_heaps() > 1) {
+      const auto moved = full_card.probe_tiled_lists({v}, fx);
+      require(!full_card.tiled_lists_device_local(),
+              "Tiled lists stayed in video memory that was reported full");
+      require(moved == data, "Tiled lists changed when they moved to system memory");
+      std::printf("working_buffers_move_to_system_memory pass\n");
+    }
   }
   auto verify = [&](const auto &cameras, const effects::Uniform &fx) {
     const auto data = renderer.probe_tiled_lists(cameras, fx);

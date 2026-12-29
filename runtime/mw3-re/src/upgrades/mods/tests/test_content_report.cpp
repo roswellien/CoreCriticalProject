@@ -1,4 +1,5 @@
 #include "check.h"
+#include "command_capture.h"
 
 #include <atomic>
 #include <chrono>
@@ -883,46 +884,7 @@ TEST(content_report_manifest_does_not_open_special_files) {
 }
 
 namespace {
-struct CommandCapture {
-    std::FILE *stream, *file;
-    int original, destination;
-    CommandCapture(std::FILE *selected, const fs::path &path) : stream(selected) {
-        std::fflush(stream);
-#if defined(_WIN32)
-        file = _wfopen(path.c_str(), L"w+b");
-        destination = _fileno(stream);
-        original = _dup(destination);
-        if (!file || original < 0 || _dup2(_fileno(file), destination) != 0)
-            throw std::runtime_error("Cannot capture command output.");
-#else
-        file = std::fopen(path.c_str(), "w+b");
-        destination = fileno(stream);
-        original = dup(destination);
-        if (!file || original < 0 || dup2(fileno(file), destination) < 0)
-            throw std::runtime_error("Cannot capture command output.");
-#endif
-    }
-    ~CommandCapture() {
-        std::fflush(stream);
-#if defined(_WIN32)
-        _dup2(original, destination);
-        _close(original);
-#else
-        dup2(original, destination);
-        close(original);
-#endif
-        std::fclose(file);
-    }
-    std::string text() {
-        std::fflush(stream);
-        std::rewind(file);
-        std::string output;
-        char buffer[4096];
-        for (size_t bytes; (bytes = std::fread(buffer, 1, sizeof buffer, file)) != 0;)
-            output.append(buffer, bytes);
-        return output;
-    }
-};
+using check::CommandCapture;
 struct CommandResult {
     int status;
     std::string output, error;
@@ -1739,6 +1701,176 @@ TEST(content_report_skin_names_display_safety) {
         }
         EXPECT(warnings == (safe ? 2 : 1));
     }
+}
+
+// Text the launcher refuses anywhere outside `location` and `file`: it then drops the report
+// for every source. These are the shapes used below, not a copy of the runtime's own check.
+size_t refused_texts(const Json &value) {
+    size_t refused = 0;
+    if (value.is_string()) {
+        const auto text = value.get<std::string>();
+        for (const char *shape : {":\\", "\\\\", " /w", "\x01", "\x7f", "\xc2\x85",
+                                  "\xc4\xb0/x", "C:/"})
+            refused += text.find(shape) != std::string::npos;
+        refused += text.rfind("/", 0) == 0;
+    }
+    if (value.is_array())
+        for (const auto &item : value)
+            refused += refused_texts(item);
+    if (value.is_object())
+        for (auto it = value.begin(); it != value.end(); ++it)
+            if (it.key() != "location" && it.key() != "file")
+                refused += refused_texts(it.value());
+    return refused;
+}
+
+const std::vector<std::string> kRefusedNames = {
+    "Mechs /w extras", "/x", R"(C:\y)", R"(\\server\x)", "Tab\x01", "Del\x7f", "Next\xc2\x85",
+    // A letter outside A to Z before the slash does not make it an ordinary separator.
+    "\xc4\xb0/x"};
+
+TEST(content_report_leaves_out_unsafe_source_names) {
+    for (const auto &name : kRefusedNames) {
+        Library test;
+        test.pack("named", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "authored"}});
+        auto manifest = Json::parse(read(test.library / "named/pack.json"));
+        manifest["name"] = name;
+        put(test.library / "named/pack.json", manifest.dump());
+        put(test.write / "mods/mine/mod.txt", "name=" + name + "\nversion=" + name + "\n");
+        put(test.write / "mods/other/mod.txt", "name=Safe / name\nversion=1.0\n");
+        const auto report = selection_report(test);
+        EXPECT(refused_texts(report) == 0);
+        // Only the text goes: the pack and the mod still work and are still listed.
+        const auto &pack = source(report, "named");
+        EXPECT(pack["name"] == "" && pack["used"] == true && pack["version"] == "1.0.0");
+        EXPECT(pack["adds"]["skins"][0]["name"] == "Stripe");
+        EXPECT(has_code(pack, "report-text-omitted"));
+        const auto &mod = source(report, "mine", "player-mod");
+        EXPECT(mod["name"] == "" && mod["version"] == "" && mod["used"] == true);
+        EXPECT(has_code(mod, "report-text-omitted"));
+        const auto &other = source(report, "other", "player-mod");
+        EXPECT(other["name"] == "Safe / name" && other["version"] == "1.0");
+        EXPECT(!has_code(other, "report-text-omitted"));
+    }
+}
+
+TEST(content_report_leaves_out_unsafe_visual_targets_and_kinds) {
+    const std::vector<std::pair<std::string, std::string>> visuals = {
+        {"mech-model:\x01", "model"}, {"world:C:/x", "environment"}, {"/abs", "environment"},
+        {"world:c1", "bad\x7f"}, {"world:c1", R"(C:\kind)"}};
+    for (const auto &[target, kind] : visuals) {
+        Library test;
+        test.pack("broken",
+                  {{"visuals", Json::array({{{"kind", kind},
+                                             {"target", target},
+                                             {"files", {{"registry", "stripe.txt"}}}},
+                                            skin()})}},
+                  {{"stripe.txt", "authored"}});
+        const auto report = selection_report(test);
+        EXPECT(refused_texts(report) == 0);
+        const auto &pack = source(report, "broken");
+        // The pack stays listed as broken, with its own error and its other visual.
+        EXPECT(pack["used"] == false);
+        EXPECT(has_code(pack, "visual-target-invalid") || has_code(pack, "manifest-invalid"));
+        EXPECT(pack["adds"]["skins"].size() == 2);  // one for each LOD
+        EXPECT(pack["adds"].value("visuals", Json::array()).empty());
+        EXPECT(has_code(pack, "report-text-omitted"));
+    }
+}
+
+TEST(content_report_leaves_out_unsafe_titles_and_messages) {
+    for (const auto &title : kRefusedNames) {
+        Library test;
+        put(test.write / "mods/story/mod.txt",
+            "name=Story\ncampaign=one.txt\nmech=" + title + "\nneeds=" + title + "\n");
+        put(test.write / "mods/story/one.txt", "name=" + title + "\nmission=c1 2\n");
+        const auto report = selection_report(test);
+        EXPECT(refused_texts(report) == 0);
+        const auto &mod = source(report, "story", "player-mod");
+        EXPECT(mod["name"] == "Story");
+        // The problems about the bad rows stay, whatever their messages quoted.
+        EXPECT(has_code(mod, "mod-mech-invalid") && has_code(mod, "mod-needs-warning"));
+        // The campaign can still be chosen: a reader shows its id when it has no title.
+        const auto &campaigns = mod["adds"]["campaigns"];
+        EXPECT(campaigns.size() == 1);
+        EXPECT(campaigns[0]["name"] == "story~one" && !campaigns[0].contains("title"));
+        EXPECT(has_code(mod, "report-text-omitted"));
+    }
+}
+
+TEST(content_report_leaves_out_unsafe_fields_but_keeps_the_item) {
+    Library test;
+    auto dressed = skin("/abs");
+    dressed["lod"] = 0;
+    // On its own "C:y" is a drive path, but inside "world:c1/C:y" it is not.
+    test.pack("fields",
+              {{"visuals", Json::array({{{"kind", "C:y"},
+                                         {"target", "world:c1"},
+                                         {"files", {{"registry", "stripe.txt"}}}},
+                                        dressed})}},
+              {{"stripe.txt", "authored"}});
+    const auto report = selection_report(test);
+    const auto &pack = source(report, "fields");
+    EXPECT(pack["adds"]["visuals"].size() == 1);
+    EXPECT(!pack["adds"]["visuals"][0].contains("kind"));
+    EXPECT(pack["adds"]["skins"].size() == 1);
+    EXPECT(!pack["adds"]["skins"][0].contains("target"));
+    size_t warnings = 0;
+    for (const auto &problem : pack["problems"])
+        if (problem["code"] == "report-text-omitted") {
+            ++warnings;
+            EXPECT(problem["message"].get<std::string>().find("details, 2 in") !=
+                   std::string::npos);
+        }
+    EXPECT(warnings == 1);
+}
+
+TEST(content_report_leaves_out_unsafe_text_of_ticks_and_limited_sources) {
+    Library test;
+    const auto entry = fs::u8path("next\xc2\x85line");
+    put(test.write / "campaigns" / entry / "mw3-campaign.txt", "");
+    put(test.write / "campaigns" / entry / "mods.txt", "mod=ticked\n");
+    put(test.write / "campaigns/ia/mods.txt", "mod=ticked\n");
+    put(test.write / "mods/ticked/mod.txt", "name=Ticked\n");
+    std::string too_many = "name=/x\n";
+    for (int row = 0; row < 1100; ++row)
+        too_many += "world=w" + std::to_string(row) + "\n";
+    put(test.write / "mods/limited/mod.txt", too_many);
+    const auto report = selection_report(test);
+    EXPECT(refused_texts(report) == 0);
+    const auto &ticked = source(report, "ticked", "player-mod");
+    EXPECT(ticked["ticked_for"] == Json::array({"ia"}));
+    EXPECT(has_code(ticked, "report-text-omitted"));
+    const auto &limited = source(report, "limited", "player-mod");
+    EXPECT(limited["name"] == "" && limited["used"] == false);
+    EXPECT(has_code(limited, "mod-report-limit") && has_code(limited, "report-text-omitted"));
+}
+
+TEST(content_report_refuses_an_entry_it_cannot_show) {
+    Library test;
+    mech3::ContentReportOptions options;
+    options.entry = "a /w";
+    bool refused = false;
+    try {
+        mech3::content_report(test.install.generic_string(), test.write.generic_string(),
+                              test.library.generic_string(), "test-1.0", options);
+    } catch (const std::runtime_error &) {
+        refused = true;
+    }
+    EXPECT(refused);
+}
+
+TEST(content_report_leaves_out_unsafe_folder_names) {
+    Library test;
+    // U+0085 is the one refused character that both Windows and Linux allow in a folder name.
+    const auto folder = fs::u8path("next\xc2\x85line");
+    put(test.write / "mods" / folder / "mod.txt", "name=Hidden\n");
+    put(test.write / "mods/seen/mod.txt", "name=Seen\n");
+    const auto report = selection_report(test);
+    EXPECT(refused_texts(report) == 0);
+    EXPECT(report["sources"].size() == 1);
+    EXPECT(source(report, "seen", "player-mod")["name"] == "Seen");
+    EXPECT(has_code(report, "report-text-omitted"));
 }
 
 TEST(content_report_skin_name_invalid_pack_id) {

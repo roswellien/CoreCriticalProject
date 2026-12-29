@@ -69,6 +69,7 @@ class SdlWindow : public platform::Window {
   // A play run's --window WxH: this run's frame follows the launcher's resolution.
   void set_launch_size(int width, int height) { launch_w_ = width, launch_h_ = height; }
   bool launch_size(int* width, int* height) override;
+  bool requires_drawable_size() const override { return true; }
   bool drawable_size(int* width, int* height) const override;
   bool prospective_drawable_size(int frame_w, int frame_h, int canvas_w, int canvas_h,
                                  int* drawable_w, int* drawable_h) const override;
@@ -206,11 +207,15 @@ class SdlClock : public platform::Clock {
   }
   // A pass of the app's loop. `paced` (a network run): the pass also waits
   // until the wall clock has caught up, as the other players run in real time.
+  // The time of a long pass, a load for example, is dropped, as the game itself
+  // does it. Hurrying after it, the game would be far ahead of the others.
   void frame() {
     ++frames_;
     if (!paced) return;
     const Uint64 due = start_ + frames_ * frame_ms + slept_, now = SDL_GetTicks();
+    constexpr Uint64 kMaxLagMs = 125;  // the game's longest frame, FixedStep::kMaxFrameSeconds
     if (due > now) SDL_Delay(static_cast<Uint32>(due - now));
+    else if (now - due > kMaxLagMs) start_ += now - due;
   }
 
   uint32_t frame_ms = 0;

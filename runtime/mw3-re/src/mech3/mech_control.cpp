@@ -6,6 +6,7 @@
 
 #include "gamez/zinput/zinput.h"
 #include "gamez/zutil/zfix.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/mech.h"
 #include "mech3/mech_build.h"
 #include "mech3/mech_parts.h"
@@ -553,6 +554,7 @@ int PlayerControls::update(float dt) {
     jj_strafe = strafe;
     jj_forward = ahead;
   }
+  dedicated_drive_before_step(*this);  // ours (#1151)
   MechControls::update(dt);
   return 1;
 }

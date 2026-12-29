@@ -55,7 +55,7 @@ run. The UPGRADES page (which today holds BUG FIXES and the wide menus) gets a
 line per switch, and Small fixes a button that shows its list. (Since: the five
 and WIDE MENUS. RAW MOUSE, 2026-11-21 to 11-25 the page's seventh row, is on the
 game options under MOUSE SENSITIVITY: a mouse setting, not an upgrade. PRECISE
-MOUSE, 2026-11-28, issue #10, is the seventh row now: off by default, a local
+MOUSE, 2026-11-28, issue #10, is the seventh row now: on by default (#1258), a local
 preference like WIDE MENUS, never in the host's word; input.md section 15.)
 
 ### Small fixes, as the in-game list would show them

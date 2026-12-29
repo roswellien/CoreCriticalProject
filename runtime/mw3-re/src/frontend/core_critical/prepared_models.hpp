@@ -4,6 +4,7 @@
 #include "frontend/sdl/sdl_render3d.h"
 #include "platform/prepared_model_emission.h"
 #include "renderer/surface_materials.hpp"
+#include "live_hierarchy.hpp"
 #include "prepared_cockpits.hpp"
 #include "prepared_skin_cache.hpp"
 
@@ -139,6 +140,13 @@ struct PreparedBatchDraw {
     // otherwise the batch's own HD texture, opaque, since BWTEX1 has no alpha.
     const std::string *library_texture{};
     PreparedDrawIdentity identity{};
+    // Ours (#1199): temporal-only stable identity populated only while
+    // MW34_TEMPORAL_INPUTS is active, leaving `identity` and `stable_key`
+    // unchanged when temporal inputs are off.
+    PreparedDrawIdentity temporal_identity{};
+    // Ours (#1199): temporal-only marker set for animated HD cockpit screens
+    // (stock cycling MFD animations). Read only while MW34_TEMPORAL_INPUTS is on.
+    bool temporal_animated_screen = false;
 };
 struct PreparedModelDraw {
     bool replace{};
@@ -180,7 +188,7 @@ class PreparedModels {
     const CpuStatistics &cpu_statistics() const { return cpu_statistics_; }
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
-    void reset_poses() const { for (const auto &model : models_) model.pose.reset(); }
+    void reset_poses() const;
     bool empty() const { return models_.empty() && cockpits_.empty(); }
     struct LoadedAssets {
         std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{}, cockpits{};
@@ -248,6 +256,9 @@ class PreparedModels {
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
     void disable_pack_model(const Model &, const std::exception &) const;
+    static live_hierarchy::Cache::Entry::ModelCheck &
+    model_check(live_hierarchy::Cache::Entry &hierarchy, const Model &selected);
+    static void require_model_sources(const zcls::Node &root, const Model &selected);
     PreparedModelDraw draw_impl(const ::platform::ModelDrawContext &, bool, bool) const;
     std::optional<::platform::prepared::Matrix> donor_headlight_socket_impl(
         const ::platform::ModelDrawContext &, const std::string &,
@@ -256,6 +267,9 @@ class PreparedModels {
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;
     PreparedCockpits cockpits_;
+    // Held by pointer so the drawing calls, which are const, can fill it.
+    const std::shared_ptr<live_hierarchy::Cache> hierarchies_ =
+        std::make_shared<live_hierarchy::Cache>();
     mutable PreparedSkinCache skin_cache_;
     mutable bool warned_skin_eviction_{};
     const bool cpu_profile_ = sdlfe::cpu_profile_requested();

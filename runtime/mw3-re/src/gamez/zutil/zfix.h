@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 
 // The rebuild's switches for fixes that change play against the original
@@ -30,6 +31,17 @@ constexpr int raw_mouse_of_line(std::string_view line, bool mac = kRawMouseMac) 
   return line.back() == '0' ? 0 : line.back() == '1' ? 1 : -1;
 }
 
+// PRECISE MOUSE is on to start (the owner's choice, 2026-12-29). Its mw3.cfg key is a new one: ACCEPT on the
+// UPGRADES page had saved precisemouse=0 for players who never chose it, so each starts once from the default.
+constexpr bool kPreciseMouseDefault = true;
+constexpr const char* kPreciseMouseKey = "precise_mouse";
+constexpr const char* kOldPreciseMouseKey = "precisemouse";  // not read, only removed by a settings reset
+// A mw3.cfg line's PRECISE MOUSE: 0 or 1, -1 when it is not the key's.
+constexpr int precise_mouse_of_line(std::string_view line) {
+  constexpr std::string_view key = kPreciseMouseKey;
+  if (line.size() != key.size() + 2 || line.substr(0, key.size()) != key || line[key.size()] != '=') return -1;
+  return line.back() == '0' ? 0 : line.back() == '1' ? 1 : -1;
+}
 struct Options {
   bool per_second = true;  // FIX (B): per-frame steps scaled by dt (fixes.md, Frame rate)
   // The fixes that are always on (docs/upgrades-sort.md, (a)): the game never
@@ -60,8 +72,8 @@ struct Options {
   bool raw_mouse = kRawMouseDefault;
   // Ours (issue #10, 2026-11-28; the Upgrades page's PRECISE MOUSE, input.md section 15): the mouse moves the aim
   // exactly as far as it is moved, its motion unrounded and the torso's and the free look's mouse input unsmoothed.
-  // Off by default (the original's feel); mw3.cfg's precisemouse=1, --precise-mouse. Read with `fixed` only.
-  bool precise_mouse = false;
+  // On by default; mw3.cfg's precise_mouse=0 or --no-precise-mouse gives the original's feel. Read with `fixed` only.
+  bool precise_mouse = kPreciseMouseDefault;
   // Ours (BT-61, issue #24; input.md section 16): the eased twist and pitch (and the free look) move as one 2D vector,
   // not each axis alone, so a small diagonal keeps its direction. Off by default (the original's per-axis easing);
   // mw3.cfg's mousevector=1, --mouse-vector. Read with `fixed` only.

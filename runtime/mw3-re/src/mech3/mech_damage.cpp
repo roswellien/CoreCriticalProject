@@ -57,7 +57,7 @@ int Mech::take_damage(WeaponDef* def, Collision* coll, float damage) {
     target_heat = type->heat_2;
     if (def && (def->flags & 2)) target_heat = target_heat * w.dt;
     if (type->is_narc) {
-      mark_narc(true);
+      if (!is_hurt_by_server_only) mark_narc(true);
       return 0;
     }
   }
@@ -71,8 +71,10 @@ int Mech::take_damage(WeaponDef* def, Collision* coll, float damage) {
     flat_normal(dir, impulse);
     impulse = {force * impulse.x, force * impulse.y, force * impulse.z};
     pushed = &impulse;
-    knock_vec = {knock_vec.x + impulse.x, knock_vec.y + impulse.y, knock_vec.z + impulse.z};
-    knock = std::sqrt((knock_vec.x * knock_vec.x + knock_vec.y * knock_vec.y) + knock_vec.z * knock_vec.z);
+    if (!is_hurt_by_server_only) {
+      knock_vec = {knock_vec.x + impulse.x, knock_vec.y + impulse.y, knock_vec.z + impulse.z};
+      knock = std::sqrt((knock_vec.x * knock_vec.x + knock_vec.y * knock_vec.y) + knock_vec.z * knock_vec.z);
+    }
     if (this == w.mission_player && w.force_feedback && type && c.ff_hit) c.ff_hit(type->id, &impulse, force);
   }
   if (coll->x20 && c.roster_x1c) {
@@ -103,7 +105,7 @@ int Mech::take_damage(WeaponDef* def, Collision* coll, float damage) {
     arms[0]->apply_damage(d, 0);
     arms[1]->apply_damage(d, 0);
   }
-  add_heat(target_heat);
+  if (!is_hurt_by_server_only) add_heat(target_heat);
   note_hit();
   return result;
 }
@@ -334,6 +336,7 @@ void Mech::fall() { knocked_down(vec_3c.z > 0.0f ? 3 : 4); }
 bool Mech::knocked_down(int kind) {
   DamageCalls& c = calls();
   bool down = false;
+  if (is_hurt_by_server_only) return false;  // ours (#1151): a hard landing here is not one there
   if (anim_state != 12 && anim_state != 13 && anim_state != kDead && anim_state != 11) {
     auto ok = [&](int k) { return c.anim_ok ? c.anim_ok(*this, k, 0) : queue_action(k, false); };
     if (kind == 3) down = ok(1) && ok(3);

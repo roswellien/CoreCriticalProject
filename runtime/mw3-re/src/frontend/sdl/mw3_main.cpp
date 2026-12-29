@@ -379,7 +379,7 @@ struct Args {
   int gyro_aim = -1, cfg_gyro_aim = -1;  // --gyro-aim / --no-gyro-aim, mw3.cfg's gyroaim= (ours, BT-26)
   float gyro_speed = 0, cfg_gyro_speed = 0;  // --gyro-speed X, mw3.cfg's gyrospeed= (ours, BT-26); 0: none given
   int mouse_vector = -1, cfg_mouse_vector = -1;  // --mouse-vector / --no-mouse-vector, mw3.cfg's mousevector= (ours)
-  int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
+  int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precise_mouse= (ours)
   int fixed_clock = -1, cfg_fixed_clock = -1;  // --fixed-clock / --no-fixed-clock, mw3.cfg's fixedclock= (ours, BT-47)
   float fight_report = 0;  // --fight-report S (ours, BT-48): the fight's totals after S mission seconds
   bool pin_start = false;  // --pin-start (ours, BT-51): the frame counter and the clock's total set at each mission's start
@@ -1225,8 +1225,7 @@ void read_config(const std::string& dir, Args& a) {
     }
     else if (line == "widemenus=0") a.cfg_wide_menus = 0;
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
-    else if (line == "precisemouse=0") a.cfg_precise_mouse = 0;
-    else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
+    else if (zfix::precise_mouse_of_line(line) >= 0) a.cfg_precise_mouse = zfix::precise_mouse_of_line(line);
     else if (line == "gyroaim=0") a.cfg_gyro_aim = 0;
     else if (line == "gyroaim=1") a.cfg_gyro_aim = 1;
     else if (line == "gyroaim=2") a.cfg_gyro_aim = 2;  // WHILE HELD (BT-167)
@@ -1979,8 +1978,8 @@ int program(int argc, char** argv) {
   std::printf("mw3: timing log-open at %lld ms since process start\n",
               platform::loading::since_process_start_ms());
   // The derived cache holds remembered environment pack hashes
-  // (platform/verified_digest.hpp). The write directory isolates profiles and
-  // the running binary's hash invalidates everything when the game updates.
+  // (platform/verified_digest.hpp). The write directory isolates profiles. Those hashes
+  // outlive a game update; the running binary's hash invalidates everything else.
   try {
     platform::loading::Phase phase("cache-identity");
     if (!platform::derived_cache::is_disk_cache_disabled_by_env()) {
@@ -2164,8 +2163,15 @@ int program(int argc, char** argv) {
   // The menus' 16:9 (a display choice, kept by --original): the command
   // line's, else mw3.cfg's widemenus=, else on.
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
-  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precisemouse=, else off.
-  zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0 : a.cfg_precise_mouse == 1;
+  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else off with --original (the game as it
+  // shipped), else mw3.cfg's precise_mouse=, else on.
+  bool precise_mouse = zfix::kPreciseMouseDefault;
+  const char* precise_mouse_from = "default";
+  if (a.precise_mouse >= 0) precise_mouse = a.precise_mouse != 0, precise_mouse_from = "command line";
+  else if (a.play_original) precise_mouse = false, precise_mouse_from = "--original";
+  else if (a.cfg_precise_mouse >= 0) precise_mouse = a.cfg_precise_mouse != 0, precise_mouse_from = "mw3.cfg";
+  zfix::options().precise_mouse = precise_mouse;
+  std::printf("mw3: precise mouse: %s (%s)\n", precise_mouse ? "on" : "off", precise_mouse_from);
   // MOUSE VECTOR (BT-61): the command line's, else mw3.cfg's mousevector=, else off.
   zfix::options().mouse_vector = a.mouse_vector >= 0 ? a.mouse_vector != 0 : a.cfg_mouse_vector == 1;
   // GYRO AIM (BT-26): the command line's, else mw3.cfg's gyroaim=, else off; its speed the same, else 1, kept to 0.1..8.
@@ -2195,9 +2201,10 @@ int program(int argc, char** argv) {
   upgrades::rumble::set(a.cfg_rumble >= 0 ? a.cfg_rumble != 0 : upgrades::rumble::kDefault);  // RUMBLE (issue #22), kept by --original
   zfix::options().throttle_reverse = a.cfg_throttle_reverse != 0;  // with fixed (lever_reverse_on)
   // The options' UPGRADES page saves its switches here, beside the rest of mw3.cfg, and the game options RAW MOUSE (ours).
-  // --original's five stay off for the run only: nothing of them saved.
+  // --original's five and its PRECISE MOUSE stay off for the run only: nothing of them saved.
   mech3::options_upgrades_saver() = [wd = a.write_dir, original = a.play_original](const char* key, bool on) {
-    if (original && std::strncmp(key, "upgrade_", 8) == 0) return;
+    const bool off_for_this_run = std::strncmp(key, "upgrade_", 8) == 0 || std::strcmp(key, zfix::kPreciseMouseKey) == 0;
+    if (original && off_for_this_run) return;
     if (!wd.empty()) sdlfe::save_config_value(wd, key, on ? "1" : "0");
   };
   mech3::options_text_saver() = [wd = a.write_dir](const char* key, const std::string& value) {
@@ -3101,6 +3108,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     o.port = static_cast<uint16_t>(a.net_port >= 0 ? a.net_port : sdlfe::kDefaultPort);
     o.discovery_port = a.net_discovery;
     o.dedicated_client = true;
+#ifdef MW3_DEDICATED_WORLD_DEV
+    o.dedicated_rounds = true;
+#endif
     menu_net = std::make_unique<sdlfe::EnetTransport>(o);
     if (!menu_net->ok()) {
       o.port = 0;
@@ -4193,6 +4203,12 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       if (launch) pump.should_quit = [&] { return launch_done; };
       if (chain) pump.should_quit = [&] { return chain->done(); };
       if (modes) pump.should_quit = [&] { return modes->done(); };
+      {
+        auto prev_quit = std::move(pump.should_quit);
+        pump.should_quit = [&engine, prev_quit = std::move(prev_quit)] {
+          return engine.mission_launch_refused_exit() || (prev_quit && prev_quit());
+        };
+      }
       pump.stays_active = a.watch.benchmark_run || a.frames > 0 || !a.shot.empty() || chain || modes;  // a check: no pause for focus
       // MW3_FOCUS_LOST_AT=N (checks): the window's focus lost at the pump's
       // Nth pass, as when another app is in front.
@@ -4305,6 +4321,8 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       }
       // An arena match that could not start exits 1 (arena.h, Result::failed).
       if (result == 0 && !a.watch.arena_path.empty() && mech3::arena::arena_result().failed) result = 1;
+      // Noninteractive mission launch refused by renderer target admission exits 1 (#1077).
+      if (result == 0 && engine.mission_launch_refused_exit()) result = 1;
       if (strict_run) wait_for_strict_shutdown();
       else window.render()->drain();
       if (a.watch.benchmark_run) window.render()->benchmark_finish();

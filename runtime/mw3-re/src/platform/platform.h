@@ -82,6 +82,9 @@ class Window {
     (void)width, (void)height;
     return false;
   }
+  // SDL must validate the actual pixels after a tentative gameplay resize.
+  // Hosts without pixel-size reporting keep their existing mode handling.
+  virtual bool requires_drawable_size() const { return false; }
   // Current drawable pixel size of the window. False when unknown (default
   // preserves source compatibility for hosts without drawable-size reporting).
   virtual bool drawable_size(int* width, int* height) const {
@@ -201,6 +204,8 @@ class Input {
   // Ours (PRECISE MOUSE, zfix precise_mouse): the last mouse_state's motion with its fractions, which its whole counts
   // round off and carry; false when the host has none (the original's path).
   virtual bool mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
+  // Ours (#1156): the fraction of a count the last mouse_state kept back for the next read; false when the host has none.
+  virtual bool mouse_carry(float* x, float* y) { return *x = *y = 0.0f, false; }
   virtual int32_t joystick_state(JoyState* out) = 0;   // Poll, then GetDeviceState(0x110)
   // Additional profile buttons/triggers share the command state queried by
   // keyboard and joystick bindings. Most input backends have no overlay.

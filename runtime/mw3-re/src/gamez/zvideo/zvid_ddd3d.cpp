@@ -40,6 +40,9 @@ bool g_transparent_sky[TransparentQueue::kMaxPolys];
 bool g_overlay_sky[OverlayList::kMax];
 platform::SpriteLabels g_transparent_labels[TransparentQueue::kMaxPolys];
 platform::SpriteLabels g_overlay_labels[OverlayList::kMax];
+// Host-only compact GPU 2D records paired with transparent-queue slots (#598).
+bool g_transparent_has_screen_2d[TransparentQueue::kMaxPolys];
+cc::geometry::Screen2DRecord g_transparent_screen_2d[TransparentQueue::kMaxPolys];
 platform::Render3D *g_render = nullptr;
 platform::ProducerView g_transparent_views[TransparentQueue::kMaxPolys];
 platform::ProducerView g_overlay_views[OverlayList::kMax];
@@ -61,12 +64,19 @@ bool known_purpose(platform::ProducerPurpose purpose) noexcept {
          purpose == platform::ProducerPurpose::WorldZoom;
 }
 
+bool use_gpu_screen_2d(const platform::Render3D* receiver) noexcept {
+  if (!receiver || !receiver->supports_gpu_screen_2d()) return false;
+  const auto mode = receiver->geometry_mode();
+  return mode == cc::geometry::Mode::partial || mode == cc::geometry::Mode::gpu;
+}
+
 void clear_producer_transport(bool failed) noexcept {
   for (uint32_t i = 0; i < TransparentQueue::kMaxPolys; ++i) {
     g_transparent_views[i] = {};
     g_transparent_materials[i].reset();
     g_transparent_sky[i] = false;
     g_transparent_labels[i] = {};
+    g_transparent_has_screen_2d[i] = false;
   }
   for (int32_t i = 0; i < OverlayList::kMax; ++i) {
     g_overlay_views[i] = {};
@@ -219,6 +229,7 @@ void dispatch_bound_primitive(platform::Render3D* receiver, int32_t primitive,
   const bool immediate = queue == platform::DrawQueue::Immediate;
   emitted.flare_diagnostic = immediate ? state.flare_diagnostic : labels.flare;
   emitted.effect_sprite = immediate ? state.effect_sprite : labels.effect;
+  emitted.cpu_diagnostic = immediate ? state.cpu_diagnostic : labels.cpu_diagnostic;
   receiver->draw(static_cast<platform::Primitive>(primitive), verts, count, emitted);
 }
 
@@ -404,7 +415,8 @@ OverlayPoly* overlay_slot(int32_t type, int32_t count, const D3DTexture* texture
       ? g_render->capture_deferred_material_binding(texture->handle) : nullptr;
   g_overlay_views[o.count] = view;
   g_overlay_sky[o.count] = sky;
-  g_overlay_labels[o.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite};
+  g_overlay_labels[o.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite,
+                               g_draw.cpu_diagnostic};
   g_overlay_materials[o.count] = std::move(material);
   OverlayPoly& p = o.polys[o.count++];
   p.type = type;
@@ -634,6 +646,14 @@ EffectSpriteScope::EffectSpriteScope(const platform::EffectSprite& effect)
   g_draw.effect_sprite = effect;
 }
 EffectSpriteScope::~EffectSpriteScope() { g_draw.effect_sprite = previous_; }
+CpuDrawDiagnosticScope::CpuDrawDiagnosticScope(
+    const platform::CpuDrawDiagnostic& diagnostic) noexcept
+    : previous_(g_draw.cpu_diagnostic) {
+  g_draw.cpu_diagnostic = diagnostic;
+}
+CpuDrawDiagnosticScope::~CpuDrawDiagnosticScope() noexcept {
+  g_draw.cpu_diagnostic = previous_;
+}
 OverlayList& overlay_list() { return g_overlay; }
 TintQuad& tint_quad() { return g_tint; }
 
@@ -701,7 +721,9 @@ TLVertex* queue_transparent(int32_t primitive, int32_t count, const D3DTexture* 
       ? g_render->capture_deferred_material_binding(texture->handle) : nullptr;
   g_transparent_views[q.count] = view;
   g_transparent_sky[q.count] = sky;
-  g_transparent_labels[q.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite};
+  g_transparent_labels[q.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite,
+                                   g_draw.cpu_diagnostic};
+  g_transparent_has_screen_2d[q.count] = false;
   g_transparent_materials[q.count] = std::move(material);
   TransparentPoly& p = q.polys[q.count++];
   p.primitive = primitive;
@@ -735,6 +757,44 @@ void draw_flat(uint32_t color, int32_t alpha, int32_t count, int32_t, int32_t ov
     dst[i].rhw = tl[i].sz;
     dst[i].diffuse = c;
     dst[i].specular = 0xff000000u;
+  }
+  const bool hud_panel_gpu =
+      overlay == 0 && count == 4 && g_state.primitive == 6 &&
+      g_draw.cpu_diagnostic.reason == cc::geometry::CpuReason::screen_2d_hud_panel &&
+      use_gpu_screen_2d(g_render);
+  if (hud_panel_gpu) {
+    cc::geometry::Screen2DRecord record{};
+    record.data0[0] = tl[0].sx;
+    record.data0[1] = tl[0].sy;
+    record.data0[2] = tl[1].sx;
+    record.data0[3] = tl[1].sy;
+    record.data1[0] = tl[2].sx;
+    record.data1[1] = tl[2].sy;
+    record.data1[2] = tl[3].sx;
+    record.data1[3] = tl[3].sy;
+    record.data2[0] = tl[0].sz;
+    record.data2[1] = tl[1].sz;
+    record.data2[2] = tl[2].sz;
+    record.data2[3] = tl[3].sz;
+    record.diffuse = c;
+    record.specular = 0xff000000u;
+    record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::quad);
+    if (alpha < 0xff) {
+      const uint32_t slot = g_queue.count - 1;
+      g_transparent_screen_2d[slot] = record;
+      g_transparent_has_screen_2d[slot] = true;
+      return;
+    }
+    set_texture(nullptr);
+    set_shade(1);
+    auto* receiver = g_render;
+    dispatch_immediate(receiver, g_draw, [&] {
+      const auto submitted = receiver->submit_screen_2d(
+          &record, 1, g_draw, cc::geometry::CpuReason::screen_2d_hud_panel);
+      if (submitted != cc::geometry::Screen2DSubmission::submitted)
+        dispatch_bound_primitive(receiver, g_state.primitive, g_flat, count, g_draw);
+    });
+    return;
   }
   if (alpha < 0xff) return;
   if (overlay == 0) {
@@ -1044,6 +1104,8 @@ void clear_fan(const float* xyz, int32_t count) {
   platform::DrawState s;
   s.blend = true, s.depth_write = true, s.flat = true;
   auto* receiver = g_render;
+  if (receiver && receiver->geometry_mode() != cc::geometry::Mode::legacy)
+    s.cpu_diagnostic = {cc::geometry::CpuReason::clear_fan};
   dispatch_immediate(receiver, s, [&] {
     dispatch_bound_primitive(receiver, g_state.primitive, v, count, s);
   }, true);
@@ -1087,8 +1149,26 @@ void flush_transparent() {
       set_address(p.texture);
     }
     set_texture(p.texture);
-    dispatch_bound_primitive(receiver, p.primitive, p.verts, p.count, g_draw,
-                             platform::DrawQueue::Transparent, g_transparent_labels[q.order[n]]);
+    const uint32_t entry_index = static_cast<uint32_t>(q.order[n]);
+    if (g_transparent_has_screen_2d[entry_index] && use_gpu_screen_2d(receiver)) {
+      auto emitted = g_draw;
+      emitted.queue = platform::DrawQueue::Transparent;
+      emitted.flare_diagnostic = g_transparent_labels[entry_index].flare;
+      emitted.effect_sprite = g_transparent_labels[entry_index].effect;
+      emitted.cpu_diagnostic = g_transparent_labels[entry_index].cpu_diagnostic;
+      const auto submitted = receiver->submit_screen_2d(
+          &g_transparent_screen_2d[entry_index], 1, emitted,
+          cc::geometry::CpuReason::screen_2d_hud_panel);
+      if (submitted != cc::geometry::Screen2DSubmission::submitted) {
+        dispatch_bound_primitive(receiver, p.primitive, p.verts, p.count, g_draw,
+                                 platform::DrawQueue::Transparent,
+                                 g_transparent_labels[entry_index]);
+      }
+    } else {
+      dispatch_bound_primitive(receiver, p.primitive, p.verts, p.count, g_draw,
+                               platform::DrawQueue::Transparent,
+                               g_transparent_labels[entry_index]);
+    }
   }
   if (s.alpha_blend != 0) set_render_state(27, 0), s.alpha_blend = 0;
   if (s.z_write != 1) set_render_state(14, 1), s.z_write = 1;
@@ -1096,6 +1176,7 @@ void flush_transparent() {
     g_transparent_views[i] = {};
     g_transparent_sky[i] = false;
     g_transparent_labels[i] = {};
+    g_transparent_has_screen_2d[i] = false;
   }
   q.count = 0;
   q.vertex_count = 0;
@@ -1246,7 +1327,32 @@ void draw_tint_quad() {
   if (s.z_write != 0) set_render_state(14, 0), s.z_write = 0;
   set_texture(nullptr);
   set_render_state(23, 8);
-  draw_primitive(s.primitive, q.verts, 4);
+  if (g_render && g_render->geometry_mode() != cc::geometry::Mode::legacy) {
+    const CpuDrawDiagnosticScope diag_scope({cc::geometry::CpuReason::tint_quad});
+    if (s.primitive == 6 && use_gpu_screen_2d(g_render)) {
+      cc::geometry::Screen2DRecord record{};
+      record.data0[0] = q.verts[0].sx;
+      record.data0[1] = q.verts[0].sy;
+      record.data0[2] = q.verts[2].sx;
+      record.data0[3] = q.verts[2].sy;
+      record.data1[0] = q.verts[0].sz;
+      record.data1[1] = q.verts[0].rhw;
+      record.diffuse = q.verts[0].diffuse;
+      record.specular = q.verts[0].specular;
+      record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::rect);
+      auto* receiver = g_render;
+      dispatch_immediate(receiver, g_draw, [&] {
+        const auto submitted = receiver->submit_screen_2d(
+            &record, 1, g_draw, cc::geometry::CpuReason::tint_quad);
+        if (submitted != cc::geometry::Screen2DSubmission::submitted)
+          dispatch_bound_primitive(receiver, s.primitive, q.verts, 4, g_draw);
+      });
+    } else {
+      draw_primitive(s.primitive, q.verts, 4);
+    }
+  } else {
+    draw_primitive(s.primitive, q.verts, 4);
+  }
   q.pending = 0;
   set_render_state(23, 7);
   if (s.alpha_blend != 0) set_render_state(27, 0), s.alpha_blend = 0;

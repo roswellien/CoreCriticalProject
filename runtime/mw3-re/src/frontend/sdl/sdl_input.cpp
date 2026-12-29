@@ -846,6 +846,11 @@ bool SdlInput::mouse_exact(float* x, float* y) {
   return true;
 }
 
+bool SdlInput::mouse_carry(float* x, float* y) {
+  *x = carry_x_, *y = carry_y_;
+  return true;
+}
+
 int32_t SdlInput::mouse_state(platform::MouseState* out) {
   refresh();
   latched_[4] = 0;

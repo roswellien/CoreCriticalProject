@@ -15,8 +15,10 @@ front of static assets (`run_worker_first: true`) on two hosts:
   bucket without touching Cloudflare Access tokens or exposing `ASSETS`/`PACKS`
   bindings. Unrelated protected paths (installers, tools, queries, Access
   endpoints) and one-level `/packs/` directory indexes and release listings
-  (`index.html`, `packs.json`, `SHA256SUMS.txt`) pass through unchanged; pack
-  downloads must match `approved-packs.json` and have their origin `ETag` and
+  (`index.html`, `packs.json`, `SHA256SUMS.txt`) pass through unchanged. The
+  two existing private setup objects are pinned separately in the protected
+  handler and are never exposed on the public host. Binary downloads must match
+  their reviewed pin and have their origin `ETag` and
   byte count (`200` `Content-Length` or `206` `Content-Range` total) verified
   before streaming.
 

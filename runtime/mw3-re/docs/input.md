@@ -766,8 +766,11 @@ the hand and the aim, both the original's:
   rates read_axes makes from that motion (0x00427870), at 6/s with a 0.05
   snap, so a stroke's aim trails and overshoots the hand.
 
-PRECISE MOUSE (ours; the Upgrades page's seventh row, off by default;
-mw3.cfg `precisemouse=0/1`, `--precise-mouse`, `--no-precise-mouse`;
+PRECISE MOUSE (ours; the Upgrades page's seventh row, on by default since
+2026-12-29, #1258; mw3.cfg `precise_mouse=0/1`, `--precise-mouse`,
+`--no-precise-mouse`; the older key `precisemouse=` is not read, because
+ACCEPT had saved it as 0 for players who never chose it, so everyone starts
+once with it on; `--original` turns it off for the run;
 `zfix::options().precise_mouse`, read through `zfix::precise_mouse_on()`, so
 never with `fixed` off, on the probes' path; local like WIDE MENUS, not one
 of the five switches the network host sends) takes both away:
@@ -797,8 +800,8 @@ and off; the probes' path the same as off), `fix_precise_mouse_aim_unsmoothed`
 (views 0 and 3 the rates straight, view 1 the free look; off and on the
 probes' path one frame of easing; a stick's twist and a held twist key eased
 with the switch on), `options_mouse_sensitivity_slider_headless` (the row
-off at first, under WIDE MENUS, taken and saved by ACCEPT as
-`precisemouse=1`), `options_our_records_take_the_dialogs_font` (its record
+on at first, under WIDE MENUS, taken and saved by ACCEPT as
+`precise_mouse=0`), `options_our_records_take_the_dialogs_font` (its record
 and box). Breaks, each caught: no exact motion from the host, the pointer
 from whole pixels, the switch read on the probes, a held key unsmoothed, a
 stick unsmoothed, the free look still eased.

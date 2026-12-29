@@ -40,6 +40,10 @@ uint32_t draw_frame() { return zfix::fixed_clock_on() ? g_frames.drawn : g_frame
 namespace {
 std::uint64_t g_fixture_next_life = 1, g_fixture_pool = 1, g_fixture_load = 1;
 std::map<std::uint64_t, FixtureNodeProof> g_fixture_nodes;
+// Lazily allocated only when camera history is enabled and a valid registered
+// life is queried; tracks structural motion-source continuity separately from
+// appearance-only mutations (opacity/blend tint).
+std::unique_ptr<std::map<std::uint64_t, std::uint64_t>> g_fixture_motion_revisions;
 std::map<std::uint64_t, FixtureVehicleProof> g_fixture_vehicles;
 std::map<const void*, std::uint64_t> g_fixture_owners;
 std::array<std::uint64_t, 64> g_fixture_walk{};
@@ -78,6 +82,7 @@ void fixture_source_begin(Node* node) {
 void fixture_source_retire(Node* node) {
   if (!node || !node->fixture_life) return;
   g_fixture_nodes.erase(node->fixture_life);
+  if (g_fixture_motion_revisions) g_fixture_motion_revisions->erase(node->fixture_life);
   g_fixture_vehicles.erase(node->fixture_life);
   for (auto it = g_fixture_owners.begin(); it != g_fixture_owners.end();) {
     if (it->second == node->fixture_life) it = g_fixture_owners.erase(it);
@@ -88,27 +93,86 @@ void fixture_source_retire(Node* node) {
 void fixture_pool_retire() {
   ++g_fixture_pool;
   g_fixture_nodes.clear();
+  g_fixture_motion_revisions.reset();
   g_fixture_vehicles.clear();
   g_fixture_owners.clear();
 }
 void fixture_load_retire() {
   ++g_fixture_load;
   g_fixture_nodes.clear();
+  g_fixture_motion_revisions.reset();
   g_fixture_vehicles.clear();
   g_fixture_owners.clear();
 }
 void fixture_source_changed(Node* node) {
+  if (auto* proof = fixture_mutable(node)) {
+    ++proof->source_revision;
+    if (g_fixture_motion_revisions) {
+      if (auto it = g_fixture_motion_revisions->find(proof->life); it != g_fixture_motion_revisions->end())
+        ++it->second;
+    }
+  }
+  fixture_source_refresh(node);
+}
+void fixture_appearance_changed(Node* node) {
+  // Appearance-only mutations (opacity/blend tint) alter shading without
+  // changing vertex correspondence, so advance fixture proof revision only.
   if (auto* proof = fixture_mutable(node)) ++proof->source_revision;
   fixture_source_refresh(node);
 }
 void fixture_transform_changed(Node* node) {
+  if (node) node->temporal_static_scenery = false;
   if (auto* proof = fixture_mutable(node)) ++proof->transform_revision;
+}
+void mark_world_static_scenery(Node* world) {
+  // P2a owns this development-only enable state. Avoid both metadata writes
+  // and traversal storage when the optional temporal producer is disabled.
+  if (!interp::camera_history_enabled()) return;
+  if (!world || world->cls() != 2 || !world->data) return;
+  auto* w = static_cast<World*>(world->data);
+  if (!w->rows) return;
+  const int32_t rows = w->get<int32_t>(0x8c);
+  const int32_t cols = w->get<int32_t>(0x88);
+  std::vector<Node*> stack;
+  for (int32_t z = 0; z < rows; ++z) {
+    for (int32_t x = 0; x < cols; ++x) {
+      const Partition& p = w->rows[z][x];
+      const int32_t count = p.get<int16_t>(0x3a);
+      if (!p.nodes) continue;
+      for (int32_t i = 0; i < count; ++i)
+        if (p.nodes[i]) stack.push_back(p.nodes[i]);
+    }
+  }
+  while (!stack.empty()) {
+    Node* n = stack.back();
+    stack.pop_back();
+    if (!n || n->temporal_static_scenery) continue;
+    const int32_t cls = n->cls();
+    // Only rigid Object3d (5), LoD (6), and Switch (11) authored cell nodes
+    // carry static-scenery provenance; Sequence (7), Animate (8), and other
+    // classes stop static propagation into their subtrees.
+    if ((cls != 5 && cls != 6 && cls != 11) || n->action != nullptr) continue;
+    n->temporal_static_scenery = true;
+    if (!n->children) continue;
+    for (int32_t i = 0; i < n->child_count(); ++i)
+      if (n->children[i] && !n->children[i]->temporal_static_scenery)
+        stack.push_back(n->children[i]);
+  }
 }
 std::optional<FixtureNodeProof> fixture_source_proof(std::uint64_t life) {
   auto found = g_fixture_nodes.find(life);
   if (found == g_fixture_nodes.end()) return std::nullopt;
   return found->second;
 }
+std::optional<std::uint64_t> fixture_motion_source_revision(std::uint64_t life) {
+  if (!interp::camera_history_enabled()) return std::nullopt;
+  auto found = g_fixture_nodes.find(life);
+  if (found == g_fixture_nodes.end()) return std::nullopt;
+  if (!g_fixture_motion_revisions)
+    g_fixture_motion_revisions = std::make_unique<std::map<std::uint64_t, std::uint64_t>>();
+  return g_fixture_motion_revisions->emplace(life, found->second.source_revision).first->second;
+}
+void fixture_motion_source_reset() noexcept { g_fixture_motion_revisions.reset(); }
 std::optional<FixtureVehicleProof> fixture_vehicle_proof(std::uint64_t root) {
   auto found = g_fixture_vehicles.find(root);
   if (found == g_fixture_vehicles.end()) return std::nullopt;
@@ -339,6 +403,7 @@ int node_link(Node* parent, Node* child) {
   }
   parent->set_flags(parent->flags() | 2);
   if (parent->changed) parent->changed->removable = 0;
+  child->temporal_static_scenery = false;
   fixture_source_changed(parent);
   fixture_source_changed(child);
   return 0;
@@ -520,6 +585,7 @@ int set_action(Node* node, NodeAction action, int null_line, bool back) {
     list_remove(list, node);
   }
   node->action = reinterpret_cast<void*>(action);
+  if (action) node->temporal_static_scenery = false;
   return 0;
 }
 }  // namespace
@@ -645,6 +711,7 @@ int node_unlink(Node* parent, Node* child) {
   }
   parent->set_flags(parent->flags() | 2);
   if (parent->changed) parent->changed->removable = 0;
+  child->temporal_static_scenery = false;
   fixture_source_changed(parent);
   fixture_source_changed(child);
   return 0;
@@ -685,6 +752,7 @@ int32_t& immediate_delete() { return g_immediate; }
 // Mech3.exe 1.2 @ 0x004eb370
 int node_set_model(Node* node, zmod::Model* model) {
   if (!node) return zerr::report(0x400, kClassFile, 0x52a, "Null node pointer."), 5;
+  node->temporal_static_scenery = false;
   if (node->model) add_uses(node->model->header, -1);  // 0x00539d60
   node->model = model;
   if (model && model->world_source_asset)

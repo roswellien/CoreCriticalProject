@@ -1,4 +1,6 @@
 void present() override {
+  if (bridge_config_.temporal_inputs && !std::exchange(temporal_frame_since_present_, false))
+    reset_drawn_camera_history();  // menus, cinematics and Lab never own mission history
   if (!std::exchange(hud_used_, false) && hud_active_) {
     hud_expiring_ = hud_active_; // mark stale; skip reusing on early return by forcing slow path next time.
   }
