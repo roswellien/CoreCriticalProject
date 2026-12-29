@@ -11,7 +11,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.7 | What the runtime says it found | Launcher, Mod Studio |
+| [3. Runtime content report](#3-runtime-content-report) | 1.8 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.6 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
@@ -80,6 +80,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-skin-lod-fallback` | A selected named skin has only one winning LOD; its file serves the other LOD too | warning | Runtime |
 | `visual-skin-name-replaced` | A skin's report name needs a safe replacement for display | warning | Runtime |
 | `mod-mission-name-omitted` | The report cannot show a mission's name, so it does not list the mission; what the game loads does not change | warning | Runtime |
+| `report-text-omitted` | The report leaves out text that a reader would refuse to show; what the game loads does not change | warning | Runtime |
 | `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
 | `cockpit-screen-slot-repeated` | A cockpit's `marks` file names one material for two screen slots; the first slot is kept and the cockpit loads | warning | Runtime |
 | `cockpit-load-failed` | An HD cockpit's files fail to load, its marks are bad or name a material the mesh lacks, or its mesh version can't be a cockpit; the mech shows its native cockpit | warning | Runtime |
@@ -619,6 +620,12 @@ Contract 3 version 1.7 defines which missions a source lists, under
 this rule yet: it lists campaign missions only, and does not check their scripts or
 mission files.
 
+Contract 3 version 1.8 says what the report does with text that fails the display-safety
+rules, under [Text that cannot be shown](#text-that-cannot-be-shown). It adds no field and
+changes neither the schema nor `report_version`, so there is no report 1.8 document form.
+The runtime does not follow this rule yet: it checks skin names only. A runtime that follows
+it before it follows version 1.7 leaves out a mission name that fails under this rule too.
+
 ### What it holds
 
 - `report_version`, `game_id`, `runtime_version`.
@@ -757,7 +764,7 @@ Include the model name only when the target matches
 `A skin from pack desert is shown as Skin 1.`
 Omit the pack attribution when its id fails `[a-z0-9][a-z0-9_-]{0,39}`.
 If a rejected skin target itself fails display safety, omit the inventory item's
-optional `target` field; keep label numbering and authored binding identity unchanged.
+optional `target` field ([Text that cannot be shown](#text-that-cannot-be-shown)); keep label numbering and authored binding identity unchanged.
 These display substitutions never change the authored name or target used for skin resolution.
 Schema 3 install support shipped in
 [launcher 1.0.62-preview](../mechlab/2026-11-28.md), so contract 1 keeps accepting
@@ -782,6 +789,34 @@ only on `adds.visuals` items and must use the same index form.
 the pack is not listed or its gameplay requirement is not met. Beyond that it means
 available, not winning or drawn. A record that an earlier listed pack shadows, or that
 original mode leaves inactive, keeps `used: true`; `hud.artwork` says which pack wins.
+
+#### Text that cannot be shown
+
+The launcher refuses the whole report, for every source, when any text outside `location`
+and `file` could be an absolute path or holds a control character. Mod and pack authors write
+much of that text, and an ordinary name can fail: in `Mechs /w extras` the launcher reads
+`/w` as a path. The launcher's `ContentReport.CheckDisplaySafety` defines what fails, and its
+answer must not depend on the player's language: letters there mean A to Z only. The runtime
+checks each finished text that a mod or pack author, or a folder name, supplies. It leaves
+out what fails, as listed here, and never shows a shortened or escaped form of it:
+
+- A source's `name` or `version` becomes an empty string. A reader then shows the `id`.
+- An item's optional `title`, `target` or `kind` is omitted, and the item stays. A reader
+  shows a campaign without a title by its `name`.
+- An item whose `name` fails is left out whole, and so is a `ticked_for` entry. Both are
+  identities, and a changed one could stand for something else. A skin's name instead gets
+  its label, and a mission's name follows [Missions](#missions); neither adds this warning.
+- A source whose `id` fails is not listed.
+- A problem's `message` that fails is replaced by fixed, safe wording. The problem stays.
+- An `--entry` value that fails ends the command with an error, since the report repeats it.
+
+A source with anything emptied, omitted or left out by this rule gets one
+`report-text-omitted` warning, without the optional `file` field. Its message gives only
+counts, never the text. Sources that are not listed are counted in one such warning in the
+top-level `problems`. Replacing a message adds no warning.
+
+Nothing else changes: `used`, ticks, visual resolution and what the game loads still follow
+the authored text, and a broken pack is still listed with its problems.
 
 ### HUD selection and winners
 
