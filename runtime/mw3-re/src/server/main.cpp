@@ -104,6 +104,27 @@ bool parse_stock_limit(std::string_view text, const std::array<int32_t, kCount>&
 }
 #endif
 
+// What cannot be said of the file or the command line alone.
+bool check_final_settings(const ServerSettings& settings, std::string* error) {
+  if (settings.has_round_settings) {
+#ifdef MW3_DEDICATED_WORLD_DEV
+    if (settings.address != "127.0.0.1" || settings.max_players != 2) {
+      *error = "Rounds, and so [start] and [rules], only work with address 127.0.0.1 and "
+               "max_players 2 yet";
+      return false;
+    }
+#else
+    *error = "This server cannot run rounds, so [start] and [rules] have no effect";
+    return false;
+#endif
+  }
+  if (settings.start.min_players > settings.max_players) {
+    *error = "min_players must not be above max_players";
+    return false;
+  }
+  return true;
+}
+
 bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error) {
   if (argc == 2 && std::string_view(argv[1]) == "--help") {
     config->show_help = true;
@@ -143,7 +164,7 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     }
     if (!mw3server::read_settings_file(argv[2], &config->settings, error)) return false;
     config->check_config = only_checks_config;
-    if (only_checks_config) return true;
+    if (only_checks_config) return check_final_settings(config->settings, error);
     first_other_option = 3;
   }
 
@@ -303,18 +324,8 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       return false;
     }
   }
-#else
-  if (settings.has_round_settings) {
-    *error = "This server cannot run rounds, so [start] and [rules] have no effect";
-    return false;
-  }
 #endif
-  if (settings.start.min_players > settings.max_players) {
-    *error = "--max-players must not be below min_players in the settings file";
-    return false;
-  }
-
-  return true;
+  return check_final_settings(settings, error);
 }
 
 }  // namespace

@@ -18,7 +18,7 @@ automatic = true            # false: only the operator's command "load" starts a
 min_players = 2             # the timer runs with at least this many
 timer_seconds = 60          # 5 to 3600
 ready_seconds = 5           # 1 to 60; what is left at most once everyone is ready
-load_stall_seconds = 30     # 10 to 600; no longer waits for a load that stands still for this long
+load_stall_seconds = 30     # 10 to 600; does not wait for a game that is silent about its load for this long
 load_limit_minutes = 5      # 1 to 60; does not wait for any load for longer than this
 
 [rules]

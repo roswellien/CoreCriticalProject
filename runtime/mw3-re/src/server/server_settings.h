@@ -36,8 +36,9 @@ struct ServerSettings {
 };
 
 // Reads a settings file's text. What it does not name keeps its value. Anything
-// wrong or unknown is an error, with its line: a setting that has no effect must
-// not go unnoticed. On an error, `settings` is unchanged.
+// wrong or unknown is an error, with its line if it is about one setting: one that
+// has no effect must not go unnoticed. The caller compares min_players with
+// max_players, which the command line may still change. On an error, `settings` is unchanged.
 bool parse_settings(std::string_view toml_text, ServerSettings* settings, std::string* error);
 bool read_settings_file(const std::string& path, ServerSettings* settings, std::string* error);
 

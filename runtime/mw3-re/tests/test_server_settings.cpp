@@ -129,8 +129,6 @@ TEST(server_settings_text_that_is_no_toml_is_an_error) {
 }
 
 TEST(server_settings_that_contradict_each_other_are_errors) {
-  EXPECT(mentions(error_of("[start]\nmin_players = 3"), {"min_players", "max_players"}));
-  EXPECT(error_of("[server]\nmax_players = 3\n[start]\nmin_players = 3").empty());
   EXPECT(mentions(error_of("[start]\ntimer_seconds = 5\nready_seconds = 6"),
                   {"ready_seconds", "timer_seconds"}));
   EXPECT(mentions(error_of("[start]\nload_stall_seconds = 61\nload_limit_minutes = 1"),

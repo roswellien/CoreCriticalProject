@@ -217,24 +217,22 @@ TEST(server_match_starts_without_pilots_it_was_told_not_to_wait_for) {
   EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kOk);  // it joins
 }
 
-TEST(server_match_does_not_wait_for_departed_pilots_unless_they_return) {
+TEST(server_match_waits_for_departed_pilots_until_told_otherwise) {
   Match match;
   EXPECT(match.begin_loading({11, 22}) == Result::kOk);
   EXPECT(match.mark_world_ready(1) == Result::kOk);
   EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kOk);
 
-  // Gone and back at once, as when a client is quicker than the server's notice of its loss.
+  // Gone and back.
   EXPECT(match.record_pilot_departure(1, 22) == Result::kOk);
   EXPECT(match.phase() == Phase::kLoading);
   EXPECT(match.record_pilot_return(1, 22) == Result::kOk);
-  EXPECT(match.activate_if_possible(1) == Result::kOk);
   EXPECT(match.phase() == Phase::kLoading && match.is_pilot_awaited(22));
 
   EXPECT(match.record_pilot_departure(1, 22) == Result::kOk);
-  EXPECT(match.activate_if_possible(2) == Result::kStaleGeneration);
-  EXPECT(match.activate_if_possible(1) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.stop_waiting_for(1, 22) == Result::kOk);
   EXPECT(match.phase() == Phase::kActive);
-  EXPECT(match.activate_if_possible(1) == Result::kInvalidPhase);
 }
 
 TEST(server_match_goes_on_through_departures_returns_and_replacements) {

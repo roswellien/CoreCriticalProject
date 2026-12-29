@@ -325,6 +325,10 @@ void DedicatedSession::set_ready(void* peer, bool is_ready) {
   if (state.match_protocol == kDedicatedRoundProtocolVersion) state.is_ready = is_ready;
 }
 
+void DedicatedSession::clear_ready() {
+  for (auto& [peer, state] : peers_) state.is_ready = false;
+}
+
 std::vector<znet::DedicatedLobbyPlayer> DedicatedSession::lobby_players() const {
   std::vector<znet::DedicatedLobbyPlayer> players;
   for (const auto& [id, member] : members_) {
@@ -362,6 +366,14 @@ bool DedicatedSession::load_result_owed() const {
     if (state.load_result_owed) return true;
   }
   return false;
+}
+
+std::vector<void*> DedicatedSession::peers_owing_load_results() const {
+  std::vector<void*> out;
+  for (const auto& [peer, state] : peers_) {
+    if (state.load_result_owed) out.push_back(peer);
+  }
+  return out;
 }
 
 bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {

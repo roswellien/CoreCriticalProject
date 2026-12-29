@@ -321,6 +321,10 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     assert checked.returncode == 0 and checked.stdout.split("\n")[0] == "Settings OK" and not checked.stderr
     example = Path(__file__).resolve().parents[1] / "docs" / "dedicated-server.example.toml"
     assert run_short(dev_srv, ["--check-config", str(example)], work_dir).returncode == 0
+    # Whatever this server could not start with is refused here, too.
+    assert run_short(normal_srv, ["--check-config", str(good)], work_dir).returncode == 0
+    assert "cannot run rounds" in run_short(normal_srv, ["--check-config", str(example)], work_dir).stderr
+    assert "max_players 2" in run_short(dev_srv, ["--check-config", str(three)], work_dir).stderr
     refused = run_short(dev_srv, ["--check-config", str(bad)], work_dir)
     assert refused.returncode != 0 and "line 2" in refused.stderr and "prot" in refused.stderr
     for args, pipe in (
@@ -932,14 +936,14 @@ def test_lobby_start(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: P
     settings = write_settings(work_dir / "lobby.toml", f"""
 [server]
 address = "127.0.0.1"
-port = {port}
+port = {free_port()}
 max_players = 2
 [start]
 timer_seconds = 8
 ready_seconds = 2
 load_stall_seconds = 10
 """)  # fmt: skip
-    with ManagedProcess(dev_srv, ["--config", str(settings), "--world-check", str(game_root)], work_dir, env) as srv:
+    with ManagedProcess(dev_srv, ["--config", str(settings), "--port", str(port), "--world-check", str(game_root)], work_dir, env) as srv:
         assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
         with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1:
             id1 = parse_joined(p1.read_line())
@@ -993,9 +997,23 @@ load_stall_seconds = 10
                 assert p2.read_line() == f"Round Active {gen}"  # better late than never
                 srv.send("unload")
                 assert srv.read_line() == f"World Ended {gen} operator" and srv.read_line() == "World Idle"
-                assert srv.read_line() == "Lobby Timer 8"
-                p2.send("leave")
-                assert p2.wait_exit() == 0 and srv.read_line() == "Players 1/2"
+                expect_ended([p1, p2], gen, OPERATOR)
+
+                # A load that never ends holds up the next round, but not for ever.
+                gen, pilots = parse_loading(srv.wait_prefix("World Loading ", timeout_s=20), {id1, id2})
+                p1.send("loaded")
+                assert srv.wait_prefix("Pilot Load Stuck ", timeout_s=30) == f"Pilot Load Stuck {gen} {id2}"
+                srv.wait_prefix("Round Active ")
+                srv.send("unload")
+                srv.wait_prefix("World Idle")
+                srv.assert_quiet(8)
+                assert srv.wait_prefix("Pilot Dropped ") == f"Pilot Dropped {id2} still_loading"
+                assert srv.read_line() == "Players 1/2"
+            with ManagedProcess(peer_bin, [str(port), "Charlie"], work_dir) as p3:
+                parse_joined(p3.read_line())
+                assert srv.read_line() == "Players 2/2" and srv.read_line() == "Lobby Timer 8"
+                p3.send("leave")
+                assert p3.wait_exit() == 0 and srv.read_line() == "Players 1/2"
             assert srv.read_line() == "Lobby Timer Stopped"
             srv.assert_quiet(PERSIST_S)
         assert srv.stderr_lines == []

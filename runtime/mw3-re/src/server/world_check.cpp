@@ -38,6 +38,9 @@ constexpr std::chrono::seconds kRepeatInterval{1};
 constexpr std::chrono::milliseconds kChangeInterval{100};
 // The same for the server's own output, which someone keeps in a log.
 constexpr std::chrono::milliseconds kTimerReportInterval{250};
+// A client says only after it has joined that it can take part in rounds. For
+// this long, its silence does not stop the start timer.
+constexpr std::chrono::seconds kProtocolAnswerTime{2};
 
 void emit_line(std::ostream& out, std::string_view line) {
   out << line << "\n" << std::flush;
@@ -299,6 +302,7 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
   send_world_state(transport);
   finish_round_at_limit(transport, out);
   emit_idle_if_ready(out);
+  drop_pilots_stuck_in_past_load(transport, out);
   run_lobby(transport, out);
   return handle_commands(transport, out);
 }
@@ -350,7 +354,8 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
     const std::string round_and_pilot = std::to_string(change.generation) + " " + pilot;
     switch (change.event) {
       case znet::DedicatedPlaceEvent::kPilotAway:
-        result = round_host_.pilot_departed(change.generation, change.pilot_id);
+        result = round_host_.pilot_departed(change.generation, change.pilot_id,
+                                            RoundHost::Clock::now());
         if (result == HostResult::kOk) renew_place(change.pilot_id, change.pilot_id);
         line = "Pilot Away " + round_and_pilot;
         break;
@@ -642,11 +647,35 @@ bool WorldCheckSupervisor::can_start_round(const sdlfe::EnetTransport& transport
          !transport.load_result_owed();
 }
 
+// No round can start while a client is still busy with the last one's load. One
+// that never finishes must not keep the others in the lobby for ever.
+void WorldCheckSupervisor::drop_pilots_stuck_in_past_load(sdlfe::EnetTransport& transport,
+                                                          std::ostream& out) {
+  if (is_round_running() || !transport.load_result_owed()) {
+    past_load_since_.reset();
+    return;
+  }
+  const RoundHost::TimePoint now = RoundHost::Clock::now();
+  if (!past_load_since_) past_load_since_ = now;
+  if (now - *past_load_since_ < settings_.load_patience.stall) return;
+  for (uint32_t pilot_id : transport.disconnect_owing_pilots()) {
+    emit_line(out, "Pilot Dropped " + std::to_string(pilot_id) + " still_loading");
+  }
+}
+
 void WorldCheckSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostream& out) {
   const LobbyStart::TimePoint now = LobbyStart::TimePoint::clock::now();
   const std::vector<znet::DedicatedLobbyPlayer> players = transport.lobby_players();
+  const bool all_support_rounds = transport.all_players_support_rounds();
+  if (all_support_rounds) {
+    unsupported_since_.reset();
+  } else if (!unsupported_since_) {
+    unsupported_since_ = now;
+  }
+  const bool may_still_answer = lobby_start_.is_timer_running() && unsupported_since_ &&
+                                now - *unsupported_since_ < kProtocolAnswerTime;
   const bool can_run = settings_.starts_automatically && can_start_round(transport) &&
-                       transport.all_players_support_rounds();
+                       (all_support_rounds || may_still_answer);
   if (can_run) {
     const bool is_everyone_ready =
         std::all_of(players.begin(), players.end(),
@@ -658,11 +687,10 @@ void WorldCheckSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostre
   report_timer(out, now);
   if (is_round_running()) return;
 
-  if (lobby_start_.is_due(now)) {
-    lobby_start_.stop();
-    was_timer_running_ = false;
-    was_shortened_ = false;
+  if (all_support_rounds && lobby_start_.is_due(now)) {
     start_round(transport, out);
+    // Else a start that fails at once would be tried again every few seconds.
+    if (!is_round_running()) transport.clear_ready();
     return;
   }
   send_lobby_state(transport, now);
@@ -703,6 +731,9 @@ void WorldCheckSupervisor::start_round(sdlfe::EnetTransport& transport, std::ost
     emit_line(out, "World Rejected busy");
     return;
   }
+  lobby_start_.stop();
+  was_timer_running_ = false;
+  was_shortened_ = false;
   if (!transport.all_players_support_rounds()) {
     emit_line(out, "World Rejected client_unsupported");
     return;

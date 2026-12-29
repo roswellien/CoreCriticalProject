@@ -7,6 +7,7 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -128,6 +129,7 @@ class WorldCheckSupervisor {
                  std::string_view event, std::string_view detail, znet::DedicatedRoundEnd reason);
   void end_aborted_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
                          HostResult result);
+  void drop_pilots_stuck_in_past_load(sdlfe::EnetTransport& transport, std::ostream& out);
   // Nothing of the last round is left, and every pilot could take a new load.
   bool can_start_round(const sdlfe::EnetTransport& transport) const;
   void report_timer(std::ostream& out, LobbyStart::TimePoint now);
@@ -143,6 +145,10 @@ class WorldCheckSupervisor {
   ServerSettings settings_;
   RoundHost round_host_;
   LobbyStart lobby_start_;
+  // Since when a load of a round that is over holds up the next one.
+  std::optional<RoundHost::TimePoint> past_load_since_;
+  // Since when somebody is in the lobby whose game cannot take part in rounds.
+  std::optional<LobbyStart::TimePoint> unsupported_since_;
   // What the operator and the pilots were last told of the lobby, and when.
   bool was_timer_running_ = false;
   bool was_shortened_ = false;

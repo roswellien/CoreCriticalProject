@@ -94,13 +94,9 @@ class Match {
   // that it waits for has loaded.
   Result mark_world_ready(uint64_t generation);
 
-  // The round no longer waits for this pilot to load, for example because its
-  // load is stuck. It can still join when it has loaded.
+  // The round no longer waits for this pilot, for example because it is gone or
+  // its load is stuck. It can still join when it has loaded.
   Result stop_waiting_for(uint64_t generation, uint32_t pilot_id);
-
-  // Activates a loading round if there is nothing left to wait for. Departures
-  // alone do not do so: a pilot may be back at the same moment.
-  Result activate_if_possible(uint64_t generation);
 
   // Aborts a loading round back to lobby on server load failure, retaining the
   // generation high-water mark.
@@ -140,9 +136,9 @@ class Match {
   // Records a pilot departure for the current generation. Unrelated pilots are
   // ignored with kUnknownPilot. A round that is loading or in play goes on,
   // even with nobody left: a lost connection never ends it. The pilot counts as
-  // not loaded until it is back, and until then no start waits for it. After
-  // completion the frozen result is retained until the last bound pilot
-  // departs (or return_to_lobby / reset_host).
+  // not loaded until it is back, and a start waits for it until the host calls
+  // stop_waiting_for(). After completion the frozen result is retained until
+  // the last bound pilot departs (or return_to_lobby / reset_host).
   Result record_pilot_departure(uint64_t generation, uint32_t pilot_id);
 
   // Takes a departed pilot back into its own place of a round that is loading

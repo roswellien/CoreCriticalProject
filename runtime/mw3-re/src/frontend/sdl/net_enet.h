@@ -92,6 +92,9 @@ class EnetTransport : public znet::Transport {
   // A connected pilot has not answered its last load yet, even if that round
   // is over: it may still be loading and cannot take another.
   bool load_result_owed() const;
+  // Disconnects every pilot that still owes a load result, and returns their ids.
+  // Nothing else ends that debt: such a client cannot take a new load yet.
+  std::vector<uint32_t> disconnect_owing_pilots();
   // Sends the load to both named pilots, or to neither. From then until
   // send_round_ended, a pilot that returns or takes an open place is sent it
   // too, with its own return key.
@@ -118,6 +121,7 @@ class EnetTransport : public znet::Transport {
 
   // The lobby before a round: who is ready, and what the pilots shall see of it.
   std::vector<znet::DedicatedLobbyPlayer> lobby_players() const;
+  void clear_ready();
   void send_lobby_state(const znet::DedicatedLobbyState& state);
   // The latest that a pilot said about its load, false when there is no news.
   bool receive_load_progress(znet::DedicatedLoadProgress* out);

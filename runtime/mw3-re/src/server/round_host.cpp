@@ -104,30 +104,31 @@ HostResult RoundHost::sync_session(sdlfe::EnetTransport& transport, TimePoint no
       clear_host_round_state();
       return HostResult::kLoadDeadlineExpired;
     }
-    give_up_stuck_pilots(now);
-    // Giving up the last one may have started the round already.
-    if (match_.phase() == Phase::kLoading) match_.activate_if_possible(current_generation);
+    give_up_absent_pilots(now);
     return finish_loading_signal(Result::kOk);
   }
 
   return HostResult::kOk;
 }
 
-void RoundHost::give_up_stuck_pilots(TimePoint now) {
+void RoundHost::give_up_absent_pilots(TimePoint now) {
   const uint64_t generation = match_.generation();
   const bool is_limit_reached = now - load_started_at_ >= patience_.limit;
   for (uint32_t pilot_id : match_.bound_pilots()) {
     if (!match_.is_pilot_awaited(pilot_id)) continue;
-    const bool is_stuck = now - load_news_at_[pilot_id] >= patience_.stall;
-    if (!is_stuck && !is_limit_reached) continue;
+    const bool is_away = match_.is_pilot_departed(pilot_id);
+    const std::chrono::seconds patience = is_away ? kReturnGrace : patience_.stall;
+    const bool is_overdue = now - load_news_at_[pilot_id] >= patience;
+    if (!is_overdue && !is_limit_reached) continue;
     match_.stop_waiting_for(generation, pilot_id);
-    stuck_pilots_.push_back(pilot_id);
+    if (!is_away) stuck_pilots_.push_back(pilot_id);
   }
 }
 
 void RoundHost::note_load_progress(uint64_t generation, uint32_t pilot_id, TimePoint now) {
   const bool is_current = generation != 0 && generation == match_.generation();
-  if (is_current && match_.is_pilot_awaited(pilot_id)) load_news_at_[pilot_id] = now;
+  const bool is_loading = match_.is_pilot_awaited(pilot_id) && !match_.is_pilot_departed(pilot_id);
+  if (is_current && is_loading) load_news_at_[pilot_id] = now;
 }
 
 HostResult RoundHost::pilot_failed_to_load(uint64_t generation, uint32_t pilot_id) {
@@ -185,8 +186,10 @@ HostResult RoundHost::acknowledge_pilot_loaded(sdlfe::EnetTransport& transport,
   return finish_loading_signal(match_.acknowledge_pilot_loaded(generation, pilot_id));
 }
 
-HostResult RoundHost::pilot_departed(uint64_t generation, uint32_t pilot_id) {
-  return map_match_result(match_.record_pilot_departure(generation, pilot_id));
+HostResult RoundHost::pilot_departed(uint64_t generation, uint32_t pilot_id, TimePoint now) {
+  const Result result = match_.record_pilot_departure(generation, pilot_id);
+  if (result == Result::kOk) load_news_at_[pilot_id] = now;
+  return map_match_result(result);
 }
 
 HostResult RoundHost::pilot_returned(uint64_t generation, uint32_t pilot_id, TimePoint now) {

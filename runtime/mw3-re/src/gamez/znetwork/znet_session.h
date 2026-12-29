@@ -303,7 +303,7 @@ class Transport {
   // A dedicated server's lobby, as last heard. The time left is as of this call.
   virtual DedicatedLobbyState lobby_state() const { return {}; }
   // Tells the server that this pilot is ready for the next round, or no longer.
-  // Each round takes it back.
+  // Each round takes it back. False if it was not sent, as during a round.
   virtual bool set_ready(bool is_ready) {
     (void)is_ready;
     return false;

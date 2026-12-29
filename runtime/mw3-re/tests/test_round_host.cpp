@@ -357,13 +357,17 @@ TEST(round_host_goes_on_whoever_is_connected) {
   beta.transport->close();
   EXPECT(pump_until({&server}, [&] { return roster_count(*server.transport) == 0; }));
   EXPECT(host.sync_session(*server.transport, soon) == HostResult::kOk);
-  EXPECT(host.pilot_departed(round, alpha_id) == HostResult::kOk);
-  EXPECT(host.pilot_departed(round, alpha_id) == HostResult::kPilotAway);
-  EXPECT(host.pilot_departed(round, beta_id) == HostResult::kOk);
+  EXPECT(host.pilot_departed(round, alpha_id, soon) == HostResult::kOk);
+  EXPECT(host.pilot_departed(round, alpha_id, soon) == HostResult::kPilotAway);
+  EXPECT(host.pilot_departed(round, beta_id, soon) == HostResult::kOk);
+  EXPECT(host.mark_world_ready(*server.transport, round, soon) == HostResult::kOk);
+  const auto just_before = soon + RoundHost::kReturnGrace - std::chrono::milliseconds(1);
+  EXPECT(host.sync_session(*server.transport, just_before) == HostResult::kOk);
   EXPECT(host.match().phase() == Phase::kLoading && host.has_load_deadline());
 
-  // With nobody left to wait for, the round starts, and waits for its pilots.
-  EXPECT(host.mark_world_ready(*server.transport, round, soon) == HostResult::kOk);
+  // They do not come back at once. The round starts, and waits for its pilots.
+  EXPECT(host.sync_session(*server.transport, soon + RoundHost::kReturnGrace) == HostResult::kOk);
+  EXPECT(host.take_stuck_pilot() == 0);
   EXPECT(host.match().phase() == Phase::kActive && !host.has_load_deadline());
   EXPECT(host.match().generation() == round);
 
@@ -624,7 +628,8 @@ TEST(round_host_waits_for_a_slow_load_and_not_for_a_stuck_one) {
 
   // A pilot that cannot load is not waited for, and one that returns is again.
   round = begin_with_alpha_loaded();
-  EXPECT(host.pilot_departed(round, beta_id) == HostResult::kOk);
+  EXPECT(host.pilot_departed(round, beta_id, start + seconds(24)) == HostResult::kOk);
+  EXPECT(is_loading_after(25));
   EXPECT(host.pilot_returned(round, beta_id, start + seconds(25)) == HostResult::kOk);
   EXPECT(is_loading_after(54));
   EXPECT(host.pilot_failed_to_load(round, beta_id) == HostResult::kOk);

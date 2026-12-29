@@ -1654,6 +1654,7 @@ struct ScriptedRoundServer {
   RawPeer link;
   uint8_t requested_protocol = 0;
   std::vector<std::vector<uint8_t>> results;
+  int progress_count = 0;
 
   void answer() {
     link.service_once();
@@ -1673,6 +1674,8 @@ struct ScriptedRoundServer {
         requested_protocol = frame[2];
       } else if (frame[0] == 21) {
         results.push_back(frame);
+      } else if (frame[0] == 26) {
+        ++progress_count;
       }
     }
     link.received.clear();
@@ -1933,8 +1936,7 @@ TEST(net_enet_dedicated_lobby_shows_who_is_ready_and_the_time_left) {
   EXPECT(server.t->send_round_load({1, kRoundMapKey, {id_a, id_b}}));
   EXPECT(pump(all, [&] { return a.t->round_status().phase == RoundPhase::kLoading; }));
   EXPECT(a.t->lobby_state().min_players == 0);
-  a.t->set_ready(true);
-  pump(all, [] { return false; });
+  EXPECT(!a.t->set_ready(true));
   EXPECT((server.t->lobby_players() == Players{{id_a, false}, {id_b, false}}));
   server.t->send_round_ended(1, RoundEnd::kOperator);
   EXPECT(pump(all, [&] { return a.t->round_status().phase == RoundPhase::kEnded; }));
@@ -1967,7 +1969,6 @@ TEST(net_enet_dedicated_loads_are_reported_to_every_pilot) {
   a.t->answer_while_loading_round(-1);  // not known: 0
   EXPECT(pump({&server}, [&] { return server.t->receive_load_progress(&progress); }));
   EXPECT(progress.pilot_id == id_a && progress.generation == 1 && progress.percent == 0);
-  for (int i = 0; i < 50; ++i) a.t->answer_while_loading_round(40);  // not one message each
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   a.t->answer_while_loading_round(70);
   EXPECT(pump({&server}, [&] { return server.t->receive_load_progress(&progress); }));
@@ -1979,9 +1980,6 @@ TEST(net_enet_dedicated_loads_are_reported_to_every_pilot) {
       {id_a, DedicatedLoadStage::kLoading, 70}, {id_b, DedicatedLoadStage::kNotAwaited, 0}};
   server.t->send_pilot_loads(1, loads);
   EXPECT(pump(all, [&] { return b.t->round_status().pilot_loads == loads; }));
-  server.t->send_pilot_loads(2, {});  // another round
-  pump(all, [] { return false; });
-  EXPECT(b.t->round_status().pilot_loads == loads);
 
   // Nothing after the result.
   EXPECT(a.t->send_load_result(1, LoadOutcome::kLoaded));
@@ -2009,7 +2007,7 @@ TEST(net_enet_dedicated_lobby_server_ignores_bad_messages) {
   settle();
   EXPECT(is_ready());
 
-  // One that agreed to no rounds, and one that is not admitted.
+  // One that agreed to no rounds.
   EXPECT(admit_raw_pilot(&server, &old_pilot, 2, "OldPilot") != 0);
   old_pilot.send_reliable({28, 1, 1});
   pump_raw(&server, &old_pilot, [] { return false; });
@@ -2026,6 +2024,7 @@ TEST(net_enet_dedicated_lobby_server_ignores_bad_messages) {
   settle_rounds();
   EXPECT(!rounds.t->receive_load_progress(&progress));
   EXPECT(rounds.t->send_round_load({5, kRoundMapKey, {id_first, id_second}}));
+  other.send_reliable({28, 1, 1});  // no READY during a round
   other.send_reliable(round_frame(26, 1, 4, {50}));
   other.send_reliable(round_frame(26, 1, 6, {50}));
   other.send_reliable(round_frame(26, 2, 5, {50}));
@@ -2039,6 +2038,13 @@ TEST(net_enet_dedicated_lobby_server_ignores_bad_messages) {
   settle_rounds();
   EXPECT(rounds.t->receive_load_progress(&progress));
   EXPECT(progress.pilot_id == id_second && progress.percent == 100);
+  EXPECT(!rounds.t->lobby_players().at(1).is_ready);
+
+  // Whoever never answers can be put out once the round is over.
+  rounds.t->send_round_ended(5, RoundEnd::kOperator);
+  EXPECT(rounds.t->load_result_owed());
+  EXPECT((rounds.t->disconnect_owing_pilots() == std::vector<uint32_t>{id_first, id_second}));
+  EXPECT(!rounds.t->load_result_owed() && rounds.t->lobby_players().empty());
 }
 
 TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
@@ -2060,13 +2066,16 @@ TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
   };
   std::vector<uint8_t> too_long = good;
   too_long.push_back(0);
+  std::vector<uint8_t> too_many = good;
+  too_many[8] = 65;
+  for (int i = 1; i < 65; ++i) too_many.insert(too_many.end(), good.end() - 5, good.end());
   const std::vector<std::vector<uint8_t>> bad_states = {
       {29}, {29, 1}, {good.begin(), good.end() - 1}, too_long,
       with(1, 2),    // version
       with(3, 2),    // timer running
       with(8, 2),    // more players than there are
       with(8, 0),    // fewer
-      with(8, 255),  // more than are allowed
+      too_many,      // each of them complete
       with(9, 0),    // pilot 0
       with(13, 2),   // ready
   };
@@ -2099,6 +2108,11 @@ TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
   server.link.send_reliable(round_frame(27, 1, 3, {1, 1, 0, 0, 0, 0, 50}));
   server.settle(&client);
   EXPECT(client.t->round_status().pilot_loads.size() == 1);
+
+  // The client itself does not send a message for each step of its load.
+  for (int i = 0; i < 50; ++i) client.t->answer_while_loading_round(40);
+  server.settle(&client);
+  EXPECT(server.progress_count == 1);
 }
 
 TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {

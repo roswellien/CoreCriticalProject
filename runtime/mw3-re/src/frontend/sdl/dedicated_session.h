@@ -105,6 +105,7 @@ class DedicatedSession {
 
   // Takes a pilot's READY. Ignored while a round runs.
   void set_ready(void* peer, bool is_ready);
+  void clear_ready();
   // The admitted pilots in id order, and whether each is ready.
   std::vector<znet::DedicatedLobbyPlayer> lobby_players() const;
   // The connected peers that agreed to round messages.
@@ -115,6 +116,7 @@ class DedicatedSession {
   bool all_members_support_rounds() const;
   // Whether any connected pilot still has to answer the last load it was sent.
   bool load_result_owed() const;
+  std::vector<void*> peers_owing_load_results() const;
   // Opens the round's two places for the named pilots and marks both as owing
   // a result for this load. Changes nothing and returns false unless both can
   // take it.

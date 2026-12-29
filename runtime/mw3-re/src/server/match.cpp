@@ -127,19 +127,6 @@ Result Match::stop_waiting_for(uint64_t generation, uint32_t pilot_id) {
   return Result::kOk;
 }
 
-Result Match::activate_if_possible(uint64_t generation) {
-  if (phase_ != Phase::kLoading) {
-    return Result::kInvalidPhase;
-  }
-
-  if (!is_current_generation(generation)) {
-    return Result::kStaleGeneration;
-  }
-
-  maybe_activate();
-  return Result::kOk;
-}
-
 Result Match::fail_loading(uint64_t generation) {
   if (phase_ != Phase::kLoading) {
     return Result::kInvalidPhase;
@@ -468,7 +455,7 @@ bool Match::all_pilots_departed() const {
 }
 
 bool Match::is_awaited(const PilotSlot& slot) {
-  return !slot.loaded && !slot.departed && !slot.is_given_up;
+  return !slot.loaded && !slot.is_given_up;
 }
 
 void Match::maybe_activate() {

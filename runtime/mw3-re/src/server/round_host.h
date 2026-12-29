@@ -31,7 +31,7 @@ enum class HostResult : uint8_t {
 
 // For how long a round waits for pilots that are still loading.
 struct LoadPatience {
-  std::chrono::seconds stall{30};  // without any news of a pilot's load
+  std::chrono::seconds stall{30};  // without any message about a pilot's load
   // In total. Only there so that nobody can hold up a round for ever by reporting
   // progress that is not true.
   std::chrono::seconds limit{300};
@@ -47,6 +47,8 @@ class RoundHost {
  public:
   using Clock = std::chrono::steady_clock;
   using TimePoint = Clock::time_point;
+  // A pilot whose game reconnects is away for a moment. The start waits for that.
+  static constexpr std::chrono::seconds kReturnGrace{2};
   static constexpr std::chrono::seconds kLoadTimeout{60};
 
   RoundHost() = default;
@@ -95,7 +97,7 @@ class RoundHost {
   uint32_t take_stuck_pilot();
 
   // What the transport reports about a round's places (Match has the rules).
-  HostResult pilot_departed(uint64_t generation, uint32_t pilot_id);
+  HostResult pilot_departed(uint64_t generation, uint32_t pilot_id, TimePoint now);
   HostResult pilot_returned(uint64_t generation, uint32_t pilot_id, TimePoint now);
   HostResult pilot_replaced(uint64_t generation, uint32_t departed_id, uint32_t new_id,
                             TimePoint now);
@@ -131,13 +133,13 @@ class RoundHost {
   HostResult finish_loading_signal(Result match_result);
   void stop_load_deadline();
   bool is_load_deadline_expired(TimePoint now) const;
-  void give_up_stuck_pilots(TimePoint now);
+  void give_up_absent_pilots(TimePoint now);
   void clear_host_round_state();
   static HostResult map_match_result(Result result);
 
   Match match_;
   LoadPatience patience_;
-  // By pilot: the start of its load, or the latest news of it.
+  // By pilot: the start of its load, the latest news of it, or its departure.
   std::map<uint32_t, TimePoint> load_news_at_;
   std::vector<uint32_t> stuck_pilots_;  // not taken yet
   const sdlfe::EnetTransport* bound_transport_ = nullptr;

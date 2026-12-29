@@ -186,9 +186,6 @@ std::string find_unknown_table(const toml::table& file) {
 
 // What no single setting can show to be wrong.
 std::string find_conflict(const ServerSettings& settings) {
-  if (settings.start.min_players > settings.max_players) {
-    return "min_players in [start] must not be above max_players in [server]";
-  }
   if (settings.start.ready_timer > settings.start.timer) {
     return "ready_seconds in [start] must not be above timer_seconds";
   }

@@ -864,6 +864,18 @@ bool EnetTransport::all_players_support_rounds() const {
 
 bool EnetTransport::load_result_owed() const { return impl_->dedicated.load_result_owed(); }
 
+std::vector<uint32_t> EnetTransport::disconnect_owing_pilots() {
+  Impl& m = *impl_;
+  std::vector<uint32_t> pilot_ids;
+  for (void* raw_peer : m.dedicated.peers_owing_load_results()) {
+    ENetPeer* peer = static_cast<ENetPeer*>(raw_peer);
+    pilot_ids.push_back(m.dedicated.peer_player_id(peer));
+    enet_peer_disconnect_now(peer, 0);  // makes no event, so tell the session here
+    m.on_disconnect(peer, 0);
+  }
+  return pilot_ids;
+}
+
 bool EnetTransport::send_round_load(const znet::DedicatedRoundLoad& load) {
   Impl& m = *impl_;
   if (!m.is_dedicated_host() || !m.dedicated.begin_round_load(load)) return false;
@@ -1035,6 +1047,8 @@ std::vector<znet::DedicatedLobbyPlayer> EnetTransport::lobby_players() const {
                                     : std::vector<znet::DedicatedLobbyPlayer>{};
 }
 
+void EnetTransport::clear_ready() { impl_->dedicated.clear_ready(); }
+
 void EnetTransport::send_lobby_state(const znet::DedicatedLobbyState& state) {
   Impl& m = *impl_;
   if (!m.is_dedicated_host()) return;
@@ -1079,7 +1093,10 @@ znet::DedicatedLobbyState EnetTransport::lobby_state() const {
 bool EnetTransport::set_ready(bool is_ready) {
   Impl& m = *impl_;
   const bool agreed = m.match_availability.supported_protocol == kDedicatedRoundProtocolVersion;
-  if (!m.is_dedicated_client() || !m.to_host || !agreed) return false;
+  const znet::DedicatedRoundPhase phase = m.rounds.status.phase;
+  const bool is_in_round = phase == znet::DedicatedRoundPhase::kLoading ||
+                           phase == znet::DedicatedRoundPhase::kActive;
+  if (!m.is_dedicated_client() || !m.to_host || !agreed || is_in_round) return false;
   Writer w;
   w.u8(kDedicatedReady), w.u8(kRoundMessageVersion), w.u8(is_ready ? 1 : 0);
   m.put(m.to_host, 0, w.b);
@@ -2056,6 +2073,7 @@ void EnetTransport::Impl::forget_connection(ENetPeer* peer, uint32_t player_id) 
   };
   std::deque<znet::DedicatedLoadResult>& results = rounds.results;
   results.erase(std::remove_if(results.begin(), results.end(), is_players), results.end());
+  rounds.progress.erase(player_id);
   // The pilot's step numbers begin again on its next connection.
   const auto steers = [player_id](const znet::DedicatedPilotControls& controls) {
     return controls.pilot_id == player_id;
