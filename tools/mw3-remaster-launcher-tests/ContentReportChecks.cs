@@ -186,6 +186,25 @@ public static class ContentReportChecks
             unsafeReport["sources"]![0]!["adds"]!["skins"]![0]!["name"] = name;
             Refuse(unsafeReport, name.Any(char.IsControl) ? "control character" : "absolute path");
         }
+        // The runtime applies the same rule without knowing the player's language.
+        var playerCulture = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            foreach (var culture in new[] { "", "en-US", "tr-TR" })
+            {
+                System.Globalization.CultureInfo.CurrentCulture = new(culture);
+                var foreignLetters = JsonNode.Parse(skinLodExample)!.AsObject();
+                // Dotless i, dotted capital I and the Kelvin sign are not drive letters.
+                foreignLetters["sources"]![0]!["name"] = "a \u0131:/x f\u0130le:/x \u212A:/x";
+                Parse(foreignLetters);
+                foreach (var refused in new[] { "\u0130/x", "\u0131/x", "\u212A/x", "a FILE:/x", "a I:/x" })
+                {
+                    foreignLetters["sources"]![0]!["name"] = refused;
+                    Refuse(foreignLetters, "absolute path");
+                }
+            }
+        }
+        finally { System.Globalization.CultureInfo.CurrentCulture = playerCulture; }
         foreach (var invalidLod in new[] { "-1", "2", "true", "\"0\"", "null", "0.0" })
         {
             var invalidSkinReport = JsonNode.Parse(skinLodExample)!.AsObject();

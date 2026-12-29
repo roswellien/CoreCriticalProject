@@ -76,8 +76,11 @@ public sealed class ContentReport
             var text = value.GetString()!;
             if (text.Any(char.IsControl))
                 throw new InvalidDataException("The report contains a control character outside location.");
+            // Letters are spelled out because RegexOptions.IgnoreCase follows the player's
+            // language: it can also match letters such as the Turkish dotless i, which the
+            // runtime cannot predict when it leaves unsafe text out of the report.
             if (Path.IsPathRooted(text) || Regex.IsMatch(text,
-                @"[a-zA-Z]:[\\/]|\\\\|file:[\\/]+|(?<![a-zA-Z0-9_:/\\-])/\S", RegexOptions.IgnoreCase))
+                @"[a-zA-Z]:[\\/]|\\\\|[fF][iI][lL][eE]:[\\/]+|(?<![a-zA-Z0-9_:/\\-])/\S"))
                 throw new InvalidDataException("The report contains an absolute path outside location.");
         }
     }

@@ -1710,7 +1710,7 @@ size_t refused_texts(const Json &value) {
     if (value.is_string()) {
         const auto text = value.get<std::string>();
         for (const char *shape : {":\\", "\\\\", " /w", "\x01", "\x7f", "\xc2\x85",
-                                  "\xe2\x84\xaa:/", "\xc4\xb0le:/", "\xc4\xb0/x", "C:/"})
+                                  "\xc4\xb0/x", "C:/"})
             refused += text.find(shape) != std::string::npos;
         refused += text.rfind("/", 0) == 0;
     }
@@ -1726,8 +1726,8 @@ size_t refused_texts(const Json &value) {
 
 const std::vector<std::string> kRefusedNames = {
     "Mechs /w extras", "/x", R"(C:\y)", R"(\\server\x)", "Tab\x01", "Del\x7f", "Next\xc2\x85",
-    // .NET ignores case for these two letters as well: the Kelvin sign and the dotted I.
-    "a \xe2\x84\xaa:/x", "f\xc4\xb0le:/x", "\xc4\xb0/x"};
+    // A letter outside A to Z before the slash does not make it an ordinary separator.
+    "\xc4\xb0/x"};
 
 TEST(content_report_leaves_out_unsafe_source_names) {
     for (const auto &name : kRefusedNames) {

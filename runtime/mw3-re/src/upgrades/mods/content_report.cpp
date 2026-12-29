@@ -12,7 +12,6 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
-#include <utility>
 
 #include <nlohmann-json/json.hpp>
 
@@ -63,7 +62,7 @@ std::string safe_message(const std::string &message) {
     return shown;
 }
 
-bool display_safe_spelling(const std::string &name) {
+bool display_safe_text(const std::string &name) {
     // Keep in step with ContentReport.cs CheckDisplaySafety (Windows path rules
     // even on other hosts). Resolution still uses the unchanged authored text.
     const auto ascii_letter = [](unsigned char c) {
@@ -104,19 +103,6 @@ bool display_safe_spelling(const std::string &name) {
             return false;
     }
     return true;
-}
-
-bool display_safe_text(const std::string &text) {
-    // .NET's case-insensitive patterns can also match the Kelvin sign (U+212A) as k and the
-    // dotted capital I (U+0130) as i. Whether they do depends on the player's language, so
-    // the text must be safe both as written and with those letters read as k and i.
-    std::string folded = text;
-    const std::pair<std::string, std::string> letters[] = {{"\xe2\x84\xaa", "k"},
-                                                           {"\xc4\xb0", "i"}};
-    for (const auto &[letter, ascii] : letters)
-        for (size_t at = 0; (at = folded.find(letter, at)) != std::string::npos;)
-            folded.replace(at, letter.size(), ascii);
-    return display_safe_spelling(text) && display_safe_spelling(folded);
 }
 
 Json issue(const std::string &code, const std::string &severity, const std::string &message,
