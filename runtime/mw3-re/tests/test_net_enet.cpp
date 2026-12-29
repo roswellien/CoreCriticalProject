@@ -2021,6 +2021,36 @@ TEST(net_enet_dedicated_rounds_client_gives_up_a_silent_server) {
   }
 }
 
+// A loading client may send nothing but equal pings, and ENet clears its count of
+// received bytes about once a second. When the two fall together, the server finds the
+// same count at every look and must still know that the client is there.
+TEST(net_enet_dedicated_rounds_server_hears_a_client_that_only_pings) {
+  constexpr int kLooks = 4;
+  constexpr auto kTimeBetweenLooks = std::chrono::milliseconds(1010);
+  NetOptions host_options = round_host_options();
+  host_options.dedicated_silence_timeout_ms = kTestSilenceMs;
+  Machine server(host_options);
+  EXPECT(server.t->host_dedicated(round_desc()));
+  RawPeer a, b;
+  const uint32_t id_a = admit_raw_pilot(&server, &a, kRounds, "Alpha");
+  const uint32_t id_b = admit_raw_pilot(&server, &b, kRounds, "Beta");
+  EXPECT(id_a != 0 && id_b != 0);
+  EXPECT(server.t->send_round_load({1, kRoundMapKey, {id_a, id_b}}));
+
+  // Instead of pings, whose size also depends on what has to be confirmed: a message
+  // the server ignores, always in a packet of the same size.
+  const std::vector<uint8_t> sign_of_life = {21};
+  for (int look = 0; look < kLooks; ++look) {
+    std::this_thread::sleep_for(kTimeBetweenLooks);
+    a.send_channel(1, sign_of_life);
+    b.send_channel(1, sign_of_life);
+    server.t->service(0);
+    server.drain();
+  }
+  EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_a));
+  EXPECT(!server.has_event(znet::kSysDestroyPlayerOrGroup, id_b));
+}
+
 // Beta's game dies while loading, or right after a load that kept both busy.
 TEST(net_enet_dedicated_rounds_server_drops_only_the_silent_client) {
   for (const bool dies_while_loading : {true, false}) {

@@ -239,7 +239,6 @@ struct EnetTransport::Impl {
   };
   struct WatchedPeer {
     ENetPeer* peer = nullptr;
-    uint32_t received = 0;  // the peer's incomingDataTotal when it was last heard
     uint32_t heard_at_ms = 0;
   };
   struct RoundLink {  // dedicated rounds: the client's status, the host's results
@@ -1026,7 +1025,8 @@ void EnetTransport::Impl::watch_for_silence(ENetPeer* peer) {
   const auto is_peer = [peer](const WatchedPeer& watched) { return watched.peer == peer; };
   if (std::any_of(rounds.watched.begin(), rounds.watched.end(), is_peer)) return;
   enet_peer_timeout(peer, 0, kRoundEnetTimeoutMs, kRoundEnetTimeoutMs);
-  rounds.watched.push_back({peer, peer->incomingDataTotal, now_ms()});
+  peer->incomingDataTotal = 0;  // see drop_silent_peers
+  rounds.watched.push_back({peer, now_ms()});
 }
 
 // Runs after the socket has been read: an end that was itself stuck for a while
@@ -1035,11 +1035,11 @@ void EnetTransport::Impl::drop_silent_peers() {
   const uint32_t now = now_ms();
   std::vector<ENetPeer*> silent;
   for (WatchedPeer& watched : rounds.watched) {
-    // ENet's own count of received bytes, which ENet sets back to 0 about once
-    // a second. That change is not a sign of life.
-    const uint32_t received = watched.peer->incomingDataTotal;
-    const bool has_heard = received != 0 && received != watched.received;
-    watched.received = received;
+    // ENet's count of received bytes. ENet itself only ever clears it, about once a
+    // second, so it is cleared here too: any other number is news since the last look.
+    // Comparing with the last number instead would miss a client that sends equal pings.
+    const bool has_heard = watched.peer->incomingDataTotal != 0;
+    watched.peer->incomingDataTotal = 0;
     if (has_heard) {
       watched.heard_at_ms = now;
     } else if (now - watched.heard_at_ms >= o.dedicated_silence_timeout_ms) {
