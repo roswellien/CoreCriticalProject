@@ -195,7 +195,7 @@ public static class ContentReportChecks
                 System.Globalization.CultureInfo.CurrentCulture = new(culture);
                 var foreignLetters = JsonNode.Parse(skinLodExample)!.AsObject();
                 // Dotless i, dotted capital I and the Kelvin sign are not drive letters.
-                foreignLetters["sources"]![0]!["name"] = "a \u0131:/x f\u0130le:/x \u212A:/x";
+                foreignLetters["sources"]![0]!["name"] = "a \u0131:/x \u0130:/x \u212A:/x";
                 Parse(foreignLetters);
                 foreach (var refused in new[] { "\u0130/x", "\u0131/x", "\u212A/x", "a FILE:/x", "a I:/x" })
                 {
