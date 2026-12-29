@@ -90,13 +90,17 @@ class Match {
   Result acknowledge_pilot_loaded(uint64_t generation, uint32_t pilot_id);
 
   // Records the independent server world-ready signal for the current
-  // generation. Activates the round once a bound pilot has also loaded; the
-  // other one joins when it is ready.
+  // generation. The round becomes active once its world is ready and every pilot
+  // that it waits for has loaded.
   Result mark_world_ready(uint64_t generation);
 
-  // Activates a loading round whose world is ready although no pilot is. Used
-  // when the time to load is over: the round runs, and waits for its pilots.
-  Result activate_without_pilots(uint64_t generation);
+  // The round no longer waits for this pilot to load, for example because its
+  // load is stuck. It can still join when it has loaded.
+  Result stop_waiting_for(uint64_t generation, uint32_t pilot_id);
+
+  // Activates a loading round if there is nothing left to wait for. Departures
+  // alone do not do so: a pilot may be back at the same moment.
+  Result activate_if_possible(uint64_t generation);
 
   // Aborts a loading round back to lobby on server load failure, retaining the
   // generation high-water mark.
@@ -136,8 +140,9 @@ class Match {
   // Records a pilot departure for the current generation. Unrelated pilots are
   // ignored with kUnknownPilot. A round that is loading or in play goes on,
   // even with nobody left: a lost connection never ends it. The pilot counts as
-  // not loaded until it is back. After completion the frozen result is retained
-  // until the last bound pilot departs (or return_to_lobby / reset_host).
+  // not loaded until it is back, and until then no start waits for it. After
+  // completion the frozen result is retained until the last bound pilot
+  // departs (or return_to_lobby / reset_host).
   Result record_pilot_departure(uint64_t generation, uint32_t pilot_id);
 
   // Takes a departed pilot back into its own place of a round that is loading
@@ -167,6 +172,8 @@ class Match {
   bool is_bound_pilot(uint32_t pilot_id) const;
   bool is_pilot_loaded(uint32_t pilot_id) const;
   bool is_pilot_departed(uint32_t pilot_id) const;
+  // Whether a loading round does not become active before this pilot has loaded.
+  bool is_pilot_awaited(uint32_t pilot_id) const;
   uint64_t last_input_sequence(uint32_t pilot_id) const;
   std::array<uint32_t, kRequiredPilotCount> bound_pilots() const;
 
@@ -175,6 +182,7 @@ class Match {
     uint32_t id = 0;
     bool loaded = false;
     bool departed = false;
+    bool is_given_up = false;  // a start no longer waits for it
     uint64_t last_input_sequence = 0;
   };
 
@@ -183,6 +191,7 @@ class Match {
   PilotSlot* find_pilot_slot(uint32_t pilot_id);
   const PilotSlot* find_pilot_slot(uint32_t pilot_id) const;
   bool all_pilots_departed() const;
+  static bool is_awaited(const PilotSlot& slot);
   void maybe_activate();
   void clear_transient_state();
 

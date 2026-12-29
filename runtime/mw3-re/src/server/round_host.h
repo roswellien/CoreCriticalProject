@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <vector>
 
 #include "server/match.h"
@@ -28,11 +29,20 @@ enum class HostResult : uint8_t {
   kPilotAway,
 };
 
+// For how long a round waits for pilots that are still loading.
+struct LoadPatience {
+  std::chrono::seconds stall{30};  // without any news of a pilot's load
+  // In total. Only there so that nobody can hold up a round for ever by reporting
+  // progress that is not true.
+  std::chrono::seconds limit{300};
+};
+
 // Dedicated server host adapter that owns one persistent Match for the host
 // lifetime across session close/open cycles. Binds round start to a fresh
 // server-side EnetTransport roster snapshot and gives the server's world 60
-// seconds to load. Pilots may come and go: only the session, the world or the
-// operator can end a round.
+// seconds to load. The round starts for everybody at once, when all pilots have
+// loaded; it does not wait for one that is away or whose load is stuck. Pilots
+// may come and go: only the session, the world or the operator can end a round.
 class RoundHost {
  public:
   using Clock = std::chrono::steady_clock;
@@ -40,6 +50,7 @@ class RoundHost {
   static constexpr std::chrono::seconds kLoadTimeout{60};
 
   RoundHost() = default;
+  explicit RoundHost(const LoadPatience& patience) : patience_(patience) {}
   // Allows tests to start near the 64-bit generation ceiling without exposing
   // any way to lower or recycle the high-water mark on an existing instance.
   explicit RoundHost(uint64_t initial_high_water_generation);
@@ -57,8 +68,9 @@ class RoundHost {
   // Server-thread post-service session and deadline check. Call after
   // EnetTransport::service() and before processing readiness or advancing
   // simulation. Aborts a loading or active round when the session is gone or
-  // the server's world has not loaded in time. If only the pilots have not, the
-  // round starts without them. Completed results remain frozen per Match rules.
+  // the server's world has not loaded in time. Gives up on pilots whose load is
+  // stuck, and starts the round if there is nobody else to wait for. Completed
+  // results remain frozen per Match rules.
   HostResult sync_session(sdlfe::EnetTransport& transport, TimePoint now);
 
   // Records the server world-ready signal for the matching loading generation
@@ -70,14 +82,23 @@ class RoundHost {
   // Records that a pilot finished loading the matching generation, before or
   // after the round became active. The caller must have taken pilot_id from the
   // pilot's own connection. The round becomes active once the server world and
-  // the first pilot are ready, in any order.
+  // all pilots are ready, in any order.
   HostResult acknowledge_pilot_loaded(sdlfe::EnetTransport& transport, uint64_t generation,
                                       uint32_t pilot_id, TimePoint now);
 
+  // A pilot's load gets on. The caller must have taken pilot_id from the pilot's
+  // own connection, and what is not about the present load must not count.
+  void note_load_progress(uint64_t generation, uint32_t pilot_id, TimePoint now);
+  // The pilot said that it cannot load the round: do not wait for it.
+  HostResult pilot_failed_to_load(uint64_t generation, uint32_t pilot_id);
+  // The next pilot whose load was taken as stuck, 0 when none.
+  uint32_t take_stuck_pilot();
+
   // What the transport reports about a round's places (Match has the rules).
   HostResult pilot_departed(uint64_t generation, uint32_t pilot_id);
-  HostResult pilot_returned(uint64_t generation, uint32_t pilot_id);
-  HostResult pilot_replaced(uint64_t generation, uint32_t departed_id, uint32_t new_id);
+  HostResult pilot_returned(uint64_t generation, uint32_t pilot_id, TimePoint now);
+  HostResult pilot_replaced(uint64_t generation, uint32_t departed_id, uint32_t new_id,
+                            TimePoint now);
 
   // Aborts a loading round back to lobby on server load failure for the
   // matching generation without automatic retry.
@@ -110,10 +131,15 @@ class RoundHost {
   HostResult finish_loading_signal(Result match_result);
   void stop_load_deadline();
   bool is_load_deadline_expired(TimePoint now) const;
+  void give_up_stuck_pilots(TimePoint now);
   void clear_host_round_state();
   static HostResult map_match_result(Result result);
 
   Match match_;
+  LoadPatience patience_;
+  // By pilot: the start of its load, or the latest news of it.
+  std::map<uint32_t, TimePoint> load_news_at_;
+  std::vector<uint32_t> stuck_pilots_;  // not taken yet
   const sdlfe::EnetTransport* bound_transport_ = nullptr;
   bool has_load_started_at_ = false;
   TimePoint load_started_at_{};

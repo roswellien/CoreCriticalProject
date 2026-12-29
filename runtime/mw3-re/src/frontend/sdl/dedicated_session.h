@@ -103,6 +103,14 @@ class DedicatedSession {
   // both sides agreed on (0: none).
   bool on_match_query(void* peer, uint8_t agreed_protocol);
 
+  // Takes a pilot's READY. Ignored while a round runs.
+  void set_ready(void* peer, bool is_ready);
+  // The admitted pilots in id order, and whether each is ready.
+  std::vector<znet::DedicatedLobbyPlayer> lobby_players() const;
+  // The connected peers that agreed to round messages.
+  std::vector<void*> peers_with_rounds() const;
+  // Whether this peer still has to answer exactly this generation's load.
+  bool owes_load_result(void* peer, uint64_t generation) const;
   // Whether every admitted pilot agreed to round messages (true when empty).
   bool all_members_support_rounds() const;
   // Whether any connected pilot still has to answer the last load it was sent.
@@ -156,6 +164,7 @@ class DedicatedSession {
     uint32_t player_id = 0;
     bool match_query_answered = false;
     uint8_t match_protocol = 0;
+    bool is_ready = false;          // for the next round
     uint64_t round_generation = 0;  // the last load sent to this peer
     bool load_result_owed = false;
     bool has_loaded_round = false;  // its answer to that load

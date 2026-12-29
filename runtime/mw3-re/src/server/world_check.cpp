@@ -31,6 +31,14 @@
 namespace mw3server {
 namespace {
 
+// The lobby and the loads are sent again after this time although nothing has
+// changed: a client may have come only after the last message.
+constexpr std::chrono::seconds kRepeatInterval{1};
+// Changes are not sent faster than this, however often a pilot presses READY.
+constexpr std::chrono::milliseconds kChangeInterval{100};
+// The same for the server's own output, which someone keeps in a log.
+constexpr std::chrono::milliseconds kTimerReportInterval{250};
+
 void emit_line(std::ostream& out, std::string_view line) {
   out << line << "\n" << std::flush;
 }
@@ -245,9 +253,12 @@ CommandPollResult PipeCommandReader::poll() {
   }
 }
 
+WorldCheckSupervisor::WorldCheckSupervisor(const ServerSettings& settings)
+    : settings_(settings), round_host_(settings.load_patience), lobby_start_(settings.start) {}
+
 std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(
-    const std::string& root_dir, const znet::DedicatedRules& rules, std::string* error) {
-  std::unique_ptr<WorldCheckSupervisor> supervisor(new WorldCheckSupervisor());
+    const std::string& root_dir, const ServerSettings& settings, std::string* error) {
+  std::unique_ptr<WorldCheckSupervisor> supervisor(new WorldCheckSupervisor(settings));
 
   if (!supervisor->command_reader_.init(error)) {
     return nullptr;
@@ -272,21 +283,23 @@ std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(
     return nullptr;
   }
 
-  supervisor->rules_ = rules;
   supervisor->game_root_ = absolute_root;
   return supervisor;
 }
 
 bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& out) {
+  take_load_progress(transport);
   check_session(transport, out);
   take_place_changes(transport, out);
   check_world(transport, out);
   take_load_results(transport, out);
+  send_pilot_loads(transport);
   announce_active_round(transport, out);
   pass_controls_to_world(transport);
   send_world_state(transport);
   finish_round_at_limit(transport, out);
   emit_idle_if_ready(out);
+  run_lobby(transport, out);
   return handle_commands(transport, out);
 }
 
@@ -300,13 +313,28 @@ bool WorldCheckSupervisor::is_world_stepping() const {
   return match.phase() == Phase::kActive && match.generation() == announced_generation_;
 }
 
-// Session loss, or a world that did not load within 60 seconds.
+// Before check_session(), which gives up on pilots without news.
+void WorldCheckSupervisor::take_load_progress(sdlfe::EnetTransport& transport) {
+  znet::DedicatedLoadProgress progress;
+  while (transport.receive_load_progress(&progress)) {
+    if (progress.generation != round_host_.match().generation()) continue;
+    round_host_.note_load_progress(progress.generation, progress.pilot_id,
+                                   RoundHost::Clock::now());
+    load_percents_[progress.pilot_id] = progress.percent;
+  }
+}
+
+// Session loss, a world that did not load within 60 seconds, or stuck pilots.
 void WorldCheckSupervisor::check_session(sdlfe::EnetTransport& transport, std::ostream& out) {
   const bool was_running = is_round_running();
   const uint64_t generation = round_host_.match().generation();
   const HostResult sync_result = round_host_.sync_session(transport, RoundHost::Clock::now());
   if (was_running && sync_result != HostResult::kOk) {
     end_aborted_round(transport, out, generation, sync_result);
+  }
+  while (const uint32_t pilot_id = round_host_.take_stuck_pilot()) {
+    emit_line(out, "Pilot Load Stuck " + std::to_string(generation) + " " +
+                       std::to_string(pilot_id));
   }
 }
 
@@ -327,7 +355,8 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
         line = "Pilot Away " + round_and_pilot;
         break;
       case znet::DedicatedPlaceEvent::kPilotReturned:
-        result = round_host_.pilot_returned(change.generation, change.pilot_id);
+        result = round_host_.pilot_returned(change.generation, change.pilot_id,
+                                            RoundHost::Clock::now());
         if (result == HostResult::kOk) renew_place(change.pilot_id, change.pilot_id);
         line = "Pilot Returned " + round_and_pilot;
         break;
@@ -337,7 +366,7 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
         break;
       case znet::DedicatedPlaceEvent::kPlaceTaken:
         result = round_host_.pilot_replaced(change.generation, change.previous_pilot_id,
-                                            change.pilot_id);
+                                            change.pilot_id, RoundHost::Clock::now());
         if (result == HostResult::kOk) renew_place(change.previous_pilot_id, change.pilot_id);
         line = "Place Taken " + std::to_string(change.generation) + " " +
                std::to_string(change.previous_pilot_id) + " " + pilot;
@@ -352,6 +381,7 @@ void WorldCheckSupervisor::renew_place(uint32_t previous_pilot_id, uint32_t pilo
     if (place_pilots_[place] != previous_pilot_id) continue;
     if (pilot_id != previous_pilot_id) board_.scores[place] = {};
     place_pilots_[place] = pilot_id;
+    load_percents_.erase(pilot_id);
     control_limiters_[place].reset();
     // A world that does not step yet is told of both pilots when it starts.
     if (is_world_stepping()) world_process_.set_pilot(place, pilot_id);
@@ -421,7 +451,9 @@ void WorldCheckSupervisor::take_load_results(sdlfe::EnetTransport& transport, st
       continue;
     }
     if (result.outcome != znet::DedicatedLoadOutcome::kLoaded) {
-      // That pilot stays in the lobby. The round is for the others.
+      // That pilot stays in the lobby. The round is for the others. Refused,
+      // harmlessly, if the round is in play already.
+      round_host_.pilot_failed_to_load(result.generation, result.pilot_id);
       emit_line(out, "Pilot Load Failed " + std::to_string(result.generation) + " " +
                          std::to_string(result.pilot_id));
       continue;
@@ -438,6 +470,32 @@ void WorldCheckSupervisor::take_load_results(sdlfe::EnetTransport& transport, st
       transport.send_round_active(result.generation);
     }
   }
+}
+
+void WorldCheckSupervisor::send_pilot_loads(sdlfe::EnetTransport& transport) {
+  const Match& match = round_host_.match();
+  if (match.phase() != Phase::kLoading) return;
+  std::vector<znet::DedicatedPilotLoad> loads;
+  for (uint32_t pilot_id : place_pilots_) {
+    znet::DedicatedPilotLoad load;
+    load.pilot_id = pilot_id;
+    if (match.is_pilot_loaded(pilot_id)) {
+      load.stage = znet::DedicatedLoadStage::kLoaded;
+    } else if (!match.is_pilot_awaited(pilot_id)) {
+      load.stage = znet::DedicatedLoadStage::kNotAwaited;
+    }
+    const auto percent = load_percents_.find(pilot_id);
+    if (percent != load_percents_.end()) load.percent = percent->second;
+    loads.push_back(load);
+  }
+  const RoundHost::TimePoint now = RoundHost::Clock::now();
+  const auto interval = loads == sent_pilot_loads_
+                            ? std::chrono::milliseconds(kRepeatInterval)
+                            : kChangeInterval;
+  if (now - pilot_loads_sent_at_ < interval) return;
+  transport.send_pilot_loads(match.generation(), loads);
+  sent_pilot_loads_ = loads;
+  pilot_loads_sent_at_ = now;
 }
 
 void WorldCheckSupervisor::announce_active_round(sdlfe::EnetTransport& transport,
@@ -569,7 +627,7 @@ bool WorldCheckSupervisor::handle_commands(sdlfe::EnetTransport& transport, std:
       continue;
     }
     if (cmd == CommandPollResult::kLoad) {
-      handle_load_command(transport, out);
+      start_round(transport, out);
     } else if (cmd == CommandPollResult::kUnload) {
       handle_unload_command(transport, out);
     }
@@ -578,11 +636,70 @@ bool WorldCheckSupervisor::handle_commands(sdlfe::EnetTransport& transport, std:
   return !command_reader_.eof();
 }
 
-void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
-                                               std::ostream& out) {
-  if (world_process_.running() || world_process_.state() != WorldProcessState::kIdle ||
-      awaiting_idle_ || round_host_.match().phase() != Phase::kLobby ||
-      transport.load_result_owed()) {
+bool WorldCheckSupervisor::can_start_round(const sdlfe::EnetTransport& transport) const {
+  return !world_process_.running() && world_process_.state() == WorldProcessState::kIdle &&
+         !awaiting_idle_ && round_host_.match().phase() == Phase::kLobby &&
+         !transport.load_result_owed();
+}
+
+void WorldCheckSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostream& out) {
+  const LobbyStart::TimePoint now = LobbyStart::TimePoint::clock::now();
+  const std::vector<znet::DedicatedLobbyPlayer> players = transport.lobby_players();
+  const bool can_run = settings_.starts_automatically && can_start_round(transport) &&
+                       transport.all_players_support_rounds();
+  if (can_run) {
+    const bool is_everyone_ready =
+        std::all_of(players.begin(), players.end(),
+                    [](const znet::DedicatedLobbyPlayer& player) { return player.is_ready; });
+    lobby_start_.update(players.size(), is_everyone_ready, now);
+  } else {
+    lobby_start_.stop();
+  }
+  report_timer(out, now);
+  if (is_round_running()) return;
+
+  if (lobby_start_.is_due(now)) {
+    lobby_start_.stop();
+    was_timer_running_ = false;
+    was_shortened_ = false;
+    start_round(transport, out);
+    return;
+  }
+  send_lobby_state(transport, now);
+}
+
+void WorldCheckSupervisor::report_timer(std::ostream& out, LobbyStart::TimePoint now) {
+  const bool is_running = lobby_start_.is_timer_running();
+  const bool is_shortened = lobby_start_.is_shortened();
+  if (is_running == was_timer_running_ && is_shortened == was_shortened_) return;
+  if (now - timer_reported_at_ < kTimerReportInterval) return;
+  timer_reported_at_ = now;
+  was_timer_running_ = is_running;
+  was_shortened_ = is_shortened;
+  const std::string seconds = std::to_string((lobby_start_.time_left(now).count() + 999) / 1000);
+  emit_line(out, is_running ? "Lobby Timer " + seconds : "Lobby Timer Stopped");
+}
+
+void WorldCheckSupervisor::send_lobby_state(sdlfe::EnetTransport& transport,
+                                            LobbyStart::TimePoint now) {
+  znet::DedicatedLobbyState state;
+  state.min_players = static_cast<uint8_t>(settings_.start.min_players);
+  state.is_timer_running = lobby_start_.is_timer_running();
+  state.ms_left = static_cast<uint32_t>(lobby_start_.time_left(now).count());
+  state.players = transport.lobby_players();
+  // The time that passes is no change: the clients count it themselves.
+  const bool has_changed = state.is_timer_running != sent_lobby_.is_timer_running ||
+                           state.players != sent_lobby_.players;
+  const auto interval =
+      has_changed ? kChangeInterval : std::chrono::milliseconds(kRepeatInterval);
+  if (now - lobby_sent_at_ < interval) return;
+  transport.send_lobby_state(state);
+  sent_lobby_ = state;
+  lobby_sent_at_ = now;
+}
+
+void WorldCheckSupervisor::start_round(sdlfe::EnetTransport& transport, std::ostream& out) {
+  if (!can_start_round(transport)) {
     emit_line(out, "World Rejected busy");
     return;
   }
@@ -601,7 +718,7 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
   const std::array<uint32_t, 2> pilots = round_host_.match().bound_pilots();
   // Only begins the start. The pilots load meanwhile, and check_world() takes
   // the outcome, so the server answers its players however long the start takes.
-  if (!world_process_.start(game_root_, generation, pilots, rules_)) {
+  if (!world_process_.start(game_root_, generation, pilots, settings_.rules)) {
     round_host_.fail_loading(generation);
     world_process_.cancel();
     emit_line(out, "World Failed " + std::to_string(generation) + " start_failed");
@@ -612,6 +729,8 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
   world_pilots_ = pilots;
   place_pilots_ = pilots;
   board_ = {};
+  load_percents_.clear();
+  sent_pilot_loads_.clear();
   for (ControlLimiter& limiter : control_limiters_) limiter.reset();
   awaiting_idle_ = true;
   emit_line(out, "World Loading " + std::to_string(generation) + " " + std::to_string(pilots[0]) +
@@ -621,7 +740,7 @@ void WorldCheckSupervisor::handle_load_command(sdlfe::EnetTransport& transport,
   load.generation = generation;
   load.map_key = static_cast<uint32_t>(mech3::kStockMpMaps[0].world_key);  // kFixedWorldMap
   load.pilot_ids = pilots;
-  load.rules = rules_;
+  load.rules = settings_.rules;
   if (!transport.send_round_load(load)) {
     end_round(transport, out, generation, "Failed", "send_failed",
               znet::DedicatedRoundEnd::kServerWorldFailed);

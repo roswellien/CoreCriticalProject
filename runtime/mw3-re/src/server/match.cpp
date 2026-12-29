@@ -1,5 +1,6 @@
 #include "server/match.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace mw3server {
@@ -52,10 +53,8 @@ Result Match::begin_loading(const std::vector<uint32_t>& pilot_ids) {
   tick_ = 0;
   result_ = RoundResult{};
   for (size_t i = 0; i < kRequiredPilotCount; ++i) {
+    pilots_[i] = PilotSlot{};
     pilots_[i].id = pilot_ids[i];
-    pilots_[i].loaded = false;
-    pilots_[i].departed = false;
-    pilots_[i].last_input_sequence = 0;
   }
   return Result::kOk;
 }
@@ -109,8 +108,8 @@ Result Match::mark_world_ready(uint64_t generation) {
   return Result::kOk;
 }
 
-Result Match::activate_without_pilots(uint64_t generation) {
-  if (phase_ != Phase::kLoading || !world_ready_) {
+Result Match::stop_waiting_for(uint64_t generation, uint32_t pilot_id) {
+  if (phase_ != Phase::kLoading) {
     return Result::kInvalidPhase;
   }
 
@@ -118,7 +117,26 @@ Result Match::activate_without_pilots(uint64_t generation) {
     return Result::kStaleGeneration;
   }
 
-  phase_ = Phase::kActive;
+  PilotSlot* slot = find_pilot_slot(pilot_id);
+  if (slot == nullptr) {
+    return Result::kUnknownPilot;
+  }
+
+  slot->is_given_up = true;
+  maybe_activate();
+  return Result::kOk;
+}
+
+Result Match::activate_if_possible(uint64_t generation) {
+  if (phase_ != Phase::kLoading) {
+    return Result::kInvalidPhase;
+  }
+
+  if (!is_current_generation(generation)) {
+    return Result::kStaleGeneration;
+  }
+
+  maybe_activate();
   return Result::kOk;
 }
 
@@ -390,6 +408,11 @@ bool Match::is_pilot_departed(uint32_t pilot_id) const {
   return slot != nullptr && slot->departed;
 }
 
+bool Match::is_pilot_awaited(uint32_t pilot_id) const {
+  const PilotSlot* slot = find_pilot_slot(pilot_id);
+  return phase_ == Phase::kLoading && slot != nullptr && is_awaited(*slot);
+}
+
 uint64_t Match::last_input_sequence(uint32_t pilot_id) const {
   const PilotSlot* slot = find_pilot_slot(pilot_id);
   return slot != nullptr ? slot->last_input_sequence : 0;
@@ -444,8 +467,13 @@ bool Match::all_pilots_departed() const {
   return true;
 }
 
+bool Match::is_awaited(const PilotSlot& slot) {
+  return !slot.loaded && !slot.departed && !slot.is_given_up;
+}
+
 void Match::maybe_activate() {
-  if (phase_ == Phase::kLoading && world_ready_ && loaded_pilot_count() > 0) {
+  const bool is_complete = std::none_of(pilots_.begin(), pilots_.end(), is_awaited);
+  if (phase_ == Phase::kLoading && world_ready_ && is_complete) {
     phase_ = Phase::kActive;
   }
 }
@@ -456,12 +484,7 @@ void Match::clear_transient_state() {
   world_ready_ = false;
   tick_ = 0;
   result_ = RoundResult{};
-  for (PilotSlot& slot : pilots_) {
-    slot.id = 0;
-    slot.loaded = false;
-    slot.departed = false;
-    slot.last_input_sequence = 0;
-  }
+  pilots_ = {};
 }
 
 }  // namespace mw3server

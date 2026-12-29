@@ -106,8 +106,9 @@ void LoadingDisplay::update(const platform::loading::Progress& progress) {
     set_ready_status("");
     return;
   }
-  // A dedicated server gives up a client that is silent for too long.
-  znet::answer_while_loading_dedicated_round();
+  // A dedicated server gives up a client that is silent for too long, and does
+  // not let a round wait for one whose load no longer gets on.
+  znet::answer_while_loading_dedicated_round(progress.percent);
   std::string status = progress.text;
   if (progress.percent >= 0) status += " (" + std::to_string(progress.percent) + "%)";
   set_ready_status(status);

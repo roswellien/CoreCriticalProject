@@ -45,6 +45,9 @@ HostResult RoundHost::request_load(sdlfe::EnetTransport& transport, TimePoint no
   bound_transport_ = &transport;
   has_load_started_at_ = true;
   load_started_at_ = now;
+  load_news_at_.clear();
+  stuck_pilots_.clear();
+  for (uint32_t pilot_id : snapshot.pilot_ids) load_news_at_[pilot_id] = now;
   return HostResult::kOk;
 }
 
@@ -95,20 +98,51 @@ HostResult RoundHost::sync_session(sdlfe::EnetTransport& transport, TimePoint no
                : HostResult::kAbortedSessionLost;
   }
 
-  if (current_phase == Phase::kLoading && is_load_deadline_expired(now)) {
-    if (match_.world_ready()) {
-      return finish_loading_signal(match_.activate_without_pilots(current_generation));
+  if (current_phase == Phase::kLoading) {
+    if (!match_.world_ready() && is_load_deadline_expired(now)) {
+      match_.fail_loading(current_generation);
+      clear_host_round_state();
+      return HostResult::kLoadDeadlineExpired;
     }
-    match_.fail_loading(current_generation);
-    clear_host_round_state();
-    return HostResult::kLoadDeadlineExpired;
+    give_up_stuck_pilots(now);
+    // Giving up the last one may have started the round already.
+    if (match_.phase() == Phase::kLoading) match_.activate_if_possible(current_generation);
+    return finish_loading_signal(Result::kOk);
   }
 
   return HostResult::kOk;
 }
 
+void RoundHost::give_up_stuck_pilots(TimePoint now) {
+  const uint64_t generation = match_.generation();
+  const bool is_limit_reached = now - load_started_at_ >= patience_.limit;
+  for (uint32_t pilot_id : match_.bound_pilots()) {
+    if (!match_.is_pilot_awaited(pilot_id)) continue;
+    const bool is_stuck = now - load_news_at_[pilot_id] >= patience_.stall;
+    if (!is_stuck && !is_limit_reached) continue;
+    match_.stop_waiting_for(generation, pilot_id);
+    stuck_pilots_.push_back(pilot_id);
+  }
+}
+
+void RoundHost::note_load_progress(uint64_t generation, uint32_t pilot_id, TimePoint now) {
+  const bool is_current = generation != 0 && generation == match_.generation();
+  if (is_current && match_.is_pilot_awaited(pilot_id)) load_news_at_[pilot_id] = now;
+}
+
+HostResult RoundHost::pilot_failed_to_load(uint64_t generation, uint32_t pilot_id) {
+  return finish_loading_signal(match_.stop_waiting_for(generation, pilot_id));
+}
+
+uint32_t RoundHost::take_stuck_pilot() {
+  if (stuck_pilots_.empty()) return 0;
+  const uint32_t pilot_id = stuck_pilots_.front();
+  stuck_pilots_.erase(stuck_pilots_.begin());
+  return pilot_id;
+}
+
 HostResult RoundHost::finish_loading_signal(Result match_result) {
-  // The first pilot and the world activate the round, which has no deadline.
+  // An active round has no deadline.
   if (match_result == Result::kOk && match_.phase() != Phase::kLoading) {
     stop_load_deadline();
   }
@@ -155,13 +189,15 @@ HostResult RoundHost::pilot_departed(uint64_t generation, uint32_t pilot_id) {
   return map_match_result(match_.record_pilot_departure(generation, pilot_id));
 }
 
-HostResult RoundHost::pilot_returned(uint64_t generation, uint32_t pilot_id) {
-  return map_match_result(match_.record_pilot_return(generation, pilot_id));
+HostResult RoundHost::pilot_returned(uint64_t generation, uint32_t pilot_id, TimePoint now) {
+  return pilot_replaced(generation, pilot_id, pilot_id, now);
 }
 
 HostResult RoundHost::pilot_replaced(uint64_t generation, uint32_t departed_id,
-                                     uint32_t new_id) {
-  return map_match_result(match_.replace_departed_pilot(generation, departed_id, new_id));
+                                     uint32_t new_id, TimePoint now) {
+  const Result result = match_.replace_departed_pilot(generation, departed_id, new_id);
+  if (result == Result::kOk) load_news_at_[new_id] = now;  // it only begins to load
+  return map_match_result(result);
 }
 
 HostResult RoundHost::fail_loading(uint64_t generation) {
