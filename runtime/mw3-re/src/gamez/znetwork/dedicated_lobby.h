@@ -22,7 +22,9 @@ struct DedicatedLobbyPlayer {
 };
 
 struct DedicatedLobbyState {
-  uint8_t min_players = 0;  // the timer runs with at least this many; 0: not known yet
+  // The timer runs with at least this many. 0: the server has no timer, a round
+  // is running, or nothing is known yet.
+  uint8_t min_players = 0;
   bool is_timer_running = false;
   uint32_t ms_left = 0;  // when it was sent, or asked for on the client
   std::vector<DedicatedLobbyPlayer> players;

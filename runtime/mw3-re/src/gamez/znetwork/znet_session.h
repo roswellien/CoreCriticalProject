@@ -462,6 +462,9 @@ MatchAvailability dedicated_match_availability();
 // The dedicated session's round; phase kNone in any other session.
 DedicatedRoundStatus dedicated_round_status();
 bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome);
+// The dedicated session's lobby; empty in any other session.
+DedicatedLobbyState dedicated_lobby_state();
+bool set_dedicated_ready(bool is_ready);
 // The transport's functions of the same names, in a dedicated session.
 uint32_t send_dedicated_controls(const DedicatedControls& controls);
 bool receive_dedicated_world_state(DedicatedWorldState* out);

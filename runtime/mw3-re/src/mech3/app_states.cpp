@@ -843,7 +843,7 @@ bool update_dedicated_round(Mech3App& game, Engine& en) {
   constexpr float kUntilReplaced = 3600.0f;
   if (is_lost && !was_lost) {
     message_panel_clear();
-    message_panel_add_for(kUntilReplaced, "%s", dedicated_round_waiting_text());
+    message_panel_add_for(kUntilReplaced, "%s", dedicated_round_waiting_text().c_str());
   } else if (was_lost && !is_lost) {
     message_panel_clear();
     message_panel_add_for(3.0f, "Connected again.");

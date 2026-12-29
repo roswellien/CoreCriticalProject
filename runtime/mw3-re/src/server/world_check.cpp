@@ -711,7 +711,9 @@ void WorldCheckSupervisor::report_timer(std::ostream& out, LobbyStart::TimePoint
 void WorldCheckSupervisor::send_lobby_state(sdlfe::EnetTransport& transport,
                                             LobbyStart::TimePoint now) {
   znet::DedicatedLobbyState state;
-  state.min_players = static_cast<uint8_t>(settings_.start.min_players);
+  // Without a timer READY would do nothing, and 0 tells the clients so.
+  const size_t min_players = settings_.starts_automatically ? settings_.start.min_players : 0;
+  state.min_players = static_cast<uint8_t>(min_players);
   state.is_timer_running = lobby_start_.is_timer_running();
   state.ms_left = static_cast<uint32_t>(lobby_start_.time_left(now).count());
   state.players = transport.lobby_players();

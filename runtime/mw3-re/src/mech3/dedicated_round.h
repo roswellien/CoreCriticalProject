@@ -78,7 +78,7 @@ bool dedicated_round_take_return();
 // The connection is lost, and the round goes on without this pilot meanwhile.
 bool dedicated_round_is_reconnecting();
 // The waiting screen's line.
-const char* dedicated_round_waiting_text();
+std::string dedicated_round_waiting_text();
 // What the lobby tells the player whose connection was lost for good.
 const char* dedicated_round_lost_text();
 

@@ -26,6 +26,7 @@ struct FakeRoundServer : znet::Transport {
   znet::DedicatedReturnKey joined_with{};  // the key of the last join, if any
   znet::RefusalReason refusal = znet::RefusalReason::kNone;
   uint32_t client_id = 2;
+  std::vector<Member> roster;  // empty: the client only knows itself
   znet::DedicatedRules rules;  // of the rounds that begin
   // The arena: what the client sent, one per step, and the state it gets next.
   std::vector<znet::DedicatedControls> controls_sent;
@@ -33,6 +34,9 @@ struct FakeRoundServer : znet::Transport {
   std::function<void()> after_controls;  // once controls_sent has them
   std::optional<znet::DedicatedWorldState> next_world_state;
   std::vector<znet::DedicatedCrater> next_craters;  // the client gets them in this order
+  znet::DedicatedLobbyState lobby;
+  std::vector<bool> ready_presses;  // what the client sent, in order
+  bool takes_ready = true;          // else a press never reaches the server
   bool is_following = true;  // else it no longer hears the client's controls
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
@@ -98,6 +102,18 @@ struct FakeRoundServer : znet::Transport {
   znet::SessionMode session_mode() const override { return znet::SessionMode::kDedicatedServer; }
   znet::MatchAvailability match_availability() const override { return availability; }
   znet::DedicatedRoundStatus round_status() const override { return status; }
+  znet::DedicatedLobbyState lobby_state() const override { return lobby; }
+  bool set_ready(bool is_ready) override {
+    ready_presses.push_back(is_ready);
+    for (znet::DedicatedLobbyPlayer& player : lobby.players) {
+      if (takes_ready && player.pilot_id == client_id) player.is_ready = is_ready;
+    }
+    return true;
+  }
+  bool players(std::vector<Member>* out) override {
+    *out = roster;
+    return !roster.empty();
+  }
   uint32_t send_controls(const znet::DedicatedControls& controls) override {
     if (status.phase != znet::DedicatedRoundPhase::kActive) return 0;
     if (on_controls) on_controls();
