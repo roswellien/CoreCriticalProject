@@ -1,0 +1,28 @@
+# Settings of a dedicated server (mw3server), with their default values.
+#
+#   mw3server --check-config FILE      only checks the file
+#   mw3server --config FILE [options]  options on the command line take precedence
+#
+# Anything unknown or out of range stops the start, with the line and the reason.
+# Rounds are still in development: [start] and [rules] need a build with
+# MW3_DEDICATED_WORLD_DEV and the option --world-check.
+
+[server]
+address = "127.0.0.1"       # an IPv4 address of this computer; rounds only on this one yet
+port = 27930                # UDP
+name = "MW3 Server"
+max_players = 2             # 2 to 8; rounds only with 2 yet
+
+[start]
+automatic = true            # false: only the operator's command "load" starts a round
+min_players = 2             # the timer runs with at least this many
+timer_seconds = 60          # 5 to 3600
+ready_seconds = 5           # 1 to 60; what is left at most once everyone is ready
+load_stall_seconds = 30     # 10 to 600; does not wait for a game that is silent about its load for this long
+load_limit_minutes = 5      # 1 to 60; does not wait for any load for longer than this
+
+[rules]
+game_type = "free-for-all"
+kill_limit = 5              # 1, 5, 10, 20, 40 or "unlimited"
+time_limit_minutes = 10     # 5, 10, 20, 30 or "unlimited"
+respawn = true

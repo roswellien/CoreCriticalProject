@@ -94,7 +94,7 @@ struct FakeRoundServer : znet::Transport {
     return false;
   }
   bool receive(znet::Packet*) override { return false; }
-  void answer_while_loading_round() override { ++answers_while_loading; }
+  void answer_while_loading_round(int) override { ++answers_while_loading; }
   znet::SessionMode session_mode() const override { return znet::SessionMode::kDedicatedServer; }
   znet::MatchAvailability match_availability() const override { return availability; }
   znet::DedicatedRoundStatus round_status() const override { return status; }

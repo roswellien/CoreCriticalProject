@@ -92,6 +92,9 @@ class EnetTransport : public znet::Transport {
   // A connected pilot has not answered its last load yet, even if that round
   // is over: it may still be loading and cannot take another.
   bool load_result_owed() const;
+  // Disconnects every pilot that still owes a load result, and returns their ids.
+  // Nothing else ends that debt: such a client cannot take a new load yet.
+  std::vector<uint32_t> disconnect_owing_pilots();
   // Sends the load to both named pilots, or to neither. From then until
   // send_round_ended, a pilot that returns or takes an open place is sent it
   // too, with its own return key.
@@ -116,12 +119,23 @@ class EnetTransport : public znet::Transport {
   // that it has not been sent yet, reliably and in order.
   void send_new_craters(uint64_t generation, const std::vector<znet::DedicatedCrater>& craters);
 
+  // The lobby before a round: who is ready, and what the pilots shall see of it.
+  std::vector<znet::DedicatedLobbyPlayer> lobby_players() const;
+  void clear_ready();
+  void send_lobby_state(const znet::DedicatedLobbyState& state);
+  // The latest that a pilot said about its load, false when there is no news.
+  bool receive_load_progress(znet::DedicatedLoadProgress* out);
+  // To every pilot of the round, how far all of them are.
+  void send_pilot_loads(uint64_t generation, const std::vector<znet::DedicatedPilotLoad>& loads);
+
   // Dedicated rounds, the client's side.
   znet::DedicatedRoundStatus round_status() const override;
   // Answers the current load, once. Allowed after the round has ended, so the
   // server learns that this client has finished loading.
   bool send_load_result(uint64_t generation, znet::DedicatedLoadOutcome outcome) override;
-  void answer_while_loading_round() override;
+  void answer_while_loading_round(int percent) override;
+  znet::DedicatedLobbyState lobby_state() const override;
+  bool set_ready(bool is_ready) override;
   uint32_t send_controls(const znet::DedicatedControls& controls) override;
   bool receive_world_state(znet::DedicatedWorldState* out) override;
   bool receive_crater(znet::DedicatedCrater* out) override;

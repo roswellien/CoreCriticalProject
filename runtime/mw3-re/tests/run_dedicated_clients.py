@@ -5,7 +5,7 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLM]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMN]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
@@ -14,6 +14,7 @@ G one connection is cut   H both connections are cut
 I a killed client is started again                        J the server crashes
 K the two shoot at each other
 L two matches to a kill limit, against a scripted pilot  M a match of five minutes, with several lives
+N three rounds that the start timer begins, without an operator
 """
 
 from __future__ import annotations
@@ -259,6 +260,16 @@ class Setup:
         binary = self.build / f"mw3server{EXE}"
         return Program("server", binary, [*world_args(self.port, self.game), *rules], self.work)
 
+    def server_with_timer(self) -> Program:
+        settings = self.work / "server.toml"
+        settings.write_text(
+            f'[server]\naddress = "127.0.0.1"\nport = {self.port}\nmax_players = 2\n'
+            "[start]\ntimer_seconds = 8\n",
+            encoding="utf-8",
+        )
+        args = ["--config", str(settings), "--world-check", str(self.game)]
+        return Program("server", self.build / f"mw3server{EXE}", args, self.work)
+
     def client(self, name: str, *extra: str, binary: Path | None = None) -> Client:
         """A client that names its pilot and opens the connection screen."""
         write_dir = self.work / name
@@ -288,7 +299,11 @@ class Setup:
 
 def begin_load(server: Program) -> int:
     server.send("load")
-    return int(server.expect(r"^World Loading (\d+)").group(1))
+    return expect_load(server)
+
+
+def expect_load(server: Program) -> int:
+    return int(server.expect(r"^World Loading (\d+)", 20).group(1))
 
 
 def finish_load(server: Program, clients: list[Client], generation: int) -> list[str]:
@@ -322,8 +337,8 @@ def expect_small_corrections(client: Client) -> None:
         assert is_small, f"{client.name}'s mech was {largest} m off, with {jumps} jumps"
 
 
-def play_round(server: Program, clients: list[Client]) -> str:
-    generation = begin_load(server)
+def play_round(server: Program, clients: list[Client], by_timer: bool = False) -> str:
+    generation = expect_load(server) if by_timer else begin_load(server)
     times = finish_load(server, clients, generation)
     expect_walking(clients)
     expect_seeing_each_other(*clients)
@@ -338,6 +353,13 @@ def run_two_rounds(setup: Setup) -> str:
           setup.joining_client("best") as two):  # fmt: skip
         server.expect(r"^Players 2/2$", JOIN_S)
         return "; ".join(play_round(server, [one, two]) for _ in range(2))
+
+
+def run_rounds_by_timer(setup: Setup) -> str:
+    with (setup.server_with_timer() as server, setup.joining_client("test") as one,
+          setup.joining_client("best") as two):  # fmt: skip
+        server.expect(r"^Players 2/2$", JOIN_S)
+        return "; ".join(play_round(server, [one, two], by_timer=True) for _ in range(3))
 
 
 def turn_and_fire(turn: str, last_frame: int = 1400) -> list[str]:
@@ -672,7 +694,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJKLM")
+    parser.add_argument("--runs", default="ABCDEGHIJKLMN")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -692,6 +714,7 @@ def main() -> int:
         "K": run_fight,
         "L": run_matches_to_kill_limit,
         "M": run_match_on_time,
+        "N": run_rounds_by_timer,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load

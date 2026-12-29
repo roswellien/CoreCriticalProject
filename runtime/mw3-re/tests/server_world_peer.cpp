@@ -390,6 +390,28 @@ void print_final_scores(const znet::DedicatedFinalScores& scores) {
   std::fflush(stdout);
 }
 
+// "Lobby MIN_PLAYERS TIMER_RUNS MS_LEFT", then pilot and ready of each player
+void print_lobby(const znet::DedicatedLobbyState& lobby) {
+  std::printf("Lobby %u %d %u", static_cast<unsigned>(lobby.min_players),
+              lobby.is_timer_running ? 1 : 0, static_cast<unsigned>(lobby.ms_left));
+  for (const znet::DedicatedLobbyPlayer& player : lobby.players) {
+    std::printf(" %u %d", static_cast<unsigned>(player.pilot_id), player.is_ready ? 1 : 0);
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// "Loads", then pilot, stage and percent of each pilot's load
+void print_pilot_loads(const std::vector<znet::DedicatedPilotLoad>& loads) {
+  std::printf("Loads");
+  for (const znet::DedicatedPilotLoad& load : loads) {
+    std::printf(" %u %u %u", static_cast<unsigned>(load.pilot_id),
+                static_cast<unsigned>(load.stage), static_cast<unsigned>(load.percent));
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
 std::string to_hex(const znet::DedicatedReturnKey& key) {
   std::string text;
   for (const uint8_t byte : key) {
@@ -429,6 +451,12 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     print_score(newest_state);
   } else if (command == "final") {
     print_final_scores(client->round_status().final_scores);
+  } else if (command == "ready" || command == "not ready") {
+    client->set_ready(command == "ready");
+  } else if (command == "lobby") {
+    print_lobby(client->lobby_state());
+  } else if (command == "loads") {
+    print_pilot_loads(client->round_status().pilot_loads);
   } else if (command == "hunt") {
     pilot->hunt();
   } else if (command == "overheat") {
@@ -456,7 +484,7 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     const int seconds = std::clamp(std::atoi(command.c_str() + 8), 1, 60);
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (std::chrono::steady_clock::now() < end) {
-      client->answer_while_loading_round();
+      client->answer_while_loading_round(50);
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
   }

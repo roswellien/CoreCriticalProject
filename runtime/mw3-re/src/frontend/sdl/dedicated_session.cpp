@@ -318,6 +318,39 @@ bool DedicatedSession::on_match_query(void* peer, uint8_t agreed_protocol) {
   return true;
 }
 
+void DedicatedSession::set_ready(void* peer, bool is_ready) {
+  auto it = peers_.find(peer);
+  if (is_round_running() || it == peers_.end()) return;
+  PeerState& state = it->second;
+  if (state.match_protocol == kDedicatedRoundProtocolVersion) state.is_ready = is_ready;
+}
+
+void DedicatedSession::clear_ready() {
+  for (auto& [peer, state] : peers_) state.is_ready = false;
+}
+
+std::vector<znet::DedicatedLobbyPlayer> DedicatedSession::lobby_players() const {
+  std::vector<znet::DedicatedLobbyPlayer> players;
+  for (const auto& [id, member] : members_) {
+    players.push_back({id, peers_.at(member.peer).is_ready});
+  }
+  return players;
+}
+
+std::vector<void*> DedicatedSession::peers_with_rounds() const {
+  std::vector<void*> out;
+  for (const auto& [peer, state] : peers_) {
+    if (state.match_protocol == kDedicatedRoundProtocolVersion) out.push_back(peer);
+  }
+  return out;
+}
+
+bool DedicatedSession::owes_load_result(void* peer, uint64_t generation) const {
+  const auto it = peers_.find(peer);
+  return it != peers_.end() && it->second.load_result_owed &&
+         it->second.round_generation == generation;
+}
+
 bool DedicatedSession::all_members_support_rounds() const {
   for (const auto& [peer, state] : peers_) {
     (void)peer;
@@ -333,6 +366,14 @@ bool DedicatedSession::load_result_owed() const {
     if (state.load_result_owed) return true;
   }
   return false;
+}
+
+std::vector<void*> DedicatedSession::peers_owing_load_results() const {
+  std::vector<void*> out;
+  for (const auto& [peer, state] : peers_) {
+    if (state.load_result_owed) out.push_back(peer);
+  }
+  return out;
 }
 
 bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {
@@ -353,6 +394,7 @@ bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {
   }
 
   for (PeerState* state : pilots) {
+    state->is_ready = false;
     state->round_generation = load.generation;
     state->load_result_owed = true;
     state->has_loaded_round = false;

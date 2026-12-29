@@ -277,10 +277,10 @@ DedicatedReturnState continue_dedicated_return() {
   return state;
 }
 
-void answer_while_loading_dedicated_round() {
+void answer_while_loading_dedicated_round(int percent) {
   const Session& s = session();
   if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) return;
-  s.transport->answer_while_loading_round();
+  s.transport->answer_while_loading_round(percent);
 }
 
 // Mech3.exe 1.2 @ 0x005888a0: SendEx from the local player, DPSEND_GUARANTEED

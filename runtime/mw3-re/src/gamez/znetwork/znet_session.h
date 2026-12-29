@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_lobby.h"
 #include "gamez/znetwork/dedicated_motion.h"
 
 // zNetwork's session (gamezmech3\znetwork\znet_session.cpp and znet_dplay.cpp,
@@ -122,7 +123,7 @@ enum class MatchAvailabilityReason : uint8_t {
 
 // The match protocol with round messages. Both ends must have the same one: it
 // goes up whenever a round message changes.
-constexpr uint8_t kDedicatedRoundProtocol = 8;
+constexpr uint8_t kDedicatedRoundProtocol = 9;
 
 struct MatchAvailability {
   bool answered = false;
@@ -232,6 +233,7 @@ struct DedicatedRoundStatus {
   DedicatedLoadOutcome result = DedicatedLoadOutcome::kNone;  // what this client answered
   DedicatedRoundEnd end_reason = DedicatedRoundEnd::kNone;
   DedicatedFinalScores final_scores = {};  // once it has ended
+  std::vector<DedicatedPilotLoad> pilot_loads;  // while it loads, as last heard
 };
 
 // The platform's side: one machine's place in a session.
@@ -294,7 +296,18 @@ class Transport {
   virtual uint32_t local_player_id() const { return 0; }
   // Reads and answers the network until this client has answered its load, and
   // keeps the messages for later. Does nothing at any other time.
-  virtual void answer_while_loading_round() {}
+  // Call it with each step of the load, and only then: the server takes a pilot
+  // that it has not heard from in this way for too long as stuck.
+  // `percent` is how far the load is, negative if that is not known.
+  virtual void answer_while_loading_round(int percent) { (void)percent; }
+  // A dedicated server's lobby, as last heard. The time left is as of this call.
+  virtual DedicatedLobbyState lobby_state() const { return {}; }
+  // Tells the server that this pilot is ready for the next round, or no longer.
+  // Each round takes it back. False if it was not sent, as during a round.
+  virtual bool set_ready(bool is_ready) {
+    (void)is_ready;
+    return false;
+  }
   // Sends one step of this pilot's controls. Call it once per simulation step
   // while the round is active. Returns the step's number, 0 if there is no
   // active round.
@@ -462,7 +475,7 @@ bool start_dedicated_return(const DedicatedReturnTicket& ticket);
 DedicatedReturnState continue_dedicated_return();
 // For the middle of a map load, where no message may be handled: shows the
 // dedicated server that this client is alive. Safe to call at any time.
-void answer_while_loading_dedicated_round();
+void answer_while_loading_dedicated_round(int percent);
 // 0x005888a0: a message from the local player to `to` (0 all); the async
 // send's id, else 0 (also on a failure, which is reported).
 uint32_t send(const void* msg, uint32_t size, bool guaranteed, uint32_t to);
