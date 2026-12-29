@@ -431,7 +431,8 @@ class InstalledPreparationTests(unittest.TestCase):
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
             ("mech-headlights", (2,)), ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
-            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)), ("ui-artwork", (1,)),
+            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)),
+            ("performance-monitor", (1,)), ("ui-artwork", (1,)),
         ))
 
     def test_headlight_capability_requires_all_three_markers(self):
@@ -527,6 +528,17 @@ class InstalledPreparationTests(unittest.TestCase):
             renderer.write_text(renderer.read_text(encoding="utf-8")
                                 + "config.missile_exhaust = true;\n", encoding="utf-8")
             self.assertIn(("missile-exhaust", (1,)), producer._source_capabilities(capable_source))
+            # The performance monitor also needs the drawing step in the renderer (#1262).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-performance-monitor\na.cc_assets.performance_monitor =\n",
+                                   encoding="utf-8")
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.performance_monitor = true;\n", encoding="utf-8")
+            self.assertNotIn(("performance-monitor", (1,)), producer._source_capabilities(capable_source))
+            scene = core_critical / "renderer/vk_scene.hpp"
+            scene.write_text(scene.read_text(encoding="utf-8")
+                             + "draw_performance_monitor(swap_target);\n", encoding="utf-8")
+            self.assertIn(("performance-monitor", (1,)), producer._source_capabilities(capable_source))
 
     def test_ui_artwork_capability_requires_every_hud_and_menu_link(self):
         import stage_mw3_re_runtime as producer

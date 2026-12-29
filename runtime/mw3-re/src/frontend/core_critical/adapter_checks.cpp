@@ -195,6 +195,7 @@ namespace {
 #include "local_light_checks.inc"
 #include "soft_edge_checks.inc"
 #include "missile_exhaust_checks.inc"
+#include "performance_monitor_checks.inc"
 #include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
@@ -8344,6 +8345,7 @@ int main(int argc, char **argv) {
     check_soft_sprite_edges();
     check_missile_exhaust();
     check_missile_exhaust_policy();
+    check_performance_monitor_policy();
     check_world_rain();
     check_world_rain_policy();
     check_native_fixture_core();
@@ -8505,6 +8507,7 @@ int main(int argc, char **argv) {
       check_native_fixture_gpu(window, backend);
       check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
+      if (native_wsi) check_performance_monitor_gpu(window);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
       check_canopy_drops_gpu(window, backend);

@@ -20,6 +20,8 @@ struct RendererBridgeConfig {
   bool vsync{true};
   bool require_immediate_present{false};
   bool strict_swapchain_readback{false};
+  // The player's performance monitor (#1262), off unless the launch asks.
+  bool performance_monitor{false};
   std::string present_mode;
 
   // Output / Resolution

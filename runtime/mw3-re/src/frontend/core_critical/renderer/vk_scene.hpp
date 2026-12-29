@@ -65,6 +65,7 @@
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
+#include "performance_monitor.hpp"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
 #include "platform/wsi_surface.hpp"
@@ -940,6 +941,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else
@@ -1073,6 +1075,50 @@ public:
     if (child) {
       cc_mw3_re::platform::sync_present_child_size(hwnd, child);
     }
+  }
+  // Ours (#1262): copies the performance monitor's panel onto the finished output
+  // image, so it is over menus and missions alike and never in a screenshot,
+  // which reads the resident target. The image must be in TRANSFER_DST layout.
+  // The caller has waited for the previous present, so the buffer is free.
+  void draw_performance_monitor(VkImage output) {
+    if (!bridge_config.performance_monitor)
+      return;
+    const VkFormat format = dxgi.active() ? VK_FORMAT_B8G8R8A8_UNORM : swapFormat;
+    // A raw copy needs the panel's own layout: one byte per channel.
+    if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
+        format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) {
+      if (!std::exchange(performance_monitor_refused_, true))
+        MW3_LOG(W, "Performance monitor: this display's format %d is not supported\n", int(format));
+      return;
+    }
+    const double now = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool repainted = performance_monitor_.frame(now, swapExtent.width, swapExtent.height);
+    const auto &panel = performance_monitor_.panel();
+    if (panel.pixels.empty())
+      return;
+    if (repainted) {
+      const VkDeviceSize bytes = panel.pixels.size() * sizeof(panel.pixels[0]);
+      ensure(performanceUpload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+      std::memcpy(performanceUpload.mapped, panel.pixels.data(), std::size_t(bytes));
+    }
+    // The panel must land after the picture that was just copied here.
+    VkImageMemoryBarrier after_picture{};
+    after_picture.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    after_picture.srcAccessMask = after_picture.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after_picture.oldLayout = after_picture.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    after_picture.srcQueueFamilyIndex = after_picture.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    after_picture.image = output;
+    after_picture.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    f.vkCmdPipelineBarrier(presentCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                           &after_picture);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {int32_t(panel.x), int32_t(panel.y), 0};
+    copy.imageExtent = {panel.width, panel.height, 1};
+    f.vkCmdCopyBufferToImage(presentCmd, performanceUpload.buffer, output,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
   }
   bool present_resident(cc_mw3_re::platform::NativeWindowHandle hwnd,
                         unsigned w, unsigned h, bool manage_window = true
@@ -1259,6 +1305,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else if (read_strict_pixels) {
@@ -5566,6 +5613,10 @@ private:
   Image srcImage;
   unsigned srcWidth{}, srcHeight{};
   Buffer presentUpload;
+  // Ours (#1262): the player's performance monitor and its uploaded panel.
+  mw34::performance::Monitor performance_monitor_;
+  Buffer performanceUpload;
+  bool performance_monitor_refused_{};
 #if defined(_WIN32)
 #include "editor_overlay.inc"
 #endif
@@ -9271,7 +9322,7 @@ private:
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
     for (Buffer *b : {&upload, &readback, &vertexBuffer, &screen2dBuffer,
-                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload,
+                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload, &performanceUpload,
                       &sunBuffer, &skinBuffer, &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);
