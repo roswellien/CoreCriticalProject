@@ -2039,12 +2039,21 @@ TEST(net_enet_dedicated_lobby_shows_who_is_ready_and_the_time_left) {
     return a.t->match_availability().answered && b.t->match_availability().answered;
   }));
   using Players = std::vector<znet::DedicatedLobbyPlayer>;
-  EXPECT((server.t->lobby_players() == Players{{id_a, false}, {id_b, false}}));
+  constexpr auto kNot = znet::DedicatedLobbyActivity::kNotReady;
+  constexpr auto kReady = znet::DedicatedLobbyActivity::kReady;
+  constexpr auto kInLab = znet::DedicatedLobbyActivity::kInMechLab;
+  EXPECT((server.t->lobby_players() == Players{{id_a, kNot}, {id_b, kNot}}));
   EXPECT(a.t->lobby_state().min_players == 0);
 
+  EXPECT(b.t->set_in_mech_lab(true));
+  EXPECT(pump(all, [&] {
+    return server.t->lobby_players() == Players{{id_a, kNot}, {id_b, kInLab}};
+  }));
+  server.t->clear_ready();  // which is not about the MechLab
+  EXPECT((server.t->lobby_players() == Players{{id_a, kNot}, {id_b, kInLab}}));
   EXPECT(b.t->set_ready(true));
   EXPECT(pump(all, [&] {
-    return server.t->lobby_players() == Players{{id_a, false}, {id_b, true}};
+    return server.t->lobby_players() == Players{{id_a, kNot}, {id_b, kReady}};
   }));
   znet::DedicatedLobbyState state;
   state.min_players = 2;
@@ -2063,12 +2072,12 @@ TEST(net_enet_dedicated_lobby_shows_who_is_ready_and_the_time_left) {
   EXPECT(pump(all, [&] { return a.t->round_status().phase == RoundPhase::kLoading; }));
   EXPECT(a.t->lobby_state().min_players == 0);
   EXPECT(!a.t->set_ready(true));
-  EXPECT((server.t->lobby_players() == Players{{id_a, false}, {id_b, false}}));
+  EXPECT((server.t->lobby_players() == Players{{id_a, kNot}, {id_b, kNot}}));
   server.t->send_round_ended(1, RoundEnd::kOperator);
   EXPECT(pump(all, [&] { return a.t->round_status().phase == RoundPhase::kEnded; }));
   a.t->set_ready(true);
   EXPECT(pump(all, [&] {
-    return server.t->lobby_players() == Players{{id_a, true}, {id_b, false}};
+    return server.t->lobby_players() == Players{{id_a, kReady}, {id_b, kNot}};
   }));
 }
 
@@ -2118,7 +2127,7 @@ TEST(net_enet_dedicated_loads_are_reported_to_every_pilot) {
 TEST(net_enet_dedicated_lobby_server_ignores_bad_messages) {
   const auto is_player_ready = [](const Machine& machine, size_t index) {
     const std::vector<znet::DedicatedLobbyPlayer> players = machine.t->lobby_players();
-    return index < players.size() && players[index].is_ready;
+    return index < players.size() && players[index].is_ready();
   };
   Machine server(round_host_options());
   EXPECT(server.t->host_dedicated(round_desc()));
@@ -2214,7 +2223,7 @@ TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
       with(8, 0),    // fewer
       too_many,      // each of them complete
       with(9, 0),    // pilot 0
-      with(13, 2),   // ready
+      with(13, 3),   // no known activity
   };
   for (const std::vector<uint8_t>& frame : bad_states) {
     server.link.send_reliable(frame);

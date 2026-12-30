@@ -18,6 +18,7 @@ struct DedicatedStartLine {
 DedicatedStartLine dedicated_start_line(const znet::DedicatedLobbyState& state);
 
 bool is_dedicated_pilot_ready(const znet::DedicatedLobbyState& state, uint32_t pilot_id);
+bool is_dedicated_pilot_in_mech_lab(const znet::DedicatedLobbyState& state, uint32_t pilot_id);
 // READY means something: the server starts rounds by a timer, and none is running.
 bool can_dedicated_pilot_be_ready(const znet::DedicatedLobbyState& state, uint32_t pilot_id);
 

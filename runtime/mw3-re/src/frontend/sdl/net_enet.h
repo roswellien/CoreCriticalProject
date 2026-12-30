@@ -143,7 +143,8 @@ class EnetTransport : public znet::Transport {
   void answer_while_loading_round(int percent) override;
   znet::DedicatedLobbyState lobby_state() const override;
   bool set_ready(bool is_ready) override;
-  void set_mech_choice(const znet::DedicatedLoadout& choice) override;
+  bool set_in_mech_lab(bool is_there) override;
+  void set_mech_choice(const znet::DedicatedLoadoutChoice& choice) override;
   std::optional<znet::DedicatedMechRules> mech_rules() const override;
   std::optional<znet::DedicatedPlaceMech> place_mech(size_t place) const override;
   uint32_t send_controls(const znet::DedicatedControls& controls) override;

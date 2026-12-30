@@ -4,9 +4,7 @@
 #include <cstdio>
 
 #include "gamez/znetwork/znet_dplay.h"
-#include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_lobby_view.h"
-#include "mech3/dedicated_mech_choice.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_score.h"
 #include "mech3/mods.h"
@@ -244,6 +242,13 @@ const StockMpMap* dedicated_round_poll_lobby() {
   return find_stock_mp_map(static_cast<int32_t>(status.load.map_key));
 }
 
+bool dedicated_round_needs_lobby() {
+  if (is_connection_lost()) return true;
+  const bool has_gameplay_mods = mods_identity().mp_hash != 0;
+  return choose_lobby_round_action(znet::dedicated_round_status(), g_round.started_generation,
+                                   has_gameplay_mods) != LobbyRoundAction::kNone;
+}
+
 namespace {
 // Only a round that has reached a limit has a winner.
 std::string result_of(const znet::DedicatedRoundStatus& status) {
@@ -276,12 +281,6 @@ std::string dedicated_round_lobby_line() {
       return round_end_text(status.end_reason) + result_of(status);
   }
   return {};
-}
-
-void dedicated_round_offer_mech() {
-  const DedicatedMechChoice& own = dedicated_mechs().own;
-  const auto loadout = stock_loadout(own.roster, own.variant);
-  if (loadout.has_value()) znet::set_dedicated_mech_choice(*loadout);
 }
 
 bool dedicated_round_is_held() { return g_round.step != Step::kIdle; }

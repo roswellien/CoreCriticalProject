@@ -9,9 +9,9 @@
 #include <string>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
 #include "gamez/znetwork/wire_bytes.h"
-#include "mech3/dedicated_mech_choice.h"
 #include "mech_misfortunes.h"
 #include "server/world_process.h"
 
@@ -19,7 +19,7 @@ struct SteppedWorldStart {
   std::string game_dir;
   std::string scratch_dir;
   std::array<uint32_t, znet::kDedicatedPlaces> pilot_ids = {};
-  std::array<mech3::DedicatedMechChoice, znet::kDedicatedPlaces> mechs;
+  std::array<znet::DedicatedLoadout, znet::kDedicatedPlaces> mechs;
   // Above 0, the mechs stand this far apart on dry ground, face to face. Else they
   // stand where a round begins.
   float duel_distance = 0;
