@@ -71,7 +71,8 @@ struct Options {
   // (input.md section 14).
   bool raw_mouse = kRawMouseDefault;
   // Ours (issue #10, 2026-11-28; the Upgrades page's PRECISE MOUSE, input.md section 15): the mouse moves the aim
-  // exactly as far as it is moved, its motion unrounded and the torso's and the free look's mouse input unsmoothed.
+  // exactly as far as it is moved, its motion unrounded. The torso keeps its easing and the reticle leads it; the free
+  // look is unsmoothed.
   // On by default; mw3.cfg's precise_mouse=0 or --no-precise-mouse gives the original's feel. Read with `fixed` only.
   bool precise_mouse = kPreciseMouseDefault;
   // Ours (BT-61, issue #24; input.md section 16): the eased twist and pitch (and the free look) move as one 2D vector,

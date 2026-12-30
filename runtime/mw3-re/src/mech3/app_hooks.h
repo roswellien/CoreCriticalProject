@@ -737,9 +737,8 @@ class Engine : public zgame::AppHooks {
   virtual void hud_step(float dt) { (void)dt; }
   // Ours (BT-49): the player's camera made again from the scene as the steps left it, after a blended drawing.
   virtual void view_settle() {}
-  // Ours (BT-50): the mouse's motion since the last step shown in the cockpit, for this drawing (fclock's blend).
+  // Ours (BT-50): the mouse's motion since the last step shown by the reticle, for this drawing.
   virtual void aim_preview() {}
-  virtual void aim_step() {}  // after each step: what the preview starts from
   virtual void aim_preview_end() {}  // after the drawing: what aim_preview moved, back
   // Ours (#766): Core Critical's fixed step runs the aim preview too; this gives it the draw's
   // blend (interp's alpha), -1 after the draw.

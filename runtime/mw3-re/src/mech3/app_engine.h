@@ -702,7 +702,6 @@ class GameEngine : public Engine {
   void hud_step(float dt) override;  // ours (BT-47): program_hud_step
   void view_settle() override;
   void aim_preview() override;
-  void aim_step() override;
   void aim_preview_end() override;
   void aim_preview_blend(float alpha) override;
   Handle interp_console_new(Handle script) override;  // 0x005960a0 on the interp ([0x006040b0])

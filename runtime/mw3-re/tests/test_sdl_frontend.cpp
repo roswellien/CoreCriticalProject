@@ -4883,7 +4883,7 @@ TEST(sdl_program_clock_default_and_what_names_it) {
 }
 
 // BT-50 (docs/fixed-clock.md): the aim preview draws the mouse's motion since the last step (the reticle in mouse
-// mode 2, the torso and camera in mode 0 with PRECISE MOUSE) and never takes it: --step-state's script moves the mouse
+// mode 2, and in mode 0 with PRECISE MOUSE) and never takes it: --step-state's script moves the mouse
 // in both modes, and the state after 600 steps is the same with the preview on and off, at 4 and at 2 drawings a step.
 TEST(sdl_program_aim_preview_never_changes_the_step) {
   if (!have_fonts()) return;

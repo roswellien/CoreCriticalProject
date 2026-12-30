@@ -1134,16 +1134,16 @@ TEST(pointer_preview_stops_while_the_mech_is_shut_down_or_dead) {
   table.axes[1] = {kMouseX, 1.0f, 0.0f, 0.0f};
   table.axes[2] = {kMouseY, 1.0f, 0.0f, 0.0f};
   float x = 0.0f, y = 0.0f;
-  EXPECT(c.preview_pointer(&x, &y));
+  EXPECT(c.preview_pointer(&x, &y, 1.0f));
   m.power_down_pending = true;
-  EXPECT(!c.preview_pointer(&x, &y));
+  EXPECT(!c.preview_pointer(&x, &y, 1.0f));
   m.power_down_pending = false, m.powered_down = true;
-  EXPECT(!c.preview_pointer(&x, &y));
+  EXPECT(!c.preview_pointer(&x, &y, 1.0f));
   m.powered_down = false;
-  EXPECT(c.preview_pointer(&x, &y));
+  EXPECT(c.preview_pointer(&x, &y, 1.0f));
   m.anim_state = kDead;
-  EXPECT(!c.preview_pointer(&x, &y));
+  EXPECT(!c.preview_pointer(&x, &y, 1.0f));
   m.anim_state = kFallenFront;  // the step still reads the pointer
-  EXPECT(c.preview_pointer(&x, &y));
+  EXPECT(c.preview_pointer(&x, &y, 1.0f));
   table = saved_table;
 }

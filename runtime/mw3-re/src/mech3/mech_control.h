@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "mech3/controls_cfg.h"
+#include "mech3/mouse_torso.h"
 #include "mech3/zai_brain.h"
 
 // The shared part of a mech's controls (docs/controls.md): the commanded
@@ -138,12 +139,21 @@ struct PlayerControls : MechControls {
   // (2 is labelled 10%), negative in reverse, and hold it. Not while
   // powered down or without a mech.
   void command(int32_t cmd) override;
-  const float* look_position() override { return &look_x; }  // 0x00428800
+  // 0x00428800: look_x, look_y; ours: moved by the reticle's lead with PRECISE MOUSE.
+  const float* look_position() override;
   // 0x00427870: the joystick and mouse axes into the frame's inputs.
   void read_axes(float dt, float* throttle, float* turn, float* pitch, float* twist, float* look_pitch,
                  float* look_yaw);
-  bool preview_turn(float* yaw, float* pitch) const;  // ours (BT-50): the next step's turn from the mouse so far
-  bool preview_pointer(float* x, float* y) const;     // ours (BT-50): and the pointer's place
+  // Ours (BT-50): the reticle's place with the mouse's motion since the last step, drawn `alpha` (0..1) of the way
+  // between the last two steps; false when the mouse does not move it.
+  bool preview_pointer(float* x, float* y, float alpha) const;
+  // Ours (PRECISE MOUSE, input.md section 15): the torso's yaw and pitch from the mouse, and the reticle's lead.
+  MouseTorsoAxis mouse_yaw, mouse_pitch;
+  bool reticle_leads = false;  // in the cockpit, looking along the torso
+  float led_look[2] = {};      // look_position's answer
+  bool mouse_turns_torso() const;
+  void turn_torso_by_mouse(float dt, float key_twist, float key_pitch);
+  void add_lead(float yaw, float pitch, float* x, float* y) const;
   // Ours (GYRO AIM, BT-26; input.md section 17): the gyro's rates added over the eased inputs, and taken off them
   // again before the next frame's easing, so the gyro's part is never eased.
   float gyro_in[4] = {};   // what the gyro added: twist, pitch, the free look's pitch and yaw
@@ -243,6 +253,8 @@ struct ControlsCalls {
   CameraMode* (*mech_camera)(Mech&, int32_t id) = nullptr;
   Mech* (*view_target)() = nullptr;
   CameraMode* (*view_mode)() = nullptr;
+  // Ours: the view camera's 1 / tan(half its field of view), across and up.
+  bool (*view_zoom)(float zoom[2]) = nullptr;
   int (*ai_brain)(MechControls&, float dt) = nullptr;  // AI controls without a brain (the tests'); unset: the smoothing alone
   void (*joy_use)() = nullptr;                   // 0x0051b2c0; unset: zin::joy_use
   bool (*gyro_take)(float* yaw, float* pitch) = nullptr;  // ours (GYRO AIM, BT-26); unset: zin::gyro_take

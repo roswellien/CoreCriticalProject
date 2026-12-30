@@ -301,29 +301,96 @@ float AxisBinding::delta(const void* j, const void* m) const {
              scale + offset;
 }
 
-// Ours (BT-50, docs/fixed-clock.md): in views 0 and 3 with PRECISE MOUSE, the torso's turn (radians) the next
-// step takes from the mouse's motion so far, as read_axes and update take it (rate x dt); false while a twist or
-// pitch key is held, in the other views, or with the eased mouse (the blend draws that smooth).
-bool PlayerControls::preview_turn(float* yaw, float* pitch) const {
-  *yaw = *pitch = 0.0f;
+namespace {
+bool mouse_aims() {
   const AxisBinding* ax = axis_table().axes;
-  if ((view != 0 && view != 3) || !zfix::precise_mouse_on() || ax[1].source < 9 || ax[2].source < 9) return false;
-  if (held(kTwistLeft) || held(kTwistRight) || held(kPitchUp) || held(kPitchDown)) return false;
-  zin::MouseInfo m;
-  if (!zin::mouse_preview(&m)) return false;
-  *yaw = ax[1].delta(nullptr, &m) * kMouseYaw;
-  *pitch = ax[2].delta(nullptr, &m) * kMousePitch;
-  return true;
+  return ax[1].source >= 9 && ax[2].source >= 9;
 }
 
-// Ours (BT-50): in view 2, the pointer's place (the reticle's, look_x and look_y) after the next step's read.
-bool PlayerControls::preview_pointer(float* x, float* y) const {
+// The part of its way to the torso the view's camera turns in a step (PlayerView::place_look); 0 when the view is not
+// on this mech or does not follow the torso.
+float camera_follow(const Mech& m, float dt) {
+  const bool viewed = g_calls.view_target && g_calls.view_target() == &m;
+  const CameraMode* mode = viewed && g_calls.view_mode ? g_calls.view_mode() : nullptr;
+  const auto* camera = dynamic_cast<const MechCamera*>(mode);
+  return camera && camera->torso_look ? std::clamp(camera->look_rate * dt, 0.0f, 1.0f) : 0.0f;
+}
+
+// Only the cockpit's camera looks straight along the torso, so only there is the hand's place on the picture known.
+bool looks_along_torso(const Mech& m) {
+  const bool viewed = g_calls.view_target && g_calls.view_target() == &m;
+  const auto* cockpit = dynamic_cast<const CockpitCamera*>(viewed && g_calls.view_mode ? g_calls.view_mode() : nullptr);
+  return cockpit && cockpit->torso_look && !cockpit->fixed;
+}
+}  // namespace
+
+// Ours (PRECISE MOUSE, input.md section 15): the mouse's motion turns the torso (not the pointer or the free look).
+// With TORSO AUTO RETURN the inputs are places the torso eases to by itself, so they are left as they are.
+bool PlayerControls::mouse_turns_torso() const {
+  const bool torso_view = view == 0 || view == 3;
+  const bool places = owner && owner->torso && owner->torso->absolute;
+  return torso_view && !places && zfix::precise_mouse_on() && mouse_aims();
+}
+
+// Ours (PRECISE MOUSE): twist and pitch for this step. The keys are eased as ever; the mouse's motion is owed to the
+// torso, which turns toward it with the same easing (mouse_torso.h).
+void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pitch) {
   const AxisBinding* ax = axis_table().axes;
+  const zin::MouseInfo* m = mouse();
+  const bool twist_key = held(kTwistLeft) || held(kTwistRight), pitch_key = held(kPitchUp) || held(kPitchDown);
+  MouseTorsoStep yaw_step, pitch_step;
+  yaw_step.dt = pitch_step.dt = dt;
+  yaw_step.key_rate = twist_key ? key_twist : 0.0f;
+  pitch_step.key_rate = pitch_key ? key_pitch : 0.0f;
+  yaw_step.camera_follow = pitch_step.camera_follow = camera_follow(*owner, dt);
+  const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, m) * kMouseYaw;
+  const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, m) * kMousePitch;
+  // Centring the torso ends at the first turn asked for; what is left of an earlier stroke is not one.
+  const bool centring = owner->torso && owner->torso->centring != 0 && yaw_motion == 0.0f && pitch_motion == 0.0f;
+  Torso::Room room;
+  if (!centring && owner->torso && owner->torso->room_to_turn(*owner, &room)) {
+    yaw_step.motion = yaw_motion, pitch_step.motion = pitch_motion;
+    yaw_step.room_low = room.yaw_low, yaw_step.room_high = room.yaw_high;
+    pitch_step.room_low = room.pitch_low, pitch_step.room_high = room.pitch_high;
+    yaw_step.turn_scale = pitch_step.turn_scale = room.turn_scale;
+  }
+  twist = mouse_yaw.step(yaw_step, twist);
+  pitch = mouse_pitch.step(pitch_step, pitch);
+}
+
+void PlayerControls::add_lead(float yaw, float pitch_up, float* x, float* y) const {
+  float zoom[2];
+  if (!reticle_leads || !g_calls.view_zoom || !g_calls.view_zoom(zoom)) return;
+  float lead[2];
+  reticle_lead(yaw, pitch_up, zoom, lead);
+  *x = clamp1(*x + lead[0]);
+  *y = clamp1(*y + lead[1]);
+}
+
+const float* PlayerControls::look_position() {
+  led_look[0] = look_x, led_look[1] = look_y;
+  add_lead(mouse_yaw.lead, mouse_pitch.lead, &led_look[0], &led_look[1]);
+  return led_look;
+}
+
+bool PlayerControls::preview_pointer(float* x, float* y, float alpha) const {
   if (owner && !owner->reads_aim_input()) return false;  // the next step leaves the pointer where it is (#1265)
   zin::MouseInfo m;
-  if (view != 2 || ax[1].source < 9 || ax[2].source < 9 || !zin::mouse_preview(&m)) return false;
-  *x = ax[1].value(nullptr, &m);
-  *y = ax[2].value(nullptr, &m);
+  if (!mouse_aims() || !zin::mouse_preview(&m)) return false;
+  const AxisBinding* ax = axis_table().axes;
+  if (view == 2) {
+    *x = ax[1].value(nullptr, &m);
+    *y = ax[2].value(nullptr, &m);
+    return true;
+  }
+  Torso::Room room;
+  if (!reticle_leads || !owner->torso->room_to_turn(*owner, &room)) return false;
+  const bool twist_key = held(kTwistLeft) || held(kTwistRight), pitch_key = held(kPitchUp) || held(kPitchDown);
+  const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, &m) * kMouseYaw;
+  const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, &m) * kMousePitch;
+  *x = look_x, *y = look_y;
+  add_lead(mouse_yaw.drawn_lead(yaw_motion, room.turn_scale, alpha),
+           mouse_pitch.drawn_lead(pitch_motion, room.turn_scale, alpha), x, y);
   return true;
 }
 
@@ -532,28 +599,44 @@ int PlayerControls::update(float dt) {
     }
     set_turn(tn);
     if (!jump_held || jump_in < 0.0f || jump_in > 0.0f) set_jump(jump_in);
-    // Ours (PRECISE MOUSE, issue #10; input.md section 15): the mouse's rates in views 0, 1 and 3 taken as they are,
-    // not eased at 6/s, so the aim goes exactly as far as the mouse; a held key, a stick and the pointer still eased.
+    // Ours (PRECISE MOUSE, issue #10; input.md section 15): the free look takes the mouse's rates as they are, not
+    // eased at 6/s. The torso keeps that easing, its weight, but turns exactly as far as the mouse, and the reticle
+    // shows at once where it will point.
     gyro_unadd();
-    const AxisBinding* ax = axis_table().axes;
-    const bool exact =
-        zfix::precise_mouse_on() && ax[1].source >= 9 && ax[2].source >= 9 && (view == 0 || view == 1 || view == 3);
+    const bool by_mouse = mouse_turns_torso();
+    const bool exact = zfix::precise_mouse_on() && mouse_aims() && (view == 0 || view == 1 || view == 3);
+    // The free look's stick of rates has no turn for the torso, which then eases to a stop.
+    const bool exact_places = exact && !by_mouse && view != 1;
     const bool keys = held(kPitchUp) || held(kPitchDown) || held(kTwistLeft) || held(kTwistRight);
-    const bool vec = !exact && !keys && zfix::mouse_vector_on() && ax[1].source >= 9 && ax[2].source >= 9;
-    if (vec) {
+    const bool vec = !exact && !keys && zfix::mouse_vector_on() && mouse_aims();
+    if (by_mouse) {
+      turn_torso_by_mouse(dt, tw, p);
+      axis_2c = lp, axis_30 = ly;
+    } else if (vec) {
       approach_vector(twist, pitch, tw, p, dt);
       approach_vector(axis_2c, axis_30, lp, ly, dt);
     } else {
-    if (exact && !held(kPitchUp) && !held(kPitchDown)) pitch = p;
+    if (exact_places && !held(kPitchUp) && !held(kPitchDown)) pitch = p;
     else approach(pitch, p, dt);
-    if (exact && !held(kTwistLeft) && !held(kTwistRight)) twist = tw;
+    if (exact_places && !held(kTwistLeft) && !held(kTwistRight)) twist = tw;
     else approach(twist, tw, dt);
     if (exact) axis_2c = lp, axis_30 = ly;
     else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
     }
+    if (!by_mouse) {
+      const float follow = camera_follow(m, dt);
+      mouse_yaw.rest(twist, follow);
+      mouse_pitch.rest(pitch, follow);
+    }
+    reticle_leads = by_mouse && looks_along_torso(m);
     gyro_add(dt);
     jj_strafe = strafe;
     jj_forward = ahead;
+  } else {
+    // Shut down: the torso turns no further, and the reticle comes back to the middle as the camera settles.
+    const float follow = camera_follow(m, dt);
+    mouse_yaw.rest(twist, follow);
+    mouse_pitch.rest(pitch, follow);
   }
   dedicated_drive_before_step(*this);  // ours (#1151)
   MechControls::update(dt);

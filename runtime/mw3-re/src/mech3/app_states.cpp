@@ -592,7 +592,6 @@ void CoreState::run_fixed_steps() {
     if (!arena::arena_headless()) zcls::interp::record();
     if (after_each_step()) after_each_step()();  // the tests' look at each step
     ++counted.steps;
-    en.aim_step();  // ours (BT-50): the torso's angles the aim preview starts from
     if (fclock::step_end_hook()) fclock::step_end_hook()(counted.steps);
   }
   timer.dt = frame_clock.dt, timer.raw_dt = frame_clock.raw_dt;
@@ -792,7 +791,6 @@ bool CoreState::frame_stepped() {
     en.pilot_update(en.pilot(), dt);
     en.hud_step(dt);
     fclock::end_step();
-    en.aim_step();  // ours (BT-50)
   }
   fclock::begin_draw();
   fclock::blend_apply(fclock::draw_alpha());  // ours (BT-49): the world between its last two steps
