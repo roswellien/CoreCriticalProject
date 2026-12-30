@@ -115,6 +115,15 @@ class RetentionPolicyTests(unittest.TestCase):
         self.assertIn(b.key,result.visible)
         self.assertIn(a.key,result.hide)
         self.assertEqual({item.key for item in result.archive},{a.key})
+    def test_zero_byte_directory_marker_is_preserved_not_selectable(self):
+        marker = obj("packs/old/", 0)
+        current = pack((1,0,0),"packs/new/x.mw3pack")
+        result = policy.classify([marker,obj(current.key)], [cat("asset",[current])],
+                                 [], [], [], NOW, True)
+        self.assertIn(marker.key,result.keep)
+        self.assertNotIn(marker.key,{item.key for item in result.retire})
+        with self.assertRaises(policy.RetentionError):
+            policy.safe_key(marker.key)
     def test_input_validation(self):
         for value in ('{"packs":[],"Packs":[]}', '{"v":NaN}'):
             with self.subTest(value=value), self.assertRaises(policy.RetentionError):

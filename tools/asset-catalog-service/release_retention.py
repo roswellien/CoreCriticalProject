@@ -102,8 +102,13 @@ class ObjectIdentity:
     modified: str
 
     def __post_init__(self) -> None:
-        safe_key(self.key)
         require(type(self.size) is int and self.size >= 0, "Invalid inventory size")
+        # R2 UI creates zero-byte directory markers. Preserve them as inventory
+        # evidence, but never accept them as an artifact or mutation target.
+        if self.size == 0 and self.key.endswith("/"):
+            safe_key(self.key[:-1])
+        else:
+            safe_key(self.key)
         require(bool(re.fullmatch(r"[A-Fa-f0-9]{32}(?:-[0-9]+)?", self.etag)),
                 "Invalid inventory ETag")
         timestamp(self.modified)
