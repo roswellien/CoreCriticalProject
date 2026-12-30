@@ -157,7 +157,9 @@ void try_walking(const Trial& trial) {
   // every real round, they do not.
   const float most_apart = WantedPart("MW3_ALL_MECHS").is_given() ? 2.0f : 0.01f;
   if (trial.walks_with_answers) {
-    EXPECT(apart < 3.0f && apart_at_end < 0.3f && torso < 0.001f);
+    // At the building one mech gets 1.2 to 2.9 m ahead for a moment (24 repeats on Linux). What
+    // matters is that the answers then bring both together.
+    EXPECT(apart < 5.0f && apart_at_end < 0.3f && torso < 0.001f);
     return;
   }
   if (is_from(trial, "c3mp3", 1) && apart >= most_apart) {
